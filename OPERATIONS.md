@@ -264,7 +264,20 @@ Gate blind and systemic are printed per call site, one block for each
 `FlakeCallSite` member and for any other spelling stored in the ledger; a
 call site that has never written a row says `no rows ever written from this
 call site`, which is not the same as having no rows in the window, and
-non-convergence stays ledger-wide.
+non-convergence stays ledger-wide. At `merge_gate` and `main_probe` the
+gate-blind status reads `not applicable (<reason>)` in two cases, as the
+isolated rerun picks its commands:
+- The project registers modules and none of their `test_command`s has a
+  pytest clause the isolated rerun can scope. The root `test_command` is then
+  not consulted, even if it is a pytest run. The rerun scopes the first pytest
+  clause and drops any clauses chained after it, so a module like
+  `uv run --directory sub pytest tests/ && ... ruff check` is reachable.
+- The project registers no module and its root `test_command` is not one
+  pytest run from the worktree root (reify's `./scripts/verify.sh ...` is
+  such a command).
+
+The isolated rerun then has nothing it can rerun, so every verdict there is
+unconfirmable by construction. The rate is still shown.
 
 It is strictly read-only: it opens no debt, files no task, resolves
 nothing and escalates nothing. It will not create a ledger DB for a
@@ -286,7 +299,7 @@ and exits 0 instead. On a ledger that predates the due list or the won't-fix acc
 
 **The health sweep's escalations.** The report escalates nothing; the orchestrator's `flake-ledger-health` background service does, from the same counters. It wakes every minute and runs a pass once `flake_ledger.health_sweep_interval_secs` (default 900, 15 minutes) has passed since its last one. Each pass files born-at-L2 `critical` records under role `orchestrator-flake-ledger-health`, each with a task id beginning `flake-ledger-`, in exactly three categories. An individual suppression never escalates.
 
-- `flake_ledger_gate_blind`: at one call site, the unconfirmable share of its flake verdicts over the last `gate_blind_window_hours` (168) is above `gate_blind_rate_threshold` (0.25), with at least `gate_blind_min_observations` (8) verdicts. Call sites are never summed. One record per call site per window, so a site that stays blind files again in the next window.
+- `flake_ledger_gate_blind`: at one call site, the unconfirmable share of its flake verdicts over the last `gate_blind_window_hours` (168) is above `gate_blind_rate_threshold` (0.25), with at least `gate_blind_min_observations` (8) verdicts. Call sites are never summed. One record per call site per window, so a site that stays blind files again in the next window. A call site the report shows as `not applicable` files nothing, whatever its rate.
 - `flake_ledger_systemic`: at one call site, at least `systemic_distinct_tests` (4) distinct tests suppressed or cleared inside `systemic_window_minutes` (60). The distinct count is the whole predicate, so one test suppressed six times is not systemic. The record quotes the peak CPU PSI recorded on that window's rows, or `n/a (not measured)`: look at the host, not the suite. This class reads only the last systemic window plus one sweep interval, so an old escalated spike cannot hide a new one. One record per call site per episode.
 - `flake_ledger_non_convergence`: an open debt row older than `debt_age_escalate_days` (3) days, where the age is the current owner's tenure, measured from the ledger's owner assignment (`flake_debt.owner_assigned_at`). A row with no recorded assignment (unowned, or its owner claimed before the column existed) ages from its cycle's `opened_at` instead. The report's `age=`, its `OVER-AGE` marker and the `over_age=`/`oldest=` counts use the same age. The record says which stamp its age runs from and names both. Before filing, the sweep re-reads the row and its owner's live status. An owner that reads done gets its cycle closed instead and is never escalated; if that close fails, the pass treats the owner as one it cannot read. The detail names the owner's liveness and the origin (call site, trigger, command) read from the owner's metadata. An ownerless row still on the due list is the drain's escalation, not this one, and a row whose won't-fix acceptance holds is skipped without a live re-read. One record per debt row per cycle and owner; a record filed before task 13174 covers the owner its evidence names. A pass skips rows a record already covers and re-reads at most 50 not-yet-escalated rows; the rest are reached on later passes. The first owner it cannot read stops this class for that pass; the other two classes have already run. A test that re-enters debt after a resolution is reported at once as `regressed_after_resolution`, by the drain; the sweep does not re-fire it.
 

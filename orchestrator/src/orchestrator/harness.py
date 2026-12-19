@@ -202,6 +202,7 @@ from orchestrator.fm_retry import is_fm_null_sentinel
 from orchestrator.git_ops import GitOps, _run, classify_worktree_entry
 from orchestrator.grant_edits import scope_grants
 from orchestrator.idle_workflow_reaper import IDLE_REAPER_INTERVAL_SECS, IdleWorkflowReaper
+from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.landing_reject_emission import LandingRejectRecorder, LandingRejectSite
 from orchestrator.lane_detach_refusal import LaneDetachRefusal, file_lane_detach_refusal
@@ -2983,7 +2984,8 @@ class Harness:
         self, task_client: SchedulerChronicFlakeTaskClient, sweep: FlakeHealthSweep,
     ) -> None:
         """One tick of the flake-ledger health sweep (task 3792); config, queue and claimant
-        are read when it runs, as :meth:`_run_flake_debt_drain_pass` explains."""
+        are read when it runs, as :meth:`_run_flake_debt_drain_pass` explains.  So is the
+        rerun's reach (task 13157), which a reloaded config therefore changes."""
         await sweep.run_tick(
             ledger_db_path(Path(self.config.project_root)),
             self.config.fused_memory.project_id,
@@ -2991,6 +2993,7 @@ class Harness:
             task_client=task_client,
             escalation_queue=self._escalation_queue,
             filing_claimant_run_id=self._filing_claimant_run_id,
+            rerun_unreachable_by_call_site=rerun_unreachable_by_call_site(self.config),
         )
 
     async def _run_verify_admission_watch_pass(self) -> None:

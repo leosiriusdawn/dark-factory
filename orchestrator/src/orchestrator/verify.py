@@ -115,6 +115,11 @@ from orchestrator.flake_ledger import (
     FlakeVerdict,
 )
 from orchestrator.full_breadth_targets import drop_foreign_test_targets
+from orchestrator.isolated_rerun_reach import (
+    is_root_pytest_run,
+    isolation_scope,
+    require_pytest_rerun_call_sites,
+)
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
@@ -317,8 +322,10 @@ def _isolation_scope_str(cmd: str | None, node_ids: list[str]) -> str | None:
     form from the governing config only. ``test_flake_discriminator.py``'s
     ``TestRootFallbackRerunWithoutModuleConfigs`` and
     ``TestRegisteredModuleWithUvSyncFlagsIsRerunScoped`` pin that shape.
+    ``isolated_rerun_reach.py::isolation_scope`` is that shared rule, which the
+    flake report's reach check asks too.
     """
-    return None if cmd is None else render(verify_plan.scope_truncated_to_keyword(cmd, 'pytest', node_ids))
+    return None if cmd is None else render(isolation_scope(cmd, node_ids))
 
 
 def _reproject_str(cmd: str | None, project: str) -> str | None:
@@ -13368,8 +13375,7 @@ def _root_fallback_rerun_module(test_command: str | None) -> ModuleConfig | None
     """
     if not test_command:
         return None
-    parsed = parse_config_command(peel_uv_run_sync_flags(test_command).core)
-    if parsed.tool is ToolKind.PYTEST and parsed.raw is None and parsed.cwd_rel is None:
+    if is_root_pytest_run(test_command):
         return ModuleConfig(prefix=verify_plan.FALLBACK_PREFIX, test_command=test_command)
     logger.info(
         'isolated rerun: root test_command %r is not one pytest run from the '
@@ -14987,6 +14993,8 @@ _CALL_SITE_POLICY: dict[FlakeCallSite, _RerunPolicy] = {
         log_group_not_confirmed=None,
     ),
 }
+# The flake report's class 1 reads these keys from isolated_rerun_reach.py (task 13157).
+require_pytest_rerun_call_sites(_CALL_SITE_POLICY, owner='verify.py::_CALL_SITE_POLICY')
 
 
 async def confirm_merge_verify_flake_suppressible(
