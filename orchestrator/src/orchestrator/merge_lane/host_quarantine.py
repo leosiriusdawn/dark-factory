@@ -1087,17 +1087,25 @@ class HostQuarantine:
         finds no stale verify there.  Like a restart, a clear resets the
         host's skew count, so its next skew bench is a first one again
         (design D6: sticky lasts until a restart or an operator clear).
-        Returns ``{host, cleared, quarantine_class, was_sticky}`` plus
-        ``reason`` when nothing was cleared.
+
+        Returns ``{host, cleared, quarantine_class, was_sticky, bench_reason,
+        benched_since}`` plus ``reason`` when nothing was cleared.
+        ``bench_reason`` and ``benched_since`` describe the bench the clear
+        found (:meth:`_bench_wire`), None when it found none (task 7267).  A
+        cleared divergence bench's stored record is dropped by
+        :meth:`readmit_host`.
         """
         entry = self._runner_unavailable.get(name)
         quarantined = name in self._runner_quarantine or name in self._divergence_benched
         benched = quarantined or entry is not None
+        bench = self._bench_wire(name, self._clock.now())
         result: dict[str, Any] = {
             'host': name,
             'cleared': False,
             'quarantine_class': self._quarantine_class_of(name, benched=benched),
             'was_sticky': bool(entry is not None and entry.sticky),
+            'bench_reason': bench['reason'],
+            'benched_since': bench['unavailable_since'],
         }
         allocator = self._host_allocator()
         if allocator is None or (runner := allocator.remote_runner(name)) is None:
