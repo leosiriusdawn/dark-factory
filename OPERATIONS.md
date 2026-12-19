@@ -265,15 +265,19 @@ Gate blind and systemic are printed per call site, one block for each
 call site that has never written a row says `no rows ever written from this
 call site`, which is not the same as having no rows in the window, and
 non-convergence stays ledger-wide. At `merge_gate` and `main_probe` the
-gate-blind status reads `not applicable (<reason>)` when the project
-registers no module whose `test_command` has a pytest clause the isolated
-rerun can scope (it scopes the first pytest clause and drops any clauses
-chained after it, so a module like `uv run --directory sub pytest tests/ &&
-... ruff check` is reachable) and its root
-`test_command` is not one pytest run from the worktree root (reify's
-`./scripts/verify.sh ...` is such a command). The isolated rerun then has
-nothing it can rerun, so every verdict there is unconfirmable by
-construction. The rate is still shown.
+gate-blind status reads `not applicable (<reason>)` in two cases, as the
+isolated rerun picks its commands:
+- The project registers modules and none of their `test_command`s has a
+  pytest clause the isolated rerun can scope. The root `test_command` is then
+  not consulted, even if it is a pytest run. The rerun scopes the first pytest
+  clause and drops any clauses chained after it, so a module like
+  `uv run --directory sub pytest tests/ && ... ruff check` is reachable.
+- The project registers no module and its root `test_command` is not one
+  pytest run from the worktree root (reify's `./scripts/verify.sh ...` is
+  such a command).
+
+The isolated rerun then has nothing it can rerun, so every verdict there is
+unconfirmable by construction. The rate is still shown.
 
 It is strictly read-only: it opens no debt, files no task, resolves
 nothing and escalates nothing. It will not create a ledger DB for a
