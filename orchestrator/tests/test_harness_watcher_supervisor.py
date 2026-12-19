@@ -22,6 +22,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -4799,3 +4800,197 @@ class TestDigestRunsRegardlessOfEmptyQueuePrecheck:
             f'Expected _maybe_write_digest to be awaited exactly once per supervisor '
             f'iteration on the rotation path; await_count={digest_spy.await_count}'
         )
+
+
+# ---------------------------------------------------------------------------
+# task 4000: a corroborated exit_reason=drained takes its own loop arm
+# ---------------------------------------------------------------------------
+
+_DRAINED_PAYLOAD = {'exit_reason': 'drained', 'digest': 'drained the L1 queue'}
+
+
+@dataclass(frozen=True)
+class _Rotation:
+    """One scripted rotation: how long it ran, what it claimed, what it did to the queue."""
+
+    duration: float = 1.0
+    structured_output: object = None
+    resolves_l1s: bool = False
+    before_exit: Callable[[], None] | None = None
+
+
+def _drained(duration: float = 1.0) -> _Rotation:
+    return _Rotation(duration, _DRAINED_PAYLOAD, resolves_l1s=True)
+
+
+def _unmarked(duration: float = 1.0, structured_output: object = None) -> _Rotation:
+    return _Rotation(duration, structured_output)
+
+
+def _resolve_pending_l1s(queue: EscalationQueue) -> None:
+    for esc in queue.get_pending():
+        if esc.level == 1:
+            queue.resolve(
+                esc.id, resolution='handled', resolved_by='escalation-watcher-auto',
+                resolution_class='benign',
+            )
+
+
+@dataclass
+class _DrainedScene:
+    """Drive _watcher_supervisor_loop through scripted rotations over a real queue.
+
+    The monotonic clock advances only by each rotation's duration, so every
+    rotation falls inside one guard window.  The wall clock is fixed an hour
+    ahead, so every L1 the scene submits predates each rotation's launch.  The
+    recording sleep submits a fresh L1 whenever none is actionable, so the
+    loop-top precheck relaunches after a drained exit.  One rotation more than
+    scripted raises CancelledError.
+    """
+
+    h: Harness
+    queue: EscalationQueue
+    wall_now: datetime = field(default_factory=lambda: datetime.now(UTC) + timedelta(hours=1))
+    sleeps: list[float] = field(default_factory=list)
+    rotations_run: int = 0
+
+    async def run(self, rotations: list[_Rotation], *, expect_return: bool = False) -> None:
+        from shared.cli_result import AgentResult
+
+        now = 1000.0
+
+        def clock() -> float:
+            return now
+
+        async def fake_rotation() -> AgentResult:
+            nonlocal now
+            self.rotations_run += 1
+            if self.rotations_run > len(rotations):
+                raise asyncio.CancelledError()
+            rotation = rotations[self.rotations_run - 1]
+            if rotation.resolves_l1s:
+                _resolve_pending_l1s(self.queue)
+            if rotation.before_exit is not None:
+                rotation.before_exit()
+            now += rotation.duration
+            return AgentResult(
+                success=True, output='', timed_out=False,
+                structured_output=rotation.structured_output,
+            )
+
+        async def recording_sleep(duration: float) -> None:
+            self.sleeps.append(duration)
+            if not actionable_l1s(self.queue.get_pending(), now=self.wall_now):
+                _submit_sample_l1(self.queue, task_id=f'task-sample-{len(self.sleeps)}')
+
+        self.h._run_watcher_rotation = fake_rotation  # type: ignore[method-assign]
+        with patch('orchestrator.harness.asyncio.sleep', recording_sleep):
+            if expect_return:
+                await self.h._watcher_supervisor_loop(
+                    clock=clock, wall_clock=lambda: self.wall_now,
+                )
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await self.h._watcher_supervisor_loop(
+                        clock=clock, wall_clock=lambda: self.wall_now,
+                    )
+
+    def pending_l2s(self, root_cause: str) -> list[Escalation]:
+        return [
+            e for e in self.queue.get_pending()
+            if e.level == 2 and e.root_cause == root_cause
+        ]
+
+
+def _drained_scene(tmp_path: Path, **config: object) -> _DrainedScene:
+    h, queue = _make_loop_harness_with_queue(tmp_path)
+    h.config = h.config.model_copy(update={
+        'watcher_max_misconfigured_clean_exits': 5,
+        'watcher_crashloop_window_secs': 600,
+        'watcher_misconfigured_min_rotation_secs': 120.0,
+        'watcher_subprocess_restart_backoff_secs': 1.0,
+        'watcher_empty_queue_poll_secs': 7.0,
+        **config,
+    })
+    _submit_sample_l1(queue)
+    return _DrainedScene(h, queue)
+
+
+class TestWatcherDrainedExit:
+    """A rotation that claims exit_reason=drained, and whose claim the supervisor's
+    own queue read corroborates, is neither degenerate nor healthy: it resets the
+    floors, feeds no guard and hands the relaunch to the loop-top precheck."""
+
+    @pytest.mark.asyncio
+    async def test_drained_exit_does_not_trip_misconfigured_guard(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path)
+
+        await scene.run([_drained() for _ in range(6)])
+
+        assert scene.rotations_run == 7, 'the supervisor must still be running after six drained exits'
+        _assert_no_trip(scene.h, scene.queue)
+        assert list(scene.h._watcher_degenerate_clean_exits) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'structured_output',
+        [
+            None,
+            {'exit_reason': 'time_limit', 'digest': ''},
+            {'exit_reason': 'Drained', 'digest': ''},
+        ],
+        ids=['no-payload', 'time-limit', 'wrong-case-drained'],
+    )
+    async def test_unmarked_fast_exit_still_trips_guard(
+        self, tmp_path: Path, structured_output: object,
+    ) -> None:
+        scene = _drained_scene(tmp_path)
+
+        await scene.run(
+            [_unmarked(structured_output=structured_output) for _ in range(5)],
+            expect_return=True,
+        )
+
+        assert scene.rotations_run == 5
+        _assert_only_the_supervisor_stopped(
+            scene.h, scene.queue, 'watcher_misconfigured: 5 exits in 600s',
+        )
+
+    @pytest.mark.asyncio
+    async def test_drained_exit_resets_degenerate_floor(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path)
+
+        await scene.run([_unmarked(), _unmarked(), _drained(), _unmarked()])
+
+        assert scene.sleeps == [1.0, 2.0, 7.0, 1.0], (
+            'a drained exit sleeps no floor of its own (the 7.0 is the precheck poll) '
+            'and the next degenerate floor restarts from base'
+        )
+
+    @pytest.mark.asyncio
+    async def test_drained_exit_resolves_outage_l2_with_drained_rotation_evidence(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(tmp_path)
+        scene.h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
+        [outage] = scene.pending_l2s('watcher_supervisor_down')
+
+        await scene.run([_drained()])
+
+        assert scene.pending_l2s('watcher_supervisor_down') == []
+        resolved = scene.queue.get(outage.id)
+        assert resolved is not None
+        assert resolved.resolution == WatcherRecoveryEvidence.DRAINED_ROTATION
+
+    @pytest.mark.asyncio
+    async def test_slow_drained_exit_is_drained_not_healthy(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path, watcher_subprocess_restart_backoff_secs=30.0)
+        scene.h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
+        [outage] = scene.pending_l2s('watcher_supervisor_down')
+
+        await scene.run([_drained(duration=200.0)])
+
+        assert scene.sleeps == [7.0], 'a drained exit sleeps no base backoff, only the precheck poll'
+        resolved = scene.queue.get(outage.id)
+        assert resolved is not None
+        assert resolved.resolution == WatcherRecoveryEvidence.DRAINED_ROTATION
