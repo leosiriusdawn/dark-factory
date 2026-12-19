@@ -40,6 +40,7 @@ from fused_memory.server.write_triage import (
     OUTCOME_RESTATED,
     BandDecision,
 )
+from fused_memory.services.provider_billing import classify_billing_exhaustion
 
 
 class Check(StrEnum):
@@ -101,6 +102,8 @@ class KeepReason(StrEnum):
     MODEL_DRIFT = 'model_drift'
     MISSING_USAGE = 'missing_usage'
     THROTTLED = 'throttled'
+    QUOTA_EXHAUSTED = 'quota_exhausted'
+    AUTHENTICATION = 'authentication'
     LATE = 'late'
     TRANSPORT = 'transport'
 
@@ -115,8 +118,13 @@ class CallFault(StrEnum):
     #: Answered by a model other than the policy's, or by an unnamed one.
     MODEL_DRIFT = 'model_drift'
     MISSING_USAGE = 'missing_usage'
-    #: HTTP 429.
+    #: HTTP 429 from a rate limit, which clears by itself.
     THROTTLED = 'throttled'
+    #: HTTP 429 because the paid allowance is used up, which clears only when a human pays
+    #: (services/provider_billing.py::classify_billing_exhaustion).
+    QUOTA_EXHAUSTED = 'quota_exhausted'
+    #: HTTP 401 or 403: the route's key was refused (PRD §6 "authentication loss").
+    AUTHENTICATION = 'authentication'
     #: The call's timeout or the decision's budget expired.
     LATE = 'late'
     #: Any other SDK failure.
@@ -336,7 +344,8 @@ class CandidateDecision:
     #: Loop-clock seconds from entry to answer: what the check adds to a write's critical path.
     critical_path_seconds: float
     policy_digest: str
-    #: ``text_sha256`` of the re-read parent text; ``None`` when there was no target.
+    #: ``text_sha256`` of the re-read final parent's text: ``None`` when no record was
+    #: re-read, or when the one re-read is not the decision's ``canonical_id``.
     parent_sha256: str | None
     child_sha256: str
 
@@ -444,19 +453,18 @@ def _parse_answer(rule: CheckRule, text: str | None) -> CheckAnswer | None:
     return CheckAnswer(Relation(relation), separation)
 
 
-def _is_policy_model(resolved_model: str | None) -> bool:
-    """Whether the provider says the policy model answered: by its name, or a dated snapshot of it."""
-    model = CANDIDATE_POLICY.model
+def _is_policy_model(model: str, resolved_model: str | None) -> bool:
+    """Whether the provider says *model* answered: by its name, or a dated snapshot of it."""
     if resolved_model is None or not resolved_model.startswith(model):
         return False
     return resolved_model == model or _SNAPSHOT_DATE.fullmatch(resolved_model, len(model)) is not None
 
 
-def _read_reply(rule: CheckRule, reply: ResponsesReply) -> CheckAnswer | CallFault:
-    """*reply* as *rule*'s answer, or why it is not a usable one."""
+def _read_reply(model: str, rule: CheckRule, reply: ResponsesReply) -> CheckAnswer | CallFault:
+    """*reply* as *rule*'s answer from *model*, or why it is not a usable one."""
     if reply.incomplete:
         return CallFault.INCOMPLETE
-    if not _is_policy_model(reply.resolved_model):
+    if not _is_policy_model(model, reply.resolved_model):
         return CallFault.MODEL_DRIFT
     if reply.usage is None:
         return CallFault.MISSING_USAGE
@@ -464,42 +472,37 @@ def _read_reply(rule: CheckRule, reply: ResponsesReply) -> CheckAnswer | CallFau
     return CallFault.MALFORMED if answer is None else answer
 
 
-def _spend(rule: CheckRule, usage: TokenUsage | None, user_message: str) -> tuple[float, bool]:
+def _spend(
+    policy: CandidatePolicy, rule: CheckRule, usage: TokenUsage | None, user_message: str,
+) -> tuple[float, bool]:
     """*usage* at list price, else an upper bound: request UTF-8 bytes in, the output cap out.
 
     A token covers at least one byte of text, and the request's fixed framing
     is a few tokens against a slack of hundreds, so the bound is never low.
     """
-    price = CANDIDATE_POLICY.price
+    price = policy.price
     if usage is not None:
         return price.usd(usage.input_tokens, usage.output_tokens), False
     request_bytes = len((rule.prompt + user_message).encode('utf-8'))
-    return price.usd(request_bytes, CANDIDATE_POLICY.max_output_tokens), True
+    return price.usd(request_bytes, policy.max_output_tokens), True
 
 
-def _answered(
-    rule: CheckRule, reply: ResponsesReply, *, latency_seconds: float, user_message: str,
-) -> CallRecord:
-    read = _read_reply(rule, reply)
-    answer = read if isinstance(read, CheckAnswer) else None
-    spend, bound = _spend(rule, reply.usage, user_message)
-    return CallRecord(
-        check=rule.check,
-        answer=answer,
-        fault=read if isinstance(read, CallFault) else None,
-        passed=answer is not None and rule.passes(answer),
-        latency_seconds=latency_seconds,
-        resolved_model=reply.resolved_model,
-        usage=reply.usage,
-        spend_usd=spend,
-        spend_is_bound=bound,
-    )
+def _sdk_fault(exc: openai.OpenAIError) -> CallFault:
+    """The fault an SDK failure other than a timeout reports."""
+    if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        return CallFault.AUTHENTICATION
+    if classify_billing_exhaustion(exc) is not None:
+        return CallFault.QUOTA_EXHAUSTED
+    if isinstance(exc, openai.RateLimitError):
+        return CallFault.THROTTLED
+    return CallFault.TRANSPORT
 
 
 @dataclass(frozen=True)
 class _Session:
     """What every call of one decision shares, the budget's end on the loop clock included."""
 
+    policy: CandidatePolicy
     model_call: ResponsesCall
     loop: asyncio.AbstractEventLoop
     user_message: str
@@ -511,10 +514,10 @@ class _Session:
     async def call(self, rule: CheckRule) -> CallRecord:
         """One attempt at *rule*, bounded by its call limit and by what is left of the budget.
 
-        A timeout, a 429 or another SDK failure becomes a faulted record. Any
-        other exception is a fault in the code, not the model, and propagates.
+        A timeout or another SDK failure becomes a faulted record of its kind.
+        Any other exception is a fault in the code, not the model, and propagates.
         """
-        policy = CANDIDATE_POLICY
+        policy = self.policy
         timeout = min(policy.call_timeout_seconds, self.remaining())
         started = self.loop.time()
         try:
@@ -530,21 +533,37 @@ class _Session:
                 )
         except (TimeoutError, openai.APITimeoutError):
             return self.unanswered(rule, CallFault.LATE, started)
-        except openai.RateLimitError as exc:
-            retry_after = transient_upstream_delay(exc, 1, base_delay_seconds=0.0)
-            return self.unanswered(rule, CallFault.THROTTLED, started, retry_after)
-        except openai.OpenAIError:
-            return self.unanswered(rule, CallFault.TRANSPORT, started)
-        return _answered(
-            rule, reply,
-            latency_seconds=self.loop.time() - started, user_message=self.user_message,
+        except openai.OpenAIError as exc:
+            fault = _sdk_fault(exc)
+            retry_after = (
+                transient_upstream_delay(exc, 1, base_delay_seconds=0.0)
+                if fault is CallFault.THROTTLED else None
+            )
+            return self.unanswered(rule, fault, started, retry_after)
+        return self.answered(rule, reply, started)
+
+    def answered(self, rule: CheckRule, reply: ResponsesReply, started: float) -> CallRecord:
+        """*rule*'s call, ended now with *reply*."""
+        read = _read_reply(self.policy.model, rule, reply)
+        answer = read if isinstance(read, CheckAnswer) else None
+        spend, bound = _spend(self.policy, rule, reply.usage, self.user_message)
+        return CallRecord(
+        check=rule.check,
+        answer=answer,
+        fault=read if isinstance(read, CallFault) else None,
+            passed=answer is not None and rule.passes(answer),
+            latency_seconds=self.loop.time() - started,
+            resolved_model=reply.resolved_model,
+            usage=reply.usage,
+            spend_usd=spend,
+            spend_is_bound=bound,
         )
 
     def unanswered(
         self, rule: CheckRule, fault: CallFault, started: float, retry_after: float | None = None,
     ) -> CallRecord:
         """*rule*'s call, ended now without a reply. It may still be billed, so the bound is charged."""
-        spend, bound = _spend(rule, None, self.user_message)
+        spend, bound = _spend(self.policy, rule, None, self.user_message)
         return CallRecord(
             check=rule.check, answer=None, fault=fault, passed=False,
             latency_seconds=self.loop.time() - started, resolved_model=None, usage=None,
@@ -624,6 +643,11 @@ async def decide_candidate(
     loop = asyncio.get_running_loop()
     started = loop.time()
     target = request.target
+    # Only the final parent's hash joins this decision to its parent id.
+    parent_sha256 = (
+        text_sha256(target.text)
+        if target is not None and target.memory_id == request.decision.canonical_id else None
+    )
 
     def decided(
         action: CandidateAction,
@@ -638,7 +662,7 @@ async def decide_candidate(
             calls=calls,
             critical_path_seconds=loop.time() - started,
             policy_digest=CANDIDATE_POLICY_DIGEST,
-            parent_sha256=text_sha256(target.text) if target is not None else None,
+            parent_sha256=parent_sha256,
             child_sha256=text_sha256(request.child_text),
         )
 
@@ -646,7 +670,7 @@ async def decide_candidate(
     if isinstance(screened, KeepReason):
         return decided(CandidateAction.KEEP, screened)
     session = _Session(
-        model_call, loop,
+        policy, model_call, loop,
         triage_prompts.render_user_message(screened.text, request.child_text),
         deadline=started + budget_seconds,
     )

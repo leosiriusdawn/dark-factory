@@ -26,9 +26,11 @@ from shared.testing_virtual_clock import virtual_clock_test
 from fused_memory.llm.openai_responses import ResponsesReply, TokenUsage
 from fused_memory.server import triage_prompts
 from fused_memory.server.triage_candidate import (
+    CANDIDATE_POLICY,
     CallerControl,
     CallFault,
     CandidateAction,
+    CandidateDecision,
     CandidateRequest,
     Check,
     CheckAnswer,
@@ -292,6 +294,27 @@ class TestProtectedCases:
         assert decision.calls == ()
         assert transport.requests == []
 
+    @pytest.mark.parametrize(
+        ('target', 'parent_sha256'),
+        [
+            pytest.param(FINAL_PARENT, sha256(PARENT_TEXT), id='final-parent'),
+            pytest.param(
+                TargetRecord(PARENT_ID, PARENT_TEXT, parent_id='elsewhere-9'), sha256(PARENT_TEXT),
+                id='target-reparented',
+            ),
+            pytest.param(TargetRecord(SOURCE_ID, 'the source hit'), None, id='target-is-the-source-hit'),
+            pytest.param(TargetRecord(WINNER_ID, 'the band winner'), None, id='target-is-the-band-winner'),
+            pytest.param(None, None, id='target-vanished'),
+        ],
+    )
+    @virtual_clock_test
+    async def test_only_the_final_parent_text_is_hashed_as_the_parent(
+        self, target: TargetRecord | None, parent_sha256: str | None,
+    ) -> None:
+        decision = await decide_candidate(candidate(target=target), model_call=ReplayTransport())
+        assert decision.parent_sha256 == parent_sha256
+        assert decision.child_sha256 == sha256(CHILD_TEXT)
+
     @virtual_clock_test
     async def test_exactly_4000_code_points_on_each_side_is_checked(self) -> None:
         parent, child = '\U0001d538' * 4000, 'é' * 4000
@@ -316,8 +339,8 @@ class TestRetargeting:
         assert decision.child_sha256 == sha256(CHILD_TEXT)
 
 
-def _decide(transport: ReplayTransport) -> Any:
-    return decide_candidate(candidate(), model_call=transport)
+async def _decide(transport: ReplayTransport) -> CandidateDecision:
+    return await decide_candidate(candidate(), model_call=transport)
 
 
 _BOUNDARIES = [
@@ -513,6 +536,10 @@ def failing(exc: BaseException, latency: float = 1.0) -> Scripted:
     return Scripted(exc, latency)
 
 
+def http_failure(error: type[openai.APIStatusError], status: int, body: object = None) -> openai.APIStatusError:
+    return error('refused', response=httpx.Response(status, request=_HTTP_REQUEST), body=body)
+
+
 class TestThrottlingAndTransport:
     @virtual_clock_test
     async def test_a_429_keeps_the_link_and_carries_its_retry_after(self) -> None:
@@ -545,6 +572,17 @@ class TestThrottlingAndTransport:
                 id='5xx',
             ),
             pytest.param(openai.APITimeoutError(request=_HTTP_REQUEST), KeepReason.LATE, id='sdk-timeout'),
+            pytest.param(
+                http_failure(openai.AuthenticationError, 401), KeepReason.AUTHENTICATION, id='401',
+            ),
+            pytest.param(
+                http_failure(openai.PermissionDeniedError, 403), KeepReason.AUTHENTICATION, id='403',
+            ),
+            pytest.param(
+                http_failure(openai.RateLimitError, 429, {'code': 'insufficient_quota', 'type': 'insufficient_quota'}),
+                KeepReason.QUOTA_EXHAUSTED,
+                id='429-quota-exhausted',
+            ),
         ],
     )
     @virtual_clock_test
@@ -553,6 +591,7 @@ class TestThrottlingAndTransport:
     ) -> None:
         decision = await _decide(ReplayTransport(b=failing(exc)))
         assert (decision.keep_reason, decision.keep_check) == (reason, Check.INDEPENDENT_SUMMARIES)
+        assert decision.calls[1].retry_after_seconds is None
 
     @virtual_clock_test
     async def test_a_fault_in_the_code_is_not_disguised_as_a_transport_failure(self) -> None:
@@ -645,6 +684,36 @@ class TestCancellation:
             await task
         assert transport.cancelled == {Check.INDEPENDENT_SUMMARIES, Check.PROTECT_READER}
         assert transport.in_flight == 0
+
+    @virtual_clock_test
+    async def test_a_code_fault_in_one_check_cancels_its_sibling_and_propagates(self) -> None:
+        transport = ReplayTransport(
+            b=failing(TypeError('wiring'), latency=1.0), p=scripted(p_says(), latency=60.0),
+        )
+        with pytest.raises(TypeError, match='wiring'):
+            await _decide(transport)
+        assert transport.cancelled == {Check.PROTECT_READER}
+        assert transport.in_flight == 0
+
+    @virtual_clock_test
+    async def test_when_both_keep_at_once_b_is_reported(self) -> None:
+        transport = ReplayTransport(
+            b=scripted(b_says('doubtful', 50), latency=2.0), p=scripted(p_says('doubtful', 2), latency=2.0),
+        )
+        decision = await _decide(transport)
+        assert (decision.keep_reason, decision.keep_check) == (KeepReason.CHECK_KEPT, Check.INDEPENDENT_SUMMARIES)
+        assert [call.fault for call in decision.calls] == [None, None, None]
+        assert transport.cancelled == set()
+
+
+class TestPolicy:
+    def test_a_policy_model_without_a_list_price_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='list price'):
+            replace(CANDIDATE_POLICY, model='gpt-unpriced-0')
+
+    def test_a_call_timeout_beyond_the_budget_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='within the budget'):
+            replace(CANDIDATE_POLICY, call_timeout_seconds=CANDIDATE_POLICY.budget_seconds + 1)
 
 
 #: PRD §Evidence's frozen price assumption for gpt-6.1-sol, USD per million tokens.
