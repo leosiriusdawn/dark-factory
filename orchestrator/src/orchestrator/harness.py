@@ -675,6 +675,31 @@ class WatcherRecoveryEvidence(StrEnum):
     DRAINED_QUEUE = 'watcher recovered: supervisor loop alive and no actionable L1 queued; no rotation ran'
 
 
+class WatcherOutageCause(StrEnum):
+    """Why no watcher rotation runs; the value is what the outage alarm says stopped and how it recovers."""
+
+    GUARD_TRIP = (
+        'A watcher-guard trip (watcher_crashloop / watcher_misconfigured) stopped the '
+        'supervisor: no rotation launches, and the digest, which the supervisor loop '
+        'writes, stops until the orchestrator restarts.  Fix the cause named in the '
+        'reason, then restart the orchestrator.'
+    )
+    DISABLED = (
+        'The supervisor is disabled by config (watcher_supervisor_enabled=false): no '
+        'rotation launches and no digest is written.  Re-enable it and restart the '
+        'orchestrator, or dismiss this escalation if the disable is intended.'
+    )
+    COST_CEILING = (
+        'The watcher cost ceiling suspended rotations: none launches while the '
+        'trailing-24h escalation-watcher spend is at or above '
+        'watcher_daily_cost_ceiling_usd.  Only the watcher waits: the digest is still '
+        'written and task dispatch is not paused by it.  Rotations resume by themselves '
+        'once the spend falls under the ceiling; to resume sooner, raise '
+        'watcher_daily_cost_ceiling_usd and reload the config '
+        '(mcp__escalation__reload_config).'
+    )
+
+
 # Cap-retry bound for one rotation; past it the supervisor's fresh relaunch and
 # crashloop guard own recovery (mirrors steward.py::_MAX_CAP_RETRIES).
 _WATCHER_MAX_CAP_RETRIES: int = 16
@@ -10291,17 +10316,18 @@ class Harness:
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
 
-    def _file_watcher_outage_l2(self, reason: str) -> None:
-        """File an L2 outage escalation when the watcher subsystem is not running.
+    def _file_watcher_outage_l2(self, cause: WatcherOutageCause, reason: str) -> None:
+        """File an L2 outage escalation when no watcher rotation is running.
 
         A watcher outage means no-one is triaging L1s, so it goes to the human
-        L2 stream.  One root cause keys every trip reason, so concurrent trips
-        (e.g. crashloop + cost-ceiling) file one L2.  The no-op, dedup and
-        fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
+        L2 stream.  One root cause keys every cause and reason, so concurrent
+        outages (e.g. a guard trip during a cost suspension) file one L2.  The
+        no-op, dedup and fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
 
-        The text states the dispatch state read from the scheduler's holds at
-        filing time: a watcher-guard trip leaves dispatch running, while the
-        watcher cost ceiling pauses it first, and both file this one alarm.
+        *cause* decides what the alarm says stopped and how it recovers;
+        *reason* carries the facts of this outage.  The text also states the
+        dispatch state read from the scheduler's holds at filing time: no
+        watcher outage pauses dispatch, but an unrelated hold may.
         """
         queue = getattr(self, '_escalation_queue', None)
         if queue is None:
@@ -10331,20 +10357,14 @@ class Harness:
             self._WATCHER_OUTAGE_ALARM,
             summary=f'escalation-watcher-auto down ({reason}); {dispatch}; {n_l1} L1 pending',
             detail=(
-                'The escalation-watcher-auto supervisor is not running or has '
-                'been paused.  No autonomous L1 triage is taking place.\n\n'
+                'No escalation-watcher-auto rotation is running, so pending L1s '
+                'wait for a human.\n\n'
                 f'Reason: {reason}\n'
                 f'Dispatch: {dispatch}\n'
                 f'Pending L1 escalations: {n_l1}\n\n'
-                'A watcher-guard trip (watcher_crashloop / watcher_misconfigured) '
-                'stops only the supervisor and never pauses dispatch, so tasks keep '
-                'running while their L1s accumulate untriaged for a human.  The '
-                'digest, which the supervisor loop writes, also stops until the '
-                'orchestrator restarts.\n\n'
-                'Investigate the reason, fix the underlying issue, and restart '
-                'the orchestrator (or re-enable the watcher supervisor) to resume '
-                'autonomous triage.  This escalation resolves itself at the next '
-                'healthy rotation or drained poll while no pause holds.'
+                f'{cause.value}\n\n'
+                'This escalation resolves itself at the next healthy rotation or '
+                'drained poll while no pause holds.'
             ),
         )
 
@@ -16323,7 +16343,9 @@ class Harness:
             # behaviour — the operator should manually resolve/dismiss the L2
             # once they have verified the disable is intentional.  The 'urgent'
             # severity is intentional: no autonomous L1 triage is occurring.
-            self._file_watcher_outage_l2('watcher_supervisor_enabled=false')
+            self._file_watcher_outage_l2(
+                WatcherOutageCause.DISABLED, 'watcher_supervisor_enabled=false',
+            )
             return
         if (
             self._watcher_supervisor_task is not None
@@ -16620,8 +16642,9 @@ class Harness:
                 spend, ceiling,
             )
             self._file_watcher_outage_l2(
+                WatcherOutageCause.COST_CEILING,
                 f'cost_ceiling_watcher_exceeded: ${spend:.2f} trailing-24h watcher '
-                f'spend >= ${ceiling:.2f} ceiling'
+                f'spend >= ${ceiling:.2f} ceiling',
             )
         return True
 
@@ -16918,7 +16941,8 @@ class Harness:
         # swallows filing failures and the L1 count has its own guard, so the
         # stop never depends on the filing.
         self._file_watcher_outage_l2(
-            f'{reason}: {len(exits_deque)} exits in {window_secs:g}s'
+            WatcherOutageCause.GUARD_TRIP,
+            f'{reason}: {len(exits_deque)} exits in {window_secs:g}s',
         )
         return True
 
