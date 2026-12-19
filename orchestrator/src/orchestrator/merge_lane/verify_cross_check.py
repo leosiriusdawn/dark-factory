@@ -30,6 +30,7 @@ from typing import Any
 
 from escalation.models import Escalation
 
+from orchestrator.drift_conclusion import flake_suppression_note
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended
 from orchestrator.merge_lane.types import MergeRequest
@@ -92,6 +93,7 @@ async def cross_check_remote_green(remote_green: VerifyResult, check: CrossCheck
             'local_runner': check.trust_anchor.name,
             'remote_runner': check.remote.name,
             'passed': remote_green.passed,
+            **_arm_categories(local_verify, remote_green),
         })
         return remote_green
     _withhold_divergent_land(check, remote_green, local_verify)
@@ -153,6 +155,11 @@ async def _trust_anchor_verdict(check: CrossCheck) -> VerifyResult | None:
         )
         return None
     return local_verify
+
+
+def _arm_categories(local_verify: VerifyResult, remote_green: VerifyResult) -> dict[str, str]:
+    """Each arm's verify category, '' for a clean arm (task 4188's convention, task 5291)."""
+    return {'local_category': local_verify.category, 'remote_category': remote_green.category}
 
 
 def _produced_no_verdict(local_verify: VerifyResult) -> bool:
@@ -227,12 +234,13 @@ def _withhold_divergent_land(
         )
     if check.quarantine_divergent is not None:
         check.quarantine_divergent(remote)
-    _escalate_divergence(check, local_verify, local_infra_fail=local_infra_fail)
+    _escalate_divergence(check, remote_green, local_verify, local_infra_fail=local_infra_fail)
     check.emit(EventType.verify_cross_check_mismatch, {
         'merge_sha': check.merge_sha,
         'remote_runner': remote,
         'remote_passed': remote_green.passed,
         'local_passed': local_verify.passed,
+        **_arm_categories(local_verify, remote_green),
     })
     logger.warning(
         'Task %s: cross-check DIVERGENCE for %s — remote %s PASS but '
@@ -242,13 +250,14 @@ def _withhold_divergent_land(
 
 
 def _escalate_divergence(
-    check: CrossCheck, local_verify: VerifyResult, *, local_infra_fail: bool,
+    check: CrossCheck, remote_green: VerifyResult, local_verify: VerifyResult, *,
+    local_infra_fail: bool,
 ) -> None:
     queue = check.escalation_queue
     if queue is None or queue.has_open_l1(_CROSS_CHECK_SENTINEL):
         return
     render = _local_hiccup_escalation if local_infra_fail else _genuine_divergence_escalation
-    text = render(check.merge_sha, check.remote.name, local_verify)
+    text = render(check.merge_sha, check.remote.name, remote_green, local_verify)
     queue.submit(Escalation(
         id=queue.make_id(_CROSS_CHECK_SENTINEL),
         task_id=_CROSS_CHECK_SENTINEL,
@@ -272,7 +281,7 @@ class _EscalationText:
 
 
 def _local_hiccup_escalation(
-    merge_sha: str, remote: str, local_verify: VerifyResult,
+    merge_sha: str, remote: str, remote_green: VerifyResult, local_verify: VerifyResult,
 ) -> _EscalationText:
     """Pre-fix-3 L1 blocking shape: land withheld + remote quarantined, NO fleet halt."""
     summary = (
@@ -287,13 +296,15 @@ def _local_hiccup_escalation(
         f'reported PASS but the local trust-anchor re-verify '
         f'FAILED with an INFRA-TRANSIENT category '
         f'(summary={local_verify.summary!r}, '
-        f'category={local_verify.category!r}).  Treated as a '
+        f'local_category={local_verify.category!r}, '
+        f'remote_category={remote_green.category!r}).  Treated as a '
         f'LOCAL infra hiccup rather than a genuine main-red '
         f'divergence (DriftDetector Invariant 5): the land is '
         f'withheld and {remote!r} is quarantined, but the '
         f'merge queue is NOT halted.  If this recurs the remote '
         f'host env may be genuinely diverging — investigate '
         f'before clearing the quarantine.'
+        + flake_suppression_note((local_verify.category, remote_green.category))
     )
     action = (
         'Investigate the local infra failure (was it a real '
@@ -305,7 +316,7 @@ def _local_hiccup_escalation(
 
 
 def _genuine_divergence_escalation(
-    merge_sha: str, remote: str, local_verify: VerifyResult,
+    merge_sha: str, remote: str, remote_green: VerifyResult, local_verify: VerifyResult,
 ) -> _EscalationText:
     """Born-at-L2 (task 2886 fix 3): critical, mirroring the warm/cold shadow alarm."""
     summary = (
@@ -317,13 +328,15 @@ def _genuine_divergence_escalation(
         f'merge_sha={merge_sha!r} remote_runner={remote!r} '
         f'reported PASS but the local trust-anchor re-verify FAILED '
         f'(summary={local_verify.summary!r}, '
-        f'category={local_verify.category!r}). A remote PASS / local '
+        f'local_category={local_verify.category!r}, '
+        f'remote_category={remote_green.category!r}). A remote PASS / local '
         f'FAIL split can land unverified code on main; the land is '
         f'withheld and {remote!r} is quarantined.  The merge '
         f'queue has been HALTED synchronously and main is SUSPECTED '
         f'RED pending human review — no further land can proceed '
         f'until an operator confirms main is green and un-halts the '
         f'queue.'
+        + flake_suppression_note((local_verify.category, remote_green.category))
     )
     action = (
         'Confirm whether main is actually red at this commit; if so, '
