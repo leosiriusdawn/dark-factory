@@ -14,14 +14,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
-from collections.abc import AsyncIterator
+import uuid
+from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 
 import aiosqlite
 from shared.async_sqlite_base import (
@@ -30,10 +34,26 @@ from shared.async_sqlite_base import (
     connect_daemon,
 )
 
-from fused_memory.services.triage_evidence import EpochState, Phase, TriageLimits
+from fused_memory.services.triage_evidence import (
+    ArmRequest,
+    EpochChange,
+    EpochState,
+    FrozenReport,
+    Phase,
+    PhaseChange,
+    TransitionCause,
+    TransitionRefusal,
+    TransitionRequest,
+    TriageLimits,
+    WatermarkSource,
+    may_transition,
+)
 
 STORE_FILENAME = 'write_triage.db'
 SCHEMA_VERSION = 1
+
+#: The most rows any one list read materialises.
+MAX_PAGE = 256
 
 #: The v1 schema, one statement each, so creating it runs inside one transaction.
 _DDL: tuple[str, ...] = (
@@ -133,6 +153,7 @@ REQUIRED_TABLES: frozenset[str] = frozenset(
 _EPOCH_COLUMNS = (
     'epoch_id, phase, version, routing_salt, policy_digest, release_id, phase_started_at, armed_at'
 )
+_LATEST_EPOCH = f'SELECT {_EPOCH_COLUMNS} FROM epochs ORDER BY seq DESC LIMIT 1'
 
 
 class UnavailableReason(StrEnum):
@@ -182,6 +203,118 @@ def _epoch_state(row: aiosqlite.Row) -> EpochState:
         release_id=row['release_id'],
         phase_started_at=_instant(row['phase_started_at']),
         armed_at=_instant(row['armed_at']),
+    )
+
+
+def _phase_change(row: aiosqlite.Row) -> PhaseChange:
+    return PhaseChange(
+        epoch_id=row['epoch_id'],
+        version=row['version'],
+        from_phase=Phase(row['from_phase']),
+        to_phase=Phase(row['to_phase']),
+        cause=TransitionCause(row['cause']),
+        at=_instant(row['at']),
+        report_id=row['report_id'],
+    )
+
+
+class _Refused(Exception):
+    """Raised inside a write unit so the unit rolls back; carries the refusal and the epoch as it stands."""
+
+    def __init__(self, refusal: TransitionRefusal, state: EpochState | None) -> None:
+        super().__init__(refusal.value)
+        self.refusal = refusal
+        self.state = state
+
+
+async def _latest_epoch(unit: aiosqlite.Connection) -> EpochState | None:
+    rows = list(await unit.execute_fetchall(_LATEST_EPOCH))
+    return _epoch_state(rows[0]) if rows else None
+
+
+async def _advance_watermark(
+    unit: aiosqlite.Connection, epoch_id: str, source: WatermarkSource, position: int, stamp: str,
+) -> int:
+    """Persist *position* for *source*; refuse a regression, which would re-read settled history."""
+    rows = list(await unit.execute_fetchall(
+        'SELECT position FROM watermarks WHERE epoch_id = ? AND source = ?',
+        (epoch_id, source.value),
+    ))
+    if rows and position < rows[0]['position']:
+        raise ValueError(
+            f'the {source.value} watermark cannot move back from {rows[0]["position"]} to {position}',
+        )
+    await unit.execute(
+        'INSERT INTO watermarks (epoch_id, source, position, updated_at) VALUES (?, ?, ?, ?)'
+        ' ON CONFLICT (epoch_id, source)'
+        ' DO UPDATE SET position = excluded.position, updated_at = excluded.updated_at',
+        (epoch_id, source.value, position, stamp),
+    )
+    return position
+
+
+async def _apply_transition(
+    unit: aiosqlite.Connection,
+    *,
+    epoch_id: str,
+    expected_version: int | None,
+    target: Phase,
+    cause: TransitionCause,
+    at: datetime,
+    report: FrozenReport | None,
+    watermarks: Mapping[WatermarkSource, int],
+) -> EpochState:
+    """The one transition body: CAS on epoch and version, legal edge, history, report and watermarks.
+
+    *expected_version* None means "the version this unit reads", which is how
+    a stop applies without naming one.
+    """
+    current = await _latest_epoch(unit)
+    if current is None or current.epoch_id != epoch_id:
+        raise _Refused(TransitionRefusal.STALE_EPOCH, current)
+    version = current.version if expected_version is None else expected_version
+    if current.version != version:
+        raise _Refused(TransitionRefusal.STALE_VERSION, current)
+    if not may_transition(current.phase, target):
+        raise _Refused(TransitionRefusal.ILLEGAL_EDGE, current)
+    stamp = _stamp(at)
+    async with unit.execute(
+        'UPDATE epochs SET phase = ?, version = version + 1, phase_started_at = ?, live = ?'
+        ' WHERE epoch_id = ? AND version = ?',
+        (target.value, stamp, int(target is not Phase.STOPPED), epoch_id, version),
+    ) as cursor:
+        swapped = cursor.rowcount == 1
+    if not swapped:
+        raise _Refused(TransitionRefusal.STALE_VERSION, current)
+    report_id = None if report is None else report.report_id
+    await unit.execute(
+        'INSERT INTO transitions (epoch_id, version, from_phase, to_phase, cause, at, report_id)'
+        ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+        (epoch_id, version + 1, current.phase.value, target.value, cause.value, stamp, report_id),
+    )
+    if report is not None:
+        try:
+            await unit.execute(
+                'INSERT INTO reports (report_id, epoch_id, version, metrics_json, frozen_at)'
+                ' VALUES (?, ?, ?, ?, ?)',
+                (
+                    report.report_id, epoch_id, version + 1,
+                    json.dumps(dict(report.metrics), sort_keys=True), stamp,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            raise _Refused(TransitionRefusal.DUPLICATE_REPORT, current) from None
+    for source, position in watermarks.items():
+        await _advance_watermark(unit, epoch_id, source, position, stamp)
+    return EpochState(
+        epoch_id=current.epoch_id,
+        phase=target,
+        version=version + 1,
+        routing_salt=current.routing_salt,
+        policy_digest=current.policy_digest,
+        release_id=current.release_id,
+        phase_started_at=_instant(stamp),
+        armed_at=current.armed_at,
     )
 
 
@@ -332,3 +465,140 @@ class TriageStore:
                 f'SELECT {_EPOCH_COLUMNS} FROM epochs ORDER BY seq DESC LIMIT 1',
             )
         return None if row is None else _epoch_state(row)
+
+    async def arm_epoch(self, request: ArmRequest) -> EpochChange:
+        """Arm a fresh BASELINE epoch, consuming *request.release_id* for good.
+
+        Refused, with nothing consumed, when the release was consumed before,
+        an epoch is still live, or the latest epoch is not
+        *request.expected_prior_epoch*. A fresh epoch draws a fresh routing salt.
+        """
+        stamp = _stamp(request.at)
+        state = EpochState(
+            epoch_id=uuid.uuid4().hex,
+            phase=Phase.BASELINE,
+            version=1,
+            routing_salt=secrets.token_hex(16),
+            policy_digest=request.policy_digest,
+            release_id=request.release_id,
+            phase_started_at=_instant(stamp),
+            armed_at=_instant(stamp),
+        )
+        try:
+            async with self._unit('arm_epoch') as access, access.write() as unit:
+                try:
+                    await unit.execute(
+                        'INSERT INTO consumed_releases (release_id, epoch_id, consumed_at)'
+                        ' VALUES (?, ?, ?)',
+                        (request.release_id, state.epoch_id, stamp),
+                    )
+                except sqlite3.IntegrityError:
+                    raise _Refused(
+                        TransitionRefusal.RELEASE_CONSUMED, await _latest_epoch(unit),
+                    ) from None
+                latest = await _latest_epoch(unit)
+                if latest is not None and latest.phase is not Phase.STOPPED:
+                    raise _Refused(TransitionRefusal.EPOCH_LIVE, latest)
+                if (None if latest is None else latest.epoch_id) != request.expected_prior_epoch:
+                    raise _Refused(TransitionRefusal.STALE_EPOCH, latest)
+                await unit.execute(
+                    f'INSERT INTO epochs ({_EPOCH_COLUMNS}, live) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)',
+                    (
+                        state.epoch_id, state.phase.value, state.version, state.routing_salt,
+                        state.policy_digest, state.release_id, stamp, stamp,
+                    ),
+                )
+                await unit.execute(
+                    'INSERT INTO transitions (epoch_id, version, from_phase, to_phase, cause, at)'
+                    ' VALUES (?, 1, ?, ?, ?, ?)',
+                    (
+                        state.epoch_id, Phase.OFF.value, Phase.BASELINE.value,
+                        TransitionCause.ARMED.value, stamp,
+                    ),
+                )
+        except _Refused as refused:
+            return EpochChange(state=refused.state, refusal=refused.refusal)
+        return EpochChange(state=state, refusal=None)
+
+    async def transition(self, request: TransitionRequest) -> EpochChange:
+        """Move the epoch one legal edge, with its report and watermarks, in one unit or not at all."""
+        try:
+            async with self._unit('transition') as access, access.write() as unit:
+                state = await _apply_transition(
+                    unit,
+                    epoch_id=request.epoch_id,
+                    expected_version=request.expected_version,
+                    target=request.target,
+                    cause=request.cause,
+                    at=request.at,
+                    report=request.report,
+                    watermarks=request.watermarks,
+                )
+        except _Refused as refused:
+            return EpochChange(state=refused.state, refusal=refused.refusal)
+        return EpochChange(state=state, refusal=None)
+
+    async def stop(
+        self,
+        epoch_id: str,
+        *,
+        cause: TransitionCause,
+        at: datetime,
+        report: FrozenReport | None = None,
+    ) -> EpochChange:
+        """Latch *epoch_id* STOPPED from whatever version it is at; a second stop is an illegal edge."""
+        try:
+            async with self._unit('stop') as access, access.write() as unit:
+                state = await _apply_transition(
+                    unit,
+                    epoch_id=epoch_id,
+                    expected_version=None,
+                    target=Phase.STOPPED,
+                    cause=cause,
+                    at=at,
+                    report=report,
+                    watermarks={},
+                )
+        except _Refused as refused:
+            return EpochChange(state=refused.state, refusal=refused.refusal)
+        return EpochChange(state=state, refusal=None)
+
+    async def report(self, report_id: str) -> FrozenReport | None:
+        async with self._unit('report') as access:
+            row = await access.read_one(
+                'SELECT report_id, metrics_json FROM reports WHERE report_id = ?', (report_id,),
+            )
+        if row is None:
+            return None
+        return FrozenReport(report_id=row['report_id'], metrics=json.loads(row['metrics_json']))
+
+    async def transitions(self, epoch_id: str) -> tuple[PhaseChange, ...]:
+        """The epoch's history, oldest first."""
+        async with self._unit('transitions') as access:
+            rows = await access.read_all(
+                'SELECT epoch_id, version, from_phase, to_phase, cause, at, report_id'
+                ' FROM transitions WHERE epoch_id = ? ORDER BY version LIMIT ?',
+                (epoch_id, MAX_PAGE),
+            )
+        return tuple(_phase_change(row) for row in rows)
+
+    async def watermarks(self, epoch_id: str) -> Mapping[WatermarkSource, int]:
+        async with self._unit('watermarks') as access:
+            rows = await access.read_all(
+                'SELECT source, position FROM watermarks WHERE epoch_id = ? LIMIT ?',
+                (epoch_id, len(WatermarkSource)),
+            )
+        return MappingProxyType({WatermarkSource(row['source']): row['position'] for row in rows})
+
+    async def advance_watermark(
+        self, epoch_id: str, source: WatermarkSource, position: int, at: datetime,
+    ) -> int:
+        """Persist an equal or higher *position*; a lower one raises ValueError and changes nothing."""
+        stamp = _stamp(at)
+        async with self._unit('advance_watermark') as access, access.write() as unit:
+            known = list(await unit.execute_fetchall(
+                'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,),
+            ))
+            if not known:
+                raise ValueError(f'no epoch {epoch_id!r} to hold a watermark')
+            return await _advance_watermark(unit, epoch_id, source, position, stamp)

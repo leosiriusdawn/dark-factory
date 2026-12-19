@@ -251,11 +251,14 @@ async def _advanced(store: TriageStore, state: EpochState, target: Phase) -> Epo
     return state
 
 
-@pytest.fixture
-def lock_holder(tmp_path: Path):
-    """A raw connection that can take the file's write lock out from under the store."""
-    with closing(sqlite3.connect(tmp_path / STORE_FILENAME, timeout=0, isolation_level=None)) as raw:
-        yield raw
+def _lock_holder(store: TriageStore) -> closing[sqlite3.Connection]:
+    """A raw connection that can take the write lock out from under *store*.
+
+    Connect only after the store has created its file: a raw connect would
+    otherwise create it first, with the umask's mode rather than 0600.
+    """
+    assert store.db_path.is_file()
+    return closing(sqlite3.connect(store.db_path, timeout=0, isolation_level=None))
 
 
 class TestEpochAuthority:
@@ -474,28 +477,27 @@ class TestEpochAuthority:
         assert dict(await store.watermarks(live.epoch_id)) == {WatermarkSource.JOURNAL: 12}
 
     @pytest.mark.asyncio
-    async def test_a_held_write_lock_is_busy_then_clears(self, tmp_path: Path, lock_holder: sqlite3.Connection):
+    async def test_a_held_write_lock_is_busy_then_clears(self, tmp_path: Path):
         store = _store(tmp_path, busy_timeout_ms=50)
         await store.open()
         try:
             live = await _armed(store)
             request = _move(live, Phase.SHADOW, _at(1))
-            lock_holder.execute('BEGIN IMMEDIATE')
+            with _lock_holder(store) as holder:
+                holder.execute('BEGIN IMMEDIATE')
 
-            with pytest.raises(TriageStoreUnavailable) as caught:
-                await store.transition(request)
+                with pytest.raises(TriageStoreUnavailable) as caught:
+                    await store.transition(request)
 
-            assert caught.value.reason is UnavailableReason.BUSY
-            assert caught.value.operation == 'transition'
-            lock_holder.execute('ROLLBACK')
+                assert caught.value.reason is UnavailableReason.BUSY
+                assert caught.value.operation == 'transition'
+                holder.execute('ROLLBACK')
             assert (await store.transition(request)).applied
         finally:
             await store.close()
 
     @pytest.mark.asyncio
-    async def test_an_interrupted_transition_leaves_nothing_behind(
-        self, tmp_path: Path, lock_holder: sqlite3.Connection,
-    ):
+    async def test_an_interrupted_transition_leaves_nothing_behind(self, tmp_path: Path):
         store = _store(tmp_path, busy_timeout_ms=200)
         await store.open()
         try:
@@ -505,15 +507,16 @@ class TestEpochAuthority:
                 live, Phase.SHADOW, _at(1), report=report,
                 watermarks={WatermarkSource.JOURNAL: 8},
             )
-            lock_holder.execute('BEGIN IMMEDIATE')
-            pending = asyncio.create_task(store.transition(request))
-            for _ in range(5):
-                await asyncio.sleep(0)
-            pending.cancel()
+            with _lock_holder(store) as holder:
+                holder.execute('BEGIN IMMEDIATE')
+                pending = asyncio.create_task(store.transition(request))
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                pending.cancel()
 
-            with pytest.raises(asyncio.CancelledError):
-                await pending
-            lock_holder.execute('ROLLBACK')
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                holder.execute('ROLLBACK')
 
             assert await store.current_epoch() == live
             assert len(await store.transitions(live.epoch_id)) == 1
