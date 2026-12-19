@@ -528,6 +528,7 @@ class RedVerifyContext:
             return None
         return await classify_main_health_red(
             self.git_ops, self.req, verify, self.event_store, escalation_queue=self.escalation_queue,
+            origin_is_local=self.origin_is_local,
         )
 
     def spawn_main_health_probe(self, verify: VerifyResult) -> bool:

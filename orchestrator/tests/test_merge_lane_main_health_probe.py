@@ -622,6 +622,7 @@ def _generation_request(tmp_path: Path, config: OrchestratorConfig) -> MergeRequ
 
 
 class TestMergeLaneMainProbeEvents:
+    @pytest.mark.medium  # the sink runs git for main_tip_age_secs
     def test_the_synchronous_classifier_records_one_row_and_one_line(self, tmp_path: Path, info) -> None:
         config = _config(tmp_path)
         store = EventStore(tmp_path / 'runs.db', 'run-a')
@@ -640,6 +641,7 @@ class TestMergeLaneMainProbeEvents:
         [line] = _info_lines(info)
         assert f'task={req.task_id} role=merge attempt=3 ' in line
 
+    @pytest.mark.medium  # the sink runs git for main_tip_age_secs
     def test_a_remote_origin_is_recorded_as_remote(self, tmp_path: Path) -> None:
         config = _config(tmp_path)
         store = EventStore(tmp_path / 'runs.db', 'run-a')
@@ -653,6 +655,7 @@ class TestMergeLaneMainProbeEvents:
         [row] = _probe_rows(store)
         assert row['data']['origin_host'] == 'remote'
 
+    @pytest.mark.medium  # the sink runs git for main_tip_age_secs
     def test_the_deferred_probe_records_its_verdict_and_origin(self, tmp_path: Path, info) -> None:
         config = _config(tmp_path)
         store = EventStore(tmp_path / 'runs.db', 'run-a')
