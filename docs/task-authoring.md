@@ -3397,10 +3397,11 @@ landed reason is stamped as `metadata.cancel_reason` (with `stamped_at` and
 Reopening a cancelled task clears a stamped record; a pre-gate free-text
 reason stays until the next cancel moves it aside (§8). Children the cancel-with-children gate
 folds or moots get a reason derived from their disposition. A missing reason
-is refused only while fused-memory's `cancel_reason.enforce` leaf is on. It
-ships off until every orchestrator runs callers that pass a reason, and
-after the flip it stays a hot-reloadable kill switch until task 13129
-removes it. A supplied reason is checked and stamped either way.
+is refused `cancel_reason_required` while fused-memory's `cancel_reason.enforce`
+leaf is on, and the tracked config ships it on since task 14073. It stays a
+hot-reloadable kill switch until task 13129 removes it: turned off, a cancel
+with no reason lands with no record. A supplied reason is checked and stamped
+either way.
 
 **Adding an escalation category.** Every filed category must be a member of
 `escalation/src/escalation/categories.py::EscalationCategory`; its module

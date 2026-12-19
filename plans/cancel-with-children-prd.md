@@ -901,8 +901,8 @@ What changed: a cancel now says why. The contract prose lives in `docs/task-auth
 - Machine paths pass or derive their reason: fold and moot children from their disposition
   entry; harness abandons as `superseded_by` or `moot`; auto-eval and client-feed cancels as
   `moot` or `superseded_by`.
-- The separate `cancel_reason.enforce` leaf ships off. A follow-up turns it on once the fleet
-  runs these callers, and task 13129 retires it.
+- The separate `cancel_reason.enforce` leaf shipped off. Task 14073 turned it on once the fleet
+  ran these callers, and task 13129 retires it.
 - `scripts/migrate_cancel_reasons.py` stamps the server-only `legacy` kind on pre-gate
   cancelled rows; task 13128 applies it.
 - Task 14074 adds a write-authority floor: `update_task` and `submit_task` refuse any add,
