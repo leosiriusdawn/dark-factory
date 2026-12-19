@@ -253,7 +253,7 @@ class TestSentinelIsolation:
         await _tripping_step(rig.harness)
         assert len(rig.pending_on(EWA_SENTINEL)) == 1
 
-        await rig.harness.pause_scheduler('watcher_crashloop: test', PauseClass.WATCHER_GUARD)
+        await rig.harness.pause_scheduler('cost_ceiling_orch_exceeded: test', PauseClass.COST_CEILING)
 
         [pause_l1] = rig.pending_on(SCHEDULER_SENTINEL)
         assert pause_l1.category == 'scheduler_paused'
@@ -278,7 +278,7 @@ class TestSentinelIsolation:
         monkeypatch.setattr(scheduler, 'get_status', AsyncMock(return_value=None))
         monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock())
         monkeypatch.setattr(scheduler, 'update_task', AsyncMock(return_value=True))
-        await harness.pause_scheduler('watcher_crashloop: test', PauseClass.WATCHER_GUARD)
+        await harness.pause_scheduler('cost_ceiling_orch_exceeded: test', PauseClass.COST_CEILING)
         await _tripping_step(harness)
         record = _the_ewa_record(rig)
 
@@ -288,7 +288,7 @@ class TestSentinelIsolation:
         await asyncio.gather(*list(harness._background_tasks))
 
         assert harness.scheduler.is_paused is True
-        assert harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
+        assert harness.scheduler.pause_class is PauseClass.COST_CEILING
 
 
 class TestATripWhilePausedForAnotherClass:
@@ -348,7 +348,7 @@ class TestTheStoredEwaIsEvidenceOnly:
         harness._run_store = run_store
         harness._ewa_value = 5.0
         await harness.pause_scheduler(
-            'watcher_crashloop: 5 exits in 600s', PauseClass.WATCHER_GUARD,
+            'cost_ceiling_orch_exceeded', PauseClass.COST_CEILING,
         )
 
         await _tripping_step(harness)
