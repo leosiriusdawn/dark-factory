@@ -36,6 +36,7 @@ from shared.verify_admission import nice_prefix
 
 from orchestrator.build_canon import UNPREFIXED, LegLauncher
 from orchestrator.offline_lane_names import LEGACY_INFRA_COMMAND, LEGACY_NUMERIC_COMMAND
+from orchestrator.offline_lane_nextest import nextest_failures
 from orchestrator.offline_lane_records import (
     FIRST_LINE_MAX_CHARS,
     EndedBy,
@@ -115,11 +116,13 @@ class OutputFormat(StrEnum):
 
     PYTEST: ``session_complete`` is pytest's final summary line being present. Every generic
     command is PYTEST whatever its parse, so a non-pytest one records ``session_complete=False``.
-    INFRA and OPAQUE: ``session_complete`` is the run having ended by exit, not by signal.
+    NEXTEST: the failures are ``orchestrator/src/orchestrator/offline_lane_nextest.py::nextest_failures``.
+    INFRA, NEXTEST and OPAQUE: ``session_complete`` is the run having ended by exit, not by signal.
     """
 
     PYTEST = 'pytest'
     INFRA = 'infra'
+    NEXTEST = 'nextest'
     OPAQUE = 'opaque'
 
 
@@ -166,6 +169,8 @@ def _failures(text: str, output_format: OutputFormat) -> tuple[FailureRecord, ..
             return _pytest_failures(text)
         case OutputFormat.INFRA:
             return _infra_failures(text)
+        case OutputFormat.NEXTEST:
+            return nextest_failures(text)
         case OutputFormat.OPAQUE:
             return ()
 
@@ -630,7 +635,10 @@ def suite_runner(
     launcher_for: LauncherResolver = unprefixed,
     meter: PressureMeter = host_pressure_totals,
 ) -> SuiteRunner:
-    """The numeric leg's detect seam: reify's offline-deep script, which self-nices."""
+    """The numeric leg's detect seam: reify's offline-deep script, which self-nices.
+
+    The detect's failures are read from nextest's per-test status lines in its output.
+    """
 
     async def run_suite(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
         launched = await launch(
@@ -641,7 +649,7 @@ def suite_runner(
             store=store,
             lane_pass=require_current_pass(store, LEGACY_NUMERIC_COMMAND),
             phase=Phase.DETECT,
-            output_format=OutputFormat.OPAQUE,
+            output_format=OutputFormat.NEXTEST,
             timeout_secs=run_bound(),
             launcher=await launcher_for(wt_path),
             meter=meter,
