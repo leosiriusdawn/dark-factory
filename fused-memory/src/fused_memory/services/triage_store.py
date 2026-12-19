@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import operator
 import os
 import re
 import secrets
@@ -46,6 +47,7 @@ from fused_memory.services.triage_evidence import (
     PendingTrial,
     Phase,
     PhaseChange,
+    PurgeReport,
     Receipt,
     ReceiptState,
     SettleOutcome,
@@ -179,6 +181,25 @@ _TRIAL_COLUMNS = ', '.join(_TRIAL_COLUMN_NAMES)
 _TRIAL_JOIN_COLUMNS = ', '.join(f't.{name}' for name in _TRIAL_COLUMN_NAMES)
 #: Live work first, then the oldest.
 _WORK_ORDER = "(t.priority = 'live') DESC, t.offered_at, t.rowid"
+
+
+class _Sealed:
+    """Note text bound into a statement: SQLite stores the text, a repr shows none of it.
+
+    The aiosqlite driver logs every call it queues at DEBUG, the statement's
+    parameters included, so note text is only ever bound wrapped in this.
+    """
+
+    __slots__ = ('text',)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __repr__(self) -> str:
+        return '<sealed note text>'
+
+
+sqlite3.register_adapter(_Sealed, operator.attrgetter('text'))
 
 
 class UnavailableReason(StrEnum):
@@ -329,6 +350,55 @@ async def _make_room(
     )
     await _count_gap(unit, epoch_id, GapReason.SHED)
     return True
+
+
+async def _drop_pairs(
+    unit: aiosqlite.Connection, selection: str, params: tuple, reason: GapReason,
+) -> int:
+    """Delete the pair rows *selection* names, ending their pending evaluations as *reason* gaps.
+
+    *selection* is a ``SELECT write_key, lifetime FROM trial_pairs ...``; it
+    reads the same rows in each statement because nothing before the delete
+    changes ``trial_pairs``. Trial rows keep their ids and digests.
+    """
+    await unit.execute(
+        'INSERT INTO gaps (epoch_id, reason, count)'
+        ' SELECT epoch_id, ?, COUNT(*) FROM trials'
+        f" WHERE work = 'pending' AND (write_key, lifetime) IN ({selection}) GROUP BY epoch_id"
+        ' ON CONFLICT (epoch_id, reason) DO UPDATE SET count = count + excluded.count',
+        (reason.value, *params),
+    )
+    await unit.execute(
+        "UPDATE trials SET work = 'done'"
+        f" WHERE work = 'pending' AND (write_key, lifetime) IN ({selection})",
+        params,
+    )
+    async with unit.execute(
+        f'DELETE FROM trial_pairs WHERE (write_key, lifetime) IN ({selection})', params,
+    ) as cursor:
+        return cursor.rowcount
+
+
+async def _expire_unreceipted(unit: aiosqlite.Connection, cutoff: str, page: int) -> int:
+    """End up to *page* OFFERED trials offered before *cutoff* as EXPIRED, each a RECEIPT_EXPIRED gap."""
+    selection = (
+        "SELECT write_key, lifetime FROM trials WHERE state = 'offered' AND offered_at < ?"
+        ' ORDER BY offered_at, rowid LIMIT ?'
+    )
+    await unit.execute(
+        'INSERT INTO gaps (epoch_id, reason, count)'
+        ' SELECT epoch_id, ?, COUNT(*) FROM trials'
+        f' WHERE (write_key, lifetime) IN ({selection}) GROUP BY epoch_id'
+        ' ON CONFLICT (epoch_id, reason) DO UPDATE SET count = count + excluded.count',
+        (GapReason.RECEIPT_EXPIRED.value, cutoff, page),
+    )
+    async with unit.execute(
+        "UPDATE trials SET state = 'expired',"
+        " work = CASE work WHEN 'pending' THEN 'done' ELSE work END"
+        f' WHERE (write_key, lifetime) IN ({selection})',
+        (cutoff, page),
+    ) as cursor:
+        return cursor.rowcount
 
 
 class _Refused(Exception):
@@ -783,7 +853,7 @@ class TriageStore:
                     ' VALUES (?, ?, ?, ?, ?, ?)',
                     (
                         trial.key.write_key, trial.key.lifetime, pair.parent_id,
-                        pair.parent_text, pair.child_text, stamp,
+                        _Sealed(pair.parent_text), _Sealed(pair.child_text), stamp,
                     ),
                 )
         return OfferResult(OfferOutcome.ENROLLED, trial)
@@ -898,3 +968,54 @@ class TriageStore:
         counts = dict.fromkeys(GapReason, 0)
         counts.update({GapReason(row['reason']): row['count'] for row in rows})
         return MappingProxyType(counts)
+
+    async def _truncate_wal(self, operation: str) -> bool:
+        """Checkpoint and truncate the WAL, dropping old frames that still hold deleted text.
+
+        False when a reader pinned a snapshot and blocked it: the caller
+        reports that and retries rather than claiming the text is gone.
+        """
+        async with self._unit(operation) as access:
+            result = await access.checkpoint()
+        return result.busy == 0
+
+    async def purge_expired(self, now: datetime, *, limit: int) -> PurgeReport:
+        """Delete pair text past retention and expire trials whose receipt never came, *limit* of each.
+
+        Epochs, transitions, reports, watermarks and consumed releases are
+        never touched.
+        """
+        page = _page(limit)
+        pair_cutoff = _stamp(now - self._limits.pair_text_retention)
+        hold_cutoff = _stamp(now - self._limits.receipt_hold)
+        async with self._unit('purge_expired') as access, access.write() as unit:
+            deleted = await _drop_pairs(
+                unit,
+                'SELECT write_key, lifetime FROM trial_pairs WHERE captured_at < ?'
+                ' ORDER BY captured_at, rowid LIMIT ?',
+                (pair_cutoff, page),
+                GapReason.EVIDENCE_EXPIRED,
+            )
+            expired = await _expire_unreceipted(unit, hold_cutoff, page)
+        return PurgeReport(
+            pair_texts_deleted=deleted,
+            receipts_expired=expired,
+            more_remaining=deleted == page or expired == page,
+            wal_truncated=await self._truncate_wal('purge_expired'),
+        )
+
+    async def erase_memory(self, memory_id: str) -> PurgeReport:
+        """Delete every pair whose earlier record or stored note is *memory_id*, then truncate the WAL."""
+        async with self._unit('erase_memory') as access, access.write() as unit:
+            deleted = await _drop_pairs(
+                unit,
+                'SELECT write_key, lifetime FROM trial_pairs WHERE parent_id = ? OR child_id = ?',
+                (memory_id, memory_id),
+                GapReason.SOURCE_ERASED,
+            )
+        return PurgeReport(
+            pair_texts_deleted=deleted,
+            receipts_expired=0,
+            more_remaining=False,
+            wal_truncated=await self._truncate_wal('erase_memory'),
+        )
