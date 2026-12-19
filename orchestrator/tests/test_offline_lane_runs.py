@@ -219,7 +219,7 @@ async def _launch_exit_0(store: RunRecordStore, worktree: Path, meter: PressureM
         store=store,
         lane_pass=lane_pass,
         phase=Phase.DETECT,
-        output_format=OutputFormat.OPAQUE,
+        output_format=OutputFormat.PYTEST,
         timeout_secs=_UNREACHED_BOUND_SECS,
         launcher=UNPREFIXED,
         nice=(),
@@ -339,7 +339,7 @@ async def test_a_confirm_sub_run_records_its_own_window(tmp_path: Path):
     assert lane_pass is not None
     confirm = confirm_runner(store, lane_pass, lambda: _UNREACHED_BOUND_SECS, meter=_ScriptedMeter())
 
-    launched = await confirm(['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None, nice=())
+    launched = await confirm(['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.PYTEST, junit_path=None, nice=())
 
     assert launched.record.phase == Phase.CONFIRM.value
     assert _stored(store, 'q', Phase.CONFIRM).pressure == _STARVED_WINDOW
@@ -395,7 +395,7 @@ async def _launch_through(
         store=store,
         lane_pass=lane_pass,
         phase=Phase.DETECT,
-        output_format=OutputFormat.OPAQUE,
+        output_format=OutputFormat.PYTEST,
         timeout_secs=_UNREACHED_BOUND_SECS,
         launcher=launcher,
         nice=nice,
@@ -458,7 +458,7 @@ async def test_a_confirm_sub_run_goes_through_its_launcher(tmp_path: Path):
     )
 
     launched = await confirm(
-        ['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None,
+        ['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.PYTEST, junit_path=None,
         nice=nice_prefix('background'),
     )
 

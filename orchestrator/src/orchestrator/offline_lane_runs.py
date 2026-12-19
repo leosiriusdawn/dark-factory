@@ -87,6 +87,10 @@ async def unprefixed(worktree: Path) -> LegLauncher:
 Provisioner: TypeAlias = Callable[[Path, str, float], Awaitable[bool]]
 
 RUN_OFFLINE_DEEP_SCRIPT = 'scripts/run-offline-deep.sh'
+# reify's --confirm-failed exit for 'still-failing ids printed, one per line' (reify scripts/reify_verify/confirm.py module docstring).
+NUMERIC_CONFIRM_IDS_EXIT = 100
+# The first line of a test reify's confirm printed as still failing: its nextest output goes to reify's own log.
+UNREPORTED_KIND_LINE = "still failing in reify's confirm, which reports no failure kind"
 
 # reify's H9 host-exclusive runner; `--scope host-infra` takes the H8 Lane-X
 # flock itself, so the lane takes none.
@@ -117,13 +121,14 @@ class OutputFormat(StrEnum):
     PYTEST: ``session_complete`` is pytest's final summary line being present. Every generic
     command is PYTEST whatever its parse, so a non-pytest one records ``session_complete=False``.
     NEXTEST: the failures are ``orchestrator/src/orchestrator/offline_lane_nextest.py::nextest_failures``.
-    INFRA, NEXTEST and OPAQUE: ``session_complete`` is the run having ended by exit, not by signal.
+    PRINTED_IDS: the failures are the ids printed on NUMERIC_CONFIRM_IDS_EXIT, each with UNREPORTED_KIND_LINE.
+    INFRA, NEXTEST and PRINTED_IDS: ``session_complete`` is the run having ended by exit, not by signal.
     """
 
     PYTEST = 'pytest'
     INFRA = 'infra'
     NEXTEST = 'nextest'
-    OPAQUE = 'opaque'
+    PRINTED_IDS = 'printed_ids'
 
 
 class Launched(NamedTuple):
@@ -163,7 +168,18 @@ def _infra_outcomes(text: str) -> dict[str, str]:
     }
 
 
-def _failures(text: str, output_format: OutputFormat) -> tuple[FailureRecord, ...]:
+def printed_ids(text: str) -> tuple[str, ...]:
+    """The ids reify's numeric confirm printed: its non-blank lines, stripped."""
+    return tuple(line.strip() for line in text.splitlines() if line.strip())
+
+
+def _printed_failures(text: str, returncode: int) -> tuple[FailureRecord, ...]:
+    if returncode != NUMERIC_CONFIRM_IDS_EXIT:
+        return ()
+    return tuple(FailureRecord(node, 'failed', UNREPORTED_KIND_LINE) for node in printed_ids(text))
+
+
+def _failures(text: str, output_format: OutputFormat, returncode: int) -> tuple[FailureRecord, ...]:
     match output_format:
         case OutputFormat.PYTEST:
             return _pytest_failures(text)
@@ -171,8 +187,8 @@ def _failures(text: str, output_format: OutputFormat) -> tuple[FailureRecord, ..
             return _infra_failures(text)
         case OutputFormat.NEXTEST:
             return nextest_failures(text)
-        case OutputFormat.OPAQUE:
-            return ()
+        case OutputFormat.PRINTED_IDS:
+            return _printed_failures(text, returncode)
 
 
 def _session_complete(text: str, output_format: OutputFormat, ended_by: EndedBy) -> bool:
@@ -396,7 +412,7 @@ async def launch(
 
     def record_run() -> Launched:
         text = _read_text(output_path)
-        failures = _failures(text, output_format)
+        failures = _failures(text, output_format, returncode)
         record = RunRecord(
             command=lane_pass.command,
             leg=lane_pass.leg,

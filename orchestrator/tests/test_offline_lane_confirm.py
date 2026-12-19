@@ -45,7 +45,6 @@ from orchestrator.build_canon import UNPREFIXED
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_confirm import (
     CONFIRM_TEST_TIMEOUT_SECS,
-    NUMERIC_CONFIRM_IDS_EXIT,
     Confirmed,
     ConfirmMode,
     ConfirmTarget,
@@ -78,6 +77,7 @@ from orchestrator.offline_lane_records import (
 )
 from orchestrator.offline_lane_runs import (
     INFRA_SCOPE,
+    NUMERIC_CONFIRM_IDS_EXIT,
     RUN_ALL_INFRA_SCRIPT,
     RUN_OFFLINE_DEEP_SCRIPT,
     Launched,
