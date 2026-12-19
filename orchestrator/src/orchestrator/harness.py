@@ -10293,9 +10293,9 @@ class Harness:
         (e.g. crashloop + cost-ceiling) file one L2.  The no-op, dedup and
         fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
 
-        The text states the dispatch state read from the scheduler at filing
-        time: a watcher-guard trip leaves dispatch running, while the watcher
-        cost ceiling pauses it first, and both file this one alarm.
+        The text states the dispatch state read from the scheduler's holds at
+        filing time: a watcher-guard trip leaves dispatch running, while the
+        watcher cost ceiling pauses it first, and both file this one alarm.
         """
         queue = getattr(self, '_escalation_queue', None)
         if queue is None:
@@ -10307,11 +10307,20 @@ class Harness:
                 'Watcher-outage L2 not filed: could not count pending L1s', exc_info=True,
             )
             return
-        if self.scheduler.is_paused:
+        # Fail open like the L1 count: an unreadable dispatch state is named,
+        # never allowed to stop the filing.
+        try:
             held = ', '.join(c.value for c in self.scheduler.active_holds.classes())
-            dispatch = f'scheduler paused ({held})'
+        except Exception:
+            logger.warning(
+                'Watcher-outage L2: could not read the scheduler holds', exc_info=True,
+            )
+            dispatch = 'dispatch state unknown'
         else:
-            dispatch = 'scheduler still dispatching, no L1 watcher'
+            dispatch = (
+                f'scheduler paused ({held})' if held
+                else 'scheduler still dispatching, no L1 watcher'
+            )
         self._file_deduped_born_at_l2(
             self._WATCHER_OUTAGE_ALARM,
             summary=f'escalation-watcher-auto down ({reason}); {dispatch}; {n_l1} L1 pending',

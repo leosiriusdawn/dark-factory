@@ -1416,7 +1416,9 @@ def _assert_only_the_supervisor_stopped(
 
     It never pauses dispatch (ruling 2026-10-07 on task 4721, task 6473): no
     hold is held, no scheduler-pause L1 is filed, and the outage L2 says
-    dispatch is still running.
+    dispatch is still running.  *reason* is the full reason the trip files,
+    trip facts included, so the exit count and window the human reads are
+    pinned too.
     """
     assert h.scheduler.is_paused is False
     assert h.scheduler.active_holds.classes() == ()
@@ -1479,7 +1481,9 @@ class TestWatcherCrashloopTrip:
         assert rotation_calls == max_restarts, (
             f'Expected exactly {max_restarts} rotations before trip; got {rotation_calls}'
         )
-        _assert_only_the_supervisor_stopped(h, queue, 'watcher_crashloop')
+        _assert_only_the_supervisor_stopped(
+            h, queue, f'watcher_crashloop: {max_restarts} exits in 600s',
+        )
 
     @pytest.mark.asyncio
     async def test_crashloop_does_not_trip_below_threshold(self, tmp_path: Path) -> None:
@@ -1772,7 +1776,9 @@ class TestWatcherMisconfiguredGuard:
         assert rotation_calls == max_misconfig, (
             f'Expected exactly {max_misconfig} rotations before trip; got {rotation_calls}'
         )
-        _assert_only_the_supervisor_stopped(h, queue, 'watcher_misconfigured')
+        _assert_only_the_supervisor_stopped(
+            h, queue, f'watcher_misconfigured: {max_misconfig} exits in 600s',
+        )
 
     @pytest.mark.asyncio
     async def test_old_degenerate_exits_outside_window_are_evicted(self, tmp_path: Path) -> None:
@@ -2008,7 +2014,9 @@ class TestWatcherMisconfiguredGuard:
             h, [1.0, 1.0, 1.0], expect_cancelled=False
         )
 
-        _assert_only_the_supervisor_stopped(h, queue, 'watcher_misconfigured')
+        _assert_only_the_supervisor_stopped(
+            h, queue, f'watcher_misconfigured: {max_misconfig} exits in 600s',
+        )
         # Key assertion: floor sequence proves pre-guard increment ordering.
         # Iter 1: consecutive=1 → floor = 1.0 * 2^0 = 1.0
         # Iter 2: consecutive=2 → floor = 1.0 * 2^1 = 2.0
@@ -2835,8 +2843,8 @@ class TestCheckWatcherGuardFilesL2Outage:
         assert len(l2s) == 1, (
             f'Expected 1 L2 after crashloop trip; got {len(l2s)}'
         )
-        assert 'watcher_crashloop' in l2s[0].summary, (
-            f'L2 summary must contain "watcher_crashloop"; got {l2s[0].summary!r}'
+        assert f'watcher_crashloop: {max_count} exits in 600s' in l2s[0].summary, (
+            f'L2 summary must carry the trip facts; got {l2s[0].summary!r}'
         )
         assert l2s[0].root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE
 
@@ -2861,9 +2869,30 @@ class TestCheckWatcherGuardFilesL2Outage:
         assert len(l2s) == 1, (
             f'Expected 1 L2 after misconfigured trip; got {len(l2s)}'
         )
-        assert 'watcher_misconfigured' in l2s[0].summary, (
-            f'L2 summary must contain "watcher_misconfigured"; got {l2s[0].summary!r}'
+        assert f'watcher_misconfigured: {max_count} exits in 600s' in l2s[0].summary, (
+            f'L2 summary must carry the trip facts; got {l2s[0].summary!r}'
         )
+
+    def test_unreadable_dispatch_state_still_stops_and_files(self, tmp_path: Path) -> None:
+        """A scheduler whose holds cannot be read is named unknown; the trip still files.
+
+        The filing is best-effort and fails open like the pending-L1 count, so
+        an unreadable dispatch state neither kills the supervisor task nor
+        loses the L2 the human needs.
+        """
+        max_count = 3
+        now = time.monotonic()
+        h, queue = _make_harness_with_queue(tmp_path)
+        h.scheduler = MagicMock(spec=Scheduler)
+        h.scheduler.active_holds.classes.side_effect = RuntimeError('holds unreadable')
+
+        tripped = h._check_watcher_guard(
+            deque([now] * (max_count - 1)), 'watcher_crashloop', max_count, 600.0, now,
+        )
+
+        assert tripped is True
+        [l2] = [e for e in queue.get_pending() if e.level == 2]
+        assert 'dispatch state unknown' in l2.summary, l2.summary
 
     def test_no_l2_when_guard_does_not_trip(self, tmp_path: Path) -> None:
         """When guard does NOT trip (below threshold), no L2 is filed."""
