@@ -93,10 +93,10 @@ async def cross_check_remote_green(remote_green: VerifyResult, check: CrossCheck
             'local_runner': check.trust_anchor.name,
             'remote_runner': check.remote.name,
             'passed': remote_green.passed,
-            **_arm_categories(local_verify, remote_green),
+            **_arm_categories(local_verify=local_verify, remote_green=remote_green),
         })
         return remote_green
-    _withhold_divergent_land(check, remote_green, local_verify)
+    _withhold_divergent_land(check, remote_green=remote_green, local_verify=local_verify)
     return local_verify
 
 
@@ -157,7 +157,7 @@ async def _trust_anchor_verdict(check: CrossCheck) -> VerifyResult | None:
     return local_verify
 
 
-def _arm_categories(local_verify: VerifyResult, remote_green: VerifyResult) -> dict[str, str]:
+def _arm_categories(*, local_verify: VerifyResult, remote_green: VerifyResult) -> dict[str, str]:
     """Each arm's verify category, '' for a clean arm (task 4188's convention, task 5291)."""
     return {'local_category': local_verify.category, 'remote_category': remote_green.category}
 
@@ -208,7 +208,7 @@ def _trust_verdictless_anchor(check: CrossCheck, local_verify: VerifyResult) -> 
 
 
 def _withhold_divergent_land(
-    check: CrossCheck, remote_green: VerifyResult, local_verify: VerifyResult,
+    check: CrossCheck, *, remote_green: VerifyResult, local_verify: VerifyResult,
 ) -> None:
     """DIVERGE — remote PASS / local trust-anchor FAIL: halt, quarantine, escalate, record.
 
@@ -234,13 +234,16 @@ def _withhold_divergent_land(
         )
     if check.quarantine_divergent is not None:
         check.quarantine_divergent(remote)
-    _escalate_divergence(check, remote_green, local_verify, local_infra_fail=local_infra_fail)
+    _escalate_divergence(
+        check, remote_green=remote_green, local_verify=local_verify,
+        local_infra_fail=local_infra_fail,
+    )
     check.emit(EventType.verify_cross_check_mismatch, {
         'merge_sha': check.merge_sha,
         'remote_runner': remote,
         'remote_passed': remote_green.passed,
         'local_passed': local_verify.passed,
-        **_arm_categories(local_verify, remote_green),
+        **_arm_categories(local_verify=local_verify, remote_green=remote_green),
     })
     logger.warning(
         'Task %s: cross-check DIVERGENCE for %s — remote %s PASS but '
@@ -250,14 +253,16 @@ def _withhold_divergent_land(
 
 
 def _escalate_divergence(
-    check: CrossCheck, remote_green: VerifyResult, local_verify: VerifyResult, *,
+    check: CrossCheck, *, remote_green: VerifyResult, local_verify: VerifyResult,
     local_infra_fail: bool,
 ) -> None:
     queue = check.escalation_queue
     if queue is None or queue.has_open_l1(_CROSS_CHECK_SENTINEL):
         return
     render = _local_hiccup_escalation if local_infra_fail else _genuine_divergence_escalation
-    text = render(check.merge_sha, check.remote.name, remote_green, local_verify)
+    text = render(
+        check.merge_sha, check.remote.name, remote_green=remote_green, local_verify=local_verify,
+    )
     queue.submit(Escalation(
         id=queue.make_id(_CROSS_CHECK_SENTINEL),
         task_id=_CROSS_CHECK_SENTINEL,
@@ -281,7 +286,7 @@ class _EscalationText:
 
 
 def _local_hiccup_escalation(
-    merge_sha: str, remote: str, remote_green: VerifyResult, local_verify: VerifyResult,
+    merge_sha: str, remote: str, *, remote_green: VerifyResult, local_verify: VerifyResult,
 ) -> _EscalationText:
     """Pre-fix-3 L1 blocking shape: land withheld + remote quarantined, NO fleet halt."""
     summary = (
@@ -316,7 +321,7 @@ def _local_hiccup_escalation(
 
 
 def _genuine_divergence_escalation(
-    merge_sha: str, remote: str, remote_green: VerifyResult, local_verify: VerifyResult,
+    merge_sha: str, remote: str, *, remote_green: VerifyResult, local_verify: VerifyResult,
 ) -> _EscalationText:
     """Born-at-L2 (task 2886 fix 3): critical, mirroring the warm/cold shadow alarm."""
     summary = (

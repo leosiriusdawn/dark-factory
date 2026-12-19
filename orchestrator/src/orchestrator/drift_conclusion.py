@@ -298,11 +298,7 @@ def _describe_failure(run: DriftLegRun) -> str:
 
 
 def flake_suppression_note(categories: Iterable[str]) -> str:
-    """The footnote for a verdict whose green came from a flake-suppression rerun, else ''.
-
-    Shared by the drift divergence escalation and the land-time cross-check's
-    (merge_lane/verify_cross_check.py), so both explain the category alike.
-    """
+    """The footnote for a verdict whose green came from a flake-suppression rerun, else ''."""
     # The literal is matched, not imported: verify.py names this category in a
     # sentinel path, and a rename there degrades to "footnote not shown", never
     # to a lost signal, since every run's category is listed verbatim.
