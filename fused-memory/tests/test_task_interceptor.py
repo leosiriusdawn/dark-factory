@@ -12252,7 +12252,10 @@ async def test_commit_planning_cancelled_does_not_index(
 
     commit_result = await server._tool_manager.call_tool(
         'commit_planning',
-        {'project_root': '/project', 'task_ids': '201', 'target_status': 'cancelled'},
+        {
+            'project_root': '/project', 'task_ids': '201', 'target_status': 'cancelled',
+            'cancel_reason': {'kind': 'moot'},
+        },
     )
     assert 'error' not in commit_result
     assert commit_result['success'] is True

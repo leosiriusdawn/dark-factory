@@ -434,10 +434,12 @@ memory_metadata:
 task_status:
   enforce_transitions: true
 
-# cancel_reason.enforce — green-tier flag for the cancel-reason gate; see docs/task-authoring.md
-# §9. The flip follow-up turns it on once the fleet runs task 8264's callers; task 13129 removes it.
+# cancel_reason.enforce — the cancel-reason gate's switch; see docs/task-authoring.md §9. Turned on
+# by task 14073 on 2026-12-19, after every orchestrator unit and fused-memory ran task 8264's merge
+# ef247b0b21 and no machine caller sent a reasonless cancel. It stays a hot-reloadable kill switch
+# until task 13129 removes it.
 cancel_reason:
-  enforce: false
+  enforce: true
 
 # holders — RESTART-ONLY (task 11766; docs/task-authoring.md §3.4). markers lists the task-metadata
 # keys, besides the built-in followup_holder, that make a task a registered holder with the

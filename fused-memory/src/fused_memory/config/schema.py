@@ -1120,8 +1120,9 @@ class CancelReasonConfig(BaseModel):
             'Off: a cancel with no cancel_reason is allowed, while a supplied one is still '
             'validated and stamped. On: a cancel with no cancel_reason is refused as '
             'cancel_reason_required. Green-tier: read per call off the interceptor\'s '
-            'shared config. A follow-up turns it on once the fleet runs task 8264\'s '
-            'callers; task 13129 removes it.'
+            'shared config. The schema default stays off for code-default configs and '
+            'test stacks, while the tracked config.yaml ships it on (task 14073); task '
+            '13129 removes it.'
         ),
     )
 
