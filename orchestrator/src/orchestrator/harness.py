@@ -2229,7 +2229,7 @@ class Harness:
         # Escalation-watcher-auto subprocess supervisor (task 1326).
         # Keeps a fresh escalation-watcher-auto agent alive via invoke_with_cap_retry
         # across multi-day AFK windows with rotation, exponential backoff, and a
-        # crashloop→pause_scheduler guard.
+        # crashloop guard that stops only the supervisor (task 6473).
         self._watcher_supervisor_task: asyncio.Task | None = None
         # Monotonic timestamps of unclean watcher exits; used by the crashloop guard
         # to count failures within watcher_crashloop_window_secs.
@@ -8744,10 +8744,11 @@ class Harness:
     def _file_scheduler_pause_escalation(self, reason: str) -> None:
         """File an L1 escalation when scheduler dispatch is paused.
 
-        Covers every automatic halt — cost-ceiling (1323), watcher-crashloop —
-        because all route through ``pause_scheduler``.  The park-stop and EWA
-        trips never halt and file their own records through
-        ``_file_trip_escalation``.  Deduped by ``has_open_l1`` so a restored pause
+        Covers every automatic halt that files through ``pause_scheduler``, the
+        cost ceiling (task 1323).  The park-stop and EWA trips never halt and
+        file their own records through ``_file_trip_escalation``; a watcher-guard
+        trip never halts either and files the born-at-L2 watcher-outage
+        escalation (``_file_watcher_outage_l2``, task 6473).  Deduped by ``has_open_l1`` so a restored pause
         re-filing (or a second sibling trip) does not stack duplicate L1s: the
         operator sees exactly one open scheduler-pause escalation at a time.
 
@@ -10291,6 +10292,10 @@ class Harness:
         L2 stream.  One root cause keys every trip reason, so concurrent trips
         (e.g. crashloop + cost-ceiling) file one L2.  The no-op, dedup and
         fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
+
+        The text states the dispatch state read from the scheduler's holds at
+        filing time: a watcher-guard trip leaves dispatch running, while the
+        watcher cost ceiling pauses it first, and both file this one alarm.
         """
         queue = getattr(self, '_escalation_queue', None)
         if queue is None:
@@ -10302,17 +10307,38 @@ class Harness:
                 'Watcher-outage L2 not filed: could not count pending L1s', exc_info=True,
             )
             return
+        # Fail open like the L1 count: an unreadable dispatch state is named,
+        # never allowed to stop the filing.
+        try:
+            held = ', '.join(c.value for c in self.scheduler.active_holds.classes())
+        except Exception:
+            logger.warning(
+                'Watcher-outage L2: could not read the scheduler holds', exc_info=True,
+            )
+            dispatch = 'dispatch state unknown'
+        else:
+            dispatch = (
+                f'scheduler paused ({held})' if held
+                else 'scheduler still dispatching, no L1 watcher'
+            )
         self._file_deduped_born_at_l2(
             self._WATCHER_OUTAGE_ALARM,
-            summary=f'escalation-watcher-auto down ({reason}); {n_l1} L1 pending',
+            summary=f'escalation-watcher-auto down ({reason}); {dispatch}; {n_l1} L1 pending',
             detail=(
                 'The escalation-watcher-auto supervisor is not running or has '
                 'been paused.  No autonomous L1 triage is taking place.\n\n'
                 f'Reason: {reason}\n'
+                f'Dispatch: {dispatch}\n'
                 f'Pending L1 escalations: {n_l1}\n\n'
+                'A watcher-guard trip (watcher_crashloop / watcher_misconfigured) '
+                'stops only the supervisor and never pauses dispatch, so tasks keep '
+                'running while their L1s accumulate untriaged for a human.  The '
+                'digest, which the supervisor loop writes, also stops until the '
+                'orchestrator restarts.\n\n'
                 'Investigate the reason, fix the underlying issue, and restart '
                 'the orchestrator (or re-enable the watcher supervisor) to resume '
-                'autonomous triage.'
+                'autonomous triage.  This escalation resolves itself at the next '
+                'healthy rotation or drained poll while no pause holds.'
             ),
         )
 
@@ -16669,7 +16695,8 @@ class Harness:
                     # Increment before the guard call — mirrors the unclean path
                     # convention (consecutive_unclean += 1 before _check_watcher_guard).
                     consecutive_degenerate_clean += 1
-                    if await self._check_watcher_guard(
+                    # A trip stops this supervisor only; dispatch continues.
+                    if self._check_watcher_guard(
                         self._watcher_degenerate_clean_exits,
                         'watcher_misconfigured',
                         self.config.watcher_max_misconfigured_clean_exits,
@@ -16733,9 +16760,10 @@ class Harness:
             consecutive_degenerate_clean = 0
             consecutive_unclean += 1
             # _check_watcher_guard handles append+evict+trip defensively.  Called
-            # outside any broad try/except so pause_scheduler failure cannot be
-            # swallowed by the backoff-degradation handler (S2 defect prevention).
-            if await self._check_watcher_guard(
+            # outside any broad try/except so a trip's return cannot be swallowed
+            # by the backoff-degradation handler (S2 defect prevention).  A trip
+            # stops this supervisor only; dispatch continues.
+            if self._check_watcher_guard(
                 self._watcher_unclean_exits,
                 'watcher_crashloop',
                 self.config.watcher_max_crashloop_restarts,
@@ -16776,7 +16804,7 @@ class Harness:
                 except asyncio.CancelledError:
                     raise
 
-    async def _check_watcher_guard(
+    def _check_watcher_guard(
         self,
         exits_deque: deque[float],
         reason: str,
@@ -16792,9 +16820,12 @@ class Harness:
         Bookkeeping errors (deque ops) are logged and suppressed so a rare
         collection anomaly cannot silently kill the supervisor.
 
-        pause_scheduler failure is also caught and logged, but the method
-        still returns True so a broken pause_scheduler cannot defeat the stop.
-        CancelledError is always re-raised (clean shutdown signal).
+        A trip stops only the supervisor and files the born-at-L2
+        watcher-outage escalation (:meth:`_file_watcher_outage_l2`).  It never
+        pauses the scheduler: the ``watcher_guard`` row of
+        orchestrator/src/orchestrator/pause_policy.py::PAUSE_POLICY refuses a
+        halt (plans/scheduler-pause-halt-retirement-prd.md decision 9, as
+        amended by task 6473).
         """
         try:
             exits_deque.append(now)
@@ -16810,26 +16841,19 @@ class Harness:
             return False
         logger.error(
             'Escalation-watcher-auto %s guard tripped '
-            '(%d exits in %ds window) — pausing scheduler',
+            '(%d exits in %gs window) — stopping the watcher supervisor; '
+            'dispatch continues',
             reason,
             len(exits_deque),
             window_secs,
         )
-        try:
-            await self.pause_scheduler(reason, PauseClass.WATCHER_GUARD)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception(
-                'pause_scheduler raised on %s trip; stopping supervisor anyway',
-                reason,
-            )
-        # File the watcher-outage L2 so the human L2 stream is notified even
-        # when the watcher subsystem is not running.  Best-effort without an
-        # outer try: born_at_l2.py::file_deduped_born_at_l2 swallows filing
-        # failures and the L1 count has its own guard.
-        self._file_watcher_outage_l2(reason)
-        return True  # always stop, even if pause_scheduler raised
+        # Best-effort without an outer try: born_at_l2.py::file_deduped_born_at_l2
+        # swallows filing failures and the L1 count has its own guard, so the
+        # stop never depends on the filing.
+        self._file_watcher_outage_l2(
+            f'{reason}: {len(exits_deque)} exits in {window_secs:g}s'
+        )
+        return True
 
     async def _scan_for_terminal_active_tasks(self) -> int:
         """Single pass: cancel any active workflow whose task is terminal.

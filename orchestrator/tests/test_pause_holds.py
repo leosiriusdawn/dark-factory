@@ -69,11 +69,11 @@ def test_without_an_absent_class_returns_an_equal_set():
 
 
 def test_membership_and_get_are_by_class():
-    hold = _hold(PauseClass.WATCHER_GUARD, T10)
+    hold = _hold(PauseClass.COST_CEILING, T10)
     holds = ActiveHolds().with_hold(hold)
-    assert PauseClass.WATCHER_GUARD in holds
+    assert PauseClass.COST_CEILING in holds
     assert PauseClass.OPERATOR not in holds
-    assert holds.get(PauseClass.WATCHER_GUARD) == hold
+    assert holds.get(PauseClass.COST_CEILING) == hold
     assert holds.get(PauseClass.OPERATOR) is None
 
 

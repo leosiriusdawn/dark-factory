@@ -5727,9 +5727,9 @@ def create_server(
         *pause_class*'s hold in memory and on disk.  Dispatch resumes (on the
         next idle tick, ~15s, no restart) only when no hold of any class
         remains.  The default is the operator class that halt_scheduler sets;
-        name an automatic hold by its class (cost_ceiling, no_landings,
-        watcher_guard).  Resolving the scheduler-pause L1 releases the automatic
-        holds but never an operator hold.  ``reason`` is required for audit.
+        name an automatic hold by its class (cost_ceiling, no_landings).
+        Resolving the scheduler-pause L1 releases the automatic holds but never
+        an operator hold.  ``reason`` is required for audit.
 
         Returns ``{resumed, cleared, was_paused, pause_class, prior_reason,
         active_holds, reason}``, or an ``error`` (unknown class, or the server

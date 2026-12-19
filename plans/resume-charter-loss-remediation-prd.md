@@ -154,6 +154,10 @@ survives any revert/reland of 3983.
   and machine-readable, and the guard change lands in the same task as
   exit-on-drain (δ), never separately**. The guard's storm-escape
   purpose is retained for exits *without* the drained marker (INV-4).
+  *(2026-12-19: task 6473 removed the scheduler pause from the guard, so
+  the landmine is now a supervisor stop plus a `watcher_supervisor_down`
+  L2, not a fleet halt. Task 4000 still owns the drained-marker guard
+  change.)*
 - **D7** — Recon Landlock fix shape (η): grant the **per-run** recon
   config dir to the sandbox writable set as a **computed writable extra**
   appended per invocation, with containment machine-checked at

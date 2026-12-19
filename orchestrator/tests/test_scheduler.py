@@ -8188,13 +8188,13 @@ class TestSchedulerPause:
         return scheduler
 
     def test_pause_sets_is_paused_and_reason(self, scheduler: Scheduler):
-        scheduler.pause('watcher-crashloop', PauseClass.WATCHER_GUARD)
+        scheduler.pause('cost-ceiling', PauseClass.COST_CEILING)
         assert scheduler.is_paused is True
-        assert scheduler.pause_reason == 'watcher-crashloop'
+        assert scheduler.pause_reason == 'cost-ceiling'
 
     def test_resume_clears_pause(self, scheduler: Scheduler):
-        scheduler.pause('watcher-crashloop', PauseClass.WATCHER_GUARD)
-        scheduler.resume(PauseClass.WATCHER_GUARD)
+        scheduler.pause('cost-ceiling', PauseClass.COST_CEILING)
+        scheduler.resume(PauseClass.COST_CEILING)
         assert scheduler.is_paused is False
         assert scheduler.pause_reason is None
 
@@ -8288,7 +8288,9 @@ class TestSchedulerPause:
         scheduler.resume(PauseClass.COST_CEILING)
         assert scheduler.get_state_snapshot().pause_class is None
 
-    @pytest.mark.parametrize('refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP])
+    @pytest.mark.parametrize(
+        'refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP, PauseClass.WATCHER_GUARD],
+    )
     def test_a_class_the_policy_refuses_is_never_held(self, refused: PauseClass):
         scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
 
@@ -8353,7 +8355,7 @@ class TestSchedulerPause:
         """get_state_snapshot() reflects the current pause state.
 
         - Fresh scheduler: is_paused=False, pause_reason=None.
-        - After pause('watcher_crashloop: test reason'): is_paused=True, pause_reason=='watcher_crashloop: test reason'.
+        - After pause('cost_ceiling_orch_exceeded: test reason'): is_paused=True, pause_reason=='cost_ceiling_orch_exceeded: test reason'.
         - After resume(): is_paused=False, pause_reason=None.
         """
         # Fresh scheduler — not paused.
@@ -8366,8 +8368,8 @@ class TestSchedulerPause:
         )
 
         # After pause — snapshot must reflect the paused state.
-        reason = 'watcher_crashloop: 3 restarts in 1h'
-        scheduler.pause(reason, PauseClass.WATCHER_GUARD)
+        reason = 'cost_ceiling_orch_exceeded: $5.00 spent'
+        scheduler.pause(reason, PauseClass.COST_CEILING)
         snap_paused = scheduler.get_state_snapshot()
         assert snap_paused.is_paused is True, (
             f"Expected is_paused=True after pause; got {snap_paused.is_paused!r}"
@@ -8377,7 +8379,7 @@ class TestSchedulerPause:
         )
 
         # After resume — snapshot must return to unpaused state.
-        scheduler.resume(PauseClass.WATCHER_GUARD)
+        scheduler.resume(PauseClass.COST_CEILING)
         snap_resumed = scheduler.get_state_snapshot()
         assert snap_resumed.is_paused is False, (
             f"Expected is_paused=False after resume; got {snap_resumed.is_paused!r}"
@@ -8663,13 +8665,13 @@ class TestParkStopTrip:
     @pytest.mark.asyncio
     async def test_trips_while_another_class_holds_and_leaves_the_hold_alone(self):
         scheduler, trips = _park_stop_scheduler()
-        scheduler.pause('watcher', PauseClass.WATCHER_GUARD)
+        scheduler.pause('held', PauseClass.COST_CEILING)
 
         await _block(scheduler, '1', '2', '3')
 
         assert len(trips) == 1
-        assert scheduler.pause_class is PauseClass.WATCHER_GUARD
-        assert scheduler.pause_reason == 'watcher'
+        assert scheduler.pause_class is PauseClass.COST_CEILING
+        assert scheduler.pause_reason == 'held'
 
     @pytest.mark.asyncio
     async def test_concurrent_transitions_trip_once(self):
@@ -8701,8 +8703,8 @@ class TestParkStopTrip:
         await _block(scheduler, '1', '2', '3')
         assert len(trips) == 1
 
-        scheduler.pause('watcher', PauseClass.WATCHER_GUARD)
-        scheduler.resume(PauseClass.WATCHER_GUARD)
+        scheduler.pause('held', PauseClass.COST_CEILING)
+        scheduler.resume(PauseClass.COST_CEILING)
 
         assert scheduler.parked_window_churn_count == 3
 

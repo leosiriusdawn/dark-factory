@@ -6336,13 +6336,13 @@ class OrchestratorConfig(BaseSettings):
 
     # Escalation-watcher subprocess supervisor (AFK hardening, task 1326).
     # Keeps a fresh escalation-watcher-auto agent alive across multi-day AFK
-    # windows with rotation, exponential backoff, and a crashloop→pause_scheduler
-    # guard.  The supervisor restarts the agent after each clean rotation exit
+    # windows with rotation, exponential backoff, and a crashloop guard that
+    # stops only the supervisor.  The supervisor restarts the agent after each clean rotation exit
     # (agent self-exits after ROTATION_ESCALATIONS or ROTATION_HOURS) with no
     # backoff.  Unclean exits (crash, timeout-kill) incur exponential backoff.
     # When ≥watcher_max_crashloop_restarts unclean exits occur within
-    # watcher_crashloop_window_secs, pause_scheduler('watcher_crashloop') is
-    # called and the supervisor stops.
+    # watcher_crashloop_window_secs ('watcher_crashloop'), the supervisor stops
+    # and files the watcher_supervisor_down L2; dispatch continues (task 6473).
     #
     # Sibling tasks: 1321 (L1 persistence), 1322 (park-and-stop),
     # 1323 (cost-ceiling), 1325 (unblock-auto), 1327 (EWA digest).
@@ -6356,9 +6356,10 @@ class OrchestratorConfig(BaseSettings):
     # A clean rotation shorter than watcher_misconfigured_min_rotation_secs seconds
     # is classified as degenerate (empty queue, SKILL.md drift, misconfigured env).
     # After watcher_max_misconfigured_clean_exits such exits within
-    # watcher_crashloop_window_secs, pause_scheduler('watcher_misconfigured') is
-    # called and the supervisor stops.  Reuses watcher_crashloop_window_secs as the
-    # burst-detection window — semantically identical for both failure modes.
+    # watcher_crashloop_window_secs ('watcher_misconfigured'), the supervisor stops
+    # and files the watcher_supervisor_down L2; dispatch continues.  Reuses
+    # watcher_crashloop_window_secs as the burst-detection window — semantically
+    # identical for both failure modes.
     watcher_misconfigured_min_rotation_secs: float = Field(default=120.0)
     watcher_max_misconfigured_clean_exits: int = Field(default=5)
 

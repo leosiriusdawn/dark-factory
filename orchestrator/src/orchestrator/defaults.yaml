@@ -945,8 +945,8 @@ backfill_max_park_age_secs: 3600.0
 # then the supervisor restarts it immediately (clean → no backoff).
 # Unclean exits (crash or timeout-kill) use exponential backoff.
 # When ≥watcher_max_crashloop_restarts unclean exits occur within
-# watcher_crashloop_window_secs the supervisor calls pause_scheduler
-# with reason='watcher_crashloop' and stops.
+# watcher_crashloop_window_secs (reason 'watcher_crashloop') the supervisor
+# stops and files the watcher_supervisor_down L2; dispatch continues (task 6473).
 #
 # watcher_supervisor_enabled: set false to disable entirely (default true).
 # watcher_subprocess_restart_backoff_secs: base backoff (s) on first unclean
@@ -988,8 +988,9 @@ watcher_crashloop_window_secs: 600
 watcher_empty_queue_poll_secs: 60.0
 # Cost-runaway guard: a clean rotation shorter than watcher_misconfigured_min_rotation_secs
 # seconds is classified as degenerate (empty queue, SKILL.md drift, misconfigured env).
-# After watcher_max_misconfigured_clean_exits such exits within watcher_crashloop_window_secs,
-# the supervisor trips pause_scheduler('watcher_misconfigured') and stops.
+# After watcher_max_misconfigured_clean_exits such exits within watcher_crashloop_window_secs
+# (reason 'watcher_misconfigured'), the supervisor stops and files the
+# watcher_supervisor_down L2; dispatch continues.
 watcher_misconfigured_min_rotation_secs: 120
 watcher_max_misconfigured_clean_exits: 5
 watcher_model: sonnet

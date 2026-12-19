@@ -6870,7 +6870,7 @@ class TestOperatorHaltTools:
     @pytest.mark.parametrize(
         'reply',
         [
-            {'resumed': True, 'cleared': True, 'pause_class': 'watcher_guard'},
+            {'resumed': True, 'cleared': True, 'pause_class': 'cost_ceiling'},
             {'resumed': False, 'error': "'bogus' is not a pause class"},
         ],
         ids=['cleared', 'harness-error'],
@@ -6882,10 +6882,10 @@ class TestOperatorHaltTools:
         server = create_server(EscalationQueue(tmp_path / 'esc'), harness=stub_harness)
 
         result = await call_tool(
-            server, 'resume_scheduler', reason='guard cleared', pause_class='watcher_guard',
+            server, 'resume_scheduler', reason='ceiling raised', pause_class='cost_ceiling',
         )
 
-        assert calls == [('guard cleared', 'watcher_guard')]
+        assert calls == [('ceiling raised', 'cost_ceiling')]
         assert result == reply
 
 
