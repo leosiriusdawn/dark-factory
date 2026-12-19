@@ -322,8 +322,9 @@ class EventType(StrEnum):
     #     marks an arm whose green came from a flake-suppression rerun
     #     (verify.apply_merge_flake_suppression) rather than a clean first pass —
     #     i.e. the two hosts agreed, but one of them only agreed on a retry.
-    #   - merge_queue's land-time remote-green cross-check emits the same first
-    #     four keys WITHOUT the categories.
+    #   - merge_lane/verify_cross_check.py::cross_check_remote_green emits
+    #     {merge_sha, local_runner, remote_runner, passed, local_category,
+    #     remote_category}, under the same ''-for-clean rule.
     #   - merge_shadow's warm/cold compare emits a wholly different
     #     {merge_commit, shadow_compare, warm_test_count, cold_test_count}.
     verdict_parity_ok = 'verdict_parity_ok'
@@ -350,7 +351,9 @@ class EventType(StrEnum):
     # and local-infra-inconclusive outcomes their own auditable types.
     # verify_cross_check_mismatch: remote PASS vs local trust-anchor FAIL — the
     # land is withheld (fail-closed), the remote runner quarantined, and a
-    # blocking escalation filed. verify_cross_check_inconclusive: the local
+    # blocking escalation filed; payload {merge_sha, remote_runner,
+    # remote_passed, local_passed, local_category, remote_category}.
+    # verify_cross_check_inconclusive: the local
     # cross-check runner was unavailable (RunnerUnavailable) so the remote green
     # is trusted (fail-safe) — the land proceeds but the skipped second opinion
     # is recorded.

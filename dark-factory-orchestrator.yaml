@@ -1797,8 +1797,8 @@ verify_cache:
 # esc-5416-2 to shorten the parity window to one day and pre-approved the OFF step. The
 # window ran 2026-10-01T05:01Z to 2026-10-02T05:01Z on the code default TRUE (a blocking
 # local re-verify of every non-trivial remote green): dark_factory verdict_parity_ok x13,
-# zero mismatch or inconclusive. reload_config re-reads this file and takes no arguments,
-# so OFF needs this key; deleting it restores TRUE on the next reload.
+# zero mismatch or inconclusive. Since task 5291 the code default is False, so deleting
+# this key keeps the cross-check off; only `true` here turns it on.
 # ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config).
 # To drop the host for this project only, remove this project's entry under the host's
 # `projects:` in the roster. `enabled: false` on the host's roster entry, or dropping the

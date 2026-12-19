@@ -63,9 +63,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _drift_probes import ReplayProbe
-from _gate_fixtures import gated_remote_runner
+from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
+    FakeClock,
     FakeVerifier,
     VerifyScript,
     fails,
@@ -74,6 +75,7 @@ from _merge_lane_fakes import (
     passes,
 )
 from _orch_helpers import PYPROJECT_DEFAULT_TIMEOUT, wait_responsive
+from _verify_host_drive import runner_double
 from test_merge_queue_concurrent_verify import (
     _inject_two_host_allocator,
     _make_branch_with_file,
@@ -83,6 +85,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.liveness import (
     PersistentWorktreeConfigError,
     check_merge_liveness_margin,
@@ -95,6 +98,7 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import (
     DriftDetector,
     DriftVerdict,
+    HostAllocator,
     MergeVerifySpec,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
@@ -1988,8 +1992,8 @@ class TestUnreachableHostCapstone:
 # is withheld, quarantine the remote, file a dedup'd blocking escalation);
 # local RunnerUnavailable -> fail-safe (verify_cross_check_inconclusive, TRUST
 # the remote green — never block a land on a local infra hiccup).  Gated by
-# config.verify_cross_check_remote_green (default True, provably inert on main
-# today because runner is always None until Lever C is enabled).
+# config.verify_cross_check_remote_green, opt-in (default False since task
+# 5291), so every test here sets it explicitly.
 #
 # step-7 (RED) / step-8 (GREEN).
 # ===========================================================================
@@ -2439,6 +2443,48 @@ class TestPerLandCrossCheck:
         assert not es.events_of(EventType.verify_cross_check_mismatch)
         assert not es.events_of(EventType.verify_cross_check_inconclusive)
         assert not es.events_of(EventType.verdict_parity_ok)
+
+
+@pytest.mark.asyncio
+class TestCrossCheckDivergenceOutlivesAnRuBench:
+    """A cross-check DIVERGE on a host already RU-benched is never lifted by a reprobe (task 5291)."""
+
+    async def test_an_ru_benched_host_that_diverges_stays_out_after_a_healthy_sweep(
+        self, tmp_path,
+    ):
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
+
+        clock = FakeClock()
+        remote = runner_double('laptop', is_local=False, result=_make_result(True))
+        remote.probe_clean = AsyncMock(return_value=True)
+        alloc: HostAllocator | None = None
+        hq = HostQuarantine(
+            clock=clock, allocator=lambda: alloc, event_store=lambda: None,
+            escalation_queue=lambda: None, deployed_sha=TEST_DEPLOYED_SHA,
+        )
+        alloc = hq.allocator_over([remote])
+        hq.bench('laptop', RunnerUnavailable('ssh down'))
+
+        config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
+        outcome = await run_post_merge_verify(
+            _xcheck_git_ops(), _xcheck_req(config, worktree=tmp_path), tmp_path,
+            timeouts={}, enospc_retries={},
+            max_timeouts=2, max_enospc=1,
+            merge_sha='mergesha01',
+            runner=remote,
+            escalation_queue=_FakeEscalationQueue(),
+            quarantine_divergent=hq.quarantine_divergent,
+            halt_hook=MagicMock(),
+            verifier=_xcheck_verifier(result=_make_result(False)),
+        )
+        assert outcome is not None and outcome.status == 'blocked'
+
+        clock.time += 120.0
+        await hq.sweep(clock.now())
+
+        assert hq.is_quarantined('laptop')
+        assert alloc.acquire_remote() is None
+        remote.health.assert_not_awaited()
 
 
 # ===========================================================================

@@ -55,6 +55,7 @@ class _RemoteWithoutProbeClean:
         self.power_reachable = True
         self.power_reads = 0
         self.during_next_power_read: Callable[[], Awaitable[None]] | None = None
+        self.during_next_health: Callable[[], None] | None = None
 
     async def env_probe_run(self) -> EnvProbeSeam:
         if not self.power_reachable:
@@ -71,6 +72,9 @@ class _RemoteWithoutProbeClean:
 
     async def health(self) -> bool:
         self.probes.append('health')
+        during, self.during_next_health = self.during_next_health, None
+        if during is not None:
+            during()
         return self.healthy
 
     async def ensure_gate(self, *, event_store: Any = None, task_id: str | None = None) -> None:
@@ -85,10 +89,17 @@ class _RemoteWithoutProbeClean:
 
 
 class _Remote(_RemoteWithoutProbeClean):
-    """A remote verify host that can also say whether a stale verify still runs there."""
+    """A remote verify host that can also say whether a stale verify still runs there.
+
+    ``clean`` is what its ``probe_clean`` answers, True unless a test sets it.
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.clean = True
 
     async def probe_clean(self) -> bool:
-        return True
+        return self.clean
 
 
 class _Events(EventStore):
@@ -581,6 +592,133 @@ async def test_a_divergence_quarantine_is_lifted_by_the_operator_and_never_by_re
     outcome = await scene.quarantine.clear(_HOST)
     assert (outcome['cleared'], outcome['quarantine_class']) == (True, 'divergence')
     assert scene.handed_out() == _HOST
+
+
+def _assert_held_for_divergence(scene: _Scene) -> None:
+    assert scene.quarantine.is_quarantined(_HOST)
+    assert scene.handed_out() is None, 'a divergence bench must keep the host out of the pool'
+    assert scene.quarantine.unavailability(_HOST) is None, 'a divergence bench has no RU episode'
+    assert scene.row()['quarantine_class'] == 'divergence'
+
+
+@pytest.mark.asyncio
+async def test_a_divergence_after_an_ru_bench_is_not_lifted_by_reprobe(scene: _Scene) -> None:
+    scene.bench()
+    scene.quarantine.quarantine_divergent(_HOST)
+
+    await scene.sweep()
+
+    _assert_held_for_divergence(scene)
+    assert scene.remotes[_HOST].probes == []
+    outcome = await scene.quarantine.clear(_HOST)
+    assert (outcome['cleared'], outcome['quarantine_class']) == (True, 'divergence')
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_an_ru_bench_after_a_divergence_opens_no_readmittable_episode(scene: _Scene) -> None:
+    scene.quarantine.quarantine_divergent(_HOST)
+    scene.bench()
+
+    await scene.sweep()
+
+    _assert_held_for_divergence(scene)
+
+
+async def _no_sleep(_: float) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_a_parked_strand_after_a_divergence_opens_no_readmittable_episode(
+    scene: _Scene,
+) -> None:
+    allocator = scene.allocator
+    assert isinstance(allocator, HostAllocator)
+    remote = scene.remotes[_HOST]
+    assert isinstance(remote, _Remote)
+    lease = allocator.acquire_remote()
+    assert lease is not None
+    scene.quarantine.quarantine_divergent(_HOST)
+    remote.clean = False
+    await allocator.cancel_and_release(lease, sleep=_no_sleep, max_attempts=1)
+    assert allocator.is_parked(_HOST)
+    # worker.py::_record_parked_strand's call, verbatim in shape.
+    scene.quarantine.quarantine_unreachable(
+        _HOST, 'verify cancel/probe failed; slot PARKED', scene.clock.now(),
+    )
+    remote.clean = True
+
+    await scene.sweep()
+
+    assert scene.quarantine.is_quarantined(_HOST)
+    assert scene.handed_out() is None
+    assert scene.quarantine.unavailability(_HOST) is None
+
+
+@pytest.mark.asyncio
+async def test_readmit_host_refuses_a_divergence_bench_on_anything_but_an_operator_clear(
+    scene: _Scene,
+) -> None:
+    scene.quarantine.quarantine_divergent(_HOST)
+
+    assert scene.quarantine.readmit_host(
+        _HOST, now=scene.clock.now(), evidence=RecoveryEvidence.SSH_HEALTH_PROBE,
+    ) is False
+    assert scene.quarantine.is_quarantined(_HOST)
+
+    assert (await scene.quarantine.clear(_HOST))['cleared'] is True
+    scene.bench()
+    await scene.sweep()
+
+    assert not scene.quarantine.is_quarantined(_HOST), 'the operator clear dropped the reason'
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_a_host_already_in_an_injected_set_is_held_as_divergence(tmp_path: Path) -> None:
+    scene = _Scene(tmp_path, shared_set={_HOST})
+
+    scene.bench()
+    await scene.sweep()
+
+    assert scene.quarantine.is_quarantined(_HOST)
+    assert scene.row()['quarantine_class'] == 'divergence'
+
+
+@pytest.mark.asyncio
+async def test_a_divergence_mid_sweep_skips_the_closed_episode_quietly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scene = _Scene(tmp_path, hosts=(_HOST, _OTHER))
+    scene.bench(host=_HOST)
+    scene.bench(host=_OTHER)
+    scene.remotes[_HOST].during_next_health = lambda: scene.quarantine.quarantine_divergent(_OTHER)
+
+    with caplog.at_level(logging.INFO, logger=_LANE_LOGGER):
+        await scene.sweep()
+
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == [], (
+        'a host whose episode closed mid-sweep is skipped, not reported as a probe error'
+    )
+    assert scene.remotes[_OTHER].probes == []
+    assert scene.row(_OTHER)['quarantine_class'] == 'divergence'
+    assert scene.handed_out() == _HOST
+
+
+def test_an_ru_bench_keeps_a_divergence_benched_host_out_whoever_emptied_the_set(
+    tmp_path: Path,
+) -> None:
+    shared: set[str] = set()
+    scene = _Scene(tmp_path, shared_set=shared)
+    scene.quarantine.quarantine_divergent(_HOST)
+    shared.discard(_HOST)  # another writer of the shared set, e.g. the task path
+
+    scene.bench()
+
+    assert scene.quarantine.is_quarantined(_HOST)
+    assert scene.handed_out() is None
+    assert scene.quarantine.unavailability(_HOST) is None, 'still no RU episode'
 
 
 # ---------------------------------------------------------------------------
