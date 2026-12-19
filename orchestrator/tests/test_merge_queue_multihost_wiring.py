@@ -3101,6 +3101,30 @@ class TestReprobeIsTrackerDriven:
             'a divergence quarantine must never be auto-readmitted'
         )
 
+    async def test_a_divergence_after_an_ru_bench_is_never_reprobed(self, tmp_path):
+        """RU-then-divergence: the stale RU episode must not readmit the host."""
+        scene = _HostBenchScene(tmp_path, remotes=('diverged-host',))
+        scene.bench('diverged-host')
+        scene.quarantine.quarantine_divergent('diverged-host')
+
+        await scene.sweep(advance=30.0)
+
+        host = scene.host('diverged-host')
+        assert (host['quarantined'], host['quarantine_class']) == (True, 'divergence')
+        scene.runners['diverged-host'].health.assert_not_called()
+
+    async def test_an_ru_bench_after_a_divergence_is_never_reprobed(self, tmp_path):
+        """Divergence-then-RU: the later bench must open no readmittable episode."""
+        scene = _HostBenchScene(tmp_path, remotes=('diverged-host',))
+        scene.quarantine.quarantine_divergent('diverged-host')
+        scene.bench('diverged-host')
+
+        await scene.sweep(advance=30.0)
+
+        host = scene.host('diverged-host')
+        assert (host['quarantined'], host['quarantine_class']) == (True, 'divergence')
+        scene.runners['diverged-host'].health.assert_not_called()
+
     async def test_divergence_host_skipped_while_tracked_host_recovers(self, tmp_path):
         """One sweep: the tracked host recovers, the divergence-quarantined one does not."""
         scene = _HostBenchScene(tmp_path, remotes=('diverged-host', 'ru-host'))
