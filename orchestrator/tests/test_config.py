@@ -3225,6 +3225,7 @@ class TestConfigReload:
         'watcher_rotation_escalations',
         'watcher_crashloop_window_secs',
         'watcher_empty_queue_poll_secs',
+        'watcher_daily_cost_ceiling_usd',
         'review.full_review_min_tasks',
         'verify_env',
         'git.offline_lane_test_threads',

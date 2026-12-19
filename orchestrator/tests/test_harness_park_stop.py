@@ -1291,8 +1291,8 @@ class TestHarnessCostCeiling:
         # really isolates is pinned by
         # orchestrator/tests/test_code_default_hatch_guard.py::TestHatchEfficacy.
         config = OrchestratorConfig(project_root=tmp_path)
-        assert config.watcher_daily_cost_ceiling_usd == 150.0, (
-            f'Expected 150.0; got {config.watcher_daily_cost_ceiling_usd!r}'
+        assert config.watcher_daily_cost_ceiling_usd == 500.0, (
+            f'Expected 500.0; got {config.watcher_daily_cost_ceiling_usd!r}'
         )
         assert config.orch_daily_cost_ceiling_usd == 10000.0, (
             f'Expected 10000.0; got {config.orch_daily_cost_ceiling_usd!r}'
