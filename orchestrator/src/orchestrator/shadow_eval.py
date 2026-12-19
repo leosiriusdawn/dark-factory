@@ -33,7 +33,12 @@ from shared.psi import PsiSample
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import (
+    EvalConfig,
+    IncumbentImplementerUnresolved,
+    get_config_by_name,
+    resolve_incumbent_implementer,
+)
 from orchestrator.evals.live_fixture import live_stratum
 from orchestrator.evals.task_sampler import repo_of_project
 from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
@@ -271,6 +276,11 @@ class _BlockSpec:
     parent_cell_id: str | None = None
     plan: dict | None = None
     steward: StewardL0 | None = None
+    # The config its cells run when it is not the arm's own: consequence leg 2's incumbent implementer.
+    # Only the row's cost basis reads it (_sampled_cell). The arm gates (_arm_inputs: credentials,
+    # credit history) and the row's candidate and configured_model keep the arm's own config, as a
+    # skip and a credits-exhausted record are keyed by the arm's name.
+    runs: EvalConfig | None = None
 
 
 @dataclass
@@ -554,7 +564,9 @@ class ShadowCoordinator:
         if candidate is None:
             return
         if not shape_admits(shape, candidate.role):
-            self._log_unadmitted(shape, candidate)
+            await self._emit_skip(
+                l0.task_id, shape, arm, ShadowSkipReason.ROLE_NOT_ADMITTED, role=candidate.role.value,
+            )
             return
         await self._open_block(_BlockSpec(
             task=dict(l0.task),
@@ -682,6 +694,7 @@ class ShadowCoordinator:
         *,
         parent_cell_id: str | None = None,
         plan: dict | None = None,
+        runs: EvalConfig | None = None,
     ) -> _BlockSpec:
         """A phase block: based where production's branch was, against the shape's static incumbent."""
         if shape.subject is not ShadowSubject.PHASE:
@@ -694,6 +707,7 @@ class ShadowCoordinator:
             incumbent=self._incumbents[shape],
             parent_cell_id=parent_cell_id,
             plan=plan,
+            runs=runs,
         )
 
     async def on_phase(
@@ -747,8 +761,9 @@ class ShadowCoordinator:
         """The arms of a phase *shape* block, in config.candidates order.
 
         An end-to-end name not in end_to_end_candidates is a ``shape_disabled``
-        skip, an unresolvable name an ``unknown_candidate`` skip, and a role
-        the shape does not admit is logged; none of them is an arm.
+        skip, an unresolvable name an ``unknown_candidate`` skip, and a name
+        whose role the shape does not admit a ``role_not_admitted`` skip; none
+        of them is an arm.
         """
         arms: list[EvalConfig] = []
         for name in self._config.candidates:
@@ -759,24 +774,12 @@ class ShadowCoordinator:
             if candidate is None:
                 continue
             if not shape_admits(shape, candidate.role):
-                self._log_unadmitted(shape, candidate)
+                await self._emit_skip(
+                    task_id, shape, name, ShadowSkipReason.ROLE_NOT_ADMITTED, role=candidate.role.value,
+                )
                 continue
             arms.append(candidate)
         return tuple(arms)
-
-    def _log_unadmitted(self, shape: ShadowShape, candidate: EvalConfig) -> None:
-        """A role mismatch is expected of the shared list, but not of a name listed for the shape itself."""
-        if shape is ShadowShape.END_TO_END and candidate.name in self._config.end_to_end_candidates:
-            logger.warning(
-                'shadow coordinator: %s is listed in end_to_end_candidates but is a %s candidate, '
-                'which no %s cell admits, so it opens none',
-                candidate.name, candidate.role.value, shape.value,
-            )
-            return
-        logger.debug(
-            'shadow coordinator: %s is a %s candidate, so it opens no %s cell',
-            candidate.name, candidate.role.value, shape.value,
-        )
 
     async def _resolve(
         self,
@@ -1009,7 +1012,7 @@ class ShadowCoordinator:
             base_sha=block.base_sha,
             plan_source=_PLAN_SOURCE_BY_SHAPE.get(block.shape),
             state=ShadowCellState.SAMPLED,
-            cost_basis=cost_basis_of(candidate),
+            cost_basis=cost_basis_of(spec.runs or candidate),
             configured_model=candidate.model,
             run_id=self.run_id,
             opened_at=now,
@@ -1093,27 +1096,58 @@ class ShadowCoordinator:
             await self._maybe_open_leg_two(request, outcome)
 
     async def _maybe_open_leg_two(self, leg_one: CellRequest, outcome: CellRunOutcome) -> None:
-        """Open consequence leg 2 on the candidate's plan when leg 1 produced one to run."""
+        """Open consequence leg 2 on the candidate's plan when leg 1 produced one to run.
+
+        Leg 2 is opened for every architect whatever its cost basis: its row
+        carries the basis of the incumbent implementer it runs
+        (``shadow_eval.consequence_implementer``), and an incumbent that cannot
+        run it opens no leg 2 (``_leg_two_incumbent``).
+        """
         if ShadowShape.ARCHITECT_CONSEQUENCE not in self._config.shapes:
             return
         if outcome.metrics is None or not consequence_leg_warranted(outcome.metrics):
             return
-        if leg_one.cell.cost_basis.imputes_dollars:
-            logger.warning(
-                'shadow cell %s: no consequence leg 2 for a %s-basis architect (%s): leg 2 spends '
-                "the incumbent's metered dollars, which that line's cost basis would tag imputed",
-                leg_one.cell.cell_id, leg_one.cell.cost_basis.value, leg_one.candidate.name,
-            )
-            return
         try:
+            incumbent = await self._leg_two_incumbent(leg_one)
+            if incumbent is None:
+                return
             await self._open_block(self._phase_spec(
                 leg_one.task,
                 ShadowShape.ARCHITECT_CONSEQUENCE,
                 parent_cell_id=leg_one.cell.cell_id,
                 plan=outcome.plan,
+                runs=incumbent,
             ), (leg_one.candidate,))
         except Exception:
             logger.exception('shadow cell %s: opening consequence leg 2 failed', leg_one.cell.cell_id)
+
+    async def _leg_two_incumbent(self, leg_one: CellRequest) -> EvalConfig | None:
+        """The incumbent implementer leg 2 runs, or ``None`` after a skip naming the architect's arm.
+
+        Each skip carries detail ``incumbent``. A name no config answers is
+        ``unknown_candidate``, with ``resolver_error`` when the resolver
+        raised, as in ``_resolve``; a name that resolves to another role is
+        ``role_not_admitted``, with ``incumbent_role``.
+        """
+        name = self._config.consequence_implementer
+
+        async def skip(reason: ShadowSkipReason, **detail: str) -> None:
+            await self._emit_skip(
+                leg_one.cell.task_id, ShadowShape.ARCHITECT_CONSEQUENCE, leg_one.candidate.name,
+                reason, incumbent=name, **detail,
+            )
+
+        try:
+            return resolve_incumbent_implementer(name, self._deps.resolve_candidate)
+        except IncumbentImplementerUnresolved as exc:
+            if exc.found is None:
+                await skip(ShadowSkipReason.UNKNOWN_CANDIDATE)
+            else:
+                await skip(ShadowSkipReason.ROLE_NOT_ADMITTED, incumbent_role=exc.found.role.value)
+        except Exception as exc:
+            logger.exception('shadow coordinator: resolving the incumbent implementer %r raised', name)
+            await skip(ShadowSkipReason.UNKNOWN_CANDIDATE, resolver_error=type(exc).__name__)
+        return None
 
     async def _advance(
         self, cell_id: str, expected: ShadowCellState, change: CellChange,

@@ -13,7 +13,7 @@ always loses to an existing ``config.prices`` entry).
 
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 
 from shared.vllm_bridge_route import bridge_off_env
@@ -525,8 +525,9 @@ def get_config_by_name(name: str) -> EvalConfig | None:
     """Look up an eval config by name (implementer, architect, named native implementer candidates, OR ν/ξ candidates).
 
     ν's ``claude_endpoint_candidates()``, ξ's ``codex_pi_candidates()``,
-    ω's ``zcode_candidates()`` and ``mimo_code_candidates()``, and
-    ``antigravity_candidates()`` bundles are searched LAST, and built only when no static config matched:
+    ω's ``zcode_candidates()`` and ``mimo_code_candidates()``,
+    ``antigravity_candidates()`` and ``vendor_architect_candidates()`` bundles
+    are searched LAST, and built only when no static config matched:
     they are built fresh per call, and building a ν bundle logs a WARNING for
     each missing credential or base URL, which a static lookup must not emit.
     This stays the single by-name resolver for every eval config family
@@ -588,10 +589,34 @@ def registered_configs() -> Iterator[EvalConfig]:
     yield from zcode_candidates()
     yield from mimo_code_candidates()
     yield from antigravity_candidates()
+    yield from vendor_architect_candidates()
 
 
 def _find_registered(name: str) -> EvalConfig | None:
     return next((cfg for cfg in registered_configs() if cfg.name == name), None)
+
+
+class IncumbentImplementerUnresolved(ValueError):
+    """``shadow_eval.consequence_implementer`` names no implementer-role ``EvalConfig``."""
+
+    def __init__(self, name: str, found: EvalConfig | None) -> None:
+        what = 'no EvalConfig' if found is None else f'a {found.role.value}-role EvalConfig'
+        super().__init__(
+            f'shadow_eval.consequence_implementer={name!r} names {what} '
+            f'(evals/configs.py::get_config_by_name); consequence leg 2 needs an implementer-role incumbent'
+        )
+        self.name = name
+        self.found = found
+
+
+def resolve_incumbent_implementer(
+    name: str, resolve: Callable[[str], EvalConfig | None] = get_config_by_name,
+) -> EvalConfig:
+    """The implementer-role ``EvalConfig`` that *resolve* finds for *name*; raises otherwise."""
+    found = resolve(name)
+    if found is None or found.role is not RoleUnderTest.IMPLEMENTER:
+        raise IncumbentImplementerUnresolved(name, found)
+    return found
 
 
 # ===== μ OFAT→matrix→confirm driver substrate (eval-revival μ / C4) =====
@@ -1008,10 +1033,7 @@ def codex_pi_candidates() -> list[EvalConfig]:
             'codex-gpt6.2-sol', 'codex', CODEX_SOL_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
             endpoint_kind=EndpointKind.VENDOR_CLOUD,
         ),
-        EvalConfig(
-            'codex-gpt6.3-astra', 'codex', CODEX_ASTRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
-            endpoint_kind=EndpointKind.VENDOR_CLOUD,
-        ),
+        _codex_astra_config(),
         # effort 'max' matches the claude-sonnet-max incumbent exactly (and is
         # a valid _pi_thinking level) — model+effort held constant, backend
         # varied, so any quality/cost delta attributes to harness effect.
@@ -1021,9 +1043,21 @@ def codex_pi_candidates() -> list[EvalConfig]:
     ]
 
 
+def _codex_astra_config() -> EvalConfig:
+    return EvalConfig(
+        'codex-gpt6.3-astra', 'codex', CODEX_ASTRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
+        endpoint_kind=EndpointKind.VENDOR_CLOUD,
+    )
+
+
+def _glm_zcode_config(endpoint: EvalConfig | None = None) -> EvalConfig:
+    """GLM-5.4 on ZCode, built from *endpoint*, its endpoint control, when the caller already holds it."""
+    return replace(endpoint or _glm_endpoint_config(), name='glm-5.4-zcode', backend='zcode')
+
+
 def zcode_candidates() -> list[EvalConfig]:
     """GLM-5.4 on ZCode, its official harness; glm-5.4-endpoint is its mandatory paired control."""
-    return [replace(_glm_endpoint_config(), name='glm-5.4-zcode', backend='zcode')]
+    return [_glm_zcode_config()]
 
 
 def mimo_code_candidates() -> list[EvalConfig]:
@@ -1042,14 +1076,25 @@ def antigravity_candidates() -> list[EvalConfig]:
     The sign-in, not an env credential, is what the open policy checks
     (shadow_open_policy.py::candidate_has_credentials).
     """
-    return [
-        EvalConfig(
-            'gemini-4-neon-high-antigravity', 'gemini', GEMINI_NEON_MODEL, 'high',
-            role=RoleUnderTest.IMPLEMENTER, endpoint_kind=EndpointKind.VENDOR_CLOUD,
-        ),
-    ]
+    return [_gemini_neon_config()]
+
+
+def _gemini_neon_config() -> EvalConfig:
+    return EvalConfig(
+        'gemini-4-neon-high-antigravity', 'gemini', GEMINI_NEON_MODEL, 'high',
+        role=RoleUnderTest.IMPLEMENTER, endpoint_kind=EndpointKind.VENDOR_CLOUD,
+    )
 
 
 def antigravity_plan_models() -> frozenset[str]:
     """The models an Antigravity-plan sign-in buys: they bill the plan's quota, never credits."""
     return frozenset(c.model for c in antigravity_candidates())
+
+
+def vendor_architect_candidates() -> list[EvalConfig]:
+    """The non-Claude architect arms Leo ruled in at gate 5393, each its implementer sibling at role architect and never in ofat_candidates."""
+    glm = _glm_endpoint_config()
+    return [
+        replace(sibling, name=f'architect-{sibling.name}', role=RoleUnderTest.ARCHITECT)
+        for sibling in (_codex_astra_config(), glm, _glm_zcode_config(glm), _gemini_neon_config())
+    ]

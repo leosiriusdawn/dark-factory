@@ -29,7 +29,11 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.evals import runner
 from orchestrator.evals.architect_eval import open_eval_artifacts
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import (
+    EvalConfig,
+    IncumbentImplementerUnresolved,
+    get_config_by_name,
+)
 from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import Scored
@@ -40,7 +44,6 @@ from orchestrator.evals.shadow_architect_runner import (
     ArchitectShadowRunner,
 )
 from orchestrator.evals.shadow_cell import ShapeNotWired
-from orchestrator.evals.shadow_runner import IncumbentImplementerUnresolved
 from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_run_contract import CellRequest, RunEnd
@@ -288,6 +291,24 @@ async def test_a_never_asked_architect_is_not_scored_as_the_candidate(rig: _Rig)
 
     with pytest.raises(ArchitectNotMeasured, match='model_not_found'):
         await shadow.run(request, worktree)
+
+
+@pytest.mark.asyncio
+async def test_a_vendor_architect_that_runs_out_its_wall_clock_is_measured_not_refused(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero turns and zero cost is what shared/cli_result.py::is_zero_output_timeout reads as a wedge."""
+    monkeypatch.setenv('ZAI_API_KEY', 'zai-test-key')
+    zcode = get_config_by_name('architect-glm-5.4-zcode')
+    assert zcode is not None and zcode.backend == 'zcode'
+    timed_out = AgentResult(success=False, output='', timed_out=True, turns=0, cost_usd=0.0)
+    shadow = rig.runner(_Architect(answer=timed_out))
+    request = rig.request(candidate=zcode, cost_basis=CostBasis.SUBSCRIPTION)
+    worktree = await shadow.prepare(request)
+
+    outcome = await shadow.run(request, worktree)
+
+    assert outcome.end is RunEnd.COMPLETED
 
 
 @pytest.mark.asyncio

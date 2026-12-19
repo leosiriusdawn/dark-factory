@@ -86,6 +86,7 @@ class ShadowSkipReason(StrEnum):
     PAUSED = 'paused'
     UNKNOWN_CANDIDATE = 'unknown_candidate'
     NO_BASE_SHA = 'no_base_sha'
+    ROLE_NOT_ADMITTED = 'role_not_admitted'
 
 
 _MERGE_FINALIZED_ROWS = f"event_type = '{EventType.merge_finalized.value}'"

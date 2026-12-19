@@ -22,6 +22,7 @@ from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.metrics import CANDIDATE_ROLES, RoleUnderTest
 from orchestrator.event_store import ShadowSkipReason
 from orchestrator.shadow_open_policy import (
+    ARM_SKIP_REASONS,
     ArmInputs,
     BlockInputs,
     HostVerdict,
@@ -239,6 +240,10 @@ class TestArmGatePrecedence:
         decision = decide_arm(_arm_inputs(has_credentials=False, credits_exhausted_recently=True))
 
         assert decision is _R.NO_CREDENTIALS
+
+    def test_a_role_the_shape_does_not_admit_is_no_arm_gate_reason(self):
+        """A mis-roled name is no arm of the block, so the report never counts it as a missed block."""
+        assert ShadowSkipReason.ROLE_NOT_ADMITTED not in ARM_SKIP_REASONS
 
 
 def _consequence_inputs(**overrides) -> BlockInputs:
