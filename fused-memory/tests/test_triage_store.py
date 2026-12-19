@@ -23,14 +23,29 @@ from fused_memory.services.triage_evidence import (
     EpochChange,
     EpochState,
     FrozenReport,
+    GapReason,
+    OfferOutcome,
+    OfferResult,
     Phase,
+    Receipt,
+    ReceiptState,
+    SettleOutcome,
+    SettleResult,
     TransitionCause,
     TransitionRefusal,
     TransitionRequest,
     TriageLimits,
+    TrialKey,
+    TrialOffer,
+    TrialPair,
+    TrialRecord,
+    TrialState,
     WatermarkSource,
+    WorkPriority,
+    WorkState,
 )
 from fused_memory.services.triage_store import (
+    MAX_PAGE,
     REQUIRED_TABLES,
     SCHEMA_VERSION,
     STORE_FILENAME,
@@ -527,3 +542,316 @@ class TestEpochAuthority:
             assert await store.report('interrupted') == report
         finally:
             await store.close()
+
+
+NOTE_PARENT = 'parent-note-7f3a: deploy through the blue cluster, never green'
+NOTE_CHILD = 'child-note-91c4: the green cluster is retired as of the 12th'
+
+
+def _pair(parent_id: str = 'mem-parent-1', tag: str = '') -> TrialPair:
+    parent, child = NOTE_PARENT + tag, NOTE_CHILD + tag
+    return TrialPair(
+        parent_id=parent_id,
+        parent_sha256=hashlib.sha256(parent.encode()).hexdigest(),
+        child_sha256=hashlib.sha256(child.encode()).hexdigest(),
+        parent_text=parent,
+        child_text=child,
+    )
+
+
+async def _shadow(store: TriageStore) -> EpochState:
+    return await _advanced(store, await _armed(store), Phase.SHADOW)
+
+
+def _offer(
+    epoch: EpochState,
+    write_key: str,
+    at: datetime,
+    *,
+    op: str | None = None,
+    priority: WorkPriority = WorkPriority.BACKGROUND,
+    pair: TrialPair | None = None,
+    epoch_id: str | None = None,
+) -> TrialOffer:
+    return TrialOffer(
+        epoch_id=epoch.epoch_id if epoch_id is None else epoch_id,
+        phase_version=epoch.version,
+        write_key=write_key,
+        write_op_id=f'op-{write_key}' if op is None else op,
+        project_id='dark_factory',
+        priority=priority,
+        at=at,
+        pair=pair,
+    )
+
+
+def _receipt(
+    op: str, at: datetime, *, state: ReceiptState = ReceiptState.DURABLE, ids: tuple[str, ...] = ('m-1',),
+) -> Receipt:
+    return Receipt(write_op_id=op, state=state, stored_ids=ids, at=at)
+
+
+async def _enrolled(store: TriageStore, offer: TrialOffer) -> TrialRecord:
+    result = await store.offer(offer)
+    assert result.outcome is OfferOutcome.ENROLLED, result.outcome
+    assert result.trial is not None
+    return result.trial
+
+
+def _minutes(n: float) -> datetime:
+    return _at(2) + timedelta(minutes=n)
+
+
+class TestTrialJoins:
+    @pytest.mark.asyncio
+    async def test_an_offer_enrolls_a_trial(self, store: TriageStore):
+        epoch = await _shadow(store)
+
+        result = await store.offer(_offer(epoch, 'wk-a', _minutes(0)))
+
+        assert result.outcome is OfferOutcome.ENROLLED
+        trial = result.trial
+        assert trial is not None
+        assert trial.key == TrialKey('wk-a', 1)
+        assert (trial.state, trial.work) == (TrialState.OFFERED, WorkState.PENDING)
+        assert trial.bucket == epoch.bucket('wk-a')
+        assert (trial.epoch_id, trial.phase_version) == (epoch.epoch_id, epoch.version)
+        assert trial.offered_at == _minutes(0)
+        assert await store.pending_count() == 1
+
+    @pytest.mark.asyncio
+    async def test_one_trial_per_replay_lifetime(self, store: TriageStore):
+        epoch = await _shadow(store)
+        first = await _enrolled(store, _offer(epoch, 'wk-a', _minutes(0)))
+
+        again = await store.offer(_offer(epoch, 'wk-a', _minutes(10), op='op-retry'))
+
+        assert again == OfferResult(OfferOutcome.SAME_LIFETIME, first)
+        assert await store.pending_count() == 1
+        later = await _enrolled(store, _offer(epoch, 'wk-a', _minutes(120), op='op-later'))
+        assert later.key == TrialKey('wk-a', 2)
+        assert await store.pending_count() == 2
+
+    @pytest.mark.asyncio
+    async def test_a_failed_write_ends_its_lifetime(self, store: TriageStore):
+        epoch = await _shadow(store)
+        await _enrolled(store, _offer(epoch, 'wk-a', _minutes(0)))
+        failed = await store.settle(_receipt('op-wk-a', _minutes(1), state=ReceiptState.FAILED, ids=()))
+        assert failed.outcome is SettleOutcome.FAILED
+
+        retry = await _enrolled(store, _offer(epoch, 'wk-a', _minutes(5), op='op-retry'))
+
+        assert retry.key == TrialKey('wk-a', 2)
+
+    @pytest.mark.asyncio
+    async def test_a_bound_write_op_cannot_join_another_key(self, store: TriageStore):
+        epoch = await _shadow(store)
+        await _enrolled(store, _offer(epoch, 'wk-a', _minutes(0)))
+
+        clash = await store.offer(_offer(epoch, 'wk-b', _minutes(1), op='op-wk-a'))
+
+        assert clash == OfferResult(OfferOutcome.WRITE_OP_CONFLICT, None)
+        assert await store.pending_count() == 1
+        assert [t.key for t in await store.unsettled(10)] == [TrialKey('wk-a', 1)]
+
+    @pytest.mark.asyncio
+    async def test_no_live_epoch_enrolls_nothing(self, store: TriageStore):
+        before = await store.offer(TrialOffer(
+            epoch_id='no-epoch-yet', phase_version=1, write_key='wk-a', write_op_id='op-a',
+            project_id='dark_factory', priority=WorkPriority.LIVE, at=_minutes(0),
+        ))
+        epoch = await _shadow(store)
+        elsewhere = await store.offer(_offer(epoch, 'wk-b', _minutes(1), epoch_id='other-epoch'))
+        stopped = await store.stop(epoch.epoch_id, cause=TransitionCause.POLICY_STOP, at=_minutes(2))
+        assert stopped.applied
+        after = await store.offer(_offer(epoch, 'wk-c', _minutes(3)))
+
+        for result in (before, elsewhere, after):
+            assert result == OfferResult(OfferOutcome.NO_LIVE_EPOCH, None)
+        assert await store.pending_count() == 0
+        assert await store.unsettled(10) == ()
+        assert all(count == 0 for count in (await store.gap_counts(epoch.epoch_id)).values())
+
+    @pytest.mark.asyncio
+    async def test_a_durable_single_id_settles(self, store: TriageStore):
+        epoch = await _shadow(store)
+        await _enrolled(store, _offer(epoch, 'wk-bare', _minutes(0)))
+        await _enrolled(store, _offer(epoch, 'wk-paired', _minutes(1), pair=_pair()))
+
+        bare = await store.settle(_receipt('op-wk-bare', _minutes(2), ids=('m-bare',)))
+        paired = await store.settle(_receipt('op-wk-paired', _minutes(3), ids=('m-child',)))
+
+        assert bare.outcome is SettleOutcome.SETTLED
+        assert bare.trial is not None
+        assert (bare.trial.state, bare.trial.work, bare.trial.stored_id) == (
+            TrialState.SETTLED, WorkState.DONE, 'm-bare',
+        )
+        assert bare.trial.settled_at == _minutes(2)
+        assert paired.trial is not None
+        assert (paired.trial.state, paired.trial.work, paired.trial.stored_id) == (
+            TrialState.SETTLED, WorkState.PENDING, 'm-child',
+        )
+        assert (paired.trial.parent_id, paired.trial.parent_sha256) == ('mem-parent-1', _pair().parent_sha256)
+        again = await store.settle(_receipt('op-wk-paired', _minutes(4), ids=('m-other',)))
+        assert again.outcome is SettleOutcome.ALREADY_TERMINAL
+        assert again.trial == paired.trial
+
+    @pytest.mark.asyncio
+    async def test_a_pending_receipt_changes_nothing(self, store: TriageStore):
+        epoch = await _shadow(store)
+        offered = await _enrolled(store, _offer(epoch, 'wk-a', _minutes(0)))
+
+        pending = await store.settle(_receipt('op-wk-a', _minutes(1), state=ReceiptState.PENDING, ids=()))
+
+        assert pending == SettleResult(SettleOutcome.STILL_PENDING, offered)
+        assert await store.unsettled(10) == (offered,)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_write_never_counts_as_success(self, store: TriageStore):
+        epoch = await _shadow(store)
+        await _enrolled(store, _offer(epoch, 'wk-a', _minutes(0), pair=_pair()))
+
+        failed = await store.settle(_receipt('op-wk-a', _minutes(1), state=ReceiptState.FAILED, ids=()))
+
+        assert failed.outcome is SettleOutcome.FAILED
+        assert failed.trial is not None
+        assert (failed.trial.state, failed.trial.work, failed.trial.stored_id) == (
+            TrialState.FAILED, WorkState.DONE, None,
+        )
+        assert await store.pending_count() == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('ids', [(), ('m-1', 'm-2')], ids=['zero', 'two'])
+    async def test_a_durable_receipt_without_one_id_is_ambiguous(self, store: TriageStore, ids):
+        epoch = await _shadow(store)
+        await _enrolled(store, _offer(epoch, 'wk-a', _minutes(0), pair=_pair()))
+
+        result = await store.settle(_receipt('op-wk-a', _minutes(1), ids=ids))
+
+        assert result.outcome is SettleOutcome.AMBIGUOUS
+        assert result.trial is not None
+        assert (result.trial.state, result.trial.work, result.trial.stored_id) == (
+            TrialState.AMBIGUOUS, WorkState.DONE, None,
+        )
+        assert await store.pending_work(10) == ()
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_write_op_is_reported(self, store: TriageStore):
+        await _shadow(store)
+
+        result = await store.settle(_receipt('op-never-offered', _minutes(0)))
+
+        assert (result.outcome, result.trial) == (SettleOutcome.UNKNOWN_WRITE_OP, None)
+
+    @pytest.mark.asyncio
+    async def test_a_full_queue_sheds_background_for_live_then_refuses(self, store: TriageStore):
+        epoch = await _shadow(store)
+        background = [
+            await _enrolled(store, _offer(epoch, f'wk-bg-{n}', _minutes(n))) for n in range(4)
+        ]
+
+        full = await store.offer(_offer(epoch, 'wk-bg-4', _minutes(4)))
+
+        assert full == OfferResult(OfferOutcome.QUEUE_FULL, None)
+        gaps = await store.gap_counts(epoch.epoch_id)
+        assert (gaps[GapReason.QUEUE_FULL], gaps[GapReason.SHED]) == (1, 0)
+        live = await _enrolled(store, _offer(epoch, 'wk-live-0', _minutes(5), priority=WorkPriority.LIVE))
+        assert live.priority is WorkPriority.LIVE
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.SHED] == 1
+        unsettled = {t.key: t for t in await store.unsettled(10)}
+        assert unsettled[background[0].key].work is WorkState.SHED
+        assert all(unsettled[t.key].work is WorkState.PENDING for t in background[1:])
+        assert await store.pending_count() == 4
+        shed_settles = await store.settle(_receipt('op-wk-bg-0', _minutes(6)))
+        assert shed_settles.outcome is SettleOutcome.SETTLED
+        assert shed_settles.trial is not None
+        assert shed_settles.trial.work is WorkState.SHED
+
+        for n in range(1, 4):
+            await _enrolled(store, _offer(epoch, f'wk-live-{n}', _minutes(6 + n), priority=WorkPriority.LIVE))
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.SHED] == 4
+        refused = await store.offer(_offer(epoch, 'wk-live-9', _minutes(10), priority=WorkPriority.LIVE))
+        assert refused == OfferResult(OfferOutcome.QUEUE_FULL, None)
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.QUEUE_FULL] == 2
+
+        await store.finish_work(live.key)
+        await _enrolled(store, _offer(epoch, 'wk-live-10', _minutes(11), priority=WorkPriority.LIVE))
+        failed = await store.settle(_receipt('op-wk-live-1', _minutes(12), state=ReceiptState.FAILED, ids=()))
+        assert failed.outcome is SettleOutcome.FAILED
+        await _enrolled(store, _offer(epoch, 'wk-bg-11', _minutes(13)))
+        assert await store.pending_count() == 4
+
+    @pytest.mark.asyncio
+    async def test_pending_work_is_settled_paired_work_live_first(self, store: TriageStore):
+        epoch = await _shadow(store)
+        pairs = {name: _pair(f'mem-{name}', tag=f' [{name}]') for name in ('a', 'b', 'c', 'e')}
+        await _enrolled(store, _offer(epoch, 'wk-a', _minutes(1), pair=pairs['a']))
+        await _enrolled(store, _offer(epoch, 'wk-b', _minutes(2), pair=pairs['b'], priority=WorkPriority.LIVE))
+        await _enrolled(store, _offer(epoch, 'wk-c', _minutes(3), pair=pairs['c']))
+        await _enrolled(store, _offer(epoch, 'wk-d', _minutes(4)))
+        for n, name in enumerate('abcd'):
+            settled = await store.settle(_receipt(f'op-wk-{name}', _minutes(5 + n), ids=(f'm-{name}',)))
+            assert settled.outcome is SettleOutcome.SETTLED
+        await _enrolled(store, _offer(epoch, 'wk-e', _minutes(10), pair=pairs['e']))
+
+        work = await store.pending_work(10)
+
+        assert [w.trial.key.write_key for w in work] == ['wk-b', 'wk-a', 'wk-c']
+        assert [w.pair for w in work] == [pairs['b'], pairs['a'], pairs['c']]
+        assert [w.trial.key.write_key for w in await store.pending_work(1)] == ['wk-b']
+        await store.finish_work(work[0].trial.key)
+        await store.finish_work(work[0].trial.key)
+        assert [w.trial.key.write_key for w in await store.pending_work(10)] == ['wk-a', 'wk-c']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('limit', [0, -1, MAX_PAGE + 1])
+    async def test_every_list_read_is_bounded(self, store: TriageStore, limit: int):
+        with pytest.raises(ValueError):
+            await store.pending_work(limit)
+        with pytest.raises(ValueError):
+            await store.unsettled(limit)
+
+    @pytest.mark.asyncio
+    async def test_unsettled_lists_offered_trials_oldest_first(self, store: TriageStore):
+        epoch = await _shadow(store)
+        await _enrolled(store, _offer(epoch, 'wk-c', _minutes(3)))
+        await _enrolled(store, _offer(epoch, 'wk-a', _minutes(1)))
+        await _enrolled(store, _offer(epoch, 'wk-b', _minutes(2)))
+        await store.settle(_receipt('op-wk-a', _minutes(4)))
+
+        assert [t.key.write_key for t in await store.unsettled(10)] == ['wk-b', 'wk-c']
+        assert [t.key.write_key for t in await store.unsettled(1)] == ['wk-b']
+
+    @pytest.mark.asyncio
+    async def test_trial_recovery(self, store: TriageStore, tmp_path: Path):
+        epoch = await _shadow(store)
+        for n in range(4):
+            pair = _pair(f'mem-{n}', tag=f' [{n}]') if n == 1 else None
+            await _enrolled(store, _offer(epoch, f'wk-{n}', _minutes(n), pair=pair))
+        assert (await store.offer(_offer(epoch, 'wk-full', _minutes(5)))).outcome is OfferOutcome.QUEUE_FULL
+        await _enrolled(store, _offer(epoch, 'wk-live', _minutes(6), priority=WorkPriority.LIVE))
+        settled = await store.settle(_receipt('op-wk-1', _minutes(7), ids=('m-1',)))
+        assert settled.outcome is SettleOutcome.SETTLED
+
+        second = _store(tmp_path)
+        await second.open()
+        try:
+            assert await second.pending_count() == await store.pending_count() == 4
+            assert dict(await second.gap_counts(epoch.epoch_id)) == dict(await store.gap_counts(epoch.epoch_id))
+            assert (await second.gap_counts(epoch.epoch_id))[GapReason.SHED] == 1
+            assert await second.unsettled(10) == await store.unsettled(10)
+            assert await second.pending_work(10) == await store.pending_work(10)
+            assert [w.trial.key for w in await second.pending_work(10)] == [TrialKey('wk-1', 1)]
+
+            replayed = await second.offer(_offer(epoch, 'wk-1', _minutes(20), op='op-wk-1-retry'))
+            assert replayed.outcome is OfferOutcome.SAME_LIFETIME
+            assert (await second.settle(_receipt('op-wk-1', _minutes(21)))).outcome is (
+                SettleOutcome.ALREADY_TERMINAL
+            )
+            first_settle = await second.settle(_receipt('op-wk-2', _minutes(22), ids=('m-2',)))
+            assert first_settle.outcome is SettleOutcome.SETTLED
+            assert (await store.settle(_receipt('op-wk-2', _minutes(23), ids=('m-2',)))).outcome is (
+                SettleOutcome.ALREADY_TERMINAL
+            )
+        finally:
+            await second.close()
