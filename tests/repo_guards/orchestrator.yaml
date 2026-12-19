@@ -44,7 +44,10 @@ type_check_command: "uv run --project shared pyright tests/repo_guards/"
 # Task 9396 re-derived W from the same dry-run: 279.85s green, task 9158
 # attempt-2, task role, the verbatim test_command, summary
 # data/verify-logs/9158/attempt-2.tests_repo_guards.summary-20261201T030557_677088Z.json.
-# W = 279.85, recorded in
+# Task 14620 re-derived W from the same dry-run: 301.43s green, task 8599
+# attempt-1, task role, remote laptop runner, the verbatim test_command, summary
+# data/verify-logs/8599/attempt-1.remote-laptop.tests_repo_guards.summary-20261218T152202_742282Z.json.
+# W = 301.43, recorded in
 # tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS.
 # Re-measure by repeating that dry-run, and whenever guards move in or out.
 #
@@ -57,4 +60,5 @@ type_check_command: "uv run --project shared pyright tests/repo_guards/"
 # and raise this key in the same commit (rule (g)). Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 # Task 14174 raised this key with the sweep ceiling, 2340 -> 2520; the gate above owns W and the floor.
-verify_command_timeout_secs: 2800
+# Task 14620 raised it 2800 -> 2900 when W rose to 301.43: min_leg_budget_for_ceiling(301.43, 2520) = 2900.
+verify_command_timeout_secs: 2900
