@@ -12,7 +12,7 @@ import os
 import sqlite3
 import stat
 from collections.abc import AsyncIterator, Mapping
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -861,9 +861,11 @@ class TestTrialJoins:
 
 SECRET_PARENT = 'parent-note-7f3a-SECRET: rotate the staging token every Tuesday'
 SECRET_CHILD = 'child-note-91c4-SECRET: staging token rotation moved to Thursdays'
+#: Repeated in the overflow tail: short enough that any surviving fragment of the tail still holds it.
+OVERFLOW_MARK = 'overflow-tail-5e2b'
 #: Pads a parent past one 4096-byte page, so its tail lives on an overflow page.
-OVERFLOW_TAIL = 'overflow-tail-5e2b ' * 300
-SECRETS = (SECRET_PARENT, SECRET_CHILD, OVERFLOW_TAIL.strip())
+OVERFLOW_TAIL = f'{OVERFLOW_MARK} ' * 300
+SECRETS = (SECRET_PARENT, SECRET_CHILD, OVERFLOW_MARK)
 
 
 def _secret_pair(parent_id: str, *, overflow: bool = False) -> TrialPair:
@@ -910,6 +912,33 @@ async def roomy_store(tmp_path: Path) -> AsyncIterator[TriageStore]:
         yield opened
     finally:
         await opened.close()
+
+
+@asynccontextmanager
+async def _restarted(store: TriageStore) -> AsyncIterator[TriageStore]:
+    """A second store over *store*'s file, opened while *store* stays open, so no close has flushed anything."""
+    second = _store(store.db_path.parent, limits=TriageLimits(pending_capacity=50))
+    await second.open()
+    try:
+        yield second
+    finally:
+        await second.close()
+
+
+async def _filler(store: TriageStore, epoch: EpochState, n: int, at: datetime) -> str:
+    """Settle a paired trial holding no secret, its evaluation left pending; returns its write_key."""
+    write_key = f'wk-fill-{n}'
+    pair = _pair(f'mem-fill-{n}', tag=f' [{n}]')
+    await _settled(store, _offer(epoch, write_key, at, pair=pair), f'm-fill-{n}', at + timedelta(seconds=30))
+    return write_key
+
+
+async def _pending_keys(store: TriageStore) -> list[str]:
+    return [w.trial.key.write_key for w in await store.pending_work(10)]
+
+
+def _all_secrets_on_disk(store: TriageStore, needles: tuple[str, ...] = SECRETS) -> bool:
+    return all(_leaks(store, (needle,)) for needle in needles)
 
 
 class TestRetentionAndErasure:
@@ -979,19 +1008,19 @@ class TestRetentionAndErasure:
         await _settled(store, _offer(epoch, 'wk-c', _minutes(2), pair=_pair('mem-other', tag=' [c]')),
                        'm-child-c', _minutes(3))
 
-        by_parent = await store.erase_memory('mem-shared')
+        by_parent = await store.erase_memory('mem-shared', at=_minutes(4))
 
         assert by_parent == PurgeReport(
             pair_texts_deleted=2, receipts_expired=0, more_remaining=False, wal_truncated=True,
         )
         assert [w.trial.key.write_key for w in await store.pending_work(10)] == ['wk-c']
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.SOURCE_ERASED] == 2
-        by_child = await store.erase_memory('m-child-c')
+        by_child = await store.erase_memory('m-child-c', at=_minutes(5))
         assert by_child.pair_texts_deleted == 1
         assert await store.pending_work(10) == ()
         assert await store.pending_count() == 0
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.SOURCE_ERASED] == 3
-        unknown = await store.erase_memory('mem-never-seen')
+        unknown = await store.erase_memory('mem-never-seen', at=_minutes(6))
         assert (unknown.pair_texts_deleted, unknown.wal_truncated) == (0, True)
 
     @pytest.mark.asyncio
@@ -1005,7 +1034,7 @@ class TestRetentionAndErasure:
         await _settled(store, _offer(shadow, 'wk-a', _at(2), pair=_pair('mem-a')), 'm-a', _at(3))
 
         await store.purge_expired(_at(2) + timedelta(days=400), limit=100)
-        await store.erase_memory('mem-a')
+        await store.erase_memory('mem-a', at=_at(4))
         stopped = await store.stop(shadow.epoch_id, cause=TransitionCause.OPERATOR_STOP, at=_at(5))
         assert stopped.applied
 
@@ -1029,11 +1058,11 @@ class TestRetentionAndErasure:
         for n in range(3, 6):
             await _settled(store, _offer(epoch, f'wk-fill-{n}', _at(2) + timedelta(days=30, minutes=10 + n),
                                          pair=_pair(f'mem-fill-{n}', tag=f' [{n}]')), f'm-fill-{n}', _at(800))
-        assert _leaks(store, (SECRET_PARENT, OVERFLOW_TAIL.strip())), 'positive control: the text is on disk'
+        assert _leaks(store, (SECRET_PARENT, OVERFLOW_MARK)), 'positive control: the text is on disk'
         for suffix in ('-wal', '-shm'):
             assert _mode(store.db_path.with_name(store.db_path.name + suffix)) == 0o600
 
-        erased = await store.erase_memory('mem-secret-erase')
+        erased = await store.erase_memory('mem-secret-erase', at=_at(801))
 
         assert erased.wal_truncated
         assert erased.pair_texts_deleted == 1
@@ -1083,7 +1112,7 @@ class TestRetentionAndErasure:
             assert busy.value.reason is UnavailableReason.BUSY
             seen.append(busy.value)
             seen.append(await store.purge_expired(_minutes(0) + timedelta(days=40), limit=100))
-            seen.append(await store.erase_memory('mem-p1'))
+            seen.append(await store.erase_memory('mem-p1', at=_minutes(0) + timedelta(days=40)))
         finally:
             await store.close()
 
@@ -1095,3 +1124,133 @@ class TestRetentionAndErasure:
             for item in seen:
                 assert needle not in repr(item)
                 assert needle not in str(item)
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14595:36939c2474c4')
+    @pytest.mark.parametrize('erased_id', ['m-amb-1', 'm-amb-2'])
+    async def test_an_ambiguous_write_leaves_no_note_text_to_erase(self, roomy_store: TriageStore, erased_id: str):
+        store = roomy_store
+        epoch = await _shadow(store)
+        fillers = [await _filler(store, epoch, n, _minutes(n)) for n in range(2)]
+        await _enrolled(store, _offer(epoch, 'wk-amb', _minutes(2),
+                                      pair=_secret_pair('mem-amb-parent', overflow=True)))
+        fillers += [await _filler(store, epoch, n, _minutes(n + 1)) for n in range(2, 4)]
+        assert _all_secrets_on_disk(store), 'positive control: the text is on disk'
+
+        ambiguous = await store.settle(_receipt('op-wk-amb', _minutes(6), ids=('m-amb-1', 'm-amb-2')))
+        assert ambiguous.outcome is SettleOutcome.AMBIGUOUS
+        erased = await store.erase_memory(erased_id, at=_minutes(7))
+
+        assert erased.wal_truncated
+        assert _leaks(store) == []
+        assert await _pending_keys(store) == fillers
+        async with _restarted(store) as second:
+            assert await _pending_keys(second) == fillers
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14595:36939c2474c4')
+    async def test_an_erasure_before_the_receipt_is_honoured_when_it_settles(self, roomy_store: TriageStore):
+        store = roomy_store
+        epoch = await _shadow(store)
+        fillers = [await _filler(store, epoch, n, _minutes(n)) for n in range(2)]
+        await _enrolled(store, _offer(epoch, 'wk-early', _minutes(2), pair=_secret_pair('mem-early-parent')))
+        fillers.append(await _filler(store, epoch, 2, _minutes(3)))
+
+        erased = await store.erase_memory('m-early', at=_minutes(4))
+
+        assert erased.pair_texts_deleted == 0
+        assert _all_secrets_on_disk(store, (SECRET_PARENT, SECRET_CHILD)), 'positive control: the text is on disk'
+        async with _restarted(store) as second:
+            before = await second.pending_count()
+            settled = await second.settle(_receipt('op-wk-early', _minutes(5), ids=('m-early',)))
+            assert _leaks(store) == []
+            assert settled.outcome is SettleOutcome.SETTLED
+            assert settled.trial is not None
+            assert (settled.trial.stored_id, settled.trial.work) == ('m-early', WorkState.DONE)
+            assert await _pending_keys(second) == fillers
+            assert (await second.gap_counts(epoch.epoch_id))[GapReason.SOURCE_ERASED] == 1
+            assert await second.pending_count() == before - 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('ending', 'purge_after', 'receipts_expired', 'pair_texts_deleted'),
+        [
+            (ReceiptState.FAILED, timedelta(hours=1), 0, 0),
+            (ReceiptState.DURABLE, timedelta(hours=1), 0, 0),
+            (None, timedelta(hours=73), 1, 1),
+        ],
+        ids=['failed', 'durable-zero-ids', 'receipt-hold-expired'],
+    )
+    async def test_a_trial_that_can_never_be_evaluated_keeps_no_pair(
+        self,
+        roomy_store: TriageStore,
+        ending: ReceiptState | None,
+        purge_after: timedelta,
+        receipts_expired: int,
+        pair_texts_deleted: int,
+    ):
+        store = roomy_store
+        epoch = await _shadow(store)
+        fillers = [await _filler(store, epoch, n, _minutes(n)) for n in range(2)]
+        target = await _enrolled(store, _offer(epoch, 'wk-never', _minutes(2),
+                                               pair=_secret_pair('mem-never-parent', overflow=True)))
+        fillers.append(await _filler(store, epoch, 2, _minutes(3)))
+        assert _all_secrets_on_disk(store), 'positive control: the text is on disk'
+        if ending is not None:
+            ended = await store.settle(_receipt('op-wk-never', _minutes(4), state=ending, ids=()))
+            assert ended.trial is not None
+            assert ended.trial.work is WorkState.DONE
+
+        purged = await store.purge_expired(target.offered_at + purge_after, limit=100)
+
+        assert (purged.receipts_expired, purged.pair_texts_deleted) == (receipts_expired, pair_texts_deleted)
+        assert purged.wal_truncated
+        assert _leaks(store) == []
+        assert await _pending_keys(store) == fillers
+
+    @pytest.mark.asyncio
+    async def test_an_erased_parent_is_never_stored_by_a_later_offer(self, store: TriageStore):
+        epoch = await _shadow(store)
+        await store.erase_memory('mem-gone', at=_minutes(0))
+        pair = _secret_pair('mem-gone')
+
+        trial = await _enrolled(store, _offer(epoch, 'wk-gone', _minutes(1), pair=pair))
+
+        assert (trial.parent_id, trial.parent_sha256, trial.child_sha256) == (
+            'mem-gone', pair.parent_sha256, pair.child_sha256,
+        )
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.SOURCE_ERASED] == 1
+        assert _leaks(store) == []
+        settled = await store.settle(_receipt('op-wk-gone', _minutes(2), ids=('m-gone-child',)))
+        assert settled.outcome is SettleOutcome.SETTLED
+        assert settled.trial is not None
+        assert settled.trial.work is WorkState.DONE
+        assert await store.pending_work(10) == ()
+        await _enrolled(store, _offer(epoch, 'wk-kept', _minutes(3), pair=_secret_pair('mem-kept')))
+        assert _all_secrets_on_disk(store, (SECRET_PARENT, SECRET_CHILD)), (
+            'positive control: a parent that was not erased does keep its text'
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_erasure_is_remembered_until_no_trial_could_still_bind_it(self, store: TriageStore):
+        epoch = await _shadow(store)
+        start = _minutes(0)
+        await _enrolled(store, _offer(epoch, 'wk-a', start, pair=_pair('mem-a', tag=' [a]')))
+        await _enrolled(store, _offer(epoch, 'wk-b', start + timedelta(minutes=1), pair=_pair('mem-b', tag=' [b]')))
+        await store.erase_memory('m-b', at=start + timedelta(minutes=2))
+
+        first = await store.purge_expired(start + timedelta(hours=100), limit=1)
+
+        assert (first.receipts_expired, first.more_remaining) == (1, True)
+        assert [t.key.write_key for t in await store.unsettled(10)] == ['wk-b']
+        late = await store.settle(_receipt('op-wk-b', start + timedelta(hours=100), ids=('m-b',)))
+        assert late.trial is not None
+        assert late.trial.work is WorkState.DONE
+        assert await store.pending_work(10) == ()
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.SOURCE_ERASED] == 1
+
+        await store.purge_expired(start + timedelta(hours=100), limit=100)
+        reused = await _settled(store, _offer(epoch, 'wk-c', start + timedelta(hours=101),
+                                              pair=_pair('mem-c', tag=' [c]')), 'm-b', start + timedelta(hours=102))
+        assert reused.work is WorkState.PENDING
+        assert await _pending_keys(store) == ['wk-c']
