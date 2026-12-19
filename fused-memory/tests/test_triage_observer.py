@@ -365,19 +365,23 @@ class TestClose:
         self, observer: TriageObserver, reader: ParentReader, live: tuple[TriageStore, EpochState],
         journal: WriteJournal,
     ):
-        store, _ = live
+        store, epoch = live
         reader.answers = {'mem-parent': HANG}
         blocked = _observer(store, journal, reader, read_deadline_s=600.0)
-        blocked.offer(capture(decision=attach_decision('mem-parent')))
+        in_flight = blocked.offer(capture(decision=attach_decision('mem-parent')))
         blocked.start()
         await reader.entered.wait()
 
         await blocked.aclose()
 
         assert not blocked.status().running
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.OBSERVER_CLOSED] == 1
+        receipt = Receipt(in_flight, ReceiptState.DURABLE, ('mem-1',), datetime.now(UTC))
+        assert (await store.settle(receipt)).outcome is SettleOutcome.UNENROLLED
         op = blocked.offer(capture('wk-after'))
         assert isinstance(op, str)
         assert blocked.status().dropped == 1
+        assert blocked.status().drops_pending_record == 1
         assert await store.unsettled(10) == ()
         await blocked.aclose()
 
@@ -802,3 +806,97 @@ class TestRedirects:
         await settling.drained()
 
         assert (await store.tallies(epoch.epoch_id))[Tally.REDIRECT] == 1
+
+
+class TestUnenrolledOffers:
+    """Every offer that never became a trial is recorded by its id, once, under its own reason."""
+
+    @pytest.mark.asyncio
+    async def test_the_audit_flushes_dropped_ids_first(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+        clock: SettableClock,
+    ):
+        store, epoch = live
+        observer = _observer(
+            store, journal, reader, handoff_capacity=1, clock=clock, settle_grace=GRACE,
+        )
+        try:
+            observer.offer(capture('wk-a'))
+            dropped = observer.offer(capture('wk-b'))
+            await journal_write_op(journal, dropped)
+            await journal_intent(
+                journal, dropped, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-b',),
+            )
+            clock.advance(GRACE * 2)
+
+            summary = await observer.audit_journal(50)
+
+            gaps = await store.gap_counts(epoch.epoch_id)
+            assert gaps[GapReason.HANDOFF_FULL] == 1
+            assert gaps[GapReason.MISSING_OFFER] == 0
+            assert summary.settled[SettleOutcome.UNENROLLED] == 1
+            assert summary.missing_offers == 0
+        finally:
+            await observer.aclose()
+
+    @pytest.mark.asyncio
+    async def test_close_records_what_the_observer_still_holds(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+    ):
+        store, epoch = live
+        observer = _observer(store, journal, reader, handoff_capacity=2)
+        ops = [observer.offer(capture(f'wk-{name}')) for name in ('x', 'y', 'z')]
+
+        await observer.aclose()
+
+        gaps = await store.gap_counts(epoch.epoch_id)
+        assert gaps[GapReason.OBSERVER_CLOSED] == 2
+        assert gaps[GapReason.HANDOFF_FULL] == 1
+        for op in ops:
+            receipt = Receipt(op, ReceiptState.DURABLE, ('mem-1',), datetime.now(UTC))
+            assert (await store.settle(receipt)).outcome is SettleOutcome.UNENROLLED, op
+        assert await store.unsettled(10) == ()
+        assert observer.status().drops_pending_record == 0
+
+    @pytest.mark.asyncio
+    async def test_a_close_that_cannot_reach_the_store_keeps_the_ids(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+    ):
+        store, _ = live
+        observer = _observer(store, journal, reader, handoff_capacity=1)
+        observer.offer(capture('wk-queued'))
+        observer.offer(capture('wk-dropped'))
+        faults = observer.status().store_faults
+        await store.close()
+
+        await observer.aclose()
+
+        status = observer.status()
+        assert status.store_faults == faults + 1
+        assert status.drops_pending_record == 2
+
+    @pytest.mark.asyncio
+    async def test_a_fresh_write_of_a_taken_lifetime_is_counted_lifetime_taken(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+        clock: SettableClock,
+    ):
+        store, epoch = live
+        (first,) = await _enrolled(settling, capture('wk-same'))
+        await journal_write_op(journal, first)
+        await journal_intent(journal, first, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-1st',))
+        assert (await settling.settle_offered(10))[SettleOutcome.SETTLED] == 1
+
+        (second,) = await _enrolled(settling, capture('wk-same'))
+        assert settling.status().offers[OfferOutcome.SAME_LIFETIME] == 1
+        await journal_write_op(journal, second)
+        await journal_intent(journal, second, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-2nd',))
+        clock.advance(GRACE * 2)
+
+        await settling.audit_journal(50)
+
+        gaps = await store.gap_counts(epoch.epoch_id)
+        assert gaps[GapReason.LIFETIME_TAKEN] == 1
+        assert gaps[GapReason.MISSING_OFFER] == 0
+        record = await _record(store, first)
+        assert record.state is TrialState.SETTLED
+        assert record.stored_id == 'mem-1st'
