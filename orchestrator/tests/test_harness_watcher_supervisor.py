@@ -55,6 +55,7 @@ from orchestrator.harness import (
     _WATCHER_MAX_BACKOFF_SECS,
     _WATCHER_TIMEOUT_GRACE_SECS,
     Harness,
+    WatcherOutageCause,
     WatcherRecoveryEvidence,
 )
 from orchestrator.pause_policy import PAUSE_POLICY, PauseClass
@@ -2667,7 +2668,7 @@ class TestFileWatcherOutageL2:
         _submit_sample_l1(queue, 'task-a')
         _submit_sample_l1(queue, 'task-b')
 
-        h._file_watcher_outage_l2('watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
 
         pending = queue.get_pending()
         l2s = [e for e in pending if e.level == 2]
@@ -2704,9 +2705,9 @@ class TestFileWatcherOutageL2:
         """
         h, queue = _make_harness_with_queue(tmp_path)
 
-        h._file_watcher_outage_l2('watcher_crashloop')
-        h._file_watcher_outage_l2('watcher_crashloop')          # same reason — dedup
-        h._file_watcher_outage_l2('watcher_misconfigured')      # different reason — still dedup
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')          # same reason — dedup
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_misconfigured')      # different reason — still dedup
 
         l2s = [e for e in queue.get_pending() if e.level == 2]
         assert len(l2s) == 1, (
@@ -2726,13 +2727,13 @@ class TestFileWatcherOutageL2:
         h._escalation_queue = None  # bare-Harness
 
         # Must not raise
-        h._file_watcher_outage_l2('watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
 
     def test_filing_emits_escalation_created_for_the_l2(self, tmp_path: Path) -> None:
         h, queue = _make_harness_with_queue(tmp_path)
         h.event_store = MagicMock(spec=EventStore)
 
-        h._file_watcher_outage_l2('watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
 
         (l2,) = [e for e in queue.get_pending() if e.level == 2]
         h.event_store.emit.assert_called_once()
@@ -2751,7 +2752,7 @@ class TestFileWatcherOutageL2:
         h, queue = _make_harness_with_queue(tmp_path)
 
         with patch.object(queue, 'get_pending', side_effect=RuntimeError('boom')):
-            h._file_watcher_outage_l2('watcher_crashloop')
+            h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
 
         assert queue.get_pending() == []
 
@@ -2768,7 +2769,7 @@ class TestResolveWatcherOutageL2:
         h, queue = _make_harness_with_queue(tmp_path)
 
         # File the outage L2
-        h._file_watcher_outage_l2('watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
         l2s_before = [e for e in queue.get_pending() if e.level == 2]
         assert len(l2s_before) == 1, 'precondition: one pending L2'
         l2_id = l2s_before[0].id
@@ -2851,6 +2852,8 @@ class TestCheckWatcherGuardFilesL2Outage:
             f'L2 summary must carry the trip facts; got {l2s[0].summary!r}'
         )
         assert l2s[0].root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE
+        assert WatcherOutageCause.GUARD_TRIP.value in l2s[0].detail, l2s[0].detail
+        assert WatcherOutageCause.COST_CEILING.value not in l2s[0].detail, l2s[0].detail
 
     def test_trip_files_outage_l2_misconfigured(self, tmp_path: Path) -> None:
         """Misconfigured trip: L2 outage escalation is filed with reason='watcher_misconfigured'."""
@@ -2948,6 +2951,7 @@ class TestStartWatcherSupervisorDisabledFilesL2:
             f'L2 summary must mention watcher_supervisor_enabled=false; got {l2s[0].summary!r}'
         )
         assert l2s[0].root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE
+        assert WatcherOutageCause.DISABLED.value in l2s[0].detail, l2s[0].detail
 
 
 # ---------------------------------------------------------------------------
@@ -3018,7 +3022,7 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
         _submit_sample_l1(queue)
 
         # Pre-file the outage L2
-        h._file_watcher_outage_l2('watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
         pending_before = [
             e for e in queue.get_pending()
             if e.level == 2 and e.root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE
@@ -3060,7 +3064,7 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
         _submit_sample_l1(queue)
 
         # Pre-file the outage L2
-        h._file_watcher_outage_l2('watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
         pending_before = [
             e for e in queue.get_pending()
             if e.level == 2 and e.root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE
@@ -4187,7 +4191,7 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
         # Pre-file the outage L2; leave the L1 queue EMPTY (no _submit_sample_l1
         # call) so _watcher_has_actionable_l1() returns False and the loop
         # takes the empty-queue skip path.
-        h._file_watcher_outage_l2('watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
         pending_before = [
             e for e in queue.get_pending()
             if e.level == 2 and e.root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE
@@ -4315,7 +4319,7 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
             return_value=(h.config.orch_daily_cost_ceiling_usd + 1.0, 0.0),
         )
         h.cost_store = cost_store
-        h._file_watcher_outage_l2('watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
 
         await h._enforce_orch_cost_ceiling()
 
@@ -4349,7 +4353,7 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
         min_secs = 30.0
         h.config = h.config.model_copy(update={'watcher_misconfigured_min_rotation_secs': min_secs})
         h.scheduler.pause('cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
-        h._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
+        h._file_watcher_outage_l2(WatcherOutageCause.COST_CEILING, 'cost_ceiling_watcher_exceeded')
         _submit_sample_l1(queue)
         l2_id = _pending_outage_l2_id(h, queue)
 
@@ -4377,7 +4381,7 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
         """The gate is uniform: any pause class blocks every evidence kind."""
         h, queue = _make_harness_with_queue(tmp_path)
         h.scheduler.pause('held', pause_class)
-        h._file_watcher_outage_l2('watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
         l2_id = _pending_outage_l2_id(h, queue)
 
         h._resolve_watcher_outage_l2(evidence)
@@ -4394,7 +4398,7 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
         """Once a human resumes, the next drained poll clears the held L2."""
         h, queue = _make_loop_harness_with_queue(tmp_path)
         h.scheduler.pause('cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
-        h._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
+        h._file_watcher_outage_l2(WatcherOutageCause.COST_CEILING, 'cost_ceiling_watcher_exceeded')
         l2_id = _pending_outage_l2_id(h, queue)
         h.scheduler.resume(PauseClass.COST_CEILING)
 
@@ -4446,6 +4450,10 @@ class TestWatcherCostCeilingSuspendsRotations:
         assert f'${spend:.2f}' in l2.summary, l2.summary
         assert f'${ceiling:.2f}' in l2.summary, l2.summary
         assert 'scheduler still dispatching' in l2.summary, l2.summary
+        assert WatcherOutageCause.COST_CEILING.value in l2.detail, l2.detail
+        assert WatcherOutageCause.GUARD_TRIP.value not in l2.detail, l2.detail
+        assert 'scheduler paused' not in l2.summary
+        assert 'scheduler paused' not in l2.detail
         assert h.scheduler.is_paused is False
         assert not h.scheduler.active_holds.classes()
 
