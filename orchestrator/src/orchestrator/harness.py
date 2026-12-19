@@ -675,6 +675,14 @@ class WatcherRecoveryEvidence(StrEnum):
     DRAINED_QUEUE = 'watcher recovered: supervisor loop alive and no actionable L1 queued; no rotation ran'
 
 
+# How a running supervisor loop clears the outage L2
+# (Harness._resolve_watcher_outage_l2); each cause below says when that applies.
+_WATCHER_OUTAGE_SELF_RESOLVES = (
+    'this escalation resolves itself at the next healthy rotation or drained poll '
+    'while no pause holds'
+)
+
+
 class WatcherOutageCause(StrEnum):
     """Why no watcher rotation runs; the value is what the outage alarm says stopped and how it recovers."""
 
@@ -682,20 +690,23 @@ class WatcherOutageCause(StrEnum):
         'A watcher-guard trip (watcher_crashloop / watcher_misconfigured) stopped the '
         'supervisor: no rotation launches, and the digest, which the supervisor loop '
         'writes, stops until the orchestrator restarts.  Fix the cause named in the '
-        'reason, then restart the orchestrator.'
+        'reason, then restart the orchestrator; once the supervisor runs again, '
+        f'{_WATCHER_OUTAGE_SELF_RESOLVES}.'
     )
     DISABLED = (
         'The supervisor is disabled by config (watcher_supervisor_enabled=false): no '
         'rotation launches and no digest is written.  Re-enable it and restart the '
-        'orchestrator, or dismiss this escalation if the disable is intended.'
+        f'orchestrator; once the supervisor runs again, {_WATCHER_OUTAGE_SELF_RESOLVES}.  '
+        'Nothing resolves it while the supervisor stays disabled, so dismiss it if the '
+        'disable is intended.'
     )
     COST_CEILING = (
         'The watcher cost ceiling suspended rotations: none launches while the '
         'trailing-24h escalation-watcher spend is at or above '
         'watcher_daily_cost_ceiling_usd.  Only the watcher waits: the digest is still '
         'written and task dispatch is not paused by it.  Rotations resume by themselves '
-        'once the spend falls under the ceiling; to resume sooner, raise '
-        'watcher_daily_cost_ceiling_usd and reload the config '
+        f'once the spend falls under the ceiling, and then {_WATCHER_OUTAGE_SELF_RESOLVES}; '
+        'to resume sooner, raise watcher_daily_cost_ceiling_usd and reload the config '
         '(mcp__escalation__reload_config).'
     )
 
@@ -10320,9 +10331,11 @@ class Harness:
         """File an L2 outage escalation when no watcher rotation is running.
 
         A watcher outage means no-one is triaging L1s, so it goes to the human
-        L2 stream.  One root cause keys every cause and reason, so concurrent
-        outages (e.g. a guard trip during a cost suspension) file one L2.  The
-        no-op, dedup and fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
+        L2 stream.  One root cause keys every cause and reason, so outages that
+        overlap (e.g. a cost suspension that starts while a guard-trip L2 from
+        a prior run is still open) file one L2, and its text is the first
+        cause's.  The no-op, dedup and fail-open rules are
+        :meth:`_file_deduped_born_at_l2`'s.
 
         *cause* decides what the alarm says stopped and how it recovers;
         *reason* carries the facts of this outage.  The text also states the
@@ -10362,9 +10375,7 @@ class Harness:
                 f'Reason: {reason}\n'
                 f'Dispatch: {dispatch}\n'
                 f'Pending L1 escalations: {n_l1}\n\n'
-                f'{cause.value}\n\n'
-                'This escalation resolves itself at the next healthy rotation or '
-                'drained poll while no pause holds.'
+                f'{cause.value}'
             ),
         )
 
