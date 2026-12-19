@@ -483,12 +483,16 @@ _SWEEP = _ceiling('sweep', 1200)
 _LONGER = _ceiling('longer', 1440)
 
 
+def _runs(worst: selfcheck.GreenRun | None, *, judged: int = 1, retired: int = 0) -> selfcheck.LegRuns:
+    return selfcheck.LegRuns(judged=judged, retired=retired, worst=worst)
+
+
 def _legs(
     budgets: dict[str, int],
     ceilings: dict[str, CeilingAnchor | None],
-    worst: dict[str, selfcheck.GreenRun],
+    runs: Mapping[str, selfcheck.LegRuns],
 ) -> dict[str, selfcheck.LegReport]:
-    return {report.prefix: report for report in selfcheck.judge_legs(budgets, ceilings, worst)}
+    return {report.prefix: report for report in selfcheck.judge_legs(budgets, ceilings, runs)}
 
 
 def test_a_leg_breaches_iff_its_budget_is_below_the_floor_of_its_worst_and_held_ceiling() -> None:
@@ -496,7 +500,7 @@ def test_a_leg_breaches_iff_its_budget_is_below_the_floor_of_its_worst_and_held_
     reports = _legs(
         {'shared': floor - 100, 'escalation': floor},
         {'shared': _LONGER, 'escalation': _LONGER},
-        {'shared': _green('shared', 655.5), 'escalation': _green('escalation', 655.5)},
+        {'shared': _runs(_green('shared', 655.5)), 'escalation': _runs(_green('escalation', 655.5))},
     )
 
     assert reports['shared'].status is selfcheck.LegStatus.BREACH
@@ -511,7 +515,7 @@ def test_a_leg_holding_no_anchored_ceiling_is_never_judged() -> None:
     reports = _legs(
         {'cockpit': 10, 'sampler': 10},
         {'cockpit': None},
-        {'cockpit': _green('cockpit', 5000.0), 'sampler': _green('sampler', 5000.0)},
+        {'cockpit': _runs(_green('cockpit', 5000.0)), 'sampler': _runs(_green('sampler', 5000.0))},
     )
 
     for prefix in ('cockpit', 'sampler'):
@@ -528,13 +532,13 @@ def test_a_judged_leg_with_no_green_run_is_reported_no_run_never_zero() -> None:
 
 
 def test_a_leg_is_matched_to_its_runs_through_the_sanitised_infix() -> None:
-    reports = _legs({'tests/scripts': 100}, {'tests/scripts': _SWEEP}, {'tests_scripts': _green('tests_scripts', 300.0)})
+    reports = _legs({'tests/scripts': 100}, {'tests/scripts': _SWEEP}, {'tests_scripts': _runs(_green('tests_scripts', 300.0))})
 
     assert reports['tests/scripts'].status is selfcheck.LegStatus.BREACH
 
 
 def test_a_leg_finding_cites_the_recorded_figure_without_reading_it() -> None:
-    reports = _legs({'shared': 100}, {'shared': _LONGER}, {'shared': _green('shared', 655.5)})
+    reports = _legs({'shared': 100}, {'shared': _LONGER}, {'shared': _runs(_green('shared', 655.5))})
 
     finding = reports['shared'].finding
     assert finding is not None
@@ -549,6 +553,23 @@ def test_a_leg_finding_cites_the_recorded_figure_without_reading_it() -> None:
     assert (record['evidence']['held_anchor_id'], record['evidence']['held_ceiling_secs']) == ('longer', 1440)
 
 
+def test_a_leg_report_carries_its_judged_and_retired_run_counts() -> None:
+    reports = _legs({'shared': 10_000}, {'shared': _LONGER}, {'shared': _runs(_green('shared', 655.5), judged=7, retired=3)})
+
+    report = reports['shared']
+    assert (report.judged_runs, report.retired_runs) == (7, 3)
+    assert (report.record()['judged_runs'], report.record()['retired_runs']) == (7, 3)
+
+
+def test_a_leg_whose_every_green_run_is_retired_is_reported_no_run_never_ok() -> None:
+    reports = _legs({'orchestrator': 10_000}, {'orchestrator': _SWEEP}, {'orchestrator': selfcheck.LegRuns(0, 3, None)})
+
+    report = reports['orchestrator']
+    assert report.status is selfcheck.LegStatus.NO_RUN
+    assert report.finding is None
+    assert report.retired_runs == 3
+
+
 # ---------------------------------------------------------------------------
 # Finding
 # ---------------------------------------------------------------------------
@@ -556,7 +577,7 @@ def test_a_leg_finding_cites_the_recorded_figure_without_reading_it() -> None:
 
 def _any_findings() -> list[selfcheck.Finding]:
     anchor_finding = _report(_observation(550.75)).finding
-    leg_finding = _legs({'shared': 100}, {'shared': _LONGER}, {'shared': _green('shared', 655.5)})['shared'].finding
+    leg_finding = _legs({'shared': 100}, {'shared': _LONGER}, {'shared': _runs(_green('shared', 655.5))})['shared'].finding
     assert anchor_finding is not None
     assert leg_finding is not None
     return [anchor_finding, leg_finding]
@@ -695,10 +716,21 @@ def _write_scan_timings(task_dir: Path, seconds: float, *, floor_secs: float | N
     )
 
 
-def _leg_summary(root: Path, *, infix: str, seconds: float, cmd: str, runner: str | None = None) -> None:
-    task_dir = root / 'data' / 'verify-logs' / '9000'
+def _leg_summary(
+    root: Path,
+    *,
+    infix: str,
+    seconds: float,
+    cmd: str,
+    runner: str | None = None,
+    started_at: str | None = None,
+    task_id: str = '9000',
+) -> None:
+    task_dir = root / 'data' / 'verify-logs' / task_id
     task_dir.mkdir(parents=True, exist_ok=True)
     command = {'label': 'test', 'rc': 0, 'timed_out': False, 'duration_secs': seconds, 'cmd': cmd}
+    if started_at is not None:
+        command['started_at'] = started_at
     qualifier = '' if runner is None else f'.remote-{runner}'
     (task_dir / f'attempt-1{qualifier}.{infix}.summary-20261120T145849Z.json').write_text(
         json.dumps({'commands': [command]}), encoding='utf-8'
@@ -898,6 +930,61 @@ def test_the_dry_run_report_names_the_runner_of_each_legs_worst_run(
     assert leg.record()['worst_run']['runner'] == expected_runner
     (line,) = [line for line in result.lines() if line.startswith('leg tests/scripts:')]
     assert expected_label in line
+
+
+_TESTS_SCRIPTS_RETIRED = selfcheck.RetiredLegRuns('tests/scripts', datetime(2026, 11, 20, tzinfo=UTC), 'task 1')
+
+
+def _retirement_project(tmp_path: Path, *summaries: tuple[float, str]) -> Path:
+    root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS)
+    for index, (seconds, started_at) in enumerate(summaries):
+        _leg_summary(
+            root, infix='tests_scripts', seconds=seconds, cmd='pytest tests/scripts', started_at=started_at,
+            task_id=str(9000 + index),
+        )
+    return root
+
+
+def _tests_scripts_facts(*retirements: selfcheck.RetiredLegRuns) -> selfcheck.LegFacts:
+    return selfcheck.LegFacts(
+        budgets={'tests/scripts': min_leg_budget_for_ceiling(300.0, _SWEEP.ceiling_secs)},
+        ceilings={'tests/scripts': _SWEEP},
+        retirements=retirements,
+    )
+
+
+def _leg_line_of(result: selfcheck.RunResult) -> str:
+    assert result.report is not None, result.failure
+    (line,) = [line for line in result.lines() if line.startswith('leg tests/scripts:')]
+    return line
+
+
+def test_a_leg_retirement_clears_a_breach_its_pre_cutoff_run_caused_and_files_nothing(tmp_path: Path) -> None:
+    root = _retirement_project(tmp_path, (2000.0, '2026-11-01T00:00:00+00:00'), (300.0, '2026-11-21T00:00:00+00:00'))
+    escalations = _minting(tmp_path)
+
+    unretired = _selfcheck_run(root, _Escalations(), dry_run=True, legs=_tests_scripts_facts())
+    result = _selfcheck_run(root, escalations, legs=_tests_scripts_facts(_TESTS_SCRIPTS_RETIRED))
+
+    assert _leg_line_of(unretired).endswith(': breach')
+    assert result.ok, result.failure
+    assert 'escalate_info' not in escalations.tools()
+    assert result.report is not None
+    (leg,) = result.report.legs
+    assert leg.status is selfcheck.LegStatus.OK
+    line = _leg_line_of(result)
+    assert 'W 300.00s (local) of 1 green runs, 1 retired' in line
+    assert line.endswith(': ok')
+
+
+def test_the_dry_run_line_of_a_leg_whose_every_run_is_retired_says_no_run(tmp_path: Path) -> None:
+    root = _retirement_project(tmp_path, (2000.0, '2026-11-01T00:00:00+00:00'))
+
+    result = _selfcheck_run(root, _Escalations(), dry_run=True, legs=_tests_scripts_facts(_TESTS_SCRIPTS_RETIRED))
+
+    line = _leg_line_of(result)
+    assert '0 green runs, 1 retired' in line
+    assert line.endswith(': no_run')
 
 
 def test_a_breach_whose_slot_has_history_is_skipped_and_reported(tmp_path: Path) -> None:
@@ -1109,7 +1196,7 @@ def test_every_registered_leg_and_anchor_breach_has_a_slot_the_escalation_server
         report
         for prefix in selfcheck.registered_leg_budgets(_this_checkout())
         for report in selfcheck.judge_legs(
-            {prefix: 1}, {prefix: _SWEEP}, {sanitise_prefix(prefix): _green(sanitise_prefix(prefix), 655.5)}
+            {prefix: 1}, {prefix: _SWEEP}, {sanitise_prefix(prefix): _runs(_green(sanitise_prefix(prefix), 655.5))}
         )
     ]
     anchor_reports = [
