@@ -669,14 +669,20 @@ def _git(root: Path, *args: str) -> str:
 
 
 def _project(
-    tmp_path: Path, *, scan_seconds: float, remote: bool = False, remote_floor_secs: float | None = None
+    tmp_path: Path,
+    *,
+    scan_seconds: float,
+    remote: bool = False,
+    remote_floor_secs: float | None = None,
+    leg: str = 'pkg',
+    leg_budget_secs: int = 900,
 ) -> Path:
-    """A project whose one family member ran for *scan_seconds*, in a local junit or, *remote*, a laptop's timings table."""
+    """A project whose one family member, in leg *leg*, ran for *scan_seconds*, in a local junit or, *remote*, a laptop's timings table."""
     root = tmp_path / 'project'
-    (root / 'pkg' / 'tests').mkdir(parents=True)
-    (root / 'pkg' / 'tests' / 'test_m.py').write_text(textwrap.dedent(_FAMILY_MODULE), encoding='utf-8')
-    (root / 'pkg' / 'orchestrator.yaml').write_text(
-        'test_command: "pytest pkg/tests"\nverify_command_timeout_secs: 900\n', encoding='utf-8'
+    (root / leg / 'tests').mkdir(parents=True)
+    (root / leg / 'tests' / 'test_m.py').write_text(textwrap.dedent(_FAMILY_MODULE), encoding='utf-8')
+    (root / leg / 'orchestrator.yaml').write_text(
+        f'test_command: "pytest {leg}/tests"\nverify_command_timeout_secs: {leg_budget_secs}\n', encoding='utf-8'
     )
     (root / 'dark-factory-orchestrator.yaml').write_text(f'project_root: {root}\n', encoding='utf-8')
     _git(root, 'init', '-q')
@@ -1151,6 +1157,40 @@ def test_main_dry_run_prints_the_structured_report(
     assert not _config(root).stamp_path.exists()
 
 
+def test_the_cli_judges_a_leg_without_the_runs_its_registered_retirement_covers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    retirement = selfcheck.registered_leg_retirements()[0]
+    root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS, leg=retirement.leg, leg_budget_secs=7200)
+    infix = sanitise_prefix(retirement.leg)
+    _leg_summary(
+        root, infix=infix, seconds=9000.0, cmd='pytest', started_at=(retirement.before - timedelta(days=1)).isoformat(),
+        task_id='9000',
+    )
+    _leg_summary(
+        root, infix=infix, seconds=300.0, cmd='pytest', started_at=(retirement.before + timedelta(days=1)).isoformat(),
+        task_id='9001',
+    )
+    _restore_orch_config_path_after_the_test(monkeypatch, root)
+
+    code = selfcheck.main(['--project-root', str(root), '--dry-run', '--json'])
+
+    assert code == 0
+    printed = json.loads(capsys.readouterr().out)
+    (leg,) = [leg for leg in printed['report']['legs'] if leg['prefix'] == retirement.leg]
+    assert (leg['status'], leg['judged_runs'], leg['retired_runs']) == ('ok', 1, 1)
+    assert leg['worst_run']['seconds'] == 300.0
+
+
+def test_registered_leg_retirements_retire_each_leg_at_most_once() -> None:
+    retirements = selfcheck.registered_leg_retirements()
+
+    assert isinstance(retirements, tuple)
+    assert all(isinstance(r, selfcheck.RetiredLegRuns) for r in retirements)
+    legs = [r.leg for r in retirements]
+    assert len(legs) == len(set(legs))
+
+
 def _this_checkout() -> Path:
     return Path(_git(Path(__file__).resolve().parent, 'rev-parse', '--show-toplevel'))
 
@@ -1178,6 +1218,16 @@ def test_every_registered_retirement_names_a_registered_verify_leg(monkeypatch: 
     legs = set(selfcheck.registered_leg_budgets(repo_root))
 
     assert {r.leg for r in registered_retirements()} - legs == set()
+
+
+@pytest.mark.host
+def test_every_registered_leg_retirement_names_a_registered_verify_leg(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = _this_checkout()
+    _restore_orch_config_path_after_the_test(monkeypatch, repo_root)
+
+    legs = set(selfcheck.registered_leg_budgets(repo_root))
+
+    assert {r.leg for r in selfcheck.registered_leg_retirements()} - legs == set()
 
 
 def _admitted_site(population: Population) -> TimeoutSite | None:
