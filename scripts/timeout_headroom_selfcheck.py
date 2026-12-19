@@ -38,7 +38,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -189,7 +189,8 @@ class RetiredLegRuns:
     """The green runs of one verify leg started before ``before``, which measured the leg before its definition changed.
 
     ``leg`` is the verify leg prefix (``orchestrator``, ``tests/scripts``);
-    ``replaced_by`` a citation of the change, for display only.
+    ``replaced_by`` a citation of the change, for display only: a leg report
+    carries it, and the cut, for each retirement that covered one of its runs.
     """
 
     leg: str
@@ -207,6 +208,10 @@ class RetiredLegRuns:
         A run of unknown age is never retired.
         """
         return infix == sanitise_prefix(self.leg) and started_at is not None and started_at < self.before
+
+    def record(self) -> dict[str, Any]:
+        """The retirement as JSON-ready data."""
+        return {'leg': self.leg, 'before': self.before.isoformat(), 'replaced_by': self.replaced_by}
 
 
 @dataclass(frozen=True)
@@ -373,7 +378,8 @@ class AnchorReport:
 class LegReport:
     """One registered leg's night, and how many green runs it was judged on and how many a leg retirement covers.
 
-    A leg whose every green run is retired has no worst run, so it is NO_RUN, never OK.
+    ``retired_by`` names each retirement that covered at least one run. A leg
+    whose every green run is retired has no worst run, so it is NO_RUN, never OK.
     """
 
     prefix: str
@@ -382,6 +388,7 @@ class LegReport:
     worst_run: GreenRun | None
     judged_runs: int
     retired_runs: int
+    retired_by: tuple[RetiredLegRuns, ...]
     required_budget_secs: int | None
     status: LegStatus
     finding: Finding | None
@@ -397,6 +404,7 @@ class LegReport:
             'worst_run': None if self.worst_run is None else asdict(self.worst_run),
             'judged_runs': self.judged_runs,
             'retired_runs': self.retired_runs,
+            'retired_by': [retirement.record() for retirement in self.retired_by],
             'required_budget_secs': self.required_budget_secs,
             'status': self.status.value,
             'slot': None if self.finding is None else self.finding.slot(),
@@ -494,11 +502,15 @@ def _is_green_test(command: object) -> bool:
 
 @dataclass(frozen=True)
 class LegRuns:
-    """One leg's green ``test`` commands in the summary corpus: how many were judged, how many a leg retirement covers, and the longest judged one."""
+    """One leg's green ``test`` commands in the summary corpus: how many were judged, how many a leg retirement covers, and the longest judged one.
+
+    ``retired_by`` holds each retirement that covered at least one of them.
+    """
 
     judged: int
     retired: int
     worst: GreenRun | None
+    retired_by: tuple[RetiredLegRuns, ...] = ()
 
 
 @dataclass
@@ -506,6 +518,7 @@ class _LegTally:
     judged: int = 0
     retired: int = 0
     worst: GreenRun | None = None
+    retired_by: list[RetiredLegRuns] = field(default_factory=list)
 
 
 def green_leg_runs(
@@ -526,14 +539,17 @@ def green_leg_runs(
             continue
         for command in filter(_is_green_test, commands):
             tally = tallies.setdefault(infix, _LegTally())
-            if any(r.covers(infix, _started_at(command)) for r in retired_by):
+            covering = next((r for r in retired_by if r.covers(infix, _started_at(command))), None)
+            if covering is not None:
                 tally.retired += 1
+                if covering not in tally.retired_by:
+                    tally.retired_by.append(covering)
                 continue
             tally.judged += 1
             run = _green_run(infix, record, command)
             if tally.worst is None or run.seconds > tally.worst.seconds:
                 tally.worst = run
-    return {infix: LegRuns(t.judged, t.retired, t.worst) for infix, t in tallies.items()}
+    return {infix: LegRuns(t.judged, t.retired, t.worst, tuple(t.retired_by)) for infix, t in tallies.items()}
 
 
 def _started_at(command: Mapping[str, Any]) -> datetime | None:
@@ -574,7 +590,9 @@ def _judge_leg(prefix: str, budget: int, held: CeilingAnchor | None, runs: LegRu
     worst_run = runs.worst
 
     def report(required: int | None, status: LegStatus, finding: Finding | None) -> LegReport:
-        return LegReport(prefix, budget, held, worst_run, runs.judged, runs.retired, required, status, finding)
+        return LegReport(
+            prefix, budget, held, worst_run, runs.judged, runs.retired, runs.retired_by, required, status, finding
+        )
 
     if held is None:
         return report(None, LegStatus.NO_ANCHORED_CEILING, None)
@@ -787,10 +805,13 @@ def _anchor_line(report: AnchorReport) -> str:
 
 def _leg_line(report: LegReport) -> str:
     run = report.worst_run
-    counts = f'{report.judged_runs} green runs, {report.retired_runs} retired'
+    retired = f'{report.retired_runs} retired' + ''.join(
+        f' before {retirement.before.isoformat()} ({retirement.replaced_by})' for retirement in report.retired_by
+    )
     worst = (
-        f'no green run ({counts})' if run is None
-        else f'W {run.seconds:.2f}s ({_LOCAL_RUNNER_LABEL if run.runner is None else run.runner}) of {counts}'
+        f'no green run ({report.judged_runs} judged, {retired})' if run is None
+        else f'W {run.seconds:.2f}s ({_LOCAL_RUNNER_LABEL if run.runner is None else run.runner}) '
+        f'of {report.judged_runs} judged green runs, {retired}'
     )
     held = report.held_ceiling
     holds = 'no anchored ceiling' if held is None else f'holds {held.anchor_id} {held.ceiling_secs:g}s'
@@ -1029,7 +1050,11 @@ _TASK_13883_MERGED = datetime(2026, 12, 14, 23, 11, 58, tzinfo=UTC)
 
 def registered_leg_retirements() -> tuple[RetiredLegRuns, ...]:
     """Every registered leg-run retirement, one per leg: a later redefinition of a leg moves its ``before``."""
-    return (RetiredLegRuns('orchestrator', _TASK_13883_MERGED, 'task 13848: trim programme 13878-13883'),)
+    return (
+        RetiredLegRuns(
+            'orchestrator', _TASK_13883_MERGED, 'tasks 13878-13883 (orchestrator-suite trim programme), registered by 13848'
+        ),
+    )
 
 
 def read_leg_facts(project_root: Path) -> LegFacts:

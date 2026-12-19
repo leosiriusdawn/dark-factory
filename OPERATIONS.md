@@ -8064,10 +8064,10 @@ claim the timer is armed; `scripts/user_timers.py check` answers that.
   runs started before the leg's definition changed. The cut is on each
   command's own `started_at`, and a run with no readable start is always
   judged. Each leg line shows how many green runs were judged and how many
-  retired. A retirement is registered only once enough post-change green runs
-  exist. The one row today retires the orchestrator leg's runs started before
-  the landing of task 13883, the last orchestrator-suite trim task
-  (2026-12-14T23:11:58Z), ruled under esc-13848-3, -6 and -8. A leg with no
+  retired, and the cut and citation of the retirement that retired them. A
+  retirement is registered only once enough post-change green runs exist. The
+  orchestrator row cuts at the landing of the last orchestrator-suite trim
+  task, ruled under esc-13848-3, -6 and -8. A leg with no
   green run is reported `no_run`, and so is a leg whose every green run is
   retired, never `ok`: a retirement cannot clear a leg on no evidence. A leg
   holding no anchored ceiling is reported `no_anchored_ceiling`. Neither

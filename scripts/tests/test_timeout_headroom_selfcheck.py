@@ -418,6 +418,7 @@ def test_a_green_run_a_leg_retirement_covers_is_counted_retired_and_never_the_wo
     assert runs.worst is not None
     assert runs.worst.seconds == 4203.15
     assert (runs.judged, runs.retired) == (2, 1)
+    assert runs.retired_by == (_ORCHESTRATOR_RETIRED,)
 
 
 def test_a_green_run_with_no_readable_start_is_judged_not_retired() -> None:
@@ -429,6 +430,7 @@ def test_a_green_run_with_no_readable_start_is_judged_not_retired() -> None:
     assert runs.worst is not None
     assert runs.worst.seconds == 6535.26
     assert (runs.judged, runs.retired) == (2, 0)
+    assert runs.retired_by == ()
 
 
 def test_a_leg_whose_every_green_run_is_retired_has_no_worst_and_counts_them() -> None:
@@ -570,6 +572,16 @@ def test_a_leg_whose_every_green_run_is_retired_is_reported_no_run_never_ok() ->
     assert report.retired_runs == 3
 
 
+def test_a_leg_report_records_the_cut_and_citation_of_each_retirement_that_covered_its_runs() -> None:
+    runs = selfcheck.LegRuns(1, 3, _green('orchestrator', 300.0), (_ORCHESTRATOR_RETIRED,))
+
+    report = _legs({'orchestrator': 10_000}, {'orchestrator': _SWEEP}, {'orchestrator': runs})['orchestrator']
+
+    assert report.record()['retired_by'] == [
+        {'leg': 'orchestrator', 'before': _CUTOFF.isoformat(), 'replaced_by': 'task 1'}
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Finding
 # ---------------------------------------------------------------------------
@@ -691,33 +703,35 @@ def _project(
     tip = _git(root, 'rev-parse', 'HEAD')
     task_dir = root / 'data' / 'verify-logs' / '7011'
     task_dir.mkdir(parents=True)
+    infix = sanitise_prefix(leg)
     if remote:
-        _write_scan_timings(task_dir, scan_seconds, floor_secs=remote_floor_secs)
+        _write_scan_timings(task_dir, scan_seconds, infix=infix, floor_secs=remote_floor_secs)
     else:
-        _write_scan_junit(task_dir, scan_seconds)
+        _write_scan_junit(task_dir, scan_seconds, infix=infix)
     (task_dir / 'attempt-1.dispatch-20261120T150000Z.json').write_text(
         json.dumps({'base_sha': tip, 'tip_sha': tip}), encoding='utf-8'
     )
     return root
 
 
-def _write_scan_junit(task_dir: Path, seconds: float) -> None:
+def _write_scan_junit(task_dir: Path, seconds: float, *, infix: str = 'pkg') -> None:
     xml = (
         '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest">'
         f'<testcase classname="tests.test_m" name="test_scan" time="{seconds}" />'
         '</testsuite></testsuites>'
     )
-    with gzip.open(task_dir / 'attempt-1.pkg.junit-20261120T145849_000001Z.xml.gz', 'wt', encoding='utf-8') as handle:
+    junit = task_dir / f'attempt-1.{infix}.junit-20261120T145849_000001Z.xml.gz'
+    with gzip.open(junit, 'wt', encoding='utf-8') as handle:
         handle.write(xml)
 
 
-def _write_scan_timings(task_dir: Path, seconds: float, *, floor_secs: float | None) -> None:
+def _write_scan_timings(task_dir: Path, seconds: float, *, infix: str = 'pkg', floor_secs: float | None) -> None:
     table = CaseTimingTable(
         floor_secs=evidence_floor_secs(registered_anchors()) if floor_secs is None else floor_secs,
         rows_below_floor=0,
         cases=(JunitCase('tests.test_m', 'test_scan', seconds, CaseOutcome.PASSED),),
     )
-    (task_dir / 'attempt-1.remote-laptop.pkg.timings-20261120T145849_000002Z.json').write_text(
+    (task_dir / f'attempt-1.remote-laptop.{infix}.timings-20261120T145849_000002Z.json').write_text(
         json.dumps(table.to_wire()), encoding='utf-8'
     )
 
@@ -979,7 +993,7 @@ def test_a_leg_retirement_clears_a_breach_its_pre_cutoff_run_caused_and_files_no
     (leg,) = result.report.legs
     assert leg.status is selfcheck.LegStatus.OK
     line = _leg_line_of(result)
-    assert 'W 300.00s (local) of 1 green runs, 1 retired' in line
+    assert 'W 300.00s (local) of 1 judged green runs, 1 retired before 2026-11-20T00:00:00+00:00 (task 1)' in line
     assert line.endswith(': ok')
 
 
@@ -989,7 +1003,7 @@ def test_the_dry_run_line_of_a_leg_whose_every_run_is_retired_says_no_run(tmp_pa
     result = _selfcheck_run(root, _Escalations(), dry_run=True, legs=_tests_scripts_facts(_TESTS_SCRIPTS_RETIRED))
 
     line = _leg_line_of(result)
-    assert '0 green runs, 1 retired' in line
+    assert 'no green run (0 judged, 1 retired before 2026-11-20T00:00:00+00:00 (task 1))' in line
     assert line.endswith(': no_run')
 
 
@@ -1038,6 +1052,17 @@ def test_a_row_a_registered_retirement_covers_is_listed_and_files_nothing(
     assert [(row.test_id, row.seconds) for row in anchor.retired] == [('tests.test_m::test_scan', _BREACHING_SCAN_SECS)]
     (anchor_line,) = [line for line in result.lines() if line.startswith('anchor whole_tree_scan:')]
     assert '1 retired' in anchor_line
+
+
+@pytest.mark.parametrize('remote', [False, True], ids=['local', 'remote'])
+def test_a_family_member_in_another_leg_is_judged_in_that_leg(tmp_path: Path, remote: bool) -> None:
+    root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS, remote=remote, leg='orchestrator')
+
+    result = _selfcheck_run(root, _Escalations(), dry_run=True)
+
+    assert result.report is not None, result.failure
+    assert [finding.subject for finding in result.findings] == ['whole_tree_scan']
+    assert result.report.corpus.unresolved == 0
 
 
 def test_a_dry_run_calls_no_write_tool_and_writes_no_stamp(tmp_path: Path) -> None:
@@ -1179,6 +1204,7 @@ def test_the_cli_judges_a_leg_without_the_runs_its_registered_retirement_covers(
     printed = json.loads(capsys.readouterr().out)
     (leg,) = [leg for leg in printed['report']['legs'] if leg['prefix'] == retirement.leg]
     assert (leg['status'], leg['judged_runs'], leg['retired_runs']) == ('ok', 1, 1)
+    assert leg['retired_by'] == [retirement.record()]
     assert leg['worst_run']['seconds'] == 300.0
 
 
@@ -1189,6 +1215,13 @@ def test_registered_leg_retirements_retire_each_leg_at_most_once() -> None:
     assert all(isinstance(r, selfcheck.RetiredLegRuns) for r in retirements)
     legs = [r.leg for r in retirements]
     assert len(legs) == len(set(legs))
+
+
+def test_no_registered_leg_retirement_is_cut_in_the_future() -> None:
+    """A future ``before`` would retire every run the leg has and silently turn its budget check into ``no_run``."""
+    now = datetime.now(UTC)
+
+    assert [r for r in selfcheck.registered_leg_retirements() if r.before > now] == []
 
 
 def _this_checkout() -> Path:
