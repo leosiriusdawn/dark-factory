@@ -276,6 +276,10 @@ async def _armed(store: TriageStore, release: str = 'rel-1', prior: str | None =
     return change.state
 
 
+#: The cause a request for each move carries; every other target is a promotion.
+_MOVE_CAUSES = {Phase.BASELINE: TransitionCause.ARMED, Phase.STOPPED: TransitionCause.OPERATOR_STOP}
+
+
 def _move(
     state: EpochState,
     target: Phase,
@@ -290,7 +294,7 @@ def _move(
         epoch_id=state.epoch_id if epoch_id is None else epoch_id,
         expected_version=state.version if version is None else version,
         target=target,
-        cause=TransitionCause.PROMOTED,
+        cause=_MOVE_CAUSES.get(target, TransitionCause.PROMOTED),
         at=at,
         report=report,
         watermarks={} if watermarks is None else watermarks,
@@ -516,6 +520,42 @@ class TestEpochAuthority:
 
         assert stale.refusal is TransitionRefusal.STALE_EPOCH
         assert await store.current_epoch() == live
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('cause', [TransitionCause.ARMED, TransitionCause.PROMOTED])
+    async def test_a_stop_recorded_with_a_cause_that_is_no_stop_is_refused(
+        self, store: TriageStore, cause: TransitionCause,
+    ):
+        live = await _armed(store)
+
+        with pytest.raises(ValueError) as caught:
+            await store.stop(live.epoch_id, cause=cause, at=_at(1))
+
+        assert cause.value in str(caught.value)
+        assert await store.current_epoch() == live
+        assert len(await store.transitions(live.epoch_id)) == 1
+        assert (await store.stop(live.epoch_id, cause=TransitionCause.POLICY_STOP, at=_at(2))).applied
+
+    @pytest.mark.asyncio
+    async def test_a_regressing_watermark_refuses_the_whole_transition(self, store: TriageStore):
+        live = await _armed(store)
+        shadow = (await store.transition(_move(
+            live, Phase.SHADOW, _at(1), watermarks={WatermarkSource.JOURNAL: 10},
+        ))).state
+        assert shadow is not None
+
+        with pytest.raises(ValueError) as caught:
+            await store.transition(_move(
+                shadow, Phase.CANARY, _at(2),
+                report=FrozenReport(report_id='regressed', metrics={'w': 1}),
+                watermarks={WatermarkSource.LEDGER: 4, WatermarkSource.JOURNAL: 9},
+            ))
+
+        assert 'journal' in str(caught.value)
+        assert await store.current_epoch() == shadow
+        assert len(await store.transitions(shadow.epoch_id)) == 2
+        assert await store.report('regressed') is None
+        assert dict(await store.watermarks(shadow.epoch_id)) == {WatermarkSource.JOURNAL: 10}
 
     @pytest.mark.asyncio
     async def test_watermarks_only_advance(self, store: TriageStore):

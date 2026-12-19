@@ -67,6 +67,7 @@ from fused_memory.services.triage_evidence import (
     WorkPriority,
     WorkState,
     may_transition,
+    require_cause,
 )
 
 STORE_FILENAME = 'write_triage.db'
@@ -833,7 +834,14 @@ class TriageStore:
         return EpochChange(state=state, refusal=None)
 
     async def transition(self, request: TransitionRequest) -> EpochChange:
-        """Move the epoch one legal edge, with its report and watermarks, in one unit or not at all."""
+        """Move the epoch one legal edge, with its report and watermarks, in one unit or not at all.
+
+        A stale epoch or version, an illegal edge or a duplicate report is a
+        refusal in the returned change. A carried watermark below its stored
+        position raises ValueError instead, as :meth:`advance_watermark` does,
+        and changes nothing either: not the version, the history, the report
+        or any watermark.
+        """
         try:
             async with self._write('transition') as unit:
                 state = await _apply_transition(
@@ -858,7 +866,12 @@ class TriageStore:
         at: datetime,
         report: FrozenReport | None = None,
     ) -> EpochChange:
-        """Latch *epoch_id* STOPPED from whatever version it is at; a second stop is an illegal edge."""
+        """Latch *epoch_id* STOPPED from whatever version it is at; a second stop is an illegal edge.
+
+        *cause* must be a stop cause; any other raises ValueError before the
+        store is read.
+        """
+        require_cause(Phase.STOPPED, cause)
         try:
             async with self._write('stop') as unit:
                 state = await _apply_transition(

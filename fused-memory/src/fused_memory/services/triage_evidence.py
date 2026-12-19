@@ -115,6 +115,16 @@ PHASE_SUCCESSORS: Mapping[Phase, frozenset[Phase]] = MappingProxyType({
     Phase.STOPPED: frozenset(),
 })
 
+#: The causes the history may record for a move into each phase: an arm, a promotion or a stop, never one for another.
+TARGET_CAUSES: Mapping[Phase, frozenset[TransitionCause]] = MappingProxyType({
+    Phase.OFF: frozenset(),
+    Phase.BASELINE: frozenset({TransitionCause.ARMED}),
+    Phase.SHADOW: frozenset({TransitionCause.PROMOTED}),
+    Phase.CANARY: frozenset({TransitionCause.PROMOTED}),
+    Phase.FULL: frozenset({TransitionCause.PROMOTED}),
+    Phase.STOPPED: frozenset({TransitionCause.POLICY_STOP, TransitionCause.OPERATOR_STOP}),
+})
+
 #: The phases of a live epoch, in which trials are enrolled.
 TRIAL_PHASES: frozenset[Phase] = frozenset({Phase.BASELINE, Phase.SHADOW, Phase.CANARY, Phase.FULL})
 
@@ -128,6 +138,16 @@ MetricValue = int | float | bool | None
 
 def may_transition(current: Phase, target: Phase) -> bool:
     return target in PHASE_SUCCESSORS[current]
+
+
+def may_record(target: Phase, cause: TransitionCause) -> bool:
+    return cause in TARGET_CAUSES[target]
+
+
+def require_cause(target: Phase, cause: TransitionCause) -> None:
+    """Raise ValueError unless *cause* may be recorded for a move to *target*."""
+    if not may_record(target, cause):
+        raise ValueError(f'a {cause.value} cause cannot record a move to {target.value}')
 
 
 def routing_bucket(salt: str, write_key: str) -> int:
@@ -188,7 +208,11 @@ class FrozenReport:
 
 @dataclass(frozen=True, slots=True)
 class TransitionRequest:
-    """Move *epoch_id* from *expected_version* to *target*, with its report and watermarks, atomically."""
+    """Move *epoch_id* from *expected_version* to *target*, with its report and watermarks, atomically.
+
+    Its *cause* must name the move (:data:`TARGET_CAUSES`), so the durable
+    history never records a promotion as a stop or a stop as a promotion.
+    """
 
     epoch_id: str
     expected_version: int
@@ -201,6 +225,7 @@ class TransitionRequest:
     )
 
     def __post_init__(self) -> None:
+        require_cause(self.target, self.cause)
         object.__setattr__(self, 'watermarks', MappingProxyType(dict(self.watermarks)))
 
 

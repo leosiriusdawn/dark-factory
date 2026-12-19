@@ -16,10 +16,13 @@ from fused_memory.services.triage_evidence import (
     Phase,
     Receipt,
     ReceiptState,
+    TransitionCause,
+    TransitionRequest,
     TriageLimits,
     TrialOffer,
     TrialPair,
     WorkPriority,
+    may_record,
     may_transition,
     routing_bucket,
 )
@@ -72,6 +75,40 @@ class TestPhaseEdges:
 
     def test_trial_phases_are_the_live_ones(self):
         assert frozenset({Phase.BASELINE, Phase.SHADOW, Phase.CANARY, Phase.FULL}) == TRIAL_PHASES
+
+
+#: The cause each move may be recorded with, written out here rather than read from the module under test.
+EXPECTED_CAUSES = frozenset({
+    (Phase.BASELINE, TransitionCause.ARMED),
+    (Phase.SHADOW, TransitionCause.PROMOTED),
+    (Phase.CANARY, TransitionCause.PROMOTED),
+    (Phase.FULL, TransitionCause.PROMOTED),
+    (Phase.STOPPED, TransitionCause.POLICY_STOP),
+    (Phase.STOPPED, TransitionCause.OPERATOR_STOP),
+})
+
+
+class TestTransitionCauses:
+    @pytest.mark.parametrize(
+        ('target', 'cause'), list(itertools.product(Phase, TransitionCause)),
+        ids=lambda member: member.value,
+    )
+    def test_only_a_cause_that_names_its_move_is_recorded(self, target: Phase, cause: TransitionCause):
+        assert may_record(target, cause) is ((target, cause) in EXPECTED_CAUSES)
+
+    @pytest.mark.parametrize(
+        ('target', 'cause'),
+        [(Phase.SHADOW, TransitionCause.POLICY_STOP), (Phase.STOPPED, TransitionCause.PROMOTED)],
+        ids=['stop-cause-for-a-promotion', 'promotion-cause-for-a-stop'],
+    )
+    def test_a_request_whose_cause_contradicts_its_move_is_refused(
+        self, target: Phase, cause: TransitionCause,
+    ):
+        with pytest.raises(ValueError) as caught:
+            TransitionRequest(epoch_id='ep-1', expected_version=2, target=target, cause=cause, at=T0)
+
+        assert cause.value in str(caught.value)
+        assert target.value in str(caught.value)
 
 
 class TestRouting:
