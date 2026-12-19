@@ -9,7 +9,7 @@ import subprocess
 import textwrap
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -184,6 +184,50 @@ def test_a_breaching_row_no_retirement_covers_is_still_judged(observation: selfc
     assert report.retired == ()
     assert report.finding is not None
     assert report.members == 1
+
+
+# ---------------------------------------------------------------------------
+# RetiredLegRuns
+# ---------------------------------------------------------------------------
+
+_CUTOFF = datetime(2026, 12, 14, 23, 11, 58, tzinfo=UTC)
+_ONE_SECOND = timedelta(seconds=1)
+
+
+def _leg_retirement(**overrides: object) -> selfcheck.RetiredLegRuns:
+    return dataclasses.replace(selfcheck.RetiredLegRuns('tests/scripts', _CUTOFF, 'task 1'), **overrides)
+
+
+def test_a_leg_retirement_covers_its_legs_runs_started_before_the_cutoff() -> None:
+    assert _leg_retirement().covers('tests_scripts', _CUTOFF - _ONE_SECOND)
+
+
+@pytest.mark.parametrize(
+    ('infix', 'started_at'),
+    [
+        pytest.param('tests_scripts', _CUTOFF, id='started-at-the-cutoff'),
+        pytest.param('tests_scripts', _CUTOFF + _ONE_SECOND, id='started-after-the-cutoff'),
+        pytest.param('shared', _CUTOFF - _ONE_SECOND, id='another-leg'),
+        pytest.param('tests_scripts', None, id='unknown-start'),
+    ],
+)
+def test_a_leg_retirement_covers_no_run_outside_its_leg_or_window(infix: str, started_at: datetime | None) -> None:
+    assert not _leg_retirement().covers(infix, started_at)
+
+
+@pytest.mark.parametrize(
+    ('field_name', 'value'),
+    [
+        pytest.param('before', datetime(2026, 12, 14, 23, 11, 58), id='naive-before'),
+        pytest.param('leg', '', id='empty-leg'),
+        pytest.param('replaced_by', '', id='empty-replaced-by'),
+    ],
+)
+def test_a_malformed_leg_retirement_is_refused_naming_the_field_and_value(field_name: str, value: object) -> None:
+    with pytest.raises(ValueError) as raised:
+        _leg_retirement(**{field_name: value})
+
+    assert f'{field_name}={value!r}' in str(raised.value)
 
 
 def test_an_anchor_with_no_members_reports_no_worst() -> None:
