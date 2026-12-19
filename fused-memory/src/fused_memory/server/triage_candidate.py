@@ -12,16 +12,25 @@ carries its latency and spend. The frozen texts are
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+import openai
+
 from fused_memory.llm.list_prices import ListPrice, list_price
-from fused_memory.llm.openai_responses import ResponsesCall, ResponsesReply, TokenUsage
+from fused_memory.llm.openai_responses import (
+    ResponsesCall,
+    ResponsesReply,
+    TokenUsage,
+    call_openai_responses,
+)
+from fused_memory.llm.transient_retry import transient_upstream_delay
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server import triage_prompts
 from fused_memory.server.write_triage import (
@@ -483,36 +492,57 @@ def _answered(
 
 @dataclass(frozen=True)
 class _Session:
-    """What every call of one decision shares."""
+    """What every call of one decision shares, the budget's end on the loop clock included."""
 
     model_call: ResponsesCall
     loop: asyncio.AbstractEventLoop
     user_message: str
+    deadline: float
+
+    def remaining(self) -> float:
+        return self.deadline - self.loop.time()
 
     async def call(self, rule: CheckRule) -> CallRecord:
+        """One attempt at *rule*, bounded by its call limit and by what is left of the budget.
+
+        A timeout, a 429 or another SDK failure becomes a faulted record. Any
+        other exception is a fault in the code, not the model, and propagates.
+        """
         policy = CANDIDATE_POLICY
+        timeout = min(policy.call_timeout_seconds, self.remaining())
         started = self.loop.time()
-        reply = await self.model_call(
-            model=policy.model,
-            instructions=rule.prompt,
-            user_content=self.user_message,
-            text_format={'type': 'json_object'},
-            max_output_tokens=policy.max_output_tokens,
-            timeout=policy.call_timeout_seconds,
-            reasoning_effort=policy.reasoning_effort,
-        )
+        try:
+            async with asyncio.timeout(timeout):
+                reply = await self.model_call(
+                    model=policy.model,
+                    instructions=rule.prompt,
+                    user_content=self.user_message,
+                    text_format={'type': 'json_object'},
+                    max_output_tokens=policy.max_output_tokens,
+                    timeout=timeout,
+                    reasoning_effort=policy.reasoning_effort,
+                )
+        except (TimeoutError, openai.APITimeoutError):
+            return self.unanswered(rule, CallFault.LATE, started)
+        except openai.RateLimitError as exc:
+            retry_after = transient_upstream_delay(exc, 1, base_delay_seconds=0.0)
+            return self.unanswered(rule, CallFault.THROTTLED, started, retry_after)
+        except openai.OpenAIError:
+            return self.unanswered(rule, CallFault.TRANSPORT, started)
         return _answered(
             rule, reply,
             latency_seconds=self.loop.time() - started, user_message=self.user_message,
         )
 
-    def cancelled(self, rule: CheckRule, started: float) -> CallRecord:
-        """*rule*'s call, stopped at the loop's current time; it may have been billed, so the bound is charged."""
+    def unanswered(
+        self, rule: CheckRule, fault: CallFault, started: float, retry_after: float | None = None,
+    ) -> CallRecord:
+        """*rule*'s call, ended now without a reply. It may still be billed, so the bound is charged."""
         spend, bound = _spend(rule, None, self.user_message)
         return CallRecord(
-            check=rule.check, answer=None, fault=CallFault.CANCELLED, passed=False,
+            check=rule.check, answer=None, fault=fault, passed=False,
             latency_seconds=self.loop.time() - started, resolved_model=None, usage=None,
-            spend_usd=spend, spend_is_bound=bound,
+            spend_usd=spend, spend_is_bound=bound, retry_after_seconds=retry_after,
         )
 
     async def call_together(self, *rules: CheckRule) -> tuple[CallRecord, ...]:
@@ -530,7 +560,7 @@ class _Session:
                 task.cancel()
             await asyncio.wait(tasks)
         return tuple(
-            self.cancelled(rule, started) if task.cancelled() else task.result()
+            self.unanswered(rule, CallFault.CANCELLED, started) if task.cancelled() else task.result()
             for rule, task in zip(rules, tasks, strict=True)
         )
 
@@ -556,16 +586,35 @@ def _filing(shared_claim: CallRecord, protect_reader: CallRecord) -> CandidateAc
     return CandidateAction.STANDALONE_WITH_PREVIEW if both_extend else CandidateAction.STANDALONE
 
 
+def candidate_model_call(client_kwargs: Mapping[str, Any]) -> ResponsesCall:
+    """The candidate's transport over an existing route's client kwargs: one SDK attempt, never retried."""
+    return functools.partial(call_openai_responses, client_kwargs, max_retries=0)
+
+
 async def decide_candidate(
-    request: CandidateRequest, *, model_call: ResponsesCall,
+    request: CandidateRequest,
+    *,
+    model_call: ResponsesCall,
+    budget_seconds: float = CANDIDATE_POLICY.budget_seconds,
 ) -> CandidateDecision:
     """Check *request*'s baseline amendment against its final parent (PRD §2).
 
-    A request that is not an ordinary amendment of a re-read, unchanged parent
-    keeps the baseline without a call. Otherwise check A runs alone, and only
-    when it passes do B and P run together. A veto needs all three to pass.
+    A request that is not an ordinary amendment of a re-read, live parent keeps
+    the baseline without a call. Otherwise check A runs alone, and only when it
+    passes do B and P run together under what is left of *budget_seconds*. A
+    veto needs all three to pass. Every call is one attempt on *model_call*
+    (see :func:`candidate_model_call`), and any fault keeps the baseline with
+    its reason. Cancelling this coroutine cancels every call in flight.
+
+    Raises ValueError for a budget beyond the policy's, which is a caller bug;
+    a budget already spent keeps the baseline as late.
     """
     policy = CANDIDATE_POLICY
+    if not budget_seconds <= policy.budget_seconds:
+        raise ValueError(
+            f'budget_seconds={budget_seconds!r} is not within the policy budget of '
+            f'{policy.budget_seconds} s',
+        )
     loop = asyncio.get_running_loop()
     started = loop.time()
     target = request.target
@@ -591,13 +640,19 @@ async def decide_candidate(
     if isinstance(screened, KeepReason):
         return decided(CandidateAction.KEEP, screened)
     session = _Session(
-        model_call, loop, triage_prompts.render_user_message(screened.text, request.child_text),
+        model_call, loop,
+        triage_prompts.render_user_message(screened.text, request.child_text),
+        deadline=started + budget_seconds,
     )
+    if session.remaining() <= 0:
+        return decided(CandidateAction.KEEP, KeepReason.LATE)
     shared_claim = await session.call(policy.shared_claim)
     if not shared_claim.passed:
         return decided(
             CandidateAction.KEEP, _keep_reason(shared_claim), (shared_claim,), shared_claim.check,
         )
+    if session.remaining() <= 0:
+        return decided(CandidateAction.KEEP, KeepReason.LATE, (shared_claim,))
     summaries, protect_reader = await session.call_together(
         policy.independent_summaries, policy.protect_reader,
     )
