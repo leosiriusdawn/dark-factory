@@ -14,12 +14,12 @@ from fused_memory.services.triage_evidence import (
     FrozenReport,
     OfferOutcome,
     Phase,
-    WorkPriority,
     Receipt,
     ReceiptState,
     TriageLimits,
     TrialOffer,
     TrialPair,
+    WorkPriority,
     may_transition,
     routing_bucket,
 )
