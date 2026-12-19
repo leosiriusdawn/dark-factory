@@ -982,14 +982,17 @@ class TestIdentityLockLeafIsGreenTier:
 
 class TestCancelReasonEnforceLeafIsGreenTier:
     """cancel_reason.enforce (task 8264) is green tier: cancel_reason_gate.enforce_reader
-    reads it per call off the interceptor's config, so a reload binds the next cancel."""
+    reads it per call off the interceptor's config, so a reload binds the next cancel.
+
+    This module pins CONFIG_PATH away from the tracked YAML, so it reads the schema default;
+    tests/test_shipped_cancel_reason_config.py pins the shipped value (on since task 14073)."""
 
     PATH = 'cancel_reason.enforce'
 
     def test_the_leaf_is_allowlisted(self):
         assert self.PATH in RELOADABLE_FIELDS
 
-    def test_the_tracked_config_ships_it_off(self):
+    def test_the_code_default_leaves_it_off(self):
         assert FusedMemoryConfig().cancel_reason.enforce is False
 
     def test_a_flip_on_lands_in_applied_candidates(self):

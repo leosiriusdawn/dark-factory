@@ -371,7 +371,7 @@ async def test_a_missing_path_holder_fails_the_filing(
 @pytest.mark.asyncio
 async def test_a_released_path_holder_holds_nothing(stack: Stack, curator_creates: list[PreparedCandidate]) -> None:
     holder = _path_holder(stack)
-    released = await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True)
+    released = await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True)
     assert 'error' not in released, released
 
     task_id = await _file(stack, 'Rework the engine core', ['src/engine/core.py'])

@@ -272,7 +272,9 @@ class StackFactory:
         TargetedReconciler both ways as server/main.py does, so a cancel's own post-write
         reconcile runs the backstop sweep and the sweep's writes re-enter the interceptor.
         ``reason_enforce`` sets the stack config's ``cancel_reason.enforce`` (task 8264), so
-        a cancel that names no ``cancel_reason`` is refused; off, as shipped, it lands."""
+        a cancel that names no ``cancel_reason`` is refused. The default is off whatever the
+        tracked config.yaml ships (on since task 14073), so a stack built with the default lets a
+        reasonless cancel land; pass ``reason_enforce=True`` to model production."""
         base = self._base / f'stack{self._built}'
         self._built += 1
         base.mkdir()

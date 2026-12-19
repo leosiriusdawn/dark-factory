@@ -1472,13 +1472,13 @@ async def test_a_reload_carrying_a_retired_cancel_children_setting_leaves_the_ga
     tmp_path: Path,
     leave_the_retired_setting: Callable[[pytest.MonkeyPatch, Path], None],
 ) -> None:
-    stack = await build_stack()
+    stack = await build_stack(reason_enforce=FusedMemoryConfig().cancel_reason.enforce)
     parent = await stack.seed('pending', 'P')
     dependent = await stack.seed('pending', 'C2', dependencies=[parent])
     leave_the_retired_setting(monkeypatch, tmp_path)
 
     report = apply_reload(stack.config, FusedMemoryConfig())
-    result = await _cancel(stack, parent)
+    result = await _cancel(stack, parent, cancel_reason={'kind': 'moot'})
 
     assert (report['reloaded'], report['error']) == (True, None), report
     assert (report['applied'], report['restart_required']) == ({}, {}), report

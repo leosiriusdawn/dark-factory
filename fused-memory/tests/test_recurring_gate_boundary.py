@@ -615,7 +615,10 @@ class TestRecurringGateEndToEnd:
         cancelled = _parse_tool_result(
             await server._tool_manager.call_tool(
                 'set_task_status',
-                {'id': first['task_id'], 'status': 'cancelled', 'project_root': root},
+                {
+                    'id': first['task_id'], 'status': 'cancelled', 'project_root': root,
+                    'cancel_reason': {'kind': 'moot'},
+                },
             )
         )
         assert 'error' not in cancelled, f'got {cancelled!r}'

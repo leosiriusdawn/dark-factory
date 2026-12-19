@@ -129,6 +129,7 @@ async def test_cancelling_the_open_chain_clears_the_guard(
         for task_id in r1_ids:
             cancelled = await _call(server, 'set_task_status', {
                 'id': task_id, 'status': 'cancelled', 'project_root': project_root,
+                'cancel_reason': {'kind': 'moot'},
             })
             assert 'error' not in cancelled, cancelled
 
