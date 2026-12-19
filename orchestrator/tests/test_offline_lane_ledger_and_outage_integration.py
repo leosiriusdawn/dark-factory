@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 from _flake_golden import merge_gate_deflake_description
 from _lane_episode_fakes import PYTEST_TIMEOUT_LINE, QUIET_WINDOW, STARVED_WINDOW
+from _nextest_detect_output import DETECT_LINES, STARVED_CLEARED_IDS
 from _offline_lane_red_path_fixtures import (
     COMMIT_SPAWNS,
     NINE,
@@ -282,6 +283,47 @@ async def test_an_unstarved_harness_timeout_the_confirm_clears_owes_cleared_debt
     assert (item.test_id, trigger_of(item)) == (A, DebtTrigger.cleared)
     assert effect_of(cleared)['debts_starved'] == []
     assert offered(cleared) == [(A, 'cleared')]
+
+
+# Task 14617: a starved nextest TIMEOUT the numeric confirm clears owes no debt.
+STARVED_NEXTEST_DETECT = Run(exit=100, printed=DETECT_LINES, complete=False, junit=False)
+REIFY_CLEARS_THE_SEVEN = Run(
+    exit=0, complete=False, junit=False,
+    writes={REIFY_OUTCOME_RECORD: json.dumps({
+        'tree_oid': 'b' * 40, 'reproduced': [], 'cleared': list(STARVED_CLEARED_IDS), 'inconclusive': [],
+    })},
+)
+
+
+@pytest.mark.defect('followup:12513:3c07571f72a845c9')
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2, extra_spawns=COMMIT_SPAWNS))
+async def test_a_starved_nextest_timeout_the_numeric_confirm_clears_owes_no_debt(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(
+        tmp_path, monkeypatch, legacy=LegacyLeg.NUMERIC, pressure=[STARVED_WINDOW.cpu_some_percent, 0.0],
+    )
+
+    cleared = await lane.advance(STARVED_NEXTEST_DETECT, REIFY_CLEARS_THE_SEVEN)
+
+    for test_id in STARVED_CLEARED_IDS:
+        assert [row.verdict for row in lane.rows(test_id)] == ['passes_in_isolation']
+    assert lane.due() == []
+    assert sorted(effect_of(cleared)['debts_starved']) == sorted(STARVED_CLEARED_IDS)
+    assert offered(cleared) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2, extra_spawns=COMMIT_SPAWNS))
+async def test_an_unstarved_nextest_timeout_the_numeric_confirm_clears_owes_cleared_debt(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(
+        tmp_path, monkeypatch, legacy=LegacyLeg.NUMERIC, pressure=[QUIET_WINDOW.cpu_some_percent, 0.0],
+    )
+
+    cleared = await lane.advance(STARVED_NEXTEST_DETECT, REIFY_CLEARS_THE_SEVEN)
+
+    assert sorted(item.test_id for item in lane.due()) == sorted(STARVED_CLEARED_IDS)
+    assert effect_of(cleared)['debts_starved'] == []
+    assert sorted(offered(cleared)) == sorted((test_id, 'cleared') for test_id in STARVED_CLEARED_IDS)
 
 
 @pytest.mark.asyncio

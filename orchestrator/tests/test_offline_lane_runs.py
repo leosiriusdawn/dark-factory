@@ -16,12 +16,14 @@ from pathlib import Path
 import pytest
 from _canon_stub import canon_calls, canon_niceness, write_canon_stub
 from _lane_episode_fakes import PYTEST_TIMEOUT_LINE
+from _nextest_detect_output import DETECT_TEXT
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 from shared.verify_admission import nice_prefix
 
 from orchestrator.build_canon import PRIMITIVE, UNPREFIXED, LegLauncher
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_names import LEGACY_INFRA_COMMAND, LEGACY_NUMERIC_COMMAND
+from orchestrator.offline_lane_nextest import nextest_failures
 from orchestrator.offline_lane_records import (
     FailureRecord,
     Leg,
@@ -489,3 +491,27 @@ async def test_the_legacy_detect_seams_go_through_the_resolved_launcher(
     assert returncode == 0
     assert canon_calls(worktree) == [['exec', '--', script, *args]]
     assert canon_niceness(worktree) == [niceness]
+
+
+# Task 14617: the numeric detect records nextest's failing tests, spelled as reify's confirm spells them.
+
+
+@pytest.mark.asyncio
+async def test_the_numeric_detect_records_nextests_failing_tests(tmp_path: Path):
+    store, worktree = _store_with_canon_pass(tmp_path, LEGACY_NUMERIC_COMMAND, Leg.NUMERIC)
+    printed = tmp_path / 'detect.out'
+    printed.write_text(DETECT_TEXT + '\n')
+    script = worktree / RUN_OFFLINE_DEEP_SCRIPT
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(f"#!/bin/sh\ncat '{printed}'\nexit 100\n")
+    script.chmod(0o755)
+    run = suite_runner(store, lambda: _UNREACHED_BOUND_SECS)
+
+    returncode, _tail = await run(worktree, _HEAD, 2)
+
+    record = store.last_record(LEGACY_NUMERIC_COMMAND, Phase.DETECT)
+    assert record is not None
+    assert returncode == 100
+    assert record.returncode == 100
+    assert record.failures == nextest_failures(DETECT_TEXT)
+    assert record.ids_available is True
