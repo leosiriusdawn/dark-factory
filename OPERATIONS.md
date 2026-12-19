@@ -266,7 +266,10 @@ call site that has never written a row says `no rows ever written from this
 call site`, which is not the same as having no rows in the window, and
 non-convergence stays ledger-wide. At `merge_gate` and `main_probe` the
 gate-blind status reads `not applicable (<reason>)` when the project
-registers no module whose `test_command` is a pytest run and its root
+registers no module whose `test_command` has a pytest clause the isolated
+rerun can scope (it scopes the first pytest clause and drops any clauses
+chained after it, so a module like `uv run --directory sub pytest tests/ &&
+... ruff check` is reachable) and its root
 `test_command` is not one pytest run from the worktree root (reify's
 `./scripts/verify.sh ...` is such a command). The isolated rerun then has
 nothing it can rerun, so every verdict there is unconfirmable by
