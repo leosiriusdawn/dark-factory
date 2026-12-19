@@ -22,7 +22,7 @@ import secrets
 import sqlite3
 import stat
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -160,6 +160,12 @@ _DDL: tuple[str, ...] = (
     'CREATE INDEX trial_pairs_by_parent ON trial_pairs (parent_id)',
     'CREATE INDEX trial_pairs_by_child ON trial_pairs (child_id)',
     'CREATE INDEX trial_pairs_by_captured ON trial_pairs (captured_at)',
+    # An erased memory id, remembered so a later offer or receipt naming it keeps no text.
+    """CREATE TABLE erased_ids (
+        memory_id TEXT PRIMARY KEY,
+        erased_at TEXT NOT NULL
+    )""",
+    'CREATE INDEX erased_ids_by_time ON erased_ids (erased_at)',
 )
 
 REQUIRED_TABLES: frozenset[str] = frozenset(
@@ -323,6 +329,16 @@ async def _first(unit: aiosqlite.Connection, sql: str, params: tuple) -> aiosqli
     return rows[0] if rows else None
 
 
+async def _erased(unit: aiosqlite.Connection, ids: Sequence[str]) -> bool:
+    """Whether any of *ids* was erased: the one place the erasure tombstones are read."""
+    if not ids:
+        return False
+    marks = ', '.join('?' for _ in ids)
+    return await _first(
+        unit, f'SELECT 1 FROM erased_ids WHERE memory_id IN ({marks}) LIMIT 1', tuple(ids),
+    ) is not None
+
+
 async def _make_room(
     unit: aiosqlite.Connection, epoch_id: str, priority: WorkPriority, capacity: int,
 ) -> bool:
@@ -379,8 +395,13 @@ async def _drop_pairs(
         return cursor.rowcount
 
 
-async def _expire_unreceipted(unit: aiosqlite.Connection, cutoff: str, page: int) -> int:
-    """End up to *page* OFFERED trials offered before *cutoff* as EXPIRED, each a RECEIPT_EXPIRED gap."""
+async def _expire_unreceipted(unit: aiosqlite.Connection, cutoff: str, page: int) -> tuple[int, int]:
+    """End up to *page* OFFERED trials offered before *cutoff* as EXPIRED, each a RECEIPT_EXPIRED gap.
+
+    Their pair text goes with them: a write whose receipt never came may have
+    stored a note whose id the store never learns, so the text could not be
+    erased later. Returns (trials expired, pair texts deleted).
+    """
     selection = (
         "SELECT write_key, lifetime FROM trials WHERE state = 'offered' AND offered_at < ?"
         ' ORDER BY offered_at, rowid LIMIT ?'
@@ -393,9 +414,29 @@ async def _expire_unreceipted(unit: aiosqlite.Connection, cutoff: str, page: int
         (GapReason.RECEIPT_EXPIRED.value, cutoff, page),
     )
     async with unit.execute(
+        f'DELETE FROM trial_pairs WHERE (write_key, lifetime) IN ({selection})', (cutoff, page),
+    ) as cursor:
+        pairs_deleted = cursor.rowcount
+    async with unit.execute(
         "UPDATE trials SET state = 'expired',"
         " work = CASE work WHEN 'pending' THEN 'done' ELSE work END"
         f' WHERE (write_key, lifetime) IN ({selection})',
+        (cutoff, page),
+    ) as cursor:
+        return cursor.rowcount, pairs_deleted
+
+
+async def _prune_tombstones(unit: aiosqlite.Connection, cutoff: str, page: int) -> int:
+    """Forget up to *page* erasures older than *cutoff* that no OFFERED trial could still bind.
+
+    A trial offered after an erasure cannot be the write that stored the
+    erased note, so only a trial offered at or before it keeps the tombstone.
+    """
+    async with unit.execute(
+        'DELETE FROM erased_ids WHERE memory_id IN ('
+        ' SELECT e.memory_id FROM erased_ids e WHERE e.erased_at < ?'
+        " AND NOT EXISTS (SELECT 1 FROM trials t WHERE t.state = 'offered' AND t.offered_at <= e.erased_at)"
+        ' ORDER BY e.erased_at LIMIT ?)',
         (cutoff, page),
     ) as cursor:
         return cursor.rowcount
@@ -790,7 +831,8 @@ class TriageStore:
         """Enroll one trial for a fresh write, at most once per write_key replay lifetime.
 
         Never infers the write's outcome: the trial stays OFFERED until a
-        :class:`Receipt` settles it.
+        :class:`Receipt` settles it. A pair whose parent was erased keeps its
+        ids and digests on the trial but stores no text.
         """
         stamp = _stamp(offer.at)
         window_start = _stamp(offer.at - self._replay_window)
@@ -846,7 +888,9 @@ class TriageStore:
                     trial.parent_sha256, trial.child_sha256,
                 ),
             )
-            if pair is not None:
+            if pair is not None and await _erased(unit, (pair.parent_id,)):
+                await _count_gap(unit, epoch.epoch_id, GapReason.SOURCE_ERASED)
+            elif pair is not None:
                 await unit.execute(
                     'INSERT INTO trial_pairs'
                     ' (write_key, lifetime, parent_id, parent_text, child_text, captured_at)'
@@ -859,7 +903,11 @@ class TriageStore:
         return OfferResult(OfferOutcome.ENROLLED, trial)
 
     async def settle(self, receipt: Receipt) -> SettleResult:
-        """Settle the trial bound to *receipt.write_op_id* from the journal's account, once."""
+        """Settle the trial bound to *receipt.write_op_id* from the journal's account, once.
+
+        The pair text stays only for a SETTLED trial whose stored id was never
+        erased; any other ending deletes it in the same unit.
+        """
         async with self._unit('settle') as access, access.write() as unit:
             row = await _first(
                 unit,
@@ -881,28 +929,33 @@ class TriageStore:
                 stored_id = receipt.stored_ids[0]
             else:
                 state, outcome = TrialState.AMBIGUOUS, SettleOutcome.AMBIGUOUS
+            key = (trial.key.write_key, trial.key.lifetime)
             has_pair = await _first(
-                unit,
-                'SELECT 1 FROM trial_pairs WHERE write_key = ? AND lifetime = ?',
-                (trial.key.write_key, trial.key.lifetime),
+                unit, 'SELECT 1 FROM trial_pairs WHERE write_key = ? AND lifetime = ?', key,
             ) is not None
+            erased = has_pair and await _erased(unit, receipt.stored_ids)
+            keep_pair = has_pair and state is TrialState.SETTLED and not erased
             work = trial.work
-            if work is WorkState.PENDING and not (state is TrialState.SETTLED and has_pair):
+            if work is WorkState.PENDING and not keep_pair:
                 work = WorkState.DONE
+                if state is TrialState.SETTLED and erased:
+                    await _count_gap(unit, trial.epoch_id, GapReason.SOURCE_ERASED)
             settled_stamp = _stamp(receipt.at)
             await unit.execute(
                 'UPDATE trials SET state = ?, work = ?, settled_at = ?, stored_id = ?'
                 ' WHERE write_key = ? AND lifetime = ?',
-                (
-                    state.value, work.value, settled_stamp, stored_id,
-                    trial.key.write_key, trial.key.lifetime,
-                ),
+                (state.value, work.value, settled_stamp, stored_id, *key),
             )
-            if stored_id is not None and has_pair:
+            if keep_pair:
                 await unit.execute(
                     'UPDATE trial_pairs SET child_id = ? WHERE write_key = ? AND lifetime = ?',
-                    (stored_id, trial.key.write_key, trial.key.lifetime),
+                    (stored_id, *key),
                 )
+            elif has_pair:
+                await unit.execute('DELETE FROM trial_pairs WHERE write_key = ? AND lifetime = ?', key)
+        if erased:
+            # Older WAL frames still hold the text until a checkpoint; purge and erase are the backstop.
+            await self._truncate_wal('settle')
         return SettleResult(outcome, TrialRecord(
             key=trial.key,
             epoch_id=trial.epoch_id,
@@ -980,9 +1033,11 @@ class TriageStore:
         return result.busy == 0
 
     async def purge_expired(self, now: datetime, *, limit: int) -> PurgeReport:
-        """Delete pair text past retention and expire trials whose receipt never came, *limit* of each.
+        """Delete pair text past retention, expire unreceipted trials with their text, forget spent erasures.
 
-        Epochs, transitions, reports, watermarks and consumed releases are
+        Each of the three is bounded by *limit*. An erasure is forgotten once it
+        is past the receipt hold and no OFFERED trial was offered at or before
+        it. Epochs, transitions, reports, watermarks and consumed releases are
         never touched.
         """
         page = _page(limit)
@@ -996,17 +1051,28 @@ class TriageStore:
                 (pair_cutoff, page),
                 GapReason.EVIDENCE_EXPIRED,
             )
-            expired = await _expire_unreceipted(unit, hold_cutoff, page)
+            expired, expired_pairs = await _expire_unreceipted(unit, hold_cutoff, page)
+            pruned = await _prune_tombstones(unit, hold_cutoff, page)
         return PurgeReport(
-            pair_texts_deleted=deleted,
+            pair_texts_deleted=deleted + expired_pairs,
             receipts_expired=expired,
-            more_remaining=deleted == page or expired == page,
+            more_remaining=page in (deleted, expired, pruned),
             wal_truncated=await self._truncate_wal('purge_expired'),
         )
 
-    async def erase_memory(self, memory_id: str) -> PurgeReport:
-        """Delete every pair whose earlier record or stored note is *memory_id*, then truncate the WAL."""
+    async def erase_memory(self, memory_id: str, *, at: datetime) -> PurgeReport:
+        """Delete the pair text bound to *memory_id* now, then truncate the WAL.
+
+        The id is remembered, so a later offer or receipt naming it keeps no
+        text either.
+        """
+        stamp = _stamp(at)
         async with self._unit('erase_memory') as access, access.write() as unit:
+            await unit.execute(
+                'INSERT INTO erased_ids (memory_id, erased_at) VALUES (?, ?)'
+                ' ON CONFLICT (memory_id) DO UPDATE SET erased_at = max(erased_at, excluded.erased_at)',
+                (memory_id, stamp),
+            )
             deleted = await _drop_pairs(
                 unit,
                 'SELECT write_key, lifetime FROM trial_pairs WHERE parent_id = ? OR child_id = ?',
