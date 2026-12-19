@@ -940,6 +940,12 @@ class TriageStore:
         The pair text stays only for a SETTLED trial whose evaluation is still
         pending and whose stored id was never erased; any other ending deletes
         it in the same unit.
+
+        When a receipt id was erased, the WAL is truncated after the unit
+        commits, and that truncation can itself raise
+        :class:`TriageStoreUnavailable`: the settle has then committed though
+        its result is lost. A retry is safe: it answers ALREADY_TERMINAL with
+        the settled trial and counts nothing twice.
         """
         async with self._write('settle') as unit:
             row = await _first(
@@ -989,7 +995,8 @@ class TriageStore:
             elif has_pair:
                 await unit.execute('DELETE FROM trial_pairs WHERE write_key = ? AND lifetime = ?', key)
         if erased:
-            # Older WAL frames still hold the text until a checkpoint; purge and erase are the backstop.
+            # Older WAL frames still hold the text until a checkpoint. A blocked one is not reported;
+            # purge and erase, which always truncate, are the backstop. A failed one raises.
             await self._truncate_wal('settle')
         return SettleResult(outcome, TrialRecord(
             key=trial.key,
@@ -1074,6 +1081,11 @@ class TriageStore:
         is past the receipt hold and no OFFERED trial was offered at or before
         it. Epochs, transitions, reports, watermarks and consumed releases are
         never touched.
+
+        The WAL truncation runs after the unit commits, so a
+        :class:`TriageStoreUnavailable` can arrive for a purge that has already
+        committed. A retry is safe: it deletes only what is still due, then
+        truncates again.
         """
         page = _page(limit)
         pair_cutoff = _stamp(now - self._limits.pair_text_retention)
@@ -1099,7 +1111,10 @@ class TriageStore:
         """Delete the pair text bound to *memory_id* now, then truncate the WAL.
 
         The id is remembered, so a later offer or receipt naming it keeps no
-        text either.
+        text either. The WAL truncation runs after the unit commits, so a
+        :class:`TriageStoreUnavailable` can arrive for an erasure that has
+        already committed. A retry is safe: it finds nothing more to delete,
+        keeps the later erasure time, and truncates again.
         """
         stamp = _stamp(at)
         async with self._write('erase_memory') as unit:

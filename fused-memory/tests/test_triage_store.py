@@ -1274,6 +1274,32 @@ class TestRetentionAndErasure:
         assert await _pending_keys(store) == fillers
 
     @pytest.mark.asyncio
+    async def test_a_settle_whose_checkpoint_is_refused_has_committed_and_a_retry_is_terminal(
+        self, tmp_path: Path,
+    ):
+        first = _store(tmp_path)
+        await first.open()
+        epoch = await _shadow(first)
+        await _enrolled(first, _offer(epoch, 'wk-late', _minutes(0), pair=_secret_pair('mem-late-parent')))
+        await first.erase_memory('m-late', at=_minutes(1))
+        receipt = _receipt('op-wk-late', _minutes(2), ids=('m-late',))
+
+        refused, closed = await asyncio.gather(first.settle(receipt), first.close(), return_exceptions=True)
+
+        assert closed is None
+        assert isinstance(refused, TriageStoreUnavailable), repr(refused)
+        assert (refused.reason, refused.operation) == (UnavailableReason.CLOSED, 'settle')
+        async with _restarted(first) as second:
+            retried = await second.settle(receipt)
+            assert retried.outcome is SettleOutcome.ALREADY_TERMINAL
+            assert retried.trial is not None
+            assert (retried.trial.state, retried.trial.work, retried.trial.stored_id) == (
+                TrialState.SETTLED, WorkState.DONE, 'm-late',
+            )
+            assert (await second.gap_counts(epoch.epoch_id))[GapReason.SOURCE_ERASED] == 1
+            assert _leaks(second) == []
+
+    @pytest.mark.asyncio
     async def test_an_erased_parent_is_never_stored_by_a_later_offer(self, store: TriageStore):
         epoch = await _shadow(store)
         await store.erase_memory('mem-gone', at=_minutes(0))
