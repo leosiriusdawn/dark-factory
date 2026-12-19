@@ -1854,8 +1854,11 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   >   the architect's basis (task 14534, decision 16;
   >   `orchestrator/src/orchestrator/shadow_eval.py::ShadowCoordinator._maybe_open_leg_two`). An
   >   incumbent that does not resolve to an implementer-role config at leg-2 open opens no leg 2,
-  >   and the coordinator emits an `unknown_candidate` skip naming the architect, with detail
-  >   `incumbent`.
+  >   and the coordinator emits a skip naming the architect, with detail `incumbent`
+  >   (`orchestrator/src/orchestrator/shadow_eval.py::ShadowCoordinator._leg_two_incumbent`): an
+  >   incumbent no config answers is `unknown_candidate`, carrying `resolver_error` when the
+  >   resolver raised, and one of another role is `role_not_admitted`, carrying
+  >   `incumbent_role`.
   > - **With leg 2 enabled, leg 1 refuses a cell whose incumbent does not resolve** before any spend
   >   (`orchestrator/src/orchestrator/evals/shadow_architect_runner.py::ArchitectShadowRunner.prepare`);
   >   leg 2 still checks it at use.

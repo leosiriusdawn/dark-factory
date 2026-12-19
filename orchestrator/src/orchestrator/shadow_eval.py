@@ -277,6 +277,9 @@ class _BlockSpec:
     plan: dict | None = None
     steward: StewardL0 | None = None
     # The config its cells run when it is not the arm's own: consequence leg 2's incumbent implementer.
+    # Only the row's cost basis reads it (_sampled_cell). The arm gates (_arm_inputs: credentials,
+    # credit history) and the row's candidate and configured_model keep the arm's own config, as a
+    # skip and a credits-exhausted record are keyed by the arm's name.
     runs: EvalConfig | None = None
 
 
@@ -1097,24 +1100,16 @@ class ShadowCoordinator:
 
         Leg 2 is opened for every architect whatever its cost basis: its row
         carries the basis of the incumbent implementer it runs
-        (``shadow_eval.consequence_implementer``). An incumbent that does not
-        resolve to an implementer-role config opens no leg 2 and is an
-        ``unknown_candidate`` skip naming the architect, with detail ``incumbent``.
+        (``shadow_eval.consequence_implementer``), and an incumbent that cannot
+        run it opens no leg 2 (``_leg_two_incumbent``).
         """
         if ShadowShape.ARCHITECT_CONSEQUENCE not in self._config.shapes:
             return
         if outcome.metrics is None or not consequence_leg_warranted(outcome.metrics):
             return
         try:
-            try:
-                incumbent = resolve_incumbent_implementer(
-                    self._config.consequence_implementer, self._deps.resolve_candidate,
-                )
-            except IncumbentImplementerUnresolved as exc:
-                await self._emit_skip(
-                    leg_one.cell.task_id, ShadowShape.ARCHITECT_CONSEQUENCE, leg_one.candidate.name,
-                    ShadowSkipReason.UNKNOWN_CANDIDATE, incumbent=exc.name,
-                )
+            incumbent = await self._leg_two_incumbent(leg_one)
+            if incumbent is None:
                 return
             await self._open_block(self._phase_spec(
                 leg_one.task,
@@ -1125,6 +1120,34 @@ class ShadowCoordinator:
             ), (leg_one.candidate,))
         except Exception:
             logger.exception('shadow cell %s: opening consequence leg 2 failed', leg_one.cell.cell_id)
+
+    async def _leg_two_incumbent(self, leg_one: CellRequest) -> EvalConfig | None:
+        """The incumbent implementer leg 2 runs, or ``None`` after a skip naming the architect's arm.
+
+        Each skip carries detail ``incumbent``. A name no config answers is
+        ``unknown_candidate``, with ``resolver_error`` when the resolver
+        raised, as in ``_resolve``; a name that resolves to another role is
+        ``role_not_admitted``, with ``incumbent_role``.
+        """
+        name = self._config.consequence_implementer
+
+        async def skip(reason: ShadowSkipReason, **detail: str) -> None:
+            await self._emit_skip(
+                leg_one.cell.task_id, ShadowShape.ARCHITECT_CONSEQUENCE, leg_one.candidate.name,
+                reason, incumbent=name, **detail,
+            )
+
+        try:
+            return resolve_incumbent_implementer(name, self._deps.resolve_candidate)
+        except IncumbentImplementerUnresolved as exc:
+            if exc.found is None:
+                await skip(ShadowSkipReason.UNKNOWN_CANDIDATE)
+            else:
+                await skip(ShadowSkipReason.ROLE_NOT_ADMITTED, incumbent_role=exc.found.role.value)
+        except Exception as exc:
+            logger.exception('shadow coordinator: resolving the incumbent implementer %r raised', name)
+            await skip(ShadowSkipReason.UNKNOWN_CANDIDATE, resolver_error=type(exc).__name__)
+        return None
 
     async def _advance(
         self, cell_id: str, expected: ShadowCellState, change: CellChange,

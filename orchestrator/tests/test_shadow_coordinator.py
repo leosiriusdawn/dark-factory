@@ -1130,6 +1130,50 @@ async def test_an_unresolvable_incumbent_opens_no_leg_two_and_says_so(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_an_incumbent_of_another_role_is_a_role_not_admitted_skip_naming_that_role(
+    tmp_path, costs,
+):
+    architect = _subscription_architect()
+    mis_roled = dataclasses.replace(incumbent_implementer_config(), role=RoleUnderTest.ARCHITECT)
+    rig = _planned_subscription_architect_rig(
+        tmp_path, costs, {architect.name: architect, mis_roled.name: mis_roled},
+    )
+
+    await _plan_entry(rig, make_task('5387'))
+
+    assert _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE) == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason', 'incumbent', 'incumbent_role') == [
+        ('architect-consequence', architect.name, 'role_not_admitted', mis_roled.name, 'architect'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_raising_incumbent_resolver_is_an_unknown_candidate_skip_naming_its_error(
+    tmp_path, costs, caplog,
+):
+    architect = _subscription_architect()
+
+    def resolve(name: str) -> EvalConfig | None:
+        if name == architect.name:
+            return architect
+        raise RuntimeError('resolver exploded')
+
+    rig = _planned_subscription_architect_rig(
+        tmp_path, costs, {architect.name: architect}, resolve_candidate=resolve,
+    )
+
+    with caplog.at_level(logging.ERROR, logger='orchestrator.shadow_eval'):
+        await _plan_entry(rig, make_task('5387'))
+
+    assert _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE) == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason', 'incumbent', 'resolver_error') == [
+        ('architect-consequence', architect.name, 'unknown_candidate',
+         'implementer-opus-xhigh-control', 'RuntimeError'),
+    ]
+    assert 'resolving the incumbent implementer' in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_without_the_consequence_shape_a_planned_leg_opens_no_leg_two(tmp_path, costs):
     rig = _consequence_rig(tmp_path, costs, shapes=(ShadowShape.ARCHITECT,))
     _script_leg_one(rig, terminal_kind='planned', plan_steps=3, plan=_CANDIDATE_PLAN)

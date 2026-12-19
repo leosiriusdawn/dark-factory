@@ -606,6 +606,7 @@ class IncumbentImplementerUnresolved(ValueError):
             f'(evals/configs.py::get_config_by_name); consequence leg 2 needs an implementer-role incumbent'
         )
         self.name = name
+        self.found = found
 
 
 def resolve_incumbent_implementer(
