@@ -19,6 +19,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any
 
 import openai
@@ -60,7 +61,7 @@ class Relation(StrEnum):
 
 
 class CallerControl(StrEnum):
-    """A caller's own say over filing, which triage never overrides (``write_triage.triage_write``)."""
+    """A caller's own say over filing, which triage never overrides (server/write_triage.py::triage_write)."""
 
     ALLOW_NEAR_DUPLICATE = 'allow_near_duplicate'
     OWNS_ATTACH_KEYS = 'owns_attach_keys'
@@ -69,6 +70,8 @@ class CallerControl(StrEnum):
 
 
 class CandidateAction(StrEnum):
+    """What the writer should do with the note."""
+
     #: File the baseline amendment unchanged.
     KEEP = 'keep'
     #: File the note as an ordinary standalone record.
@@ -120,6 +123,13 @@ class CallFault(StrEnum):
     TRANSPORT = 'transport'
     #: Stopped because the other check had already kept the link.
     CANCELLED = 'cancelled'
+
+
+#: The keep reason a faulted call gives its decision. A cancelled call never
+#: decides one, and building this at import refuses a fault with no reason.
+_FAULT_KEEP_REASONS: Mapping[CallFault, KeepReason] = MappingProxyType({
+    fault: KeepReason(fault.value) for fault in CallFault if fault is not CallFault.CANCELLED
+})
 
 
 @dataclass(frozen=True)
@@ -205,19 +215,25 @@ class CandidatePolicy:
     budget_seconds: float
     #: The longest text, in code points, either side may have.
     max_input_chars: int
-    price: ListPrice
     shared_claim: CheckRule
     independent_summaries: CheckRule
     protect_reader: CheckRule
 
     def __post_init__(self) -> None:
-        if list_price(self.model) != self.price:
-            raise ValueError(f'candidate price {self.price} is not the list price of {self.model!r}')
+        if list_price(self.model) is None:
+            raise ValueError(f'candidate model {self.model!r} has no list price')
         if not 0 < self.call_timeout_seconds <= self.budget_seconds:
             raise ValueError(
                 f'call timeout {self.call_timeout_seconds} s must be positive and within '
                 f'the budget of {self.budget_seconds} s',
             )
+
+    @property
+    def price(self) -> ListPrice:
+        price = list_price(self.model)
+        if price is None:
+            raise ValueError(f'candidate model {self.model!r} has no list price')
+        return price
 
     def digest(self) -> str:
         """sha256 over everything that can change a decision, the prompts by their own digest."""
@@ -240,24 +256,14 @@ class CandidatePolicy:
         return hashlib.sha256(encoded).hexdigest()
 
 
-def _list_price_of(model: str) -> ListPrice:
-    price = list_price(model)
-    if price is None:
-        raise ValueError(f'candidate model {model!r} has no list price')
-    return price
-
-
-_MODEL = 'gpt-6.1-sol'
-
 CANDIDATE_POLICY = CandidatePolicy(
     version='write_triage_candidate_v1',
-    model=_MODEL,
+    model='gpt-6.1-sol',
     reasoning_effort='low',
     max_output_tokens=1024,
     call_timeout_seconds=12.0,
     budget_seconds=15.0,
     max_input_chars=4000,
-    price=_list_price_of(_MODEL),
     shared_claim=CheckRule(
         check=Check.SHARED_CLAIM,
         prompt=triage_prompts.SHARED_CLAIM_PROMPT,
@@ -574,7 +580,7 @@ async def _until_one_keeps(tasks: Sequence[asyncio.Future[CallRecord]]) -> None:
 
 
 def _keep_reason(call: CallRecord) -> KeepReason:
-    return KeepReason.CHECK_KEPT if call.fault is None else KeepReason(call.fault.value)
+    return KeepReason.CHECK_KEPT if call.fault is None else _FAULT_KEEP_REASONS[call.fault]
 
 
 def _filing(shared_claim: CallRecord, protect_reader: CallRecord) -> CandidateAction:
