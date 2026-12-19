@@ -294,6 +294,24 @@ async def test_a_never_asked_architect_is_not_scored_as_the_candidate(rig: _Rig)
 
 
 @pytest.mark.asyncio
+async def test_a_vendor_architect_that_runs_out_its_wall_clock_is_measured_not_refused(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero turns and zero cost is what shared/cli_result.py::is_zero_output_timeout reads as a wedge."""
+    monkeypatch.setenv('ZAI_API_KEY', 'zai-test-key')
+    zcode = get_config_by_name('architect-glm-5.4-zcode')
+    assert zcode is not None and zcode.backend == 'zcode'
+    timed_out = AgentResult(success=False, output='', timed_out=True, turns=0, cost_usd=0.0)
+    shadow = rig.runner(_Architect(answer=timed_out))
+    request = rig.request(candidate=zcode, cost_basis=CostBasis.SUBSCRIPTION)
+    worktree = await shadow.prepare(request)
+
+    outcome = await shadow.run(request, worktree)
+
+    assert outcome.end is RunEnd.COMPLETED
+
+
+@pytest.mark.asyncio
 async def test_a_never_asked_architect_names_the_result_that_holds_its_evidence(rig: _Rig) -> None:
     not_found = AgentResult(
         success=False, subtype='error', api_error_status=404,
