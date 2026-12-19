@@ -111,15 +111,19 @@ _NO_LANDINGS = PausePolicy(
     bound=Bound.UNBOUNDED,
     released_by_pause_escalation=True,
 )
+# A watcher-guard trip stops only the escalation-watcher supervisor and files
+# the born-at-L2 watcher-outage escalation (ruling 2026-10-07, task 4721;
+# task 6473). The member stays so a legacy persisted row reads as this class
+# and is declined at restart, not read as an operator hold (stored_pause_class).
 _WATCHER_GUARD = PausePolicy(
     pause_class=PauseClass.WATCHER_GUARD,
-    may_halt=True,
+    may_halt=False,
     predicate_retestable=Retestability.NO,
-    persisted=True,
-    rehydration=Rehydration.REASSERT,
-    live_recovery=LiveRecovery.NEVER,
-    bound=Bound.UNBOUNDED,
-    released_by_pause_escalation=True,
+    persisted=False,
+    rehydration=Rehydration.NOT_APPLICABLE,
+    live_recovery=LiveRecovery.NOT_APPLICABLE,
+    bound=Bound.NOT_APPLICABLE,
+    released_by_pause_escalation=False,
 )
 _OPERATOR = PausePolicy(
     pause_class=PauseClass.OPERATOR,
