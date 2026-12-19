@@ -10,42 +10,54 @@ import asyncio
 import inspect
 import logging
 from collections.abc import AsyncIterator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _mem0_intent_fixtures import set_mem0_intent_created_at
 from _triage_observer_fixtures import (
+    CANDIDATE_USAGE,
     CHILD_TEXT,
     HANG,
     JUDGE_MODEL,
     PARENT_TEXT,
     PROJECT,
     SETTINGS_DIGEST,
+    CandidateTransport,
     ParentReader,
     SettableClock,
     attach_decision,
+    candidate_reply,
     capture,
+    journal_intent,
+    journal_write_op,
     open_journal,
     parent_record,
     shadow_store,
     store_at,
     stored_decision,
+    throttled,
 )
 from server.write_triage_harness import configure_triage_config
 
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server import triage_candidate, write_triage
-from fused_memory.server.triage_candidate import CallerControl
-from fused_memory.server.triage_observer import TriageObserver, settings_digest
+from fused_memory.server.triage_candidate import CallerControl, CallFault, CandidateAction
+from fused_memory.server.triage_observer import TriageCapture, TriageObserver, settings_digest
 from fused_memory.services.triage_evidence import (
     EpochState,
     GapReason,
     OfferOutcome,
     Receipt,
     ReceiptState,
+    SettleOutcome,
+    Tally,
     TrialRecord,
+    TrialState,
+    WatermarkSource,
+    WorkState,
 )
 from fused_memory.services.triage_observation import (
     JudgeAttempt,
@@ -61,7 +73,7 @@ from fused_memory.services.triage_observation import (
     TargetState,
 )
 from fused_memory.services.triage_store import TriageStore
-from fused_memory.services.write_journal import WriteJournal
+from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
 
 pytestmark = pytest.mark.medium
 
@@ -392,3 +404,335 @@ class TestSettingsDigest:
     ])
     def test_any_triage_setting_changes_the_digest(self, override):
         assert settings_digest(self._service(**override))[0] != settings_digest(self._service())[0]
+
+
+# ---------------------------------------------------------------------------
+# Settling from the journal, auditing missing producers, scoring, redirects.
+# ---------------------------------------------------------------------------
+
+GRACE = timedelta(minutes=10)
+
+
+@pytest.fixture
+def clock() -> SettableClock:
+    """Real wall time: the journal stamps created_at with now, and the audit compares against it."""
+    return SettableClock(datetime.now(UTC))
+
+
+@pytest_asyncio.fixture
+async def settling(
+    live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+    clock: SettableClock,
+) -> AsyncIterator[TriageObserver]:
+    made = _observer(live[0], journal, reader, clock=clock, settle_grace=GRACE)
+    try:
+        yield made
+    finally:
+        await made.aclose()
+
+
+async def _enrolled(observer: TriageObserver, *captures: TriageCapture) -> list[str]:
+    ops = [observer.offer(c) for c in captures]
+    await _drain(observer)
+    return ops
+
+
+async def _record(store: TriageStore, op: str) -> TrialRecord:
+    evidence = await store.trial_evidence(op)
+    assert evidence is not None
+    return evidence.record
+
+
+class TestSettleOffered:
+    @pytest.mark.asyncio
+    async def test_one_completed_intent_settles_with_its_id_and_link(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+    ):
+        store, _ = live
+        (op,) = await _enrolled(settling, capture())
+        await journal_write_op(journal, op)
+        await journal_intent(
+            journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-new',), parent_id='mem-p',
+        )
+
+        counts = await settling.settle_offered(10)
+
+        assert counts[SettleOutcome.SETTLED] == 1
+        record = await _record(store, op)
+        assert record.state is TrialState.SETTLED
+        assert record.stored_id == 'mem-new'
+        assert record.linked_parent_id == 'mem-p'
+        again = await settling.settle_offered(10)
+        assert sum(again.values()) == 0
+        assert await _record(store, op) == record
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', [Mem0IntentStatus.PENDING, Mem0IntentStatus.RETRYING])
+    async def test_an_unfinished_intent_stays_offered_until_it_lands(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+        clock: SettableClock, status: Mem0IntentStatus,
+    ):
+        store, _ = live
+        (op,) = await _enrolled(settling, capture())
+        await journal_write_op(journal, op)
+        intent = await journal_intent(journal, op, status=status)
+        clock.advance(GRACE * 3)
+
+        await settling.settle_offered(10)
+        assert (await _record(store, op)).state is TrialState.OFFERED
+
+        assert await journal.resolve_mem0_intent(
+            intent, Mem0IntentStatus.COMPLETED, memory_ids=['mem-late'],
+        )
+        await settling.settle_offered(10)
+        record = await _record(store, op)
+        assert record.state is TrialState.SETTLED
+        assert record.stored_id == 'mem-late'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('intents', 'write_ok', 'expected'), [
+        ([(Mem0IntentStatus.FAILED, None)], False, TrialState.FAILED),
+        ([(Mem0IntentStatus.DEAD, None)], True, TrialState.FAILED),
+        ([(Mem0IntentStatus.FAILED, None), (Mem0IntentStatus.DEAD, None)], True, TrialState.FAILED),
+        ([(Mem0IntentStatus.COMPLETED, ('m-a',)), (Mem0IntentStatus.COMPLETED, ('m-b',))], True,
+         TrialState.AMBIGUOUS),
+        ([(Mem0IntentStatus.COMPLETED, None)], True, TrialState.AMBIGUOUS),
+        ([], True, TrialState.AMBIGUOUS),
+        ([], False, TrialState.FAILED),
+    ], ids=[
+        'failed', 'dead', 'failed-and-dead', 'two-landed', 'completed-without-ids',
+        'write-op-only', 'rejected-write-op',
+    ])
+    async def test_terminal_receipts(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+        intents: list[tuple[Mem0IntentStatus, tuple[str, ...] | None]], write_ok: bool,
+        expected: TrialState,
+    ):
+        store, _ = live
+        (op,) = await _enrolled(settling, capture())
+        await journal_write_op(journal, op, success=write_ok)
+        for status, ids in intents:
+            await journal_intent(journal, op, status=status, memory_ids=ids)
+
+        await settling.settle_offered(10)
+        first = await _record(store, op)
+        await settling.settle_offered(10)
+
+        assert first.state is expected
+        assert first.stored_id is None
+        assert await _record(store, op) == first
+
+    @pytest.mark.asyncio
+    async def test_no_trace_is_pending_inside_grace_and_failed_after(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], clock: SettableClock,
+    ):
+        store, _ = live
+        (op,) = await _enrolled(settling, capture())
+
+        await settling.settle_offered(10)
+        assert (await _record(store, op)).state is TrialState.OFFERED
+
+        clock.advance(GRACE + timedelta(seconds=1))
+        await settling.settle_offered(10)
+        assert (await _record(store, op)).state is TrialState.FAILED
+
+    @pytest.mark.asyncio
+    async def test_a_same_key_reoffer_settles_a_failed_prior_and_enrolls_lifetime_two(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+    ):
+        store, _ = live
+        (first,) = await _enrolled(settling, capture('wk-same'))
+        await journal_write_op(journal, first, success=False)
+
+        (second,) = await _enrolled(settling, capture('wk-same'))
+
+        prior = await _record(store, first)
+        assert prior.state is TrialState.FAILED
+        fresh = await _record(store, second)
+        assert fresh.key.write_key == 'wk-same'
+        assert fresh.key.lifetime == 2
+        assert fresh.state is TrialState.OFFERED
+
+
+class TestAuditJournal:
+    @pytest.mark.asyncio
+    async def test_counts_a_missing_offer_once_and_settles_a_known_write(
+        self, tmp_path: Path, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, reader: ParentReader, clock: SettableClock,
+    ):
+        store, epoch = live
+        (known,) = await _enrolled(settling, capture())
+        await journal_write_op(journal, known)
+        await journal_intent(journal, known, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-k',))
+        missing = 'op-never-offered'
+        await journal_write_op(journal, missing)
+        await journal_intent(journal, missing, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-m',))
+        auto = 'op-auto-category'
+        await journal_write_op(journal, auto, category_source='auto')
+        await journal_intent(journal, auto, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-a',))
+        before_epoch = 'op-before-epoch'
+        await journal_write_op(journal, before_epoch)
+        old = await journal_intent(
+            journal, before_epoch, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-o',),
+        )
+        set_mem0_intent_created_at(journal, old, epoch.armed_at - timedelta(days=1))
+        clock.advance(GRACE * 2)
+
+        await settling.audit_journal(50)
+
+        gaps = await store.gap_counts(epoch.epoch_id)
+        assert gaps[GapReason.MISSING_OFFER] == 1
+        record = await _record(store, known)
+        assert record.state is TrialState.SETTLED
+        assert record.stored_id == 'mem-k'
+        watermark = (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL]
+        assert watermark > 0
+
+        await settling.aclose()
+        await store.close()
+        reopened = store_at(tmp_path / 'triage')
+        await reopened.open()
+        again = _observer(reopened, journal, reader, clock=clock, settle_grace=GRACE)
+        try:
+            await again.audit_journal(50)
+            assert (await reopened.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
+            assert (await reopened.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] == watermark
+        finally:
+            await again.aclose()
+            await reopened.close()
+
+    @pytest.mark.asyncio
+    async def test_a_write_younger_than_grace_is_not_audited_yet(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+    ):
+        store, epoch = live
+        await journal_write_op(journal, 'op-young')
+        await journal_intent(journal, 'op-young', status=Mem0IntentStatus.PENDING)
+
+        await settling.audit_journal(50)
+
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 0
+
+
+def _tagged(name: str) -> str:
+    return f'{CHILD_TEXT} trial-{name}'
+
+
+class TestScorePending:
+    async def _settled_pairs(
+        self, observer: TriageObserver, journal: WriteJournal, reader: ParentReader, names: list[str],
+    ) -> dict[str, str]:
+        """Enroll one hoist-free attach per name, each settled linked to its own parent."""
+        answers = dict(reader.answers)
+        captures = []
+        for name in names:
+            parent = f'mem-parent-{name}'
+            answers[parent] = parent_record(parent, text=f'{PARENT_TEXT} {name}')
+            captures.append(capture(f'wk-{name}', decision=attach_decision(parent), content=_tagged(name)))
+        reader.answers = answers
+        ops = await _enrolled(observer, *captures)
+        for name, op in zip(names, ops, strict=True):
+            await journal_write_op(journal, op)
+            await journal_intent(
+                journal, op, status=Mem0IntentStatus.COMPLETED,
+                memory_ids=(f'mem-child-{name}',), parent_id=f'mem-parent-{name}',
+            )
+        await observer.settle_offered(50)
+        return dict(zip(names, ops, strict=True))
+
+    @pytest.mark.asyncio
+    async def test_scores_only_settled_linked_pairs_two_at_a_time(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+        reader: ParentReader,
+    ):
+        store, _ = live
+        scored = await self._settled_pairs(
+            settling, journal, reader, ['good-1', 'good-2', 'good-3', 'malformed'],
+        )
+        unscored = ['elsewhere', 'standalone', 'pending', 'failed', 'ambiguous', 'pairless']
+        for name in unscored[:5]:
+            parent = f'mem-parent-{name}'
+            reader.answers = {**reader.answers, parent: parent_record(parent)}
+        ops = await _enrolled(settling, *[
+            capture(f'wk-{name}', decision=attach_decision(f'mem-parent-{name}'), content=_tagged(name))
+            for name in unscored[:5]
+        ], capture('wk-pairless', content=_tagged('pairless')))
+        by_name = dict(zip(unscored, ops, strict=True))
+        for op in ops:
+            await journal_write_op(journal, op)
+        await journal_intent(journal, by_name['elsewhere'], status=Mem0IntentStatus.COMPLETED,
+                             memory_ids=('m-e',), parent_id='mem-other')
+        await journal_intent(journal, by_name['standalone'], status=Mem0IntentStatus.COMPLETED,
+                             memory_ids=('m-s',))
+        await journal_intent(journal, by_name['pending'])
+        await journal_intent(journal, by_name['failed'], status=Mem0IntentStatus.FAILED)
+        for ids in (('m-x',), ('m-y',)):
+            await journal_intent(journal, by_name['ambiguous'], status=Mem0IntentStatus.COMPLETED,
+                                 memory_ids=ids, parent_id='mem-parent-ambiguous')
+        await journal_intent(journal, by_name['pairless'], status=Mem0IntentStatus.COMPLETED,
+                             memory_ids=('m-p',))
+        await settling.settle_offered(50)
+        transport = CandidateTransport({'trial-malformed': candidate_reply('not json at all')})
+
+        summary = await settling.score_pending(transport, limit=50)
+
+        assert transport.trials_sent([f'trial-{n}' for n in [*scored, *unscored]]) == {
+            f'trial-{n}' for n in scored
+        }
+        assert transport.peak_trials <= 2
+        assert summary.stopped_by is None
+        assert summary.counts[CandidateAction.KEEP] == 1
+        assert sum(summary.counts.values()) == 4
+        for name, op in scored.items():
+            evidence = await store.trial_evidence(op)
+            assert evidence is not None and evidence.verdict is not None, name
+            assert evidence.record.work is WorkState.DONE
+        malformed = await store.trial_evidence(scored['malformed'])
+        assert malformed is not None and malformed.verdict is not None
+        assert malformed.verdict.action is ObservedAction.KEEP
+        assert malformed.verdict.keep_reason is ObservedKeepReason.MALFORMED
+        good = await store.trial_evidence(scored['good-1'])
+        assert good is not None and good.verdict is not None
+        assert good.verdict.action is not ObservedAction.KEEP
+        assert len(good.verdict.calls) == 3
+        assert all(call.input_tokens == CANDIDATE_USAGE.input_tokens for call in good.verdict.calls)
+        assert await store.pending_work(50) == ()
+        for name in unscored:
+            evidence = await store.trial_evidence(by_name[name])
+            assert evidence is not None and evidence.verdict is None, name
+
+    @pytest.mark.asyncio
+    async def test_a_throttle_stops_the_pass_with_its_retry_after(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+        reader: ParentReader,
+    ):
+        store, _ = live
+        await self._settled_pairs(settling, journal, reader, ['t-1', 't-2', 't-3', 't-4'])
+        transport = CandidateTransport({'trial-t-': throttled(30)})
+
+        summary = await settling.score_pending(transport, limit=50)
+
+        assert summary.stopped_by is CallFault.THROTTLED
+        assert summary.retry_after_seconds == 30
+        assert len(transport.trials_sent([f'trial-t-{i}' for i in range(1, 5)])) <= 2
+        assert len(await store.pending_work(50)) >= 2
+
+
+class TestRedirects:
+    @pytest.mark.asyncio
+    async def test_note_redirects_is_sync_and_counts_linked_stored_ids(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+    ):
+        store, epoch = live
+        assert not inspect.iscoroutinefunction(TriageObserver.note_redirects)
+        (op,) = await _enrolled(settling, capture())
+        await journal_write_op(journal, op)
+        await journal_intent(
+            journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-new',), parent_id='mem-p',
+        )
+        await settling.settle_offered(10)
+
+        assert settling.note_redirects(PROJECT, ['mem-new', 'mem-unknown']) is None
+        await settling.drained()
+
+        assert (await store.tallies(epoch.epoch_id))[Tally.REDIRECT] == 1

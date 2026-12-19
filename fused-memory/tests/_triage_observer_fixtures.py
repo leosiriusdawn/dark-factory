@@ -8,15 +8,34 @@ parent reader, a double keyed by memory id.
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
+import json
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
-from fused_memory.server.triage_candidate import CallerControl, TargetRecord
+import httpx
+import openai
+
+from fused_memory.llm.openai_responses import ResponsesReply, TokenUsage
+from fused_memory.server import triage_prompts
+from fused_memory.server.triage_candidate import (
+    CANDIDATE_POLICY,
+    CallerControl,
+    Check,
+    TargetRecord,
+)
 from fused_memory.server.triage_observer import TriageCapture
-from fused_memory.server.write_triage import OUTCOME_AMENDED, OUTCOME_STORED, BandDecision
+from fused_memory.server.write_triage import (
+    OUTCOME_AMENDED,
+    OUTCOME_STORED,
+    PARENT_ID_KEY,
+    BandDecision,
+)
 from fused_memory.services.triage_evidence import (
     ArmRequest,
     EpochState,
@@ -29,7 +48,11 @@ from fused_memory.services.triage_observation import (
     JudgeMeasurement,
 )
 from fused_memory.services.triage_store import TriageStore
-from fused_memory.services.write_journal import WriteJournal
+from fused_memory.services.write_journal import (
+    Mem0IntentStatus,
+    Mem0WriteMethod,
+    WriteJournal,
+)
 
 REPLAY_WINDOW = timedelta(hours=1)
 T0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
@@ -151,3 +174,144 @@ def capture(
         settings_digest=SETTINGS_DIGEST,
         judge_model=JUDGE_MODEL,
     )
+
+
+# ---------------------------------------------------------------------------
+# Journal rows, written through the WriteJournal API as the write path does.
+# ---------------------------------------------------------------------------
+
+
+async def journal_write_op(
+    journal: WriteJournal,
+    write_op_id: str,
+    *,
+    success: bool = True,
+    category: str = 'procedural_knowledge',
+    category_source: str = 'explicit',
+    project_id: str = PROJECT,
+) -> None:
+    """The add_memory write_ops row an MCP call journals."""
+    await journal.log_write_op(
+        write_op_id=write_op_id,
+        operation='add_memory',
+        project_id=project_id,
+        params={'category': category, 'category_source': category_source},
+        success=success,
+    )
+
+
+async def journal_intent(
+    journal: WriteJournal,
+    write_op_id: str,
+    *,
+    status: Mem0IntentStatus = Mem0IntentStatus.PENDING,
+    memory_ids: tuple[str, ...] | None = None,
+    parent_id: str | None = None,
+    category: str = 'procedural_knowledge',
+    project_id: str = PROJECT,
+) -> str:
+    """One Mem0 add intent under *write_op_id*, moved to *status*; returns its id."""
+    intent_id = str(uuid.uuid4())
+    await journal.log_mem0_intent(
+        intent_id=intent_id,
+        write_op_id=write_op_id,
+        project_id=project_id,
+        category=category,
+        content='journaled body',
+        metadata=None if parent_id is None else {PARENT_ID_KEY: parent_id},
+        payload_digest='d',
+        write_method=Mem0WriteMethod.ADD,
+    )
+    if status is Mem0IntentStatus.RETRYING:
+        assert await journal.schedule_mem0_retry(
+            intent_id, reason='rate_limited', retry_at=datetime.now(UTC),
+        )
+    elif status is not Mem0IntentStatus.PENDING:
+        assert await journal.resolve_mem0_intent(intent_id, status, memory_ids=memory_ids)
+    return intent_id
+
+
+# ---------------------------------------------------------------------------
+# A replayable candidate transport (server/triage_candidate.py::ResponsesCall).
+# ---------------------------------------------------------------------------
+
+CANDIDATE_USAGE = TokenUsage(input_tokens=1_000, output_tokens=100, reasoning_tokens=40)
+_CHECK_OF_PROMPT = {
+    triage_prompts.SHARED_CLAIM_PROMPT: Check.SHARED_CLAIM,
+    triage_prompts.INDEPENDENT_SUMMARIES_PROMPT: Check.INDEPENDENT_SUMMARIES,
+    triage_prompts.PROTECT_READER_PROMPT: Check.PROTECT_READER,
+}
+_PASSING_BODIES: Mapping[Check, Mapping[str, Any]] = {
+    Check.SHARED_CLAIM: {'shared': None, 'relation': 'separate', 'separation': 80},
+    Check.INDEPENDENT_SUMMARIES: {
+        'earlier': 'key rotation needs a drained worker',
+        'incoming': 'invoices are batched hourly',
+        'relation': 'separate',
+        'separation': 85,
+    },
+    Check.PROTECT_READER: {'risk': None, 'relation': 'separate', 'separation': 2},
+}
+
+
+def candidate_reply(body: Mapping[str, Any] | str) -> ResponsesReply:
+    return ResponsesReply(
+        text=body if isinstance(body, str) else json.dumps(body),
+        incomplete=False,
+        incomplete_reason=None,
+        resolved_model=f'{CANDIDATE_POLICY.model}-2026-10-01',
+        usage=CANDIDATE_USAGE,
+    )
+
+
+def throttled(retry_after_seconds: int = 30) -> openai.RateLimitError:
+    request = httpx.Request('POST', 'https://api.openai.com/v1/responses')
+    response = httpx.Response(429, request=request, headers={'retry-after': str(retry_after_seconds)})
+    return openai.RateLimitError('rate limited', response=response, body=None)
+
+
+class CandidateTransport:
+    """Answers every check as passing unless scripted otherwise, and records each trial it was sent.
+
+    A trial is told apart by the child text in its user message; *scripts*
+    maps a marker in that text to the answer every check of that trial gets.
+    """
+
+    def __init__(
+        self,
+        scripts: Mapping[str, ResponsesReply | BaseException] | None = None,
+        latency: float = 0.02,
+    ) -> None:
+        self.scripts = dict(scripts or {})
+        self.latency = latency
+        self.sent: list[str] = []
+        self._active: collections.Counter[str] = collections.Counter()
+        self.peak_trials = 0
+
+    async def __call__(
+        self,
+        *,
+        model: str,
+        instructions: str,
+        user_content: str,
+        text_format: Any,
+        max_output_tokens: int,
+        timeout: float,
+        reasoning_effort: str | None,
+    ) -> ResponsesReply:
+        check = _CHECK_OF_PROMPT[instructions]
+        self.sent.append(user_content)
+        self._active[user_content] += 1
+        self.peak_trials = max(self.peak_trials, len(+self._active))
+        try:
+            await asyncio.sleep(self.latency)
+        finally:
+            self._active[user_content] -= 1
+        for marker, answer in self.scripts.items():
+            if marker in user_content:
+                if isinstance(answer, BaseException):
+                    raise answer
+                return answer
+        return candidate_reply(_PASSING_BODIES[check])
+
+    def trials_sent(self, markers: list[str]) -> set[str]:
+        return {marker for marker in markers if any(marker in sent for sent in self.sent)}
