@@ -1,0 +1,24 @@
+{
+  "task_id": "5291",
+  "reason": "net-additive robustness guard (review amendment): the reprobe sweep skips a host whose tracker episode closed while an earlier host's probe was awaited, instead of raising KeyError into an ERROR traceback",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 108,
+      "current": 109
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_reprobe_quarantined_hosts",
+      "baseline": 6,
+      "current": 7
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6506,
+      "current": 6507
+    }
+  ]
+}

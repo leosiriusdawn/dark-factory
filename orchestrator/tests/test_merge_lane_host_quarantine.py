@@ -55,6 +55,7 @@ class _RemoteWithoutProbeClean:
         self.power_reachable = True
         self.power_reads = 0
         self.during_next_power_read: Callable[[], Awaitable[None]] | None = None
+        self.during_next_health: Callable[[], None] | None = None
 
     async def env_probe_run(self) -> EnvProbeSeam:
         if not self.power_reachable:
@@ -71,6 +72,9 @@ class _RemoteWithoutProbeClean:
 
     async def health(self) -> bool:
         self.probes.append('health')
+        during, self.during_next_health = self.during_next_health, None
+        if during is not None:
+            during()
         return self.healthy
 
     async def ensure_gate(self, *, event_store: Any = None, task_id: str | None = None) -> None:
@@ -682,8 +686,43 @@ async def test_a_host_already_in_an_injected_set_is_held_as_divergence(tmp_path:
     assert scene.row()['quarantine_class'] == 'divergence'
 
 
+@pytest.mark.asyncio
+async def test_a_divergence_mid_sweep_skips_the_closed_episode_quietly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scene = _Scene(tmp_path, hosts=(_HOST, _OTHER))
+    scene.bench(host=_HOST)
+    scene.bench(host=_OTHER)
+    scene.remotes[_HOST].during_next_health = lambda: scene.quarantine.quarantine_divergent(_OTHER)
+
+    with caplog.at_level(logging.INFO, logger=_LANE_LOGGER):
+        await scene.sweep()
+
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == [], (
+        'a host whose episode closed mid-sweep is skipped, not reported as a probe error'
+    )
+    assert scene.remotes[_OTHER].probes == []
+    assert scene.row(_OTHER)['quarantine_class'] == 'divergence'
+    assert scene.handed_out() == _HOST
+
+
+def test_an_ru_bench_keeps_a_divergence_benched_host_out_whoever_emptied_the_set(
+    tmp_path: Path,
+) -> None:
+    shared: set[str] = set()
+    scene = _Scene(tmp_path, shared_set=shared)
+    scene.quarantine.quarantine_divergent(_HOST)
+    shared.discard(_HOST)  # another writer of the shared set, e.g. the task path
+
+    scene.bench()
+
+    assert scene.quarantine.is_quarantined(_HOST)
+    assert scene.handed_out() is None
+    assert scene.quarantine.unavailability(_HOST) is None, 'still no RU episode'
+
+
 # ---------------------------------------------------------------------------
-# (i)The harness's quarantine set and readmission hook (task 6670)
+# (i) The harness's quarantine set and readmission hook (task 6670)
 # ---------------------------------------------------------------------------
 
 

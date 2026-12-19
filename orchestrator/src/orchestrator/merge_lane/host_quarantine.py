@@ -339,8 +339,9 @@ class HostQuarantine:
         design-D6 policy (:func:`quarantine_class`, :func:`escalation_policy`,
         no downgrade, the sticky bound) is applied in one place; a skew-class
         bench also emits ``verify_host_skew``.  A host already benched for
-        verdict divergence opens no episode: it is out of the pool already, and
-        only an operator clear may bring it back.
+        verdict divergence opens no episode, since only an operator clear may
+        bring it back; it is still (re)added to the shared set, so it is out of
+        the pool whatever another writer of that set did meanwhile.
 
         INV-A — **a host is never removed from the acquirable pool for an
         unreachability reason without a ``_runner_unavailable`` entry.**
@@ -387,14 +388,14 @@ class HostQuarantine:
                 host, reason,
             )
             return
+
+        self._runner_quarantine.add(host)
         if host in self._divergence_benched:
             logger.info(
                 'RU-class bench of %r (%s): already benched for verdict divergence; '
                 'no unreachability episode opened', host, reason,
             )
             return
-
-        self._runner_quarantine.add(host)
 
         _should_escalate = self._record_runner_unavailable(
             host, reason, now, kind=kind, identity=identity,
@@ -551,7 +552,7 @@ class HostQuarantine:
                 'is_local': is_local,
                 'slot_state': slot_state,
                 'quarantined': quarantined,
-                'quarantine_class': self._quarantine_class_of(name, quarantined=quarantined),
+                'quarantine_class': self._quarantine_class_of(name, benched=quarantined),
                 **(ru.to_wire(now) if ru is not None else UNTRACKED_HOST_WIRE),
                 'task_held_by': holders.get(name),
             }
@@ -579,9 +580,15 @@ class HostQuarantine:
             ))
         return out
 
-    def _quarantine_class_of(self, name: str, *, quarantined: bool) -> str | None:
-        """*name*'s quarantine class: the one home of the snapshot's and the clear's reading."""
-        if not quarantined:
+    def _quarantine_class_of(self, name: str, *, benched: bool) -> str | None:
+        """*name*'s quarantine class: the one home of the snapshot's and the clear's reading.
+
+        *benched* says whether the host is out of the pool for any reason: the
+        snapshot passes the allocator's quarantine flag, the clear also counts
+        a tracked host that is not in the set (a PARKED strand, say), which
+        then reads as its tracked entry's class.
+        """
+        if not benched:
             return None
         entry = self._runner_unavailable.get(name)
         if name in self._divergence_benched or entry is None:
@@ -732,8 +739,11 @@ class HostQuarantine:
         :meth:`_host_allocator` like every allocator read in this class.
 
         The tracker is iterated as a **snapshot** because the sweep mutates it
-        (``_record_runner_recovered``).  Per-host exceptions are caught so one
-        host's failure cannot abort the sweep for the remaining hosts.
+        (``_record_runner_recovered``).  Each probe awaits, so a snapshot entry
+        can close meanwhile (a verdict divergence, an operator clear); such a
+        host is skipped quietly, as :meth:`_readmit_if_battery_allows` does.
+        Per-host exceptions are caught so one host's failure cannot abort the
+        sweep for the remaining hosts.
 
         **Observability.** Every decision emits exactly one single-line record
         naming the host — recovered, still-unreachable, park-safety skip,
@@ -761,7 +771,7 @@ class HostQuarantine:
             self._warn_tracked_hosts_cannot_recover()
             return
         for name, entry in list(self._runner_unavailable.items()):
-            if name in skip:
+            if name in skip or self._runner_unavailable.get(name) is not entry:
                 continue
             try:
                 await self._reprobe_host(allocator, name, entry, now)
@@ -1022,18 +1032,17 @@ class HostQuarantine:
         """
         entry = self._runner_unavailable.get(name)
         quarantined = name in self._runner_quarantine or name in self._divergence_benched
+        benched = quarantined or entry is not None
         result: dict[str, Any] = {
             'host': name,
             'cleared': False,
-            'quarantine_class': self._quarantine_class_of(
-                name, quarantined=quarantined or entry is not None,
-            ),
+            'quarantine_class': self._quarantine_class_of(name, benched=benched),
             'was_sticky': bool(entry is not None and entry.sticky),
         }
         allocator = self._host_allocator()
         if allocator is None or (runner := allocator.remote_runner(name)) is None:
             return {**result, 'reason': f'{name!r} is not a remote verify host of this worker'}
-        if entry is None and not quarantined:
+        if not benched:
             return {**result, 'reason': f'{name!r} is not benched'}
         if not await self._readmit_benched_host(
             allocator, name, runner, self._clock.now(), evidence=RecoveryEvidence.OPERATOR_CLEAR,
