@@ -115,7 +115,11 @@ from orchestrator.flake_ledger import (
     FlakeVerdict,
 )
 from orchestrator.full_breadth_targets import drop_foreign_test_targets
-from orchestrator.isolated_rerun_reach import is_root_pytest_run, isolation_scope
+from orchestrator.isolated_rerun_reach import (
+    is_root_pytest_run,
+    isolation_scope,
+    require_pytest_rerun_call_sites,
+)
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
@@ -14989,6 +14993,8 @@ _CALL_SITE_POLICY: dict[FlakeCallSite, _RerunPolicy] = {
         log_group_not_confirmed=None,
     ),
 }
+# The flake report's class 1 reads these keys from isolated_rerun_reach.py (task 13157).
+require_pytest_rerun_call_sites(_CALL_SITE_POLICY, owner='verify.py::_CALL_SITE_POLICY')
 
 
 async def confirm_merge_verify_flake_suppressible(

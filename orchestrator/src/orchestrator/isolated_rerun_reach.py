@@ -13,7 +13,7 @@ applicable (plans/flake-ledger-prd.md §5.6, task 13157).
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -25,11 +25,29 @@ from orchestrator.verify_cmd import ToolKind, VerifyCmd, parse_config_command
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
 
-# The call sites whose discriminator reruns pytest node ids only: verify.py::_CALL_SITE_POLICY.
+# The call sites whose discriminator reruns pytest node ids only. verify.py checks its
+# _CALL_SITE_POLICY keys against this set at import (require_pytest_rerun_call_sites).
 PYTEST_RERUN_CALL_SITES: Final = frozenset({FlakeCallSite.merge_gate, FlakeCallSite.main_probe})
 
 # A placeholder rerun target for asking the scoper about a command; it is never run.
 _REACH_PROBE_NODE_ID: Final = 'tests/test_reach_probe.py::test_probe'
+
+
+def require_pytest_rerun_call_sites(policy_call_sites: Iterable[FlakeCallSite], *, owner: str) -> None:
+    """Raise unless *policy_call_sites* are exactly :data:`PYTEST_RERUN_CALL_SITES`.
+
+    Every call site with an isolated-rerun policy reruns pytest node ids through the
+    same modules, so this module must know each one to report its class 1 as not
+    applicable where the rerun cannot reach. *owner* names the policy table.
+    """
+    declared = frozenset(policy_call_sites)
+    if declared != PYTEST_RERUN_CALL_SITES:
+        raise ValueError(
+            f'{owner} has isolated-rerun policies for {sorted(map(str, declared))}, but '
+            'isolated_rerun_reach.py::PYTEST_RERUN_CALL_SITES lists '
+            f'{sorted(map(str, PYTEST_RERUN_CALL_SITES))}. Make the two agree, or a call '
+            'site the rerun cannot reach files a false gate-blind alarm.'
+        )
 
 
 def isolation_scope(test_command: str, node_ids: Sequence[str]) -> VerifyCmd:

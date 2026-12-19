@@ -18,6 +18,7 @@ from orchestrator.isolated_rerun_reach import (
     PYTEST_RERUN_CALL_SITES,
     is_root_pytest_run,
     isolation_rerun_can_scope,
+    require_pytest_rerun_call_sites,
     rerun_not_applicable,
     rerun_unreachable_reason,
 )
@@ -125,10 +126,31 @@ class TestIsolationRerunCanScope:
         assert not isolation_rerun_can_scope(cmd)
 
 
-class TestRerunNotApplicable:
-    def test_the_pytest_rerun_call_sites_are_merge_gate_and_main_probe(self) -> None:
-        assert set(PYTEST_RERUN_CALL_SITES) == {FlakeCallSite.merge_gate, FlakeCallSite.main_probe}
+class TestRequirePytestRerunCallSites:
+    def test_a_policy_table_keyed_by_the_pytest_rerun_call_sites_passes(self) -> None:
+        require_pytest_rerun_call_sites(
+            dict.fromkeys(PYTEST_RERUN_CALL_SITES, 'policy'), owner='the policy table',
+        )
 
+    def test_a_policy_for_a_call_site_this_module_does_not_list_raises_naming_both_sets(
+        self,
+    ) -> None:
+        drifted = {*PYTEST_RERUN_CALL_SITES, FlakeCallSite.offline_lane}
+
+        with pytest.raises(ValueError) as excinfo:
+            require_pytest_rerun_call_sites(drifted, owner='the policy table')
+
+        message = str(excinfo.value)
+        assert 'the policy table' in message, message
+        assert "['main_probe', 'merge_gate', 'offline_lane']" in message, message
+        assert "lists ['main_probe', 'merge_gate']" in message, message
+
+    def test_a_policy_table_missing_a_listed_call_site_raises(self) -> None:
+        with pytest.raises(ValueError, match='PYTEST_RERUN_CALL_SITES'):
+            require_pytest_rerun_call_sites({FlakeCallSite.merge_gate}, owner='the policy table')
+
+
+class TestRerunNotApplicable:
     def test_a_reify_shaped_config_marks_both_pytest_rerun_call_sites(self, tmp_path: Path) -> None:
         config = OrchestratorConfig(project_root=tmp_path, test_command=REIFY_ROOT_TEST_COMMAND)
 
