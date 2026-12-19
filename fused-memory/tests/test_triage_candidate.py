@@ -11,11 +11,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import types
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
+import httpx
+import openai
 import pytest
+from _sdk_client_stubs import sdk_client_double
 from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.llm.openai_responses import ResponsesReply, TokenUsage
@@ -30,6 +35,7 @@ from fused_memory.server.triage_candidate import (
     KeepReason,
     Relation,
     TargetRecord,
+    candidate_model_call,
     decide_candidate,
 )
 from fused_memory.server.write_triage import (
@@ -493,3 +499,220 @@ class TestStrictReplies:
         }
         decision = await _decide(ReplayTransport(**answers))
         assert decision.action is CandidateAction.STANDALONE
+
+
+_HTTP_REQUEST = httpx.Request('POST', 'https://api.openai.com/v1/responses')
+
+
+def rate_limited(headers: Mapping[str, str] | None = None) -> openai.RateLimitError:
+    response = httpx.Response(429, request=_HTTP_REQUEST, headers=headers or {})
+    return openai.RateLimitError('rate limited', response=response, body=None)
+
+
+def failing(exc: BaseException, latency: float = 1.0) -> Scripted:
+    return Scripted(exc, latency)
+
+
+class TestThrottlingAndTransport:
+    @virtual_clock_test
+    async def test_a_429_keeps_the_link_and_carries_its_retry_after(self) -> None:
+        transport = ReplayTransport(a=failing(rate_limited({'retry-after': '7'})))
+        decision = await _decide(transport)
+        assert (decision.action, decision.keep_reason, decision.keep_check) == (
+            CandidateAction.KEEP, KeepReason.THROTTLED, Check.SHARED_CLAIM,
+        )
+        (call,) = decision.calls
+        assert call.fault is CallFault.THROTTLED
+        assert call.retry_after_seconds == 7.0
+        assert transport.checks_called == [Check.SHARED_CLAIM]
+
+    @virtual_clock_test
+    async def test_a_429_naming_no_wait_carries_none(self) -> None:
+        decision = await _decide(ReplayTransport(p=failing(rate_limited())))
+        assert decision.keep_reason is KeepReason.THROTTLED
+        assert decision.keep_check is Check.PROTECT_READER
+        assert decision.calls[-1].retry_after_seconds is None
+
+    @pytest.mark.parametrize(
+        ('exc', 'reason'),
+        [
+            pytest.param(openai.APIConnectionError(request=_HTTP_REQUEST), KeepReason.TRANSPORT, id='connection'),
+            pytest.param(
+                openai.InternalServerError(
+                    'upstream', response=httpx.Response(500, request=_HTTP_REQUEST), body=None,
+                ),
+                KeepReason.TRANSPORT,
+                id='5xx',
+            ),
+            pytest.param(openai.APITimeoutError(request=_HTTP_REQUEST), KeepReason.LATE, id='sdk-timeout'),
+        ],
+    )
+    @virtual_clock_test
+    async def test_an_sdk_failure_keeps_the_link_with_its_kind(
+        self, exc: BaseException, reason: KeepReason,
+    ) -> None:
+        decision = await _decide(ReplayTransport(b=failing(exc)))
+        assert (decision.keep_reason, decision.keep_check) == (reason, Check.INDEPENDENT_SUMMARIES)
+
+    @virtual_clock_test
+    async def test_a_fault_in_the_code_is_not_disguised_as_a_transport_failure(self) -> None:
+        with pytest.raises(TypeError, match='wiring'):
+            await _decide(ReplayTransport(a=failing(TypeError('wiring'))))
+
+
+class TestDeadlines:
+    @virtual_clock_test
+    async def test_a_hung_call_keeps_the_link_at_its_twelve_second_limit(self) -> None:
+        transport = ReplayTransport(a=scripted(a_says(), latency=60.0))
+        decision = await _decide(transport)
+        assert (decision.keep_reason, decision.keep_check) == (KeepReason.LATE, Check.SHARED_CLAIM)
+        assert transport.request_for(Check.SHARED_CLAIM)['timeout'] == pytest.approx(12.0)
+        assert decision.critical_path_seconds == pytest.approx(12.0)
+        assert transport.cancelled == {Check.SHARED_CLAIM}
+
+    @virtual_clock_test
+    async def test_b_and_p_get_only_what_remains_of_the_budget(self) -> None:
+        transport = ReplayTransport(
+            a=scripted(a_says(), latency=10.0),
+            b=scripted(b_says(), latency=60.0),
+            p=scripted(p_says(), latency=60.0),
+        )
+        decision = await _decide(transport)
+        assert transport.request_for(Check.INDEPENDENT_SUMMARIES)['timeout'] == pytest.approx(5.0)
+        assert transport.request_for(Check.PROTECT_READER)['timeout'] == pytest.approx(5.0)
+        assert (decision.keep_reason, decision.keep_check) == (KeepReason.LATE, Check.INDEPENDENT_SUMMARIES)
+        assert decision.critical_path_seconds == pytest.approx(15.0)
+
+    @virtual_clock_test
+    async def test_a_smaller_budget_bounds_every_call(self) -> None:
+        transport = ReplayTransport(a=scripted(a_says(), latency=60.0))
+        decision = await decide_candidate(candidate(), model_call=transport, budget_seconds=4.0)
+        assert transport.request_for(Check.SHARED_CLAIM)['timeout'] == pytest.approx(4.0)
+        assert decision.keep_reason is KeepReason.LATE
+        assert decision.critical_path_seconds == pytest.approx(4.0)
+
+    @pytest.mark.parametrize('budget', [0.0, -1.0])
+    @virtual_clock_test
+    async def test_no_budget_left_keeps_the_link_without_a_call(self, budget: float) -> None:
+        transport = ReplayTransport()
+        decision = await decide_candidate(candidate(), model_call=transport, budget_seconds=budget)
+        assert (decision.action, decision.keep_reason, decision.keep_check) == (
+            CandidateAction.KEEP, KeepReason.LATE, None,
+        )
+        assert transport.requests == []
+
+    @virtual_clock_test
+    async def test_an_ineligible_request_names_its_own_reason_whatever_the_budget(self) -> None:
+        decision = await decide_candidate(
+            candidate(amended(outcome=OUTCOME_CONTESTED)), model_call=ReplayTransport(), budget_seconds=0.0,
+        )
+        assert decision.keep_reason is KeepReason.DISPUTE
+
+    @pytest.mark.parametrize('budget', [15.5, float('nan')])
+    @virtual_clock_test
+    async def test_a_budget_beyond_the_policy_is_refused(self, budget: float) -> None:
+        with pytest.raises(ValueError, match='budget'):
+            await decide_candidate(candidate(), model_call=ReplayTransport(), budget_seconds=budget)
+
+
+class TestCancellation:
+    @virtual_clock_test
+    async def test_the_first_keep_cancels_the_other_call(self) -> None:
+        transport = ReplayTransport(
+            b=scripted(b_says('doubtful', 50), latency=1.0), p=scripted(p_says(), latency=10.0),
+        )
+        decision = await _decide(transport)
+        assert (decision.keep_reason, decision.keep_check) == (KeepReason.CHECK_KEPT, Check.INDEPENDENT_SUMMARIES)
+        assert transport.cancelled == {Check.PROTECT_READER}
+        protect = decision.calls[-1]
+        assert (protect.check, protect.fault) == (Check.PROTECT_READER, CallFault.CANCELLED)
+        assert protect.latency_seconds == pytest.approx(1.0)
+        assert protect.spend_is_bound
+        assert decision.critical_path_seconds == pytest.approx(2.0)
+
+    @virtual_clock_test
+    async def test_cancelling_the_decision_cancels_both_calls_in_flight(self) -> None:
+        transport = ReplayTransport(
+            a=scripted(a_says(), latency=1.0),
+            b=scripted(b_says(), latency=8.0),
+            p=scripted(p_says(), latency=8.0),
+        )
+        task = asyncio.ensure_future(_decide(transport))
+        await asyncio.sleep(1.5)
+        assert transport.in_flight == 2
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert transport.cancelled == {Check.INDEPENDENT_SUMMARIES, Check.PROTECT_READER}
+        assert transport.in_flight == 0
+
+
+#: PRD §Evidence's frozen price assumption for gpt-6.1-sol, USD per million tokens.
+_USD_PER_MTOK_IN, _USD_PER_MTOK_OUT = 2.00, 10.00
+
+
+class TestSpend:
+    @virtual_clock_test
+    async def test_each_call_is_priced_from_its_usage(self) -> None:
+        decision = await _decide(ReplayTransport())
+        per_call = (1_000 * _USD_PER_MTOK_IN + 100 * _USD_PER_MTOK_OUT) / 1e6
+        assert [call.spend_usd for call in decision.calls] == pytest.approx([per_call] * 3)
+        assert decision.spend_usd == pytest.approx(3 * per_call)
+        assert not decision.spend_is_bound
+
+    @virtual_clock_test
+    async def test_a_call_without_usage_is_charged_its_conservative_bound(self) -> None:
+        decision = await _decide(ReplayTransport(p=scripted(p_says(), usage=None)))
+        request_bytes = len(
+            (triage_prompts.PROTECT_READER_PROMPT + triage_prompts.render_user_message(PARENT_TEXT, CHILD_TEXT))
+            .encode('utf-8'),
+        )
+        bound = (request_bytes * _USD_PER_MTOK_IN + 1024 * _USD_PER_MTOK_OUT) / 1e6
+        assert decision.calls[-1].spend_usd == pytest.approx(bound)
+        assert decision.spend_is_bound
+
+    @virtual_clock_test
+    async def test_a_failed_call_still_counts(self) -> None:
+        decision = await _decide(ReplayTransport(a=failing(rate_limited())))
+        assert decision.spend_usd > 0
+        assert decision.spend_is_bound
+
+
+def _sdk_response(text: str) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        output_text=text, status='completed', incomplete_details=None, model=RESOLVED_MODEL,
+        usage=types.SimpleNamespace(
+            input_tokens=1_000, output_tokens=100,
+            output_tokens_details=types.SimpleNamespace(reasoning_tokens=40),
+        ),
+    )
+
+
+class TestTheRoute:
+    @virtual_clock_test
+    async def test_the_bound_route_makes_one_sdk_attempt_per_check_at_low_effort(self) -> None:
+        answers = {
+            triage_prompts.SHARED_CLAIM_PROMPT: a_says(),
+            triage_prompts.INDEPENDENT_SUMMARIES_PROMPT: b_says(),
+            triage_prompts.PROTECT_READER_PROMPT: p_says(),
+        }
+
+        async def create(**kwargs: Any) -> types.SimpleNamespace:
+            return _sdk_response(json.dumps(answers[kwargs['instructions']]))
+
+        client = sdk_client_double()
+        client.responses.create = AsyncMock(side_effect=create)
+        route = {'api_key': 'sk-test', 'base_url': 'https://judge.example/v1'}
+        with patch('openai.AsyncOpenAI', return_value=client) as constructor:
+            decision = await decide_candidate(candidate(), model_call=candidate_model_call(route))
+        assert decision.action is CandidateAction.STANDALONE
+        assert constructor.call_count == 3
+        for construction in constructor.call_args_list:
+            assert construction.kwargs == {**route, 'max_retries': 0}
+        for sent in client.responses.create.call_args_list:
+            assert sent.kwargs['model'] == 'gpt-6.1-sol'
+            assert sent.kwargs['reasoning'] == {'effort': 'low'}
+            assert 'temperature' not in sent.kwargs
+            assert sent.kwargs['max_output_tokens'] == 1024
+            assert sent.kwargs['text'] == {'format': {'type': 'json_object'}}
+            assert sent.kwargs['input'] == triage_prompts.render_user_message(PARENT_TEXT, CHILD_TEXT)
