@@ -102,6 +102,17 @@ async def _refused(store: TriageStore) -> TriageStoreUnavailable:
     return caught.value
 
 
+async def _opens(data_dir: Path) -> bool:
+    """Whether a store over *data_dir* opens and answers a read."""
+    store = _store(data_dir)
+    await store.open()
+    try:
+        await store.current_epoch()
+    finally:
+        await store.close()
+    return True
+
+
 class TestOpeningAndAvailability:
     @pytest.mark.asyncio
     async def test_a_fresh_open_creates_an_owner_only_file(self, store: TriageStore, tmp_path: Path):
@@ -123,6 +134,25 @@ class TestOpeningAndAvailability:
 
         assert refusal.reason is UnavailableReason.PERMISSIONS
         assert _mode(path) == 0o644
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('suffix', ['-wal', '-shm', '-journal'])
+    async def test_a_readable_sibling_file_is_refused_and_left_alone(self, tmp_path: Path, suffix: str):
+        """SQLite reuses a sibling as it finds it, so a readable one would expose the note text written to it."""
+        first = _store(tmp_path)
+        await first.open()
+        await first.close()
+        sibling = tmp_path / (STORE_FILENAME + suffix)
+        assert not sibling.exists()
+        sibling.write_bytes(b'')
+        sibling.chmod(0o644)
+
+        refusal = await _refused(_store(tmp_path))
+
+        assert refusal.reason is UnavailableReason.PERMISSIONS
+        assert _mode(sibling) == 0o644
+        sibling.chmod(0o600)
+        assert await _opens(tmp_path), 'positive control: an owner-only sibling is accepted'
 
     @pytest.mark.asyncio
     async def test_a_newer_schema_is_refused(self, tmp_path: Path):

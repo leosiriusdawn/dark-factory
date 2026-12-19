@@ -603,27 +603,40 @@ async def _apply_transition(
     return dataclasses.replace(current, phase=target, version=version + 1, phase_started_at=_instant(stamp))
 
 
+#: The files SQLite keeps beside the database; each can hold the same note text.
+_SIBLING_SUFFIXES = ('-wal', '-shm', '-journal')
+
+
+def _owner_only(info: os.stat_result) -> bool:
+    """Whether *info* is a regular file of ours that no group or other user can read or write."""
+    return stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077 and info.st_uid == os.geteuid()
+
+
 def _prepare_private_file(path: Path) -> None:
-    """Create *path* owner-only, or refuse an existing one that is not.
+    """Create *path* owner-only, or refuse an existing one that is not, or a sibling beside it that is not.
 
     Blocking filesystem work: callers reach it through ``asyncio.to_thread``.
     An existing file is never re-permissioned, so a copied or tampered file is
-    surfaced rather than adopted.
+    surfaced rather than adopted. SQLite reuses an existing ``-wal``, ``-shm``
+    or ``-journal`` as it finds it, so each one present is held to the same
+    rule as the database.
     """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         except FileExistsError:
-            info = os.lstat(path)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_mode & 0o077
-                or info.st_uid != os.geteuid()
-            ):
+            if not _owner_only(os.lstat(path)):
                 raise TriageStoreUnavailable(UnavailableReason.PERMISSIONS, 'open') from None
         else:
             os.close(fd)
+        for suffix in _SIBLING_SUFFIXES:
+            try:
+                sibling = os.lstat(path.with_name(path.name + suffix))
+            except FileNotFoundError:
+                continue
+            if not _owner_only(sibling):
+                raise TriageStoreUnavailable(UnavailableReason.PERMISSIONS, 'open')
     except PermissionError as exc:
         raise TriageStoreUnavailable(UnavailableReason.PERMISSIONS, 'open', exc) from exc
     except OSError as exc:
