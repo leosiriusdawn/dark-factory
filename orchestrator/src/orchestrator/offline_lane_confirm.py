@@ -39,9 +39,12 @@ from orchestrator.offline_lane_records import (
     ProbeResult,
     RunRecord,
 )
+from orchestrator.offline_lane_reify_confirm import (
+    NUMERIC_CONFIRM_IDS_EXIT,
+    NUMERIC_CONFIRM_REFUSED_EXIT,
+)
 from orchestrator.offline_lane_runs import (
     INFRA_SCOPE,
-    NUMERIC_CONFIRM_IDS_EXIT,
     RUN_ALL_INFRA_SCRIPT,
     RUN_OFFLINE_DEEP_SCRIPT,
     ConfirmRunner,
@@ -49,7 +52,6 @@ from orchestrator.offline_lane_runs import (
     OutputFormat,
     command_cwd,
     junit_failing_node_ids,
-    printed_ids,
 )
 from orchestrator.verify import (
     FailureKind,
@@ -66,7 +68,6 @@ if TYPE_CHECKING:
     from orchestrator.config import LaneCommand
 
 CONFIRM_TEST_TIMEOUT_SECS = 300
-NUMERIC_CONFIRM_REFUSED_EXIT = 64
 # reify's outcome record of a numeric confirm that exited 0 or 100, relative to
 # the worktree: the default of reify's REIFY_VERIFY_CONFIRM_OUTCOME knob (reify
 # scripts/reify_verify/confirm.py module docstring, reify task 12226).
@@ -557,7 +558,8 @@ async def _confirm_numeric(worktree: Path, runner: ConfirmRunner) -> Confirmed |
     if unconfirmable is not None:
         return unconfirmable
     named = await asyncio.to_thread(_read_record, record_path) if slot_empty else _RecordNamed()
-    printed = printed_ids(launched.text) if launched.record.returncode == NUMERIC_CONFIRM_IDS_EXIT else ()
+    # The record already holds the printed ids, read under the confirm's own exit gate.
+    printed = tuple(failure.node for failure in launched.record.failures)
     return Confirmed(ConfirmMode.LEG_NATIVE, printed, named.cleared, named.inconclusive)
 
 
