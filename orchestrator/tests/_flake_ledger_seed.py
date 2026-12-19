@@ -21,8 +21,9 @@ def seed_occurrence(
     verdict: str = FlakeVerdict.passes_in_isolation,
     call_site: str = FlakeCallSite.merge_gate,
     psi: float | None = None,
+    detail: str = '{}',
 ) -> None:
-    """Insert one flake_occurrence row with raw sqlite3.
+    """Insert one flake_occurrence row with raw sqlite3; *detail* is the row's JSON detail.
 
     Deliberately NOT via record_flake_occurrence: test_flake_ledger.py's header
     establishes the raw-sqlite convention for on-disk truth, and here it additionally
@@ -34,8 +35,8 @@ def seed_occurrence(
             'INSERT INTO flake_occurrence '
             '(observed_at, test_id, project_id, verdict, call_site, runner, '
             ' merge_sha, task_id, psi_cpu_some10, detail) '
-            "VALUES (?, ?, 'dark_factory', ?, ?, 'local', NULL, NULL, ?, '{}')",
-            (observed_at, test_id, str(verdict), str(call_site), psi),
+            "VALUES (?, ?, 'dark_factory', ?, ?, 'local', NULL, NULL, ?, ?)",
+            (observed_at, test_id, str(verdict), str(call_site), psi, detail),
         )
         conn.commit()
     finally:

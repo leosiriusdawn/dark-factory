@@ -781,8 +781,14 @@ class TestFlakeLedgerHealthPass:
 
     @staticmethod
     def _config(tmp_path: Path) -> OrchestratorConfig:
-        """Operational config, with every flake_ledger knob this test relies on pinned."""
-        config = OrchestratorConfig(project_root=tmp_path)
+        """Operational config, with every flake_ledger knob this test relies on pinned.
+
+        The root test_command is pinned to a pytest run the isolated rerun can scope.
+        A bare config inherits the operational YAML's chained command, and with no
+        module configs discovered, merge_gate's class 1 would read not applicable
+        (isolated_rerun_reach.py, task 13157).
+        """
+        config = OrchestratorConfig(project_root=tmp_path, test_command='pytest')
         config.flake_ledger.enabled = True
         config.flake_ledger.gate_blind_rate_threshold = 0.25
         config.flake_ledger.gate_blind_min_observations = 8
@@ -857,6 +863,20 @@ class TestFlakeLedgerHealthPass:
     ) -> None:
         h = self._blind_harness(tmp_path)
         h.config.flake_ledger.gate_blind_rate_threshold = 1.0
+
+        await self._health_service(h).pass_fn()
+
+        assert self._gate_blind_records(h) == []
+
+    @pytest.mark.asyncio
+    async def test_a_project_the_rerun_cannot_reach_files_no_gate_blind_record(
+        self, tmp_path: Path,
+    ) -> None:
+        # reify's shape: no module registered, a root test_command that is not one
+        # pytest run.  The pass reads that from the config the harness holds.
+        h = self._blind_harness(tmp_path)
+        h.config.test_command = './scripts/verify.sh test --scope branch --include-infra'
+        h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
 
         await self._health_service(h).pass_fn()
 
