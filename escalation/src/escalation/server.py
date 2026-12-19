@@ -5043,10 +5043,18 @@ def create_server(
         # of silently attaching onto a dead id.
         # _nonblocking_state_response (below) resolves the same worker handle
         # for position/queue_depth via _get_merge_worker; keep both consistent.
+        # The same handle's pipeline_depth is the merge_queued row's
+        # queue_depth (task 5622), so the event and this tool's response read
+        # one count.
         _live_merge_worker = _get_merge_worker(harness)
         live_snapshot = (
             _live_merge_worker.snapshot
             if _live_merge_worker is not None and hasattr(_live_merge_worker, 'snapshot')
+            else None
+        )
+        pipeline_depth = (
+            _live_merge_worker.pipeline_depth
+            if _live_merge_worker is not None and hasattr(_live_merge_worker, 'pipeline_depth')
             else None
         )
 
@@ -5144,6 +5152,7 @@ def create_server(
             classifier_git_ops=git_ops_for_scan,
             retention=_get_terminal_retention(harness),
             hold=intake_hold,
+            pipeline_depth=pipeline_depth,
         )
         held_payload: dict[str, list] = (
             dispatch.merge_hold.as_payload() if dispatch.merge_hold is not None

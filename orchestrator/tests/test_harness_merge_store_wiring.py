@@ -279,6 +279,30 @@ class TestRecoverPendingMergesDelegates:
         assert lookup('7810') == row
         assert lookup('unknown') is None
 
+    async def test_recovery_forwards_the_live_worker_s_pipeline_depth(
+        self, mock_orch_config, tmp_path: Path
+    ):
+        """Recovered requests' merge_queued rows read the merge worker's depth
+        (task 5622): the worker is started at step 1b, before recovery (1c0a)."""
+        h = _build_harness(mock_orch_config)
+        h.event_store = None
+        worker = MagicMock()
+        h._merge_worker = worker
+
+        kw = (await _recover_through_spy(h)).call_args.kwargs
+
+        assert kw.get('pipeline_depth') == worker.pipeline_depth
+
+    async def test_recovery_without_a_worker_forwards_no_depth(
+        self, mock_orch_config, tmp_path: Path
+    ):
+        h = _build_harness(mock_orch_config)
+        h.event_store = None
+
+        kw = (await _recover_through_spy(h)).call_args.kwargs
+
+        assert 'pipeline_depth' in kw and kw['pipeline_depth'] is None
+
 
 # ---------------------------------------------------------------------------
 # Test 4 — the harness's merge queue journals each request at acceptance

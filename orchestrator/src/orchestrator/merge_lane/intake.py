@@ -76,7 +76,7 @@ def _emit_merge_queued(
     req: MergeRequest,
     reason: str | None = None,
     *,
-    queue_depth: int | None = None,
+    pipeline_depth: Callable[[], object] | None = None,
     position: int | None = None,
     priority: TaskPriority = UNKNOWN_PRIORITY,
     hold: MergeHold | None = None,
@@ -89,8 +89,10 @@ def _emit_merge_queued(
     (see :class:`_TrainMergeHost`).  If
     *reason* is provided (e.g. ``'cas_retry'``) it is stored in ``data``.
 
-    *queue_depth* (when provided) records how deep the main queue was at the
-    moment of enqueue — O(1) qsize() from the call site.  *position* (when
+    ``data['queue_depth']`` is *pipeline_depth*'s count of the merge pipeline
+    (``orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.pipeline_depth``),
+    read here, after the put, so it includes this request; it is omitted when
+    unknown (:func:`pipeline_depth_field`).  *position* (when
     provided) records the front-of-line position for urgent re-inserts (0 ==
     head).  ``data['source']`` is *req*'s ``route``, the door it entered by
     (:class:`orchestrator.merge_lane.types.MergeRoute`) — e.g.
@@ -112,11 +114,10 @@ def _emit_merge_queued(
         **queued_request_fields(req, priority, now=datetime.now(UTC)),
         'lane_assigned_by': lane_assigned_by(req.lane),
         'submitted_lane': assignment.submitted if assignment is not None else req.lane,
+        **pipeline_depth_field(pipeline_depth, request_id=req.request_id),
     }
     if reason is not None:
         data['reason'] = reason
-    if queue_depth is not None:
-        data['queue_depth'] = queue_depth
     if position is not None:
         data['position'] = position
     if req.route is not None:
@@ -140,8 +141,14 @@ async def enqueue_merge_request(
     registry: InFlightMergeRegistry | None = None,
     task_priority: TaskPriorityLookup | None = None,
     hold: IntakeHold | None = None,
+    pipeline_depth: Callable[[], int] | None = None,
 ) -> MergeHold | None:
     """Enqueue a MergeRequest and emit a merge_queued event; the hold's receipt.
+
+    *pipeline_depth* (task 5622), the merge worker's depth accessor, is read
+    once right after the put, so the count includes *req*, and only when
+    *event_store* is set; merge_queued records it as ``queue_depth``. With no provider, or a failed read
+    (:func:`read_pipeline_depth`), the key is omitted.
 
     *hold* (task 10214), when given, takes the request's file hold once,
     synchronously, just before the put: its keys are on ``req.held_lock_keys``
@@ -246,11 +253,57 @@ async def enqueue_merge_request(
     req.result.add_done_callback(_on_finalized)
     receipt = await _put_holding(queue, req, hold)
     _emit_merge_queued(
-        event_store, req, queue_depth=queue.qsize(),
+        event_store, req,
+        pipeline_depth=pipeline_depth,
         priority=read_task_priority(task_priority, req.task_id),
         hold=receipt,
     )
     return receipt
+
+
+def read_pipeline_depth(
+    pipeline_depth: Callable[[], object] | None, *, request_id: str,
+) -> int | None:
+    """*pipeline_depth*'s count for a merge event about *request_id*; None when unknown.
+
+    The provider may return anything, because its value is checked here.
+    None when there is no provider, when it raises, or when its value is not
+    a non-negative int (a bool is not a count). A failed read is logged as a
+    WARNING and never raised, for two reasons. Read after the put, a fault
+    that escaped would make :func:`_enqueue_holding_slot` release the slot of
+    a request that is already queued. And a value that is not a count must
+    not reach the payload: ``EventStore.emit`` swallows the serialization
+    failure, so the whole row would be lost, not just its depth.
+    """
+    if pipeline_depth is None:
+        return None
+    try:
+        depth = pipeline_depth()
+    except Exception:
+        logger.warning(
+            'merge pipeline depth could not be read for request_id=%s; '
+            'the event omits it', request_id, exc_info=True,
+        )
+        return None
+    if isinstance(depth, int) and not isinstance(depth, bool) and depth >= 0:
+        return depth
+    logger.warning(
+        'merge pipeline depth for request_id=%s is not a count (%r); the event omits it',
+        request_id, depth,
+    )
+    return None
+
+
+def pipeline_depth_field(
+    pipeline_depth: Callable[[], object] | None, *, request_id: str,
+) -> dict[str, int]:
+    """``{'queue_depth': n}`` from :func:`read_pipeline_depth`, or ``{}`` when it is unknown.
+
+    For an event payload built as a literal, so an unknown depth is absent,
+    as on merge_queued, never null.
+    """
+    depth = read_pipeline_depth(pipeline_depth, request_id=request_id)
+    return {} if depth is None else {'queue_depth': depth}
 
 
 async def _put_holding(
@@ -343,6 +396,7 @@ async def _enqueue_holding_slot(
     retention: TerminalOutcomeRetention | None,
     task_priority: TaskPriorityLookup | None = None,
     hold: IntakeHold | None = None,
+    pipeline_depth: Callable[[], int] | None = None,
 ) -> MergeHold | None:
     """Enqueue *req* through :func:`enqueue_merge_request`, guarding its slot; the hold's receipt.
 
@@ -356,7 +410,7 @@ async def _enqueue_holding_slot(
     try:
         return await enqueue_merge_request(
             queue, req, event_store, retention=retention, registry=registry,
-            task_priority=task_priority, hold=hold,
+            task_priority=task_priority, hold=hold, pipeline_depth=pipeline_depth,
         )
     except BaseException:
         if holds_slot and registry is not None:
@@ -371,6 +425,7 @@ async def register_and_enqueue_merge_request(
     *,
     retention: TerminalOutcomeRetention | None = None,
     task_priority: TaskPriorityLookup | None = None,
+    pipeline_depth: Callable[[], int] | None = None,
 ) -> bool:
     """Workflow-path enqueue that registers the branch in the in-flight registry.
 
@@ -392,7 +447,8 @@ async def register_and_enqueue_merge_request(
     populates the in-memory ring alongside the MCP path (see
     :func:`coalesce_or_enqueue_merge_request`).  Existing call sites in
     workflow.py pass only positional args so this keyword-only param is
-    backwards-compatible.
+    backwards-compatible. *pipeline_depth* is forwarded to the same
+    chokepoint for merge_queued's ``queue_depth``.
 
     Returns True if the registry slot was newly acquired (caller's branch was
     free); False if the slot was already held by another task or *registry* is
@@ -403,7 +459,10 @@ async def register_and_enqueue_merge_request(
         if registry is not None
         else False
     )
-    await _enqueue_holding_slot(queue, req, event_store, registry, retention, task_priority)
+    await _enqueue_holding_slot(
+        queue, req, event_store, registry, retention, task_priority,
+        pipeline_depth=pipeline_depth,
+    )
     return acquired
 
 
@@ -653,6 +712,7 @@ async def coalesce_or_enqueue_merge_request(
     live_snapshot: Callable[[], dict] | None = None,
     classifier_git_ops: GitOps | None = None,
     hold: IntakeHold | None = None,
+    pipeline_depth: Callable[[], int] | None = None,
 ) -> MergeDispatchResult:
     """De-dup gate for the merge_request MCP chokepoint.
 
@@ -749,8 +809,14 @@ async def coalesce_or_enqueue_merge_request(
     *hold* (keyword-only, default None; task 10214) is taken only when the
     request is dispatched, by :func:`enqueue_merge_request`; a coalesced or
     rejected request takes none. Its receipt is the result's ``merge_hold``.
+
+    *pipeline_depth* (keyword-only, default None; task 5622) is the merge
+    worker's depth accessor, read for merge_queued's ``queue_depth`` only when
+    the request is dispatched.
     """
-    submission = _Submission(queue, req, event_store, registry, retention, live_snapshot, hold)
+    submission = _Submission(
+        queue, req, event_store, registry, retention, live_snapshot, hold, pipeline_depth,
+    )
     decided = await _registry_fast_path(submission, git_ops, classifier_git_ops)
     if decided is None and git_ops is not None:
         decided = await _disk_scan_path(submission, git_ops, liveness_secs)
@@ -771,6 +837,8 @@ class _Submission:
     live_snapshot: Callable[[], dict] | None
     hold: IntakeHold | None = None
     """Taken only when the submission is dispatched (:func:`_dispatch`)."""
+    pipeline_depth: Callable[[], int] | None = None
+    """Read for merge_queued's ``queue_depth`` only when the submission is dispatched."""
 
     @property
     def branch(self) -> str:
@@ -1185,6 +1253,7 @@ async def _dispatch(submission: _Submission) -> MergeDispatchResult:
     receipt = await _enqueue_holding_slot(
         submission.queue, submission.req, submission.event_store,
         submission.registry, submission.retention, hold=submission.hold,
+        pipeline_depth=submission.pipeline_depth,
     )
     return MergeDispatchResult(
         dispatched=True,

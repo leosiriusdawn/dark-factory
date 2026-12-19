@@ -46,6 +46,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
+from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.types import MergeBlockCategory, MergeOutcome, MergeRoute
 from orchestrator.recovery_emission import RecoverySweepTally
@@ -110,13 +111,19 @@ async def _drain_background(harness: Harness) -> None:
     await asyncio.gather(*list(harness._background_tasks))
 
 
-def _merge_queue_depth(harness: Harness) -> int:
-    """Depth of the harness's private merge queue.
+def _merge_queue(harness: Harness) -> asyncio.Queue:
+    """The harness's private merge queue.
 
-    Ditto — this is the suite's most-repeated internal read, so it gets the
-    same single-site treatment rather than one coupling per assertion.
+    Ditto — this is the suite's most-repeated internal read, so it and
+    :func:`_merge_queue_depth` get the same single-site treatment rather than
+    one coupling per assertion.
     """
-    return harness._merge_queue.qsize()
+    return harness._merge_queue
+
+
+def _merge_queue_depth(harness: Harness) -> int:
+    """Depth of the harness's private merge queue (see :func:`_merge_queue`)."""
+    return _merge_queue(harness).qsize()
 
 
 @pytest.fixture(autouse=True)
@@ -548,6 +555,26 @@ class TestMaybeSubmitStrandedVerifiedGreen:
         )
         assert len(rows) == 1
         assert (rows[0].get('data') or {}).get('source') == 'stranded-reaper'
+
+    async def test_submit_records_the_merge_worker_s_pipeline_depth(
+        self, harness: Harness, tmp_path: Path,
+    ) -> None:
+        """With a real (not running) merge worker on the harness, the stranded
+        submission's merge_queued row carries that worker's pipeline depth:
+        one, for the single submission sitting in its inbox (task 5622)."""
+        worker = MergeLane(harness.git_ops, _merge_queue(harness))
+        harness._merge_worker = worker
+        with patch(
+            'orchestrator.harness.detect_verified_green',
+            AsyncMock(return_value=_match(tmp_path)),
+        ):
+            await _submit_stranded(harness, _TID, {})
+
+        assert harness.event_store is not None
+        [row] = harness.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TID,
+        )
+        assert (row.get('data') or {}).get('queue_depth') == worker.pipeline_depth() == 1
 
     async def test_submit_files_no_stranded_blocked_l1_itself(
         self, harness: Harness, tmp_path: Path,
@@ -1563,6 +1590,7 @@ class TestSubmitVerifiedGreenMergeRequest:
         event_store: EventStore | None = None,
         merge_queue: asyncio.Queue | None = None,
         config: Any = None,
+        pipeline_depth: Callable[[], int] | None = None,
     ):
         from orchestrator.merge_lane.types import QueuedBranch
 
@@ -1584,6 +1612,7 @@ class TestSubmitVerifiedGreenMergeRequest:
             marker_key=marker_key,
             done_callback=done_callback or (lambda fut: None),
             update_task=update_task or AsyncMock(return_value=True),
+            pipeline_depth=pipeline_depth,
         )
         return req, queue
 
@@ -1630,6 +1659,16 @@ class TestSubmitVerifiedGreenMergeRequest:
         )
         assert len(rows) == 1
         assert (rows[0].get('data') or {}).get('source') == 'architect-desync'
+
+    async def test_records_the_pipeline_depth_on_merge_queued(
+        self, tmp_path: Path,
+    ) -> None:
+        """The worker's depth accessor reaches the merge_queued row (task 5622)."""
+        store = EventStore(tmp_path / 'submit-runs.db', 'run-1')
+        await self._submit(tmp_path, event_store=store, pipeline_depth=lambda: 5)
+
+        [row] = store.fetch_events_by_type_all_runs(EventType.merge_queued, task_id=_TID)
+        assert (row.get('data') or {}).get('queue_depth') == 5
 
     async def test_stamps_marker_under_the_given_key(
         self, tmp_path: Path,

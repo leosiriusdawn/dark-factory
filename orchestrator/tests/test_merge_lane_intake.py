@@ -17,6 +17,9 @@ rebased-twin and force-push arms (``TestC3SubmitGateQueued``).
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -781,3 +784,118 @@ async def test_a_direct_enqueue_takes_its_hold_once_and_returns_the_receipt(
     assert receipt == RECEIPT
     assert hold.taken == [req]
     assert hold.abandoned == []
+
+
+# ---------------------------------------------------------------------------
+# (G) merge_queued records the merge pipeline's depth from the worker's
+# accessor, read once after the put (task 5622)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def stored(tmp_path: Path) -> EventStore:
+    """A real event store: its rows are the serialized payloads."""
+    return EventStore(db_path=tmp_path / 'depth-events.db', run_id='depth')
+
+
+def queued_rows(store: EventStore) -> list[dict]:
+    conn = sqlite3.connect(str(store.db_path))
+    try:
+        found = conn.execute(
+            'SELECT data FROM events WHERE event_type = ? ORDER BY id',
+            (EventType.merge_queued.value,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [json.loads(data) for (data,) in found]
+
+
+def _raising_depth() -> int:
+    raise RuntimeError('census broke')
+
+
+@pytest.mark.asyncio
+async def test_the_pipeline_depth_is_read_once_after_each_put(
+    config: OrchestratorConfig, stored: EventStore,
+) -> None:
+    queue: asyncio.Queue = asyncio.Queue()
+    reads: list[int] = []
+
+    def depth() -> int:
+        reads.append(queue.qsize())
+        return 40 + queue.qsize()
+
+    for branch in ('901', '902', '903'):
+        await intake.enqueue_merge_request(
+            queue, merge_request(config, branch), stored, pipeline_depth=depth,
+        )
+
+    assert reads == [1, 2, 3], 'one read per enqueue, each after its put'
+    assert [row['queue_depth'] for row in queued_rows(stored)] == [41, 42, 43]
+
+
+@pytest.mark.asyncio
+async def test_without_a_provider_the_row_omits_the_depth(
+    config: OrchestratorConfig, stored: EventStore,
+) -> None:
+    await intake.enqueue_merge_request(asyncio.Queue(), merge_request(config), stored)
+
+    [queued] = queued_rows(stored)
+    assert 'queue_depth' not in queued
+
+
+@pytest.mark.asyncio
+async def test_a_raising_provider_does_not_fail_the_enqueue(
+    config: OrchestratorConfig, stored: EventStore, caplog: pytest.LogCaptureFixture,
+) -> None:
+    queue: asyncio.Queue = asyncio.Queue()
+    req = merge_request(config, request_id='mr-raising')
+
+    with caplog.at_level(logging.WARNING):
+        await intake.enqueue_merge_request(queue, req, stored, pipeline_depth=_raising_depth)
+
+    assert queue.qsize() == 1
+    [queued] = queued_rows(stored)
+    assert 'queue_depth' not in queued
+    assert any(
+        r.levelno == logging.WARNING and 'mr-raising' in r.getMessage() for r in caplog.records
+    )
+
+
+@pytest.mark.parametrize('value', [object(), True, -1], ids=['non-int', 'bool', 'negative'])
+def test_a_depth_that_is_not_a_count_is_unknown(
+    caplog: pytest.LogCaptureFixture, value: object,
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        depth = intake.read_pipeline_depth(lambda: value, request_id='mr-odd')
+
+    assert depth is None
+    assert any(
+        r.levelno == logging.WARNING and 'mr-odd' in r.getMessage() and repr(value) in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_workflow_door_forwards_the_provider(
+    config: OrchestratorConfig, stored: EventStore, registry: InFlightMergeRegistry,
+) -> None:
+    await register_and_enqueue_merge_request(
+        asyncio.Queue(), merge_request(config), stored, registry, pipeline_depth=lambda: 11,
+    )
+
+    [queued] = queued_rows(stored)
+    assert queued['queue_depth'] == 11
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_door_forwards_the_provider_on_dispatch(
+    config: OrchestratorConfig, stored: EventStore, registry: InFlightMergeRegistry,
+) -> None:
+    result = await coalesce_or_enqueue_merge_request(
+        asyncio.Queue(), merge_request(config), stored, registry, pipeline_depth=lambda: 12,
+    )
+
+    assert result.dispatched is True
+    [queued] = queued_rows(stored)
+    assert queued['queue_depth'] == 12

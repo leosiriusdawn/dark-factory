@@ -722,6 +722,49 @@ class TestRecoveryFinalizesAProvenLanding:
 
 
 # ---------------------------------------------------------------------------
+# task 5622 — recovered requests record the merge pipeline's depth
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestRecoveryRecordsThePipelineDepth:
+    """Every recovered request's merge_queued row carries the merge worker's
+    pipeline depth (task 5622), on the no-registry phase 2a and the registry
+    phase 2b alike."""
+
+    async def _recover(self, tmp_path: Path, *, registry: InFlightMergeRegistry | None) -> list[dict]:
+        config = _real_config(tmp_path)
+        wt = tmp_path / 'wt'
+        wt.mkdir()
+        store = MergeQueueStore(tmp_path / 'merge_queue.json')
+        for task_id in ('5622a', '5622b'):
+            store.record(_make_req(task_id, task_id, wt, config))
+        event_store = EventStore(tmp_path / 'runs.db', 'run-5622')
+
+        await recover_pending_merges(
+            store, asyncio.Queue(), _git_ops_with_on_main(), config, event_store=event_store,
+            main_branch='main', branch_prefix='task/', registry=registry,
+            enqueue_merge_request=enqueue_merge_request,
+            select_recovery_winner=select_recovery_winner,
+            pipeline_depth=lambda: 9,
+        )
+        return [
+            row.get('data') or {}
+            for row in event_store.fetch_events_by_type_all_runs(EventType.merge_queued)
+        ]
+
+    async def test_phase_2a_without_a_registry(self, tmp_path: Path) -> None:
+        rows = await self._recover(tmp_path, registry=None)
+
+        assert [row['queue_depth'] for row in rows] == [9, 9]
+
+    async def test_phase_2b_with_a_registry(self, tmp_path: Path) -> None:
+        rows = await self._recover(tmp_path, registry=InFlightMergeRegistry())
+
+        assert [row['queue_depth'] for row in rows] == [9, 9]
+
+
+# ---------------------------------------------------------------------------
 # task 2926 (C3 γ) step-3 — recover_pending_merges registry-gated dedup
 # ---------------------------------------------------------------------------
 

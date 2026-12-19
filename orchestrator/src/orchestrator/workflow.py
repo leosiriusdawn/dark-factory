@@ -2225,6 +2225,12 @@ class TaskWorkflow:
         return files if files else None
 
     @property
+    def _merge_pipeline_depth(self) -> Callable[[], int] | None:
+        """The merge worker's pipeline-depth accessor that every merge this
+        workflow enqueues hands to merge_queued (task 5622); None without a worker."""
+        return self.merge_worker.pipeline_depth if self.merge_worker is not None else None
+
+    @property
     def _train(self) -> TrainMembership | None:
         """Return the train membership dict if this task is a train member, else None.
 
@@ -2506,6 +2512,7 @@ class TaskWorkflow:
         await register_and_enqueue_merge_request(
             self.merge_queue, req, self.event_store, self.merge_inflight_registry,
             task_priority=self._task_priority,
+            pipeline_depth=self._merge_pipeline_depth,
         )
 
         # W9-θ: a cancel-win now raises WorkflowCancelled('soft') instead of
@@ -9791,6 +9798,7 @@ class TaskWorkflow:
                 fut, tip=tip, evidence=evidence,
             ),
             update_task=self.scheduler.update_task,
+            pipeline_depth=self._merge_pipeline_depth,
         )
         if self.event_store:
             self.event_store.emit(
@@ -14638,6 +14646,7 @@ class TaskWorkflow:
             _acquired = await register_and_enqueue_merge_request(
                 self.merge_queue, merge_request, self.event_store, self.merge_inflight_registry,
                 task_priority=self._task_priority,
+                pipeline_depth=self._merge_pipeline_depth,
             )
 
         # task 2753: the request is now on the durable, crash-safe merge journal
