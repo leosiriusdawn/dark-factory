@@ -16,7 +16,8 @@ from pathlib import Path
 import pytest
 from _canon_stub import canon_calls, canon_niceness, write_canon_stub
 from _lane_episode_fakes import PYTEST_TIMEOUT_LINE
-from _nextest_detect_output import DETECT_TEXT
+from _nextest_detect_output import DETECT_TEXT, STARVED_CLEARED_IDS
+from _reify_confirm_contract import REIFY_REFUSED_LINE
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 from shared.verify_admission import nice_prefix
 
@@ -34,8 +35,10 @@ from orchestrator.offline_lane_records import (
 )
 from orchestrator.offline_lane_runs import (
     INFRA_SCOPE,
+    NUMERIC_CONFIRM_IDS_EXIT,
     RUN_ALL_INFRA_SCRIPT,
     RUN_OFFLINE_DEEP_SCRIPT,
+    UNREPORTED_KIND_LINE,
     OutputFormat,
     command_cwd,
     command_runner,
@@ -50,6 +53,7 @@ from orchestrator.offline_lane_starvation import (
     PressureMeter,
     explained_by_starvation,
     host_pressure_totals,
+    is_harness_timeout,
 )
 
 pytestmark = pytest.mark.medium
@@ -515,3 +519,86 @@ async def test_the_numeric_detect_records_nextests_failing_tests(tmp_path: Path)
     assert record.returncode == 100
     assert record.failures == nextest_failures(DETECT_TEXT)
     assert record.ids_available is True
+
+
+# Task 14617: the numeric confirm's record names each id it printed, whose kind reify does not report.
+
+_DEBUG_ID, _RELEASE_ID = STARVED_CLEARED_IDS[0], STARVED_CLEARED_IDS[2]
+
+
+async def _launch_in(
+    store: RunRecordStore, worktree: Path, argv: list[str], phase: Phase, output_format: OutputFormat,
+) -> RunRecord:
+    lane_pass = store.current_pass('q')
+    assert lane_pass is not None
+    launched = await launch(
+        argv,
+        cwd=worktree,
+        env={'PATH': os.environ['PATH']},
+        store=store,
+        lane_pass=lane_pass,
+        phase=phase,
+        output_format=output_format,
+        timeout_secs=_UNREACHED_BOUND_SECS,
+        launcher=UNPREFIXED,
+        nice=(),
+        meter=_ScriptedMeter(),
+    )
+    return launched.record
+
+
+def _printing(*lines: str, exit_status: int) -> list[str]:
+    printed = ''.join(f'{line}\n' for line in lines)
+    return ['sh', '-c', f'printf %s "$1"; exit {exit_status}', 'sh', printed]
+
+
+@pytest.mark.asyncio
+async def test_a_numeric_confirm_on_its_ids_exit_records_each_printed_id_with_its_kind_unreported(tmp_path: Path):
+    store, worktree = _store_with_pass(tmp_path)
+
+    record = await _launch_in(
+        store, worktree, _printing(_DEBUG_ID, '', f'  {_RELEASE_ID}  ', exit_status=NUMERIC_CONFIRM_IDS_EXIT),
+        Phase.CONFIRM, OutputFormat.PRINTED_IDS,
+    )
+
+    assert record.failures == (
+        FailureRecord(_DEBUG_ID, 'failed', UNREPORTED_KIND_LINE),
+        FailureRecord(_RELEASE_ID, 'failed', UNREPORTED_KIND_LINE),
+    )
+    assert not is_harness_timeout(UNREPORTED_KIND_LINE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('lines', 'exit_status'),
+    [((_DEBUG_ID, _RELEASE_ID), 0), ((REIFY_REFUSED_LINE,), 64)],
+    ids=['exit-0', 'refused'],
+)
+async def test_a_numeric_confirm_on_any_other_exit_records_no_failures(
+    tmp_path: Path, lines: tuple[str, ...], exit_status: int,
+):
+    store, worktree = _store_with_pass(tmp_path)
+
+    record = await _launch_in(
+        store, worktree, _printing(*lines, exit_status=exit_status), Phase.CONFIRM, OutputFormat.PRINTED_IDS,
+    )
+
+    assert record.failures == ()
+
+
+@pytest.mark.asyncio
+async def test_a_starved_nextest_timeout_the_numeric_confirm_reproduced_is_not_explained_by_starvation(
+    tmp_path: Path,
+):
+    store, worktree = _store_with_pass(tmp_path)
+    log = tmp_path / 'detect.log'
+    log.write_text(DETECT_TEXT)
+    detect = await _launch_in(store, worktree, ['cat', str(log)], Phase.DETECT, OutputFormat.NEXTEST)
+    confirm = await _launch_in(
+        store, worktree, _printing(_DEBUG_ID, exit_status=NUMERIC_CONFIRM_IDS_EXIT),
+        Phase.CONFIRM, OutputFormat.PRINTED_IDS,
+    )
+
+    assert detect.pressure == confirm.pressure == _STARVED_WINDOW
+    assert explained_by_starvation(_DEBUG_ID, [detect])
+    assert not explained_by_starvation(_DEBUG_ID, [detect, confirm])

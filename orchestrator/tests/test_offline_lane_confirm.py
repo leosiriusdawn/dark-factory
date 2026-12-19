@@ -738,7 +738,7 @@ class TestLegacyLegs:
 
         assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, ('tests::test_b', 'tests::test_a'), (), ())
         assert runner.only_call == _Call(
-            [RUN_OFFLINE_DEEP_SCRIPT, '--test-threads=1', '--confirm-failed'], tmp_path, OutputFormat.OPAQUE, None,
+            [RUN_OFFLINE_DEEP_SCRIPT, '--test-threads=1', '--confirm-failed'], tmp_path, OutputFormat.PRINTED_IDS, None,
             nice_prefix('background'),
         )
 
