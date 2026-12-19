@@ -3743,7 +3743,7 @@ class TestTheJudgeMeterRecordsEveryAttempt:
     """
 
     @staticmethod
-    def _service(**write_triage: object) -> types.SimpleNamespace:
+    def _service(**write_triage: Any) -> types.SimpleNamespace:
         return _judge_svc(judge_retry_base_delay_seconds=0.0, **write_triage)
 
     @pytest.mark.asyncio

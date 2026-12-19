@@ -291,7 +291,7 @@ class TriageObserver:
             self._dropped += 1
             if not self._closed:
                 self._unflushed_drops += 1
-        except Exception:  # noqa: BLE001 - the handler must never see an observer fault
+        except Exception:  # the handler must never see an observer fault
             self._errors += 1
             logger.warning('triage observer: offer failed for write_op_id=%s', write_op_id)
         return write_op_id
@@ -308,7 +308,7 @@ class TriageObserver:
             self._queue.put_nowait(_Redirects(project_id, tuple(ids)))
         except asyncio.QueueFull:
             self._redirects_dropped += 1
-        except Exception:  # noqa: BLE001 - the read path must never see an observer fault
+        except Exception:  # the read path must never see an observer fault
             self._errors += 1
             logger.warning('triage observer: redirect notice failed for project_id=%s', project_id)
 
@@ -365,7 +365,7 @@ class TriageObserver:
                 logger.warning(
                     'triage observer: store unavailable (%s) for %s', exc.reason.value, subject,
                 )
-            except Exception as exc:  # noqa: BLE001 - one bad notice must not stop the drainer
+            except Exception as exc:  # one bad notice must not stop the drainer
                 self._errors += 1
                 logger.warning('triage observer: %s processing %s', type(exc).__name__, subject)
             finally:
@@ -457,7 +457,7 @@ class TriageObserver:
         for trial in await self._store.unsettled(limit):
             try:
                 receipt = await self._receipt(trial.write_op_id, trial.offered_at)
-            except Exception as exc:  # noqa: BLE001 - an unreadable journal leaves trials OFFERED
+            except Exception as exc:  # an unreadable journal leaves trials OFFERED
                 logger.warning('triage observer: journal read %s; settle pass ended', type(exc).__name__)
                 break
             counts[(await self._store.settle(receipt)).outcome] += 1
@@ -517,7 +517,7 @@ class TriageObserver:
             nonlocal halted
             try:
                 decision = await self._score_one(pending, model_call)
-            except Exception as exc:  # noqa: BLE001 - a fault ends the pass; the trial stays pending
+            except Exception as exc:  # a fault ends the pass; the trial stays pending
                 halted = True
                 if isinstance(exc, TriageStoreUnavailable):
                     self._store_faults += 1
@@ -575,7 +575,7 @@ class TriageObserver:
         try:
             async with asyncio.timeout(self._read_deadline_s):
                 record = await self._parent_reader(capture.project_id, canonical_id)
-        except Exception as exc:  # noqa: BLE001 - any read failure is a READ_FAILED target
+        except Exception as exc:  # any read failure is a READ_FAILED target
             logger.debug(
                 'triage observer: parent read %s for canonical_id=%s',
                 type(exc).__name__, canonical_id,

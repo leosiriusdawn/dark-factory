@@ -1618,7 +1618,7 @@ def _offer_to_shadow(
             settings_digest=digest,
             judge_model=judge_model,
         ))
-    except Exception as exc:  # noqa: BLE001 - the shadow must never fail a write
+    except Exception as exc:  # the shadow must never fail a write
         logger.warning(
             'write_triage shadow: capture failed (%s) for project=%s; write proceeds unobserved',
             type(exc).__name__, project_id,
