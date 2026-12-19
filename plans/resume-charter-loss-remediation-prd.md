@@ -527,9 +527,11 @@ does not exist today (corrected under η's Amendment finding 1).
    `rearm_stopped`), defined once at
    `orchestrator/src/orchestrator/watcher_rotation_exit.py::WATCHER_EXIT_SCHEMA`.
    The supervisor honours `drained` only when its own actionable-L1 read
-   corroborates it (INV-3); a contradicted claim files the
-   `watcher_drained_claim_disputed` born-at-L2, and corroborated drained
-   exits carry their own `watcher_drained_exit_storm` rate alarm (INV-4).
+   corroborates it (INV-3). A claim contradicted by an L1 actionable both
+   at launch and after the exit files the `watcher_drained_claim_disputed`
+   born-at-L2; one that only became actionable after launch is a late
+   arrival, relaunched at once. Honoured drained exits, late arrivals
+   included, carry their own `watcher_drained_exit_storm` rate alarm (INV-4).
 4. **ε mechanism split** — how much of the quiet-project saving δ
    already captures; ε's description directs re-measuring after δ lands
    before adding config. Decide in ε.
