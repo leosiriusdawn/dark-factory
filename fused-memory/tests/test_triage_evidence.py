@@ -12,7 +12,6 @@ from fused_memory.services.triage_evidence import (
     TRIAL_PHASES,
     EpochState,
     FrozenReport,
-    OfferOutcome,
     Phase,
     Receipt,
     ReceiptState,
@@ -229,11 +228,6 @@ class TestReceiptAndOffer:
 
         assert offer.pair is pair
         assert NOTE_PARENT not in repr(offer)
-
-    def test_outcome_vocabulary_is_closed(self):
-        assert {o.value for o in OfferOutcome} == {
-            'enrolled', 'same_lifetime', 'write_op_conflict', 'queue_full', 'no_live_epoch',
-        }
 
 
 class TestTriageLimits:

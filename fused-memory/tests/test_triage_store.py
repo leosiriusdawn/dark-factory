@@ -624,7 +624,12 @@ class TestEpochAuthority:
             await store.close()
 
     @pytest.mark.asyncio
-    async def test_an_interrupted_transition_leaves_nothing_behind(self, tmp_path: Path):
+    async def test_a_cancelled_transition_rolls_back_and_the_store_stays_usable(self, tmp_path: Path):
+        """A transition cancelled while another connection holds the write lock leaves its own connection usable.
+
+        No transaction is left open on it, so once the lock is free the same
+        request applies exactly once.
+        """
         store = _store(tmp_path, busy_timeout_ms=200)
         await store.open()
         try:
