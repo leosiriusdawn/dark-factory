@@ -8059,8 +8059,18 @@ claim the timer is armed; `scripts/user_timers.py check` answers that.
   The ceiling is the longest one the leg's tests hold
   (`shared/src/shared/testing_ceiling_anchors.py::longest_spelled_ceiling`),
   and each report line names it. W is the leg's longest green `test` command
-  in the archived summaries. A leg with no green run is reported `no_run`; a
-  leg holding no anchored ceiling is reported `no_anchored_ceiling`. Neither
+  in the archived summaries, except those a registered leg-run retirement
+  covers (`scripts/timeout_headroom_selfcheck.py::registered_leg_retirements`):
+  runs started before the leg's definition changed. The cut is on each
+  command's own `started_at`, and a run with no readable start is always
+  judged. Each leg line shows how many green runs were judged and how many
+  retired, and the cut and citation of the retirement that retired them. A
+  retirement is registered only once enough post-change green runs exist. The
+  orchestrator row cuts at the landing of the last orchestrator-suite trim
+  task, ruled under esc-13848-3, -6 and -8. A leg with no
+  green run is reported `no_run`, and so is a leg whose every green run is
+  retired, never `ok`: a retirement cannot clear a leg on no evidence. A leg
+  holding no anchored ceiling is reported `no_anchored_ceiling`. Neither
   is judged. The merge gate's
   `tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry`
   applies the same floor. It also covers the repo-root fallback chain and the
