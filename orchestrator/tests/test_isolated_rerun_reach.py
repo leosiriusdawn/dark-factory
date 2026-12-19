@@ -79,7 +79,7 @@ class TestIsScopablePytestRun:
 
 class TestRerunNotApplicable:
     def test_the_pytest_rerun_call_sites_are_merge_gate_and_main_probe(self) -> None:
-        assert PYTEST_RERUN_CALL_SITES == {FlakeCallSite.merge_gate, FlakeCallSite.main_probe}
+        assert set(PYTEST_RERUN_CALL_SITES) == {FlakeCallSite.merge_gate, FlakeCallSite.main_probe}
 
     def test_a_reify_shaped_config_marks_both_pytest_rerun_call_sites(self, tmp_path: Path) -> None:
         config = OrchestratorConfig(project_root=tmp_path, test_command=REIFY_ROOT_TEST_COMMAND)

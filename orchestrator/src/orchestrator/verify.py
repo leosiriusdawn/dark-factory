@@ -115,6 +115,7 @@ from orchestrator.flake_ledger import (
     FlakeVerdict,
 )
 from orchestrator.full_breadth_targets import drop_foreign_test_targets
+from orchestrator.isolated_rerun_reach import is_scopable_pytest_run
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
@@ -13368,8 +13369,7 @@ def _root_fallback_rerun_module(test_command: str | None) -> ModuleConfig | None
     """
     if not test_command:
         return None
-    parsed = parse_config_command(peel_uv_run_sync_flags(test_command).core)
-    if parsed.tool is ToolKind.PYTEST and parsed.raw is None and parsed.cwd_rel is None:
+    if is_scopable_pytest_run(test_command, from_root=True):
         return ModuleConfig(prefix=verify_plan.FALLBACK_PREFIX, test_command=test_command)
     logger.info(
         'isolated rerun: root test_command %r is not one pytest run from the '
