@@ -41,6 +41,7 @@ from orchestrator.config import (
     TaskMetaGcConfig,
     TimeoutsConfig,
     TurnsConfig,
+    VerifyRunnerConfig,
     _deep_merge,
     _discover_module_configs,
     apply_reload,
@@ -309,6 +310,24 @@ class TestDefaults:
         assert config.dashboard_restart_debounce_secs == 20.0
         assert config.dashboard_restart_watch_prefixes == ['dashboard/src/']
         assert config.dashboard_restart_script == 'scripts/restart-dashboard.sh'
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_the_remote_green_cross_check_is_opt_in(self):
+        """verify_cross_check_remote_green defaults to False (task 5291)."""
+        assert OrchestratorConfig().verify_cross_check_remote_green is False
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_enabling_a_runner_does_not_turn_the_cross_check_on(self):
+        """A config with a live remote runner that does not name the knob runs no cross-check."""
+        config = OrchestratorConfig(verify_runners=[VerifyRunnerConfig(
+            name='laptop', ssh_host='laptop.local', git_remote='laptop-remote',
+            df_checkout_path='/home/laptop/dark-factory', enabled=True,
+        )])
+        assert config.enabled_verify_runners
+        assert config.verify_cross_check_remote_green is False
+
+    def test_the_remote_green_cross_check_stays_hot_reloadable(self):
+        assert 'verify_cross_check_remote_green' in RELOADABLE_FIELDS
 
     @pytest.mark.usefixtures("code_default_config")
     def test_orchestrator_restart_defaults(self):
