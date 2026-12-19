@@ -16657,11 +16657,9 @@ class Harness:
 
         The window ends at *wall_clock*; the spend is the watcher half of
         ``CostStore.cost_totals_in_window``.  None means only "unmeasurable":
-        no cost store, or a failing query (logged at WARNING).  Accessed via
-        ``getattr`` so bare-Harness tests that never set ``cost_store`` read
-        as unmeasurable.
+        no cost store, or a failing query (logged at WARNING).
         """
-        cost_store = getattr(self, 'cost_store', None)
+        cost_store = self.cost_store
         if cost_store is None:
             return None
         now = wall_clock()
