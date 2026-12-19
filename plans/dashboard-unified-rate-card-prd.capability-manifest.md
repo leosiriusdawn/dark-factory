@@ -7,7 +7,7 @@ Signal leaf: ω.
 No binding failed. Upstream producers outside this batch are named by task: 14518 (the merge-queue 6h trailing tier, done), the S22 dashboard-reader and test-conversion tasks (`plans/review-all-s22-dashboard-readers-and-aggregation-prd.md`), and leaves of the paired PRD `plans/dashboard-tasks-pin-queue-overhaul-prd.md` (PRD 2), wired as real dependencies.
 
 ## α — pure rate-series builder
-- `rate_series.py` (`build_rate_series`, `rate_series_datum`, `validate_rate_series`, the window ladder) is built here.
+- `rate_series.py` (`build_rate_series`, `rate_series_datum`, `validate_rate_series`) and `rate_window.py` (the UTC grid and window ladder) are built here.
 - The ladder and alignment it replaces are `grep:dashboard/src/dashboard/data/merge_queue.py::TRAILING_WINDOW_LADDER` and `grep:dashboard/src/dashboard/data/merge_queue.py::_align_bucket`; 14518 added the 6h tier there and is done.
 - The envelope it wraps into is `grep:dashboard/src/dashboard/data/datum.py::Datum`, validated by `grep:dashboard/src/dashboard/data/datum.py::validate_datum`.
 

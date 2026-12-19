@@ -22,6 +22,7 @@ from itertools import pairwise
 
 import pytest
 
+from dashboard.data import rate_series, rate_window
 from dashboard.data.datum import DatumContractError, DatumInvariant, DatumState, validate_datum
 from dashboard.data.rate_series import (
     HOLE_PRECEDENCE,
@@ -63,6 +64,11 @@ def _build(**overrides):
 
 
 # --- Section 1: window keys and the per-call `all` rung (the ladder table is in test_rate_window.py)
+
+
+def test_rate_series_exports_none_of_rate_windows_names():
+    """rate_window is the one home of the UTC grid and ladder; rate_series re-exports none of it."""
+    assert set(rate_series.__all__) & set(rate_window.__all__) == set()
 
 
 def test_unknown_window_key_names_the_key_and_the_offer():

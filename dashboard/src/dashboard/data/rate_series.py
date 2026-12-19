@@ -13,9 +13,8 @@ I/O, and :func:`build_rate_series` always returns a :class:`RateSeries`. Only
 Four sections, each depending only on those above it:
 
 1. UTC time grid and window ladder: steps, alignment, ``RATE_WINDOW_SPEC``.
-   Their one home is :mod:`dashboard.data.rate_window`, and new code imports
-   them from there. They are re-exported here only because the PRD names
-   this module as the ladder's home.
+   Their one home is :mod:`dashboard.data.rate_window`; this module imports
+   from it only what it computes with and re-exports none of it.
 2. Input tracks: every source kind normalised into one per-key track.
 3. Arithmetic over tracks: smooth values, bins, holes, headline, ratios.
 4. Wire, validator and ``Datum`` adapter.
@@ -44,26 +43,18 @@ from dashboard.data.datum import (
 from dashboard.data.rate_window import (
     DEFAULT_FIXED_ORIGIN,
     HOUR_STEP,
-    MAX_ALL_DAYS,
     MAX_BINS,
     MAX_SMOOTH_POINTS,
     MAX_TICKS,
     MICROSECONDS_PER_SECOND,
     MIN_PARTIAL_COVERAGE_FRACTION,
-    MONDAY_1970_EPOCH,
-    RATE_WINDOW_SPEC,
     BinEdge,
-    CalendarStep,
-    CalendarUnit,
     FixedStep,
     RateGrid,
     RateSpan,
     RateTick,
-    RateWindowSpec,
     SpanKind,
-    TickLabel,
     TimeStep,
-    align_ceil,
     align_floor,
     build_grid,
     fixed_spec,
@@ -77,23 +68,14 @@ from dashboard.data.rate_window import (
 
 __all__ = [
     'DEFAULT_BURNDOWN_CADENCE',
-    'DEFAULT_FIXED_ORIGIN',
     'HOLE_PRECEDENCE',
-    'MAX_ALL_DAYS',
-    'MIN_PARTIAL_COVERAGE_FRACTION',
-    'MONDAY_1970_EPOCH',
-    'RATE_WINDOW_SPEC',
     'SCHEMA_VERSION',
-    'BinEdge',
     'BinLine',
     'BinSeries',
-    'CalendarStep',
-    'CalendarUnit',
     'CoverageState',
     'CumulativeMode',
     'CumulativeSample',
     'Diagnostics',
-    'FixedStep',
     'Headline',
     'Hole',
     'HoleReason',
@@ -105,17 +87,10 @@ __all__ = [
     'RateSeries',
     'RateSeriesContractError',
     'RateSeriesInvariant',
-    'RateSpan',
-    'RateTick',
-    'RateWindowSpec',
     'SmoothLine',
     'SmoothSeries',
     'SourceKind',
-    'SpanKind',
-    'TickLabel',
     'WeightedInstant',
-    'align_ceil',
-    'align_floor',
     'build_rate_series',
     'rate_series_datum',
     'validate_rate_series',
