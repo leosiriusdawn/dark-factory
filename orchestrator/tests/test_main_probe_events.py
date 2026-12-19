@@ -30,6 +30,7 @@ from orchestrator.main_probe_record import (
     CorroborationMatch,
     MainProbeEvent,
     MainProbeRecord,
+    MainProbeSink,
     ProbeCallContext,
     ProbeDecision,
     ProbedFailure,
@@ -117,6 +118,7 @@ def _record(main_sha: str | None, failure: ProbedFailure = FAILURE) -> MainProbe
     return MainProbeRecord(failure, decision, main_sha=main_sha, duration_secs=1.5)
 
 
+@pytest.mark.medium
 class TestGitFacts:
     def test_main_tip_age_is_now_minus_the_committer_time(self, repo: Path) -> None:
         sha = _git(repo, 'rev-parse', 'HEAD')
@@ -150,10 +152,18 @@ class TestGitFacts:
         assert asyncio.run(failing_files_all_task_added(not_a_repo, repo, MODULES, 'a' * 40, (NEW_FILE,))) is None
 
 
+def _drive(sink: MainProbeSink, record: MainProbeRecord) -> None:
+    async def _await() -> None:
+        await sink(record)
+
+    asyncio.run(_await())
+
+
 def _sink_logs(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == 'orchestrator.main_probe_events' and r.levelno == logging.INFO]
 
 
+@pytest.mark.medium
 class TestMainProbeSink:
     def test_one_row_and_one_info_line(self, repo: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         store = EventStore(tmp_path / 'runs.db', 'run-a')
@@ -165,7 +175,7 @@ class TestMainProbeSink:
         )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
-            asyncio.run(sink(record))
+            _drive(sink, record)
 
         [row] = store.fetch_events_by_type(EventType.main_probe)
         assert (row['task_id'], row['role'], row['phase'], row['duration_ms']) == ('7', 'task', 'verify', 1500)
@@ -191,7 +201,7 @@ class TestMainProbeSink:
                 ProbeCallContext.task(task_id, 1, 'local'),
                 event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES,
             )
-            asyncio.run(sink(_record(sha)))
+            _drive(sink, _record(sha))
 
         first, second = store.fetch_events_by_type(EventType.main_probe)
         assert first['data']['shadow']['corroborated']['6h'] is False
@@ -206,7 +216,7 @@ class TestMainProbeSink:
         )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
-            asyncio.run(sink(_record(_git(repo, 'rev-parse', 'HEAD'))))
+            _drive(sink, _record(_git(repo, 'rev-parse', 'HEAD')))
 
         [line] = _sink_logs(caplog)
         assert 'role=merge attempt=3' in line and 'origin=remote' in line and 'corroborated=-' in line
@@ -223,7 +233,7 @@ class TestMainProbeSink:
         )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
-            asyncio.run(sink(_record(_git(repo, 'rev-parse', 'HEAD'))))
+            _drive(sink, _record(_git(repo, 'rev-parse', 'HEAD')))
 
         [line] = _sink_logs(caplog)
         assert 'corroborated=-' in line
@@ -242,7 +252,7 @@ class TestMainProbeSink:
             event_store=store, project_root=tmp_path, task_tree=tmp_path, module_configs=MODULES,
         )
 
-        asyncio.run(sink(_record(None)))
+        _drive(sink, _record(None))
 
         [row] = store.fetch_events_by_type(EventType.main_probe)
         assert row['data']['main_tip_age_secs'] is None
