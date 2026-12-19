@@ -2714,6 +2714,41 @@ class TestFileWatcherOutageL2:
             f'Expected exactly 1 L2 after 3 calls; got {len(l2s)}: {l2s}'
         )
 
+    @pytest.mark.parametrize(
+        ('first', 'second'),
+        [(a, b) for a in WatcherOutageCause for b in WatcherOutageCause if a is not b],
+    )
+    def test_a_new_cause_is_appended_to_the_pending_l2(
+        self, tmp_path: Path, first: WatcherOutageCause, second: WatcherOutageCause,
+    ) -> None:
+        """The deduped L2 keeps its first filing's text, so a different cause
+        is appended to it as an amendment: the alarm never goes on stating only
+        a cause and a recovery that no longer hold.
+        """
+        h, queue = _make_harness_with_queue(tmp_path)
+
+        h._file_watcher_outage_l2(first, 'first-reason')
+        h._file_watcher_outage_l2(second, 'second-reason')
+
+        [l2] = [e for e in queue.get_pending() if e.level == 2]
+        assert first.value in l2.detail
+        [amendment] = l2.amendments
+        assert second.value in amendment['detail'], amendment
+        assert 'second-reason' in amendment['summary'], amendment
+        assert amendment['agent_role'] == h._WATCHER_OUTAGE_ALARM.role
+
+    @pytest.mark.parametrize('cause', list(WatcherOutageCause))
+    def test_the_same_cause_appends_nothing(
+        self, tmp_path: Path, cause: WatcherOutageCause,
+    ) -> None:
+        h, queue = _make_harness_with_queue(tmp_path)
+
+        h._file_watcher_outage_l2(cause, 'first-reason')
+        h._file_watcher_outage_l2(cause, 'second-reason')
+
+        [l2] = [e for e in queue.get_pending() if e.level == 2]
+        assert l2.amendments == []
+
     def test_noop_when_queue_is_none(self, tmp_path: Path) -> None:
         """When _escalation_queue is None, _file_watcher_outage_l2 must be a no-op.
 
@@ -4432,6 +4467,29 @@ class TestWatcherCostCeilingSuspendsRotations:
         assert 'scheduler paused' not in l2.detail
         assert h.scheduler.is_paused is False
         assert not h.scheduler.active_holds.classes()
+
+    @pytest.mark.asyncio
+    async def test_suspension_under_a_prior_guard_trip_l2_appends_the_cost_cause(
+        self, tmp_path: Path,
+    ) -> None:
+        """A guard-trip L2 that outlived its run absorbs the suspension's filing;
+        the cost cause is appended to it, so the alarm no longer says only
+        'restart the orchestrator'.
+        """
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
+        spend = h.config.watcher_daily_cost_ceiling_usd + 1.0
+        _measure_watcher_spend(h, AsyncMock(return_value=(0.0, spend)))
+        _submit_sample_l1(queue)
+
+        rotation_spy, _ = await _run_one_polling_supervisor_iteration(h)
+
+        rotation_spy.assert_not_called()
+        [l2] = _pending_outage_l2s(h, queue)
+        assert WatcherOutageCause.GUARD_TRIP.value in l2.detail
+        [amendment] = l2.amendments
+        assert WatcherOutageCause.COST_CEILING.value in amendment['detail'], amendment
+        assert f'${spend:.2f}' in amendment['summary'], amendment
 
     @pytest.mark.asyncio
     async def test_rotations_resume_and_l2_closes_once_spend_falls_under(

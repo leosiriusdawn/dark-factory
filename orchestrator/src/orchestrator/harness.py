@@ -711,6 +711,16 @@ class WatcherOutageCause(StrEnum):
     )
 
 
+def _last_stated_outage_cause(esc: Escalation) -> WatcherOutageCause | None:
+    """The cause the watcher-outage L2 *esc* states last: its newest amendment
+    naming one, else its own detail; None for text that names none."""
+    for text in [*(a.get('detail', '') for a in reversed(esc.amendments)), esc.detail]:
+        for cause in WatcherOutageCause:
+            if cause.value in text:
+                return cause
+    return None
+
+
 # Cap-retry bound for one rotation; past it the supervisor's fresh relaunch and
 # crashloop guard own recovery (mirrors steward.py::_MAX_CAP_RETRIES).
 _WATCHER_MAX_CAP_RETRIES: int = 16
@@ -10333,9 +10343,11 @@ class Harness:
         A watcher outage means no-one is triaging L1s, so it goes to the human
         L2 stream.  One root cause keys every cause and reason, so outages that
         overlap (e.g. a cost suspension that starts while a guard-trip L2 from
-        a prior run is still open) file one L2, and its text is the first
-        cause's.  The no-op, dedup and fail-open rules are
-        :meth:`_file_deduped_born_at_l2`'s.
+        a prior run is still open) file one L2.  That L2 keeps its first
+        filing's text, so when it does not already state *cause* last, the
+        new cause and facts are appended to it as an amendment
+        (:meth:`_amend_pending_outage_l2`).  The no-op, dedup and fail-open
+        rules are :meth:`_file_deduped_born_at_l2`'s.
 
         *cause* decides what the alarm says stopped and how it recovers;
         *reason* carries the facts of this outage.  The text also states the
@@ -10366,18 +10378,63 @@ class Harness:
                 f'scheduler paused ({held})' if held
                 else 'scheduler still dispatching, no L1 watcher'
             )
+        summary = f'escalation-watcher-auto down ({reason}); {dispatch}; {n_l1} L1 pending'
+        facts = (
+            f'Reason: {reason}\n'
+            f'Dispatch: {dispatch}\n'
+            f'Pending L1 escalations: {n_l1}'
+        )
+        if self._amend_pending_outage_l2(queue, cause, summary=summary, facts=facts):
+            return
         self._file_deduped_born_at_l2(
             self._WATCHER_OUTAGE_ALARM,
-            summary=f'escalation-watcher-auto down ({reason}); {dispatch}; {n_l1} L1 pending',
+            summary=summary,
             detail=(
                 'No escalation-watcher-auto rotation is running, so pending L1s '
                 'wait for a human.\n\n'
-                f'Reason: {reason}\n'
-                f'Dispatch: {dispatch}\n'
-                f'Pending L1 escalations: {n_l1}\n\n'
+                f'{facts}\n\n'
                 f'{cause.value}'
             ),
         )
+
+    def _amend_pending_outage_l2(
+        self, queue: EscalationQueue, cause: WatcherOutageCause, *, summary: str, facts: str,
+    ) -> bool:
+        """Whether a watcher-outage L2 is already pending; one that does not
+        state *cause* last gets *cause* and *facts* appended as an amendment.
+
+        The cause paragraph leads the amendment's detail, so the queue's
+        per-field elision can only cut the facts.  An L2 closed since the
+        lookup reads as none pending.  Best-effort: a failure is logged and
+        reads as none pending too, leaving the deduped filing to decide.
+        """
+        try:
+            existing_id = queue.find_pending_l2_by_root_cause(self._WATCHER_OUTAGE_ROOT_CAUSE)
+            existing = None if existing_id is None else queue.get(existing_id)
+            if existing_id is None or existing is None:
+                return False
+            if _last_stated_outage_cause(existing) is cause:
+                return True
+            status = queue.amend(
+                existing_id,
+                summary=summary,
+                detail=f'{cause.value}\n\n{facts}',
+                agent_role=self._WATCHER_OUTAGE_ALARM.role,
+            )['status']
+        except Exception:
+            logger.warning(
+                'Watcher-outage L2: could not append cause %s to the pending L2',
+                cause.name, exc_info=True,
+            )
+            return False
+        if status in ('not_found', 'not_pending'):
+            return False
+        if status == 'amended':
+            logger.warning(
+                'Watcher-outage L2 %s was pending for another cause; appended %s: %s',
+                existing_id, cause.name, summary,
+            )
+        return True
 
     def _resolve_watcher_outage_l2(self, evidence: WatcherRecoveryEvidence) -> None:
         """Resolve the pending watcher-outage L2 with *evidence*, unless the scheduler is paused.
