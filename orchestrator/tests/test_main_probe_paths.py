@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 from unittest.mock import patch
@@ -27,10 +28,12 @@ from _verify_artifact_fixtures import registry_config
 from orchestrator import verify, verify_fallback_floor
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.main_probe_record import (
+    BaselineShadow,
     MainProbeRecord,
     ProbePath,
     ProbeReason,
     ProbeVerdict,
+    TipSeeded,
 )
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
@@ -556,3 +559,88 @@ class TestUnitPaths:
         record = _unit_record(lint_config, lint_harness, _lint_failing(LINT_RED), LINT_RED)
 
         assert (record.decision.path, record.decision.verdict) == (ProbePath.UNIT_PROBE, ProbeVerdict.FAILSAFE)
+
+
+# --- entry-time shadow fields -----------------------------------------------
+
+
+def _red(test_output: str) -> VerifyResult:
+    return replace(FAILING, test_output=test_output)
+
+
+class TestTipSeeded:
+    def test_no_tip_is_measured_before_main_resolves(self, config, harness):
+        skipped = _probed(config, harness, replace(FAILING, category=verify_fallback_floor.NO_TESTS_RAN_CATEGORY))
+        harness.git_ops.get_main_sha.return_value = ''
+        unresolved = _probed(config, harness)
+
+        assert (skipped.tip_seeded, skipped.ids_wholly_in_baseline) == (None, None)
+        assert (unresolved.tip_seeded, unresolved.ids_wholly_in_baseline) == (None, None)
+
+    def test_a_cold_cache_is_not_seeded(self, config, harness):
+        harness.scoped_result = PASSED
+
+        record = _probed(config, harness)
+
+        assert record.tip_seeded == TipSeeded(seeded=False, entry_age_secs=None)
+
+    def test_a_seeded_tip_reports_its_entry_age(self, config, harness):
+        harness.scoped_result = PASSED
+        verify.seed_main_baseline(MAIN_SHA, set())
+
+        record = _probed(config, harness)
+
+        assert record.tip_seeded is not None and record.tip_seeded.seeded
+        assert record.tip_seeded.entry_age_secs is not None and record.tip_seeded.entry_age_secs >= 0
+
+    def test_a_cold_fill_is_measured_at_entry_before_it_seeds_the_tip(self, config, harness):
+        harness.main_ids = {'A': [JUNIT_Y]}
+
+        record = _probed(config, harness, _merge_failing({'A': [JUNIT_X]}), role='merge')
+
+        assert record.decision.path is ProbePath.BASELINE_COLD_FILL
+        assert record.tip_seeded == TipSeeded(seeded=False, entry_age_secs=None)
+        assert verify.known_failing_ids_on_main(MAIN_SHA) == {JUNIT_Y}
+
+
+class TestIdsWhollyInBaseline:
+    def test_none_when_the_tip_is_unseeded(self, config, harness):
+        harness.scoped_result = PASSED
+
+        assert _probed(config, harness).ids_wholly_in_baseline is None
+
+    def test_none_when_the_output_names_no_node_id(self, config, harness):
+        harness.scoped_result = PASSED
+        verify.seed_main_baseline(MAIN_SHA, {JUNIT_X})
+
+        assert _probed(config, harness, _red('2 failed in 1.00s\n')).ids_wholly_in_baseline is None
+
+    def test_module_relative_ids_compare_as_spelled(self, config, harness):
+        harness.scoped_result = PASSED
+        verify.seed_main_baseline(MAIN_SHA, {JUNIT_X, JUNIT_Y})
+
+        record = _probed(config, harness, _red(
+            'FAILED tests/test_a.py::test_x - AssertionError\nFAILED tests/test_a.py::test_y - boom\n',
+        ))
+
+        assert record.ids_wholly_in_baseline == BaselineShadow(wholly=True, mapped_root_to_module=False)
+
+    def test_repo_root_ids_are_mapped_to_their_module(self, config, harness):
+        harness.scoped_result = PASSED
+        verify.seed_main_baseline(MAIN_SHA, {JUNIT_X, JUNIT_Y})
+
+        record = _probed(config, harness, _red(
+            'FAILED A/tests/test_a.py::test_x - AssertionError\nFAILED A/tests/test_a.py::test_y - boom\n',
+        ))
+
+        assert record.ids_wholly_in_baseline == BaselineShadow(wholly=True, mapped_root_to_module=True)
+
+    def test_one_id_absent_from_the_baseline_is_not_wholly(self, config, harness):
+        harness.scoped_result = PASSED
+        verify.seed_main_baseline(MAIN_SHA, {JUNIT_X})
+
+        record = _probed(config, harness, _red(
+            'FAILED tests/test_a.py::test_x - AssertionError\nFAILED tests/test_a.py::test_y - boom\n',
+        ))
+
+        assert record.ids_wholly_in_baseline == BaselineShadow(wholly=False, mapped_root_to_module=False)
