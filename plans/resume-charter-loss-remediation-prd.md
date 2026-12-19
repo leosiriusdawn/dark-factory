@@ -521,6 +521,15 @@ does not exist today (corrected under η's Amendment finding 1).
    > through `shared/src/shared/cli_invoke.py:1142`. Verified this
    > session. This also settles δ's own §12 INV-1 line in the strong
    > direction rather than the "structured sentinel" one.
+
+   **DECIDED in δ (task 4000): output_schema with a required exit_reason
+   enum** (`drained` / `escalation_limit` / `time_limit` /
+   `rearm_stopped`), defined once at
+   `orchestrator/src/orchestrator/watcher_rotation_exit.py::WATCHER_EXIT_SCHEMA`.
+   The supervisor honours `drained` only when its own actionable-L1 read
+   corroborates it (INV-3); a contradicted claim files the
+   `watcher_drained_claim_disputed` born-at-L2, and corroborated drained
+   exits carry their own `watcher_drained_exit_storm` rate alarm (INV-4).
 4. **ε mechanism split** — how much of the quiet-project saving δ
    already captures; ε's description directs re-measuring after δ lands
    before adding config. Decide in ε.
