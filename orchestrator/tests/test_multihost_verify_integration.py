@@ -58,7 +58,7 @@ import time
 from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, ClassVar, assert_type, cast
+from typing import Any, ClassVar, assert_type
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -2470,7 +2470,6 @@ class TestCrossCheckDivergenceOutlivesAnRuBench:
             _xcheck_git_ops(), _xcheck_req(config, worktree=tmp_path), tmp_path,
             timeouts={}, enospc_retries={},
             max_timeouts=2, max_enospc=1,
-            event_store=cast(Any, _RecordingEventStore()),
             merge_sha='mergesha01',
             runner=remote,
             escalation_queue=_FakeEscalationQueue(),
