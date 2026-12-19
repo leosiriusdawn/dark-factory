@@ -123,6 +123,7 @@ from orchestrator.isolated_rerun_reach import (
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_probe_record import (
+    ColdFill,
     MainProbeRecord,
     MainProbeSink,
     ProbeDecision,
@@ -2219,6 +2220,8 @@ class _MainShaBaseline:
     every_module: frozenset[str] | None = None
     # Module prefix -> that module's failing ids, from narrowed probes.
     by_module: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    # time.monotonic() when _remember_main_baseline wrote this record (task 12045).
+    written_at: float = field(default=0.0, compare=False)
 
     def complete_for(self, prefixes: frozenset[str] | None) -> frozenset[str] | None:
         """Main's failing ids, complete for the scope *prefixes* (None: whole tree), or None."""
@@ -2240,7 +2243,7 @@ _BASELINE_FAILING_IDS_CACHE: OrderedDict[str, _MainShaBaseline] = OrderedDict()
 
 
 def _remember_main_baseline(main_sha: str, record: _MainShaBaseline) -> None:
-    _BASELINE_FAILING_IDS_CACHE[main_sha] = record
+    _BASELINE_FAILING_IDS_CACHE[main_sha] = replace(record, written_at=time.monotonic())
     _BASELINE_FAILING_IDS_CACHE.move_to_end(main_sha)
     while len(_BASELINE_FAILING_IDS_CACHE) > _BASELINE_CACHE_MAX_SHAS:
         evicted_sha, _ = _BASELINE_FAILING_IDS_CACHE.popitem(last=False)
@@ -2252,6 +2255,12 @@ def _recall_main_baseline(main_sha: str, *, touch: bool) -> _MainShaBaseline | N
     if record is not None and touch:
         _BASELINE_FAILING_IDS_CACHE.move_to_end(main_sha)
     return record
+
+
+def _baseline_entry_age(main_sha: str) -> float | None:
+    """Seconds since *main_sha*'s baseline entry was last written; None when there is none. Cache-only."""
+    record = _recall_main_baseline(main_sha, touch=False)
+    return None if record is None else time.monotonic() - record.written_at
 
 
 # Process-wide cache for the per-main-SHA SKIPPED-test-id baseline (task
@@ -2388,6 +2397,8 @@ class _MainProbeAnswer(Generic[_ProbeOutcome]):
 
     outcome: _ProbeOutcome
     provisioned: bool
+    # Setup, body and teardown wall time of the worktree it ran in (task 12045).
+    times: StageTimes | None = None
 
 
 def _host_failure_categories(result: 'VerifyResult') -> list[str]:
@@ -2425,10 +2436,15 @@ async def _on_main_probe_worktree(
     from orchestrator.git_ops import EphemeralWorktreeError, WorktreeKind
 
     try:
+        started = time.monotonic()
         async with _provisioned_ephemeral_worktree(
             config, git_ops, WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
         ) as tree:
-            return _MainProbeAnswer(await body(tree.path), tree.provisioned)
+            ready = time.monotonic()
+            outcome = await body(tree.path)
+            body_end = time.monotonic()
+        times = StageTimes(ready - started, body_end - ready, time.monotonic() - body_end)
+        return _MainProbeAnswer(outcome, tree.provisioned, times)
     except EphemeralWorktreeError as e:
         logger.warning('%s: %s — main probe disabled for this attempt', log_label, e)
     except Exception:
@@ -2599,7 +2615,7 @@ async def _run_modules_on_main(
             logger.warning('%s: probe of module %s raised', log_label, mc.prefix, exc_info=result)
             return None
         ran.append(result)
-    return _MainProbeAnswer(ran, answer.provisioned)
+    return _MainProbeAnswer(ran, answer.provisioned, answer.times)
 
 
 def cached_main_baseline_failing_ids(
@@ -12046,7 +12062,7 @@ async def _wholly_preexisting_after_flake_gate(
     flake_sink: FlakeObservationSink | None,
     *,
     role: CallerVerifyRole,
-) -> tuple[bool, str]:
+) -> ProbeDecision:
     """The task-mu fork's verdict once every one of *branch_ids* is red in main's baseline.
 
     ``(True, main_sha)`` stands unless the named failures, re-run in isolation
@@ -12069,17 +12085,22 @@ async def _wholly_preexisting_after_flake_gate(
     (main SHA, id set) so sibling merges against a genuinely red main pay one
     re-run; a pass or an unconfirmable answer is a statement about host load
     and is never cached. A raising *flake_sink* is logged and changes nothing.
+
+    The decision's path is BASELINE_HIT; the caller re-paths it from its own
+    baseline lookup. ``flake_gate_secs`` is set once the re-run worktree was asked for.
     """
+    preexisting = ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.INHERITED, ProbeReason.ID_DIFF_PREEXISTING)
     if not _extract_failing_test_ids(failing_result.test_output):
-        return True, main_sha
+        return preexisting
     cache_key = _mu_fork_confirmed_red_key(main_sha, branch_ids)
     cached = _PROBE_CACHE.get(cache_key)
     if cached is not None and time.monotonic() - cached[0] < _PROBE_CACHE_TTL:
-        return True, main_sha
+        return preexisting
     # Widened here, not by the caller: at breadth='full' the merge gate ran every
     # registered module, so a red id from a module the task never touched must still
     # map to its subproject.
     rerun_modules = verify_plan.effective_merge_module_configs(config, module_configs)
+    gate_started = time.monotonic()
     answer = await _on_main_probe_worktree(
         config, git_ops, main_sha,
         lambda probe_worktree: confirm_isolated_rerun_verdict(
@@ -12089,17 +12110,18 @@ async def _wholly_preexisting_after_flake_gate(
         role=role,
         log_label='verify_failure_is_preexisting_on_main mu-fork flake gate',
     )
+    preexisting = replace(preexisting, flake_gate_secs=time.monotonic() - gate_started)
     if answer is None:
-        return True, main_sha
+        return preexisting
     observation = answer.outcome
     if observation.verdict is FlakeVerdict.fails_in_isolation:
         if answer.provisioned:
             _PROBE_CACHE[cache_key] = (time.monotonic(), True)
         else:
             _log_unprovisioned_probe_not_cached('verify_failure_is_preexisting_on_main mu-fork flake gate', main_sha)
-        return True, main_sha
+        return preexisting
     if observation.verdict is not FlakeVerdict.passes_in_isolation:
-        return True, main_sha
+        return preexisting
     examined = frozenset(observation.test_ids)
     if len(examined) < len(branch_ids):
         logger.info(
@@ -12107,7 +12129,7 @@ async def _wholly_preexisting_after_flake_gate(
             'passed but examined %d test(s) of the %d the junit report names; '
             'keeping the preexisting verdict', main_sha, len(examined), len(branch_ids),
         )
-        return True, main_sha
+        return preexisting
     logger.warning(
         'verify_failure_is_preexisting_on_main: %s passed on isolated re-run on '
         'main %.8s; downgrading the wholly-preexisting baseline verdict to task-own '
@@ -12122,7 +12144,7 @@ async def _wholly_preexisting_after_flake_gate(
                 'observation failed (main_sha=%.8s); the verdict is unaffected',
                 main_sha, exc_info=True,
             )
-    return False, ''
+    return replace(preexisting, verdict=ProbeVerdict.TASK_OWN, reason=ProbeReason.MU_FORK_DOWNGRADE_3788)
 
 
 def _red_modules_to_probe(
@@ -12385,21 +12407,21 @@ async def _routed_main_probe_decision(
     candidates = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
     reds = main_probe_units.lint_type_reds(failing_result.units, candidates)
     if reds is not None:
-        inherited, _ = await _verdict_with_lint_type_reds(
+        return await _verdict_with_lint_type_reds(
             failing_result, reds, config, module_configs, task_files, git_ops, main_sha,
             flake_sink, role=role,
         )
-        if inherited:
-            return ProbeDecision(ProbePath.UNIT_PROBE, ProbeVerdict.INHERITED, ProbeReason.UNITS_REPRODUCED)
-        return ProbeDecision(ProbePath.UNIT_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.UNITS_NOT_REPRODUCED)
     if role == 'merge' and failing_result.failing_test_ids is not None:
-        verdict = await _id_diff_verdict(
-            failing_result, config, module_configs, git_ops, main_sha, flake_sink, role=role,
+        lookup = await _lookup_main_baseline(failing_result, config, module_configs, git_ops, main_sha)
+        decision = await _id_diff_decision(
+            failing_result, lookup, config, module_configs, git_ops, main_sha, flake_sink, role=role,
         )
-        if verdict is not None:
-            if verdict[0]:
-                return ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.INHERITED, ProbeReason.ID_DIFF_PREEXISTING)
-            return ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.ID_DIFF_ATTRIBUTABLE)
+        if decision is not None:
+            return decision
+        signature = await _signature_probe_verdict(
+            failing_result, config, module_configs, task_files, git_ops, main_sha, role=role,
+        )
+        return _after_baseline_lookup(signature, lookup, id_diff_undecided=True)
     return await _signature_probe_verdict(
         failing_result, config, module_configs, task_files, git_ops, main_sha, role=role,
     )
@@ -12407,8 +12429,58 @@ async def _routed_main_probe_decision(
 
 
 
-async def _id_diff_verdict(
+@dataclass(frozen=True)
+class _BaselineLookup:
+    """Main's failing ids for a merge red's scope, and how they were had: a cold fill, or a cached entry's age."""
+
+    ids: frozenset[str] | None
+    cold_fill: ColdFill | None
+    entry_age_secs: float | None
+
+
+async def _lookup_main_baseline(
     failing_result: VerifyResult,
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    git_ops: 'GitOps',
+    main_sha: str,
+) -> _BaselineLookup:
+    """``main_baseline_failing_ids`` for *failing_result*'s red modules, classified hit or cold fill by a cache peek first.
+
+    The peek is side-effect free and the lookup is awaited on both branches, so
+    the cache's recency touch is unchanged. A sibling filling the cache between
+    the two can only mislabel this call's path, never change its verdict.
+    """
+    prefixes = red_module_prefixes_of(failing_result)
+    cached = cached_main_baseline_failing_ids(main_sha, red_module_prefixes=prefixes)
+    hit = cached is not None or prefixes == frozenset()
+    fill_modules = () if hit else _cold_fill_modules(config, module_configs, main_sha, prefixes)
+    started = time.monotonic()
+    ids = await main_baseline_failing_ids(
+        config, module_configs, git_ops, main_sha, red_module_prefixes=prefixes,
+    )
+    if hit:
+        return _BaselineLookup(ids, None, _baseline_entry_age(main_sha))
+    return _BaselineLookup(ids, ColdFill(fill_modules, time.monotonic() - started), None)
+
+
+def _cold_fill_modules(
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    main_sha: str,
+    prefixes: frozenset[str] | None,
+) -> tuple[str, ...]:
+    """The modules a cache miss for *prefixes* probes: those the entry lacks, or every merge module for a whole-tree probe."""
+    registered = {mc.prefix for mc in verify_plan.effective_merge_module_configs(config, module_configs)}
+    if prefixes is None or not prefixes <= registered:
+        return tuple(sorted(registered))
+    known = _recall_main_baseline(main_sha, touch=False)
+    return tuple(sorted(prefixes - (known.by_module.keys() if known is not None else frozenset())))
+
+
+async def _id_diff_decision(
+    failing_result: VerifyResult,
+    lookup: _BaselineLookup,
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     git_ops: 'GitOps',
@@ -12416,8 +12488,8 @@ async def _id_diff_verdict(
     flake_sink: FlakeObservationSink | None,
     *,
     role: CallerVerifyRole,
-) -> tuple[bool, str] | None:
-    """The merge-role junit id diff's verdict on *failing_result*; None when the ids support no verdict.
+) -> ProbeDecision | None:
+    """The merge-role junit id diff's decision on *failing_result*; None when the ids support no verdict.
 
     Task μ (verify-scope-inversion-prd.md): a merge+full verify carries
     junit-derived failing_test_ids, diffed against a per-main-SHA
@@ -12438,36 +12510,60 @@ async def _id_diff_verdict(
     at the same tip answers without probing.
     """
     assert failing_result.failing_test_ids is not None
-    baseline = await main_baseline_failing_ids(
-        config, module_configs, git_ops, main_sha,
-        red_module_prefixes=red_module_prefixes_of(failing_result),
+    baseline = lookup.ids
+    if baseline is None:
+        # B3: no baseline supports no verdict.
+        return None
+    path = ProbePath.BASELINE_HIT if lookup.cold_fill is None else ProbePath.BASELINE_COLD_FILL
+    found = replace(
+        ProbeDecision(path, ProbeVerdict.TASK_OWN, ProbeReason.ID_DIFF_NO_FAILING_IDS),
+        cold_fill=lookup.cold_fill, cache_entry_age_secs=lookup.entry_age_secs,
     )
-    if baseline is not None:
-        branch_ids = frozenset(failing_result.failing_test_ids)
-        if is_wholly_preexisting(branch_ids, baseline):
-            return await _wholly_preexisting_after_flake_gate(
-                failing_result, branch_ids, config, module_configs,
-                git_ops, main_sha, flake_sink, role=role,
-            )
-        # Task 3226: a SKIP is not a PASS.  An attributable id (main
-        # ran it green) blames the branch; a diff made up entirely of
-        # ids main skipped proves nothing and defers to the signature
-        # comparison below.  An empty branch set keeps the task-fault
-        # verdict, exactly as before.
-        attributable, unattributable = partition_new_failing_ids(
-            diff_new_failures(branch_ids, baseline), main_sha,
+    branch_ids = frozenset(failing_result.failing_test_ids)
+    if is_wholly_preexisting(branch_ids, baseline):
+        gated = await _wholly_preexisting_after_flake_gate(
+            failing_result, branch_ids, config, module_configs,
+            git_ops, main_sha, flake_sink, role=role,
         )
-        if attributable or not unattributable:
-            return False, ''
-        logger.warning(
-            'verify_failure_is_preexisting_on_main: all %d new branch-'
-            'failing id(s) were SKIPPED on main %.8s (%s) — main never '
-            'ran them, so the id diff supports no verdict; deferring to '
-            'the signature probe instead of blaming the branch',
-            len(unattributable), main_sha, ', '.join(sorted(unattributable)),
-        )
-    # baseline is None (B3), or every new id was unattributable.
+        return replace(gated, path=path, cold_fill=found.cold_fill, cache_entry_age_secs=found.cache_entry_age_secs)
+    # Task 3226: a SKIP is not a PASS.  An attributable id (main
+    # ran it green) blames the branch; a diff made up entirely of
+    # ids main skipped proves nothing and defers to the signature
+    # comparison below.  An empty branch set keeps the task-fault
+    # verdict, exactly as before.
+    attributable, unattributable = partition_new_failing_ids(
+        diff_new_failures(branch_ids, baseline), main_sha,
+    )
+    if attributable:
+        return replace(found, reason=ProbeReason.ID_DIFF_ATTRIBUTABLE)
+    if not unattributable:
+        return found
+    logger.warning(
+        'verify_failure_is_preexisting_on_main: all %d new branch-'
+        'failing id(s) were SKIPPED on main %.8s (%s) — main never '
+        'ran them, so the id diff supports no verdict; deferring to '
+        'the signature probe instead of blaming the branch',
+        len(unattributable), main_sha, ', '.join(sorted(unattributable)),
+    )
+    # Every new id was unattributable.
     return None
+
+
+def _after_baseline_lookup(
+    decision: ProbeDecision, lookup: _BaselineLookup | None, *, id_diff_undecided: bool,
+) -> ProbeDecision:
+    """*decision*, taken after *lookup*, carrying its cold fill. A signature probe that ran because every
+    new id was unattributable is the fallthrough path; a B3 baseline (None) keeps the signature's own path."""
+    if lookup is None:
+        return decision
+    fell_through = (
+        id_diff_undecided and lookup.ids is not None and decision.path is ProbePath.LEGACY_PROBE
+    )
+    return replace(
+        decision,
+        path=ProbePath.BASELINE_UNATTRIBUTABLE_FALLTHROUGH if fell_through else decision.path,
+        cold_fill=lookup.cold_fill,
+    )
 
 
 async def _signature_probe_verdict(
@@ -12672,35 +12768,45 @@ async def _verdict_with_lint_type_reds(
     flake_sink: FlakeObservationSink | None,
     *,
     role: CallerVerifyRole,
-) -> tuple[bool, str]:
-    """The guard's verdict on a failure with red lint or type units: test ids decide only what they explain,
+) -> ProbeDecision:
+    """The guard's decision on a failure with red lint or type units: test ids decide only what they explain,
     and every red lint and type unit must reproduce on main alone (task 12046)."""
     coverage = main_probe_units.id_coverage(
         failing_result.units or (), failing_result.failing_test_ids,
         red_module_prefixes_of(failing_result) if role == 'merge' else None,
     )
-    id_verdict = None
+    lookup = None
+    id_decision = None
     if role == 'merge' and failing_result.failing_test_ids:
-        id_verdict = await _id_diff_verdict(
-            failing_result, config, module_configs, git_ops, main_sha, flake_sink, role=role,
+        lookup = await _lookup_main_baseline(failing_result, config, module_configs, git_ops, main_sha)
+        id_decision = await _id_diff_decision(
+            failing_result, lookup, config, module_configs, git_ops, main_sha, flake_sink, role=role,
         )
-        if id_verdict is not None and not id_verdict[0]:
-            return id_verdict
+        if id_decision is not None and not id_decision.inherited:
+            return id_decision
     if coverage is main_probe_units.IdCoverage.UNEXPLAINED or (
-        coverage is main_probe_units.IdCoverage.EXPLAINED and id_verdict is None
+        coverage is main_probe_units.IdCoverage.EXPLAINED and id_decision is None
     ):
         decision = await _signature_probe_verdict(
             failing_result, config, module_configs, task_files, git_ops, main_sha, role=role,
         )
-        return (True, main_sha) if decision.inherited else (False, '')
+        return _after_baseline_lookup(decision, lookup, id_diff_undecided=id_decision is None)
     if not main_probe_units.probeable(reds):
-        return False, ''
-    main_units = await _probe_units_on_main(
+        return _after_baseline_lookup(
+            ProbeDecision(ProbePath.SKIPPED_CATEGORY, ProbeVerdict.FAILSAFE), lookup, id_diff_undecided=False,
+        )
+    main_units, run = await _probe_units_on_main(
         config, module_configs, task_files, git_ops, main_sha, frozenset(reds), role=role,
     )
-    if main_probe_units.reproduced_on_main(reds, main_units):
-        return True, main_sha
-    return False, ''
+    if main_units is None:
+        verdict, reason = ProbeVerdict.FAILSAFE, None
+    elif main_probe_units.reproduced_on_main(reds, main_units):
+        verdict, reason = ProbeVerdict.INHERITED, ProbeReason.UNITS_REPRODUCED
+    else:
+        verdict, reason = ProbeVerdict.TASK_OWN, ProbeReason.UNITS_NOT_REPRODUCED
+    return _after_baseline_lookup(
+        ProbeDecision(ProbePath.UNIT_PROBE, verdict, reason, probe=run), lookup, id_diff_undecided=False,
+    )
 
 
 async def _probe_units_on_main(
@@ -12712,8 +12818,9 @@ async def _probe_units_on_main(
     units: frozenset[str],
     *,
     role: CallerVerifyRole,
-) -> tuple[verify_evidence.VerifyUnit, ...] | None:
-    """*units* as they ran alone on bare *main_sha*, each scoped as *role* scopes it; None when unknown."""
+) -> tuple[tuple[verify_evidence.VerifyUnit, ...] | None, ProbeRun | None]:
+    """*units* as they ran alone on bare *main_sha*, each scoped as *role* scopes it (None when unknown),
+    and the record of the probe that ran them (None when none ran)."""
     if role == 'merge':
         return await _probe_merge_units_on_main(config, module_configs, git_ops, main_sha, units)
 
@@ -12725,7 +12832,9 @@ async def _probe_units_on_main(
     answer = await _on_main_probe_worktree(
         config, git_ops, main_sha, _run, role='task', log_label='verify_failure_is_preexisting_on_main',
     )
-    return None if answer is None else answer.outcome.units
+    if answer is None:
+        return None, None
+    return answer.outcome.units, _probe_run(answer.times, [answer.outcome], _named_legs_by_module(units).keys())
 
 
 async def _probe_merge_units_on_main(
@@ -12734,9 +12843,10 @@ async def _probe_merge_units_on_main(
     git_ops: 'GitOps',
     main_sha: str,
     units: frozenset[str],
-) -> tuple[verify_evidence.VerifyUnit, ...] | None:
+) -> tuple[tuple[verify_evidence.VerifyUnit, ...] | None, ProbeRun | None]:
     """*units* run on bare *main_sha* as the merge gate runs them: each registered whole-module
-    command, minus the unnamed legs. None when a unit's module is unregistered or a run cannot answer."""
+    command, minus the unnamed legs. None when a unit's module is unregistered or a run cannot answer.
+    Beside them, the record of the probe that ran them (None when none ran)."""
     registered = {mc.prefix: mc for mc in verify_plan.effective_merge_module_configs(config, module_configs)}
     named = _named_legs_by_module(units)
     if not named.keys() <= registered.keys():
@@ -12744,7 +12854,7 @@ async def _probe_merge_units_on_main(
             'verify_failure_is_preexisting_on_main: units %s name modules outside the merge registry %s',
             sorted(units), sorted(registered),
         )
-        return None
+        return None, None
     stripped = [
         verify_evidence.without_legs(registered[prefix], frozenset(verify_evidence.Leg) - legs)
         for prefix, legs in sorted(named.items())
@@ -12754,16 +12864,17 @@ async def _probe_merge_units_on_main(
         config, git_ops, main_sha, to_run, log_label='verify_failure_is_preexisting_on_main',
     )
     if answer is None:
-        return None
+        return None, None
+    run = _probe_run(answer.times, answer.outcome, named.keys())
     collected: list[verify_evidence.VerifyUnit] = []
     for mc, result in zip(to_run, answer.outcome, strict=True):
         if result.units is None:
             logger.warning(
                 'verify_failure_is_preexisting_on_main: unit probe of module %s gave no units', mc.prefix,
             )
-            return None
+            return None, run
         collected.extend(result.units)
-    return tuple(collected)
+    return tuple(collected), run
 
 
 async def run_main_tip_sweep(

@@ -314,7 +314,9 @@ def _merge_failing(by_module: dict[str, list[str]], *, test_output: str = '') ->
     )
 
 
-def _with_and_without_sink(config, harness, failing, setup, *, role='merge') -> MainProbeRecord:
+def _with_and_without_sink(
+    config, harness, failing, setup, *, role: Literal['merge', 'task'] = 'merge',
+) -> MainProbeRecord:
     """The record of one call, after checking the same call with no sink returns the same verdict."""
     setup()
     without = _guard(config, harness, failing, None, role=role)
