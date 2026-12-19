@@ -626,6 +626,7 @@ async def test_a_divergence_after_an_ru_bench_is_not_lifted_by_reprobe(scene: _S
     await scene.sweep()
 
     _assert_held_for_divergence(scene)
+    assert scene.row()['reason'] == _DIVERGENCE, 'the divergence, not the RU bench, says why'
     assert scene.remotes[_HOST].probes == []
     outcome = await scene.quarantine.clear(_HOST)
     assert (outcome['cleared'], outcome['quarantine_class']) == (True, 'divergence')
@@ -656,6 +657,7 @@ async def test_a_parked_strand_after_a_divergence_opens_no_readmittable_episode(
     assert isinstance(remote, _Remote)
     lease = allocator.acquire_remote()
     assert lease is not None
+    benched_at = scene.clock.now()
     scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
     remote.clean = False
     await allocator.cancel_and_release(lease, sleep=_no_sleep, max_attempts=1)
@@ -664,6 +666,15 @@ async def test_a_parked_strand_after_a_divergence_opens_no_readmittable_episode(
     scene.quarantine.quarantine_unreachable(
         _HOST, 'verify cancel/probe failed; slot PARKED', scene.clock.now(),
     )
+
+    # A clear while the slot is still unclean frees nothing, yet reports the
+    # bench it found and keeps its record.
+    parked = await scene.quarantine.clear(_HOST)
+    assert (parked['cleared'], parked['quarantine_class']) == (False, 'divergence'), parked
+    assert (parked['bench_reason'], parked['benched_since']) == (_DIVERGENCE, benched_at), parked
+    assert 'PARKED' in parked['reason'], parked
+    _assert_held_for_divergence(scene)
+    assert scene.row()['reason'] == _DIVERGENCE, 'a refused clear keeps the record'
     remote.clean = True
 
     await scene.sweep()
@@ -677,12 +688,17 @@ async def test_a_parked_strand_after_a_divergence_opens_no_readmittable_episode(
 async def test_readmit_host_refuses_a_divergence_bench_on_anything_but_an_operator_clear(
     scene: _Scene,
 ) -> None:
+    benched_at = scene.clock.now()
     scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
 
     assert scene.quarantine.readmit_host(
         _HOST, now=scene.clock.now(), evidence=RecoveryEvidence.SSH_HEALTH_PROBE,
     ) is False
     assert scene.quarantine.is_quarantined(_HOST)
+    row = scene.row()
+    assert (row['reason'], row['unavailable_since']) == (_DIVERGENCE, benched_at), (
+        'a refused readmission keeps the record'
+    )
 
     assert (await scene.quarantine.clear(_HOST))['cleared'] is True
     scene.bench()

@@ -2613,6 +2613,40 @@ class TestTwoHostFalseGreenCapstone:
             'the effective remote config breadth must be overridden to full by the spec'
         )
 
+    @staticmethod
+    def _diverging_verifier(prefix: str, anchor_gate: asyncio.Event) -> FakeVerifier:
+        """A verifier whose ``<prefix>-a`` anchor parks and whose ``<prefix>-b`` FAILs.
+
+        The parked anchor keeps the local slot busy so ``<prefix>-b`` is
+        dispatched to the laptop; ``<prefix>-b`` is the cross-check's own local
+        trust anchor, and it is the leg that disagrees with the remote PASS.
+        """
+        return FakeVerifier(scripts={
+            f'{prefix}-a': VerifyScript(result=passes().result, release=anchor_gate),
+            f'{prefix}-b': VerifyScript(result=_make_result(False)),
+        })
+
+    @staticmethod
+    async def _diverge_the_laptop(queue, git_ops, config, verifier, events, prefix: str):
+        """Submit the parked anchor, then the request the laptop false-greens.
+
+        Returns both requests once the cross-check has concluded divergence
+        (its ``verify_cross_check_mismatch`` event is recorded).  The anchor
+        stays parked: the caller releases its gate.
+        """
+        req_a = await _submitted(git_ops, config, f'{prefix}-a', f'{prefix}_a.py', 'a = 1\n')
+        await queue.put(req_a)
+        await _until(
+            lambda: f'{prefix}-a' in verifier.verified, what="the anchor's verify to enter",
+        )
+        req_b = await _submitted(git_ops, config, f'{prefix}-b', f'{prefix}_b.py', 'b = 2\n')
+        await queue.put(req_b)
+        await _until(
+            lambda: bool(events.events_of(EventType.verify_cross_check_mismatch)),
+            what='the cross-check to conclude divergence',
+        )
+        return req_a, req_b
+
     async def test_b_false_green_is_withheld_quarantined_and_halts_the_lane(
         self, host_git_ops: GitOps, host_config: OrchestratorConfig,
     ) -> None:
@@ -2627,13 +2661,7 @@ class TestTwoHostFalseGreenCapstone:
         CAS-advance).
         """
         anchor_gate = asyncio.Event()
-        verifier = FakeVerifier(scripts={
-            # The parked anchor keeps the local slot busy so 'fg-b' is dispatched
-            # to the laptop; 'fg-b' is the cross-check's own local trust anchor,
-            # and it is the leg that disagrees.
-            'fg-a': VerifyScript(result=passes().result, release=anchor_gate),
-            'fg-b': VerifyScript(result=_make_result(False)),
-        })
+        verifier = self._diverging_verifier('fg', anchor_gate)
         escalations = _HostEscalationQueue()
         events = _RecordingEventStore()
         laptop = _FlakyRemoteRunner(reachable=True)
@@ -2642,14 +2670,8 @@ class TestTwoHostFalseGreenCapstone:
             host_git_ops, host_config, laptop,
             verifier=verifier, escalation_queue=escalations, event_store=events,
         ) as (lane, queue):
-            req_a = await _submitted(host_git_ops, host_config, 'fg-a', 'fg_a.py', 'a = 1\n')
-            await queue.put(req_a)
-            await _until(lambda: 'fg-a' in verifier.verified, what="the anchor's verify to enter")
-            req_b = await _submitted(host_git_ops, host_config, 'fg-b', 'fg_b.py', 'b = 2\n')
-            await queue.put(req_b)
-            await _until(
-                lambda: bool(events.events_of(EventType.verify_cross_check_mismatch)),
-                what='the cross-check to conclude divergence',
+            _, req_b = await self._diverge_the_laptop(
+                queue, host_git_ops, host_config, verifier, events, 'fg',
             )
 
             # (b5) the divergence halted the lane SYNCHRONOUSLY -- observable
@@ -2699,30 +2721,22 @@ class TestTwoHostFalseGreenCapstone:
         bench it cleared, and drops the stored reason.
         """
         anchor_gate = asyncio.Event()
-        verifier = FakeVerifier(scripts={
-            'dc-a': VerifyScript(result=passes().result, release=anchor_gate),
-            'dc-b': VerifyScript(result=_make_result(False)),
-        })
+        verifier = self._diverging_verifier('dc', anchor_gate)
         events = _RecordingEventStore()
 
         async with _lane_with_remote(
             host_git_ops, host_config, _FlakyRemoteRunner(reachable=True),
             verifier=verifier, escalation_queue=_HostEscalationQueue(), event_store=events,
         ) as (lane, queue):
-            req_a = await _submitted(host_git_ops, host_config, 'dc-a', 'dc_a.py', 'a = 1\n')
-            await queue.put(req_a)
-            await _until(lambda: 'dc-a' in verifier.verified, what="the anchor's verify to enter")
-            req_b = await _submitted(host_git_ops, host_config, 'dc-b', 'dc_b.py', 'b = 2\n')
-            await queue.put(req_b)
-            await _until(
-                lambda: bool(events.events_of(EventType.verify_cross_check_mismatch)),
-                what='the cross-check to conclude divergence',
+            await self._diverge_the_laptop(
+                queue, host_git_ops, host_config, verifier, events, 'dc',
             )
             [(_, _, mismatch)] = events.events_of(EventType.verify_cross_check_mismatch)
 
             row = _host_row(lane, 'leo-laptop')
             assert row['quarantine_class'] == 'divergence', row
-            for fact in ('dc-b', mismatch['merge_sha'], "local_category=''"):
+            local_category = f"local_category={mismatch['local_category']!r}"
+            for fact in ('dc-b', mismatch['merge_sha'], local_category):
                 assert fact in row['reason'], (fact, row)
             assert isinstance(row['unavailable_since'], float), row
             assert (row['streak'], row['kind']) == (None, None), row
