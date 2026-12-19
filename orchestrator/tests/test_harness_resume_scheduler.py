@@ -315,9 +315,7 @@ class TestAutoResumeOnEscalationResolve:
         await asyncio.gather(*list(harness._background_tasks))
 
         released = pause_class not in harness.scheduler.active_holds
-        assert released is (pause_class in {
-            PauseClass.COST_CEILING, PauseClass.NO_LANDINGS, PauseClass.WATCHER_GUARD,
-        })
+        assert released is (pause_class in {PauseClass.COST_CEILING, PauseClass.NO_LANDINGS})
 
     @pytest.mark.asyncio
     async def test_resolve_sentinel_when_not_paused_is_noop(self, tmp_path: Path) -> None:

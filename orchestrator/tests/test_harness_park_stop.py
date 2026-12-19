@@ -289,17 +289,26 @@ class TestHarnessRestartPersistence:
         return cls._harness_over(tmp_path, seeder, threshold), seeder
 
     @pytest.mark.asyncio
-    async def test_a_legacy_park_stop_hold_is_declined_and_cleared_on_restart(
-        self, tmp_path: Path,
+    @pytest.mark.parametrize(
+        ('pause_class', 'reason'),
+        [
+            pytest.param(PauseClass.PARK_STOP, 'park-stop: 5 blocked', id='park_stop'),
+            pytest.param(
+                PauseClass.WATCHER_GUARD, 'watcher_crashloop: 5 exits in 600s', id='watcher_guard',
+            ),
+        ],
+    )
+    async def test_a_legacy_non_halting_hold_is_declined_and_cleared_on_restart(
+        self, tmp_path: Path, pause_class: PauseClass, reason: str,
     ) -> None:
-        """A park_stop row written before the halt was retired is retired on restart.
+        """A row written before its class's halt was retired is retired on restart.
 
-        The real policy refuses a park-stop halt (task 4688), so the restore
-        declines the row and clears it instead of re-asserting it forever.
+        The real policy refuses a park-stop halt (task 4688) and a watcher-guard
+        halt (task 6473), so the restore declines the row and clears it instead
+        of re-asserting it forever.
         """
         harness, seeder, _ = self._seed_and_load(
-            tmp_path, reason='park-stop: 5 blocked', ewa_value=9.0,
-            pause_class=PauseClass.PARK_STOP,
+            tmp_path, reason=reason, ewa_value=9.0, pause_class=pause_class,
         )
 
         await harness._load_persisted_scheduler_pause()
@@ -311,7 +320,7 @@ class TestHarnessRestartPersistence:
         [restored] = _query_events(harness.event_store, 'scheduler_pause_restored')
         payload = json.loads(restored['data'])
         assert payload['reasserted'] is False
-        assert payload['pause_class'] == 'park_stop'
+        assert payload['pause_class'] == pause_class.value
         assert 'may not halt' in payload['disposition']
 
     @pytest.mark.asyncio
@@ -770,7 +779,7 @@ class TestSchedulerPauseEscalation:
 
         esc = await self._filed_pause_l1(tmp_path, 'cost ceiling reached')
 
-        assert '(cost_ceiling, watcher_guard)' in esc.detail
+        assert '(cost_ceiling)' in esc.detail
 
     @pytest.mark.asyncio
     async def test_pause_l1_summary_keeps_a_long_reason_whole(self, tmp_path: Path) -> None:

@@ -8288,7 +8288,9 @@ class TestSchedulerPause:
         scheduler.resume(PauseClass.COST_CEILING)
         assert scheduler.get_state_snapshot().pause_class is None
 
-    @pytest.mark.parametrize('refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP])
+    @pytest.mark.parametrize(
+        'refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP, PauseClass.WATCHER_GUARD],
+    )
     def test_a_class_the_policy_refuses_is_never_held(self, refused: PauseClass):
         scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
 
