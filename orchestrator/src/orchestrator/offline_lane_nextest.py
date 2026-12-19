@@ -14,10 +14,13 @@ DEBUG_PROFILE_SUFFIX: Final = ' (debug profile)'
 
 _CARGO_FINISHED = re.compile(r'^\s*Finished `(?P<profile>[^`]+)` profile\b')
 _NEXTEST_STARTING = re.compile(r'^\s*Starting \d+ tests? across \d+ binar(?:y|ies)\b')
+_RETRY = r'(?:TRY \d+ )?'
+_DURATION = r' \[\s*\d+(?:\.\d+)?s\]'
 _STATUS_LINE = re.compile(
-    r'^\s*(?P<line>(?:TRY \d+ )?(?P<status>FAIL|TIMEOUT|ABORT|LEAK-FAIL|SIG[A-Z0-9]+) \[\s*\d+(?:\.\d+)?s\]\s+'
+    rf'^\s*(?P<line>{_RETRY}(?P<status>FAIL|TIMEOUT|ABORT|LEAK-FAIL|SIG[A-Z0-9]+){_DURATION}\s+'
     r'(?:\(\s*\d+/\d+\)\s+)?(?P<binary>\S+) (?P<test>\S+))\s*$'
 )
+_TIMEOUT_PREFIX = re.compile(rf'{_RETRY}TIMEOUT{_DURATION} ')
 
 
 def _spelling(profile: str | None) -> str | None:
@@ -47,3 +50,8 @@ def nextest_failures(text: str) -> tuple[FailureRecord, ...]:
             )
             records.setdefault((record.node, record.first_line), record)
     return tuple(records.values())
+
+
+def is_nextest_timeout(first_line: str) -> bool:
+    """Whether a recorded status line is nextest's terminate-after TIMEOUT, the test's own wall-clock budget."""
+    return _TIMEOUT_PREFIX.match(first_line) is not None
