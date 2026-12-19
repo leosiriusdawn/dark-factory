@@ -686,6 +686,119 @@ null when a sha or merge base is unknown, or when a diff fails.
 Recording never fails a verify: an emit or read that raises logs a WARNING,
 and the verdict stands unrecorded.
 
+### The contagion guard's main_probe events (task 12045)
+
+Every call of the contagion guard
+(`orchestrator/src/orchestrator/verify.py::verify_failure_is_preexisting_on_main`)
+writes one `main_probe` row to `data/orchestrator/runs.db` and logs one INFO
+line, `contagion_guard task=... role=... path=... verdict=...`, on the
+`orchestrator.main_probe_events` logger. So does every call-site skip in the
+task workflow (`workflow.py::TaskWorkflow._verify_debugfix_loop`): the guard
+switched off, a timed-out verify, or a category the guard never probes. The
+merge lane's own skip (`merge_lane/main_health_probe.py::_classification_skipped`)
+writes nothing. The row and the line are rendered from one record by
+`orchestrator/src/orchestrator/main_probe_events.py::main_probe_sink`, and
+recording never changes a verdict: a sink that raises logs a WARNING and the
+guard's answer stands.
+
+Columns: `task_id`, `role` (`task` or `merge`), `phase='verify'`, and
+`duration_ms`, the time spent inside the guard. The `data` fields are defined
+by `orchestrator/src/orchestrator/main_probe_record.py::MainProbeEvent.event_data`;
+what a null means:
+
+- `attempt`: the task attempt, or the merge request's `generation`.
+- `origin_host`: where the red verify ran. A task records the runner its
+  verdict came from (`task_verify_dispatch.py::verdict_runner`, the local
+  runner when none was recorded); the merge lane knows only `local` or `remote`.
+- `probe_host`: where anything ran on a main worktree. Null when nothing did
+  (a skip, a cache hit, a baseline hit).
+- `main_sha`, `main_tip_age_secs`: the main tip the guard judged, and its
+  commit age. Null on a skip before main was read, or when git could not tell.
+- `category`, `hint_digest` (the first 16 hex of the sha1 of the normalised
+  cause hint), `failing_modules`, `failing_legs`, `n_failing_ids`,
+  `failing_ids` (sorted, distinct, cut to 100): the failure judged.
+- `path`, `verdict`, `reason`: see the vocabularies below.
+- `worktree_setup_secs`, `probe_wall_secs`, `teardown_secs`, `probe_cpu_secs`
+  (cgroup CPU of the probe's commands), `probe_scope` (`modules`,
+  `test_scope_kinds`, `plan_hash`): the probe that ran. Null when none ran, or
+  when that part was not measured.
+- `cold_fill_modules`, `cold_fill_secs`: modules whose main baseline had to be
+  computed for this call. Empty and null on a cache hit.
+- `flake_gate_secs`: time spent in the flake gates. Null when none ran.
+- `cache_entry_age_secs`: age of the cache entry that answered. Null unless
+  the path is `probe_cache_hit` or `baseline_hit`.
+
+`path` is one of `skipped_disabled`, `skipped_category`, `skipped_timed_out`,
+`skipped_no_tests_ran`, `no_main_sha`, `probe_cache_hit`, `baseline_hit`,
+`baseline_cold_fill`, `baseline_unattributable_fallthrough`, `legacy_probe`,
+`unit_probe` (the lint/type unit re-run of task 12046), `worktree_error` and
+`error`. `verdict` is `inherited` exactly when the guard said the break is on
+main, `task_own` when evidence about main was weighed and blamed the task, and
+`failsafe` when the guard answered "not main's" without weighing any evidence
+about main: every skip, no main sha, a worktree or other error, and a probe
+that could not answer. `reason` is one of `probe_passed`, `signature_mismatch`,
+`signature_match`, `flake_downgrade_3597`, `mu_fork_downgrade_3788`,
+`id_diff_attributable`, `id_diff_preexisting`, `id_diff_no_failing_ids`,
+`units_reproduced` and `units_not_reproduced`. It is null exactly when the
+verdict is `failsafe` or the path is `probe_cache_hit`.
+
+The `shadow` fields are recorded and never acted on. They measure what a
+cheaper guard could have decided:
+
+- `tip_seeded` (`seeded`, `entry_age_secs`) and `ids_wholly_in_baseline`
+  (`wholly`, `mapped_root_to_module`) are measured at guard entry, after main's
+  sha is read and before any probe or baseline fill: was main's tip already in
+  the baseline cache, and was every failing id already a known failure on main.
+- `failing_files_all_task_added`: true when every failing test file is absent
+  on main, false when any exists there, null when a file did not resolve or git
+  failed. Measured by the caller after the guard returns.
+- `corroborated` (`6h`, `24h`, `72h`, `match`): whether another task's
+  `main_probe` row in that window failed alike, read before this row is
+  written. `match` is `test_ids` when this failure has ids (every id is in the
+  other row's `failing_ids`), else `category_hint` (equal `category` and
+  `hint_digest`). Null when no store was available or the read failed.
+
+Task 12048 reads these rows to decide whether the guard can be made cheaper.
+Four queries, run against `data/orchestrator/runs.db` with `sqlite3`:
+
+```sql
+-- (1) Guard calls per day, by path.
+SELECT date(timestamp) AS day, json_extract(data, '$.path') AS path, count(*) AS n
+FROM events WHERE event_type = 'main_probe'
+GROUP BY day, path ORDER BY day, n DESC;
+
+-- (2) Cache hit rate per day, over the calls that were not skipped.
+SELECT date(timestamp) AS day,
+       round(avg(json_extract(data, '$.path') IN ('probe_cache_hit', 'baseline_hit')), 3) AS hit_rate,
+       count(*) AS calls
+FROM events WHERE event_type = 'main_probe' AND json_extract(data, '$.path') NOT LIKE 'skipped_%'
+GROUP BY day ORDER BY day;
+
+-- (3) Probe hours per week, by origin and probe host.
+SELECT strftime('%Y-%W', timestamp) AS week,
+       json_extract(data, '$.origin_host') AS origin, json_extract(data, '$.probe_host') AS probe_host,
+       round(sum(duration_ms) / 3.6e6, 2) AS wall_hours,
+       round(sum(json_extract(data, '$.probe_cpu_secs')) / 3600.0, 2) AS cpu_hours
+FROM events WHERE event_type = 'main_probe' AND json_extract(data, '$.probe_host') IS NOT NULL
+GROUP BY week, origin, probe_host ORDER BY week;
+
+-- (4) Shadow yield: verdict against each shadow field.
+SELECT json_extract(data, '$.verdict') AS verdict,
+       json_extract(data, '$.shadow.corroborated."24h"') AS corroborated_24h,
+       json_extract(data, '$.shadow.tip_seeded.seeded') AS tip_seeded,
+       json_extract(data, '$.shadow.ids_wholly_in_baseline.wholly') AS ids_in_baseline,
+       json_extract(data, '$.shadow.failing_files_all_task_added') AS files_task_added,
+       count(*) AS n,
+       sum(json_extract(data, '$.shadow.corroborated."72h"') = 0
+           AND json_extract(data, '$.verdict') = 'inherited') AS uncorroborated_inherited
+FROM events WHERE event_type = 'main_probe'
+GROUP BY 1, 2, 3, 4, 5 ORDER BY n DESC;
+```
+
+In (4), `uncorroborated_inherited` counts the rows a corroboration-only guard
+would have got wrong: main was blamed, yet no other task failed alike within
+72 h. A null in a shadow column is "not measured", never false.
+
 ### Per-leg pytest temp roots (tasks 10939, 11079)
 
 - **Where they live.** Every verify leg and every offline-lane sub-run runs
