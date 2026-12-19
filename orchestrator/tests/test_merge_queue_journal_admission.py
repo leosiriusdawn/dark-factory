@@ -516,34 +516,33 @@ async def test_the_shutdown_sentinel_is_not_journaled(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(('settle', 'shut_down', 'survives'), [
-    pytest.param(lambda fut: None, False, False, id='still-pending'),
-    pytest.param(lambda fut: fut.cancel(), False, False, id='bare-cancel'),
+@pytest.mark.parametrize(('settle', 'survives'), [
+    pytest.param(lambda fut: None, False, id='still-pending'),
+    pytest.param(lambda fut: fut.cancel(), False, id='bare-cancel'),
     pytest.param(
-        lambda fut: fut.cancel(OperatorMergeCancel('mr-x')), False, False,
+        lambda fut: fut.cancel(OperatorMergeCancel('mr-x')), False,
         id='operator-cancelled',
     ),
     pytest.param(
         lambda fut: fut.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)),
-        True, True, id='shutdown-outcome',
+        True, id='shutdown-outcome',
     ),
     pytest.param(
         lambda fut: fut.set_result(MergeOutcome('blocked', reason='merge conflict')),
-        False, False, id='other-blocked-outcome',
+        False, id='other-blocked-outcome',
     ),
+    pytest.param(lambda fut: fut.set_result(MergeOutcome('done')), False, id='done-outcome'),
     pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('done')), False, False, id='done-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_exception(RuntimeError('merger error')), False, False,
+        lambda fut: fut.set_exception(RuntimeError('merger error')), False,
         id='exception-set',
     ),
 ])
 async def test_only_a_shutdown_survives_a_restart(
-    settle: SettleFuture, shut_down: bool, survives: bool,
+    settle: SettleFuture, survives: bool,
 ) -> None:
+    """The shutdown outcome is the one terminal that survives (task 6267)."""
     result: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
     settle(result)
 
-    assert resolved_with_shutdown(result) is shut_down
+    assert resolved_with_shutdown(result) is survives
     assert survives_restart(result) is survives

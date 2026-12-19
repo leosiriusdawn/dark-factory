@@ -595,9 +595,9 @@ async def test_a_cancelled_owned_request_is_removed_from_the_journal(
     """
     store = MergeQueueStore(tmp_path / 'data' / 'orchestrator' / 'merge_queue.json')
     wt = await _make_branch_with_file(
-        git_ops, 'cancelled-kept', 'cancelled_kept.py', 'e = 5\n',
+        git_ops, 'cancelled-removed', 'cancelled_removed.py', 'e = 5\n',
     )
-    req = _make_request('cancelled-kept', 'cancelled-kept', wt, config)
+    req = _make_request('cancelled-removed', 'cancelled-removed', wt, config)
 
     block_event = asyncio.Event()  # never set: the verify hangs so the worker keeps ownership
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
@@ -611,7 +611,7 @@ async def test_a_cancelled_owned_request_is_removed_from_the_journal(
         await wait_responsive(
             verifier.await_entry(),
             timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
-            label='cancelled-kept verify to hang inside the fake verifier',
+            label='cancelled-removed verify to hang inside the fake verifier',
         )
 
         req.result.cancel()
