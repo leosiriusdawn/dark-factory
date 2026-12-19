@@ -83,6 +83,7 @@ from test_merge_queue_concurrent_verify import (
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.fleet_heartbeat import verify_host_benches
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
@@ -2684,6 +2685,64 @@ class TestTwoHostFalseGreenCapstone:
         assert 'fg_b.py' not in main_files, (
             'the branch behind a remote false-green must never reach main'
         )
+
+    async def test_d_an_operator_clear_readmits_a_divergence_bench_and_drops_its_reason(
+        self, host_git_ops: GitOps, host_config: OrchestratorConfig,
+    ) -> None:
+        """(d) a divergence bench says why and since when, and the operator clear reports it.
+
+        The production cross-check benches the laptop as in test_b.  Its
+        snapshot row, and the fleet heartbeat's reading of the same rows,
+        carry the bench's reason and time (task 7267).  The worker's
+        ``clear_host_quarantine`` -- the entry ``Harness.clear_verify_host_quarantine``
+        and so the escalation tool delegate to -- readmits it, reports the
+        bench it cleared, and drops the stored reason.
+        """
+        anchor_gate = asyncio.Event()
+        verifier = FakeVerifier(scripts={
+            'dc-a': VerifyScript(result=passes().result, release=anchor_gate),
+            'dc-b': VerifyScript(result=_make_result(False)),
+        })
+        events = _RecordingEventStore()
+
+        async with _lane_with_remote(
+            host_git_ops, host_config, _FlakyRemoteRunner(reachable=True),
+            verifier=verifier, escalation_queue=_HostEscalationQueue(), event_store=events,
+        ) as (lane, queue):
+            req_a = await _submitted(host_git_ops, host_config, 'dc-a', 'dc_a.py', 'a = 1\n')
+            await queue.put(req_a)
+            await _until(lambda: 'dc-a' in verifier.verified, what="the anchor's verify to enter")
+            req_b = await _submitted(host_git_ops, host_config, 'dc-b', 'dc_b.py', 'b = 2\n')
+            await queue.put(req_b)
+            await _until(
+                lambda: bool(events.events_of(EventType.verify_cross_check_mismatch)),
+                what='the cross-check to conclude divergence',
+            )
+            [(_, _, mismatch)] = events.events_of(EventType.verify_cross_check_mismatch)
+
+            row = _host_row(lane, 'leo-laptop')
+            assert row['quarantine_class'] == 'divergence', row
+            for fact in ('dc-b', mismatch['merge_sha'], "local_category=''"):
+                assert fact in row['reason'], (fact, row)
+            assert isinstance(row['unavailable_since'], float), row
+            assert (row['streak'], row['kind']) == (None, None), row
+            assert {
+                'host': 'leo-laptop', 'quarantine_class': 'divergence', 'kind': None,
+                'reason': row['reason'], 'unavailable_since': row['unavailable_since'],
+            } in verify_host_benches(lane.snapshot()['hosts'])
+
+            outcome = await lane.clear_host_quarantine('leo-laptop')
+
+            assert (outcome['cleared'], outcome['quarantine_class']) == (True, 'divergence')
+            assert outcome['bench_reason'] == row['reason']
+            assert outcome['benched_since'] == row['unavailable_since']
+            cleared = _host_row(lane, 'leo-laptop')
+            assert cleared['quarantined'] is False, cleared
+            assert (cleared['reason'], cleared['unavailable_since']) == (None, None), cleared
+            again = await lane.clear_host_quarantine('leo-laptop')
+            assert (again['cleared'], again['bench_reason']) == (False, None), again
+
+            anchor_gate.set()
 
 
 # ===========================================================================
