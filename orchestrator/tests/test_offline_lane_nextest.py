@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 from _nextest_detect_output import DETECT_LINES, DETECT_TEXT, STARVED_CLEARED_IDS
 
-from orchestrator.offline_lane_nextest import nextest_failures
+from orchestrator.offline_lane_nextest import is_nextest_timeout, nextest_failures
 from orchestrator.offline_lane_records import FIRST_LINE_MAX_CHARS, FailureRecord
 
 _DEBUG_FINISHED = '    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 33s'
@@ -122,3 +122,51 @@ def test_a_long_status_line_is_cut_to_the_first_line_cap():
 
 def test_empty_output_records_nothing():
     assert nextest_failures('') == ()
+
+
+_TIMEOUT_LINE = (
+    'TIMEOUT [2165.393s] (40/41) reify-solver-elastic::determinism '
+    'default_parallel_tolerance_equivalent_across_repeated_runs'
+)
+
+
+class TestIsNextestTimeout:
+    def test_a_stored_timeout_first_line_is_one(self):
+        first_lines = {failure.first_line for failure in nextest_failures(DETECT_TEXT)}
+
+        assert _TIMEOUT_LINE in first_lines
+        assert all(is_nextest_timeout(line) for line in first_lines)
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            'TIMEOUT [2160.248s] reify-eval-core::eval_core store_validity_wider::x',
+            'TRY 2 TIMEOUT [ 12.000s] (3/9) b t',
+            _TIMEOUT_LINE[:60],
+        ],
+        ids=['no-counter', 'retry', 'cut-mid-name'],
+    )
+    def test_a_terminate_after_timeout_is_one(self, line: str):
+        assert is_nextest_timeout(line)
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            'FAIL [  12.194s] ( 63/134) reify-eval-core::eval_core x',
+            'SIGTERM [ 285.515s] (106/134) reify-eval-core::eval_core x',
+            'SIGKILL [ 285.515s] (106/134) reify-eval-core::eval_core x',
+            'LEAK-FAIL [   0.412s] (  7/134) reify-eval::leaks x',
+            'ABORT [   0.412s] (  7/134) reify-eval::aborts x',
+            'TERMINATING [>2160.000s] (─────) b t',
+            'SLOW [>2040.000s] (─────) b t',
+            'panicked at x: TIMEOUT [1.0s] b t',
+            'TimeoutError: x',
+            '',
+        ],
+        ids=[
+            'fail', 'sigterm', 'sigkill', 'leak-fail', 'abort', 'terminating', 'slow', 'quoted-mid-line',
+            'timeout-error', 'empty',
+        ],
+    )
+    def test_anything_else_is_not(self, line: str):
+        assert not is_nextest_timeout(line)
