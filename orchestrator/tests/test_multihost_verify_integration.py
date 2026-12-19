@@ -1992,8 +1992,8 @@ class TestUnreachableHostCapstone:
 # is withheld, quarantine the remote, file a dedup'd blocking escalation);
 # local RunnerUnavailable -> fail-safe (verify_cross_check_inconclusive, TRUST
 # the remote green — never block a land on a local infra hiccup).  Gated by
-# config.verify_cross_check_remote_green (default True, provably inert on main
-# today because runner is always None until Lever C is enabled).
+# config.verify_cross_check_remote_green, opt-in (default False since task
+# 5291), so every test here sets it explicitly.
 #
 # step-7 (RED) / step-8 (GREEN).
 # ===========================================================================

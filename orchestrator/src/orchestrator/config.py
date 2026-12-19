@@ -5304,24 +5304,23 @@ class OrchestratorConfig(BaseSettings):
     # leg, so that rebase skips.
     merge_gate_history_test_command: str | None = Field(default=None)
     # Fix (b), task 2822 — per-land cross-check of a REMOTE merge-verify green.
-    # When True (default), after a remote two-host verify returns a real-suite
+    # When True, after a remote two-host verify returns a real-suite
     # PASS that would DECIDE a land, the merge worker re-runs the LOCAL
     # trust-anchor on the intact merge worktree as an independent second
     # opinion BEFORE the land: agree -> proceed (verdict_parity_ok); local
     # FAIL vs remote PASS -> fail-closed (withhold the land, quarantine the
     # remote runner, file a blocking verify_cross_check_mismatch escalation);
     # local RunnerUnavailable -> fail-safe (trust the remote green, emit
-    # verify_cross_check_inconclusive).  Default True is safety-first per the
-    # loud-over-silent norm AND provably INERT on main today: reify's
-    # verify_runners is not yet enabled, so merge_lane/post_merge_verify.py::run_post_merge_verify always gets
-    # runner=None (local dispatch path) and the ``runner is not None``
-    # cross-check branch never executes — zero behaviour change until Lever C
-    # is turned on.  UNLIKE its restart-only merge_verify_workspace /
+    # verify_cross_check_inconclusive).  OPT-IN (default False since task
+    # 5291): a soak-period second opinion, on only where a project names it
+    # true.  The 2026-08-25 ruling keeps this mechanism and leaves the drift
+    # check as the standing guarantee; see task 5291 for it.  UNLIKE its
+    # restart-only merge_verify_workspace /
     # merge_verify_breadth neighbours, this knob IS green-tier hot-reloadable
     # (see RELOADABLE_FIELDS, beside verify_env): flipping the cross-check gate
     # mid-process is safe — it only ever ADDS a second-opinion verify, never
     # splits an in-flight merge's breadth.
-    verify_cross_check_remote_green: bool = Field(default=True)
+    verify_cross_check_remote_green: bool = Field(default=False)
     # Train-former opt-in knob (β).  OFF by default so β can land before γ/δ
     # complete the full stack; an always-on former would assign metadata.train
     # and route members to merge-deferred with no stacking (γ) in place, which

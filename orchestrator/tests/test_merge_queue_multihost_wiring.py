@@ -594,8 +594,8 @@ def _cross_check_config():
 
     persistent_merge_worktree=True mirrors the local-path lease gate (the
     lane-lock's contenders only exist in the warm-lane pool); the cross-check
-    itself is gated by verify_cross_check_remote_green (default True, set
-    explicitly for clarity)."""
+    itself is gated by verify_cross_check_remote_green, opt-in since task
+    5291, so it is set True here."""
     return OrchestratorConfig(
         git=GitConfig(main_branch='main', persistent_merge_worktree=True),
         verify_cross_check_remote_green=True,
