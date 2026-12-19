@@ -114,15 +114,9 @@ def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
     live, so the durable journal keeps it and the next start restores it.
 
     Any cancel abandons the merge, so the journal drops it rather than replay
-    it. No shutdown cancels a merge future (task 6267):
-    orchestrator/src/orchestrator/harness.py::Harness._drain_live_workflows
-    hard-cancels the workflow tasks,
-    orchestrator/src/orchestrator/workflow.py::TaskWorkflow._await_cancellable
-    cancels the future only on a soft cancel, and
-    orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.stop
-    then resolves the still-pending future with the shutdown outcome. Every
-    cancel is therefore deliberate: an operator's, a C3 replace, a stale-slot
-    reap, or a workflow's soft cancel.
+    it: a shutdown hard-cancels the awaiting workflow, which leaves the future
+    pending for the worker's stop() to resolve with the shutdown outcome
+    (pinned by orchestrator/tests/test_merge_future_survives_hard_cancel.py).
 
     Nor does a ``done``, ``superseded`` or other ``blocked`` outcome
     (drop-guard, ENOSPC, merge conflict, merger error, verification error,
