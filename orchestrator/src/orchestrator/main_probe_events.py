@@ -133,10 +133,8 @@ async def failing_files_all_task_added(
 
 
 def _corroborated(
-    event_store: EventStore | None, record: MainProbeRecord, task_id: str, now: datetime,
+    event_store: EventStore, record: MainProbeRecord, task_id: str, now: datetime,
 ) -> Corroboration | None:
-    if event_store is None:
-        return None
     try:
         rows = event_store.fetch_events_since(EventType.main_probe, now - CORROBORATION_WINDOWS[-1])
         return corroboration(rows, record.failure, task_id, now)
@@ -153,6 +151,10 @@ async def _event(
     task_tree: Path,
     module_configs: Sequence[ModuleConfig],
 ) -> MainProbeEvent:
+    if event_store is None:
+        # The git facts and corroboration live only in the row, so without a
+        # store there is nothing to measure them for.
+        return MainProbeEvent(ctx, record)
     corroborated = _corroborated(event_store, record, ctx.task_id, datetime.now(UTC))
     if record.main_sha is None:
         return MainProbeEvent(ctx, record, corroborated=corroborated)
@@ -176,7 +178,8 @@ def main_probe_sink(
 ) -> MainProbeSink:
     """The ``record_sink`` for one guard call: one ``main_probe`` row (when *event_store* is given) and one INFO line.
 
-    Corroboration is read before this call's row is written. A failure at any
+    Corroboration is read before this call's row is written. With no store no
+    git runs, since only the row carries what git measures. A failure at any
     stage leaves its fields null or skips the row, and the INFO line is still logged.
     """
     modules = tuple(module_configs)

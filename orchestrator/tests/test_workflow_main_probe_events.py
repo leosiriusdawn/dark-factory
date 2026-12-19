@@ -193,6 +193,8 @@ def test_a_patched_guard_is_handed_a_sink_and_writes_nothing(tmp_path: Path) -> 
     scene.run(COMPILE_ERROR, guard=guard)
 
     guard.assert_awaited_once()
-    assert callable(guard.await_args.kwargs['record_sink'])
-    assert guard.await_args.kwargs['role'] == 'task'
+    call = guard.await_args
+    assert call is not None
+    assert callable(call.kwargs['record_sink'])
+    assert call.kwargs['role'] == 'task'
     assert scene.rows() == []
