@@ -491,7 +491,7 @@ def flake_ledger_cmd(config: OrchestratorConfig):
         corroborate_owners,
         render_report,
     )
-    from orchestrator.isolated_rerun_reach import rerun_not_applicable
+    from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 
     # Built only when there are owners to read, so an absent ledger never builds one.
     async def read_statuses(ids: list[str]) -> tuple[dict[str, str], Exception | None]:
@@ -503,7 +503,7 @@ def flake_ledger_cmd(config: OrchestratorConfig):
 
     report = build_configured_report(
         ledger_db_path(Path(config.project_root)), config.flake_ledger,
-        rerun_not_applicable=rerun_not_applicable(config),
+        rerun_unreachable_by_call_site=rerun_unreachable_by_call_site(config),
     )
     report = asyncio.run(corroborate_owners(report, read_statuses))
     click.echo(render_report(report))

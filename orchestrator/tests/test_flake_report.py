@@ -277,19 +277,19 @@ class TestGateBlindCounter:
             _occ(verdict=FlakeVerdict.unconfirmable, test_id=UNKNOWN_TEST_ID, row_id=i)
             for i in range(8)
         ]
-        counter = compute_gate_blind(rows, not_applicable='no pytest rerun')
+        counter = compute_gate_blind(rows, not_applicable_reason='no pytest rerun')
         assert counter.sufficient is True
         assert counter.rate == pytest.approx(1.0)
         assert counter.exceeds_threshold is True
-        assert counter.not_applicable == 'no pytest rerun'
+        assert counter.not_applicable_reason == 'no pytest rerun'
         assert counter.raises_alarm is False
 
         applicable = compute_gate_blind(rows)
-        assert applicable.not_applicable is None
+        assert applicable.not_applicable_reason is None
         assert applicable.raises_alarm is True
 
     def test_an_empty_not_applicable_window_raises_no_alarm(self):
-        counter = compute_gate_blind([], not_applicable='no pytest rerun')
+        counter = compute_gate_blind([], not_applicable_reason='no pytest rerun')
         assert counter.rate is None
         assert counter.raises_alarm is False
 
@@ -977,15 +977,15 @@ class TestConfiguredReport:
     def test_a_not_applicable_reason_reaches_only_its_call_site(self, tmp_path):
         report = build_configured_report(
             self._seeded(tmp_path), self._CFG, now=_NOW,
-            rerun_not_applicable={'merge_gate': 'why'},
+            rerun_unreachable_by_call_site={'merge_gate': 'why'},
         )
-        reasons = {key: gb.not_applicable for key, gb in report.gate_blind_by_call_site.items()}
+        reasons = {key: gb.not_applicable_reason for key, gb in report.gate_blind_by_call_site.items()}
         assert 'merge_gate' in reasons, reasons
         assert reasons == {key: 'why' if key == 'merge_gate' else None for key in reasons}
 
     def test_without_a_mapping_no_call_site_is_not_applicable(self, tmp_path):
         report = build_configured_report(self._seeded(tmp_path), self._CFG, now=_NOW)
-        assert all(gb.not_applicable is None for gb in report.gate_blind_by_call_site.values())
+        assert all(gb.not_applicable_reason is None for gb in report.gate_blind_by_call_site.values())
 
 
 class TestIsOverAge:
@@ -1732,7 +1732,7 @@ class TestRenderReport:
 
     def test_a_not_applicable_call_site_shows_its_rate_and_its_reason(self, tmp_path):
         db_path = _ledger(tmp_path, 'na', _seed_eight_merge_gate_unconfirmables)
-        report = build_report(db_path, now=_NOW, rerun_not_applicable={'merge_gate': 'why'})
+        report = build_report(db_path, now=_NOW, rerun_unreachable_by_call_site={'merge_gate': 'why'})
 
         block = _blocks(render_report(report))['merge_gate']
 
@@ -1742,7 +1742,7 @@ class TestRenderReport:
 
     def test_an_unmeasured_report_says_not_measured_even_where_not_applicable(self, tmp_path):
         report = build_report(
-            tmp_path / 'absent' / 'runs.db', now=_NOW, rerun_not_applicable={'merge_gate': 'why'},
+            tmp_path / 'absent' / 'runs.db', now=_NOW, rerun_unreachable_by_call_site={'merge_gate': 'why'},
         )
 
         block = _blocks(render_report(report))['merge_gate']

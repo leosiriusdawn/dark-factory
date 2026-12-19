@@ -614,13 +614,13 @@ class FlakeHealthSweep:
         task_client: FlakeLedgerTaskClient,
         escalation_queue: EscalationQueue | None,
         filing_claimant_run_id: str | None,
-        rerun_not_applicable: Mapping[str, str],
+        rerun_unreachable_by_call_site: Mapping[str, str],
     ) -> HealthPassReport | None:
         """One harness tick: ``None`` when disabled, not yet due, or the pass failed.
         Never raises; a cancellation propagates.
 
-        *rerun_not_applicable* names the call sites whose isolated rerun cannot run any
-        of the project's tests (``isolated_rerun_reach.py::rerun_not_applicable``);
+        *rerun_unreachable_by_call_site* names the call sites whose isolated rerun cannot run any
+        of the project's tests (``isolated_rerun_reach.py::rerun_unreachable_by_call_site``);
         class 1 files nothing for them."""
         if not cfg.enabled:
             return None
@@ -634,7 +634,7 @@ class FlakeHealthSweep:
                 task_client=task_client,
                 escalation_queue=escalation_queue,
                 filing_claimant_run_id=filing_claimant_run_id,
-                rerun_not_applicable=rerun_not_applicable,
+                rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
             )
         except Exception:
             logger.warning('flake_health: the health pass failed', exc_info=True)
@@ -650,11 +650,11 @@ class FlakeHealthSweep:
         task_client: FlakeLedgerTaskClient,
         escalation_queue: EscalationQueue | None,
         filing_claimant_run_id: str | None,
-        rerun_not_applicable: Mapping[str, str],
+        rerun_unreachable_by_call_site: Mapping[str, str],
     ) -> HealthPassReport:
         report = await asyncio.to_thread(
             build_configured_report, db_path, cfg, now=now,
-            rerun_not_applicable=rerun_not_applicable,
+            rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
         )
         recent = await asyncio.to_thread(
             build_configured_report, db_path, cfg, now=now, window_hours=systemic_read_hours(cfg),

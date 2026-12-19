@@ -20,7 +20,7 @@ from orchestrator.isolated_rerun_reach import (
     is_root_pytest_run,
     isolation_rerun_can_scope,
     require_pytest_rerun_call_sites,
-    rerun_not_applicable,
+    rerun_unreachable_by_call_site,
     rerun_unreachable_reason,
 )
 
@@ -150,11 +150,11 @@ class TestRequirePytestRerunCallSites:
             require_pytest_rerun_call_sites({FlakeCallSite.merge_gate}, owner='the policy table')
 
 
-class TestRerunNotApplicable:
+class TestRerunUnreachableByCallSite:
     def test_a_reify_shaped_config_marks_both_pytest_rerun_call_sites(self, tmp_path: Path) -> None:
         config = OrchestratorConfig(project_root=tmp_path, test_command=REIFY_ROOT_TEST_COMMAND)
 
-        mapping = rerun_not_applicable(config)
+        mapping = rerun_unreachable_by_call_site(config)
 
         assert set(mapping) == {'merge_gate', 'main_probe'}, mapping
         reason = mapping['merge_gate']
@@ -164,7 +164,7 @@ class TestRerunNotApplicable:
     def test_a_root_pytest_config_marks_nothing(self, tmp_path: Path) -> None:
         config = OrchestratorConfig(project_root=tmp_path, test_command='pytest')
 
-        assert rerun_not_applicable(config) == {}
+        assert rerun_unreachable_by_call_site(config) == {}
 
     def test_registered_modules_are_read_through_real_discovery(self, tmp_path: Path) -> None:
         # project_root IS tmp_path: conftest's _isolate_orch_config pins ORCH_PROJECT_ROOT
@@ -183,7 +183,7 @@ class TestRerunNotApplicable:
 
         assert config.test_command == REIFY_ROOT_TEST_COMMAND
         assert set(config.module_configs_or_empty) == {'sub'}
-        assert rerun_not_applicable(config) == {}
+        assert rerun_unreachable_by_call_site(config) == {}
 
     @pytest.mark.defect('review:13157:5aa87175b486')
     def test_a_chained_pytest_module_is_read_as_reachable_through_real_discovery(
@@ -204,4 +204,4 @@ class TestRerunNotApplicable:
         config = load_config(cfg)
 
         assert set(config.module_configs_or_empty) == {'sub'}
-        assert rerun_not_applicable(config) == {}
+        assert rerun_unreachable_by_call_site(config) == {}

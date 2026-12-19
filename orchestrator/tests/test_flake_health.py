@@ -51,7 +51,7 @@ from orchestrator.flake_ledger import (
     open_debt,
     read_debt,
 )
-from orchestrator.isolated_rerun_reach import rerun_not_applicable
+from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 
 NOW = datetime(2026, 10, 18, 12, 0, tzinfo=UTC)
 PROJECT = 'dark_factory'
@@ -205,7 +205,7 @@ class _SweepFixture:
         *,
         db_path: Path | None = None,
         without_queue: bool = False,
-        rerun_not_applicable: Mapping[str, str] = MappingProxyType({}),
+        rerun_unreachable_by_call_site: Mapping[str, str] = MappingProxyType({}),
     ):
         return await self.sweep.run_tick(
             self.db_path if db_path is None else db_path,
@@ -214,7 +214,7 @@ class _SweepFixture:
             task_client=self.tasks,
             escalation_queue=None if without_queue else self.queue,
             filing_claimant_run_id=None,
-            rerun_not_applicable=rerun_not_applicable,
+            rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
         )
 
 
@@ -319,7 +319,7 @@ def _seed_reify_shaped_history(db_path: Path, *, before: datetime = NOW) -> None
 
 def _reify(tmp_path: Path) -> Mapping[str, str]:
     """The production mapping for a reify-shaped config: no module, an opaque root command."""
-    return rerun_not_applicable(
+    return rerun_unreachable_by_call_site(
         OrchestratorConfig(project_root=tmp_path, test_command=REIFY_ROOT_TEST_COMMAND),
     )
 
@@ -332,7 +332,7 @@ class TestGateBlindNotApplicable:
     async def test_a_reify_shaped_history_files_nothing(self, fx, tmp_path):
         _seed_reify_shaped_history(fx.db_path)
 
-        report = await fx.tick(_cfg(), rerun_not_applicable=_reify(tmp_path))
+        report = await fx.tick(_cfg(), rerun_unreachable_by_call_site=_reify(tmp_path))
 
         assert report == HealthPassReport(filed=(), deduped=0)
         assert _pending(fx.queue) == []
@@ -356,7 +356,7 @@ class TestGateBlindNotApplicable:
         _seed_reify_shaped_history(fx.db_path)
         _seed_unconfirmable(fx.db_path, 8, call_site=FlakeCallSite.offline_lane)
 
-        await fx.tick(_cfg(), rerun_not_applicable=_reify(tmp_path))
+        await fx.tick(_cfg(), rerun_unreachable_by_call_site=_reify(tmp_path))
 
         (record,) = _pending(fx.queue)
         assert 'offline_lane' in record.summary

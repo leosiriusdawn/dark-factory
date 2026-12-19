@@ -109,7 +109,7 @@ def rerun_unreachable_reason(
     )
 
 
-def rerun_not_applicable(config: OrchestratorConfig) -> Mapping[str, str]:
+def rerun_unreachable_by_call_site(config: OrchestratorConfig) -> Mapping[str, str]:
     """Each pytest-rerun call site mapped to why its rerun cannot run, or empty when it can."""
     reason = rerun_unreachable_reason(
         config.test_command,

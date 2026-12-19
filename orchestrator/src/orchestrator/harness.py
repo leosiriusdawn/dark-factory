@@ -202,7 +202,7 @@ from orchestrator.fm_retry import is_fm_null_sentinel
 from orchestrator.git_ops import GitOps, _run, classify_worktree_entry
 from orchestrator.grant_edits import scope_grants
 from orchestrator.idle_workflow_reaper import IDLE_REAPER_INTERVAL_SECS, IdleWorkflowReaper
-from orchestrator.isolated_rerun_reach import rerun_not_applicable
+from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.landing_reject_emission import LandingRejectRecorder, LandingRejectSite
 from orchestrator.lane_detach_refusal import LaneDetachRefusal, file_lane_detach_refusal
@@ -2993,7 +2993,7 @@ class Harness:
             task_client=task_client,
             escalation_queue=self._escalation_queue,
             filing_claimant_run_id=self._filing_claimant_run_id,
-            rerun_not_applicable=rerun_not_applicable(self.config),
+            rerun_unreachable_by_call_site=rerun_unreachable_by_call_site(self.config),
         )
 
     async def _run_verify_admission_watch_pass(self) -> None:
