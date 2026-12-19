@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import itertools
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -55,7 +56,8 @@ class CrossCheck:
     """One land's cross-check: the remote that passed and the local anchor that re-verifies it.
 
     *quarantine_divergent* is the lane's divergence-quarantine sink
-    (``host_quarantine.py::HostQuarantine.quarantine_divergent``) and
+    (``host_quarantine.py::HostQuarantine.quarantine_divergent``), handed the
+    remote's name and the bench reason (task 7267), and
     *halt_hook* its synchronous all-lane halt; either may be ``None`` for a
     caller without one, and the cross-check still fails closed.
     *record_observation* records the trust anchor's own flake observation.
@@ -71,7 +73,7 @@ class CrossCheck:
     event_store: EventStore | None
     escalation_queue: Any
     halt_hook: Callable[[str], None] | None
-    quarantine_divergent: Callable[[str], None] | None
+    quarantine_divergent: Callable[[str, str], None] | None
     record_observation: Callable[[VerifyResult], Awaitable[None]]
 
     def emit(self, event: EventType, data: dict[str, Any]) -> None:
@@ -233,7 +235,9 @@ def _withhold_divergent_land(
             f'suspected red main'
         )
     if check.quarantine_divergent is not None:
-        check.quarantine_divergent(remote)
+        check.quarantine_divergent(remote, _divergence_bench_reason(
+            check, remote_green=remote_green, local_verify=local_verify,
+        ))
     _escalate_divergence(
         check, remote_green=remote_green, local_verify=local_verify,
         local_infra_fail=local_infra_fail,
@@ -249,6 +253,25 @@ def _withhold_divergent_land(
         'Task %s: cross-check DIVERGENCE for %s — remote %s PASS but '
         'local trust-anchor FAIL; withholding the land and quarantining %s',
         check.req.task_id, check.merge_sha, remote, remote,
+    )
+
+
+def _divergence_bench_reason(
+    check: CrossCheck, *, remote_green: VerifyResult, local_verify: VerifyResult,
+) -> str:
+    """The one-line reason the remote's divergence bench stores (task 7267).
+
+    It leads with the merge sha and the task, so they survive the watchdog's
+    cut of a bench reason, and leaves out the remote, which is the bench's
+    own host.  The category pair is spelled by _arm_categories, as in the
+    parity and mismatch events.
+    """
+    categories = ', '.join(itertools.starmap('{}={!r}'.format, _arm_categories(
+        local_verify=local_verify, remote_green=remote_green,
+    ).items()))
+    return (
+        f'cross-check {check.merge_sha} task {check.req.task_id}: remote PASS, local FAIL '
+        f'({categories})'
     )
 
 

@@ -24,6 +24,7 @@ import asyncio
 import copy
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
@@ -55,6 +56,32 @@ from orchestrator.verify_runner import HostAllocator, RunnerUnavailable, SshHeal
 logger = logging.getLogger('orchestrator.merge_lane')
 
 _Allocator = TypeVar('_Allocator', bound=HostAllocator)
+
+
+@dataclass(frozen=True)
+class _DivergenceBench:
+    """Why and when the land-time cross-check benched a host for verdict divergence (task 7267).
+
+    *reason* names the cross-check that benched it; *benched_at* is the
+    :class:`HostQuarantine` clock's reading at the bench.
+    """
+
+    reason: str
+    benched_at: float
+
+    def to_wire(self, now: float) -> dict[str, Any]:
+        """This bench as the heartbeat ``hosts`` block shows it, aged against *now*.
+
+        The keys are :data:`UNTRACKED_HOST_WIRE`'s, as
+        ``merge_lane/types.py::_HostUnavailability.to_wire``'s are; a divergence
+        bench has no streak, kind, stickiness or gate identity.
+        """
+        return {
+            **UNTRACKED_HOST_WIRE,
+            'unavailable_since': self.benched_at,
+            'unavailable_secs': max(0.0, now - self.benched_at),
+            'reason': self.reason,
+        }
 
 
 class HostQuarantine:
@@ -112,9 +139,10 @@ class HostQuarantine:
         self._verify_hosts = tuple(verify_hosts)
         # The set of remote runner names out of the verify pool: benched for
         # a RunnerUnavailable (tracked below) or quarantined for verdict
-        # divergence by the land-time cross-check (_divergence_benched
-        # below).  The drift check benches no host.  None-safe: empty here so
-        # bare-worker tests that don't set up remotes stay green.
+        # divergence by the land-time cross-check (recorded in
+        # _divergence_benched below).  The drift check benches no host.
+        # None-safe: empty here so bare-worker tests that don't set up
+        # remotes stay green.
         #
         # RESTART RE-TRUST WINDOW: an injected *quarantine* is owned by
         # the harness for the PROCESS lifetime (task 6670, PRD
@@ -125,12 +153,17 @@ class HostQuarantine:
         # it, so a remote the cross-check quarantined (remote PASS / local
         # FAIL) is eligible again after a restart.
         self._runner_quarantine: set[str] = set() if quarantine is None else quarantine
-        # The stored reason for a verdict-divergence bench (task 5291): only
-        # an operator clear lifts it, whatever RU benches come before or after.
-        # A host already in an injected set carries no reason this lane can
-        # read, so it is held as divergence-benched, the class host_states
-        # already reported for it (plans/remote-task-leg-verify-prd.md Q4).
-        self._divergence_benched: set[str] = set(self._runner_quarantine)
+        # The verdict-divergence benches.  Membership IS the divergence class
+        # (task 5291): only an operator clear lifts it, whatever RU benches
+        # come before or after.  The value is the bench's reason and time
+        # (task 7267), shown on the host's snapshot row and in the clear's
+        # result.  A host already in an injected set carries no reason this
+        # lane can read, so it is held as divergence-benched, the class
+        # host_states already reported for it (plans/remote-task-leg-verify-prd.md
+        # Q4), and maps to None: no reason or time is fabricated for it.
+        self._divergence_benched: dict[str, _DivergenceBench | None] = dict.fromkeys(
+            self._runner_quarantine,
+        )
         # Task 6670: the harness's reader of task-path holds per remote host,
         # shown as task_held_by on the snapshot's host rows, and its hook for
         # a readmission (readmit_host), so the task pool re-offers the host.
@@ -416,17 +449,25 @@ class HostQuarantine:
             name, str(exc), self._clock.now(), kind=exc.kind, identity=exc.identity,
         )
 
-    def quarantine_divergent(self, name: str) -> None:
+    def quarantine_divergent(self, name: str, reason: str) -> None:
         """Take *name* out of the pool for a verdict divergence: the cross-check's sink.
 
         The land-time cross-check calls it when a remote's verdict disagrees
-        with the local trust anchor's.  It stores the reason and closes any
+        with the local trust anchor's.  It stores the bench and closes any
         open RU, skew or power episode (the host answered with a verdict), so
         the reprobe sweep never re-admits the host on mere reachability
         (Invariant 5): only an operator :meth:`clear` lifts it.
+
+        The bench records *reason* and this clock's time (task 7267), which
+        the host's snapshot row and the clear's result show.  A host's first
+        recorded bench wins; a host held from an injected set, which has no
+        reason, takes the first real one.
         """
         self._runner_quarantine.add(name)
-        self._divergence_benched.add(name)
+        if self._divergence_benched.get(name) is None:
+            self._divergence_benched[name] = _DivergenceBench(
+                reason=reason, benched_at=self._clock.now(),
+            )
         if name in self._runner_unavailable:
             self._record_runner_recovered(name)
             logger.info('verdict divergence on %r closed its open unavailability episode', name)
@@ -499,6 +540,11 @@ class HostQuarantine:
           so this snapshot and the reprobe can never disagree.  ``kind``, ``sticky``
           and ``identity`` (``GateIdentityPair.to_wire()``) come from the
           entry too, so a skew bench shows both gate identities.
+        - A ``'divergence'`` row's ``reason``, ``unavailable_since`` and
+          ``unavailable_secs`` come from its stored bench (task 7267,
+          :meth:`_bench_wire`).  They are None for a host held from an
+          injected set, and for a set member benched outside this class
+          (``HostAllocator.quarantine_and_release``).
         - ``unavailable_since`` / ``unavailable_secs`` / ``streak`` / ``reason``
           are populated whenever the host is RU-tracked, **independent of
           quarantine**, so a host accumulating failures below the quarantine
@@ -546,14 +592,13 @@ class HostQuarantine:
 
         def _entry(name: str, *, is_local: bool, slot_state: str | None,
                    quarantined: bool) -> dict:
-            ru = self._runner_unavailable.get(name)
             return {
                 'name': name,
                 'is_local': is_local,
                 'slot_state': slot_state,
                 'quarantined': quarantined,
                 'quarantine_class': self._quarantine_class_of(name, benched=quarantined),
-                **(ru.to_wire(now) if ru is not None else UNTRACKED_HOST_WIRE),
+                **self._bench_wire(name, now),
                 'task_held_by': holders.get(name),
             }
 
@@ -579,6 +624,20 @@ class HostQuarantine:
                 quarantined=allocator.is_quarantined(_orphan),
             ))
         return out
+
+    def _bench_wire(self, name: str, now: float) -> Mapping[str, Any]:
+        """*name*'s bench fields of the ``hosts`` block: one home for host_states and clear.
+
+        A stored divergence bench first, matching :meth:`_quarantine_class_of`'s
+        precedence; else the tracker entry; else :data:`UNTRACKED_HOST_WIRE`.
+        """
+        divergence = self._divergence_benched.get(name)
+        if divergence is not None:
+            return divergence.to_wire(now)
+        entry = self._runner_unavailable.get(name)
+        if entry is not None:
+            return entry.to_wire(now)
+        return UNTRACKED_HOST_WIRE
 
     def _quarantine_class_of(self, name: str, *, benched: bool) -> str | None:
         """*name*'s quarantine class: the one home of the snapshot's and the clear's reading.
@@ -977,7 +1036,8 @@ class HostQuarantine:
         probe and then resets that count, as a restart does.  A readmission
         then calls the harness's ``on_host_readmitted`` hook, fault-isolated,
         so the task pool re-offers the host (task 6670).  A verdict-divergence
-        bench is readmitted only on ``OPERATOR_CLEAR`` evidence (task 5291).
+        bench is readmitted only on ``OPERATOR_CLEAR`` evidence (task 5291),
+        and the readmission drops its stored reason and time with it (task 7267).
         Returns whether the host was re-admitted.
         """
         if name in self._divergence_benched and evidence is not RecoveryEvidence.OPERATOR_CLEAR:
@@ -989,7 +1049,7 @@ class HostQuarantine:
         allocator = self._host_allocator()
         if allocator is None or not allocator.readmit(name, expect_epoch=expect_epoch):
             return False
-        self._divergence_benched.discard(name)
+        self._divergence_benched.pop(name, None)
         entry = self._runner_unavailable.get(name)
         downtime_s = now - entry.first_unavailable_at if entry is not None else 0.0
         self._record_runner_recovered(name)
@@ -1027,17 +1087,25 @@ class HostQuarantine:
         finds no stale verify there.  Like a restart, a clear resets the
         host's skew count, so its next skew bench is a first one again
         (design D6: sticky lasts until a restart or an operator clear).
-        Returns ``{host, cleared, quarantine_class, was_sticky}`` plus
-        ``reason`` when nothing was cleared.
+
+        Returns ``{host, cleared, quarantine_class, was_sticky, bench_reason,
+        benched_since}`` plus ``reason`` when nothing was cleared.
+        ``bench_reason`` and ``benched_since`` describe the bench the clear
+        found (:meth:`_bench_wire`), None when it found none (task 7267).  A
+        cleared divergence bench's stored record is dropped by
+        :meth:`readmit_host`.
         """
         entry = self._runner_unavailable.get(name)
         quarantined = name in self._runner_quarantine or name in self._divergence_benched
         benched = quarantined or entry is not None
+        bench = self._bench_wire(name, self._clock.now())
         result: dict[str, Any] = {
             'host': name,
             'cleared': False,
             'quarantine_class': self._quarantine_class_of(name, benched=benched),
             'was_sticky': bool(entry is not None and entry.sticky),
+            'bench_reason': bench['reason'],
+            'benched_since': bench['unavailable_since'],
         }
         allocator = self._host_allocator()
         if allocator is None or (runner := allocator.remote_runner(name)) is None:
