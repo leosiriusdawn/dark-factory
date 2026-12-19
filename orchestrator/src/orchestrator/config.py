@@ -6355,7 +6355,7 @@ class OrchestratorConfig(BaseSettings):
     # Cost-runaway guard for degenerate-clean exits (task 1388).
     # A clean rotation shorter than watcher_misconfigured_min_rotation_secs seconds
     # is classified as degenerate (empty queue, SKILL.md drift, misconfigured env),
-    # unless it exits with a supervisor-corroborated exit_reason=drained (task 4000).
+    # unless the supervisor honours its exit_reason=drained (task 4000).
     # After watcher_max_misconfigured_clean_exits such exits within
     # watcher_crashloop_window_secs ('watcher_misconfigured'), the supervisor stops
     # and files the watcher_supervisor_down L2; dispatch continues.  Reuses
@@ -6364,8 +6364,8 @@ class OrchestratorConfig(BaseSettings):
     watcher_misconfigured_min_rotation_secs: float = Field(default=120.0)
     watcher_max_misconfigured_clean_exits: int = Field(default=5)
     # Drained exits bypass the misconfigured guard above, so their rate gets its
-    # own INV-4 visibility alarm (task 4000): at this many corroborated drained
-    # exits within the window, the supervisor files a watcher_drained_exit_storm
+    # own INV-4 visibility alarm (task 4000): at this many honoured drained
+    # exits (late arrivals included) within the window, the supervisor files a watcher_drained_exit_storm
     # born-at-L2.  An alarm only, never a trip.
     watcher_drained_exit_alarm_threshold: int = Field(default=20, ge=1)
     watcher_drained_exit_alarm_window_secs: int = Field(default=3600, gt=0)

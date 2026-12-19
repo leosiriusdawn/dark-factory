@@ -16647,22 +16647,24 @@ class Harness:
         owned by the separate ``_reap_orphan_l0_escalations`` loop, so
         skipping here does not starve that promotion path.
 
-        FAIL-OPEN: returns True (launch the rotation) whenever the
-        escalation queue is unset/None or the precheck raises (a queue read,
-        the clock, the triage check) — a bug in this precheck must never
-        silently stop L1 escalations from being handled
-        (loud-over-silent-degradation norm).  Accessed via ``getattr`` so
-        bare-Harness tests that never set ``_escalation_queue`` also fail
-        open.  When it returns True it logs the actionable L1 ids, so each
-        rotation launch names what it was launched for.
+        FAIL-OPEN: returns True (launch the rotation) whenever
+        ``_watcher_actionable_l1s`` cannot read the queue (unset, or a raising
+        read, clock or triage check, which that helper logs at WARNING) — a
+        bug in this precheck must never silently stop L1 escalations from
+        being handled (loud-over-silent-degradation norm).  When it returns
+        True it logs the actionable L1 ids, so each rotation launch names
+        what it was launched for.
         """
-        actionable = self._watcher_actionable_l1s(wall_clock=wall_clock)
+        return self._watcher_launches_for(self._watcher_actionable_l1s(wall_clock=wall_clock))
+
+    @staticmethod
+    def _watcher_launches_for(actionable: Sequence[Escalation] | None) -> bool:
+        """The precheck's decision over one actionable-L1 read (None fails open)."""
         if actionable is None:
-            if getattr(self, '_escalation_queue', None) is not None:
-                logger.warning(
-                    'Escalation-watcher-auto: _watcher_has_actionable_l1 precheck '
-                    'failed — failing open (launching rotation anyway)',
-                )
+            logger.debug(
+                'Escalation-watcher-auto: actionable L1s unreadable — failing open, '
+                'launching rotation',
+            )
             return True
         actionable_ids = sorted(esc.id for esc in actionable)
         if not actionable_ids:
@@ -16717,7 +16719,8 @@ class Harness:
                     f'{storm["window_seconds"]:g}s (alarm threshold {storm["threshold"]})'
                 ),
                 detail=(
-                    'Corroborated exit_reason=drained exits bypass the '
+                    'Honoured exit_reason=drained exits (corroborated, or racing an '
+                    'L1 that became actionable after launch) bypass the '
                     'watcher_misconfigured guard, so this rate alarm is their only '
                     'bound.  A rate this high means either an L1 arrival storm, each '
                     'L1 launching a rotation that drains it, or a rotation claiming '
@@ -16732,12 +16735,17 @@ class Harness:
             logger.warning('Escalation-watcher-auto: drained-exit rate alarm failed', exc_info=True)
 
     def _report_unhonoured_drained_claim(
-        self, corroboration: DrainCorroboration, *, duration: float, launched_at: datetime,
+        self,
+        corroboration: DrainCorroboration,
+        *,
+        duration: float,
+        launched_at: datetime,
+        session_id: str | None,
     ) -> None:
         """Say why a rotation's drained claim did not earn the guard bypass.
 
-        A DISPUTED claim files the deduped born-at-L2; a late arrival or an
-        unreadable queue is only logged.  Other verdicts say nothing.
+        A DISPUTED claim files the deduped born-at-L2; an unreadable queue is
+        only logged.  Other verdicts, a late arrival included, say nothing.
         """
         match corroboration.verdict:
             case DrainVerdict.DISPUTED:
@@ -16750,24 +16758,25 @@ class Harness:
                         f'launch remain: {ids}'
                     ),
                     detail=(
-                        f'A watcher rotation launched at {launched_at.isoformat()} ran '
-                        f'{duration:.1f}s and ended with exit_reason=drained, yet the '
-                        "supervisor's own actionable-L1 read still holds L1s filed before "
-                        f'that launch: {ids}.  The supervisor refused the '
-                        'watcher_misconfigured guard bypass and treated the exit as an '
-                        'unmarked one.  A drained claim the queue contradicts is the '
-                        'charter-loss signature (plans/resume-charter-loss-remediation-prd.md '
-                        "INV-3): read that rotation's transcript through its session id and "
-                        'check the named L1s.'
+                        f'A watcher rotation (session {session_id or "unknown"}) launched '
+                        f'at {launched_at.isoformat()} ran {duration:.1f}s and ended with '
+                        "exit_reason=drained, yet the supervisor's own actionable-L1 read "
+                        f'still holds L1s that were actionable at that launch: {ids}.  The '
+                        'supervisor refused the watcher_misconfigured guard bypass and '
+                        'treated the exit as an unmarked one.  A drained claim the queue '
+                        'contradicts is the charter-loss signature '
+                        '(plans/resume-charter-loss-remediation-prd.md INV-3): read that '
+                        "session's transcript (python3 scripts/locate_session_transcript.py "
+                        '<session id>) and check the named L1s.'
                     ),
                 )
-            case DrainVerdict.LATE_ARRIVAL | DrainVerdict.UNVERIFIABLE:
+            case DrainVerdict.UNVERIFIABLE:
                 logger.warning(
                     'Escalation-watcher-auto: drained claim not corroborated (%s); '
                     'treating the exit as unmarked',
                     corroboration.verdict.name,
                 )
-            case DrainVerdict.NOT_CLAIMED | DrainVerdict.AGREED:
+            case DrainVerdict.NOT_CLAIMED | DrainVerdict.AGREED | DrainVerdict.LATE_ARRIVAL:
                 pass
 
     async def _trailing_24h_watcher_spend(
@@ -16853,8 +16862,10 @@ class Harness:
         *clock* is the monotonic time source for rotation durations and guard
         windows, injectable so tests can script it.
 
-        *wall_clock* stamps each rotation's launch, against which a drained
-        claim's surviving L1s are judged pre- or post-launch.
+        *wall_clock* is the ``now`` of both actionable-L1 reads around a
+        rotation: the launch precheck's, whose ids a drained claim's surviving
+        L1s are judged against, and the corroboration read after it exits.  It
+        also stamps the launch time the disputed-claim alarm names.
 
         Classification
         (orchestrator/src/orchestrator/watcher_rotation_exit.py::classify_rotation_exit):
@@ -16865,6 +16876,10 @@ class Harness:
               actionable-L1 read corroborates; any duration) → reset both
               floors, feed no guard, resolve the outage L2 with
               DRAINED_ROTATION, and return straight to the loop-top precheck.
+          LATE_ARRIVAL (clean, claiming drained, with every L1 still
+              actionable one that was not actionable at launch; any duration)
+              → as DRAINED, but resolve no outage L2: the precheck relaunches
+              at once for the arrival, and that rotation's exit is the evidence.
           DEGENERATE_CLEAN (clean, shorter than
               watcher_misconfigured_min_rotation_secs) → feed the
               watcher_misconfigured guard and sleep an exponential floor.
@@ -16937,7 +16952,8 @@ class Harness:
             # unaffected by the digest check, which now runs ABOVE it (task
             # 4559); before that hoist this comment's claim was false, because
             # the `continue` below skipped the digest's only call site.
-            if not self._watcher_has_actionable_l1():
+            launch_actionable = self._watcher_actionable_l1s(wall_clock=wall_clock)
+            if not self._watcher_launches_for(launch_actionable):
                 poll = self.config.watcher_empty_queue_poll_secs
                 logger.debug(
                     'Escalation-watcher-auto: L1 queue has no actionable work; '
@@ -16978,7 +16994,10 @@ class Harness:
                 exit_reason,
                 self._watcher_actionable_l1s(wall_clock=wall_clock)
                 if exit_reason is WatcherExitReason.DRAINED else None,
-                launched_at=launched_at,
+                actionable_at_launch=(
+                    None if launch_actionable is None
+                    else frozenset(esc.id for esc in launch_actionable)
+                ),
             )
             duration = end - start
             rotation_exit = classify_rotation_exit(
@@ -16992,7 +17011,10 @@ class Harness:
                 exit_reason, rotation_exit.name, duration,
             )
             self._report_unhonoured_drained_claim(
-                corroboration, duration=duration, launched_at=launched_at,
+                corroboration,
+                duration=duration,
+                launched_at=launched_at,
+                session_id=getattr(result, 'session_id', None),
             )
 
             match rotation_exit:
@@ -17003,6 +17025,20 @@ class Harness:
                     consecutive_unclean = 0
                     consecutive_degenerate_clean = 0
                     self._resolve_watcher_outage_l2(WatcherRecoveryEvidence.DRAINED_ROTATION)
+                    self._count_drained_exit(drained_exits)
+                    continue
+                case RotationExit.LATE_ARRIVAL:
+                    # task 4000 review: every L1 actionable at launch was handled,
+                    # so this is an honest drained exit racing a new arrival.  No
+                    # floor delays the relaunch the arrival needs, and it counts
+                    # toward the drained-exit rate alarm because it bypasses the
+                    # guard.  The outage L2 waits for the next rotation's exit.
+                    consecutive_unclean = 0
+                    consecutive_degenerate_clean = 0
+                    logger.info(
+                        'Escalation-watcher-auto: drained claim honoured for the launch '
+                        'set; L1s arrived after launch, relaunching',
+                    )
                     self._count_drained_exit(drained_exits)
                     continue
                 case RotationExit.DEGENERATE_CLEAN:
@@ -17080,7 +17116,7 @@ class Harness:
                 case RotationExit.UNCLEAN:
                     # --- Unclean exit path ---
                     # Symmetric with the clean arms' ``consecutive_unclean = 0`` reset (which
-                    # fires on drained, healthy and degenerate-clean exits): an unclean exit breaks
+                    # fires on every clean exit): an unclean exit breaks
                     # any in-progress degenerate-clean burst, so reset the floor counter.
                     # Without this, interleaved degen/unclean workloads grow
                     # consecutive_degenerate_clean unboundedly across bursts (task 1443).

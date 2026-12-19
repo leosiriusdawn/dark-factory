@@ -11,15 +11,13 @@ and picks the loop arm with ``classify_rotation_exit``.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from enum import Enum, StrEnum
 from typing import Any
 
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
-from shared.timestamps import parse_timestamp_or_warn
 
 from orchestrator.born_at_l2 import BornAtL2Alarm
 
@@ -106,31 +104,28 @@ class DrainCorroboration:
     disputed_ids: tuple[str, ...] = ()
 
 
-def _predates(escalation: Escalation, launched_at: datetime) -> bool:
-    stamped, ok = parse_timestamp_or_warn(
-        escalation.timestamp, context='watcher_rotation_exit.corroborate_drained_claim',
-    )
-    return not ok or stamped < launched_at
-
-
 def corroborate_drained_claim(
     claim: WatcherExitReason | None,
     actionable: Sequence[Escalation] | None,
     *,
-    launched_at: datetime,
+    actionable_at_launch: Collection[str] | None,
 ) -> DrainCorroboration:
-    """Judge a ``drained`` claim against the supervisor's own actionable-L1 read.
+    """Judge a ``drained`` claim against the supervisor's own actionable-L1 reads.
 
-    *actionable* is None when the queue could not be read. An L1 with an
-    unparseable timestamp counts as predating the launch.
+    *actionable* is the read after the rotation exits; *actionable_at_launch*
+    holds the ids of the launch precheck's read, the set the rotation's first
+    drain saw.  Either is None when its read failed.  Only an L1 actionable at
+    both reads disputes the claim: one that became actionable after launch (a
+    new filing, a triage ack gone stale, an amend newer than its ack, a
+    covering L2 closed without cascading) is a late arrival.
     """
     if claim is not WatcherExitReason.DRAINED:
         return DrainCorroboration(DrainVerdict.NOT_CLAIMED)
-    if actionable is None:
+    if actionable is None or actionable_at_launch is None:
         return DrainCorroboration(DrainVerdict.UNVERIFIABLE)
     if not actionable:
         return DrainCorroboration(DrainVerdict.AGREED)
-    disputed = tuple(esc.id for esc in actionable if _predates(esc, launched_at))
+    disputed = tuple(esc.id for esc in actionable if esc.id in actionable_at_launch)
     if disputed:
         return DrainCorroboration(DrainVerdict.DISPUTED, disputed)
     return DrainCorroboration(DrainVerdict.LATE_ARRIVAL)
@@ -139,6 +134,7 @@ def corroborate_drained_claim(
 class RotationExit(Enum):
     UNCLEAN = 'unclean'
     DRAINED = 'drained'
+    LATE_ARRIVAL = 'late_arrival'
     DEGENERATE_CLEAN = 'degenerate_clean'
     HEALTHY_CLEAN = 'healthy_clean'
 
@@ -154,6 +150,8 @@ def classify_rotation_exit(
         return RotationExit.UNCLEAN
     if corroboration.verdict is DrainVerdict.AGREED:
         return RotationExit.DRAINED
+    if corroboration.verdict is DrainVerdict.LATE_ARRIVAL:
+        return RotationExit.LATE_ARRIVAL
     if duration < healthy_floor_secs:
         return RotationExit.DEGENERATE_CLEAN
     return RotationExit.HEALTHY_CLEAN

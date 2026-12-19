@@ -7,8 +7,6 @@ supervisor (which parses, corroborates and classifies it).
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
-
 import pytest
 from escalation.models import Escalation
 
@@ -22,10 +20,8 @@ from orchestrator.watcher_rotation_exit import (
     corroborate_drained_claim,
 )
 
-LAUNCHED_AT = datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC)
 
-
-def _l1(esc_id: str, *, timestamp: str) -> Escalation:
+def _l1(esc_id: str) -> Escalation:
     return Escalation(
         id=esc_id,
         task_id='42',
@@ -33,17 +29,8 @@ def _l1(esc_id: str, *, timestamp: str) -> Escalation:
         severity='blocking',
         category='infra_issue',
         summary='an L1',
-        timestamp=timestamp,
         level=1,
     )
-
-
-def _pre(esc_id: str) -> Escalation:
-    return _l1(esc_id, timestamp=(LAUNCHED_AT - timedelta(minutes=5)).isoformat())
-
-
-def _post(esc_id: str) -> Escalation:
-    return _l1(esc_id, timestamp=(LAUNCHED_AT + timedelta(minutes=5)).isoformat())
 
 
 class TestWatcherExitSchema:
@@ -94,77 +81,89 @@ class TestCorroborateDrainedClaim:
         'claim', [None, *(r for r in WatcherExitReason if r is not WatcherExitReason.DRAINED)],
     )
     def test_non_drained_claims_are_not_examined(self, claim):
-        for actionable in (None, (), (_pre('esc-42-1'),)):
-            verdict = corroborate_drained_claim(claim, actionable, launched_at=LAUNCHED_AT)
-            assert verdict.verdict is DrainVerdict.NOT_CLAIMED
+        for actionable in (None, (), (_l1('esc-42-1'),)):
+            for at_launch in (None, frozenset(), frozenset({'esc-42-1'})):
+                verdict = corroborate_drained_claim(
+                    claim, actionable, actionable_at_launch=at_launch,
+                )
+                assert verdict.verdict is DrainVerdict.NOT_CLAIMED
 
     def test_empty_queue_agrees(self):
         verdict = corroborate_drained_claim(
-            WatcherExitReason.DRAINED, (), launched_at=LAUNCHED_AT,
+            WatcherExitReason.DRAINED, (), actionable_at_launch={'esc-42-1'},
         )
         assert verdict.verdict is DrainVerdict.AGREED
         assert verdict.disputed_ids == ()
 
-    def test_pre_launch_l1_disputes(self):
+    def test_l1_actionable_at_launch_and_now_disputes(self):
         verdict = corroborate_drained_claim(
-            WatcherExitReason.DRAINED, (_pre('esc-42-1'),), launched_at=LAUNCHED_AT,
+            WatcherExitReason.DRAINED, (_l1('esc-42-1'),), actionable_at_launch={'esc-42-1'},
         )
         assert verdict.verdict is DrainVerdict.DISPUTED
         assert verdict.disputed_ids == ('esc-42-1',)
 
-    def test_only_post_launch_l1s_are_a_late_arrival(self):
+    def test_only_l1s_not_actionable_at_launch_are_a_late_arrival(self):
         verdict = corroborate_drained_claim(
             WatcherExitReason.DRAINED,
-            (_post('esc-42-1'), _post('esc-42-2')),
-            launched_at=LAUNCHED_AT,
+            (_l1('esc-42-1'), _l1('esc-42-2')),
+            actionable_at_launch={'esc-42-9'},
         )
         assert verdict.verdict is DrainVerdict.LATE_ARRIVAL
         assert verdict.disputed_ids == ()
 
-    def test_mixed_l1s_dispute_naming_only_the_pre_launch_ids(self):
+    def test_pre_launch_filing_whose_ack_went_stale_after_launch_is_a_late_arrival(self):
+        # esc-42-1 was filed long before launch, but its triage ack was current
+        # then, so the launch read (and the rotation's first drain) skipped it.
+        # Its ack crossing TRIAGE_ACK_STALENESS mid-rotation makes it actionable
+        # now: that is not a claim the rotation could have contradicted.
+        verdict = corroborate_drained_claim(
+            WatcherExitReason.DRAINED, (_l1('esc-42-1'),), actionable_at_launch=frozenset(),
+        )
+        assert verdict.verdict is DrainVerdict.LATE_ARRIVAL
+
+    def test_mixed_l1s_dispute_naming_only_the_ids_actionable_at_launch(self):
         verdict = corroborate_drained_claim(
             WatcherExitReason.DRAINED,
-            (_post('esc-42-1'), _pre('esc-42-2'), _post('esc-42-3'), _pre('esc-42-4')),
-            launched_at=LAUNCHED_AT,
+            (_l1('esc-42-1'), _l1('esc-42-2'), _l1('esc-42-3'), _l1('esc-42-4')),
+            actionable_at_launch={'esc-42-2', 'esc-42-4', 'esc-42-7'},
         )
         assert verdict.verdict is DrainVerdict.DISPUTED
         assert verdict.disputed_ids == ('esc-42-2', 'esc-42-4')
 
-    def test_unparseable_timestamp_counts_as_pre_launch(self):
-        verdict = corroborate_drained_claim(
-            WatcherExitReason.DRAINED,
-            (_l1('esc-42-9', timestamp='not a time'),),
-            launched_at=LAUNCHED_AT,
-        )
-        assert verdict.verdict is DrainVerdict.DISPUTED
-        assert verdict.disputed_ids == ('esc-42-9',)
-
     def test_unreadable_queue_is_unverifiable(self):
         verdict = corroborate_drained_claim(
-            WatcherExitReason.DRAINED, None, launched_at=LAUNCHED_AT,
+            WatcherExitReason.DRAINED, None, actionable_at_launch={'esc-42-1'},
+        )
+        assert verdict.verdict is DrainVerdict.UNVERIFIABLE
+
+    @pytest.mark.parametrize('actionable', [(), (_l1('esc-42-1'),)])
+    def test_unread_launch_set_is_unverifiable(self, actionable):
+        verdict = corroborate_drained_claim(
+            WatcherExitReason.DRAINED, actionable, actionable_at_launch=None,
         )
         assert verdict.verdict is DrainVerdict.UNVERIFIABLE
 
 
+_LAUNCH = frozenset({'esc-42-1'})
 _NON_AGREED = [
-    corroborate_drained_claim(None, None, launched_at=LAUNCHED_AT),
+    corroborate_drained_claim(None, None, actionable_at_launch=_LAUNCH),
     corroborate_drained_claim(
-        WatcherExitReason.DRAINED, (_post('esc-42-1'),), launched_at=LAUNCHED_AT,
+        WatcherExitReason.DRAINED, (_l1('esc-42-1'),), actionable_at_launch=_LAUNCH,
     ),
-    corroborate_drained_claim(
-        WatcherExitReason.DRAINED, (_pre('esc-42-1'),), launched_at=LAUNCHED_AT,
-    ),
-    corroborate_drained_claim(WatcherExitReason.DRAINED, None, launched_at=LAUNCHED_AT),
+    corroborate_drained_claim(WatcherExitReason.DRAINED, None, actionable_at_launch=_LAUNCH),
 ]
-_AGREED = corroborate_drained_claim(WatcherExitReason.DRAINED, (), launched_at=LAUNCHED_AT)
+_LATE = corroborate_drained_claim(
+    WatcherExitReason.DRAINED, (_l1('esc-42-2'),), actionable_at_launch=_LAUNCH,
+)
+_AGREED = corroborate_drained_claim(WatcherExitReason.DRAINED, (), actionable_at_launch=_LAUNCH)
 FLOOR = 120.0
 
 
 class TestClassifyRotationExit:
-    def test_the_non_agreed_fixtures_cover_every_other_verdict(self):
-        assert {c.verdict for c in _NON_AGREED} == set(DrainVerdict) - {DrainVerdict.AGREED}
+    def test_the_fixtures_cover_every_verdict(self):
+        assert {c.verdict for c in (_AGREED, _LATE, *_NON_AGREED)} == set(DrainVerdict)
 
-    @pytest.mark.parametrize('corroboration', [_AGREED, *_NON_AGREED])
+    @pytest.mark.parametrize('corroboration', [_AGREED, _LATE, *_NON_AGREED])
     def test_unclean_is_unclean_whatever_the_claim(self, corroboration):
         for duration in (1.0, 500.0):
             assert classify_rotation_exit(
@@ -177,6 +176,12 @@ class TestClassifyRotationExit:
         assert classify_rotation_exit(
             clean=True, duration=duration, healthy_floor_secs=FLOOR, corroboration=_AGREED,
         ) is RotationExit.DRAINED
+
+    @pytest.mark.parametrize('duration', [1.0, FLOOR, 500.0])
+    def test_late_arrival_clean_exit_is_its_own_arm_whatever_its_duration(self, duration):
+        assert classify_rotation_exit(
+            clean=True, duration=duration, healthy_floor_secs=FLOOR, corroboration=_LATE,
+        ) is RotationExit.LATE_ARRIVAL
 
     @pytest.mark.parametrize('corroboration', _NON_AGREED)
     def test_other_clean_exits_split_on_duration(self, corroboration):

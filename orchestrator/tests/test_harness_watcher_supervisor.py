@@ -4732,7 +4732,7 @@ class TestDigestRunsRegardlessOfEmptyQueuePrecheck:
         the tripped EWA is frozen forever.
         """
         h, _queue = _make_loop_harness_with_queue(tmp_path)
-        h._watcher_has_actionable_l1 = lambda: False  # type: ignore[method-assign]
+        h._watcher_actionable_l1s = lambda **_: ()  # type: ignore[method-assign]
 
         digest_spy = AsyncMock()
         h._maybe_write_digest = digest_spy  # type: ignore[method-assign]
@@ -4885,6 +4885,7 @@ class _DrainedScene:
             return AgentResult(
                 success=True, output='', timed_out=False,
                 structured_output=rotation.structured_output,
+                session_id=f'sess-rotation-{self.rotations_run}',
             )
 
         async def recording_sleep(duration: float) -> None:
@@ -5021,13 +5022,15 @@ class TestWatcherDrainedExit:
 
         await scene.run([self._claims_drained_but_leaves_l1s()])
 
-        assert len(scene.h._watcher_degenerate_clean_exits) == 1, (
-            'a disputed drained claim is treated as an unmarked degenerate exit'
+        assert scene.sleeps == [1.0], (
+            'a disputed drained claim is treated as an unmarked degenerate exit '
+            '(it sleeps the base floor, not the precheck poll)'
         )
         [dispute] = scene.pending_l2s('watcher_drained_claim_disputed')
         assert dispute.level == 2
         assert dispute.agent_role.startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
         assert survivor.id in dispute.summary + dispute.detail
+        assert 'sess-rotation-1' in dispute.detail, 'the alarm names the session to read'
 
     @pytest.mark.asyncio
     async def test_second_disputed_claim_files_no_second_alarm(self, tmp_path: Path) -> None:
@@ -5035,7 +5038,7 @@ class TestWatcherDrainedExit:
 
         await scene.run([self._claims_drained_but_leaves_l1s() for _ in range(2)])
 
-        assert len(scene.h._watcher_degenerate_clean_exits) == 2
+        assert scene.sleeps == [1.0, 2.0], 'both disputed exits take the degenerate floor'
         assert len(scene.pending_l2s('watcher_drained_claim_disputed')) == 1
 
     @pytest.mark.asyncio
@@ -5058,26 +5061,53 @@ class TestWatcherDrainedExit:
         assert len(scene.pending_l2s('watcher_drained_claim_disputed')) == 1
 
     @pytest.mark.asyncio
-    async def test_late_arrival_refuses_bypass_without_escalating(self, tmp_path: Path) -> None:
+    async def test_late_arrival_relaunches_at_once_without_escalating(
+        self, tmp_path: Path,
+    ) -> None:
         scene = _drained_scene(tmp_path)
+        scene.h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
 
         def submit_post_launch_l1() -> None:
-            scene.queue.submit(Escalation(
-                id=scene.queue.make_id('task-late'),
-                task_id='task-late',
-                agent_role='test-agent',
-                severity='blocking',
-                category='infra_issue',
-                summary='an L1 filed after the rotation launched',
-                level=1,
-                timestamp=(scene.wall_now + timedelta(minutes=1)).isoformat(),
-            ))
+            _submit_sample_l1(scene.queue, task_id='task-late')
 
         await scene.run([
             _Rotation(1.0, _DRAINED_PAYLOAD, resolves_l1s=True, before_exit=submit_post_launch_l1),
         ])
 
-        assert len(scene.h._watcher_degenerate_clean_exits) == 1
+        assert scene.rotations_run == 2
+        assert scene.sleeps == [], 'the relaunch for the late L1 waits on no floor or poll'
+        assert scene.pending_l2s('watcher_drained_claim_disputed') == []
+        assert len(scene.pending_l2s('watcher_supervisor_down')) == 1, (
+            'a late arrival leaves the outage L2 for the next rotation to resolve'
+        )
+
+    @pytest.mark.asyncio
+    async def test_pre_launch_l1_whose_ack_goes_stale_mid_rotation_is_a_late_arrival(
+        self, tmp_path: Path,
+    ) -> None:
+        # Filed and acked before launch, so the launch read skipped it; the ack
+        # crossing TRIAGE_ACK_STALENESS during the rotation makes it actionable
+        # at the corroboration read.  The rotation could not have seen it.
+        scene = _drained_scene(tmp_path)
+        [launch_l1] = [e for e in scene.queue.get_pending() if e.level == 1]
+        acked_id = _submit_sample_l1(scene.queue, task_id='task-acked')
+        scene.queue.stamp_triage(acked_id, triaged_by='escalation-watcher-auto')
+
+        def handle_the_launch_l1_while_the_ack_goes_stale() -> None:
+            scene.queue.resolve(
+                launch_l1.id, resolution='handled', resolved_by='escalation-watcher-auto',
+                resolution_class='benign',
+            )
+            scene.wall_now += TRIAGE_ACK_STALENESS
+
+        await scene.run([
+            _Rotation(
+                1.0, _DRAINED_PAYLOAD,
+                before_exit=handle_the_launch_l1_while_the_ack_goes_stale,
+            ),
+        ])
+
+        assert scene.sleeps == []
         assert scene.pending_l2s('watcher_drained_claim_disputed') == []
 
     @pytest.mark.asyncio
@@ -5087,6 +5117,8 @@ class TestWatcherDrainedExit:
         scene = _drained_scene(tmp_path)
         unreadable = MagicMock(spec=EscalationQueue)
         unreadable.get_pending.side_effect = RuntimeError('queue read failed')
+        # No pending L2 to dedupe against, so any born-at-L2 filing would reach submit.
+        unreadable.find_pending_l2_by_root_cause.return_value = None
 
         def break_the_queue() -> None:
             scene.h._escalation_queue = unreadable
@@ -5095,8 +5127,8 @@ class TestWatcherDrainedExit:
             _Rotation(1.0, _DRAINED_PAYLOAD, resolves_l1s=True, before_exit=break_the_queue),
         ])
 
-        assert len(scene.h._watcher_degenerate_clean_exits) == 1
-        assert scene.pending_l2s('watcher_drained_claim_disputed') == []
+        assert scene.sleeps == [1.0], 'an unverifiable claim takes the degenerate floor'
+        unreadable.submit.assert_not_called()
 
     # -- INV-4: drained exits bypass the guard, so their rate has an alarm of its own
 
@@ -5114,7 +5146,7 @@ class TestWatcherDrainedExit:
 
         assert scene.rotations_run == 5, 'the storm alarm never stops the supervisor'
         [storm] = scene.pending_l2s('watcher_drained_exit_storm')
-        assert '3 ' in storm.summary and '3600s' in storm.summary, storm.summary
+        assert storm.summary.startswith('3 drained watcher exits in 3600s'), storm.summary
         assert storm.agent_role.startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
         assert scene.pending_l2s('watcher_supervisor_down') == []
 
