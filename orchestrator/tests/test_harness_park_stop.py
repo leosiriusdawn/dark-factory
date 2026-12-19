@@ -1048,7 +1048,7 @@ class TestHarnessIdleWhilePaused:
         harness.scheduler.seed_first_eligible = AsyncMock()
         harness._recover_crashed_tasks = AsyncMock()
         harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
-        harness._enforce_cost_ceilings = AsyncMock()
+        harness._enforce_orch_cost_ceiling = AsyncMock()
 
         # Real scheduler: empty tree, never dispatches, starts paused.
         harness.scheduler.acquire_next = AsyncMock(return_value=None)
@@ -1141,7 +1141,7 @@ class TestHarnessRunForever:
         harness.scheduler.seed_first_eligible = AsyncMock()
         harness._recover_crashed_tasks = AsyncMock()
         harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
-        harness._enforce_cost_ceilings = AsyncMock()
+        harness._enforce_orch_cost_ceiling = AsyncMock()
 
     @pytest.mark.asyncio
     async def test_run_forever_idles_on_empty_tree(

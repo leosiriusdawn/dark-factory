@@ -248,7 +248,7 @@ def _neutralise_heavy_startup(harness: Harness) -> None:
     harness.scheduler.seed_first_eligible = AsyncMock()
     harness._recover_crashed_tasks = AsyncMock()
     harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
-    harness._enforce_cost_ceilings = AsyncMock()
+    harness._enforce_orch_cost_ceiling = AsyncMock()
 
 
 class TestVerifyScopeReaperStartupSweep:

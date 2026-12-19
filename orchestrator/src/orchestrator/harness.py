@@ -3487,11 +3487,13 @@ class Harness:
                     await self._wait_for_slot_turnover()
                     continue
 
-                # Check daily cost ceilings before dispatching the next task.
-                # On breach, pause_scheduler() is called and acquire_next()
-                # returns None (task-1322 machinery), draining in-flight work
-                # and exiting the run loop cleanly.  Task 1323.
-                await self._enforce_cost_ceilings()
+                # Check the orch-wide daily cost ceiling before dispatching the
+                # next task.  On breach, pause_scheduler() is called and
+                # acquire_next() returns None (task-1322 machinery), draining
+                # in-flight work and exiting the run loop cleanly.  Task 1323.
+                # The watcher ceiling never pauses dispatch: the supervisor
+                # loop suspends rotations instead (task 14413).
+                await self._enforce_orch_cost_ceiling()
 
                 assignment = await self.scheduler.acquire_next(scope)
                 ended_wait = None
@@ -8745,7 +8747,9 @@ class Harness:
         """File an L1 escalation when scheduler dispatch is paused.
 
         Covers every automatic halt that files through ``pause_scheduler``, the
-        cost ceiling (task 1323).  The park-stop and EWA trips never halt and
+        orch-wide cost ceiling (task 1323); the watcher cost ceiling suspends the
+        watcher supervisor and never pauses dispatch (task 14413).  The park-stop
+        and EWA trips never halt and
         file their own records through ``_file_trip_escalation``; a watcher-guard
         trip never halts either and files the born-at-L2 watcher-outage
         escalation (``_file_watcher_outage_l2``, task 6473).  Deduped by ``has_open_l1`` so a restored pause
@@ -12049,30 +12053,28 @@ class Harness:
             )
             return 0.0
 
-    async def _enforce_cost_ceilings(self) -> None:
-        """Check daily cost ceilings and pause the scheduler on breach.
+    async def _enforce_orch_cost_ceiling(self) -> None:
+        """Pause the scheduler when the orch-wide daily cost ceiling is breached.
 
         Runs every dispatch-loop tick (Harness.run()) immediately before
-        ``scheduler.acquire_next()``.  Two checks, evaluated in order:
+        ``scheduler.acquire_next()``.  Compares the trailing-24h cost of ALL
+        invocations with ``config.orch_daily_cost_ceiling_usd`` and, at or
+        above it, pauses with ``cost_ceiling_orch_exceeded`` /
+        ``PauseClass.COST_CEILING``.  When the scheduler is already paused
+        (from any source), returns immediately to avoid redundant RunStore
+        writes and duplicate log spam.
 
-        1. Watcher ceiling (early warning): trailing-24h cost for
-           invocations with ``role LIKE '%watcher%'`` vs
-           ``config.watcher_daily_cost_ceiling_usd``.
-        2. Orch-wide ceiling (safety net): trailing-24h cost for ALL
-           invocations vs ``config.orch_daily_cost_ceiling_usd``.
+        The watcher ceiling is not enforced here: it suspends only the
+        escalation-watcher supervisor's rotations and never pauses dispatch
+        (:meth:`_watcher_supervisor_loop`; task 14413, Leo ruling on gate
+        14412).
 
-        The first ceiling that trips wins.  When the scheduler is already
-        paused (from any source), returns immediately to avoid redundant
-        RunStore writes and duplicate log spam.
-
-        Delegates to ``CostStore.cost_totals_in_window`` so the
-        role-LIKE-watcher aggregation pattern lives in exactly one place.
-        The trailing-24h window is ``[cutoff_24h_iso, now_iso]`` (inclusive
-        ``BETWEEN``); any invocations written after the ``now_iso`` snapshot
-        are silently excluded — acceptable for a fail-open dispatch guard.
-        On any DB error the method returns immediately without pausing
-        (fail-open: a transient query failure must never stop dispatch).
-        Task 1323.
+        Delegates to ``CostStore.cost_totals_in_window``.  The trailing-24h
+        window is ``[cutoff_24h_iso, now_iso]`` (inclusive ``BETWEEN``); any
+        invocations written after the ``now_iso`` snapshot are silently
+        excluded — acceptable for a fail-open dispatch guard.  On any DB error
+        the method returns immediately without pausing (fail-open: a transient
+        query failure must never stop dispatch).  Task 1323.
         """
         if self.scheduler.is_paused:
             return
@@ -12082,34 +12084,17 @@ class Harness:
         now_iso = now.isoformat()
         cutoff_24h_iso = (now - timedelta(hours=24)).isoformat()
         try:
-            total, watcher = await self.cost_store.cost_totals_in_window(cutoff_24h_iso, now_iso)
+            total, _ = await self.cost_store.cost_totals_in_window(cutoff_24h_iso, now_iso)
         except Exception as exc:  # never block dispatch on this
             logger.warning(
-                '_enforce_cost_ceilings: trailing-24h cost query failed (%s) — fail-open',
+                '_enforce_orch_cost_ceiling: trailing-24h cost query failed (%s) — fail-open',
                 exc,
             )
             return
 
-        if watcher >= self.config.watcher_daily_cost_ceiling_usd:
-            logger.warning(
-                '_enforce_cost_ceilings: watcher 24h cost $%.2f >= ceiling $%.2f '
-                '— pausing scheduler',
-                watcher, self.config.watcher_daily_cost_ceiling_usd,
-            )
-            await self.pause_scheduler(
-                'cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING,
-            )
-            # File an L2 outage escalation so the operator learns via their L2
-            # stream that the watcher has been paused (dedup-safe: no-op if one
-            # is already open).  Intentionally NOT done for the orch-wide ceiling
-            # below — that's a different failure mode (the whole orchestrator is
-            # over budget, not specifically the watcher).
-            self._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
-            return
-
         if total >= self.config.orch_daily_cost_ceiling_usd:
             logger.warning(
-                '_enforce_cost_ceilings: orch-wide 24h cost $%.2f >= ceiling $%.2f '
+                '_enforce_orch_cost_ceiling: orch-wide 24h cost $%.2f >= ceiling $%.2f '
                 '— pausing scheduler',
                 total, self.config.orch_daily_cost_ceiling_usd,
             )
