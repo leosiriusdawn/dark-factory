@@ -63,7 +63,7 @@ from shared.testing_ceiling_anchors import (
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import TimeoutSite
-from verify_budget_census import Corpus, load_records, sanitise_prefix
+from verify_budget_census import Corpus, Record, load_records, parse_instant, sanitise_prefix
 from verify_log_junits import JunitCorpus, JunitRun, TreeSource, read_runs
 
 __all__ = [
@@ -78,6 +78,7 @@ __all__ = [
     'LegEvidence',
     'LegFacts',
     'LegReport',
+    'LegRuns',
     'LegStatus',
     'Observation',
     'Ports',
@@ -86,13 +87,13 @@ __all__ = [
     'RunConfig',
     'RunResult',
     'WorstRow',
+    'green_leg_runs',
     'judge_anchors',
     'judge_legs',
     'leg_ceilings',
     'main',
     'registered_leg_budgets',
     'run',
-    'worst_green_legs',
 ]
 
 RECORDED_LEG_WORST_HOME = 'tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS'
@@ -482,32 +483,66 @@ def _is_green_test(command: object) -> bool:
     )
 
 
-def worst_green_legs(corpus: Corpus, infixes: Iterable[str]) -> dict[str, GreenRun]:
-    """Per wanted infix, the longest green ``test`` command of any record, any role, any runner and any command."""
+@dataclass(frozen=True)
+class LegRuns:
+    """One leg's green ``test`` commands in the summary corpus: how many were judged, how many a leg retirement covers, and the longest judged one."""
+
+    judged: int
+    retired: int
+    worst: GreenRun | None
+
+
+@dataclass
+class _LegTally:
+    judged: int = 0
+    retired: int = 0
+    worst: GreenRun | None = None
+
+
+def green_leg_runs(
+    corpus: Corpus, infixes: Iterable[str], retirements: Iterable[RetiredLegRuns]
+) -> dict[str, LegRuns]:
+    """Per wanted infix with a green ``test`` command, of any record, role, runner and command, its :class:`LegRuns`.
+
+    A command a retirement in *retirements* covers, judged by its own
+    ``started_at``, is counted retired and never competes for the worst.
+    """
     wanted = frozenset(infixes)
-    worst: dict[str, GreenRun] = {}
+    retired_by = tuple(retirements)
+    tallies: dict[str, _LegTally] = {}
     for record in corpus.records:
         infix = record.where.module_prefix
         commands = record.payload.get('commands')
         if infix not in wanted or not isinstance(commands, list):
             continue
-        for command in commands:
-            if not _is_green_test(command):
+        for command in filter(_is_green_test, commands):
+            tally = tallies.setdefault(infix, _LegTally())
+            if any(r.covers(infix, _started_at(command)) for r in retired_by):
+                tally.retired += 1
                 continue
-            seconds = float(command['duration_secs'])
-            if infix in worst and worst[infix].seconds >= seconds:
-                continue
-            worst[infix] = GreenRun(
-                infix=infix,
-                seconds=seconds,
-                task_id=record.where.task_id,
-                attempt=record.where.attempt,
-                summary_path=str(record.where.path),
-                cmd=str(command.get('cmd', '')),
-                role=record.role,
-                runner=record.where.runner,
-            )
-    return worst
+            tally.judged += 1
+            run = _green_run(infix, record, command)
+            if tally.worst is None or run.seconds > tally.worst.seconds:
+                tally.worst = run
+    return {infix: LegRuns(t.judged, t.retired, t.worst) for infix, t in tallies.items()}
+
+
+def _started_at(command: Mapping[str, Any]) -> datetime | None:
+    stamp = command.get('started_at')
+    return parse_instant(stamp) if isinstance(stamp, str) else None
+
+
+def _green_run(infix: str, record: Record, command: Mapping[str, Any]) -> GreenRun:
+    return GreenRun(
+        infix=infix,
+        seconds=float(command['duration_secs']),
+        task_id=record.where.task_id,
+        attempt=record.where.attempt,
+        summary_path=str(record.where.path),
+        cmd=str(command.get('cmd', '')),
+        role=record.role,
+        runner=record.where.runner,
+    )
 
 
 def judge_legs(
@@ -792,7 +827,8 @@ def measure(config: RunConfig, legs: LegFacts) -> Report:
             observations, unresolved = _observe(corpus, marks, prefixes)
     except OSError as exc:
         raise SelfcheckFailure(FailureStage.ARCHIVE, f'{type(exc).__name__}: {exc}') from exc
-    worst_green = worst_green_legs(load_records([config.project_root]), prefixes)
+    leg_runs = green_leg_runs(load_records([config.project_root]), prefixes, ())
+    worst_green = {infix: runs.worst for infix, runs in leg_runs.items() if runs.worst is not None}
     return Report(
         anchors=judge_anchors(anchors, observations, registered_retirements()),
         legs=judge_legs(legs.budgets, legs.ceilings, worst_green),
