@@ -6592,7 +6592,7 @@ class SpeculativeMergeWorker:
                 ),
                 event_store=lambda: self._event_store,
                 escalation_queue=lambda: self._escalation_queue,
-                quarantine_divergent=lambda name: self._host_quarantine.quarantine_divergent(name),
+                quarantine_divergent=self._host_quarantine.quarantine_divergent,
                 halt_hook=lambda reason: self.operator_halt(reason),
                 dry_run_handles=lambda: self._dry_run_handles,
                 main_health_probe=lambda: MainHealthProbeHandles(
