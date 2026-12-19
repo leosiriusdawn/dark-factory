@@ -53,6 +53,7 @@ from fused_memory.services.triage_evidence import (
     ReceiptState,
     SettleOutcome,
     Tally,
+    TriageLimits,
     TrialRecord,
     TrialState,
     WatermarkSource,
@@ -608,6 +609,75 @@ class TestAuditJournal:
         await settling.audit_journal(50)
 
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 0
+
+
+class TestOverflowIsNotAMissingOffer:
+    """A write the shadow dropped, or the store refused, is one gap under its own reason only.
+
+    test_counts_a_missing_offer_once_and_settles_a_known_write stays the
+    positive control: a write no producer offered is still counted once.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14596:edb76f1de607')
+    async def test_a_dropped_or_refused_write_is_not_also_a_missing_offer(
+        self, tmp_path: Path, journal: WriteJournal, reader: ParentReader,
+    ):
+        store, epoch = await shadow_store(
+            tmp_path / 'overflow', limits=TriageLimits(pending_capacity=1),
+        )
+        clock = SettableClock(datetime.now(UTC))
+        observer = _observer(
+            store, journal, reader, handoff_capacity=1, clock=clock, settle_grace=GRACE,
+        )
+        try:
+            op_a = observer.offer(capture('wk-a'))
+            op_b = observer.offer(capture('wk-b'))
+            await _drain(observer)
+            op_c = observer.offer(capture('wk-c'))
+            await observer.drained()
+            for n, op in enumerate((op_a, op_b, op_c)):
+                await journal_write_op(journal, op)
+                await journal_intent(
+                    journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{n}',),
+                )
+            clock.advance(GRACE * 2)
+
+            summary = await observer.audit_journal(50)
+
+            gaps = await store.gap_counts(epoch.epoch_id)
+            assert gaps[GapReason.MISSING_OFFER] == 0
+            assert gaps[GapReason.HANDOFF_FULL] == 1
+            assert gaps[GapReason.QUEUE_FULL] == 1
+            assert summary.missing_offers == 0
+            record = await _record(store, op_a)
+            assert record.state is TrialState.SETTLED
+            assert record.stored_id == 'mem-0'
+        finally:
+            await observer.aclose()
+            await store.close()
+
+    @pytest.mark.asyncio
+    async def test_the_drop_id_buffer_is_bounded_and_never_double_counts(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+    ):
+        store, epoch = live
+        observer = _observer(store, journal, reader, handoff_capacity=1, drop_id_capacity=2)
+        try:
+            for n in range(4):
+                observer.offer(capture(f'wk-{n}'))
+
+            status = observer.status()
+            assert status.dropped == 3
+            assert status.drops_pending_record == 2
+            assert status.drops_unrecorded == 1
+
+            await _drain(observer)
+
+            assert (await store.gap_counts(epoch.epoch_id))[GapReason.HANDOFF_FULL] == 2
+            assert observer.status().drops_pending_record == 0
+        finally:
+            await observer.aclose()
 
 
 def _tagged(name: str) -> str:
