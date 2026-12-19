@@ -14278,16 +14278,16 @@ class Harness:
             '_reconcile_landed_outbox: pruned_not_landed=%d marked_done=%d '
             'already_done_pruned=%d skipped=%d stale_conflict=%d '
             'pruned_stale_evidence=%d delivered_checks_withheld=%d errors=%d',
-            report.get('pruned_not_landed', 0),
-            report.get('marked_done', 0),
-            report.get('already_done_pruned', 0),
-            report.get('skipped', 0),
-            report.get('stale_conflict', 0),
+            report.counts.get('pruned_not_landed', 0),
+            report.counts.get('marked_done', 0),
+            report.counts.get('already_done_pruned', 0),
+            report.counts.get('skipped', 0),
+            report.counts.get('stale_conflict', 0),
             # .get(..., 0) like its siblings: a report dict from an older or
             # foreign reconciler must not abort startup over a telemetry field.
-            report.get('pruned_stale_evidence', 0),
-            report.get('delivered_checks_withheld', 0),
-            report.get('errors', 0),
+            report.counts.get('pruned_stale_evidence', 0),
+            report.counts.get('delivered_checks_withheld', 0),
+            report.counts.get('errors', 0),
         )
 
     async def _landed_dispatch_gate(self, task_id: str) -> bool:

@@ -40,6 +40,7 @@ from collections.abc import (
 )
 from datetime import timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from escalation.models import Escalation
@@ -332,7 +333,7 @@ from orchestrator.provenance_conflict import evidence_proven_stale
 from orchestrator.rebase_recovery import WedgedWorktreeError
 from orchestrator.scheduler import StaleEvidenceRejection
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
-from orchestrator.task_status import WORKFLOW_PRESERVE_STATUSES
+from orchestrator.task_status import TERMINAL_STATUSES, WORKFLOW_PRESERVE_STATUSES
 from orchestrator.teardown import complete_despite_cancellation
 from orchestrator.verify import (
     run_scoped_verification,
@@ -2406,17 +2407,23 @@ async def reconcile_landed_row(
       mark done; prune the row so the task re-dispatches through normal
       channels (no phantom done).
     * ``'already_done_pruned'`` (RC-3) — ``advanced_sha`` IS an ancestor of
-      ``main_sha`` and the task's status is already a steward-owned resting
-      state (:data:`~orchestrator.task_status.WORKFLOW_PRESERVE_STATUSES`:
-      ``done``, ``cancelled``, ``deferred``, ``blocked``, or
-      ``merge-deferred``): prune only, no done-write. A landed merge never
-      overrides a status the workflow itself is forbidden from overwriting —
-      e.g. a task the steward cancelled/blocked/deferred AFTER its merge
-      landed but BEFORE the done-write must not be resurrected to ``'done'``
-      by this reconciler, and a still-``'merge-deferred'`` train member's
-      flip-to-done stays owned by the train-merge worker, not this scan.
-      Checked before the RC-2 branch below so neither an already-done task
-      nor any other steward-owned status is ever re-marked.
+      ``main_sha`` and the task's status is terminal
+      (:data:`~orchestrator.task_status.TERMINAL_STATUSES`: ``done`` or
+      ``cancelled``): prune only, no done-write. A task the steward cancelled
+      AFTER its merge landed but BEFORE the done-write must not be
+      resurrected to ``'done'`` by this reconciler. Checked before the RC-2
+      branch below so neither an already-done task nor any other
+      steward-owned status is ever re-marked.
+    * ``'skipped_parked'`` (RC-3, task 4646) — ``advanced_sha`` IS an
+      ancestor of ``main_sha`` and the task is parked: its status is in
+      ``WORKFLOW_PRESERVE_STATUSES - TERMINAL_STATUSES`` (``deferred``,
+      ``blocked`` or ``merge-deferred``). RC-3 writes nothing and keeps the
+      row, the durable proof that the task's merge landed. A
+      still-``'merge-deferred'`` train member's flip-to-done stays owned by
+      the train-merge worker. The exit owner is leaf η's landed reconciler
+      (task 4651, ``docs/prds/landed-not-done-recovery.md``); the next pass
+      consumes the row once the task is terminal. The hold's age bound is
+      the L1 ``Harness._reconcile_landed_outbox`` files.
     * ``'marked_done'`` (RC-2) — ``advanced_sha`` IS an ancestor of
       ``main_sha`` and the task's status is NOT in
       ``WORKFLOW_PRESERVE_STATUSES``: the process crashed between the CAS
@@ -2499,8 +2506,7 @@ async def reconcile_landed_row(
     if status is None:
         return 'skipped'
     if status in WORKFLOW_PRESERVE_STATUSES:
-        outbox.consume(row.task_id)
-        return 'already_done_pruned'
+        return _settle_preserved_status(row, status, outbox=outbox)
     # A LandedRow carries no task metadata, so no reopen_at is passed. Keying
     # on the evidence commit keeps a stale sibling's memo from holding a
     # re-landing at fresh evidence.
@@ -2592,6 +2598,14 @@ async def reconcile_landed_row(
     return 'marked_done'
 
 
+def _settle_preserved_status(row: LandedRow, status: str, *, outbox: LandedOutbox) -> str:
+    """RC-3: prune a terminal task's row, keep a parked one's; see :func:`reconcile_landed_row`."""
+    if status in TERMINAL_STATUSES:
+        outbox.consume(row.task_id)
+        return 'already_done_pruned'
+    return 'skipped_parked'
+
+
 def _settle_stale_rejection(
     row: LandedRow,
     exc: StaleEvidenceRejection,
@@ -2661,8 +2675,10 @@ async def reconcile_landed_task(
     Returns ``True`` ⟺ ``row.advanced_sha`` is an ancestor of ``main`` and
     the landing still settles the task ⟺ the task must NOT be dispatched —
     the disposition (drive to done via ``'marked_done'``, preserve via
-    ``'already_done_pruned'``, fail-safe wait via ``'skipped'``, or gate via
-    ``'stale_conflict'`` — task 2677: a contested task under
+    ``'already_done_pruned'``, keep a parked task's row via
+    ``'skipped_parked'`` — task 4646: the work already landed, so an agent
+    must not be dispatched to redo it — fail-safe wait via ``'skipped'``, or
+    gate via ``'stale_conflict'`` — task 2677: a contested task under
     provenance-conflict arbitration must never dispatch) has already
     happened inline via ``reconcile_landed_row``.
     Returns ``False`` when there is no row, when the row's disposition is
@@ -2696,6 +2712,18 @@ async def reconcile_landed_task(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class LandedReconcileReport:
+    """What one :func:`reconcile_landed_outbox` pass decided.
+
+    *counts* tallies every disposition, each key present even at zero.
+    *parked* holds the rows kept as ``'skipped_parked'``, in scan order.
+    """
+
+    counts: Mapping[str, int]
+    parked: tuple[LandedRow, ...]
+
+
 async def reconcile_landed_outbox(
     outbox: LandedOutbox,
     git_ops: Any,
@@ -2704,12 +2732,14 @@ async def reconcile_landed_outbox(
     project_root: str | Path | None = None,
     check_timeout_secs: float | None = None,
     delivered_checks_enabled: bool = True,
-) -> dict[str, int]:
+) -> LandedReconcileReport:
     """Scan *outbox* at startup and reconcile every unconsumed row (task 2155, W1 γ).
 
     Resolves ``main_sha`` once for the whole scan, then delegates each row to
     :func:`reconcile_landed_row`, tallying dispositions into the returned
-    report (mirrors ``recover_pending_merges``'s count-report shape). A
+    :class:`LandedReconcileReport`'s ``counts`` (mirrors
+    ``recover_pending_merges``'s count-report shape) and handing back the
+    rows it kept for parked tasks as ``parked`` (task 4646). A
     per-row try/except (fail-open, mirroring ``recover_pending_merges``)
     ensures one bad row never aborts the scan — its exception is logged and
     tallied under ``'errors'`` while the remaining rows still get reconciled.
@@ -2740,7 +2770,8 @@ async def reconcile_landed_outbox(
     ``mark_done`` but before the inline consume ran. Such a row is still
     self-cleaning at the next boot and never a phantom-done risk — and is
     additionally guarded against an RC-2 re-done by the server-side
-    reopen-freshness gate.
+    reopen-freshness gate. A parked task's row is kept instead
+    (``'skipped_parked'``) and returned in ``parked``, so the caller can age it.
 
     The three delivered-checks params (task 3057) are forwarded verbatim to
     :func:`reconcile_landed_row`, which arms its RC-2 capability guard only
@@ -2751,7 +2782,7 @@ async def reconcile_landed_outbox(
     the report (initialised to 0) so a reader never has to distinguish
     "absent" from "none withheld".
     """
-    report = {
+    counts = {
         'pruned_not_landed': 0,
         'marked_done': 0,
         'already_done_pruned': 0,
@@ -2759,8 +2790,10 @@ async def reconcile_landed_outbox(
         'stale_conflict': 0,
         'pruned_stale_evidence': 0,
         'delivered_checks_withheld': 0,
+        'skipped_parked': 0,
         'errors': 0,
     }
+    parked: list[LandedRow] = []
     main_sha = await git_ops.get_main_sha()
     for row in outbox.all():
         try:
@@ -2771,14 +2804,16 @@ async def reconcile_landed_outbox(
                 check_timeout_secs=check_timeout_secs,
                 delivered_checks_enabled=delivered_checks_enabled,
             )
-            report[disposition] += 1
+            counts[disposition] += 1
+            if disposition == 'skipped_parked':
+                parked.append(row)
         except Exception:
             logger.warning(
                 'reconcile_landed_outbox: failed to reconcile row task_id=%s',
                 row.task_id, exc_info=True,
             )
-            report['errors'] += 1
-    return report
+            counts['errors'] += 1
+    return LandedReconcileReport(counts=MappingProxyType(counts), parked=tuple(parked))
 
 
 def _delivered_landing(result: asyncio.Future[Any]) -> bool:

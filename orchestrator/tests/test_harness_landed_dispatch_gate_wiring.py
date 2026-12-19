@@ -20,12 +20,22 @@ assertion style, same patch-the-module-fn convention.
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from orchestrator.config import DeliveredChecksConfig
 from orchestrator.harness import Harness
+
+
+def _landed_report(counts: dict[str, int], parked: tuple = ()) -> SimpleNamespace:
+    """Stands in for ``merge_lane/worker.py::LandedReconcileReport``.
+
+    Importing the real class would make this file lane-importing, so the
+    merge-lane ratchet would start counting its Harness private reads.
+    """
+    return SimpleNamespace(counts=counts, parked=parked)
 
 
 def _build_harness(mock_orch_config) -> Harness:
@@ -163,7 +173,7 @@ class TestHarnessArmsDeliveredChecksGuard:
 
         with patch(
             'orchestrator.harness.reconcile_landed_outbox',
-            new=AsyncMock(return_value={}),
+            new=AsyncMock(return_value=_landed_report({})),
         ) as mock_reconcile:
             await h._reconcile_landed_outbox()
 
@@ -208,7 +218,7 @@ class TestHarnessArmsDeliveredChecksGuard:
 
         with patch(
             f'orchestrator.harness.{module_fn}',
-            new=AsyncMock(return_value={} if not args else False),
+            new=AsyncMock(return_value=_landed_report({}) if not args else False),
         ) as mock_reconcile:
             await getattr(h, method)(*args)
 
@@ -236,7 +246,7 @@ class TestReconcileLandedOutboxSummaryVisibility:
 
         with caplog.at_level(logging.INFO, logger='orchestrator.harness'), patch(
             'orchestrator.harness.reconcile_landed_outbox',
-            new=AsyncMock(return_value=report),
+            new=AsyncMock(return_value=_landed_report(report)),
         ):
             await h._reconcile_landed_outbox()
 
@@ -255,7 +265,7 @@ class TestReconcileLandedOutboxSummaryVisibility:
 
         with caplog.at_level(logging.INFO, logger='orchestrator.harness'), patch(
             'orchestrator.harness.reconcile_landed_outbox',
-            new=AsyncMock(return_value=report),
+            new=AsyncMock(return_value=_landed_report(report)),
         ):
             await h._reconcile_landed_outbox()
 
@@ -266,7 +276,7 @@ class TestReconcileLandedOutboxSummaryVisibility:
     ) -> None:
         """An older/foreign reconciler's report dict must not raise.
 
-        Preserves the existing ``report.get(key, 0)`` idiom for the new key —
+        Preserves the existing ``report.counts.get(key, 0)`` idiom for the new key —
         a KeyError here would abort startup reconciliation over a telemetry
         field.
         """
@@ -274,7 +284,7 @@ class TestReconcileLandedOutboxSummaryVisibility:
 
         with caplog.at_level(logging.INFO, logger='orchestrator.harness'), patch(
             'orchestrator.harness.reconcile_landed_outbox',
-            new=AsyncMock(return_value={'marked_done': 1}),
+            new=AsyncMock(return_value=_landed_report({'marked_done': 1})),
         ):
             await h._reconcile_landed_outbox()
 
