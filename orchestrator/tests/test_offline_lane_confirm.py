@@ -45,7 +45,6 @@ from orchestrator.build_canon import UNPREFIXED
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_confirm import (
     CONFIRM_TEST_TIMEOUT_SECS,
-    NUMERIC_CONFIRM_IDS_EXIT,
     Confirmed,
     ConfirmMode,
     ConfirmTarget,
@@ -76,6 +75,7 @@ from orchestrator.offline_lane_records import (
     RunRecord,
     RunRecordStore,
 )
+from orchestrator.offline_lane_reify_confirm import NUMERIC_CONFIRM_IDS_EXIT
 from orchestrator.offline_lane_runs import (
     INFRA_SCOPE,
     RUN_ALL_INFRA_SCRIPT,
@@ -732,13 +732,16 @@ class TestConfirmUnconfirmable:
 class TestLegacyLegs:
     @pytest.mark.asyncio
     async def test_numeric_exit_100_reproduces_the_printed_ids(self, tmp_path: Path) -> None:
-        runner = _FakeRunner(_rerun(returncode=100), text='tests::test_b\n\n  tests::test_a  \n')
+        runner = _FakeRunner(
+            _rerun(('tests::test_b', 'failed'), ('tests::test_a', 'failed'), returncode=100),
+            text='tests::test_b\n\n  tests::test_a  \n',
+        )
 
         outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
 
         assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, ('tests::test_b', 'tests::test_a'), (), ())
         assert runner.only_call == _Call(
-            [RUN_OFFLINE_DEEP_SCRIPT, '--test-threads=1', '--confirm-failed'], tmp_path, OutputFormat.OPAQUE, None,
+            [RUN_OFFLINE_DEEP_SCRIPT, '--test-threads=1', '--confirm-failed'], tmp_path, OutputFormat.PRINTED_IDS, None,
             nice_prefix('background'),
         )
 
@@ -797,7 +800,8 @@ class TestNumericOutcomeRecord:
     async def test_a_reproducing_confirm_names_the_printed_ids_and_the_records_clears(self, tmp_path: Path) -> None:
         record = _outcome_record(reproduced=('t::a',), cleared=('t::b',))
         runner = _FakeRunner(
-            _rerun(returncode=NUMERIC_CONFIRM_IDS_EXIT), text='t::a\n', writes={REIFY_OUTCOME_RECORD: record},
+            _rerun(('t::a', 'failed'), returncode=NUMERIC_CONFIRM_IDS_EXIT), text='t::a\n',
+            writes={REIFY_OUTCOME_RECORD: record},
         )
 
         outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)

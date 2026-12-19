@@ -1401,7 +1401,7 @@ class TestLaneRunBound:
             store=store,
             lane_pass=lane_pass,
             phase=Phase.DETECT,
-            output_format=OutputFormat.OPAQUE,
+            output_format=OutputFormat.PYTEST,
             timeout_secs=600.0,
             launcher=UNPREFIXED,
             nice=(),

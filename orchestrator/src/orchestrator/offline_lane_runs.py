@@ -36,6 +36,7 @@ from shared.verify_admission import nice_prefix
 
 from orchestrator.build_canon import UNPREFIXED, LegLauncher
 from orchestrator.offline_lane_names import LEGACY_INFRA_COMMAND, LEGACY_NUMERIC_COMMAND
+from orchestrator.offline_lane_nextest import nextest_failures
 from orchestrator.offline_lane_records import (
     FIRST_LINE_MAX_CHARS,
     EndedBy,
@@ -48,6 +49,7 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
     classify_exit,
 )
+from orchestrator.offline_lane_reify_confirm import printed_failures
 from orchestrator.offline_lane_starvation import (
     HostStallSnapshot,
     PressureMeter,
@@ -115,12 +117,15 @@ class OutputFormat(StrEnum):
 
     PYTEST: ``session_complete`` is pytest's final summary line being present. Every generic
     command is PYTEST whatever its parse, so a non-pytest one records ``session_complete=False``.
-    INFRA and OPAQUE: ``session_complete`` is the run having ended by exit, not by signal.
+    NEXTEST: the failures are ``orchestrator/src/orchestrator/offline_lane_nextest.py::nextest_failures``.
+    PRINTED_IDS: the failures are ``orchestrator/src/orchestrator/offline_lane_reify_confirm.py::printed_failures``.
+    INFRA, NEXTEST and PRINTED_IDS: ``session_complete`` is the run having ended by exit, not by signal.
     """
 
     PYTEST = 'pytest'
     INFRA = 'infra'
-    OPAQUE = 'opaque'
+    NEXTEST = 'nextest'
+    PRINTED_IDS = 'printed_ids'
 
 
 class Launched(NamedTuple):
@@ -160,14 +165,16 @@ def _infra_outcomes(text: str) -> dict[str, str]:
     }
 
 
-def _failures(text: str, output_format: OutputFormat) -> tuple[FailureRecord, ...]:
+def _failures(text: str, output_format: OutputFormat, returncode: int) -> tuple[FailureRecord, ...]:
     match output_format:
         case OutputFormat.PYTEST:
             return _pytest_failures(text)
         case OutputFormat.INFRA:
             return _infra_failures(text)
-        case OutputFormat.OPAQUE:
-            return ()
+        case OutputFormat.NEXTEST:
+            return nextest_failures(text)
+        case OutputFormat.PRINTED_IDS:
+            return printed_failures(text, returncode)
 
 
 def _session_complete(text: str, output_format: OutputFormat, ended_by: EndedBy) -> bool:
@@ -391,7 +398,7 @@ async def launch(
 
     def record_run() -> Launched:
         text = _read_text(output_path)
-        failures = _failures(text, output_format)
+        failures = _failures(text, output_format, returncode)
         record = RunRecord(
             command=lane_pass.command,
             leg=lane_pass.leg,
@@ -630,7 +637,10 @@ def suite_runner(
     launcher_for: LauncherResolver = unprefixed,
     meter: PressureMeter = host_pressure_totals,
 ) -> SuiteRunner:
-    """The numeric leg's detect seam: reify's offline-deep script, which self-nices."""
+    """The numeric leg's detect seam: reify's offline-deep script, which self-nices.
+
+    The detect's failures are read from nextest's per-test status lines in its output.
+    """
 
     async def run_suite(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
         launched = await launch(
@@ -641,7 +651,7 @@ def suite_runner(
             store=store,
             lane_pass=require_current_pass(store, LEGACY_NUMERIC_COMMAND),
             phase=Phase.DETECT,
-            output_format=OutputFormat.OPAQUE,
+            output_format=OutputFormat.NEXTEST,
             timeout_secs=run_bound(),
             launcher=await launcher_for(wt_path),
             meter=meter,

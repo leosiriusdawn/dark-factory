@@ -39,6 +39,10 @@ from orchestrator.offline_lane_records import (
     ProbeResult,
     RunRecord,
 )
+from orchestrator.offline_lane_reify_confirm import (
+    NUMERIC_CONFIRM_IDS_EXIT,
+    NUMERIC_CONFIRM_REFUSED_EXIT,
+)
 from orchestrator.offline_lane_runs import (
     INFRA_SCOPE,
     RUN_ALL_INFRA_SCRIPT,
@@ -64,8 +68,6 @@ if TYPE_CHECKING:
     from orchestrator.config import LaneCommand
 
 CONFIRM_TEST_TIMEOUT_SECS = 300
-NUMERIC_CONFIRM_IDS_EXIT = 100
-NUMERIC_CONFIRM_REFUSED_EXIT = 64
 # reify's outcome record of a numeric confirm that exited 0 or 100, relative to
 # the worktree: the default of reify's REIFY_VERIFY_CONFIRM_OUTCOME knob (reify
 # scripts/reify_verify/confirm.py module docstring, reify task 12226).
@@ -479,10 +481,6 @@ def _refusal_reason(text: str) -> str | None:
     return None
 
 
-def _printed_ids(text: str) -> tuple[str, ...]:
-    return tuple(line.strip() for line in text.splitlines() if line.strip())
-
-
 @dataclass(frozen=True)
 class _RecordNamed:
     """The tests reify's outcome record says a numeric confirm cleared and left inconclusive."""
@@ -552,7 +550,7 @@ async def _confirm_numeric(worktree: Path, runner: ConfirmRunner) -> Confirmed |
     launched = await runner(
         [RUN_OFFLINE_DEEP_SCRIPT, '--test-threads=1', '--confirm-failed'],
         cwd=worktree,
-        output_format=OutputFormat.OPAQUE,
+        output_format=OutputFormat.PRINTED_IDS,
         junit_path=None,
         nice=nice_prefix('background'),
     )
@@ -560,7 +558,8 @@ async def _confirm_numeric(worktree: Path, runner: ConfirmRunner) -> Confirmed |
     if unconfirmable is not None:
         return unconfirmable
     named = await asyncio.to_thread(_read_record, record_path) if slot_empty else _RecordNamed()
-    printed = _printed_ids(launched.text) if launched.record.returncode == NUMERIC_CONFIRM_IDS_EXIT else ()
+    # The record already holds the printed ids, read under the confirm's own exit gate.
+    printed = tuple(failure.node for failure in launched.record.failures)
     return Confirmed(ConfirmMode.LEG_NATIVE, printed, named.cleared, named.inconclusive)
 
 
