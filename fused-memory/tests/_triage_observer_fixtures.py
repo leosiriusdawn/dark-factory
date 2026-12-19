@@ -274,18 +274,30 @@ class CandidateTransport:
 
     A trial is told apart by the child text in its user message; *scripts*
     maps a marker in that text to the answer every check of that trial gets.
+
+    With *await_peak*, every call is held until that many trials have been in
+    flight at once, or *peak_wait_s* has passed. A scorer reads the store on
+    aiosqlite's worker thread before each trial reaches the transport, so
+    loop yields alone cannot guarantee two trials overlap here; the hold
+    does, and a scorer that never overlaps them still fails, after the wait.
     """
 
     def __init__(
         self,
         scripts: Mapping[str, ResponsesReply | BaseException] | None = None,
         yields: int = 5,
+        *,
+        await_peak: int | None = None,
+        peak_wait_s: float = 5.0,
     ) -> None:
         self.scripts = dict(scripts or {})
         self.yields = yields
         self.sent: list[str] = []
         self._active: collections.Counter[str] = collections.Counter()
         self.peak_trials = 0
+        self._await_peak = await_peak
+        self._peak_wait_s = peak_wait_s
+        self._peak_reached = asyncio.Event()
 
     async def __call__(
         self,
@@ -303,6 +315,13 @@ class CandidateTransport:
         self._active[user_content] += 1
         self.peak_trials = max(self.peak_trials, len(+self._active))
         try:
+            if self._await_peak is not None:
+                if self.peak_trials >= self._await_peak:
+                    self._peak_reached.set()
+                try:
+                    await asyncio.wait_for(self._peak_reached.wait(), self._peak_wait_s)
+                except TimeoutError:
+                    self._peak_reached.set()  # the overlap never came; let the rest run
             # Yields to the loop rather than sleeping, so concurrent trials
             # overlap here without any wall-clock dependence.
             for _ in range(self.yields):

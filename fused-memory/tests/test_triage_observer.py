@@ -742,7 +742,9 @@ class TestScorePending:
         await journal_intent(journal, by_name['pairless'], status=Mem0IntentStatus.COMPLETED,
                              memory_ids=('m-p',))
         await settling.settle_offered(50)
-        transport = CandidateTransport({'trial-malformed': candidate_reply('not json at all')})
+        transport = CandidateTransport(
+            {'trial-malformed': candidate_reply('not json at all')}, await_peak=2,
+        )
 
         summary = await settling.score_pending(transport, limit=50)
 
