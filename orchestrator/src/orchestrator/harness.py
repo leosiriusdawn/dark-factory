@@ -675,6 +675,52 @@ class WatcherRecoveryEvidence(StrEnum):
     DRAINED_QUEUE = 'watcher recovered: supervisor loop alive and no actionable L1 queued; no rotation ran'
 
 
+# How a running supervisor loop clears the outage L2
+# (Harness._resolve_watcher_outage_l2); each cause below says when that applies.
+_WATCHER_OUTAGE_SELF_RESOLVES = (
+    'this escalation resolves itself at the next healthy rotation or drained poll '
+    'while no pause holds'
+)
+
+
+class WatcherOutageCause(StrEnum):
+    """Why no watcher rotation runs; the value is what the outage alarm says stopped and how it recovers."""
+
+    GUARD_TRIP = (
+        'A watcher-guard trip (watcher_crashloop / watcher_misconfigured) stopped the '
+        'supervisor: no rotation launches, and the digest, which the supervisor loop '
+        'writes, stops until the orchestrator restarts.  Fix the cause named in the '
+        'reason, then restart the orchestrator; once the supervisor runs again, '
+        f'{_WATCHER_OUTAGE_SELF_RESOLVES}.'
+    )
+    DISABLED = (
+        'The supervisor is disabled by config (watcher_supervisor_enabled=false): no '
+        'rotation launches and no digest is written.  Re-enable it and restart the '
+        f'orchestrator; once the supervisor runs again, {_WATCHER_OUTAGE_SELF_RESOLVES}.  '
+        'Nothing resolves it while the supervisor stays disabled, so dismiss it if the '
+        'disable is intended.'
+    )
+    COST_CEILING = (
+        'The watcher cost ceiling suspended rotations: none launches while the '
+        'trailing-24h escalation-watcher spend is at or above '
+        'watcher_daily_cost_ceiling_usd.  Only the watcher waits: the digest is still '
+        'written and task dispatch is not paused by it.  Rotations resume by themselves '
+        f'once the spend falls under the ceiling, and then {_WATCHER_OUTAGE_SELF_RESOLVES}; '
+        'to resume sooner, raise watcher_daily_cost_ceiling_usd and reload the config '
+        '(mcp__escalation__reload_config).'
+    )
+
+
+def _last_stated_outage_cause(esc: Escalation) -> WatcherOutageCause | None:
+    """The cause the watcher-outage L2 *esc* states last: its newest amendment
+    naming one, else its own detail; None for text that names none."""
+    for text in [*(a.get('detail', '') for a in reversed(esc.amendments)), esc.detail]:
+        for cause in WatcherOutageCause:
+            if cause.value in text:
+                return cause
+    return None
+
+
 # Cap-retry bound for one rotation; past it the supervisor's fresh relaunch and
 # crashloop guard own recovery (mirrors steward.py::_MAX_CAP_RETRIES).
 _WATCHER_MAX_CAP_RETRIES: int = 16
@@ -2229,7 +2275,9 @@ class Harness:
         # Escalation-watcher-auto subprocess supervisor (task 1326).
         # Keeps a fresh escalation-watcher-auto agent alive via invoke_with_cap_retry
         # across multi-day AFK windows with rotation, exponential backoff, and a
-        # crashloop guard that stops only the supervisor (task 6473).
+        # crashloop guard that stops only the supervisor (task 6473).  The watcher
+        # cost ceiling suspends its rotations, never dispatch, until trailing-24h
+        # watcher spend falls under the ceiling (task 14413).
         self._watcher_supervisor_task: asyncio.Task | None = None
         # Monotonic timestamps of unclean watcher exits; used by the crashloop guard
         # to count failures within watcher_crashloop_window_secs.
@@ -3487,11 +3535,13 @@ class Harness:
                     await self._wait_for_slot_turnover()
                     continue
 
-                # Check daily cost ceilings before dispatching the next task.
-                # On breach, pause_scheduler() is called and acquire_next()
-                # returns None (task-1322 machinery), draining in-flight work
-                # and exiting the run loop cleanly.  Task 1323.
-                await self._enforce_cost_ceilings()
+                # Check the orch-wide daily cost ceiling before dispatching the
+                # next task.  On breach, pause_scheduler() is called and
+                # acquire_next() returns None (task-1322 machinery), draining
+                # in-flight work and exiting the run loop cleanly.  Task 1323.
+                # The watcher ceiling never pauses dispatch: the supervisor
+                # loop suspends rotations instead (task 14413).
+                await self._enforce_orch_cost_ceiling()
 
                 assignment = await self.scheduler.acquire_next(scope)
                 ended_wait = None
@@ -8745,7 +8795,9 @@ class Harness:
         """File an L1 escalation when scheduler dispatch is paused.
 
         Covers every automatic halt that files through ``pause_scheduler``, the
-        cost ceiling (task 1323).  The park-stop and EWA trips never halt and
+        orch-wide cost ceiling (task 1323); the watcher cost ceiling suspends the
+        watcher supervisor and never pauses dispatch (task 14413).  The park-stop
+        and EWA trips never halt and
         file their own records through ``_file_trip_escalation``; a watcher-guard
         trip never halts either and files the born-at-L2 watcher-outage
         escalation (``_file_watcher_outage_l2``, task 6473).  Deduped by ``has_open_l1`` so a restored pause
@@ -10285,17 +10337,22 @@ class Harness:
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
 
-    def _file_watcher_outage_l2(self, reason: str) -> None:
-        """File an L2 outage escalation when the watcher subsystem is not running.
+    def _file_watcher_outage_l2(self, cause: WatcherOutageCause, reason: str) -> None:
+        """File an L2 outage escalation when no watcher rotation is running.
 
         A watcher outage means no-one is triaging L1s, so it goes to the human
-        L2 stream.  One root cause keys every trip reason, so concurrent trips
-        (e.g. crashloop + cost-ceiling) file one L2.  The no-op, dedup and
-        fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
+        L2 stream.  One root cause keys every cause and reason, so outages that
+        overlap (e.g. a cost suspension that starts while a guard-trip L2 from
+        a prior run is still open) file one L2.  That L2 keeps its first
+        filing's text, so when it does not already state *cause* last, the
+        new cause and facts are appended to it as an amendment
+        (:meth:`_amend_pending_outage_l2`).  The no-op, dedup and fail-open
+        rules are :meth:`_file_deduped_born_at_l2`'s.
 
-        The text states the dispatch state read from the scheduler's holds at
-        filing time: a watcher-guard trip leaves dispatch running, while the
-        watcher cost ceiling pauses it first, and both file this one alarm.
+        *cause* decides what the alarm says stopped and how it recovers;
+        *reason* carries the facts of this outage.  The text also states the
+        dispatch state read from the scheduler's holds at filing time: no
+        watcher outage pauses dispatch, but an unrelated hold may.
         """
         queue = getattr(self, '_escalation_queue', None)
         if queue is None:
@@ -10321,26 +10378,63 @@ class Harness:
                 f'scheduler paused ({held})' if held
                 else 'scheduler still dispatching, no L1 watcher'
             )
+        summary = f'escalation-watcher-auto down ({reason}); {dispatch}; {n_l1} L1 pending'
+        facts = (
+            f'Reason: {reason}\n'
+            f'Dispatch: {dispatch}\n'
+            f'Pending L1 escalations: {n_l1}'
+        )
+        if self._amend_pending_outage_l2(queue, cause, summary=summary, facts=facts):
+            return
         self._file_deduped_born_at_l2(
             self._WATCHER_OUTAGE_ALARM,
-            summary=f'escalation-watcher-auto down ({reason}); {dispatch}; {n_l1} L1 pending',
+            summary=summary,
             detail=(
-                'The escalation-watcher-auto supervisor is not running or has '
-                'been paused.  No autonomous L1 triage is taking place.\n\n'
-                f'Reason: {reason}\n'
-                f'Dispatch: {dispatch}\n'
-                f'Pending L1 escalations: {n_l1}\n\n'
-                'A watcher-guard trip (watcher_crashloop / watcher_misconfigured) '
-                'stops only the supervisor and never pauses dispatch, so tasks keep '
-                'running while their L1s accumulate untriaged for a human.  The '
-                'digest, which the supervisor loop writes, also stops until the '
-                'orchestrator restarts.\n\n'
-                'Investigate the reason, fix the underlying issue, and restart '
-                'the orchestrator (or re-enable the watcher supervisor) to resume '
-                'autonomous triage.  This escalation resolves itself at the next '
-                'healthy rotation or drained poll while no pause holds.'
+                'No escalation-watcher-auto rotation is running, so pending L1s '
+                'wait for a human.\n\n'
+                f'{facts}\n\n'
+                f'{cause.value}'
             ),
         )
+
+    def _amend_pending_outage_l2(
+        self, queue: EscalationQueue, cause: WatcherOutageCause, *, summary: str, facts: str,
+    ) -> bool:
+        """Whether a watcher-outage L2 is already pending; one that does not
+        state *cause* last gets *cause* and *facts* appended as an amendment.
+
+        The cause paragraph leads the amendment's detail, so the queue's
+        per-field elision can only cut the facts.  An L2 closed since the
+        lookup reads as none pending.  Best-effort: a failure is logged and
+        reads as none pending too, leaving the deduped filing to decide.
+        """
+        try:
+            existing_id = queue.find_pending_l2_by_root_cause(self._WATCHER_OUTAGE_ROOT_CAUSE)
+            existing = None if existing_id is None else queue.get(existing_id)
+            if existing_id is None or existing is None:
+                return False
+            if _last_stated_outage_cause(existing) is cause:
+                return True
+            status = queue.amend(
+                existing_id,
+                summary=summary,
+                detail=f'{cause.value}\n\n{facts}',
+                agent_role=self._WATCHER_OUTAGE_ALARM.role,
+            )['status']
+        except Exception:
+            logger.warning(
+                'Watcher-outage L2: could not append cause %s to the pending L2',
+                cause.name, exc_info=True,
+            )
+            return False
+        if status in ('not_found', 'not_pending'):
+            return False
+        if status == 'amended':
+            logger.warning(
+                'Watcher-outage L2 %s was pending for another cause; appended %s: %s',
+                existing_id, cause.name, summary,
+            )
+        return True
 
     def _resolve_watcher_outage_l2(self, evidence: WatcherRecoveryEvidence) -> None:
         """Resolve the pending watcher-outage L2 with *evidence*, unless the scheduler is paused.
@@ -12049,30 +12143,28 @@ class Harness:
             )
             return 0.0
 
-    async def _enforce_cost_ceilings(self) -> None:
-        """Check daily cost ceilings and pause the scheduler on breach.
+    async def _enforce_orch_cost_ceiling(self) -> None:
+        """Pause the scheduler when the orch-wide daily cost ceiling is breached.
 
         Runs every dispatch-loop tick (Harness.run()) immediately before
-        ``scheduler.acquire_next()``.  Two checks, evaluated in order:
+        ``scheduler.acquire_next()``.  Compares the trailing-24h cost of ALL
+        invocations with ``config.orch_daily_cost_ceiling_usd`` and, at or
+        above it, pauses with ``cost_ceiling_orch_exceeded`` /
+        ``PauseClass.COST_CEILING``.  When the scheduler is already paused
+        (from any source), returns immediately to avoid redundant RunStore
+        writes and duplicate log spam.
 
-        1. Watcher ceiling (early warning): trailing-24h cost for
-           invocations with ``role LIKE '%watcher%'`` vs
-           ``config.watcher_daily_cost_ceiling_usd``.
-        2. Orch-wide ceiling (safety net): trailing-24h cost for ALL
-           invocations vs ``config.orch_daily_cost_ceiling_usd``.
+        The watcher ceiling is not enforced here: it suspends only the
+        escalation-watcher supervisor's rotations and never pauses dispatch
+        (:meth:`_watcher_supervisor_loop`; task 14413, Leo ruling on gate
+        14412).
 
-        The first ceiling that trips wins.  When the scheduler is already
-        paused (from any source), returns immediately to avoid redundant
-        RunStore writes and duplicate log spam.
-
-        Delegates to ``CostStore.cost_totals_in_window`` so the
-        role-LIKE-watcher aggregation pattern lives in exactly one place.
-        The trailing-24h window is ``[cutoff_24h_iso, now_iso]`` (inclusive
-        ``BETWEEN``); any invocations written after the ``now_iso`` snapshot
-        are silently excluded — acceptable for a fail-open dispatch guard.
-        On any DB error the method returns immediately without pausing
-        (fail-open: a transient query failure must never stop dispatch).
-        Task 1323.
+        Delegates to ``CostStore.cost_totals_in_window``.  The trailing-24h
+        window is ``[cutoff_24h_iso, now_iso]`` (inclusive ``BETWEEN``); any
+        invocations written after the ``now_iso`` snapshot are silently
+        excluded — acceptable for a fail-open dispatch guard.  On any DB error
+        the method returns immediately without pausing (fail-open: a transient
+        query failure must never stop dispatch).  Task 1323.
         """
         if self.scheduler.is_paused:
             return
@@ -12082,34 +12174,17 @@ class Harness:
         now_iso = now.isoformat()
         cutoff_24h_iso = (now - timedelta(hours=24)).isoformat()
         try:
-            total, watcher = await self.cost_store.cost_totals_in_window(cutoff_24h_iso, now_iso)
+            total, _ = await self.cost_store.cost_totals_in_window(cutoff_24h_iso, now_iso)
         except Exception as exc:  # never block dispatch on this
             logger.warning(
-                '_enforce_cost_ceilings: trailing-24h cost query failed (%s) — fail-open',
+                '_enforce_orch_cost_ceiling: trailing-24h cost query failed (%s) — fail-open',
                 exc,
             )
             return
 
-        if watcher >= self.config.watcher_daily_cost_ceiling_usd:
-            logger.warning(
-                '_enforce_cost_ceilings: watcher 24h cost $%.2f >= ceiling $%.2f '
-                '— pausing scheduler',
-                watcher, self.config.watcher_daily_cost_ceiling_usd,
-            )
-            await self.pause_scheduler(
-                'cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING,
-            )
-            # File an L2 outage escalation so the operator learns via their L2
-            # stream that the watcher has been paused (dedup-safe: no-op if one
-            # is already open).  Intentionally NOT done for the orch-wide ceiling
-            # below — that's a different failure mode (the whole orchestrator is
-            # over budget, not specifically the watcher).
-            self._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
-            return
-
         if total >= self.config.orch_daily_cost_ceiling_usd:
             logger.warning(
-                '_enforce_cost_ceilings: orch-wide 24h cost $%.2f >= ceiling $%.2f '
+                '_enforce_orch_cost_ceiling: orch-wide 24h cost $%.2f >= ceiling $%.2f '
                 '— pausing scheduler',
                 total, self.config.orch_daily_cost_ceiling_usd,
             )
@@ -16336,7 +16411,9 @@ class Harness:
             # behaviour — the operator should manually resolve/dismiss the L2
             # once they have verified the disable is intentional.  The 'urgent'
             # severity is intentional: no autonomous L1 triage is occurring.
-            self._file_watcher_outage_l2('watcher_supervisor_enabled=false')
+            self._file_watcher_outage_l2(
+                WatcherOutageCause.DISABLED, 'watcher_supervisor_enabled=false',
+            )
             return
         if (
             self._watcher_supervisor_task is not None
@@ -16573,6 +16650,78 @@ class Harness:
         )
         return True
 
+    async def _trailing_24h_watcher_spend(
+        self, *, wall_clock: Callable[[], datetime] = _utc_now,
+    ) -> float | None:
+        """The trailing-24h escalation-watcher spend, or None when it cannot be measured.
+
+        The window ends at *wall_clock*; the spend is the watcher half of
+        ``CostStore.cost_totals_in_window``.  None means only "unmeasurable":
+        no cost store, or a failing query (logged at WARNING).
+        """
+        cost_store = self.cost_store
+        if cost_store is None:
+            return None
+        now = wall_clock()
+        try:
+            _, watcher = await cost_store.cost_totals_in_window(
+                (now - timedelta(hours=24)).isoformat(), now.isoformat(),
+            )
+        except Exception as exc:
+            logger.warning(
+                'Escalation-watcher-auto: trailing-24h watcher cost query failed '
+                '(%s) — fail-open',
+                exc,
+            )
+            return None
+        return watcher
+
+    async def _hold_rotations_for_cost_ceiling(self, was_suspended: bool) -> bool:
+        """Whether the watcher cost ceiling holds rotations back this poll.
+
+        *was_suspended* is the previous poll's answer.  Entering a suspension
+        files the watcher-outage L2 once; leaving it logs why rotations
+        resume.  It never pauses dispatch and never resolves the L2: once
+        rotations resume, the loop's DRAINED_QUEUE / HEALTHY_ROTATION evidence
+        closes it.  Task 14413 (Leo ruling on gate 14412).
+
+        ``config.watcher_daily_cost_ceiling_usd`` is read live, so a ceiling
+        raised through ``reload_config`` applies at the next poll.
+
+        FAIL-OPEN: an unmeasurable spend holds nothing back, so a cost-store
+        fault never stops L1 triage, even mid-suspension.
+        """
+        spend = await self._trailing_24h_watcher_spend()
+        ceiling = self.config.watcher_daily_cost_ceiling_usd
+        if spend is None:
+            if was_suspended:
+                logger.warning(
+                    'Escalation-watcher-auto: trailing-24h watcher spend unreadable '
+                    '— failing open, resuming rotations (ceiling $%.2f)',
+                    ceiling,
+                )
+            return False
+        if spend < ceiling:
+            if was_suspended:
+                logger.info(
+                    'Escalation-watcher-auto: trailing-24h watcher spend $%.2f is '
+                    'under the ceiling $%.2f — resuming rotations',
+                    spend, ceiling,
+                )
+            return False
+        if not was_suspended:
+            logger.warning(
+                'Escalation-watcher-auto: watcher 24h cost $%.2f >= ceiling $%.2f '
+                '— suspending rotations; dispatch continues',
+                spend, ceiling,
+            )
+            self._file_watcher_outage_l2(
+                WatcherOutageCause.COST_CEILING,
+                f'cost_ceiling_watcher_exceeded: ${spend:.2f} trailing-24h watcher '
+                f'spend >= ${ceiling:.2f} ceiling',
+            )
+        return True
+
     async def _watcher_supervisor_loop(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         """Supervisor loop — restart watcher rotations until shutdown.
 
@@ -16588,9 +16737,14 @@ class Harness:
           generic Exception → treated as unclean (logged via logger.exception).
 
         Crashloop detection is added in step-12.
+
+        While trailing-24h watcher spend is at or above
+        ``watcher_daily_cost_ceiling_usd`` no rotation launches and dispatch is
+        never paused; rotations resume once the spend falls under it (task 14413).
         """
         consecutive_unclean: int = 0
         consecutive_degenerate_clean: int = 0  # task 1430: exponential floor on fast-clean exits
+        cost_suspended = False  # task 14413: the watcher cost ceiling holds rotations back
         while True:
             # Best-effort digest check (task 1327) — runs on EVERY supervisor
             # iteration, ahead of the empty-queue precheck below (task 4559).
@@ -16627,6 +16781,16 @@ class Harness:
                     '(best-effort swallowed)',
                     exc_info=True,
                 )
+
+            # task 14413 (Leo ruling on gate 14412): over the watcher cost
+            # ceiling no rotation launches; the digest above still runs and
+            # dispatch is never paused.  Placed before the precheck so a
+            # suspended loop never reaches a resolve call: the outage L2 stays
+            # open until rotations resume.
+            cost_suspended = await self._hold_rotations_for_cost_ceiling(cost_suspended)
+            if cost_suspended:
+                await asyncio.sleep(self.config.watcher_empty_queue_poll_secs)
+                continue
 
             # task 2629: pre-boot empty-queue precheck.  Skip the (expensive)
             # rotation launch entirely when the L1 queue has no actionable
@@ -16851,7 +17015,8 @@ class Harness:
         # swallows filing failures and the L1 count has its own guard, so the
         # stop never depends on the filing.
         self._file_watcher_outage_l2(
-            f'{reason}: {len(exits_deque)} exits in {window_secs:g}s'
+            WatcherOutageCause.GUARD_TRIP,
+            f'{reason}: {len(exits_deque)} exits in {window_secs:g}s',
         )
         return True
 
@@ -20136,8 +20301,8 @@ class Harness:
         6. Flushes scheduler_state.json (``_flush_scheduler_snapshot``) last,
            after the runs.db row, so steps 1-5 run without yielding.
 
-        ``file_escalation`` defaults True for every automatic trip
-        (cost-ceiling, watcher) so an AFK operator is notified.  A *deliberate*
+        ``file_escalation`` defaults True for every automatic trip (the
+        orch-wide cost ceiling) so an AFK operator is notified.  A *deliberate*
         operator halt (``force_halt_scheduler``) passes False: notifying the
         operator of their own action is noise.  Resolving the L1 never releases
         an operator hold (``PausePolicy.released_by_pause_escalation``).
@@ -20169,8 +20334,9 @@ class Harness:
             )
 
         # File an L1 so an AFK operator is actually notified (a WARNING log +
-        # timeline event are invisible otherwise).  Covers the cost-ceiling /
-        # watcher halts — all route through here.  Deduped via has_open_l1.
+        # timeline event are invisible otherwise).  Covers the orch-wide
+        # cost-ceiling halt; no watcher trip halts (tasks 6473, 14413).
+        # Deduped via has_open_l1.
         # Skipped for a deliberate operator halt (force_halt_scheduler) — see
         # the file_escalation docstring above.
         if file_escalation:

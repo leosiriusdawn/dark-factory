@@ -1048,7 +1048,7 @@ class TestHarnessIdleWhilePaused:
         harness.scheduler.seed_first_eligible = AsyncMock()
         harness._recover_crashed_tasks = AsyncMock()
         harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
-        harness._enforce_cost_ceilings = AsyncMock()
+        harness._enforce_orch_cost_ceiling = AsyncMock()
 
         # Real scheduler: empty tree, never dispatches, starts paused.
         harness.scheduler.acquire_next = AsyncMock(return_value=None)
@@ -1141,7 +1141,7 @@ class TestHarnessRunForever:
         harness.scheduler.seed_first_eligible = AsyncMock()
         harness._recover_crashed_tasks = AsyncMock()
         harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
-        harness._enforce_cost_ceilings = AsyncMock()
+        harness._enforce_orch_cost_ceiling = AsyncMock()
 
     @pytest.mark.asyncio
     async def test_run_forever_idles_on_empty_tree(
@@ -1271,9 +1271,12 @@ class TestHarnessRunForever:
 
 
 class TestHarnessCostCeiling:
-    """Tests for cost-ceiling config fields and _enforce_cost_ceilings.
+    """Tests for cost-ceiling config fields and _enforce_orch_cost_ceiling.
 
     Task 1323 — AFK hardening: Daily cost ceiling with watcher + orch-wide budgets.
+    Task 14413 (Leo ruling on gate 14412): the dispatch-tick check enforces only
+    the orch-wide ceiling; the watcher ceiling suspends the watcher supervisor's
+    rotations and never pauses dispatch.
     """
 
     # ------------------------------------------------------------------
@@ -1288,8 +1291,8 @@ class TestHarnessCostCeiling:
         # really isolates is pinned by
         # orchestrator/tests/test_code_default_hatch_guard.py::TestHatchEfficacy.
         config = OrchestratorConfig(project_root=tmp_path)
-        assert config.watcher_daily_cost_ceiling_usd == 150.0, (
-            f'Expected 150.0; got {config.watcher_daily_cost_ceiling_usd!r}'
+        assert config.watcher_daily_cost_ceiling_usd == 500.0, (
+            f'Expected 500.0; got {config.watcher_daily_cost_ceiling_usd!r}'
         )
         assert config.orch_daily_cost_ceiling_usd == 10000.0, (
             f'Expected 10000.0; got {config.orch_daily_cost_ceiling_usd!r}'
@@ -1438,28 +1441,32 @@ class TestHarnessCostCeiling:
         )
 
     # ------------------------------------------------------------------
-    # Step 7 — _enforce_cost_ceilings: watcher ceiling trip
+    # Watcher spend never pauses dispatch (task 14413, gate 14412)
     # ------------------------------------------------------------------
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_watcher_trip(
+    async def test_watcher_spend_over_its_ceiling_never_pauses_dispatch(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """Watcher cost exceeding watcher_daily_cost_ceiling_usd pauses the scheduler.
+        """Watcher spend over watcher_daily_cost_ceiling_usd leaves dispatch running.
 
-        Watcher sum > watcher ceiling; total still under orch ceiling.
-        Expects: is_paused=True, reason='cost_ceiling_watcher_exceeded',
-        RunStore.save_scheduler_pause called with that reason.
+        Watcher sum (11.0) > watcher ceiling (10.0); total still under the orch
+        ceiling.  The dispatch-tick check enforces only the orch-wide ceiling:
+        no pause, no hold, no persisted pause row, and no escalation (neither
+        the scheduler-pause L1 nor the watcher_supervisor_down L2, which only
+        the supervisor loop files for watcher spend).
         """
         config = OrchestratorConfig(
             project_root=tmp_path,
-            watcher_daily_cost_ceiling_usd=10.0,   # will be exceeded
-            orch_daily_cost_ceiling_usd=1000.0,    # will NOT be exceeded
+            watcher_daily_cost_ceiling_usd=10.0,   # exceeded by watcher spend
+            orch_daily_cost_ceiling_usd=1000.0,    # NOT exceeded
         )
         harness = Harness(config)
         mock_run_store = MagicMock(spec=RunStore)
         harness._run_store = mock_run_store
         harness._run_id = 'run-test-ceil-0001'
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
         store = await _cost_store_factory()
         harness.cost_store = store
 
@@ -1475,34 +1482,22 @@ class TestHarnessCostCeiling:
                 completed_at=_iso(timedelta(hours=-(i + 1))),
             )
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
-        assert harness.scheduler.is_paused is True, (
-            'Scheduler must be paused when watcher cost exceeds ceiling'
+        assert harness.scheduler.is_paused is False, (
+            'Watcher spend over its ceiling must never pause dispatch'
         )
-        assert harness.scheduler.pause_reason == 'cost_ceiling_watcher_exceeded', (
-            f'Expected cost_ceiling_watcher_exceeded; got {harness.scheduler.pause_reason!r}'
-        )
-        assert harness.scheduler.pause_class is PauseClass.COST_CEILING
-        mock_run_store.save_scheduler_pause.assert_called_once()
-        call_args = mock_run_store.save_scheduler_pause.call_args
-        kwargs = {**call_args.kwargs}
-        args = call_args.args or ()
-        all_args = dict(zip(
-            ['project_id', 'reason', 'pause_at_iso', 'set_by_run_id'],
-            args, strict=False,
-        ))
-        all_args.update(kwargs)
-        assert all_args.get('reason') == 'cost_ceiling_watcher_exceeded', (
-            f'Expected reason=cost_ceiling_watcher_exceeded in RunStore call; got {all_args!r}'
-        )
+        assert not harness.scheduler.active_holds.classes()
+        mock_run_store.save_scheduler_pause.assert_not_called()
+        assert queue.find_pending_l2_by_root_cause(harness._WATCHER_OUTAGE_ROOT_CAUSE) is None
+        assert queue.get_pending() == [], queue.get_pending()
 
     # ------------------------------------------------------------------
-    # Step 9 — _enforce_cost_ceilings: orch-wide, ordering, idempotency
+    # Step 9 — _enforce_orch_cost_ceiling: orch-wide, ordering, idempotency
     # ------------------------------------------------------------------
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_orch_wide_trip(
+    async def test_enforce_orch_cost_ceiling_orch_wide_trip(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
         """Orch-wide cost exceeding orch ceiling pauses with 'cost_ceiling_orch_exceeded'.
@@ -1532,7 +1527,7 @@ class TestHarnessCostCeiling:
             completed_at=_iso(timedelta(hours=-1)),
         )
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
         assert harness.scheduler.is_paused is True
         assert harness.scheduler.pause_reason == 'cost_ceiling_orch_exceeded', (
@@ -1541,7 +1536,7 @@ class TestHarnessCostCeiling:
         assert harness.scheduler.pause_class is PauseClass.COST_CEILING
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_both_under_no_pause(
+    async def test_enforce_orch_cost_ceiling_both_under_no_pause(
         self, tmp_path: Path, _cost_store_factory, forbid_live_mcp
     ) -> None:
         """When both ceilings are NOT exceeded, scheduler is not paused."""
@@ -1569,7 +1564,7 @@ class TestHarnessCostCeiling:
             completed_at=_iso(timedelta(hours=-1)),
         )
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
         assert harness.scheduler.is_paused is False, (
             'Scheduler must NOT be paused when both costs are under ceilings'
@@ -1586,10 +1581,10 @@ class TestHarnessCostCeiling:
         )
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_both_exceed_watcher_reason_wins(
+    async def test_both_over_pauses_with_the_orch_reason(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """When BOTH ceilings would be exceeded, watcher reason wins (checked first)."""
+        """When BOTH ceilings are exceeded, dispatch pauses for the orch-wide ceiling only."""
         config = OrchestratorConfig(
             project_root=tmp_path,
             watcher_daily_cost_ceiling_usd=5.0,   # WILL be exceeded
@@ -1624,20 +1619,20 @@ class TestHarnessCostCeiling:
         )
         # Total = 13.0 > orch ceiling 10.0; watcher = 8.0 > watcher ceiling 5.0
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
-        assert harness.scheduler.pause_reason == 'cost_ceiling_watcher_exceeded', (
-            f'Watcher reason must win when both ceilings trip; '
+        assert harness.scheduler.pause_reason == 'cost_ceiling_orch_exceeded', (
+            f'Only the orch-wide ceiling pauses dispatch; '
             f'got {harness.scheduler.pause_reason!r}'
         )
-        # save_scheduler_pause called exactly once (watcher branch returns early)
+        assert harness.scheduler.pause_class is PauseClass.COST_CEILING
         mock_run_store.save_scheduler_pause.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_already_paused_no_extra_call(
+    async def test_enforce_orch_cost_ceiling_already_paused_no_extra_call(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """When scheduler is already paused, _enforce_cost_ceilings() returns immediately.
+        """When scheduler is already paused, _enforce_orch_cost_ceiling() returns immediately.
 
         No additional RunStore.save_scheduler_pause call is made.
         """
@@ -1660,7 +1655,7 @@ class TestHarnessCostCeiling:
             completed_at=_iso(timedelta(hours=-1)),
         )
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
         mock_run_store.save_scheduler_pause.assert_not_called()
         # Original pause reason must be preserved
@@ -1674,7 +1669,7 @@ class TestHarnessCostCeiling:
     async def test_cost_ceiling_trip_acquire_next_returns_none(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """After _enforce_cost_ceilings trips, acquire_next() returns None.
+        """After _enforce_orch_cost_ceiling trips, acquire_next() returns None.
 
         Proves the trip→pause→no-dispatch chain end-to-end via the task-1322
         machinery (scheduler.is_paused short-circuits acquire_next()), without
@@ -1682,8 +1677,8 @@ class TestHarnessCostCeiling:
         """
         config = OrchestratorConfig(
             project_root=tmp_path,
-            watcher_daily_cost_ceiling_usd=5.0,   # will be exceeded
-            orch_daily_cost_ceiling_usd=1000.0,
+            watcher_daily_cost_ceiling_usd=1000.0,
+            orch_daily_cost_ceiling_usd=5.0,      # will be exceeded
         )
         harness = Harness(config)
         harness.scheduler.finish_startup()
@@ -1693,10 +1688,10 @@ class TestHarnessCostCeiling:
         store = await _cost_store_factory()
         harness.cost_store = store
 
-        # Seed watcher row exceeding ceiling.
+        # Seed a non-watcher row exceeding the orch-wide ceiling.
         await store.save_invocation(
             run_id='r1', task_id='t1', project_id='dark_factory',
-            account_name='acct', model='opus', role='escalation-watcher-auto',
+            account_name='acct', model='sonnet', role='orchestrator',
             cost_usd=10.0, input_tokens=None, output_tokens=None,
             cache_read_tokens=None, cache_create_tokens=None,
             duration_ms=100, capped=False,
@@ -1705,9 +1700,9 @@ class TestHarnessCostCeiling:
         )
 
         # Trip the ceiling.
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
         assert harness.scheduler.is_paused is True
-        assert harness.scheduler.pause_reason == 'cost_ceiling_watcher_exceeded'
+        assert harness.scheduler.pause_reason == 'cost_ceiling_orch_exceeded'
 
         # The task-1322 machinery: acquire_next() must return None when paused.
         result = await harness.scheduler.acquire_next()
@@ -1716,20 +1711,20 @@ class TestHarnessCostCeiling:
         )
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_query_exception_no_pause(
+    async def test_enforce_orch_cost_ceiling_query_exception_no_pause(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """DB query failure in _enforce_cost_ceilings does not pause the scheduler.
+        """DB query failure in _enforce_orch_cost_ceiling does not pause the scheduler.
 
-        The watcher ceiling (10.0) would be exceeded by the seeded cost (15.0)
+        The orch-wide ceiling (10.0) would be exceeded by the seeded cost (15.0)
         if the query succeeded, but closing the DB connection before the call
         forces a query failure.  Fail-open is the intentional contract: a
         transient DB error must never stop dispatch.  Task 1323.
         """
         config = OrchestratorConfig(
             project_root=tmp_path,
-            watcher_daily_cost_ceiling_usd=10.0,
-            orch_daily_cost_ceiling_usd=100.0,
+            watcher_daily_cost_ceiling_usd=1000.0,
+            orch_daily_cost_ceiling_usd=10.0,
         )
         harness = Harness(config)
         mock_run_store = MagicMock(spec=RunStore)
@@ -1738,10 +1733,10 @@ class TestHarnessCostCeiling:
         store = await _cost_store_factory()
         harness.cost_store = store
 
-        # Seed watcher cost that would exceed the ceiling …
+        # Seed a cost that would exceed the orch-wide ceiling …
         await store.save_invocation(
             run_id='r1', task_id='t1', project_id='dark_factory',
-            account_name='acct', model='opus', role='escalation-watcher-auto',
+            account_name='acct', model='sonnet', role='orchestrator',
             cost_usd=15.0, input_tokens=None, output_tokens=None,
             cache_read_tokens=None, cache_create_tokens=None,
             duration_ms=100, capped=False,
@@ -1753,7 +1748,7 @@ class TestHarnessCostCeiling:
         # The fixture teardown calls close() again, which is idempotent.
         await store.close()
 
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
 
         assert harness.scheduler.is_paused is False, (
             'Scheduler must NOT be paused when cost query fails (fail-open)'
@@ -1761,22 +1756,22 @@ class TestHarnessCostCeiling:
         mock_run_store.save_scheduler_pause.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_enforce_cost_ceilings_delegates_to_cost_totals_in_window(
+    async def test_enforce_orch_cost_ceiling_delegates_to_cost_totals_in_window(
         self, tmp_path: Path, _cost_store_factory
     ) -> None:
-        """_enforce_cost_ceilings delegates to cost_store.cost_totals_in_window.
+        """_enforce_orch_cost_ceiling delegates to cost_store.cost_totals_in_window.
 
         Monkeypatches cost_totals_in_window to a stub returning (total, watcher)
-        values that trip the watcher ceiling.  Asserts:
+        values that trip the orch-wide ceiling.  Asserts:
         - stub called exactly once
         - start ≈ now-24h (within 10s) and end ≈ now (within 10s),
           regardless of whether passed positionally or as keyword args
-        - scheduler was paused with cost_ceiling_watcher_exceeded
+        - scheduler was paused with cost_ceiling_orch_exceeded
         """
         config = OrchestratorConfig(
             project_root=tmp_path,
-            watcher_daily_cost_ceiling_usd=5.0,
-            orch_daily_cost_ceiling_usd=1000.0,
+            watcher_daily_cost_ceiling_usd=1000.0,
+            orch_daily_cost_ceiling_usd=5.0,
         )
         harness = Harness(config)
         mock_run_store = MagicMock(spec=RunStore)
@@ -1785,12 +1780,12 @@ class TestHarnessCostCeiling:
         store = await _cost_store_factory()
         harness.cost_store = store
 
-        # Stub returns (total, watcher) that trips the watcher ceiling.
-        stub = AsyncMock(return_value=(20.0, 10.0))  # watcher=10.0 > ceiling=5.0
+        # Stub returns (total, watcher) that trips the orch-wide ceiling.
+        stub = AsyncMock(return_value=(20.0, 0.0))  # total=20.0 > ceiling=5.0
         store.cost_totals_in_window = stub
 
         before = datetime.now(UTC)
-        await harness._enforce_cost_ceilings()
+        await harness._enforce_orch_cost_ceiling()
         after = datetime.now(UTC)
 
         # Exactly one call was made.
@@ -1815,9 +1810,9 @@ class TestHarnessCostCeiling:
             f'now_dt {now_dt} not within 10s of now'
         )
 
-        # Watcher ceiling was tripped.
+        # Orch-wide ceiling was tripped.
         assert harness.scheduler.is_paused is True
-        assert harness.scheduler.pause_reason == 'cost_ceiling_watcher_exceeded'
+        assert harness.scheduler.pause_reason == 'cost_ceiling_orch_exceeded'
 
 
 class TestDigestConfig:
