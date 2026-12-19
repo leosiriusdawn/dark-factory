@@ -16582,20 +16582,16 @@ class Harness:
         )
         return True
 
-    async def _watcher_spend_over_ceiling(
+    async def _trailing_24h_watcher_spend(
         self, *, wall_clock: Callable[[], datetime] = _utc_now,
     ) -> float | None:
-        """The trailing-24h escalation-watcher spend when it is at or above the ceiling, else None.
+        """The trailing-24h escalation-watcher spend, or None when it cannot be measured.
 
         The window ends at *wall_clock*; the spend is the watcher half of
-        ``CostStore.cost_totals_in_window``.  ``config.watcher_daily_cost_ceiling_usd``
-        is read live, so a ceiling raised through ``reload_config`` applies at
-        the next poll.
-
-        FAIL-OPEN: no cost store, or a failing query, reads as under the
-        ceiling (None, with a WARNING for the query), so a cost-store fault
-        never stops L1 triage.  Accessed via ``getattr`` so bare-Harness tests
-        that never set ``cost_store`` also fail open.
+        ``CostStore.cost_totals_in_window``.  None means only "unmeasurable":
+        no cost store, or a failing query (logged at WARNING).  Accessed via
+        ``getattr`` so bare-Harness tests that never set ``cost_store`` read
+        as unmeasurable.
         """
         cost_store = getattr(self, 'cost_store', None)
         if cost_store is None:
@@ -16612,27 +16608,39 @@ class Harness:
                 exc,
             )
             return None
-        if watcher >= self.config.watcher_daily_cost_ceiling_usd:
-            return watcher
-        return None
+        return watcher
 
     async def _hold_rotations_for_cost_ceiling(self, was_suspended: bool) -> bool:
         """Whether the watcher cost ceiling holds rotations back this poll.
 
         *was_suspended* is the previous poll's answer.  Entering a suspension
-        files the watcher-outage L2 once; leaving it logs that rotations
+        files the watcher-outage L2 once; leaving it logs why rotations
         resume.  It never pauses dispatch and never resolves the L2: once
         rotations resume, the loop's DRAINED_QUEUE / HEALTHY_ROTATION evidence
         closes it.  Task 14413 (Leo ruling on gate 14412).
+
+        ``config.watcher_daily_cost_ceiling_usd`` is read live, so a ceiling
+        raised through ``reload_config`` applies at the next poll.
+
+        FAIL-OPEN: an unmeasurable spend holds nothing back, so a cost-store
+        fault never stops L1 triage, even mid-suspension.
         """
-        spend = await self._watcher_spend_over_ceiling()
+        spend = await self._trailing_24h_watcher_spend()
         ceiling = self.config.watcher_daily_cost_ceiling_usd
         if spend is None:
             if was_suspended:
-                logger.info(
-                    'Escalation-watcher-auto: trailing-24h watcher spend is under '
-                    'the ceiling $%.2f — resuming rotations',
+                logger.warning(
+                    'Escalation-watcher-auto: trailing-24h watcher spend unreadable '
+                    '— failing open, resuming rotations (ceiling $%.2f)',
                     ceiling,
+                )
+            return False
+        if spend < ceiling:
+            if was_suspended:
+                logger.info(
+                    'Escalation-watcher-auto: trailing-24h watcher spend $%.2f is '
+                    'under the ceiling $%.2f — resuming rotations',
+                    spend, ceiling,
                 )
             return False
         if not was_suspended:

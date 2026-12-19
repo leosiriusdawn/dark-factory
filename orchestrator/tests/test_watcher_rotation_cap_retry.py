@@ -112,7 +112,8 @@ async def _watcher_spend(
 ) -> float:
     """Run one rotation against a real runs.db and return the watcher total
     ``CostStore.cost_totals_in_window`` reports, the figure
-    ``Harness._watcher_spend_over_ceiling`` compares with the watcher ceiling."""
+    ``Harness._trailing_24h_watcher_spend`` returns and
+    ``Harness._hold_rotations_for_cost_ceiling`` compares with the watcher ceiling."""
     h = _rotation_harness(tmp_path, gate)
     store = CostStore(tmp_path / 'runs.db')
     await store.open()

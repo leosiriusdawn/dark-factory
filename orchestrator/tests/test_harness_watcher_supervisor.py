@@ -4577,11 +4577,51 @@ class TestWatcherCostCeilingSuspendsRotations:
         ), [r.getMessage() for r in caplog.records]
 
     @pytest.mark.asyncio
+    async def test_unreadable_spend_mid_suspension_resumes_without_claiming_under(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A spend query that fails during a suspension fails open, and the
+        resume line says the spend is unreadable, never that it is under the
+        ceiling: the spend is unknown and may still be over it.
+        """
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        readings = iter([(0.0, h.config.watcher_daily_cost_ceiling_usd + 1.0)])
+
+        def cost_totals_in_window(*_args: object, **_kwargs: object) -> tuple[float, float]:
+            try:
+                return next(readings)
+            except StopIteration:
+                raise RuntimeError('db gone') from None
+
+        _measure_watcher_spend(h, AsyncMock(side_effect=cost_totals_in_window))
+        _submit_sample_l1(queue)
+        rotation_spy = AsyncMock(side_effect=asyncio.CancelledError())
+        sleep_durations: list[float] = []
+
+        async def recording_sleep(duration: float) -> None:
+            sleep_durations.append(duration)
+
+        with (
+            caplog.at_level(logging.INFO, logger='orchestrator.harness'),
+            patch.object(h, '_run_watcher_rotation', rotation_spy),
+            patch('orchestrator.harness.asyncio.sleep', recording_sleep),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await h._watcher_supervisor_loop(clock=lambda: 0.0)
+
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs]
+        rotation_spy.assert_awaited_once()
+        messages = [r.getMessage() for r in caplog.records]
+        assert not any('under the ceiling' in m for m in messages), messages
+        assert any(
+            'unreadable' in m and 'resuming rotations' in m for m in messages
+        ), messages
+
+    @pytest.mark.asyncio
     async def test_spend_window_is_trailing_24h_of_watcher_rows(
         self, tmp_path: Path, _cost_store_factory,
     ) -> None:
         h = _make_loop_harness(tmp_path)
-        h.config = h.config.model_copy(update={'watcher_daily_cost_ceiling_usd': 10.0})
         store = await _cost_store_factory()
         h.cost_store = store
         now = datetime.now(UTC)
@@ -4599,11 +4639,11 @@ class TestWatcherCostCeilingSuspendsRotations:
                 started_at=an_hour_ago, completed_at=an_hour_ago,
             )
 
-        assert await h._watcher_spend_over_ceiling(wall_clock=lambda: now) == pytest.approx(12.5)
+        assert await h._trailing_24h_watcher_spend(wall_clock=lambda: now) == pytest.approx(12.5)
         later = now + timedelta(hours=25)
-        assert await h._watcher_spend_over_ceiling(wall_clock=lambda: later) is None
+        assert await h._trailing_24h_watcher_spend(wall_clock=lambda: later) == 0.0
         h.cost_store = None
-        assert await h._watcher_spend_over_ceiling(wall_clock=lambda: now) is None
+        assert await h._trailing_24h_watcher_spend(wall_clock=lambda: now) is None
 
 
 # ---------------------------------------------------------------------------
