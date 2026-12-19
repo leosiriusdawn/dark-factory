@@ -6380,11 +6380,14 @@ def create_server(
              worker delivered an outcome but the _waiters.pop done-callback hasn't run yet):
              {cancelled: False, state: <coarse terminal via map_terminal_state>, reason: ...}.
              Excepted futures (abnormal) map to state='blocked'.
-          4. Waiter present, future pending: cancel the future with an
-             OperatorMergeCancel message, so the durable merge journal drops the
-             request rather than replaying it at the next boot
-             (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart),
-             then FULLY RETIRE the entry (release the branch slot, reap the
+          4. Waiter present, future pending: cancel the future, which drops the
+             request from the durable merge journal so the next boot does not
+             replay it
+             (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart).
+             The cancel carries an OperatorMergeCancel message: the registry
+             mirrors it to an attached TaskWorkflow, which then files its
+             merge_cancelled_by_operator L1 rather than treat the cancel as
+             its own. Then FULLY RETIRE the entry (release the branch slot, reap the
              in-flight worktree via the C1 primitive, clear the sticky per-task
              result) BEFORE returning {cancelled: True, state: 'abandoned', reason: None}.
 
@@ -6461,9 +6464,11 @@ def create_server(
         # via the C1 primitive, and clear the sticky retention result, so an
         # immediate resubmit gets a FRESH entry.  lookup→cancel above stays
         # await-free (I10; an import is not an await); the only awaits are
-        # here, after cancel.  The cancel carries OperatorMergeCancel, as the
-        # lane's own cancel_request does, so the durable journal drops the
-        # request instead of replaying it at the next boot (task 7494).
+        # here, after cancel.  Any cancel drops the durable journal record
+        # (queue_store.py::survives_restart).  The cancel carries
+        # OperatorMergeCancel, as the lane's own cancel_request does, so an
+        # attached TaskWorkflow, which the registry mirrors the message to,
+        # files its operator-cancel L1 (task 7494).
         from orchestrator.merge_lane import (
             OperatorMergeCancel,
             retire_cancelled_merge_request,
