@@ -135,6 +135,15 @@ class TestWatcherConfig:
         config = OrchestratorConfig(project_root=tmp_path)
         assert config.watcher_max_misconfigured_clean_exits == 5
 
+    # Drained-exit rate alarm (task 4000): drained exits bypass the guard above
+    def test_watcher_drained_exit_alarm_threshold_default(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        assert config.watcher_drained_exit_alarm_threshold == 20
+
+    def test_watcher_drained_exit_alarm_window_secs_default(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        assert config.watcher_drained_exit_alarm_window_secs == 3600
+
 
 # ---------------------------------------------------------------------------
 # step-5: Supervisor lifecycle — start / stop / idempotent
@@ -5086,3 +5095,37 @@ class TestWatcherDrainedExit:
 
         assert len(scene.h._watcher_degenerate_clean_exits) == 1
         assert scene.pending_l2s('watcher_drained_claim_disputed') == []
+
+    # -- INV-4: drained exits bypass the guard, so their rate has an alarm of its own
+
+    @pytest.mark.asyncio
+    async def test_drained_exit_storm_files_one_alarm_and_keeps_supervising(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(
+            tmp_path,
+            watcher_drained_exit_alarm_threshold=3,
+            watcher_drained_exit_alarm_window_secs=3600,
+        )
+
+        await scene.run([_drained() for _ in range(4)])
+
+        assert scene.rotations_run == 5, 'the storm alarm never stops the supervisor'
+        [storm] = scene.pending_l2s('watcher_drained_exit_storm')
+        assert '3 ' in storm.summary and '3600s' in storm.summary, storm.summary
+        assert storm.agent_role.startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
+        assert scene.pending_l2s('watcher_supervisor_down') == []
+
+    @pytest.mark.asyncio
+    async def test_drained_exits_below_threshold_file_no_storm_alarm(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(
+            tmp_path,
+            watcher_drained_exit_alarm_threshold=5,
+            watcher_drained_exit_alarm_window_secs=3600,
+        )
+
+        await scene.run([_drained() for _ in range(4)])
+
+        assert scene.pending_l2s('watcher_drained_exit_storm') == []
