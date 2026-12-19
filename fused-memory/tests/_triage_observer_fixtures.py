@@ -12,7 +12,7 @@ import collections
 import hashlib
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -315,3 +315,116 @@ class CandidateTransport:
 
     def trials_sent(self, markers: list[str]) -> set[str]:
         return {marker for marker in markers if any(marker in sent for sent in self.sent)}
+
+
+# ---------------------------------------------------------------------------
+# A deterministic Mem0 at the backend seam, for tests over a real MemoryService.
+# ---------------------------------------------------------------------------
+
+#: The score a point answers search with unless :meth:`ShadowMem0.score` set one: below every band.
+UNRELATED_SCORE = 0.10
+
+
+def sequential_id(n: int) -> str:
+    """The *n*-th id a :class:`ShadowMem0` mints: a full UUID, the same in every run."""
+    return str(uuid.UUID(int=n))
+
+
+class ShadowMem0:
+    """Mem0 at the backend seam: ``add``, ``search``, ``get_point_by_id`` and a payload-filter scroll.
+
+    Ids are minted in sequence (:func:`sequential_id`), so two instances given
+    the same writes answer the same ids. Search answers every point of the
+    scope's project in the processed shape
+    ``services/memory_reads.py::MemoryReads._search_mem0`` reads, each with its
+    :meth:`score` or :data:`UNRELATED_SCORE`. ``fail_adds`` makes that many
+    next ``add`` calls raise a provider 5xx, which the write path classifies as
+    transient and queues for retry.
+    """
+
+    def __init__(self, *, first_id: int = 1000) -> None:
+        self.points: dict[str, dict[str, Any]] = {}
+        self.scores: dict[str, float] = {}
+        self.adds = 0
+        self.fail_adds = 0
+        self._next = first_id
+
+    def put(self, memory_id: str, content: str, *, project_id: str = PROJECT, **metadata: Any) -> None:
+        self.points[memory_id] = {
+            **metadata,
+            'project_id': project_id,
+            'data': content,
+            'created_at': T0.isoformat(),
+        }
+
+    def score(self, memory_id: str, value: float) -> None:
+        self.scores[memory_id] = value
+
+    async def add(self, content: str, scope: Any, metadata: dict[str, Any] | None = None) -> dict:
+        self.adds += 1
+        if self.fail_adds:
+            self.fail_adds -= 1
+            raise server_error()
+        memory_id = sequential_id(self._next)
+        self._next += 1
+        self.put(memory_id, content, project_id=scope.project_id, **(metadata or {}))
+        return {'results': [{'id': memory_id, 'memory': content, 'event': 'ADD'}]}
+
+    async def get_point_by_id(self, memory_id: str, scope: Any) -> dict | None:
+        payload = self.points.get(memory_id)
+        return None if payload is None or payload['project_id'] != scope.project_id else dict(payload)
+
+    async def scroll_by_metadata(
+        self, scope: Any, filters: dict[str, Any], limit: int = 1000, *, with_vectors: bool = False,
+    ) -> list[dict[str, Any]]:
+        rows = [
+            {'id': memory_id, 'created_at': payload['created_at'], 'metadata': dict(payload)}
+            for memory_id, payload in self.points.items()
+            if payload['project_id'] == scope.project_id
+            and all(payload.get(key) == value for key, value in filters.items())
+        ]
+        return rows[:limit]
+
+    async def search(
+        self, query: str, scope: Any, limit: int, categories: list[str] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        results = []
+        for memory_id, payload in self.points.items():
+            custom = {
+                key: value for key, value in payload.items()
+                if key not in ('project_id', 'data', 'created_at')
+            }
+            if payload['project_id'] != scope.project_id:
+                continue
+            if categories and custom.get('category') not in categories:
+                continue
+            results.append({
+                'id': memory_id,
+                'memory': payload['data'],
+                'score': self.scores.get(memory_id, UNRELATED_SCORE),
+                'metadata': custom,
+                'created_at': payload['created_at'],
+                'user_id': scope.project_id,
+            })
+        results.sort(key=lambda hit: hit['score'], reverse=True)
+        return {'results': results[:limit]}
+
+    def reader(self) -> ParentReaderFn:
+        """A ``parent_reader`` over these points, as the observer's re-read sees the store."""
+
+        async def read(project_id: str, memory_id: str) -> TargetRecord | None:
+            payload = self.points.get(memory_id)
+            if payload is None or payload['project_id'] != project_id:
+                return None
+            return TargetRecord(memory_id, payload['data'], payload.get(PARENT_ID_KEY))
+
+        return read
+
+
+ParentReaderFn = Callable[[str, str], Awaitable[TargetRecord | None]]
+
+
+def server_error() -> openai.InternalServerError:
+    """A provider 5xx: transient to the Mem0 write retry and to the judge's retry loop."""
+    request = httpx.Request('POST', 'https://api.openai.com/v1/responses')
+    return openai.InternalServerError('boom', response=httpx.Response(500, request=request), body=None)
