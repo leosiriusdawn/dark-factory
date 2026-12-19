@@ -641,12 +641,42 @@ class TriageStore:
 
     @contextlib.asynccontextmanager
     async def _unit(self, operation: str) -> AsyncIterator[AtomicConnection]:
-        """The one way a public method reaches the file: refused when closed, bounded, mapped."""
+        """What :meth:`_write` and :meth:`_read` share: refused when closed, bounded, mapped."""
         access = self._access
         if access is None:
             raise TriageStoreUnavailable(UnavailableReason.CLOSED, operation)
         async with self._bounded(operation):
             yield access
+
+    @contextlib.asynccontextmanager
+    async def _write(self, operation: str) -> AsyncIterator[aiosqlite.Connection]:
+        """One write unit, refused as CLOSED when a close was asked for before the unit held the connection.
+
+        The open check above runs before the connection lock is taken, so a
+        close can take the lock in between; checking again under the lock keeps
+        the unit off a connection that close has shut.
+        """
+        async with self._unit(operation) as access, access.write() as unit:
+            if self._access is not access:
+                raise TriageStoreUnavailable(UnavailableReason.CLOSED, operation)
+            yield unit
+
+    @contextlib.asynccontextmanager
+    async def _read(self, operation: str) -> AsyncIterator[AtomicConnection]:
+        """One single-statement access, a read or a checkpoint, refused as CLOSED when a close overtook it.
+
+        The statement takes the connection lock inside the access, so there is
+        no point to check again under it. A close that wins the lock first
+        leaves aiosqlite refusing the statement with ValueError, which is read
+        as CLOSED only once this store has in fact been closed.
+        """
+        async with self._unit(operation) as access:
+            try:
+                yield access
+            except ValueError as exc:
+                if self._access is access:
+                    raise
+                raise TriageStoreUnavailable(UnavailableReason.CLOSED, operation, exc) from exc
 
     async def open(self) -> None:
         """Create or open the file, apply the durability pragmas, and check the schema."""
@@ -686,7 +716,7 @@ class TriageStore:
 
     async def current_epoch(self) -> EpochState | None:
         """The latest epoch, live or stopped; None before the first arm."""
-        async with self._unit('current_epoch') as access:
+        async with self._read('current_epoch') as access:
             row = await access.read_one(
                 f'SELECT {_EPOCH_COLUMNS} FROM epochs ORDER BY seq DESC LIMIT 1',
             )
@@ -711,7 +741,7 @@ class TriageStore:
             armed_at=_instant(stamp),
         )
         try:
-            async with self._unit('arm_epoch') as access, access.write() as unit:
+            async with self._write('arm_epoch') as unit:
                 try:
                     await unit.execute(
                         'INSERT INTO consumed_releases (release_id, epoch_id, consumed_at)'
@@ -749,7 +779,7 @@ class TriageStore:
     async def transition(self, request: TransitionRequest) -> EpochChange:
         """Move the epoch one legal edge, with its report and watermarks, in one unit or not at all."""
         try:
-            async with self._unit('transition') as access, access.write() as unit:
+            async with self._write('transition') as unit:
                 state = await _apply_transition(
                     unit,
                     epoch_id=request.epoch_id,
@@ -774,7 +804,7 @@ class TriageStore:
     ) -> EpochChange:
         """Latch *epoch_id* STOPPED from whatever version it is at; a second stop is an illegal edge."""
         try:
-            async with self._unit('stop') as access, access.write() as unit:
+            async with self._write('stop') as unit:
                 state = await _apply_transition(
                     unit,
                     epoch_id=epoch_id,
@@ -790,7 +820,7 @@ class TriageStore:
         return EpochChange(state=state, refusal=None)
 
     async def report(self, report_id: str) -> FrozenReport | None:
-        async with self._unit('report') as access:
+        async with self._read('report') as access:
             row = await access.read_one(
                 'SELECT report_id, metrics_json FROM reports WHERE report_id = ?', (report_id,),
             )
@@ -800,7 +830,7 @@ class TriageStore:
 
     async def transitions(self, epoch_id: str) -> tuple[PhaseChange, ...]:
         """The epoch's history, oldest first."""
-        async with self._unit('transitions') as access:
+        async with self._read('transitions') as access:
             rows = await access.read_all(
                 'SELECT epoch_id, version, from_phase, to_phase, cause, at, report_id'
                 ' FROM transitions WHERE epoch_id = ? ORDER BY version LIMIT ?',
@@ -809,7 +839,7 @@ class TriageStore:
         return tuple(_phase_change(row) for row in rows)
 
     async def watermarks(self, epoch_id: str) -> Mapping[WatermarkSource, int]:
-        async with self._unit('watermarks') as access:
+        async with self._read('watermarks') as access:
             rows = await access.read_all(
                 'SELECT source, position FROM watermarks WHERE epoch_id = ? LIMIT ?',
                 (epoch_id, len(WatermarkSource)),
@@ -821,7 +851,7 @@ class TriageStore:
     ) -> int:
         """Persist an equal or higher *position*; a lower one raises ValueError and changes nothing."""
         stamp = _stamp(at)
-        async with self._unit('advance_watermark') as access, access.write() as unit:
+        async with self._write('advance_watermark') as unit:
             known = list(await unit.execute_fetchall(
                 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,),
             ))
@@ -838,7 +868,7 @@ class TriageStore:
         """
         stamp = _stamp(offer.at)
         window_start = _stamp(offer.at - self._replay_window)
-        async with self._unit('offer') as access, access.write() as unit:
+        async with self._write('offer') as unit:
             epoch = await _latest_epoch(unit)
             if epoch is None or epoch.epoch_id != offer.epoch_id or epoch.phase not in TRIAL_PHASES:
                 return OfferResult(OfferOutcome.NO_LIVE_EPOCH, None)
@@ -911,7 +941,7 @@ class TriageStore:
         pending and whose stored id was never erased; any other ending deletes
         it in the same unit.
         """
-        async with self._unit('settle') as access, access.write() as unit:
+        async with self._write('settle') as unit:
             row = await _first(
                 unit,
                 f'SELECT {_TRIAL_COLUMNS} FROM trials WHERE write_op_id = ?',
@@ -982,7 +1012,7 @@ class TriageStore:
     async def unsettled(self, limit: int) -> tuple[TrialRecord, ...]:
         """OFFERED trials awaiting a receipt, oldest first."""
         page = _page(limit)
-        async with self._unit('unsettled') as access:
+        async with self._read('unsettled') as access:
             rows = await access.read_all(
                 f"SELECT {_TRIAL_COLUMNS} FROM trials WHERE state = 'offered'"
                 ' ORDER BY offered_at, rowid LIMIT ?',
@@ -993,7 +1023,7 @@ class TriageStore:
     async def pending_work(self, limit: int) -> tuple[PendingTrial, ...]:
         """Settled trials whose evaluation is still due, with their frozen pair; live first, then oldest."""
         page = _page(limit)
-        async with self._unit('pending_work') as access:
+        async with self._read('pending_work') as access:
             rows = await access.read_all(
                 f'SELECT {_TRIAL_JOIN_COLUMNS}, p.parent_text, p.child_text'
                 ' FROM trials t JOIN trial_pairs p'
@@ -1005,20 +1035,20 @@ class TriageStore:
 
     async def finish_work(self, key: TrialKey) -> None:
         """Mark *key*'s evaluation done, freeing its capacity; finishing twice changes nothing."""
-        async with self._unit('finish_work') as access, access.write() as unit:
+        async with self._write('finish_work') as unit:
             await unit.execute(
                 "UPDATE trials SET work = 'done' WHERE write_key = ? AND lifetime = ? AND work = 'pending'",
                 (key.write_key, key.lifetime),
             )
 
     async def pending_count(self) -> int:
-        async with self._unit('pending_count') as access:
+        async with self._read('pending_count') as access:
             row = await access.read_one("SELECT COUNT(*) AS n FROM trials WHERE work = 'pending'")
         return 0 if row is None else row['n']
 
     async def gap_counts(self, epoch_id: str) -> Mapping[GapReason, int]:
         """Every gap reason's count for *epoch_id*, zero where none was recorded."""
-        async with self._unit('gap_counts') as access:
+        async with self._read('gap_counts') as access:
             rows = await access.read_all(
                 'SELECT reason, count FROM gaps WHERE epoch_id = ? LIMIT ?',
                 (epoch_id, len(GapReason)),
@@ -1033,7 +1063,7 @@ class TriageStore:
         False when a reader pinned a snapshot and blocked it: the caller
         reports that and retries rather than claiming the text is gone.
         """
-        async with self._unit(operation) as access:
+        async with self._read(operation) as access:
             result = await access.checkpoint()
         return result.busy == 0
 
@@ -1048,7 +1078,7 @@ class TriageStore:
         page = _page(limit)
         pair_cutoff = _stamp(now - self._limits.pair_text_retention)
         hold_cutoff = _stamp(now - self._limits.receipt_hold)
-        async with self._unit('purge_expired') as access, access.write() as unit:
+        async with self._write('purge_expired') as unit:
             deleted = await _drop_pairs(
                 unit,
                 'SELECT write_key, lifetime FROM trial_pairs WHERE captured_at < ?'
@@ -1072,7 +1102,7 @@ class TriageStore:
         text either.
         """
         stamp = _stamp(at)
-        async with self._unit('erase_memory') as access, access.write() as unit:
+        async with self._write('erase_memory') as unit:
             await unit.execute(
                 'INSERT INTO erased_ids (memory_id, erased_at) VALUES (?, ?)'
                 ' ON CONFLICT (memory_id) DO UPDATE SET erased_at = max(erased_at, excluded.erased_at)',

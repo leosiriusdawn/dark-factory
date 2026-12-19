@@ -16,8 +16,10 @@ from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import aiosqlite
 import pytest
 import pytest_asyncio
+from shared.async_sqlite_base import AtomicConnection
 
 from fused_memory.services.triage_evidence import (
     ArmRequest,
@@ -193,6 +195,44 @@ class TestOpeningAndAvailability:
         with pytest.raises(TriageStoreUnavailable) as after_close:
             await opened.current_epoch()
         assert after_close.value.reason is UnavailableReason.CLOSED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('operation', ['arm_epoch', 'current_epoch', 'pending_count'])
+    async def test_a_unit_a_close_overtakes_is_refused_as_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+    ):
+        """A close that takes the connection after a unit passed the open check, but before the unit's lock.
+
+        Nothing in today's path suspends between the two, so the test adds a
+        yield in front of the connection lock to open that window.
+        """
+        write, read_all = AtomicConnection.write, AtomicConnection.read_all
+
+        @asynccontextmanager
+        async def write_after_a_yield(self: AtomicConnection) -> AsyncIterator[aiosqlite.Connection]:
+            await asyncio.sleep(0)
+            async with write(self) as unit:
+                yield unit
+
+        async def read_all_after_a_yield(self: AtomicConnection, sql: str, params=()) -> list:
+            await asyncio.sleep(0)
+            return await read_all(self, sql, params)
+
+        store = _store(tmp_path)
+        await store.open()
+        monkeypatch.setattr(AtomicConnection, 'write', write_after_a_yield)
+        monkeypatch.setattr(AtomicConnection, 'read_all', read_all_after_a_yield)
+        calls = {
+            'arm_epoch': lambda: store.arm_epoch(_arm()),
+            'current_epoch': store.current_epoch,
+            'pending_count': store.pending_count,
+        }
+
+        overtaken, closed = await asyncio.gather(calls[operation](), store.close(), return_exceptions=True)
+
+        assert closed is None
+        assert isinstance(overtaken, TriageStoreUnavailable), repr(overtaken)
+        assert (overtaken.reason, overtaken.operation) == (UnavailableReason.CLOSED, operation)
 
     @pytest.mark.asyncio
     async def test_a_spent_deadline_is_a_timeout_and_leaves_the_path_usable(self, tmp_path: Path):
