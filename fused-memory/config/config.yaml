@@ -434,10 +434,9 @@ memory_metadata:
 task_status:
   enforce_transitions: true
 
-# cancel_reason.enforce — the cancel-reason gate's switch; see docs/task-authoring.md §9. Turned on
-# by task 14073 on 2026-12-19, after every orchestrator unit and fused-memory ran task 8264's merge
-# ef247b0b21 and no machine caller sent a reasonless cancel. It stays a hot-reloadable kill switch
-# until task 13129 removes it.
+# cancel_reason.enforce — the cancel-reason gate's switch; see docs/task-authoring.md §9. On, a
+# cancel with no cancel_reason is refused. Shipped on since task 14073; it stays a hot-reloadable
+# kill switch until task 13129 removes it.
 cancel_reason:
   enforce: true
 

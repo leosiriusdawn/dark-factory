@@ -554,7 +554,7 @@ def _deferring(task_id: str) -> Any:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('status', 'first', 'again'), [
-    ('cancelled', {'cancel_reason': {'kind': 'moot'}}, {'cancel_reason': {'kind': 'moot'}}),
+    ('cancelled', {'cancel_reason': {'kind': 'moot'}}, {}),
     ('deferred', {'deferral': _DEFERRAL}, {}),
     ('deferred', {'deferral': _DEFERRAL}, {'deferral': _DEFERRAL}),
 ], ids=['cancelled', 'deferred', 'deferred-restamped'])
@@ -610,7 +610,7 @@ async def test_a_release_that_fails_after_the_status_write_warns_and_can_be_fini
     assert [event['task_id'] for event in await stack.events(EventType.task_status_changed)][-1] == holder
     await _assert_held(stack, held)
 
-    _ok(await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True))
+    _ok(await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True))
 
     await _assert_promoted(stack, held, by='human', ref='release_holder')
 
