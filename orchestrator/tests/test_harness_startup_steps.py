@@ -34,6 +34,8 @@ from orchestrator.startup_steps import (
     sentinel_task_id,
 )
 
+pytestmark = pytest.mark.medium
+
 _INJECTABLE = [
     ('2c', '_recover_crashed_tasks'),
     ('2c2', '_reconcile_lane_checkouts'),
@@ -67,7 +69,6 @@ def _stub_table_steps(
     sync_stubs = {attr: MagicMock() for attr in SYNC_STEPS if attr not in real_attrs}
     for attr, stub in {**stubs, **sync_stubs}.items():
         setattr(h, attr, stub)
-    h._tag_task_modules = AsyncMock()
     h._tag_prd_metadata = AsyncMock()
     return stubs, sync_stubs
 

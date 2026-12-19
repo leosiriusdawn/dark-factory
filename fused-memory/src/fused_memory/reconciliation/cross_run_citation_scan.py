@@ -20,6 +20,10 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 from fused_memory.models.reconciliation import StageReport
+from fused_memory.recon_state.journal import (
+    REPAIRABLE_RUN_STATUS_VALUES,
+    flagged_findings_by_id,
+)
 from fused_memory.reconciliation.citation_repair import SUPPORTED_STORE
 from fused_memory.reconciliation.citation_verifier import (
     LivenessVerdict,
@@ -28,10 +32,6 @@ from fused_memory.reconciliation.citation_verifier import (
     make_memory_resolver,
 )
 from fused_memory.reconciliation.dangling_citation import DanglingCitation
-from fused_memory.reconciliation.journal import (
-    REPAIRABLE_RUN_STATUS_VALUES,
-    flagged_findings_by_id,
-)
 from fused_memory.utils.validation import is_full_uuid
 
 logger = logging.getLogger(__name__)

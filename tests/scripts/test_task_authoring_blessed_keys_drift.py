@@ -56,9 +56,8 @@ import pathlib
 import pytest
 import verify_command_invariants as vci
 from shared.task_metadata import _BLESSED_METADATA_KEYS
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 

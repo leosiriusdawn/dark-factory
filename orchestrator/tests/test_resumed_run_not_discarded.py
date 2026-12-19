@@ -30,6 +30,8 @@ from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 SID = '4aed993b-20c0-4b91-a8dd-60180e7db2e0'
 STEP_IDS = ['step-1', 'step-2']
 
@@ -66,6 +68,7 @@ async def _resumed_workflow(
         'prerequisites': [],
         'steps': [{'id': s, 'description': s, 'status': 'pending'} for s in STEP_IDS],
     })
+    workflow.artifacts.confirm_injected_plan()
     workflow.artifacts.stamp_plan_provenance(workflow.session_id)
     monkeypatch.setattr(workflow, '_check_escalations', MagicMock(return_value=[]))
     monkeypatch.setattr(workflow, '_get_head_commit', AsyncMock(return_value='abc123'))

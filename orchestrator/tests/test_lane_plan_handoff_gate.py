@@ -33,12 +33,14 @@ from _workflow_helpers import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import LanePlanFaultKind
 from orchestrator.event_store import EventStore
 from orchestrator.workflow import WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 
 def _lane_plan(cwd: Path) -> Path:

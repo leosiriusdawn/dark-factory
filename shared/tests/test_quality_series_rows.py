@@ -11,9 +11,11 @@ import pytest
 from quality_series_fixtures import (
     LandingScenario,
     LateClaimScenario,
+    RunsDbBuilder,
     at_hour,
     build_landing_scenario,
     build_late_claim_scenario,
+    save_attempts_of_one_invocation,
 )
 
 from shared.cost_store import CapReason
@@ -29,6 +31,8 @@ from shared.quality_series.rows import (
     UnknownCharterClass,
     module_allocation,
 )
+
+pytestmark = pytest.mark.medium
 
 POST_MERGE = 'post_merge_verify'
 
@@ -245,6 +249,29 @@ class TestInvocationCost:
     def test_no_invocation_at_all_is_unknown_cost(self, cost_scenario, cost_rows):
         cost = cost_rows[('108', cost_scenario.m8)].cost
         assert (cost.all_role_usd, cost.implementer_invocations, cost.by_role) == (None, None, ())
+
+
+@pytest.fixture(scope='module')
+def attempt_scenario(tmp_path_factory: pytest.TempPathFactory) -> LandingScenario:
+    """The step-11 history whose runs.db the writer migrated, then one invocation in three attempts."""
+    s = build_landing_scenario(tmp_path_factory.mktemp('attempts') / 'proj')
+    save_attempts_of_one_invocation(s.db.path)
+    return s
+
+
+class TestInvocationAttempts:
+    """One invocations row per attempt (S20 ζ): spend covers every attempt, the
+    implementer count covers the invocation's returned attempt only."""
+
+    def test_three_attempts_are_one_implementer_invocation_costing_all_three(
+        self, attempt_scenario
+    ):
+        rows = _by_key(_rows(attempt_scenario))
+
+        cost = rows[('107', attempt_scenario.m7)].cost
+        assert cost.implementer_invocations == 1
+        assert cost.all_role_usd == pytest.approx(2.0)
+        assert cost.by_role == (('implementer', pytest.approx(2.0)),)
 
 
 class TestTurns:
@@ -616,3 +643,14 @@ class TestUnitShape:
         batch[index] = dataclasses.replace(batch[index], late_claim=False, unit_id=s.x)
         with pytest.raises(QualityRowInvariantError, match=s.x):
             rows_for(batch, s.db.conn, s.repo.root, git_budget_s=60)
+
+
+async def test_rows_for_reads_runs_db_through_run_query_off_the_event_loop(tmp_path: Path):
+    """rows_for reads the source epochs on every call, even for an empty prefix, through
+    runs_read's run_query, which refuses an event-loop thread (C5, INV-8)."""
+    db = RunsDbBuilder(tmp_path / 'runs.db')
+    db.merge_verify(at_hour(1.0), '101', 'a' * 40, passed=True)
+
+    with pytest.raises(RuntimeError, match='INV-8'):
+        rows_for([], db.conn, tmp_path, git_budget_s=1.0)
+    db.close()

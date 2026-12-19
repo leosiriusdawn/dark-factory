@@ -33,6 +33,8 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures — mirrors test_harness_wip_step_detection.py's git_repo/config/
 # git_ops/task_assignment/_make_workflow pattern (real temp git repo + real
@@ -128,6 +130,7 @@ def _write_plan(
         'steps': steps,
     }
     artifacts.write_plan(plan)
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     return artifacts.read_plan()
 

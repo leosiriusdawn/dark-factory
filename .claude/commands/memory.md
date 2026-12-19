@@ -23,11 +23,26 @@ Record what happened, with its date, and declare the task it is about in `entiti
 
 Every reply of `add_memory`, `add_episode` and `update_memory` whose text names a task, or whose `entities` declares one, carries `task_facts`: each task's live status, title, unfinished dependencies and how it finished. Read it. When no task store is configured, `task_facts` says `unavailable` instead. The write is stored either way.
 
-### `add_memory` — preferred for discrete facts (0-3 LLM calls)
+### `add_memory` — preferred for discrete facts
+
+An entities_and_relations, temporal_facts or decisions_and_rationale write (or `dual_write=True`) runs Graphiti's full entity and edge extraction on its content, as `add_episode` does; only the Mem0-primary categories skip it (0-3 LLM calls).
 
 Use when you have a specific, distilled piece of knowledge. Always include `project_id` and `agent_id`.
 
 Declare what the write is about with `entities`. List the tasks the content names, as in `[{'kind': 'task', 'id': 3127}]`, or pass `[]` when you considered it and none apply. Omitting `entities` always succeeds, and the referents are then inferred. A declaration that your own content contradicts is rejected, and the rejection's hint states the accepted shape.
+
+A task entry may also say how the memory leans on the task, with one `relation` word: `blocker` when what the memory says holds only until the task finishes, `cause` when the task introduced what the memory describes, `fix` when the task is meant to remove the problem the memory describes, and `relevant` when related only: nothing in the memory leans on the task. Declare a file, `{'kind': 'file', 'path': <repo-relative path>}`, when the memory describes that file as it stands and should be looked at again when the file changes. File entries are kept on notes (the Mem0-primary categories, or `dual_write=True`), at most ten distinct files per write. A write naming a graph-only category refuses them; a write with no category that the server sends to the graph alone lands, and its reply lists the paths under `file_links_not_recorded`.
+
+**A note tied to a task and a file** (→ Mem0):
+```
+add_memory(
+  content="On 2026-12-13 scripts/locate_session_transcript.py missed in-flight sessions; task 3127 is to fix it",
+  project_id="dark_factory",
+  category="observations_and_summaries",
+  agent_id="claude-interactive",
+  entities=[{'kind': 'task', 'id': 3127, 'relation': 'fix'}, {'kind': 'file', 'path': 'scripts/locate_session_transcript.py'}]
+)
+```
 
 **Decisions & Rationale** (→ Graphiti):
 ```
@@ -158,7 +173,7 @@ search(query="how to run tests", project_id="dark_factory", categories=["procedu
 
 ### Working with memory_hints on tasks
 
-Tasks may carry `memory_hints` in their metadata — structured pointers for prefetching context:
+Reconciliation attaches `memory_hints` to some tasks' metadata: pointers for prefetching context.
 
 ```json
 {
@@ -169,9 +184,18 @@ Tasks may carry `memory_hints` in their metadata — structured pointers for pre
 }
 ```
 
-To execute hints:
-1. Run each query via `search(query=..., project_id="dark_factory")`
-2. Look up each entity via `get_entity(name=..., project_id="dark_factory")`
+Only the first three queries (`HINT_QUERIES_EXECUTED` in
+`shared/src/shared/memory_hints.py`) are ever executed, by reconciliation and by
+the dispatched-agent briefing alike. Most dispatched agents receive their results,
+less anything already in the `# Context` block, under `## Task Hints`: every
+task-scoped role plus the implementer and debugger. The amender, completion judge
+and scope-drift follow-up do not; run a hint with `search` there if you need it.
+
+To execute hints in an interactive session:
+1. Run each of the first three queries via `search(query=..., project_id="dark_factory")`
+2. Optionally look up an entity via `get_entity(name=..., project_id="dark_factory")`.
+   `entities` are reconciliation-internal pointers, often free-form strings rather
+   than graph node names, and are not part of the dispatched briefing.
 3. Compile results into working context before starting the task
 
 ### Filtering
@@ -201,10 +225,10 @@ To execute hints:
 
 1. **Recall memory context and the task tree:** run the queries in [Context Briefing](#context-briefing) below.
 
-2. **If working on a specific task**, fetch it and execute its memory_hints:
+2. **If working on a specific task** in an interactive session, fetch it and execute its memory_hints queries (most dispatched briefings already did, under `## Task Hints`):
    ```
    get_task(id="7", project_root="/home/leo/src/dark-factory")
-   # Then execute any memory_hints queries and entity lookups
+   # Then run its first three memory_hints queries with search
    ```
 
 ### During a session

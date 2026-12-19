@@ -9,10 +9,9 @@ claims ("re-filed ... as ticket ``tkt_...``") naming a ticket that does not
 exist, and it occurs ACROSS projects (a reify-authored claim about a
 dark_factory ticket).
 
-This module is the code-level enforcement of the "Terminal-State Pre-Check
-Discipline" that until now existed only as prompt text for reconciliation
-agents (:mod:`fused_memory.reconciliation.prompts.stage1`) — prose an agent
-can simply not follow. It is PRD leaf pi / contract C4 of
+This module checks such claims in code, at write time, for every writer,
+rather than relying on prompt text an agent can simply not follow. It is PRD
+leaf pi / contract C4 of
 ``docs/prds/memory-write-path-convergence.md``.
 
 Shape
@@ -48,8 +47,11 @@ docs/completion-claim-mood-filter-2026-10/measurement.md.
 
 Verification is split from detection behind INJECTED probes (mirroring
 :func:`middleware.recon_claim_verification_guard.verify_attributed_claims`),
-so the acceptance criterion is unit-testable with no Taskmaster, no ticket DB
-and no git.
+so the acceptance criterion is unit-testable with no ticket DB and no git.
+
+Since task 12460 a claim about a task is read but not judged: extraction still
+binds each marker to its nearest ref, and :func:`judged_claims` then keeps only
+the commit and ticket claims (plans/fused-recall-relations-and-routes-prd.md C8).
 
 This module imports nothing from :mod:`fused_memory.server` — ``server/tools``
 imports IT, and a cycle would be fatal.
@@ -61,14 +63,13 @@ import functools
 import logging
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
 from shared.project_id import fold_project_token
-from shared.task_statuses import TERMINAL as TERMINAL_TASK_STATUSES
 
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.middleware.recon_claim_verification_guard import (
@@ -89,6 +90,7 @@ __all__ = [
     'COMMIT_REF_RE',
     'DISPOSITION_RE',
     'FILING_DISPATCH_RE',
+    'JUDGED_SUBJECTS',
     'TICKET_REF_RE',
     'UNRESOLVABLE',
     'UNVERIFIED_CLAIM_TAG',
@@ -99,6 +101,7 @@ __all__ = [
     'make_commit_probe',
     'make_registry_commit_probe',
     'extract_completion_claims',
+    'judged_claims',
     'verify_claims',
 ]
 
@@ -139,14 +142,13 @@ UNRESOLVABLE: _Unresolvable = _Unresolvable()
 # Phrasing vocabularies
 # --------------------------------------------------------------------------- #
 #
-# APPLIED_WORK_RE is written in the same COPULA-GUARDED shape as
-# recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE, and for the same reason (task 2824
-# review): a transitive-capable verb placed in the bare arm false-fires on an
+# APPLIED_WORK_RE is written in a COPULA-GUARDED shape (task 2824 review):
+# a transitive-capable verb placed in the bare arm false-fires on an
 # ordinary object-taking sentence. "task N applied the patch to the wrong
 # branch" and "task N patched over the symptom" are NOT completion claims about
 # task N's own work, so `applied`/`patched` match only after a copula
 # ("has been applied"). `landed`/`merged`/`shipped` are intransitive in this
-# register and are safe bare, exactly as recon_prose_grammar has them.
+# register and are safe bare.
 #
 # Every BARE marker in the three families carries a (?<!-) guard: a hyphenated
 # compound ('merge-landed', 'auto-filed', 'never-filed') is an adjective, not a
@@ -595,6 +597,15 @@ def extract_completion_claims(
     return claims
 
 
+def judged_claims(claims: Iterable[CompletionClaim]) -> list[CompletionClaim]:
+    """The *claims* whose subject is in :data:`JUDGED_SUBJECTS`, in order.
+
+    Every consumer applies this right after :func:`extract_completion_claims`
+    and before :func:`verify_claims`, which refuses any other subject.
+    """
+    return [claim for claim in claims if claim.subject in JUDGED_SUBJECTS]
+
+
 @functools.lru_cache(maxsize=8)
 def _fold_index(known_project_ids: frozenset[str]) -> Mapping[str, str]:
     """Each registered id's :func:`fold_project_token`, mapped to the id itself.
@@ -883,9 +894,9 @@ class ClaimVerdict:
         status: ``'verified'`` (the authority agrees), ``'mismatch'`` (the
             authority CONTRADICTS the claim) or ``'unverifiable'`` (the
             authority could not be consulted).
-        observed: What was actually seen — a live status string, an absent-id
-            report, a registry row summary. Recorded verbatim so a reader can
-            re-check the verdict rather than take it on trust (INV-2).
+        observed: What was actually seen — an absent-id report, a registry row
+            summary, a repository lookup result. Recorded verbatim so a reader
+            can re-check the verdict rather than take it on trust (INV-2).
     """
 
     claim: CompletionClaim
@@ -893,25 +904,29 @@ class ClaimVerdict:
     observed: str
 
 
+@dataclass(frozen=True, slots=True)
+class _ClaimProbes:
+    """The authorities :func:`verify_claims` was handed, one per judged subject."""
+
+    ticket: Callable[[str], dict[str, Any] | None | _Unresolvable]
+    commit: Callable[[str, str | None], bool | None]
+
+
 def verify_claims(
     claims: list[CompletionClaim],
     *,
-    task_status_probe: Callable[[str, str | None], str | None],
     ticket_probe: Callable[[str], dict[str, Any] | None | _Unresolvable],
     commit_probe: Callable[[str, str | None], bool | None],
 ) -> list[ClaimVerdict]:
     """Adjudicate each claim against its authority. Pure, sync, never raises
     on probe RESULTS (a probe that itself raises is the caller's to contain).
 
+    Only a subject in :data:`JUDGED_SUBJECTS` is adjudicated. Any other claim,
+    such as one about a task, raises :class:`ValueError`: callers filter with
+    :func:`judged_claims` first.
+
     Probe contract — TRI-STATE in every case:
 
-    * ``task_status_probe(ref, project_id) -> str | None``: the task's live
-      status, or ``None`` when it cannot be resolved. The literal ``'unknown'``
-      sentinel a NULL/absent DB status maps to counts as unresolvable too.
-      For ``applied_work`` and ``disposition`` claims a terminal status
-      (done/cancelled) verifies and any other real status is a mismatch; for
-      a ``filing_dispatch`` claim, which asserts only that the task exists,
-      any real status verifies.
     * ``ticket_probe(ref) -> dict | None | UNRESOLVABLE``: the registry row,
       ``None`` when the registry says NO SUCH TICKET (a mismatch — this is
       esc-3085-1 instance (2)), or :data:`UNRESOLVABLE` when the registry could
@@ -921,14 +936,13 @@ def verify_claims(
       (the claimed project's included), ``None`` unresolvable. See
       :func:`make_registry_commit_probe`.
 
-    THE FAIL DIRECTION IS DELIBERATELY INVERTED relative to this module's two
-    closest siblings, and copying theirs would silently reproduce the hole this
-    gate exists to close:
+    THE FAIL DIRECTION IS DELIBERATELY INVERTED relative to this module's
+    closest sibling, and copying its posture would silently reproduce the hole
+    this gate exists to close:
 
-    * ``tools._premature_completion_block`` REJECTS a write, and
-      ``recon_claim_verification_guard.make_source_and_history_probe`` DROPS a
-      candidate. Both must fail OPEN, because an infra hiccup bouncing a
-      legitimate write is worse than the stale claim it would have caught.
+    * ``recon_claim_verification_guard.make_source_and_history_probe`` DROPS a
+      candidate. It must fail OPEN, because an infra hiccup bouncing a
+      legitimate candidate is worse than the stale claim it would have caught.
     * This gate only LABELS. Its worst case on a false positive is an extra
       source_description prefix and one metadata key on a kept episode; its
       worst case on a false NEGATIVE is another batch of false Graphiti edges
@@ -938,56 +952,20 @@ def verify_claims(
     Short-circuits on an empty claim list, so the common write path never
     touches an authority at all.
     """
-    if not claims:
-        return []
-
-    verdicts: list[ClaimVerdict] = []
     for claim in claims:
-        if claim.subject == 'ticket':
-            verdicts.append(_verify_ticket(claim, ticket_probe))
-        elif claim.subject == 'commit':
-            verdicts.append(_verify_commit(claim, commit_probe))
-        else:
-            verdicts.append(_verify_task(claim, task_status_probe))
-    return verdicts
+        if claim.subject not in JUDGED_SUBJECTS:
+            raise ValueError(
+                f'verify_claims judges only subjects in {sorted(JUDGED_SUBJECTS)}; '
+                f'got a {claim.subject!r} claim about {claim.ref!r}. Filter the '
+                'extracted claims with judged_claims before verifying them.'
+            )
+
+    probes = _ClaimProbes(ticket=ticket_probe, commit=commit_probe)
+    return [_VERIFIERS[claim.subject](claim, probes) for claim in claims]
 
 
-#: The kinds whose claim is true of any task that EXISTS, whatever its status.
-#: Filing is a historical event, so a later cancellation does not falsify it.
-#: Every other kind needs a terminal status.
-_EXISTENCE_STANDARD_KINDS: frozenset[ClaimKind] = frozenset({'filing_dispatch'})
-
-
-def _verify_task(
-    claim: CompletionClaim,
-    probe: Callable[[str, str | None], str | None],
-) -> ClaimVerdict:
-    status = probe(claim.ref, claim.project_id)
-    if status is None:
-        return ClaimVerdict(
-            claim, 'unverifiable',
-            f'live status for task {claim.ref} could not be resolved '
-            f'(project={claim.project_id!r})',
-        )
-    if status == 'unknown':
-        # get_statuses' documented sentinel for a NULL/absent status. It is NOT
-        # a live status, so it cannot contradict the claim — but it cannot
-        # confirm it either.
-        return ClaimVerdict(
-            claim, 'unverifiable',
-            f'task {claim.ref} reports status "unknown" '
-            f'(project={claim.project_id!r})',
-        )
-    if claim.kind in _EXISTENCE_STANDARD_KINDS or status in TERMINAL_TASK_STATUSES:
-        return ClaimVerdict(claim, 'verified', status)
-    return ClaimVerdict(claim, 'mismatch', status)
-
-
-def _verify_ticket(
-    claim: CompletionClaim,
-    probe: Callable[[str], dict[str, Any] | None | _Unresolvable],
-) -> ClaimVerdict:
-    row = probe(claim.ref)
+def _verify_ticket(claim: CompletionClaim, probes: _ClaimProbes) -> ClaimVerdict:
+    row = probes.ticket(claim.ref)
     if isinstance(row, _Unresolvable):
         return ClaimVerdict(
             claim, 'unverifiable',
@@ -1004,11 +982,8 @@ def _verify_ticket(
     )
 
 
-def _verify_commit(
-    claim: CompletionClaim,
-    probe: Callable[[str, str | None], bool | None],
-) -> ClaimVerdict:
-    present = probe(claim.ref, claim.project_id)
+def _verify_commit(claim: CompletionClaim, probes: _ClaimProbes) -> ClaimVerdict:
+    present = probes.commit(claim.ref, claim.project_id)
     if present is None:
         return ClaimVerdict(
             claim, 'unverifiable',
@@ -1026,6 +1001,17 @@ def _verify_commit(
         f'no commit {claim.ref} in any registered repository '
         f'(claimed project {claim.project_id!r})',
     )
+
+
+_VERIFIERS: Mapping[ClaimSubject, Callable[[CompletionClaim, _ClaimProbes], ClaimVerdict]] = (
+    MappingProxyType({'ticket': _verify_ticket, 'commit': _verify_commit})
+)
+
+#: The claim subjects this check judges: exactly those with a verifier. A claim
+#: about a task is still READ, so each marker binds to its nearest ref, but not
+#: judged: the write echo's task_facts reports the task's live status instead
+#: (plans/fused-recall-relations-and-routes-prd.md C8).
+JUDGED_SUBJECTS: frozenset[ClaimSubject] = frozenset(_VERIFIERS)
 
 
 def build_unverified_flag(

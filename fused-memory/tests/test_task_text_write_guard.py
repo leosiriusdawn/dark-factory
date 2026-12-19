@@ -34,7 +34,7 @@ from fused_memory.middleware.task_text_write_guard import (
     verify_text_write,
     verify_text_write_landed,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.prompts.stage2 import (
     STAGE2_SYSTEM_PROMPT,
     build_stage2_system_prompt,

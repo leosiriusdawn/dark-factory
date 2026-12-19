@@ -18,12 +18,14 @@ import pytest
 from _mimo_fixture import measured_export
 from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _plan_tools_mcp_fixture import plan_tools_mcp
-from shared.cli_invoke import is_timed_out_with_progress
+from shared.cli_result import is_timed_out_with_progress
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.mimo_backend import MimoEndpointMissing
+
+pytestmark = pytest.mark.medium
 
 SECRET = 'tp-secret'
 BASE_URL = 'https://token-plan-ams.xiaomimimo.com/anthropic'
@@ -285,7 +287,7 @@ class TestInvokeMimo:
     ):
         wrapped: list[dict[str, Any]] = []
 
-        def record_wrap(inner_cmd, cwd, writable_modules, writable_extras=None):
+        def record_wrap(inner_cmd, cwd, writable_modules, writable_extras=None, canon_root=''):
             wrapped.append({'modules': writable_modules, 'extras': list(writable_extras or [])})
             return inner_cmd
 

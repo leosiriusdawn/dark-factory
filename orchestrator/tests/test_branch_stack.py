@@ -22,9 +22,16 @@ from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
 
 import pytest
-import pytest_asyncio
 from _git_fault_shim import fail_git
-from _stacked_repo import D_FILE, P_FILE, RestackScene, build_restack_scene, make_repo
+from _git_fixtures import GitScene, copy_scene
+from _stacked_repo import (
+    CONFLICTING_RESTACK_SCENE,
+    D_FILE,
+    P_FILE,
+    RESTACK_SCENE,
+    RestackScene,
+    copy_restack_scene,
+)
 
 from orchestrator.branch_stack import (
     ORPHANED_EDGES_GRACE_SECS,
@@ -52,6 +59,8 @@ from orchestrator.branch_stack import (
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.ref_ledger import GitRunner
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers (copied locally from test_git_ops_train_solo.py, per-file convention)
@@ -127,10 +136,14 @@ class Stacked:
         return self.git_ops.worktree_base / 'P'
 
 
-@pytest_asyncio.fixture
-async def stacked(tmp_path: Path) -> Stacked:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
+@dataclass(frozen=True)
+class StackedFacts:
+    p_first: str
+    p_tip: str
+    m_tip: str
+
+
+async def _build_stacked(repo: Path) -> StackedFacts:
     await _init_repo(repo)
     await _commit_file(repo, 'base.txt', 'base\n')
     git_ops = _make_git_ops(repo)
@@ -142,9 +155,18 @@ async def stacked(tmp_path: Path) -> Stacked:
     m_wt = await _add_branch(git_ops, 'M', p_tip)
     await _commit_file(m_wt, 'm1.txt', 'm1\n')
     m_tip = await _commit_file(m_wt, 'm2.txt', 'm2\n')
+    return StackedFacts(p_first=p_first, p_tip=p_tip, m_tip=m_tip)
 
+
+STACKED_SCENE = GitScene(name='branch-stack-stacked', build=_build_stacked, facts=StackedFacts)
+
+
+@pytest.fixture
+def stacked(tmp_path: Path) -> Stacked:
+    copy = copy_scene(tmp_path / 'repo', STACKED_SCENE)
     return Stacked(
-        repo=repo, git_ops=git_ops, p_first=p_first, p_tip=p_tip, m_tip=m_tip,
+        repo=copy.root, git_ops=_make_git_ops(copy.root),
+        p_first=copy.facts.p_first, p_tip=copy.facts.p_tip, m_tip=copy.facts.m_tip,
     )
 
 
@@ -966,14 +988,14 @@ class TestRebaseOwnDeltaReportsItsAbort:
 # ---------------------------------------------------------------------------
 
 
-@pytest_asyncio.fixture
-async def restack_scene(tmp_path: Path) -> RestackScene:
-    return await build_restack_scene(await make_repo(tmp_path / 'repo'))
+@pytest.fixture
+def restack_scene(tmp_path: Path) -> RestackScene:
+    return copy_restack_scene(tmp_path / 'repo', RESTACK_SCENE)
 
 
-@pytest_asyncio.fixture
-async def conflicting_restack_scene(tmp_path: Path) -> RestackScene:
-    return await build_restack_scene(await make_repo(tmp_path / 'repo'), conflicting=True)
+@pytest.fixture
+def conflicting_restack_scene(tmp_path: Path) -> RestackScene:
+    return copy_restack_scene(tmp_path / 'repo', CONFLICTING_RESTACK_SCENE)
 
 
 async def _restack(
@@ -1132,8 +1154,8 @@ class TestRestackTrial:
 
     @pytest.mark.parametrize('conflicting', [False, True])
     async def test_the_trial_changes_nothing(self, tmp_path: Path, conflicting: bool) -> None:
-        scene = await build_restack_scene(
-            await make_repo(tmp_path / 'repo'), conflicting=conflicting,
+        scene = copy_restack_scene(
+            tmp_path / 'repo', CONFLICTING_RESTACK_SCENE if conflicting else RESTACK_SCENE,
         )
         before = await _observable_state(scene)
 

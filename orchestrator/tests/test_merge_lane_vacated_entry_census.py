@@ -16,22 +16,24 @@ from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import (
     FakeRemoteRunner,
     FakeVerifier,
+    VerifyScript,
     hangs_until,
     healthy_verify_clock,
     lane_entry,
     lane_scene_config,
     lane_state,
     make_lane,
+    raises_after,
     running_lane,
     slot_states,
 )
 from _orch_helpers import wait_responsive
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps
+from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended
 from orchestrator.merge_lane import MergeLane, MergeRequest, QueuedBranch
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
@@ -39,8 +41,8 @@ _GIT = GitConfig(
 )
 _SEED = RepoSeed(files=(('README.md', '# Test\n'),), message='Initial commit')
 _HEAD_HOST = 'head-host'
-_VerifyExit = Literal['no_progress', 'abandon']
-_REQUEUE_TRIGGERS: tuple[_VerifyExit, ...] = ('no_progress',)
+_VerifyExit = Literal['lane_contended', 'no_progress', 'abandon']
+_REQUEUE_TRIGGERS: tuple[_VerifyExit, ...] = ('lane_contended', 'no_progress')
 _POLL_SECS = 0.005
 _SETTLE_POLLS = 200
 
@@ -103,15 +105,24 @@ class _VacatedScene:
     main_sha: str
 
 
+def _r_script(trigger: _VerifyExit, release: asyncio.Event, entered: asyncio.Event) -> VerifyScript:
+    """R's verify: 'lane_contended' raises the lease contention once *release*
+    is set; every other trigger hangs until then."""
+    if trigger == 'lane_contended':
+        contended = MergeVerifyLeaseContended(Path('/x/_merge-verify.lock'), 300.0)
+        return raises_after(release, contended, entered=entered)
+    if trigger == 'no_progress' or trigger == 'abandon':
+        return hangs_until(release, entered=entered)
+    assert_never(trigger)
+
+
 @contextlib.asynccontextmanager
 async def _vacated_scene(scene: _Scene, trigger: _VerifyExit) -> AsyncIterator[_VacatedScene]:
     """Run a lane until R's verify has exited through *trigger*.
 
-    'no_progress' requeues R, and ``halt_admission()`` (taken before R's
-    verify exits) holds it in its lane buffer; 'abandon' cancels R's outcome,
-    and the lane drops it. 'lane_contended' is not driven here, because its
-    requeue can land in the merger's post-halt window, where
-    worker.py::SpeculativeMergeWorker._acquire_next_request loses it.
+    'lane_contended' and 'no_progress' requeue R, and ``halt_admission()``
+    (taken before R's verify exits) holds it in its lane buffer; 'abandon'
+    cancels R's outcome, and the lane drops it.
 
     After an abandon the scene waits for R's 'local' lease to come back, read
     from the hosts census rather than from the filter under test, and only
@@ -125,8 +136,9 @@ async def _vacated_scene(scene: _Scene, trigger: _VerifyExit) -> AsyncIterator[_
     clock = healthy_verify_clock()
     head_entered = asyncio.Event()
     remote = FakeRemoteRunner(_HEAD_HOST, release=asyncio.Event(), entered=head_entered)
+    r_release = asyncio.Event()
     r_entered = asyncio.Event()
-    verifier = FakeVerifier(scripts={req.task_id: hangs_until(asyncio.Event(), entered=r_entered)})
+    verifier = FakeVerifier(scripts={req.task_id: _r_script(trigger, r_release, r_entered)})
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
         scene.git_ops, queue,
@@ -146,15 +158,18 @@ async def _vacated_scene(scene: _Scene, trigger: _VerifyExit) -> AsyncIterator[_
                 label="abandoned R's verify handed its local lease back",
             )
             await _settle(lambda: lane_state(lane, req.request_id) is None)
-        elif trigger == 'no_progress':
+        else:
             lane.halt_admission('test: hold the requeued request')
-            clock.content_tick = 0.0
+            if trigger == 'lane_contended':
+                r_release.set()
+            elif trigger == 'no_progress':
+                clock.content_tick = 0.0
+            else:
+                assert_never(trigger)
             await wait_responsive(
                 _until(lambda: req.request_id in lane.unfrozen_suffix()),
-                label='R requeued by no_progress into its lane buffer',
+                label=f'R requeued by {trigger} into its lane buffer',
             )
-        else:
-            assert_never(trigger)
         yield _VacatedScene(lane=lane, head=head, req=req, main_sha=main_sha)
 
 

@@ -42,7 +42,7 @@ from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import MergeVerifySpec
 
-pytestmark = pytest.mark.usefixtures('code_default_config')
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', remote='origin',
@@ -86,7 +86,7 @@ class _Laptop:
     async def cancel_verify(self) -> int:
         return self.cancel_rc
 
-    async def reap_idle_gates(self) -> None:
+    async def launch_remote_reapers(self) -> None:
         return None
 
     async def run_merge_verify(self, merge_sha: str, spec: MergeVerifySpec) -> VerifyResult:

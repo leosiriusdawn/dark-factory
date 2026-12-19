@@ -6,21 +6,25 @@ import os
 import subprocess
 import sys
 import warnings
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import shared.task_priorities as task_priorities
 import yaml
 from _packaged_defaults import load_packaged_defaults
 from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
 from shared.project_id import project_id_for_root
+from shared.task_priorities import PRIORITY_TIERS
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import (
     DEFAULT_TIER,
-    PRIORITY_TIERS,
+    PRIORITY_RANK,
     RELOADABLE_FIELDS,
+    TIER_BASE,
     BackendsConfig,
     BudgetsConfig,
     ConfigRequiredError,
@@ -47,6 +51,8 @@ from orchestrator.config import (
     project_review_config,
 )
 from orchestrator.offline_lane_names import LEGACY_COMMANDS
+
+pytestmark = pytest.mark.medium
 
 # Shared diagnostic phrase used by both lock_depth boundary tests.
 # Hoisted to module scope so both the positive and negative tests reference one
@@ -413,6 +419,12 @@ class TestDefaults:
         """
         config = OrchestratorConfig()
         assert config.timeouts.startup_grace_secs == 120.0
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_server_error_startup_grace_secs_default_is_900(self):
+        """The C5 pre-turn-1 bound for a run whose transcript proves startup completed."""
+        config = OrchestratorConfig()
+        assert config.timeouts.server_error_startup_grace_secs == 900.0
 
     @pytest.mark.usefixtures("code_default_config")
     def test_verify_cold_command_timeout_secs_from_defaults_yaml(self):
@@ -1883,7 +1895,7 @@ class TestCommittedEnvProbesDeployed:
     ):
         """Landing the block is safe NOW: no runners means no drift check runs.
 
-        _maybe_run_drift_check returns early on empty enabled_verify_runners,
+        DriftCheck.note_landing returns early on empty enabled_verify_runners,
         so these probes cost nothing until Lever C is turned on.  If this ever
         goes red, the probe block became live and needs a deliberate look.
         """
@@ -2301,7 +2313,7 @@ class TestCpuGovernConfig:
 class TestStarvationWatchdogConfig:
     """Tests for StarvationWatchdogConfig nested config + OrchestratorConfig attachment.
 
-    Mirrors the FairnessConfig / nested-config test pattern:
+    Follows the nested-config test pattern:
       (a) defaults — bare OrchestratorConfig() exposes starvation_watchdog sub-object
           with the expected default values.
       (b) full yaml override — a project config with a top-level starvation_watchdog
@@ -2656,7 +2668,7 @@ class TestParkBackfillConfig:
         """
         assert leaf in RELOADABLE_FIELDS, (
             f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
-            'alongside fairness.skip_threshold in the scheduler-tuning slice)'
+            'in the scheduler-tuning slice)'
         )
 
 
@@ -2824,7 +2836,7 @@ class TestTransientRequeueBackoffConfig:
         """
         assert leaf in RELOADABLE_FIELDS, (
             f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
-            'in the # Scheduler tuning slice alongside fairness.skip_threshold)'
+            'in the # Scheduler tuning slice)'
         )
 
     @pytest.mark.usefixtures("code_default_config")
@@ -2915,6 +2927,31 @@ class TestVerifyInfraRetryConfig:
         """verify_infra_retry_max_backoff_secs defaults to 60.0."""
         config = OrchestratorConfig()
         assert config.verify_infra_retry_max_backoff_secs == 60.0
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_verify_infra_retry_max_signature_repeat_default(self):
+        """verify_infra_retry_max_signature_repeat defaults to 2."""
+        config = OrchestratorConfig()
+        assert config.verify_infra_retry_max_signature_repeat == 2
+
+    def test_verify_infra_retry_max_signature_repeat_ge_2_rejects_one(self):
+        """A repeat of 1 must raise ValidationError (ge=2).
+
+        "N consecutive identical signatures" needs at least two observations.
+        """
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(verify_infra_retry_max_signature_repeat=1)
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_verify_infra_retry_max_signature_repeat_from_defaults_yaml(self):
+        """The defaults.yaml stanza and the Field default agree (expected 2)."""
+        config = OrchestratorConfig()
+        defaults = load_packaged_defaults()
+        assert (
+            config.verify_infra_retry_max_signature_repeat
+            == defaults['verify_infra_retry_max_signature_repeat']
+            == 2
+        )
 
     def test_verify_infra_retry_max_attempts_ge_1_rejects_zero(self):
         """verify_infra_retry_max_attempts=0 must raise ValidationError (ge=1)."""
@@ -3158,11 +3195,11 @@ class TestConfigReload:
         'effort.reviewer',
         'timeouts.steward',
         'timeouts.startup_grace_secs',
+        'timeouts.server_error_startup_grace_secs',
         'backends.merger',
         'unblock_auto.enabled',
         'steward_completion_timeout',
         'steward_lifetime_budget',
-        'fairness.skip_threshold',
         'starvation_watchdog.idle_secs',
         'idle_poll_secs',
         'orphan_l0_timeout_secs',
@@ -3574,6 +3611,25 @@ class TestLaneCommandOutageProbe:
         assert command.outage_probe_timeout_secs == 60
 
 
+class TestLaneCommandConfirmAppendsIds:
+    """``LaneCommand.confirm_appends_ids`` declares a command its confirm narrows by appending ids."""
+
+    def test_a_command_declares_no_appended_ids_narrowing_by_default(self):
+        assert LaneCommand(name='x', command='true').confirm_appends_ids is False
+
+    def test_the_declaration_survives_a_yaml_shaped_load(self):
+        config = OrchestratorConfig.model_validate({
+            'git': {'offline_lane_commands': [{
+                'name': 'verify-cache-audit',
+                'command': 'FOO=1 run-audit --config c.yaml',
+                'confirm_appends_ids': True,
+            }]},
+        })
+
+        (command,) = config.git.offline_lane_commands
+        assert command.confirm_appends_ids is True
+
+
 class TestLaneCommandValidation:
     """``LaneCommand`` names key run records and escalations; its cwd stays in the worktree."""
 
@@ -3899,6 +3955,17 @@ class TestProgressExtensionConfig:
         assert defaults['max_progress_resume_iterations'] == 20
         assert config.max_progress_resume_iterations == defaults['max_progress_resume_iterations']
 
+    @pytest.mark.usefixtures("code_default_config")
+    def test_defaults_yaml_round_trips_server_error_startup_grace_secs(self):
+        config = OrchestratorConfig()
+        defaults = load_packaged_defaults()
+
+        assert defaults['timeouts']['server_error_startup_grace_secs'] == 900
+        assert (
+            config.timeouts.server_error_startup_grace_secs
+            == defaults['timeouts']['server_error_startup_grace_secs']
+        )
+
 
 class TestPriceEntry:
     """PriceEntry is a validated submodel: input_per_1m/output_per_1m, both >= 0."""
@@ -3942,8 +4009,7 @@ class TestOrchestratorConfigPrices:
     """
 
     _SEED_KEYS = {
-        'gpt-5.4', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'o4-mini',
-        'gemini-3.1-pro-preview', 'gemini-3-flash',
+        'gpt-5.4', 'gpt-6-astra', 'gpt-6.2-sol', 'gpt-6.3-astra', 'o4-mini',
     }
 
     @pytest.mark.usefixtures("code_default_config")
@@ -3956,14 +4022,10 @@ class TestOrchestratorConfigPrices:
         assert config.prices['gpt-6-astra'].output_per_1m == 50.00
         assert config.prices['gpt-6.2-sol'].input_per_1m == 2.00
         assert config.prices['gpt-6.2-sol'].output_per_1m == 10.00
-        assert config.prices['gpt-6.1-terra'].input_per_1m == 1.00
-        assert config.prices['gpt-6.1-terra'].output_per_1m == 5.00
+        assert config.prices['gpt-6.3-astra'].input_per_1m == 8.00
+        assert config.prices['gpt-6.3-astra'].output_per_1m == 40.00
         assert config.prices['o4-mini'].input_per_1m == 1.10
         assert config.prices['o4-mini'].output_per_1m == 4.40
-        assert config.prices['gemini-3.1-pro-preview'].input_per_1m == 1.25
-        assert config.prices['gemini-3.1-pro-preview'].output_per_1m == 5.00
-        assert config.prices['gemini-3-flash'].input_per_1m == 0.075
-        assert config.prices['gemini-3-flash'].output_per_1m == 0.30
 
     def test_default_price_table_returns_plain_dict_seeds(self):
         table = default_price_table()
@@ -3976,10 +4038,11 @@ class TestOrchestratorConfigPrices:
         assert OrchestratorConfig().prices['gpt-6-astra'].cached_input_per_1m == 1.00
 
     @pytest.mark.usefixtures("code_default_config")
-    def test_sol_and_terra_seed_their_published_cached_input_rates(self):
+    def test_sol_and_astra_seed_their_published_cache_rates(self):
         prices = OrchestratorConfig().prices
         assert prices['gpt-6.2-sol'].cached_input_per_1m == 0.10
-        assert prices['gpt-6.1-terra'].cached_input_per_1m == 0.05
+        assert prices['gpt-6.3-astra'].cached_input_per_1m == 0.40
+        assert prices['gpt-6.3-astra'].cache_write_per_1m == 10.00
 
     def test_default_price_table_matches_defaults_yaml(self):
         """config.py's `_DEFAULT_PRICES` constant and defaults.yaml's
@@ -4459,6 +4522,25 @@ class TestMainTipSweepColdIntervalSecs:
     def test_not_in_reloadable_fields(self):
         """Restart-only, the same tier as the rest of the main_tip_sweep family."""
         assert 'main_tip_sweep_cold_interval_secs' not in RELOADABLE_FIELDS
+
+
+# ---------------------------------------------------------------------------
+# task 6642: the priority tier vocabulary has one home, shared.task_priorities
+# ---------------------------------------------------------------------------
+
+
+class TestPriorityVocabularyIsShared:
+    """config's tier rank is shared.task_priorities' own object, and its
+    per-tier scoring table is keyed by exactly that vocabulary, in tier order."""
+
+    def test_config_priority_rank_is_the_shared_mapping(self):
+        assert PRIORITY_RANK is task_priorities.PRIORITY_RANK
+
+    def test_tier_base_covers_the_shared_tiers_in_tier_order(self):
+        assert list(TIER_BASE) == list(task_priorities.PRIORITY_TIERS)
+
+    def test_tier_base_is_read_only(self):
+        assert not isinstance(TIER_BASE, MutableMapping)
 
 
 # ---------------------------------------------------------------------------
@@ -5116,3 +5198,19 @@ class TestWarmLaneDfPreferredScripts:
         }
         assert report['restart_required'] == {}
         assert held.warm_lane_df_preferred_scripts == ['warm-lane-gc.sh']
+
+
+class TestMergeRejoinConfig:
+    """``merge_rejoin.max_wait_secs`` bounds how long a rejoin stamp's hold waits for dispatch (plans/one-merge-request-per-task-prd.md D19)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_the_default_wait_is_six_hours(self) -> None:
+        assert OrchestratorConfig().merge_rejoin.max_wait_secs == 21600
+
+    @pytest.mark.parametrize('bad', [0, -1, -21600])
+    def test_a_wait_that_is_not_positive_is_refused(self, bad: float) -> None:
+        with pytest.raises(ValidationError):
+            OrchestratorConfig.model_validate({'merge_rejoin': {'max_wait_secs': bad}})
+
+    def test_the_wait_is_green_tier_reloadable(self) -> None:
+        assert 'merge_rejoin.max_wait_secs' in RELOADABLE_FIELDS

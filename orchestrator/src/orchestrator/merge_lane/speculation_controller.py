@@ -5,7 +5,7 @@ Reifies the merger loop's implicit speculation state machine — previously
 five loop-locals (``spec_base``, ``prefetched``, ``held_spec_permit``,
 ``pending_spec_base``, ``pending_predecessor``) threaded through
 ``_merger_loop`` — into a single :class:`SpeculationController` object with
-EXPLICIT permit-ownership-transfer semantics. ``exited_via_sentinel`` stays a
+EXPLICIT permit-ownership-transfer semantics. ``exited_for_shutdown`` stays a
 ``_merger_loop`` local (it governs finally-block sentinel forwarding,
 orthogonal to permit/speculation state) and is NOT owned by this class.
 

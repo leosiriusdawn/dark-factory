@@ -18,7 +18,6 @@ from unittest.mock import AsyncMock
 import pytest
 from _pre_7518_digest import PRE_7518_DIGEST_CHARS
 from pydantic_core import to_jsonable_python
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
@@ -28,9 +27,9 @@ from fused_memory.server.grouped_read import (
     DEFAULT_AMENDMENT_TEXT_CHARS,
 )
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 PROJECT_ID = 'dark_factory'
 

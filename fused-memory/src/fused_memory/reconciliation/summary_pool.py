@@ -14,7 +14,7 @@ Task 2229 (W5-λ) adds :func:`write_cycle_summary`, which supersedes the
 LLM-driven nonce/verify/reconstruct self-heal chain that used to live in this
 module (task 1572 nonce, task 2366 absence self-heal): Python now writes the
 authoritative per-cycle summary directly to the
-:class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore` from the
+:class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore` from the
 stage's own ``StageReport`` — no LLM turn, no nonce, no absence to self-heal.
 The retired mechanisms (and their nonce generator,
 ``cli_stage_runner.generate_summary_nonce`` / ``build_summary_nonce_section``)
@@ -28,20 +28,20 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from fused_memory.models.reconciliation import StageAgentOutcome
-from fused_memory.reconciliation.mem0_tombstone import record_mem0_deletion_tombstones
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
-from fused_memory.reconciliation.recon_pool_map import (
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
+from fused_memory.recon_state.recon_pool_map import (
     CYCLE_SUMMARY_KIND,
 )
-from fused_memory.reconciliation.recon_pool_map import (
+from fused_memory.recon_state.recon_pool_map import (
     CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP as _CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
 )
-from fused_memory.reconciliation.recon_pool_map import (
+from fused_memory.recon_state.recon_pool_map import (
     CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE as _CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE,
 )
-from fused_memory.reconciliation.recon_pool_map import (
+from fused_memory.recon_state.recon_pool_map import (
     CYCLE_SUMMARY_TTL_DAYS as _CYCLE_SUMMARY_TTL_DAYS,
 )
+from fused_memory.reconciliation.mem0_tombstone import record_mem0_deletion_tombstones
 from fused_memory.utils.async_utils import gather_collect
 
 logger = logging.getLogger(__name__)
@@ -64,7 +64,7 @@ CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE: str = _CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE
 
 # metadata.kind identifying a cycle_summary record. Written by
 # write_cycle_summary's mirror below, keyed on by
-# services.memory_service._apply_cycle_summary_metadata_tagging, and now also
+# services.memory_metadata_policy.apply_cycle_summary_metadata_tagging, and now also
 # the enumeration constraint for enforce_summary_pool_cap (task 3041).
 # Single-sourced in recon_pool_map for the same reason as the record_types
 # above — mem0_tombstone.is_protected_mirror_record needs the same literal.
@@ -118,7 +118,7 @@ async def _warn_on_untrimmable_pool_residue(
 
     New ``add_memory``/``add_system_record`` writes can no longer produce
     that shape: since task 3239
-    ``services/memory_service.py::_apply_cycle_summary_metadata_tagging``
+    ``services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging``
     strips ``recon_pool`` from any write whose ``kind`` is not
     ``cycle_summary``. The residue this backstop reports is what remains —
     records written before task 3239, and ``update_memory`` patches, which do
@@ -473,7 +473,7 @@ async def write_cycle_summary(
     reconstruct self-heal, task 2366 and predecessors): Python derives the
     summary directly from *report* — no LLM turn, no dedup race, nothing to
     self-heal — and upserts ONE row into the
-    :class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore` keyed
+    :class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore` keyed
     by ``(project_id, 'cycle_summary', task_id='', flag_type=stage, run_id)``.
     The upsert's ``ON CONFLICT`` on that primary key makes a repeat call for
     the same ``(stage, run_id)`` idempotent — last write wins, row count stays
@@ -507,7 +507,7 @@ async def write_cycle_summary(
 
     Args:
         memory_service: Service that may expose a ``recon_ledger``
-            (:class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore`)
+            (:class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore`)
             attribute. Missing/``None`` => the ledger upsert is skipped
             (returns ``False``); the Mem0 mirror and pool-cap trim still run.
         project_id: Project scope for the ledger row.
@@ -535,11 +535,16 @@ async def write_cycle_summary(
             runs a real Stage 1 (``memory_consolidator``) turn and may emit
             findings — the only thing it skips, by design, is Stage 1's own
             per-cycle summary write; it is not "Stage-2-only". Stamped
-            verbatim as ``payload['remediation']`` (so it flows into the
-            ledger row's ``payload_json``) and as ``metadata['remediation']``
-            on the best-effort Mem0 mirror. Defaults to ``False``, which is
-            stamped explicitly (not omitted) — only rows written before this
-            change lack the key entirely. Lets
+            verbatim only as ``payload['remediation']``, so it flows into the
+            ledger row's ``payload_json``, the one copy
+            ``get_cycle_summary_presence`` reads. The best-effort Mem0 mirror
+            deliberately omits it: no reader consumes a mirror copy (do not
+            add a fallback read of one, task 2652), and the key is
+            unregistered in the Mem0 metadata vocabulary, so writing it there
+            logged a ``code=unknown_key`` census line every cycle (task
+            14416). Defaults to ``False``, which is stamped explicitly (not
+            omitted) — only rows written before task 2652 lack the key
+            entirely. Lets
             :meth:`~fused_memory.services.memory_service.MemoryService.get_cycle_summary_presence`
             disambiguate a remediation run's expected missing Stage 1
             (``memory_consolidator``) cycle_summary from a genuine Stage 1
@@ -618,7 +623,7 @@ async def write_cycle_summary(
                 agent_id=f'recon-stage-{stage}',
                 category='observations_and_summaries',
                 # record_type: see recon_pool_map.py::CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE.
-                # services/memory_service.py::_apply_cycle_summary_metadata_tagging
+                # services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging
                 # strips nothing from a kind='cycle_summary' write, so
                 # record_type survives through to storage unchanged.
                 metadata={
@@ -626,13 +631,6 @@ async def write_cycle_summary(
                     'stage': stage,
                     'run_id': run_id,
                     'record_type': CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
-                    # Mirror-only copy, stamped for parity/observability with
-                    # the ledger payload above. No read path consumes it —
-                    # get_cycle_summary_presence reads solely from the
-                    # ledger's payload_json['remediation'] (the authoritative
-                    # source); do not add a fallback read of this mirror copy
-                    # (task 2652).
-                    'remediation': remediation,
                 },
                 causation_id=run_id,
                 _source='cycle_summary_mirror',

@@ -221,21 +221,14 @@ def _norm_id(value: str | None) -> str | None:
       would ALWAYS mismatch, converting a genuinely LIVE filer's L0 to
       ``DEAD_L0`` — the unsafe direction.  The in-repo liveness resolver
       (``orchestrator.task_ground_truth.TaskGroundTruth._resolve_live_claimant``)
-      was normalised by task 3563 and now emits only composed identities or
-      ``None``: its DB source yields the composed identity, its plan.lock
-      source yields a composed identity when the lock records a run_id and
-      ``None`` (unknown) otherwise, and its in-memory source yields ``None``.
-      Its plan.lock leg reads the ``.task-meta`` root the lock's writer
-      targets (task 4028), so a real orchestrator run CAN reach it and emit a
-      composed identity from that source.  Since task 3541 a production
-      caller DOES pass a live identity: the orphan-L0 reaper compares a
-      record's filing identity against the live task row's DB
-      ``claimant_run_id`` stamp, so this guard is on a hot path rather than
-      latent.
-      It stays load-bearing DEFENCE IN DEPTH beyond that — legacy
-      plan.lock files already on disk, harness-less workflows (whose DB stamp
-      is itself partial), and any future producer can still hand this module a
-      non-composed identity.  A format mismatch is not PROOF that the filer is
+      reads only the task row since task 13140 and hands on its
+      ``claimant_run_id`` verbatim: the composed identity its writer stamped.
+      Since task 3541 a production caller DOES pass a live identity: the
+      orphan-L0 reaper compares a record's filing identity against the live
+      task row's DB ``claimant_run_id`` stamp, so this guard is on a hot path
+      rather than latent.  It stays load-bearing DEFENCE IN DEPTH beyond that
+      — harness-less workflows (whose DB stamp is itself partial) and any
+      future producer can still hand this module a non-composed identity.  A format mismatch is not PROOF that the filer is
       dead, and this module may only convert on proof.
 
     A SHAPE check, never a parse: the value is compared WHOLE and never

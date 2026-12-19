@@ -1,4 +1,4 @@
-"""The public CLI runner contract: ``shared.cli_invoke.run_cli_subprocess``.
+"""The public CLI runner contract: ``shared.claude_runner.run_cli_subprocess``.
 
 Every spawning test drives a REAL child written into ``tmp_path``. The
 group-kill tests use a fake that Popen-s a ``sleep 30`` grandchild into its
@@ -25,12 +25,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.cli_invoke import (
-    SubprocessResult,
-    TranscriptWatch,
-    invoke_claude_agent,
-    run_cli_subprocess,
-)
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_invoke import invoke_claude_agent
+from shared.cli_result import SubprocessResult
 from shared.proc_group import pid_running, process_group_terminated
 from shared.testing_cli_runner import (
     CANNED_CLAUDE_OUTPUT,
@@ -40,6 +37,8 @@ from shared.testing_cli_runner import (
     pin_claude_binary,
 )
 from shared.testing_fake_claude import install_fake_claude_cli
+
+pytestmark = pytest.mark.medium
 
 _STATE_WAIT_SECS = 10.0
 _GROUP_GONE_SECS = 10.0
@@ -176,6 +175,11 @@ class TestNegativeBounds:
                 lambda: TranscriptWatch(absolute_cap_secs=-450.0), 'absolute_cap_secs',
                 id='absolute_cap_secs',
             ),
+            pytest.param(
+                lambda: TranscriptWatch(server_error_startup_grace_secs=-450.0),
+                'server_error_startup_grace_secs',
+                id='server_error_startup_grace_secs',
+            ),
         ],
     )
     def test_transcript_watch_rejects_a_negative_bound(
@@ -183,6 +187,9 @@ class TestNegativeBounds:
     ) -> None:
         with pytest.raises(ValueError, match=rf'{bound}.*-450\.0'):
             build()
+
+    def test_transcript_watch_requires_no_mcp_server_by_default(self) -> None:
+        assert TranscriptWatch().required_mcp_servers == frozenset()
 
     async def test_a_negative_timeout_raises_and_spawns_nothing(self, tmp_path: Path) -> None:
         fake = install_fake_claude_cli(tmp_path, ['out'])
@@ -348,9 +355,9 @@ class TestCancellation:
                 await hang_forever.wait()
 
         with (
-            patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
+            patch('shared.claude_runner.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch(
-                'shared.cli_invoke.terminate_process_group',
+                'shared.claude_runner.terminate_process_group',
                 side_effect=fake_terminate_process_group,
             ),
         ):
@@ -373,9 +380,7 @@ class TestCancellation:
 def test_subprocess_result_is_frozen() -> None:
     result = SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        mutable: Any = result
-        mutable.returncode = 1
+    pytest.raises(dataclasses.FrozenInstanceError, setattr, result, 'returncode', 1)
 
 
 @pytest.fixture

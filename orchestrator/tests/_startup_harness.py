@@ -9,27 +9,38 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Protocol
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import branch_merge_request, lane_scene_config
+from _task_store_session import AppliedWritesTaskStoreSession
+from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
+from shared.project_layout import scheduler_state_json
+from shared.scheduler_state import SchedulerStateSnapshot
 
-from orchestrator.config import GitConfig
+from orchestrator.config import GitConfig, PsiAdmissionConfig
+from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
+from orchestrator.module_charter import derive_modules
+from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 
 #: The stubbed table steps in run() order, as (step name, Harness attribute).
 STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('1c', '_dismiss_stale_escalations'),
+    ('1c-settle-alarms', '_close_settle_alarms'),
     ('1c0-dirty', '_file_dirty_tree_escalation'),
     ('1c0-config-keys', '_file_config_unknown_keys_escalation'),
     ('1c0-reserve-tiers', '_file_reserve_tier_names_escalation'),
     ('1c0', '_rehydrate_merge_halt'),
     ('1c0a', '_recover_pending_merges'),
+    ('1c0a1', '_reconcile_claimant_lease_at_startup'),
     ('1c0a2', '_reap_orphaned_merge_worktrees'),
     ('1c0a3', '_reconcile_landed_outbox'),
     ('1c0b', '_file_restored_pause_escalation'),
@@ -46,7 +57,7 @@ STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('2g', '_run_scheduled_deploy_settle_pass'),
 )
 SYNC_STEPS = frozenset({
-    '_file_restored_pause_escalation', '_inherit_pending_streak_alarms',
+    '_close_settle_alarms', '_file_restored_pause_escalation', '_inherit_pending_streak_alarms',
 })
 #: Table steps the fixtures run for real against their mocked services.
 UNSTUBBED_STEPS = frozenset({'1b', '1b-crash-loop', '2c0-first-eligible-seed', '2f'})
@@ -60,21 +71,31 @@ _SCENE_GIT = GitConfig(
 _REAL_STARTUP_STEPS = UNSTUBBED_STEPS | {'1c0a'}
 
 
-def merge_lane_harness_factory(
-    tmp_path: Path, *, real_steps: frozenset[str] = frozenset(),
-) -> Callable[[], Harness]:
-    """Build Harnesses over ONE seeded repo, each running the real 1b and 1c0a.
+class HarnessMaker(Protocol):
+    def __call__(self, *, real_steps: frozenset[str] | None = None) -> Harness: ...
 
-    *real_steps* names further ``STUBBED_STEPS`` steps each Harness keeps real.
-    A later Harness sees the journal and runs.db an earlier one left.
-    """
+
+def _kept_real(real_steps: frozenset[str]) -> frozenset[str]:
     unknown = real_steps - {step for step, _attr in STUBBED_STEPS}
     if unknown:
         raise ValueError(f'not stubbed startup steps: {sorted(unknown)}')
-    kept_real = _REAL_STARTUP_STEPS | real_steps
+    return _REAL_STARTUP_STEPS | real_steps
+
+
+def merge_lane_harness_factory(
+    tmp_path: Path, *, real_steps: frozenset[str] = frozenset(),
+) -> HarnessMaker:
+    """Build Harnesses over ONE seeded repo, each running the real 1b and 1c0a.
+
+    *real_steps* names further ``STUBBED_STEPS`` steps each Harness keeps real;
+    one call may name its own instead. A later Harness sees the journal and
+    runs.db an earlier one left.
+    """
+    factory_kept_real = _kept_real(real_steps)
     repo = seed_repo(tmp_path / 'repo')
 
-    def make() -> Harness:
+    def make(*, real_steps: frozenset[str] | None = None) -> Harness:
+        kept_real = factory_kept_real if real_steps is None else _kept_real(real_steps)
         with patch('orchestrator.harness.McpLifecycle') as mock_mcp_cls, \
              patch('orchestrator.harness.Scheduler'), \
              patch('orchestrator.harness.BriefingAssembler'):
@@ -90,7 +111,6 @@ def merge_lane_harness_factory(
         for step, attr in STUBBED_STEPS:
             if step not in kept_real:
                 setattr(h, attr, MagicMock() if attr in SYNC_STEPS else AsyncMock())
-        h._tag_task_modules = AsyncMock()
         h._tag_prd_metadata = AsyncMock()
 
         h.scheduler = MagicMock()
@@ -118,14 +138,18 @@ async def start_real_merge_worker(h: Harness, scheduler: Scheduler) -> Harness:
 
 async def journal_merge_request(
     h: Harness, task_id: str, *, task_files: list[str] | None = None,
+    held_lock_keys: tuple[str, ...] | None = None,
 ) -> str:
     """Journal a real merge of task *task_id*'s new branch, as the live enqueue does; its id.
 
-    *task_files* are the files the journalled request records for the task.
+    *task_files* are the files the journalled request records for the task;
+    *held_lock_keys* the lock keys it records as taken for the task at intake.
     """
     request = await branch_merge_request(h.git_ops, h.config, task_id, filename=f'{task_id}.txt')
     if task_files is not None:
         request = dataclasses.replace(request, task_files=task_files)
+    if held_lock_keys is not None:
+        request = dataclasses.replace(request, held_lock_keys=held_lock_keys)
     h._merge_store.record(request)
     return request.request_id
 
@@ -139,13 +163,88 @@ MERGE_WORKER_SHUTDOWN_OUTCOME = SimpleNamespace(
 )
 
 
-def recovered_request(task_id: str, *, task_files: list[str] | None = None) -> SimpleNamespace:
-    """A merge request of task *task_id* as step 1c0a recovers it, its outcome unset."""
+#: A content conflict and a merge-screen block, spelled out for the same reason.
+#: ``EscalationCategory`` values equal the lane's ``MergeBlockCategory`` members.
+CONTENT_CONFLICT_OUTCOME = SimpleNamespace(
+    status='conflict', reason='rebase conflict with main',
+    block_category=EscalationCategory.MERGE_ERROR,
+    failure_category=None, failure_cause_hint=None, merge_sha=None,
+)
+MERGE_SCREEN_OUTCOME = SimpleNamespace(
+    status='blocked', reason='merge screen refused the branch',
+    block_category=EscalationCategory.MERGE_SCREEN,
+    failure_category=None, failure_cause_hint=None, merge_sha=None,
+)
+
+
+def recovered_request(
+    task_id: str, *, task_files: list[str] | None = None,
+    route: str = 'restart-recovery', held_lock_keys: tuple[str, ...] = (),
+) -> SimpleNamespace:
+    """A merge request of task *task_id* as step 1c0a recovers it, its outcome unset.
+
+    *route* is the door it entered by and *held_lock_keys* the lock keys it
+    recorded as taken for the task at intake.
+    """
     return SimpleNamespace(
         task_id=task_id, request_id=f'mr-recovered-{task_id}',
         branch=SimpleNamespace(bare_id=task_id), task_files=task_files,
+        route=route, held_lock_keys=held_lock_keys,
         result=asyncio.get_running_loop().create_future(),
     )
+
+
+def lock_keys(h: Harness, files: list[str], task_id: str) -> tuple[str, ...]:
+    """The sorted lock keys *h*'s config derives for task *task_id* declaring *files*."""
+    return tuple(sorted(derive_modules(files, h.config.lock_depth, task_id=task_id)))
+
+
+def event_data(store: EventStore, name: str, task_id: str) -> list[dict]:
+    """The ``data`` of every *name* event *store* holds for task *task_id*, in order."""
+    return [e['data'] for e in store.fetch_events_by_type(name) if e['task_id'] == task_id]
+
+
+def held_by_task(scheduler: Scheduler) -> Mapping[str, tuple[str, ...]]:
+    """``held_by_task`` of *scheduler*'s live state snapshot."""
+    return scheduler.get_state_snapshot().held_by_task
+
+
+def held_by_task_on_disk(h: Harness) -> Mapping[str, tuple[str, ...]]:
+    """``held_by_task`` of the snapshot file ``get_scheduler_state`` reads."""
+    path = scheduler_state_json(h.config.project_root)
+    return SchedulerStateSnapshot.from_json(json.loads(path.read_text())).held_by_task
+
+
+def escalation_queue(h: Harness) -> EscalationQueue:
+    """*h*'s escalation queue, which its escalation server's start built."""
+    assert h._escalation_queue is not None
+    return h._escalation_queue
+
+
+class QueuedRequest(Protocol):
+    """What a test settles of a queued ``MergeRequest``: its outcome future.
+
+    A Protocol, because naming ``MergeRequest`` would make this file lane-importing.
+    """
+
+    @property
+    def result(self) -> asyncio.Future[Any]: ...
+
+
+def take_queued_request(h: Harness) -> QueuedRequest:
+    """Take the next request off *h*'s merge queue, whose loop is not running; the request."""
+    return h._merge_queue.get_nowait()
+
+
+async def dispatch_all(scheduler: Scheduler) -> list[str]:
+    """Dispatch from *scheduler* until it offers nothing (at most three); the task ids."""
+    dispatched: list[str] = []
+    for _ in range(3):
+        assignment = await scheduler.acquire_next()
+        if assignment is None:
+            break
+        dispatched.append(assignment.task_id)
+    return dispatched
 
 
 async def recover_requests(h: Harness, *requests: SimpleNamespace) -> dict:
@@ -158,7 +257,96 @@ async def recover_requests(h: Harness, *requests: SimpleNamespace) -> dict:
         return await h._recover_pending_merges()
 
 
+async def run_startup_steps(h: Harness, *steps: str) -> None:
+    """Await *h*'s startup-table steps named *steps* (``STUBBED_STEPS`` names), in that order."""
+    attrs = dict(STUBBED_STEPS)
+    unknown = [step for step in steps if step not in attrs]
+    if unknown:
+        raise ValueError(f'not startup-table steps: {unknown}')
+    for step in steps:
+        result = getattr(h, attrs[step])()
+        if attrs[step] not in SYNC_STEPS:
+            await result
+
+
 async def drain_background_tasks(h: Harness) -> None:
     """Await the background work *h* has scheduled, such as a recovered outcome's settle."""
     await asyncio.sleep(0)
     await asyncio.gather(*h._background_tasks)
+
+
+async def drain_until_settled(h: Harness, *, rounds: int = 10) -> None:
+    """Await *h*'s background work until a round schedules nothing new.
+
+    A settle may schedule more work, such as a snapshot flush, so one drain is
+    not always enough. Fails the test when work is still pending after *rounds*.
+    """
+    for _ in range(rounds):
+        await drain_background_tasks(h)
+        await asyncio.sleep(0)
+        if all(task.done() for task in h._background_tasks):
+            return
+    pending = [task for task in h._background_tasks if not task.done()]
+    raise AssertionError(f'background work still pending after {rounds} drains: {pending}')
+
+
+@dataclasses.dataclass(frozen=True)
+class RejoinScene:
+    """One start of the merge-lane harness over a real Scheduler whose task store applies its writes.
+
+    The task store, event store and override store outlive a :meth:`restarted` scene,
+    as the fused-memory server and runs.db outlive an orchestrator restart. Each
+    start's Harness has its own run id, ``run-rejoin-<start>``, so a restart
+    carries a new claimant-lease identity.
+    """
+
+    make: HarnessMaker
+    harness: Harness
+    scheduler: Scheduler
+    session: AppliedWritesTaskStoreSession
+    store: EventStore
+    overrides: OverrideStore
+    start: int
+
+    async def restarted(self, *, real_steps: frozenset[str] = frozenset()) -> RejoinScene:
+        """The next start: a fresh Harness and Scheduler over the same stores, the journal kept.
+
+        *real_steps* names the ``STUBBED_STEPS`` steps the new Harness keeps real.
+        """
+        return await _start(
+            self.make, self.session, self.store, self.overrides,
+            start=self.start + 1, real_steps=real_steps,
+        )
+
+
+async def rejoin_scene(
+    tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (),
+    real_steps: frozenset[str] = frozenset(),
+) -> RejoinScene:
+    """A harness with a real merge worker over a task store holding *rows*; *pinned* are pinned.
+
+    *real_steps* names the ``STUBBED_STEPS`` steps the Harness keeps real.
+    """
+    make = merge_lane_harness_factory(tmp_path)
+    overrides = OverrideStore(tmp_path / 'overrides.db')
+    session = AppliedWritesTaskStoreSession(rows)
+    store = EventStore(tmp_path / 'runs.db', 'run-rejoin')
+    scene = await _start(make, session, store, overrides, start=1, real_steps=real_steps)
+    for task_id in pinned:
+        overrides.set_override(str(scene.harness.config.project_root), task_id, pinned=True)
+    return scene
+
+
+async def _start(
+    make: HarnessMaker, session: AppliedWritesTaskStoreSession,
+    store: EventStore, overrides: OverrideStore, *, start: int, real_steps: frozenset[str],
+) -> RejoinScene:
+    h = make(real_steps=real_steps)
+    h._run_id = f'run-rejoin-{start}'
+    h.config.psi_admission = PsiAdmissionConfig(enabled=False)
+    h.event_store = store
+    scheduler = Scheduler(
+        h.config, event_store=store, override_store=overrides, mcp_session=session,
+    )
+    await start_real_merge_worker(h, scheduler)
+    return RejoinScene(make, h, scheduler, session, store, overrides, start)

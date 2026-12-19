@@ -20,9 +20,9 @@ import _checkout
 import pytest
 import source_measures
 from git_listing import git
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).parents[2]
 
@@ -274,6 +274,27 @@ class TestImportStatements:
         deferred = [s for s in source_measures.import_statements_in_tree(tree) if s.deferred]
         assert [s.line for s in deferred] == [4, 6]
         assert source_measures.function_local_imports_in_tree(tree) == len(deferred)
+
+
+class TestAbsoluteImportFrom:
+    @pytest.mark.parametrize(
+        ('statement', 'importer', 'is_package', 'expected'),
+        [
+            ('from a.b import c', 'pkg.mod', False, 'a.b'),
+            ('from a.b import c', 'pkg', True, 'a.b'),
+            ('from . import x', 'pkg.mod', False, 'pkg'),
+            ('from .b import x', 'pkg.mod', False, 'pkg.b'),
+            ('from .b import x', 'pkg', True, 'pkg.b'),
+            ('from ..b import x', 'pkg.sub.mod', False, 'pkg.b'),
+            ('from ... import x', 'pkg.mod', False, None),
+        ],
+    )
+    def test_resolves_the_module_a_from_import_names(
+        self, statement: str, importer: str, is_package: bool, expected: str | None
+    ) -> None:
+        node = ast.parse(statement).body[0]
+        assert isinstance(node, ast.ImportFrom)
+        assert source_measures.absolute_import_from(node, importer, is_package=is_package) == expected
 
 
 class TestReexportNames:

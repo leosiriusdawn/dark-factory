@@ -21,15 +21,13 @@ from unittest.mock import patch
 import pytest
 from _usage_gate_test_helpers import make_gate
 
-from shared.invocation_outcome import AuthFailed
+from shared.account_state import AccountPhase
+from shared.testing import drive_to
+
+pytestmark = pytest.mark.medium
 
 _REPROBE_INTERVAL_SECS = 1
 _RECOVERY_DEADLINE_SECS = 5.0
-
-
-async def _auth_fail_the_first_account(gate) -> None:
-    async with gate.invoke_slot() as slot:
-        slot.report(AuthFailed(status=401))
 
 
 async def _recovered_within(gate, deadline_secs: float) -> bool:
@@ -50,7 +48,8 @@ def _no_dotenv_reload():
 async def test_by_default_an_auth_failed_account_is_reprobed_back_in():
     gate = make_gate(['a', 'b'], auth_reprobe_secs=_REPROBE_INTERVAL_SECS)
     try:
-        await _auth_fail_the_first_account(gate)
+        # Driven from inside the running loop, so the gate starts its re-probe task.
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
         assert gate.auth_failed_account_names == ('a',)
 
         assert await _recovered_within(gate, _RECOVERY_DEADLINE_SECS)
@@ -63,7 +62,7 @@ async def test_opted_out_an_auth_failed_account_stays_out():
         ['a', 'b'], auth_reprobe_secs=_REPROBE_INTERVAL_SECS, auth_reprobe_enabled=False,
     )
     try:
-        await _auth_fail_the_first_account(gate)
+        drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
 
         await asyncio.sleep(_REPROBE_INTERVAL_SECS * 2)
 

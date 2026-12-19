@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +24,10 @@ import yaml
 from cli_subprocess_timeout import cli_timeout_from_env
 from fake_verify_host_ssh import write_fake_ssh
 from orchestrator.verify_host_roster_file import load_roster
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from stand_in_daemon import stand_in_daemon
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 INSTALLER = DEPLOY / "install_laptop_task_verify_lanes.sh"
@@ -172,8 +174,11 @@ hosts:
 
 
 @pytest.fixture
-def scene(tmp_path: Path) -> Scene:
-    return Scene(tmp_path)
+def scene(tmp_path: Path) -> Iterator[Scene]:
+    scene = Scene(tmp_path)
+    with stand_in_daemon(scene.env) as pid:
+        scene.env["VERIFY_HOST_DAEMON_PID"] = str(pid)
+        yield scene
 
 
 def expected_keys(scene: Scene) -> dict[str, Any]:

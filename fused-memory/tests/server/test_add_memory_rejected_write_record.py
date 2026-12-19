@@ -10,11 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from _task_facts_rows import task_facts_rows
 
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
@@ -51,24 +50,12 @@ _PAD = (
     'reviewer asked for it quoted verbatim, so every figure and name here is '
     'exactly as written there.'
 )
-_SNAPSHOT_CONTENT = (
-    'As of 2026-05-28, project reify has 2 pending / 2 in-progress / '
-    '0 blocked / 1 deferred / 1505 done / 148 cancelled tasks;' + _PAD
-)
 _MIXED_FRAMING_CONTENT = (
     'BillingService.run_billing previously used BillingConfig with static '
     'defaults; it now overlays governed own_use_rate_pence_per_kwh onto the '
     'BillingConfig.' + _PAD
 )
-_CONFLICTING_STATUS_CONTENT = (
-    '...still-pending Task 4802 stale. Task 4802 had already landed as '
-    'merge commit eb7f5d6437.' + _PAD
-)
 _FLAG_MARKER_CONTENT = 'Stage 1 dedup completion note for task 2408.' + _PAD
-_LIVE_STATUS_CONTENT = 'task 5207 status=in-progress, actively driven by run abc123.' + _PAD
-_COMPLETION_CONTENT = 'task 5252 has landed and now enforces the manifest gate.' + _PAD
-_LIVE_STATUSES = {'5252': 'in-progress'}
-_KNOWN_PROJECTS = {_PROJECT_ID: '/root'}
 
 
 @pytest_asyncio.fixture
@@ -196,19 +183,9 @@ class _ReconWrite:
 
 _RECON_GATE_CASES = [
     pytest.param(
-        'recon_count_snapshot',
-        _ReconWrite('temporal_facts', 'recon-stage-task_knowledge_sync', _SNAPSHOT_CONTENT, {'k': 'v'}),
-        id='recon_count_snapshot',
-    ),
-    pytest.param(
         'recon_mixed_temporal_framing',
         _ReconWrite('temporal_facts', 'recon-stage-memory_consolidator', _MIXED_FRAMING_CONTENT, {'k': 'v'}),
         id='recon_mixed_temporal_framing',
-    ),
-    pytest.param(
-        'recon_conflicting_task_status',
-        _ReconWrite('temporal_facts', 'recon-stage-task_knowledge_sync', _CONFLICTING_STATUS_CONTENT, {'k': 'v'}),
-        id='recon_conflicting_task_status',
     ),
     pytest.param(
         'flag_marker',
@@ -218,31 +195,11 @@ _RECON_GATE_CASES = [
         ),
         id='flag_marker',
     ),
-    pytest.param(
-        'recon_live_task_status',
-        _ReconWrite('decisions_and_rationale', 'recon-stage-task_knowledge_sync', _LIVE_STATUS_CONTENT, {'k': 'v'}),
-        id='recon_live_task_status',
-    ),
-    pytest.param(
-        'recon_premature_completion',
-        _ReconWrite(
-            'observations_and_summaries', 'recon-stage-task_knowledge_sync', _COMPLETION_CONTENT, {'k': 'v'},
-        ),
-        id='recon_premature_completion',
-    ),
 ]
 
 
 def _recon_server(mock_service: AsyncMock, journal: WriteJournal | None):
-    task_interceptor = MagicMock()
-    task_interceptor.get_statuses = AsyncMock(return_value=_LIVE_STATUSES)
-    task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows(_LIVE_STATUSES))
-    return create_mcp_server(
-        mock_service,
-        task_interceptor=task_interceptor,
-        known_projects=_KNOWN_PROJECTS,
-        write_journal=journal,
-    )
+    return create_mcp_server(mock_service, write_journal=journal)
 
 
 async def _add_recon_memory(server, write: _ReconWrite) -> dict:
@@ -281,10 +238,10 @@ async def test_a_recon_or_flag_gate_block_is_recorded_whole(journal, gate, write
 
 
 @pytest.mark.asyncio
-async def test_a_count_snapshot_from_a_non_recon_agent_lands_and_records_nothing(journal):
+async def test_mixed_framing_from_a_non_recon_agent_lands_and_records_nothing(journal):
     mock_service = AsyncMock()
     configure_pass_through_add_memory(mock_service)
-    write = _ReconWrite('temporal_facts', _AGENT_ID, _SNAPSHOT_CONTENT, {'k': 'v'})
+    write = _ReconWrite('temporal_facts', _AGENT_ID, _MIXED_FRAMING_CONTENT, {'k': 'v'})
 
     result = await _add_recon_memory(_recon_server(mock_service, journal), write)
 

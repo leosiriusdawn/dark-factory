@@ -131,10 +131,19 @@ async def _rev_parse(
     return lines
 
 
+_HINT = (
+    'Nothing was read or flipped. Pass manifest_root as the absolute top-level path of a linked '
+    "worktree of project_root's repository that holds the batch's PRD family, or omit "
+    "manifest_root to search project_root's own checkout. probe_failed means git did not "
+    'answer: retry.'
+)
+
+
 def _refusal(code: ManifestRootRefusal, manifest_root: str, message: str) -> dict[str, Any]:
     return {
         'error': f'commit_planning: manifest_root {manifest_root!r} refused ({code}): {message}',
         'error_type': 'ManifestRootRefused',
         'reason_code': code.value,
         'manifest_root': manifest_root,
+        'hint': _HINT,
     }

@@ -14,9 +14,9 @@ unit suites (test_usage_gate_scope*.py) drive individual methods directly
 drives the FULL loop through ``invoke_with_cap_retry``'s ``invoke_fn`` seam
 with a scripted fake, so the scope is DERIVED FROM THE INVOKED MODEL
 (``cli_invoke.py``'s ``scope = scope_for(model, gate._config)``) and a real
-cap-hit stderr flows ``invoke_fn`` -> ``slot.detect_cap_hit`` ->
-``gate.detect_cap_hit(scope=)`` -> ``_handle_cap_detected(scope=)`` ->
-``scope_caps`` write -> retry -> ``before_invoke(scope=)`` failover.
+cap-hit stderr flows ``invoke_fn`` -> ``slot.observe`` (classified once as a
+``CapHit``) -> ``_handle_cap_detected(scope=slot.scope)`` -> ``scope_caps``
+write -> retry -> ``before_invoke(scope=)`` failover.
 
 This requires a REAL ``UsageGate`` (``make_gate``) with a default
 ``UsageCapConfig``, not a ``MagicMock`` gate (a mock has no ``_config`` and
@@ -43,7 +43,7 @@ imports both ``shared`` and ``orchestrator``):
 Isolated file (mirrors the ``test_usage_gate_scope_attribution.py`` /
 ``test_usage_gate_scope_selection.py`` convention) with local minimal
 helpers so it stays independent of the big suites. Every cap-driving test
-patches ``shared.cli_invoke.asyncio.sleep`` (cooldown neutralize); every
+passes ``clock=`` a ``FakeClock``-backed ``RetryClock`` (cooldown neutralize); every
 scope-wait/parking assertion is bounded (``asyncio.wait_for`` + cancel in a
 ``finally``) so a regression surfaces as a deterministic failure/timeout,
 never an infinite hang in CI.
@@ -60,8 +60,9 @@ import asyncio
 import contextlib
 import json
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
+import pytest
 from _usage_gate_test_helpers import (
     SCOPE,
     cap_result,
@@ -72,15 +73,17 @@ from _usage_gate_test_helpers import (
     set_scope_cap,
 )
 
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry
-from shared.usage_gate import AccountPhase
+from shared.account_state import AccountPhase
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
+from shared.testing_retry_clock import fake_retry_clock
+
+pytestmark = pytest.mark.medium
 
 # NOTE: this scaffold (prerequisite P1) imports only what the harness below
 # uses today; each Bn step below adds the specific additional imports its
 # own test needs, keeping every commit ruff-clean rather than
 # pre-importing the whole suite's eventual closure.
-
-_SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
 
 
 # ===========================================================================
@@ -98,26 +101,28 @@ class TestB1FableCapLeavesGeneralOpen:
         gate = make_gate(['a', 'b'])
         a, b = gate._accounts
 
-        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
-            got = await invoke_with_cap_retry(
-                gate, 'lbl', model='claude-fable-5', backend='claude',
-                invoke_fn=scripted_invoke(
-                    cap_result("You've hit your usage limit. resets in 1h"),
-                    ok_result(),
-                ),
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        got = await invoke_with_cap_retry(
+            gate, 'lbl', model='claude-fable-5', backend='claude',
+            invoke_fn=scripted_invoke(
+                cap_result("You've hit your usage limit. resets in 1h"),
+                ok_result(),
+            ),
+            prompt='hi',
+            clock=clock,
+        )
 
         assert got.account_name == 'b'  # failed over
         assert a.phase == AccountPhase.AVAILABLE  # NOT capped by the fable hit
         assert a.scope_caps[SCOPE].capped is True
 
-        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
-            general = await invoke_with_cap_retry(
-                gate, 'lbl', model='sonnet', backend='claude',
-                invoke_fn=scripted_invoke(ok_result()),
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        general = await invoke_with_cap_retry(
+            gate, 'lbl', model='sonnet', backend='claude',
+            invoke_fn=scripted_invoke(ok_result()),
+            prompt='hi',
+            clock=clock,
+        )
 
         # The fable cap did not remove A's general capacity.
         assert general.account_name == 'a'
@@ -142,10 +147,8 @@ class TestB2ScopedFailoverCarriesScope:
     async def test_b2_scoped_failover_event_carries_scope(self):
         gate = make_gate(['a', 'b'], cost_store=make_mock_cost_store())
 
-        with (
-            patch.object(gate, '_fire_cost_event') as mock_fire,
-            patch(_SLEEP_PATCH, new_callable=AsyncMock),
-        ):
+        fake, clock = fake_retry_clock()
+        with patch.object(gate, '_fire_cost_event') as mock_fire:
             got = await invoke_with_cap_retry(
                 gate, 'lbl', model='claude-fable-5', backend='claude',
                 invoke_fn=scripted_invoke(
@@ -153,6 +156,7 @@ class TestB2ScopedFailoverCarriesScope:
                     ok_result(),
                 ),
                 prompt='hi',
+                clock=clock,
             )
 
         assert got.account_name == 'b'
@@ -233,15 +237,16 @@ class TestB4GeneralCapDominatesEveryScope:
         gate = make_gate(['a', 'b'])
         a, b = gate._accounts
 
-        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
-            got = await invoke_with_cap_retry(
-                gate, 'lbl', model='sonnet', backend='claude',
-                invoke_fn=scripted_invoke(
-                    cap_result("You've used your usage limit. resets in 30m"),
-                    ok_result(),
-                ),
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        got = await invoke_with_cap_retry(
+            gate, 'lbl', model='sonnet', backend='claude',
+            invoke_fn=scripted_invoke(
+                cap_result("You've used your usage limit. resets in 30m"),
+                ok_result(),
+            ),
+            prompt='hi',
+            clock=clock,
+        )
 
         assert got.account_name == 'b'
         # Account-level cap via the scope=None path (not a scope overlay).
@@ -280,15 +285,16 @@ class TestB5TimerUncapReactiveRecap:
             a, resets_at=now - timedelta(seconds=5), capped_at=now - timedelta(hours=1),
         )
 
-        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
-            got = await invoke_with_cap_retry(
-                gate, 'lbl', model='claude-fable-5', backend='claude',
-                invoke_fn=scripted_invoke(
-                    cap_result("You've hit your usage limit. resets in 6h"),
-                    ok_result(),
-                ),
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        got = await invoke_with_cap_retry(
+            gate, 'lbl', model='claude-fable-5', backend='claude',
+            invoke_fn=scripted_invoke(
+                cap_result("You've hit your usage limit. resets in 6h"),
+                ok_result(),
+            ),
+            prompt='hi',
+            clock=clock,
+        )
 
         assert got.account_name == 'b'
         sc = a.scope_caps[SCOPE]
@@ -297,7 +303,7 @@ class TestB5TimerUncapReactiveRecap:
         assert sc.resets_at is not None
         assert sc.resets_at > datetime.now(UTC)
         # Exactly one cap cooldown -> retry: counters advanced, no tight spin.
-        assert mock_sleep.await_count == 1
+        assert len(fake.sleeps) == 1
 
 
 # ===========================================================================
@@ -327,15 +333,16 @@ class TestB6KillSwitchByteEquivalence:
         gate = make_gate(['a', 'b'], scoped_cap_models=[])
         a, b = gate._accounts
 
-        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
-            got = await invoke_with_cap_retry(
-                gate, 'lbl', model='claude-fable-5', backend='claude',
-                invoke_fn=scripted_invoke(
-                    cap_result("You've hit your usage limit. resets in 1h"),
-                    ok_result(),
-                ),
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        got = await invoke_with_cap_retry(
+            gate, 'lbl', model='claude-fable-5', backend='claude',
+            invoke_fn=scripted_invoke(
+                cap_result("You've hit your usage limit. resets in 1h"),
+                ok_result(),
+            ),
+            prompt='hi',
+            clock=clock,
+        )
 
         # scope_for('claude-fable-5', cfg-with-empty-scoped_cap_models) is
         # None -- the CapHit takes the account-level path.
@@ -353,34 +360,36 @@ class TestB8NonClaudeBackendBypass:
     """B8: a non-claude backend bypasses scope derivation/state entirely,
     even when the invoked model string is a configured scoped-cap model --
     no scope_caps entry is ever written anywhere (decision 7). A codex cap is
-    the ChatGPT window, not a Claude account's, so the loop waits it out on
-    the same account and never caps it. The T1 reconnect contract shapes
-    (backend/prompt/oauth_token forwarded to invoke_fn) are preserved."""
+    the ChatGPT window, not a Claude account's, so the loop waits it out
+    holding no pool account and never caps one. The T1 reconnect contract
+    shapes (backend/prompt/oauth_token forwarded to invoke_fn) are preserved;
+    the token forwarded is None."""
 
-    async def test_b8_codex_cap_waits_on_the_same_account_without_scope(self):
+    async def test_b8_codex_cap_waits_without_a_pool_account_or_scope(self):
         gate = make_gate(['a', 'b'])
         invoke_fn = scripted_invoke(
             AgentResult(success=False, output='Error: usage limit reached'), ok_result(),
         )
 
-        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
-            got = await invoke_with_cap_retry(
-                gate, 'lbl', model='claude-fable-5', backend='codex',
-                invoke_fn=invoke_fn,
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        got = await invoke_with_cap_retry(
+            gate, 'lbl', model='claude-fable-5', backend='codex',
+            invoke_fn=invoke_fn,
+            prompt='hi',
+            clock=clock,
+        )
 
         # No scope state written anywhere -- backend != 'claude' derives
         # scope None even though the model IS a scoped-cap model.
         assert gate.scope_status() == {}
-        # The codex cap was waited out and retried on A, which stays uncapped.
-        assert mock_sleep.await_count == 1
+        # The codex cap was waited out and retried; no pool account is capped or charged.
+        assert len(fake.sleeps) == 1
         assert gate.capped_account_names == ()
         assert gate.active_account_name == 'a'
-        assert got.account_name == 'a'
+        assert got.account_name not in gate.account_names
 
         # T1 reconnect contract shapes preserved (mirrors TestInvokeFnParameter).
         first_call = invoke_fn.calls[0]
         assert first_call['backend'] == 'codex'
         assert first_call['prompt'] == 'hi'
-        assert first_call['oauth_token'] == 'fake-token-a'
+        assert first_call['oauth_token'] is None

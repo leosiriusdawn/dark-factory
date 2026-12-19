@@ -47,9 +47,8 @@ import pytest
 import verify_command_invariants as vci
 from host_pytest_temp_root import listing, seed_dead_session_dirs
 from pytest_config_discovery import discovered_pytest_configs
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -229,6 +228,7 @@ def _run_probe(probe: pathlib.Path) -> subprocess.CompletedProcess[str]:
         )
 
 
+@pytest.mark.large
 @pytest.mark.timeout(300)
 def test_root_bound_run_resolves_a_per_test_timeout(root_bound_probe: pathlib.Path) -> None:
     """RUN pytest from the repo root and ask the session what cap it resolved.
@@ -294,6 +294,7 @@ def test_records_the_inherited_temproot(tmp_path):
     )
 '''
 
+@pytest.mark.large
 @pytest.mark.timeout(300)
 def test_the_root_bound_probe_leaves_the_hosts_default_temp_root_untouched(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,

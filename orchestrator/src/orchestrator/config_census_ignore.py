@@ -241,10 +241,8 @@ def audit_census_ignore_specs(
 ) -> list[CensusIgnoreFinding]:
     """Grade every spec against the taxonomy; pure and sync.
 
-    *status_probe* is the injected task-liveness view (``None`` = "cannot
-    know"), mirroring the shape of
-    ``fused_memory.reconciliation.recon_prose_grammar.nonterminal_completion_claim_task_ids``.
-    All task-store access flows through it, so every kind is unit-testable with
+    *status_probe* is the injected task-liveness view: a mapping from task id
+    to its cite status, or ``None`` for "cannot know". All task-store access flows through it, so every kind is unit-testable with
     a dict-backed fake and no sqlite at all.
 
     Kinds are INDEPENDENT defects, not a single classification: one entry can

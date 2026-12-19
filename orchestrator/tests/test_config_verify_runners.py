@@ -1,6 +1,7 @@
 """Where OrchestratorConfig.verify_runners comes from, and which names it may carry."""
 
 import json
+import math
 import re
 import textwrap
 from collections.abc import Mapping, Sequence
@@ -16,6 +17,7 @@ from orchestrator.config import (
     VerifyRunnersDeclaredTwiceError,
     load_config,
 )
+from orchestrator.verify_cancel import HEARTBEAT_INTERVAL_SECS, WATCHDOG_HEARTBEAT_TIMEOUT_SECS
 from orchestrator.verify_host_roster_file import ROSTER_FILE_ENV, RosterFileError
 
 PROJECT = 'p'
@@ -83,13 +85,16 @@ INLINE_LAPTOP = [
 ]
 
 
-def _runner(name: str, *, enabled: bool = True) -> VerifyRunnerConfig:
+def _runner(
+    name: str, *, enabled: bool = True, watchdog_heartbeat_timeout_secs: float | None = None,
+) -> VerifyRunnerConfig:
     return VerifyRunnerConfig(
         name=name,
         ssh_host=f'{name}-ssh',
         git_remote=f'{name}-remote',
         df_checkout_path='/df',
         enabled=enabled,
+        watchdog_heartbeat_timeout_secs=watchdog_heartbeat_timeout_secs,
     )
 
 
@@ -112,8 +117,71 @@ class TestRunnerNames:
         assert config.verify_runners == original
 
 
+TWO_BEATS = 2 * HEARTBEAT_INTERVAL_SECS
+
+
+class TestWatchdogHeartbeatTimeout:
+    def test_an_unset_leaf_reads_none(self):
+        assert _runner('box').watchdog_heartbeat_timeout_secs is None
+
+    @pytest.mark.parametrize(
+        'value',
+        [TWO_BEATS, WATCHDOG_HEARTBEAT_TIMEOUT_SECS, 600],
+        ids=['two-beats', 'derived', 'held'],
+    )
+    def test_a_window_of_at_least_two_beats_is_accepted_as_a_float(self, value):
+        leaf = _runner('box', watchdog_heartbeat_timeout_secs=value).watchdog_heartbeat_timeout_secs
+
+        assert leaf == float(value)
+        assert isinstance(leaf, float)
+
+    @pytest.mark.parametrize(
+        'value',
+        [
+            0.0,
+            -1.0,
+            HEARTBEAT_INTERVAL_SECS,
+            math.nextafter(TWO_BEATS, 0),
+            float('nan'),
+            float('inf'),
+        ],
+        ids=['zero', 'negative', 'one-beat', 'just-under-two-beats', 'nan', 'inf'],
+    )
+    def test_a_window_that_would_starve_between_beats_is_refused_naming_the_runner(self, value):
+        with pytest.raises(ValidationError) as caught:
+            _runner('box-w', watchdog_heartbeat_timeout_secs=value)
+
+        message = str(caught.value)
+        assert 'box-w' in message
+        assert repr(value) in message
+
+
+class TestProjectCheckoutPath:
+    @pytest.mark.parametrize('bad', ['rel/p', '/', '//'])
+    def test_a_relative_or_root_project_checkout_path_is_refused_naming_the_runner(
+        self, bad,
+    ):
+        with pytest.raises(ValidationError) as caught:
+            VerifyRunnerConfig(
+                name='box-p', ssh_host='s', git_remote='r', df_checkout_path='/df',
+                project_checkout_path=bad,
+            )
+
+        message = str(caught.value)
+        assert 'box-p' in message
+        assert 'project_checkout_path' in message
+        assert repr(bad) in message
+
+
+@pytest.fixture(autouse=True)
+def _project_root_named_after_the_roster_project(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / PROJECT
+    project_root.mkdir()
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(project_root))
+
+
 def _write_yaml(tmp_path: Path, name: str, runners: Sequence[Mapping[str, object]] | None = None) -> Path:
-    document: dict[str, object] = {'fused_memory': {'project_id': PROJECT}}
+    document: dict[str, object] = {}
     if runners is not None:
         document['verify_runners'] = runners
     path = tmp_path / name
@@ -191,6 +259,36 @@ class TestRosterFileIsRead:
             VerifyRunnerConfig.model_validate(runner) for runner in INLINE_EQUIVALENT_OF_ROSTER
         ]
 
+    def test_a_roster_hosts_watchdog_window_reaches_its_runner(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')
+        _write_roster(tmp_path, monkeypatch, _roster_with_one_host('box-w', watchdog_heartbeat_timeout_secs=600))
+
+        (runner,) = load_config(_write_yaml(tmp_path, 'roster-only.yaml')).verify_runners
+
+        assert runner.watchdog_heartbeat_timeout_secs == 600.0
+
+    def test_a_roster_projects_host_project_root_is_its_runners_checkout(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')
+        _write_roster(tmp_path, monkeypatch, _roster_with_one_host(
+            'box-c', project_keys={'host_config': {'project_root': '/srv/x/p'}},
+        ))
+
+        (runner,) = load_config(_write_yaml(tmp_path, 'roster-only.yaml')).verify_runners
+
+        assert runner.project_checkout_path == '/srv/x/p'
+
+    def test_a_relative_host_project_root_fails_the_load_naming_file_and_runner(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')
+        roster_path = _write_roster(tmp_path, monkeypatch, _roster_with_one_host(
+            'box-rel-p', project_keys={'host_config': {'project_root': 'src/p'}},
+        ))
+
+        with pytest.raises(RosterFileError) as caught:
+            load_config(_write_yaml(tmp_path, 'roster-only.yaml'))
+
+        assert str(roster_path) in str(caught.value)
+        assert 'box-rel-p' in str(caught.value)
+
     @pytest.mark.parametrize(
         'roster_text',
         [
@@ -218,14 +316,22 @@ class TestRosterFileIsRead:
             load_config(_write_yaml(tmp_path, 'bare.yaml'))
 
 
-def _roster_with_one_host(name: str, *, df_checkout_path: str = '/srv/x/dark-factory', enabled: bool = True) -> str:
+def _roster_with_one_host(
+    name: str,
+    *,
+    df_checkout_path: str = '/srv/x/dark-factory',
+    enabled: bool = True,
+    project_keys: dict[str, object] | None = None,
+    **host_keys: object,
+) -> str:
     return yaml.safe_dump({
         'hosts': {
             name: {
                 'ssh_host': f'{name}-ssh',
                 'df_checkout_path': df_checkout_path,
                 'enabled': enabled,
-                'projects': {PROJECT: {'git_remote': f'{name}-p'}},
+                **host_keys,
+                'projects': {PROJECT: {'git_remote': f'{name}-p', **(project_keys or {})}},
             },
         },
     })
@@ -257,6 +363,10 @@ class TestOneHome:
         [
             pytest.param(_roster_with_one_host('box-rel', df_checkout_path='srv/df'), id='relative-checkout-path'),
             pytest.param(_roster_with_one_host('local'), id='local-slot-name'),
+            pytest.param(
+                _roster_with_one_host('box-starved', watchdog_heartbeat_timeout_secs=5),
+                id='below-floor-watchdog-window',
+            ),
         ],
     )
     def test_a_roster_runner_that_breaks_the_runner_rules_names_the_roster_file(

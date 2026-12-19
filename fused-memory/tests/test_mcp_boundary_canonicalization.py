@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.server.tools import create_mcp_server
 
 _KNOWN_PROJECTS = {'dark_factory': '/home/leo/src/dark-factory'}
@@ -44,6 +45,9 @@ class TestGatedWriteCanonicalization:
         the underscore-canonical form.
         """
         mock_service = AsyncMock()
+        mock_service.add_memory = AsyncMock(
+            return_value=AddMemoryResponse(memory_ids=['mem-1']),
+        )
         server = create_mcp_server(mock_service, known_projects=_KNOWN_PROJECTS)
 
         result = await server._tool_manager.call_tool(
@@ -244,7 +248,7 @@ def _resolve_mock_attr(mock_service, dotted_path: str):
 
 # (tool_name, extra kwargs supplying the tool's mandatory no-default args other
 # than project_id, dotted mock_service attr path the tool ultimately calls).
-# Covers all 20 in-scope memory tools: the 5 gated writes, 8 reads (including
+# Covers all 22 in-scope memory tools: the 5 gated writes, 10 reads (including
 # get_queue_stats), and 7 ungated mutators.
 _ALL_MEMORY_TOOL_SWEEP_CASES = [
     # Gated writes
@@ -260,7 +264,9 @@ _ALL_MEMORY_TOOL_SWEEP_CASES = [
     ('get_memory_by_id', {'memory_id': 'm1'}, 'get_memory_by_id'),
     ('get_entity', {'name': 'e'}, 'get_entity'),
     ('get_entity_by_uuid', {'entity_uuid': 'u1'}, 'get_entity_by_uuid'),
+    ('get_edge_by_uuid', {'edge_uuid': 'e1'}, 'get_edge'),
     ('get_episodes', {}, 'get_episodes'),
+    ('get_episode_by_uuid', {'episode_uuid': 'e1'}, 'get_episode'),
     ('get_queue_stats', {}, 'durable_queue.get_stats'),
     # Ungated mutators
     ('refresh_entity_summary', {'entity_name': 'Foo'}, 'refresh_entity_summary'),
@@ -272,8 +278,8 @@ _ALL_MEMORY_TOOL_SWEEP_CASES = [
     ('replay_to_graphiti', {}, 'replay_from_store'),
 ]
 
-assert len(_ALL_MEMORY_TOOL_SWEEP_CASES) == 20, (
-    'Sweep must cover exactly the 20 in-scope memory tools (PRD seam S3) — '
+assert len(_ALL_MEMORY_TOOL_SWEEP_CASES) == 22, (
+    'Sweep must cover exactly the 22 in-scope memory tools (PRD seam S3) — '
     'update this table if the in-scope tool count ever changes.'
 )
 
@@ -285,7 +291,7 @@ class TestCompletenessSweepAllMemoryTools:
     Guards the tools not individually B1/B2-tested above, and any tool added
     in the future — canonicalization is the first project_id operation in
     every prologue, ahead of any tool-specific required-arg check, so a
-    path-shaped project_id must short-circuit uniformly across all 20.
+    path-shaped project_id must short-circuit uniformly across all 22.
     """
 
     @pytest.mark.asyncio

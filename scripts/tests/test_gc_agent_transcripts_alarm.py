@@ -24,9 +24,8 @@ from typing import Any
 import gc_agent_transcripts_alarm as alarm
 import pytest
 from escalation.categories import require_registered_category
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 NOW = datetime.datetime(2026, 12, 2, 1, 16, tzinfo=datetime.UTC)
 ESCALATION_URL = 'http://x/mcp'

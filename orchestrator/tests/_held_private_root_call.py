@@ -1,5 +1,5 @@
-"""Holds a filesystem call aimed directly inside private_roots_dir() in its worker thread
-until the test releases it, so a test can cancel a leg mid-call (task 12088)."""
+"""Holds a filesystem call aimed directly inside private_roots_dir(), or a directory the test names,
+in its worker thread until the test releases it, so a test can act mid-call or await the call's end (tasks 12088, 13270)."""
 
 from __future__ import annotations
 
@@ -26,8 +26,9 @@ _T = TypeVar('_T')
 class Hold:
     """A held call as the test's event loop sees it: awaitable entry and finish, and its release."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(self, loop: asyncio.AbstractEventLoop, held_dir: Path) -> None:
         self._loop = loop
+        self._held_dir = held_dir
         self._entered = asyncio.Event()
         self._finished = asyncio.Event()
         self._released = threading.Event()
@@ -36,10 +37,10 @@ class Hold:
         self._released.set()
 
     async def entered(self) -> None:
-        await wait_responsive(self._entered.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='a held call under the private roots dir to enter')
+        await wait_responsive(self._entered.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label=f'a held call directly in {self._held_dir} to enter')
 
     async def finished(self) -> None:
-        await wait_responsive(self._finished.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='a held call under the private roots dir to finish')
+        await wait_responsive(self._finished.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label=f'a held call directly in {self._held_dir} to finish')
 
     def run_held(self, target: Path, call: Callable[[], _T]) -> _T:
         self._loop.call_soon_threadsafe(self._entered.set)
@@ -53,17 +54,17 @@ class Hold:
 
 @contextlib.contextmanager
 def held_under_private_roots(
-    module: ModuleType, name: str, *, unless: Callable[[Path], bool] = lambda _: False,
+    module: ModuleType, name: str, *, unless: Callable[[Path], bool] = lambda _: False, under: Path | None = None,
 ) -> Iterator[Hold]:
-    """Patch ``module.name`` so a call whose first argument lies directly in the roots
-    dir waits for release, unless *unless* exempts that path; every other call passes
-    straight through. Leaving the block releases every held call."""
+    """Patch ``module.name`` so a call whose first argument lies directly in *under*
+    (the roots dir by default) waits for release, unless *unless* exempts that path;
+    every other call passes straight through. Leaving the block releases every held call."""
     real = getattr(module, name)
-    roots = private_roots_dir()
-    hold = Hold(asyncio.get_running_loop())
+    held_dir = private_roots_dir() if under is None else under
+    hold = Hold(asyncio.get_running_loop(), held_dir)
 
     def held(target: Any, *args: Any, **kwargs: Any) -> Any:
-        if not isinstance(target, (str, os.PathLike)) or Path(target).parent != roots or unless(Path(target)):
+        if not isinstance(target, (str, os.PathLike)) or Path(target).parent != held_dir or unless(Path(target)):
             return real(target, *args, **kwargs)
         return hold.run_held(Path(target), lambda: real(target, *args, **kwargs))
 

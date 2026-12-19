@@ -37,6 +37,8 @@ from fused_memory.services.queued_writes import (
     QueuedEpisodeWrite,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class _UnserialisableWrite(QueuedEpisodeWrite):
     """A write that fails while the queue inserts it, to exercise batch rollback."""
@@ -283,7 +285,7 @@ class TestTimeout:
             tmp_path, releases_once_cancelled_by_the_budget, write_timeout_seconds=budget,
         )
 
-        assert outcomes == [('W1', 'dead', 'TimeoutError: ')]
+        _assert_died_overrunning(outcomes, budget)
 
     @pytest.mark.timing(
         reason='the attempt budget is the behaviour under test: a task the attempt '
@@ -305,7 +307,7 @@ class TestTimeout:
             tmp_path, spawned_task_releases_then_write_never_lands, write_timeout_seconds=budget,
         )
 
-        assert outcomes == [('W1', 'dead', 'TimeoutError: ')]
+        _assert_died_overrunning(outcomes, budget)
 
     @pytest.mark.asyncio
     async def test_a_task_outliving_its_attempt_cannot_touch_the_ended_budget(
@@ -330,6 +332,16 @@ class TestTimeout:
 
         assert await spawned[0] is None
         assert outcomes == [('W1', 'completed', None)]
+
+
+def _assert_died_overrunning(
+    outcomes: list[tuple[str, str, str | None]], budget: float,
+) -> None:
+    [(write_op_id, status, error)] = outcomes
+    assert (write_op_id, status) == ('W1', 'dead')
+    assert error is not None
+    assert error.startswith('AttemptBudgetOverrun: ')
+    assert f'{budget}s budget' in error
 
 
 async def _sole_terminal_outcome(

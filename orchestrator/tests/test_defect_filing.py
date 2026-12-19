@@ -215,7 +215,7 @@ class TestSiteFilings:
         [
             pytest.param('architect', FOLLOWUP_DEFECT_FILING, 1, id='architect-followup'),
             pytest.param('implementer', FOLLOWUP_DEFECT_FILING, 1, id='implementer-followup'),
-            pytest.param('steward', STEWARD_DEFECT_FILING, 3, id='steward'),
+            pytest.param('steward', STEWARD_DEFECT_FILING, 2, id='steward'),
             pytest.param('deep_reviewer', DEEP_REVIEW_DEFECT_FILING, 1, id='deep-reviewer'),
         ],
     )
@@ -235,11 +235,10 @@ class TestSiteFilings:
         checkpoint = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
 
         prompt = checkpoint._build_prompt(
-            mode='focused',
             phase1=VerifyResult(
                 passed=True, summary='OK', test_output='', lint_output='', type_output=''
             ),
-            modules=['orchestrator'],
+            scope=None,
             briefing_content='',
             review_id='20261128T093000',
         )

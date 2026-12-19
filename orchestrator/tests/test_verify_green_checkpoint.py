@@ -40,6 +40,8 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = '42'
 GREEN_TIP = 'tip-xyz'
 
@@ -98,6 +100,7 @@ def _make_e2e_workflow(tmp_path: Path, event_store: EventStore | None) -> TaskWo
         ],
     }
     wf.artifacts.write_plan(plan)
+    wf.artifacts.confirm_injected_plan()
     wf.artifacts.stamp_plan_provenance(wf.session_id)
     return wf
 

@@ -374,9 +374,10 @@ yaml and never carried in `verify_env`, which the workstation copies to the lapt
 
 - **Verify legs.** The leg is a shell string run by `/bin/bash -c` inside `verify.py::run_verification`
   (its nested `_run_leg_command`). When `build_canon.root` is set and the worktree holds
-  `scripts/canon_run.py`, the process is started as `<python> <worktree>/scripts/canon_run.py exec --
-  /bin/bash -c <string>`, composed where the nice prefix is applied, after the command rewriters. The same
-  for `offline_lane_runs.py::launch`. Otherwise unchanged.
+  `scripts/canon_run.py`, the process is started as `<worktree>/scripts/canon_run.py exec --
+  /bin/bash -c <string>`, composed where the nice prefix is applied, after the command rewriters. The
+  primitive is run by its own shebang, never under dark-factory's interpreter, so the project chooses the
+  Python it needs. The same for `offline_lane_runs.py::launch`. Otherwise unchanged.
 - **Unprefixed leg in a stamped directory.** If a leg is about to run unprefixed (root unset, or the
   worktree has no primitive) and one of the project's `git.reap_build_artifact_dirs` carries the stamp
   file, that directory is removed first and the fact is logged.
@@ -499,8 +500,9 @@ Dark-factory `scripts/deploy/`:
 ## 6. Boundary tests
 
 Reify rows 1–8 are unit-level and need no namespace, so a sandboxed implementer can run them. Rows 9–19
-need `bwrap`, and some a private `rclone`; they live in members classified `intra-run-serial` in
-`tests/infra/run-all-classification.manifest`, use `REIFY_CANON_ROOT` pointing at a scratch directory, and
+need `bwrap`, and some a private `rclone`; they live in members whose bucket, and the reason for it, are what their row in
+reify's `tests/infra/run-all-classification.manifest` states, use
+`REIFY_CANON_ROOT` pointing at a scratch directory, and
 skip with a counted, named reason when namespaces cannot be entered (an implementer's sandbox) or
 `rclone` is absent (the laptop until gate ι), so the workstation's verify is what exercises them. Their
 scratch repository has two Rust crates, one reading a fixture through `env!("CARGO_MANIFEST_DIR")`, and one

@@ -27,7 +27,6 @@ from falkordb.asyncio import FalkorDB
 from falkordb.asyncio.graph import AsyncGraph
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.arm_harness.topology import read_topology, topology_hash
 from fused_memory.backends.falkor_indices import (
@@ -37,7 +36,7 @@ from fused_memory.backends.falkor_indices import (
 )
 from fused_memory.config.falkordb_endpoints import PRODUCTION_FALKORDB
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 SEED = load_script_module(
     Path(__file__).resolve().parents[1] / 'scripts' / 'seed_scratch_reference_graph.py'
@@ -52,7 +51,7 @@ SEED_CYPHER = (
     'fact: "the merge worker waits on the index lock"}]->(b)'
 )
 RANGE_INDEX_CYPHER = 'CREATE INDEX FOR (n:Entity) ON (n.uuid)'
-FULLTEXT_INDEX_CYPHER = "CALL db.idx.fulltext.createNodeIndex('Entity', 'name')"
+FULLTEXT_INDEX_CYPHER = 'CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name)'
 FULLTEXT_QUERY = (
     "CALL db.idx.fulltext.queryNodes('Entity', 'merge') YIELD node RETURN node.uuid"
 )

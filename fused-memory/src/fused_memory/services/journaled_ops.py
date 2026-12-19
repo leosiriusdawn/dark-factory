@@ -1,4 +1,4 @@
-"""Layer-1 journaling: exactly one ``write_ops`` row per operation, written on exit.
+"""Journaled operations: one ``write_ops`` row per operation, one ``backend_ops`` row per backend call, and the event sink they report to.
 
 Every Layer-1 producer journals through :func:`journaled_op`. An exception or
 cancellation escaping the body journals a failure naming the exception's class;
@@ -8,12 +8,20 @@ clean exit journals success.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from fused_memory.backends.llm_token_usage import TokenMeasurement
 from fused_memory.services.write_journal import WriteJournal
+
+if TYPE_CHECKING:
+    from fused_memory.models.reconciliation import ReconciliationEvent
+    from fused_memory.recon_state.event_buffer import EventBuffer
 
 
 class JournaledOp:
@@ -85,3 +93,93 @@ async def journaled_op(
     await journal_exit(
         success=op.failure is None, error=op.failure, result_summary=op.result_summary
     )
+
+
+def _elapsed_ms_since(started: float) -> float:
+    """Milliseconds since a ``time.perf_counter()`` reading, to 3 decimals."""
+    return round((time.perf_counter() - started) * 1000, 3)
+
+
+async def journaled_backend_call(
+    journal: WriteJournal,
+    *,
+    write_op_id: str | None,
+    causation_id: str | None,
+    backend: str,
+    operation: str,
+    payload: dict[str, Any],
+    coro: Any,
+    token_probe: Callable[[], contextlib.AbstractAsyncContextManager[TokenMeasurement]]
+    | None = None,
+    on_landed: Callable[[], None] | None = None,
+) -> Any:
+    """Execute a backend call and log to write journal.
+
+    Every backend inherits ``duration_ms`` (the awaited call's wall time,
+    on success and failure alike) from this choke point, with no
+    per-call-site opt-in. A ``token_probe`` window wraps only the awaited
+    call, and the LLM tokens it measured are journaled with the row. A
+    probe that fails to open is journaled as this call's failure, and
+    ``coro`` is closed unawaited. Only a failed or cancelled BACKEND call
+    is journaled as a failure: an interrupted success-row write journals
+    nothing rather than a false failure. ``on_landed`` lets a queue
+    executor declare the moment its write landed: it runs once the call
+    returns, before its success row is journaled.
+    """
+    measurement = TokenMeasurement()
+    started = time.perf_counter()
+    try:
+        async with (
+            token_probe() if token_probe is not None else contextlib.nullcontext(measurement)
+        ) as measurement:
+            result = await coro
+    except (Exception, asyncio.CancelledError) as e:
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        await journal.log_backend_op(
+            write_op_id=write_op_id,
+            causation_id=causation_id,
+            backend=backend,
+            operation=operation,
+            payload=payload,
+            success=False,
+            error=f'{type(e).__name__}: {e}',
+            duration_ms=_elapsed_ms_since(started),
+            llm_tokens=measurement.usage,
+            llm_tokens_by_model=measurement.by_model,
+        )
+        raise
+    duration_ms = _elapsed_ms_since(started)
+    if on_landed is not None:
+        on_landed()
+    await journal.log_backend_op(
+        write_op_id=write_op_id,
+        causation_id=causation_id,
+        backend=backend,
+        operation=operation,
+        payload=payload,
+        result_summary=str(result)[:500] if result else None,
+        success=True,
+        duration_ms=duration_ms,
+        llm_tokens=measurement.usage,
+        llm_tokens_by_model=measurement.by_model,
+    )
+    return result
+
+
+class EventSink:
+    """The one holder of the optional reconciliation event buffer; emitting before it is wired is a no-op."""
+
+    def __init__(self) -> None:
+        self._buffer: EventBuffer | None = None
+
+    @property
+    def buffer(self) -> EventBuffer | None:
+        return self._buffer
+
+    def wire(self, buffer: EventBuffer) -> None:
+        self._buffer = buffer
+
+    async def emit(self, event: ReconciliationEvent) -> None:
+        if self._buffer:
+            await self._buffer.push(event)

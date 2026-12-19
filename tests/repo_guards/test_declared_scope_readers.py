@@ -20,12 +20,11 @@ from typing import NamedTuple
 
 import pytest
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from silent_fallthrough_scan import ParsedFile
 
 from shared import declared_scope
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _TARGET = 'shared.declared_scope'
 _TARGET_PACKAGE, _, _TARGET_NAME = _TARGET.rpartition('.')
@@ -56,9 +55,7 @@ ALLOWED_IMPORTERS: Mapping[str, Allowed] = MappingProxyType({
     ),
 })
 
-_PENDING: Mapping[str, str] = MappingProxyType({
-    'scripts/followup_filing_shape_report.py': 'θ',
-})
+_PENDING: Mapping[str, str] = MappingProxyType({})
 
 FORBIDDEN_READERS: frozenset[str] = frozenset({
     'orchestrator/src/orchestrator/verify_admission_gate.py',
@@ -66,7 +63,8 @@ FORBIDDEN_READERS: frozenset[str] = frozenset({
     'orchestrator/src/orchestrator/verify_plan.py',
     'orchestrator/src/orchestrator/merge_lane/gates.py',
     'orchestrator/src/orchestrator/verify_evidence.py',
-    'orchestrator/src/orchestrator/agents/triage.py',
+    'orchestrator/src/orchestrator/simple_task_gate.py',
+    'orchestrator/src/orchestrator/execution_path.py',
     'orchestrator/src/orchestrator/routing.py',
 })
 

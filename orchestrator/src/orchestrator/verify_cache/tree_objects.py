@@ -8,6 +8,8 @@ import os
 import re
 import subprocess
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from shared.git_async import run_git
@@ -16,6 +18,7 @@ GIT_READ_TIMEOUT_SECS = 60.0
 
 _STDERR_TAIL_CHARS = 500
 _PLAIN_FILE_MODE = '100644'
+_GITLINK_MODE = '160000'
 _MODE_LOOKUP_PATHS_PER_CALL = 1000
 _OBJECT_LINE = re.compile(r'([0-9a-f]{40}|[0-9a-f]{64}) (blob|tree|commit)')
 _BLOB_HEADER = re.compile(rb'(?:[0-9a-f]{40}|[0-9a-f]{64}) blob (\d+)')
@@ -23,6 +26,45 @@ _BLOB_HEADER = re.compile(rb'(?:[0-9a-f]{40}|[0-9a-f]{64}) blob (\d+)')
 
 class TreeReadError(RuntimeError):
     """git could not answer a read of the dispatched tree."""
+
+
+class EntryType(StrEnum):
+    """What a directory listing shows of an entry: never a file's exec bit."""
+
+    FILE = 'file'
+    SYMLINK = 'symlink'
+    DIRECTORY = 'directory'
+    SUBMODULE = 'submodule'
+
+
+_ENTRY_TYPE_OF_MODE = {
+    '100644': EntryType.FILE,
+    '100755': EntryType.FILE,
+    '120000': EntryType.SYMLINK,
+    '040000': EntryType.DIRECTORY,
+    _GITLINK_MODE: EntryType.SUBMODULE,
+}
+
+
+@dataclass(frozen=True, order=True)
+class DirectoryEntry:
+    name: str
+    type: EntryType
+
+
+@dataclass(frozen=True)
+class Gitlink:
+    """A submodule entry of a tree: its path and the commit it pins."""
+
+    path: str
+    commit: str
+
+
+@dataclass(frozen=True)
+class _ListedEntry:
+    mode: str
+    oid: str
+    name: str
 
 
 async def tree_of(repo: Path, rev: str) -> str:
@@ -66,6 +108,114 @@ async def keyed_ids(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, st
         path: None if entry is None else _mode_led(entry[0], modes.get(path))
         for path, entry in found.items()
     }
+
+
+async def directory_entries(
+    repo: Path, tree: str, paths: Iterable[str],
+) -> dict[str, tuple[DirectoryEntry, ...] | None]:
+    """{path: its direct entries, sorted by name} for each of *paths* that is a
+    directory of *tree*, None for anything else; '' is the top directory."""
+    found = await _objects(repo, tree, paths)
+    listings: dict[str, tuple[DirectoryEntry, ...] | None] = {}
+    for path, entry in found.items():
+        if entry is None or entry[1] != 'tree':
+            listings[path] = None
+            continue
+        listed = await _tree_listing(repo, entry[0])
+        listings[path] = tuple(sorted(
+            DirectoryEntry(item.name, _entry_type(item.mode, path, tree)) for item in listed
+        ))
+    return listings
+
+
+async def gitlinks(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, Gitlink | None]:
+    """{path: the gitlink at or above it in *tree*, None where there is none}.
+
+    One batch-check over every ancestor-or-self prefix; a prefix batch-check
+    reports missing is looked up in its parent's listing, since batch-check
+    reports a gitlink whose commit is not in the store as missing."""
+    wanted = list(dict.fromkeys(paths))
+    found = await _objects(repo, tree, (prefix for path in wanted for prefix in _prefixes(path)))
+    listings: dict[str, tuple[_ListedEntry, ...]] = {}
+    return {path: await _gitlink_above(repo, tree, path, found, listings) for path in wanted}
+
+
+async def _gitlink_above(
+    repo: Path, tree: str, path: str,
+    found: dict[str, tuple[str, str] | None], listings: dict[str, tuple[_ListedEntry, ...]],
+) -> Gitlink | None:
+    """Walk *path*'s prefixes shallow to deep; the first that is not a tree decides."""
+    parent = tree
+    for prefix in _prefixes(path):
+        entry = found[prefix]
+        if entry is not None and entry[1] == 'tree':
+            parent = entry[0]
+            continue
+        if entry is not None:
+            return Gitlink(prefix, entry[0]) if entry[1] == 'commit' else None
+        if parent not in listings:
+            listings[parent] = await _tree_listing(repo, parent)
+        name = prefix.rpartition('/')[2]
+        return next(
+            (Gitlink(prefix, item.oid) for item in listings[parent]
+             if item.name == name and item.mode == _GITLINK_MODE),
+            None,
+        )
+    return None
+
+
+def _prefixes(path: str) -> list[str]:
+    """'a/b/c' -> ['a', 'a/b', 'a/b/c']; '' has none."""
+    parts = path.split('/') if path else []
+    return ['/'.join(parts[:depth]) for depth in range(1, len(parts) + 1)]
+
+
+def _entry_type(mode: str, path: str, tree: str) -> EntryType:
+    entry_type = _ENTRY_TYPE_OF_MODE.get(mode)
+    if entry_type is None:
+        raise TreeReadError(f'git listed an entry of unknown mode {mode!r} in {path!r} of {tree}')
+    return entry_type
+
+
+async def _tree_listing(repo: Path, tree_oid: str) -> tuple[_ListedEntry, ...]:
+    """The direct entries of the tree object *tree_oid*, as git lists them."""
+    listing = await _git(repo, ['ls-tree', '-z', tree_oid])
+    entries = []
+    for record in filter(None, listing.split('\0')):
+        meta, _tab, name = record.partition('\t')
+        mode, _kind, oid = meta.split(' ')
+        entries.append(_ListedEntry(mode, oid, name))
+    return tuple(entries)
+
+
+@dataclass(frozen=True)
+class SyncTreeReader:
+    """The module's reads for a synchronous caller off any event loop (the lane's report process)."""
+
+    repo: Path
+
+    def keyed_ids(self, tree: str, paths: Iterable[str]) -> dict[str, str | None]:
+        _refuse_on_loop_thread('keyed_ids')
+        return asyncio.run(keyed_ids(self.repo, tree, paths))
+
+    def directory_entries(self, tree: str, paths: Iterable[str]) -> dict[str, tuple[DirectoryEntry, ...] | None]:
+        _refuse_on_loop_thread('directory_entries')
+        return asyncio.run(directory_entries(self.repo, tree, paths))
+
+    def gitlinks(self, tree: str, paths: Iterable[str]) -> dict[str, Gitlink | None]:
+        _refuse_on_loop_thread('gitlinks')
+        return asyncio.run(gitlinks(self.repo, tree, paths))
+
+
+def _refuse_on_loop_thread(read: str) -> None:
+    """INV-8: a blocking read never runs on an event-loop thread; checked before any coroutine exists."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise TreeReadError(
+        f'INV-8: SyncTreeReader.{read} called on an event-loop thread: await tree_objects.{read} there instead',
+    )
 
 
 async def _objects(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, tuple[str, str] | None]:

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import errno
 import io
 import logging
 import threading
@@ -26,6 +27,8 @@ from orchestrator.cli import (
 )
 from orchestrator.config import OrchestratorConfig
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def spawn_temp_sweep(monkeypatch) -> MagicMock:
@@ -33,6 +36,17 @@ def spawn_temp_sweep(monkeypatch) -> MagicMock:
     sweep = MagicMock(return_value=0)
     monkeypatch.setattr(cli_module, 'sweep_orphaned_spawn_temp_files', sweep, raising=True)
     return sweep
+
+
+@pytest.fixture(autouse=True)
+def open_file_limit_raise(monkeypatch) -> MagicMock:
+    """No ``run`` test may change the pytest worker's own RLIMIT_NOFILE.
+
+    The real effect is pinned in test_open_file_limit.py through child interpreters.
+    """
+    raise_limit = MagicMock()
+    monkeypatch.setattr(cli_module, 'raise_open_file_soft_limit', raise_limit, raising=True)
+    return raise_limit
 
 
 class TestParseDuration:
@@ -701,6 +715,27 @@ class TestRunUntilIdleFlag:
         )
 
 
+class TestRetagModulesFlagRetired:
+    """The LLM module tagger is deleted (task 4523), and its --retag-modules
+    switch with it: an operator still passing it gets click's usage error, not
+    a silently ignored flag."""
+
+    def test_the_retired_retag_flag_is_no_longer_an_option(self, monkeypatch):
+        fake_report = MagicMock()
+        fake_report.blocked = 0
+        fake_report.summary.return_value = 'ok'
+        fake_harness = _wire_run_with_fake_harness(monkeypatch, fake_report)
+
+        result = CliRunner().invoke(
+            main, ['run', '--config', '/dev/null', '--retag-modules']
+        )
+
+        assert result.exit_code == 2, result.output
+        assert 'No such option' in result.output
+        assert '--retag-modules' in result.output
+        fake_harness.run.assert_not_awaited()
+
+
 class TestRunAppliesProjectSliceWeight:
     """`orchestrator run`, every unit's ExecStart, is the one caller that opts
     into startup step 1c1i (docs/cgroup-slice-topology.md §Slice weight)."""
@@ -720,27 +755,34 @@ class TestRunAppliesProjectSliceWeight:
         )
 
 
+def _clean_report() -> MagicMock:
+    report = MagicMock()
+    report.blocked = 0
+    report.summary.return_value = 'ok'
+    return report
+
+
+def _wire_run_recording_harness_build(monkeypatch, events: list[str]) -> MagicMock:
+    """_wire_run_with_fake_harness with a clean report, appending 'harness' to
+    *events* when ``run`` builds the Harness."""
+    fake_harness = _wire_run_with_fake_harness(monkeypatch, _clean_report())
+
+    def _recording_harness(config, **_):
+        events.append('harness')
+        return fake_harness
+
+    monkeypatch.setattr('orchestrator.harness.Harness', _recording_harness)
+    return fake_harness
+
+
 class TestRunSweepsOrphanedSpawnTempFiles:
     """run() sweeps orphaned agent-spawn temp files once, before building the Harness,
     and a failing sweep never blocks startup."""
 
-    @staticmethod
-    def _report() -> MagicMock:
-        report = MagicMock()
-        report.blocked = 0
-        report.summary.return_value = 'ok'
-        return report
-
     def test_sweeps_once_before_the_harness_is_built(self, monkeypatch, spawn_temp_sweep):
-        fake_harness = _wire_run_with_fake_harness(monkeypatch, self._report())
         events: list[str] = []
+        _wire_run_recording_harness_build(monkeypatch, events)
         spawn_temp_sweep.side_effect = lambda *a, **k: events.append('sweep') or 0
-
-        def _recording_harness(config, **_):
-            events.append('harness')
-            return fake_harness
-
-        monkeypatch.setattr('orchestrator.harness.Harness', _recording_harness)
 
         result = CliRunner().invoke(main, ['run', '--config', '/dev/null'])
 
@@ -749,7 +791,7 @@ class TestRunSweepsOrphanedSpawnTempFiles:
         spawn_temp_sweep.assert_called_once()
 
     def test_a_failing_sweep_does_not_block_startup(self, monkeypatch, spawn_temp_sweep, caplog):
-        fake_harness = _wire_run_with_fake_harness(monkeypatch, self._report())
+        fake_harness = _wire_run_with_fake_harness(monkeypatch, _clean_report())
         spawn_temp_sweep.side_effect = RuntimeError('boom')
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.cli'):
@@ -762,6 +804,43 @@ class TestRunSweepsOrphanedSpawnTempFiles:
             if r.name == 'orchestrator.cli' and r.levelno == logging.WARNING
         ]
         assert any('spawn temp files' in m for m in warnings), warnings
+
+
+class TestRunRaisesOpenFileSoftLimit:
+    """run() raises its open-file soft limit once, before anything else opens fds,
+    and a failing raise blocks neither the sweep nor startup."""
+
+    def test_raises_once_before_the_sweep_and_the_harness(
+        self, monkeypatch, spawn_temp_sweep, open_file_limit_raise,
+    ):
+        events: list[str] = []
+        _wire_run_recording_harness_build(monkeypatch, events)
+        open_file_limit_raise.side_effect = lambda *a, **k: events.append('limit')
+        spawn_temp_sweep.side_effect = lambda *a, **k: events.append('sweep') or 0
+
+        result = CliRunner().invoke(main, ['run', '--config', '/dev/null'])
+
+        assert result.exit_code == 0, result.output
+        open_file_limit_raise.assert_called_once()
+        assert events.index('limit') < events.index('sweep') < events.index('harness'), events
+
+    def test_a_failing_raise_blocks_neither_the_sweep_nor_startup(
+        self, monkeypatch, spawn_temp_sweep, open_file_limit_raise, caplog,
+    ):
+        fake_harness = _wire_run_with_fake_harness(monkeypatch, _clean_report())
+        open_file_limit_raise.side_effect = OSError(errno.EPERM, 'Operation not permitted')
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.cli'):
+            result = CliRunner().invoke(main, ['run', '--config', '/dev/null'])
+
+        assert result.exit_code == 0, result.output
+        spawn_temp_sweep.assert_called_once()
+        fake_harness.run.assert_awaited()
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.cli' and r.levelno == logging.WARNING
+        ]
+        assert any('open-file' in m for m in warnings), warnings
 
 
 class TestRunArmsWatchdog:

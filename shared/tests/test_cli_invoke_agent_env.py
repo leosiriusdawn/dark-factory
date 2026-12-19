@@ -2,8 +2,9 @@
 
 Given an explicit endpoint, that credential is the endpoint's client key.
 
-``shared.cli_invoke.invoke_claude_agent`` is the path fused-memory
-reconciliation and the legibility runner use. The spawning process holds the
+``shared.claude_runner.invoke_claude_agent`` is the path fused-memory
+reconciliation and the legibility runner reach through the retry loop's
+default dispatcher. The spawning process holds the
 OAuth pool and API keys; its child must see only ``CLAUDE_CODE_OAUTH_TOKEN``.
 The observation is the env the real child saw: a fake `claude` named by
 CLAUDE_BINARY dumps `env -0`.
@@ -19,9 +20,12 @@ from pathlib import Path
 
 import pytest
 
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD, resolve_claude_binary
 from shared.claude_endpoint import ClaudeEndpoint
-from shared.cli_invoke import invoke_claude_agent, resolve_claude_binary
+from shared.claude_runner import invoke_claude_agent
 from shared.secret_env import is_secret_env_name
+
+pytestmark = pytest.mark.medium
 
 _SUCCESS_JSON = json.dumps({
     'result': 'ok',
@@ -94,7 +98,7 @@ async def test_child_inherits_only_its_session_credential(
         cwd=workdir,
         model='opus',
         max_turns=1,
-        max_budget_usd=0.01,
+        max_budget_usd=INVOCATION_COST_FLOOR_USD,
         oauth_token=oauth_token,
     )
     assert result.success, f'fake claude dispatch did not succeed: {result!r}'
@@ -111,7 +115,7 @@ async def test_child_inherits_only_its_session_credential(
 
 async def _invoke(workdir: Path, **kwargs) -> None:
     result = await invoke_claude_agent(
-        prompt='hi', system_prompt='s', cwd=workdir, model='opus', max_turns=1, max_budget_usd=0.01, **kwargs,
+        prompt='hi', system_prompt='s', cwd=workdir, model='opus', max_turns=1, max_budget_usd=INVOCATION_COST_FLOOR_USD, **kwargs,
     )
     assert result.success, f'fake claude dispatch did not succeed: {result!r}'
 
@@ -152,7 +156,7 @@ async def test_an_inherited_endpoint_never_reaches_the_child(child_env, tmp_path
 async def test_an_endpoint_refuses_a_second_route(child_env, tmp_path, second_route):
     with pytest.raises(ValueError, match='endpoint'):
         await invoke_claude_agent(
-            prompt='hi', system_prompt='s', cwd=tmp_path, model='opus', max_turns=1, max_budget_usd=0.01,
+            prompt='hi', system_prompt='s', cwd=tmp_path, model='opus', max_turns=1, max_budget_usd=INVOCATION_COST_FLOOR_USD,
             endpoint=PROXY, **second_route,
         )
 
@@ -173,7 +177,7 @@ async def test_child_inherits_no_python_env_selection(child_env, tmp_path, monke
         cwd=workdir,
         model='opus',
         max_turns=1,
-        max_budget_usd=0.01,
+        max_budget_usd=INVOCATION_COST_FLOOR_USD,
     )
     assert result.success, f'fake claude dispatch did not succeed: {result!r}'
     env = child_env()

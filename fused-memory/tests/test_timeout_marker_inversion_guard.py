@@ -15,21 +15,24 @@ from pathlib import Path
 
 import pytest
 import yaml
+from shared.testing_ceiling_anchors import (
+    WHOLE_TREE_SCAN_TEST_TIMEOUT,
+    WHOLE_TREE_SCAN_TIMEOUT_NAME,
+)
 from shared.testing_timeout_markers import (
     InversionVerdict,
     SweepFloors,
     judge_inversion_band,
     scan_timeout_marker_sites,
 )
-from shared.whole_tree_guard_family import (
-    WHOLE_TREE_SCAN_TEST_TIMEOUT,
-    WHOLE_TREE_SCAN_TIMEOUT_NAME,
-)
 
 # One xdist worker pays for the cached sweep once, under -n auto --dist loadgroup.
+# Sweeps every fused-memory test module through scan_timeout_marker_sites; carries the sweep ceiling by need (task 9396).
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.xdist_group('timeout_marker_inversion_guard'),
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.medium,
 ]
 
 _TESTS_DIR = Path(__file__).resolve().parent

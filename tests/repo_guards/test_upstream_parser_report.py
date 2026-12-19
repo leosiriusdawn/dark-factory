@@ -64,7 +64,6 @@ from typing import NamedTuple
 
 import pytest
 import shared.toolcall_markup as tm
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # The D5 assertion helper is imported, NOT re-derived: it must be the SAME code
 # the hand-authored specimen tests in shared/tests/test_toolcall_markup.py and
@@ -73,7 +72,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 # this directory's conftest inserts onto sys.path.
 from toolcall_repair_invariants import assert_repair_invariants
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # Mirrors tests/repo_guards/conftest.py::REPO_ROOT rather than inventing a
 # second root-finding scheme.

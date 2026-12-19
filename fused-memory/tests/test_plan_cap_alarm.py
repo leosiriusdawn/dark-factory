@@ -16,7 +16,7 @@ from types import MappingProxyType
 
 import pytest
 from shared.project_layout import escalation_queue_dir
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import _folded_escalation
 from fused_memory.services.plan_cap_alarm import ANCHOR_TASK_ID, PlanCapAlarm
@@ -28,6 +28,7 @@ from fused_memory.services.plan_route import (
 from fused_memory.services.provider_billing import plan_cap_of
 
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.skipif(
         not _folded_escalation.HAS_ESCALATION,

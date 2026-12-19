@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _park_test_helpers import ParkWorld, event_payloads, make_task, park_world
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from shared.psi import PsiSample
 
 from orchestrator.config import PsiAdmissionConfig
@@ -74,9 +76,10 @@ def _pure_gate(tid: str, *, at: str) -> dict:
 
 
 def _world(
+    schedulers: Schedulers,
     tmp_path: Path, tasks: list[dict], *, pinned: tuple[str, ...] = (), **config_overrides: Any,
 ) -> ParkWorld:
-    w = park_world(tmp_path, pinned=pinned, **config_overrides)
+    w = park_world(schedulers, tmp_path, pinned=pinned, **config_overrides)
     w.scheduler.get_tasks = AsyncMock(return_value=tasks)
     return w
 
@@ -97,8 +100,8 @@ async def _dispatched_id(w: ParkWorld) -> str | None:
 
 
 @pytest.mark.asyncio
-async def test_an_open_low_link_dispatches_ahead_of_a_500_task_low_backlog(tmp_path):
-    w = _world(tmp_path, [*_backlog(500), _link('501', at=_at(-timedelta(hours=1)))])
+async def test_an_open_low_link_dispatches_ahead_of_a_500_task_low_backlog(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [*_backlog(500), _link('501', at=_at(-timedelta(hours=1)))])
 
     assert await _dispatched_id(w) == '501'
     assert _last_terminal_phase(w) == 'select_timed_gates'
@@ -106,32 +109,33 @@ async def test_an_open_low_link_dispatches_ahead_of_a_500_task_low_backlog(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_an_open_low_pure_gate_dispatches_ahead_of_a_critical_task(tmp_path):
+async def test_an_open_low_pure_gate_dispatches_ahead_of_a_critical_task(schedulers: Schedulers, tmp_path):
     critical = make_task('C', 'critical', ['c.py'])
-    w = _world(tmp_path, [critical, _pure_gate('900', at=_at(-timedelta(hours=1)))])
+    w = _world(schedulers, tmp_path, [critical, _pure_gate('900', at=_at(-timedelta(hours=1)))])
 
     assert await _dispatched_id(w) == '900'
 
 
 @pytest.mark.asyncio
-async def test_a_link_whose_milestone_has_not_opened_waits_behind_the_scored_top(tmp_path):
-    w = _world(tmp_path, [*_backlog(3), _link('501', at=_at(timedelta(days=1)))])
+async def test_a_link_whose_milestone_has_not_opened_waits_behind_the_scored_top(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, [*_backlog(3), _link('501', at=_at(timedelta(days=1)))])
 
     assert await _dispatched_id(w) == '1'
 
 
 @pytest.mark.asyncio
-async def test_a_deploy_keeps_its_place_in_the_scored_queue(tmp_path):
+async def test_a_deploy_keeps_its_place_in_the_scored_queue(schedulers: Schedulers, tmp_path):
     deploy = _link('501', at=_at(-timedelta(hours=1)), kind='deploy')
-    w = _world(tmp_path, [*_backlog(3), deploy])
+    w = _world(schedulers, tmp_path, [*_backlog(3), deploy])
 
     assert await _dispatched_id(w) == '1'
 
 
 @pytest.mark.asyncio
-async def test_a_pin_still_dispatches_before_an_open_link(tmp_path):
+async def test_a_pin_still_dispatches_before_an_open_link(schedulers: Schedulers, tmp_path):
     pin = make_task('P', 'low', ['p.py'])
     w = _world(
+        schedulers,
         tmp_path,
         [pin, *_backlog(3), _link('501', at=_at(-timedelta(hours=1)))],
         pinned=('P',),
@@ -143,8 +147,9 @@ async def test_a_pin_still_dispatches_before_an_open_link(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_two_open_links_dispatch_oldest_id_first(tmp_path):
+async def test_two_open_links_dispatch_oldest_id_first(schedulers: Schedulers, tmp_path):
     w = _world(
+        schedulers,
         tmp_path,
         [*_backlog(3), _link('600', at=_at(-timedelta(hours=1))), _link('501', at=_at(-timedelta(hours=2)))],
     )
@@ -154,8 +159,8 @@ async def test_two_open_links_dispatch_oldest_id_first(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_an_open_link_dispatches_through_a_psi_hold_that_defers_the_backlog(tmp_path):
-    w = _world(tmp_path, _backlog(3), psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0))
+async def test_an_open_link_dispatches_through_a_psi_hold_that_defers_the_backlog(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, _backlog(3), psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0))
     assert await _dispatched_id(w) == '1', 'premise: one task in flight meets the hold floor'
 
     w.scheduler.get_tasks = AsyncMock(

@@ -11,6 +11,7 @@ import aiosqlite
 import pytest
 from _curator_ledger import CuratorInvocation, write_curator_invocations
 from shared.account_reserve import ReserveEvent
+from shared.cost_store import CostStore
 
 # ---------------------------------------------------------------------------
 # Schema — all four tables that coexist in runs.db
@@ -2568,3 +2569,140 @@ class TestCuratorLedgerSource:
             with_ledger_slot = await aggregate(sources, days=7, now=_LEDGER_NOW)
             runs_only = await aggregate(runs_dbs, days=7, now=_LEDGER_NOW)
             assert with_ledger_slot == runs_only, aggregate.__name__
+
+
+# ---------------------------------------------------------------------------
+# One invocations row per attempt (S20 ζ): counts keep the returned attempt,
+# spend keeps every attempt
+# ---------------------------------------------------------------------------
+
+_B9_NOW = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+# Three attempts of one invocation: two discarded, then the returned one.
+_B9_ATTEMPTS = ((1, 0.5, False), (2, 0.25, False), (3, 1.25, True))
+
+
+def _legacy_costs_db(path, *, account_name: str, cost_usd: float) -> None:
+    """A pre-ζ runs.db (COSTS_SCHEMA) holding one in-window row, built with plain sqlite3."""
+    conn = sqlite3.connect(str(path))
+    conn.executescript(COSTS_SCHEMA)
+    conn.execute(
+        'INSERT INTO invocations '
+        '(run_id, task_id, project_id, account_name, model, role, '
+        ' cost_usd, capped, started_at, completed_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ('run-legacy', 'tl', 'dark_factory', account_name, 'opus', 'implementer',
+         cost_usd, 0, (_B9_NOW - timedelta(hours=2)).isoformat(),
+         (_B9_NOW - timedelta(hours=2) + timedelta(minutes=1)).isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+
+async def _attempt_costs_db(path) -> None:
+    """The legacy db above, migrated by CostStore.open(), plus one invocation's three attempts."""
+    _legacy_costs_db(path, account_name='acct-legacy', cost_usd=0.75)
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        'INSERT INTO task_results (run_id, task_id, project_id, title, outcome, completed_at) '
+        'VALUES (?, ?, ?, ?, ?, ?)',
+        ('run-b9', 'tb9', 'dark_factory', 'B9 task', 'done', _B9_NOW.isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+    async with CostStore(path) as store:
+        for attempt, cost_usd, returned in _B9_ATTEMPTS:
+            started = _B9_NOW - timedelta(hours=1) + timedelta(minutes=attempt)
+            await store.save_invocation(
+                run_id='run-b9',
+                task_id='tb9',
+                project_id='dark_factory',
+                account_name='acct-b9',
+                model='opus',
+                role='implementer',
+                cost_usd=cost_usd,
+                input_tokens=None,
+                output_tokens=None,
+                cache_read_tokens=None,
+                cache_create_tokens=None,
+                duration_ms=1000,
+                capped=False,
+                started_at=started.isoformat(),
+                completed_at=(started + timedelta(seconds=30)).isoformat(),
+                invocation_id='inv-b9',
+                attempt=attempt,
+                returned=returned,
+            )
+
+
+class TestReturnedAttemptCounts:
+    """A discarded attempt adds to spend but is not an invocation.
+
+    The fixture is a legacy-shaped runs.db migrated by the real writer, so the
+    legacy row it already held reads as its call's returned attempt.
+    """
+
+    @pytest.fixture()
+    async def attempt_conn(self, tmp_path):
+        path = tmp_path / 'runs.db'
+        await _attempt_costs_db(path)
+        async with aiosqlite.connect(str(path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            yield conn
+
+    @pytest.mark.asyncio
+    async def test_by_account_counts_the_invocation_once_and_sums_every_attempt(
+        self, attempt_conn,
+    ):
+        result = await get_cost_by_account(attempt_conn, days=7, now=_B9_NOW)
+
+        assert result['acct-b9']['invocations'] == 1
+        assert result['acct-b9']['spend'] == pytest.approx(2.0)
+        assert result['acct-legacy']['invocations'] == 1
+        assert result['acct-legacy']['spend'] == pytest.approx(0.75)
+
+    @pytest.mark.asyncio
+    async def test_summary_spend_covers_every_attempt(self, attempt_conn):
+        result = await get_cost_summary(attempt_conn, days=7, now=_B9_NOW)
+
+        assert result['dark_factory']['total_spend'] == pytest.approx(2.75)
+
+    @pytest.mark.asyncio
+    async def test_run_breakdown_lists_one_entry_carrying_the_invocations_whole_spend(
+        self, attempt_conn,
+    ):
+        """The entry stands for the invocation, so its cost adds every attempt
+        and the entries sum to their task's cost."""
+        result = await get_run_cost_breakdown(attempt_conn, days=7, now=_B9_NOW)
+
+        by_run = {run['run_id']: run for run in result}
+        run = by_run['run-b9']
+        assert run['total_cost'] == pytest.approx(2.0)
+        [task] = run['tasks']
+        assert task['task_id'] == 'tb9'
+        assert task['title'] == 'B9 task'
+        assert task['cost'] == pytest.approx(2.0)
+        assert [inv['cost_usd'] for inv in task['invocations']] == [pytest.approx(2.0)]
+        [legacy_task] = by_run['run-legacy']['tasks']
+        assert by_run['run-legacy']['total_cost'] == pytest.approx(0.75)
+        assert len(legacy_task['invocations']) == 1
+
+    @pytest.mark.asyncio
+    async def test_mixed_fleet_keeps_an_unmigrated_db_counting_every_row(self, tmp_path):
+        """Deploy safety: a project whose runs.db no writer has migrated yet still contributes."""
+        migrated = tmp_path / 'migrated.db'
+        await _attempt_costs_db(migrated)
+        unmigrated = tmp_path / 'unmigrated.db'
+        _legacy_costs_db(unmigrated, account_name='acct-legacy', cost_usd=0.4)
+
+        async with aiosqlite.connect(str(migrated)) as a, aiosqlite.connect(str(unmigrated)) as b:
+            a.row_factory = aiosqlite.Row
+            b.row_factory = aiosqlite.Row
+            unmigrated_alone = await get_cost_by_account(b, days=7, now=_B9_NOW)
+            result = await aggregate_cost_by_account([a, b], days=7, now=_B9_NOW)
+
+        assert unmigrated_alone['acct-legacy']['invocations'] == 1
+        assert result['acct-b9']['invocations'] == 1
+        assert result['acct-b9']['spend'] == pytest.approx(2.0)
+        assert result['acct-legacy']['invocations'] == 2
+        assert result['acct-legacy']['spend'] == pytest.approx(1.15)

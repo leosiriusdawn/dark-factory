@@ -48,6 +48,8 @@ from orchestrator.evals.task_sampler import (
     stratify,
 )
 
+pytestmark = pytest.mark.medium
+
 _SAMPLER_LOGGER = 'orchestrator.evals.task_sampler'
 
 
@@ -390,6 +392,9 @@ class TestDefaultVerifyCommands:
         cmds = default_verify_commands('reify')
         assert 'cargo test' in cmds['test']
         assert 'clippy' in cmds['lint']
+        # reify's type_check_command is the no-op "true" (task 14567); a blank
+        # typecheck is refused by build_live_fixture.
+        assert cmds['typecheck'] == 'true'
 
     def test_kl_uses_know_lives_real_gate_commands(self) -> None:
         # Read from /home/leo/src/know-live/dark-factory-orchestrator.yaml —

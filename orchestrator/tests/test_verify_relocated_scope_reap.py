@@ -35,11 +35,12 @@ from shared.proc_group import read_stat_fields
 
 from orchestrator.config import (
     CpuGovernConfig,
-    FusedMemoryConfig,
     ModuleConfig,
     OrchestratorConfig,
 )
 from orchestrator.verify import run_verification
+
+pytestmark = pytest.mark.medium
 
 _PROC = Path('/proc')
 
@@ -215,6 +216,7 @@ def _governed_exec(path: Path, slice_name: str) -> Path:
 @pytest.mark.usefixtures('code_default_config')
 class TestRealGovernedMergeLeg:
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_timed_out_governed_merge_leg_leaves_no_survivors(
         self, worktree, governed_slice, marker, tmp_path,
@@ -230,7 +232,7 @@ class TestRealGovernedMergeLeg:
         config = OrchestratorConfig(
             verify_use_cgroup_scope=True,
             cpu_governance=CpuGovernConfig(enabled=True, exec_path=str(governed)),
-            fused_memory=FusedMemoryConfig(project_id=real_project_slice.project_id),
+            project_root=real_project_slice.project_root,
         )
         archive_root = tmp_path / 'archive'
         # `& wait` keeps bash as the session leader, so GNU timeout's setpgid

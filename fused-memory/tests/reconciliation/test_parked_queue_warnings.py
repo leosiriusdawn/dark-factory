@@ -35,6 +35,7 @@ from reconciliation.harness_fixtures import (
     open_journal,
     stub_stage_runs,
 )
+from reconciliation.stage_builders import run_stage
 
 PROJECT_ID = 'test-project'
 PARKED_ROWS = 3
@@ -104,9 +105,11 @@ async def test_the_harness_warns_on_a_queue_holding_only_parked_rows(tmp_path, c
 
 @pytest.mark.asyncio
 async def test_stage1_warns_on_a_queue_holding_only_parked_rows(caplog):
-    stage = make_consolidator(project_root='/tmp/reify')
-    stage.graphiti_queue_health = summarize_graphiti_queue_health(
-        {'counts': {'parked': PARKED_ROWS}, 'oldest_pending_age_seconds': 86400.0},
+    stage = make_consolidator(
+        project_root='/tmp/reify',
+        graphiti_queue_health=summarize_graphiti_queue_health(
+            {'counts': {'parked': PARKED_ROWS}, 'oldest_pending_age_seconds': 86400.0},
+        ),
     )
 
     with (
@@ -117,7 +120,8 @@ async def test_stage1_warns_on_a_queue_holding_only_parked_rows(caplog):
         patch('fused_memory.reconciliation.stage1_flag_chain.dedup_flags', new=AsyncMock(return_value=[])),
         caplog.at_level(logging.WARNING, logger=CONSOLIDATOR_LOGGER),
     ):
-        await stage.run(
+        await run_stage(
+            stage,
             events=[],
             watermark=Watermark(project_id='test_project'),
             prior_reports=[],

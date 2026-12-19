@@ -5,6 +5,13 @@ edges that record what each start is built on
 (plans/start-on-queued-work-prd.md section 5.1).  The table holds no event
 store. The Scheduler owns the only instance and emits every lock and park
 event from these methods' return values.
+
+INV-15 (a), restored (plans/start-on-queued-work-prd.md 5.8): the edges of
+live attempts are restored from the stack-base ledger, not kept here across a
+restart.  A pending task's edges are read from its branch's recorded base, at
+its next start (``queued_work_later_start.py``) and at merge entry
+(``queued_work_settle.py``); the claim records them afresh.  Test: row 34,
+``orchestrator/tests/test_restart_start_on_queued_work.py::TestRow34RestartWhileWorking``.
 """
 
 from __future__ import annotations
@@ -124,6 +131,10 @@ def _depends_on_nothing(_dependent: str, _dependency: str) -> bool:
     return False
 
 
+def _observe_nothing(_task_id: str, _keys: frozenset[str]) -> None:
+    return None
+
+
 def one_holder_per_key(held_by_task: Mapping[str, Iterable[str]]) -> dict[str, str]:
     """``{key: task_id}`` from ``{task_id: keys}``: a key several tasks hold names only the last one iterated."""
     return {key: task_id for task_id, keys in held_by_task.items() for key in keys}
@@ -148,13 +159,16 @@ class ModuleLockTable:
         wall_time_source: Callable[[], datetime] | None = None,
         attempts: AttemptView | None = None,
         depends_on: Callable[[str, str], bool] | None = None,
+        on_held_change: Callable[[str, frozenset[str]], None] | None = None,
     ):
         self._limits: dict[str, int] = {}
-        self._held: dict[str, set[str]] = {}  # task_id -> set of held modules
+        # task_id -> set of held modules; written only by _write_held.
+        self._held: dict[str, set[str]] = {}
         # task_id -> the edges of its live attempt, ordered by built-on attempt.
         self._edges: dict[str, tuple[Edge, ...]] = {}
         self._attempts: AttemptView = attempts if attempts is not None else AttemptRegister()
         self._depends_on = depends_on if depends_on is not None else _depends_on_nothing
+        self._on_held_change = on_held_change if on_held_change is not None else _observe_nothing
         # normalized_module -> LIFO stack of (owner_task_id, priority_rank).
         # Top = last element = the ACTIVE reservation.  Preemption by an entry
         # with a smaller _ParkKey PUSHES (shadows) the top entry instead of
@@ -254,8 +268,12 @@ class ModuleLockTable:
 
     def _built_on_closure(self, edges: Iterable[Edge]) -> frozenset[AttemptId]:
         """Every attempt *edges* are built on, followed through the recorded edges of those attempts."""
+        return self._closure_from(edge.built_on for edge in edges)
+
+    def _closure_from(self, attempts: Iterable[AttemptId]) -> frozenset[AttemptId]:
+        """*attempts*, and every attempt their recorded edges lead to."""
         found: set[AttemptId] = set()
-        frontier = [edge.built_on for edge in edges]
+        frontier = list(attempts)
         while frontier:
             attempt = frontier.pop()
             if attempt in found:
@@ -270,18 +288,35 @@ class ModuleLockTable:
         )
 
     def _requester_built_on(
-        self, task_id: str, named: Iterable[Edge] = (),
+        self, task_id: str, named: Iterable[AttemptId] = (),
     ) -> frozenset[AttemptId]:
-        return self._built_on_closure((*self._edges.get(task_id, ()), *named))
+        """Every attempt *task_id*'s request is built on: its recorded edges' and the *named* ones, transitively.
+
+        The one spelling the acquires and :meth:`admits` share, so the read
+        and the acquire of a claim cannot disagree on it.
+        """
+        own = (edge.built_on for edge in self._edges.get(task_id, ()))
+        return self._closure_from((*own, *named))
+
+    def _contended(self, task_id: str, modules: Iterable[str]) -> list[str]:
+        """The normalized keys of *modules* that *task_id*'s request contends for: those it does not hold already.
+
+        THE own-key rule every gate and every view reads (INV-5): a task is
+        never refused, by a holder or by a reservation, on a key it holds, so a
+        restored hold whose task is dispatched is not blocked by a pin parked
+        behind it (plans/one-merge-request-per-task-prd.md D19).
+        """
+        depth = self._config.lock_depth
+        held = self._held.get(task_id, set())
+        return [key for key in dict.fromkeys(normalize_lock(m, depth) for m in modules) if key not in held]
 
     def _refusing_counts(self, task_id: str, modules: Iterable[str]) -> dict[str, _KeyCount]:
         """``{normalized key: count}`` for each of *modules* on which *task_id*'s acquire would be refused by a holder."""
-        depth = self._config.lock_depth
         column = self._acquire_column(task_id)
         built_on = self._requester_built_on(task_id)
         counts = {
             module: self._count_against(module, task_id, column=column, built_on=built_on)
-            for module in {normalize_lock(m, depth) for m in modules}
+            for module in self._contended(task_id, modules)
         }
         return {module: count for module, count in counts.items() if count.blockers(module)}
 
@@ -488,11 +523,9 @@ class ModuleLockTable:
 
         A READ — it mutates nothing and evicts nothing.
         """
-        depth = self._config.lock_depth
-        normalized = {normalize_lock(m, depth) for m in modules}
         built_on = self._requester_built_on(task_id)
         owners: set[str] = set()
-        for module in normalized:
+        for module in self._contended(task_id, modules):
             owners.update(self._iter_blocking_park_owners(module, task_id, built_on=built_on))
         return sorted(owners)
 
@@ -523,17 +556,16 @@ class ModuleLockTable:
         Composed from :meth:`_count_against` (a writer is HELD, a refusing
         sealed holder SEALED) and :meth:`_iter_blocking_park_owners` over the
         same normalized keys the gate tests, so it names exactly what the gate honours (INV-5): never
-        a buried park, never the requester's own.  Sorted and de-duplicated;
-        empty means the acquire would succeed.  A READ.
+        a buried park, never the requester's own, never one on a key it holds.  Sorted and
+        de-duplicated; empty means the acquire would succeed.  A READ.
         """
-        depth = self._config.lock_depth
         found: set[Blocker] = {
             blocker
             for module, count in self._refusing_counts(task_id, modules).items()
             for blocker in count.blockers(module)
         }
         built_on = self._requester_built_on(task_id)
-        for module in {normalize_lock(m, depth) for m in modules}:
+        for module in self._contended(task_id, modules):
             found.update(
                 Blocker(module, owner, BlockerKind.PARKED)
                 for owner in self._iter_blocking_park_owners(module, task_id, built_on=built_on)
@@ -633,8 +665,8 @@ class ModuleLockTable:
         at ANY stack level.  Sorted.
 
         For a tier *priority*, or none, an entry at ANY rank counts as owned —
-        a buried entry and a pin entry included — because fairness completion
-        fills coverage gaps and never re-ranks.  For a :class:`PinOrder`, a
+        a buried entry and a pin entry included: a tier remainder never
+        re-ranks a key the owner already parks.  For a :class:`PinOrder`, a
         key counts as owned only at that pin rank or better (task 6040): the
         owner's own fairness entry does not cover its pin reservation, which
         :meth:`install_parks` then stacks above it.
@@ -1131,6 +1163,22 @@ class ModuleLockTable:
         """Return True if task_id currently holds any module locks."""
         return task_id in self._held
 
+    def _write_held(self, task_id: str, keys: set[str] | None) -> None:
+        """The one writer of ``_held``, which then tells ``on_held_change`` the task's keys.
+
+        ``None`` removes the entry (no write when there is none); an empty set
+        keeps a keyless entry.  The observer hears every write, including one
+        that leaves the keys as they were.  Each mutator settles the task's
+        edges before calling here, so the observer reads the table as the
+        mutator leaves it.
+        """
+        if keys is None:
+            if self._held.pop(task_id, None) is None:
+                return
+        else:
+            self._held[task_id] = keys
+        self._on_held_change(task_id, frozenset(keys or ()))
+
     def try_acquire(
         self,
         task_id: str,
@@ -1139,7 +1187,11 @@ class ModuleLockTable:
         admitted_parks: frozenset[str] = frozenset(),
         edges: Collection[Edge] = (),
     ) -> bool:
-        """Non-blocking attempt to acquire all module locks.
+        """Non-blocking attempt to acquire all module locks, adding them to what the task holds.
+
+        Keys the task already holds are not contended (:meth:`_contended`):
+        neither a holder nor a reservation refuses them, so a dispatch over a
+        restored hold is a union with it, never an overwrite.
 
         Uses hierarchical conflict detection: a lock on ``A/B`` conflicts with
         ``A/B/C`` (and vice-versa) but NOT with ``A/D``.  Also refuses if any
@@ -1181,15 +1233,15 @@ class ModuleLockTable:
         normalized = list({normalize_lock(m, depth) for m in modules})
         if not self._admits(
             task_id,
-            normalized,
-            built_on=self._requester_built_on(task_id, named),
+            self._contended(task_id, normalized),
+            built_on=self._requester_built_on(task_id, (edge.built_on for edge in named)),
             admitted_parks=admitted_parks,
         ):
             return False
 
-        self._held[task_id] = set(normalized)
         if named:
             self._edges[task_id] = named
+        self._write_held(task_id, self._held.get(task_id, set()) | set(normalized))
         logger.info(f'Task {task_id} acquired locks: {normalized}')
         return True
 
@@ -1236,9 +1288,55 @@ class ModuleLockTable:
                     f'lead back to task {task_id!r}'
                 )
 
+    def admits(
+        self,
+        task_id: str,
+        modules: list[str],
+        *,
+        built_on: Collection[AttemptId] = (),
+        admitted_parks: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Whether :meth:`try_acquire` with edges to *built_on* would admit *modules* now. A READ."""
+        return self._admits(
+            task_id,
+            self._contended(task_id, modules),
+            built_on=self._requester_built_on(task_id, built_on),
+            admitted_parks=admitted_parks,
+        )
+
+    def counts_as_sealed(self, task_id: str) -> bool:
+        """Whether the count treats *task_id* as sealed, as a holder and as a requester. A READ."""
+        return self._sealed_for_count(task_id)
+
+    def leads_to_task(self, task_id: str, other_task: str) -> bool:
+        """Whether *task_id*'s edges lead, through any number of steps, to an attempt of *other_task*. A READ."""
+        return any(
+            attempt.task_id == other_task
+            for attempt in self._built_on_closure(self._edges.get(task_id, ()))
+        )
+
     def built_on_of(self, task_id: str) -> tuple[Edge, ...]:
         """The edges of *task_id*'s live attempt, ordered by built-on attempt; empty for none. A READ."""
         return self._edges.get(task_id, ())
+
+    def keep_edges(self, task_id: str, kept: Collection[AttemptId]) -> tuple[Edge, ...]:
+        """Drop *task_id*'s edges to attempts outside *kept*, and return the edges left; never adds one.
+
+        The settle's trim (plans/start-on-queued-work-prd.md invariant 4): after a cut,
+        a re-stack or the replay onto main, the edges equal those of the branch's new
+        recorded base.  ValueError naming any attempt in *kept* that *task_id* has no
+        edge to, before anything is dropped.
+        """
+        edges = self._edges.get(task_id, ())
+        unknown = sorted(set(kept) - {edge.built_on for edge in edges})
+        if unknown:
+            raise ValueError(f'task {task_id!r} has no edge to {unknown!r}; keep_edges never adds one')
+        remaining = tuple(edge for edge in edges if edge.built_on in set(kept))
+        if remaining:
+            self._edges[task_id] = remaining
+        else:
+            self._edges.pop(task_id, None)
+        return remaining
 
     def snapshot_holder_roles(self) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
         """``{key: (sorted writers, sorted sealed holders)}`` for every held key, split by the count's own :meth:`_sealed_for_count`."""
@@ -1275,7 +1373,8 @@ class ModuleLockTable:
         none), the same shape as ``release_subset``.
         """
         self._edges.pop(task_id, None)
-        released = sorted(self._held.pop(task_id, set()))
+        released = sorted(self._held.get(task_id, ()))
+        self._write_held(task_id, None)
         if released:
             logger.info(f'Task {task_id} released locks: {released}')
         return released
@@ -1294,22 +1393,30 @@ class ModuleLockTable:
         to_drop = {normalize_lock(m, depth) for m in modules} & held
         if not to_drop:
             return []
-        held.difference_update(to_drop)
-        if not held:
-            del self._held[task_id]
+        self._write_held(task_id, (held - to_drop) or None)
         released = sorted(to_drop)
         logger.info(f'Task {task_id} released subset: {released}')
         return released
 
-    def withdraw_acquire(self, task_id: str) -> list[str]:
-        """Undo a ``try_acquire`` whose dispatch never happened: drop the task's entry, keyless or not, so ``is_held`` turns False, and its edges.
+    def withdraw_acquire(self, task_id: str, *, keep: Collection[str] = ()) -> list[str]:
+        """Undo a ``try_acquire`` whose dispatch never happened: drop the task's keys outside *keep*, and its edges.
+
+        *keep* names the keys the task held before the acquire, a restored hold
+        the acquire was a union with; with none kept the entry goes, keyless or
+        not, so ``is_held`` turns False.
 
         Not a release: it is for a hold no ``lock_acquired`` has announced, and a
         dispatched task's locks go through ``Scheduler.release``
-        (orchestrator/tests/test_lock_release_single_writer_guard.py).
+        (orchestrator/tests/test_lock_release_single_writer_guard.py). The one
+        exception is a dispatch undone before its slot is kept
+        (``Scheduler.put_back``), which withdraws through here and announces the
+        withdrawn keys' ``lock_released`` itself.
         """
-        withdrawn = sorted(self._held.pop(task_id, set()))
+        held = self._held.get(task_id, set())
+        kept = held & set(keep)
         self._edges.pop(task_id, None)
+        self._write_held(task_id, kept or None)
+        withdrawn = sorted(held - kept)
         logger.info(f'Task {task_id} withdrew its acquire: {withdrawn}')
         return withdrawn
 
@@ -1327,7 +1434,7 @@ class ModuleLockTable:
         if not self._admits(task_id, new_modules, built_on=self._requester_built_on(task_id)):
             return False
 
-        self._held.setdefault(task_id, set()).update(new_modules)
+        self._write_held(task_id, current | set(new_modules))
         logger.info(f'Task {task_id} expanded locks: {new_modules}')
         return True
 

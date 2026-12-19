@@ -48,9 +48,13 @@ _COMPACT_FLAG = '--compact'
 class RawGraph(Protocol):
     """falkordb's ``AsyncGraph`` call shape: each call returns an awaitable, which the handle budgets."""
 
-    def query(self, q: str, params: dict[str, Any] | None = None) -> Awaitable[Any]: ...
+    def query(
+        self, q: str, params: dict[str, Any] | None = None, *, timeout: int | None = None,
+    ) -> Awaitable[Any]: ...
 
-    def ro_query(self, q: str, params: dict[str, Any] | None = None) -> Awaitable[Any]: ...
+    def ro_query(
+        self, q: str, params: dict[str, Any] | None = None, *, timeout: int | None = None,
+    ) -> Awaitable[Any]: ...
 
     def execute_command(self, *args: Any) -> Awaitable[Any]: ...
 
@@ -66,12 +70,26 @@ class GraphHandle(Protocol):
     def name(self) -> str: ...
 
     async def query(
-        self, cypher: str, params: dict[str, Any] | None = None, *, op: str,
-    ) -> Any: ...
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        op: str,
+        server_timeout_ms: int | None = None,
+    ) -> Any:
+        """A budgeted write; *server_timeout_ms*, when set, is also FalkorDB's own query TIMEOUT."""
+        ...
 
     async def ro_query(
-        self, cypher: str, params: dict[str, Any] | None = None, *, op: str,
-    ) -> Any: ...
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        op: str,
+        server_timeout_ms: int | None = None,
+    ) -> Any:
+        """A budgeted read; *server_timeout_ms*, when set, is also FalkorDB's own query TIMEOUT."""
+        ...
 
     async def ro_query_compact(self, cypher: str, *, op: str) -> Any:
         """A compact-transport read; values are inlined, because this transport binds no params."""
@@ -115,20 +133,36 @@ class BudgetedGraph(GraphHandle):
         return self._name
 
     async def query(
-        self, cypher: str, params: dict[str, Any] | None = None, *, op: str,
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        op: str,
+        server_timeout_ms: int | None = None,
     ) -> Any:
-        return await await_within(
-            self._raw.query(*_raw_args(cypher, params)),
-            store=STORE, op=op, budget_s=self._write_budget_s,
+        raw_args = _raw_args(cypher, params)
+        write = (
+            self._raw.query(*raw_args)
+            if server_timeout_ms is None
+            else self._raw.query(*raw_args, timeout=server_timeout_ms)
         )
+        return await await_within(write, store=STORE, op=op, budget_s=self._write_budget_s)
 
     async def ro_query(
-        self, cypher: str, params: dict[str, Any] | None = None, *, op: str,
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        op: str,
+        server_timeout_ms: int | None = None,
     ) -> Any:
-        return await await_within(
-            self._raw.ro_query(*_raw_args(cypher, params)),
-            store=STORE, op=op, budget_s=self._read_budget_s,
+        raw_args = _raw_args(cypher, params)
+        read = (
+            self._raw.ro_query(*raw_args)
+            if server_timeout_ms is None
+            else self._raw.ro_query(*raw_args, timeout=server_timeout_ms)
         )
+        return await await_within(read, store=STORE, op=op, budget_s=self._read_budget_s)
 
     async def ro_query_compact(self, cypher: str, *, op: str) -> Any:
         return await await_within(
@@ -149,10 +183,7 @@ def _raw_args(cypher: str, params: dict[str, Any] | None) -> tuple[Any, ...]:
 class FalkorGraphAccess(GraphAccess):
     """The production provider: each group's graph from the driver's one connection.
 
-    graphiti_core annotates ``FalkorDriver._get_graph`` as returning falkordb's
-    synchronous ``Graph``, although the asyncio connection returns an
-    ``AsyncGraph``; task 9189 resolves the graph through
-    ``driver.client.select_graph`` instead and drops the suppression below.
+    Each group's graph comes from that connection's ``client.select_graph``.
     """
 
     __slots__ = ('_driver', '_read_budget_s', '_write_budget_s')
@@ -166,7 +197,7 @@ class FalkorGraphAccess(GraphAccess):
 
     def graph(self, group_id: str) -> GraphHandle:
         return BudgetedGraph(
-            self._driver._get_graph(group_id),  # pyright: ignore[reportArgumentType]  # debt: task 9189
+            self._driver.client.select_graph(group_id),
             name=group_id,
             read_budget_s=self._read_budget_s,
             write_budget_s=self._write_budget_s,
@@ -185,13 +216,16 @@ class OpBoundReader:
 
     handle: GraphHandle
     op: str
+    server_timeout_ms: int | None = None
 
     @property
     def name(self) -> str:
         return self.handle.name
 
     async def ro_query(self, cypher: str, params: dict[str, Any] | None = None) -> Any:
-        return await self.handle.ro_query(cypher, params, op=self.op)
+        return await self.handle.ro_query(
+            cypher, params, op=self.op, server_timeout_ms=self.server_timeout_ms,
+        )
 
 
 async def paged_ro_query(
@@ -204,10 +238,14 @@ async def paged_ro_query(
     page_size: int = DEFAULT_READ_PAGE_SIZE,
     resultset_size: int = RESULTSET_SIZE,
     max_pages: int = MAX_READ_PAGES,
+    server_timeout_ms: int | None = None,
 ) -> PagedRead:
-    """``paged_read.paged_ro_query`` over *graph*, the census and every page budgeted under *op*."""
+    """``paged_read.paged_ro_query`` over *graph*, the census and every page budgeted under *op*.
+
+    *server_timeout_ms*, when set, is FalkorDB's own query TIMEOUT on the census and every page.
+    """
     return await paged_read.paged_ro_query(
-        OpBoundReader(graph, op),
+        OpBoundReader(graph, op, server_timeout_ms),
         page_template,
         census_cypher,
         params=params,

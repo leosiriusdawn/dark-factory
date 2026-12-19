@@ -185,7 +185,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "dispatch_reserve_hold"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "slot-wait-event"
         binding: "built here; grep absent on main 8806eb19eb"
@@ -193,7 +193,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "reserve_slot_wait"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "all-held-tick-is-not-drained"
         binding: "built here; boundary row C4b"

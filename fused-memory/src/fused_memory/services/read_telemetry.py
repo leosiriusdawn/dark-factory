@@ -49,6 +49,19 @@ the summariser itself faulted.  ``write_ops`` is the table this same task adds a
 prune for because it reached 16 GB, so an unbounded caller-supplied string has
 no business in it.
 
+RELATION READINGS.  Only the MCP ``search`` tool computes a reply's
+``task_facts`` field, so it is the only producer that passes its reading counts in and the
+only one whose rows carry ``readings``: how many links the reader was shown
+with each relation reading (plans/fused-recall-relations-and-routes-prd.md
+C3).  The key is additive, so ``SEARCH_TELEMETRY_SCHEMA_VERSION`` is not
+bumped: a reader filtering rows on it would otherwise drop every new row.
+
+TASK SEARCH.  This module is also the home of the ``search_tasks`` row shape
+(plans/fused-recall-relations-and-routes-prd.md C4): ``task_search_params`` builds
+its ``params`` and ``summarize_task_search`` its ``result_summary``.  It reuses
+the query bound and the result cap above, and is total over any reply, so a
+malformed reply never turns a working task search into an error.
+
 SEAM NOTE (PRD §8).  When task 3127's triage acknowledgement lands, its
 ``routed`` / ``canonical_id`` fields join this dict — PRODUCED there, only
 LOGGED here.  Do not implement them in this module.
@@ -57,9 +70,13 @@ LOGGED here.  Do not implement them in this module.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fused_memory.middleware.recall_annotation import Reading
 
 SEARCH_TELEMETRY_SCHEMA_VERSION = 1
+TASK_SEARCH_TELEMETRY_SCHEMA_VERSION = 1
 
 # CHARACTERS, not tokens — see the module docstring.  Emitted as a key so a
 # reader never has to infer it.
@@ -221,6 +238,7 @@ def summarize_search_results(
     *,
     max_results: int = SEARCH_TELEMETRY_MAX_RESULTS,
     failed_stores: Any = None,
+    readings: Mapping[Reading, int] | None = None,
 ) -> dict[str, Any]:
     """Summarise search results into the journalled ``result_summary`` shape.
 
@@ -241,7 +259,8 @@ def summarize_search_results(
          'results_logged': int,      # how many per-result entries were kept
          'results_truncated': bool,  # True iff entries were dropped by the cap
          'degraded': bool,           # a selected store raised or timed out
-         'failed_stores': [str]}     # which ones; empty on a healthy search
+         'failed_stores': [str],     # which ones; empty on a healthy search
+         'readings'?: {str: int}}    # links shown per relation reading, given readings
 
     ``folded_child_ids`` appears only for a grouped entry that actually folded
     children, so an ungrouped row carries no empty-list noise.
@@ -253,7 +272,7 @@ def summarize_search_results(
     """
     items = list(results) if results else []
     kept = items[:max_results] if max_results >= 0 else items
-    return {
+    summary = {
         'schema_version': SEARCH_TELEMETRY_SCHEMA_VERSION,
         'count': len(items),
         'size_unit': SEARCH_TELEMETRY_SIZE_UNIT,
@@ -261,4 +280,65 @@ def summarize_search_results(
         'results_logged': len(kept),
         'results_truncated': len(kept) < len(items),
         **_degradation(failed_stores),
+    }
+    if readings is not None:
+        summary['readings'] = {reading.value: count for reading, count in readings.items()}
+    return summary
+
+
+def caller_params(*, caller_agent_id: str | None, caller_task_id: str | None) -> dict[str, str]:
+    """The caller identity a read row records: each id only when supplied."""
+    supplied = {'caller_agent_id': caller_agent_id, 'caller_task_id': caller_task_id}
+    return {key: value for key, value in supplied.items() if value is not None}
+
+
+def task_search_params(
+    *,
+    query: str | None,
+    similar_to: str | int | None,
+    limit_requested: int,
+    limit: int | None,
+    score_threshold: float,
+    caller_agent_id: str | None,
+    caller_task_id: str | None,
+) -> dict[str, Any]:
+    """The ``params`` of a search_tasks journal row.
+
+    ``mode`` is 'query' or 'similar_to' when exactly one was given, else
+    'refused'; whichever of the two was given is recorded either way.
+    ``limit`` is the limit the search ran with (None when the requested one
+    was refused) and ``limit_requested`` the caller's.
+    """
+    modes = [name for name, given in (('query', query), ('similar_to', similar_to)) if given is not None]
+    params: dict[str, Any] = {'mode': modes[0] if len(modes) == 1 else 'refused'}
+    if query is not None:
+        params |= summarize_search_query(query)
+    if similar_to is not None:
+        params['similar_to'] = str(similar_to)
+    params |= {'limit': limit, 'limit_requested': limit_requested, 'score_threshold': score_threshold}
+    return params | caller_params(caller_agent_id=caller_agent_id, caller_task_id=caller_task_id)
+
+
+def summarize_task_search(reply: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``result_summary`` of a search_tasks journal row; never raises.
+
+    ``count`` is the reply's hit count. Hits past SEARCH_TELEMETRY_MAX_RESULTS
+    are dropped (``results_truncated``) and a hit that is not a dict is
+    skipped, so ``results_logged`` can fall short of ``count`` either way.
+    """
+    hits = reply.get('results')
+    items = hits if isinstance(hits, list) else []
+    kept = [
+        {'task_id': hit.get('task_id'), 'score': hit.get('score'), 'status': hit.get('status')}
+        for hit in items[:SEARCH_TELEMETRY_MAX_RESULTS]
+        if isinstance(hit, Mapping)
+    ]
+    return {
+        'schema_version': TASK_SEARCH_TELEMETRY_SCHEMA_VERSION,
+        'count': len(items),
+        'results': kept,
+        'results_logged': len(kept),
+        'results_truncated': len(items) > SEARCH_TELEMETRY_MAX_RESULTS,
+        'error_type': reply.get('error_type'),
+        'degraded': reply.get('degraded') is True,
     }

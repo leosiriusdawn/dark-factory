@@ -64,7 +64,8 @@ from fused_memory.server.grouped_read import (
     PARENT_ID_KEY,
 )
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService, SearchResults
+from fused_memory.services.memory_reads import SearchResults
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 
 ALL_LINK_HEAL_PREFIXES = ['recon-stage-', 'curator-', 'link-heal-']
@@ -423,14 +424,16 @@ async def run_corpus_apply(
     limits: RunLimits = DEFAULT_LIMITS,
     filer: EscapeFiler | None = None,
     approved_plan_sha256: str | None = None,
+    projects: Sequence[str] = PROJECTS,
 ) -> RunReport:
-    """``run_apply`` of the corpus-planned heals over the harness's store."""
+    """``run_apply`` of the corpus-planned heals in *projects* over the harness's store."""
     return await run_apply(
         store=harness.store(),
         ledger=ledger,
         limits=limits,
         filer=filer or RecordingFiler(),
         source=RunSource.CORPUS,
+        projects=projects,
         approved_plan_sha256=approved_plan_sha256,
     )
 
@@ -441,14 +444,17 @@ async def run_deterministic_apply(
     *,
     filer: EscapeFiler | None = None,
     approved_plan_sha256: str | None = None,
+    projects: Sequence[str] = PROJECTS,
 ) -> RunReport:
-    """``run_apply`` of the deterministically planned heals over the harness's store."""
+    """``run_apply`` of the deterministically planned heals in *projects* over the
+    harness's store."""
     return await run_apply(
         store=harness.store(),
         ledger=ledger,
         limits=DEFAULT_LIMITS,
         filer=filer or RecordingFiler(),
         source=RunSource.DETERMINISTIC,
+        projects=projects,
         approved_plan_sha256=approved_plan_sha256,
     )
 

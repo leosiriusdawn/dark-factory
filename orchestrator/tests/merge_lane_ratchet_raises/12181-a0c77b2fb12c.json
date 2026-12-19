@@ -1,0 +1,18 @@
+{
+  "task_id": "12181",
+  "reason": "Defect fix (task 12181): new tests in orchestrator/tests/test_workflow_review_suggestion_deferral.py drive TaskWorkflow._finalise_recovery_done (the private chokepoint of every already-merged guard, which gains the deferred-queue flush) and stub its private collaborators _delivered_checks_block, _reconcile_metadata_files_for_done, _mark_blocked and _route_review_suggestions_to_curator, plus _run_merge_phase/_merge_and_finalise to leave a queue behind a blocked merge. No public entry reaches the recovery-DONE chokepoint or the merge tail; the new public entry flush_review_suggestions_after_landing is driven publicly.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_review_suggestion_deferral.py",
+      "baseline": 21,
+      "current": 30
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6151,
+      "current": 6160
+    }
+  ]
+}

@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 from _orch_helpers import pydantic_spec
 
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
-from orchestrator.config import OrchestratorConfig, ReviewConfig
+from orchestrator.config import EffortConfig, OrchestratorConfig, ReviewConfig, TurnsConfig
 from orchestrator.event_store import EventStore
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -81,6 +81,8 @@ def _config(tmp_path: Path, max_review_cycles: int, max_amendment_rounds: int) -
     config.review.reviewer_briefing = ReviewConfig().reviewer_briefing
     config.models = MagicMock()
     config.models.reviewer = 'sonnet'
+    config.effort = EffortConfig()
+    config.max_turns = TurnsConfig()
     return config
 
 
@@ -104,5 +106,6 @@ def _artifacts_with_a_done_plan(worktree: Path, task_id: str, session_id: str) -
         'steps': [{'id': 'step-1', 'type': 'impl', 'description': 'd', 'status': 'done',
                    'commit': 'abc123', 'prerequisites': [], 'files': []}],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(session_id)
     return artifacts

@@ -180,6 +180,7 @@ class TestLandedOutboxFsyncDurability:
     simulated crash".
     """
 
+    @pytest.mark.production_durability
     def test_record_fsyncs_file_and_parent_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

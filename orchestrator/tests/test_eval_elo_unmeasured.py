@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from _eval_refusal import answered, refused_agent_result
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.evals import elo, judge
 from orchestrator.evals.elo import (

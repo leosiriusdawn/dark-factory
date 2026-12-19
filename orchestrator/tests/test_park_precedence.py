@@ -22,6 +22,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _park_test_helpers import event_data_for, make_task, park_world
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.lock_table import ModuleLockTable
@@ -219,13 +221,14 @@ _SHAPES = {
 @pytest.mark.parametrize('orientation', ['head_top', 'follower_top'])
 @pytest.mark.parametrize('shape', sorted(_SHAPES))
 async def test_partially_parked_owners_in_a_cycle_dispatch_the_precedence_head(
+    schedulers: Schedulers,
     tmp_path: Path, shape: str, orientation: str,
 ):
     owners = _SHAPES[shape]
     follower = max(owners, key=int)
     score_top = '787' if orientation == 'head_top' else follower
     now = datetime.now(UTC)
-    world = park_world(tmp_path)
+    world = park_world(schedulers, tmp_path)
     footprints: dict[str, list[str]] = {}
     tasks: list[dict] = []
     for owner, (parked, needed) in owners.items():

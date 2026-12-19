@@ -22,20 +22,17 @@ from __future__ import annotations
 
 import argparse
 import enum
-import functools
-import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 try:
     import check_lock_charter_drift as drift
-    from dashboard.config import DEFAULT_FUSED_MEMORY_URLS, DashboardConfig
+    import mcp_servers
+    from mcp_servers import ToolCall
     from shared.elision import elide_at_word
-    from shared.mcp_post import mcp_server_base
-    from shared.mcp_session import SyncMcpSession
     from shared.project_layout import default_project_root
     from shared.task_statuses import ACTIVE, TaskStatus
 except ImportError as exc:
@@ -63,12 +60,8 @@ CHECK_COMMAND = 'uv run --project shared python scripts/check_lock_charter_drift
 DRY_RUN_COMMAND = 'uv run --project shared python scripts/lock_charter_drift_heal.py --dry-run'
 
 TITLE_CAP = 100
-FUSED_MEMORY_URL_ENV = 'FUSED_MEMORY_MCP_URL'
 FUSED_MEMORY_TIMEOUT_SECS = 120
 ESCALATION_TIMEOUT_SECS = 30
-
-ToolCall = Callable[[str, dict[str, object]], Mapping[str, object]]
-"""One MCP tool call: tool name and arguments in, the tool's reply out."""
 
 
 class RouteFailure(Exception):
@@ -303,25 +296,25 @@ def dry_run_text(report: drift.Report) -> str:
 
 
 def configured_escalation_url(project_root: Path) -> str:
-    config = DashboardConfig(project_root=project_root)
-    url = config.escalation_urls.get(config.project_root.name)
-    if url is None:
-        raise RouteFailure(f'{config.project_root} configures no escalation server (escalation.port)')
-    return url
-
-
-def _call_tool(base_url: str, tool: str, arguments: dict[str, object], *, timeout: float) -> dict:
-    with SyncMcpSession(base_url, client_name=AGENT_ROLE, timeout=timeout) as session:
-        return session.call_tool(tool, arguments)
+    try:
+        return mcp_servers.escalation_url(project_root)
+    except mcp_servers.EscalationUnconfigured as exc:
+        raise RouteFailure(str(exc)) from exc
 
 
 def build_ports(project_root: Path, fused_memory_url: str | None, escalation_url: str | None) -> Ports:
     """Both MCP servers over the real transport; a URL left None takes its default."""
-    fused_memory = fused_memory_url or os.environ.get(FUSED_MEMORY_URL_ENV, DEFAULT_FUSED_MEMORY_URLS[0])
-    escalation = escalation_url or configured_escalation_url(project_root)
     return Ports(
-        fused_memory=functools.partial(_call_tool, mcp_server_base(fused_memory), timeout=FUSED_MEMORY_TIMEOUT_SECS),
-        escalation=functools.partial(_call_tool, mcp_server_base(escalation), timeout=ESCALATION_TIMEOUT_SECS),
+        fused_memory=mcp_servers.tool_call(
+            mcp_servers.fused_memory_url(override=fused_memory_url),
+            client_name=AGENT_ROLE,
+            timeout=FUSED_MEMORY_TIMEOUT_SECS,
+        ),
+        escalation=mcp_servers.tool_call(
+            escalation_url or configured_escalation_url(project_root),
+            client_name=AGENT_ROLE,
+            timeout=ESCALATION_TIMEOUT_SECS,
+        ),
     )
 
 
@@ -333,10 +326,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument('--project-root', type=Path, default=None, help="the main checkout (default: this checkout's)")
     parser.add_argument('--reify-repo', default=None, help='reify checkout to compare against (out-ranks $REIFY_ROOT)')
-    parser.add_argument(
-        '--fused-memory-url', default=None,
-        help=f'fused-memory base URL (default: ${FUSED_MEMORY_URL_ENV} or {DEFAULT_FUSED_MEMORY_URLS[0]})',
-    )
+    mcp_servers.add_fused_memory_url_argument(parser)
     parser.add_argument(
         '--escalation-url', default=None, help="escalation MCP URL (default: from the project's orchestrator config)",
     )

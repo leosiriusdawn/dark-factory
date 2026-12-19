@@ -49,7 +49,6 @@ from collections.abc import Callable
 
 import pytest
 from git_listing import git, tracked_files
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shell_logical_lines import logical_lines
 from systemd_unit_invariants import (
     EXEC_START_PREFIX,
@@ -59,7 +58,7 @@ from systemd_unit_invariants import (
     logical_exec_start,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -82,6 +81,7 @@ _EXPECTED_UV_RUN_UNITS = frozenset(
         "scripts/fused-memory-flag-marker-sweep.service",
         "scripts/fused-memory-link-heal.service",
         "scripts/fused-memory-memory-eval.service",
+        "scripts/fused-memory-overtaken-claims.service",
         "scripts/fused-memory.service.template",
         "scripts/legibility-transcript-check@.service",
         "scripts/legibility-trickle-health@.service",
@@ -122,6 +122,7 @@ _EXPECTED_UV_RUN_SCRIPTS = frozenset(
         "scripts/fused-memory-flag-marker-sweep.sh",
         "scripts/fused-memory-link-heal.sh",
         "scripts/fused-memory-memory-eval.sh",
+        "scripts/fused-memory-overtaken-claims.sh",
         "scripts/install-declared-files-remap-timer.sh",
         "scripts/install-exception-owner-sweep-timer.sh",
         "scripts/install-lock-charter-drift-check-timer.sh",

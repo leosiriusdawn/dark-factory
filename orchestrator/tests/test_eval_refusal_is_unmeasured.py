@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from _eval_refusal import REFUSAL_COST_USD, answered, refused_agent_result
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.evals import compare, judge
 from orchestrator.evals.compare import ASSESSOR_SCHEMA, ComparisonReport

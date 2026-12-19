@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
+
 
 @dataclass(frozen=True)
 class VouchingVerdict:
@@ -40,6 +42,20 @@ class VouchingVerdict:
 
 
 @dataclass(frozen=True)
+class Vouch:
+    """What a green verify hands each in-flight entry its tree contains (task 10995).
+
+    ``verdict`` is the green verify, ``coverage`` its type gate, and ``deep``
+    is True only for a chain tip's verify, whose adoptions count toward a
+    deep verify's yield.
+    """
+
+    verdict: VouchingVerdict
+    coverage: TypecheckCoverage | None
+    deep: bool
+
+
+@dataclass(frozen=True)
 class LandingAttribution:
     """How one landing counts, decided once and written into both of its records.
 
@@ -57,6 +73,13 @@ class LandingAttribution:
 
 ORDINARY_LANDING = LandingAttribution()
 """A sequential landing on its own verify: no chain yield, no vouch."""
+
+
+def resting_verdict(
+    attribution: LandingAttribution, chain_vouch: VouchingVerdict | None, own: VouchingVerdict,
+) -> VouchingVerdict:
+    """The verify a landing rested on: its adopter's, else its chain tip's, else its *own* (task 11001)."""
+    return attribution.vouched_by or chain_vouch or own
 
 
 def finalized_fields(verdict: VouchingVerdict | None) -> dict[str, str | None]:

@@ -71,10 +71,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_xdist_groups import single_xdist_group
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # tests/scripts/<file>.py and shared/tests/<file>.py are both exactly two levels
 # below the repo root, so this constant carried over verbatim from the guard's
@@ -145,6 +145,8 @@ _SRC_TREES = (
 _ALLOWED_RENAMERS = {
     ('shared/src/shared/safe_io.py', 'atomic_write_text'):
         'THE consolidated implementation — the one blessed home for this pattern.',
+    ('shared/src/shared/safe_io.py', 'write_staged_texts'):
+        'The consolidated multi-file staged writer: every body to a temp before any replace.',
     ('shared/src/shared/safe_io.py', 'load_json_or_warn'):
         'Quarantine rename of a corrupt file (<name>.corrupt); not a write path.',
     ('orchestrator/src/orchestrator/fleet_files.py', 'atomic_write_text'):
@@ -183,6 +185,16 @@ _ALLOWED_RENAMERS = {
         'leg removes it (task 12088). No content to write; the rename is the '
         'operation. Same class as EventQueue.replay_dead_letters / '
         'GitOps._rename_unregistered.',
+    ('orchestrator/src/orchestrator/build_canon.py', '_claim'):
+        'MOVES an existing stamped build DIRECTORY out of the worktree into an '
+        'owned claims dir under a held flock, as an atomic CLAIM so exactly one '
+        'concurrent resolver removes it (task 10785). No content to write; the '
+        'rename is the operation. Same class as pytest_temp_root._claim_if_stale '
+        '/ GitOps._rename_unregistered.',
+    ('orchestrator/src/orchestrator/mcp/markup_outbox.py', '_set_aside'):
+        'MOVES an existing outbox entry aside as <entry>.rejected (task 7927) '
+        'so the relay stops retrying it. No content to write; the rename is '
+        'the operation. Same class as rebase_recovery._move_aside.',
     ('escalation/src/escalation/sweep.py', '_atomic_move'):
         'Out of task 3223 enumerated scope; moves an existing file, does not write.',
     ('orchestrator/src/orchestrator/digest.py', 'write_digest_entry'):
@@ -290,19 +302,25 @@ _ALLOWED_RENAMERS = {
         'disjoint-path discipline, so two writers can never share a temp path '
         'even if they bypass _persist_lock), and the asyncio.to_thread offload '
         'that keeps the blocking I/O off the event loop under burst load.',
-    ('fused-memory/src/fused_memory/reconciliation/dead_letter_writer.py', 'DeadLetterWriter._rotate'):
+    ('fused-memory/src/fused_memory/recon_state/dead_letter_writer.py', 'DeadLetterWriter._rotate'):
         'MOVES existing files: cascade-rotates dead_letter.jsonl -> .1 -> .2 '
         '-> ... There is no content string, only os.replace(src, dst) per '
         'slot, so this is the same class as escalation sweep._atomic_move / '
         'queue._archive_resolved and atomic_write_text has nothing to be '
         'handed.',
-    ('fused-memory/src/fused_memory/reconciliation/event_queue.py', 'EventQueue.replay_dead_letters'):
+    ('fused-memory/src/fused_memory/recon_state/event_queue.py', 'EventQueue.replay_dead_letters'):
         'MOVES an existing file: os.replace snapshots each dead-letter file '
         'onto a ``.replaying`` sibling as an atomic CLAIM — race-safe against '
         'concurrent dead-letter writer appends and self-guarding against '
         're-replay, since a second call finds nothing left to snapshot. A '
         'claim, not a write; same class as escalation sweep._atomic_move / '
         'queue._archive_resolved.',
+    ('fused-memory/src/fused_memory/maintenance/reembed/backup_store.py', 'BackupWriter.mark_complete'):
+        'MOVES an existing, finished SQLite backup file (<out>.partial, '
+        'written by sqlite3) onto <out> once its complete marker is set (task '
+        '6803, D7). No content string exists for atomic_write_text; the rename '
+        'is the publish. Same class as EventQueue.replay_dead_letters / '
+        '_move_to_archive.',
     ('fused-memory/scripts/bake_off_storage_shape.py', '_atomic_write_text'):
         'Out of task 3223 enumerated scope; left alone deliberately — but note '
         'what this entry COSTS, because leaving that implicit would hide a '
@@ -330,18 +348,6 @@ _ALLOWED_RENAMERS = {
         'own docstring says the mechanism is copied \'(β does the same)\' — '
         'same shared artifact root, same mkstemp + os.replace, same candidacy. '
         'Migrate the two together or the copy-from-a-neighbour habit survives.',
-    ('fused-memory/scripts/run_write_triage_population_arms.py', '_write_staged'):
-        'MULTI-FILE STAGING, a semantic atomic_write_text (one path per call) '
-        'cannot express: `publish` writes the population artifact and the '
-        'pairs-to-rate file it pins by sha256, and stages BOTH bodies before '
-        'replacing EITHER, so a body that cannot be written leaves the '
-        'committed pair as it was rather than an artifact naming a pairs sha '
-        'that does not match. Two sequential atomic_write_text calls would '
-        're-open exactly that window. Pinned by test_run_write_triage_'
-        'population_arms.py::TestThePublishCommand. Its fixed `<name>.tmp` '
-        'temp name is not per-writer unique; harmless for a one-shot operator '
-        'CLI with a single writer, and the gap to close if it ever gains a '
-        'second one. Added by task 6151.',
     ('scripts/dashboard-watchdog.py', 'save_state'):
         'STDLIB-ONLY STANDALONE ENTRYPOINT — the same constraint already '
         'recorded above for fleet_files.atomic_write_text, so that '
@@ -1069,7 +1075,7 @@ _CONTROL_MODULES = {
     'shared/src': 'shared/src/shared/safe_io.py',
     'orchestrator/src': 'orchestrator/src/orchestrator/digest.py',
     'escalation/src': 'escalation/src/escalation/queue.py',
-    'fused-memory/src': 'fused-memory/src/fused_memory/reconciliation/event_queue.py',
+    'fused-memory/src': 'fused-memory/src/fused_memory/recon_state/event_queue.py',
     'fused-memory/scripts': 'fused-memory/scripts/bake_off_storage_shape.py',
     'scripts': 'scripts/legibility/codebook.py',
     'cockpit/src': 'cockpit/src/cockpit/ui_config.py',

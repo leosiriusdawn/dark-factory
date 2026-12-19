@@ -101,10 +101,6 @@ Environment=TASKMASTER_DIR=__REPO_ROOT__/taskmaster-ai
 # here; see skills/factory-init/references/recon-registration.md. Comma-separated;
 # keep spaces out of the value (systemd treats them as assignment separators).
 Environment=DASHBOARD_KNOWN_PROJECT_ROOTS=__REPO_ROOT__
-# F-infra T-8: pre-done hook for Reify project. Calls reify-audit P5 check
-# before any set_task_status(done) transition. {id} is substituted by the
-# upstream hook (pre_done_hook.py) with the actual task id at invocation time.
-Environment="FUSED_MEMORY_PREDONE_HOOK_REIFY=/home/leo/.cargo/bin/reify-audit --task {id} --pre-done"
 
 # Restart policy: always restart on failure (including watchdog-triggered),
 # back off up to 60s

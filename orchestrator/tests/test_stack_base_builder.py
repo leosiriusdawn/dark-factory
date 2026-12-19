@@ -27,12 +27,17 @@ from shared.git_async import run_git
 from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger
 from orchestrator.ref_ledger import GitRunner
 from orchestrator.stack_base_builder import (
+    BaseOrigin,
+    BaseOriginUnreadable,
     BaseRefusal,
     BaseRefusalReason,
     BaseTip,
     BuiltBase,
     build_base,
+    read_base_origin,
 )
+
+pytestmark = pytest.mark.medium
 
 EDGES_NAMESPACE = 'refs/dark-factory/stack-base-edges/'
 
@@ -459,3 +464,102 @@ class TestBaseRefusal:
             BaseRefusal(reason, (self._tip('3'),), conflicted_paths=(SHARED,))
 
         assert str(reason) in str(raised.value)
+
+
+# ---------------------------------------------------------------------------
+# Reading a built base back
+# ---------------------------------------------------------------------------
+
+
+def _four_tips(scene: Queued) -> list[BaseTip]:
+    return [
+        scene.tip('10', EdgeKind.LOCK, 100.0),
+        scene.tip('x7', EdgeKind.DEPENDENCY, 200.0),
+        scene.tip('3', EdgeKind.LOCK, 50.0),
+        scene.tip('9', EdgeKind.DEPENDENCY, 100.0),
+    ]
+
+
+async def _built(scene: Queued) -> BuiltBase:
+    built = await build_base(_run, scene.root, main='main', tips=_four_tips(scene))
+    assert isinstance(built, BuiltBase), built
+    return built
+
+
+@pytest.mark.asyncio
+class TestReadBaseOrigin:
+    async def test_a_built_base_reads_the_main_it_was_built_on_and_its_build_time(
+        self, queued: Queued, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv('GIT_COMMITTER_DATE', '1700000000 +0000')
+        built = await _built(queued)
+
+        origin = await read_base_origin(_run, queued.root, built.commit, merges=4)
+
+        assert origin == BaseOrigin(main=built.main, built_at=1700000000.0)
+
+    async def test_main_moving_on_does_not_change_the_main_a_base_was_built_on(self, queued: Queued) -> None:
+        built = await _built(queued)
+        await commit_files(queued.root, {'later.txt': 'later\n'}, 'main moves on')
+        assert await rev_parse(queued.root, 'main') != built.main
+
+        origin = await read_base_origin(_run, queued.root, built.commit, merges=4)
+
+        assert isinstance(origin, BaseOrigin)
+        assert origin.main == built.main
+
+    async def test_main_itself_is_not_a_built_base(self, queued: Queued) -> None:
+        # A second commit on main, so the chain is long enough for one merge
+        # and the read reaches the build-trailer check, not the length check.
+        await commit_files(queued.root, {'later.txt': 'later\n'}, 'main moves on')
+        main = await rev_parse(queued.root, 'main')
+
+        origin = await read_base_origin(_run, queued.root, main, merges=1)
+
+        assert isinstance(origin, BaseOriginUnreadable)
+        assert origin.base == main
+        assert 'Base-build trailer' in origin.detail
+
+    async def test_a_commit_of_another_build_below_the_base_is_unreadable(self, queued: Queued) -> None:
+        below = await _built(queued)
+        stacked = await build_base(
+            _run, queued.root, main=below.commit, tips=[queued.tip('10', EdgeKind.LOCK, 100.0)],
+        )
+        assert isinstance(stacked, BuiltBase), stacked
+
+        origin = await read_base_origin(_run, queued.root, stacked.commit, merges=2)
+
+        assert isinstance(origin, BaseOriginUnreadable)
+        assert origin.base == stacked.commit
+        assert below.commit in origin.detail
+
+    @pytest.mark.parametrize('merges', [3, 5])
+    async def test_a_merge_count_off_by_one_is_unreadable(self, queued: Queued, merges: int) -> None:
+        built = await _built(queued)
+
+        origin = await read_base_origin(_run, queued.root, built.commit, merges=merges)
+
+        assert isinstance(origin, BaseOriginUnreadable)
+        assert origin.base == built.commit
+        assert origin.detail
+
+    async def test_a_base_naming_no_object_is_unreadable(self, queued: Queued) -> None:
+        origin = await read_base_origin(_run, queued.root, MISSING_SHA, merges=1)
+
+        assert isinstance(origin, BaseOriginUnreadable)
+        assert origin.base == MISSING_SHA
+        assert origin.detail
+
+    async def test_a_git_log_that_fails_is_unreadable_with_its_reason(self, queued: Queued) -> None:
+        built = await _built(queued)
+
+        origin = await read_base_origin(_runner_refusing('log'), queued.root, built.commit, merges=4)
+
+        assert isinstance(origin, BaseOriginUnreadable)
+        assert origin.base == built.commit
+        assert 'injected failure' in origin.detail
+
+    @pytest.mark.parametrize('merges', [0, -1])
+    async def test_fewer_than_one_merge_is_a_caller_error(self, queued: Queued, merges: int) -> None:
+        with pytest.raises(ValueError):
+            await read_base_origin(_run, queued.root, 'a' * 40, merges=merges)

@@ -3,7 +3,8 @@
 Every case writes a synthetic guard module and tree under ``tmp_path``; none
 touches the real repository, so this module is not a consumer of the shared
 pass.  Each worker is a fresh interpreter, so the cases that start workers
-keep to a handful of files.
+keep to a handful of files, except the one that needs more files than the
+default worker cap to show it.
 """
 from __future__ import annotations
 
@@ -15,13 +16,21 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
-from _tree_pass_workers import TreePassWorkerError, partition_by_size, run_across_workers
-from _tree_scan import TreeAnalysis, TreePass, python_files
+from _tree_pass_workers import (
+    TreePassWorkerError,
+    partition_by_cost,
+    run_across_workers,
+    tree_pass_already_built,
+    tree_pass_for,
+)
+from _tree_scan import TreeAnalysis, TreePass, list_files, python_files
 
 import orchestrator
+
+pytestmark = pytest.mark.medium
 
 GuardFactory = Callable[[str], ModuleType]
 
@@ -124,49 +133,94 @@ def test_the_pass_across_workers_equals_the_serial_pass(
     assert 'NotADirectoryError: no such root on purpose' in str(serial[unlistable.name])
 
 
-def test_every_file_is_extracted_once_by_one_of_at_most_as_many_workers_as_files(
-    tmp_path: Path, guard_module: GuardFactory,
-) -> None:
-    root = _tree(tmp_path / 'tree', {f'm{index}.py': 'x = 1\n' * index for index in range(3)})
-    module = guard_module(
-        'import os\nfrom _tree_scan import TreeAnalysis, python_files\n'
-        f'TREE_ANALYSES = (TreeAnalysis("pid", lambda: python_files({str(root)!r}), '
-        'lambda m: os.getpid()),)\n'
-    )
+_PID_GUARD = '''
+import os
+from _tree_scan import TreeAnalysis, python_files
 
-    facts = run_across_workers([module], workers=8).facts(module.TREE_ANALYSES[0])
+TREE_ANALYSES = (TreeAnalysis('pid', lambda: python_files({root!r}), lambda m: os.getpid()),)
+'''
+
+
+@pytest.mark.parametrize(('file_count', 'run_options', 'most_workers'), [
+    pytest.param(3, {'workers': 8}, 3, id='no-more-workers-than-files'),
+    pytest.param(20, {}, 16, id='by-default-up-to-sixteen-workers'),
+])
+def test_every_file_is_extracted_once_by_one_of_the_capped_workers(
+    tmp_path: Path, guard_module: GuardFactory,
+    file_count: int, run_options: dict[str, int], most_workers: int,
+) -> None:
+    root = _tree(tmp_path / 'tree', {f'm{index}.py': 'x = 1\n' * index for index in range(file_count)})
+    module = guard_module(_PID_GUARD.format(root=str(root)))
+
+    facts = run_across_workers([module], **run_options).facts(module.TREE_ANALYSES[0])
 
     assert list(facts) == list(python_files(root))
     assert os.getpid() not in facts.values()
-    assert len(set(facts.values())) == min(3, len(os.sched_getaffinity(0)))
+    assert len(set(facts.values())) == min(most_workers, len(os.sched_getaffinity(0)))
 
 
-class TestPartitionBySize:
+def _listing_analysis(name: str, *paths: Path) -> TreeAnalysis[None]:
+    return TreeAnalysis(name, lambda: paths, lambda _module: None)
+
+
+def _names(shares: tuple[frozenset[Path], ...]) -> set[frozenset[str]]:
+    return {frozenset(path.name for path in share) for share in shares}
+
+
+class TestPartitionByCost:
     @pytest.mark.parametrize('count', [1, 2, 3, 6, 9])
-    def test_every_path_lands_in_exactly_one_non_empty_share(self, tmp_path: Path, count: int) -> None:
+    def test_every_listed_path_lands_in_exactly_one_non_empty_share(
+        self, tmp_path: Path, count: int,
+    ) -> None:
         root = _tree(tmp_path, {f'm{index}.py': 'x' * (index * 37 % 11) for index in range(6)})
         paths = python_files(root)
+        analyses = (
+            _listing_analysis('all', *paths),
+            _listing_analysis('evens', *paths[::2]),
+            _listing_analysis('first-two', *paths[:2]),
+        )
 
-        shares = partition_by_size(paths, count)
+        shares = partition_by_cost(list_files(analyses), count)
 
         assert len(shares) == min(count, len(paths))
         assert all(shares)
         assert sorted(path for share in shares for path in share) == sorted(paths)
-        assert partition_by_size(reversed(paths), count) == shares
+        assert partition_by_cost(list_files(reversed(analyses)), count) == shares
 
-    def test_the_largest_files_are_spread_before_the_small_ones_fill_in(self, tmp_path: Path) -> None:
-        root = _tree(tmp_path, {'big.py': 'x' * 900, 'mid.py': 'x' * 500, 'a.py': 'x' * 200,
+    def test_a_file_costs_its_size_times_the_number_of_analyses_listing_it(
+        self, tmp_path: Path,
+    ) -> None:
+        root = _tree(tmp_path, {'x.py': 'x' * 300, 'y.py': 'x' * 500, 'a.py': 'x' * 200,
                                 'b.py': 'x' * 200, 'c.py': 'x' * 100})
+        x, y, a, b, c = (root / name for name in ('x.py', 'y.py', 'a.py', 'b.py', 'c.py'))
+        listing = list_files((
+            _listing_analysis('everything', x, y, a, b, c),
+            _listing_analysis('x-again', x),
+            _listing_analysis('x-once-more', x),
+        ))
 
-        shares = partition_by_size(python_files(root), 2)
+        shares = partition_by_cost(listing, 2)
 
-        assert {frozenset(path.name for path in share) for share in shares} == {
-            frozenset({'big.py', 'c.py'}), frozenset({'mid.py', 'a.py', 'b.py'}),
-        }
+        assert _names(shares) == {frozenset({'x.py', 'c.py'}), frozenset({'y.py', 'a.py', 'b.py'})}
+
+    def test_a_listed_path_that_does_not_exist_costs_nothing_and_still_lands_in_one_share(
+        self, tmp_path: Path,
+    ) -> None:
+        root = _tree(tmp_path, {'a.py': 'x' * 100, 'b.py': 'x' * 100, 'empty.py': ''})
+        a, b, empty, missing = (root / name for name in ('a.py', 'b.py', 'empty.py', 'missing.py'))
+        listing = list_files((
+            _listing_analysis('present', a, b, empty, missing),
+            _listing_analysis('missing-again', missing),
+            _listing_analysis('missing-once-more', missing),
+        ))
+
+        shares = partition_by_cost(listing, 2)
+
+        assert _names(shares) == {frozenset({'a.py', 'empty.py'}), frozenset({'b.py', 'missing.py'})}
 
     def test_no_shares_is_refused(self) -> None:
         with pytest.raises(ValueError, match='at least one share'):
-            partition_by_size([], 0)
+            partition_by_cost(list_files(()), 0)
 
 
 _DYING_GUARD = '''
@@ -384,3 +438,36 @@ def test_an_interrupted_wait_kills_and_reaps_every_worker(
     worker_pids = [int(path.name) for path in started.iterdir()]
     assert len(worker_pids) == 2
     assert [pid for pid in worker_pids if _is_running(pid)] == []
+
+
+class _StubConfig:
+    """The one attribute the stash helpers read from a pytest config: a real ``pytest.Stash``."""
+
+    def __init__(self) -> None:
+        self.stash = pytest.Stash()
+
+
+def _items_requesting_the_pass(module: ModuleType) -> list[SimpleNamespace]:
+    return [SimpleNamespace(module=module, fixturenames=('tree_pass',))]
+
+
+def test_a_fresh_stash_holds_no_tree_pass() -> None:
+    assert tree_pass_already_built(_StubConfig()) is False
+
+
+def test_the_stashed_pass_is_built_once_and_served_on_every_later_call(
+    tmp_path: Path, guard_module: GuardFactory,
+) -> None:
+    root = _tree(tmp_path / 'tree', {'a.py': 'x = 1\n', 'b.py': 'y = 2\n'})
+    module = guard_module(
+        'from _tree_scan import TreeAnalysis, python_files\n'
+        f'TREE_ANALYSES = (TreeAnalysis("names", lambda: python_files({str(root)!r}), '
+        'lambda m: m.path.name),)\n'
+    )
+    config = _StubConfig()
+
+    built = tree_pass_for(config, _items_requesting_the_pass(module))
+
+    assert tree_pass_already_built(config) is True
+    assert tree_pass_for(config, []) is built
+    assert list(built.facts(module.TREE_ANALYSES[0]).values()) == ['a.py', 'b.py']

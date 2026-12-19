@@ -17,7 +17,7 @@ from collections.abc import Iterable
 from unittest.mock import AsyncMock
 
 from fused_memory.models.memory import MemoryResult
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 
 
 class FakeMemoryService:

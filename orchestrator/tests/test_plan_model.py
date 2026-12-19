@@ -8,6 +8,7 @@ import os
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +29,7 @@ from orchestrator.artifacts import (
     PlanNotConfirmed,
     PlanState,
     TaskArtifacts,
-    plan_base_commit,
-    plan_task_text_fp,
+    drops_not_redeclared,
 )
 from orchestrator.mcp import plan_markup_stamp
 from orchestrator.mcp.plan_tools import (
@@ -40,6 +40,8 @@ from orchestrator.mcp.plan_tools import (
     _record_descoped_step,
     _update_plan_metadata,
 )
+
+pytestmark = pytest.mark.medium
 
 _FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -211,6 +213,17 @@ class TestConfirmation:
         assert plan.lifecycle.confirmed_by is None
         assert plan.body['_confirmed_by'] == 'nobody'
 
+    @pytest.mark.parametrize(('confirmed_at', 'expected'), [
+        pytest.param(None, None, id='unconfirmed'),
+        pytest.param('2026-12-01T05:00:00+02:00', datetime(2026, 12, 1, 3, tzinfo=UTC), id='aware'),
+        pytest.param('2026-12-01T03:00:00', datetime(2026, 12, 1, 3, tzinfo=UTC), id='naive-reads-as-utc'),
+        pytest.param('yesterday', None, id='not-iso-8601'),
+    ])
+    def test_the_confirmation_time_reads_as_an_aware_datetime(
+        self, confirmed_at: str | None, expected: datetime | None,
+    ):
+        assert PlanLifecycle(confirmed_at=confirmed_at).confirmed_at_utc() == expected
+
 
 class TestLifecycleConstruction:
     @pytest.mark.parametrize(('kwargs', 'field', 'value'), [
@@ -254,28 +267,6 @@ class TestLifecycleConstruction:
         self, lifecycle: PlanLifecycle, session: str, owned: bool,
     ):
         assert lifecycle.owned_by(session) is owned
-
-
-_MALFORMED_STAMPS = [
-    pytest.param({}, id='absent'),
-    pytest.param('', id='empty'),
-    pytest.param(None, id='none'),
-    pytest.param(7, id='int'),
-]
-
-
-class TestStampReadersAgreeWithTheModel:
-    @pytest.mark.parametrize('value', [*_MALFORMED_STAMPS, pytest.param('sha-or-fp', id='set')])
-    def test_plan_base_commit(self, value: object):
-        document = {} if value == {} else {PLAN_BASE_COMMIT_KEY: value}
-        assert plan_base_commit(document) == Plan.from_json(document).lifecycle.base_commit
-        assert plan_base_commit(document) == (value if value == 'sha-or-fp' else None)
-
-    @pytest.mark.parametrize('value', [*_MALFORMED_STAMPS, pytest.param('sha-or-fp', id='set')])
-    def test_plan_task_text_fp(self, value: object):
-        document = {} if value == {} else {PLAN_TASK_TEXT_FP_KEY: value}
-        assert plan_task_text_fp(document) == Plan.from_json(document).lifecycle.task_text_fp
-        assert plan_task_text_fp(document) == (value if value == 'sha-or-fp' else None)
 
 
 _LATER = '2026-11-12T00:00:00+00:00'
@@ -442,6 +433,48 @@ class TestWithFiles:
         after = Plan.from_json(LIVE_SHAPED_PLAN).with_files(['b.py'], owner='scope', at=_LATER)
         assert after.lifecycle.session_id == 'scope'
         assert after.lifecycle.created_at == LIVE_SHAPED_PLAN['_created_at']
+
+    def test_re_declaring_a_dropped_path_forgets_its_drop_record(self):
+        before = Plan.from_json({**LIVE_SHAPED_PLAN, 'dropped_files': copy.deepcopy(_DROPS)})
+        after = before.with_files(['a.py', 'b.py'], owner=LIVE_SHAPED_PLAN['_session_id'], at=_LATER)
+        document = after.to_json()
+        assert document['files'] == ['a.py', 'b.py']
+        assert document['dropped_files'] == [{'path': 'c.py', 'reason': 'r'}]
+        assert after.state is PlanState.STAMPED
+        assert after.lifecycle == before.lifecycle
+
+    def test_a_files_edit_that_re_declares_no_drop_leaves_dropped_files_alone(self):
+        before = Plan.from_json({**LIVE_SHAPED_PLAN, 'dropped_files': copy.deepcopy(_DROPS)})
+        after = before.with_files(['a.py'], owner=LIVE_SHAPED_PLAN['_session_id'], at=_LATER)
+        assert after.to_json()['dropped_files'] == _DROPS
+
+    def test_a_malformed_dropped_files_value_is_left_as_is(self):
+        before = Plan.from_json({**LIVE_SHAPED_PLAN, 'dropped_files': 'b.py'})
+        after = before.with_files(['b.py'], owner=LIVE_SHAPED_PLAN['_session_id'], at=_LATER)
+        assert after.to_json()['dropped_files'] == 'b.py'
+
+
+_DROPS: list[dict[str, str]] = [
+    {'path': 'b.py', 'reason': 'needed no change', 'grant_step': 'grant-esc-1-1'},
+    {'path': 'c.py', 'reason': 'r'},
+]
+
+
+class TestDropsNotRedeclared:
+    def test_keeps_the_drops_whose_path_is_not_re_declared(self):
+        assert drops_not_redeclared(_DROPS, {'b.py'}) == [{'path': 'c.py', 'reason': 'r'}]
+
+    def test_reads_frozen_drop_records_alike(self):
+        frozen = Plan.from_json({**LIVE_SHAPED_PLAN, 'dropped_files': _DROPS}).body['dropped_files']
+        kept = drops_not_redeclared(frozen, {'c.py'})
+        assert [dict(entry) for entry in kept] == [_DROPS[0]]
+
+    def test_keeps_a_non_mapping_entry(self):
+        assert drops_not_redeclared(['b.py', {'path': 'b.py'}], {'b.py'}) == ['b.py']
+
+    @pytest.mark.parametrize('value', ['b.py', None, {'path': 'b.py'}])
+    def test_a_non_sequence_holds_no_drops(self, value: object):
+        assert drops_not_redeclared(value, {'b.py'}) == []
 
 
 class TestRevalidated:
@@ -706,8 +739,10 @@ def test_row_1_an_authored_plan_confirms_as_the_architect_with_today_s_bytes(lan
         'files': ['a.py', 'b.py'],
         'prerequisites': [],
         'steps': [
-            {'id': 'step-1', 'type': 'test', 'description': 'first', 'status': 'pending', 'commit': None},
-            {'id': 'step-2', 'type': 'impl', 'description': 'second', 'status': 'pending', 'commit': None},
+            {'id': 'step-1', 'type': 'test', 'description': 'first', 'status': 'pending', 'commit': None,
+             'reproduces': [], 'added_at': on_disk['steps'][0]['added_at']},
+            {'id': 'step-2', 'type': 'impl', 'description': 'second', 'status': 'pending', 'commit': None,
+             'reproduces': [], 'added_at': on_disk['steps'][1]['added_at']},
         ],
         'design_decisions': [],
         'reuse': [],

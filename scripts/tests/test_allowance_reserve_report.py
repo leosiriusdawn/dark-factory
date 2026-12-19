@@ -4,20 +4,24 @@ read from stores the real producers wrote."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import gc
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import warnings
 from collections.abc import Sequence
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import allowance_reserve_report as report
 import pytest
 from allowance_reserve_report_fixtures import (
+    RECON_CALL_USD,
     SCRIPT,
     Fleet,
     build_fleet,
@@ -33,10 +37,16 @@ from allowance_reserve_report_fixtures import (
     store_with_config,
     write_rotated_proxy_log,
 )
+from fused_memory.models.invocation_ledger import INVOCATIONS_LEDGER_FILENAME
+from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 from orchestrator.event_store import EventType
 from shared.account_reserve import ReserveEvent
+from shared.cost_store import CostStore
+from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.project_layout import runs_db
 from shared.testing_reserve import DEFAULT_RESERVE_BLOCK
+
+pytestmark = pytest.mark.medium
 
 
 class TestLocalCopies:
@@ -51,6 +61,25 @@ class TestLocalCopies:
 
     def test_store_path_is_the_project_layouts(self, tmp_path: Path):
         assert report.project_store(tmp_path) == runs_db(tmp_path)
+
+    def test_returned_attempt_predicate_is_the_shared_one(self, make_runs_db):
+        async def migrate(path: Path) -> None:
+            async with CostStore(path):
+                pass
+
+        legacy = make_runs_db(name='legacy.db')
+        migrated = make_runs_db(name='migrated.db')
+        asyncio.run(migrate(migrated))
+
+        for path in (legacy, migrated):
+            with closing(sqlite3.connect(path)) as conn:
+                assert report.returned_attempt_sql_sync(conn) == returned_attempt_sql_sync(conn), path
+
+    def test_reconciliation_role_is_the_recon_work_class_role(self):
+        assert RECONCILIATION_WORK_CLASS.role == report.RECONCILIATION_ROLE
+
+    def test_memory_service_store_name_is_its_invocations_ledgers(self):
+        assert report.MEMORY_SERVICE_STORE_NAME == INVOCATIONS_LEDGER_FILENAME
 
     def test_default_calendar_is_the_shipped_default_block(self):
         calendar = report.DEFAULT_CALENDAR
@@ -116,6 +145,12 @@ class TestWaitSweep:
 
 WEEK = report.Week(T, T + timedelta(days=7), T + timedelta(days=5, hours=12), in_progress=False)
 NEXT_WEEK = report.Week(WEEK.end, WEEK.end + timedelta(days=7), WEEK.end + timedelta(days=5, hours=12), False)
+MID_DEFAULT_WEEK = report.DEFAULT_CALENDAR.last_reset(T) + report.WEEK / 2
+
+
+def _report_at(now: datetime, stores: list[report.Store], weeks: int, capsys: pytest.CaptureFixture[str]) -> str:
+    assert report.run_report(stores, weeks, now) == 0
+    return capsys.readouterr().out
 
 
 def _config(state: str, created_at: datetime) -> report.ConfigRow:
@@ -185,6 +220,94 @@ class TestStoreActiveInWeek:
         assert not _reading([_config('invalid', T - timedelta(days=1))]).active_in(WEEK)
         assert not _reading([_config('active', WEEK.end)]).active_in(WEEK)
 
+
+
+# One invocations row per attempt (S20 ζ): a call is counted by the attempt it
+# returned, and its dollars cover every attempt.
+
+RESERVE = report.DEFAULT_CALENDAR.account
+# Completed inside WEEK and after its release_at, so both spend tallies see them.
+AFTER_RELEASE = WEEK.release_at + timedelta(hours=6)
+
+
+def _pre_attempt_store(make_runs_db, name: str) -> Path:
+    """A runs.db at the pre-ζ invocations shape this reader reads: model_id but no attempt columns."""
+    path = make_runs_db(name=name)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute('ALTER TABLE invocations ADD COLUMN model_id TEXT')
+    return path
+
+
+# Project alpha's one call on the reserve, as three attempts: 0.5 and 0.25 discarded, 1.25 returned.
+# The keyword arguments of the save_invocation_attempts fixture (scripts/tests/conftest.py).
+ALPHA_CALL = {
+    'model': 'opus',
+    'task_id': 't1',
+    'invocation_id': 'inv-1',
+    'attempts': [
+        (
+            cost_usd,
+            (AFTER_RELEASE + timedelta(minutes=attempt, seconds=-1)).isoformat(),
+            (AFTER_RELEASE + timedelta(minutes=attempt)).isoformat(),
+        )
+        for attempt, cost_usd in ((1, 0.5), (2, 0.25), (3, 1.25))
+    ],
+    'role': 'implementer',
+    'project_id': 'alpha',
+    'account_name': RESERVE,
+    'run_id': 'run-a1',
+}
+
+
+def _seed_legacy_calls(path: Path, costs: Sequence[float]) -> None:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        for minute, cost_usd in enumerate(costs):
+            completed_at = (AFTER_RELEASE + timedelta(minutes=minute)).isoformat()
+            conn.execute(
+                'INSERT INTO invocations (run_id, project_id, account_name, model, role, cost_usd, '
+                'started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                ('run-b1', 'beta', RESERVE, 'opus', 'implementer', cost_usd, completed_at, completed_at),
+            )
+
+
+def _invocations_report(*paths: Path) -> report.Report:
+    readings = []
+    for path in paths:
+        store = report.Store(path.name, path)
+        with report.read_only(store) as conn:
+            rows = report.read_invocations(conn, store, RESERVE, WEEK.start - report.SQL_SLACK)
+        readings.append(dataclasses.replace(_reading([]), store=store, invocations=tuple(rows)))
+    return dataclasses.replace(_report_of(readings[0]), readings=tuple(readings))
+
+
+class TestCallsAreReturnedAttempts:
+    def test_three_attempts_of_one_call_are_one_call_costing_all_three(
+        self, make_runs_db, save_invocation_attempts,
+    ):
+        path = _pre_attempt_store(make_runs_db, 'alpha.db')
+        save_invocation_attempts(path, **ALPHA_CALL)
+
+        rep = _invocations_report(path)
+
+        assert report.render_spend_by_project(rep, WEEK)[1:] == ['  alpha: 1 call, $2.00']
+        assert report.render_spend_by_window(rep, WEEK)[-1] == '  alpha: 1 call, $2.00'
+        assert f'recorded spend on {RESERVE} $2.00 ' in report.render_limit(rep, WEEK)
+
+    def test_an_unmigrated_store_still_counts_every_row_as_a_call(
+        self, make_runs_db, save_invocation_attempts,
+    ):
+        migrated = _pre_attempt_store(make_runs_db, 'alpha.db')
+        save_invocation_attempts(migrated, **ALPHA_CALL)
+        unmigrated = _pre_attempt_store(make_runs_db, 'beta.db')
+        _seed_legacy_calls(unmigrated, (0.5, 0.75))
+
+        rep = _invocations_report(migrated, unmigrated)
+
+        assert report.render_spend_by_project(rep, WEEK)[1:] == [
+            '  alpha: 1 call, $2.00',
+            '  beta: 2 calls, $1.25',
+        ]
+        assert f'recorded spend on {RESERVE} $3.25 ' in report.render_limit(rep, WEEK)
 
 
 USAGE_ERROR = 2
@@ -430,6 +553,24 @@ class TestWeeklyReport:
         assert '1 call' in capped[0]
         assert 'no recorded cost' in capped[0]
 
+    def test_reconciliation_in_the_protected_window_is_counted_on_its_own(self, fleet_report):
+        previous, current = _weeks(fleet_report.stdout)
+        heading = 'Reconciliation on max-h in the protected window'
+        assert _line_with(current, heading).endswith(f': 1 call, {report.usd(RECON_CALL_USD)}')
+        assert _line_with(previous, heading).endswith(': 0 calls, $0.00')
+
+    def test_without_the_memory_services_store_reconciliation_is_not_read_rather_than_zero(self, fleet: Fleet):
+        result = run_report(
+            ['--weeks', '2', '--project-root', str(fleet.alpha), '--project-root', str(fleet.beta)],
+            {'HOME': str(fleet.home)},
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        for week in _weeks(result.stdout):
+            line = _line_with(week, 'Reconciliation on max-h in the protected window')
+            assert line.endswith(f"not read: pass --store with the memory service's {INVOCATIONS_LEDGER_FILENAME}")
+            assert 'call' not in line
+
     def test_release_window_calls_by_project(self, fleet_report):
         previous = _weeks(fleet_report.stdout)[0]
         assert _block(previous, 'Release window on max-h') == ['alpha: 1 call, $10.00']
@@ -576,8 +717,9 @@ class TestReportStates:
         assert _store_line(stores, fleet.alpha).startswith(f'{fleet.alpha}: active')
         assert _store_line(stores, fleet.curator_store).startswith(f'{fleet.curator_store}: active')
         assert _store_line(stores, fleet.beta) == f'{fleet.beta}: reserve not active in this process'
-        for consumer in ('reconciliation', 'the nightly census', 'evals'):
+        for consumer in ('the nightly census', 'evals'):
             assert f'{consumer}: not recorded (keeps no store)' in stores
+        assert 'reconciliation: not recorded (keeps no store)' not in stores
 
     def test_unreadable_stores_are_named_and_the_rest_still_prints(self, fleet: Fleet, tmp_path: Path):
         not_a_db = tmp_path / 'not_a_database.db'
@@ -598,19 +740,19 @@ class TestReportStates:
         assert _block(current, 'Waits per store')
         assert _line_with(current, 'Interactive proxy requests').startswith('Interactive proxy requests to max-h: 2 ')
 
-    async def test_a_store_reached_twice_is_read_once(self, tmp_path: Path):
+    async def test_a_store_reached_twice_is_read_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ):
+        now = MID_DEFAULT_WEEK
         delta = tmp_path / 'delta'
-        await project_store_without_reserve(delta, tmp_path, now=real_now(), spent_usd=3.0)
+        await project_store_without_reserve(delta, tmp_path, now=now, spent_usd=3.0)
+        monkeypatch.setenv('HOME', str(tmp_path))
 
-        result = run_report(
-            ['--weeks', '1', '--project-root', str(delta), '--project-root', str(delta), '--store', str(runs_db(delta))],
-            {'HOME': str(tmp_path)},
-        )
+        stdout = _report_at(now, report.discover_stores([delta, delta], [runs_db(delta)], {}), 1, capsys)
 
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert _store_line(_block(_header(result.stdout), 'Stores'), delta) == f'{delta}: {report.NOT_ACTIVE}'
-        assert str(runs_db(delta)) not in result.stdout
-        assert _block(_weeks(result.stdout)[-1], 'Recorded spend on max-h by project') == ['delta: 1 call, $3.00']
+        assert _store_line(_block(_header(stdout), 'Stores'), delta) == f'{delta}: {report.NOT_ACTIVE}'
+        assert str(runs_db(delta)) not in stdout
+        assert _block(_weeks(stdout)[-1], 'Recorded spend on max-h by project') == ['delta: 1 call, $3.00']
 
     def test_a_file_that_is_not_a_store_is_left_closed(self, tmp_path: Path):
         not_a_db = tmp_path / 'not_a_database.db'
@@ -624,25 +766,25 @@ class TestReportStates:
 
         assert [str(w.message) for w in caught if str(w.message).startswith('unclosed database')] == []
 
-    async def test_before_switch_on_the_defaults_still_give_limit_and_spend(self, tmp_path: Path):
-        now = real_now()
+    async def test_before_switch_on_the_defaults_still_give_limit_and_spend(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ):
+        now = MID_DEFAULT_WEEK
         delta, epsilon = tmp_path / 'delta', tmp_path / 'epsilon'
         await project_store_without_reserve(delta, tmp_path, now=now, spent_usd=3.0)
         await project_store_without_reserve(epsilon, tmp_path, now=now, spent_usd=2.0)
+        monkeypatch.setenv('HOME', str(tmp_path))
 
-        result = run_report(
-            ['--weeks', '2', '--project-root', str(delta), '--project-root', str(epsilon)], {'HOME': str(tmp_path)}
-        )
+        stdout = _report_at(now, report.discover_stores([delta, epsilon], None, {}), 2, capsys)
 
-        assert result.returncode == 0, result.stdout + result.stderr
-        header = _header(result.stdout)
+        header = _header(stdout)
         calendar = _line_with(header, 'Calendar:')
         assert 'defaults: no store has an active reserve_config row' in calendar
         assert report.DEFAULT_CALENDAR.weekly_reset_text() in calendar
         stores = _block(header, 'Stores')
         for root in (delta, epsilon):
             assert _store_line(stores, root) == f'{root}: reserve not active in this process'
-        weeks = _weeks(result.stdout)
+        weeks = _weeks(stdout)
         for week in weeks:
             assert _line_with(week, 'Limit:')
             assert _block(week, 'Recorded spend on max-h by project')

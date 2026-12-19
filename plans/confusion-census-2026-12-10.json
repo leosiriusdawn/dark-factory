@@ -1,0 +1,1901 @@
+{
+  "record_version": 2,
+  "run_id": "census-dark_factory-20261210",
+  "date": "2026-12-10",
+  "project_id": "dark_factory",
+  "project_root": "/home/leo/src/dark-factory",
+  "force": false,
+  "method": {
+    "run_id": "census-dark_factory-20261210",
+    "as_of_sha": "d9c692d93d5927c4ab741b543508db81f6c66125",
+    "since": "d7fc1fc85d042413a3f7dcc54d37498f5ffb4616",
+    "evidence": {
+      "window": [
+        "2026-11-10T00:00:00+00:00",
+        "2026-12-10T00:00:00+00:00"
+      ],
+      "sessions_enumerated": 26209,
+      "skipped_coded": 1094,
+      "skipped_zero_signal": 18454,
+      "mined": 100,
+      "ledger_rows": 1170
+    },
+    "verification": {
+      "confirmed": 9,
+      "weakened": 0,
+      "refuted": 10,
+      "unverified": 0
+    },
+    "cost": {
+      "miner_calls": 100,
+      "verify_calls": 24,
+      "synthesis_calls": 1,
+      "probe_calls": 4,
+      "embedding_calls": 1,
+      "wall_clock_secs": 1665.368
+    },
+    "inputs_consumed": [
+      "review-dark_factory-20261009",
+      "hotspot-survey-dark_factory-20261009",
+      "review-all-dark_factory-20261008"
+    ],
+    "extra": {
+      "inputs_consumed_note": null,
+      "screened": {
+        "title": 0,
+        "session": 0,
+        "key": 1,
+        "cross_instrument": 2
+      },
+      "attached": 0,
+      "adjudicated": 12,
+      "ledger_created_this_run": false,
+      "ledger_state": "ok",
+      "ledger_pruned": 176,
+      "ledger_error": null,
+      "verify_normalisations": {
+        "anchor_rewritten": 0,
+        "anchor_from_remediation": 0,
+        "anchor_from_title": 0,
+        "tag_dropped": 0,
+        "severity_missing": 0,
+        "severity_substituted": 0,
+        "severity_reason_missing": 0,
+        "route_defaulted": 0,
+        "remediation_rejected": 0,
+        "reason_missing": 0
+      },
+      "reverify": {
+        "due": 5,
+        "offered": 5,
+        "gone": 3,
+        "present": 2,
+        "inconclusive": 0,
+        "deferred": 0
+      },
+      "slug_rejections": {
+        "count": 0,
+        "values": [],
+        "values_omitted": 0
+      }
+    }
+  },
+  "mining": {
+    "batch_stats": [
+      {
+        "index": 0,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 0.85,
+        "saturated": false,
+        "status": "ok"
+      },
+      {
+        "index": 1,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 0.95,
+        "saturated": true,
+        "status": "ok"
+      },
+      {
+        "index": 2,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 0.8,
+        "saturated": false,
+        "status": "ok"
+      },
+      {
+        "index": 3,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 1.0,
+        "saturated": true,
+        "status": "ok"
+      },
+      {
+        "index": 4,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 0.95,
+        "saturated": true,
+        "status": "ok"
+      }
+    ],
+    "stop_reason": "saturated",
+    "max_batches": 50
+  },
+  "verify_coverage": {
+    "novel": 9,
+    "offered": 9,
+    "cap": 150
+  },
+  "mass_rejection": null,
+  "dropped_verdicts": [],
+  "matrix_md": "| origin \\ manifested | verify | merge | recon | unknown |\n| --- | --- | --- | --- | --- |\n| implement | 2 | 0 | 0 | 0 |\n| recon | 0 | 0 | 1 | 0 |\n| unknown | 1 | 1 | 2 | 4 |\n",
+  "synthesis": {
+    "outcome": "ok",
+    "calls": 1,
+    "reason": null,
+    "brief": {
+      "run_id": "census-dark_factory-20261210",
+      "new": [
+        {
+          "key": "fk-924b3184f5e3",
+          "entry_id": "entry-cand-20261118-6",
+          "title": "Digest guard-trip detector counts source-diff text containing 'blocked:' as a guard trip",
+          "cause": "The signal scorer keyed on the substring 'blocked:' and matched an added test-helper line (`def _reasons(mark_blocked: AsyncMock)`), where it is an identifier plus a type annotation. It was recorded as a df_guard and given a score of 3.0, although no guard fired. Later triage reads this as evidence of a refused call and has to re-read the raw transcript to find out otherwise.",
+          "area": "shared",
+          "anchor": "scripts/legibility/detectors.py::DF_GUARD_PATTERNS",
+          "tags": [
+            "h12",
+            "h10",
+            "h1",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "unknown",
+          "sessions": [
+            "bd37b3df-d3c7-49b6-88ae-456c771b42f0",
+            "600e89c8-200e-4f87-a435-3afb2f6333f3"
+          ],
+          "verdict": {
+            "severity": "medium",
+            "severity_reason": "It is a contained false positive in digest triage. It inflates the guard-trip score and sends later triage back to the raw transcript, but it breaks no behaviour.",
+            "reason": "In scripts/legibility/detectors.py, DF_GUARD_PATTERNS includes the bare lowercase substring 'blocked:'. TEXT_SIGNALS registers the DF_GUARD class with carriers=frozenset(CarrierKind), so every carrier kind is scanned, including source-diff and tool-input text. The substring matches any identifier plus a type annotation, such as `mark_blocked: AsyncMock`. scripts/legibility/digest.py::iter_df_guards then reports it as a guard trip. The docstring says the patterns are 'real guard TRIP literals', but 'blocked:' is not one. Existing tests only cover real hook-error text (e.g. 'PreToolUse:Bash hook error: blocked: ...'), and none cover this false positive.",
+            "proposal": "Stop matching bare 'blocked:' in DF_GUARD_PATTERNS across every carrier kind. Match it only where a real guard trip appears (tool_result or hook-error carriers), or anchor it to the actual hook-error prefix, so source-diff and identifier text like `mark_blocked: AsyncMock` is excluded.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-9c36e1e93a30",
+          "entry_id": "entry-cand-20261118-7",
+          "title": "Agent passes project_id to get_task, which declares only project_root, and repeats the rejected shape across ids",
+          "cause": "The write-tagging convention teaches project_id for memory writes and project_root for task operations. The agent merged the two and sent both arguments to get_task. The tool's schema was not loaded in the prompt, so it was never consulted. The same rejected call shape was repeated for three task ids (177, 1305, 699) instead of being corrected after the first rejection. Each rejection wastes a turn.",
+          "area": "repo",
+          "anchor": "CLAUDE.md",
+          "tags": [
+            "h11",
+            "h10",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "recon",
+          "sessions": [
+            "48d78c9a-6ecc-4baf-903d-fb8c36d011ec"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "The guard rejects the call before anything runs, so the cost is one wasted turn per rejection and no wrong state.",
+            "reason": "The tool contract matches the cluster. `fused-memory/src/fused_memory/server/tools.py::get_task` declares only `id`, `project_root` and `tag`. The unknown-argument guard (`shared/src/shared/mcp_unknown_arguments.py::unknown_argument_refusal`) therefore rejects `project_id` with code `unknown_argument`. The refusal is informative. It lists the declared names, says nothing ran, and says to rename or remove the argument. Repeating the same shape across ids 177, 1305 and 699 is agent behaviour, and I could not check it from the tree. The tree does teach the mix-up. `CLAUDE.md`'s 'Write-Tagging Convention' says 'Always pass these parameters on write operations: project_id', while 'Task Routing' says to use `project_root` for task operations. Neither section says that task tools take no `project_id`.",
+            "proposal": "In the Write-Tagging Convention section, state that `project_id` applies to memory write tools only, and that task tools such as `get_task` take `project_root` and reject `project_id` with `unknown_argument`.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-77ff6c03f960",
+          "entry_id": "entry-cand-20261120-2",
+          "title": "Recon agent passes project_id to get_task, which declares only project_root, and repeats the identical rejected call across several task ids",
+          "cause": "fused-memory tools disagree on how they identify the project: some take project_id and others take only project_root. An agent that carries project_id over from write-tagging habits or from sibling tools sends it to get_task and is rejected with unknown_argument. The rejection names the declared parameters, but the agent repeats the same wrong shape for ids 177, 1305 and 699 instead of correcting it after the first error. Each rejected call costs a turn and risks the agent giving up on the lookup.",
+          "area": "fused-memory",
+          "anchor": "fused-memory/src/fused_memory/server/tools.py::get_task",
+          "tags": [
+            "h11",
+            "h1",
+            "h10",
+            "kind:confusion"
+          ],
+          "origin_phase": "recon",
+          "manifested_phase": "recon",
+          "sessions": [
+            "f11a645a-f1a0-423d-b484-c31a1fb72191"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "Each rejected call costs one turn. The refusal already names the declared parameters, so the next call can be corrected from it, and no wrong write goes through.",
+            "reason": "The tool contracts do differ. In fused-memory/src/fused_memory/server/tools.py, add_memory declares project_id with no project_root. get_task declares only id, project_root and tag, and get_tasks and submit_task also take only project_root. The unknown-argument guard rejects project_id on get_task with code unknown_argument. That rejection already lists the declared names, the closest declared name and a hint (shared/src/shared/mcp_unknown_arguments.py::unknown_argument_refusal). The guard therefore behaves as designed. I could not check from the tree that the agent repeated the same call for ids 177, 1305 and 699. That repetition is agent behaviour seen in the session transcript.",
+            "proposal": "Add a line to the get_task docstring (and the other project_root-only task tools) saying the project is identified by project_root alone and that project_id is not accepted, unlike add_memory.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-0f5f8c88a148",
+          "entry_id": "entry-cand-20261110-4",
+          "title": "Ad-hoc probe scripts guess the shape of structured models (DeliveredCheck attributes, nested dict layout) and fail with AttributeError/KeyError",
+          "cause": "The agent writes throwaway scripts against pydantic models and loaded JSON without first inspecting their fields. It reads `.name` on `DeliveredCheck` and slices a dict as if it were a list. Each guess costs a failed run and a retry, and no schema lookup is offered. This matches the pattern of entry-cand-20261008-5 and entry-cand-20260912-25, applied to a different structure.",
+          "area": "shared",
+          "anchor": "shared/src/shared/capability_manifest.py::DeliveredCheck",
+          "tags": [
+            "h1",
+            "h12",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "unknown",
+          "sessions": [
+            "3e2d4fb3-5b86-4968-97bc-ca95c00dcdc0/subagents/agent-aa90d6c23f8af74ab"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "Each wrong guess costs one failed run and a retry, and it does not corrupt anything. The model is documented and `extra='forbid'` makes misuse fail loudly.",
+            "reason": "`DeliveredCheck` in shared/src/shared/capability_manifest.py (line 274) is a strict `extra='forbid'` model discriminated by `kind`, with `pattern`, `expect`, `paths`, `script` and `reason` fields. It has no `name` attribute, so `.name` raises AttributeError. The same file has sibling models that do declare `name: str` (lines 387 and 592), and the first of these carries a `delivered_check: DeliveredCheck | None` field. That makes `.name` a plausible wrong guess. I did not check the dict-slicing KeyError half of the cluster. The model's docstring does describe the available fields. What fails is the agent's habit of probing without inspecting a schema first. CLAUDE.md offers schema-lookup recipes for the task store, ticket store and config keys, but none for pydantic models like this one. That gap sits in operating guidance, not in any single file whose content causes the failure.",
+            "proposal": null,
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-69c51ef1187a",
+          "entry_id": "entry-cand-20261209-6",
+          "title": "Ruff isort flags a TDD RED commit's import of a not-yet-written first-party module as a spurious I001, forcing a hand-applied override of a gate",
+          "cause": "The isort rule classifies an import of a module that does not exist yet as third-party, so a RED commit that imports it fails the lint gate. The reconciled workaround (keep first-party grouping by hand and ignore the I001) lives only in a prose note and contradicts the gate's output, so the next agent must rediscover it and may mishandle it.",
+          "area": "orchestrator",
+          "anchor": "orchestrator/pyproject.toml",
+          "tags": [
+            "h10",
+            "h11",
+            "kind:confusion"
+          ],
+          "origin_phase": "implement",
+          "manifested_phase": "verify",
+          "sessions": [
+            "117032b4-f0fe-410c-9495-9c601fce8c82",
+            "b5baf65f-7c4b-48c3-ba9a-d5a430966f92",
+            "d349d112-134f-45c8-beb2-2abe06b28293"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "A contained, recurring cost that only affects TDD RED commits. The agent loses a few turns working around the lint gate, and the correct handling is not stated anywhere in the tree.",
+            "reason": "orchestrator/pyproject.toml enables the isort rule (`select` includes \"I\") with no `[tool.ruff.lint.isort]` section, so no `known-first-party` is declared. Ruff therefore infers first-party status from files on disk. The cluster says a RED-commit import of a not-yet-written `orchestrator.<module>` is classified as third-party, which gives a spurious I001. I did not run ruff to reproduce that. I also found no tracked doc (CONTRIBUTING.md, OPERATIONS.md, skills, docs) that records the workaround, so it is not documented in the tree. The only mentions of this cluster are in the generated confusion-codebook.yaml.",
+            "proposal": "Add a `[tool.ruff.lint.isort]` section with `known-first-party = [\"orchestrator\"]` so an import of a not-yet-written orchestrator module is grouped as first-party and a RED commit does not trigger I001.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-96c0ff94a356",
+          "entry_id": "entry-cand-20261206-5",
+          "title": "Digest not_found signal fires on command-not-found text quoted from documentation prose rather than an actual failed command",
+          "cause": "The digest's not_found extractor matches the phrase 'command not found' inside a tool result that is prose quoting a doc line about exit code 127, so the signal counts a non-failure as a real command failure.",
+          "area": "shared",
+          "anchor": "scripts/legibility/detectors.py::NOT_FOUND_PATTERNS",
+          "tags": [
+            "h12",
+            "h10",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "unknown",
+          "sessions": [
+            "74d1590b-158d-4f82-85be-cb04f16a9f19"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "not_found has the lowest signal weight (1.0), so a false positive only slightly inflates a session's ranking and digest section. Mining accuracy is affected, but nothing breaks.",
+            "reason": "The current tree still has this behaviour. scripts/legibility/detectors.py::NOT_FOUND_PATTERNS includes the bare literal 'command not found'. The NOT_FOUND TextSignal is scoped only to CarrierKind.TOOL_RESULT, so any tool-result text containing the phrase counts, whatever the tool or whether a command failed. The cited evidence is a line-numbered file-read result (`269:# check <file>`` that exits 127 (command not found)...`), which is documentation prose and not a failed command. The existing suppressions don't cover it. They are the '# decoy-fail' same-line marker, re-ingested or non-dialogue provenance, and the Write tool_use input exclusion. The test test_not_found_still_hits_the_same_literal_in_an_ordinary_tool_result shows an ordinary tool result is meant to hit. Nothing separates quoted file content from command output.",
+            "proposal": "Stop counting NOT_FOUND matches in tool_results that are file-content reads (for example Read output with line-number prefixes, or results whose originating tool_use is Read, Grep or Glob), or require the phrase to appear in command-output form such as '<cmd>: command not found'.",
+            "route": "structural"
+          }
+        }
+      ],
+      "re_observed": [
+        {
+          "key": "fk-bb99b8dda638",
+          "entry_id": "entry-cand-20261122-3",
+          "title": "Escalation resolve_issue rejects project_root, a parameter the repo instructions teach for every task operation",
+          "cause": "CLAUDE.md tells agents to pass project_root on task operations, which are fused-memory tools. The escalation MCP server's resolve_issue takes no such keyword, so an agent carrying that habit across servers gets a pydantic unexpected_keyword_argument error. The call fails and the agent spends a turn working out the real signature. No guidance says which servers accept project_root.",
+          "gained_sessions": [
+            "27f27d95-730e-4f1f-9d88-f35b8d1663c9/subagents/agent-a799f20d0d5b83d2f"
+          ],
+          "standing": {
+            "severity": "low",
+            "status": "fixed",
+            "origin_phase": "implement",
+            "manifested_phase": "unknown"
+          },
+          "verdict": null,
+          "adopted_from": null
+        },
+        {
+          "key": "fk-e7deb8bcfa95",
+          "entry_id": "entry-cand-20261209-1",
+          "title": "Startup merge-journal recovery looks up the original task branch, finds only a timestamp-parked copy, and blocks",
+          "cause": "The recovered merge request resolves its branch by its plain task name, but the branch was parked under a timestamped name (task/5483-<ts>), so recovery finds no branch and blocks the task instead of resolving the parked branch or reporting the rename.",
+          "gained_sessions": [
+            "20968918-d688-4f29-812d-8d5c577fbb59"
+          ],
+          "standing": null,
+          "verdict": {
+            "severity": "medium",
+            "severity_reason": "A recovered task whose branch was quarantine-renamed is blocked and needs manual rescue. The case is contained to startup journal recovery.",
+            "reason": "In the current tree, the pre-merge branch check in merge_lane/worker.py looks for a live ref with `resolve_queued_branch_ref(branch)`. If that fails, it looks for a merge marker on main under the prefixed and bare names. It then tries a worktree-HEAD fallback. If none of those succeed, it returns `unknown_branch` with the reason 'branch not found in repo (tried prefixed and bare)'. `reconstruct_merge_request` in queue_store.py rebuilds the request from the persisted branch name through `QueuedBranch.parse`, and nothing there looks for a quarantine-renamed branch. Quarantine does park a branch under a new name (`quarantine_worktree` in git_ops.py, with `quarantine_provenance.py` tracking the parked name). Nothing in the guard consults that parked name, so a recovered request whose branch was parked ends as `unknown_branch`. The exact 'found no branch ... only parked' wording and the timestamp suffix were not located. I did not inspect the recovered-merge-owner path that turns this outcome into a task block.",
+            "proposal": "When the live-ref check finds no branch, consult the quarantine provenance record for a parked branch of that task and use it or report the rename in the unknown_branch reason, instead of reporting only 'branch not found'.",
+            "route": "structural"
+          },
+          "adopted_from": "review-dark_factory-20261009"
+        },
+        {
+          "key": "fk-dae2a050b5d3",
+          "entry_id": "entry-cand-20261206-6",
+          "title": "Verify-profile __fallback__ runs bare pytest/ruff/pyright with no config discovery signal, so every command fails as command-not-found",
+          "cause": "When no per-project orchestrator config is found, the __fallback__ profile falls back to bare tool commands (pytest, ruff, pyright) that are not on the agent's PATH. Each run fails with an opaque 'command not found' and does not point to the missing tests/orchestrator.yaml, so the agent has to infer the config gap from the failure.",
+          "gained_sessions": [
+            "06fad4e1-f05a-4242-9133-dc5e5f8333ba"
+          ],
+          "standing": null,
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "The cost is contained: an agent must infer the config gap from an opaque command-not-found failure. This only affects projects with no module config and no tool on PATH.",
+            "reason": "In orchestrator/src/orchestrator/config.py, OrchestratorConfig defaults are the bare commands test_command='pytest', lint_command='ruff check' and type_check_command='pyright'. verify_plan.py plans every fallback run under FALLBACK_PREFIX ('__fallback__') with those commands when _discover_module_configs finds no orchestrator.yaml. The _discover_module_configs docstring describes warnings only for broken or shadowed yamls. I found no message that names a missing module config when the fallback profile is used. I did not read the failure path in verify_runner.py, so I can't confirm that nothing downstream surfaces the gap.",
+            "proposal": "When _discover_module_configs returns an empty map and the fallback profile would run the bare default commands, emit a warning or verify-result note naming the missing <module>/orchestrator.yaml and the commands that will run.",
+            "route": "mechanical"
+          },
+          "adopted_from": "review-all-dark_factory-20261008"
+        }
+      ],
+      "unkeyed_re_observed": 6,
+      "invariant_counts": {},
+      "counts": {
+        "mined": 100,
+        "confirmed": 9,
+        "refuted": 10,
+        "screened_title": 0,
+        "screened_session": 0,
+        "screened_key": 1,
+        "screened_cross_instrument": 2,
+        "attached": 0,
+        "adjudicated": 12
+      }
+    },
+    "document": {
+      "new": [
+        {
+          "key": "fk-924b3184f5e3",
+          "observation": "scripts/legibility/detectors.py::DF_GUARD_PATTERNS holds the bare lowercase substring 'blocked:', and the DF_GUARD signal scans every carrier kind, including source-diff and tool-input text. In two sessions an added test-helper line (`def _reasons(mark_blocked: AsyncMock)`) matched and was recorded as a df_guard scored 3.0, although no guard fired. Under heuristic 12, structured data instead of meaningful strings, a guard trip is recognised here by a substring of free text, not by the carrier or the hook-error structure it arrives in. Under heuristic 1, informative names, the docstring calls the patterns 'real guard TRIP literals' and 'blocked:' is not one, so a df_guard record says a call was refused when none was. Under heuristic 10, clear invariants informatively, redundantly, uniformly enforced, existing tests cover only real hook-error text and none covers this false positive. Later triage has to re-read the raw transcript to tell the two apart."
+        },
+        {
+          "key": "fk-9c36e1e93a30",
+          "observation": "One recon session sent project_id to get_task, which declares only id, project_root and tag, and the unknown-argument guard refused it with code unknown_argument. Under heuristic 10, clear invariants informatively, redundantly, uniformly enforced, the refusal is informative: it lists the declared names, says nothing ran, and says to rename or remove the argument. Under heuristic 11, SPOT, CLAUDE.md's Write-Tagging Convention teaches project_id for write operations and Task Routing teaches project_root for task operations, and neither states that task tools take no project_id. The repetition of the same rejected shape for ids 177, 1305 and 699 is transcript behaviour that was not checkable from the tree. Each rejection cost one turn and no wrong state resulted."
+        },
+        {
+          "key": "fk-77ff6c03f960",
+          "observation": "In fused-memory/src/fused_memory/server/tools.py, add_memory declares project_id with no project_root, while get_task, get_tasks and submit_task declare only project_root. One recon session sent project_id to get_task and was refused with unknown_argument. Under heuristic 1, informative names, sibling tools on one server identify the project under two different parameter names. Under heuristic 11, SPOT, no single place states which tools take which. Under heuristic 10, clear invariants informatively, redundantly, uniformly enforced, the refusal already lists the declared names, the closest declared name and a hint, so the guard behaves as designed. The repeat across ids 177, 1305 and 699 was seen in the transcript only and not checked from the tree."
+        },
+        {
+          "key": "fk-0f5f8c88a148",
+          "observation": "One subagent session wrote throwaway probes that read `.name` on shared/src/shared/capability_manifest.py::DeliveredCheck and hit AttributeError. The model is strict (`extra='forbid'`), discriminated by `kind`, with pattern, expect, paths, script and reason fields and no name. Under heuristic 1, informative names, sibling models in the same file do declare `name: str`, and one of them carries a `delivered_check` field, which makes `.name` a plausible wrong guess. Under heuristic 12, structured data instead of meaningful strings, the structure is typed and its docstring describes the fields, so the wrong guess fails loudly and corrupts nothing. The dict-slicing KeyError half of the cluster was not checked. CLAUDE.md has schema-lookup recipes for the task store, the ticket store and config keys, but none for pydantic models. No proposal was made."
+        },
+        {
+          "key": "fk-69c51ef1187a",
+          "observation": "orchestrator/pyproject.toml selects ruff's isort rule (\"I\") with no `[tool.ruff.lint.isort]` section, so no known-first-party is declared and first-party status is inferred from files on disk. Three sessions report that a TDD RED commit importing a not-yet-written `orchestrator.<module>` gets an I001. Ruff was not run to reproduce this. Under heuristic 10, clear invariants informatively, redundantly, uniformly enforced, the gate's output contradicts the handling the agents settled on, which is to keep first-party grouping by hand. Under heuristic 11, SPOT, that handling has no home in the tree: no tracked doc (CONTRIBUTING.md, OPERATIONS.md, skills, docs) records it, and the only mentions are in the generated codebook. The cost is a few turns per RED commit."
+        },
+        {
+          "key": "fk-96c0ff94a356",
+          "observation": "scripts/legibility/detectors.py::NOT_FOUND_PATTERNS holds the bare literal 'command not found', and the NOT_FOUND signal is scoped to tool-result carriers with no regard to which tool produced the result. In one session it fired on a line-numbered file-read result quoting documentation about exit code 127, where no command had failed. Under heuristic 12, structured data instead of meaningful strings, a failed command is inferred from a phrase in free text, not from the originating tool or the command-output form. Under heuristic 10, clear invariants informatively, redundantly, uniformly enforced, the existing suppressions do not cover quoted file content. They cover the '# decoy-fail' marker, re-ingested or non-dialogue provenance, and Write tool_use input. A test pins that an ordinary tool result is meant to hit. The signal has the lowest weight (1.0), so the effect is a slight inflation of the session's ranking."
+        }
+      ],
+      "re_observed": [
+        {
+          "key": "fk-bb99b8dda638",
+          "sessions": [
+            "27f27d95-730e-4f1f-9d88-f35b8d1663c9/subagents/agent-a799f20d0d5b83d2f"
+          ],
+          "changed": []
+        },
+        {
+          "key": "fk-e7deb8bcfa95",
+          "sessions": [
+            "20968918-d688-4f29-812d-8d5c577fbb59"
+          ],
+          "changed": []
+        },
+        {
+          "key": "fk-dae2a050b5d3",
+          "sessions": [
+            "06fad4e1-f05a-4242-9133-dc5e5f8333ba"
+          ],
+          "changed": []
+        }
+      ],
+      "phase_refinements": [
+        {
+          "key": "fk-e7deb8bcfa95",
+          "origin_phase": "unknown",
+          "manifested_phase": "merge",
+          "why": "The verified evidence places the failure in the merge lane: the pre-merge branch check in merge_lane/worker.py returns unknown_branch for a recovered request whose branch was parked under a new name. The brief does not establish which phase parked the branch, so the origin stays unknown."
+        },
+        {
+          "key": "fk-dae2a050b5d3",
+          "origin_phase": "unknown",
+          "manifested_phase": "verify",
+          "why": "The verified evidence places the failure in verify planning: verify_plan.py plans the __fallback__ profile with the bare default commands when no module config is discovered, and the command-not-found failures appear in verify runs. The brief does not establish where the missing module config originated."
+        }
+      ],
+      "corrections": [],
+      "notes": [
+        {
+          "claim": "fk-9c36e1e93a30 and fk-77ff6c03f960 may be one finding recorded under two anchors.",
+          "evidence": "Both describe project_id sent to get_task, refused with unknown_argument and repeated for the same ids 177, 1305 and 699. They come from different sessions, one anchored at CLAUDE.md and one at tools.py::get_task. Their proposals (a CLAUDE.md line and a docstring line) are complementary, not competing.",
+          "verified": false
+        },
+        {
+          "claim": "fk-bb99b8dda638 is the mirror image of the two get_task findings, and one statement of which server and tool family takes which project identifier may cover all three.",
+          "evidence": "fk-bb99b8dda638 is project_root carried to the escalation server's resolve_issue. The two new findings are project_id carried to fused-memory task tools. All three causes cite the CLAUDE.md write-tagging and task-routing guidance.",
+          "verified": false
+        },
+        {
+          "claim": "fk-bb99b8dda638 stands as fixed yet gained a session this run. Whether that session postdates the fix is not established.",
+          "evidence": "The brief gives standing status fixed, one gained subagent session, no verdict this run and no session date.",
+          "verified": false
+        },
+        {
+          "claim": "fk-924b3184f5e3 and fk-96c0ff94a356 share a shape and could be addressed together, although they are routed differently.",
+          "evidence": "Both are bare substring patterns in scripts/legibility/detectors.py that match text which is not the event the signal names (source-diff text, quoted file content). One is routed mechanical and the other structural.",
+          "verified": false
+        },
+        {
+          "claim": "The known-first-party proposal for fk-69c51ef1187a rests on a mechanism that was not reproduced.",
+          "evidence": "The verdict states ruff was not run. The third-party classification of a not-yet-written orchestrator module comes from the session cluster, not from a reproduction.",
+          "verified": false
+        },
+        {
+          "claim": "The task-block step of fk-e7deb8bcfa95 and the downstream failure surface of fk-dae2a050b5d3 were not inspected.",
+          "evidence": "The first verdict says the recovered-merge-owner path that turns unknown_branch into a task block was not read, and that the exact wording and timestamp suffix were not located. The second says the failure path in verify_runner.py was not read, so something downstream may already surface the missing config.",
+          "verified": false
+        }
+      ]
+    },
+    "applied": {
+      "clusters_refined": 2,
+      "entries_refined": 2,
+      "corrections_applied": 0,
+      "correction_skipped": 0,
+      "skipped_unknown_entry": 0
+    },
+    "standing": 93
+  },
+  "filing": {
+    "decisions": [
+      {
+        "entry_id": "entry-cand-20261118-6",
+        "finding_key": "fk-924b3184f5e3",
+        "title": "Digest guard-trip detector counts source-diff text containing 'blocked:' as a guard trip",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXZ3MRRATKSWGCCHMAWYBMKKQ",
+        "task_id": 13520,
+        "resolution": "created",
+        "note": null,
+        "disposition": "filed:13520"
+      },
+      {
+        "entry_id": "entry-cand-20261118-7",
+        "finding_key": "fk-9c36e1e93a30",
+        "title": "Agent passes project_id to get_task, which declares only project_root, and repeats the rejected shape across ids",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXZ3MWS2R0E9TZ2AF7SP84HHE",
+        "task_id": 13521,
+        "resolution": "created",
+        "note": "\u00a78 step 1c: done task 7438 carries the key and the finding is still present",
+        "disposition": "filed:13521"
+      },
+      {
+        "entry_id": "entry-cand-20261120-2",
+        "finding_key": "fk-77ff6c03f960",
+        "title": "Recon agent passes project_id to get_task, which declares only project_root, and repeats the identical rejected call across several task ids",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXZ3MZQQN82MT4EZV2YEPQK81",
+        "task_id": 13521,
+        "resolution": "combined",
+        "note": null,
+        "disposition": "filed:13521"
+      },
+      {
+        "entry_id": "entry-cand-20261209-6",
+        "finding_key": "fk-69c51ef1187a",
+        "title": "Ruff isort flags a TDD RED commit's import of a not-yet-written first-party module as a spurious I001, forcing a hand-applied override of a gate",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXZ3N01T6F1V0NE1WV3WAKQFM",
+        "task_id": 13522,
+        "resolution": "created",
+        "note": null,
+        "disposition": "filed:13522"
+      },
+      {
+        "entry_id": "entry-cand-20261206-6",
+        "finding_key": "fk-dae2a050b5d3",
+        "title": "Verify-profile __fallback__ runs bare pytest/ruff/pyright with no config discovery signal, so every command fails as command-not-found",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "key",
+        "standing": "filed",
+        "ticket": null,
+        "task_id": 9721,
+        "resolution": "existing",
+        "note": null,
+        "disposition": "filed:9721"
+      },
+      {
+        "entry_id": "entry-cand-20261122-2",
+        "finding_key": "fk-f1449a2f494f",
+        "title": "Recon agent repeatedly calls count_memories_by_metadata with undeclared 'metadata' argument instead of declared 'filters'",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXZ3N0CQHBAFWSKFSTWDE4XNE",
+        "task_id": 13523,
+        "resolution": "created",
+        "note": null,
+        "disposition": "filed:13523"
+      },
+      {
+        "entry_id": "entry-cand-20261202-3",
+        "finding_key": "fk-1e0484acaeaf",
+        "title": "Orchestrated architect calls fused-memory search without its required project_id, failing schema validation",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXZ3N0K0STYZWQN2SFP4Y2BG2",
+        "task_id": 13524,
+        "resolution": "created",
+        "note": "\u00a78 step 1c: done task 12666 carries the key and the finding is still present",
+        "disposition": "filed:13524"
+      }
+    ],
+    "unfiled": [],
+    "unreachable": null,
+    "carried": [],
+    "pending_tickets": [],
+    "budget_exhausted": false,
+    "errors": [],
+    "backfill": {
+      "linked": [],
+      "unmatched": [],
+      "error": null,
+      "done_in_run": "census-dark_factory-20261024"
+    },
+    "structural": [
+      {
+        "entry_id": "entry-cand-20261209-1",
+        "title": "Startup merge-journal recovery looks up the original task branch, finds only a timestamp-parked copy, and blocks",
+        "finding_key": "fk-e7deb8bcfa95",
+        "anchor": "orchestrator/src/orchestrator/merge_lane/worker.py"
+      },
+      {
+        "entry_id": "entry-cand-20261206-5",
+        "title": "Digest not_found signal fires on command-not-found text quoted from documentation prose rather than an actual failed command",
+        "finding_key": "fk-96c0ff94a356",
+        "anchor": "scripts/legibility/detectors.py::NOT_FOUND_PATTERNS"
+      }
+    ]
+  },
+  "dispositions": {
+    "any_back_links": true,
+    "statuses_error": null,
+    "rows": [
+      {
+        "entry_id": "entry-cand-20260809-16",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 3959,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260815-17",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4273,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260811-6",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4274,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260812-20",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4275,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260817-1",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4578,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260824-28",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4751,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-verified present at cd48063adec0e9f824e16e9577d1609b854a7e18 in run census-dark_factory-20261024, but structural (contract \u00a76: not re-filed); not re-verified while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260827-23",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4964,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260831-16",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5120,
+        "task_status": "cancelled",
+        "outcome": "abandoned",
+        "detail": "not sighted this run",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260907-21",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5332,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260912-25",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5520,
+        "task_status": "cancelled",
+        "outcome": "abandoned",
+        "detail": "not sighted this run",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260918-19",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5683,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260915-20",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5684,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260915-21",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5685,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260919-1",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5686,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260919-2",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5687,
+        "task_status": "done",
+        "outcome": "corrected",
+        "detail": null,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260919-3",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5688,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260916-17",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5689,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260916-18",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5690,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260921-25",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5876,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260921-26",
+        "finding_key": "fk-c1df06e83aa5",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7073,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11555,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260921-26",
+        "finding_key": "fk-c1df06e83aa5",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWYBADD907JBVD0V8N0CW",
+        "task_id": 11555,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260929-1",
+        "finding_key": "fk-282c6e761d54",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7074,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20261008-5",
+        "finding_key": "fk-9c36e1e93a30",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRBDGRGS9ZC4KJCHG6JN0B",
+        "task_id": 7438,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260922-3",
+        "finding_key": "fk-69414b6740fe",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRBTQM864TQ7K3NFHM6H5K",
+        "task_id": 7439,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260911-28",
+        "finding_key": "fk-e18c7f482a29",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRC08TTDX8HFPEYMBKZKDV",
+        "task_id": 7440,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11556,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260911-28",
+        "finding_key": "fk-e18c7f482a29",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESX4BCWVYFAAGYHXMZCV7N",
+        "task_id": 11556,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260918-18",
+        "finding_key": "fk-a69ec55ddc08",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRC7ET51RZA763BVXH7ZAA",
+        "task_id": 7441,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 7442,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260918-18",
+        "finding_key": "fk-a69ec55ddc08",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7442,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-verified present at d575b86d667efce5b6fe883f20c6c4810729e9c0 in run census-dark_factory-20261124, but structural (contract \u00a76: not re-filed); not re-verified while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260916-1",
+        "finding_key": "fk-c2e12c9e2b12",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRCC10XP47EPHA3X9HRK50",
+        "task_id": 7442,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11557,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260916-1",
+        "finding_key": "fk-c2e12c9e2b12",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXC06EWRRDVJ9WR7FMX81",
+        "task_id": 11557,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 6203,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12149,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGV8JKNXD6N0J024SV0ANK",
+        "task_id": 8704,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12149,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5TZ6W52Y1TJSZEYHPZ1Q9",
+        "task_id": 12149,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RXQQS3PY1VG84J6YZPTYW6KVR from run census-dark_factory-20261204 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 3160,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11558,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGVF759WQH288G1WG14GA3",
+        "task_id": 8705,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11558,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXHE29FQ7N49GP45ZGH8Y",
+        "task_id": 11558,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260921-15",
+        "finding_key": "fk-3335098ac5e9",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 6123,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:6123"
+      },
+      {
+        "entry_id": "entry-cand-20260912-7",
+        "finding_key": "fk-f9b718ee0766",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTE5V8SDX0JVH1Z4EZ55W",
+        "task_id": 5683,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260828-22",
+        "finding_key": "fk-534838662cfc",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTRS39ZWPVWQQHMDH0MXA",
+        "task_id": 2761,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTWB2092RMRM1JP3SM9FK",
+        "task_id": 4696,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12150,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXK1BWDA061S4ZSDC4TQS",
+        "task_id": 5055,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12150,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5V0AHY3BEDW0STQAQ1TW7",
+        "task_id": 12150,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RXQQS3RJG6SX389HMCGW2RTQF from run census-dark_factory-20261204 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261122-3",
+        "finding_key": "fk-bb99b8dda638",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWAC6KZRNAPJM1FQMF63B",
+        "task_id": 11553,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261122-2",
+        "finding_key": "fk-f1449a2f494f",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5968,
+        "task_status": "done",
+        "outcome": "present",
+        "detail": 5968,
+        "disposition": "filed:13523"
+      },
+      {
+        "entry_id": "entry-cand-20261118-2",
+        "finding_key": "fk-7c4ee0eb5759",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWRHS50VR4C793YPRE9PY",
+        "task_id": 11554,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12151,
+        "disposition": "fixed:d7fc1fc85d042413a3f7dcc54d37498f5ffb4616"
+      },
+      {
+        "entry_id": "entry-cand-20261118-2",
+        "finding_key": "fk-7c4ee0eb5759",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5V67R16BH72AWPN4QKSTS",
+        "task_id": 12151,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d7fc1fc85d042413a3f7dcc54d37498f5ffb4616"
+      },
+      {
+        "entry_id": "entry-cand-20261128-3",
+        "finding_key": "fk-754ea68ea523",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5TS8H4SR102455RJQD0PC",
+        "task_id": 12148,
+        "task_status": "done",
+        "outcome": "gone",
+        "detail": "d9c692d93d5927c4ab741b543508db81f6c66125",
+        "disposition": "fixed:d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261110-3",
+        "finding_key": "fk-d3c1fe2ee2c0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXQQS2RVPHZASQ72N1GXB9MQF",
+        "task_id": 12664,
+        "task_status": "done",
+        "outcome": "gone",
+        "detail": "d9c692d93d5927c4ab741b543508db81f6c66125",
+        "disposition": "fixed:d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261203-1",
+        "finding_key": "fk-8b6a0dabc09c",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXQQS31QA3HT3JTB21HR32P94",
+        "task_id": 12665,
+        "task_status": "done",
+        "outcome": "gone",
+        "detail": "d9c692d93d5927c4ab741b543508db81f6c66125",
+        "disposition": "fixed:d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261202-3",
+        "finding_key": "fk-1e0484acaeaf",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXQQS39A789Q1H5GQF3WHEJN1",
+        "task_id": 12666,
+        "task_status": "done",
+        "outcome": "present",
+        "detail": 12666,
+        "disposition": "filed:13524"
+      },
+      {
+        "entry_id": "entry-cand-20261130-3",
+        "finding_key": "fk-5c8de9e8dd40",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 12257,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:12257"
+      }
+    ],
+    "reverify": {
+      "due": 5,
+      "offered": 5,
+      "gone": 3,
+      "present": 2,
+      "inconclusive": 0,
+      "deferred": 0
+    },
+    "changes": [
+      {
+        "entry_id": "entry-cand-20261128-3",
+        "from_status": "open",
+        "to_status": "fixed",
+        "accepted_by": null,
+        "fixed_at_sha": "d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261110-3",
+        "from_status": "open",
+        "to_status": "fixed",
+        "accepted_by": null,
+        "fixed_at_sha": "d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261203-1",
+        "from_status": "open",
+        "to_status": "fixed",
+        "accepted_by": null,
+        "fixed_at_sha": "d9c692d93d5927c4ab741b543508db81f6c66125"
+      }
+    ],
+    "refiled": [
+      {
+        "entry_id": "entry-cand-20261122-2",
+        "supersedes_task": 5968,
+        "verified_present": true
+      },
+      {
+        "entry_id": "entry-cand-20261202-3",
+        "supersedes_task": 12666,
+        "verified_present": true
+      }
+    ]
+  },
+  "screened": {
+    "counts": {
+      "title": 0,
+      "session": 0,
+      "key": 1,
+      "cross_instrument": 2
+    },
+    "inputs": {
+      "consumed": [
+        "review-dark_factory-20261009",
+        "hotspot-survey-dark_factory-20261009",
+        "review-all-dark_factory-20261008"
+      ],
+      "note": null
+    },
+    "screened": [],
+    "surfaced": [
+      {
+        "rule": "key",
+        "title": "Agent passes project_id to get_task, which declares only project_root, and repeats the rejected shape across ids",
+        "fixed_entry_ids": [
+          "entry-cand-20261008-5"
+        ]
+      }
+    ],
+    "attached": [
+      {
+        "title": "Digest 'Guard Trips' bucket captures source-code comments and orchestrator log lines containing 'BLOCKED' as guard refusals",
+        "candidate_id": "cand-20261207-3",
+        "entry_id": "entry-cand-20261118-6",
+        "key": "fk-924b3184f5e3",
+        "verifier_tags": [
+          "h12",
+          "h10",
+          "h6",
+          "kind:confusion"
+        ],
+        "tag_disagreement": null
+      }
+    ],
+    "re_observed": [
+      {
+        "title": "Startup merge-journal recovery looks up the original task branch, finds only a timestamp-parked copy, and blocks",
+        "entry_id": "entry-cand-20261209-1",
+        "key": "fk-e7deb8bcfa95",
+        "run_id": "review-dark_factory-20261009",
+        "matched_by": "location",
+        "supersedes": [],
+        "first_seen": "review-dark_factory-20261009"
+      },
+      {
+        "title": "Verify-profile __fallback__ runs bare pytest/ruff/pyright with no config discovery signal, so every command fails as command-not-found",
+        "entry_id": "entry-cand-20261206-6",
+        "key": "fk-dae2a050b5d3",
+        "run_id": "review-all-dark_factory-20261008",
+        "matched_by": "location",
+        "supersedes": [],
+        "first_seen": "review-all-dark_factory-20261008"
+      }
+    ]
+  },
+  "adjudication": {
+    "model": "text-embedding-3-small",
+    "thresholds": {
+      "attach_min_similarity": 0.9,
+      "cluster_min_similarity": 0.85
+    },
+    "max_clusters_per_run": 10,
+    "skipped": null,
+    "embedding": {
+      "requests": 1,
+      "embedded": 34,
+      "cached": 1102,
+      "pruned": 11
+    },
+    "queue_depth": {
+      "candidates": 1016,
+      "clusters": 1014
+    },
+    "processed": [
+      {
+        "representative": "cand-20261209-6",
+        "title": "Ruff isort flags a TDD RED commit's import of a not-yet-written first-party module as a spurious I001, forcing a hand-applied override of a gate",
+        "members": [
+          "cand-20261209-2",
+          "cand-20261209-5",
+          "cand-20261209-6"
+        ],
+        "sessions": 3,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261209-4",
+        "title": "Verify runner emits bare tool names that resolve only inside the project .venv, so every __fallback__-profile task fails with command-not-found",
+        "members": [
+          "cand-20261209-4"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261209-3",
+        "title": "Intermittent test failure reported as a bare count with no failure detail, then masked by rerun-until-green",
+        "members": [
+          "cand-20261209-3"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261209-1",
+        "title": "Startup merge-journal recovery looks up the original task branch, finds only a timestamp-parked copy, and blocks",
+        "members": [
+          "cand-20261209-1"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261207-4",
+        "title": "Path-scope guard hard-rejects declared files because registry owner and filing id differ in underscore normalization",
+        "members": [
+          "cand-20261207-4"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261207-3",
+        "title": "Digest 'Guard Trips' bucket captures source-code comments and orchestrator log lines containing 'BLOCKED' as guard refusals",
+        "members": [
+          "cand-20261207-3"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261207-2",
+        "title": "Test-spawned child processes run with a restricted PATH, so tools invoked by bare name (strace) are not found",
+        "members": [
+          "cand-20261207-2"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261207-1",
+        "title": "Agent repeatedly polls for a result file that is never produced, waiting via blocked sleep chains with no producer-liveness check",
+        "members": [
+          "cand-20261207-1"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261206-6",
+        "title": "Verify-profile __fallback__ runs bare pytest/ruff/pyright with no config discovery signal, so every command fails as command-not-found",
+        "members": [
+          "cand-20261206-6"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261206-5",
+        "title": "Digest not_found signal fires on command-not-found text quoted from documentation prose rather than an actual failed command",
+        "members": [
+          "cand-20261206-5"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      }
+    ],
+    "attached": [],
+    "inconclusive": null,
+    "mass_rejection": null
+  },
+  "dry_run": null,
+  "withheld": [
+    {
+      "title": "Ad-hoc probe scripts guess the shape of structured models (DeliveredCheck attributes, nested dict layout) and fail with AttributeError/KeyError",
+      "sighting_count": 1
+    }
+  ],
+  "sighting_fit": [],
+  "findings": [
+    {
+      "id": "entry-cand-20261118-6",
+      "key": "fk-924b3184f5e3",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "scripts/legibility/detectors.py::DF_GUARD_PATTERNS",
+      "tags": [
+        "h12",
+        "h10",
+        "h1",
+        "kind:confusion"
+      ],
+      "severity": "medium",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The signal scorer keyed on the substring 'blocked:' and matched an added test-helper line (`def _reasons(mark_blocked: AsyncMock)`), where it is an identifier plus a type annotation. It was recorded as a df_guard and given a score of 3.0, although no guard fired. Later triage reads this as evidence of a refused call and has to re-read the raw transcript to find out otherwise. Verifier: In scripts/legibility/detectors.py, DF_GUARD_PATTERNS includes the bare lowercase substring 'blocked:'. TEXT_SIGNALS registers the DF_GUARD class with carriers=frozenset(CarrierKind), so every carrier kind is scanned, including source-diff and tool-input text. The substring matches any identifier plus a type annotation, such as `mark_blocked: AsyncMock`. scripts/legibility/digest.py::iter_df_guards then reports it as a guard trip. The docstring says the patterns are 'real guard TRIP literals', but 'blocked:' is not one. Existing tests only cover real hook-error text (e.g. 'PreToolUse:Bash hook error: blocked: ...'), and none cover this false positive.",
+      "proposal": "Stop matching bare 'blocked:' in DF_GUARD_PATTERNS across every carrier kind. Match it only where a real guard trip appears (tool_result or hook-error carriers), or anchor it to the actual hook-error prefix, so source-diff and identifier text like `mark_blocked: AsyncMock` is excluded.",
+      "verdict": "confirmed",
+      "disposition": "filed:13520",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261118-7",
+      "key": "fk-9c36e1e93a30",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "CLAUDE.md",
+      "tags": [
+        "h11",
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The write-tagging convention teaches project_id for memory writes and project_root for task operations. The agent merged the two and sent both arguments to get_task. The tool's schema was not loaded in the prompt, so it was never consulted. The same rejected call shape was repeated for three task ids (177, 1305, 699) instead of being corrected after the first rejection. Each rejection wastes a turn. Verifier: The tool contract matches the cluster. `fused-memory/src/fused_memory/server/tools.py::get_task` declares only `id`, `project_root` and `tag`. The unknown-argument guard (`shared/src/shared/mcp_unknown_arguments.py::unknown_argument_refusal`) therefore rejects `project_id` with code `unknown_argument`. The refusal is informative. It lists the declared names, says nothing ran, and says to rename or remove the argument. Repeating the same shape across ids 177, 1305 and 699 is agent behaviour, and I could not check it from the tree. The tree does teach the mix-up. `CLAUDE.md`'s 'Write-Tagging Convention' says 'Always pass these parameters on write operations: project_id', while 'Task Routing' says to use `project_root` for task operations. Neither section says that task tools take no `project_id`.",
+      "proposal": "In the Write-Tagging Convention section, state that `project_id` applies to memory write tools only, and that task tools such as `get_task` take `project_root` and reject `project_id` with `unknown_argument`.",
+      "verdict": "confirmed",
+      "disposition": "filed:13521",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261120-2",
+      "key": "fk-77ff6c03f960",
+      "area": "fused-memory",
+      "sub_area": null,
+      "anchor": "fused-memory/src/fused_memory/server/tools.py::get_task",
+      "tags": [
+        "h11",
+        "h1",
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "fused-memory tools disagree on how they identify the project: some take project_id and others take only project_root. An agent that carries project_id over from write-tagging habits or from sibling tools sends it to get_task and is rejected with unknown_argument. The rejection names the declared parameters, but the agent repeats the same wrong shape for ids 177, 1305 and 699 instead of correcting it after the first error. Each rejected call costs a turn and risks the agent giving up on the lookup. Verifier: The tool contracts do differ. In fused-memory/src/fused_memory/server/tools.py, add_memory declares project_id with no project_root. get_task declares only id, project_root and tag, and get_tasks and submit_task also take only project_root. The unknown-argument guard rejects project_id on get_task with code unknown_argument. That rejection already lists the declared names, the closest declared name and a hint (shared/src/shared/mcp_unknown_arguments.py::unknown_argument_refusal). The guard therefore behaves as designed. I could not check from the tree that the agent repeated the same call for ids 177, 1305 and 699. That repetition is agent behaviour seen in the session transcript.",
+      "proposal": "Add a line to the get_task docstring (and the other project_root-only task tools) saying the project is identified by project_root alone and that project_id is not accepted, unlike add_memory.",
+      "verdict": "confirmed",
+      "disposition": "filed:13521",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261110-4",
+      "key": "fk-0f5f8c88a148",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "shared/src/shared/capability_manifest.py::DeliveredCheck",
+      "tags": [
+        "h1",
+        "h12",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The agent writes throwaway scripts against pydantic models and loaded JSON without first inspecting their fields. It reads `.name` on `DeliveredCheck` and slices a dict as if it were a list. Each guess costs a failed run and a retry, and no schema lookup is offered. This matches the pattern of entry-cand-20261008-5 and entry-cand-20260912-25, applied to a different structure. Verifier: `DeliveredCheck` in shared/src/shared/capability_manifest.py (line 274) is a strict `extra='forbid'` model discriminated by `kind`, with `pattern`, `expect`, `paths`, `script` and `reason` fields. It has no `name` attribute, so `.name` raises AttributeError. The same file has sibling models that do declare `name: str` (lines 387 and 592), and the first of these carries a `delivered_check: DeliveredCheck | None` field. That makes `.name` a plausible wrong guess. I did not check the dict-slicing KeyError half of the cluster. The model's docstring does describe the available fields. What fails is the agent's habit of probing without inspecting a schema first. CLAUDE.md offers schema-lookup recipes for the task store, ticket store and config keys, but none for pydantic models like this one. That gap sits in operating guidance, not in any single file whose content causes the failure.",
+      "proposal": null,
+      "verdict": "confirmed",
+      "disposition": "open",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261209-6",
+      "key": "fk-69c51ef1187a",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/pyproject.toml",
+      "tags": [
+        "h10",
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The isort rule classifies an import of a module that does not exist yet as third-party, so a RED commit that imports it fails the lint gate. The reconciled workaround (keep first-party grouping by hand and ignore the I001) lives only in a prose note and contradicts the gate's output, so the next agent must rediscover it and may mishandle it. Verifier: orchestrator/pyproject.toml enables the isort rule (`select` includes \"I\") with no `[tool.ruff.lint.isort]` section, so no `known-first-party` is declared. Ruff therefore infers first-party status from files on disk. The cluster says a RED-commit import of a not-yet-written `orchestrator.<module>` is classified as third-party, which gives a spurious I001. I did not run ruff to reproduce that. I also found no tracked doc (CONTRIBUTING.md, OPERATIONS.md, skills, docs) that records the workaround, so it is not documented in the tree. The only mentions of this cluster are in the generated confusion-codebook.yaml.",
+      "proposal": "Add a `[tool.ruff.lint.isort]` section with `known-first-party = [\"orchestrator\"]` so an import of a not-yet-written orchestrator module is grouped as first-party and a RED commit does not trigger I001.",
+      "verdict": "confirmed",
+      "disposition": "filed:13522",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261209-1",
+      "key": "fk-e7deb8bcfa95",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "tags": [
+        "h11",
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "medium",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The recovered merge request resolves its branch by its plain task name, but the branch was parked under a timestamped name (task/5483-<ts>), so recovery finds no branch and blocks the task instead of resolving the parked branch or reporting the rename. Verifier: In the current tree, the pre-merge branch check in merge_lane/worker.py looks for a live ref with `resolve_queued_branch_ref(branch)`. If that fails, it looks for a merge marker on main under the prefixed and bare names. It then tries a worktree-HEAD fallback. If none of those succeed, it returns `unknown_branch` with the reason 'branch not found in repo (tried prefixed and bare)'. `reconstruct_merge_request` in queue_store.py rebuilds the request from the persisted branch name through `QueuedBranch.parse`, and nothing there looks for a quarantine-renamed branch. Quarantine does park a branch under a new name (`quarantine_worktree` in git_ops.py, with `quarantine_provenance.py` tracking the parked name). Nothing in the guard consults that parked name, so a recovered request whose branch was parked ends as `unknown_branch`. The exact 'found no branch ... only parked' wording and the timestamp suffix were not located. I did not inspect the recovered-merge-owner path that turns this outcome into a task block.",
+      "proposal": "When the live-ref check finds no branch, consult the quarantine provenance record for a parked branch of that task and use it or report the rename in the unknown_branch reason, instead of reporting only 'branch not found'.",
+      "verdict": "confirmed",
+      "disposition": "open",
+      "first_seen": "review-dark_factory-20261009",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261206-6",
+      "key": "fk-dae2a050b5d3",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/config.py::OrchestratorConfig",
+      "tags": [
+        "h10",
+        "h1",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "When no per-project orchestrator config is found, the __fallback__ profile falls back to bare tool commands (pytest, ruff, pyright) that are not on the agent's PATH. Each run fails with an opaque 'command not found' and does not point to the missing tests/orchestrator.yaml, so the agent has to infer the config gap from the failure. Verifier: In orchestrator/src/orchestrator/config.py, OrchestratorConfig defaults are the bare commands test_command='pytest', lint_command='ruff check' and type_check_command='pyright'. verify_plan.py plans every fallback run under FALLBACK_PREFIX ('__fallback__') with those commands when _discover_module_configs finds no orchestrator.yaml. The _discover_module_configs docstring describes warnings only for broken or shadowed yamls. I found no message that names a missing module config when the fallback profile is used. I did not read the failure path in verify_runner.py, so I can't confirm that nothing downstream surfaces the gap.",
+      "proposal": "When _discover_module_configs returns an empty map and the fallback profile would run the bare default commands, emit a warning or verify-result note naming the missing <module>/orchestrator.yaml and the commands that will run.",
+      "verdict": "confirmed",
+      "disposition": "filed:9721",
+      "first_seen": "review-all-dark_factory-20261008",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261206-5",
+      "key": "fk-96c0ff94a356",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "scripts/legibility/detectors.py::NOT_FOUND_PATTERNS",
+      "tags": [
+        "h12",
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The digest's not_found extractor matches the phrase 'command not found' inside a tool result that is prose quoting a doc line about exit code 127, so the signal counts a non-failure as a real command failure. Verifier: The current tree still has this behaviour. scripts/legibility/detectors.py::NOT_FOUND_PATTERNS includes the bare literal 'command not found'. The NOT_FOUND TextSignal is scoped only to CarrierKind.TOOL_RESULT, so any tool-result text containing the phrase counts, whatever the tool or whether a command failed. The cited evidence is a line-numbered file-read result (`269:# check <file>`` that exits 127 (command not found)...`), which is documentation prose and not a failed command. The existing suppressions don't cover it. They are the '# decoy-fail' same-line marker, re-ingested or non-dialogue provenance, and the Write tool_use input exclusion. The test test_not_found_still_hits_the_same_literal_in_an_ordinary_tool_result shows an ordinary tool result is meant to hit. Nothing separates quoted file content from command output.",
+      "proposal": "Stop counting NOT_FOUND matches in tool_results that are file-content reads (for example Read output with line-number prefixes, or results whose originating tool_use is Read, Grep or Glob), or require the phrase to appear in command-output form such as '<cmd>: command not found'.",
+      "verdict": "confirmed",
+      "disposition": "open",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261118-8",
+      "key": "fk-3d8d66dea49c",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:subagent-dispatch-write-refusal",
+      "tags": [
+        "comments",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The subagent was handed a study task (CRUX seat findings for esc-8528-11) whose natural deliverable is a report document. Its prompt did not say that subagents return findings as text and cannot write report files. It spent its Write call on the full report and only learned the constraint from the tool error, so the content had to be regenerated in the final response. Verifier: I found no file in the tree that produces or teaches this confusion. The 'Subagents should return findings as text, not write report files' refusal comes from the Claude Code harness's Write tool, which this tree doesn't contain. Greps of skills/ and .claude/ for the error text and for 'CRUX seat' returned no matches, so no in-tree dispatch template or skill tells subagents to write a report file. I could not read the session transcript, so I couldn't check the sighting's dispatch prompt. The cost is also small: one wasted Write call, with the content regenerated in the final response.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261206-7",
+      "key": "fk-d37e4558ed65",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:t3-thread-launch-handoff-param-validation",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "An interactive session handing off to a new session called mcp__t3-code__t3_thread_launch twice and failed both times: first with 'Provider instance \"claudeAgent\" is disabled for project', then with 'Invalid parameters ... Expected string at [\"modelSelection\"][\"instanceId\"]'. The required modelSelection shape and the project's enabled provider instances are not discoverable before the call, so the agent guesses parameters and learns them by rejection while a context-exhausted session is trying to hand off. Verifier: The failures came from the external t3-code MCP server's `t3_thread_launch` tool, which rejected a disabled `claudeAgent` provider instance and a missing `modelSelection.instanceId`. That tool and its schema are not in this tree. The tree's own t3 launch path (`skills/spawn/spawn-claude.sh` and `orchestrator/src/orchestrator/spawn_t3_lane.py`) does not call the MCP tool. No skill or doc in the tree tells agents to hand off with `t3_thread_launch`, so no existing file produces, teaches or fails to guard against this confusion.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261208-1",
+      "key": "fk-48a1a62ce8d0",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:t3-background-wait-unrunning-task-id",
+      "tags": [
+        "comments",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent passed a task ID to mcp__t3-code__t3_background_wait without confirming it was a background command or Monitor started on this thread. The tool's description does not say which IDs it accepts. The rejection explains that finished tasks must be read directly, and that Agent, Subagent, Workflow and delegate_task IDs do not belong here. The agent therefore spends a turn on a failed wait and still has no signal that the work finished. Verifier: The t3_background_wait tool belongs to the external t3-code MCP server, and this tree doesn't contain it. The tool's description and its rejection text live outside the repo. The tree only records the same rejection in docs/legibility/confusion-codebook.yaml, as an existing entry about a task ID that was reaped or never ran as background work. No file in the tree produces, teaches or fails to guard against this confusion, so there is nothing to remediate here.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261206-8",
+      "key": "fk-0fd64232799e",
+      "area": "fused-memory",
+      "sub_area": null,
+      "anchor": "fused-memory/src/fused_memory/services/write_journal.py",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent wrote a read-only sqlite query against data/reconciliation/write_journal.db using a column (created_at) that does not exist, so the call failed at prepare time. CLAUDE.md documents scripts/tasks_db_schema.py for the task and ticket stores but says nothing about the write-journal store's schema. The agent therefore guesses and finds out only by failing, which costs a turn per wrong guess. Verifier: The cluster's central claim is that backend_ops has no created_at column. In the current tree it does. fused-memory/src/fused_memory/services/write_journal.py declares `created_at TEXT NOT NULL` on backend_ops, with an index idx_bo_created on it. The columns are id, write_op_id, causation_id, backend, operation, payload, result_summary, success, error, created_at and duration_ms. The failing query probably hit a different table or an older database file, so the 'no such column' error does not show a documentation gap about backend_ops. It is true that /home/leo/src/dark-factory/CLAUDE.md never mentions write_journal.db. That fact is too weak to confirm the cluster. The existing tasks_db_schema.py --db flag already covers any sqlite file, and I did not check whether the script handles this database.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261110-5",
+      "key": "fk-b0e13ef921df",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "scripts/legibility/detectors.py::NOT_FOUND_PATTERNS",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The digest's not_found detector matches the literal phrase 'does not exist' anywhere in a record. In this recon session all three hits sit inside submit_task or update_task payload text, where task authors wrote that a seam or file does not exist yet. None is a tool-result not-found. The session therefore scores 3.0 on three false positives, which inflates the score and sends census and trickle-coder effort to a session with no real confusion. Verifier: The cluster's stated cause does not hold in the current tree. `scripts/legibility/detectors.py::NOT_FOUND_PATTERNS` does include 'does not exist'. But `TEXT_SIGNALS` limits `SignalClass.NOT_FOUND` to `CarrierKind.TOOL_RESULT`. `_raw_carriers` never yields a tool_use `input` (its docstring says so), so `submit_task` and `update_task` payload text is excluded by construction. `scripts/tests/test_legibility_digest.py::TestSecondarySignals` covers the related cases: it asserts that assistant text and Write tool_use input are ignored. The cluster's one evidence string is task-description prose. It could reach the detector only as an echo inside a tool_result, and I could not verify that from the tree. So the claim that the hits sit inside the payload text is refuted. A tool_result echo is the only route left, and I did not confirm it.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261209-4",
+      "key": "fk-eb7c0c39ac3a",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/verify.py::_build_fallback_config",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "verify.py emits bare pytest/ruff/pyright invocations, which resolve only inside the project .venv and not on the daemon PATH, so the commands fail as command-not-found on every task that takes the __fallback__ profile. Verifier: The only production call of `_build_fallback_config` (verify.py ~L11475) passes a non-None `config`. The next lines read `config.test_command`, so `config` cannot be None there. With a config, lint and type commands go through `_scope_to_keyword` and `_reproject_str(..., _FALLBACK_UV_PROJECT)`, which reproject bare `uv run <tool>` into a member uv context (task 2036). Only the `config is None` branch (~L5079-5081) still emits bare `ruff check` and `pyright`. That branch is reachable only by direct or test callers, not by the dispatch path. The cited `verify.py:1022-1024` pin is stale. The claim that every `__fallback__` task fails with command-not-found is not observable in the current tree. I did not check whether the daemon PATH lacks these tools, since that lies outside this tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261209-3",
+      "key": "fk-5c414b563cb3",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/tests/test_startup_crash_loop_breaker.py",
+      "tags": [
+        "tests",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "A test in tests/test_startup_crash_loop_breaker.py failed once (\"1 failed, 12 passed\") with no failure name or traceback captured in the digest, and the agent reran the file repeatedly until it passed. The flake's cause is unobservable from the evidence, and a later pass can hide a real intermittent defect from the next change. Verifier: The test file exists at orchestrator/tests/test_startup_crash_loop_breaker.py. It has 13 tests, matching the \"13 passed\" in the evidence. The claim itself, though, is about one agent session's behaviour: a bare count was captured and the file was rerun until green. That is not a property of the current tree. The imports and test bodies I grepped contain no sleeps, wall-clock reads or subprocess calls that would show the flake's cause. Run times of 20s to 56s are what slow fixtures would produce, but that is not a verifiable defect. A truncated digest and rerun-until-green come from the agent's tooling and workflow, not from any file here. I can't point to an existing file that produces or fails to guard against this.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261207-4",
+      "key": "fk-544454cd94fe",
+      "area": "fused-memory",
+      "sub_area": null,
+      "anchor": "fused-memory/src/fused_memory/middleware/project_prefix_registry.py::ProjectPrefixRegistry.attributed_owner",
+      "tags": [
+        "h10",
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "path_scope_guard.check_files_for_scope compares the registry owner against the filing id without normalizing names, so an owner stored as 'streamtouch' never matches the filing id 'stream_touch'. Every declared file under the project's own top-level directories is then rejected as out of scope, blocking the whole batch. Verifier: The cluster's stated mechanism is not observable in the current tree. `check_files_for_scope` in fused-memory/src/fused_memory/middleware/path_scope_guard.py does no name comparison. It delegates each file to `ProjectPrefixRegistry.attributed_owner(file, filing_project)`. That method looks up the filer's root with `project_to_root.get(filing_project)`, and a relative path whose leading directory exists under that root is attributed to the filer. Nothing in the tree contains an owner spelled 'streamtouch'. The only spelling is 'stream_touch', in the test layout fused-memory/tests/_filer_first_layout.py and in `test_project_prefix_registry.py`. The 'stream_touch' incident is the one task 7515's filer-first attribution addressed, and the tests pin its behaviour (`attributed_owner(..., 'stream_touch') == 'stream_touch'`). The underlying failure was the stale, collision-pruned prefix table shadowing the filer's own directories, not underscore normalization. I did not find the rejection described. One residual remains. The `project_to_root.get` lookup in `attributed_owner` is an exact-key match, and `shared.project_id.normalize_project_id` only lowercases and maps '-' to '_'. A registry keyed 'streamtouch' would therefore not match a filing id 'stream_touch'. I could not confirm that registry shape exists in this tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261207-2",
+      "key": "fk-0dde76bf1af2",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/tests/test_live_refs_lib.py::TestScanFootprint",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The test harness gives the child process a restricted PATH, so a bare-name invocation of strace fails with FileNotFoundError. The agent had to rediscover the absolute path (/usr/bin/strace) by failure. Any next change that traces or launches tools from inside tests will hit the same wall unless the environment or the call convention is documented. Verifier: The live test that uses strace no longer has the problem. orchestrator/tests/test_live_refs_lib.py::TestScanFootprint resolves strace with shutil.which in the parent process and passes the absolute path to _run_sourced as a prefix. It skips when strace is missing and fails with a clear message when ptrace is refused, so a restricted child PATH cannot cause a FileNotFoundError there. The only bare 'strace' call I found is in the frozen evidence probe plans/verify-result-cache-prd.evidence/tracing-pilot/probes/q6/test_transparency.py. That file is scratch evidence, not a test the next change builds on. The evidence tracing wrappers and probes already use /usr/bin/strace. The sighting came from a one-off PRD-phase session, and I could not find a restricted-PATH harness in this tree to remediate.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261207-1",
+      "key": "fk-25bc95b7a246",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/agents/harness_guidance.py",
+      "tags": [
+        "comments",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent treats a not-yet-written result artifact as a wait condition and re-checks its path across many turns (about nine not-found hits on the same file), while its sleep-based waits are blocked by a guard. Nothing tells it whether the producing process is running, so it keeps polling an artifact that never appears instead of checking the producer or escalating. Verifier: The only trace of this cluster in the tree is its own codebook entry (docs/legibility/confusion-codebook.yaml) and some plan-evidence files that mention the filename. I found no producer or contract that expects `tracing-pilot-result.md`. orchestrator/src/orchestrator/agents/harness_guidance.py already covers the behaviour the cluster describes. It says the harness sleep guard blocks foreground `sleep N; tail` polling. It calls re-reading an unchanged file to pass time an ad-hoc delay and prohibits it. It steers agents to a real completion signal (a background command's output file with an exit-code trailer) and bans `ps`/`pgrep` liveness loops. What is left is one sighting of a subagent waiting on a file a sibling process was meant to write. That is agent behaviour, and I cannot trace it to a file in this tree that produces it or fails to guard against it.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261122-3",
+      "key": "fk-bb99b8dda638",
+      "area": "escalation",
+      "sub_area": null,
+      "anchor": "escalation/src/escalation/server.py::resolve_issue",
+      "tags": [
+        "h10",
+        "h3",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "CLAUDE.md tells agents to pass project_root on task operations, which are fused-memory tools. The escalation MCP server's resolve_issue takes no such keyword, so an agent carrying that habit across servers gets a pydantic unexpected_keyword_argument error. The call fails and the agent spends a turn working out the real signature. No guidance says which servers accept project_root.",
+      "proposal": null,
+      "verdict": "unverified",
+      "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001",
+      "first_seen": "census-dark_factory-20261124",
+      "last_seen": [
+        "census-dark_factory-20261124",
+        "census-dark_factory-20261210"
+      ],
+      "supersedes": []
+    }
+  ],
+  "area_map": {
+    "briefing": "review/briefing.yaml",
+    "areas": [
+      "dashboard",
+      "escalation",
+      "fused-memory",
+      "orchestrator",
+      "repo",
+      "sampler",
+      "shared"
+    ],
+    "overlay": ".claude/skills/review-all/project.md",
+    "rules": [
+      [
+        "scripts/legibility/**",
+        "shared"
+      ],
+      [
+        "scripts/**",
+        "repo"
+      ]
+    ],
+    "notes": []
+  },
+  "cost_note": "invoke calls: sonnet miner=100, sonnet verify=24, fable synthesis=1, haiku headroom-probe=4"
+}

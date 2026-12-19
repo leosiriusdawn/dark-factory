@@ -16,9 +16,8 @@ from pathlib import Path
 
 import pytest
 from legibility import codebook, verdict
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _FULL_RAW = {
     "verified": True,
@@ -89,11 +88,23 @@ def test_parse_verdict_rejects_a_non_bool_verified(tree: Path, offered) -> None:
     assert repr(offered) in str(excinfo.value)
 
 
+def test_parse_verdict_reports_a_null_verified_as_an_abstention_carrying_its_reason(tree: Path) -> None:
+    reason = "Read of pkg/mod.py was permission-denied"
+
+    with pytest.raises(verdict.VerdictAbstained) as excinfo:
+        _parse({**_FULL_RAW, "verified": None, "reason": reason}, tree)
+
+    assert isinstance(excinfo.value, verdict.VerdictError), "an abstention still fails closed as a VerdictError"
+    assert excinfo.value.reason == reason
+
+
 def test_parse_verdict_rejects_an_absent_verified(tree: Path) -> None:
     raw = {k: v for k, v in _FULL_RAW.items() if k != "verified"}
 
-    with pytest.raises(verdict.VerdictError, match="verified"):
+    with pytest.raises(verdict.VerdictError, match="verified") as excinfo:
         _parse(raw, tree)
+
+    assert not isinstance(excinfo.value, verdict.VerdictAbstained), "an absent field is malformed, not an abstention"
 
 
 def _codebook_with_severity(severity: str) -> dict:

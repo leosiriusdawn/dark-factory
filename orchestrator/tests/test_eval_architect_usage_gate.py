@@ -24,6 +24,8 @@ from _eval_refusal import REFUSAL_TEXT, refused_agent_result
 
 from orchestrator.evals.metrics import RoleUnderTest
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # UsageGate construction in run_architect_eval (eval-revival φ, task 3630)
 #
@@ -134,7 +136,7 @@ def _healthy_agent_result():
     (which must leave the cell unmarked). A MagicMock cannot express either,
     since every attribute access on it returns a truthy Mock.
     """
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     return AgentResult(
         success=True,
@@ -149,7 +151,7 @@ def _two_account_gate():
     """A REAL two-account UsageGate with tokens pre-injected.
 
     Deliberately not a mock: the point of the failover test is that the genuine
-    ``invoke_slot`` / ``detect_cap_hit`` / token-rotation path runs end to end,
+    ``invoke_slot`` / ``observe`` / token-rotation path runs end to end,
     so a mock's scripted answers cannot make it pass. Canonical construction —
     test_usage_gate.py:30-43.
     """
@@ -537,7 +539,7 @@ def _mid_run_cap_agent_result(*, cost_usd: float = 0.9, session_id: str = ''):
     started. This one is the shape that makes both remaining amendments
     observable: real ``cost_usd`` to lose, and a real ``session_id`` to resume.
     """
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     return AgentResult(
         success=False,

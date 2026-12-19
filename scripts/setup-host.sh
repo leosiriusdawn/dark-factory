@@ -232,8 +232,10 @@ UV_PATH="$(command -v uv)"
 # KNOWN_PROJECT_ROOTS_ENV, and reconciliation/harness.py raises
 # UnknownProjectError for a project outside the resulting set. Collapsing it
 # de-registers every OTHER project from RECONCILIATION — and invisibly, because
-# the post-install parity gate (section 12) checks only host-invariant safety
-# directives and is structurally incapable of seeing this variable's value.
+# the post-install parity gate (section 11) cannot see this variable's value:
+# its required directives exclude host-local names, and its comparison against
+# a fresh render of the template is a PRESERVING render, which keeps this
+# host's value from the installed unit before comparing.
 #
 # THE RENDERER OWNS THE DESTINATION rather than being redirected into it.
 # `python3 render_systemd_unit.py ... > "$UNIT_DIR/<unit>"` would be the same
@@ -1097,51 +1099,40 @@ fi
 # ---------------------------------------------------------------------------
 info "Creating Claude Code skill symlinks"
 
-COMMANDS_DIR="$HOME/.claude/commands"
-mkdir -p "$COMMANDS_DIR"
-
-declare -A SKILLS=(
-  ["orchestrate.md"]="$REPO_ROOT/skills/orchestrate/SKILL.md"
-  ["orchestrate-references"]="$REPO_ROOT/skills/orchestrate/references"
-  ["reflect.md"]="$REPO_ROOT/skills/reflect/SKILL.md"
-  ["unblock.md"]="$REPO_ROOT/skills/unblock/SKILL.md"
-  ["unblock-low-risk.md"]="$REPO_ROOT/skills/unblock-low-risk/SKILL.md"
-  ["review.md"]="$REPO_ROOT/skills/review/SKILL.md"
-  ["review-references"]="$REPO_ROOT/skills/review/references"
-  ["review-briefing.md"]="$REPO_ROOT/skills/review-briefing/SKILL.md"
-  ["review-briefing-references"]="$REPO_ROOT/skills/review-briefing/references"
-  ["escalation-watcher.md"]="$REPO_ROOT/skills/escalation-watcher/SKILL.md"
-  ["recon-escalation-watcher.md"]="$REPO_ROOT/skills/recon-escalation-watcher/SKILL.md"
-  ["merge-queue.md"]="$REPO_ROOT/skills/merge-queue/SKILL.md"
-  ["merge-queue-references"]="$REPO_ROOT/skills/merge-queue/references"
-  ["spawn.md"]="$REPO_ROOT/skills/spawn/SKILL.md"
-  ["study.md"]="$REPO_ROOT/skills/study/SKILL.md"
-  ["do.md"]="$REPO_ROOT/skills/do/SKILL.md"
-  ["census.md"]="$REPO_ROOT/skills/census/SKILL.md"
-  ["warm.md"]="$REPO_ROOT/skills/warm/SKILL.md"
-)
+# Every operator skill is wired as a whole-directory symlink under
+# ~/.claude/skills/<name> so its references/ and scripts/ travel with it and
+# other tools pick them all up from one source: Codex via an ~/.agents/skills
+# symlink, Antigravity via the ~/.gemini/config/skills.json manifest below.
+#
 # Deliberately NOT wired: escalation-watcher-auto and unblock-auto are
 # sub-agent-only skills loaded programmatically by the orchestrator/watcher —
 # they are never invoked as slash commands by an operator.
-
-for name in "${!SKILLS[@]}"; do
-  target="${SKILLS[$name]}"
-  link="$COMMANDS_DIR/$name"
-  if [ -e "$target" ] || [ -d "$target" ]; then
-    ln -sfn "$target" "$link"
-    ok "$name -> $(basename "$target")"
-  else
-    warn "Skipping $name — target does not exist: $target"
-  fi
-done
-
-# Directory-form skills (the newer Claude Code Skill mechanism): these four
-# are wired as whole-directory symlinks under ~/.claude/skills/<name> so their
-# references/ and scripts/ travel with them (convention documented in
-# skills/prd/references/project-overlay.md).
 SKILLS_DIR="$HOME/.claude/skills"
 mkdir -p "$SKILLS_DIR"
-for name in factory-init prd hotspot-survey review-all; do
+_operator_skills=(
+  cancel-with-children
+  census
+  curate-fused-memories
+  do
+  escalation-watcher
+  factory-init
+  hotspot-survey
+  merge-queue
+  orchestrate
+  prd
+  recon-escalation-watcher
+  reflect
+  review
+  review-all
+  review-briefing
+  spawn
+  study
+  team
+  unblock
+  unblock-low-risk
+  warm
+)
+for name in "${_operator_skills[@]}"; do
   target="$REPO_ROOT/skills/$name"
   link="$SKILLS_DIR/$name"
   if [ -d "$target" ]; then
@@ -1151,6 +1142,44 @@ for name in factory-init prd hotspot-survey review-all; do
     warn "Skipping skills/$name — target does not exist: $target"
   fi
 done
+
+# Retire legacy ~/.claude/commands/ symlinks that pointed into dark-factory's
+# skills/ tree so Claude Code does not surface duplicate slash commands.
+# Non-symlink files and symlinks pointing elsewhere are left untouched.
+COMMANDS_DIR="$HOME/.claude/commands"
+if [ -d "$COMMANDS_DIR" ]; then
+  for name in "${_operator_skills[@]}"; do
+    for legacy in "$COMMANDS_DIR/$name.md" "$COMMANDS_DIR/$name-references"; do
+      if [ -L "$legacy" ]; then
+        legacy_target="$(readlink "$legacy")"
+        if [[ "$legacy_target" == "$REPO_ROOT/skills/"* || "$legacy_target" == */skills/"$name"/* || "$legacy_target" == */skills/"$name" ]]; then
+          rm "$legacy"
+          ok "Removed legacy commands/$(basename "$legacy")"
+        fi
+      fi
+    done
+  done
+fi
+
+# Antigravity refuses read_file on anything inside its own config dir, and
+# follows symlinks to decide, so a ~/.gemini/config/skills link lists every
+# skill but leaves each one unreadable. Declare ~/.claude/skills in a
+# skills.json manifest instead, and retire such a link. An existing
+# skills.json is the operator's own and is left alone.
+GEMINI_CONFIG_DIR="$HOME/.gemini/config"
+legacy_gemini_skills="$GEMINI_CONFIG_DIR/skills"
+if [ -L "$legacy_gemini_skills" ] && [ "$(readlink -f "$legacy_gemini_skills")" = "$(readlink -f "$SKILLS_DIR")" ]; then
+  rm "$legacy_gemini_skills"
+  ok "Removed legacy ~/.gemini/config/skills symlink"
+fi
+gemini_skills_manifest="$GEMINI_CONFIG_DIR/skills.json"
+if [ -e "$gemini_skills_manifest" ]; then
+  ok "Keeping existing ~/.gemini/config/skills.json"
+else
+  mkdir -p "$GEMINI_CONFIG_DIR"
+  printf '{\n  "entries": [\n    { "path": "~/.claude/skills" }\n  ]\n}\n' > "$gemini_skills_manifest"
+  ok "Antigravity skills.json -> ~/.claude/skills"
+fi
 
 # ---------------------------------------------------------------------------
 # 9. Git hooks
@@ -1221,9 +1250,13 @@ else
 fi
 
 # Fused-memory unit parity check — guard host-invariant safety switches
-# (Environment=MEM0_TELEMETRY=false, WatchdogSec=120).  Warn-only: drift does
-# not abort the install; re-run with --fix to correct in-place without clobbering
-# host-specific lines (e.g. extra DASHBOARD_KNOWN_PROJECT_ROOTS entries).
+# (Environment=MEM0_TELEMETRY=false, WatchdogSec=120), and compare the whole
+# unit file with a fresh preserving render of the template: rendered with the
+# same REPO_ROOT and UV_PATH section 4 used, keeping this host's ENV_POLICY
+# host-local values (e.g. extra DASHBOARD_KNOWN_PROJECT_ROOTS entries), so it
+# cannot see their values either.  Warn-only: drift does not abort the install;
+# --fix corrects missing required directives in place without clobbering
+# host-specific lines, and never applies a render difference.
 #
 # POST-INSTALL HEALTH CHECK, not a gate on anything: the fused-memory unit is
 # rendered and installed back in section 4, and nothing installs after this
@@ -1255,7 +1288,9 @@ else
   # The `&& x=0 || x=$?` idiom is what keeps `set -e` from aborting here.
   _fm_parity_out="$(python3 "$_fm_parity_script" \
        --installed "$UNIT_DIR/fused-memory.service" \
-       --template  "$REPO_ROOT/scripts/fused-memory.service.template" 2>&1)" \
+       --template  "$REPO_ROOT/scripts/fused-memory.service.template" \
+       --repo-root "$REPO_ROOT" \
+       --uv-path   "$UV_PATH" 2>&1)" \
        && _fm_parity_exit=0 || _fm_parity_exit=$?
   printf '%s\n' "$_fm_parity_out"
 
@@ -1269,7 +1304,7 @@ else
     fail "  nothing about this host. Check the script path and its flags."
     ;;
   parity)
-    ok "Fused-memory unit: parity with template (all safety directives present)"
+    ok "Fused-memory unit: parity with template (required directives present, matches a fresh render)"
     ;;
   absent)
     warn "Fused-memory unit: not installed at $UNIT_DIR/fused-memory.service (skipping parity check)"
@@ -1303,6 +1338,9 @@ else
     warn "Fused-memory unit: DRIFT detected or unverifiable state — see the"
     warn "  [fused_memory_unit_parity] report above for which it was."
     warn "  Missing directives: run python3 $_fm_parity_script --fix."
+    warn "  A render difference ([render-missing]/[render-extra]): --fix CANNOT"
+    warn "  resolve it — re-run this script to re-render the unit, or move a"
+    warn "  host-only setting into a drop-in."
     warn "  A drop-in override: --fix CANNOT resolve it — it appends to the"
     warn "  unit FILE and the override lives in a different one, so it needs"
     warn "  manual removal (or move the setting into the committed template)."

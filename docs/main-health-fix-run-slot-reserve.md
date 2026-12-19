@@ -54,9 +54,22 @@ A task may take the reserve when it carries a non-blank
 That key is structured, and it is written by the one filer that guarantees an
 owner for each confirmed break (heuristics 11 and 12).
 
-Steward-triage and info-l0-router heals (8468, 10239) carry no structured
-marker, so they are not admitted. Routing on their prose would be a
-meaningful-string parser. Task 8795 owns giving them a marker.
+A steward heals a confirmed break through the escalation tool
+`ensure_main_fix_task`, which routes through `MainFixTaskFiler`. The failing
+verify's identity reaches it as the structured `Escalation.verify_failure`,
+so no prose is parsed. The heal is therefore the break's one signature owner:
+it is admitted to the reserve, and a pending one gets the §7 head pin like any
+filer owner (task 8795). Code:
+`orchestrator/src/orchestrator/main_health_fix_owner.py::ensure_fix_owner_for_escalation`
+and `escalation/src/escalation/server.py::ensure_main_fix_task`.
+
+`TaskWorkflow` stamps `verify_failure` on every generic merge-blocked
+escalation whose merge outcome carries a failure category or cause hint, and
+on the inherited-break L0. A post-merge verify is the case that matters here,
+but a merge-screen bounce carries the field too, with category `merge_screen`.
+
+Info-l0-router heals (10239) carry no verify outcome, so they are still not
+admitted. Task 12019 owns them.
 
 The consequence, plainly: on 2026-11-15 the admitted owner 10312 would have
 dispatched on the reserve, unless a dependency on an unadmitted heal held it

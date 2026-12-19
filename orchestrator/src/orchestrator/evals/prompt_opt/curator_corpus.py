@@ -30,6 +30,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from orchestrator.agents.invoke import invoke_agent
 from orchestrator.evals.paths import main_checkout
 from orchestrator.evals.reviewer_trial.adjudication import AdjudicationLog
 from orchestrator.evals.reviewer_trial.mining import assign_split
@@ -657,8 +658,6 @@ async def propose_curator_label_frontier(
     silently losing the candidate) -- but ``cost_usd`` is still populated on
     that fallback label, since the tokens were billed regardless.
     """
-    from orchestrator.agents.invoke import invoke_agent
-
     candidate_json = json.dumps(candidate, indent=2)
     prompt = f"""\
 You are adjudicating a task-curation decision for an evaluation corpus.

@@ -14,7 +14,7 @@ mis-modeled recon's run_id and marker-deletion mechanics.
 from __future__ import annotations
 
 from fused_memory.middleware.premise_lint_guard import premise_lint_error
-from fused_memory.reconciliation.graphiti_degradation_probe import (
+from fused_memory.recon_state.graphiti_degradation_probe import (
     NEGATIVE_SET_VERDICT,
 )
 
@@ -98,8 +98,8 @@ class TestPremiseLintErrorInvariantMatrix:
         assert result is None
 
     def test_recon_stage_false_premise_in_prompt_only_rejects(self):
-        """A false premise stated in `prompt` (submit_task's own docstring
-        names this its primary "Task description for AI generation" field)
+        """A false premise stated in `prompt` (submit_task's free-text
+        argument, used for the title and description when title is omitted)
         is caught even when `description` is entirely clean — description
         and prompt are both linted, so a false premise cannot dodge the
         guard by choosing the other channel."""

@@ -77,6 +77,7 @@ from shared.mcp_markup_middleware import (
     MARKUP_RECURRENCE_ROUTING,
     MarkupGuardMiddleware,
     RepairPolicy,
+    ResiduePreservation,
 )
 from shared.toolcall_markup import ENVELOPE_LITERALS, MARKUP_OVERRIDE_KEY, detect, repair
 
@@ -89,6 +90,8 @@ from orchestrator.mcp import (
     plan_tools,
 )
 from orchestrator.workflow import _is_gating_escalation
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Specimens — the measured plan-tools leak shapes.
@@ -1058,7 +1061,7 @@ class ResidueRig:
         harness: Harness,
         queue: _FakeQueue,
         records: list[dict[str, Any]],
-        returns: list[str | None],
+        returns: list[ResiduePreservation],
     ):
         self.harness = harness
         self.queue = queue
@@ -1096,7 +1099,7 @@ def build_residue_rig(
     """
     queue = _FakeQueue() if queue is None else queue
     records: list[dict[str, Any]] = []
-    returns: list[str | None] = []
+    returns: list[ResiduePreservation] = []
 
     monkeypatch.setattr(plan_tools, '_markup_project_root', lambda worktree: artifacts.worktree)
     monkeypatch.setattr(plan_tools, '_escalation_channel', lambda root: (Escalation, queue))

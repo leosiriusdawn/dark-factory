@@ -59,6 +59,17 @@ class FailureCategory(StrEnum):
     NONE = ''
 
 
+class IncompleteRunCause(StrEnum):
+    """Why a run produced no verdict."""
+
+    TIMED_OUT = 'timed_out'
+    KILLED = 'killed'
+    ABORTED = 'aborted'
+    WORKER_DIED = 'worker_died'
+    MEMBER_KILLED = 'member_killed'
+    RUN_INTERRUPTED = 'run_interrupted'
+
+
 class RetryKind(Enum):
     """How ``run_verification`` recovers from a given category, if at all.
 
@@ -118,6 +129,13 @@ class CategoryPolicy:
     which is why ``is_infra_transient`` — which only answers "is retrying
     worthwhile", where a wrong answer costs at most a wasted retry — is NOT
     reused here even though the two sets look similar today.
+
+    ``incomplete_cause`` (task 11000) asks a different, weaker question: did
+    the leg reach its end at all.  It serves the two-host drift check, where a
+    wrong "no result" costs one re-check; ``verdict_indeterminate`` serves the
+    land-time cross-check, where a wrong answer lands unverified code.  So a
+    timeout keeps its veto there yet names a cause here.  It too has no
+    default, so every row adjudicates it.
     """
 
     severity_rank: int
@@ -126,6 +144,7 @@ class CategoryPolicy:
     is_infra_transient: bool
     verdict_indeterminate: bool
     retry_kind: RetryKind  # see RetryKind's docstring: populated now, dispatched by task ε
+    incomplete_cause: IncompleteRunCause | None
 
 
 CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
@@ -137,6 +156,7 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
         severity_rank=0, archive=False, preexisting_probe=False,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.TIMEOUT,
+        incomplete_cause=IncompleteRunCause.TIMED_OUT,
     ),
     # A leg terminated by an EXTERNAL signal (SIGKILL/SIGTERM/SIGINT/SIGHUP —
     # the OOM killer, systemd, verify_cancel.py's sweep, an operator) never
@@ -175,6 +195,7 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
         severity_rank=1, archive=True, preexisting_probe=False,
         is_infra_transient=True, verdict_indeterminate=True,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=IncompleteRunCause.KILLED,
     ),
     # archive=True (task 3683, generalising task 3679's SEMAPHORE_TIMEOUT
     # adjudication to the rest of the infra-transient family):
@@ -192,17 +213,28 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
     # ``_assert_infra_transient_rows_archive``.
     #
     # verdict_indeterminate=False DESPITE is_infra_transient=True: this row
-    # fails predicate (2), NOT (3), and the distinction is worth keeping —
-    # its ENOSPC markers ARE reliable evidence that the disk really was full,
-    # so the classification is not in doubt. CAUSATION is: a diff that
-    # generates very large build artifacts, or whose new test emits a runaway
-    # log, can genuinely cause the ENOSPC itself. So the branch may well have
-    # caused this non-completion and a local disk_full keeps its veto over
-    # another host's PASS. Fail CLOSED; only the retry loop treats it as infra.
+    # fails BOTH predicate (2) and (3). (2): a diff that generates very large
+    # build artifacts, or whose new test emits a runaway log, can genuinely
+    # cause the ENOSPC itself. (3): the evidence is a text match, and a
+    # failing test that quotes the OS phrase classifies here too — the
+    # residual ``verify_classify.py::reports_disk_full`` documents. So a
+    # local disk_full keeps its veto over another host's PASS. Fail CLOSED;
+    # only the retry loop treats it as infra.
+    #
+    # For the same two reasons the row stays inside the infra-retry window's
+    # same-signature falsification guard (task 7415): only a repeated hint
+    # that is itself the OS's ENOSPC rendering keeps the full window and the
+    # infra-hold (``verify_repeat_guard.py::hint_reports_its_own_label``).
+    # Accepted residual: a genuinely full disk whose cause_hint lacks that
+    # rendering — the linker SIGBUS mode's "error: linking with `cc` failed:
+    # exit status: 1", or a "database or disk is full" test failure — is
+    # falsified at the second identical attempt and ends in the debugfix
+    # loop's signature-guard block instead of the infra-hold.
     FailureCategory.DISK_FULL: CategoryPolicy(
         severity_rank=2, archive=True, preexisting_probe=False,
         is_infra_transient=True, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     # archive=True (task 3679): this category is infra-transient but NOT
     # self-clearing — retry_kind=NONE means no serial re-run is attempted, so
@@ -243,11 +275,13 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
         severity_rank=3, archive=True, preexisting_probe=False,
         is_infra_transient=True, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     FailureCategory.CARGO_CLI_ERROR: CategoryPolicy(
         severity_rank=4, archive=True, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     # The pytest-side analogue of CARGO_CLI_ERROR, and sited beside it for
     # that reason: both mean "the tool REJECTED the argv we built", which is
@@ -280,26 +314,31 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
         severity_rank=5, archive=True, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     FailureCategory.COMPILE_ERROR: CategoryPolicy(
         severity_rank=6, archive=False, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     FailureCategory.TREE_SITTER_GENERATE_ERROR: CategoryPolicy(
         severity_rank=7, archive=True, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     FailureCategory.FLOCK_ERROR: CategoryPolicy(
         severity_rank=8, archive=True, preexisting_probe=False,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     FailureCategory.NPM_ERROR: CategoryPolicy(
         severity_rank=9, archive=True, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     # archive=True (task 3683): the standing rationale for archive=False was
     # "the sweep already retries this category, so archiving it would create
@@ -330,6 +369,7 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
         severity_rank=10, archive=True, preexisting_probe=False,
         is_infra_transient=True, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     # The ordering rule for ranks 11-16, the only order ``_worst_category``
     # consumes. 11-14 are legs that reached (or may have reached) a verdict
@@ -344,6 +384,7 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
         severity_rank=11, archive=False, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     # A type-check leg's red that no more specific category claimed. A
     # deterministic task fault, so is_infra_transient=False and
@@ -356,17 +397,20 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
         severity_rank=12, archive=True, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     # The lint leg's counterpart of TYPE_ERROR, adjudicated identically.
     FailureCategory.LINT_ERROR: CategoryPolicy(
         severity_rank=13, archive=True, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     FailureCategory.UNKNOWN_TEST_FAILURE: CategoryPolicy(
         severity_rank=14, archive=True, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     # Produced ONLY by ``verify.classify_leg``, never by ``classify_failure``,
     # for a leg torn down from outside before it reached any verdict:
@@ -390,6 +434,7 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
         severity_rank=15, archive=True, preexisting_probe=False,
         is_infra_transient=True, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=IncompleteRunCause.ABORTED,
     ),
     # archive=True (task 3683): the only row in the infra-transient family
     # with a non-NONE retry_kind, and the retry still does not keep it away
@@ -424,16 +469,19 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
         severity_rank=16, archive=True, preexisting_probe=False,
         is_infra_transient=True, verdict_indeterminate=False,
         retry_kind=RetryKind.ENV_SERIAL,
+        incomplete_cause=None,
     ),
     FailureCategory.PASSED: CategoryPolicy(
         severity_rank=17, archive=False, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
     FailureCategory.NONE: CategoryPolicy(
         severity_rank=18, archive=False, preexisting_probe=True,
         is_infra_transient=False, verdict_indeterminate=False,
         retry_kind=RetryKind.NONE,
+        incomplete_cause=None,
     ),
 }
 
@@ -550,10 +598,10 @@ INFRA_TRANSIENT_CATEGORIES: frozenset[FailureCategory] = frozenset(
 # into the row. Every other candidate was considered and excluded on its own
 # row, with the reasoning recorded there: INFRA_TIMEOUT and
 # PYTEST_INTERNALERROR fail (2) — a hang and a collection-time INTERNALERROR
-# are both non-completions a diff can genuinely CAUSE; DISK_FULL likewise
-# fails (2) — a diff can generate the artifacts that fill the disk;
-# SEMAPHORE_TIMEOUT and ENV_TRANSIENT fail (3), but on residuals documented
-# where each is actually adjudicated, not here: SEMAPHORE_TIMEOUT's on this
+# are both non-completions a diff can genuinely CAUSE; DISK_FULL fails (2)
+# and (3) — see its row comment; SEMAPHORE_TIMEOUT and ENV_TRANSIENT fail
+# (3), but on residuals documented where each is actually adjudicated, not
+# here: SEMAPHORE_TIMEOUT's on this
 # table's own FailureCategory.SEMAPHORE_TIMEOUT row comment (a real,
 # column-0 emitter line landing outside run_all's framing — the historical
 # gap verify_classify.py::_classify_environmental's docstring describes is

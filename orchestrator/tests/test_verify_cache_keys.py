@@ -20,6 +20,8 @@ from orchestrator.verify_evidence import Leg, UnitTier
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_spec_shared import canonical_json
 
+pytestmark = pytest.mark.medium
+
 _TEST_CMD = parse_config_command('uv run --project alpha pytest alpha/tests -q')
 _LINT_CMD = parse_config_command('uv run --project alpha ruff check alpha')
 _TYPE_CMD = parse_config_command('uv run --project alpha pyright alpha')
@@ -52,7 +54,8 @@ class TestRunSpecHash:
 
     def test_plan_hash_keeps_its_alpha_definition(self):
         run = _full_suite_test_run().to_dict()
-        execution_spec = {key: value for key, value in run.items() if key != 'reason'}
+        provenance = {'reason', 'kept_by'}
+        execution_spec = {key: value for key, value in run.items() if key not in provenance}
 
         assert verify_evidence.plan_hash({'runs': [run]}) == (
             hashlib.sha256(canonical_json([execution_spec]).encode()).hexdigest()

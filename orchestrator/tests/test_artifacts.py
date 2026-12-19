@@ -36,6 +36,7 @@ from orchestrator.artifacts import (
     LanePlanOccupant,
     PlanConfirmation,
     PlanMutexNotHeld,
+    PlanNotConfirmed,
     PlanState,
     ReviewAggregation,
     ReviewsRootMissing,
@@ -44,7 +45,9 @@ from orchestrator.artifacts import (
     _normalize_plan,
     format_issue_section,
     iteration_entry_written_by_orchestrator,
-    plan_task_text_fp,
+    meta_root_for_worktree,
+    recorded_reviewer_fingerprint,
+    verdict_minted_under,
 )
 from orchestrator.mcp.verdict_tools import _submit_review_verdict
 from orchestrator.review_payload import DefectRuling, NoteDisposition, ReviewPayloadError
@@ -508,19 +511,16 @@ class TestPlanProvenance:
         assert updated['_session_id'] == 'session-abc123'
         assert '_created_at' in updated
 
-    def test_stamping_an_unconfirmed_plan_confirms_it_injected_and_warns(
-        self, artifacts: TaskArtifacts, caplog: pytest.LogCaptureFixture,
-    ):
+    def test_stamping_an_unconfirmed_plan_raises_and_leaves_plan_json_unchanged(self, artifacts: TaskArtifacts):
         artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
-        with caplog.at_level('WARNING', logger='orchestrator.artifacts'):
+        path = artifacts.artifact_path('plan.json')
+        before = path.read_bytes()
+        assert read_model(artifacts).state is PlanState.PARTIAL
+        with pytest.raises(PlanNotConfirmed) as excinfo:
             artifacts.stamp_plan_provenance('session-abc123')
-        plan = read_model(artifacts)
-        assert plan.state is PlanState.STAMPED
-        assert plan.lifecycle.confirmation is PlanConfirmation.INJECTED
-        assert artifacts.read_plan()['_confirmed_by'] == 'injected'
-        (warning,) = _artifacts_warnings(caplog)
-        assert 'task-1' in warning
-        assert 'partial' in warning
+        assert 'task-1' in str(excinfo.value)
+        assert 'partial' in str(excinfo.value)
+        assert path.read_bytes() == before
 
     def test_stamping_a_confirmed_plan_keeps_its_confirmation_silently_and_returns_the_plan(
         self, artifacts: TaskArtifacts, caplog: pytest.LogCaptureFixture,
@@ -594,14 +594,34 @@ class TestPlanProvenance:
         artifacts.stamp_plan_provenance('session-abc123')
         assert PLAN_TASK_TEXT_FP_KEY not in artifacts.read_plan()
 
-    def test_plan_task_text_fp_reads_a_stamped_fingerprint(self):
-        assert plan_task_text_fp({PLAN_TASK_TEXT_FP_KEY: 'tfp:x'}) == 'tfp:x'
+    def test_confirm_injected_plan_confirms_a_partial_plan_injected(self, artifacts: TaskArtifacts):
+        artifacts.write_plan(dict(VALID_PLAN_WITH_STEPS))
+        confirmed = artifacts.confirm_injected_plan()
+        on_disk = artifacts.read_plan()
+        assert on_disk['_confirmed_by'] == 'injected'
+        assert isinstance(on_disk['_finalized_at'], str) and on_disk['_finalized_at']
+        assert confirmed.state is PlanState.CONFIRMED
+        assert confirmed.lifecycle.confirmation is PlanConfirmation.INJECTED
+        assert confirmed == read_model(artifacts)
 
-    @pytest.mark.parametrize('plan', [
-        {}, {PLAN_TASK_TEXT_FP_KEY: ''}, {PLAN_TASK_TEXT_FP_KEY: None}, {PLAN_TASK_TEXT_FP_KEY: 7},
-    ], ids=['absent', 'empty', 'none', 'int'])
-    def test_plan_task_text_fp_is_none_for_an_absent_or_malformed_stamp(self, plan: dict):
-        assert plan_task_text_fp(plan) is None
+    def test_confirm_injected_plan_leaves_an_architect_confirmed_plan_byte_for_byte(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.write_plan({**CONFIRMED_PLAN_WITH_STEPS, '_confirmed_by': 'architect'})
+        before = artifacts.artifact_path('plan.json').read_bytes()
+        confirmed = artifacts.confirm_injected_plan()
+        assert artifacts.artifact_path('plan.json').read_bytes() == before
+        assert confirmed.lifecycle.confirmation is PlanConfirmation.ARCHITECT
+        assert confirmed.state is PlanState.CONFIRMED
+
+    @pytest.mark.parametrize('plan', [None, {'task_id': 'task-1', 'steps': []}], ids=['no-plan', 'stepless'])
+    def test_confirm_injected_plan_refuses_a_missing_or_stepless_plan(
+        self, artifacts: TaskArtifacts, plan: dict | None,
+    ):
+        if plan is not None:
+            artifacts.write_plan(plan)
+        with pytest.raises(ValueError, match='steps'):
+            artifacts.confirm_injected_plan()
 
     def test_validate_plan_owner_true_for_matching_session(self, artifacts: TaskArtifacts):
         artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
@@ -744,6 +764,22 @@ class TestBumpRevalidationStamp:
         assert after.state is PlanState.STAMPED
         assert after.lifecycle.confirmed_at == before.lifecycle.confirmed_at
         assert after.lifecycle.session_id == 'planner'
+
+
+class TestReopenPlan:
+    def test_it_clears_the_confirmation_and_keeps_the_steps(self, artifacts: TaskArtifacts):
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
+
+        artifacts.reopen_plan()
+
+        reopened = artifacts.read_plan()
+        assert '_finalized_at' not in reopened
+        assert reopened['steps'] == CONFIRMED_PLAN_WITH_STEPS['steps']
+
+    def test_without_a_plan_it_writes_nothing(self, artifacts: TaskArtifacts):
+        artifacts.reopen_plan()
+
+        assert artifacts.read_plan_model() is None
 
 
 class TestSetPlanFiles:
@@ -921,70 +957,6 @@ class TestPlanLock:
         result = artifacts.lock_plan('session-abc')
         assert result is True
         assert lock_path.exists()
-
-
-class TestPlanLockRunId:
-    """``lock_plan`` persists the process-level run id (task 3563).
-
-    plan.lock historically carried only ``session_id``/``locked_at``/
-    ``owner_pid``, so ``TaskGroundTruth``'s PLAN_LOCK claimant source had no
-    run_id to compose a full ``compose_claimant_run_id`` identity from.
-    Recording it here makes the lock-derived identity byte-identical to the
-    DB claimant stamp that the SAME incarnation writes.
-
-    The key is written ONLY when the run id is known and non-blank, so an
-    ABSENT ``run_id`` unambiguously means "unknown" — covering both legacy
-    locks already on disk and harness-less (test/eval) workflows.  It must
-    never be written as ``''``, which the resolver could not distinguish from
-    a genuinely empty run_id component.
-    """
-
-    def test_lock_plan_persists_run_id_alongside_existing_keys(
-        self, artifacts: TaskArtifacts
-    ):
-        assert artifacts.lock_plan('sess-x', run_id='run-abc') is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert lock_data['run_id'] == 'run-abc'
-        # The pre-existing keys are untouched.
-        assert lock_data['session_id'] == 'sess-x'
-        assert lock_data['owner_pid'] == os.getpid()
-        assert 'locked_at' in lock_data
-
-    def test_legacy_positional_call_writes_no_run_id_key(self, artifacts: TaskArtifacts):
-        """The un-widened call site must leave the key ABSENT, not empty."""
-        assert artifacts.lock_plan('sess-x') is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert 'run_id' not in lock_data
-
-    @pytest.mark.parametrize(
-        'run_id',
-        [None, '', '   ', '\t\n'],
-        ids=['none', 'empty', 'spaces', 'whitespace'],
-    )
-    def test_unknown_or_blank_run_id_omits_the_key_entirely(
-        self, artifacts: TaskArtifacts, run_id
-    ):
-        assert artifacts.lock_plan('sess-x', run_id=run_id) is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert 'run_id' not in lock_data, (
-            'a blank/unknown run_id must be omitted, never written as a '
-            'falsy value the resolver would mistake for a known component'
-        )
-
-    def test_run_id_does_not_change_acquire_semantics(self, artifacts: TaskArtifacts):
-        """The return contract is untouched: True on acquire, False when held."""
-        first = artifacts.lock_plan('sess-x', run_id='run-abc')
-        second = artifacts.lock_plan('sess-other', run_id='run-other')
-        assert first is True
-        assert second is False
-        # The loser must not have clobbered the winner's record.
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert lock_data['session_id'] == 'sess-x'
-        assert lock_data['run_id'] == 'run-abc'
 
 
 class TestAgentSession:
@@ -2387,6 +2359,13 @@ class TestMetaRootDerivation:
             Path('/other/base/.task-meta/task-42')
         )
 
+    def test_meta_root_for_worktree_is_the_sibling_task_meta_root(self):
+        worktree = Path('/repo/.worktrees/9175')
+        root = meta_root_for_worktree(worktree)
+        assert root == TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
+        assert root == Path('/repo/.worktrees/.task-meta/9175')
+        assert root != worktree / '.task'
+
 
 class TestTaskRootFor:
     """`task_root_for` owns the task-lifetime `.task-meta/task-<id>` shape
@@ -2728,6 +2707,87 @@ class TestReviewVerdictCache:
         assert rec is not None
         assert rec['reviewer_fingerprint'] is None
 
+    def test_a_blocking_verdict_is_refused_and_nothing_is_recorded(
+        self, artifacts: TaskArtifacts,
+    ):
+        with pytest.raises(ValueError, match='BLOCKING'):
+            artifacts.record_review_verdict('T', 'BLOCKING', False, reviewer_fingerprint='FP1')
+
+        assert artifacts.get_cached_verdict('T') is None
+
+
+class TestVerdictMintedUnder:
+    """A cached verdict counts only when minted under the expected fingerprint; None never matches."""
+
+    @pytest.mark.parametrize('verdict', ['PASS', 'suggestions_only'])
+    def test_a_verdict_minted_under_the_expected_fingerprint_counts(
+        self, artifacts: TaskArtifacts, verdict: str,
+    ):
+        artifacts.record_review_verdict('T', verdict, False, reviewer_fingerprint='FP1')
+
+        assert verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_hand_written_blocking_verdict_does_not(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(json.dumps(
+            {'verdicts': {'T': {'verdict': 'BLOCKING', 'reviewer_fingerprint': 'FP1'}}},
+        ))
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_verdict_minted_under_another_fingerprint_does_not(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint='FP1')
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP2')
+
+    def test_a_verdict_minted_with_no_fingerprint_does_not(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False)
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    @pytest.mark.parametrize('recorded', ['FP1', None])
+    def test_an_unknown_expected_fingerprint_never_matches(
+        self, artifacts: TaskArtifacts, recorded: str | None,
+    ):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint=recorded)
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), None)
+
+    def test_a_cache_miss_does_not(self, artifacts: TaskArtifacts):
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_non_dict_record_does_not(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(
+            json.dumps({'verdicts': {'T': 'garbage'}}),
+        )
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+
+class TestRecordedReviewerFingerprint:
+    """The fingerprint a cached verdict record was minted under; None when there is none."""
+
+    def test_reads_the_recorded_fingerprint(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint='FP1')
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) == 'FP1'
+
+    def test_a_verdict_minted_with_no_fingerprint_reads_none(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False)
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
+
+    def test_a_cache_miss_reads_none(self, artifacts: TaskArtifacts):
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
+
+    def test_a_non_dict_record_reads_none(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(
+            json.dumps({'verdicts': {'T': 'garbage'}}),
+        )
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
+
 
 class TestReviewCounters:
     """Tests for the persisted task-lifetime amendment/review counters."""
@@ -2783,6 +2843,59 @@ class TestReviewCounters:
         rec = artifacts.get_cached_verdict('tree_abc')
         assert rec is not None and rec['verdict'] == 'suggestions_only'
         assert rec['reviewer_fingerprint'] == 'FP1'
+
+
+class TestDefectPlanRepairsCounter:
+    """The task-lifetime count of defect plan repairs (plans/defect-tests-prd.md leaf ε)."""
+
+    def test_defaults_zero_without_review_state(self, artifacts: TaskArtifacts):
+        assert not artifacts.artifact_path('review_state.json').exists()
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_persists_and_preserves_the_other_review_state(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('tree_abc', 'suggestions_only', True)
+        artifacts.set_review_counters(amendment_rounds_total=3, review_cycles_total=1)
+
+        artifacts.set_review_counters(defect_plan_repairs_total=2)
+
+        assert artifacts.get_defect_plan_repairs_total() == 2
+        assert artifacts.get_amendment_rounds_total() == 3
+        assert artifacts.get_review_cycles_total() == 1
+        rec = artifacts.get_cached_verdict('tree_abc')
+        assert rec is not None and rec['verdict'] == 'suggestions_only'
+
+    def test_setting_another_counter_leaves_it_intact(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=2)
+
+        artifacts.set_review_counters(review_cycles_total=4)
+
+        assert artifacts.get_defect_plan_repairs_total() == 2
+
+    def test_survives_a_redispatch(self, artifacts: TaskArtifacts, worktree: Path):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        assert TaskArtifacts(worktree).get_defect_plan_repairs_total() == 1
+
+    def test_the_operator_reset_grants_a_fresh_repair(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.clear_review_counters()
+
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_a_retired_lineage_that_zeroes_counters_zeroes_it(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.record_retired_lineage({'branch': 'task/1'}, zero_counters=True)
+
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_a_retired_lineage_that_keeps_counters_keeps_it(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.record_retired_lineage({'branch': None}, zero_counters=False)
+
+        assert artifacts.get_defect_plan_repairs_total() == 1
 
 
 _LANE_ARTIFACT_WRITERS: dict[str, Callable[[TaskArtifacts], None]] = {

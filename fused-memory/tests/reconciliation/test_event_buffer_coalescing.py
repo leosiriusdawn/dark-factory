@@ -23,11 +23,11 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation.coalescing import (
+from fused_memory.recon_state.coalescing import (
     COALESCED_COUNT_KEY,
     COALESCED_STATUS_PATH_KEY,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.unlanded_path_check import (
     DoneTransition,
     select_done_transitions,
@@ -616,7 +616,7 @@ def _hot_task_records(caplog) -> list[logging.LogRecord]:
 
 @pytest.mark.asyncio
 async def test_a_task_folding_its_hundredth_event_is_announced_once(buf, caplog):
-    caplog.set_level(logging.WARNING, logger='fused_memory.reconciliation.event_buffer')
+    caplog.set_level(logging.WARNING, logger='fused_memory.recon_state.event_buffer')
     for n in range(99):
         await buf.push(_update('A', _at(n)))
     assert _hot_task_records(caplog) == []

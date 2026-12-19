@@ -1,8 +1,8 @@
 """The task-store reads a write tool makes before its store write.
 
-A write tool's completion-claim gate reads task facts before the service
-write; its reply's ``task_facts`` echo reads after it. A test pinning the
-gate's own read takes the reads made before the first write.
+A write tool's completion-claim gate makes no task read; its reply's
+``task_facts`` echo reads after the service write. A test proves the gate's
+side by taking the reads made before the first write, which must be empty.
 """
 
 from __future__ import annotations

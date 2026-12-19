@@ -20,6 +20,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _park_test_helpers import ParkWorld, event_data_for, make_task, park_world
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.main_health_fix_owner import SIGNATURE_KEY
@@ -34,8 +36,8 @@ def _fix_task(tid: str, files: list[str], *, status: str = 'pending') -> dict:
     return task
 
 
-def _world(tmp_path: Path, *, pinned: tuple[str, ...] = ()) -> ParkWorld:
-    return park_world(tmp_path, pinned=pinned, psi_admission=PsiAdmissionConfig(enabled=False))
+def _world(schedulers: Schedulers, tmp_path: Path, *, pinned: tuple[str, ...] = ()) -> ParkWorld:
+    return park_world(schedulers, tmp_path, pinned=pinned, psi_admission=PsiAdmissionConfig(enabled=False))
 
 
 def _board(w: ParkWorld, tasks: list[dict]) -> None:
@@ -61,8 +63,8 @@ async def _grant(w: ParkWorld, task_id: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_granted_fix_dispatches_before_an_operator_pin_and_a_critical(tmp_path):
-    w = _world(tmp_path, pinned=('P',))
+async def test_granted_fix_dispatches_before_an_operator_pin_and_a_critical(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, pinned=('P',))
     _board(w, [
         make_task('P', 'medium', ['a.py']),
         make_task('C', 'critical', ['c.py']),
@@ -77,8 +79,8 @@ async def test_granted_fix_dispatches_before_an_operator_pin_and_a_critical(tmp_
 
 
 @pytest.mark.asyncio
-async def test_reserve_now_parks_the_fix_on_its_first_tick(tmp_path):
-    w = _world(tmp_path)
+async def test_reserve_now_parks_the_fix_on_its_first_tick(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path)
     assert w.scheduler.lock_table.try_acquire('W', ['f.py'])
     _board(w, [
         make_task('W', 'low', ['f.py'], status='in-progress'),
@@ -95,8 +97,8 @@ async def test_reserve_now_parks_the_fix_on_its_first_tick(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_fix_parks_behind_a_held_lock_and_takes_it_first_on_release(tmp_path):
-    w = _world(tmp_path, pinned=('P',))
+async def test_fix_parks_behind_a_held_lock_and_takes_it_first_on_release(schedulers: Schedulers, tmp_path):
+    w = _world(schedulers, tmp_path, pinned=('P',))
     lock_table = w.scheduler.lock_table
     assert lock_table.try_acquire('W', ['m.py'])
     _board(w, [
@@ -127,9 +129,10 @@ async def test_fix_parks_behind_a_held_lock_and_takes_it_first_on_release(tmp_pa
 @pytest.mark.asyncio
 @pytest.mark.parametrize('final_status', ['done', 'cancelled'])
 async def test_pin_survives_dispatch_and_clears_when_the_fix_lands_or_is_cancelled(
+    schedulers: Schedulers,
     tmp_path, final_status,
 ):
-    w = _world(tmp_path)
+    w = _world(schedulers, tmp_path)
     _board(w, [_fix_task('F', ['f.py'])])
     await _grant(w, 'F')
     result = await w.scheduler.acquire_next()
@@ -149,16 +152,16 @@ async def test_pin_survives_dispatch_and_clears_when_the_fix_lands_or_is_cancell
 
 
 @pytest.mark.asyncio
-async def test_grant_without_an_override_store_returns_none(tmp_path):
+async def test_grant_without_an_override_store_returns_none(schedulers: Schedulers, tmp_path):
     config = OrchestratorConfig(project_root=tmp_path)
-    scheduler = Scheduler(config)
+    scheduler = schedulers.own(Scheduler(config))
 
     assert await scheduler.grant_main_health_fix_precedence('F') is None
 
 
 @pytest.mark.asyncio
-async def test_grant_never_raises_when_the_store_write_fails(tmp_path, monkeypatch, caplog):
-    w = _world(tmp_path)
+async def test_grant_never_raises_when_the_store_write_fails(schedulers: Schedulers, tmp_path, monkeypatch, caplog):
+    w = _world(schedulers, tmp_path)
 
     def _boom(project_root: str, task_id: str) -> int | None:
         raise RuntimeError('store unavailable')

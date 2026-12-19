@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import install_identity_mocks
+from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record, raw_record
 
 from fused_memory.backends.mem0_client import MEM0_MANAGED_METADATA_KEYS
@@ -1262,7 +1263,7 @@ class TestChildRecordSchema:
 class TestIdLessHitsNeverCollapse:
     """An EMPTY id is an id-LESS hit, not a shared identity.
 
-    ``MemoryService._search_mem0`` builds every hit with ``id=item.get('id',
+    ``services/memory_reads.py::MemoryReads._search_mem0`` builds every hit with ``id=item.get('id',
     '')``, so ``''`` is reachable on the live path.  Keying entries on it would
     make two distinct id-less hits the same entry — silently dropping a result
     and its content, which is the very retrieval regression this module exists
@@ -1344,16 +1345,17 @@ class TestPromotedParentMetadataShape:
     def service(self, mock_config, build_memory_service):
         """A real MemoryService whose Mem0 search returns what each test stores."""
         svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        svc.graphiti.search = AsyncMock(return_value=[])
-        svc.graphiti.search_nodes = AsyncMock(return_value=[])
-        install_identity_mocks(svc.graphiti)
-        svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        backends = injected_backends(svc)
+        backends.graphiti.search = AsyncMock(return_value=[])
+        backends.graphiti.search_nodes = AsyncMock(return_value=[])
+        install_identity_mocks(backends.graphiti)
+        backends.mem0.scroll_by_metadata = AsyncMock(return_value=[])
         return svc
 
     @staticmethod
     async def _searched(service, items: list[tuple[str, dict, float]]) -> list[MemoryResult]:
         """``MemoryService.search`` over mem0 search items built from stored payloads."""
-        service.mem0.search = AsyncMock(return_value={'results': [
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': [
             {**mem0_record(payload, memory_id=memory_id), 'score': score}
             for memory_id, payload, score in items
         ]})

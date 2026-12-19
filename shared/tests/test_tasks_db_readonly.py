@@ -1,5 +1,9 @@
 """Tests for shared/src/shared/tasks_db_readonly.py::connect_ro (task 5330).
 
+Also covers the generic read-only open the module owns since task 9800 folded
+the former shared/sqlite_readonly.py into it: connect_readonly (task 7251),
+read_only_uri, and the per-store refusal prose (SqliteStore).
+
 Ported from scripts/tests/test_task_db_scan.py when task 6268 promoted the
 read-only open out of that scripts/ sibling. scripts/_task_db_scan.py owns the
 tasks.db PATH; connect_ro is the "...and open it" half. The contract under
@@ -9,6 +13,7 @@ which mistake they made, not handed a connection whose first query answers
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import sys
@@ -17,13 +22,22 @@ from pathlib import Path
 import pytest
 
 from shared.task_store_schema import TASK_STORE_DDL
-from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable, connect_ro
+from shared.tasks_db_readonly import (
+    SqliteStore,
+    TaskDbProblem,
+    TaskDbUnreadable,
+    connect_readonly,
+    connect_ro,
+    read_only_uri,
+)
 from shared.testing_sqlite_spill import (
     SPILL_PAD,
     SPILL_ROWS,
     require_sort_to_spill,
     run_unable_to_write_files,
 )
+
+pytestmark = pytest.mark.medium
 
 
 def _make_store(directory: Path, rows: list[dict]) -> Path:
@@ -434,3 +448,185 @@ def test_connect_ro_sorts_without_a_temp_file(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == str(SPILL_ROWS)
+
+
+# --- connect_readonly: the generic read-only open (moved from the former
+# shared/tests/test_sqlite_readonly.py, task 7251) ---------------------------
+
+_SORT_ON_AN_UNINDEXED_COLUMN = "SELECT pad FROM t ORDER BY k"
+
+
+def _make_db(path: Path, rows: int = 1, pad: str = "p") -> Path:
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT, pad TEXT)")
+        conn.executemany(
+            "INSERT INTO t (k, pad) VALUES (?, ?)",
+            [(f"k{i}", pad) for i in range(rows)],
+        )
+        conn.commit()
+    return path
+
+
+def test_a_sort_that_outgrows_memory_needs_no_temp_file(tmp_path):
+    db = _make_db(tmp_path / "spill.db", rows=SPILL_ROWS, pad=SPILL_PAD)
+    require_sort_to_spill(db, _SORT_ON_AN_UNINDEXED_COLUMN)
+
+    result = run_unable_to_write_files([
+        sys.executable,
+        "-c",
+        "import sys; from shared.tasks_db_readonly import connect_readonly; "
+        "print(len(connect_readonly(sys.argv[1]).execute(sys.argv[2]).fetchall()))",
+        str(db),
+        _SORT_ON_AN_UNINDEXED_COLUMN,
+    ])
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(SPILL_ROWS)
+
+
+def test_connect_readonly_connection_cannot_write(tmp_path):
+    db = _make_db(tmp_path / "ro.db")
+
+    with (
+        contextlib.closing(connect_readonly(db)) as conn,
+        pytest.raises(sqlite3.OperationalError) as refusal,
+    ):
+        conn.execute("UPDATE t SET pad = 'changed'")
+
+    assert "readonly" in str(refusal.value)
+
+
+def test_connect_readonly_never_creates_an_absent_store(tmp_path):
+    absent = tmp_path / "absent.db"
+
+    with pytest.raises(sqlite3.OperationalError):
+        connect_readonly(absent)
+
+    assert not absent.exists()
+
+
+@pytest.mark.parametrize("uri_syntax", ["#", "?", "%41"])
+def test_connect_readonly_opens_a_file_whose_path_holds_uri_syntax(tmp_path, uri_syntax):
+    """A ``#`` or ``?`` spliced raw into the URI would drop ``mode=ro`` and open a
+    truncated prefix read-write, creating a sibling; a ``%41`` names another file."""
+    db_dir = tmp_path / f"a{uri_syntax}b"
+    db_dir.mkdir()
+    db = _make_db(db_dir / "x.db")
+
+    with contextlib.closing(connect_readonly(db)) as conn:
+        rows = conn.execute("SELECT k, pad FROM t").fetchall()
+
+    assert rows == [("k0", "p")]
+    assert list(tmp_path.iterdir()) == [db_dir]
+
+
+def test_connect_readonly_returns_a_plain_connection_not_a_wrapper(tmp_path):
+    db = _make_db(tmp_path / "plain.db")
+
+    with contextlib.closing(connect_readonly(db)) as conn:
+        assert type(conn) is sqlite3.Connection
+
+
+# --- read_only_uri: the one read-only URI builder (task 9800) ---------------
+
+
+@pytest.mark.parametrize("uri_syntax", ["#", "?", "%41"])
+def test_read_only_uri_opens_a_file_whose_path_holds_uri_syntax(tmp_path, uri_syntax):
+    db_dir = tmp_path / f"a{uri_syntax}b"
+    db_dir.mkdir()
+    db = _make_db(db_dir / "x.db")
+
+    with contextlib.closing(sqlite3.connect(read_only_uri(db), uri=True)) as conn:
+        rows = conn.execute("SELECT k, pad FROM t").fetchall()
+
+    assert rows == [("k0", "p")]
+    assert list(tmp_path.iterdir()) == [db_dir]
+
+
+def test_a_connection_on_read_only_uri_cannot_write(tmp_path):
+    db = _make_db(tmp_path / "ro.db")
+
+    with (
+        contextlib.closing(sqlite3.connect(read_only_uri(db), uri=True)) as conn,
+        pytest.raises(sqlite3.OperationalError) as refusal,
+    ):
+        conn.execute("UPDATE t SET pad = 'changed'")
+
+    assert "readonly" in str(refusal.value)
+
+
+def test_read_only_uri_resolves_a_relative_path_against_the_cwd_at_call_time(
+    tmp_path, monkeypatch
+):
+    here = tmp_path / "here"
+    elsewhere = tmp_path / "elsewhere"
+    here.mkdir()
+    elsewhere.mkdir()
+    _make_db(here / "x.db")
+    monkeypatch.chdir(here)
+
+    uri = read_only_uri("x.db")
+    monkeypatch.chdir(elsewhere)
+
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        rows = conn.execute("SELECT k FROM t").fetchall()
+
+    assert rows == [("k0",)]
+    assert list(elsewhere.iterdir()) == []
+
+
+# --- connect_ro(store=SqliteStore.RUNS): runs.db refusal prose (task 9800) --
+
+
+def _runs_refusal(tmp_path: Path, problem: TaskDbProblem) -> TaskDbUnreadable:
+    """Build *problem*'s shape at a runs.db path and return connect_ro's refusal."""
+    path = tmp_path / "runs.db"
+    if problem is TaskDbProblem.ABSENT:
+        pass
+    elif problem is TaskDbProblem.IS_A_DIRECTORY:
+        path.mkdir()
+    elif problem is TaskDbProblem.EMPTY_STUB:
+        path.write_bytes(b"")
+    elif problem is TaskDbProblem.NO_TABLES:
+        _empty_the_tables_of(path)
+    elif problem is TaskDbProblem.NOT_A_DATABASE:
+        path.write_text('{"events": []}')
+    with pytest.raises(TaskDbUnreadable) as excinfo:
+        connect_ro(path, store=SqliteStore.RUNS)
+    assert excinfo.value.reason is problem
+    return excinfo.value
+
+
+@pytest.mark.parametrize("problem", list(TaskDbProblem))
+def test_a_runs_store_refusal_carries_the_runs_store(tmp_path, problem):
+    refusal = _runs_refusal(tmp_path, problem)
+
+    assert refusal.store is SqliteStore.RUNS
+    assert refusal.path == (tmp_path / "runs.db").resolve()
+
+
+@pytest.mark.parametrize("problem", list(TaskDbProblem))
+def test_a_runs_store_refusal_names_the_path_and_never_the_task_store(
+    tmp_path, problem
+):
+    """Task 7835: tasks.db remedies pointed a runs.db reader at .taskmaster/."""
+    refusal = _runs_refusal(tmp_path, problem)
+
+    assert str(refusal.path) in str(refusal)
+    assert ".taskmaster" not in str(refusal)
+
+
+def test_an_absent_runs_store_refusal_names_the_project_runs_db(tmp_path):
+    refusal = _runs_refusal(tmp_path, TaskDbProblem.ABSENT)
+
+    assert "data/orchestrator/runs.db" in str(refusal)
+
+
+def test_connect_ro_without_a_store_keeps_the_task_store_prose(tmp_path):
+    absent = tmp_path / "absent" / "tasks.db"
+
+    with pytest.raises(TaskDbUnreadable) as excinfo:
+        connect_ro(absent)
+
+    assert excinfo.value.store is SqliteStore.TASKS
+    assert ".taskmaster" in str(excinfo.value)

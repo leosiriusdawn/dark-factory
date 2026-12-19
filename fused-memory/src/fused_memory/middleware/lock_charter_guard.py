@@ -74,7 +74,8 @@ The α/γ shared predicate (``FILE_EXTENSIONS``, ``is_file_path``,
 ``directory_locks``) is canonical in ``shared.locking`` so that
 ``orchestrator.scheduler`` (α) can import it without a
 ``fused_memory`` → ``orchestrator`` cross-package edge (no-cross-package-edge
-convention documented at ``agents/triage.py:78-95``; orchestrator's pyright
+convention documented at
+``orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16``; orchestrator's pyright
 ``extraPaths`` does not include ``../fused-memory/src``).
 
 The definitions are **duplicated here verbatim** (not re-exported from

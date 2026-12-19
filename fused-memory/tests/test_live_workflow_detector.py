@@ -18,7 +18,6 @@ import pytest
 from _fm_helpers import as_async_run_git as _as_async_run_git
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, carries_claimant
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 import fused_memory.services.live_workflow_detector as detector_module
 from fused_memory.services.live_workflow_detector import (
@@ -32,6 +31,7 @@ from fused_memory.services.live_workflow_detector import (
     corroboration_for_task,
     corroboration_verdict,
     detect_live_workflow,
+    external_dependency_ids,
     has_live_workflow_corroboration,
     is_corroboration_gated,
     is_pure_gate_metadata,
@@ -40,7 +40,7 @@ from fused_memory.services.live_workflow_detector import (
     read_corroboration_inputs,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1198,6 +1198,78 @@ class TestIsUnclaimedAwaitingDependency:
         assert is_unclaimed_awaiting_dependency(task, {'9739': 'pending'}) == (
             not carries_claimant({'claimant_run_id': claimant})
         )
+
+
+def _externally_awaiting_task(**overrides: object) -> dict:
+    """An unclaimed pending normal task held only by cross-project dep reify:5613 (task 8599)."""
+    fields: dict = {
+        'dependencies': [],
+        'metadata': {'task_kind': 'normal', 'external_deps': ['reify:5613']},
+    }
+    fields.update(overrides)
+    return _awaiting_task(**fields)
+
+
+class TestIsUnclaimedAwaitingExternalDependency:
+    """The external arm of is_unclaimed_awaiting_dependency (task 8599): a
+    metadata.external_deps key, verbatim 'project:id', checked against the same
+    UNMET_DEPENDENCY_STATUSES and behind the same unclaimed check as local deps."""
+
+    @pytest.mark.parametrize('dep_status', ['pending', 'in-progress', 'blocked'])
+    def test_unmet_external_dep_is_awaiting(self, dep_status):
+        task = _externally_awaiting_task()
+        assert is_unclaimed_awaiting_dependency(task, {'reify:5613': dep_status}) is True
+
+    @pytest.mark.parametrize(
+        'dep_status',
+        ['done', 'cancelled', 'merge-deferred', 'unknown_project', 'unknown_task', 'malformed'],
+    )
+    def test_no_positive_evidence_is_not_awaiting(self, dep_status):
+        task = _externally_awaiting_task()
+        assert is_unclaimed_awaiting_dependency(task, {'reify:5613': dep_status}) is False
+
+    def test_external_dep_absent_from_status_map_is_not_evidence(self):
+        assert is_unclaimed_awaiting_dependency(_externally_awaiting_task(), {}) is False
+
+    def test_json_string_metadata_is_read(self):
+        task = _externally_awaiting_task(
+            metadata=json.dumps({'task_kind': 'normal', 'external_deps': ['reify:5613']}),
+        )
+        assert is_unclaimed_awaiting_dependency(task, {'reify:5613': 'pending'}) is True
+
+    def test_satisfied_local_dep_with_unmet_external_dep_is_awaiting(self):
+        task = _externally_awaiting_task(dependencies=[9739])
+        statuses = {'9739': 'done', 'reify:5613': 'pending'}
+        assert is_unclaimed_awaiting_dependency(task, statuses) is True
+
+    @pytest.mark.parametrize(
+        'overrides',
+        [{'claimant_run_id': 'run-x/y/pid=1'}, {'heartbeat_at': '2026-11-04T10:00:00+00:00'}],
+        ids=['claimant', 'heartbeat'],
+    )
+    def test_external_arm_does_not_bypass_the_unclaimed_check(self, overrides):
+        task = _externally_awaiting_task(**overrides)
+        assert is_unclaimed_awaiting_dependency(task, {'reify:5613': 'pending'}) is False
+
+
+class TestExternalDependencyIds:
+    """external_dependency_ids reads metadata.external_deps with the scheduler's parser."""
+
+    @pytest.mark.parametrize(
+        'metadata',
+        [{'external_deps': ['reify:5613']}, json.dumps({'external_deps': ['reify:5613']})],
+        ids=['dict', 'json_string'],
+    )
+    def test_reads_external_deps(self, metadata):
+        assert external_dependency_ids({'metadata': metadata}) == ['reify:5613']
+
+    @pytest.mark.parametrize(
+        'task',
+        [{}, {'metadata': None}, {'metadata': 'garbage{'}, {'metadata': {'external_deps': 'x'}}],
+        ids=['absent', 'none', 'unparseable', 'wrong_shape'],
+    )
+    def test_absent_or_malformed_metadata_reads_empty(self, task):
+        assert external_dependency_ids(task) == []
 
 
 # ---------------------------------------------------------------------------

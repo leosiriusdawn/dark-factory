@@ -59,12 +59,12 @@ from _tree_scan import (
     TreePass,
     python_files,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-# The family mark and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT, _tree_scan.py.
+# The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
 pytestmark = [
-    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.whole_tree_guard,
     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
+    pytest.mark.medium,
 ]
 
 # Applied to paths RELATIVE to REPO_ROOT, never to their absolute parts. This
@@ -116,7 +116,7 @@ _PROSE_HOME = 'shared/src/shared/transcript_archive.py (module docstring)'
 # subagents) inside one function, and the function is the unit that carries the
 # reason.
 _LIVE_CONFIG_TREE_ALLOWLIST: dict[tuple[str, str], str] = {
-    ('shared/src/shared/cli_invoke.py', '_resolve_transcript_path'):
+    ('shared/src/shared/transcript.py', 'transcript_path'):
         'the CLI-facing locator for the CLI\'s OWN config tree '
         '(<config_dir>/projects/*/<sid>.jsonl) — a different store with a '
         'different layout, and the thing the archive is a copy OF.',

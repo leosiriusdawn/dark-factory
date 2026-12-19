@@ -115,9 +115,10 @@ from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any, NamedTuple
 
+from shared.task_statuses import TERMINAL
+
 from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
 from fused_memory.models.reconciliation import StageId
-from fused_memory.reconciliation.task_filter import INACTIVE_TASK_STATUSES
 from fused_memory.utils.validation import is_full_uuid
 
 logger = logging.getLogger(__name__)
@@ -1227,7 +1228,7 @@ async def repoint_task_citations(
     """Repoint every LIVE task-metadata citation of ``memory_id``, before a delete.
 
     One task-tree snapshot yields both worklists, partitioned in Python by
-    ``INACTIVE_TASK_STATUSES`` (``task_filter``'s ``{'done', 'cancelled'}``):
+    ``shared.task_statuses.TERMINAL``:
 
     - **non-terminal** citers are REPOINTED: their metadata is rewritten to
       ``replacement_id`` and a :func:`build_citation_tombstone` record is
@@ -1291,8 +1292,8 @@ async def repoint_task_citations(
 
     - a **per-task** write failure (returned rejection, raised error, or a
       failed residual check) is tallied into ``unrepointed`` and the sweep
-      continues, per the prevailing best-effort sweep convention
-      (``stale_status_snapshot_edge_sweep``);
+      continues: a sweep is best-effort per item, and one bad task must not
+      stop the rest;
     - the **bulk** ``get_tasks`` read failure PROPAGATES. It means "unknown",
       and unknown must not be read as "no citations" when the caller is about
       to perform an irreversible delete — the caller fails closed on it.
@@ -1348,7 +1349,7 @@ async def repoint_task_citations(
         task_id = str(task.get('id'))
         status = task.get('status')
 
-        if status in INACTIVE_TASK_STATUSES:
+        if status in TERMINAL:
             stats['terminal_citations'].append(
                 {'task_id': task_id, 'status': status, 'paths': paths},
             )

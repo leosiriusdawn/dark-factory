@@ -24,6 +24,8 @@ from escalation.queue import EscalationQueue
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def harness(tmp_path: Path, mock_orch_config) -> Harness:
@@ -89,6 +91,11 @@ class _FakeMergeWorker:
     @property
     def halt_owner_esc_id(self) -> str | None:
         return self._owner
+
+    @property
+    def admission_halt(self) -> None:
+        """No restart-drain admission halt: this fake models the lane halt only."""
+        return None
 
     def halt_for_wip(self, reason: str) -> None:
         self._halted = True
@@ -698,7 +705,8 @@ class TestHaltMergeQueue:
 
         # Initially un-halted.
         assert harness.get_merge_halt_status() == {
-            'wired': True, 'halted': False, 'owner_esc_id': None,
+            'wired': True, 'halted': False, 'lane_halted': False,
+            'owner_esc_id': None, 'admission_halt': None,
         }
 
         result = harness.halt_merge_queue('operator halt: bad main')

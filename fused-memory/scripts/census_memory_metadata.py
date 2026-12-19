@@ -336,7 +336,7 @@ class CategoryCensus:
     # is not derivable from either.  Keyed by topic, this mirrors 3198's
     # write-time uniqueness probe ``count_memories_by_metadata(project_id,
     # {'topic': T, 'canonical': True})``
-    # (fused-memory/src/fused_memory/services/memory_service.py::_check_canonical_uniqueness),
+    # (fused-memory/src/fused_memory/services/memory_metadata_policy.py::check_canonical_uniqueness),
     # which is scope-wide and NOT category-filtered -- so the partition must
     # be read off the per-project ``merge()`` rollup, never off a single cell.
     canonical_true_by_topic: Counter[str] = field(default_factory=Counter)
@@ -931,7 +931,7 @@ def _build_topic_coverage(
     :meth:`CategoryCensus.merge`, never a single cell.  That is load-bearing,
     not incidental: 3198's write-time uniqueness probe is
     ``count_memories_by_metadata(project_id, {'topic': T, 'canonical': True})``
-    (fused-memory/src/fused_memory/services/memory_service.py::_check_canonical_uniqueness)
+    (fused-memory/src/fused_memory/services/memory_metadata_policy.py::check_canonical_uniqueness)
     -- scope-wide, NOT category-filtered.  Measuring
     the partition at a finer grain than the invariant is stated at would
     score a topic whose canonical sits in a different category from its
@@ -2308,7 +2308,7 @@ def _render_topic_coverage(report: dict[str, Any], top_n: int | None) -> list[st
         'Stamping **coverage** (a rate, not a raw count) and the per-topic '
         '`canonical` partition. Computed at PROJECT grain across all censused '
         "categories, matching 3198's scope-wide uniqueness probe "
-        '(`memory_service._check_canonical_uniqueness`) — a per-category tally '
+        '(`memory_metadata_policy.check_canonical_uniqueness`) — a per-category tally '
         'would score a topic whose canonical sits in another category as '
         'having none.',
         '',

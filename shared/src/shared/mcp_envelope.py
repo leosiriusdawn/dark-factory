@@ -19,6 +19,7 @@ Public API::
         resolver_failed,
         tool_error_text,
         tool_text_blocks,
+        tool_write_failure,
         write_failure_reason,
         EnvelopeParseError,
         EnvelopeShape,
@@ -42,6 +43,7 @@ __all__ = [
     'resolver_failed',
     'tool_error_text',
     'tool_text_blocks',
+    'tool_write_failure',
     'write_failure_reason',
     'EnvelopeParseError',
     'EnvelopeShape',
@@ -347,3 +349,16 @@ def write_failure_reason(reply: object) -> str | None:
         detail = reply.get('error_type') or reply.get('message') or _clip(reply)
         return f'server reported failure: {detail}'
     return None
+
+
+def tool_write_failure(body: object) -> str | None:
+    """Return why the JSON-RPC *body* of a write tool call is not a successful write, or ``None`` iff it is one.
+
+    *body* is the whole JSON-RPC body, as ``Scheduler.dispatch_tool`` returns it.
+    A body that carries no tool reply is a failure; otherwise the tool's reply
+    is judged by ``write_failure_reason``.
+    """
+    reply, envelope_error = parse_tool_result(body, None, dict)
+    if envelope_error is not None:
+        return f'reply was not a tool result: {envelope_error}'
+    return write_failure_reason(reply)

@@ -58,11 +58,7 @@ emergency hotfix) it's fine to edit directly:
    worker resolves the prefixed form (`task/<what-you-submitted>`) first
    and falls back to the literal name — but prefer **`task/<short-slug>`
    with a non-numeric slug** (e.g. `task/docs-user-docs`), the same
-   convention `/do` and `/warm` produce: a couple of ancillary paths (the
-   submit-time already-merged fast path, and `merge_status`'s
-   git-authority recovery tier after an orchestrator restart) derive the
-   ref by blindly prepending `task/`, so only prefixed branches get their
-   full benefit. Never use a bare number as the slug: numeric `task/<id>`
+   convention `/do` and `/warm` produce. Never use a bare number as the slug: numeric `task/<id>`
    branches are orchestrator task ids, and reusing a real task's id can
    corrupt that task's merge bookkeeping.
 3. Make your change, run the quality gates (§4), then merge via
@@ -133,9 +129,8 @@ verify-cache key covers only that member, its closure and root-level blobs
 such a guard inside a member suite could pass on a stale cached result. The
 module config declares `verify_cache: never` instead, so every merge gate runs
 it in full; `tests/scripts/test_repo_guards_module_placement.py` pins this
-placement from outside the module. At task role a leg runs only its own
-family, so a diff confined to one member does not run these gates
-(`docs/task-role-pytest-floor.md`).
+placement from outside the module. A task verify of a production diff in a
+registered module also runs this module in full (`docs/task-role-pytest-floor.md`).
 
 Every gate there that walks the Python tree takes the session-scoped
 `first_party_tree` fixture (`tests/repo_guards/conftest.py`), which parses
@@ -255,6 +250,8 @@ Reversing this decision means updating this section, `CLAUDE.md` and
   repo-root `pytest` instead collects everything into one process against
   only the root `pyproject.toml`, which is slower and less isolated. Mirror
   the fan-out when running the full suite yourself.
+  What a test's working directory, home directory and git configuration are,
+  and will be, is in `docs/test-environment.md`.
 <!-- pytest-timeout-mirror:begin
      Mirrors [tool.pytest.ini_options].timeout, which every pyproject.toml in
      the repo declares at the same value. Pinned by
@@ -286,7 +283,7 @@ Reversing this decision means updating this section, `CLAUDE.md` and
      dark-factory-orchestrator.yaml. Pinned by
      tests/scripts/test_contributing_lint_command_drift.py — widen the yaml
      head and this line goes red until it is updated to match. -->
-- **Lint**: `uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_verify_cache_plugin.py skills`
+- **Lint**: `uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py df_pytest_scratch_temp.py df_pytest_stable_ids.py skills`
 <!-- lint-command-mirror:end -->
   That bullet mirrors the `ruff check` leg only; `lint_command` chains one
   more leg the merge gate also runs —
@@ -429,6 +426,9 @@ branch, before any merge submission:
 3. `uv run pyright` in each touched, pyright-configured package — any of the
    eight workspace members the §3 **Type-check** command walks.
 
+Every test has a cost class (small, medium, large or host), enforced at run
+time and by where it runs: see `docs/test-cost-classes.md`.
+
 **Defect fixes** start from a test that fails without the fix, for a human
 committing directly as much as for an agent. The rule's one home is
 `orchestrator/src/orchestrator/agents/roles.py::DEFECT_TEST_RULE`, the text the
@@ -448,6 +448,15 @@ In a pytest project, when the defect is declared, mark that test
 Never weaken a failing test (loosen or delete an assertion, skip it, mark it
 xfail, or delete the test) without stating in the commit message why the test,
 not the code, was wrong.
+
+When you plan a declared defect's fix, the test step that reproduces it lists
+the defect's ref in `reproduces` and comes before the first impl step. Close a
+declared defect on the plan instead when it cannot be proven by a test
+(`declare_not_reproducible`) or is not a defect to prove (`declare_withdrawn`).
+A change that removes a proven defect's test records `retire_defect_test`.
+Off the planning path, declare a defect you find, or such a closure or
+retirement, with `declare_defect`. The reviewer rules on every
+closure and retirement.
 ```
 <!-- defect-test-rule-mirror:end -->
 
@@ -501,10 +510,13 @@ module can own, runs the hook's own `root:type` unit, pyright over those files
 `conftest.py` also runs every module's type check, like `shared`/`escalation`. A
 staged file under `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md`
 outside a workspace package, runs the `scripts/merge_screen.yaml` screen. A
-commit that maps to none of these prints `pre-commit: merge-gate checks
-skipped (no staged file maps to a module or the screen) in Ns` and finishes
-in seconds. A commit that runs a module type check can take minutes. Give it
-a timeout of at least `300000`ms, or run it detached via `setsid` and poll,
+staged file that `scripts/hook_file_readers.yaml` maps runs a `reader:<id>`
+unit: the tests that read that file, scoped from the entry module's
+`test_command` (task 12714). A commit that maps to none of these prints
+`pre-commit: merge-gate checks skipped (no staged file maps to a module, a
+reader or the screen) in Ns` and finishes in seconds. A commit that runs a
+module type check or a reader unit can take minutes. Give it a timeout of at
+least `300000`ms, or run it detached via `setsid` and poll,
 rather than letting a default 2-minute timeout kill it mid-hook; the skip
 case needs no bumped timeout.
 Never `--no-verify` this hook to skip pyright/ruff on a code change; the
@@ -523,24 +535,20 @@ above and still be correctly rejected against it.
 
 ## 5. Git workflow
 
-- Branch from `main`. The merge queue merges **any** branch name (the
-  worker tries `task/<submitted>` first, then the literal name), but
-  prefer a `task/<short-slug>` branch with a **non-numeric** slug
-  (`task/docs-user-docs`, `task/fix-merge-liveness`, …) so the
-  already-merged fast path and post-restart status recovery — which
-  derive the ref by prepending `task/` — work for your branch too.
-  Numeric `task/<id>` names are orchestrator task ids — treat those as
-  reserved.
+- Branch from `main`. Any branch name merges; prefer a non-numeric
+  `task/<short-slug>` and never a bare-number slug, which is reserved for
+  orchestrator task ids. §1(b) item 2 is the naming rule's home.
 - **Never `git stash` in the main checkout** (`/home/leo/src/dark-factory`
   or wherever `project_root` points). The merge worker's advance path
   consumes the stash stack as part of its own bookkeeping — a stash you
   push can be popped out from under you by an unrelated concurrent
   process. Park WIP as commits on a branch instead.
-- If you must commit directly to `main` under contention (rare — prefer
-  §1(b)'s worktree + merge-queue flow), use
-  `git commit --only <path> [<path> ...]`, never a bare `git commit`, so
-  you don't sweep up unrelated staged/dirty state some concurrent process
-  left behind.
+- A direct commit to `main` is for a red-main fix only; everything else,
+  docs included, lands through §1(b)'s worktree + merge-queue flow (the
+  rule's home is CLAUDE.md §"Working in the main checkout"). A red-main fix
+  commits with `git commit --only <path> [<path> ...]`, hooks running, never
+  a bare `git commit`, so it does not sweep up unrelated staged/dirty state
+  some concurrent process left behind.
 - **Merge via `/merge-queue`**, not raw `git merge --no-ff`, whenever the
   orchestrator might be running. `hooks/pre-merge-commit` actively blocks a
   direct merge commit on `main` outside the merge worker's own

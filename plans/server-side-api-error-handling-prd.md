@@ -365,9 +365,9 @@ anticipated; decompose re-walks per gate order.
 ## Phase-2 gate observations (2026-12-01 — task 12294; esc-3323-1, esc-3323-2)
 
 The task 3323 gate (`orchestrator/tests/test_api_outage_phase2_integration_gate.py`) pinned two
-behaviours this PRD did not specify; they are recorded here for a human ruling, and any code
-change needs its own task. The ruling is tracked by the human decision gate filed as ticket
-`tkt_0RXM05Y1C0E2JQF90H69W19ZVX` (spawned from task 12294).
+behaviours this PRD did not specify. They were recorded for a human ruling, tracked by the
+human decision gate filed as ticket `tkt_0RXM05Y1C0E2JQF90H69W19ZVX` (spawned from task 12294);
+the ruling is recorded at the end of this section.
 
 1. A review-arm outage's `retry_cap_exhausted` L1 carries
    `retry_cap_trip.requeue_cause = 'reviewer_transient'`, not `'provider_server_error'`. The
@@ -375,8 +375,8 @@ change needs its own task. The ruling is tracked by the human decision gate file
    stamps `RequeueCause.REVIEWER_TRANSIENT` on every requeue-eligible reviewer panel, 5xx
    included. No production code outside `workflow.py` branches on either value, but
    `orchestrator/src/orchestrator/digest.py::escalation_cause` aggregates it into the digest's
-   dominant-category line and the EWA pause reason
-   (`orchestrator/src/orchestrator/harness.py::_ewa_trip_reason`), so a mixed-arm outage reports
+   dominant-category line and the EWA trip record
+   (`orchestrator/src/orchestrator/harness.py::_ewa_rate_trip_summary`), so a mixed-arm outage reports
    split causes, e.g. `retry_cap_exhausted(3/4 provider_server_error)`. Open question: should
    review-arm 5xx requeues carry `PROVIDER_SERVER_ERROR`?
 2. That L1's `Last provider error:` line is the reviewer failure record (e.g.
@@ -388,3 +388,13 @@ Boundary rows 6 and 7 were reworded in place on this date to match
 trips the cap, the same counting as `requeue_cap`) and
 `orchestrator/src/orchestrator/agents/roles.py::reviewers_for` (a one-reviewer roster per
 briefing generation).
+
+**Ruling (2026-12-02, L2 item 750, gate task 12299, option (b)).**
+(1) Answered yes: a review-arm requeue whose every reviewer failure is `kind=server_error` now
+carries `RequeueCause.PROVIDER_SERVER_ERROR` (task 12419), decided in
+`orchestrator/src/orchestrator/reviewer_failure.py::triage_reviewer_errors`. Mixed or non-5xx
+panels (zero-work, or a 5xx mixed with zero-work) keep `REVIEWER_TRANSIENT`. The digest's
+dominant-category line and the EWA trip record therefore count both arms of one outage under
+one cause; the Phase-2 gate pins it.
+(2) Kept as is: the L1's `Last provider error:` line stays the reviewer failure record
+(reviewer, kind, `api_error_status`), which Leo judged more informative than the raw CLI text.

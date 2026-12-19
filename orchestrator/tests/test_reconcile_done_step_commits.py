@@ -30,6 +30,8 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-1 RED: GitOps.get_commit_changed_files
 # ---------------------------------------------------------------------------
@@ -762,6 +764,7 @@ class TestExecuteIterationsReconcilesDoneSteps:
             ],
         }
         artifacts.write_plan(plan)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = artifacts.read_plan()
 

@@ -21,7 +21,7 @@ from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageReport
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.reconciliation.cli_stage_runner import run_config_dir_path
-from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from reconciliation._cycle_progress_fixtures import FakeClock, touch_transcript
 from reconciliation.blocked_calls import wait_until_entered
 from reconciliation.harness_fixtures import (
@@ -38,6 +38,8 @@ from reconciliation.remediation_pass_fixtures import (
     in_progress_task,
     prepare_remediation_pass,
 )
+
+pytestmark = pytest.mark.medium
 
 PARENT_RUN_ID = 'parent-run-id'
 RUN_ID = '0123abcd-4567-89ef-0123-456789abcdef'

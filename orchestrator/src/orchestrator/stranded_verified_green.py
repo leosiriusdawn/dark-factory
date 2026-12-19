@@ -31,7 +31,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import (
+    TaskArtifacts,
+    recorded_reviewer_fingerprint,
+    verdict_minted_under,
+)
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
 from orchestrator.task_runtime import _derive_phase
@@ -39,7 +43,13 @@ from orchestrator.task_runtime import _derive_phase
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.git_ops import GitOps
-    from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+    from orchestrator.merge_lane.types import (
+        IntakeHold,
+        MergeOutcome,
+        MergeRequest,
+        MergeRoute,
+        QueuedBranch,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -168,10 +178,11 @@ async def detect_verified_green(
     git_ops: GitOps,
     event_store: EventStore | None,
     worktree_resolver: Callable[[str], Path],
+    reviewer_fingerprint: str | None,
 ) -> VerifiedGreenMatch | None:
     """Detect the verified-green shape for a stranded ``blocked`` task (PRD §2.1).
 
-    Returns a :class:`VerifiedGreenMatch` iff ALL three hold:
+    Returns a :class:`VerifiedGreenMatch` iff ALL four hold:
 
     (a) the task's warm lane has a durable ``LaneRecord`` at
         ``LaneState.ASSIGNED`` (NOT ``IN_USE`` — that means a live workflow
@@ -181,7 +192,11 @@ async def detect_verified_green(
         read cross-run so it survives the restart the strand may span); AND
     (c) the task's ``plan.json`` (task-scoped, so read from its task root,
         never the lane's) has every step done
-        (``_derive_phase(...) == 'DONE'``).
+        (``_derive_phase(...) == 'DONE'``); AND
+    (d) a passing cached review verdict exists for the tip's committed tree,
+        minted under *reviewer_fingerprint*
+        (:func:`~orchestrator.artifacts.verdict_minted_under`, the shared
+        positive-match rule; ``None`` never matches).
 
     Any miss — or ANY exception from a collaborator — yields ``None`` (fail-safe:
     never a false positive that would auto-submit a merge; PRD §2.2).  Naturally
@@ -209,12 +224,24 @@ async def detect_verified_green(
 
         worktree = worktree_resolver(task_id)
         base = git_ops.worktree_base
-        plan = TaskArtifacts(
+        artifacts = TaskArtifacts(
             worktree,
             TaskArtifacts.meta_root_for(base, lane_name),
             TaskArtifacts.task_root_for(base, task_id),
-        ).read_plan()
-        if _derive_phase(plan) != 'DONE':
+        )
+        if _derive_phase(artifacts.read_plan()) != 'DONE':
+            return None
+
+        tree = await git_ops.get_commit_tree_hash(tip)
+        cached = artifacts.get_cached_verdict(tree) if tree else None
+        if not verdict_minted_under(cached, reviewer_fingerprint):
+            logger.info(
+                'detect_verified_green: task_id=%s has no passing review under the '
+                'current reviewer config (tip=%s tree=%s cached_verdict=%s '
+                'expected_reviewer_fingerprint=%s recorded_reviewer_fingerprint=%s)',
+                task_id, tip, tree, cached, reviewer_fingerprint,
+                recorded_reviewer_fingerprint(cached),
+            )
             return None
 
         return VerifiedGreenMatch(
@@ -240,7 +267,7 @@ async def detect_verified_green(
 #      (``TaskWorkflow._handle_ready_to_merge_report``), when the architect
 #      reports that only the physical merge is missing.
 #
-# They differ ONLY in the ``source`` event tag, the durable marker key, and the
+# They differ ONLY in the ``route`` (the ``source`` event tag), the durable marker key, and the
 # terminal done-callback — so the build→register-callback→enqueue→stamp
 # plumbing and its dedup predicate live here once rather than in lockstep
 # copies.  They live in THIS module (not harness.py) because workflow.py must
@@ -297,17 +324,18 @@ async def submit_verified_green_merge_request(
     module_configs: list[ModuleConfig],
     merge_queue: asyncio.Queue,
     event_store: EventStore | None,
-    source: str,
+    route: MergeRoute,
     marker_key: str,
     done_callback: Callable[[asyncio.Future[MergeOutcome]], None],
     update_task: Callable[[str, dict[str, Any]], Awaitable[Any]],
+    hold: IntakeHold | None = None,
 ) -> MergeRequest:
     """Submit *branch* at *tip_sha* to the merge queue and stamp a dedup marker.
 
     Builds a ``MergeRequest`` (never pre-rebased, no task_files — the merge
     worker's own scoped re-verify is the sole gate; this helper NEVER advances
     main), registers *done_callback* on its future, enqueues it tagged with
-    *source*, and best-effort stamps ``metadata[marker_key] =
+    *route*, and best-effort stamps ``metadata[marker_key] =
     {tip_sha, request_id, submitted_at}`` via *update_task*.
 
     The marker stamp is deliberately best-effort: the request is already on the
@@ -315,6 +343,10 @@ async def submit_verified_green_merge_request(
     sweep, so a scheduler write failure must never abort the remediation.  It
     is written as a single key so merge-mode writes preserve siblings — and so
     the two callers' markers never clobber each other.
+
+    *hold*, when given, is the file hold the lane takes at the enqueue for a
+    task no workflow holds (task 10214, ``merge_hold_intake.py``); the
+    architect-desync exit passes none, since its workflow holds the files.
 
     Returns the submitted ``MergeRequest`` (callers read ``.request_id``).
     """
@@ -334,9 +366,10 @@ async def submit_verified_green_merge_request(
         config=config,
         result=future,
         snapshot_tip=tip_sha,
+        route=route,
     )
     req.result.add_done_callback(done_callback)
-    await enqueue_merge_request(merge_queue, req, event_store, source=source)
+    await enqueue_merge_request(merge_queue, req, event_store, hold=hold)
 
     try:
         await update_task(

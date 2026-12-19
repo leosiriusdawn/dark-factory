@@ -40,6 +40,9 @@ __all__ = [
     'build_cohort_root',
     'init_main_repo',
     'land_branch',
+    'land_fast_forward',
+    'land_rebased',
+    'leave_unmerged',
     'planted_cohort',
     'revert_merge',
     'seed_tasks',
@@ -192,10 +195,14 @@ def build_cohort_root(
     return conn
 
 
-def _git(root: Path, *args: str, at: datetime | None = None) -> str:
+def _git(
+    root: Path, *args: str, at: datetime | None = None, committed_at: datetime | None = None,
+) -> str:
     env = scrubbed_git_env(os.environ)
     if at is not None:
         env['GIT_AUTHOR_DATE'] = env['GIT_COMMITTER_DATE'] = _iso(at)
+    if committed_at is not None:
+        env['GIT_COMMITTER_DATE'] = _iso(committed_at)
     completed = subprocess.run(
         ['git', '-C', str(root), *_IDENTITY, *args],
         check=True, capture_output=True, text=True, timeout=_GIT_TIMEOUT_S, env=env,
@@ -210,6 +217,17 @@ def init_main_repo(root: Path) -> None:
     _git(root, 'commit', '--allow-empty', '-m', 'initial', at=_INITIAL_COMMIT_DATE)
 
 
+def _commit_on_branch(root: Path, task_id: int | str, at: datetime) -> str:
+    """Cut ``task/<id>`` from main, commit one new file on it at *at*, and return the branch name."""
+    branch = f'task/{task_id}'
+    _git(root, 'checkout', '-q', '-B', branch, 'main')
+    work = root / f'task-{task_id}-{int(at.timestamp())}.txt'
+    work.write_text(f'landed at {_iso(at)}\n', encoding='utf-8')
+    _git(root, 'add', work.name)
+    _git(root, 'commit', '-q', '-m', f'work for {branch}', at=at)
+    return branch
+
+
 def land_branch(root: Path, task_id: int | str, at: datetime) -> tuple[str, str]:
     """Land a one-commit ``task/<id>`` branch on main with ``--no-ff``, committed at *at*.
 
@@ -217,16 +235,41 @@ def land_branch(root: Path, task_id: int | str, at: datetime) -> tuple[str, str]
     again re-cuts its branch from main, and each landing adds its own file, so
     any one of them reverts cleanly. Returns (merge_sha, branch_commit_sha).
     """
-    branch = f'task/{task_id}'
-    _git(root, 'checkout', '-q', '-B', branch, 'main')
-    work = root / f'task-{task_id}-{int(at.timestamp())}.txt'
-    work.write_text(f'landed at {_iso(at)}\n', encoding='utf-8')
-    _git(root, 'add', work.name)
-    _git(root, 'commit', '-q', '-m', f'work for {branch}', at=at)
+    branch = _commit_on_branch(root, task_id, at)
     branch_commit = _git(root, 'rev-parse', 'HEAD')
     _git(root, 'checkout', '-q', 'main')
     _git(root, 'merge', '-q', '--no-ff', '-m', f'Merge {branch} into main', branch, at=at)
     return _git(root, 'rev-parse', 'HEAD'), branch_commit
+
+
+def land_fast_forward(root: Path, task_id: int | str, at: datetime) -> str:
+    """Land a one-commit ``task/<id>`` branch on main by ``--ff-only``, committed at *at*; return its sha."""
+    branch = _commit_on_branch(root, task_id, at)
+    _git(root, 'checkout', '-q', 'main')
+    _git(root, 'merge', '-q', '--ff-only', branch)
+    return _git(root, 'rev-parse', 'HEAD')
+
+
+def land_rebased(
+    root: Path, task_id: int | str, *, authored_at: datetime, rebased_at: datetime,
+) -> tuple[str, str]:
+    """Land ``task/<id>``, authored at *authored_at*, by ``--ff-only`` once main has moved and it is rebased at *rebased_at*; return (landed_sha, pre_rebase_sha)."""
+    branch = _commit_on_branch(root, task_id, authored_at)
+    pre_rebase = _git(root, 'rev-parse', 'HEAD')
+    _git(root, 'checkout', '-q', 'main')
+    _git(root, 'commit', '-q', '--allow-empty', '-m', f'advance main past {branch}', at=authored_at)
+    _git(root, 'rebase', '-q', 'main', branch, committed_at=rebased_at)
+    _git(root, 'checkout', '-q', 'main')
+    _git(root, 'merge', '-q', '--ff-only', branch)
+    return _git(root, 'rev-parse', 'HEAD'), pre_rebase
+
+
+def leave_unmerged(root: Path, task_id: int | str, at: datetime) -> str:
+    """Commit a one-commit ``task/<id>`` branch at *at* and leave it unmerged, main checked out; return its sha."""
+    _commit_on_branch(root, task_id, at)
+    branch_commit = _git(root, 'rev-parse', 'HEAD')
+    _git(root, 'checkout', '-q', 'main')
+    return branch_commit
 
 
 def revert_merge(root: Path, merge_sha: str, at: datetime) -> str:

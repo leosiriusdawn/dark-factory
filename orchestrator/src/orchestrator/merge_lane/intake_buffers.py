@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import collections
 import dataclasses
+import functools
 import logging
+import time
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
@@ -19,7 +21,27 @@ from escalation.models import Escalation
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.halt import HaltState
-from orchestrator.merge_lane.intake import emit_merge_coalesced, normalize_lane
+from orchestrator.merge_lane.intake import (
+    emit_merge_coalesced,
+    normalize_lane,
+    notify_merge_finalized,
+)
+from orchestrator.merge_lane.pool_order import (
+    PoolEntry,
+    PoolRanker,
+    aging_key,
+    order_pool,
+    pick_next,
+)
+from orchestrator.merge_lane.ports import (
+    NULL_FINALIZED_SINK,
+    NULL_UNAWAITED_LANDING_SINK,
+    MergeFinalizedSink,
+    UnawaitedLanding,
+    UnawaitedLandingKind,
+    UnawaitedLandingSink,
+)
+from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     ItemLifecycleState,
@@ -29,54 +51,21 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     SpeculativeItem,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_pool_facts import PickRecords
-from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker
-from orchestrator.task_priority import TaskPriorityLookup
+from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker, SuffixSignature
+from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
-MERGE_WORKER_SHUTDOWN_REASON = 'Merge worker shutting down'
-"""The reason :func:`is_merge_worker_shutdown` matches."""
-
-
-def is_merge_worker_shutdown(outcome: MergeOutcome) -> bool:
-    """Whether *outcome* is the merge worker's graceful-stop / crash outcome.
-
-    stop() and the _merger_loop finally block resolve a still-live request with
-    it. Such a request comes back on the next start; see :func:`survives_restart`.
-    """
-    return outcome.status == 'blocked' and outcome.reason == MERGE_WORKER_SHUTDOWN_REASON
-
-
-def resolved_with_shutdown(result: asyncio.Future[MergeOutcome]) -> bool:
-    """Whether *result* was resolved with :func:`is_merge_worker_shutdown`'s outcome.
-
-    A pending, cancelled or exception-set Future was not.
-    """
-    if not result.done() or result.cancelled() or result.exception() is not None:
-        return False
-    return is_merge_worker_shutdown(result.result())
-
-
-def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
-    """Whether the request settled through *result* comes back on the next start.
-
-    It does when *result* was cancelled or :func:`resolved_with_shutdown`: its
-    branch is still live, so the durable journal keeps it and the next start
-    restores it.
-
-    Every other terminal does not: a ``done``, ``superseded`` or other
-    ``blocked`` outcome (drop-guard, ENOSPC, merge conflict, merger error,
-    verification error, chain-generation bound), or an exception. Those
-    failures are deterministic, so keeping them would retry them on every
-    restart and grow ``merge_queue.json`` without bound. A Future still
-    pending has settled nothing and does not count. A true process crash
-    never asks: the journal entry recorded at intake simply stays.
-    """
-    return result.cancelled() or resolved_with_shutdown(result)
-
-
 _COALESCE_LIVE_ORIGINAL_SENTINEL_PREFIX = '__merge_coalesce_live_original__'
+
+MergeArrivalQueue = asyncio.Queue[MergeRequest | None] | asyncio.Queue[MergeRequest]
+"""The queue the lane drains arrivals from, which ``stop()``'s ``None`` sentinel also wakes.
+
+The harness's ``merge_lane/queue_store.py::JournaledMergeQueue`` declares that
+``None``; a queue declared to hold requests only is accepted too.
+"""
 
 
 class LifecycleHop(Protocol):
@@ -208,26 +197,6 @@ def _alarm_coalesce_live_original(
         )
 
 
-def _aging_key(req: MergeRequest) -> tuple[float, str]:
-    """Aging sort key for a merge request (ζ=1891).
-
-    Returns a ``(wall_clock, request_id)`` tuple:
-
-    * **wall_clock** — ``merge_first_enqueued_at`` (persisted epoch of the
-      *first* merge submission, survives restart) with ``enqueued_at`` as
-      the legacy fallback for requests created before α=1886 was deployed
-      (field is ``None``).  Smaller = older = higher priority.
-
-    * **request_id** — lexical tie-break for equal timestamps (PRD §5.4 /
-      §11.3).  Lexically smaller wins.
-
-    Used by :meth:`MergeIntake.pop_next_pickable` to identify the
-    clique-minimal item within a footprint clique — the buffered item whose
-    footprint-clique peers all have an equal-or-larger aging key.
-    """
-    return (req.first_enqueued_at, req.request_id)
-
-
 def answers_to(req: MergeRequest, request_id: str | None, task_id: str | None) -> bool:
     """Whether *req* is the queue entry an operator named: by its own request id,
     or by a task id it carries — its own, or a coalesced member's (task 5246)."""
@@ -239,15 +208,27 @@ def answers_to(req: MergeRequest, request_id: str | None, task_id: str | None) -
 
 
 def _insert_by_age(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
-    """Insert *req* into *buf* ahead of the first request younger than it by :func:`_aging_key`."""
-    key = _aging_key(req)
-    idx = next((i for i, queued in enumerate(buf) if _aging_key(queued) > key), len(buf))
+    """Insert *req* into *buf* ahead of the first request younger than it by :func:`aging_key`."""
+    key = aging_key(req)
+    idx = next((i for i, queued in enumerate(buf) if aging_key(queued) > key), len(buf))
     buf.insert(idx, req)
 
 
-def _buffer_in_lane(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
-    """Append *req* to *buf*; one the docs lane returned keeps the age it first queued with."""
-    if req.lane_assignment is not None and req.lane_assignment.returned_from_docs is not None:
+def _keeps_its_place(req: MergeRequest, *, first_sighting: bool) -> bool:
+    """Whether *req* joins its lane at its first-enqueue age rather than at the back.
+
+    Two arrivals keep their place: a request the docs lane returned, and a
+    settle's first submission on its first sighting (plans/start-on-queued-work-prd.md
+    5.7). Every other arrival -- an ordinary submission, a resubmission, a
+    request the worker puts back -- joins at the back.
+    """
+    returned = req.lane_assignment is not None and req.lane_assignment.returned_from_docs is not None
+    return returned or (first_sighting and req.submitted_by_settle)
+
+
+def _buffer_in_lane(buf: collections.deque[MergeRequest], req: MergeRequest, *, first_sighting: bool) -> None:
+    """Place *req* in *buf*: at its aging position if it keeps its place, else at the back."""
+    if _keeps_its_place(req, first_sighting=first_sighting):
         _insert_by_age(buf, req)
     else:
         buf.append(req)
@@ -270,6 +251,88 @@ class RelaneRefused:
     refusal: Literal['not_docs_only']
 
 
+def _waiting_by_lane(
+    entries: tuple[PoolEntry, ...], lanes: tuple[str, ...], picked: MergeRequest,
+) -> dict[str, list[MergeRequest]]:
+    """What still waits in each lane after *picked* left, in pool order."""
+    waiting: dict[str, list[MergeRequest]] = {lane: [] for lane in lanes}
+    for entry in entries:
+        if entry.request is not picked:
+            waiting[entry.lane].append(entry.request)
+    return waiting
+
+
+def ignore_pick(priority: TaskPriority) -> None:
+    """The default ``note_pick``: nobody listens to the picks."""
+
+
+def _no_outcome_listener(request: MergeRequest) -> None:
+    return None
+
+
+def _tell_outcome(
+    listener: Callable[[MergeRequest], None], request: MergeRequest, _result: asyncio.Future[Any],
+) -> None:
+    listener(request)
+
+
+_UNAWAITED_LANDING_KINDS = {
+    'done': UnawaitedLandingKind.LANDED,
+    'already_merged': UnawaitedLandingKind.ALREADY_ON_MAIN,
+}
+
+
+def _unawaited_landing(request: MergeRequest, fut: asyncio.Future[Any]) -> UnawaitedLanding | None:
+    """What *request*'s settled *fut* tells an :class:`UnawaitedLandingSink`, or None.
+
+    None for a train (its member callbacks own each member's done-write), for a
+    request a workflow awaits (the workflow owns its outcome), for a cancelled
+    or raised future, and for any outcome but a landing. A ``done`` with no
+    merge commit is logged, since its carrier is then never reported landed.
+    """
+    if isinstance(request, GroupMergeRequest) or request.awaited_by_workflow:
+        return None
+    if fut.cancelled() or fut.exception() is not None:
+        return None
+    outcome: MergeOutcome = fut.result()
+    kind = _UNAWAITED_LANDING_KINDS.get(outcome.status)
+    if kind is None:
+        return None
+    if kind is UnawaitedLandingKind.LANDED and not outcome.merge_sha:
+        logger.warning(
+            'Task %s: request %s settled done with no merge commit, so the '
+            'unawaited-landing sink is not told; its task is left as it was',
+            request.task_id, request.request_id,
+        )
+        return None
+    return UnawaitedLanding(
+        task_id=request.task_id,
+        request_id=request.request_id,
+        branch=request.branch.full_name,
+        kind=kind,
+        merge_sha=outcome.merge_sha if kind is UnawaitedLandingKind.LANDED else None,
+    )
+
+
+def _tell_unawaited_landing(
+    sink: UnawaitedLandingSink, request: MergeRequest, fut: asyncio.Future[Any],
+) -> None:
+    """Tell *sink* that *request*, which no workflow awaits, reached main (task 13019).
+
+    A done-callback: it logs and swallows any fault, so a broken sink never
+    disturbs the other callbacks on the same future.
+    """
+    try:
+        landing = _unawaited_landing(request, fut)
+        if landing is not None:
+            sink.note_unawaited_landing(landing)
+    except Exception:
+        logger.exception(
+            'Task %s: telling the unawaited-landing sink about request %s failed',
+            request.task_id, request.request_id,
+        )
+
+
 class MergeIntake:
     """The merger's per-lane buffers, the front-priority redispatch park and the
     two-layer suffix-conflict tracker over the buffered suffix.
@@ -283,12 +346,12 @@ class MergeIntake:
     def __init__(
         self,
         *,
-        queue: asyncio.Queue[MergeRequest],
+        queue: MergeArrivalQueue,
         lanes: tuple[str, ...],
         lifecycle: IntakeLifecycle,
         halt: HaltState,
         admission_halted: Callable[[], bool],
-        merge_store: Any,
+        merge_store: MergeQueueStore | None,
         event_store: EventStore | None,
         escalation_queue: Any,
         git_ops: Callable[[], GitOps],
@@ -298,26 +361,44 @@ class MergeIntake:
         assert_merger_owns: Callable[[str], None],
         is_reserved: Callable[[str], bool],
         task_priority: TaskPriorityLookup | None = None,
+        finalized_sink: MergeFinalizedSink = NULL_FINALIZED_SINK,
+        on_outcome: Callable[[MergeRequest], None] = _no_outcome_listener,
+        unawaited_landing_sink: UnawaitedLandingSink = NULL_UNAWAITED_LANDING_SINK,
+        merge_pool: MergePoolConfig | None = None,
+        now: Callable[[], float] = time.time,
+        note_pick: Callable[[TaskPriority], None] = ignore_pick,
     ) -> None:
         self._queue = queue
+        # Task 9935: the held merge_pool config (read at each pick, so a reload
+        # retunes it), the clock its promotion reads, and who hears each pick.
+        self._merge_pool = merge_pool if merge_pool is not None else MergePoolConfig()
+        self._now = now
+        self._note_pick = note_pick
+        self._task_priority = task_priority
         self._is_reserved = is_reserved
+        # Task 5388: hears how each request first sighted here settled.
+        self._finalized_sink = finalized_sink
+        # Task 11051: hears each request first sighted here once its outcome is delivered.
+        self._on_outcome = on_outcome
+        # Task 13019: hears each request first sighted here that reached main
+        # with no workflow awaiting it.
+        self._unawaited_landing_sink = unawaited_landing_sink
         self._lanes = lanes
         self._lifecycle = lifecycle
         self._halt = halt
         self._admission_halted = admission_halted
-        # Durable journal (task 1772): records worker-owned requests on accept,
-        # removes them on terminal.  None-safe so bare-worker tests (no store)
-        # are unaffected.
-        self._merge_store: Any = merge_store
+        # Durable journal (task 1772): each buffered request is re-admitted to
+        # it (MergeQueueStore.admit, idempotent), which also journals a request
+        # put on a plain queue.  None-safe so bare-worker tests (no store) are
+        # unaffected.
+        self._merge_store = merge_store
         self._event_store = event_store
         self._escalation_queue: Any = escalation_queue
         self._assert_merger_owns = assert_merger_owns
-        # Set of request_ids for which a done-callback has already been registered
-        # (avoids duplicate removal callbacks on redispatch / chain of the same id).
-        self._journaled_request_ids: set[str] = set()
-        # Per-lane FIFO buffers — items are drained from _queue into these so
-        # pick-order can prefer high over normal.  Each deque preserves FIFO
-        # within a lane.  Accessed only from the merger coroutine.
+        # Per-lane buffers — items are drained from _queue into these so
+        # pick-order can prefer high over normal.  Arrivals join at the back,
+        # except those _keeps_its_place admits at their aging position.
+        # Accessed only from the merger coroutine.
         self._lane_buffers: dict[str, collections.deque[MergeRequest]] = {
             ln: collections.deque() for ln in lanes
         }
@@ -341,6 +422,8 @@ class MergeIntake:
             frozen_prefix_tip=frozen_prefix_tip,
             retire_item=retire_item,
             is_reserved=is_reserved,
+            waiting=lambda: (entry.request for entry in self.pool_order()),
+            settings=self._merge_pool,
         )
         self._pick_records = PickRecords(
             lanes=lanes, is_reserved=is_reserved, is_lane_halted=halt.is_lane_halted,
@@ -350,8 +433,22 @@ class MergeIntake:
     # ── reads ──────────────────────────────────────────────────────────────
 
     def buffered(self, lane: str) -> tuple[MergeRequest, ...]:
-        """The requests waiting in *lane*, FIFO."""
+        """The requests waiting in *lane*, in buffer order."""
         return tuple(self._lane_buffers[lane])
+
+    def pool_order(self) -> tuple[PoolEntry, ...]:
+        """Every buffered request, in the order ``merge_pool.order`` takes them.
+
+        Reserved requests and halted lanes are listed too: the pick filters them.
+        """
+        return self._order(self._ranker())
+
+    def buffered_request(self, request_id: str) -> MergeRequest | None:
+        """The request waiting in a lane buffer under *request_id*, or None."""
+        return next(
+            (req for lane in self._lanes for req in self._lane_buffers[lane] if req.request_id == request_id),
+            None,
+        )
 
     def queued_arrivals(self) -> list[MergeRequest]:
         """Requests still on the external queue, not yet drained into a lane buffer.
@@ -380,7 +477,7 @@ class MergeIntake:
         return self._suffix_tracker.graph
 
     @property
-    def suffix_conflict_signature(self) -> tuple[tuple[str, ...], str] | None:
+    def suffix_conflict_signature(self) -> SuffixSignature | None:
         return self._suffix_tracker.signature
 
     @property
@@ -394,18 +491,19 @@ class MergeIntake:
     # ── the drain and the pick ─────────────────────────────────────────────
 
     def buffer_owned_request(self, item: MergeRequest) -> None:
-        """Append *item* to its lane buffer and record it in the durable journal.
+        """Buffer *item* in its lane and re-admit it to the durable journal.
 
-        A request the docs lane returned to the normal lane is placed at its
-        aging position instead, so it keeps the age it first queued with.
+        A request the docs lane returned to the normal lane, and a settle's
+        first submission seen here for the first time, are placed at their
+        aging position instead (:func:`_keeps_its_place`), so each keeps the
+        age it first queued with. A request a requeue site put back is not a
+        first sighting and joins at the back.
 
-        Registers a once-only done-callback on ``item.result`` so the journal
-        entry is removed on ANY terminal outcome (done/error/abandoned/
-        superseded).  The ``_journaled_request_ids`` set prevents duplicate
-        callbacks when the same request_id is re-dispatched (e.g. CAS retry).
-
-        Fail-open: store errors are logged and never propagate so a broken
-        journal never stalls the merge pipeline.
+        The re-admit goes through ``MergeQueueStore.admit``, which is
+        idempotent: a request the harness's journaled queue admitted at its
+        put is re-recorded and gets no second terminal removal, and one put on
+        a plain queue is admitted here for the first time.  Fail-open, as
+        admit is, so a broken journal never stalls the merge pipeline.
 
         MQ-reliability kappa (task 2169): this is the worker's first sighting
         of *item* for a FRESH request — its three callers
@@ -437,9 +535,8 @@ class MergeIntake:
             re-entrant *item* for a request_id already deep in the pipeline.
             Coalesced via :meth:`_coalesce_reentrant_drain` and dropped
             BEFORE the transition, the lane-buffer append, and the journal
-            block below — never re-``register()``-ed, never buffered, never
-            re-recorded (which would otherwise clobber the live original's
-            durable journal entry under the shared request_id).
+            re-admit below — never re-``register()``-ed, never buffered,
+            never re-admitted here.
 
         The fall-through path routes the QUEUED -> LANE_BUFFERED hop through
         :attr:`IntakeLifecycle.advance_if_at` (current is always QUEUED at
@@ -455,45 +552,20 @@ class MergeIntake:
             return
         if current is None:
             self._lifecycle.register(item, ItemLifecycleState.QUEUED)
+            item.result.add_done_callback(
+                functools.partial(notify_merge_finalized, self._finalized_sink, item),
+            )
+            item.result.add_done_callback(functools.partial(_tell_outcome, self._on_outcome, item))
+            item.result.add_done_callback(
+                functools.partial(_tell_unawaited_landing, self._unawaited_landing_sink, item),
+            )
         self._lifecycle.advance_if_at(
             rid, ItemLifecycleState.QUEUED, ItemLifecycleState.LANE_BUFFERED, live_obj=item,
         )
-        _buffer_in_lane(self._lane_buffers[lane], item)
+        _buffer_in_lane(self._lane_buffers[lane], item, first_sighting=current is None)
 
         if self._merge_store is not None:
-            try:
-                self._merge_store.record(item)
-            except Exception:
-                logger.warning(
-                    'merge_queue: _buffer_owned_request: store.record failed for %s',
-                    item.request_id,
-                    exc_info=True,
-                )
-
-            if item.request_id not in self._journaled_request_ids:
-                self._journaled_request_ids.add(item.request_id)
-
-                def _on_terminal(fut: asyncio.Future, *, _rid: str = item.request_id) -> None:  # type: ignore[type-arg]
-                    # Remove from the durable journal unless the request
-                    # survives_restart. Prune _journaled_request_ids on removal so
-                    # the set does not grow without bound and a later re-dispatch
-                    # with a fresh Future can register a new cleanup callback.
-                    try:
-                        if self._merge_store is None or survives_restart(fut):
-                            return
-                        self._merge_store.remove(_rid)
-                    except Exception:
-                        logger.warning(
-                            'merge_queue: _on_terminal: store.remove failed for %s',
-                            _rid,
-                            exc_info=True,
-                        )
-                    # Prune regardless of whether store.remove succeeded: if the
-                    # write failed the entry is still semantically terminal, and a
-                    # future re-dispatch with a new Future will re-register cleanup.
-                    self._journaled_request_ids.discard(_rid)
-
-                item.result.add_done_callback(_on_terminal)
+            self._merge_store.admit(item)
 
     def _coalesce_reentrant_drain(
         self, item: MergeRequest, current_state: ItemLifecycleState,
@@ -503,14 +575,16 @@ class MergeIntake:
         SHARPER RCA option B — mr-8cafbaf0, original incident mr-c69ca480).
 
         Called by :meth:`buffer_owned_request` BEFORE the QUEUED ->
-        LANE_BUFFERED transition, the lane-buffer append, and the
-        ``_merge_store.record``/``_on_terminal`` journal block — dropping
-        *item* here (rather than after) prevents both a divergent second
-        pipeline item under the shared request_id (which would otherwise
-        keep firing rejected transitions for the rest of the live
-        original's lifetime, exactly the reported incident) and a journal
-        clobber of the live original's durable entry under that same
-        request_id.
+        LANE_BUFFERED transition, the lane-buffer append, and the journal
+        re-admit — dropping *item* here (rather than after) prevents a
+        divergent second pipeline item under the shared request_id (which
+        would otherwise keep firing rejected transitions for the rest of the
+        live original's lifetime, exactly the reported incident).  A twin
+        put on the harness's journaled queue was admitted at its put, which
+        made it the owner of the id's journal record, so before resolving it
+        the live original is re-admitted and owns the record again: the
+        twin's resolution then never removes the live original's record.  A
+        redrain of the live original re-admits its own owner, a re-record.
 
         Two cases, discriminated by RESULT-FUTURE IDENTITY against the live
         registry object (task 3082) — see :attr:`IntakeLifecycle.live_request`:
@@ -563,6 +637,7 @@ class MergeIntake:
         # which is when this bug bites.
         _live_req = self._lifecycle.live_request(item.request_id)
         _is_live_original = _live_req is not None and _live_req.result is item.result
+        self._reclaim_journal_record(_live_req)
 
         if _is_live_original:
             logger.error(
@@ -604,6 +679,11 @@ class MergeIntake:
             eta=None,
         )
 
+    def _reclaim_journal_record(self, live: MergeRequest | None) -> None:
+        """Make *live*, the request the registry holds, own its id's journal record again."""
+        if self._merge_store is not None and live is not None:
+            self._merge_store.admit(live)
+
     def drain_into_lanes(self) -> bool:
         """Non-blocking drain of the queue into the per-lane buffers.
 
@@ -618,23 +698,22 @@ class MergeIntake:
         return False
 
     def pop_next_pickable(self) -> MergeRequest | None:
-        """Return the next pickable request using clique-scoped aging (ζ=1891).
+        """Remove and return the request the pool takes next, in ``merge_pool.order``.
 
-        Lanes are tried in ``MERGE_LANES`` order (high, docs, normal); halted
-        lanes are skipped.  Within the first non-empty non-halted lane, pick and remove the
-        **clique-minimal** item: the FIFO-earliest buffered item *x* such that
-        no footprint-neighbor of *x* (per :attr:`suffix_conflict_graph`) in
-        the same lane has a strictly smaller :func:`_aging_key`.
+        The order is :meth:`pool_order`'s: lanes in ``MERGE_LANES`` order (high,
+        docs, normal), and within a lane the buffer as it stands under
+        ``'arrival'`` or the task-priority ``order_key`` under ``'priority'``.
+        The one pick filter, :meth:`_pickable`, then skips halted lanes and
+        reserved requests, and the first lane holding an admitted request
+        decides. Under ``'arrival'`` that lane's pick is task 1891's
+        clique-minimal item: the FIFO-earliest admitted *x* that no admitted
+        footprint-neighbour (per :attr:`suffix_conflict_graph`) out-ages by
+        ``(first_enqueued_at, request_id)``, which degrades to FIFO when the
+        graph is empty. Under ``'priority'`` it is the first admitted request.
 
-        Aging key = ``(merge_first_enqueued_at or enqueued_at, request_id)`` —
-        older (smaller timestamp) wins; lexically-smaller request_id breaks ties.
-
-        Degrades to pure FIFO when the conflict graph is empty or the
-        request_id is absent from the graph (``footprint_neighbors`` returns
-        the empty set → item is vacuously minimal).
-
-        Returns None when every non-empty lane is halted or all buffers are
-        empty.  Pure/synchronous so unit tests run without an event loop.
+        Returns None while admission is halted (the worker's
+        ``halt_admission``), and when nothing is admitted. Pure/synchronous so
+        unit tests run without an event loop.
 
         MQ-reliability kappa (task 2169): every item in a lane buffer got
         there via :meth:`buffer_owned_request` (fresh drain) or the coalesce
@@ -644,64 +723,52 @@ class MergeIntake:
         pop here is always a LANE_BUFFERED->MERGING transition. This is the
         ONLY place that picks from the lane buffers (``_acquire_next_request``'s
         regular pick and the merger loop's speculative look-ahead both call
-        this method), so wiring the transition here — rather than at each
-        caller — covers both paths in one chokepoint; by the time either caller
-        resumes processing *req* as the merger loop's dequeued item, the
-        registry already reads MERGING for it (task 2435 kappa-b: formerly
-        illustrated by the now-deleted ``self._inflight_req = req``
-        assignment).
-
-        Returns None too while admission is halted (the worker's
-        ``halt_admission``).
+        this method), so wiring the transition here covers both paths in one
+        chokepoint.
 
         A request a deep chain reserves (task 7720) is invisible here, as a
         candidate and as a neighbour: it belongs to that chain's round, whose
-        walk takes it through :meth:`take_buffered`. A lane holding only
-        reserved requests falls through to the next lane.
+        walk takes it through :meth:`take_buffered`.
+
+        One ranker, at one instant, orders the pool, gives the pick record
+        each request's standing, and tells ``note_pick`` the picked request's
+        priority.
         """
         if self._admission_halted():
             return None
         self._rebucket_relaned_requests()
-        for lane in self._lanes:  # high → docs → normal
-            if self._halt.is_lane_halted(lane):
-                continue
-            picked = self._clique_minimal_visible(lane)
-            if picked is None:
-                continue
-            self._assert_merger_owns('_lane_buffers')
-            buf = self._lane_buffers[lane]
-            del buf[next(i for i, req in enumerate(buf) if req is picked)]
-            self._lifecycle.note_transition(
-                picked.request_id, ItemLifecycleState.LANE_BUFFERED, ItemLifecycleState.MERGING,
-                live_obj=picked,
-            )
-            self._pick_records.record(picked, lane, self._lane_buffers, self._suffix_tracker.graph)
-            return picked
-        return None
-
-    def _clique_minimal_visible(self, lane: str) -> MergeRequest | None:
-        """The FIFO-earliest unreserved request in *lane* that no unreserved
-        footprint-neighbour in *lane* out-ages; None when nothing is visible.
-
-        Items with no visible footprint-neighbour are vacuously minimal, so
-        disjoint items pick in pure FIFO, and the pick degrades to FIFO when the
-        graph is empty or a request is absent from it. The aging-minimal
-        visible item always qualifies, so the FIFO head is only a defensive
-        fallback.
-        """
-        visible = [
-            req for req in self._lane_buffers[lane] if not self._is_reserved(req.request_id)
-        ]
-        if not visible:
+        ranker = self._ranker()
+        entries = self._order(ranker)
+        entry = pick_next(
+            entries, order=self._merge_pool.order, pickable=self._pickable,
+            graph=self._suffix_tracker.graph,
+        )
+        if entry is None:
             return None
-        graph = self._suffix_tracker.graph
-        by_rid = {req.request_id: req for req in visible}
-        for x in visible:
-            neighbours = graph.footprint_neighbors(x.request_id) & by_rid.keys()
-            key_x = _aging_key(x)
-            if not any(_aging_key(by_rid[rid]) < key_x for rid in neighbours):
-                return x
-        return visible[0]
+        picked = entry.request
+        self._assert_merger_owns('_lane_buffers')
+        buf = self._lane_buffers[entry.lane]
+        del buf[next(i for i, req in enumerate(buf) if req is picked)]
+        self._lifecycle.note_transition(
+            picked.request_id, ItemLifecycleState.LANE_BUFFERED, ItemLifecycleState.MERGING,
+            live_obj=picked,
+        )
+        self._pick_records.record(
+            picked, entry.lane, _waiting_by_lane(entries, self._lanes, picked), self._suffix_tracker.graph,
+            rank_fields=lambda req: ranker.standing(req).record_fields(),
+        )
+        self._note_pick(ranker.priority(picked))
+        return picked
+
+    def _ranker(self) -> PoolRanker:
+        return PoolRanker(self._task_priority, self._merge_pool.promote_after_secs, self._now())
+
+    def _order(self, ranker: PoolRanker) -> tuple[PoolEntry, ...]:
+        return order_pool(self._lane_buffers, self._lanes, order=self._merge_pool.order, ranker=ranker)
+
+    def _pickable(self, entry: PoolEntry) -> bool:
+        """The one pick filter: the entry's lane is not halted and its request is not reserved."""
+        return not self._halt.is_lane_halted(entry.lane) and not self._is_reserved(entry.request.request_id)
 
     def _rebucket_relaned_requests(self) -> None:
         """Move each buffered request whose ``lane`` was changed by
@@ -758,14 +825,8 @@ class MergeIntake:
             return RelaneRefused(target, 'not_docs_only')
         from_lane = target.lane
         target.lane = lane
-        if self._merge_store is not None and target.request_id in self._journaled_request_ids:
-            try:
-                self._merge_store.record(target)
-            except Exception:
-                logger.warning(
-                    'merge_queue: relane: store.record failed for %s',
-                    target.request_id, exc_info=True,
-                )
+        if self._merge_store is not None:
+            self._merge_store.rerecord_admitted(target)
         return target, from_lane
 
 
@@ -780,10 +841,13 @@ class MergeIntake:
         the buffers in the same synchronous beat it is resolved, or the merger
         re-picks a request that is already on main and merges it a second time.
 
-        Search order is ``chain_snapshot``'s — high lane first, FIFO within
-        lane — because that is the order ``build_chain`` itself snapshotted, so
-        a duplicate ``task_id`` (a regenerated request) resolves to the SAME
-        object the chain was built from rather than a later twin.
+        A duplicate ``task_id`` (a regenerated request) resolves to the twin
+        the chain reserved, wherever it sorts: under ``'priority'`` the pool
+        order is recomputed at take time, after the head's verify, and a
+        promotion in between can reorder twins away from the order
+        ``build_chain`` snapshotted. With no twin reserved (the reservation
+        ended), the first in :meth:`pool_order` is taken. The index returned
+        is the request's real place in its lane buffer.
 
         Returns ``None`` when the request is no longer buffered.  That is a
         REAL state, not a defensive branch: ``_run_inflight_verify`` awaits a
@@ -806,13 +870,16 @@ class MergeIntake:
         None-return contract above is what covers the interleaving the guard
         would otherwise be protecting.
         """
-        for lane in self._lanes:
-            buf = self._lane_buffers[lane]
-            for idx, buffered in enumerate(buf):
-                if buffered.task_id == task_id:
-                    del buf[idx]
-                    return lane, idx, buffered
-        return None
+        entry = min(
+            (e for e in self.pool_order() if e.request.task_id == task_id),
+            key=lambda e: not self._is_reserved(e.request.request_id), default=None,
+        )
+        if entry is None:
+            return None
+        buf = self._lane_buffers[entry.lane]
+        idx = next(i for i, req in enumerate(buf) if req is entry.request)
+        del buf[idx]
+        return entry.lane, idx, entry.request
 
     def restore_buffered(self, lane: str, index: int, req: MergeRequest) -> None:
         """Put a taken-but-not-landed chain link back at its exact position.

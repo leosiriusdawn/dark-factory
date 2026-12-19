@@ -10,15 +10,15 @@ from pathlib import Path
 import pytest
 
 from shared import transcript_archive as transcript_archive_module
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.transcript_archive import (
     archive_before_delete,
     archive_task_transcripts,
     durable_archive_path,
     restore_archived_transcript,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 # A representative encoded-project directory name (Claude Code encodes the
 # absolute project path into this leaf; the exact encoding is irrelevant here).
@@ -1364,9 +1364,9 @@ class TestRestoreArchivedTranscript:
         path is RETURNED (not a bool), the archive's own ``<enc>/<name>``
         relative path is mirrored VERBATIM with no cwd re-encoding, the bytes
         round-trip, and — the property the CLI actually keys on —
-        :func:`shared.cli_invoke.transcript_exists` now answers True.
+        :func:`shared.transcript.transcript_exists` now answers True.
         """
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         sid = 'sess-restore-happy'
         task_id = '42'
@@ -1440,7 +1440,7 @@ class TestRestoreArchivedTranscript:
         """
         import gzip
 
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         sid = 'sess-restore-gz'
         task_id = '42'
@@ -1601,7 +1601,7 @@ class TestRestoreArchivedTranscript:
         # The predicate the dispatch path corroborates on still says "absent",
         # so the arm-site veto fires and the invocation starts fresh — cheap —
         # instead of resuming into a file the CLI will reject.
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         assert transcript_exists(config_dir, sid) is False
 
@@ -1616,7 +1616,7 @@ class TestRestoreArchivedTranscript:
         """
         import gzip
 
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         sid = 'sess-torn-gz'
         task_id = '42'

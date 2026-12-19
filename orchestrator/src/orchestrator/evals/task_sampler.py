@@ -38,9 +38,9 @@ from shared.merge_subject import MergeSubject, parse_merge_subject
 from shared.task_complexity import is_simple_complexity
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 
-from orchestrator.agents.triage import has_simple_task_blocker
 from orchestrator.evals.snapshots import _run as _git_run
 from orchestrator.evals.snapshots import get_diff_between_commits
+from orchestrator.simple_task_gate import has_simple_task_blocker
 
 logger = logging.getLogger(__name__)
 
@@ -243,7 +243,7 @@ def classify_path(candidate: CompletedTaskCandidate) -> str:
 
     Reuses the production simple-task fast-path definition so the stratifier's
     path axis matches how the orchestrator would actually have routed the task
-    (``orchestrator.agents.triage``): the path is ``'simple'`` iff
+    (``orchestrator.simple_task_gate``): the path is ``'simple'`` iff
     ``complexity`` normalises to ``'simple'`` (case-insensitive, whitespace-
     stripped) AND no hard-blocker contradiction token
     (migration/architecture/integration test/design…new/implement…new feature)
@@ -400,9 +400,11 @@ def sample_stratified(
 # / task_definition / modules / plan, never `project` itself.
 _CANONICAL_PROJECT = {'df': 'dark-factory', 'reify': 'reify', 'kl': 'know-live'}
 
-# Per-repo standard gate command sets — byte-for-byte the commands the existing
-# fixtures already hardcode (df_task_12 / reify_task_27), so a landed task's
-# gates are captured as the known-good per-repo standard rather than re-run.
+# Per-repo standard gate command sets, so a landed task's gates are captured as
+# the known-good per-repo standard rather than re-run. test/lint are
+# byte-for-byte the commands the existing fixtures hardcode (df_task_12 /
+# reify_task_27); reify's typecheck is its no-op 'true', outcome-equivalent to
+# the blank typecheck those reify corpus fixtures carry.
 _DEFAULT_VERIFY_COMMANDS: dict[str, dict[str, str]] = {
     'df': {
         'test': 'cd orchestrator && uv run pytest tests/ -x',
@@ -412,7 +414,9 @@ _DEFAULT_VERIFY_COMMANDS: dict[str, dict[str, str]] = {
     'reify': {
         'test': 'cargo test --workspace',
         'lint': 'cargo clippy --workspace',
-        'typecheck': '',
+        # No-op: clippy already covers `cargo check`, and
+        # live_fixture.py::build_live_fixture refuses a blank gate.
+        'typecheck': 'true',
     },
     # know-live's own gates, read from its
     # /home/leo/src/know-live/dark-factory-orchestrator.yaml

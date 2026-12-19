@@ -18,9 +18,12 @@ from _escalation_seed import seed_escalation
 from _sha_noise import NOISE
 from _tool_calls import call_tool
 
-from escalation.queue import EscalationQueue, iter_all_escalation_paths
+from escalation.queue import EscalationQueue
+from escalation.scan import iter_all_escalation_paths
 from escalation.server import create_server
 from escalation.sha_citations import MAX_CITED_SHAS_RESOLVED
+
+pytestmark = pytest.mark.medium
 
 try:
     from orchestrator.config import GitConfig

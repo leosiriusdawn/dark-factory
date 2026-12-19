@@ -15,7 +15,7 @@ import pytest
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 from server.grouped_read_doubles import CANONICAL_ID, PROJECT_ID, childless_read_service
 
 

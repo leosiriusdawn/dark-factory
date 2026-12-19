@@ -5,6 +5,7 @@ sys.path pollution — mirrors the pattern in test_audit_duplicate_tasks.py.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -15,19 +16,21 @@ from pathlib import Path
 
 import pytest
 from _fm_helpers import load_script_module
+from _maintenance_stores_over import stores_over_doubles
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
     fail_closed_records,
     neutralise_fixture,
 )
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_streams import StdoutWithAFailingFlush
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.schema import WriteTriageProjectCalibration
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'audit_duplicate_memories.py'
 
@@ -81,7 +84,7 @@ _neutralise = neutralise_fixture(
     _mod,
     note="""``_run(args)`` with ``--apply`` runs the preflight before it constructs
     a MemoryService (task 4127). This suite is deliberately MOCK-unit
-    (``_FakeMemoryService``, no live Qdrant).
+    (``_FakeStores``, no live Qdrant).
     ``TestApplyStoreMutationPreflight`` re-rigs this per test -- to refuse, to
     record, or to pass -- so the guard's own behaviour is still pinned
     explicitly rather than assumed away.""",
@@ -683,14 +686,13 @@ class TestFetchProceduralMemoriesCallShape:
     async def test_called_with_category_filter_and_scan_limit(self):
         from unittest.mock import AsyncMock, MagicMock
 
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
-        await fetch_procedural_memories(memory, 'dark_factory', scan_limit=1234)
+        await fetch_procedural_memories(mem0, 'dark_factory', scan_limit=1234)
 
-        memory.mem0.scroll_by_metadata.assert_awaited_once()
-        call = memory.mem0.scroll_by_metadata.call_args
+        mem0.scroll_by_metadata.assert_awaited_once()
+        call = mem0.scroll_by_metadata.call_args
         assert call.args[0].project_id == 'dark_factory'
         assert call.args[1] == {'category': 'procedural_knowledge'}
         assert call.kwargs.get('limit') == 1234
@@ -707,11 +709,10 @@ class TestFetchProceduralMemoriesNormalization:
             'm1', '2026-07-12T00:00:00+00:00',
             {'memory': 'gotcha text', 'category': 'procedural_knowledge'},
         )]
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = AsyncMock(return_value=raw)
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = AsyncMock(return_value=raw)
 
-        result = await fetch_procedural_memories(memory, 'dark_factory', scan_limit=100)
+        result = await fetch_procedural_memories(mem0, 'dark_factory', scan_limit=100)
 
         assert result == [{
             'id': 'm1',
@@ -725,11 +726,10 @@ class TestFetchProceduralMemoriesNormalization:
         from unittest.mock import AsyncMock, MagicMock
 
         raw = [_raw_record('m2', None, {'data': 'gotcha text v2'})]
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = AsyncMock(return_value=raw)
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = AsyncMock(return_value=raw)
 
-        result = await fetch_procedural_memories(memory, 'dark_factory', scan_limit=100)
+        result = await fetch_procedural_memories(mem0, 'dark_factory', scan_limit=100)
 
         assert result[0]['content'] == 'gotcha text v2'
         assert result[0]['id'] == 'm2'
@@ -751,11 +751,10 @@ class TestFetchProceduralMemoriesNormalization:
                 'category': 'procedural_knowledge',
             },
         )]
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = AsyncMock(return_value=raw)
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = AsyncMock(return_value=raw)
 
-        result = await fetch_procedural_memories(memory, 'dark_factory', scan_limit=100)
+        result = await fetch_procedural_memories(mem0, 'dark_factory', scan_limit=100)
 
         assert result[0]['content'] == 'canonical scroll-payload text'
 
@@ -768,11 +767,10 @@ class TestFetchProceduralMemoriesSafeDegradation:
         from unittest.mock import AsyncMock, MagicMock
 
         raw = [_raw_record('m3', '2026-07-12T00:00:00+00:00', {'unrelated_field': 'x'})]
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = AsyncMock(return_value=raw)
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = AsyncMock(return_value=raw)
 
-        result = await fetch_procedural_memories(memory, 'dark_factory', scan_limit=100)
+        result = await fetch_procedural_memories(mem0, 'dark_factory', scan_limit=100)
 
         assert result[0]['content'] == ''
 
@@ -784,11 +782,10 @@ class TestFetchProceduralMemoriesEmptyScan:
     async def test_empty_scan_returns_empty_list(self):
         from unittest.mock import AsyncMock, MagicMock
 
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
-        result = await fetch_procedural_memories(memory, 'dark_factory', scan_limit=100)
+        result = await fetch_procedural_memories(mem0, 'dark_factory', scan_limit=100)
 
         assert result == []
 
@@ -823,11 +820,10 @@ class TestFetchToSweepPlanIntegration:
                 {'memory': _VENV_GOTCHA_C, 'category': 'procedural_knowledge'},
             ),
         ]
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = AsyncMock(return_value=raw)
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = AsyncMock(return_value=raw)
 
-        records = await fetch_procedural_memories(memory, 'dark_factory', scan_limit=100)
+        records = await fetch_procedural_memories(mem0, 'dark_factory', scan_limit=100)
         plan = build_sweep_plan(records, threshold=_THRESHOLD)
 
         assert plan['clusters_total'] == 1
@@ -851,11 +847,10 @@ class TestFetchToSweepPlanIntegration:
                 {'unrelated': 'y', 'category': 'procedural_knowledge'},
             ),
         ]
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = AsyncMock(return_value=raw)
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = AsyncMock(return_value=raw)
 
-        records = await fetch_procedural_memories(memory, 'dark_factory', scan_limit=100)
+        records = await fetch_procedural_memories(mem0, 'dark_factory', scan_limit=100)
         plan = build_sweep_plan(records, threshold=_THRESHOLD)
 
         assert plan['clusters_total'] == 0
@@ -1661,18 +1656,17 @@ class TestFetchMemoriesAllCategories:
     async def test_one_scroll_per_category_with_vectors_forwarded(self):
         from unittest.mock import MagicMock
 
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = _scroll_mock({})
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = _scroll_mock({})
 
         await fetch_memories(
-            memory, 'dark_factory', categories=(_PK, _PN, _OS),
+            mem0, 'dark_factory', categories=(_PK, _PN, _OS),
             scan_limit=99, with_vectors=True,
         )
 
-        assert memory.mem0.scroll_by_metadata.await_count == 3
+        assert mem0.scroll_by_metadata.await_count == 3
         seen = []
-        for call in memory.mem0.scroll_by_metadata.await_args_list:
+        for call in mem0.scroll_by_metadata.await_args_list:
             assert call.args[0].project_id == 'dark_factory'
             seen.append(call.args[1]['category'])
             assert call.kwargs.get('limit') == 99
@@ -1682,14 +1676,13 @@ class TestFetchMemoriesAllCategories:
     async def test_default_categories_are_the_three_mem0_categories(self):
         from unittest.mock import MagicMock
 
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = _scroll_mock({})
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = _scroll_mock({})
 
-        await fetch_memories(memory, 'dark_factory')
+        await fetch_memories(mem0, 'dark_factory')
 
         requested = [
-            c.args[1]['category'] for c in memory.mem0.scroll_by_metadata.await_args_list
+            c.args[1]['category'] for c in mem0.scroll_by_metadata.await_args_list
         ]
         assert set(requested) == {_PK, _PN, _OS}
         assert set(_ALL_CATEGORIES) == {_PK, _PN, _OS}
@@ -1697,9 +1690,8 @@ class TestFetchMemoriesAllCategories:
     async def test_merges_records_and_lifts_category_and_vector(self):
         from unittest.mock import MagicMock
 
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = _scroll_mock({
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = _scroll_mock({
             _PK: [{'id': 'a', 'created_at': None,
                    'metadata': {'data': 'pk text', 'category': _PK}, 'vector': [0.1]}],
             _PN: [{'id': 'b', 'created_at': None,
@@ -1709,7 +1701,7 @@ class TestFetchMemoriesAllCategories:
         })
 
         records, _stats = await fetch_memories(
-            memory, 'dark_factory', with_vectors=True,
+            mem0, 'dark_factory', with_vectors=True,
         )
 
         by_id = {r['id']: r for r in records}
@@ -1725,15 +1717,14 @@ class TestFetchMemoriesAllCategories:
         """A cap firing on ONE category must not be reported as a clean scan."""
         from unittest.mock import MagicMock
 
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = _scroll_mock({
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = _scroll_mock({
             _PK: [{'id': f'p{i}', 'created_at': None,
                    'metadata': {'data': f't{i}', 'category': _PK}} for i in range(3)],
             _PN: [{'id': 'q', 'created_at': None, 'metadata': {'data': 'x', 'category': _PN}}],
         })
 
-        _records, stats = await fetch_memories(memory, 'dark_factory', scan_limit=3)
+        _records, stats = await fetch_memories(mem0, 'dark_factory', scan_limit=3)
 
         assert stats[_PK]['scanned'] == 3
         assert stats[_PK]['truncated'] == 1, 'len(records) >= scan_limit must count as truncated'
@@ -1746,18 +1737,17 @@ class TestFetchMemoriesAllCategories:
         """The 3136-scheduled path keeps working byte-for-byte."""
         from unittest.mock import MagicMock
 
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = _scroll_mock({
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = _scroll_mock({
             _PK: [{'id': 'a', 'created_at': None,
                    'metadata': {'data': 'pk text', 'category': _PK}}],
             _PN: [{'id': 'b', 'created_at': None,
                    'metadata': {'data': 'pn text', 'category': _PN}}],
         })
 
-        result = await fetch_procedural_memories(memory, 'dark_factory', scan_limit=100)
+        result = await fetch_procedural_memories(mem0, 'dark_factory', scan_limit=100)
 
-        assert memory.mem0.scroll_by_metadata.await_count == 1
+        assert mem0.scroll_by_metadata.await_count == 1
         assert [r['id'] for r in result] == ['a']
         assert isinstance(result, list), 'alias returns a bare list, not a (records, stats) tuple'
         assert 'vector' not in result[0], 'alias defaults to payload-only'
@@ -2789,63 +2779,67 @@ class TestCategoriesWithoutOwnCutoff:
         assert resolved[_PK] == 0.0
 
 
+def _ann_mem0(nearest_points):
+    """A Mem0 backend double carrying only the public ANN read, ``nearest_points``.
+
+    No private Qdrant client and no config: a query that reached past the
+    public read would fail on this double.
+    """
+    from unittest.mock import MagicMock
+
+    mem0 = MagicMock(spec=['nearest_points'])
+    mem0.nearest_points = nearest_points
+    return mem0
+
+
+def _queried_vectors(nearest_points) -> list:
+    return [call.args[1] for call in nearest_points.await_args_list]
+
+
 @pytest.mark.asyncio
 class TestFetchAnnNeighbors:
-    """query_points once per record, using the record's OWN stored vector."""
-
-    def _memory_service(self, query_points):
-        from unittest.mock import AsyncMock, MagicMock
-
-        client = MagicMock()
-        client.query_points = query_points
-        service = MagicMock()
-        service.config.mem0.collection_prefix = 'mem0'
-        service.mem0._get_async_qdrant = AsyncMock(return_value=client)
-        return service, client
-
-    def _points(self, hits):
-        from unittest.mock import MagicMock
-
-        result = MagicMock()
-        result.points = [
-            MagicMock(id=i, score=s) for i, s in hits
-        ]
-        return result
+    """nearest_points once per record, using the record's OWN stored vector."""
 
     async def test_queries_once_per_record_with_its_own_vector(self):
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, call
 
-        query_points = AsyncMock(return_value=self._points([]))
-        service, _client = self._memory_service(query_points)
+        from fused_memory.models.scope import Scope
+
+        nearest_points = AsyncMock(return_value=[])
         records = [
-            {'id': 'a', 'vector': [0.1, 0.2]},
+            {'id': 'a', 'vector': [0.1, 0.2], 'category': _PK},
             {'id': 'b', 'vector': [0.3, 0.4]},
         ]
 
         await fetch_ann_neighbors(
-            service, 'dark_factory', records, top_k=5, score_threshold=0.88,
+            _ann_mem0(nearest_points), 'dark_factory', records,
+            top_k=5, score_threshold=0.88,
         )
 
-        assert query_points.await_count == 2
-        first = query_points.await_args_list[0].kwargs
-        assert first['collection_name'] == 'mem0_dark_factory'
-        assert first['query'] == [0.1, 0.2], (
-            "the query vector must be the record's OWN stored vector — "
-            'no embedding API call at detector runtime'
+        assert nearest_points.await_args_list == [
+            call(
+                Scope(project_id='dark_factory'), [0.1, 0.2],
+                limit=6, score_threshold=0.88, category=_PK,
+            ),
+            call(
+                Scope(project_id='dark_factory'), [0.3, 0.4],
+                limit=6, score_threshold=0.88, category=None,
+            ),
+        ], (
+            "each query is the record's OWN stored vector (no embedding API call "
+            'at detector runtime), asks for top_k+1 to absorb the self-hit, and '
+            'pushes down the floor and the record category'
         )
-        assert first['limit'] == 6, 'limit is top_k+1 to absorb the self-hit'
-        assert first['score_threshold'] == 0.88
-        assert first['with_payload'] is False
 
     async def test_self_hit_is_dropped(self):
         from unittest.mock import AsyncMock
 
-        query_points = AsyncMock(return_value=self._points([('a', 1.0), ('b', 0.93)]))
-        service, _client = self._memory_service(query_points)
+        nearest_points = AsyncMock(return_value=[('a', 1.0), ('b', 0.93)])
         records = [{'id': 'a', 'vector': [0.1]}]
 
         neighbors, _disclosure = await fetch_ann_neighbors(
-            service, 'dark_factory', records, top_k=5, score_threshold=0.88,
+            _ann_mem0(nearest_points), 'dark_factory', records,
+            top_k=5, score_threshold=0.88,
         )
 
         assert neighbors['a'] == [{'id': 'b', 'score': 0.93}]
@@ -2853,31 +2847,31 @@ class TestFetchAnnNeighbors:
     async def test_vectorless_record_is_not_queried(self):
         from unittest.mock import AsyncMock
 
-        query_points = AsyncMock(return_value=self._points([]))
-        service, _client = self._memory_service(query_points)
+        nearest_points = AsyncMock(return_value=[])
         records = [{'id': 'a', 'vector': None}, {'id': 'b', 'vector': [0.1]}]
 
         await fetch_ann_neighbors(
-            service, 'dark_factory', records, top_k=5, score_threshold=0.88,
+            _ann_mem0(nearest_points), 'dark_factory', records,
+            top_k=5, score_threshold=0.88,
         )
 
-        assert query_points.await_count == 1, 'a record with no vector cannot be a query point'
+        assert nearest_points.await_count == 1, 'a record with no vector cannot be a query point'
 
     async def test_per_record_failure_is_counted_and_does_not_abort(self):
         """One bad record must not lose the whole sweep."""
         from unittest.mock import AsyncMock
 
-        async def _side_effect(**kwargs):
-            if kwargs['query'] == [0.1]:
+        async def _side_effect(scope, vector, **_kwargs):
+            if vector == [0.1]:
                 raise RuntimeError('Qdrant blew up')
-            return self._points([('c', 0.95)])
+            return [('c', 0.95)]
 
-        query_points = AsyncMock(side_effect=_side_effect)
-        service, _client = self._memory_service(query_points)
+        nearest_points = AsyncMock(side_effect=_side_effect)
         records = [{'id': 'a', 'vector': [0.1]}, {'id': 'b', 'vector': [0.2]}]
 
         neighbors, disclosure = await fetch_ann_neighbors(
-            service, 'dark_factory', records, top_k=5, score_threshold=0.88,
+            _ann_mem0(nearest_points), 'dark_factory', records,
+            top_k=5, score_threshold=0.88,
         )
 
         assert disclosure['ann_query_errors'] == 1
@@ -2887,14 +2881,13 @@ class TestFetchAnnNeighbors:
     async def test_empty_records_makes_no_queries(self):
         from unittest.mock import AsyncMock
 
-        query_points = AsyncMock(return_value=self._points([]))
-        service, _client = self._memory_service(query_points)
+        nearest_points = AsyncMock(return_value=[])
 
         neighbors, disclosure = await fetch_ann_neighbors(
-            service, 'dark_factory', [], top_k=5, score_threshold=0.88,
+            _ann_mem0(nearest_points), 'dark_factory', [], top_k=5, score_threshold=0.88,
         )
 
-        assert query_points.await_count == 0
+        assert nearest_points.await_count == 0
         assert neighbors == {}
         assert disclosure['ann_query_errors'] == 0
 
@@ -2910,71 +2903,28 @@ class TestFetchAnnNeighborsCategoryFilter:
     impossible instead of merely dropped downstream.
     """
 
-    def _service(self, query_points):
-        from unittest.mock import AsyncMock, MagicMock
-
-        client = MagicMock()
-        client.query_points = query_points
-        service = MagicMock()
-        service.config.mem0.collection_prefix = 'mem0'
-        service.mem0._get_async_qdrant = AsyncMock(return_value=client)
-        return service
-
-    def _empty(self):
-        return types.SimpleNamespace(points=[])
-
-    async def test_the_records_category_becomes_a_payload_equality_filter(self):
+    async def _categories_queried(self, records) -> list:
         from unittest.mock import AsyncMock
 
-        from qdrant_client.http import models as qmodels
-
-        query_points = AsyncMock(return_value=self._empty())
-        records = [{'id': 'a', 'vector': [0.1], 'category': _PK}]
-
+        nearest_points = AsyncMock(return_value=[])
         await fetch_ann_neighbors(
-            self._service(query_points), 'dark_factory', records,
+            _ann_mem0(nearest_points), 'dark_factory', records,
             top_k=5, score_threshold=0.88,
         )
-
-        assert query_points.await_args_list[0].kwargs['query_filter'] == qmodels.Filter(
-            must=[qmodels.FieldCondition(
-                key='category', match=qmodels.MatchValue(value=_PK),
-            )],
-        ), 'same Filter/FieldCondition/MatchValue shape scroll_by_metadata builds'
+        return [call.kwargs['category'] for call in nearest_points.await_args_list]
 
     async def test_each_record_is_filtered_to_its_own_category(self):
-        from unittest.mock import AsyncMock
-
-        query_points = AsyncMock(return_value=self._empty())
-        records = [
+        assert await self._categories_queried([
             {'id': 'a', 'vector': [0.1], 'category': _PK},
             {'id': 'b', 'vector': [0.2], 'category': _OS},
-        ]
-
-        await fetch_ann_neighbors(
-            self._service(query_points), 'dark_factory', records,
-            top_k=5, score_threshold=0.88,
-        )
-
-        values = [
-            call.kwargs['query_filter'].must[0].match.value
-            for call in query_points.await_args_list
-        ]
-        assert values == [_PK, _OS]
+        ]) == [_PK, _OS]
 
     async def test_a_categoryless_record_is_queried_unfiltered(self):
         """It cannot be clustered at all, so the query shape is unchanged."""
-        from unittest.mock import AsyncMock
-
-        query_points = AsyncMock(return_value=self._empty())
-        records = [{'id': 'a', 'vector': [0.1]}]
-
-        await fetch_ann_neighbors(
-            self._service(query_points), 'dark_factory', records,
-            top_k=5, score_threshold=0.88,
-        )
-
-        assert query_points.await_args_list[0].kwargs['query_filter'] is None
+        assert await self._categories_queried([
+            {'id': 'a', 'vector': [0.1]},
+            {'id': 'b', 'vector': [0.2], 'category': ''},
+        ]) == [None, None]
 
 
 @pytest.mark.asyncio
@@ -2987,16 +2937,6 @@ class TestFetchAnnNeighborsSkipsUncalibratedCategories:
     and the skip is COUNTED rather than silently absorbed.
     """
 
-    def _service(self, query_points):
-        from unittest.mock import AsyncMock, MagicMock
-
-        client = MagicMock()
-        client.query_points = query_points
-        service = MagicMock()
-        service.config.mem0.collection_prefix = 'mem0'
-        service.mem0._get_async_qdrant = AsyncMock(return_value=client)
-        return service
-
     def _records(self):
         return [
             {'id': 'a', 'vector': [0.1], 'category': _PK},
@@ -3004,23 +2944,24 @@ class TestFetchAnnNeighborsSkipsUncalibratedCategories:
             {'id': 'c', 'vector': [0.3]},
         ]
 
-    async def _fetch(self, query_points, **kwargs):
+    async def _fetch(self, nearest_points, **kwargs):
         return await fetch_ann_neighbors(
-            self._service(query_points), 'dark_factory', self._records(),
+            _ann_mem0(nearest_points), 'dark_factory', self._records(),
             top_k=5, score_threshold=0.88, **kwargs,
         )
 
     async def test_only_calibrated_categories_are_queried(self):
         from unittest.mock import AsyncMock
 
-        query_points = AsyncMock(return_value=types.SimpleNamespace(points=[]))
+        nearest_points = AsyncMock(return_value=[])
 
         _neighbors, disclosure = await self._fetch(
-            query_points, cutoff_by_category={_PK: 0.9},
+            nearest_points, cutoff_by_category={_PK: 0.9},
         )
 
-        assert query_points.await_count == 1, 'two doomed queries must not be issued'
-        assert query_points.await_args_list[0].kwargs['query'] == [0.1]
+        assert _queried_vectors(nearest_points) == [[0.1]], (
+            'two doomed queries must not be issued'
+        )
         assert disclosure['ann_query_skipped_uncalibrated'] == 2, (
             'the categoryless record is uncalibrated by the same rule'
         )
@@ -3028,11 +2969,11 @@ class TestFetchAnnNeighborsSkipsUncalibratedCategories:
     async def test_the_skip_is_disclosed_and_the_counter_is_always_present(self):
         from unittest.mock import AsyncMock
 
-        query_points = AsyncMock(return_value=types.SimpleNamespace(points=[]))
+        nearest_points = AsyncMock(return_value=[])
 
         for mapping in (None, {_PK: 0.9, _OS: 0.9}, {_PK: 0.9}):
             _neighbors, disclosure = await self._fetch(
-                query_points, cutoff_by_category=mapping,
+                nearest_points, cutoff_by_category=mapping,
             )
             assert set(disclosure) == set(_ANN_QUERY_DISCLOSURE_KEYS), (
                 'an absent counter is indistinguishable from "not measured"'
@@ -3042,23 +2983,23 @@ class TestFetchAnnNeighborsSkipsUncalibratedCategories:
     async def test_no_mapping_keeps_the_pre_3357_behaviour(self):
         from unittest.mock import AsyncMock
 
-        query_points = AsyncMock(return_value=types.SimpleNamespace(points=[]))
+        nearest_points = AsyncMock(return_value=[])
 
-        _neighbors, disclosure = await self._fetch(query_points)
+        _neighbors, disclosure = await self._fetch(nearest_points)
 
-        assert query_points.await_count == 3, 'every record with a vector is queried'
+        assert nearest_points.await_count == 3, 'every record with a vector is queried'
         assert disclosure['ann_query_skipped_uncalibrated'] == 0
 
     async def test_a_fully_calibrated_sweep_skips_nothing(self):
         from unittest.mock import AsyncMock
 
-        query_points = AsyncMock(return_value=types.SimpleNamespace(points=[]))
+        nearest_points = AsyncMock(return_value=[])
 
         _neighbors, disclosure = await self._fetch(
-            query_points, cutoff_by_category={_PK: 0.9, _OS: 0.9},
+            nearest_points, cutoff_by_category={_PK: 0.9, _OS: 0.9},
         )
 
-        assert query_points.await_count == 2, 'only the categoryless record is doomed'
+        assert nearest_points.await_count == 2, 'only the categoryless record is doomed'
         assert disclosure['ann_query_skipped_uncalibrated'] == 1
 
     async def test_a_skipped_record_forms_no_pair_either_way(self):
@@ -3075,12 +3016,10 @@ class TestFetchAnnNeighborsSkipsUncalibratedCategories:
             {'id': 'b', 'vector': [0.2], 'category': _OS},
         ]
         cutoffs = {_PK: 0.9}
-        unqueried = AsyncMock(return_value=types.SimpleNamespace(points=[]))
-        service = self._service(unqueried)
 
         skipped_neighbors, skip_disclosure = await fetch_ann_neighbors(
-            service, 'dark_factory', memories, top_k=5, score_threshold=0.9,
-            cutoff_by_category=cutoffs,
+            _ann_mem0(AsyncMock(return_value=[])), 'dark_factory', memories,
+            top_k=5, score_threshold=0.9, cutoff_by_category=cutoffs,
         )
         # What the OLD path would have handed the pair filter: b queried, and
         # its (ineligible) hit returned.
@@ -3099,16 +3038,6 @@ class TestFetchAnnNeighborsSkipsUncalibratedCategories:
 class TestFetchAnnNeighborsConcurrency:
     """Queries fan out under a bound — never one blocking round-trip at a time."""
 
-    def _service(self, query_points):
-        from unittest.mock import AsyncMock, MagicMock
-
-        client = MagicMock()
-        client.query_points = query_points
-        service = MagicMock()
-        service.config.mem0.collection_prefix = 'mem0'
-        service.mem0._get_async_qdrant = AsyncMock(return_value=client)
-        return service
-
     async def test_in_flight_queries_are_concurrent_and_capped(self):
         import asyncio
         from unittest.mock import AsyncMock
@@ -3116,23 +3045,23 @@ class TestFetchAnnNeighborsConcurrency:
         in_flight = 0
         peak = 0
 
-        async def _side_effect(**_kwargs):
+        async def _side_effect(*_args, **_kwargs):
             nonlocal in_flight, peak
             in_flight += 1
             peak = max(peak, in_flight)
             await asyncio.sleep(0)  # yield, so overlap is observable
             in_flight -= 1
-            return types.SimpleNamespace(points=[])
+            return []
 
-        query_points = AsyncMock(side_effect=_side_effect)
+        nearest_points = AsyncMock(side_effect=_side_effect)
         records = [{'id': f'r{i}', 'vector': [float(i)]} for i in range(10)]
 
         await fetch_ann_neighbors(
-            self._service(query_points), 'dark_factory', records,
+            _ann_mem0(nearest_points), 'dark_factory', records,
             top_k=5, score_threshold=0.88, concurrency=3,
         )
 
-        assert query_points.await_count == 10, 'every record is still queried'
+        assert nearest_points.await_count == 10, 'every record is still queried'
         assert peak > 1, 'sequential issue would serialise 15k round-trips'
         assert peak <= 3, 'the bound protects the Qdrant the live path shares'
 
@@ -3141,17 +3070,17 @@ class TestFetchAnnNeighborsConcurrency:
         import asyncio
         from unittest.mock import AsyncMock
 
-        async def _side_effect(**kwargs):
+        async def _side_effect(scope, vector, **_kwargs):
             # Later records finish FIRST, so insertion order cannot be
             # completion order.
-            await asyncio.sleep(0.01 * (3 - kwargs['query'][0]))
-            return types.SimpleNamespace(points=[])
+            await asyncio.sleep(0.01 * (3 - vector[0]))
+            return []
 
-        query_points = AsyncMock(side_effect=_side_effect)
+        nearest_points = AsyncMock(side_effect=_side_effect)
         records = [{'id': f'r{i}', 'vector': [float(i)]} for i in range(3)]
 
         neighbors, _disclosure = await fetch_ann_neighbors(
-            self._service(query_points), 'dark_factory', records,
+            _ann_mem0(nearest_points), 'dark_factory', records,
             top_k=5, score_threshold=0.88,
         )
 
@@ -3161,18 +3090,16 @@ class TestFetchAnnNeighborsConcurrency:
         """Per-record error accounting survives the fan-out."""
         from unittest.mock import AsyncMock
 
-        async def _side_effect(**kwargs):
-            if kwargs['query'] == [1.0]:
+        async def _side_effect(scope, vector, **_kwargs):
+            if vector == [1.0]:
                 raise RuntimeError('Qdrant blew up')
-            return types.SimpleNamespace(
-                points=[types.SimpleNamespace(id='z', score=0.95)],
-            )
+            return [('z', 0.95)]
 
-        query_points = AsyncMock(side_effect=_side_effect)
+        nearest_points = AsyncMock(side_effect=_side_effect)
         records = [{'id': f'r{i}', 'vector': [float(i)]} for i in range(3)]
 
         neighbors, disclosure = await fetch_ann_neighbors(
-            self._service(query_points), 'dark_factory', records,
+            _ann_mem0(nearest_points), 'dark_factory', records,
             top_k=5, score_threshold=0.88, concurrency=3,
         )
 
@@ -3931,17 +3858,16 @@ class TestRepeatedCategoryDoesNotDoubleIngest:
     async def test_fetch_memories_skips_an_already_scanned_category(self):
         from unittest.mock import MagicMock
 
-        memory = MagicMock()
-        memory.mem0 = MagicMock()
-        memory.mem0.scroll_by_metadata = _scroll_mock({
+        mem0 = MagicMock(spec=Mem0Backend)
+        mem0.scroll_by_metadata = _scroll_mock({
             _PK: [_raw('m1', _VENV_GOTCHA_A, '2026-01-01T00:00:00+00:00')],
         })
 
         records, scan_stats = await fetch_memories(
-            memory, 'p', categories=(_PK, _PK, _PK),
+            mem0, 'p', categories=(_PK, _PK, _PK),
         )
 
-        assert memory.mem0.scroll_by_metadata.await_count == 1, (
+        assert mem0.scroll_by_metadata.await_count == 1, (
             'a category already in scan_stats must not be re-scrolled'
         )
         assert [r['id'] for r in records] == ['m1'], (
@@ -3957,7 +3883,7 @@ class TestRepeatedCategoryDoesNotDoubleIngest:
         ])
         await _run(args)
 
-        calls = _FakeMemoryService.instances[-1].mem0.scroll_calls
+        calls = _FakeStores.opened[-1].mem0.scroll_calls
         assert [c['filters']['category'] for c in calls] == [_PK, _PN], (
             'the repeat is dropped and the caller-supplied order is preserved'
         )
@@ -3973,7 +3899,7 @@ class TestRepeatedCategoryDoesNotDoubleIngest:
             '--categories', _PK, _PK,
         ])
         rc = await _run(args)
-        service = _FakeMemoryService.instances[-1]
+        service = _FakeStores.opened[-1]
 
         assert service.deleted == [], (
             'a lone record duplicated only by a repeated flag is not a duplicate'
@@ -4006,78 +3932,101 @@ def _fake_config(recon_dir: Path, t_high: float | None = 0.9,
     return config
 
 
-class _FakeQdrant:
-    def __init__(self, hits_by_vector: dict[tuple, list[tuple]] | None = None):
-        self.calls = []
-        self._hits = hits_by_vector or {}
-
-    async def query_points(self, **kwargs):
-        self.calls.append(kwargs)
-        hits = self._hits.get(tuple(kwargs.get('query') or ()), [])
-        return types.SimpleNamespace(
-            points=[types.SimpleNamespace(id=i, score=s) for i, s in hits],
-        )
-
-
 class _FakeMem0:
-    def __init__(self, raw_by_category: dict[str, list[dict]], qdrant: _FakeQdrant):
+    """The Mem0 backend ``_run`` reads: the metadata scroll and the public ANN read."""
+
+    def __init__(self, raw_by_category: dict[str, list[dict]],
+                 hits_by_vector: dict[tuple, list[tuple]]):
         self._raw = raw_by_category
-        self._qdrant = qdrant
+        self._hits = hits_by_vector
         self.scroll_calls = []
+        self.nearest_calls = []
 
     async def scroll_by_metadata(self, scope, filters, limit=1000, *, with_vectors=False):
         self.scroll_calls.append({'filters': filters, 'limit': limit,
                                   'with_vectors': with_vectors})
         return list(self._raw.get(filters.get('category'), []))
 
-    async def _get_async_qdrant(self):
-        return self._qdrant
+    async def nearest_points(self, scope, vector, *, limit, score_threshold=None, category=None):
+        self.nearest_calls.append({
+            'scope': scope, 'vector': list(vector), 'limit': limit,
+            'score_threshold': score_threshold, 'category': category,
+        })
+        return list(self._hits.get(tuple(vector), []))
 
 
-class _FakeMemoryService:
-    """Stand-in for MemoryService with the surface _run actually touches."""
+class _OpenedStores:
+    """One opening of the stand-in ``maintenance_stores``: what ``_run`` held.
 
-    instances: list = []
+    The service is ``MagicMock(spec=MemoryService)``, which has no backend
+    attribute, so a reach through it fails; the backend reads land on
+    ``mem0``. ``deleted`` reads the ids ``_run`` passed to the service's
+    ``delete_memory``, and ``closed`` is set when ``_run`` leaves the context.
+    """
+
+    def __init__(self, config, raw_by_category, ann_hits, open_as):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from fused_memory.services.memory_service import MemoryService
+
+        self.service = MagicMock(spec=MemoryService)
+        self.service.config = config
+        self.service.delete_memory = AsyncMock(return_value=None)
+        self.mem0 = _FakeMem0(raw_by_category, ann_hits)
+        self.stores = stores_over_doubles(
+            config=config, service=self.service, graphiti=MagicMock(spec=[]), mem0=self.mem0,
+        ).stores
+        self.open_as = open_as
+        self.closed = False
+
+    @property
+    def deleted(self) -> list:
+        return [call.args[0] for call in self.service.delete_memory.await_args_list]
+
+
+class _FakeStores:
+    """The stand-in ``maintenance_stores`` and every opening it made."""
+
+    opened: list[_OpenedStores] = []
     raw_by_category: dict[str, list[dict]] = {}
     ann_hits: dict[tuple, list[tuple]] = {}
+    open_error: BaseException | None = None
 
-    def __init__(self, config, *, write_journal, **_collaborators):
-        self.config = config
-        self.write_journal = write_journal
-        self.mem0 = _FakeMem0(
-            type(self).raw_by_category, _FakeQdrant(type(self).ann_hits),
+    @staticmethod
+    @contextlib.asynccontextmanager
+    async def maintenance_stores(config_path=None, *, config=None, open_as=None,
+                                 recon_ledger=None):
+        if _FakeStores.open_error is not None:
+            raise _FakeStores.open_error
+        opening = _OpenedStores(
+            config, _FakeStores.raw_by_category, _FakeStores.ann_hits, open_as,
         )
-        self.deleted: list = []
-        self.closed = False
-        type(self).instances.append(self)
-
-    async def initialize(self):
-        return None
-
-    async def close(self):
-        self.closed = True
-        await self.write_journal.close()
-
-    async def delete_memory(self, memory_id, store=None, project_id=None):
-        self.deleted.append(memory_id)
+        _FakeStores.opened.append(opening)
+        try:
+            yield opening.stores
+        finally:
+            opening.closed = True
 
 
 def _install_run_doubles(monkeypatch, tmp_path, raw_by_category, *, t_high: float | None = 0.9,
                          t_high_by_category: dict[str, float] | None = None,
                          ann_hits: dict[tuple, list[tuple]] | None = None,
-                         project_calibrations: dict[str, dict[str, float]] | None = None):
+                         project_calibrations: dict[str, dict[str, float]] | None = None,
+                         open_error: BaseException | None = None):
     import fused_memory.config.schema as schema_mod
-    import fused_memory.services.memory_service as service_mod
 
-    _FakeMemoryService.instances = []
-    _FakeMemoryService.raw_by_category = raw_by_category
-    _FakeMemoryService.ann_hits = ann_hits or {}
+    _FakeStores.opened = []
+    _FakeStores.raw_by_category = raw_by_category
+    _FakeStores.ann_hits = ann_hits or {}
+    _FakeStores.open_error = open_error
     monkeypatch.setattr(
         schema_mod, 'FusedMemoryConfig',
         lambda: _fake_config(tmp_path.with_name(f'{tmp_path.name}-recon'), t_high, t_high_by_category, project_calibrations),
     )
-    monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
-    return _FakeMemoryService
+    monkeypatch.setattr(
+        'fused_memory.maintenance._utils.maintenance_stores', _FakeStores.maintenance_stores,
+    )
+    return _FakeStores
 
 
 def _raw(id: str, content: str, created_at: str = '2026-01-01T00:00:00+00:00',
@@ -4100,7 +4049,7 @@ class TestRunApplyGuards:
         args = _build_parser().parse_args(
             [*argv, '--metrics-root', str(tmp_path)],
         )
-        return await _run(args), _FakeMemoryService.instances[-1]
+        return await _run(args), _FakeStores.opened[-1]
 
     async def test_dry_run_is_the_default_and_deletes_nothing(self, monkeypatch, tmp_path):
         raw = {_PK: [_raw('m1', _VENV_GOTCHA_A), _raw('m2', _VENV_GOTCHA_B)]}
@@ -4162,14 +4111,6 @@ class TestRunApplyGuards:
         assert service.deleted == []
 
 
-class _UnopenableFakeMemoryService(_FakeMemoryService):
-    """A store whose open fails the way ``MemoryService.initialize`` measurably
-    does when it cannot create ``config.queue.data_dir``."""
-
-    async def initialize(self):
-        raise PermissionError(errno.EACCES, 'Permission denied', '/unwritable/queue-data')
-
-
 def _abort_messages(caplog) -> list[str]:
     return [
         r.getMessage() for r in caplog.records
@@ -4200,10 +4141,13 @@ class TestStdoutAndStoreFailuresStopBeforeAnySideEffect:
         ])
 
     async def test_a_store_that_cannot_be_opened(self, monkeypatch, tmp_path, caplog):
-        import fused_memory.services.memory_service as service_mod
-
-        _install_run_doubles(monkeypatch, tmp_path, self._CLUSTER)
-        monkeypatch.setattr(service_mod, 'MemoryService', _UnopenableFakeMemoryService)
+        """The open fails the way ``MemoryService.initialize`` measurably does
+        when it cannot create ``config.queue.data_dir``. Closing the half-opened
+        service is ``maintenance_stores``' own contract (test_maintenance_utils)."""
+        _install_run_doubles(
+            monkeypatch, tmp_path, self._CLUSTER,
+            open_error=PermissionError(errno.EACCES, 'Permission denied', '/unwritable/queue-data'),
+        )
 
         with caplog.at_level(logging.ERROR, logger='audit_duplicate_memories'):
             rc = await _run(self._apply_args(tmp_path))
@@ -4213,7 +4157,6 @@ class TestStdoutAndStoreFailuresStopBeforeAnySideEffect:
         assert len(aborts) == 1
         assert 'store' in aborts[0]
         assert 'stdout' not in aborts[0]
-        assert _FakeMemoryService.instances[-1].closed
         assert not list(tmp_path.rglob('metrics-*.json'))
 
     async def test_an_unwritable_metrics_root_deletes_nothing(
@@ -4231,7 +4174,7 @@ class TestStdoutAndStoreFailuresStopBeforeAnySideEffect:
         aborts = _abort_messages(caplog)
         assert len(aborts) == 1
         assert str(metrics_root) in aborts[0]
-        assert _FakeMemoryService.instances[-1].deleted == []
+        assert _FakeStores.opened[-1].deleted == []
 
     @pytest.mark.parametrize('exc', [
         BrokenPipeError(errno.EPIPE, 'Broken pipe'),
@@ -4247,7 +4190,7 @@ class TestStdoutAndStoreFailuresStopBeforeAnySideEffect:
             scoped.setattr(sys, 'stdout', StdoutWithAFailingFlush(exc))
             await _run(self._apply_args(metrics_root))
 
-        assert _FakeMemoryService.instances[-1].deleted == []
+        assert _FakeStores.opened[-1].deleted == []
         assert not list(metrics_root.rglob('metrics-*.json'))
 
 
@@ -4276,7 +4219,7 @@ class TestRunApplyAnnOnlyClusters:
             '--project-id', project_id, '--metrics-root', str(tmp_path), '--apply',
             '--threshold', '0.99', *argv,
         ])
-        return await _run(args), _FakeMemoryService.instances[-1]
+        return await _run(args), _FakeStores.opened[-1]
 
     async def _clique_raw(self, category):
         return {category: [
@@ -4590,7 +4533,7 @@ class TestRunWiring:
     ):
         _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]})
         await _run(await self._parse(tmp_path))
-        calls = _FakeMemoryService.instances[-1].mem0.scroll_calls
+        calls = _FakeStores.opened[-1].mem0.scroll_calls
 
         assert [c['filters']['category'] for c in calls] == list(_ALL_CATEGORIES)
         assert all(c['with_vectors'] is True for c in calls), (
@@ -4616,10 +4559,10 @@ class TestRunWiring:
     async def test_ann_threshold_override_reaches_the_query(self, monkeypatch, tmp_path):
         _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]}, t_high=0.9)
         await _run(await self._parse(tmp_path, '--ann-threshold', '0.77'))
-        qdrant = _FakeMemoryService.instances[-1].mem0._qdrant
+        mem0 = _FakeStores.opened[-1].mem0
 
-        assert qdrant.calls, 'a record with a vector must be queried'
-        assert qdrant.calls[0]['score_threshold'] == 0.77
+        assert mem0.nearest_calls, 'a record with a vector must be queried'
+        assert mem0.nearest_calls[0]['score_threshold'] == 0.77
 
     async def test_uncalibrated_config_disables_ann_but_still_sweeps(
         self, monkeypatch, tmp_path, capsys,
@@ -4634,7 +4577,7 @@ class TestRunWiring:
         plan = json.loads(capsys.readouterr().out)
 
         assert rc == 0
-        assert _FakeMemoryService.instances[-1].mem0._qdrant.calls == [], (
+        assert _FakeStores.opened[-1].mem0.nearest_calls == [], (
             'no cutoff means no ANN query — never a guessed one'
         )
         assert plan['ann_threshold'] is None
@@ -4662,10 +4605,10 @@ class TestRunWiring:
             t_high=0.9, t_high_by_category={_PK: 0.95, _OS: 0.8},
         )
         await _run(await self._parse(tmp_path))
-        qdrant = _FakeMemoryService.instances[-1].mem0._qdrant
+        mem0 = _FakeStores.opened[-1].mem0
 
-        assert qdrant.calls, 'a record with a vector must be queried'
-        assert all(c['score_threshold'] == 0.8 for c in qdrant.calls), (
+        assert mem0.nearest_calls, 'a record with a vector must be queried'
+        assert all(c['score_threshold'] == 0.8 for c in mem0.nearest_calls), (
             'the push-down is the MIN of {0.95, 0.8, 0.9 pooled fallback}'
         )
 
@@ -4709,10 +4652,10 @@ class TestRunWiring:
         )
         await _run(await self._parse(tmp_path))
         plan = json.loads(capsys.readouterr().out)
-        service = _FakeMemoryService.instances[-1]
+        mem0 = _FakeStores.opened[-1].mem0
 
-        assert service.mem0._qdrant.calls, 'the calibrated category must be queried'
-        assert all(c['with_vectors'] is True for c in service.mem0.scroll_calls), (
+        assert mem0.nearest_calls, 'the calibrated category must be queried'
+        assert all(c['with_vectors'] is True for c in mem0.scroll_calls), (
             'at least one resolved category means the vectors are needed'
         )
         assert plan['ann_threshold'] == 0.9
@@ -4824,7 +4767,7 @@ class TestRunWiring:
     async def test_memory_service_is_always_closed(self, monkeypatch, tmp_path):
         _install_run_doubles(monkeypatch, tmp_path, {_PK: [_raw('m1', 'x')]})
         await _run(await self._parse(tmp_path))
-        assert _FakeMemoryService.instances[-1].closed is True
+        assert _FakeStores.opened[-1].closed is True
 
     async def test_the_printed_plan_carries_each_categorys_scan_coverage(
         self, monkeypatch, tmp_path, capsys,
@@ -5243,7 +5186,7 @@ class TestLivenessSnapshotSubjectTaskIds:
         ) == {'94'}
 
     def test_int_task_id_is_coerced_to_str(self):
-        """The project-wide convention `_normalize_task_id_metadata` enforces."""
+        """The project-wide convention `memory_metadata_policy.py::normalize_task_id_metadata` enforces."""
         assert liveness_snapshot_subject_task_ids(
             _memory('m', 'no task refs here', metadata={'task_id': 94}),
         ) == {'94'}
@@ -5873,8 +5816,7 @@ class TestFindLivenessSnapshotRecurrences:
         content into clauses with `recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`, reads the
         task refs and the `<field>=<value>` assignments of each clause
         separately, and keys every subject on the union of the clauses that
-        NAME it -- the same idiom `recon_prose_grammar.find_conflicting_task_status_ids`
-        uses. A multi-task re-verification reporting DIVERGENT values per task
+        NAME it. A multi-task re-verification reporting DIVERGENT values per task
         therefore joins each subject's own group instead of matching neither.
 
         This was genuinely inert when the detector was written: the clause
@@ -6927,8 +6869,8 @@ class TestApplyStoreMutationPreflight:
         ):
             await _run(args)
 
-        assert _FakeMemoryService.instances == [], (
-            'no MemoryService may be constructed once the preflight has refused'
+        assert _FakeStores.opened == [], (
+            'no store may be opened once the preflight has refused'
         )
 
     async def test_the_guard_sits_before_the_scan_and_the_ann_fan_out(
@@ -6973,7 +6915,7 @@ class TestApplyStoreMutationPreflight:
         rc = await _run(args)
 
         assert rc == 0
-        assert _FakeMemoryService.instances[-1].deleted == []
+        assert _FakeStores.opened[-1].deleted == []
 
     async def test_apply_is_unchanged_when_the_preflight_passes(
         self, monkeypatch, tmp_path,
@@ -6988,7 +6930,7 @@ class TestApplyStoreMutationPreflight:
         rc = await _run(args)
 
         assert rc == 0
-        assert _FakeMemoryService.instances[-1].deleted == ['m2'], 'the oldest survives'
+        assert _FakeStores.opened[-1].deleted == ['m2'], 'the oldest survives'
 
     async def test_the_probe_names_the_operation_being_gated(
         self, monkeypatch, tmp_path,
@@ -7041,7 +6983,7 @@ class TestApplyStoreMutationPreflight:
         with pytest.raises(StoreMutationUnavailable):
             await _run(args)
 
-        assert _FakeMemoryService.instances == []
+        assert _FakeStores.opened == []
 
 
 class TestApplyStoreMutationPreflightThroughMain:
@@ -7094,6 +7036,6 @@ class TestApplyStoreMutationPreflightThroughMain:
             'the fail-closed diagnosis before raising; got: '
             f'{[rec.getMessage() for rec in caplog.records]}'
         )
-        assert _FakeMemoryService.instances == [], (
+        assert _FakeStores.opened == [], (
             'the refusal must precede the client, even driven through main'
         )

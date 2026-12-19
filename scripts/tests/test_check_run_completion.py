@@ -22,11 +22,11 @@ from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
 from fused_memory.server.tools import RESULT_BYTE_BUDGET
 from real_task_store import FixtureStore
 from shared.mcp_session import McpCallError, McpFailureKind
+from shared.task_priorities import PRIORITY_TIERS
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer
 from shared.testing_sockets import refused_port
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 RUN = 'review-dark_factory-20261109-1'
 OTHER_RUN = 'hotspot-survey-dark_factory-20261101-1'
@@ -55,6 +55,10 @@ def _naive_float_pass(landed: int, pending: int, threshold: float) -> bool:
 
 def test_priority_weights_are_the_contract_numbers():
     assert crc.PRIORITY_WEIGHTS == {'critical': 4, 'high': 3, 'medium': 2, 'low': 1, 'polish': 1}
+
+
+def test_priority_weights_cover_the_shared_tiers_in_tier_order():
+    assert list(crc.PRIORITY_WEIGHTS) == list(PRIORITY_TIERS)
 
 
 def test_boundary_row_1_is_not_yet_at_half():

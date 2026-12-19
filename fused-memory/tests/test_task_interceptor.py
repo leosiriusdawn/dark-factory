@@ -30,7 +30,6 @@ from shared.async_sqlite_base import CheckpointResult
 from shared.git_async import GitResult, run_git
 from shared.task_metadata import DoneProvenance
 from shared.task_statuses import TaskStatus
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import _merge_metadata, _resolve_metadata_mode
 from fused_memory.backends.task_backend_errors import DependencyCycle, TaskmasterError
@@ -56,13 +55,13 @@ from fused_memory.middleware.task_interceptor import (
     TicketStoreNotConfiguredError,
 )
 from fused_memory.models.scope import resolve_project_id
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.consolidation_gate import (
     GATE_METADATA_KEY,
     build_consolidation_gate_task,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _DONE_PROVENANCE_LOGGER = 'fused_memory.middleware.done_provenance'
 
@@ -84,6 +83,12 @@ def taskmaster():
     tm.remove_tasks = AsyncMock(return_value={'success': True})
     tm.add_dependency = AsyncMock(return_value={'success': True})
     tm.remove_dependency = AsyncMock(return_value={'success': True})
+    # Every cancel enumerates the task's children through these three reads.
+    tm.find_tasks_by_metadata = AsyncMock(return_value={
+        'results': [], 'total': 0, 'tasks_with_key': 0, 'malformed_metadata_ids': [],
+    })
+    tm.get_dependency_edges = AsyncMock(return_value={})
+    tm.get_statuses_raw = AsyncMock(return_value={})
     return tm
 
 
@@ -267,7 +272,6 @@ async def test_set_task_status_done_triggers_async_reconciliation(
         project_id='project',
         project_root='/project',
         task_before={'id': '1', 'status': 'pending', 'title': 'Test Task'},
-        reopen_reason=None,
     )
 
 
@@ -506,7 +510,7 @@ async def test_add_task_with_queue_persists_to_real_sqlite(taskmaster, tmp_path)
     unit tests with AsyncMock(EventBuffer) would miss.
     """
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_queue import EventQueue
+    from fused_memory.recon_state.event_queue import EventQueue
 
     buf = EventBuffer(db_path=tmp_path / 'wpb_smoke.db', buffer_size_threshold=100)
     await buf.initialize()
@@ -563,7 +567,7 @@ async def test_add_task_hot_path_immunity_with_queue(taskmaster, tmp_path):
     import aiosqlite
 
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_queue import EventQueue
+    from fused_memory.recon_state.event_queue import EventQueue
 
     # Buffer whose push always raises — simulates the 2026-04-17 lock state.
     buf = AsyncMock()
@@ -2588,7 +2592,6 @@ async def test_reconciler_receives_both_ids(interceptor, reconciler):
         project_id='dark_factory',
         project_root='/home/leo/src/dark-factory',
         task_before={'id': '1', 'status': 'pending', 'title': 'Test Task'},
-        reopen_reason=None,
     )
 
 
@@ -3082,6 +3085,65 @@ async def test_done_gate_still_fires_without_provenance(
     assert result['success'] is False
     assert result['error'] == 'done_gate_missing_files'
     taskmaster.set_task_status.assert_not_called()
+
+
+def _deterministic_task_with_stray_files() -> dict:
+    return {
+        'id': '11685',
+        'status': 'in-progress',
+        'title': 'Operator gate',
+        'metadata': {'task_kind': 'deterministic', 'files': ['ops/stray_audit.md']},
+    }
+
+
+@pytest.mark.asyncio
+async def test_done_gate_skipped_for_a_resolved_deterministic_gate(
+    taskmaster, reconciler, event_buffer, tmp_path
+):
+    """A pure gate's close vouches for a resolved gate escalation, not for
+    landed files, so files its operator work deleted do not refuse it."""
+    taskmaster.get_task = AsyncMock(return_value=_deterministic_task_with_stray_files())
+    interceptor = TaskInterceptor(
+        taskmaster, reconciler, event_buffer, config=FusedMemoryConfig(),
+    )
+
+    result = await interceptor.set_task_status(
+        '11685',
+        'done',
+        str(tmp_path),
+        done_provenance={
+            'kind': 'deterministic-gate',
+            'note': 'pure gate resolved',
+            'escalation_id': 'esc-11685-1',
+        },
+        agent_id='orchestrator',
+    )
+
+    assert result.get('error') != 'done_gate_missing_files', result
+    taskmaster.set_status_and_stamp_audit.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_done_gate_still_fires_for_a_commitless_non_gate_kind(
+    taskmaster, reconciler, event_buffer, tmp_path
+):
+    """The exemption belongs to the gate kind, not to commitless kinds."""
+    taskmaster.get_task = AsyncMock(return_value=_deterministic_task_with_stray_files())
+    interceptor = TaskInterceptor(
+        taskmaster, reconciler, event_buffer, config=FusedMemoryConfig(),
+    )
+
+    result = await interceptor.set_task_status(
+        '11685',
+        'done',
+        str(tmp_path),
+        done_provenance={'kind': 'deterministic-milestone'},
+        agent_id='orchestrator',
+    )
+
+    assert result['error'] == 'done_gate_missing_files', result
+    assert result['missing_files'] == ['ops/stray_audit.md']
+    taskmaster.set_status_and_stamp_audit.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -6188,9 +6250,10 @@ async def test_update_task_replace_retires_a_key_on_a_done_task(event_buffer, tm
     refused with the canonical rejection dict rather than raising.
 
     Drives a live backend because a bare AsyncMock cannot enforce the floor.
-    The wait-anchor keys are machine-authored and stripped from any
-    caller-supplied payload (sqlite_task_backend.py::strip_machine_authored_metadata),
-    so under replace they do not survive the round trip either.
+    The wait-anchor keys are machine-authored: a caller's copy is stripped and
+    the stored one carried
+    (sqlite_task_backend.py::carry_machine_authored_metadata), so the
+    passthrough blob round-trips whole.
     """
     from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
     from fused_memory.backends.task_backend_errors import done_provenance_via_update_task_error
@@ -6236,11 +6299,7 @@ async def test_update_task_replace_retires_a_key_on_a_done_task(event_buffer, tm
 
         task = await backend.get_task('1', project_root=project_root)
         assert task['status'] == 'done'
-        wait_anchor_keys = {'pending_since', 'pending_since_backfilled'}
-        assert task['metadata'] == {
-            key: value for key, value in passthrough.items()
-            if key not in wait_anchor_keys
-        }
+        assert task['metadata'] == passthrough
         assert 'stale_key' not in task['metadata']
         assert task['metadata']['done_provenance'] == stamped['done_provenance']
     finally:
@@ -7033,23 +7092,24 @@ async def test_submit_task_persists_ticket_and_returns_id(
 
 
 # ---------------------------------------------------------------------------
-# step-57: start() flushes prior pending tickets
+# step-57: start() re-parks prior pending tickets for replay (task 3264)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_start_flushes_prior_pending_tickets(
+async def test_start_reparks_prior_pending_tickets_for_replay(
     taskmaster,
     reconciler,
     event_buffer,
     tmp_path,
 ):
-    """interceptor.start() flushes tickets left pending by a previous run.
+    """interceptor.start() re-parks tickets left pending by a previous run.
 
     Scenario: a previous server run submitted a ticket but crashed before
     resolving it.  On restart, a fresh TaskInterceptor with the same
-    tickets.db calls start(), which marks the orphaned pending ticket as
-    failed with reason='server_restart'.
+    tickets.db calls start(), which re-parks the orphaned pending ticket
+    ``awaiting_curation``, due now, with reason 'curation-replay: server_restart',
+    for the ticket janitor's drain to replay.
     """
     from fused_memory.middleware.ticket_store import TicketStore
 
@@ -7073,15 +7133,12 @@ async def test_start_flushes_prior_pending_tickets(
     try:
         await ti.start()
 
-        # The orphaned ticket must now be failed with reason='server_restart'.
         row_after = await fresh_store.get(orphan_id)
         assert row_after is not None, 'Ticket row should still exist after start()'
-        assert row_after['status'] == 'failed', (
-            f'Expected status=failed after start(), got {row_after["status"]!r}'
-        )
-        assert row_after.get('reason') == 'server_restart', (
-            f'Expected reason=server_restart, got {row_after.get("reason")!r}'
-        )
+        assert (
+            row_after['status'], row_after['reason'], row_after['next_attempt_at'],
+            row_after['resolved_at'], row_after['orphan_replays'],
+        ) == ('awaiting_curation', 'curation-replay: server_restart', None, None, 1), row_after
     finally:
         await ti.close()
 
@@ -7578,7 +7635,7 @@ def bulk_reset_guard():
     integration tests (done→pending and in-progress→pending) both trip the
     guard with a 4-task CSV, matching the original single-threshold=3 behaviour.
     """
-    from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
+    from fused_memory.recon_state.bulk_reset_guard import BulkResetGuard
 
     return BulkResetGuard(
         done_threshold=3,
@@ -12002,6 +12059,44 @@ async def test_index_committed_tasks_per_task_failure_does_not_abort_batch(
     assert attempted == ['1', '2']
 
 
+@pytest.mark.asyncio
+async def test_index_committed_tasks_has_every_record_task_in_flight_together(
+    make_curator_interceptor,
+):
+    """commit_planning blocks on this call, so a batch's corpus round-trips
+    must overlap rather than queue (task 4141).
+
+    Each record_task waits, for a bounded number of event-loop turns, until
+    every sibling has arrived; the bound lets a serial loop finish with a
+    peak of one instead of hanging.
+    """
+    curator_mock = curator_double()
+    curator_interceptor = make_curator_interceptor(curator_mock)
+    tasks = [{'id': i, 'title': f'Task {i}', 'metadata': {}} for i in range(1, 4)]
+
+    arrived = 0
+    in_flight = 0
+    peak = 0
+
+    async def rendezvous_record_task(task_id, candidate, project_id):
+        nonlocal arrived, in_flight, peak
+        arrived += 1
+        in_flight += 1
+        peak = max(peak, in_flight)
+        for _ in range(50):
+            if arrived == len(tasks):
+                break
+            await asyncio.sleep(0)
+        in_flight -= 1
+
+    curator_mock.record_task = AsyncMock(side_effect=rendezvous_record_task)
+
+    await curator_interceptor.index_committed_tasks(tasks, '/project')
+
+    assert peak == len(tasks)
+    assert curator_mock.record_task.await_count == len(tasks)
+
+
 # ─────────────────────────────────────────────────────────────────────
 # commit_planning -> search_tasks acceptance (task 2562 item 1, step-3)
 #
@@ -12771,6 +12866,7 @@ class TestDoneWriteJournalNamesTheCaller:
             assert row['agent_id'] == 'task-interceptor'
             assert 'done_provenance_kind' not in json.loads(row['params'])
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_an_update_task_row_is_byte_unchanged(
         self, taskmaster, reconciler, event_buffer, tmp_path,

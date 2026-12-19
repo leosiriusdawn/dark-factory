@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 from _dead_letter_helpers import hold_fifo
 
-from fused_memory.reconciliation.dead_letter_writer import DeadLetterWriter
+from fused_memory.recon_state.dead_letter_writer import DeadLetterWriter
 
-_WRITER_LOGGER = 'fused_memory.reconciliation.dead_letter_writer'
+_WRITER_LOGGER = 'fused_memory.recon_state.dead_letter_writer'
 
 
 def _read_records(path: Path) -> list[dict]:

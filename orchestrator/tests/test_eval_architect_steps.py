@@ -24,16 +24,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _campaign_gate_helpers import eval_base_config
 from _orch_helpers import build_usage_gate
-from shared.cli_invoke import (
-    AgentResult,
-    AllAccountsCappedException,
-    invoke_with_cap_retry,
-)
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig
 from shared.testing import make_gate_mock
 
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.evals import eval_gate, runner, snapshots
 from orchestrator.evals.architect_eval import (
     ArchitectAttempt,
@@ -62,8 +59,11 @@ from orchestrator.evals.measurement import (
     UnmeasuredCause,
 )
 from orchestrator.evals.metrics import DECLINE_KINDS, DECLINE_READERS, EndpointKind, RoleUnderTest
+from orchestrator.evals.outcome import EvalOutcome
 from orchestrator.evals.replay_frame import REPLAY_FRAME_ID
 from orchestrator.evals.results import CellName, ResultStore
+
+pytestmark = pytest.mark.medium
 
 _STEPS_LOGGER = 'orchestrator.evals.architect_eval'
 
@@ -318,6 +318,12 @@ class TestAssembleMetrics:
         assert metrics.role_under_test == 'architect'
         assert metrics.replay_frame == REPLAY_FRAME_ID
         assert metrics.tests_pass is None
+
+    @pytest.mark.parametrize('backend', ['landlock', 'none', 'refused', None])
+    def test_the_cell_records_what_its_architect_ran_under(self, backend):
+        metrics = assemble_metrics(_attempt(sandbox_backend=backend), PlanScoring.FLOORED, None)
+
+        assert metrics.sandbox_backend == backend
 
     def test_plan_steps_tolerates_a_null_steps_list(self):
         metrics = assemble_metrics(
@@ -578,9 +584,12 @@ class _Cell:
         return _arch_task(project_root=str(self.project_root))
 
     def orch_config(self) -> OrchestratorConfig:
-        return runner.build_eval_orch_config(
-            _CFG, self.task, eval_base_config(self.project_root),
+        # The worktree is a bare tmp dir, not a linked worktree, so the sandbox
+        # write set cannot be derived; these cells are not about the sandbox.
+        base = eval_base_config(self.project_root).model_copy(
+            update={'sandbox': SandboxConfig(enabled=False)},
         )
+        return runner.build_eval_orch_config(_CFG, self.task, base)
 
 
 def _cell(
@@ -666,7 +675,7 @@ class TestInvokeArchitectExits:
 
         attempt = await _invoke(cell)
 
-        assert attempt.outcome == 'done'
+        assert attempt.outcome is EvalOutcome.DONE
         assert attempt.unmeasured is None
         assert attempt.plan == _scorable_plan()
         assert cell.events.count('read_plan') == 1
@@ -722,7 +731,7 @@ class TestInvokeArchitectExits:
 
         attempt = await _invoke(cell)
 
-        assert attempt.outcome == 'blocked'
+        assert attempt.outcome is EvalOutcome.BLOCKED
         assert attempt.plan == _scorable_plan()
 
     async def test_a_refusal_is_marked_with_the_banked_spend(self, tmp_path: Path):
@@ -730,7 +739,7 @@ class TestInvokeArchitectExits:
 
         attempt = await _invoke(cell)
 
-        assert attempt.outcome == 'blocked'
+        assert attempt.outcome is EvalOutcome.BLOCKED
         marker = _marker(attempt)
         assert marker.cause is UnmeasuredCause.CAP_HIT
         assert marker.cost_usd == pytest.approx(0.9)
@@ -750,7 +759,7 @@ class TestInvokeArchitectExits:
 
         attempt = await _invoke(cell)
 
-        assert attempt.outcome == 'blocked'
+        assert attempt.outcome is EvalOutcome.BLOCKED
         assert attempt.plan == {}
         marker = _marker(attempt)
         assert marker.cause is cause
@@ -768,7 +777,7 @@ class TestInvokeArchitectExits:
 
         attempt = await _invoke(cell, timeout_minutes=7)
 
-        assert attempt.outcome == 'timeout'
+        assert attempt.outcome is EvalOutcome.TIMEOUT
         assert attempt.unmeasured == Unmeasured(
             MeasurementStage.ARCHITECT, UnmeasuredCause.TIMEOUT,
             'no answer within 7m', cost_usd=0.0,
@@ -792,7 +801,7 @@ class TestInvokeArchitectExits:
 
         attempt = await _invoke(cell)
 
-        assert attempt.outcome == 'blocked'
+        assert attempt.outcome is EvalOutcome.BLOCKED
         assert _marker(attempt).cause is UnmeasuredCause.CAP_EXHAUSTED
         assert cell.events.count('read_plan') == 1
         assert attempt.plan == plan
@@ -804,7 +813,7 @@ class TestInvokeArchitectExits:
 
         attempt = await _invoke(cell, build_orch_config=_raise_config_error)
 
-        assert attempt.outcome == 'blocked'
+        assert attempt.outcome is EvalOutcome.BLOCKED
         assert attempt.unmeasured == Unmeasured(
             MeasurementStage.ARCHITECT, UnmeasuredCause.HARNESS_ERROR,
             'RuntimeError: config exploded', cost_usd=0.0,
@@ -821,7 +830,7 @@ class TestInvokeArchitectExits:
 
         attempt = await _invoke(cell)
 
-        assert attempt.outcome == 'blocked'
+        assert attempt.outcome is EvalOutcome.BLOCKED
         assert attempt.plan == {}
         marker = _marker(attempt)
         assert marker.cause is UnmeasuredCause.HARNESS_ERROR
@@ -836,7 +845,7 @@ class TestInvokeArchitectExits:
 
         attempt = await _invoke(cell)
 
-        assert attempt.outcome == 'blocked'
+        assert attempt.outcome is EvalOutcome.BLOCKED
         assert attempt.plan == {}
         assert _marker(attempt).cause is UnmeasuredCause.HARNESS_ERROR
 
@@ -916,7 +925,7 @@ class TestInvokeArchitectBounds:
 
         attempt = await _invoke(cell, usage_gate=gate, timeout_minutes=0.0005)
 
-        assert attempt.outcome == 'done'
+        assert attempt.outcome is EvalOutcome.DONE
         assert attempt.unmeasured is None
 
     async def test_the_architect_call_sets_no_cap_bound_of_its_own(
@@ -942,7 +951,7 @@ class TestInvokeArchitectBounds:
 
         attempt = await asyncio.wait_for(_invoke(cell), timeout=30)
 
-        assert attempt.outcome == 'blocked'
+        assert attempt.outcome is EvalOutcome.BLOCKED
         assert _marker(attempt).cause is UnmeasuredCause.CAP_EXHAUSTED
 
 

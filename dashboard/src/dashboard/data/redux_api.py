@@ -42,6 +42,7 @@ from dashboard.data.merge_queue import LandingRateSeries, MergeAttempts
 from dashboard.data.outcome_colors import assign_outcome_colors
 from dashboard.data.performance import EMPTY_HISTORY, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
+from dashboard.data.scheduler_wire import CompactionMemo
 from dashboard.data.stats_utils import percentile
 from dashboard.data.utils import resolve_now
 from dashboard.data.write_journal import MemoryOps
@@ -410,6 +411,21 @@ def shape_memory_graphs(ops: Datum[MemoryOps], *, served_at: datetime) -> dict[s
 
 
 # ---------------------------------------------------------------------------
+# REFERENT_SOURCE_COUNTS
+# ---------------------------------------------------------------------------
+
+
+def shape_referent_source_counts(
+    counts: Datum[dict[str, Any]], *, served_at: datetime,
+) -> dict[str, Any]:
+    """Return ``{REFERENT_SOURCE_COUNTS, served_at}``: the referent-source window as served."""
+    return {
+        'REFERENT_SOURCE_COUNTS': _wire_served(counts, 'REFERENT_SOURCE_COUNTS', served_at),
+        'served_at': served_at.isoformat(),
+    }
+
+
+# ---------------------------------------------------------------------------
 # RECON_STATE + AGENTS
 # ---------------------------------------------------------------------------
 
@@ -589,7 +605,7 @@ def shape_merge_queue(
     absolute project_root path, surfaced as ``active_spark`` per label.
 
     ``halt_status`` (optional) is keyed by project label and carries
-    ``{wired, halted, owner_esc_id, offline}`` per orchestrator. Missing
+    ``{wired, halted, owner_esc_id, admission_halt, offline}`` per orchestrator. Missing
     projects fall back to ``{offline: True}`` so the UI can render an Offline
     pill on every panel.
     """
@@ -857,6 +873,26 @@ def shape_costs(
 _ESCALATION_CARD_FIELDS: tuple[str, ...] = ('id', 'title', 'status')
 """What ``tab_escalations.jsx::EscalationSidebar`` reads of a card; it reads the prose on demand from ``api/task_prose.py``."""
 
+_ESCALATION_ROW_FIELDS: tuple[str, ...] = (
+    'id', 'task_id', 'level', 'status', 'severity', 'summary', 'timestamp',
+    'category', 'agent_role', 'worktree', 'workflow_state', 'suggested_action',
+    'resolution', 'delivered_check_owner', 'dedupe_count', 'project',
+)
+"""What ``tab_escalations.jsx`` (table, filters, EscalationSidebar, checkOwnerPanel) reads of a row; the sidebar reads ``detail`` on demand from ``api/escalations.py``'s record route, and ``dedupe_count`` stands in for the ``dedupe_children`` id list."""
+
+
+def _projected(
+    row: Mapping[str, Any], fields: tuple[str, ...], where: str, kind: str,
+) -> dict[str, Any]:
+    """*row* cut to *fields*; a row lacking one is a wiring bug, raised as ``VALUE_CONTRACT`` naming *where*."""
+    missing = [key for key in fields if key not in row]
+    if missing:
+        raise DatumContractError(
+            DatumInvariant.VALUE_CONTRACT,
+            f'{where} lacks {kind} field(s) {missing}; it holds {sorted(row)}',
+        )
+    return {key: row[key] for key in fields}
+
 
 def _wire_card(card: object, field: str, served_at: datetime) -> dict[str, object]:
     """*card*, a ``tasks._shape_task`` row's Datum, wired at *served_at* as :data:`_ESCALATION_CARD_FIELDS`.
@@ -865,13 +901,7 @@ def _wire_card(card: object, field: str, served_at: datetime) -> dict[str, objec
     ``VALUE_CONTRACT``, naming *field* and the missing keys.
     """
     def project(row: Mapping[str, Any]) -> dict[str, Any]:
-        missing = [key for key in _ESCALATION_CARD_FIELDS if key not in row]
-        if missing:
-            raise DatumContractError(
-                DatumInvariant.VALUE_CONTRACT,
-                f'{field} lacks card field(s) {missing}; it holds {sorted(row)}',
-            )
-        return {key: row[key] for key in _ESCALATION_CARD_FIELDS}
+        return _projected(row, _ESCALATION_CARD_FIELDS, field, 'card')
 
     return _wire_served(card, field, served_at, project=project)
 
@@ -884,13 +914,15 @@ def shape_escalations(
 ) -> dict[str, Any]:
     """``{ESCALATIONS: {subsections, summary, views}, served_at}`` from ``build_escalation_queues``.
 
-    Each row keeps its escalation fields and ``project``, and gains ``task``:
-    its card from *cards* (keyed by ``(subsection id, escalation id)``),
-    projected to :data:`_ESCALATION_CARD_FIELDS` and wired at *served_at*.
+    Each row is projected to :data:`_ESCALATION_ROW_FIELDS` and gains
+    ``task``: its card from *cards* (keyed by ``(subsection id, escalation
+    id)``), projected to :data:`_ESCALATION_CARD_FIELDS` and wired at
+    *served_at*.
     Each subsection, and the top level, carries ``views``,
     every :class:`~dashboard.data.escalation_corpus.EscalationView` wired the
     same way. A row with no card or a missing view is a wiring bug and raises
-    ``DATUM_REQUIRED``; a card lacking a card field raises ``VALUE_CONTRACT``.
+    ``DATUM_REQUIRED``; a row lacking a row field, or a card lacking a card
+    field, raises ``VALUE_CONTRACT``.
 
     ``skipped`` (the queue's unreadable files) and ``summary.skipped_count``
     sit beside the counts they qualify (INV-2), copied so the payload never
@@ -902,7 +934,9 @@ def shape_escalations(
         label = sub.get('label')
         rows = [
             {
-                **{k: v for k, v in esc.items() if k != 'project_root'},
+                **_projected(
+                    esc, _ESCALATION_ROW_FIELDS, f"ESCALATIONS {label} {esc.get('id')}", 'row',
+                ),
                 'task': _wire_card(
                     cards.get((sub_id, esc.get('id'))),
                     f"ESCALATIONS {label} {esc.get('id')} task", served_at,
@@ -1445,6 +1479,8 @@ def shape_curator(
 # SCHEDULER
 # ---------------------------------------------------------------------------
 
+_SCHEDULER_WIRE = CompactionMemo()
+
 
 def shape_scheduler(
     *,
@@ -1458,13 +1494,26 @@ def shape_scheduler(
     recovery_events: dict,
     snapshot_at: str | None,
 ) -> dict:
-    """Return ``{SCHEDULER: {rows, modules, pin_queue, events_by_task, snapshot_at, offline, offline_projects, degraded, degraded_projects, paused, paused_projects, recovery_events, recovery_event_counts}}``.
+    """Return ``{SCHEDULER: {rows, modules, pin_queue, paths, project_roots, row_defaults, module_defaults, events_by_task, snapshot_at, offline, offline_projects, degraded, degraded_projects, paused, paused_projects, recovery_events, recovery_event_counts}}``.
 
-    Pure, I/O-free — mirrors ``shape_curator`` style.  Shallow-copies top-level
-    containers only (``list(rows)``, ``dict(events_by_task)``); inner dicts and
-    sparkline lists are still aliased to the caller's objects.  This is benign
-    because the collector builds fresh dicts, but callers must not mutate the
-    inner objects if they need the originals to remain unchanged.
+    I/O-free — mirrors ``shape_curator`` style.  ``rows``, ``modules`` and
+    ``pin_queue`` and their four companion tables (``paths``,
+    ``project_roots``, ``row_defaults``, ``module_defaults``) are the compact
+    wire form of
+    ``dashboard/src/dashboard/data/scheduler_wire.py::compact_scheduler``;
+    ``dashboard/src/dashboard/static/redux/scheduler_wire.js::expandSchedulerWire``
+    is its inverse, which data.js applies on arrival.  An entry that breaks
+    ``compact_scheduler``'s invariants raises ``ValueError``.
+
+    The compaction is the one cost here that grows with the fleet, so it runs
+    once per snapshot: ``scheduler_wire.py::CompactionMemo`` reuses it for as
+    long as the same three lists come back, which they do for every poll
+    inside one ``get_scheduler_snapshot`` cache fill.  Each call gets its own
+    top-level lists and tables, but their entries are shared between calls on
+    the same lists, and each entry is a shallow copy of the caller's, so its
+    inner containers (``holders``, ``park_stack``, ``park_state``) are the
+    caller's own objects.  ``events_by_task`` is likewise shallow-copied, so
+    its sparkline lists are aliased too.  Nothing may mutate any of them.
 
     ``recovery_events`` arrives from the collector keyed by project label
     (see the shape contract in ``dashboard.data.scheduler``) and is projected
@@ -1491,9 +1540,7 @@ def shape_scheduler(
     """
     return {
         'SCHEDULER': {
-            'rows': list(rows),
-            'modules': list(modules),
-            'pin_queue': list(pin_queue),
+            **_SCHEDULER_WIRE.compact(rows=rows, modules=modules, pin_queue=pin_queue),
             'events_by_task': dict(events_by_task),
             'snapshot_at': snapshot_at,
             'offline': bool(offline_projects),

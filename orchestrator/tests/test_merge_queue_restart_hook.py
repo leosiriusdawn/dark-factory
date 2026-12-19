@@ -27,6 +27,7 @@ from _git_fixtures import seed_repo
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
 from _merge_lane_fakes import (
     FakeVerifier,
+    GatedAdvanceGitOps,
     fails,
     hangs_until,
     lane_scene_config,
@@ -46,6 +47,8 @@ from orchestrator.merge_lane.worker import (
     MergeRequest,
     SpeculativeMergeWorker,
 )
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures — mirror test_merge_queue.py
@@ -89,28 +92,6 @@ async def _make_branch_with_file(
     (worktree / filename).write_text(content)
     await git_ops.commit(worktree, f'Add {filename}')
     return worktree
-
-
-class _GatedAdvanceGitOps:
-    """The real GitOps with ``advance_main`` gated on an Event.
-
-    Injected through ``SpeculativeMergeWorker``'s existing ``git_ops``
-    constructor argument. ``advance_main`` is what ``_journal_landed_then_advance``
-    calls from inside ``_finalize_inflight``'s CAS loop, so gating it there
-    holds the finalize head at FINALIZING (verify already done) without
-    patching a module-level function.
-    """
-
-    def __init__(self, inner: GitOps, gate: asyncio.Event) -> None:
-        self._inner = inner
-        self._gate = gate
-
-    def __getattr__(self, name: str):  # type: ignore[no-untyped-def]
-        return getattr(self._inner, name)
-
-    async def advance_main(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        await self._gate.wait()
-        return await self._inner.advance_main(*args, **kwargs)
 
 
 def _make_request(
@@ -1097,7 +1078,7 @@ async def test_stop_does_not_preempt_finalizing_head_mid_advance(
     # pre-empting it — unlike the VERIFYING-sub-case tests above, where stop()
     # is expected to resolve the request itself.
     worker = SpeculativeMergeWorker(
-        _GatedAdvanceGitOps(git_ops, advance_gate),  # type: ignore[arg-type]
+        GatedAdvanceGitOps(git_ops.config, git_ops.project_root, advance_gate=advance_gate),
         queue,
         verifier=FakeVerifier(),
     )

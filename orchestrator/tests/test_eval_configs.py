@@ -15,10 +15,12 @@ from click.testing import CliRunner
 from orchestrator.cli import main
 from orchestrator.evals.configs import (
     ARCHITECT_EVAL_CONFIGS,
+    CANDIDATE_ENDPOINT_PRICES,
     EVAL_CONFIGS,
     FINAL_RUN_CONFIGS,
     NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS,
     VLLM_EVAL_CONFIGS,
+    CandidateEndpointPrice,
     EvalConfig,
     claude_endpoint_candidates,
     get_config_by_name,
@@ -26,6 +28,8 @@ from orchestrator.evals.configs import (
 )
 from orchestrator.evals.metrics import EndpointKind, RoleUnderTest
 from orchestrator.evals.runner import build_eval_orch_config
+from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.shadow_types import CostBasis
 
 VLLM_NAMES: frozenset[str] = frozenset(cfg.name for cfg in VLLM_EVAL_CONFIGS)
 
@@ -562,3 +566,85 @@ class TestNativeImplementerCandidateConfigs:
         assert cfg.models.implementer == model
         assert cfg.effort.implementer == effort
         assert cfg.backends.implementer == 'claude'
+
+
+_ZAI_ANTHROPIC_URL = 'https://api.z.ai/api/anthropic'
+_MIMO_SGP_ANTHROPIC_URL = 'https://token-plan-sgp.xiaomimimo.com/anthropic'
+
+
+def _running_arm(
+    name: str, model: str, effort: str, *,
+    env_overrides: dict[str, str] | None = None,
+    endpoint_kind: EndpointKind = EndpointKind.NATIVE_ANTHROPIC,
+) -> EvalConfig:
+    # Every campaign-relevant field is spelled out, defaults included, so a
+    # change to an EvalConfig default (the 20.0 budget, the brief variant,
+    # the turn cap) moves the resolved arm away from this literal.
+    return EvalConfig(
+        name, 'claude', model, effort,
+        role=RoleUnderTest.IMPLEMENTER,
+        max_budget_usd=20.0,
+        env_overrides=env_overrides or {},
+        endpoint_kind=endpoint_kind,
+        harness_variant=ImplementerBriefVariant.WHOLE_PLAN,
+        max_turns=None,
+    )
+
+
+def _running_vendor_arm(name: str, model: str, *, base_url: str, token: str) -> EvalConfig:
+    return _running_arm(
+        name, model, 'high',
+        # The bridge marker as a literal, not via shared.vllm_bridge_route.
+        env_overrides={
+            'ANTHROPIC_BASE_URL': base_url, 'ANTHROPIC_AUTH_TOKEN': token, 'DF_VLLM_BRIDGE': 'off',
+        },
+        endpoint_kind=EndpointKind.VENDOR_CLOUD,
+    )
+
+
+# The one roster of running arms: each expected config carries its own name,
+# which is both the lookup key and the test id.
+_RUNNING_CAMPAIGN_ARMS = [
+    _running_arm('implementer-opus-xhigh-control', 'opus', 'xhigh'),
+    _running_arm('implementer-fable52-high', 'claude-fable-5-2', 'high'),
+    _running_vendor_arm('glm-5.3-flash-endpoint', 'glm-5.3-flash', base_url=_ZAI_ANTHROPIC_URL, token='zai-k'),
+    _running_vendor_arm('mimo-v2.6-pro-endpoint', 'mimo-v2.6-pro', base_url=_MIMO_SGP_ANTHROPIC_URL, token='tp-k'),
+    _running_vendor_arm(
+        'mimo-v2.6-flash-endpoint', 'mimo-v2.6-flash', base_url=_MIMO_SGP_ANTHROPIC_URL, token='tp-k',
+    ),
+]
+
+
+class TestRunningCampaignArmsAreFrozen:
+    """The arms shadow_eval has run in dark-factory and reify since 2026-12-18.
+
+    A trial is frozen on its model (plans/live-shadow-eval-prd.md decision 12),
+    so these resolve exactly as when the campaign started. The expected values
+    are LITERALS, never read from the *_MODEL constants or production helpers:
+    a pin that reads what it protects guards nothing (INV-10). Name, model,
+    effort, role, budget, endpoint env (bridge marker included), endpoint kind,
+    brief variant and turn cap are all literal; only the vLLM pod fields
+    (image, gpu_*, container_disk_gb), which no running arm uses, are left to
+    EvalConfig's defaults on both sides.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _campaign_credentials(self, monkeypatch):
+        monkeypatch.setenv('ZAI_API_KEY', 'zai-k')
+        monkeypatch.setenv('MIMO_API_KEY', 'tp-k')
+        monkeypatch.setenv('MIMO_ANTHROPIC_BASE_URL', _MIMO_SGP_ANTHROPIC_URL)
+
+    @pytest.mark.parametrize('expected', _RUNNING_CAMPAIGN_ARMS, ids=lambda arm: arm.name)
+    def test_each_running_arm_resolves_exactly_as_when_the_campaign_started(self, expected):
+        assert get_config_by_name(expected.name) == expected
+
+    def test_the_running_arms_endpoint_price_rows_are_unchanged(self):
+        assert CANDIDATE_ENDPOINT_PRICES['glm-5.3-flash'] == CandidateEndpointPrice(
+            0.15, 0.50, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.03, cache_write_per_1m=0.15,
+        )
+        assert CANDIDATE_ENDPOINT_PRICES['mimo-v2.6-pro'] == CandidateEndpointPrice(
+            0.435, 0.87, CostBasis.SUBSCRIPTION,
+        )
+        assert CANDIDATE_ENDPOINT_PRICES['mimo-v2.6-flash'] == CandidateEndpointPrice(
+            0.14, 0.28, CostBasis.SUBSCRIPTION,
+        )

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 import statistics
 import threading
 import time
@@ -25,7 +24,8 @@ from orchestrator.pause_policy import PauseClass
 from orchestrator.pin_reservation import PinOrder
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import Scheduler
-from shared.project_layout import scheduler_state_json
+from shared.project_layout import runs_db, scheduler_state_json
+from shared.runs_read.fixture import write_runs_db_fixture
 from shared.scheduler_state import CheckedSchedulerState, SchedulerStateSnapshot
 
 from fused_memory.mcp_tools.scheduler_state import (
@@ -35,6 +35,8 @@ from fused_memory.mcp_tools.scheduler_state import (
     served_scheduler_state,
 )
 from fused_memory.server.tools import create_mcp_server
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures (mirror test_scheduler_overrides_tools.py pattern)
@@ -86,6 +88,7 @@ _COLD_START = {
     'pin_reservations': {},
     'effective_priorities': {},
     'pin_queue': [],
+    'start_first_queue': [],
     'overrides': {},
     'current_holders': {},
     'held_by_task': {},
@@ -97,6 +100,7 @@ _COLD_START = {
     'is_paused': False,
     'pause_reason': None,
     'pause_class': None,
+    'active_holds': [],
     'requeue_cooldowns': {},
     'snapshot_at': None,
     'snapshot_age_s': None,
@@ -438,51 +442,24 @@ class TestReadSchedulerStateStrict:
 # Step-21: get_scheduler_events tool
 # ===========================================================================
 
-_EVENTS_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS events (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp   TEXT    NOT NULL,
-    run_id      TEXT    NOT NULL,
-    task_id     TEXT,
-    event_type  TEXT    NOT NULL,
-    phase       TEXT,
-    role        TEXT,
-    data        TEXT    DEFAULT '{}',
-    cost_usd    REAL,
-    duration_ms INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_events_ts ON events(timestamp);
-CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);
-"""
-
-
 def _seed_runs_db(project_root: Path, rows: list[dict]) -> Path:
-    """Create runs.db and insert rows with controlled timestamps.
+    """Create runs.db through the read model's fixture writer.
 
     Each row dict supports keys: timestamp, run_id, task_id, event_type, data.
     """
-    db_path = project_root / 'data' / 'orchestrator' / 'runs.db'
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.executescript(_EVENTS_SCHEMA)
-        for row in rows:
-            conn.execute(
-                'INSERT INTO events '
-                '(timestamp, run_id, task_id, event_type, data) '
-                'VALUES (?, ?, ?, ?, ?)',
-                (
-                    row['timestamp'],
-                    row.get('run_id', 'run-1'),
-                    row.get('task_id'),
-                    row['event_type'],
-                    json.dumps(row.get('data', {})),
-                ),
-            )
-        conn.commit()
-    finally:
-        conn.close()
-    return db_path
+    return write_runs_db_fixture(
+        runs_db(project_root),
+        events=[
+            {
+                'timestamp': row['timestamp'],
+                'run_id': row.get('run_id', 'run-1'),
+                'task_id': row.get('task_id'),
+                'event_type': row['event_type'],
+                'data': row.get('data', {}),
+            }
+            for row in rows
+        ],
+    )
 
 
 class TestGetSchedulerEventsTool:
@@ -601,84 +578,6 @@ class TestGetSchedulerEventsTool:
         )
 
     @pytest.mark.asyncio
-    async def test_read_scheduler_events_builds_uri_via_path_as_uri(
-        self, tmp_path, mcp_server
-    ):
-        """read_scheduler_events must build the SQLite connect URI in canonical file:/// form.
-
-        Verifies that the connect string passed to aiosqlite.connect starts with
-        ``file:///``, ends with ``?mode=ro``, carries ``uri=True``, and that the
-        path portion contains no unencoded ``?`` characters.  Exact formula is not
-        re-derived (that would be a change-detector); the implementation-independent
-        checks below fully enforce the URI canonicalization contract.
-        """
-        from unittest.mock import patch
-
-        import aiosqlite as _aiosqlite
-
-        _seed_runs_db(
-            tmp_path,
-            [
-                {
-                    'timestamp': '2026-05-14T12:00:00+00:00',
-                    'event_type': 'lock_released',
-                    'task_id': 'T1',
-                    'data': {},
-                }
-            ],
-        )
-
-        real_connect = _aiosqlite.connect
-        captured_uri = None
-        captured_uri_kwarg = None
-
-        # spy must be a plain function (not async): aiosqlite.connect() returns a
-        # _ConnectionContextManager that supports `async with`, not a coroutine.
-        # Wrapping in `async def` would return a coroutine instead, breaking __aexit__.
-        def spy(*args, **kwargs):
-            nonlocal captured_uri, captured_uri_kwarg
-            captured_uri = args[0] if args else None
-            captured_uri_kwarg = kwargs.get('uri')
-            return real_connect(*args, **kwargs)
-
-        with patch('aiosqlite.connect', spy):
-            result = await mcp_server._tool_manager.call_tool(
-                'get_scheduler_events',
-                {'project_root': str(tmp_path)},
-            )
-
-        assert isinstance(result, dict), f'Expected dict, got {type(result)!r}'
-        assert 'count' in result, (
-            f"Expected 'count' key (got error envelope instead): {result!r}"
-        )
-        assert result['count'] == 1, f'Expected count=1, got {result!r}'
-        assert captured_uri is not None
-        assert captured_uri.startswith('file:///'), (
-            f'Expected file:/// form (Path.as_uri()), got {captured_uri!r}'
-        )
-        assert captured_uri_kwarg is True, (
-            f'Expected uri=True kwarg, got uri={captured_uri_kwarg!r}'
-        )
-        # Implementation-independent checks (don't mirror as_uri() formula):
-        assert captured_uri.endswith('?mode=ro'), (
-            f'URI must end with ?mode=ro, got {captured_uri!r}'
-        )
-        # Path portion must not contain a literal '?' (reserved chars must be %-encoded).
-        path_portion = captured_uri.removesuffix('?mode=ro')
-        assert '?' not in path_portion, (
-            f'Unencoded ? in path portion of URI: {captured_uri!r}'
-        )
-        # Canonicalization check: path portion must equal the *resolved* db path URI.
-        # If .resolve() were dropped from production, this would catch the regression on
-        # platforms where tmp_path contains symlink components (e.g. /tmp -> /private/tmp
-        # on macOS).
-        resolved_db = (tmp_path / 'data' / 'orchestrator' / 'runs.db').resolve()
-        assert path_portion == resolved_db.as_uri(), (
-            f'URI path portion does not match resolved-path URI; '
-            f'got {path_portion!r}, want {resolved_db.as_uri()!r}'
-        )
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize('fragment', ['has?question', 'has#hash', 'has%41literal'])
     async def test_handles_uri_reserved_chars_in_project_root(
         self, tmp_path, mcp_server, fragment
@@ -721,6 +620,127 @@ class TestGetSchedulerEventsTool:
         events = result['events']
         assert len(events) == 1
         assert events[0]['event_type'] == 'lock_released'
+
+
+class TestGetSchedulerEventsBoundary:
+    """get_scheduler_events parses its inputs and names its refusals (boundary row 22)."""
+
+    @staticmethod
+    async def _call(mcp_server, **arguments):
+        return await mcp_server._tool_manager.call_tool('get_scheduler_events', arguments)
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_event_type_is_a_validation_error_naming_it(
+        self, tmp_path, mcp_server,
+    ):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T10:00:00+00:00', 'event_type': 'task_skipped'},
+        ])
+
+        result = await self._call(
+            mcp_server, project_root=str(tmp_path), event_types=['task_skipped', 'task_skiped'],
+        )
+
+        assert result['error_type'] == 'ValidationError', result
+        assert 'task_skiped' in result['error']
+        assert "'task_skipped'" not in result['error']
+        assert 'events' not in result
+
+    @pytest.mark.asyncio
+    async def test_a_runs_db_that_is_not_a_database_is_a_typed_unreadable_envelope(
+        self, tmp_path, mcp_server,
+    ):
+        path = runs_db(tmp_path)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'these bytes are not an sqlite database, not even close' * 40)
+
+        result = await self._call(mcp_server, project_root=str(tmp_path))
+
+        assert result['error_type'] == 'RunsDbUnreadable', result
+        assert result['path'] == str(path.resolve())
+        assert result['reason']
+        assert result['cause'] == 'TaskDbUnreadable'
+        assert 'events' not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('event_types', [None, []])
+    async def test_no_type_filter_returns_every_row_newest_first_retired_types_included(
+        self, tmp_path, mcp_server, event_types,
+    ):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T10:00:00+00:00', 'event_type': 'task_skipped'},
+            {'timestamp': '2026-05-14T11:00:00+00:00', 'event_type': 'drift_check_deferred'},
+            {'timestamp': '2026-05-14T12:00:00+00:00', 'event_type': 'lock_acquired'},
+        ])
+        arguments: dict[str, object] = {'project_root': str(tmp_path)}
+        if event_types is not None:
+            arguments['event_types'] = event_types
+
+        result = await self._call(mcp_server, **arguments)
+
+        assert [e['event_type'] for e in result['events']] == [
+            'lock_acquired', 'drift_check_deferred', 'task_skipped',
+        ]
+        assert result['count'] == 3
+
+    @pytest.mark.asyncio
+    async def test_an_unparseable_since_is_a_validation_error_naming_it(
+        self, tmp_path, mcp_server,
+    ):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T10:00:00+00:00', 'event_type': 'task_skipped'},
+        ])
+
+        result = await self._call(mcp_server, project_root=str(tmp_path), since='not-a-time')
+
+        assert result['error_type'] == 'ValidationError', result
+        assert 'not-a-time' in result['error']
+
+    @pytest.mark.asyncio
+    async def test_a_naive_since_filters_as_utc(self, tmp_path, mcp_server):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T09:00:00+00:00', 'event_type': 'task_skipped', 'task_id': 'T1'},
+            {'timestamp': '2026-05-14T10:00:00+00:00', 'event_type': 'task_skipped', 'task_id': 'T2'},
+            {'timestamp': '2026-05-14T11:00:00+00:00', 'event_type': 'task_skipped', 'task_id': 'T3'},
+        ])
+
+        naive = await self._call(mcp_server, project_root=str(tmp_path), since='2026-05-14T10:00:00')
+        aware = await self._call(
+            mcp_server, project_root=str(tmp_path), since='2026-05-14T10:00:00+00:00',
+        )
+
+        assert [e['task_id'] for e in naive['events']] == ['T3', 'T2']
+        assert naive == aware
+
+    @pytest.mark.asyncio
+    async def test_a_limit_below_one_is_a_validation_error_naming_limit(
+        self, tmp_path, mcp_server,
+    ):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T10:00:00+00:00', 'event_type': 'task_skipped'},
+        ])
+
+        result = await self._call(mcp_server, project_root=str(tmp_path), limit=0)
+
+        assert result['error_type'] == 'ValidationError', result
+        assert 'limit' in result['error']
+
+    @pytest.mark.asyncio
+    async def test_the_wire_shape_of_an_event_is_unchanged(self, tmp_path, mcp_server):
+        _seed_runs_db(tmp_path, [
+            {'timestamp': '2026-05-14T10:00:00.250000+00:00', 'event_type': 'task_skipped',
+             'task_id': 'T1', 'run_id': 'run-9', 'data': {'reason': 'held', 'n': 2}},
+        ])
+
+        result = await self._call(mcp_server, project_root=str(tmp_path))
+
+        (event,) = result['events']
+        assert set(event) == {'id', 'timestamp', 'run_id', 'task_id', 'event_type', 'data'}
+        assert event['id'] == 1
+        assert event['timestamp'] == '2026-05-14T10:00:00.250000+00:00'
+        assert (event['run_id'], event['task_id'], event['event_type']) == ('run-9', 'T1', 'task_skipped')
+        assert type(event['data']) is dict
+        assert event['data'] == {'reason': 'held', 'n': 2}
 
 
 # ===========================================================================

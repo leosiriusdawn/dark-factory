@@ -43,6 +43,8 @@ from orchestrator.workflow_types import (
     TerminalReport,
 )
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = '42'
 
 
@@ -527,9 +529,6 @@ def _finalizer_workflow(
 def _spy_cleanups(workflow: TaskWorkflow) -> list[str]:
     calls: list[str] = []
 
-    async def _heartbeat() -> None:
-        calls.append('stop_claimant_heartbeat')
-
     async def _worktree() -> None:
         calls.append('cleanup_done_worktree')
 
@@ -540,7 +539,6 @@ def _spy_cleanups(workflow: TaskWorkflow) -> list[str]:
         calls.append('release_lane')
         return True
 
-    workflow._stop_claimant_heartbeat = _heartbeat
     workflow._maybe_cleanup_done_worktree = _worktree
     workflow._cleanup_config_dir = _config_dir
     workflow.git_ops.release_lane_for_terminal_task = _release_lane

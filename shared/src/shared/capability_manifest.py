@@ -25,15 +25,26 @@ comment at the bottom of this module).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import subprocess
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Final, Literal, get_args
+from typing import Any, Final, Literal, get_args
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
+from shared.delivered_check_premise import CheckPremise
 from shared.task_metadata import ExternalDep, register_metadata_submodel
 
 __all__ = [
@@ -43,17 +54,26 @@ __all__ = [
     'CapabilityManifestDoc',
     'DeliveredCheck',
     'DeliveredCheckMeta',
+    'DeliveredChecksStamp',
     'ManifestCapability',
     'ManifestDiscoveryUnavailable',
     'ManifestTask',
+    'canonical_check_entries',
+    'checks_digest',
     'load_capability_manifest',
+    'mechanical_check_entries',
+    'metadata_check_entry',
     'parse_capability_manifest',
+    'read_blob_text',
+    'resolve_ref_commit',
     'sidecar_for',
     'sidecar_path',
+    'tracked_sidecar_blobs',
     'tracked_sidecar_paths',
 ]
 
 SIDECAR_SUFFIX: Final = '.capability-manifest.yaml'
+_PREMISE_FIELD: Final = 'premise'
 
 
 def sidecar_path(prd_key: str) -> str:
@@ -99,24 +119,100 @@ def tracked_sidecar_paths(project_root: str | os.PathLike[str], *, timeout: floa
     out, exits non-zero, or lists a path that is not UTF-8.
     """
     root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root, ['ls-files', '-z', '--', f'*{SIDECAR_SUFFIX}'], timeout=timeout, what='the tracked sidecars',
+    )
     try:
-        completed = subprocess.run(
-            ['git', '-C', root, 'ls-files', '-z', '--', f'*{SIDECAR_SUFFIX}'],
-            capture_output=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ManifestDiscoveryUnavailable(f'could not run git ls-files in {root}: {exc}') from exc
-    if completed.returncode != 0:
-        stderr = completed.stderr.decode('utf-8', errors='replace').strip()
-        raise ManifestDiscoveryUnavailable(
-            f'git ls-files failed in {root} (rc={completed.returncode}): {stderr or "no stderr"}'
-        )
-    try:
-        listing = completed.stdout.decode('utf-8')
+        listing = stdout.decode('utf-8')
     except UnicodeDecodeError as exc:
         raise ManifestDiscoveryUnavailable(f'git ls-files in {root} listed a non-UTF-8 path: {exc}') from exc
     return sorted({p for p in listing.split('\0') if p})
+
+
+def _git_stdout(root: str, args: list[str], *, timeout: float, what: str) -> bytes:
+    """stdout of ``git -C root <args>``; :class:`ManifestDiscoveryUnavailable` on any failure.
+
+    *what* names the read in the message, beside the root and the rc.
+    """
+    try:
+        completed = subprocess.run(
+            ['git', '-C', root, *args], capture_output=True, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ManifestDiscoveryUnavailable(f'could not run git for {what} in {root}: {exc}') from exc
+    if completed.returncode != 0:
+        stderr = completed.stderr.decode('utf-8', errors='replace').strip()
+        raise ManifestDiscoveryUnavailable(
+            f'git failed reading {what} in {root} (rc={completed.returncode}): {stderr or "no stderr"}'
+        )
+    return completed.stdout
+
+
+def resolve_ref_commit(project_root: str | os.PathLike[str], ref: str, *, timeout: float = 30) -> str:
+    """The full commit sha *ref* names in *project_root*'s repository.
+
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, or *ref* names no commit. The raising twin of
+    ``shared/src/shared/delivered_check_scope.py::resolve_commit``, which
+    answers ``None`` for all three: the manifest re-sync's pass must fail
+    naming WHICH, since that message is what the tool's ``errors`` and the
+    sweep's per-root failure line carry to the operator.
+    """
+    root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root,
+        ['rev-parse', '--verify', '--end-of-options', f'{ref}^{{commit}}'],
+        timeout=timeout,
+        what=f'ref {ref!r}',
+    )
+    return stdout.decode('ascii').strip()
+
+
+def tracked_sidecar_blobs(
+    project_root: str | os.PathLike[str], ref: str, *, timeout: float = 30,
+) -> dict[str, str]:
+    """``{root-relative path: blob sha}`` of every sidecar committed AT *ref*.
+
+    *ref* is a ref name or a commit sha. Only the committed tree is read:
+    a sidecar that is staged or only in the working tree is not listed.
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, *ref* names no tree, or a listed path is not UTF-8 — never ``{}``.
+    """
+    root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root, ['ls-tree', '-r', '-z', '--end-of-options', ref], timeout=timeout, what=f'the tree at {ref!r}',
+    )
+    try:
+        listing = stdout.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ManifestDiscoveryUnavailable(
+            f'git ls-tree {ref!r} in {root} listed a non-UTF-8 path: {exc}'
+        ) from exc
+    blobs: dict[str, str] = {}
+    for record in listing.split('\0'):
+        if not record:
+            continue
+        header, _, path = record.partition('\t')
+        _mode, object_type, sha = header.split(' ')
+        if object_type == 'blob' and path.endswith(SIDECAR_SUFFIX):
+            blobs[path] = sha
+    return dict(sorted(blobs.items()))
+
+
+def read_blob_text(project_root: str | os.PathLike[str], blob_sha: str, *, timeout: float = 30) -> str:
+    """The UTF-8 text of blob *blob_sha*, every byte kept (no newline translation).
+
+    Raises :class:`ManifestDiscoveryUnavailable` when git cannot be run, times
+    out, has no such blob, or the blob is not UTF-8.
+    """
+    root = os.fspath(project_root)
+    stdout = _git_stdout(
+        root, ['cat-file', '--end-of-options', 'blob', blob_sha], timeout=timeout, what=f'blob {blob_sha}',
+    )
+    try:
+        return stdout.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ManifestDiscoveryUnavailable(f'blob {blob_sha} in {root} is not UTF-8: {exc}') from exc
 
 
 def _check_kind_conditional_fields(
@@ -226,7 +322,7 @@ class _CheckFieldsBase(BaseModel):
     """Shared check-descriptor fields (PRD §Contract).
 
     Private base for :class:`DeliveredCheck` and :class:`DeliveredCheckMeta`,
-    factoring out the six descriptor fields common to both so a future field
+    factoring out the seven descriptor fields common to both so a future field
     addition only needs to change in one place — the per-kind
     cross-field *rules* were already centralized in
     :func:`_check_kind_conditional_fields`, but the field *declarations*
@@ -236,6 +332,10 @@ class _CheckFieldsBase(BaseModel):
     subclasses, as is the ``model_validator`` itself (it needs a
     subclass-specific ``model_name`` for error messages, and only
     ``DeliveredCheck`` has a ``reason`` to pass through).
+
+    ``premise`` is the optional dated claim a world-claim check rests on, valid
+    on every kind and left out of a dump when absent; ``docs/task-authoring.md``
+    §3.3 holds its rules.
     """
 
     model_config = ConfigDict(extra='forbid')
@@ -246,6 +346,14 @@ class _CheckFieldsBase(BaseModel):
     script: str | None = None
     args: list[str] = Field(default_factory=list)
     timeout_secs: int | None = None
+    premise: CheckPremise | None = None
+
+    @model_serializer(mode='wrap')
+    def _omit_absent_premise(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        dumped = handler(self)
+        if self.premise is None:
+            dumped.pop(_PREMISE_FIELD, None)
+        return dumped
 
 
 class DeliveredCheck(_CheckFieldsBase):
@@ -583,6 +691,45 @@ class DeliveredCheckMeta(_CheckFieldsBase):
         )
         return self
 
+    @classmethod
+    def predicate_of(cls, raw: Mapping[str, Any]) -> DeliveredCheckMeta:
+        """Validate *raw* without its premise: a premise annotates a check and never decides its verdict."""
+        return cls.model_validate({k: v for k, v in raw.items() if k != _PREMISE_FIELD})
+
+
+def metadata_check_entry(capability_name: str, check: DeliveredCheck) -> dict[str, Any]:
+    """The ``metadata.delivered_checks`` entry for sidecar *check* of capability *capability_name*.
+
+    The one sidecar → metadata copy rule, so every shared descriptor field
+    propagates. Raises ``ValidationError`` for a ``'manual'`` check, which is
+    never copied.
+    """
+    return DeliveredCheckMeta.model_validate(
+        {**check.model_dump(exclude={'reason'}), 'name': capability_name}
+    ).model_dump()
+
+
+def canonical_check_entries(
+    entries: Iterable[Mapping[str, Any]] | None,
+) -> tuple[dict[str, Any], ...]:
+    """*entries* as validated ``metadata.delivered_checks`` dumps, sorted by (name, canonical JSON).
+
+    The one equality the manifest re-sync compares with: an entry omitting
+    optional keys equals its full dump, and order does not matter. A
+    malformed entry raises ``ValidationError``; it is never dropped.
+    """
+    dumped = [DeliveredCheckMeta.model_validate(entry).model_dump() for entry in entries or ()]
+    return tuple(sorted(dumped, key=lambda entry: (entry['name'], _canonical_json(entry))))
+
+
+def checks_digest(entries: Iterable[Mapping[str, Any]] | None) -> str:
+    """sha256 hex digest of :func:`canonical_check_entries` of *entries*; ``None`` digests as ``[]``."""
+    return hashlib.sha256(_canonical_json(canonical_check_entries(entries)).encode('utf-8')).hexdigest()
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
 
 MECHANICAL_CHECK_KINDS: tuple[MechanicalCheckKind, ...] = get_args(
     DeliveredCheckMeta.model_fields['kind'].annotation
@@ -604,10 +751,28 @@ The element type is :data:`MechanicalCheckKind`, not ``str``, so a
 ``kind in MECHANICAL_CHECK_KINDS`` test narrows a :class:`DeliveredCheck`
 ``kind`` to one :class:`DeliveredCheckMeta` accepts.
 
-Consumers: ``fused-memory``'s ``manifest_stamping`` copy filter and
-``scripts/audit_combine_gate_marker_loss.py``'s sweep, both of which
-previously hand-kept their own copy of the tuple.
+Consumers: :func:`mechanical_check_entries` (the per-label copy that
+``fused-memory``'s ``manifest_stamping`` and ``manifest_resync`` share) and
+``scripts/audit_combine_gate_marker_loss.py``'s sweep. The stamper and
+that sweep previously hand-kept their own copy of the tuple.
 """
+
+
+def mechanical_check_entries(block: ManifestTask) -> list[dict[str, Any]]:
+    """The label's ``metadata.delivered_checks`` as its sidecar *block* asks for it.
+
+    Every mechanical check through :func:`metadata_check_entry`, in capability
+    order; manual and checkless capabilities are dropped. The one per-label
+    copy rule: the commit_planning stamper writes it and the manifest re-sync
+    compares against it, so a stamp's ``sidecar_digest`` means the same list on
+    both sides. Raises ``ValidationError`` only if a mechanical check fails
+    :class:`DeliveredCheckMeta` re-validation.
+    """
+    return [
+        metadata_check_entry(cap.name, cap.delivered_check)
+        for cap in block.capabilities
+        if cap.delivered_check is not None and cap.delivered_check.kind in MECHANICAL_CHECK_KINDS
+    ]
 
 
 CHECK_SUBJECT_FIELD: dict[str, str] = {
@@ -654,3 +819,28 @@ agree so a kind can never be added here and missed there (or vice versa).
 # fail-closed default, so this declaration is what keeps the enforced shape
 # gate from rejecting a well-formed list here.
 register_metadata_submodel('delivered_checks', DeliveredCheckMeta, cardinality='list')
+
+
+class DeliveredChecksStamp(BaseModel):
+    """``metadata.delivered_checks_stamp``: the base the manifest re-sync merges from.
+
+    Written in the same ``update_task`` call as ``delivered_checks``.
+    ``sidecar_digest`` is :func:`checks_digest` of the label's mechanical
+    sidecar entries before polarity screening, ``copied_digest`` of the list
+    actually written, and ``main_at_stamp`` the commit ``main`` resolved to
+    then, which lets the re-sync tell a lagging main from an edited one. The
+    rule is ``fused-memory/src/fused_memory/server/manifest_resync.py``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    sidecar: str
+    label: str
+    sidecar_digest: str
+    copied_digest: str
+    main_at_stamp: str
+
+
+# Registered beside delivered_checks, for the same circular-import reason.
+# A single mapping, so the fail-closed 'dict' cardinality, stated explicitly.
+register_metadata_submodel('delivered_checks_stamp', DeliveredChecksStamp, cardinality='dict')

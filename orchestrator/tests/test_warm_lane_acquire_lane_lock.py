@@ -15,8 +15,8 @@ gc only reads records, and an ASSIGNED one only makes it preserve the lane.
 
 Driven through the public ``GitOps.acquire_warm_lane`` / ``create_worktree``
 against a real repo.  The holder is a separate ``flock(1)`` process, as gc is.
-The repo's seed script is ``CURRENT_LOCKING_SEED_SCRIPT``, which exits 3 when
-an asserted lane lock is not actually held, so every seeding acquire that
+The repo's seed script is ``CURRENT_LOCKING_SEED_SCRIPT``, which exits
+``LANE_LOCK_NOT_HELD_RC`` (70) when an asserted lane lock is not actually held, so every seeding acquire that
 succeeds here also proves its seed ran under a genuinely held lock.
 """
 from __future__ import annotations
@@ -54,6 +54,8 @@ from orchestrator.verify_cancel import (
 )
 from orchestrator.warm_lane_pool import LaneState as PoolState
 from orchestrator.warm_lane_pool import WarmLanePool
+
+pytestmark = pytest.mark.medium
 
 DEFECT = 'followup:10978:3c6dbba0936a5d19'
 

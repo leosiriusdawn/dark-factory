@@ -13,8 +13,11 @@ every consult.
 THE KEY IS COMPLETE. ``branch_work_landed`` reads the branch tip, live main and
 ``metadata['branch_base_sha']``, plus ``git.commit_citation_pattern``, which is
 restart tier and so fixed for the memo's lifetime. ``SilentAbstainKey`` carries
-the first three and the task id, so an equal key means an equal verdict. One
-residue remains: the patch-id tier behind ``no_attribution`` calls
+the first three and the task id, so an equal key means an equal verdict. The
+producer also reads the branch's stack-base record, which needs no key field:
+a record change that alters the verdict moves the branch tip
+(``orchestrator/src/orchestrator/branch_stack.py``). One residue remains: the
+patch-id tier behind ``no_attribution`` calls
 ``GitOps.find_equivalent_commit``, which swallows its own errors and searches up
 to the main checkout's HEAD, not the keyed main sha. A transient failure there
 is held as a reject until the key changes or the task is dispatched.

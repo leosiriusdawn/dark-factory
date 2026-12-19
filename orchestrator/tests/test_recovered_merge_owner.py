@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args, get_type_hints
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.merge_rejoin_record import RecordedVerifyFailure, RejoinKind, RejoinStamp
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_halt_escalation import (
@@ -28,9 +30,18 @@ from orchestrator.merge_lane import (
     InFlightMergeRegistry,
     MergeBlockCategory,
     MergeOutcome,
+    QueuedBranch,
     WaiterRecord,
 )
-from orchestrator.recovered_merge_owner import RecoveredMergeOwner, Settled
+from orchestrator.merge_lane.disposition import MergeFailureDisposition
+from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinStep, RejoinWrite
+from orchestrator.recovered_merge_owner import (
+    REJOIN_ON,
+    RecoveredMergeOwner,
+    Settled,
+    rejoin_kind,
+)
+from orchestrator.stranded_verified_green import DURABLE_MERGE_FAILURE_STATUSES
 
 _TID = '40'
 _REQUEST_ID = 'mr-recovered'
@@ -40,6 +51,11 @@ _VERIFY_RED = MergeOutcome(
     block_category=MergeBlockCategory.POST_MERGE_VERIFY,
 )
 _SHUTDOWN = MergeOutcome(status='blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)
+_SCREEN_RED = MergeOutcome(
+    status='blocked',
+    reason='merge screen red: lint',
+    block_category=MergeBlockCategory.MERGE_SCREEN,
+)
 
 
 class StoreDown(Exception):
@@ -56,6 +72,16 @@ class FakeTaskStore:
         self.reads_fail = reads_fail
         self.writes_fail = writes_fail
         self.writes: list[tuple[str, str]] = []
+        self.rejoin_answer: RejoinWrite | Exception = RejoinWrite.PENDED
+        self.stamps: list[tuple[str, RejoinStamp]] = []
+
+    async def stamp_rejoin_then_pend(self, tid: str, stamp: RejoinStamp) -> RejoinWrite:
+        self.stamps.append((tid, stamp))
+        if isinstance(self.rejoin_answer, Exception):
+            raise self.rejoin_answer
+        if self.rejoin_answer is RejoinWrite.PENDED:
+            self.status = 'pending'
+        return self.rejoin_answer
 
     def is_actively_held(self, tid: str) -> bool:
         return self.held
@@ -94,12 +120,50 @@ class FakeMergeHalt:
         self.is_wip_halted = False
         self.unhalt_reasons.append(reason)
 
+    def unhalt_all_lanes(self, reason: str | None = None) -> None:
+        self.is_wip_halted = False
+        self.halt_owner_esc_id = None
+
+    def halt_for_wip(self, reason: str) -> None:
+        self.is_wip_halted = True
+        self.halt_owner_esc_id = None
+
+
+def _unhalt_when_its_owner_resolves(halt: FakeMergeHalt) -> Callable[[Escalation], None]:
+    """The halt rule of ``harness.py::Harness._on_escalation_resolved``."""
+    def on_resolved(esc: Escalation) -> None:
+        if esc.status != 'pending' and halt.is_halt_owner(esc.id):
+            halt.unhalt_wip()
+    return on_resolved
+
 
 @dataclass(frozen=True)
 class Request:
     result: asyncio.Future
     task_id: str = _TID
     request_id: str = _REQUEST_ID
+    branch: QueuedBranch = QueuedBranch.parse(_TID, 'task/')
+    task_files: list[str] | None = field(default_factory=lambda: ['orchestrator/a.py', 'docs/b.md'])
+    snapshot_tip: str | None = None
+    route: str = 'restart-recovery'
+
+
+@dataclass
+class FakeHolds:
+    """The restored-hold surface the owner calls; ``owned`` maps a task to its restoring request."""
+
+    owned: dict[str, str] = field(default_factory=lambda: {_TID: _REQUEST_ID})
+    released: list[tuple[str, str]] = field(default_factory=list)
+    handed: list[tuple[str, str, RejoinStamp]] = field(default_factory=list)
+
+    def holds(self, task_id: str, request_id: str) -> bool:
+        return self.owned.get(task_id) == request_id
+
+    def release(self, task_id: str, request_id: str) -> None:
+        self.released.append((task_id, request_id))
+
+    def hand_to_stamp(self, task_id: str, request_id: str, stamp: RejoinStamp) -> None:
+        self.handed.append((task_id, request_id, stamp))
 
 
 @dataclass
@@ -123,10 +187,16 @@ def reconcile_landing() -> AsyncMock:
 def _owner(
     store: FakeTaskStore, queue: EscalationQueue, reconcile_landing: AsyncMock,
     event_store: MagicMock | None = None, *, merge_halt: FakeMergeHalt | None = None,
+    in_flight: InFlightMergeRegistry | None = None, holds: FakeHolds | None = None,
+    branch_tip: Callable[[Any], Awaitable[str | None]] | None = None,
 ) -> RecoveredMergeOwner:
     return RecoveredMergeOwner(
         tasks=store, escalations=queue, reconcile_landing=reconcile_landing,
-        merge_halt=merge_halt, event_store=event_store,
+        merge_halt=merge_halt,
+        in_flight=in_flight if in_flight is not None else InFlightMergeRegistry(),
+        event_store=event_store,
+        holds=holds,
+        branch_tip=branch_tip,
     )
 
 
@@ -145,16 +215,16 @@ class TestDurableFailureBlocksAndEscalates:
     ) -> None:
         store = FakeTaskStore('in-progress')
 
-        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _VERIFY_RED)
+        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _SCREEN_RED)
 
         assert settled == Settled.BLOCKED
         assert store.writes == [(_TID, 'blocked')]
         [esc] = _open_l1s(queue)
-        assert esc.category == 'post_merge_verify'
+        assert esc.category == 'merge_screen'
         assert esc.agent_role == 'harness-recovered-merge-owner'
         assert esc.severity == 'blocking'
         assert _REQUEST_ID in esc.summary
-        assert 'post-merge verify red: test_x' in esc.summary + esc.detail
+        assert 'merge screen red: lint' in esc.summary + esc.detail
         reconcile_landing.assert_not_awaited()
 
     async def test_task_a_sweep_already_re_pended_is_blocked_with_one_l1(
@@ -162,7 +232,7 @@ class TestDurableFailureBlocksAndEscalates:
     ) -> None:
         store = FakeTaskStore('pending')
 
-        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _VERIFY_RED)
+        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _SCREEN_RED)
 
         assert settled == Settled.BLOCKED
         assert store.writes == [(_TID, 'blocked')]
@@ -174,9 +244,9 @@ class TestDurableFailureBlocksAndEscalates:
         store = FakeTaskStore('in-progress')
         owner = _owner(store, queue, reconcile_landing)
 
-        await owner.settle(_request(), _VERIFY_RED)
+        await owner.settle(_request(), _SCREEN_RED)
         store.status = 'in-progress'
-        await owner.settle(_request(), _VERIFY_RED)
+        await owner.settle(_request(), _SCREEN_RED)
 
         assert len(_open_l1s(queue)) == 1
 
@@ -186,7 +256,7 @@ class TestDurableFailureBlocksAndEscalates:
         event_store = MagicMock()
 
         await _owner(FakeTaskStore(), queue, reconcile_landing, event_store).settle(
-            _request(), _VERIFY_RED,
+            _request(), _SCREEN_RED,
         )
 
         [esc] = _open_l1s(queue)
@@ -200,7 +270,7 @@ class TestDurableFailureBlocksAndEscalates:
     ) -> None:
         store = FakeTaskStore('in-progress', held=True)
 
-        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _VERIFY_RED)
+        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _SCREEN_RED)
 
         assert settled == Settled.WORKFLOW_HELD
         assert store.writes == []
@@ -212,7 +282,7 @@ class TestDurableFailureBlocksAndEscalates:
     ) -> None:
         store = FakeTaskStore(status)
 
-        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _VERIFY_RED)
+        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _SCREEN_RED)
 
         assert settled == Settled.STATUS_MOVED
         assert store.writes == []
@@ -223,7 +293,7 @@ class TestDurableFailureBlocksAndEscalates:
     ) -> None:
         store = FakeTaskStore('in-progress', writes_fail=True)
 
-        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _VERIFY_RED)
+        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _SCREEN_RED)
 
         assert settled == Settled.BLOCK_UNWRITTEN
         [esc] = _open_l1s(queue)
@@ -235,7 +305,7 @@ class TestDurableFailureBlocksAndEscalates:
     ) -> None:
         store = FakeTaskStore(reads_fail=True)
 
-        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _VERIFY_RED)
+        settled = await _owner(store, queue, reconcile_landing).settle(_request(), _SCREEN_RED)
 
         assert settled == Settled.RAISED
         assert _open_l1s(queue) == []
@@ -351,6 +421,34 @@ async def _workflow_attached_to(
     ))
 
 
+def _adopt_as_recovered(
+    owner: RecoveredMergeOwner, registry: InFlightMergeRegistry, request: Request,
+) -> list[asyncio.Task[Settled]]:
+    """Acquire *request*'s slot as journal recovery does, then adopt it; its settles, once scheduled."""
+    registry.acquire(_TID, _TID, request.result, request_id=_REQUEST_ID, source='recovery')
+    settles: list[asyncio.Task[Settled]] = []
+    owner.adopt(
+        [request], schedule=lambda coro, *, label: settles.append(asyncio.create_task(coro)),
+    )
+    return settles
+
+
+async def _finalize(
+    request: Request, outcome: MergeOutcome, settles: list[asyncio.Task[Settled]],
+) -> Settled:
+    request.result.set_result(outcome)
+    await asyncio.sleep(0)
+    [settle] = settles
+    return await settle
+
+
+async def _settle_adopted(
+    owner: RecoveredMergeOwner, registry: InFlightMergeRegistry, request: Request,
+    outcome: MergeOutcome,
+) -> Settled:
+    return await _finalize(request, outcome, _adopt_as_recovered(owner, registry, request))
+
+
 @pytest.mark.asyncio
 class TestHaltOutcomeOwnsTheMergeHalt:
     @pytest.mark.parametrize('status', sorted(_HALT_OUTCOMES))
@@ -426,21 +524,48 @@ class TestHaltOutcomeOwnsTheMergeHalt:
         assert store.writes == []
 
     @pytest.mark.parametrize('status', sorted(_HALT_OUTCOMES))
-    async def test_a_held_task_is_left_to_its_workflow(
+    async def test_a_held_task_no_workflow_attached_to_gets_one_halt_owning_record(
         self, queue: EscalationQueue, reconcile_landing: AsyncMock, status: str,
     ) -> None:
         store = FakeTaskStore('in-progress', held=True)
         halt = FakeMergeHalt()
+        registry = InFlightMergeRegistry()
+        owner = _owner(store, queue, reconcile_landing, merge_halt=halt, in_flight=registry)
 
-        settled = await _owner(store, queue, reconcile_landing, merge_halt=halt).settle(
-            _request(), _HALT_OUTCOMES[status],
-        )
+        settled = await _settle_adopted(owner, registry, _request(), _HALT_OUTCOMES[status])
 
-        assert settled == Settled.WORKFLOW_HELD
-        assert _open_l1s(queue) == []
-        assert halt.owners == []
+        assert settled == Settled.HALTED
+        [esc] = _open_l1s(queue)
+        assert esc.category == MERGE_HALT_CATEGORY_BY_STATUS[status]
+        assert esc.agent_role == 'harness-recovered-merge-owner'
+        assert halt.owners == [esc.id]
         assert store.writes == []
         reconcile_landing.assert_not_awaited()
+
+    async def test_a_workflow_that_detached_before_the_outcome_leaves_the_halt_to_the_owner(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        halt = FakeMergeHalt()
+        registry = InFlightMergeRegistry()
+        owner = _owner(
+            FakeTaskStore('in-progress', held=True), queue, reconcile_landing,
+            merge_halt=halt, in_flight=registry,
+        )
+        request = _request()
+        settles = _adopt_as_recovered(owner, registry, request)
+        assert registry.attach(_TID, WaiterRecord(
+            request_id='mr-workflow', future=asyncio.get_running_loop().create_future(),
+            source='workflow',
+        ))
+        registry.detach(_TID, 'mr-workflow')
+
+        settled = await _finalize(request, _HALT_OUTCOMES['wip_halted'], settles)
+
+        assert settled == Settled.HALTED
+        [esc] = _open_l1s(queue)
+        assert esc.category == MERGE_HALT_CATEGORY_BY_STATUS['wip_halted']
+        assert esc.agent_role == 'harness-recovered-merge-owner'
+        assert halt.owners == [esc.id]
 
     @pytest.mark.parametrize('status', ['wip_halted', 'done_wip_recovery'])
     async def test_a_workflow_attached_to_the_recovered_request_alone_owns_the_halt(
@@ -451,7 +576,10 @@ class TestHaltOutcomeOwnsTheMergeHalt:
         registry.acquire(_TID, _TID, primary.result, request_id=_REQUEST_ID, source='recovery')
         halt = FakeMergeHalt()
         settles: list[asyncio.Task[Settled]] = []
-        _owner(FakeTaskStore('in-progress', held=True), queue, reconcile_landing, merge_halt=halt).adopt(
+        _owner(
+            FakeTaskStore('in-progress', held=True), queue, reconcile_landing,
+            merge_halt=halt, in_flight=registry,
+        ).adopt(
             [primary], schedule=lambda coro, *, label: settles.append(asyncio.create_task(coro)),
         )
         workflow = asyncio.create_task(_workflow_attached_to(registry, queue, halt))
@@ -479,6 +607,29 @@ class TestHaltOutcomeOwnsTheMergeHalt:
         assert len(_open_l1s_in(queue, 'stash_failed')) == 1
         assert len(halt.owners) == 1
 
+    async def test_a_recurrence_after_a_force_unhalt_files_and_owns_a_fresh_record(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        halt = FakeMergeHalt()
+        queue.set_resolve_callback(_unhalt_when_its_owner_resolves(halt))
+        owner = _owner(FakeTaskStore('in-progress'), queue, reconcile_landing, merge_halt=halt)
+        await owner.settle(_request(), _STASH_FAILED)
+        [first] = _open_l1s_in(queue, 'stash_failed')
+
+        halt.unhalt_all_lanes()
+        halt.halt_for_wip('stash failed again')
+        await owner.settle(_request(), _STASH_FAILED)
+
+        records = _open_l1s_in(queue, 'stash_failed')
+        assert len(records) == 2
+        [fresh] = [esc for esc in records if esc.id != first.id]
+        assert halt.owners == [first.id, fresh.id]
+        assert halt.is_halt_owner(fresh.id)
+        queue.resolve(first.id, 'the earlier stash failure')
+        assert halt.is_wip_halted, 'resolving the stale record released a halt it does not own'
+        queue.resolve(fresh.id, 'the recurrence')
+        assert not halt.is_wip_halted
+
 
 @pytest.mark.asyncio
 class TestWorkerShutdownOutcomeIsLeftForTheNextStart:
@@ -505,12 +656,12 @@ class TestWorkerShutdownOutcomeIsLeftForTheNextStart:
         owner = _owner(store, queue, reconcile_landing, merge_halt=FakeMergeHalt())
 
         await owner.settle(_request(), _SHUTDOWN)
-        settled = await owner.settle(_request(), _VERIFY_RED)
+        settled = await owner.settle(_request(), _SCREEN_RED)
 
         assert settled == Settled.BLOCKED
         assert store.writes == [(_TID, 'blocked')]
         [esc] = _open_l1s(queue)
-        assert 'post-merge verify red' in esc.summary
+        assert 'merge screen red' in esc.summary
 
     async def test_the_restored_requests_landing_leaves_no_stale_l1(
         self, queue: EscalationQueue, reconcile_landing: AsyncMock,
@@ -569,7 +720,7 @@ class TestAdoptSchedulesASettleWhenTheFutureFinalizes:
         request = _request()
         _owner(store, queue, reconcile_landing).adopt([request], schedule=collector)
 
-        request.result.set_result(_VERIFY_RED)
+        request.result.set_result(_SCREEN_RED)
         await asyncio.sleep(0)
 
         [(coro, label)] = collector.scheduled
@@ -607,3 +758,256 @@ class TestAdoptSchedulesASettleWhenTheFutureFinalizes:
         await asyncio.sleep(0)
 
         assert collector.scheduled == []
+
+
+_CONFLICT = MergeOutcome(status='conflict', reason='rebase conflict in app.py')
+_SHUTDOWN_STATUS = 'blocked'
+
+
+class TestRejoinOnNamesTheFixableOutcomes:
+    def test_rejoin_kind_is_rejoin_on_for_every_status_and_category(self) -> None:
+        for status in get_args(get_type_hints(MergeOutcome)['status']):
+            for category in MergeBlockCategory:
+                outcome = MergeOutcome(status=status, reason='x', block_category=category)
+                assert rejoin_kind(outcome) == REJOIN_ON.get((status, category)), (status, category)
+
+    def test_rejoin_on_is_a_content_conflict_or_a_red_verify(self) -> None:
+        expected = {('conflict', category): RejoinKind.CONTENT_CONFLICT for category in MergeBlockCategory}
+        expected[('blocked', MergeBlockCategory.MERGE_NEEDS_REBASE)] = RejoinKind.CONTENT_CONFLICT
+        expected[('blocked', MergeBlockCategory.POST_MERGE_VERIFY)] = RejoinKind.RED_VERIFY
+        assert dict(REJOIN_ON) == expected
+
+    def test_every_rejoin_status_is_a_durable_failure(self) -> None:
+        assert {status for status, _category in REJOIN_ON} <= DURABLE_MERGE_FAILURE_STATUSES
+
+    @pytest.mark.parametrize('category', list(MergeBlockCategory), ids=lambda c: c.value)
+    def test_the_worker_shutdown_outcome_never_rejoins(self, category: MergeBlockCategory) -> None:
+        shutdown = MergeOutcome(
+            status=_SHUTDOWN_STATUS, reason=MERGE_WORKER_SHUTDOWN_REASON, block_category=category,
+        )
+        assert rejoin_kind(shutdown) is None
+
+
+def _emitted(event_store: MagicMock, event_type: EventType) -> list[dict[str, Any]]:
+    return [
+        call.kwargs['data'] for call in event_store.emit.call_args_list
+        if call.args == (event_type,)
+    ]
+
+
+async def _tip_from_branch(_request: Any) -> str | None:
+    return 'b' * 40
+
+
+@pytest.mark.asyncio
+class TestAFixableOutcomeRejoinsTheTasksWorkflow:
+    @pytest.mark.parametrize(('snapshot_tip', 'branch_tip', 'tip'), [
+        pytest.param('a' * 40, _tip_from_branch, 'a' * 40, id='snapshot_tip'),
+        pytest.param(None, _tip_from_branch, 'b' * 40, id='branch_tip'),
+        pytest.param(None, None, None, id='no_tip'),
+    ])
+    async def test_a_conflict_stamps_then_pends_and_keeps_the_hold(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+        snapshot_tip: str | None, branch_tip: Any, tip: str | None,
+    ) -> None:
+        store = FakeTaskStore('in-progress', held=True)
+        holds = FakeHolds()
+        event_store = MagicMock()
+        request = Request(
+            result=asyncio.get_running_loop().create_future(), snapshot_tip=snapshot_tip,
+        )
+
+        settled = await _owner(
+            store, queue, reconcile_landing, event_store, holds=holds, branch_tip=branch_tip,
+        ).settle(request, _CONFLICT)
+
+        assert settled == Settled.REJOINED
+        [(tid, stamp)] = store.stamps
+        assert tid == _TID
+        assert stamp.request_id == _REQUEST_ID
+        assert stamp.outcome_kind is RejoinKind.CONTENT_CONFLICT
+        assert stamp.reason == 'rebase conflict in app.py'
+        assert stamp.tip == tip
+        assert stamp.files == ('orchestrator/a.py', 'docs/b.md')
+        stamped_at = datetime.fromisoformat(stamp.stamped_at)
+        assert stamped_at.utcoffset() == timedelta(0)
+        assert store.writes == []
+        assert _open_l1s(queue) == []
+        assert holds.released == []
+        assert holds.handed == [(_TID, _REQUEST_ID, stamp)]
+        assert _emitted(event_store, EventType.escalation_created) == []
+        [rejoined] = _emitted(event_store, EventType.task_rejoined_merge)
+        assert rejoined['request_id'] == _REQUEST_ID
+        assert rejoined['outcome_kind'] == RejoinKind.CONTENT_CONFLICT
+        assert rejoined['step'] == RejoinStep.STAMPED
+
+    async def test_a_red_verify_rejoins_as_a_red_verify(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+
+        settled = await _owner(store, queue, reconcile_landing, holds=FakeHolds()).settle(
+            _request(), _VERIFY_RED,
+        )
+
+        assert settled == Settled.REJOINED
+        [(_tid, stamp)] = store.stamps
+        assert stamp.outcome_kind is RejoinKind.RED_VERIFY
+
+    async def test_a_task_fault_red_verify_stamps_its_typed_failure_and_full_reason(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+        skew = MergeOutcome(
+            status='blocked',
+            reason='Post-merge verification failed: 2 tests red\n\n<full verify report>',
+            block_category=MergeBlockCategory.POST_MERGE_VERIFY,
+            failure_category='pytest',
+            failure_cause_hint='tests/test_x.py::test_y',
+            disposition=MergeFailureDisposition.INTEGRATION_SKEW,
+        )
+
+        settled = await _owner(store, queue, reconcile_landing, holds=FakeHolds()).settle(_request(), skew)
+
+        assert settled == Settled.REJOINED
+        [(_tid, stamp)] = store.stamps
+        assert stamp.reason == skew.reason
+        assert stamp.verify_failure == RecordedVerifyFailure(
+            category='pytest', cause_hint='tests/test_x.py::test_y', disposition='integration_skew',
+        )
+
+    @pytest.mark.parametrize('outcome', [
+        _CONFLICT,
+        MergeOutcome(
+            status='blocked', reason='train suffix needs rebase',
+            block_category=MergeBlockCategory.MERGE_NEEDS_REBASE,
+        ),
+    ], ids=['conflict', 'needs_rebase'])
+    async def test_a_content_conflict_stamp_records_no_verify_failure(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock, outcome: MergeOutcome,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+
+        settled = await _owner(store, queue, reconcile_landing, holds=FakeHolds()).settle(_request(), outcome)
+
+        assert settled == Settled.REJOINED
+        [(_tid, stamp)] = store.stamps
+        assert stamp.outcome_kind is RejoinKind.CONTENT_CONFLICT
+        assert stamp.verify_failure is None
+
+    async def test_a_branch_tip_reader_that_raises_stamps_no_tip(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+
+        async def unreadable(_request: Any) -> str | None:
+            raise OSError('git gone')
+
+        settled = await _owner(
+            store, queue, reconcile_landing, holds=FakeHolds(), branch_tip=unreadable,
+        ).settle(_request(), _CONFLICT)
+
+        assert settled == Settled.REJOINED
+        [(_tid, stamp)] = store.stamps
+        assert stamp.tip is None
+
+    async def test_at_the_rejoin_bound_the_task_is_blocked_with_one_l1(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+        store.rejoin_answer = RejoinWrite.BOUND_REACHED
+        holds = FakeHolds()
+
+        settled = await _owner(store, queue, reconcile_landing, holds=holds).settle(
+            _request(), _VERIFY_RED,
+        )
+
+        assert settled == Settled.BLOCKED
+        assert store.writes == [(_TID, 'blocked')]
+        [esc] = _open_l1s(queue)
+        assert esc.category == 'post_merge_verify'
+        assert 'rejoin bound' in esc.detail
+        assert holds.released == [(_TID, _REQUEST_ID)]
+        assert holds.handed == []
+
+    async def test_a_stamp_that_never_reaches_the_store_blocks_with_one_l1(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+        store.rejoin_answer = RejoinStampUnwritten(_TID, 'update_task failed or was refused')
+        holds = FakeHolds()
+
+        settled = await _owner(store, queue, reconcile_landing, holds=holds).settle(
+            _request(), _CONFLICT,
+        )
+
+        assert settled == Settled.BLOCKED
+        assert store.writes == [(_TID, 'blocked')]
+        [esc] = _open_l1s(queue)
+        assert 'rejoin stamp did not reach the store' in esc.detail
+        assert holds.released == [(_TID, _REQUEST_ID)]
+        assert holds.handed == []
+
+    async def test_a_pend_that_fails_after_the_stamp_landed_still_rejoins(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+        store.rejoin_answer = StoreDown('status write failed after the stamp landed')
+        holds = FakeHolds()
+        event_store = MagicMock()
+
+        settled = await _owner(
+            store, queue, reconcile_landing, event_store, holds=holds,
+        ).settle(_request(), _CONFLICT)
+
+        assert settled == Settled.REJOINED
+        [(_tid, stamp)] = store.stamps
+        assert store.writes == []
+        assert _open_l1s(queue) == []
+        assert holds.released == []
+        assert holds.handed == [(_TID, _REQUEST_ID, stamp)]
+        [rejoined] = _emitted(event_store, EventType.task_rejoined_merge)
+        assert rejoined['step'] == RejoinStep.STAMPED
+
+    @pytest.mark.parametrize('outcome', [
+        _SCREEN_RED,
+        MergeOutcome(status='error', reason='git exploded'),
+        MergeOutcome(status='unknown_branch', reason='no such branch'),
+    ], ids=lambda outcome: f'{outcome.status}-{outcome.block_category.value}')
+    async def test_an_outcome_outside_rejoin_on_blocks_and_never_stamps(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock, outcome: MergeOutcome,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+
+        settled = await _owner(store, queue, reconcile_landing, holds=FakeHolds()).settle(
+            _request(), outcome,
+        )
+
+        assert settled == Settled.BLOCKED
+        assert store.stamps == []
+        assert len(_open_l1s(queue)) == 1
+
+    async def test_a_task_its_workflow_holds_is_never_stamped(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        store = FakeTaskStore('in-progress', held=True)
+
+        settled = await _owner(store, queue, reconcile_landing, holds=FakeHolds(owned={})).settle(
+            _request(), _CONFLICT,
+        )
+
+        assert settled == Settled.WORKFLOW_HELD
+        assert store.stamps == []
+
+    @pytest.mark.parametrize('outcome', [_SHUTDOWN, *_HALT_OUTCOMES.values()],
+                             ids=lambda outcome: outcome.status)
+    async def test_the_shutdown_and_halt_arms_never_stamp(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock, outcome: MergeOutcome,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+
+        await _owner(
+            store, queue, reconcile_landing, merge_halt=FakeMergeHalt(), holds=FakeHolds(),
+        ).settle(_request(), outcome)
+
+        assert store.stamps == []

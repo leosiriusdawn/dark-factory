@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _eval_refusal import answered, refused_agent_result
 from click.testing import CliRunner
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import default_price_table

@@ -40,7 +40,8 @@ Three independent early-return gates in :func:`check`:
    2964 exists to establish: the render-time Live-Workflow Signals section
    must never call a task not-live while this gate rejects writes to it.
    Gate 2 adds one Gate-2-only input (task 8330): ``dependency_statuses``,
-   read by :func:`read_dependency_statuses`, feeds the detector's rule 6. The
+   the statuses of the task's local and external dependencies read by
+   :func:`read_dependency_statuses`, feeds the detector's rule 6. The
    remaining disagreement therefore runs one way only: the renderer can
    over-report such a task as live, never under-report it. Parity is task
    8385.
@@ -63,18 +64,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
 from shared.task_fields import dependency_ids as task_dependency_ids
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
+from shared.task_statuses import TaskStatus
 
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
+from fused_memory.services.external_dep_statuses import resolve_external_statuses
 from fused_memory.services.live_workflow_detector import (
     corroboration_verdict,
+    external_dependency_ids,
     is_corroboration_gated,
     is_pure_gate_metadata,
     is_unclaimed_awaiting_dependency,
@@ -289,6 +293,18 @@ def _reject(
 # ---------------------------------------------------------------------------
 
 
+def _rule_6_applies_to_target(target_status: str | None) -> bool:
+    """Whether detector rule 6 may drop the bare lock for a recon write to *target_status*.
+
+    Terminal targets only: since start on queued work (task 12586) the
+    scheduler may start the task on a sealed dependency, and only a terminal
+    write refuses a dispatch write that raced it, at the interceptor's
+    terminal-exit gate
+    (tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
+    """
+    return target_status in TERMINAL_STATUSES
+
+
 class DependencyStatusReader(Protocol):
     """The slice of ``TaskBackendProtocol`` that :func:`read_dependency_statuses` needs."""
 
@@ -303,21 +319,48 @@ async def read_dependency_statuses(
     *,
     project_root: str,
     tag: str | None,
+    target_status: str | None,
+    root_for_project: Callable[[str], str | None],
 ) -> Mapping[str, str] | None:
-    """Read the statuses of *task_snapshot*'s dependencies for :func:`check`'s Gate 2.
+    """Read the statuses of *task_snapshot*'s local and external dependencies for
+    :func:`check`'s Gate 2.
 
-    One batch read, and none at all for a non-dict snapshot or a task with no
-    dependency ids. Returns ``None`` in those cases and, logged at WARNING,
-    when the read raises; ``None`` leaves detector rule 6 inert, so a failure
-    fails safe toward live.
+    One batch read of the local ids at *project_root*, plus one per foreign
+    project of ``metadata.external_deps``, resolved through *root_for_project*
+    by :func:`resolve_external_statuses` and keyed by the verbatim dep string;
+    a local status wins a key collision, so a malformed external dep (which
+    resolves under its own verbatim string) cannot shadow a local one.
+
+    No read at all where rule 6 cannot fire: a non-terminal *target_status*
+    (:func:`_rule_6_applies_to_target`), a snapshot that is not a pending task,
+    or a task with no dependencies. The caller holds the project write lock, so
+    a skipped read keeps a foreign-project read off every other write. Returns
+    ``None`` in those cases and, logged at WARNING, when any read raises;
+    ``None`` leaves detector rule 6 inert, so a failure fails safe toward live.
     """
-    if not isinstance(task_snapshot, dict):
+    if not _rule_6_applies_to_target(target_status):
         return None
-    dep_ids = task_dependency_ids(task_snapshot)
-    if not dep_ids:
+    if not isinstance(task_snapshot, dict) or task_snapshot.get('status') != TaskStatus.PENDING:
         return None
+    local = task_dependency_ids(task_snapshot)
+    external = external_dependency_ids(task_snapshot)
+    if not local and not external:
+        return None
+
+    async def _read_foreign(root: str, ids: list[str]) -> Mapping[str, str]:
+        return await reader.get_statuses_raw(root, ids=ids)
+
     try:
-        return await reader.get_statuses_raw(project_root, tag=tag, ids=dep_ids)
+        local_statuses = (
+            await reader.get_statuses_raw(project_root, tag=tag, ids=local) if local else {}
+        )
+        external_statuses = (
+            await resolve_external_statuses(
+                external, root_for_project=root_for_project, read_statuses=_read_foreign,
+            )
+            if external else {}
+        )
+        return {**external_statuses, **local_statuses}
     except Exception:
         logger.warning(
             'recon_write_policy.read_dependency_statuses: dependency status read failed '
@@ -486,12 +529,13 @@ async def check(
     gate; ``task_interceptor`` passes the
     ``reconciliation.live_workflow_max_worktree_age_hours`` config leaf.
 
-    ``dependency_statuses`` (task 8330) is the ``{dep_id: status}`` map of the
-    task's dependencies, normally from :func:`read_dependency_statuses`. With
+    ``dependency_statuses`` (task 8330) is the ``{dep_key: status}`` map of the
+    task's local and external dependencies, normally from :func:`read_dependency_statuses`. With
     ``task_snapshot`` it feeds :func:`is_unclaimed_awaiting_dependency`, whose
     verdict is forwarded as ``unclaimed_awaiting_dependency`` and keys
-    detector rule 6, which drops the bare lock for a task the scheduler will
-    not dispatch. An absent or unreadable map leaves the rule inert.
+    detector rule 6, which drops the bare lock for such a task. It is forwarded
+    only for a terminal ``target_status`` (:func:`_rule_6_applies_to_target`
+    says why). An absent or unreadable map leaves the rule inert.
 
     Gate 3 (stale snapshot, op-agnostic, checked last): ``snapshot_token is
     not None`` AND it disagrees with ``live_status`` ->
@@ -556,8 +600,9 @@ async def check(
             status=live_status,
             task_kind=parsed_metadata.get('task_kind'),
             pure_gate=is_pure_gate_metadata(parsed_metadata),
-            unclaimed_awaiting_dependency=is_unclaimed_awaiting_dependency(
-                task_snapshot, dependency_statuses,
+            unclaimed_awaiting_dependency=(
+                _rule_6_applies_to_target(target_status)
+                and is_unclaimed_awaiting_dependency(task_snapshot, dependency_statuses)
             ),
             corroborated=corroborated,
             max_worktree_age_hours=max_worktree_age_hours,

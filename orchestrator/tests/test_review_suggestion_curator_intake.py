@@ -7,12 +7,12 @@ import json
 import pytest
 from _review_fixtures import review_issue
 
-from orchestrator.agents.triage import suggestion_hash
 from orchestrator.review_suggestions.curator_intake import (
     REVIEW_SUGGESTIONS_SPAWN_CONTEXT,
     review_suggestion_parent,
     review_suggestion_submit_arguments,
 )
+from orchestrator.review_suggestions.dedup import suggestion_hash
 
 TASK_ID = '6201'
 PROJECT_ROOT = '/srv/project'

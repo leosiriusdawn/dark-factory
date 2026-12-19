@@ -52,6 +52,8 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared real-git scaffolding (pre-1)
 # ---------------------------------------------------------------------------
@@ -609,7 +611,7 @@ def _make_plan_workflow(tmp_path: Path) -> tuple[TaskWorkflow, AsyncMock]:
 
     from _orch_helpers import pydantic_spec
     from _workflow_helpers import invoke_stub_awaiting_builder
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     assignment = MagicMock()
     assignment.task_id = '3033'
@@ -743,6 +745,7 @@ def _write_plan(artifacts: TaskArtifacts, workflow: TaskWorkflow) -> None:
         ],
         'steps': [dict(s) for s in _PLAN_STEPS],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     workflow.plan = artifacts.read_plan()
 
@@ -864,6 +867,7 @@ class TestA1PartiallyCommittedPlanStillRunsExecute:
             'prerequisites': [],
             'steps': [dict(s) for s in _PLAN_STEPS],
         })
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance(workflow.session_id)
 
         (wt / 'red.py').write_text('def test_x(): assert True\n')
@@ -878,7 +882,7 @@ class TestA1PartiallyCommittedPlanStillRunsExecute:
         invoke, build_implementer_prompt = _stub_execute_collaborators(workflow)
 
         async def _mark_pending_done(_role, build_prompt, *_args, **_kwargs):
-            from shared.cli_invoke import AgentResult
+            from shared.cli_result import AgentResult
 
             await build_prompt()
             artifacts.update_step_status('step-2', 'done', 'impl-commit-sha')
@@ -1177,6 +1181,7 @@ def _write_steps_plan(
         'prerequisites': [dict(p) for p in (prerequisites or [])],
         'steps': [dict(s) for s in steps],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     workflow.plan = artifacts.read_plan()
 

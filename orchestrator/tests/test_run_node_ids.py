@@ -14,7 +14,16 @@ from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, env_resolving_running_int
 from _poll_responsive import poll_responsive
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.verify import run_node_id_results, run_node_ids
+from orchestrator.verify import (
+    NodeIdCollection,
+    NodeIdGroup,
+    node_id_collections,
+    node_id_module_candidates,
+    provision_merge_tree,
+    run_node_id_groups,
+    run_node_id_results,
+    run_node_ids,
+)
 
 pytestmark = [
     pytest.mark.xdist_group('run_node_ids_real_pytest'),
@@ -145,6 +154,7 @@ def _module_config(prefix: str, test_command: str = 'pytest') -> ModuleConfig:
     )
 
 
+@pytest.mark.large
 def test_each_id_gets_its_own_status(tmp_path):
     tree = _make_tree(tmp_path)
     ids = [
@@ -172,6 +182,7 @@ def test_each_id_gets_its_own_status(tmp_path):
     assert not list((tree / '.df-verify-junit').glob('report*.xml'))
 
 
+@pytest.mark.large
 def test_a_run_that_reports_its_ids_is_not_rerun(tmp_path):
     tree = _make_tree(tmp_path)
     sessions = _count_sessions(tree / 'pkg')
@@ -185,6 +196,7 @@ def test_a_run_that_reports_its_ids_is_not_rerun(tmp_path):
     assert _sessions(sessions) == 1
 
 
+@pytest.mark.large
 def test_a_module_or_class_id_names_every_testcase_under_it(tmp_path):
     tree = _make_tree(tmp_path)
     (tree / 'pkg' / 'tests' / 'test_green.py').write_text(
@@ -206,6 +218,7 @@ def test_a_module_or_class_id_names_every_testcase_under_it(tmp_path):
     }
 
 
+@pytest.mark.large
 def test_an_uncollectable_id_errors_alone(tmp_path):
     tree = _make_tree(tmp_path)
 
@@ -216,6 +229,7 @@ def test_an_uncollectable_id_errors_alone(tmp_path):
     assert dict(statuses) == {OK: 'pass', BAD: 'fail', SKIP: 'skipped', MISSING: 'error'}
 
 
+@pytest.mark.large
 def test_a_refused_run_costs_fewer_sessions_than_ids(tmp_path):
     tree = _make_tree(tmp_path)
     sessions = _count_sessions(tree / 'pkg')
@@ -229,6 +243,7 @@ def test_a_refused_run_costs_fewer_sessions_than_ids(tmp_path):
     assert _sessions(sessions) < len(ids)
 
 
+@pytest.mark.large
 def test_a_collection_error_errors_only_its_own_id(tmp_path):
     tree = _make_tree(tmp_path)
     (tree / 'pkg' / 'tests' / 'test_broken.py').write_text(
@@ -350,6 +365,7 @@ def _run_two_recording_modules(
     return dict(statuses), records
 
 
+@pytest.mark.large
 def test_concurrent_groups_overlap_with_distinct_reports(tmp_path):
     statuses, records = _run_two_recording_modules(tmp_path, concurrent_groups=True)
 
@@ -365,6 +381,7 @@ def test_concurrent_groups_overlap_with_distinct_reports(tmp_path):
     assert not reports & merge_verify_reports, reports
 
 
+@pytest.mark.large
 def test_default_runs_groups_one_at_a_time(tmp_path):
     statuses, records = _run_two_recording_modules(tmp_path, concurrent_groups=False)
 
@@ -380,6 +397,7 @@ def test_default_runs_groups_one_at_a_time(tmp_path):
     assert first_end <= second_start, records
 
 
+@pytest.mark.large
 @pytest.mark.parametrize('concurrent_groups', [False, True], ids=['serial', 'concurrent'])
 def test_a_module_that_writes_no_report_errors_only_its_own_ids(tmp_path, concurrent_groups):
     tree = _make_two_module_tree(tmp_path)
@@ -395,6 +413,7 @@ def test_a_module_that_writes_no_report_errors_only_its_own_ids(tmp_path, concur
     assert dict(statuses) == {A_OK: 'pass', A_BAD: 'fail', B_OK: 'error', B_BAD: 'error'}
 
 
+@pytest.mark.large
 def test_ids_are_mapped_and_keyed_one_by_one(tmp_path):
     tree = _make_two_module_tree(tmp_path)
     a_ok_module_relative = 'tests/test_a.py::test_ok'
@@ -441,6 +460,7 @@ def _spinning_pids(pids: Path) -> dict[str, int]:
     return {module: int((pids / module).read_text()) for module in TWO_MODULES if (pids / module).exists()}
 
 
+@pytest.mark.large
 def test_a_cancelled_concurrent_run_returns_only_after_a_group_only_sigkill_ends(tmp_path):
     """pkg_a's test ignores SIGTERM, so only terminate_process_group's SIGKILL ends it.
 
@@ -510,6 +530,7 @@ def _results(tree: Path, ids: list[str]):
     return asyncio.run(run_node_id_results(tree, _make_config(tree), [_module_config('pkg')], ids))
 
 
+@pytest.mark.large
 def test_a_failing_id_carries_its_junit_failure_text(tmp_path):
     tree = _make_detail_tree(tmp_path)
 
@@ -523,6 +544,7 @@ def test_a_failing_id_carries_its_junit_failure_text(tmp_path):
     assert 'teardown fails' not in results[FAIL_THEN_TEARDOWN_ERROR].detail
 
 
+@pytest.mark.large
 def test_a_setup_error_carries_its_junit_error_text(tmp_path):
     tree = _make_tree(tmp_path)
 
@@ -532,6 +554,7 @@ def test_a_setup_error_carries_its_junit_error_text(tmp_path):
     assert 'setup fails' in results[SETUP_ERROR].detail
 
 
+@pytest.mark.large
 def test_a_passing_or_skipped_id_has_no_detail(tmp_path):
     tree = _make_tree(tmp_path)
 
@@ -542,6 +565,7 @@ def test_a_passing_or_skipped_id_has_no_detail(tmp_path):
     }
 
 
+@pytest.mark.large
 def test_an_unmappable_or_uncollected_id_errors_with_no_detail(tmp_path):
     tree = _make_tree(tmp_path)
 
@@ -552,6 +576,7 @@ def test_an_unmappable_or_uncollected_id_errors_with_no_detail(tmp_path):
     }
 
 
+@pytest.mark.large
 def test_run_node_ids_is_the_status_projection_of_the_results(tmp_path):
     tree = _make_detail_tree(tmp_path)
     ids = [OK, BAD, SKIP, SETUP_ERROR, PARAMETRIZED_ONE_FAILS, DEFECT, ABSENT_FILE]
@@ -561,3 +586,189 @@ def test_run_node_ids_is_the_status_projection_of_the_results(tmp_path):
     statuses = asyncio.run(run_node_ids(tree, config, module_configs, ids))
 
     assert {node_id: result.status for node_id, result in results.items()} == dict(statuses)
+
+
+def _make_pkg_lib_tree(tmp_path: Path) -> Path:
+    """Modules ``pkg`` and ``lib`` holding the same relative probe file."""
+    tree = _make_tree(tmp_path)
+    (tree / 'lib' / 'tests').mkdir(parents=True)
+    (tree / 'lib' / 'pytest.ini').write_text('[pytest]\n', encoding='utf-8')
+    (tree / 'lib' / 'tests' / 'test_probe.py').write_text(_PROBE, encoding='utf-8')
+    return tree
+
+
+class TestNodeIdModuleCandidates:
+    """Every module whose tree holds an id's file, as the flake gate's mapping probes it."""
+
+    def test_a_module_relative_path_in_two_modules_names_both_in_module_order(self, tmp_path):
+        tree = _make_pkg_lib_tree(tmp_path)
+        modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
+
+        assert node_id_module_candidates(tree, modules, 'tests/test_probe.py::test_ok') == (
+            ('pkg', 'pkg/tests/test_probe.py::test_ok'),
+            ('lib', 'lib/tests/test_probe.py::test_ok'),
+        )
+
+    def test_a_root_qualified_id_names_its_own_module(self, tmp_path):
+        tree = _make_pkg_lib_tree(tmp_path)
+        modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
+
+        assert node_id_module_candidates(tree, modules, OK) == (('pkg', OK),)
+
+    def test_a_path_in_no_module_names_none(self, tmp_path):
+        tree = _make_pkg_lib_tree(tmp_path)
+        modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
+
+        assert node_id_module_candidates(tree, modules, ABSENT_FILE) == ()
+
+    def test_without_require_file_a_prefix_led_id_names_its_module_though_its_file_is_absent(self, tmp_path):
+        tree = _make_pkg_lib_tree(tmp_path)
+        modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
+
+        assert node_id_module_candidates(tree, modules, ABSENT_FILE, require_file=False) == (('pkg', ABSENT_FILE),)
+        assert node_id_module_candidates(tree, modules, 'tests/test_absent.py::test_x', require_file=False) == ()
+
+    def test_an_empty_prefix_is_never_a_candidate(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        modules = {'': _module_config(''), 'pkg': _module_config('pkg')}
+
+        assert node_id_module_candidates(tree, modules, OK) == (('pkg', OK),)
+        assert node_id_module_candidates(tree, {'': _module_config('')}, 'pkg/tests/test_probe.py') == ()
+
+
+def _group(prefix: str, *ids: str) -> NodeIdGroup:
+    return NodeIdGroup(module=_module_config(prefix), qualified_by_id={node_id: node_id for node_id in ids})
+
+
+@pytest.mark.large
+class TestRunNodeIdGroups:
+    """Already-mapped groups, run serially, each keeping the verify result of its run."""
+
+    def test_results_match_run_node_id_results(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        config = _make_config(tree)
+        ids = [OK, BAD, SKIP, PARAMETRIZED_ONE_FAILS]
+
+        [group_run] = asyncio.run(run_node_id_groups(tree, config, [_group('pkg', *ids)]))
+        flat = asyncio.run(run_node_id_results(tree, config, [_module_config('pkg')], ids))
+
+        assert group_run.module == 'pkg'
+        assert dict(group_run.results) == dict(flat)
+
+    def test_a_failing_group_keeps_a_red_verify_naming_the_test(self, tmp_path):
+        tree = _make_tree(tmp_path)
+
+        [group_run] = asyncio.run(run_node_id_groups(tree, _make_config(tree), [_group('pkg', OK, BAD)]))
+
+        assert group_run.verify is not None
+        assert group_run.verify.passed is False
+        assert group_run.verify.category
+        assert 'test_bad' in group_run.verify.failure_report()
+
+    def test_a_passing_group_keeps_a_green_verify(self, tmp_path):
+        tree = _make_tree(tmp_path)
+
+        [group_run] = asyncio.run(run_node_id_groups(tree, _make_config(tree), [_group('pkg', OK, BOX_Z)]))
+
+        assert group_run.verify is not None
+        assert group_run.verify.passed is True
+
+    def test_a_bisected_group_keeps_the_run_in_which_an_id_failed(self, tmp_path):
+        tree = _make_tree(tmp_path)
+
+        [group_run] = asyncio.run(run_node_id_groups(tree, _make_config(tree), [_group('pkg', BAD, MISSING)]))
+
+        assert group_run.results[BAD].status == 'fail'
+        assert group_run.results[MISSING].status == 'error'
+        assert group_run.verify is not None
+        assert group_run.verify.passed is False
+        assert 'test_bad' in group_run.verify.failure_report()
+
+    def test_one_run_per_group_in_the_order_given(self, tmp_path):
+        tree = _make_pkg_lib_tree(tmp_path)
+
+        runs = asyncio.run(run_node_id_groups(
+            tree, _make_config(tree),
+            [_group('lib', 'lib/tests/test_probe.py::test_ok'), _group('pkg', BAD)],
+        ))
+
+        assert [run.module for run in runs] == ['lib', 'pkg']
+        assert runs[0].results['lib/tests/test_probe.py::test_ok'].status == 'pass'
+        assert runs[1].results[BAD].status == 'fail'
+
+
+def _collections(tree: Path, qualified_ids: list[str]) -> dict[str, NodeIdCollection]:
+    return asyncio.run(node_id_collections(tree, _make_config(tree), _module_config('pkg'), qualified_ids))
+
+
+def _collection(tree: Path, qualified_id: str) -> NodeIdCollection:
+    return _collections(tree, [qualified_id])[qualified_id]
+
+
+@pytest.mark.large
+class TestNodeIdCollection:
+    """Whether a tree holds an id, decided from pytest's collect-only exit codes alone."""
+
+    @pytest.mark.parametrize('node_id', [OK, PARAMETRIZED_ALL_PASS, 'pkg/tests/test_probe.py::TestBox'])
+    def test_a_collected_id_is_contained(self, tmp_path, node_id):
+        assert _collection(_make_tree(tmp_path), node_id) is NodeIdCollection.CONTAINS
+
+    def test_a_test_missing_from_a_collecting_file_is_not_in_it(self, tmp_path):
+        assert _collection(_make_tree(tmp_path), MISSING) is NodeIdCollection.NOT_IN_FILE
+
+    def test_any_id_of_a_file_with_no_tests_is_not_in_it(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        (tree / 'pkg' / 'tests' / 'test_empty.py').write_text('VALUE = 1\n', encoding='utf-8')
+
+        assert _collection(tree, 'pkg/tests/test_empty.py::test_x') is NodeIdCollection.NOT_IN_FILE
+
+    @pytest.mark.parametrize('name', ['test_ok', 'test_missing'])
+    def test_an_id_of_a_file_that_fails_to_import_is_not_collected(self, tmp_path, name):
+        tree = _make_tree(tmp_path)
+        (tree / 'pkg' / 'tests' / 'test_broken.py').write_text(
+            'import not_a_module_anywhere\n\n\ndef test_ok():\n    pass\n', encoding='utf-8',
+        )
+
+        assert _collection(tree, f'pkg/tests/test_broken.py::{name}') is NodeIdCollection.NOT_COLLECTED
+
+    @pytest.mark.parametrize('node_id', [OK, MISSING])
+    def test_any_id_under_a_broken_conftest_is_not_collected(self, tmp_path, node_id):
+        tree = _make_tree(tmp_path)
+        (tree / 'pkg' / 'conftest.py').write_text('raise RuntimeError("conftest fails")\n', encoding='utf-8')
+
+        assert _collection(tree, node_id) is NodeIdCollection.NOT_COLLECTED
+
+    def test_quiet_addopts_change_nothing(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        (tree / 'pkg' / 'pytest.ini').write_text('[pytest]\naddopts = -q\n', encoding='utf-8')
+
+        assert _collection(tree, OK) is NodeIdCollection.CONTAINS
+        assert _collection(tree, MISSING) is NodeIdCollection.NOT_IN_FILE
+
+    def test_a_file_is_probed_once_however_many_of_its_ids_need_it(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        log = _count_sessions(tree / 'pkg')
+        also_missing = 'pkg/tests/test_probe.py::test_also_missing'
+
+        held = _collections(tree, [OK, MISSING, also_missing])
+
+        assert held == {
+            OK: NodeIdCollection.CONTAINS,
+            MISSING: NodeIdCollection.NOT_IN_FILE,
+            also_missing: NodeIdCollection.NOT_IN_FILE,
+        }
+        assert _sessions(log) == 4
+
+
+@pytest.mark.medium
+class TestProvisionMergeTree:
+    def test_no_provisioning_command_provisions(self, tmp_path):
+        tree = _make_tree(tmp_path)
+
+        assert asyncio.run(provision_merge_tree(tree, _make_config(tree))) is True
+
+    def test_a_failing_provisioning_command_does_not(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        config = _make_config(tree).model_copy(update={'verify_cold_preprovision_command': 'false'})
+
+        assert asyncio.run(provision_merge_tree(tree, config)) is False

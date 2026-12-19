@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Find, and with --apply reclaim, DF verify-host leftovers that no live run holds.
 
-Classes: `_merge-<8hex>` and task worktrees under each repo's `.worktrees/`,
-and `df-verify-*.scope` user units. Report-only by default. Stdlib only, so
+Classes: `_merge-<8hex>` and task worktrees under each repo's worktree dir
+(`--worktree-dir`, default `.worktrees/`), and `df-verify-*.scope` user units.
+Report-only by default. Stdlib only, so
 `--host H` can run this same file on H over ssh. The worktree classes refuse
 a repo that holds an orchestrator's task store. Which mechanism bounds each
 class, and what this tool never touches: OPERATIONS.md, "Verify-host disk
@@ -263,13 +264,10 @@ def pgid_records(base: Path) -> tuple[PgidRecord, ...]:
 @dataclass(frozen=True)
 class RepoFacts:
     repo: Path
+    base: Path
     registrations: Mapping[Path, Registration]
     pgid_records: tuple[PgidRecord, ...]
     cwds: frozenset[Path]
-
-    @property
-    def base(self) -> Path:
-        return self.repo / WORKTREE_BASE_NAME
 
     def pgid_live_for(self, path: Path) -> bool:
         return any(record.live and record.worktree is not None
@@ -665,11 +663,12 @@ class RepoReport:
         return [records, free]
 
 
-def repo_pass(repo: Path, kinds: frozenset[Kind], cwds: frozenset[Path],
+def repo_pass(repo: Path, worktree_dir: str, kinds: frozenset[Kind], cwds: frozenset[Path],
               min_age_seconds: float, apply: bool) -> RepoReport:
     free_before = shutil.disk_usage(repo).free
-    facts = RepoFacts(repo=repo, registrations=registrations(repo),
-                      pgid_records=pgid_records(repo / WORKTREE_BASE_NAME), cwds=cwds)
+    base = repo / worktree_dir
+    facts = RepoFacts(repo=repo, base=base, registrations=registrations(repo),
+                      pgid_records=pgid_records(base), cwds=cwds)
     judge = reclaim_worktree if apply else report_worktree
     verdicts = tuple(judge(candidate, facts, min_age_seconds)
                      for candidate in worktree_candidates(facts.base, kinds))
@@ -702,7 +701,10 @@ def non_negative_hours(text: str) -> float:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=PROG, description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--repo", action="append", type=Path,
-                        help=f"checkout whose .worktrees/ to scan (repeatable; default {DEFAULT_REPO})")
+                        help=f"checkout whose worktree dir to scan (repeatable; default {DEFAULT_REPO})")
+    parser.add_argument("--worktree-dir", default=WORKTREE_BASE_NAME,
+                        help="worktree dir under each --repo, the project's git.worktree_dir "
+                             f"(default {WORKTREE_BASE_NAME})")
     parser.add_argument("--class", dest="classes", action="append", type=Kind,
                         choices=list(Kind), help="class to consider (repeatable; default all)")
     parser.add_argument("--min-age-hours", type=non_negative_hours, default=24.0,
@@ -718,7 +720,8 @@ def forwarded_args(ns: argparse.Namespace) -> list[str]:
     """Every parsed option except --host, re-serialised for the remote run."""
     args = [word for repo in ns.repo or [] for word in ("--repo", str(repo))]
     args += [word for kind in ns.classes or [] for word in ("--class", str(kind))]
-    args += ["--min-age-hours", repr(ns.min_age_hours), "--cgroup-root", str(ns.cgroup_root)]
+    args += ["--worktree-dir", ns.worktree_dir, "--min-age-hours", repr(ns.min_age_hours),
+             "--cgroup-root", str(ns.cgroup_root)]
     return [*args, "--apply"] if ns.apply else args
 
 
@@ -760,7 +763,8 @@ def run_local(ns: argparse.Namespace) -> int:
         return EXIT_USAGE
     cwds = process_cwds() if repos else frozenset()
     reports: list[RepoReport | ScopeReport] = [
-        repo_pass(repo, kinds, cwds, ns.min_age_hours * 3600, ns.apply) for repo in repos]
+        repo_pass(repo, ns.worktree_dir, kinds, cwds, ns.min_age_hours * 3600, ns.apply)
+        for repo in repos]
     if Kind.VERIFY_SCOPE in kinds:
         reports.append(scope_pass(ns.cgroup_root, ns.apply))
     verdicts = [verdict for report in reports for verdict in report.verdicts]

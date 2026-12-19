@@ -32,12 +32,21 @@ from pathlib import Path
 import pytest
 from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
+    LANE_LOCK_HELD_PROBE_SEED_SCRIPT,
+    LANE_LOCK_NOT_HELD_RC,
     commit_seed_script,
     make_seed_test_repo,
     warm_pool_git_config,
 )
 
 from orchestrator.git_ops import GitOps, SeedLaneLock, WorktreeKind, _run
+from orchestrator.verify_cancel import (
+    acquire_merge_verify_flock,
+    lane_lock_path,
+    release_merge_verify_flock,
+)
+
+pytestmark = pytest.mark.medium
 
 # Mirrors the real script's lock stage: refuse (75) when ${LANE_DIR}.lock is
 # already held, UNLESS the caller asserts it holds the lock itself.
@@ -287,6 +296,78 @@ class TestSeedLaneLockReentrancy:
             'with LEFT_TO_SCRIPT and a foreign holder, the seed script must '
             f'still self-refuse (75) — got rc={rc_locked}, meaning inv.2 '
             'single-consumer exclusivity was silently dropped'
+        )
+
+
+@pytest.mark.asyncio
+class TestSeedRunsUnderAHeldLaneLock:
+    """Whenever DF asserts --assume-lane-lock-held, <lane>.lock is really held.
+
+    LANE_LOCK_HELD_PROBE_SEED_SCRIPT probes the lock as reify L1's
+    lane_lock_assert_held does, so these tests pin the hold itself at the
+    subprocess boundary rather than the flock argv.
+    """
+
+    async def test_take_holds_the_lane_lock_while_the_seed_runs(
+        self, seed_repo: Path,
+    ):
+        git_ops = GitOps(warm_pool_git_config(), seed_repo)
+        lane = await _make_lane(seed_repo, git_ops, LANE_LOCK_HELD_PROBE_SEED_SCRIPT)
+
+        rc = await _seed(git_ops, lane, '--fresh-checkout', lane_lock=SeedLaneLock.TAKE)
+
+        assert rc == 0, (
+            f'TAKE seed must run under a held <lane>.lock, got rc={rc}. '
+            f'rc={LANE_LOCK_NOT_HELD_RC} (LANE_LOCK_NOT_HELD_RC) means the script '
+            'ran with <lane>.lock unheld: the outer flock -x wrapper is gone '
+            'while --assume-lane-lock-held is still asserted.'
+        )
+        assert (lane / 'target' / 'seeded.bin').exists(), 'seed did not run'
+
+    async def test_held_by_caller_seeds_under_the_callers_own_hold(
+        self, seed_repo: Path,
+    ):
+        git_ops = GitOps(warm_pool_git_config(), seed_repo)
+        lane = await _make_lane(seed_repo, git_ops, LANE_LOCK_HELD_PROBE_SEED_SCRIPT)
+
+        fd = acquire_merge_verify_flock(lane_lock_path(lane), 1.0)
+        assert fd is not None, 'setup: could not take <lane>.lock'
+        try:
+            rc = await _seed(
+                git_ops, lane, '--fresh-checkout',
+                lane_lock=SeedLaneLock.HELD_BY_CALLER, lock_wait_secs=1.0,
+            )
+        finally:
+            release_merge_verify_flock(fd)
+
+        assert rc == 0, (
+            f'HELD_BY_CALLER seed must run under the caller\'s hold, got rc={rc}. '
+            'rc=124 means DF wrapped a second outer flock around its own '
+            f'caller\'s lock; rc={LANE_LOCK_NOT_HELD_RC} means the script did '
+            'not see the caller\'s hold.'
+        )
+        assert (lane / 'target' / 'seeded.bin').exists(), 'seed did not run'
+
+    async def test_held_by_caller_without_a_hold_is_refused(
+        self, seed_repo: Path,
+    ):
+        """Non-vacuity control: the probe fires on a free lock, and
+        HELD_BY_CALLER takes no lock of its own."""
+        git_ops = GitOps(warm_pool_git_config(), seed_repo)
+        lane = await _make_lane(seed_repo, git_ops, LANE_LOCK_HELD_PROBE_SEED_SCRIPT)
+
+        rc = await _seed(
+            git_ops, lane, '--fresh-checkout',
+            lane_lock=SeedLaneLock.HELD_BY_CALLER, lock_wait_secs=1.0,
+        )
+
+        assert rc == LANE_LOCK_NOT_HELD_RC, (
+            f'an asserted but unheld <lane>.lock must be refused with '
+            f'{LANE_LOCK_NOT_HELD_RC}, got rc={rc}: either the stub\'s probe no '
+            'longer detects a free lock, or HELD_BY_CALLER took a lock itself'
+        )
+        assert not (lane / 'target' / 'seeded.bin').exists(), (
+            'the seed ran although the asserted lock was not held'
         )
 
 

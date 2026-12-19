@@ -27,6 +27,8 @@ from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.suffix_graph import EMPTY_SUFFIX_CONFLICT_GRAPH, SuffixConflictGraph
 
+pytestmark = pytest.mark.medium
+
 # ── fixtures (mirrors test_merge_queue_finalize_head_visibility.py) ────────────
 
 
@@ -612,7 +614,7 @@ class TestConflictsWithMain:
 
 @pytest.mark.asyncio
 class TestRecomputeDebounce:
-    """Recompute is a no-op when signature (suffix request_ids, main_sha) unchanged.
+    """Recompute is a no-op when signature (waiting ids, main_sha, order) unchanged.
 
     RED until step-12 GREEN adds the signature short-circuit.
     """

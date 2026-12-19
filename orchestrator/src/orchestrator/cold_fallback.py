@@ -11,7 +11,11 @@ FALLBACK, reported:
 
 - ``git_ops.py::GitOps.acquire_spec_lane`` with the spec pool exhausted, and
   ``git_ops.py::GitOps._spec_lane_cold_fallback`` (storage absent, worktree
-  add, reset, clean or seed failure): site ``spec_lane``. Both
+  add, reset, clean or seed failure): site ``spec_lane``. A seed that times
+  out on its lane lock first tries each other FREE lane, so the cold build
+  happens only when the lock times out on every FREE lane tried, and
+  ``git_ops.py::GitOps.acquire_spec_lane`` reports that with reason
+  ``seed_lane_lock_timeout``. Both
   ``merge_lane/liveness.py::_acquire_warm_verify_worktree`` and the local arm
   of ``merge_lane/liveness.py::acquire_chain_build_lane`` reach these arms.
 - ``git_ops.py::GitOps.ephemeral_worktree`` with ``warm_seed=True`` whose seed
@@ -33,8 +37,15 @@ DELIBERATE, never reported:
   first run).
 - ``GitOps.acquire_spec_lane`` with no spec pool configured.
 - The remote arm of ``merge_lane/liveness.py::acquire_chain_build_lane``.
-- ``merge_lane/liveness.py::drift_check_lane`` with no pool. With a pool it
-  defers the drift check and never builds cold.
+- ``merge_lane/liveness.py::drift_check_lane`` with no pool. With a pool and
+  no persistent merge lane it defers the drift check and never builds cold.
+- ``merge_lane/liveness.py::drift_check_lane`` on the persistent
+  ``_merge-verify`` lane whose own ``target/`` is absent. That run is the
+  lane's first build, like a local merge verify's first run there or the
+  OPERATIONS.md "Rebuilding the warm base" procedure. The lane is never
+  seeded, because a seeded build root cannot be promoted: reify's
+  ``evict-dirty-target-units.py`` ``require_real_mtimes`` refuses the seed's
+  2020-01-01 stamp.
 - ``merge_lane/shadow.py::_run_cold_shadow_verify_suite`` and
   ``merge_lane/shadow.py::_run_cold_shadow_verify``.
 - ``merge_lane/liveness.py::_acquire_warm_verify_worktree`` when the inv.6
@@ -103,6 +114,7 @@ class ShortfallReason(StrEnum):
     RESET_FAILED = 'reset_failed'
     CLEAN_FAILED = 'clean_failed'
     SEED_FAILED = 'seed_failed'
+    SEED_LANE_LOCK_TIMEOUT = 'seed_lane_lock_timeout'
     SEED_RAISED = 'seed_raised'
     WARM_BASE_ABSENT = 'warm_base_absent'
     WARM_BASE_INDETERMINATE = 'warm_base_indeterminate'

@@ -9,11 +9,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shlex
 import signal
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
@@ -34,9 +35,13 @@ from _lane_confirm_project import (
 )
 from _orch_helpers import env_resolving_running_interpreter
 from _poll_responsive import poll_responsive
+from _pytest_output_shapes import CONFTEST_IMPORT_ERROR
+from _reify_confirm_contract import REIFY_OUTCOME_RECORD, REIFY_REFUSED_PREFIX, UNNAMED_RED
 from _serial_recovery_helpers import effective_worker_count
 from shared.proc_group import pid_running
+from shared.verify_admission import nice_prefix
 
+from orchestrator.build_canon import UNPREFIXED
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_confirm import (
     CONFIRM_TEST_TIMEOUT_SECS,
@@ -60,6 +65,7 @@ from orchestrator.offline_lane_confirm import (
     serial_confirm_command,
 )
 from orchestrator.offline_lane_records import (
+    FIRST_LINE_MAX_CHARS,
     LEGACY_INFRA_COMMAND,
     LEGACY_NUMERIC_COMMAND,
     EndedBy,
@@ -89,6 +95,8 @@ from orchestrator.pytest_temp_root import private_roots_dir
 from orchestrator.verify import parse_pytest_failures
 from orchestrator.verify_cmd import ToolKind, parse_config_command
 
+pytestmark = pytest.mark.medium
+
 T0 = datetime(2026, 10, 16, 9, 0, 0, tzinfo=UTC)
 JUNIT_PATH = Path('/records/unit/pass/confirm.junit.xml')
 FUSED_MEMORY_ADDOPTS = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not integration'"
@@ -105,6 +113,25 @@ _VERIFY_USAGE_DUMP = (
     'Options:\n'
     '  --scope <all|rust|gui|infra>  Restrict verification to a subsystem.\n'
 )
+
+_TRACEBACK_IMPORT_ERROR = (
+    'Traceback (most recent call last):',
+    '  File "/p/cli.py", line 3, in <module>',
+    '    from y import X',
+    "ImportError: cannot import name 'X' from 'y' (/p/y.py)",
+)
+
+
+def _outcome_record(
+    reproduced: tuple[str, ...] = (), cleared: tuple[str, ...] = (), inconclusive: tuple[str, ...] = (),
+) -> str:
+    """reify's outcome record naming *reproduced*, *cleared* and *inconclusive*."""
+    return json.dumps({
+        'tree_oid': 'b' * 40,
+        'reproduced': list(reproduced),
+        'cleared': list(cleared),
+        'inconclusive': list(inconclusive),
+    })
 
 
 def _run(
@@ -146,6 +173,7 @@ class _Call:
     cwd: Path
     output_format: OutputFormat
     junit_path: Path | None
+    nice: list[str]
 
 
 @dataclass
@@ -155,12 +183,17 @@ class _FakeRunner:
     rerun: RunRecord
     text: str = ''
     junit_path: Path = JUNIT_PATH
+    writes: Mapping[str, str] = field(default_factory=dict)
     calls: list[_Call] = field(default_factory=list)
 
     async def __call__(
-        self, argv: Any, *, cwd: Path, output_format: OutputFormat, junit_path: Path | None,
+        self, argv: Any, *, cwd: Path, output_format: OutputFormat, junit_path: Path | None, nice: Any,
     ) -> Launched:
-        self.calls.append(_Call(list(argv), cwd, output_format, junit_path))
+        self.calls.append(_Call(list(argv), cwd, output_format, junit_path, list(nice)))
+        for relative, content in self.writes.items():
+            written = cwd / relative
+            written.parent.mkdir(parents=True, exist_ok=True)
+            written.write_text(content, encoding='utf-8')
         return Launched(self.rerun, self.text[-2000:], self.text)
 
     @property
@@ -228,7 +261,7 @@ class TestConfirmMode:
         run_cwd = target.worktree / 'fused-memory'
         call = runner.only_call
         assert (call.cwd, call.output_format) == (run_cwd, OutputFormat.PYTEST)
-        assert call.argv[0] == 'nice' and call.argv[-3:-1] == ['sh', '-c']
+        assert call.nice == nice_prefix('background') and call.argv[-3:-1] == ['sh', '-c']
         if _narrowable(command):
             assert outcome == Confirmed(ConfirmMode.NARROWED, ('tests/t.py::test_a',), (), ())
             assert call.junit_path == JUNIT_PATH
@@ -502,6 +535,95 @@ class TestConfirmUnconfirmable:
         assert runner.calls == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('leg', [Leg.GENERIC, Leg.INFRA])
+    @pytest.mark.parametrize(
+        ('lines', 'returncode', 'detail'),
+        [
+            (CONFTEST_IMPORT_ERROR, 4, "exit 4: ModuleNotFoundError: No module named 'openai'"),
+            (_TRACEBACK_IMPORT_ERROR, 1, "exit 1: ImportError: cannot import name 'X' from 'y' (/p/y.py)"),
+        ],
+        ids=['conftest-load', 'traceback'],
+    )
+    async def test_a_red_detection_naming_no_test_that_printed_an_import_error_names_it(
+        self, tmp_path: Path, leg: Leg, lines: tuple[str, ...], returncode: int, detail: str,
+    ) -> None:
+        target = _generic(tmp_path) if leg is Leg.GENERIC else ConfirmTarget.infra(tmp_path)
+        log = tmp_path / 'detect.log'
+        log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        runner = _FakeRunner(_rerun())
+
+        outcome = await confirm(target, replace(_run(returncode=returncode), output_path=str(log)), runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.DETECT_IMPORT_ERROR, detail)
+        assert runner.calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'lines',
+        [
+            (
+                'Traceback (most recent call last):',
+                '  File "/p/cli.py", line 3, in <module>',
+                "UnicodeEncodeError: 'ascii' codec can't encode character",
+            ),
+            (
+                "  warning: ModuleNotFoundError: No module named 'x'",
+                "see ImportError: cannot import name 'X' from 'y'",
+                "E  ModuleNotFoundError: No module named 'x'",
+            ),
+        ],
+        ids=['no-import-error', 'indented-or-mid-line'],
+    )
+    async def test_a_log_without_a_line_starting_with_an_import_error_names_no_import_error(
+        self, tmp_path: Path, lines: tuple[str, ...],
+    ) -> None:
+        log = tmp_path / 'detect.log'
+        log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        runner = _FakeRunner(_rerun())
+
+        outcome = await confirm(_generic(tmp_path), replace(_run(returncode=3), output_path=str(log)), runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, '3')
+        assert runner.calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('kind', ['missing', 'directory'])
+    async def test_an_unreadable_detect_log_keeps_red_named_no_test_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str,
+    ) -> None:
+        log = tmp_path / 'detect.log'
+        if kind == 'directory':
+            log.mkdir()
+        runner = _FakeRunner(_rerun())
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.offline_lane_confirm'):
+            outcome = await confirm(_generic(tmp_path), replace(_run(returncode=4), output_path=str(log)), runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, '4')
+        assert runner.calls == []
+        warnings = [
+            record for record in caplog.records
+            if record.name == 'orchestrator.offline_lane_confirm' and record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert str(log) in warnings[0].getMessage()
+        assert warnings[0].getMessage().startswith('offline-lane: unit detect run head=abcdef0123:')
+
+    @pytest.mark.asyncio
+    async def test_an_import_error_line_in_the_detail_is_capped(self, tmp_path: Path) -> None:
+        exception = f"ModuleNotFoundError: No module named '{'x' * 600}'"
+        log = tmp_path / 'detect.log'
+        log.write_text(f'E   {exception}\n', encoding='utf-8')
+
+        outcome = await confirm(
+            _generic(tmp_path), replace(_run(returncode=4), output_path=str(log)), _FakeRunner(_rerun()),
+        )
+
+        assert isinstance(outcome, Unconfirmable)
+        assert outcome.reason is UnconfirmableReason.DETECT_IMPORT_ERROR
+        assert outcome.detail == f'exit 4: {exception[:FIRST_LINE_MAX_CHARS]}'
+
+    @pytest.mark.asyncio
     async def test_an_id_failing_the_round_trip_runs_no_confirm(self, tmp_path: Path) -> None:
         runner = _FakeRunner(_rerun())
         detect = _run(('tests/t.py::test_ok', 'failed'), ('tests/t.py::test_a[x', 'failed'))
@@ -567,18 +689,42 @@ class TestConfirmUnconfirmable:
         outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
         assert outcome == Unconfirmable(UnconfirmableReason.USAGE_TEXT, line.strip())
 
+    @pytest.mark.asyncio
+    async def test_a_numeric_refusal_is_confirm_refused_naming_what_reify_refused(self, tmp_path: Path) -> None:
+        runner = _FakeRunner(_rerun(returncode=64), text=f'{REIFY_REFUSED_PREFIX}{UNNAMED_RED}\n')
+        outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+        assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, UNNAMED_RED)
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_reason_in_the_detail_is_capped(self, tmp_path: Path) -> None:
+        reason = f'unnamed red — {"step 5 exited 1; " * 80}'
+        runner = _FakeRunner(_rerun(returncode=64), text=f'{REIFY_REFUSED_PREFIX}{reason}\n')
+        outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+        assert len(reason.strip()) > FIRST_LINE_MAX_CHARS
+        assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, reason[:FIRST_LINE_MAX_CHARS])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('returncode', [1, NUMERIC_CONFIRM_IDS_EXIT])
+    async def test_a_refusal_line_on_another_exit_is_not_a_refusal(self, tmp_path: Path, returncode: int) -> None:
+        line = f'{REIFY_REFUSED_PREFIX}{UNNAMED_RED}'
+        runner = _FakeRunner(_rerun(returncode=returncode), text=f'{line}\n')
+        outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+        assert outcome == Unconfirmable(UnconfirmableReason.USAGE_TEXT, line.strip())
+
     def test_every_reason_is_covered_here(self) -> None:
         covered = {
             UnconfirmableReason.NO_DETECT_RECORD,
             UnconfirmableReason.DETECT_SIGNAL_ENDED,
             UnconfirmableReason.DETECT_TIMED_OUT,
             UnconfirmableReason.DETECT_RED_NAMED_NO_TEST,
+            UnconfirmableReason.DETECT_IMPORT_ERROR,
             UnconfirmableReason.ID_FAILED_ROUND_TRIP,
             UnconfirmableReason.CONFIRM_SIGNAL_ENDED,
             UnconfirmableReason.CONFIRM_TIMED_OUT,
             UnconfirmableReason.CONFIRM_EXITED_NONZERO_NAMING_NO_TEST,
             UnconfirmableReason.NUMERIC_EXIT,
             UnconfirmableReason.USAGE_TEXT,
+            UnconfirmableReason.CONFIRM_REFUSED,
         }
         assert covered == set(UnconfirmableReason)
 
@@ -593,6 +739,7 @@ class TestLegacyLegs:
         assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, ('tests::test_b', 'tests::test_a'), (), ())
         assert runner.only_call == _Call(
             [RUN_OFFLINE_DEEP_SCRIPT, '--test-threads=1', '--confirm-failed'], tmp_path, OutputFormat.OPAQUE, None,
+            nice_prefix('background'),
         )
 
     @pytest.mark.asyncio
@@ -613,7 +760,7 @@ class TestLegacyLegs:
 
         assert outcome == Confirmed(ConfirmMode.INTERSECTED, ('test_x.sh',), ('test_y.sh',), ('test_z.sh',))
         assert runner.only_call == _Call(
-            [RUN_ALL_INFRA_SCRIPT, '--scope', INFRA_SCOPE], tmp_path, OutputFormat.INFRA, None,
+            [RUN_ALL_INFRA_SCRIPT, '--scope', INFRA_SCOPE], tmp_path, OutputFormat.INFRA, None, [],
         )
 
     @pytest.mark.asyncio
@@ -624,6 +771,104 @@ class TestLegacyLegs:
         outcome = await confirm(_generic(tmp_path, 'make check'), detect, runner)
 
         assert outcome == Confirmed(ConfirmMode.INTERSECTED, (), ('tests/t.py::test_a',), ())
+
+
+def _confirm_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records
+        if record.name == 'orchestrator.offline_lane_confirm' and record.levelno == logging.WARNING
+    ]
+
+
+class TestNumericOutcomeRecord:
+    """reify's outcome record names what a numeric confirm cleared and left inconclusive (reify task 12226)."""
+
+    @pytest.mark.asyncio
+    async def test_a_green_confirm_names_what_the_record_cleared_and_left_inconclusive(self, tmp_path: Path) -> None:
+        cleared = ('t::b (debug profile)', 'gui/m > t')
+        record = _outcome_record(cleared=cleared, inconclusive=('t::c',))
+        runner = _FakeRunner(_rerun(returncode=0), writes={REIFY_OUTCOME_RECORD: record})
+
+        outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+
+        assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, (), cleared, ('t::c',))
+
+    @pytest.mark.asyncio
+    async def test_a_reproducing_confirm_names_the_printed_ids_and_the_records_clears(self, tmp_path: Path) -> None:
+        record = _outcome_record(reproduced=('t::a',), cleared=('t::b',))
+        runner = _FakeRunner(
+            _rerun(returncode=NUMERIC_CONFIRM_IDS_EXIT), text='t::a\n', writes={REIFY_OUTCOME_RECORD: record},
+        )
+
+        outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+
+        assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, ('t::a',), ('t::b',), ())
+
+    @pytest.mark.asyncio
+    async def test_an_older_reify_is_not_credited_with_a_record_an_earlier_run_left(self, tmp_path: Path) -> None:
+        stale = tmp_path / REIFY_OUTCOME_RECORD
+        stale.parent.mkdir(parents=True)
+        stale.write_text(_outcome_record(cleared=('t::b',)), encoding='utf-8')
+        runner = _FakeRunner(_rerun(returncode=0))
+
+        outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+
+        assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, (), (), ())
+        assert not stale.exists()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory permissions')
+    @pytest.mark.asyncio
+    async def test_a_stale_record_that_cannot_be_removed_is_not_read(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        stale = tmp_path / REIFY_OUTCOME_RECORD
+        stale.parent.mkdir(parents=True)
+        stale.write_text(_outcome_record(cleared=('t::b',)), encoding='utf-8')
+        stale.parent.chmod(0o500)
+        try:
+            with caplog.at_level(logging.WARNING, logger='orchestrator.offline_lane_confirm'):
+                outcome = await confirm(
+                    ConfirmTarget.numeric(tmp_path), _run(returncode=1), _FakeRunner(_rerun(returncode=0)),
+                )
+        finally:
+            stale.parent.chmod(0o700)
+
+        assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, (), (), ())
+        assert any(str(stale) in message for message in _confirm_warnings(caplog))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'record',
+        [
+            'not json {',
+            '[]',
+            json.dumps({'tree_oid': 'b' * 40, 'reproduced': [], 'cleared': [1], 'inconclusive': []}),
+            json.dumps({'tree_oid': 'b' * 40, 'reproduced': [], 'cleared': ['t::b']}),
+        ],
+        ids=['not-json', 'a-list', 'cleared-not-strings', 'inconclusive-missing'],
+    )
+    async def test_a_malformed_record_names_nothing_and_warns_naming_its_path(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, record: str,
+    ) -> None:
+        runner = _FakeRunner(_rerun(returncode=0), writes={REIFY_OUTCOME_RECORD: record})
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.offline_lane_confirm'):
+            outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+
+        assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, (), (), ())
+        assert any(str(tmp_path / REIFY_OUTCOME_RECORD) in message for message in _confirm_warnings(caplog))
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_wins_over_a_record_present(self, tmp_path: Path) -> None:
+        runner = _FakeRunner(
+            _rerun(returncode=64),
+            text=f'{REIFY_REFUSED_PREFIX}{UNNAMED_RED}\n',
+            writes={REIFY_OUTCOME_RECORD: _outcome_record(cleared=('t::b',))},
+        )
+
+        outcome = await confirm(ConfirmTarget.numeric(tmp_path), _run(returncode=1), runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, UNNAMED_RED)
 
 
 class TestConfirmTarget:
@@ -846,6 +1091,99 @@ class TestIntersectedRoundTrip:
         assert runner.calls == []
 
 
+AUDIT_COMMAND = 'FOO=1 run-audit --config c.yaml'
+
+
+def _appending(command: str = AUDIT_COMMAND) -> LaneCommand:
+    return _lane_command(command).model_copy(update={'confirm_appends_ids': True})
+
+
+def _appended_ids_argv(command: str, *ids: str) -> list[str]:
+    return ['sh', '-c', f'{command} "$@"', 'sh', *ids]
+
+
+class TestAppendedIdsNarrowing:
+    """A command declaring ``confirm_appends_ids`` is confirmed by running it with the failing ids appended."""
+
+    def test_the_audit_shaped_command_is_opaque_to_the_lanes_own_narrowing(self) -> None:
+        assert not _narrowable(AUDIT_COMMAND)
+
+    def test_a_detection_naming_ids_narrows(self) -> None:
+        assert confirm_mode(_appending(), _run(('m::tests/t.py::test_a', 'failed'))) is ConfirmMode.NARROWED
+
+    def test_a_detection_without_ids_intersects(self) -> None:
+        detect = _run(('m::tests/t.py::test_a', 'failed'), ids_available=False)
+        assert confirm_mode(_appending(), detect) is ConfirmMode.INTERSECTED
+
+    @pytest.mark.asyncio
+    async def test_the_confirm_appends_each_id_as_its_own_argument_in_detection_order(self, tmp_path: Path) -> None:
+        ids = ('m::tests/t.py::test_b', 'm::tests/t.py::test_a[x y]', 'n::tests/u.py::test_c')
+        project = _project(tmp_path)
+        runner = _FakeRunner(_rerun(*((node, 'failed') for node in ids)))
+
+        outcome = await confirm(
+            ConfirmTarget.generic(_appending(), project), _run(*((node, 'failed') for node in ids)), runner,
+        )
+
+        assert outcome == Confirmed(ConfirmMode.NARROWED, ids, (), ())
+        assert runner.only_call == _Call(
+            _appended_ids_argv(AUDIT_COMMAND, *ids), project / 'fused-memory', OutputFormat.PYTEST, None,
+            nice_prefix('background'),
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_declaration_wins_over_narrowing_a_structured_pytest_command(self, tmp_path: Path) -> None:
+        runner = _FakeRunner(_rerun(('tests/t.py::test_a', 'failed')))
+
+        await confirm(
+            ConfirmTarget.generic(_appending('pytest -m integration'), _project(tmp_path)),
+            _run(('tests/t.py::test_a', 'failed')),
+            runner,
+        )
+
+        assert runner.only_call.argv == _appended_ids_argv('pytest -m integration', 'tests/t.py::test_a')
+        assert runner.only_call.junit_path is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('rerun', 'expected'),
+        [
+            pytest.param(
+                _rerun(('m::t.py::a', 'failed')),
+                (('m::t.py::a',), ('m::t.py::b',), ()),
+                id='a-session-complete-rerun-clears-what-it-did-not-name',
+            ),
+            pytest.param(
+                _rerun(('m::t.py::a', 'failed'), session_complete=False),
+                (('m::t.py::a',), (), ('m::t.py::b',)),
+                id='a-session-incomplete-rerun-leaves-what-it-did-not-name-inconclusive',
+            ),
+        ],
+    )
+    async def test_the_rerun_record_decides_the_partition(
+        self, tmp_path: Path, rerun: RunRecord, expected: tuple[tuple[str, ...], ...],
+    ) -> None:
+        detect = _run(('m::t.py::a', 'failed'), ('m::t.py::b', 'failed'))
+
+        outcome = await confirm(ConfirmTarget.generic(_appending(), _project(tmp_path)), detect, _FakeRunner(rerun))
+
+        assert outcome == Confirmed(ConfirmMode.NARROWED, *expected)
+
+    @pytest.mark.asyncio
+    async def test_an_id_with_unbalanced_brackets_runs_no_confirm(self, tmp_path: Path) -> None:
+        runner = _FakeRunner(_rerun(('m::t.py::x[a', 'failed')))
+        detect = _run(('m::t.py::ok', 'failed'), ('m::t.py::x[a', 'failed'))
+
+        outcome = await confirm(ConfirmTarget.generic(_appending(), _project(tmp_path)), detect, runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, 'm::t.py::x[a')
+        assert runner.calls == []
+
+    def test_the_reproduce_line_appends_the_shell_quoted_ids(self) -> None:
+        line = reproduce_line(_appending(), ['m::t.py::x[a b]', 'n::u.py'])
+        assert line == f"cd fused-memory && {AUDIT_COMMAND} 'm::t.py::x[a b]' n::u.py"
+
+
 LANE = LaneCommand(name='lane', command='pytest -q tests', cwd='.')
 OPAQUE = LaneCommand(name='opaque', command='timeout 600 pytest -q tests', cwd='.')
 KILLED = LaneCommand(name='killed', command='kill -9 $$', cwd='.')
@@ -906,6 +1244,7 @@ def _confirm_record(store: RunRecordStore, command: str) -> RunRecord:
 class TestRealPytestGenericLeg:
     """PRD §6 scenarios 6–11 against real nested pytest sessions in a tmp project."""
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_6_failing_detection_then_passing_the_narrowed_confirm_clears(
         self, tmp_path: Path, store: RunRecordStore,
@@ -919,6 +1258,7 @@ class TestRealPytestGenericLeg:
         assert evidence.junit_path == str(require_current_pass(store, LANE.name).junit_path(Phase.CONFIRM))
         assert evidence.outcomes == {node_id('test_flaky'): 'passed'}
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_an_xdist_loadgroup_detection_is_confirmed_by_its_plain_node_id(
         self, tmp_path: Path, store: RunRecordStore,
@@ -933,6 +1273,7 @@ class TestRealPytestGenericLeg:
         assert outcome == Confirmed(ConfirmMode.NARROWED, (), (node_id('test_grouped_flaky'),), ())
         assert _confirm_record(store, LANE.name).outcomes == {node_id('test_grouped_flaky'): 'passed'}
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_a_pooled_detection_of_a_flaky_worker_id_test_is_cleared_by_the_narrowed_confirm(
         self, tmp_path: Path, store: RunRecordStore,
@@ -947,6 +1288,7 @@ class TestRealPytestGenericLeg:
         assert outcome == Confirmed(ConfirmMode.NARROWED, (), (node_id('test_flaky_uses_worker_id'),), ())
         assert _confirm_record(store, LANE.name).outcomes == {node_id('test_flaky_uses_worker_id'): 'passed'}
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_a_pooled_detection_leaves_the_hosts_default_pytest_temp_root_untouched(
         self, tmp_path: Path, store: RunRecordStore, monkeypatch: pytest.MonkeyPatch,
@@ -982,6 +1324,7 @@ class TestRealPytestGenericLeg:
             f'before: {before}\nafter:  {after}'
         )
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_7_an_opaque_confirm_red_only_on_another_test_reproduces_only_the_detected_one(
         self, tmp_path: Path, store: RunRecordStore,
@@ -994,6 +1337,7 @@ class TestRealPytestGenericLeg:
         assert outcome == Confirmed(ConfirmMode.INTERSECTED, (node_id('test_steady_fail'),), (), ())
         assert node_id('test_red_on_rerun') in {f.node for f in _confirm_record(store, OPAQUE.name).failures}
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_8_a_confirm_exiting_nonzero_naming_no_test_is_unconfirmable_on_each_spaced_pass(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1013,6 +1357,7 @@ class TestRealPytestGenericLeg:
         assert outcomes == [Unconfirmable(UnconfirmableReason.CONFIRM_EXITED_NONZERO_NAMING_NO_TEST, crashed)] * 2
         assert pass_starts[1] - pass_starts[0] >= SPACING
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_9_failed_in_detection_and_errored_at_setup_in_the_confirm_is_inconclusive(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1023,6 +1368,7 @@ class TestRealPytestGenericLeg:
 
         assert outcome == Confirmed(ConfirmMode.NARROWED, (), (), (node_id('test_uses_worker_id'),))
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_10_a_held_test_skipped_in_the_confirm_is_inconclusive_and_a_passing_one_cleared(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1035,6 +1381,7 @@ class TestRealPytestGenericLeg:
             ConfirmMode.NARROWED, (), (node_id('test_flaky'),), (node_id('test_skips_on_rerun'),),
         )
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_11_an_id_containing_whitespace_fails_the_round_trip_and_runs_no_confirm(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1046,6 +1393,7 @@ class TestRealPytestGenericLeg:
         assert outcome == Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, node_id('test_param[x'))
         assert store.last_record(LANE.name, Phase.CONFIRM) is None
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_11_an_id_truncated_inside_balanced_brackets_fails_the_junit_cross_check(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1062,6 +1410,58 @@ class TestRealPytestGenericLeg:
 
         assert outcome == Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, 'tests/test_t.py::test_a[a]')
         assert store.last_record(LANE.name, Phase.CONFIRM) is None
+
+    @pytest.mark.large
+    @pytest.mark.asyncio
+    async def test_a_detection_whose_conftest_cannot_import_a_module_is_an_import_error(
+        self, tmp_path: Path, store: RunRecordStore,
+    ) -> None:
+        project = tmp_path / 'wt'
+        (project / 'tests').mkdir(parents=True)
+        write_pytest_config(project)
+        (project / 'tests' / 'conftest.py').write_text('import df_lane_absent_module_14066\n')
+        (project / 'tests' / 'test_t.py').write_text('def test_ok():\n    assert True\n')
+
+        detect = await _detect(store, LANE, project)
+        assert detect.returncode == 4
+        assert detect.failures == ()
+
+        outcome = await _confirm(store, LANE, project, detect)
+
+        assert outcome == Unconfirmable(
+            UnconfirmableReason.DETECT_IMPORT_ERROR,
+            "exit 4: ModuleNotFoundError: No module named 'df_lane_absent_module_14066'",
+        )
+        assert store.last_record(LANE.name, Phase.CONFIRM) is None
+
+
+_ECHOING_AUDIT = """\
+printf '%s\n' "$@" > argv.txt
+for node in "$@"; do echo "FAILED $node - boom"; done
+echo "== $# failed in 0.1s =="
+exit 1
+"""
+
+
+class TestRealLaunchAppendedIds:
+    @pytest.mark.asyncio
+    async def test_each_failing_id_reaches_the_command_intact_as_its_own_argument(
+        self, tmp_path: Path, store: RunRecordStore,
+    ) -> None:
+        script = tmp_path / 'audit.sh'
+        script.write_text(_ECHOING_AUDIT, encoding='utf-8')
+        project = tmp_path / 'wt'
+        project.mkdir()
+        cmd = LaneCommand(
+            name='audit', command=f'FOO=1 sh {shlex.quote(str(script))}', cwd='.', confirm_appends_ids=True,
+        )
+        ids = ('a::t.py::x[p;q]', 'b::u.py::y[$HOME]')
+        store.allocate_pass(cmd.name, Leg.GENERIC, HEAD)
+
+        outcome = await _confirm(store, cmd, project, _run(*((node, 'failed') for node in ids)))
+
+        assert outcome == Confirmed(ConfirmMode.NARROWED, ids, (), ())
+        assert (project / 'argv.txt').read_text(encoding='utf-8').splitlines() == list(ids)
 
 
 @pytest.mark.usefixtures('pytest_on_path')
@@ -1081,6 +1481,7 @@ class TestRealPytestSignalEnded:
         assert outcome == Unconfirmable(UnconfirmableReason.DETECT_SIGNAL_ENDED, str(detect.returncode))
         assert store.last_record(KILLED.name, Phase.CONFIRM) is None
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_2_a_confirm_killed_after_its_first_test_is_unconfirmable_carrying_its_returncode(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1120,7 +1521,7 @@ class TestCancelledLaunch:
         sub_run = asyncio.create_task(launch(
             ['sh', '-c', script], cwd=tmp_path, env=dict(os.environ), store=store,
             lane_pass=lane_pass, phase=Phase.DETECT, output_format=OutputFormat.PYTEST,
-            timeout_secs=_unreached_bound(),
+            timeout_secs=_unreached_bound(), launcher=UNPREFIXED, nice=(),
         ))
         root = Path(await _wait_for_file(started))
         sleeper = int(await _wait_for_file(grandchild))
@@ -1139,12 +1540,16 @@ class TestCancelledLaunch:
                 os.kill(sleeper, signal.SIGKILL)
 
 
-def _numeric_stub(worktree: Path, *, confirm_exit: int, printed: str) -> None:
+def _numeric_stub(worktree: Path, *, confirm_exit: int, printed: str, record: str | None = None) -> None:
+    writes = (
+        '' if record is None
+        else f'mkdir -p target; printf %s {shlex.quote(record)} > {shlex.quote(REIFY_OUTCOME_RECORD)}; '
+    )
     write_script(
         worktree,
         RUN_OFFLINE_DEEP_SCRIPT,
         'case "$*" in\n'
-        f'  *--confirm-failed*) printf %s {shlex.quote(printed)}; exit {confirm_exit} ;;\n'
+        f'  *--confirm-failed*) {writes}printf %s {shlex.quote(printed)}; exit {confirm_exit} ;;\n'
         'esac\n'
         "echo 'test result: FAILED. 2 failed'\n"
         'exit 1\n',
@@ -1165,8 +1570,13 @@ class TestRealPytestLegacyLegs:
             ),
             (0, '', Confirmed(ConfirmMode.LEG_NATIVE, (), (), ())),
             (64, '', Unconfirmable(UnconfirmableReason.NUMERIC_EXIT, '64')),
+            (
+                64,
+                f'{REIFY_REFUSED_PREFIX}{UNNAMED_RED}\n',
+                Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, UNNAMED_RED),
+            ),
         ],
-        ids=['ids', 'green', 'other-exit'],
+        ids=['ids', 'green', 'other-exit', 'refused'],
     )
     async def test_22_the_numeric_confirm_exit_decides(
         self, tmp_path: Path, store: RunRecordStore, confirm_exit: int, printed: str, expected: PassOutcome,
@@ -1182,6 +1592,23 @@ class TestRealPytestLegacyLegs:
         )
 
         assert outcome == expected
+
+    @pytest.mark.asyncio
+    async def test_22_a_green_numeric_confirm_names_the_clears_reifys_record_names(
+        self, tmp_path: Path, store: RunRecordStore,
+    ) -> None:
+        cleared = ('suite::test_a (release profile)', 'suite::test_b')
+        _numeric_stub(tmp_path, confirm_exit=0, printed='', record=_outcome_record(cleared=cleared))
+        lane_pass = store.allocate_pass(LEGACY_NUMERIC_COMMAND, Leg.NUMERIC, HEAD)
+        await suite_runner(store, _unreached_bound)(tmp_path, HEAD, 4)
+
+        outcome = await confirm(
+            ConfirmTarget.numeric(tmp_path),
+            store.last_record(LEGACY_NUMERIC_COMMAND, Phase.DETECT),
+            confirm_runner(store, lane_pass, _unreached_bound),
+        )
+
+        assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, (), cleared, ())
 
     @pytest.mark.timing(reason='the lane run bound expiring is the behaviour under test')
     @pytest.mark.asyncio

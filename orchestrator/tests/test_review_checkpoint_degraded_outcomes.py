@@ -19,7 +19,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore
@@ -29,6 +30,8 @@ from orchestrator.review_checkpoint import (
     ReviewOutcome,
 )
 from orchestrator.verify import VerifyResult
+
+pytestmark = pytest.mark.medium
 
 _BRIEFING_PATH = 'review/briefing.yaml'
 _YAML_FENCE = '```yaml'
@@ -126,8 +129,8 @@ class TestCapSkippedCheckpointIsDeferred:
     async def test_capped_focused_review_is_skipped_and_keeps_its_trigger(
         self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock,
     ) -> None:
-        checkpoint.record_merge(['pkg/a'])
-        checkpoint.record_merge(['pkg/a'])
+        checkpoint.record_merge(None)
+        checkpoint.record_merge(None)
         assert checkpoint.should_trigger()
         _cap(reviewer)
 
@@ -136,28 +139,11 @@ class TestCapSkippedCheckpointIsDeferred:
         assert report.outcome is ReviewOutcome.SKIPPED_CAPPED
         assert checkpoint.should_trigger()
 
-    async def test_next_focused_review_carries_the_skipped_modules(
-        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock,
-    ) -> None:
-        checkpoint.record_merge(['pkg/a'])
-        checkpoint.record_merge(['pkg/a'])
-        _cap(reviewer)
-        await checkpoint.run_focused()
-
-        checkpoint.record_merge(['pkg/b'])
-        _uncap(reviewer)
-        report = await checkpoint.run_focused()
-
-        assert report.outcome is ReviewOutcome.RAN
-        assert report.changed_modules == ['pkg/a', 'pkg/b']
-        assert 'pkg/a' in _prompt(reviewer)
-        assert not checkpoint.should_trigger()
-
     async def test_capped_full_review_keeps_the_full_review_gate_open(
         self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock,
     ) -> None:
-        checkpoint.record_merge(['pkg/a'])
-        checkpoint.record_merge(['pkg/b'])
+        checkpoint.record_merge(None)
+        checkpoint.record_merge(None)
         assert checkpoint.should_run_full(time.monotonic())
         _cap(reviewer)
 

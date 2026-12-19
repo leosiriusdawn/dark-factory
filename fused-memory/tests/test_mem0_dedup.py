@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import install_identity_mocks
+from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record
 
 
@@ -407,10 +408,11 @@ async def test_child_records_survive_to_the_per_record_post_filter(
     from fused_memory.reconciliation.mem0_dedup import find_prior_memories
 
     svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-    svc.graphiti.search = AsyncMock(return_value=[])
-    svc.graphiti.search_nodes = AsyncMock(return_value=[])
-    install_identity_mocks(svc.graphiti)
-    svc.mem0.search = AsyncMock(return_value={'results': [
+    backends = injected_backends(svc)
+    backends.graphiti.search = AsyncMock(return_value=[])
+    backends.graphiti.search_nodes = AsyncMock(return_value=[])
+    install_identity_mocks(backends.graphiti)
+    backends.mem0.search = AsyncMock(return_value={'results': [
         _child_search_item(_AMENDMENT_ID, 'amendment', 0.9),
         _child_search_item(_SIGHTING_ID, 'sighting', 0.8),
     ]})
@@ -427,8 +429,8 @@ async def test_child_records_survive_to_the_per_record_post_filter(
         for kind in ('amendment', 'sighting')
     }
 
-    assert svc.mem0.search.await_count == 2, (
-        f'PRECONDITION: both lookups must reach Mem0, got {svc.mem0.search.await_args_list!r}'
+    assert backends.mem0.search.await_count == 2, (
+        f'PRECONDITION: both lookups must reach Mem0, got {backends.mem0.search.await_args_list!r}'
     )
     assert [r.id for r in found['amendment']] == [_AMENDMENT_ID], (
         f'A child record must survive to the per-record post-filter, got {found["amendment"]!r}'

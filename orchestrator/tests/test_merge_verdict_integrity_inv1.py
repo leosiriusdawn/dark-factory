@@ -39,10 +39,13 @@ from orchestrator.verify_runner import (
     MergeVerifySpec,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
+    VerifyCommand,
     build_merge_verify_spec,
     spec_from_json,
     spec_to_json,
 )
+
+pytestmark = pytest.mark.medium
 
 _SENTINEL_CMD = '__scope_all_cmd__'
 
@@ -297,16 +300,19 @@ class TestInv1RemoteRunnerBoundary:
         assert result.passed is True
         assert remote.received_specs[0].global_verify_command is not None
 
-    async def test_commandless_zero_module_config_yields_no_gate_spec(self):
-        """A truly command-less project yields global_verify_command=None; that
-        no-evidence resolution is caught as a loud FAIL on the run side (covered
-        by the LocalRunner boundary above), NOT shipped as a passable gate."""
+    async def test_commandless_zero_module_config_ships_an_explicit_empty_gate(self):
+        """A truly command-less project ships an explicit empty global command
+        (task 7467), so the remote clears its own globals and loud-fails
+        (merge_no_evidence) exactly as the run side does, rather than running
+        the host's own commands as a passable gate."""
         config = OrchestratorConfig(
             test_command='', lint_command='', type_check_command='',
         )
         spec = build_merge_verify_spec(config, [], ('docs/x.md',))
+        empty = VerifyCommand(prefix='', test_command='', lint_command='', type_check_command='')
         assert spec.verify_commands == ()
-        assert spec.global_verify_command is None
+        assert spec.global_verify_command == empty
+        assert spec_from_json(spec_to_json(spec)).global_verify_command == empty
 
     async def test_remote_runner_unavailable_raises_not_passes(self):
         """Sanity guard on the fake: an unavailable remote never silently PASSes."""

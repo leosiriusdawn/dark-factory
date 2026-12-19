@@ -19,7 +19,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeScheduler
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import PlanState, TaskArtifacts
@@ -167,7 +169,6 @@ def _stub_loop_collaborators(
     monkeypatch.setattr(wf, '_reconcile_done_step_commits', AsyncMock())
     wf.usage_gate = make_gate_mock(
         account_count=2,
-        detect_cap_hit=MagicMock(return_value=False),
         scope_capacity_snapshot=MagicMock(return_value={}),
     )
 
@@ -601,7 +602,6 @@ class TestDebuggerScopeRequest:
             '_run_scoped_verification_with_infra_retry',
             AsyncMock(side_effect=[_failing_verify(), _failing_verify(), _passing_verify()]),
         )
-        monkeypatch.setattr(wf, '_maybe_file_chronic_flakes', AsyncMock())
 
         with (
             patch(
@@ -776,7 +776,6 @@ async def test_a_contested_debugger_request_before_a_green_verify_is_followed_up
     rig.cfg.max_verify_attempts = 5
     verify = AsyncMock(side_effect=[_failing_verify(), _passing_verify(), _passing_verify()])
     monkeypatch.setattr(wf, '_run_scoped_verification_with_infra_retry', verify)
-    monkeypatch.setattr(wf, '_maybe_file_chronic_flakes', AsyncMock())
 
     with (
         patch(
@@ -806,7 +805,6 @@ def _verify_loop_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_res
     rig.cfg.max_consecutive_zero_output_timeouts = 3
     verify = AsyncMock(side_effect=verify_results)
     monkeypatch.setattr(rig.wf, '_run_scoped_verification_with_infra_retry', verify)
-    monkeypatch.setattr(rig.wf, '_maybe_file_chronic_flakes', AsyncMock())
     return rig, verify
 
 
@@ -887,7 +885,12 @@ async def test_a_cap_hit_rebuild_of_a_resumed_session_does_not_consume_the_brief
     _stub_loop_collaborators(wf, monkeypatch)
     wf.usage_gate = make_gate_mock(
         account_count=2,
-        detect_cap_hit=MagicMock(side_effect=lambda *args, **_kw: 'CAPPED' in args),
+        # One verdict per observe, in call order: the timed-out first call is
+        # no account verdict, the banner on the second is the cap, the rest serve.
+        verdicts=[
+            AccountVerdict.NOT_ACCOUNT, AccountVerdict.CAPPED,
+            AccountVerdict.SERVED, AccountVerdict.SERVED,
+        ],
         scope_capacity_snapshot=MagicMock(return_value={}),
     )
     assert wf.artifacts is not None
@@ -902,8 +905,8 @@ async def test_a_cap_hit_rebuild_of_a_resumed_session_does_not_consume_the_brief
             return _timed_out(transcript_turns=5)
         if call == 2:
             return AgentResult(
-                success=False, output='CAPPED', cost_usd=0.1, turns=2, duration_ms=1_000,
-                session_id='sess-capped',
+                success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.1, turns=2,
+                duration_ms=1_000, session_id='sess-capped',
             )
         if call == 3:
             artifacts.update_step_status('step-1', 'done', None)

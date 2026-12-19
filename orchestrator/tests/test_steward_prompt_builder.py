@@ -5,8 +5,8 @@ builder that the shared loop awaits before every re-dispatch.  It must:
 
 1. decline (``None``) once the escalation it is handling is no longer pending,
    so a retry never re-runs finished work;
-2. render the LIVE record (amendments made after handling began), keeping the
-   handled copy's ``detail``/``summary`` overlay that pre-triage applied;
+2. render the LIVE record as stored (amendments made after handling began),
+   not the copy the steward started handling;
 3. reach a fresh retry after a pre-turn CLI rejection, so a rejected
    continuation is not resent bare into a brand-new session.
 """
@@ -20,8 +20,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.cli_result import AgentResult, CliSubtype
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.steward_digest import EarlierAttempts
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
@@ -56,7 +58,7 @@ async def _captured_builder(steward, escalation):
             per_invocation_budget=3.0,
             escalation=escalation,
         )
-    return iwcr.call_args.kwargs['rebuild_prompt']
+    return iwcr.call_args.kwargs['build_prompt']
 
 
 def _cli_rejected() -> AgentResult:
@@ -96,11 +98,11 @@ class TestBuilderDeclinesFinishedWork:
 
 @pytest.mark.asyncio
 class TestBuilderRendersTheLiveRecord:
-    async def test_amended_record_rendered_with_the_handled_overlay(self, steward, queue):
+    async def test_amended_record_rendered_as_stored(self, steward, queue):
         esc = _make_escalation()
         queue.submit(esc)
         handled = dataclasses.replace(
-            esc, detail='PRE-TRIAGED DETAIL', summary='3 suggestions pre-triaged',
+            esc, detail='HANDLED COPY DETAIL', summary='handled copy summary',
         )
         builder = await _captured_builder(steward, handled)
 
@@ -113,11 +115,7 @@ class TestBuilderRendersTheLiveRecord:
         assert live is not None and live.amendments
         steward.briefing.build_steward_initial_prompt.assert_awaited_once_with(
             task=steward.task,
-            escalation={
-                **live.to_dict(),
-                'detail': 'PRE-TRIAGED DETAIL',
-                'summary': '3 suggestions pre-triaged',
-            },
+            escalation=live.to_dict(),
             pending_escalations=[
                 e.to_dict() for e in queue.get_by_task(steward.task_id, status='pending')
             ],
@@ -169,12 +167,14 @@ class TestBuilderThroughTheRealRetryLoop:
         esc = _make_escalation()
         queue.submit(esc)
         steward.usage_gate = make_gate_mock(
-            account_count=2, detect_cap_hit=MagicMock(side_effect=[True]),
+            account_count=2, verdicts=[AccountVerdict.CAPPED],
         )
 
         async def invoke_agent(**_kwargs):
             queue.resolve(esc.id, 'fixed before the cap hit')
-            return AgentResult(success=False, output='usage limit', cost_usd=0.4)
+            return AgentResult(
+                success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.4,
+            )
 
         with (
             patch('orchestrator.steward.invoke_agent', side_effect=invoke_agent) as inv,
@@ -199,9 +199,12 @@ class TestDeclinedRunIsNoVerdictOnTheEscalation:
         [
             AgentResult(
                 success=False, output='', timed_out=True, cost_usd=0.4,
-                duration_ms=900_000,
+                duration_ms=900_000, stderr=REAL_CLI_CAP_HIT_MESSAGES[0],
             ),
-            AgentResult(success=False, output='', subtype='error_empty_output'),
+            AgentResult(
+                success=False, output='', subtype=CliSubtype.ERROR_EMPTY_OUTPUT,
+                stderr=REAL_CLI_CAP_HIT_MESSAGES[0],
+            ),
         ],
         ids=['timeout-kill', 'empty-output'],
     )
@@ -215,7 +218,7 @@ class TestDeclinedRunIsNoVerdictOnTheEscalation:
         outcomes: asyncio.Queue = asyncio.Queue()
         steward.set_outcome_channel(outcomes)
         steward.usage_gate = make_gate_mock(
-            account_count=2, detect_cap_hit=MagicMock(side_effect=[True]),
+            account_count=2, verdicts=[AccountVerdict.CAPPED],
         )
 
         async def invoke_agent(**_kwargs):

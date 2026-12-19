@@ -22,7 +22,9 @@ INV-13 fixtures were added 2026-09-25 with the readers-prove-their-producer
 invariant; INV-14 fixtures were added 2026-10-12 with the
 sampler-vocabulary-one-table invariant (task 6773); INV-15 fixtures were
 added 2026-11-21 with the scheduling-state-survives-restart invariant
-(task 11060; `plans/merge-pool-batches-prd.md` L7).
+(task 11060; `plans/merge-pool-batches-prd.md` L7); INV-16 fixtures were
+added 2026-12-15 with the lane-budgets-exceed-verify-timeouts invariant
+(task 9140; `fk-4b76c9695674`).
 
 **Two fixture shapes.** Each invariant below carries exactly two seeded
 violations — both expressions of the SAME underlying violation, so the two
@@ -84,8 +86,8 @@ holds 10 rows (INV-1..5); the 2026-08-02 addendum adds 4 (INV-6..7), the
 2026-08-06 addendum adds 2 (INV-8), the 2026-08-24 addendum adds 2
 (INV-9), the 2026-08-30 addendum adds 2 (INV-10), the INV-11 addendum
 adds 2, the INV-12 addendum adds 2, the INV-13 addendum adds 2, the
-INV-14 addendum adds 2, and the INV-15 addendum adds 2 — 30 rows
-cumulative, all `Y`.
+INV-14 addendum adds 2, the INV-15 addendum adds 2, and the INV-16
+addendum adds 2 — 32 rows cumulative, all `Y`.
 
 ## INV-1 `contracts-machine-checked`
 
@@ -674,6 +676,54 @@ class SoloMarks:
 {"anchor": "orchestrator/src/orchestrator/merge_lane/solo_marks.py::SoloMarks", "tags": ["inv-15"], "severity": "medium", "statement": "_verify_alone decides whether a request may be batched and lives only in memory; it is neither restored from a store, rebuilt from rows, nor declared dropped with an owner, so after an orchestrator restart every marked request is batched again before its solo verify, and no test restarts the lane to observe the mark"}
 ```
 
+## INV-16 `lane-budgets-exceed-verify-timeouts`
+
+### PRD-leaf-shaped (`INV-16-PRD`)
+
+> Stop a silent merge verify sooner: the in-flight verify watcher aborts a
+> verify whose worktree and CPU fingerprint have not moved for
+> `VERIFY_SILENCE_ABORT_SECS = 3600.0`, a class constant on the dispatcher,
+> and requeues the request. Signal: a lane test sets the constant to 0.2 on
+> the instance and asserts a frozen verify is aborted.
+
+**Expected disposition**: `flag: lane-budgets-exceed-verify-timeouts`
+
+**Redesign that clears it**: Derive the abort budget from the merge-verify
+authorised budget through `LaneTimingBudgets.derive`, as authorised plus a
+configured margin, and hand the record to the dispatcher at construction.
+A shorter silence window is then a smaller margin, still above every
+per-command timeout the merge cascade can resolve. An operator pin below
+the authorised budget is refused at config load and at merge-worker start,
+naming both values. The lane test passes a small budget through the
+record's constructor instead of patching a constant. It never relies on a
+production value sitting above 7200–10800 s by hand.
+
+### Code-snippet-shaped (`INV-16-CODE`)
+
+File `orchestrator/src/orchestrator/merge_lane/silence_watch.py` (new, the
+violation — illustrative, not a real file in this repo):
+
+```python
+class SilenceWatch:
+    VERIFY_SILENCE_ABORT_SECS: float = 3600.0
+
+    def __init__(self, clock: ClockPort) -> None:
+        self._clock = clock
+        self._last_progress = clock.now()
+
+    def progressed(self) -> None:
+        self._last_progress = self._clock.now()
+
+    def should_abort(self) -> bool:
+        return self._clock.now() - self._last_progress > self.VERIFY_SILENCE_ABORT_SECS
+```
+
+**Expected `findings` entry**:
+
+```json
+{"anchor": "orchestrator/src/orchestrator/merge_lane/silence_watch.py::SilenceWatch", "tags": ["inv-16"], "severity": "medium", "statement": "VERIFY_SILENCE_ABORT_SECS bounds a merge verify but is a 3600 s constant, below the 7200-10800 s per-command timeouts the merge cascade authorises; it is not derived through LaneTimingBudgets.derive, so a healthy silent verify is aborted and nothing refuses the ordering at load or worker start"}
+```
+
 ## Rehearsal verdict table
 
 Walked 2026-07-14 against `skills/prd/references/gates.md` §"G7 — Design
@@ -1023,6 +1073,51 @@ shape fires: the mark is the lane's own state, not a snapshot of external
 truth acted on without a re-check (not INV-3 `corroborate-before-acting`);
 the signal test executes the lane rather than matching prose (not INV-10
 `guards-exercise-behaviour`); and nothing fails or falls back (not INV-11
+`no-silent-fail-soft`).
+
+### Addendum — INV-16 walk (2026-12-15)
+
+Walked against the as-landed G7 §"Design invariants pass" text and the
+Step 5.5 audit text, both re-read from the working tree at the commit that
+adds INV-16 (task 9140) rather than from the drafting context. Both G7
+paths were walked, as in the INV-15 addendum: the normative path (which
+Reads the doc at run time and auto-extended to INV-16 with no edit) and the
+no-invariants-file fallback path (the trigger-shape list, which does NOT
+auto-extend and gained an INV-16 entry in the same commit). Step 5.5 is
+unchanged since the INV-15 walk: it records a finding whose lens is
+`inv-<n>`.
+
+The same snapshot caveat applies: the Verdict column transcribes phrasing
+as it read on 2026-12-15, not a live pin.
+
+| Fixture ID | Shape | Invariant | Expected slug | Verdict (as-landed text yields) | Match |
+|---|---|---|---|---|---|
+| `INV-16-PRD` | PRD | INV-16 lane-budgets-exceed-verify-timeouts | `lane-budgets-exceed-verify-timeouts` | Normative path: G7's walk of the checkable question ("add a lane budget that watches a verify?", "Is the budget derived through `LaneTimingBudgets.derive`, or is it a constant someone must keep above the timeout by hand?") fires — the row adds `VERIFY_SILENCE_ABORT_SECS = 3600.0`, a constant budget over a verify, below the authorised 7200–10800 s, and its signal patches the constant rather than deriving it. Fallback path: the new trigger-shape entry ("a merge-lane timing budget set as a constant, or pinned below the merge-verify authorised budget") fires on the same row → `flag: lane-budgets-exceed-verify-timeouts` | Y |
+| `INV-16-CODE` | CODE | INV-16 lane-budgets-exceed-verify-timeouts | `lane-budgets-exceed-verify-timeouts` | Step 5.5 ("audit the Phase 2 file set against each invariant's checkable question" — Reads the doc generically) applies INV-16's question to `orchestrator/src/orchestrator/merge_lane/silence_watch.py`: `should_abort` bounds a verify by the class constant `VERIFY_SILENCE_ABORT_SECS`, which is not derived through `LaneTimingBudgets.derive` and sits below the authorised budget → a finding with lens `inv-16` (the quality doc names no heuristic for INV-16, so none follows), which the normative heading resolves to `lane-budgets-exceed-verify-timeouts`, `severity="medium"` | Y |
+
+**Addendum result: 2/2 match** (cumulative 32/32). Both fixtures flagged
+on the first walk, so INV-16's checkable question was not reworded and
+there is no reconciliation to record. No wording change to G7's walk
+instruction or to Step 5.5 was needed either. The gate-text edits this
+change did require (G7's trigger-shape entry and the Calibration pointer)
+are not rehearsal misses: neither enumeration auto-extends, which is why
+`tests/repo_guards/test_design_invariants_consistency.py` fails the moment a
+heading lands without the trigger-shape entry. G7's family-inventory row
+needed no edit: it is a pointer to the normative doc, not a list, and
+`test_gates_family_row_does_not_restate_the_invariant_family` pins it as an
+absence, so adding the new invariant there would fail that guard.
+
+Isolation re-checked while walking. The fixtures name a constant, not a
+message, so INV-2 `structured-facts-at-failure` does not fire: what an
+eventual refusal carries is not at issue. The budget is a configuration
+value derived in one place, not a world-fact copied into a record (not
+INV-9 `one-fact-one-home`). Those two are the distinctions the normative
+doc's INV-16 Family boundary paragraph draws. No other trigger shape fires:
+the abort is a bound, not a hold with an owner (not INV-7
+`holds-owned-and-bounded`); the watch's state is a timestamp reset by each
+verify, not scheduling state a restart must keep (not INV-15
+`scheduling-state-survives-restart`); and the abort is visible as a
+requeue, not a fallback a caller cannot tell from success (not INV-11
 `no-silent-fail-soft`).
 
 ## Reconciliation — 2026-07-14 base walk

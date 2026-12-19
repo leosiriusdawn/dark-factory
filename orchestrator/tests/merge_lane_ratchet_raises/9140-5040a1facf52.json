@@ -1,0 +1,42 @@
+{
+  "task_id": "9140",
+  "reason": "Net-additive INV-16 lane-budgets-exceed-verify-timeouts work: SpeculativeMergeWorker.__init__ gains one conditional (timing=None takes the cached package-defaults derivation); the new grace/reap rows in test_merge_queue_orphan_reaper.py drive the periodic sweep through _maybe_reap_orphaned_merge_worktrees as that file's existing periodic-sweep tests do; the no-progress row in test_merge_queue_request_liveness.py reuses the file's dead-verify scene; the worker-start rows in test_config_merge_verify_progress.py call Harness._start_merge_worker and read _merge_worker, as test_harness.py's liveness-guard rows do. The four retired timing constants are deleted, not moved.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1554,
+      "current": 1555
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::__init__",
+      "baseline": 7,
+      "current": 8
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_queue_orphan_reaper.py",
+      "baseline": 12,
+      "current": 14
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_queue_request_liveness.py",
+      "baseline": 132,
+      "current": 134
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6490,
+      "current": 6491
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6073,
+      "current": 6082
+    }
+  ]
+}

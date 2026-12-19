@@ -11,11 +11,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from pydantic import ValidationError
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig, apply_reload
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.verify import VerifyResult
+
+pytestmark = pytest.mark.medium
 
 
 class TestReviewPreTestConfig:

@@ -19,9 +19,8 @@ from quality_series_fixtures import (
 )
 
 from shared.quality_series import cli, landings, rows_for, summary
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _SRC = Path(__file__).resolve().parent.parent / 'src'
 POST_MERGE = 'post_merge_verify'
@@ -138,6 +137,8 @@ class TestRefusals:
         code, _, err = _run(capsys, '--root', str(repo.root))
         assert code == 2
         assert 'runs.db' in err
+        assert 'project_layout.py::runs_db' in err
+        assert 'tasks.db' not in err
 
     def test_an_unknown_charter_class_exits_2(self, tmp_path: Path, capsys) -> None:
         s = build_landing_scenario(tmp_path / 'proj', with_charter_class=True)

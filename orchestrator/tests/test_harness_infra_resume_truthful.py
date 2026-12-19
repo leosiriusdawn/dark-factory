@@ -54,6 +54,8 @@ from orchestrator.scheduler import (
 from orchestrator.task_status import TERMINAL_STATUSES
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Harness fixture — mirrors test_harness_infra_hold_repend.py:35-64
 # ---------------------------------------------------------------------------
@@ -344,6 +346,7 @@ class TestInfraResumeKeepsBranchKeyedSkip:
             ],
         }
         artifacts.write_plan(plan)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = artifacts.read_plan()
 

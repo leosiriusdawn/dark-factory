@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from _fm_helpers import mock_memory_backends
+from _injected_backends import injected_backends
 from _queued_write_fixtures import enqueued, envelope, episode_write, queued
 
 from fused_memory.backends.llm_token_usage import (
@@ -25,6 +26,8 @@ from fused_memory.models.memory import ClassificationResult
 from fused_memory.services.queued_writes import QueuedMem0Fact
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.validation import InputValidationError
+
+pytestmark = pytest.mark.medium
 
 
 @pytest_asyncio.fixture
@@ -43,25 +46,25 @@ def service(build_memory_service, mock_config, write_journal):
     svc = build_memory_service(
         mock_config, graphiti=MagicMock(), mem0=MagicMock(), write_journal=write_journal,
     )
-    svc.graphiti.search = AsyncMock(return_value=[])
-    svc.graphiti.search_nodes = AsyncMock(return_value=[])
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti.remove_episode = AsyncMock()
-    svc.graphiti.remove_edge = AsyncMock()
-    svc.graphiti.token_probe = lambda: measure_llm_tokens(None)
-    install_identity_mocks(svc.graphiti)
+    injected_backends(svc).graphiti.search = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti.search_nodes = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
+    injected_backends(svc).graphiti.remove_episode = AsyncMock()
+    injected_backends(svc).graphiti.remove_edge = AsyncMock()
+    injected_backends(svc).graphiti.token_probe = lambda: measure_llm_tokens(None)
+    install_identity_mocks(injected_backends(svc).graphiti)
 
-    svc.mem0.search = AsyncMock(return_value={'results': []})
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
-    svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
+    injected_backends(svc).mem0.search = AsyncMock(return_value={'results': []})
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.delete = AsyncMock(return_value={'message': 'deleted'})
     # delete_memory's child gate (task 3197) awaits count_by_metadata on
     # every mem0 delete; the childless default models the live corpus leaf α
     # measured (`metadata.parent_id` has zero footprint).
-    svc.mem0.count_by_metadata = AsyncMock(return_value=0)
-    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    injected_backends(svc).mem0.count_by_metadata = AsyncMock(return_value=0)
+    injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(return_value=[])
     # delete_memory reads the record before deleting it (task 4859), so the
     # delete case needs an id that exists.
-    svc.mem0.get_point_by_id = AsyncMock(return_value={'data': 'exists', 'user_id': 'test'})
+    injected_backends(svc).mem0.get_point_by_id = AsyncMock(return_value={'data': 'exists', 'user_id': 'test'})
 
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
@@ -95,7 +98,7 @@ async def test_add_memory_logs_write_op_with_causation(service, write_journal):
     # Mem0 now calls directly — no queue item enqueued
     service.durable_queue.enqueue.assert_not_called()
     # mem0.add was called synchronously
-    service.mem0.add.assert_called_once()
+    injected_backends(service).mem0.add.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -262,7 +265,7 @@ async def test_execute_mem0_write_journals_on_failure(service, write_journal):
     failure was invisible to the journal.
     """
     op_id = str(uuid.uuid4())
-    service.mem0.add = AsyncMock(side_effect=RuntimeError('mem0 exploded'))
+    injected_backends(service).mem0.add = AsyncMock(side_effect=RuntimeError('mem0 exploded'))
 
     with pytest.raises(RuntimeError):
         await service._execute_mem0_write(
@@ -337,7 +340,7 @@ async def test_execute_mem0_write_journals_cancellation_as_failure(
     async def _hang(*_args, **_kwargs):
         await asyncio.sleep(30)
 
-    service.mem0.add = _hang
+    injected_backends(service).mem0.add = _hang
 
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(
@@ -383,7 +386,7 @@ async def test_a_cancelled_backend_call_still_leaves_a_layer_2_row(
         in_flight.set()
         await asyncio.sleep(30)
 
-    service.mem0.add = _hang
+    injected_backends(service).mem0.add = _hang
 
     call = asyncio.create_task(
         service.add_memory(
@@ -492,7 +495,7 @@ async def test_write_journal_is_a_public_read_only_accessor(
 async def test_causation_search_row_carries_the_widened_shape(service, write_journal):
     """The recon read path must journal the SAME shape as the MCP tool."""
     cid = str(uuid.uuid4())
-    service.mem0.search = AsyncMock(
+    injected_backends(service).mem0.search = AsyncMock(
         return_value={
             'results': [
                 _mem0_hit('mem0-aaa', 'the canonical body', 0.81),
@@ -563,7 +566,7 @@ async def test_successful_backend_call_persists_measured_duration_ms(
         await asyncio.sleep(_SLEEP_SECONDS)
         return {'results': [{'id': 'mem0-1'}]}
 
-    service.mem0.add = _slow_add
+    injected_backends(service).mem0.add = _slow_add
 
     await service.add_memory(
         content='a fact that takes a while to land',
@@ -591,7 +594,7 @@ async def test_failed_backend_call_still_persists_measured_duration_ms(
         await asyncio.sleep(_SLEEP_SECONDS)
         raise RuntimeError('mem0 exploded after burning time')
 
-    service.mem0.add = _slow_failing_add
+    injected_backends(service).mem0.add = _slow_failing_add
 
     await service.add_memory(
         content='a fact that never lands',
@@ -626,7 +629,7 @@ def _graphiti_write_payload(cid: str, wid: str) -> dict:
 def llm_tracked_client(service) -> SimpleNamespace:
     """The graphiti mock's token probe measures this client's tracker."""
     client = SimpleNamespace(token_tracker=AttributingTokenUsageTracker())
-    service.graphiti.token_probe = lambda: measure_llm_tokens(client)
+    injected_backends(service).graphiti.token_probe = lambda: measure_llm_tokens(client)
     return client
 
 
@@ -638,7 +641,7 @@ async def test_graphiti_write_persists_its_llm_tokens_and_duration(
         llm_tracked_client.token_tracker.record('extract_nodes', 120, 45)
         return _EPISODE_RESULT
 
-    service.graphiti.add_episode = _add_episode
+    injected_backends(service).graphiti.add_episode = _add_episode
     wid = str(uuid.uuid4())
 
     await service._execute_graphiti_write(
@@ -666,7 +669,7 @@ async def test_failed_graphiti_write_still_persists_the_tokens_it_recorded(
         llm_tracked_client.token_tracker.record('extract_nodes', 10, 2)
         raise RuntimeError('extraction failed after an LLM call')
 
-    service.graphiti.add_episode = _add_episode
+    injected_backends(service).graphiti.add_episode = _add_episode
     wid = str(uuid.uuid4())
 
     with pytest.raises(RuntimeError, match='extraction failed'):
@@ -683,7 +686,7 @@ async def test_failed_graphiti_write_still_persists_the_tokens_it_recorded(
 def model_bound_client(service) -> SimpleNamespace:
     """As llm_tracked_client, with the tracker bound to the model its client calls (task 9943)."""
     client = SimpleNamespace(token_tracker=AttributingTokenUsageTracker(model='gpt-6.1-sol'))
-    service.graphiti.token_probe = lambda: measure_llm_tokens(client)
+    injected_backends(service).graphiti.token_probe = lambda: measure_llm_tokens(client)
     return client
 
 
@@ -695,7 +698,7 @@ async def test_graphiti_write_names_the_model_that_spent_its_tokens(
         model_bound_client.token_tracker.record('extract_edges.edge', 120, 45)
         return _EPISODE_RESULT
 
-    service.graphiti.add_episode = _add_episode
+    injected_backends(service).graphiti.add_episode = _add_episode
     wid = str(uuid.uuid4())
 
     await service._execute_graphiti_write(
@@ -716,7 +719,7 @@ async def test_failed_graphiti_write_names_the_model_that_spent_its_tokens(
         model_bound_client.token_tracker.record('extract_edges.edge', 10, 2)
         raise RuntimeError('extraction failed after an LLM call')
 
-    service.graphiti.add_episode = _add_episode
+    injected_backends(service).graphiti.add_episode = _add_episode
     wid = str(uuid.uuid4())
 
     with pytest.raises(RuntimeError, match='extraction failed'):
@@ -755,7 +758,7 @@ async def test_mem0_backend_row_keeps_its_plain_string_result_summary(
 async def test_unmeasured_graphiti_write_keeps_its_plain_result_summary(
     service, write_journal
 ):
-    service.graphiti.add_episode = AsyncMock(return_value=_EPISODE_RESULT)
+    injected_backends(service).graphiti.add_episode = AsyncMock(return_value=_EPISODE_RESULT)
     wid = str(uuid.uuid4())
 
     await service._execute_graphiti_write(
@@ -774,7 +777,7 @@ async def test_a_token_probe_that_cannot_open_is_journaled_as_the_backend_failur
     def _unopenable_probe():
         raise RuntimeError('token probe unavailable')
 
-    service.graphiti.token_probe = _unopenable_probe
+    injected_backends(service).graphiti.token_probe = _unopenable_probe
     wid = str(uuid.uuid4())
 
     with pytest.raises(RuntimeError, match='token probe unavailable'):
@@ -786,7 +789,7 @@ async def test_a_token_probe_that_cannot_open_is_journaled_as_the_backend_failur
     assert row['success'] == 0
     assert row['error'] == 'RuntimeError: token probe unavailable'
     assert isinstance(row['duration_ms'], float)
-    service.graphiti.add_episode.assert_not_awaited()
+    injected_backends(service).graphiti.add_episode.assert_not_awaited()
 
 
 # ── S26 boundary row 8: every Layer-1 op that ran and failed is journaled ──
@@ -849,7 +852,7 @@ RAISING_SITES = [
             _MEMORY_ID, store='graphiti', project_id='test', causation_id=cid,
         ),
         arm=lambda svc: setattr(
-            svc.graphiti, 'get_edge_text', AsyncMock(return_value=('edge', 'a fact')),
+            injected_backends(svc).graphiti, 'get_edge_text', AsyncMock(return_value=('edge', 'a fact')),
         ),
     ),
     RaisingSite(
@@ -932,7 +935,7 @@ RAISING_SITES = [
             'Task 1', project_id='test', causation_id=cid,
         ),
         arm=lambda svc: setattr(
-            svc.graphiti, 'get_nodes_by_exact_name', AsyncMock(return_value=[]),
+            injected_backends(svc).graphiti, 'get_nodes_by_exact_name', AsyncMock(return_value=[]),
         ),
     ),
     RaisingSite(
@@ -946,11 +949,17 @@ RAISING_SITES = [
 ]
 
 
+def _owner(service, owner: str):
+    """The object a RaisingSite target names: an injected backend, or a service attribute."""
+    backends = injected_backends(service)
+    return getattr(backends, owner) if owner in backends._fields else getattr(service, owner)
+
+
 def _replace_target(service, site: RaisingSite, fake) -> None:
     if site.arm is not None:
         site.arm(service)
     owner, method = site.target
-    setattr(getattr(service, owner), method, fake)
+    setattr(_owner(service, owner), method, fake)
 
 
 async def _write_op_rows(write_journal, cid: str) -> list[dict]:
@@ -1066,7 +1075,7 @@ async def test_a_malformed_referent_declaration_is_a_gate_that_leaves_no_row(
 @pytest.mark.asyncio
 async def test_a_failed_system_record_journals_the_legs_error(service, write_journal):
     cid = str(uuid.uuid4())
-    service.mem0.add_system_record = AsyncMock(side_effect=ValueError('record rejected'))
+    injected_backends(service).mem0.add_system_record = AsyncMock(side_effect=ValueError('record rejected'))
 
     await service.add_system_record(
         'a system record',
@@ -1090,7 +1099,7 @@ async def _cancel_once_in_flight(service, owner: str, method: str, call) -> None
         in_flight.set()
         await asyncio.Event().wait()
 
-    setattr(getattr(service, owner), method, _hang)
+    setattr(_owner(service, owner), method, _hang)
     task = asyncio.create_task(call)
     try:
         await _until_in_flight(task, in_flight)
@@ -1144,7 +1153,7 @@ async def test_add_system_record_cancelled_in_flight_journals_one_failed_row(
 @pytest.mark.asyncio
 async def test_a_degraded_search_journals_one_failed_read_row(service, write_journal):
     cid = str(uuid.uuid4())
-    service.graphiti.search = AsyncMock(side_effect=RuntimeError('falkor down'))
+    injected_backends(service).graphiti.search = AsyncMock(side_effect=RuntimeError('falkor down'))
 
     results = await service.search(query='test', project_id='test', causation_id=cid)
 
@@ -1181,7 +1190,7 @@ async def test_a_cancelled_search_journals_one_failed_read_row(service, write_jo
 
 @pytest.mark.asyncio
 async def test_a_search_without_causation_journals_nothing(service, write_journal):
-    service.graphiti.search = AsyncMock(side_effect=RuntimeError('falkor down'))
+    injected_backends(service).graphiti.search = AsyncMock(side_effect=RuntimeError('falkor down'))
 
     results = await service.search(query='test', project_id='test')
 
@@ -1261,9 +1270,10 @@ async def started_service(
     config = mock_config.model_copy(update={
         'queue': mock_config.queue.model_copy(update={'retry_base_seconds': 0.0}),
     })
-    svc = mock_memory_backends(build_memory_service(
+    svc = build_memory_service(
         config, write_journal=terminal_journal, known_projects={'test': str(tmp_path)},
-    ))
+        **mock_memory_backends(),
+    )
     svc.classifier.classify = AsyncMock(return_value=ClassificationResult(
         primary=MemoryCategory.preferences_and_norms, confidence=0.95,
     ))
@@ -1289,7 +1299,7 @@ async def test_a_retried_fact_journals_one_row_under_its_carried_id(
     started_service, terminal_journal,
 ):
     cid = str(uuid.uuid4())
-    started_service.mem0.add = AsyncMock(side_effect=[
+    injected_backends(started_service).mem0.add = AsyncMock(side_effect=[
         RuntimeError('qdrant down'),
         RuntimeError('qdrant down'),
         {'results': [{'id': 'm1'}]},
@@ -1336,7 +1346,7 @@ async def test_a_fact_dead_before_its_executor_logged_leaves_an_operation_null_s
 async def test_a_failed_mem0_add_row_lives_under_its_carried_id(
     started_service, terminal_journal,
 ):
-    started_service.mem0.add = AsyncMock(side_effect=RuntimeError('qdrant down'))
+    injected_backends(started_service).mem0.add = AsyncMock(side_effect=RuntimeError('qdrant down'))
 
     await started_service.durable_queue.enqueue(queued('mem0_add', {
         'content': 'a fact that never lands',

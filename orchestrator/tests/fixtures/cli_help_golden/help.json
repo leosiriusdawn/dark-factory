@@ -306,6 +306,109 @@
     ],
     "usage": "[OPTIONS] COMMAND [ARGS]..."
   },
+  "eval-shadow consequence-view": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
+      ],
+      [
+        "--candidate TEXT",
+        "The candidate architect whose consequence chains are the arm.  [required]"
+      ],
+      [
+        "--against TEXT",
+        "The candidate architect the arm is set against.  [required]"
+      ],
+      [
+        "--running-from [%Y-%m-%d|%Y-%m-%dT%H:%M:%S]",
+        "Read only cells that started running at or after this instant (UTC)."
+      ],
+      [
+        "--running-before [%Y-%m-%d|%Y-%m-%dT%H:%M:%S]",
+        "Read only cells that started running before this instant (UTC)."
+      ],
+      [
+        "--served-model TEXT",
+        "Read only cells served by this model. A consequence chain is kept by its leg 1 (the candidate architect's) model, since the incumbent implementer serves every leg 2."
+      ],
+      [
+        "--json",
+        "Emit the view as JSON."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "eval-shadow judge": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
+      ],
+      [
+        "--limit-tasks INTEGER RANGE",
+        "Judge only the first N tasks, in the order the control's cells ended (default: every task).  [x>=1]"
+      ],
+      [
+        "--control TEXT",
+        "The arm every candidate is judged against (default: shadow_eval.control)."
+      ],
+      [
+        "--force",
+        "Re-judge pairs that already have a complete record."
+      ],
+      [
+        "--report-only",
+        "Report the stored judgements without judging."
+      ],
+      [
+        "--json",
+        "Emit the report as JSON."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "eval-shadow landed-tests": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
+      ],
+      [
+        "--limit-tasks INTEGER RANGE",
+        "Check only the first N landed tasks, in landing order (default: every landed task).  [x>=1]"
+      ],
+      [
+        "--control TEXT",
+        "The arm every other arm is set against (default: shadow_eval.consequence_implementer)."
+      ],
+      [
+        "--force",
+        "Re-check arms that already have a complete record."
+      ],
+      [
+        "--report-only",
+        "Report the stored records without running the check."
+      ],
+      [
+        "--json",
+        "Emit the report as JSON."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "eval-shadow report": {
     "options": [
       [
@@ -313,12 +416,28 @@
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
       ],
       [
-        "--shape [implementer|architect|architect-consequence|end-to-end]",
-        "Cell shape to report.  [default: implementer]"
+        "--shape [implementer|architect|architect-consequence|end-to-end|steward]",
+        "Report only this cell shape (default: every phase shape)."
       ],
       [
         "--candidate TEXT",
         "Report only this candidate."
+      ],
+      [
+        "--running-from [%Y-%m-%d|%Y-%m-%dT%H:%M:%S]",
+        "Read only cells that started running at or after this instant (UTC)."
+      ],
+      [
+        "--running-before [%Y-%m-%d|%Y-%m-%dT%H:%M:%S]",
+        "Read only cells that started running before this instant (UTC)."
+      ],
+      [
+        "--served-model TEXT",
+        "Read only cells served by this model. A consequence chain is kept by its leg 1 (the candidate architect's) model, since the incumbent implementer serves every leg 2."
+      ],
+      [
+        "--price-sheet FILE",
+        "The private eval price sheet the all-in section prices cells from (default: $ORCH_EVAL_PRICE_SHEET, else $XDG_CONFIG_HOME/orchestrator/eval-price-sheet.yaml, else ~/.config/orchestrator/eval-price-sheet.yaml). Without one the plan basis is unavailable; config/eval-price-sheet.example.yaml shows its shape."
       ],
       [
         "--json",
@@ -344,8 +463,51 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "flake-ledger-accept": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--ruling TEXT",
+        "The human won't-fix ruling this cites: who ruled, when, and the item, for example \"Leo 2026-11-28, item 731\".  [required]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] TEST_ID"
+  },
   "gate-identity": {
     "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "merge-test-schedule": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "merge-test-schedule plan": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--tip TEXT",
+        "The commit to plan, as one request on its merge-base with main.  [required]"
+      ],
       [
         "--help",
         "Show this message and exit."
@@ -368,8 +530,21 @@
         "Where to write the rendered probe artifact YAML (default: routing.DEFAULT_PROBE_ARTIFACT_PATH, i.e. config/model-availability.yaml)."
       ],
       [
-        "--budget-usd FLOAT RANGE",
-        "Per-invocation USD ceiling for each probe turn (default: routing.DEFAULT_PROBE_BUDGET_USD). Must exceed one turn of the most expensive probed model \u2014 undershooting it reports budget_too_low, not unavailability.  [x>0.0]"
+        "--budget-usd FLOAT",
+        "Per-invocation USD ceiling for each probe turn (default: routing.DEFAULT_PROBE_BUDGET_USD). Must be at least the invocation cost floor (shared.claude_argv.INVOCATION_COST_FLOOR_USD) \u2014 a lower value is rejected before any probe runs \u2014 and must exceed one turn of the most expensive probed model: undershooting that reports budget_too_low, not unavailability."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "reap-verify-worktrees": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the project whose worktree dir is swept."
       ],
       [
         "--help",
@@ -399,10 +574,6 @@
       [
         "--force-dirty-start",
         "project_root with uncommitted changes always starts; this silently skips filing the born-at-L2 cleanup escalation"
-      ],
-      [
-        "--retag-modules",
-        "Force re-tag all non-done/cancelled tasks with code modules"
       ],
       [
         "--until-idle",
@@ -444,15 +615,11 @@
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree audited."
       ],
       [
-        "--log-dir PATH",
-        "Where each module's raw output is written (default: <project_root>/.df-verify-cache-audit)."
-      ],
-      [
         "--help",
         "Show this message and exit."
       ]
     ],
-    "usage": "[OPTIONS]"
+    "usage": "[OPTIONS] [NODES]..."
   },
   "verify-cache enable": {
     "options": [
@@ -464,6 +631,36 @@
         "--config PATH",
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project."
       ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache observe-run": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree observed."
+      ],
+      [
+        "--every-hours FLOAT RANGE",
+        "How long a usable pass of either kind, observed or plain, stays current before the next is due.  [x>0; required]"
+      ],
+      [
+        "--plain-every INTEGER",
+        "One due pass in this many runs plain, without the observer, as the baseline for what observing costs; 0 means never.  [default: 7]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache observed-pass-check": {
+    "options": [
       [
         "--help",
         "Show this message and exit."
@@ -484,6 +681,43 @@
       [
         "--registry PATH",
         "The registry the recordings are written to (default: the registry of the tree's main checkout)."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache report": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the observed tree. Not needed with --check or --capstone-check."
+      ],
+      [
+        "--file-every-hours FLOAT RANGE",
+        "At most 10 defect tasks are filed per this many hours; the report's own window (24) when omitted.  [x>0]"
+      ],
+      [
+        "--key-units-per-run INTEGER RANGE",
+        "At most this many units are keyed per run; a unit keys one (observed pass, commit) pair or compares two observations of one pass's sampled tests.  [x>=1]"
+      ],
+      [
+        "--landings-per-run INTEGER RANGE",
+        "At most this many landings on main have their fall-back places computed per run.  [x>=1]"
+      ],
+      [
+        "--key-files-per-module INTEGER RANGE",
+        "Every test of this many test files per module is sampled for the key figures.  [x>=1]"
+      ],
+      [
+        "--check",
+        "Run no report: answer whether the newest report run measured every section and its filing is done (predicate \u03c0R), reading the records of the current directory's main checkout."
+      ],
+      [
+        "--capstone-check",
+        "Run no report: answer whether the capstone is due, 14 days and 10 usable observed passes since its anchor (predicate \u03c0C), reading the current directory's main checkout."
       ],
       [
         "--help",

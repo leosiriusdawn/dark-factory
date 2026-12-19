@@ -70,11 +70,10 @@ import verify_command_invariants as vci
 from module_budget_family import min_budget
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.module_charter import derive_modules
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-from orchestrator import verify, verify_cmd, verify_plan
+from orchestrator import verify_budget, verify_cmd, verify_plan
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -1590,17 +1589,21 @@ def test_scripts_full_suite_pytest_covers_scripts_tests(
         f'and {_VACUOUS_PASS}'
     )
 
-    # The command that FULL_SUITE slot runs is mc.test_command VERBATIM — which
-    # is also what (2) and (3) render — so asserting on the DECLARED value here
-    # covers all three paths from one place.
+    # The command that FULL_SUITE slot runs is mc.test_command less any target
+    # another listed module owns and runs (verify.py prunes a full-breadth pass through
+    # orchestrator/src/orchestrator/full_breadth_targets.py::
+    # drop_foreign_test_targets, task 5280). OWN_TESTS_DIR is this module's own
+    # tree and is never pruned, and (2) and (3) render the declared value, so
+    # asserting on the DECLARED value here covers all three paths from one place.
     declared_targets = _pytest_targets(mc.test_command)
     assert _dir_key(OWN_TESTS_DIR) in _dir_keys(declared_targets), (
         f'{MODULE_PREFIX}/orchestrator.yaml declares test_command='
         f'{mc.test_command!r}, whose pytest targets are {declared_targets!r} — '
         f'{OWN_TESTS_DIR!r} is not among them (task 3460). '
-        f'verify_plan._derive_full_suite_runs runs this value VERBATIM and '
-        f'unscoped under merge-role merge_verify_breadth="full", so every test '
-        f'module under {OWN_TESTS_DIR} is ungated on the merge path too'
+        f'verify_plan._derive_full_suite_runs runs this value, less targets '
+        f'another listed module owns, unscoped under merge-role '
+        f'merge_verify_breadth="full", so every test module under '
+        f'{OWN_TESTS_DIR} is ungated on the merge path too'
     )
 
     # (5) NON-REGRESSION — why this is a UNION and not a SWAP. See the
@@ -1883,13 +1886,14 @@ def test_scripts_module_carries_its_own_measured_verify_budget(
     ``MEASURED_SUITE_WORST_SECS``, and nothing much tighter than the gated
     floors on that figure is declarable without manufacturing infra_timeout
     on the green path under load — the same failure this task exists to
-    prevent, one level down. The duplicate-run cost that inflates the
-    measured figure (tests/scripts/ collected twice per full verify) is task 3383's
-    dedupe-by-command guard in verify.run_full_verification, not something a
-    yaml budget can fix.
+    prevent, one level down. The duplicate run that inflated the measured
+    figure (tests/scripts/ collected twice per full verify) is closed in
+    full-breadth passes by
+    ``orchestrator/src/orchestrator/full_breadth_targets.py::drop_foreign_test_targets``
+    (task 5280), not by a yaml budget.
 
     (d) exercises the REAL precedence mechanism
-    (``verify._resolve_verify_timeout``) rather than restating it, so the
+    (``verify_budget.resolve_verify_timeout``) rather than restating it, so the
     assertion cannot drift from the code that implements it.
     """
     mc = discover_module_configs()[MODULE_PREFIX]
@@ -1931,9 +1935,9 @@ def test_scripts_module_carries_its_own_measured_verify_budget(
     )
 
     # (d) verify.py's documented precedence actually honours it, warm.
-    resolved = verify._resolve_verify_timeout(cfg, mc, is_cold=False)
+    resolved = verify_budget.resolve_verify_timeout(cfg, mc, is_cold=False, merge_cold=False)
     assert resolved == mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout returned {resolved} for a warm verify, not '
+        f'verify_budget.resolve_verify_timeout returned {resolved} for a warm verify, not '
         f'the module budget {mc.verify_command_timeout_secs} (task 3458) — the '
         'per-module override is not reaching the code path that enforces it'
     )
@@ -1943,7 +1947,7 @@ def test_scripts_module_carries_its_own_measured_verify_budget(
     # specific failure mode (module override not reaching the resolver)
     # rather than making a reader re-derive it from (c).
     assert resolved != root_warm, (
-        f'_resolve_verify_timeout returned the repo-root global {root_warm} '
+        f'verify_budget.resolve_verify_timeout returned the repo-root global {root_warm} '
         f'rather than the module budget for {MODULE_PREFIX}'
     )
 
@@ -1979,11 +1983,11 @@ def test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling(
 
     Task 3458 declares ``verify_command_timeout_secs`` but leaves
     ``verify_cold_command_timeout_secs`` UNSET on this module (no build step
-    to budget for). Per ``verify._resolve_verify_timeout``'s documented
+    to budget for). Per ``verify_budget.resolve_verify_timeout``'s documented
     cascade, an unset module cold knob falls through to
     ``config.verify_cold_command_timeout_secs`` (the repo-root
     ``dark-factory-orchestrator.yaml::verify_cold_command_timeout_secs``) —
-    NOT to the new warm value — and ``is_merge_verify=True`` wins first with
+    NOT to the new warm value — and ``merge_cold=True`` wins first with
     ``config.merge_verify_cold_command_timeout_secs`` (shipped by the
     package-bundled ``orchestrator/src/orchestrator/defaults.yaml`` and not
     overridden by the root yaml).
@@ -2020,11 +2024,11 @@ def test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling(
     # (b) Warm (non-merge) cold verify falls through to the ROOT cold ceiling,
     # NOT the new warm value.
     root_cold = cfg.verify_cold_command_timeout_secs
-    resolved_cold = verify._resolve_verify_timeout(
-        cfg, mc, is_cold=True, is_merge_verify=False
+    resolved_cold = verify_budget.resolve_verify_timeout(
+        cfg, mc, is_cold=True, merge_cold=False
     )
     assert resolved_cold == root_cold, (
-        f'_resolve_verify_timeout(is_cold=True) returned {resolved_cold}, not '
+        f'verify_budget.resolve_verify_timeout(is_cold=True) returned {resolved_cold}, not '
         f'the repo-root verify_cold_command_timeout_secs={root_cold} (task '
         f'3458). {MODULE_PREFIX}/orchestrator.yaml leaves its own cold knob '
         'UNSET deliberately, so a cold verify must fall through to the root '
@@ -2039,14 +2043,14 @@ def test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling(
     # — only if root_cold >= root_warm is also assumed, which is true on this
     # config but is not itself asserted anywhere.)
     assert resolved_cold != mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout(is_cold=True) returned the module\'s WARM '
+        f'verify_budget.resolve_verify_timeout(is_cold=True) returned the module\'s WARM '
         f'budget ({mc.verify_command_timeout_secs}) rather than falling '
         'through to the root cold ceiling (task 3458) — this is precisely the '
         'misreading this guard exists to make un-silent: an unset cold knob '
         'does not "inherit" the new warm budget'
     )
 
-    # (c) The merge-cold knob wins first when is_merge_verify=True.
+    # (c) The merge-cold knob wins first when merge_cold=True.
     merge_cold = cfg.merge_verify_cold_command_timeout_secs
     assert merge_cold is not None, (
         'config.merge_verify_cold_command_timeout_secs is None — the '
@@ -2054,11 +2058,11 @@ def test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling(
         'expected to ship this (task 3458), so there is nothing for the '
         'merge-cold assertion below to check against'
     )
-    resolved_merge_cold = verify._resolve_verify_timeout(
-        cfg, mc, is_cold=True, is_merge_verify=True
+    resolved_merge_cold = verify_budget.resolve_verify_timeout(
+        cfg, mc, is_cold=True, merge_cold=True
     )
     assert resolved_merge_cold == merge_cold, (
-        f'_resolve_verify_timeout(is_cold=True, is_merge_verify=True) returned '
+        f'verify_budget.resolve_verify_timeout(is_cold=True, merge_cold=True) returned '
         f'{resolved_merge_cold}, not '
         f'config.merge_verify_cold_command_timeout_secs={merge_cold} (task '
         '3458) — the merge-cold knob should win before the module/root cold '

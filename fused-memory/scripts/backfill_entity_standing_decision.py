@@ -90,7 +90,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from fused_memory.config.checkout_anchor import CHECKOUT_ROOT, anchor_at_checkout
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     STATE_ACTIVE,
 )
@@ -102,7 +102,7 @@ from fused_memory.utils.store_mutation_preflight import assert_store_mutation_al
 from fused_memory.utils.validation import is_full_uuid
 
 if TYPE_CHECKING:
-    from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord
+    from fused_memory.recon_state.recon_ledger import ReconLedgerRecord
 
 logger = logging.getLogger(__name__)
 
@@ -1028,7 +1028,7 @@ def main(argv: list[str] | None = None) -> int:
         # never constructs a backend.
         from fused_memory.config.schema import FusedMemoryConfig
         from fused_memory.maintenance._utils import maintenance_service
-        from fused_memory.reconciliation.recon_ledger import (
+        from fused_memory.recon_state.recon_ledger import (
             ReconLedgerStore,
         )
 

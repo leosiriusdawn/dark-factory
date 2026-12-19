@@ -29,14 +29,18 @@ Consumers import via the fully-qualified path
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from shared.task_statuses import TERMINAL, TaskStatus
 from shared.timestamps import parse_timestamp_or_warn
 
 __all__ = [
+    'CLAIMANT_LIVENESS',
     'DEFAULT_CLAIMANT_HEARTBEAT_TTL',
+    'ClaimantLivenessRule',
     'carries_claimant',
+    'claimant_liveness_violation',
     'compose_claimant_run_id',
     'has_live_claimant',
     'is_hygiene_tier_claimant',
@@ -48,10 +52,62 @@ __all__ = [
     'violates_terminal_claimant_invariant',
 ]
 
-# The single claimant heartbeat staleness window (docs/prds/claimant-invariant-enforcement.md
-# D6.2), shared by the reconcile/ground-truth, dashboard and fused-memory readers. The scheduler's
-# dispatch gate deliberately uses its own config knob, claimant_liveness_ttl_secs (300s).
-DEFAULT_CLAIMANT_HEARTBEAT_TTL: timedelta = timedelta(minutes=10)
+
+def claimant_liveness_violation(
+    heartbeat_interval: timedelta, dispatch_ttl: timedelta, stranded_ttl: timedelta,
+) -> str | None:
+    """Why a heartbeat cadence and the two TTLs that read it break the liveness rule, or None.
+
+    The rule's one statement: :class:`ClaimantLivenessRule` checks its own values with it,
+    and an orchestrator's config checks the cadence and dispatch TTL an operator set.
+    """
+    if dispatch_ttl < 2 * heartbeat_interval:
+        return (
+            'the dispatch gate must tolerate at least one late heartbeat, so the dispatch TTL '
+            f'must be at least 2 heartbeat intervals; got a dispatch TTL of {dispatch_ttl} '
+            f'for a heartbeat interval of {heartbeat_interval}'
+        )
+    if stranded_ttl < dispatch_ttl:
+        return (
+            'the stranded TTL must be at least the dispatch TTL, so no claim the dispatch gate '
+            f'still honours is reported abandoned; got a stranded TTL of {stranded_ttl} '
+            f'< a dispatch TTL of {dispatch_ttl}'
+        )
+    return None
+
+
+@dataclass(frozen=True)
+class ClaimantLivenessRule:
+    """A claim is dead to a reader once its heartbeat has missed that reader's beats.
+
+    The dispatch gate gives up first; the stranded verdict (dashboard, stranded sweep,
+    fused-memory reconciliation) waits longer.
+    """
+
+    heartbeat_interval: timedelta
+    dispatch_missed_beats: int
+    stranded_missed_beats: int
+
+    def __post_init__(self) -> None:
+        violation = claimant_liveness_violation(self.heartbeat_interval, self.dispatch_ttl, self.stranded_ttl)
+        if violation is not None:
+            raise ValueError(
+                f'{violation} (dispatch_missed_beats={self.dispatch_missed_beats}, '
+                f'stranded_missed_beats={self.stranded_missed_beats})'
+            )
+
+    @property
+    def dispatch_ttl(self) -> timedelta:
+        return self.heartbeat_interval * self.dispatch_missed_beats
+
+    @property
+    def stranded_ttl(self) -> timedelta:
+        return self.heartbeat_interval * self.stranded_missed_beats
+
+
+CLAIMANT_LIVENESS = ClaimantLivenessRule(timedelta(seconds=60), dispatch_missed_beats=5, stranded_missed_beats=10)
+
+DEFAULT_CLAIMANT_HEARTBEAT_TTL: timedelta = CLAIMANT_LIVENESS.stranded_ttl
 
 # D3's hygiene tier is an ALLOWLIST, so a new status stays excluded until deliberately classified.
 # Excluded: in-progress, infra-hold and the terminal statuses per

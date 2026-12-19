@@ -14,6 +14,9 @@ __all__ = [
     'ESCALATION_QUEUE_RELPATH',
     'KNOWN_PROJECT_ROOTS_ENV',
     'MARKUP_GUARD_JOURNAL_RELPATH',
+    'USAGE_ACCOUNTS_FILE_ENV',
+    'USAGE_ACCOUNTS_RELPATH',
+    'VERIFY_LOGS_RELPATH',
     'CheckoutRootError',
     'StrPath',
     'agent_transcripts_dir',
@@ -28,18 +31,25 @@ __all__ = [
     'reconciliation_escalation_queue_dir',
     'reconciliation_ledger_db',
     'reconciliation_tickets_db',
+    'resume_record_db',
     'runs_db',
     'scheduler_eligibility_db',
     'scheduler_overrides_db',
     'scheduler_state_json',
+    'source_checkout',
     'startup_failures_json',
     'tasks_db',
+    'usage_accounts_file',
     'verify_logs_dir',
+    'verify_outcomes_db',
 ]
 
 ESCALATION_QUEUE_RELPATH = 'data/escalations'
 MARKUP_GUARD_JOURNAL_RELPATH = 'data/orchestrator/markup-guard'
 KNOWN_PROJECT_ROOTS_ENV = 'DASHBOARD_KNOWN_PROJECT_ROOTS'
+USAGE_ACCOUNTS_RELPATH = 'config/usage-accounts.yaml'
+USAGE_ACCOUNTS_FILE_ENV = 'USAGE_ACCOUNTS_FILE'
+VERIFY_LOGS_RELPATH = 'data/verify-logs'
 
 StrPath = str | os.PathLike[str]
 
@@ -66,7 +76,7 @@ def markup_guard_journal_dir(root: StrPath) -> Path:
 
 
 def verify_logs_dir(root: StrPath) -> Path:
-    return Path(root) / 'data' / 'verify-logs'
+    return Path(root) / VERIFY_LOGS_RELPATH
 
 
 def runs_db(root: StrPath) -> Path:
@@ -91,6 +101,18 @@ def park_eviction_requests_db(root: StrPath) -> Path:
 
 def scheduler_eligibility_db(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'scheduler_eligibility.db'
+
+
+def resume_record_db(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'resume_record.db'
+
+
+def verify_outcomes_db(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'verify_outcomes.db'
+
+
+def usage_accounts_file(root: StrPath) -> Path:
+    return Path(root) / USAGE_ACCOUNTS_RELPATH
 
 
 def tasks_db(root: StrPath) -> Path:
@@ -126,6 +148,11 @@ class CheckoutRootError(RuntimeError):
 
 
 _PROBE_ERRORS = (OSError, ValueError)
+
+
+def source_checkout() -> Path:
+    """The checkout whose source tree this module was imported from (editable install); no git probing, so it never raises, and a linked worktree answers with itself, unlike default_project_root."""
+    return Path(__file__).resolve().parents[3]
 
 
 def default_project_root() -> Path:

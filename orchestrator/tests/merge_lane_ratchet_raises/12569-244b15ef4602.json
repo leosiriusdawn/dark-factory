@@ -1,0 +1,42 @@
+{
+  "task_id": "12569",
+  "reason": "task 12569: the base policy answers pending for an undecided chain build. remerge_base.pending_successor_base and DispatchAnchor.tip_pending with its speculative-only invariant; InflightEntry.successor_base_decided with its exists-iff-chain_plan invariant; verify_dispatch creates the decision future for a planned dispatch and resolves it last in _publish_build and from a verify-task done-callback, so a planned entry satisfies the new invariant",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/remerge_base.py",
+      "baseline": 57,
+      "current": 62
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/remerge_base.py::DispatchAnchor::__post_init__",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 120,
+      "current": 123
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::InflightEntry::__post_init__",
+      "baseline": 2,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 58,
+      "current": 61
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6411,
+      "current": 6422
+    }
+  ]
+}

@@ -78,6 +78,8 @@ from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit, modu
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import build_merge_verify_spec
 
+pytestmark = pytest.mark.medium
+
 _MERGE_SHA = 'd' * 40
 
 # Real files in the merge worktree — `_group_node_ids_by_subproject` probes
@@ -489,9 +491,12 @@ async def _capture_boundary_consumers(
     when it constructs the pool — so both captured values are the genuine
     arguments, not a re-derivation.
 
-    ``global_commands=True`` additionally gives the config LIVE global
-    commands, which is what makes INV-1's zero-module ``global_verify_command``
-    fallback observable at all (see the empty-set class below).
+    ``global_commands=True`` additionally gives the config known sentinel
+    global commands (``_GLOBAL_TEST_COMMAND``, ``_GLOBAL_TYPECHECK_COMMAND``)
+    that the zero-module assertions compare the shipped
+    ``global_verify_command`` against. Leaving it off does NOT give an empty
+    set: ``_make_config`` builds a real config, so the spec then ships the
+    config's own globals (the loaded project yaml's, or the defaults).
 
     Returns ``{'spec_arg', 'spec', 'verified', 'config', 'merge_wt'}``.
     """
@@ -500,10 +505,9 @@ async def _capture_boundary_consumers(
     config = _make_config(tmp_path, merge_verify_breadth=breadth)
     config._module_configs = dict(registry)
     if global_commands:
-        # INV-1 (task 2883): build_merge_verify_spec only sources
-        # `global_verify_command` when the LIVE config actually has global
-        # commands to source, so the zero-module fallback is unobservable
-        # without these — the assertion would pass vacuously on None.
+        # INV-1 (task 2883): known sentinels, so the zero-module assertions
+        # can tell the dispatcher's globals apart from whatever the real
+        # config would otherwise carry.
         config.test_command = _GLOBAL_TEST_COMMAND
         config.type_check_command = _GLOBAL_TYPECHECK_COMMAND
 
@@ -718,7 +722,7 @@ class TestMergeBoundaryLeavesTheZeroModuleTaskAlone:
     modules, so this is a LIVE path, not a corner case. Widening ``[]`` to the
     registry would silently replace such a task's whole gate: the wire spec
     would flip from INV-1's global-command fallback (task 2883) to per-module
-    commands with ``global_verify_command=None``, the scoped leg would leave
+    commands, the scoped leg would leave
     ``_derive_fallback_runs`` for a per-module full-suite fan-out, and
     ``_run_unscoped_typechecks`` would cover every registered module.
 
@@ -790,8 +794,7 @@ class TestMergeBoundaryLeavesTheZeroModuleTaskAlone:
         self, tmp_path: Path,
     ):
         """The CONTROL that keeps the guard narrow: same config, same registry,
-        one assigned module -> γ's widening still fires on both legs (and the
-        global fallback is correctly NOT sourced). Without this, a guard that
+        one assigned module -> γ's widening still fires on both legs. Without this, a guard that
         disabled the widening outright would pass the two tests above."""
         mc_a, _mc_b, _mc_g, registry = self._three_module_registry()
 
@@ -802,7 +805,7 @@ class TestMergeBoundaryLeavesTheZeroModuleTaskAlone:
 
         assert _prefixes(captured['spec_arg']) == ['alpha', 'beta', 'gamma']
         assert _prefixes(captured['verified'][0]) == ['alpha', 'beta', 'gamma']
-        assert captured['spec'].global_verify_command is None
+        assert captured['spec'].global_verify_command.test_command == _GLOBAL_TEST_COMMAND
 
 
 class TestMergeBoundaryModuleConfigsWrapper:
@@ -991,7 +994,10 @@ class TestRehydratedRequestVerifiesAsWideAsItsOriginal:
         store = MergeQueueStore(tmp_path / 'merge_queue.json')
         store.record(original)
         [persisted] = store.load()
-        return reconstruct_merge_request(persisted, config)
+        return reconstruct_merge_request(
+            persisted, config,
+            branch=QueuedBranch.parse(persisted.branch, config.git.branch_prefix),
+        )
 
     @pytest.mark.asyncio
     async def test_rehydrated_request_plans_the_same_full_suite_set_as_its_original(

@@ -24,6 +24,8 @@ from orchestrator.merge_lane.landing_evidence import (
     validate_reported_landing,
 )
 
+pytestmark = pytest.mark.medium
+
 _NOTE = 'architect-reported task already on main; evidence: x'
 
 #: True from the scene's first main commit on, so no commit makes it true.
@@ -43,6 +45,7 @@ async def _report(
         delivered_checks=delivered_checks or [],
         delivered_checks_enabled=True,
         review_parent_branch=review_parent_branch,
+        dependency_landings=(),
     )
 
 

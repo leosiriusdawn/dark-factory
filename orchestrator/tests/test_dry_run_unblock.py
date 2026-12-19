@@ -27,16 +27,16 @@ from _orch_helpers import (
 )
 from _packaged_defaults import load_packaged_defaults
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
-from shared.cli_invoke import (
-    AgentFailureKind,
-    AgentResult,
-    AllAccountsCappedException,
-    SubprocessResult,
-    classify_agent_failure,
-)
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
+from shared.invocation_outcome import CapHit
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
+from shared.testing_elision import ends_in_elided
+from shared.usage_gate import AccountVerdict, Decision
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
@@ -46,6 +46,9 @@ from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority
+from orchestrator.triage_text import PASSAGE_CHARS
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # step-3: config defaults
@@ -417,6 +420,44 @@ class TestAgentFailureFallback:
         assert 'session_id' in entry
         assert 'stderr_tail' in entry
         assert 'duration_ms' in entry
+
+    async def _fallback_entry(self, tmp_path, output: str) -> dict:
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        agent_result = _make_agent_result(
+            success=False, output=output, subtype='error_max_turns',
+            cost_usd=0.1, structured_output=None,
+        )
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+        with patch('orchestrator.dry_run_unblock.invoke_agent',
+                   new=AsyncMock(return_value=agent_result)):
+            await run_dry_run_unblock(
+                task_id='77', worktree=str(tmp_path), reason='verify exhausted',
+                detail='', scheduler=scheduler, mcp=MagicMock(), config=_make_config(),
+            )
+        _assert_one_proposal_persist(scheduler)
+        return scheduler.update_task.call_args.args[1]['dry_run_proposals'][0]
+
+    @pytest.mark.asyncio
+    async def test_a_long_agent_output_survives_whole_in_the_fallback(self, tmp_path):
+        output = 'The investigation ran out of turns while reading the verify log. ' * 15
+        assert 200 < len(output) < PASSAGE_CHARS
+
+        entry = await self._fallback_entry(tmp_path, output)
+
+        assert entry['status'] == 'investigation_failed'
+        assert output in entry['proposal_text']
+
+    @pytest.mark.asyncio
+    async def test_an_oversized_agent_output_ends_the_fallback_in_the_marker(self, tmp_path):
+        output = 'The investigation ran out of turns while reading the verify log. ' * 120
+        assert len(output) > PASSAGE_CHARS
+
+        entry = await self._fallback_entry(tmp_path, output)
+
+        assert entry['status'] == 'investigation_failed'
+        assert ends_in_elided(entry['proposal_text'], output)
 
 
 # ---------------------------------------------------------------------------
@@ -1891,7 +1932,7 @@ class TestDryRunConfigDirPreserve:
 # ---------------------------------------------------------------------------
 
 class _ForcedCapSlot:
-    """Fake ``invoke_slot()`` context manager that reports a cap hit every time."""
+    """Fake ``invoke_slot()`` context manager whose observe gives every attempt a CAPPED verdict."""
 
     account_name = 'forced-cap-account'
     token = 'tok'
@@ -1902,14 +1943,13 @@ class _ForcedCapSlot:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
-    def detect_cap_hit(self, stderr, output, backend=None):
-        return True
-
-    def settle(self):
-        pass
-
-    def confirm(self, cost_usd):
-        pass
+    def observe(self, result):
+        return Decision(
+            CapHit(resets_at=None, reason='forced'),
+            AccountVerdict.CAPPED,
+            self.account_name,
+            None,
+        )
 
 
 class _ForcedCapUsageGate:
@@ -1929,7 +1969,7 @@ class _ForcedCapUsageGate:
     def __init__(self) -> None:
         self.work_classes: list = []
 
-    def invoke_slot(self, scope=None, *, park=True, max_wait_secs=None, work_class=None):
+    def invoke_slot(self, *, model, backend, leases_account, park, max_wait_secs, work_class=None):
         self.work_classes.append(work_class)
         return _ForcedCapSlot()
 
@@ -2077,21 +2117,21 @@ class TestFrozenPoolInvestigationIsBounded:
         from datetime import UTC, datetime, timedelta
 
         from _orch_helpers import build_usage_gate
+        from shared.account_state import AccountPhase
         from shared.config_models import AccountConfig
-        from shared.invocation_outcome import AuthFailed, CapHit
+        from shared.testing import drive_to
 
         from orchestrator import dry_run_unblock
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
-        outcome = {
-            'cap': CapHit(resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap'),
-            'auth': AuthFailed(status=401),
-        }[freezing_outcome]
         gate = build_usage_gate(
             [AccountConfig(name='only', oauth_token_env='TEST_TOKEN_ONLY')], ['tok-only'],
         )
-        async with gate.invoke_slot() as slot:
-            slot.report(outcome)
+        if freezing_outcome == 'cap':
+            resets_at = (datetime.now(UTC) + timedelta(hours=5)).replace(second=0, microsecond=0)
+            drive_to(gate, 'only', AccountPhase.CAPPED, resets_at=resets_at)
+        else:
+            drive_to(gate, 'only', AccountPhase.AUTH_FAILED)
         assert gate.is_paused, 'fixture must freeze the pool before the investigation starts'
         monkeypatch.setattr(dry_run_unblock, '_DRY_RUN_CAP_WAIT_SANITY_SECS', 0.2)
         scheduler = MagicMock()
@@ -2136,7 +2176,7 @@ class TestCapHitRetriesFresh:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
         scheduler = MagicMock(
@@ -2160,7 +2200,7 @@ class TestCapHitRetriesFresh:
                     '\n'.join(_json.dumps(r) for r in records) + '\n',
                 )
                 return AgentResult(
-                    success=False, output='usage limit', cost_usd=0.5,
+                    success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.5,
                     session_id=kwargs['session_id'],
                 )
             return AgentResult(
@@ -3506,7 +3546,7 @@ class TestInvestigationIsConfined:
     async def test_enabled_sandbox_confines_the_investigation_to_its_task_dir(
         self, tmp_path, landlock_backend,
     ):
-        with patch('orchestrator.agents.landlock.is_landlock_available', return_value=True):
+        with patch('shared.sandbox.landlock.is_landlock_available', return_value=True):
             kwargs = await _capture_investigation_call(
                 tmp_path, _TaskDocScheduler(), config=_make_config(sandbox_enabled=True),
             )
@@ -3544,7 +3584,7 @@ class TestInvestigationIsConfined:
         scheduler = _TaskDocScheduler()
         mock_invoke = AsyncMock(return_value=_make_agent_result())
         with (
-            patch('orchestrator.agents.landlock.is_landlock_available', return_value=False),
+            patch('shared.sandbox.landlock.is_landlock_available', return_value=False),
             patch('orchestrator.dry_run_unblock.invoke_agent', new=mock_invoke),
         ):
             await run_dry_run_unblock(
@@ -3570,7 +3610,7 @@ class TestInvestigationIsConfined:
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
         with (
-            patch('orchestrator.agents.landlock.is_landlock_available', return_value=False),
+            patch('shared.sandbox.landlock.is_landlock_available', return_value=False),
             patch('orchestrator.dry_run_unblock.invoke_agent', new=AsyncMock()),
         ):
             await run_dry_run_unblock(
@@ -3617,7 +3657,7 @@ class TestInvestigationReadsNoAmbientSettings:
     @pytest.mark.asyncio
     async def test_the_sandboxed_spawn_reads_no_settings_file(self, tmp_path, landlock_backend):
         """The sandboxed path builds its own argv, so it is pinned separately."""
-        with patch('orchestrator.agents.landlock.is_landlock_available', return_value=True):
+        with patch('shared.sandbox.landlock.is_landlock_available', return_value=True):
             argv, _ = await _capture_investigation_spawn(
                 tmp_path, config=_make_config(sandbox_enabled=True),
             )

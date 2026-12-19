@@ -23,6 +23,7 @@ from _fm_falkor_live import (
     falkor_skipif,
     unique_graph_name,
 )
+from _graph_access_fake import FakeGraphAccess
 from falkordb.asyncio import FalkorDB
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 
@@ -40,12 +41,7 @@ class EpisodeGraph:
 
     def __init__(self, episodes: list[dict]) -> None:
         self.episodes = episodes
-        self.selected_as: list[str] = []
         self.calls: list[tuple[str, dict]] = []
-
-    def select(self, graph_name: str) -> EpisodeGraph:
-        self.selected_as.append(graph_name)
-        return self
 
     async def ro_query(self, cypher: str, params: dict) -> _Result:
         self.calls.append((cypher, params))
@@ -77,9 +73,7 @@ def _row(uuid: str, created_at_iso: str, *, group_id: str = 'dark_factory') -> d
 
 
 def _backend_over(mock_config, make_backend, graph: EpisodeGraph) -> GraphitiBackend:
-    backend = make_backend(mock_config)
-    backend._driver._get_graph = graph.select
-    return backend
+    return make_backend(mock_config, graph_access=FakeGraphAccess({'dark_factory': graph}))
 
 
 async def _uuids(backend: GraphitiBackend, last_n: int) -> list[str]:
@@ -93,7 +87,8 @@ class TestRetrieveEpisodesQuery:
         self, mock_config, make_backend,
     ):
         graph = EpisodeGraph([])
-        backend = _backend_over(mock_config, make_backend, graph)
+        access = FakeGraphAccess({'dark_factory': graph})
+        backend = make_backend(mock_config, graph_access=access)
 
         await backend.retrieve_episodes(group_ids=['dark_factory'], last_n=5)
 
@@ -102,7 +97,7 @@ class TestRetrieveEpisodesQuery:
         assert params == {'group_ids': ['dark_factory'], 'limit': 5}
         assert 'ORDER BY created_at DESC, uuid DESC' in cypher
         assert '<' not in cypher
-        assert graph.selected_as == ['dark_factory']
+        assert access.requested_group_ids == ('dark_factory',)
 
     @pytest.mark.asyncio
     async def test_rows_decode_into_episodic_nodes(self, mock_config, make_backend):
@@ -278,9 +273,11 @@ async def _seed(live: LiveGraph) -> list[str]:
 
 
 def _live_backend(mock_config, live: LiveGraph) -> GraphitiBackend:
-    backend = GraphitiBackend(mock_config, registered_graph_ids=())
-    backend._driver = _MultiTenantFalkorDriver(falkor_db=live.client, database=live.name)
-    return backend
+    return GraphitiBackend.with_driver(
+        mock_config,
+        _MultiTenantFalkorDriver(falkor_db=live.client, database=live.name),
+        registered_graph_ids=(),
+    )
 
 
 @falkor_skipif()

@@ -24,8 +24,11 @@ import pytest
 from df_pytest_child_env import workspace_child_env
 
 from escalation.models import Escalation
-from escalation.queue import EscalationQueue, iter_all_escalation_paths
+from escalation.queue import EscalationQueue
 from escalation.refile_absorption import AbsorptionReport, absorbing_resolutions, main
+from escalation.scan import iter_all_escalation_paths
+
+pytestmark = pytest.mark.medium
 
 _CITATION = 'a' * 40
 

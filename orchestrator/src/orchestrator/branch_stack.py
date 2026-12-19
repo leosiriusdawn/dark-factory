@@ -41,7 +41,6 @@ its runner, and nothing here imports git_ops or merge_queue.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 import time
@@ -53,9 +52,8 @@ from typing import NamedTuple
 
 from orchestrator.rebase_drops import run_rebase_reporting_drops
 from orchestrator.rebase_recovery import (
-    RECOVERY_GIT,
+    abort_recovery_hint,
     guarded_abort,
-    operation_still_in_progress,
 )
 from orchestrator.ref_ledger import (
     GitReadError,
@@ -672,13 +670,10 @@ async def rebase_own_delta(
     if rebased.ok:
         return OwnDeltaRebase(ok=True, conflicted_paths=(), stderr='')
     conflicted = await conflicted_paths(run, worktree)
-    abort_rc, _, _ = await guarded_abort('rebase', worktree, run)
-    abort_failed = abort_rc != 0 and await asyncio.to_thread(
-        operation_still_in_progress, worktree,
-    )
+    aborted = await guarded_abort('rebase', worktree, run)
     return OwnDeltaRebase(
         ok=False, conflicted_paths=conflicted, stderr=rebased.stderr,
-        abort_failed=abort_failed,
+        abort_failed=aborted.wedged,
     )
 
 
@@ -756,15 +751,6 @@ class RestackResult:
         if self.outcome is RestackOutcome.ABORT_FAILED:
             clauses.append(abort_recovery_hint(self.worktree))
         return ' '.join(clauses)
-
-
-def abort_recovery_hint(worktree: Path) -> str:
-    """How an operator recovers *worktree* when a guarded rebase abort left it mid-rebase."""
-    return (
-        'Recovery: python -m orchestrator.rebase_recovery preflight --worktree '
-        f'{worktree}, then git -C {worktree} {" ".join(RECOVERY_GIT[1:])} '
-        'rebase --abort'
-    )
 
 
 class RestackFailed(Exception):

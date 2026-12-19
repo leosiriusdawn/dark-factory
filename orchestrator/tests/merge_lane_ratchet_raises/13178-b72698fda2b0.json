@@ -1,0 +1,18 @@
+{
+  "task_id": "13178",
+  "reason": "bug fix: the rc2 stale-evidence handler gains one durable-record-and-proven-stale condition; reconcile_landed_row itself falls 17->15 by moving the handler into a helper",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1526,
+      "current": 1527
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6058,
+      "current": 6059
+    }
+  ]
+}

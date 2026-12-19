@@ -15,7 +15,9 @@ from _dry_run_harness import dry_run_harness
 from _orch_helpers import make_mock_gate
 from shared.project_layout import runs_db
 
-from orchestrator.harness import HarnessReport
+from orchestrator.run_reports import HarnessReport
+
+pytestmark = pytest.mark.medium
 
 
 async def _run_with_gate_paused_for(

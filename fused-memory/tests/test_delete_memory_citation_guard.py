@@ -29,13 +29,13 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from _injected_backends import injected_backends
 
 from fused_memory.memory_metadata import ParentHasChildrenError
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import DescendantScan
+from fused_memory.services.memory_mutations import DescendantScan
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # Doomed duplicate and its surviving replacement — both canonical 36-char UUIDs.
 DOOMED = '2531b4d8-1111-4aaa-8bbb-000000000001'
@@ -1746,7 +1746,7 @@ class TestCascadePreflightFailsClosedAndCostsNothingWhenInactive:
         """(a) The gate could not SEE the whole set, so it cannot prove the
         set is safe.
 
-        A read-only walk cannot page past _CHILD_SCAN_LIMIT — the cascade
+        A read-only walk cannot page past CHILD_SCAN_LIMIT — the cascade
         only ever sees the next page because deleting the previous one made
         it visible. Gating the visible subset would clear a cascade over
         records nobody checked.
@@ -2419,12 +2419,12 @@ class TestMissingParentCascadeOverARealService:
         async def _count(scope, filters):
             return 1 if filters.get('parent_id') == DOOMED else 0
 
-        svc.mem0.get_point_by_id = AsyncMock(side_effect=_point)
-        svc.mem0.count_by_metadata = AsyncMock(side_effect=_count)
-        svc.mem0.scroll_by_metadata = AsyncMock(
+        injected_backends(svc).mem0.get_point_by_id = AsyncMock(side_effect=_point)
+        injected_backends(svc).mem0.count_by_metadata = AsyncMock(side_effect=_count)
+        injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(
             return_value=[{'id': CHILD, 'memory': 'live child', 'metadata': {'parent_id': DOOMED}}],
         )
-        svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
+        injected_backends(svc).mem0.delete = AsyncMock(return_value={'message': 'deleted'})
         return svc
 
     @pytest.mark.asyncio
@@ -2444,10 +2444,10 @@ class TestMissingParentCascadeOverARealService:
         assert result['error_type'] == 'MemoryNotFound'
         assert 'cascade_citation_repoint' not in result
         interceptor.update_task.assert_not_awaited()
-        service.mem0.delete.assert_not_awaited()
+        injected_backends(service).mem0.delete.assert_not_awaited()
         assert not [r for r in caplog.records if 'dangling' in r.getMessage()]
         # Control: the miss was actually read from the store, not assumed.
         assert any(
             DOOMED in c.args or DOOMED in c.kwargs.values()
-            for c in service.mem0.get_point_by_id.await_args_list
+            for c in injected_backends(service).mem0.get_point_by_id.await_args_list
         )

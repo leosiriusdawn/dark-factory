@@ -41,12 +41,16 @@ from orchestrator.evals.reviewer_trial.corpus import (
 from orchestrator.evals.reviewer_trial.runner import run_trial
 from orchestrator.evals.reviewer_trial.variants import ReviewerSpec, VariantConfig
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def main_checkout_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Relocate shared.project_layout into a tmp main checkout named dark-factory."""
     root = tmp_path / 'dark-factory'
     (root / '.git').mkdir(parents=True)
+    (root / 'config').mkdir()
+    (root / 'config' / 'usage-accounts.yaml').write_text('accounts: []\n')
     monkeypatch.setattr(
         shared.project_layout, '__file__', str(root / 'shared' / 'src' / 'shared' / 'project_layout.py')
     )
@@ -155,7 +159,7 @@ class TestHarnessCallsRunInTheMainCheckout:
     ) -> None:
         monkeypatch.setenv('CURATOR_REPO_ROOT', str(tmp_path / 'decoy'))
         payload = {'action': 'create', 'justification': 'new work'}
-        with patch('orchestrator.agents.invoke.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+        with patch('orchestrator.evals.prompt_opt.curator_corpus.invoke_agent', new_callable=AsyncMock) as mock_invoke:
             mock_invoke.return_value = answered(payload, cost_usd=0.2)
             await curator_corpus.propose_curator_label_frontier({'title': 't'})
         assert mock_invoke.call_args.kwargs['cwd'] == main_checkout_at

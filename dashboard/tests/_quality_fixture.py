@@ -6,7 +6,7 @@ of shared/src/shared/cost_store.py::_SCHEMA, ``FLAKE_OCCURRENCE_DDL`` the
 ``RUNS_DDL`` the ``runs`` table of orchestrator/src/orchestrator/run_store.py::_SCHEMA, copied
 because shared/src/shared/quality_series/rows.py::rows_for and the quality marker derivation
 read them and the dashboard does not depend on the orchestrator. Event payloads follow
-shared/src/shared/quality_series/landings.py::_DONE_SQL and ::_COALESCED_TRAIN_SQL; the
+shared/src/shared/runs_read/quality.py::done_merge_landings and ::coalesced_train_landings; the
 ``routing_decision`` and ``config_reload`` payloads follow
 orchestrator/src/orchestrator/workflow.py::_record_routing_decision and the ``config_reload``
 entry of orchestrator/src/orchestrator/event_store.py::EventType.
@@ -238,6 +238,7 @@ class QualityProject:
     """main: initial commit, 101's merge, the 102+103 train merge, then a merge runs.db never saw."""
 
     root: Path
+    initial_sha: str
     plain_sha: str
     train_sha: str
     plain_landed_at: datetime
@@ -247,7 +248,7 @@ class QualityProject:
 
 def build_quality_project(root: Path, *, first_landed_at: datetime) -> QualityProject:
     repo = GitRepo(root)
-    repo.init()
+    initial_sha = repo.init()
     plain_sha = repo.merge(
         'task/101',
         {'pkg/src/pkg/a.py': _lines(5, 'a'), 'pkg/tests/test_a.py': _lines(3, 'test a')},
@@ -260,6 +261,7 @@ def build_quality_project(root: Path, *, first_landed_at: datetime) -> QualityPr
     train_landed_at = first_landed_at + timedelta(hours=1)
     project = QualityProject(
         root=root,
+        initial_sha=initial_sha,
         plain_sha=plain_sha,
         train_sha=train_sha,
         plain_landed_at=first_landed_at,

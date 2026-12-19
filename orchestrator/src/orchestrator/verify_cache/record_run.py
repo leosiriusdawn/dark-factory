@@ -14,13 +14,20 @@ from pathlib import Path
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.deployed_sha import checkout_head
+from orchestrator.verify import PytestFailure
 from orchestrator.verify_cache import tree_objects
+from orchestrator.verify_cache.audit_nodes import PytestNode
 from orchestrator.verify_cache.audit_run import (
+    ModuleRun,
     audit_modules,
+    describe_failure,
+    describe_unrunnable,
     module_env_overlay,
     module_timeout,
     prepare_run,
     run_module,
+    run_selected_modules,
+    select_runs,
     tail_lines,
     unlinked,
 )
@@ -43,6 +50,9 @@ from orchestrator.verify_cache.toolchain import (
 
 RECORD_COMMAND = 'verify-cache-record'
 DEFAULT_LOG_DIR = '.df-verify-cache-record'
+
+#: How a line about one of a module's tests is set under the module's own line.
+_UNDER_MODULE = '#   '
 
 #: The C tracer behind per-test coverage contexts adds about a third to a module's
 #: wall (plans/verify-result-cache-prd.md Open question 4), so each module's timeout is scaled.
@@ -72,7 +82,10 @@ async def run_record(tree: Path, config: OrchestratorConfig, log_root: Path, reg
     """Run every recordable module on *tree* in turn with recording on, record each green
     module's tests into *registry*, print the report, and return 0 iff no recording failed.
 
-    A red module is reported and not recorded; that is the audit's finding, not this run's.
+    A red module's red tests are rerun alone and unrecorded, as the audit's narrowed confirm runs them. A
+    module whose red tests are red there too is reported, naming them, and not recorded; that is the
+    audit's finding, not this run's. A test red under recording but green rerun alone unrecorded fails
+    the run, and so does a red this run cannot rerun unrecorded or whose rerun reaches no verdict.
     A tree with no module to record is a failure, never a vacuous green.
     """
     modules = audit_modules(config)
@@ -118,8 +131,54 @@ async def _record_module(
     if not run.completed:
         return _failed(mc.prefix, f'ended={run.ended} rc={run.returncode} log={run.log_path}', tail_lines(run))
     if run.returncode != 0:
-        return _ModuleReport((f'# {mc.prefix}: not recorded: its session ended red (rc={run.returncode})',))
+        return await _rerun_red_unrecorded(recorded, config, run, log_dir)
     return await _ingest(recorded, mc.prefix, record_dir, registry)
+
+
+async def _rerun_red_unrecorded(
+    recorded: _RecordedTree, config: OrchestratorConfig, red: ModuleRun, log_dir: Path,
+) -> _ModuleReport:
+    """*red*'s module once its red tests are rerun alone and unrecorded: not recorded when they are red there
+    too, and failed when any is green there or the rerun cannot tell.
+
+    The rerun differs from the recording session in isolation as well as recording, so a test green there
+    is reported as what was measured, not as broken by recording.
+    """
+    if not red.failures:
+        raise ValueError(f'module {red.module!r}: its red session (rc={red.returncode}) names no failed test to rerun')
+    selection = select_runs(recorded.path, config, [str(PytestNode(red.module, f.node_id)) for f in red.failures])
+    if selection.unrunnable:
+        return _failed(
+            red.module, f'its red tests cannot be rerun unrecorded (rc={red.returncode})',
+            [f'{_UNDER_MODULE}{describe_unrunnable(item)}' for item in selection.unrunnable],
+        )
+    rerun_dir = log_dir / 'unrecorded'
+    await asyncio.to_thread(rerun_dir.mkdir, exist_ok=True)
+    [rerun] = await run_selected_modules(recorded.path, config, selection, rerun_dir)
+    if not rerun.completed:
+        return _failed(
+            red.module,
+            f'its red tests reached no verdict rerun unrecorded: ended={rerun.ended} rc={rerun.returncode} '
+            f'log={rerun.log_path}',
+            (*_red_test_lines(red.module, red.failures), *tail_lines(rerun)),
+        )
+    red_unrecorded = {failure.node_id for failure in rerun.failures}
+    green_alone = [failure for failure in red.failures if failure.node_id not in red_unrecorded]
+    if green_alone:
+        return _failed(
+            red.module,
+            f'{len(green_alone)} red under recording, green rerun alone unrecorded '
+            f'(rc={red.returncode}, rerun log={rerun.log_path})',
+            _red_test_lines(red.module, green_alone),
+        )
+    return _ModuleReport((
+        f'# {red.module}: not recorded: its session ended red (rc={red.returncode})',
+        *_red_test_lines(red.module, red.failures),
+    ))
+
+
+def _red_test_lines(module: str, failures: Sequence[PytestFailure]) -> tuple[str, ...]:
+    return tuple(f'{_UNDER_MODULE}{describe_failure(module, failure)}' for failure in failures)
 
 
 def _write_coverage_rc(tree: Path, record_dir: Path) -> Path:

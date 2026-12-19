@@ -30,6 +30,8 @@ from orchestrator.git_ops import WIP_SAFETY_COMMIT_PREFIXES, GitOps, _run, is_wi
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-1 RED: is_wip_safety_commit predicate + WIP_SAFETY_COMMIT_PREFIXES
 # ---------------------------------------------------------------------------
@@ -667,6 +669,7 @@ class TestExecuteIterationsForwardsWipNotice:
             'steps': [{'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None}],
         }
         artifacts.write_plan(plan)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = artifacts.read_plan()
 

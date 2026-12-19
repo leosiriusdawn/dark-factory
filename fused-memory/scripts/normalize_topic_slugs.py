@@ -60,10 +60,11 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.mem0_client import (
     DEFAULT_SCROLL_MAX_PAGES,
+    Mem0Backend,
     ScrollPageBudgetExhausted,
 )
 from fused_memory.canonical_marker import is_canonical
@@ -87,6 +88,9 @@ from fused_memory.maintenance.topic_slug_plan import (
 )
 from fused_memory.utils.script_loader import load_script
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
+
+if TYPE_CHECKING:
+    from fused_memory.maintenance._utils import MaintenanceStores
 
 # This script reports through ``print``; stdout carries its machine-read
 # markdown/JSON artifact, so the diagnoses that must not land there -- the
@@ -115,7 +119,7 @@ __all__ = [
     'GateCensusIncomplete',
     'load_mcp_client_class',
     'load_mcp_client_module',
-    'open_live_memory_service',
+    'open_live_stores',
     'open_mcp_client',
     'DEFAULT_PAGE_SIZE',
     'ERROR_OUTCOMES',
@@ -233,7 +237,7 @@ def census_categories() -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 async def enumerate_topic_bearing(
-    memory_service: Any,
+    mem0: Mem0Backend,
     project_id: str,
     *,
     categories: list[str] | None = None,
@@ -260,9 +264,8 @@ async def enumerate_topic_bearing(
     the ids.  A present topic that is not a string, or is empty, is
     non-conforming too, and is retained so :func:`plan_renames` reports it.
 
-    The backend is reached as ``memory_service.mem0`` (the
-    ``consolidate_namespace_families.py`` pattern) so one injected service
-    serves both these reads and the later writes — an end-to-end run cannot
+    *mem0* is the Mem0Backend of the run's ``MaintenanceStores``; :func:`run`
+    hands the same value's service to the writes, so an end-to-end run cannot
     scroll one store and write to another.
 
     ``ScrollPageBudgetExhausted`` is caught PER CELL and surfaced as an
@@ -281,7 +284,6 @@ async def enumerate_topic_bearing(
     """
     from fused_memory.models.scope import Scope
 
-    backend = memory_service.mem0
     category_values = (
         list(categories) if categories is not None else list(census_categories())
     )
@@ -302,12 +304,12 @@ async def enumerate_topic_bearing(
 
     for category in category_values:
         filters = {'category': category}
-        expected = await backend.count_by_metadata(scope, filters)
+        expected = await mem0.count_by_metadata(scope, filters)
 
         scrolled = 0
         exhausted: str | None = None
         try:
-            async for record in backend.scroll_all_by_metadata(
+            async for record in mem0.scroll_all_by_metadata(
                 scope, filters, page_size=page_size, max_pages=max_pages,
             ):
                 scrolled += 1
@@ -354,7 +356,7 @@ async def enumerate_topic_bearing(
                 ),
             })
 
-        recount = await backend.count_by_metadata(scope, filters)
+        recount = await mem0.count_by_metadata(scope, filters)
         delta = scrolled - expected
         complete = exhausted is None and (delta == 0 or scrolled == recount)
         coverage[category] = {
@@ -611,7 +613,7 @@ def _census_gaps(gates: GateCensus, projects) -> list[dict]:
 
 
 async def run(
-    memory_service,
+    stores: MaintenanceStores,
     *,
     gates: GateCensus,
     projects: tuple[str, ...] = DEFAULT_PROJECTS,
@@ -631,8 +633,10 @@ async def run(
     unoccupied namespace and both write.
 
     Args:
-        memory_service: Injected; serves both the scroll (as ``.mem0``) and
-            the writes, so a run cannot read one store and write another.
+        stores: The run's matched pair: the scroll reads ``stores.mem0`` and
+            the writes and the residue probe go through ``stores.service``.
+            One value carries both, so a run cannot read one store and write
+            another.
         projects: Which corpora to sweep.
         apply: ``False`` (default) rehearses every read and decision and
             withholds only the writes.
@@ -736,7 +740,7 @@ async def run(
 
     for project_id in projects:
         enumerated = await enumerate_topic_bearing(
-            memory_service, project_id, page_size=page_size, max_pages=max_pages,
+            stores.mem0, project_id, page_size=page_size, max_pages=max_pages,
         )
         coverage[project_id] = enumerated['coverage']
         coverage_complete = coverage_complete and enumerated['complete']
@@ -772,7 +776,7 @@ async def run(
     results: list[dict] = []
     gate_results: list[dict] = []
     for group in groups:
-        group_outcome = await rename_group(memory_service, group, apply=apply, client=client)
+        group_outcome = await rename_group(stores.service, group, apply=apply, client=client)
         results.extend(group_outcome.results)
         if group_outcome.gate_row is not None:
             gate_results.append(group_outcome.gate_row)
@@ -780,7 +784,7 @@ async def run(
             _record_skips([group_outcome.held_entry])
 
     # Scope item 3, in the same run that did the writing.
-    await verify_old_slugs_drained(memory_service, results, skips)
+    await verify_old_slugs_drained(stores.service, results, skips)
 
     outcomes: dict[str, int] = {}
     renamed_by_topic: dict[str, int] = {}
@@ -1165,17 +1169,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 @contextlib.asynccontextmanager
-async def open_live_memory_service():
-    """The production ``MemoryService``, initialized, and closed on the way out.
+async def open_live_stores():
+    """The production ``MaintenanceStores``, opened, and closed on the way out.
 
     Imports deferred so importing this module — which the tests do, by path —
     never constructs a backend.
     """
     from fused_memory.config.schema import FusedMemoryConfig
-    from fused_memory.maintenance._utils import maintenance_service
+    from fused_memory.maintenance._utils import maintenance_stores
 
-    async with maintenance_service(config=FusedMemoryConfig()) as (_, memory):
-        yield memory
+    async with maintenance_stores(config=FusedMemoryConfig()) as stores:
+        yield stores
 
 
 def open_mcp_client(server_url: str | None) -> Any:
@@ -1189,7 +1193,7 @@ def open_mcp_client(server_url: str | None) -> Any:
     return load_mcp_client_class()(url)
 
 
-async def run_live(args, *, open_memory_service, open_client) -> dict:
+async def run_live(args, *, open_stores, open_client) -> dict:
     """Census the task stores, then sweep — the composition ``main`` runs.
 
     The census comes FIRST, so an unreachable task service fails before any
@@ -1201,9 +1205,9 @@ async def run_live(args, *, open_memory_service, open_client) -> dict:
     """
     async with open_client(args.server_url) as client:
         census = await census_consolidation_gates(client, resolve_gate_roots(args))
-        async with open_memory_service() as memory:
+        async with open_stores() as stores:
             return await run(
-                memory,
+                stores,
                 projects=resolve_projects(args),
                 apply=args.apply,
                 client=client,
@@ -1215,7 +1219,7 @@ async def run_live(args, *, open_memory_service, open_client) -> dict:
 def main(
     argv: list[str] | None = None,
     *,
-    open_memory_service=open_live_memory_service,
+    open_stores=open_live_stores,
     open_client=open_mcp_client,
 ) -> int:
     """Census, sweep, write both artifacts, exit graded.
@@ -1242,7 +1246,7 @@ def main(
         os.environ['CONFIG_PATH'] = str(args.config)
 
     report = asyncio.run(run_live(
-        args, open_memory_service=open_memory_service, open_client=open_client))
+        args, open_stores=open_stores, open_client=open_client))
 
     Path(args.json_out).write_text(render_json(report), encoding='utf-8')
     Path(args.md_out).write_text(render_markdown(report), encoding='utf-8')

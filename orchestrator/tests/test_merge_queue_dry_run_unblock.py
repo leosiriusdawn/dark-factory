@@ -66,6 +66,8 @@ from orchestrator.verify_runner import (
     UNSCOPED_TYPECHECK_TIMEOUT_CATEGORY,
 )
 
+pytestmark = pytest.mark.medium
+
 PERSISTENT_ENOSPC_RESULT = VerifyResult(
     passed=False,
     test_output='',
@@ -757,15 +759,14 @@ class TestHarnessWiresDryRunHandlesIntoWorker:
                 pass
 
         async def _run() -> None:
-            # The other γ9 residual: the contract IS the construction site, and
-            # Harness offers no seam for the worker it builds (no factory
-            # argument, no accessor) -- so substituting the class is the only
-            # way to see the kwargs it is constructed with. Observing this
+            # The other γ9 residual: the contract IS the construction site, so
+            # the test substitutes harness's own SpeculativeMergeWorker binding
+            # to see the kwargs the worker is constructed with. Observing this
             # behaviourally would mean driving a real merge through a worker
             # whose verify port the harness gives us no way to inject.
             with (
                 patch(
-                    'orchestrator.merge_lane.worker.SpeculativeMergeWorker',
+                    'orchestrator.harness.SpeculativeMergeWorker',
                     CapturingWorker,
                 ),
                 patch.object(

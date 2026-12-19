@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
@@ -233,6 +234,16 @@ class PlanDeviationCensus(BaseModel):
     meta_roots: tuple[str, ...] = ('.worktrees/.task-meta',)
 
 
+class LandingRoute(StrEnum):
+    """How a legibility run lands its writes on its target's main."""
+
+    DIRECT = 'direct'
+    """A scoped ``unlanded.commit_only`` in the main checkout: the original route."""
+
+    MERGE_QUEUE = 'merge_queue'
+    """``queue_landing`` through the target's merge queue from a generation worktree."""
+
+
 def _require_absolute(value: str, *, field_name: str, detail: str) -> str:
     """Raise ``ValueError`` naming *field_name* when *value* isn't absolute.
 
@@ -279,6 +290,9 @@ class LegibilityConfig(BaseModel):
     models: Models = Field(default_factory=Models)
     timeouts: Timeouts = Field(default_factory=Timeouts)
     plan_deviation_census: object = None
+    landing: LandingRoute = LandingRoute.DIRECT
+    """How the run lands its writes; the two routes are OPERATIONS.md §"Unlanded
+    legibility writes and the quarantine", and task 7501 decides other targets'."""
 
     @field_validator('project_root')
     @classmethod

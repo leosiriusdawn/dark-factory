@@ -17,20 +17,79 @@ underscore so the importing files read unchanged at every call site; the
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 MEMORY_TRANSPORT = 'orchestrator.agents.memory_recall.mcp_call'
-"""The one patch target for answering briefing memory recall in a test.
+"""The one patch target for answering every fused-memory call a briefing makes in a test.
 
-It is the network boundary, so patching it lets the real recall, parse,
-filter, render and compose pipeline run.
+It is the network boundary for memory recall and for the briefing's
+task-store reads (``get_task_facts``, ``search_tasks``,
+``find_tasks_by_landed_files``) alike, so patching it lets the real recall,
+parse, filter, render and compose pipeline run.
 """
 
 
 def memory_transport(mock):
-    """Answer every memory call the briefing makes with *mock*."""
+    """Answer every fused-memory call the briefing makes with *mock*."""
     return patch(MEMORY_TRANSPORT, new=mock)
+
+
+def answering_by_tool(
+    replies: Mapping[str, dict | str | BaseException],
+    default: dict | str | BaseException | None = None,
+) -> AsyncMock:
+    """A transport answering each ``tools/call`` by its tool name.
+
+    A dict value is the tool's payload, put on the wire as its text block; a
+    str value is put on the wire verbatim as the text block, for a reply that
+    is not JSON; an exception value is raised. Any tool *replies* does not name gets *default*,
+    an empty ``search`` reply when none is given. Answering by name rather than
+    by call order keeps a reply from being consumed by the wrong tool when a
+    briefing makes task-store reads alongside its memory calls.
+    """
+    fallback = {'results': []} if default is None else default
+
+    async def answer(url, method, params, **kwargs):
+        return _answer(replies.get(params.get('name'), fallback))
+
+    return AsyncMock(side_effect=answer)
+
+
+def answering_by_query(
+    searches: Mapping[str, dict | str | BaseException],
+    default: dict | str | BaseException | None = None,
+) -> AsyncMock:
+    """A transport answering each ``search`` by its ``arguments['query']`` text.
+
+    A dict value is the search payload, put on the wire as its text block; a
+    str value is put on the wire verbatim as the text block, for a reply that
+    is not JSON; an exception value is raised. A query *searches* does not name gets
+    *default*, an empty ``search`` reply when none is given. Every other tool
+    gets the benign empty reply :func:`answering_by_tool` gives by default, so
+    the briefing's task-store reads and ``get_entity`` still succeed even when
+    *default* is an exception. Answering by query text rather than call order
+    pins each reply to the question it answers, whichever order the briefing
+    asks in.
+    """
+    search_fallback = {'results': []} if default is None else default
+    other_tools = answering_by_tool({})
+
+    async def answer(url, method, params, **kwargs):
+        if params.get('name') != 'search':
+            return await other_tools(url, method, params, **kwargs)
+        return _answer(searches.get(params['arguments'].get('query'), search_fallback))
+
+    return AsyncMock(side_effect=answer)
+
+
+def _answer(reply: dict | str | BaseException) -> dict:
+    if isinstance(reply, BaseException):
+        raise reply
+    if isinstance(reply, str):
+        return _text_block_envelope(reply)
+    return _tool_text_envelope(reply, None)
 
 
 def _result(
@@ -74,7 +133,12 @@ def _mcp_search_envelope(results: list[dict], task_facts: dict | None = None) ->
 def _tool_text_envelope(payload: dict, task_facts: dict | None) -> dict:
     if task_facts is not None:
         payload = {**payload, 'task_facts': task_facts}
-    return {'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
+    return _text_block_envelope(json.dumps(payload))
+
+
+def _text_block_envelope(text: str) -> dict:
+    """A ``tools/call`` reply carrying *text*, byte for byte, as its one text block."""
+    return {'result': {'content': [{'type': 'text', 'text': text}]}}
 
 
 CONTESTING_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_contesting_child'
@@ -111,7 +175,7 @@ def recorded_search_text(name: str, *, fixtures: Path = CONTESTING_CHILD_FIXTURE
 
 def recorded_search_envelope(name: str) -> dict:
     """The recorded reply *name* put on the wire byte for byte; see PROVENANCE.md."""
-    return {'result': {'content': [{'type': 'text', 'text': recorded_search_text(name)}]}}
+    return _text_block_envelope(recorded_search_text(name))
 
 
 def _search_arguments(mcp_call_mock) -> list[dict]:
@@ -166,8 +230,8 @@ def _grouped_block() -> dict:
 def _entity_envelope(nodes: list[dict], edges: list[dict], task_facts: dict | None = None) -> dict:
     """The ``get_entity`` reply envelope, in the shape the server sends it.
 
-    Mirrors ``fused_memory.services.memory_service``'s ``_node_to_dict`` /
-    ``_edge_to_dict``: nodes carry ``{uuid, name, summary, labels}`` and edges
+    Mirrors fused-memory's ``services/store_records.py::node_to_dict`` /
+    ``edge_to_dict``: nodes carry ``{uuid, name, summary, labels}`` and edges
     ``{uuid, fact, temporal}``, where ``temporal`` is a
     ``{valid_at, invalid_at}`` dict on the exact-match and the fuzzy path
     alike, and ``None`` only for an edge with neither date. A ``task_facts``

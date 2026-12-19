@@ -97,10 +97,18 @@ BUCKET_LADDER: tuple[tuple[int | None, int], ...] = (
 )
 
 TRAILING_WINDOW_LADDER: tuple[tuple[int | None, int], ...] = (
+    (24, 6 * 60),          # ≤ 24 h → each point counts the trailing 6 h
     (14 * 24, 24 * 60),    # ≤ 14 d → each point counts the trailing day
     (None, 7 * 24 * 60),   # > 14 d → each point counts the trailing week
 )
-"""(max_window_hours | None, trailing_minutes): how far back each landing-rate point counts."""
+"""(max_window_hours | None, trailing_minutes): how far back each landing-rate point counts.
+
+Every window ``dashboard/src/dashboard/api/window.py::_WINDOW_DAYS`` offers is longer than
+its tier's trailing window, so the newest point is not the window mean. The ladder alone does
+not hold this (a window of 6 h or less would count its whole span);
+``dashboard/tests/test_merge_queue_data.py::TestTrailingLandingRates::test_every_offered_window_is_longer_than_its_trailing_window``
+enforces it for each offered window.
+"""
 
 
 def _cutoff_iso(hours: int, *, now: datetime | None = None) -> str:

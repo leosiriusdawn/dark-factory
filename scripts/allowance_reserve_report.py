@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """The weekly allowance-reserve report and the --state predicate, read-only over each project's runs.db.
 
-The contract is plans/allowance-reserve-by-account-prd.md §6.6-6.7. The script runs under the
-system interpreter with the standard library only, so it keeps its own copies of the producers'
-event names, the store path and the default calendar; scripts/tests/test_allowance_reserve_report.py
-pins every copy to its owner.
+The contract is plans/allowance-reserve-by-account-prd.md §6.6-6.7; reconciliation's reserve
+spend is counted on its own, from its served rows in the store it shares with the curator, and
+reads 'not read' when that store is not given. The script runs under the system interpreter with
+the standard library only, so it keeps its own copies of the producers' event names, the store
+path, the memory service's store name, the default calendar and reconciliation's role;
+scripts/tests/test_allowance_reserve_report.py pins every copy to its owner.
 """
 
 from __future__ import annotations
@@ -47,7 +49,9 @@ RUNS_DB_RELPATH: Final = Path('data/orchestrator/runs.db')
 PROXY_LOG_RELPATH: Final = Path('.cli-proxy-api/auths/logs/main.log')
 WEEKLY_LIMIT_ESTIMATE_USD: Final = 2190
 ALLOWANCE_WEIGHTS: Final = {'claude-fable-5-1': 2}
-NOT_RECORDED: Final = ('reconciliation', 'the nightly census', 'evals')
+NOT_RECORDED: Final = ('the nightly census', 'evals')
+RECONCILIATION_ROLE: Final = 'reconciliation'
+MEMORY_SERVICE_STORE_NAME: Final = 'curator_events.db'
 AFTER_RESTART: Final = timedelta(hours=1)
 WEEKDAYS: Final = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
 WEEK: Final = timedelta(days=7)
@@ -401,13 +405,18 @@ class SlotWaitRow:
 
 @dataclass(frozen=True)
 class InvocationRow:
-    """One call on the reserve account, from the invocations table."""
+    """One attempt of a call on the reserve account, from the invocations table.
+
+    ``returned`` marks the attempt that stands for its call: a call is counted
+    once, by that attempt, while its dollars cover every attempt.
+    """
 
     store: str
     project_id: str
     model: str
     cost_usd: float
     completed_at: datetime
+    returned: bool
 
     @property
     def allowance_usd(self) -> float:
@@ -436,15 +445,27 @@ def read_account_events(conn: sqlite3.Connection, store: Store, lower: datetime)
     ]
 
 
+def returned_attempt_sql_sync(conn: sqlite3.Connection) -> str:
+    """The SQL that keeps a call's returned attempt: 'returned = 1', or '1' on a table older than the column.
+
+    A local copy of shared/src/shared/invocation_attempts.py::returned_attempt_sql_sync, pinned to it by
+    scripts/tests/test_allowance_reserve_report.py.
+    """
+    columns = {row[0] for row in conn.execute("SELECT name FROM pragma_table_info('invocations')")}
+    return 'returned = 1' if 'returned' in columns else '1'
+
+
 def read_invocations(conn: sqlite3.Connection, store: Store, account: str, lower: datetime) -> list[InvocationRow]:
     rows = conn.execute(
-        'SELECT project_id, COALESCE(model_id, model), cost_usd, completed_at FROM invocations '
-        'WHERE account_name = ? AND completed_at >= ?',
+        f'SELECT project_id, COALESCE(model_id, model), cost_usd, completed_at, {returned_attempt_sql_sync(conn)} '
+        'FROM invocations WHERE account_name = ? AND completed_at >= ?',
         (account, lower.isoformat()),
     ).fetchall()
     return [
-        InvocationRow(store.label, project_id, model, float(cost_usd or 0.0), parse_instant(completed_at))
-        for project_id, model, cost_usd, completed_at in rows
+        InvocationRow(
+            store.label, project_id, model, float(cost_usd or 0.0), parse_instant(completed_at), bool(returned)
+        )
+        for project_id, model, cost_usd, completed_at, returned in rows
     ]
 
 
@@ -826,6 +847,11 @@ class Report:
     def served(self, week: Week) -> list[ServedRow]:
         return [row for reading in self.readings for row in reading.served if week.holds(row.created_at)]
 
+    @property
+    def reads_memory_service(self) -> bool:
+        """Whether a store read is the memory service's, the one store reconciliation records to."""
+        return any(reading.store.path.name == MEMORY_SERVICE_STORE_NAME for reading in self.readings)
+
     def waits(self, week: Week) -> list[WaitRow]:
         return [row for reading in self.readings for row in reading.waits if week.holds(row.ended_at)]
 
@@ -860,21 +886,28 @@ class Tally:
     usd: float = 0.0
     unknown: int = 0
 
-    def add(self, cost_usd: float | None) -> Tally:
+    def add(self, cost_usd: float | None, *, counted: bool = True) -> Tally:
+        """Add one row's dollars; count it as a call only when *counted*."""
+        calls = self.calls + 1 if counted else self.calls
         if cost_usd is None:
-            return Tally(self.calls + 1, self.usd, self.unknown + 1)
-        return Tally(self.calls + 1, self.usd + cost_usd, self.unknown)
+            return Tally(calls, self.usd, self.unknown + 1)
+        return Tally(calls, self.usd + cost_usd, self.unknown)
 
     def __str__(self) -> str:
         unknown = f' ({self.unknown} with no recorded cost)' if self.unknown else ''
         return f'{plural(self.calls, "call")}, {usd(self.usd)}{unknown}'
 
 
-def tally_by(rows: Iterable[Row], key: Callable[[Row], str], cost: Callable[[Row], float | None]) -> dict[str, Tally]:
-    """A tally per key, sorted by key."""
+def tally_by(
+    rows: Iterable[Row],
+    key: Callable[[Row], str],
+    cost: Callable[[Row], float | None],
+    counted: Callable[[Row], bool] = lambda _row: True,
+) -> dict[str, Tally]:
+    """A tally per key, sorted by key; a row adds a call only when *counted*."""
     tallies: dict[str, Tally] = defaultdict(Tally)
     for row in rows:
-        tallies[key(row)] = tallies[key(row)].add(cost(row))
+        tallies[key(row)] = tallies[key(row)].add(cost(row), counted=counted(row))
     return dict(sorted(tallies.items()))
 
 
@@ -905,21 +938,40 @@ def render_limit(report: Report, week: Week) -> str:
 
 
 def render_spend_by_project(report: Report, week: Week) -> list[str]:
-    tallies = tally_by(report.invocations(week), key=lambda row: row.project_id, cost=lambda row: row.cost_usd)
+    tallies = tally_by(
+        report.invocations(week),
+        key=lambda row: row.project_id,
+        cost=lambda row: row.cost_usd,
+        counted=lambda row: row.returned,
+    )
     return render_tallies(f'Recorded spend on {report.account} by project (dollars as billed):', tallies)
 
 
+def render_reconciliation(report: Report, served: Iterable[ServedRow]) -> str:
+    """Reconciliation's protected-window tally, or 'not read' when no store read is the one it records to."""
+    heading = (
+        f'Reconciliation on {report.account} in the protected window (reserve_served, role {RECONCILIATION_ROLE})'
+    )
+    if not report.reads_memory_service:
+        return f"{heading}: not read: pass --store with the memory service's {MEMORY_SERVICE_STORE_NAME}"
+    by_role = tally_by(served, key=lambda row: row.role or '-', cost=lambda row: row.cost_usd)
+    return f'{heading}: {by_role.get(RECONCILIATION_ROLE, Tally())}'
+
+
 def render_spend_by_window(report: Report, week: Week) -> list[str]:
-    served = tally_by(report.served(week), key=lambda row: row.group, cost=lambda row: row.cost_usd)
+    served_rows = report.served(week)
+    served = tally_by(served_rows, key=lambda row: row.group, cost=lambda row: row.cost_usd)
     released = tally_by(
         (row for row in report.invocations(week) if row.completed_at >= week.release_at),
         key=lambda row: row.project_id,
         cost=lambda row: row.cost_usd,
+        counted=lambda row: row.returned,
     )
     return [
         *render_tallies(
             f'Protected window on {report.account} (reserve_served, by project / tier / kind / role):', served
         ),
+        render_reconciliation(report, served_rows),
         *render_tallies(f'Release window on {report.account} (invocations, by project):', released),
     ]
 
@@ -1114,8 +1166,8 @@ def render_header(report: Report) -> list[str]:
     ]
 
 
-def run_report(stores: Sequence[Store], weeks: int) -> int:
-    report = build_report(stores, weeks, datetime.now(UTC))
+def run_report(stores: Sequence[Store], weeks: int, now: datetime) -> int:
+    report = build_report(stores, weeks, now)
     lines = render_header(report)
     for week in report.weeks:
         lines += render_week(report, week)
@@ -1168,7 +1220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return USAGE_ERROR
     if args.state:
         return run_state(stores, args.since)
-    return run_report(stores, args.weeks or DEFAULT_WEEKS)
+    return run_report(stores, args.weeks or DEFAULT_WEEKS, datetime.now(UTC))
 
 
 if __name__ == '__main__':

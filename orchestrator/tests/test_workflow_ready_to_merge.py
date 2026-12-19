@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _git_fixtures import seed_repo
 from _orch_helpers import git_env_with_ceiling, pydantic_spec
+from shared.execution_path import ExecutionPath
 from shared.task_transitions import outcome_allows_status
 
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -40,6 +41,8 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import WorkflowState
+
+pytestmark = pytest.mark.medium
 
 _TASK_ID = '50'
 _TIP = 'aaaa111122223333444455556666777788889999'
@@ -1165,7 +1168,7 @@ class TestReadyToMergeDispatch:
         of the live exit chain fired — not either handler's behaviour (covered
         exhaustively above).
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         f = _make(tmp_path=tmp_path)
         worktree = f.wf.worktree
@@ -1194,7 +1197,7 @@ class TestReadyToMergeDispatch:
             outcome = await f.wf._plan()
         else:
             f.wf.briefing.build_simple_task_prompt = AsyncMock(return_value='P')
-            outcome = await f.wf._run_simple_task()
+            outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
         return already_done, ready_to_merge, outcome
 
     @pytest.mark.parametrize('site', ['architect', 'simple'])

@@ -15,7 +15,10 @@ from collections.abc import Awaitable, Callable, Iterator, Sequence, Set
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
+from shared.project_layout import verify_outcomes_db
+
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
+from orchestrator.env_probe_seam import ProjectRoots
 from orchestrator.verify import admission_policy
 from orchestrator.verify_admission_gate import AdmissionGate, AdmissionPolicy
 from orchestrator.verify_runner import (
@@ -55,7 +58,9 @@ def build_remote_runners(
     since it needs call-specific arguments (worktree path, module configs, etc.).
 
     Filters out disabled runners (enabled=False) and any runner whose name is in
-    the quarantine set (in-memory worker-level quarantine from DriftDetector).
+    the quarantine set: the lane's in-memory set of RunnerUnavailable benches
+    and land-time cross-check divergences, which nothing persists across a
+    process restart.  The drift check benches no host.
     quarantine=None is treated as an empty set (no quarantine).
 
     _build_verify_runners passes main_branch=config.git.main_branch so the
@@ -134,6 +139,10 @@ def remote_runner_for(
     Raises ValueError, naming the runner, when it has no usable gate paths.
     """
     gate = runner_config.gate_paths()
+    checkout = runner_config.project_checkout_path
+    project_roots = (
+        ProjectRoots(local=str(config.project_root), remote=checkout) if checkout is not None else None
+    )
     return RemoteRunner(
         name=runner_config.name,
         ssh_host=runner_config.ssh_host,
@@ -145,6 +154,9 @@ def remote_runner_for(
         gate_checkouts_path=gate.root,
         deployed_sha=deployed_sha,
         code_checkout=code_checkout,
+        watchdog_heartbeat_timeout_secs=runner_config.watchdog_heartbeat_timeout_secs,
+        outcomes_db=verify_outcomes_db(config.project_root),
+        project_roots=project_roots,
     )
 
 
@@ -204,6 +216,11 @@ class HostPool:
 
     def note_readmitted(self, host: str, config: OrchestratorConfig) -> None:
         self.gate(host).redispatch(self.policy(host, config))
+
+    def redispatch_all(self, config: OrchestratorConfig) -> None:
+        """Re-offer every host gate's free turns under *config*'s current policy."""
+        for host in self._hosts:
+            self.gate(host).redispatch(self.policy(host, config))
 
     def mark_unavailable(self, host: str, exc: RunnerUnavailable) -> None:
         self._on_unavailable(host, exc)

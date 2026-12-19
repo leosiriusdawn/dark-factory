@@ -20,7 +20,7 @@ import pytest
 from _info_l0_router_fixtures import TASK_ID
 from _info_l0_router_fixtures import assignment as _assignment
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing, _make_review
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from test_workflow_escalation_rulings import _WorkflowRun
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
@@ -31,6 +31,8 @@ from orchestrator.quarantine_provenance import stamp_quarantined_from
 from orchestrator.review_lineage import RetiredReview
 from orchestrator.review_suggestions.prior_round import load_prior_round_suggestions
 from orchestrator.workflow import WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 _PARKING_NAME = f'{TASK_ID}-20261112T000000Z'
 _ADJUDICATOR = 'resettled_adjudicator'

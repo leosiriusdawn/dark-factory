@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from arm_harness._lme_artifacts import REPO_ROOT, git
 from fused_memory.arm_harness.arm_spec import LlmArmSpec, load_arm_spec
@@ -48,7 +48,7 @@ from fused_memory.arm_harness.screening_evidence import (
 )
 from fused_memory.arm_harness.slate import LOOPBACK_HOST, SlateArm, candidate_spec, load_llm_slate
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCREENING_RELATIVE = 'plans/local-memory-models-eval-screening'
 SCREENING = REPO_ROOT / SCREENING_RELATIVE

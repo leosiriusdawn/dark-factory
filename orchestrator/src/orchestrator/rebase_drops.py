@@ -55,6 +55,7 @@ its runner, and nothing here imports git_ops or merge_lane.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import Counter
 from collections.abc import Awaitable, Iterable, Sequence
@@ -62,6 +63,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TypeVar
 
+from orchestrator.rebase_recovery import guarded_rebase, preflight_rebase_recovery
 from orchestrator.ref_ledger import (
     BRANCH_REF_NAMESPACE,
     GitReadError,
@@ -71,6 +73,7 @@ from orchestrator.ref_ledger import (
     move_branch_records,
     prune_orphaned_records,
 )
+from orchestrator.skip_worktree import skip_worktree_cleared
 
 logger = logging.getLogger(__name__)
 
@@ -195,17 +198,22 @@ async def run_rebase_reporting_drops(
 
     Each drop is logged as a WARNING and, when a branch is checked out,
     recorded in :class:`RebaseDropLedger`.  A failed rebase is returned as
-    is, NOT aborted: the caller owns the abort.  Measuring the drops never
+    is, NOT aborted: the caller owns the abort.  The rebase runs behind
+    ``orchestrator/src/orchestrator/rebase_recovery.py::guarded_rebase``.
+    Skip-worktree flags are lifted around the rebase, and re-flagged when it
+    left the path unchanged (see ``orchestrator/src/orchestrator/skip_worktree.py``).
+    The recovery preflight runs first, so the abandoned ``index.lock`` it
+    sweeps cannot refuse that lift.  Measuring the drops never
     raises and never changes ``ok``; a measurement that fails before any drop
     is detected is logged and reports no drops.
     """
     baseline = await _measured(
         _read_baseline(run, worktree, onto, upstream), None, 'rebase drops', worktree,
     )
-    argv = ['git', 'rebase', onto] if upstream is None else [
-        'git', 'rebase', '--onto', onto, upstream,
-    ]
-    rc, _, err = await run(argv, cwd=worktree)
+    args = (onto,) if upstream is None else ('--onto', onto, upstream)
+    await asyncio.to_thread(preflight_rebase_recovery, worktree)
+    async with skip_worktree_cleared(run, worktree):
+        rc, _, err = await guarded_rebase(run, worktree, *args)
     if rc != 0:
         return RebaseRun(ok=False, stderr=err, dropped=())
     dropped: tuple[DroppedCommit, ...] = ()

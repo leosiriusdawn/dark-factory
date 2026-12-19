@@ -32,7 +32,9 @@ Contract (PRD Sec Contract) — derived per-invocation from the worktree path:
          ``docs_scope.docs_only_paths(declared_files)`` is non-empty
          (``plans/os-sandbox-worktree-containment-prd.md`` §Docs-only main grant)
 
-Everything else is read-only. The common dir's ``rr-cache`` is deliberately
+Everything else is read-only. A sandboxed role's tool caches are redirected
+into these rows by ``sandbox_tool_env``, never granted a new row
+(``docs/sandbox-fleet-status.md`` §Tool caches). The common dir's ``rr-cache`` is deliberately
 not granted; sandboxed agents run with rerere off instead
 (``orchestrator/src/orchestrator/agents/sandbox_git_config.py``).
 ``compute_write_set`` is a PURE derivation —
@@ -366,9 +368,10 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
 
     ``compute_write_set`` is intentionally PURE (no makedirs — pinned by
     ``test_purity_no_makedirs_side_effect``), yet neither backend can grant a
-    nonexistent writable path: bwrap ``build_bwrap_command`` binds a writable
-    extra only if it is an existing file or dir (sandbox.py), and landlock
-    ``_add_path`` skips any other path (landlock_exec.py). Both merely warn and
+    nonexistent writable path: bwrap binds a writable extra only if it is an
+    existing file or dir (``shared/src/shared/sandbox/bwrap.py::build_bwrap_command``),
+    and landlock skips any other path
+    (``shared/src/shared/sandbox/landlock_exec.py::_add_path``). Both merely warn and
     drop the grant. The agent cannot create these dirs from inside either,
     because their parents ``~/.claude``, ``~/.cache`` and the main checkout's
     ``data/`` (for ``markup_guard_journal``) are read-only under both
@@ -396,3 +399,22 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
         except OSError:
             failed.append(path)
     return failed
+
+
+_TOOL_CACHE_REDIRECTS: tuple[tuple[str, str], ...] = (
+    ('npm_config_cache', 'npm-cache'),
+)
+
+
+def sandbox_tool_env(write_set: WriteSet) -> dict[str, str]:
+    """The pure-cache env vars a sandboxed role gets, each redirected to a
+    subdir of contract row 2b (the dispatch's task root, by default
+    ``.task-meta/task-<id>/``), which
+    ``orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc`` reclaims once
+    the task is terminal. PURE like ``compute_write_set``: no mkdir, since
+    row 2b exists from ``TaskArtifacts.init`` and the tool creates its own cache
+    dir beneath it. Callers layer it UNDER every config env layer. Policy,
+    including which vars are deliberately absent and why:
+    ``docs/sandbox-fleet-status.md`` §Tool caches.
+    """
+    return {var: str(write_set.task_root / subdir) for var, subdir in _TOOL_CACHE_REDIRECTS}

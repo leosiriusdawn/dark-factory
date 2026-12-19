@@ -1,4 +1,4 @@
-"""The merge lane's halt state: which lanes are halted, by whom, and the operator halt.
+"""The merge lane's halt state: lane halts and their owners, the operator halt, and the restart drain's :class:`AdmissionHalt`.
 
 ``SpeculativeMergeWorker`` composes one :class:`HaltState`, handing it the
 lane tuple and the callback that wakes its merger.
@@ -6,10 +6,24 @@ lane tuple and the callback that wakes its merger.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import Callable
 
 logger = logging.getLogger('orchestrator.merge_lane')
+
+
+@dataclasses.dataclass(frozen=True)
+class AdmissionHalt:
+    """The restart drain's admission halt: why, who holds it, and since when
+    admission stopped, ``since_ts`` being kept across a re-halt while halted."""
+
+    reason: str
+    holder: str | None
+    since_ts: float
+
+    def to_wire(self) -> dict[str, str | float | None]:
+        return {'reason': self.reason, 'holder': self.holder, 'since_ts': self.since_ts}
 
 
 class HaltState:

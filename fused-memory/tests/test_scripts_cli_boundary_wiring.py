@@ -9,7 +9,8 @@ decided at interpreter finalization, so every test runs the script in a real
 child process and observes only argv, exit status and streams. The one
 exception reads a script's own ``EXIT_RUN_FAILED``: that is the agreement pin
 ``shared.cli_boundary.EXIT_STDOUT_FAILED``'s docstring asks each consumer with
-its own exit-code table for.
+its own exit-code table for. The buffering axis is kept only where a stdout
+write can fail; elsewhere each script is spawned once, block-buffered.
 
 Later migration batches append to :data:`_MIGRATED_SCRIPTS`, and to
 :data:`_STORE_FREE_RUNS` for an ordinary run that needs no store, rather than
@@ -31,6 +32,8 @@ from _fm_helpers import load_script_module
 
 from fused_memory.services.write_journal import WriteJournal
 
+pytestmark = pytest.mark.medium
+
 _SCRIPTS_DIR = Path(__file__).parent.parent / 'scripts'
 _CORPUS_FIXTURE_ARCHIVE = Path(__file__).parent / 'fixtures' / 'transcript_corpus'
 _STAMP = '20260101T000000Z'
@@ -42,7 +45,6 @@ _MIGRATED_SCRIPTS = [
     ('telemetry_query.py', '--journal'),
     ('backfill_gate_backlog_summaries.py', '--queue-dir'),
     ('investigate_cross_graph_duplication.py', '--uuid'),
-    ('measure_stale_status_snapshot_sweep.py', '--triage-note'),
     ('repair_recon_citation.py', '--target-run-id'),
     ('run_write_triage_config_matrix.py', '--data-root'),
     ('duplicate_cluster_report.py', '--plan'),
@@ -199,18 +201,17 @@ def _assert_one_clean_stdout_failure(code: int, err: str) -> str:
 
 
 @_MIGRATED
-@_BUFFERING
 class TestHelp:
+    @_BUFFERING
     def test_into_a_closed_pipe_is_one_clean_stdout_failure(self, script, help_flag, unbuffered):
         code, _, err = _spawn(script, '--help', closed_stdout=True, unbuffered=unbuffered)
 
         error = _assert_one_clean_stdout_failure(code, err)
         assert 'closed the output pipe' in error
 
-    def test_on_a_healthy_stdout_exits_zero_with_the_full_usage(
-        self, script, help_flag, unbuffered,
-    ):
-        code, out, _ = _spawn(script, '--help', closed_stdout=False, unbuffered=unbuffered)
+    def test_on_a_healthy_stdout_exits_zero_with_the_full_usage(self, script, help_flag):
+        """Block-buffered only: a healthy stdout never fails, so the regime decides nothing."""
+        code, out, _ = _spawn(script, '--help', closed_stdout=False, unbuffered=False)
 
         assert code == 0
         assert 'usage:' in out
@@ -218,13 +219,15 @@ class TestHelp:
 
 
 @_MIGRATED
-@_BUFFERING
 @pytest.mark.parametrize('closed_stdout', [False, True], ids=['healthy-stdout', 'closed-stdout'])
-def test_an_unrecognized_flag_still_exits_two(script, help_flag, unbuffered, closed_stdout):
+def test_an_unrecognized_flag_still_exits_two(script, help_flag, closed_stdout):
     """Asserts ``usage:`` rather than ``unrecognized``: the audit's required
-    ``--project-id`` makes argparse report the missing argument first."""
+    ``--project-id`` makes argparse report the missing argument first.
+
+    Block-buffered only: argparse writes this refusal to stderr alone, so no
+    stdout write exists for the regime to move."""
     code, _, err = _spawn(
-        script, '--definitely-not-a-flag', closed_stdout=closed_stdout, unbuffered=unbuffered,
+        script, '--definitely-not-a-flag', closed_stdout=closed_stdout, unbuffered=False,
     )
 
     assert code == 2

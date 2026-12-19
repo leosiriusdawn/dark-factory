@@ -35,6 +35,9 @@ import {
   tasksSnapshotEntry,
   wireDatum,
 } from './wire_fixtures.mjs';
+import schedulerWire from '../../src/dashboard/static/redux/scheduler_wire.js';
+
+const { expandSchedulerWire } = schedulerWire;
 
 function isRecord(x) {
   return typeof x === 'object' && x !== null;
@@ -132,8 +135,8 @@ test('a PERFORMANCE entry is built with exactly the keys /performance serves for
   }
 });
 
-test('a SCHEDULER snapshot, a lock row and a module included, is built only with keys /scheduler serves', () => {
-  const served = payload('scheduler_offline').SCHEDULER;
+test('a SCHEDULER snapshot, a lock row and a module included, is built only with keys DF_DATA holds once /scheduler is expanded', () => {
+  const served = expandSchedulerWire(payload('scheduler_offline').SCHEDULER);
   const built = schedulerSnapshot({
     offlineProjects: ['P'],
     rows: [schedulerLockRow({ project: 'H', taskId: '1', lockSet: ['src/m'] })],
@@ -199,6 +202,11 @@ test('a QUALITY series, a measured and a no-producer metric included, is built o
   assertBuiltKeysServed(built, served.value, 'QUALITY.value');
   assertSameKeys(built, served.value, 'QUALITY.value');
   assertSameKeys(built.axis[0], served.value.axis[0], 'QUALITY.value.axis[0]');
+  const servedOffLine = served.value.axis.find(point => point.git_first_parent === false);
+  const servedLate = served.value.axis.find(point => point.late_claim === true);
+  assert.ok(servedOffLine && servedLate, 'this check expects quality_fresh to serve an off-first-parent landing and a late claim');
+  assertSameKeys(built.axis[1], servedOffLine, 'an off-first-parent axis point');
+  assertSameKeys(built.axis[2], servedLate, 'a late-claim axis point');
   for (const [id, metric] of Object.entries(built.metrics)) {
     assertSameKeys(metric, servedMetrics[id], `QUALITY.value.metrics.${id}`);
     assertSameKeys(metric.rule, servedMetrics[id].rule, `QUALITY.value.metrics.${id}.rule`);

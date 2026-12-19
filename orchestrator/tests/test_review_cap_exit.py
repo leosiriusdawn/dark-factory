@@ -22,13 +22,13 @@ from escalation.queue import EscalationQueue
 from shared.mcp_envelope import write_failure_reason
 from shared.testing_mcp_stub import StubMcpServer
 
-from orchestrator.agents.triage import suggestion_hash
 from orchestrator.curator_submit import SubmitBatchResult, SubmitOutcome
+from orchestrator.review_suggestions.dedup import suggestion_hash
 from orchestrator.review_suggestions.deferral import ReviewedTip
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 TASK_ID = '3415'
 

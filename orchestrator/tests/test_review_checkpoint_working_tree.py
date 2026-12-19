@@ -26,12 +26,15 @@ from _orch_helpers import (
 from _recording_event_store import _RecordingEventStore
 from _tree_scan import python_files
 from df_pytest_isolation import git_redirect_env
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.verify import VerifyResult
+
+pytestmark = pytest.mark.medium
 
 _LINT_MARKER = 'LINT_BAD'
 _BARE_FAIL_SUMMARY = 'Failures: lint issues'

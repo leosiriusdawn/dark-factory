@@ -6,11 +6,12 @@ A plain module rather than conftest.py, for the reason ``_fm_helpers.py`` gives.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import re
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
@@ -283,6 +284,40 @@ def exhaustible_embedder() -> ExhaustibleEmbedder:
     return ExhaustibleEmbedder(make_config().embedder.dimensions)
 
 
+class KeyedEmbedder:
+    """A corpus embedder that embeds an input to the vector of the first keyword it contains.
+
+    Each direction is zero-padded to *dimensions*. An input naming no keyword
+    raises AssertionError, and after :meth:`exhaust` each call raises as
+    :class:`ExhaustibleEmbedder`'s does. ``TaskCurator.record_task`` logs and
+    swallows either, leaving that task without a vector rather than failing the
+    test, so a test that needs the vector asserts on it.
+    """
+
+    def __init__(self, dimensions: int, directions: Mapping[str, Sequence[float]]) -> None:
+        self._vectors = {
+            keyword: [*direction, *([0.0] * (dimensions - len(direction)))]
+            for keyword, direction in directions.items()
+        }
+        self._exhausted = False
+
+    def exhaust(self) -> None:
+        self._exhausted = True
+
+    async def create(self, input_data: str) -> list[float]:
+        if self._exhausted:
+            raise make_insufficient_quota_error()
+        for keyword, vector in self._vectors.items():
+            if keyword in input_data:
+                return vector
+        raise AssertionError(f'KeyedEmbedder: no keyword of {list(self._vectors)} in {input_data!r}')
+
+
+def keyed_embedder(directions: Mapping[str, Sequence[float]]) -> KeyedEmbedder:
+    """A :class:`KeyedEmbedder` sized to :func:`make_config`'s embedder."""
+    return KeyedEmbedder(make_config().embedder.dimensions, directions)
+
+
 def in_memory_corpus_curator(
     embedder: CorpusEmbedder,
     config: FusedMemoryConfig | None = None,
@@ -290,23 +325,36 @@ def in_memory_corpus_curator(
     taskmaster: TaskBackendProtocol | None = None,
     qdrant_client: AsyncQdrantClient | None = None,
     invoke: AsyncMock | None = None,
+    cwd: Path | None = None,
 ) -> TaskCurator:
     """A real TaskCurator over an in-memory Qdrant corpus embedded by *embedder*.
 
     Its corpus also reads *taskmaster*'s store when one is given. *invoke* is
     its LLM boundary, :func:`must_not_invoke` by default. *qdrant_client*
     replaces the fresh in-memory client, for a test that records or refuses
-    corpus writes. The caller awaits ``curator.close()``.
+    corpus writes. *cwd* is the root its guard registries and premise probes
+    resolve against. The caller awaits ``curator.close()``, or enters
+    :func:`closing_curator`.
     """
     return TaskCurator(
         config=config or make_config(),
         taskmaster=taskmaster,
+        cwd=cwd,
         invoke=must_not_invoke() if invoke is None else invoke,
         embedder=embedder,
         qdrant_client=(
             AsyncQdrantClient(location=':memory:') if qdrant_client is None else qdrant_client
         ),
     )
+
+
+@contextlib.asynccontextmanager
+async def closing_curator(curator: TaskCurator) -> AsyncIterator[TaskCurator]:
+    """Yield *curator*, then await its ``close()`` whether or not the body raised."""
+    try:
+        yield curator
+    finally:
+        await curator.close()
 
 
 def zot_agent_result() -> AgentResult:

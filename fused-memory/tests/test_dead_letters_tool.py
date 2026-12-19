@@ -16,7 +16,7 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation.event_queue import EventQueue
+from fused_memory.recon_state.event_queue import EventQueue
 from fused_memory.server.tools import (
     _DEAD_LETTER_PAYLOAD_MAX_BYTES,
     _truncate_payload,
@@ -782,7 +782,7 @@ class TestReplayEventDeadLettersTool:
             assert result == {'status': 'replayed', 'replayed': 3, 'failed': 0}, (
                 f'Unexpected replay result: {result}'
             )
-            assert journaled_events(ej) == {e.id: e for e in seeded}
+            assert await journaled_events(ej) == {e.id: e for e in seeded}
             # The dead-letter file no longer holds the replayed records.
             assert (dl.read_text().strip() if dl.exists() else '') == ''
 
@@ -833,6 +833,25 @@ class TestReplayEventDeadLettersTool:
                 'put_nowait was invoked off the event-loop thread during replay: '
                 f'loop={loop_thread_id} put_threads={put_threads}'
             )
+
+    @pytest.mark.asyncio
+    async def test_an_empty_dead_letter_file_replays_nothing(self, tmp_path):
+        """The post-deploy signal: the tool, run against a started queue with no
+        dead-letter file, reports an empty replay rather than an error."""
+        eq = EventQueue(AsyncMock(), dead_letter_path=tmp_path / 'dl.jsonl')
+        await eq.start()
+        try:
+            svc = AsyncMock()
+            svc.durable_queue = None
+            server = create_mcp_server(svc, event_queue=eq)
+
+            result = await server._tool_manager.call_tool(
+                'replay_event_dead_letters', {},
+            )
+        finally:
+            await eq.close()
+
+        assert result == {'status': 'replayed', 'replayed': 0, 'failed': 0}
 
     @pytest.mark.asyncio
     async def test_project_id_forwarded_to_event_queue(self, tmp_path):

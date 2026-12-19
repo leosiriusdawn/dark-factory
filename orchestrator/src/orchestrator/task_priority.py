@@ -15,12 +15,13 @@ import math
 from datetime import UTC, datetime
 from typing import Protocol
 
-PRIORITY_TIERS: tuple[str, ...] = ('critical', 'high', 'medium', 'low', 'polish')
+from shared.task_priorities import DEFAULT_TIER, PRIORITY_TIERS
+
 PINNED = 'pinned'
 GATE_RANK: tuple[str, ...] = (PINNED, *PRIORITY_TIERS)
 _RANK_OF: dict[str, int] = {tier: rank for rank, tier in enumerate(GATE_RANK)}
 _HIGH_RANK = _RANK_OF['high']
-_UNKNOWN_TIER_RANK = _RANK_OF['medium']
+_UNKNOWN_TIER_RANK = _RANK_OF[DEFAULT_TIER]
 
 
 @dataclasses.dataclass(frozen=True)

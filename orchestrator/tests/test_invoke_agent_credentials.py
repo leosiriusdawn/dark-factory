@@ -3,9 +3,10 @@
 The orchestrator holds the whole OAuth pool and every API key in its own
 os.environ (it loads the repo .env in-process), and must keep them there for
 usage-gate refreshes. A Claude child sees exactly the token selected for it.
-A codex, gemini or pi child sees only its own provider keys. No child sees the
+A codex or pi child sees only its own provider keys, and a gemini child (agy)
+sees none: it signs in from its run home. No child sees the
 ``CLAUDE_OAUTH_TOKEN_*`` pool. The observation is the env the real child
-process saw: a fake CLI (`claude` named by CLAUDE_BINARY, or `codex`/`gemini`/
+process saw: a fake CLI (`claude` named by CLAUDE_BINARY, or `codex`/`agy`/
 `pi` on PATH) dumps `env -0`, driven through the public ``invoke_agent``.
 """
 
@@ -20,10 +21,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from shared.cli_invoke import resolve_claude_binary
+from _agy_signin_fixture import provision_agy_signin
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD, resolve_claude_binary
 from shared.secret_env import is_secret_env_name
 
 from orchestrator.agents.invoke import invoke_agent
+
+pytestmark = pytest.mark.medium
 
 _SUCCESS_JSON = json.dumps({
     'result': 'ok',
@@ -113,7 +117,7 @@ async def _dispatch(
             cwd=workdir,
             model='opus',
             max_turns=1,
-            max_budget_usd=0.01,
+            max_budget_usd=INVOCATION_COST_FLOOR_USD,
             sandbox_modules=sandbox_modules,
             oauth_token=SELECTED_TOKEN,
             env_overrides=env_overrides,
@@ -172,11 +176,11 @@ _BACKEND_ENV = {
 
 @pytest.fixture
 def backend_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], dict[str, str]]:
-    """Put env-dumping fakes named codex, gemini and pi first on PATH; return the dump's reader."""
+    """Put env-dumping fakes named codex, agy and pi first on PATH; return the dump's reader."""
     bin_dir = tmp_path / 'backend-bin'
     bin_dir.mkdir()
     dump = tmp_path / 'backend-env-dump'
-    for name in ('codex', 'gemini', 'pi'):
+    for name in ('codex', 'agy', 'pi'):
         script = bin_dir / name
         script.write_text(
             '#!/bin/sh\n'
@@ -192,6 +196,7 @@ def backend_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[
         monkeypatch.delenv(var, raising=False)
     for name, value in _BACKEND_ENV.items():
         monkeypatch.setenv(name, value)
+    provision_agy_signin(monkeypatch, tmp_path / 'antigravity')
 
     def read() -> dict[str, str]:
         entries = dump.read_bytes().split(b'\0')
@@ -214,7 +219,7 @@ async def _dispatch_backend(
         backend=backend,
         model='m',
         max_turns=1,
-        max_budget_usd=0.01,
+        max_budget_usd=INVOCATION_COST_FLOOR_USD,
         timeout_seconds=30,
         oauth_token=oauth_token,
         env_overrides=env_overrides,
@@ -229,7 +234,7 @@ async def _dispatch_backend(
         pytest.param(
             'codex', None, {'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'}, id='codex',
         ),
-        pytest.param('gemini', None, {'GEMINI_API_KEY', 'GOOGLE_API_KEY'}, id='gemini'),
+        pytest.param('gemini', None, set(), id='gemini'),
         pytest.param(
             'pi', None, {'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'}, id='pi',
         ),
