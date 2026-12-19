@@ -5,9 +5,12 @@ a synchronous, never-raising put into a bounded in-memory handoff; a drainer
 task re-reads the write's final parent and enrolls the trial in
 ``services/triage_store.py::TriageStore`` (``plans/write-triage-shadow-prd.md``
 §1 population and writer, §4 evidence, §6 the 128-slot handoff and counted
-gaps). Logs carry ids and enum values only, never note text. Starting,
-supervising and stopping the observer in the server's lifetime is leaf η's
-supervisor; this module only provides start, drained and aclose.
+gaps). A dropped write carries its write_op_id into the store, and close
+records what the observer still holds, so each is counted once and never
+also as a missing offer. Logs carry ids and enum values only, never note
+text. Starting, supervising and stopping the observer in the server's
+lifetime is leaf η's supervisor; this module only provides start, drained
+and aclose.
 """
 
 from __future__ import annotations
@@ -141,7 +144,10 @@ class ObserverStatus:
 
 @dataclass(frozen=True, slots=True)
 class AuditSummary:
-    """One audit pass: journal adds read, trials it settled, and writes no trial was offered for."""
+    """One audit pass: journal adds read, writes no trial was offered for, and ``settled``.
+
+    ``settled`` holds the store's settle answers by outcome, UNENROLLED included.
+    """
 
     scanned: int
     settled: Mapping[SettleOutcome, int]
@@ -249,7 +255,10 @@ def _utc_now() -> datetime:
 
 
 class TriageObserver:
-    """Bounded handoff from the write path to the trial store. Construct, ``start()``, and ``await aclose()``."""
+    """Bounded handoff from the write path to the trial store. Construct, ``start()``, and ``await aclose()``.
+
+    Drops keep their write_op_id for the store, and ``aclose`` records every write it still holds.
+    """
 
     def __init__(
         self,
@@ -290,6 +299,7 @@ class TriageObserver:
         self._journal_faults = 0
         self._errors = 0
         self._redirects_dropped = 0
+        self._in_flight: _Offered | None = None
 
     # -- the write path's side ---------------------------------------------
 
@@ -297,7 +307,8 @@ class TriageObserver:
         """Hand *capture* to the drainer and return the write_op_id its write must be journaled under.
 
         Synchronous and never raising: a full handoff or a closed observer
-        counts a drop, and the write proceeds with its id regardless.
+        counts a drop and keeps its id for the store, and the write proceeds
+        with its id regardless.
         """
         write_op_id = str(uuid.uuid4())
         self._attempts += 1
@@ -307,8 +318,8 @@ class TriageObserver:
             self._queue.put_nowait(_Offered(write_op_id, capture, self._clock()))
         except asyncio.QueueFull:
             self._dropped += 1
-            if not self._closed:
-                self._buffer_drops([_Drop(write_op_id, GapReason.HANDOFF_FULL, self._clock())])
+            reason = GapReason.OBSERVER_CLOSED if self._closed else GapReason.HANDOFF_FULL
+            self._buffer_drops([_Drop(write_op_id, reason, self._clock())])
         except Exception:  # the handler must never see an observer fault
             self._errors += 1
             logger.warning('triage observer: offer failed for write_op_id=%s', write_op_id)
@@ -344,13 +355,47 @@ class TriageObserver:
         await self._queue.join()
 
     async def aclose(self) -> None:
-        """Stop accepting notices, cancel the drainer and wait for it; a second close is a no-op."""
+        """Stop accepting notices, cancel the drainer, and record what is still held; never raises.
+
+        Every queued write and the one in flight become OBSERVER_CLOSED drops,
+        flushed with the buffered ones in one final pass. When the store
+        cannot be reached the ids stay buffered and the fault is counted. A
+        second close is a no-op.
+        """
+        if self._closed:
+            return
         self._closed = True
+        in_flight = self._in_flight
         drainer, self._drainer = self._drainer, None
         if drainer is not None:
             drainer.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await drainer
+        held: list[_Drop] = []
+        while not self._queue.empty():
+            notice = self._queue.get_nowait()
+            self._queue.task_done()
+            if isinstance(notice, _Offered):
+                held.append(_Drop(notice.write_op_id, GapReason.OBSERVER_CLOSED, notice.at))
+            else:
+                self._redirects_dropped += 1
+        if in_flight is not None:
+            held.append(_Drop(in_flight.write_op_id, GapReason.OBSERVER_CLOSED, in_flight.at))
+        self._buffer_drops(held)
+        await self._counted_flush('close')
+
+    async def _counted_flush(self, subject: str) -> None:
+        """Flush the dropped ids, counting a failure as the drainer counts one; never raises."""
+        try:
+            await self._flush_drops()
+        except TriageStoreUnavailable as exc:
+            self._store_faults += 1
+            logger.warning(
+                'triage observer: store unavailable (%s) flushing drops at %s', exc.reason.value, subject,
+            )
+        except Exception as exc:  # the ids stay buffered for the next flush
+            self._errors += 1
+            logger.warning('triage observer: %s flushing drops at %s', type(exc).__name__, subject)
 
     def status(self) -> ObserverStatus:
         return ObserverStatus(
@@ -421,6 +466,7 @@ class TriageObserver:
             )
             try:
                 if isinstance(notice, _Offered):
+                    self._in_flight = notice
                     await self._process(notice)
                 else:
                     await self._count_redirects(notice)
@@ -433,6 +479,7 @@ class TriageObserver:
                 self._errors += 1
                 logger.warning('triage observer: %s processing %s', type(exc).__name__, subject)
             finally:
+                self._in_flight = None
                 self._queue.task_done()
 
     async def _count_redirects(self, notice: _Redirects) -> None:
@@ -473,6 +520,10 @@ class TriageObserver:
         result = await self._store.offer(offer)
         if await self._settled_prior(result):
             result = await self._store.offer(offer)
+        if result.outcome is OfferOutcome.SAME_LIFETIME:
+            await self._store.record_unenrolled(
+                epoch.epoch_id, GapReason.LIFETIME_TAKEN, (notice.write_op_id,), notice.at,
+            )
         self._offers[result.outcome] += 1
         logger.debug(
             'triage observer: write_op_id=%s offer=%s target=%s',
@@ -528,7 +579,10 @@ class TriageObserver:
         category made at or after the epoch was armed, with no trial, is a
         MISSING_OFFER gap. The watermark then advances to the last row read,
         so a reopen never recounts. Adds younger than the settle grace wait.
+        Dropped ids are flushed first, so a dropped write settles UNENROLLED
+        rather than counting as missing.
         """
+        await self._counted_flush('audit')
         epoch = await self._store.current_epoch()
         if epoch is None or epoch.phase not in TRIAL_PHASES:
             return AuditSummary(0, MappingProxyType({}), 0)
