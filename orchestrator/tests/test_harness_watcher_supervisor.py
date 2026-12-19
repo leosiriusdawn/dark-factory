@@ -7,7 +7,8 @@ Steps covered by this file:
   step-5:  TestWatcherSupervisorLifecycle — start/stop/idempotent lifecycle
   step-7:  TestRunWatcherRotation — _run_watcher_rotation invoke contract
   step-9:  TestWatcherSupervisorLoopClassification — clean/unclean backoff
-  step-11: TestWatcherCrashloopTrip — crashloop detection + pause_scheduler
+  step-11: TestWatcherCrashloopTrip — crashloop detection; the trip stops the
+           supervisor and files the outage L2, never pausing dispatch
   step-13: TestWatcherSupervisorWiring — __init__ attrs + bound-method checks
   step-15: TestWatcherSupervisorRunWiring — behavioral run()-lifecycle ordering
 """
@@ -31,7 +32,11 @@ from _orch_helpers import _init_harness_state_for_test
 from _roles_helpers import tool_is_granted
 from escalation import watcher
 from escalation.actionable_l1 import actionable_l1s
-from escalation.models import RESOLUTION_CLASSES
+from escalation.models import (
+    BORN_AT_L2_SEVERITIES,
+    HARNESS_SENTINEL_ROLE_PREFIXES,
+    RESOLUTION_CLASSES,
+)
 from escalation.queue import EscalationQueue
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
@@ -1001,8 +1006,8 @@ async def _run_supervisor_with_rotation_durations(
     When *expect_cancelled* is ``False`` the loop is expected to return normally
     (e.g. because a guard trip fires on the last provided rotation), so no
     trailing cancellation is injected and ``pytest.raises`` is omitted.  The
-    caller is responsible for configuring any trip-triggering state (e.g. setting
-    ``h.pause_scheduler``) before calling this helper.
+    caller is responsible for configuring any trip-triggering state (e.g. a low
+    trip threshold) before calling this helper.
 
     Returns the list of floor/backoff sleep durations recorded via the patched
     ``asyncio.sleep``.  The caller is responsible for configuring *h* (config
@@ -1401,42 +1406,68 @@ class TestWatcherSupervisorLoopClassification:
 
 
 # ---------------------------------------------------------------------------
-# step-11: Crashloop trip — pause_scheduler + window eviction
+# step-11: Crashloop trip — supervisor stop + window eviction
 # ---------------------------------------------------------------------------
 
+def _assert_only_the_supervisor_stopped(
+    h: Harness, queue: EscalationQueue, reason: str,
+) -> None:
+    """A guard trip stops the supervisor and files one born-at-L2 outage L2.
+
+    It never pauses dispatch (ruling 2026-10-07 on task 4721, task 6473): no
+    hold is held, no scheduler-pause L1 is filed, and the outage L2 says
+    dispatch is still running.
+    """
+    assert h.scheduler.is_paused is False
+    assert h.scheduler.active_holds.classes() == ()
+    pending = queue.get_pending()
+    assert [e for e in pending if e.task_id == '__scheduler__'] == [], (
+        'A watcher-guard trip must not file the scheduler-pause L1'
+    )
+    [l2] = [e for e in pending if e.level == 2]
+    assert l2.root_cause == 'watcher_supervisor_down'
+    assert l2.severity in BORN_AT_L2_SEVERITIES
+    assert l2.agent_role.startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
+    assert reason in l2.summary
+    assert 'still dispatching' in l2.summary
+
+
+def _assert_no_trip(h: Harness, queue: EscalationQueue) -> None:
+    assert queue.find_pending_l2_by_root_cause('watcher_supervisor_down') is None
+    assert h.scheduler.is_paused is False
+
+
 class TestWatcherCrashloopTrip:
-    """Crashloop detection: N unclean exits in a window trips pause_scheduler."""
+    """Crashloop detection: N unclean exits in a window stop the supervisor only."""
 
     @pytest.mark.asyncio
-    async def test_crashloop_trips_pause_scheduler(self, tmp_path: Path) -> None:
-        """After max_crashloop_restarts unclean exits within the window, pause_scheduler
-        is called exactly once with reason='watcher_crashloop' and the loop exits."""
+    async def test_crashloop_trip_stops_supervisor_and_leaves_dispatch_running(
+        self, tmp_path: Path,
+    ) -> None:
+        """After max_crashloop_restarts unclean exits within the window the loop
+        returns, dispatch keeps running, and one born-at-L2 outage L2 is filed."""
         from shared.cli_result import AgentResult
 
         max_restarts = 3
-        h = _make_loop_harness(tmp_path)
+        h, queue = _make_loop_harness_with_queue(tmp_path)
         h.config = h.config.model_copy(update={
             'watcher_max_crashloop_restarts': max_restarts,
             'watcher_crashloop_window_secs': 600,
             'watcher_subprocess_restart_backoff_secs': 0.0,
         })
+        _submit_sample_l1(queue)  # the empty-queue precheck launches only on an actionable L1
 
         rotation_calls = 0
-        pause_calls: list[tuple[str, PauseClass]] = []
 
         async def fake_rotation() -> AgentResult:
             nonlocal rotation_calls
             rotation_calls += 1
             return AgentResult(success=False, output='')
 
-        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
-            pause_calls.append((reason, pause_class))
-
         async def fake_sleep(duration: float) -> None:
             pass  # instant, no blocking
 
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
-        h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
 
         # a stable clock (all exits within the window)
         stable_time = time.monotonic()
@@ -1444,30 +1475,27 @@ class TestWatcherCrashloopTrip:
             # Loop should exit after max_restarts unclean exits
             await h._watcher_supervisor_loop(clock=lambda: stable_time)
 
-        # pause_scheduler called exactly once with the crashloop reason
-        assert pause_calls == [('watcher_crashloop', PauseClass.WATCHER_GUARD)], (
-            f'Expected pause_scheduler("watcher_crashloop") once; got {pause_calls}'
-        )
         # Loop exited (returned) — no further rotations after the trip
         assert rotation_calls == max_restarts, (
             f'Expected exactly {max_restarts} rotations before trip; got {rotation_calls}'
         )
+        _assert_only_the_supervisor_stopped(h, queue, 'watcher_crashloop')
 
     @pytest.mark.asyncio
     async def test_crashloop_does_not_trip_below_threshold(self, tmp_path: Path) -> None:
-        """Fewer than max_crashloop_restarts unclean exits do NOT trip pause_scheduler."""
+        """Fewer than max_crashloop_restarts unclean exits do NOT trip the guard."""
         from shared.cli_result import AgentResult
 
         max_restarts = 3
-        h = _make_loop_harness(tmp_path)
+        h, queue = _make_loop_harness_with_queue(tmp_path)
         h.config = h.config.model_copy(update={
             'watcher_max_crashloop_restarts': max_restarts,
             'watcher_crashloop_window_secs': 600,
             'watcher_subprocess_restart_backoff_secs': 0.0,
         })
+        _submit_sample_l1(queue)
 
         rotation_calls = 0
-        pause_calls: list[tuple[str, PauseClass]] = []
 
         async def fake_rotation() -> AgentResult:
             nonlocal rotation_calls
@@ -1476,18 +1504,12 @@ class TestWatcherCrashloopTrip:
                 raise asyncio.CancelledError()
             return AgentResult(success=False, output='')
 
-        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
-            pause_calls.append((reason, pause_class))
-
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
-        h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
 
         with patch('orchestrator.harness.asyncio.sleep', AsyncMock()), pytest.raises(asyncio.CancelledError):
             await h._watcher_supervisor_loop()
 
-        assert pause_calls == [], (
-            f'pause_scheduler should NOT be called below threshold; got {pause_calls}'
-        )
+        _assert_no_trip(h, queue)
 
     @pytest.mark.asyncio
     async def test_old_exits_outside_window_are_evicted(self, tmp_path: Path) -> None:
@@ -1498,14 +1520,14 @@ class TestWatcherCrashloopTrip:
 
         max_restarts = 3
         window = 600
-        h = _make_loop_harness(tmp_path)
+        h, queue = _make_loop_harness_with_queue(tmp_path)
         h.config = h.config.model_copy(update={
             'watcher_max_crashloop_restarts': max_restarts,
             'watcher_crashloop_window_secs': window,
             'watcher_subprocess_restart_backoff_secs': 0.0,
         })
+        _submit_sample_l1(queue)
 
-        pause_calls: list[tuple[str, PauseClass]] = []
         rotation_calls = 0
 
         # Monotonic clock advances to put first exits outside the window.
@@ -1527,11 +1549,7 @@ class TestWatcherCrashloopTrip:
                 raise asyncio.CancelledError()
             return AgentResult(success=False, output='')
 
-        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
-            pause_calls.append((reason, pause_class))
-
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
-        h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
 
         def fake_monotonic() -> float:
             try:
@@ -1546,69 +1564,55 @@ class TestWatcherCrashloopTrip:
             # Loop should cancel (not trip) because old exits are evicted
             await h._watcher_supervisor_loop(clock=fake_monotonic)
 
-        assert pause_calls == [], (
-            'Old exits outside window should be evicted; pause_scheduler must NOT trip'
-        )
+        _assert_no_trip(h, queue)
 
     @pytest.mark.asyncio
-    async def test_pause_scheduler_failure_still_stops_supervisor(
-        self, tmp_path: Path
+    async def test_outage_l2_filing_failure_still_stops_supervisor(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """When pause_scheduler raises on a crashloop trip, the supervisor must
-        still stop (not silently continue).
+        """The stop never depends on the outage-L2 filing.
 
-        Regression test (S2/S4b): the broad try/except around the unclean path
-        previously swallowed pause_scheduler failures, causing the loop to restart
-        the agent indefinitely instead of stopping.
+        With an escalation queue that cannot be read, the filing gives up, yet
+        a crashloop trip still makes the loop return and dispatch keeps running.
         """
-
         from shared.cli_result import AgentResult
 
         max_restarts = 3
-        h = _make_loop_harness(tmp_path)
+        h, queue = _make_loop_harness_with_queue(tmp_path)
         h.config = h.config.model_copy(update={
             'watcher_max_crashloop_restarts': max_restarts,
             'watcher_crashloop_window_secs': 600,
             'watcher_subprocess_restart_backoff_secs': 0.0,
         })
 
+        def unreadable_queue() -> list:
+            raise RuntimeError('queue unreadable')
+
+        monkeypatch.setattr(queue, 'get_pending', unreadable_queue)
+
         rotation_calls = 0
-        pause_calls: list[tuple[str, PauseClass]] = []
 
         async def fake_rotation() -> AgentResult:
             nonlocal rotation_calls
             rotation_calls += 1
-            # Guard: cancel after max_restarts * 2 iterations to prevent an infinite
-            # loop when the S2 defect is present (makes RED state fail fast).
+            # Bound the loop so a supervisor that fails to stop fails fast.
             if rotation_calls > max_restarts * 2:
                 raise asyncio.CancelledError()
             return AgentResult(success=False, output='')
 
-        async def raising_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
-            pause_calls.append((reason, pause_class))
-            raise RuntimeError('pause failed')
-
         h._run_watcher_rotation = fake_rotation              # type: ignore[method-assign]
-        h.pause_scheduler = raising_pause_scheduler          # type: ignore[method-assign]
 
         stable_time = time.monotonic()
-        with (
-            patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-        ):
-            # Supervisor must return even though pause_scheduler raises.
-            # In RED state: CancelledError fires at max_restarts*2+1 rotations, and
-            # rotation_calls != max_restarts assertion reveals the defect.
+        with patch('orchestrator.harness.asyncio.sleep', AsyncMock()):
             await h._watcher_supervisor_loop(clock=lambda: stable_time)
 
-        # pause_scheduler was called exactly once with the crashloop reason
-        assert pause_calls == [('watcher_crashloop', PauseClass.WATCHER_GUARD)], (
-            f'Expected pause_scheduler("watcher_crashloop") once; got {pause_calls}'
-        )
-        # No 4th rotation after the failing trip (supervisor stopped)
         assert rotation_calls == max_restarts, (
             f'Expected exactly {max_restarts} rotations; got {rotation_calls} '
-            f'(supervisor did not stop after failing pause)'
+            f'(supervisor did not stop after the failed filing)'
         )
+        assert h.scheduler.is_paused is False
+        monkeypatch.undo()
+        assert queue.get_pending() == [], 'The unreadable queue must have filed nothing'
 
 
 # ---------------------------------------------------------------------------
@@ -1713,14 +1717,16 @@ class TestWatcherMisconfiguredGuard:
         )
 
     @pytest.mark.asyncio
-    async def test_misconfigured_trips_pause_scheduler(self, tmp_path: Path) -> None:
-        """After watcher_max_misconfigured_clean_exits fast-clean exits in the window,
-        pause_scheduler is called once with 'watcher_misconfigured' and the loop exits."""
+    async def test_misconfigured_trip_stops_supervisor_and_leaves_dispatch_running(
+        self, tmp_path: Path,
+    ) -> None:
+        """After watcher_max_misconfigured_clean_exits fast-clean exits in the window
+        the loop returns, dispatch keeps running, and one born-at-L2 outage L2 is filed."""
 
         from shared.cli_result import AgentResult
 
         max_misconfig = 3
-        h = _make_loop_harness(tmp_path)
+        h, queue = _make_loop_harness_with_queue(tmp_path)
         h.config = h.config.model_copy(update={
             'watcher_max_misconfigured_clean_exits': max_misconfig,
             'watcher_crashloop_window_secs': 600,
@@ -1728,9 +1734,9 @@ class TestWatcherMisconfiguredGuard:
             'watcher_misconfigured_min_rotation_secs': 120.0,
             'watcher_max_crashloop_restarts': 99,  # disable crashloop trip
         })
+        _submit_sample_l1(queue)  # the empty-queue precheck launches only on an actionable L1
 
         rotation_calls = 0
-        pause_calls: list[tuple[str, PauseClass]] = []
 
         # All rotations are fast-clean (duration 1s < 120s).
         # Guard: cancel after max_misconfig * 2 rotations to prevent an infinite loop
@@ -1744,11 +1750,7 @@ class TestWatcherMisconfiguredGuard:
                 raise asyncio.CancelledError()
             return AgentResult(success=True, output='', timed_out=False)
 
-        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
-            pause_calls.append((reason, pause_class))
-
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
-        h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
 
         # Each iteration: start=t0, end=t0+1.0 (duration 1s < 120s threshold)
         call_count = 0
@@ -1767,12 +1769,10 @@ class TestWatcherMisconfiguredGuard:
             # Loop should exit after max_misconfig fast-clean exits (no CancelledError)
             await h._watcher_supervisor_loop(clock=fake_monotonic)
 
-        assert pause_calls == [('watcher_misconfigured', PauseClass.WATCHER_GUARD)], (
-            f'Expected pause_scheduler("watcher_misconfigured") once; got {pause_calls}'
-        )
         assert rotation_calls == max_misconfig, (
             f'Expected exactly {max_misconfig} rotations before trip; got {rotation_calls}'
         )
+        _assert_only_the_supervisor_stopped(h, queue, 'watcher_misconfigured')
 
     @pytest.mark.asyncio
     async def test_old_degenerate_exits_outside_window_are_evicted(self, tmp_path: Path) -> None:
@@ -1793,7 +1793,7 @@ class TestWatcherMisconfiguredGuard:
 
         max_misconfig = 3
         window = 600
-        h = _make_loop_harness(tmp_path)
+        h, queue = _make_loop_harness_with_queue(tmp_path)
         h.config = h.config.model_copy(update={
             'watcher_max_misconfigured_clean_exits': max_misconfig,
             'watcher_crashloop_window_secs': window,
@@ -1801,8 +1801,8 @@ class TestWatcherMisconfiguredGuard:
             'watcher_misconfigured_min_rotation_secs': 120.0,
             'watcher_max_crashloop_restarts': 99,  # disable crashloop trip
         })
+        _submit_sample_l1(queue)
 
-        pause_calls: list[tuple[str, PauseClass]] = []
         rotation_calls = 0
 
         # Drive 2 fast-clean exits at old_time, then jump past window,
@@ -1842,11 +1842,7 @@ class TestWatcherMisconfiguredGuard:
                 raise asyncio.CancelledError()
             return AgentResult(success=True, output='', timed_out=False)
 
-        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
-            pause_calls.append((reason, pause_class))
-
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
-        h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
@@ -1855,10 +1851,7 @@ class TestWatcherMisconfiguredGuard:
             # Loop should cancel (not trip) because old entries are evicted
             await h._watcher_supervisor_loop(clock=fake_monotonic)
 
-        assert pause_calls == [], (
-            'Old degenerate exits outside window should be evicted; '
-            'pause_scheduler must NOT trip'
-        )
+        _assert_no_trip(h, queue)
         # Verify that 2 old entries were genuinely added before the time jump
         # (snapshot taken at start of iter 3, before iter 3's deque update).
         assert deque_snapshots.get(3) == 2, (
@@ -1873,72 +1866,6 @@ class TestWatcherMisconfiguredGuard:
         # All remaining entries must be from new_time (old_time entries evicted).
         assert all(t >= new_time for t in h._watcher_degenerate_clean_exits), (
             'All remaining deque entries must use new_time (old entries evicted)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_misconfigured_pause_scheduler_failure_still_stops_supervisor(
-        self, tmp_path: Path
-    ) -> None:
-        """When pause_scheduler raises on a misconfigured trip, the supervisor must
-        still stop (not silently continue).
-
-        Regression test (symmetry with S2/crashloop): the defensive try/except
-        added in step-6 around pause_scheduler('watcher_misconfigured') must
-        return regardless of whether pause_scheduler itself raises.
-        """
-
-        from shared.cli_result import AgentResult
-
-        max_misconfig = 3
-        h = _make_loop_harness(tmp_path)
-        h.config = h.config.model_copy(update={
-            'watcher_max_misconfigured_clean_exits': max_misconfig,
-            'watcher_crashloop_window_secs': 600,
-            'watcher_subprocess_restart_backoff_secs': 0.0,
-            'watcher_misconfigured_min_rotation_secs': 120.0,
-            'watcher_max_crashloop_restarts': 99,  # disable crashloop trip
-        })
-
-        rotation_calls = 0
-        pause_calls: list[tuple[str, PauseClass]] = []
-
-        # Guard: cancel after max_misconfig * 2 iterations to prevent an infinite
-        # loop when the defensive wrapper is absent (makes failure fast).
-        async def fake_rotation() -> AgentResult:
-            nonlocal rotation_calls
-            rotation_calls += 1
-            if rotation_calls > max_misconfig * 2:
-                raise asyncio.CancelledError()
-            return AgentResult(success=True, output='', timed_out=False)
-
-        async def raising_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
-            pause_calls.append((reason, pause_class))
-            raise RuntimeError('pause failed')
-
-        h._run_watcher_rotation = fake_rotation              # type: ignore[method-assign]
-        h.pause_scheduler = raising_pause_scheduler          # type: ignore[method-assign]
-
-        t0 = time.monotonic()
-        call_count = 0
-
-        def fake_monotonic() -> float:
-            nonlocal call_count
-            call_count += 1
-            # odd call = start (t0), even call = end (t0 + 1.0s < 120s threshold)
-            return t0 if call_count % 2 == 1 else t0 + 1.0
-
-        with (
-            patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-        ):
-            # Supervisor must return even though pause_scheduler raises.
-            await h._watcher_supervisor_loop(clock=fake_monotonic)
-
-        assert pause_calls == [('watcher_misconfigured', PauseClass.WATCHER_GUARD)], (
-            f'Expected pause_scheduler("watcher_misconfigured") once; got {pause_calls}'
-        )
-        assert rotation_calls == max_misconfig, (
-            f'Expected exactly {max_misconfig} rotations; got {rotation_calls} '
-            f'(supervisor did not stop after failing pause)'
         )
 
     @pytest.mark.asyncio
@@ -2055,17 +1982,17 @@ class TestWatcherMisconfiguredGuard:
 
         - Iters 1 and 2: no trip (deque length < max_misconfig=3); floor is
           base * 2^(n-1) using the post-increment counter → sleeps [1.0, 2.0].
-        - Iter 3: trip arms (deque length == max_misconfig=3) → pause_scheduler
-          called, loop returns; no sleep issued for iter 3.
+        - Iter 3: trip arms (deque length == max_misconfig=3) → the outage L2
+          is filed, loop returns; no sleep issued for iter 3.
 
-        Complements the existing ``test_misconfigured_trips_pause_scheduler`` which
+        Complements ``test_misconfigured_trip_stops_supervisor_and_leaves_dispatch_running``, which
         uses base=0.0 (floor always 0, increment ordering invisible).  With base=1.0
         a regression moving the increment to *after* the guard call would yield
         floors [base, base] = [1.0, 1.0] instead of [1.0, 2.0], catching the ordering
         bug while still firing the trip on iter 3.
         """
         max_misconfig = 3
-        h = _make_loop_harness(tmp_path)
+        h, queue = _make_loop_harness_with_queue(tmp_path)
         h.config = h.config.model_copy(update={
             'watcher_max_misconfigured_clean_exits': max_misconfig,
             'watcher_misconfigured_min_rotation_secs': 120.0,
@@ -2073,13 +2000,7 @@ class TestWatcherMisconfiguredGuard:
             'watcher_crashloop_window_secs': 600,
             'watcher_max_crashloop_restarts': 99,  # disable crashloop trip
         })
-
-        pause_calls: list[tuple[str, PauseClass]] = []
-
-        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
-            pause_calls.append((reason, pause_class))
-
-        h.pause_scheduler = fake_pause_scheduler  # type: ignore[method-assign]
+        _submit_sample_l1(queue)
 
         # 3 rotations of 1s each (all < 120s threshold → degenerate-clean).
         # On iter 3 the trip arms and the supervisor returns normally — not via CancelledError.
@@ -2087,9 +2008,7 @@ class TestWatcherMisconfiguredGuard:
             h, [1.0, 1.0, 1.0], expect_cancelled=False
         )
 
-        assert pause_calls == [('watcher_misconfigured', PauseClass.WATCHER_GUARD)], (
-            f'Expected pause_scheduler("watcher_misconfigured") once; got {pause_calls}'
-        )
+        _assert_only_the_supervisor_stopped(h, queue, 'watcher_misconfigured')
         # Key assertion: floor sequence proves pre-guard increment ordering.
         # Iter 1: consecutive=1 → floor = 1.0 * 2^0 = 1.0
         # Iter 2: consecutive=2 → floor = 1.0 * 2^1 = 2.0
@@ -2891,28 +2810,26 @@ class TestResolveWatcherOutageL2:
 # ---------------------------------------------------------------------------
 
 class TestCheckWatcherGuardFilesL2Outage:
-    """When _check_watcher_guard trips, _file_watcher_outage_l2 is also called."""
+    """When _check_watcher_guard trips it files the outage L2 and never pauses dispatch."""
 
-    @pytest.mark.asyncio
-    async def test_trip_files_outage_l2_crashloop(self, tmp_path: Path) -> None:
+    def test_trip_files_outage_l2_crashloop(self, tmp_path: Path) -> None:
         """Crashloop trip: L2 outage escalation is filed with reason='watcher_crashloop'."""
         max_count = 3
         window = 600.0
         now = time.monotonic()
 
         h, queue = _make_harness_with_queue(tmp_path)
-        h.pause_scheduler = AsyncMock()  # type: ignore[method-assign]
 
         # Pre-populate exits_deque with max_count - 1 entries so the trip fires
         # exactly on the max_count-th call (the one made by _check_watcher_guard).
         exits_deque = deque([now] * (max_count - 1))
 
-        tripped = await h._check_watcher_guard(
+        tripped = h._check_watcher_guard(
             exits_deque, 'watcher_crashloop', max_count, window, now
         )
 
         assert tripped is True, 'Guard should have tripped'
-        h.pause_scheduler.assert_awaited_once_with('watcher_crashloop', PauseClass.WATCHER_GUARD)
+        assert h.scheduler.is_paused is False
 
         l2s = [e for e in queue.get_pending() if e.level == 2]
         assert len(l2s) == 1, (
@@ -2923,23 +2840,22 @@ class TestCheckWatcherGuardFilesL2Outage:
         )
         assert l2s[0].root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE
 
-    @pytest.mark.asyncio
-    async def test_trip_files_outage_l2_misconfigured(self, tmp_path: Path) -> None:
+    def test_trip_files_outage_l2_misconfigured(self, tmp_path: Path) -> None:
         """Misconfigured trip: L2 outage escalation is filed with reason='watcher_misconfigured'."""
         max_count = 3
         window = 600.0
         now = time.monotonic()
 
         h, queue = _make_harness_with_queue(tmp_path)
-        h.pause_scheduler = AsyncMock()  # type: ignore[method-assign]
 
         exits_deque = deque([now] * (max_count - 1))
 
-        tripped = await h._check_watcher_guard(
+        tripped = h._check_watcher_guard(
             exits_deque, 'watcher_misconfigured', max_count, window, now
         )
 
         assert tripped is True, 'Guard should have tripped'
+        assert h.scheduler.is_paused is False
 
         l2s = [e for e in queue.get_pending() if e.level == 2]
         assert len(l2s) == 1, (
@@ -2949,19 +2865,17 @@ class TestCheckWatcherGuardFilesL2Outage:
             f'L2 summary must contain "watcher_misconfigured"; got {l2s[0].summary!r}'
         )
 
-    @pytest.mark.asyncio
-    async def test_no_l2_when_guard_does_not_trip(self, tmp_path: Path) -> None:
+    def test_no_l2_when_guard_does_not_trip(self, tmp_path: Path) -> None:
         """When guard does NOT trip (below threshold), no L2 is filed."""
         max_count = 5
         window = 600.0
         now = time.monotonic()
 
         h, queue = _make_harness_with_queue(tmp_path)
-        h.pause_scheduler = AsyncMock()  # type: ignore[method-assign]
 
         exits_deque: deque[float] = deque()  # empty — first entry added by guard itself
 
-        tripped = await h._check_watcher_guard(
+        tripped = h._check_watcher_guard(
             exits_deque, 'watcher_crashloop', max_count, window, now
         )
 
@@ -3052,6 +2966,31 @@ class TestEnforceCostCeilingsFilesL2:
             f'L2 summary must contain "cost_ceiling_watcher_exceeded"; got {l2s[0].summary!r}'
         )
 
+    @pytest.mark.asyncio
+    async def test_outage_l2_says_dispatch_is_paused_when_the_ceiling_paused_it(
+        self, tmp_path: Path,
+    ) -> None:
+        """The shared alarm reads the live dispatch state, so it never lies.
+
+        The watcher cost-ceiling trip pauses dispatch (cost_ceiling) before it
+        files the outage L2 that a watcher-guard trip also files; that L2 must
+        say the scheduler is paused, not that it is still dispatching.
+        """
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        h._run_store = None
+        h.event_store = None
+        cost_store = MagicMock()
+        cost_store.cost_totals_in_window = AsyncMock(
+            return_value=(0.0, h.config.watcher_daily_cost_ceiling_usd + 1.0),
+        )
+        h.cost_store = cost_store
+
+        await h._enforce_cost_ceilings()
+
+        [l2] = [e for e in queue.get_pending() if e.level == 2]
+        assert 'scheduler paused (cost_ceiling)' in l2.summary, l2.summary
+        assert 'still dispatching' not in l2.summary
+
 
 # ---------------------------------------------------------------------------
 # task 1501: _watcher_supervisor_loop healthy-clean branch resolves outage L2
@@ -3081,7 +3020,6 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
         h, queue = _make_loop_harness_with_queue(tmp_path)
         min_secs = 30.0
         h.config = h.config.model_copy(update={'watcher_misconfigured_min_rotation_secs': min_secs})
-        h.pause_scheduler = AsyncMock()  # type: ignore[method-assign]
 
         # task 2629: the empty-queue precheck only launches a rotation when an
         # actionable L1 is pending — realistic here too, since a watcher
@@ -3124,7 +3062,6 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
         h, queue = _make_loop_harness_with_queue(tmp_path)
         min_secs = 30.0
         h.config = h.config.model_copy(update={'watcher_misconfigured_min_rotation_secs': min_secs})
-        h.pause_scheduler = AsyncMock()  # type: ignore[method-assign]
 
         # task 2629: the empty-queue precheck only launches a rotation when an
         # actionable L1 is pending — realistic here too, since a watcher
