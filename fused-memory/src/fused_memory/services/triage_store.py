@@ -344,7 +344,8 @@ async def _make_room(
 ) -> bool:
     """Whether one more pending trial fits, shedding the oldest background one for live work.
 
-    Every refusal and every shed is counted as a gap of *epoch_id*.
+    Every refusal and every shed is counted as a gap of *epoch_id*. A shed
+    trial is never evaluated, so its pair text goes with its pending work.
     """
     count_row = await _first(unit, "SELECT COUNT(*) AS n FROM trials WHERE work = 'pending'", ())
     if count_row is None or count_row['n'] < capacity:
@@ -360,10 +361,11 @@ async def _make_room(
     if victim is None:
         await _count_gap(unit, epoch_id, GapReason.QUEUE_FULL)
         return False
+    victim_key = (victim['write_key'], victim['lifetime'])
     await unit.execute(
-        "UPDATE trials SET work = 'shed' WHERE write_key = ? AND lifetime = ?",
-        (victim['write_key'], victim['lifetime']),
+        "UPDATE trials SET work = 'shed' WHERE write_key = ? AND lifetime = ?", victim_key,
     )
+    await unit.execute('DELETE FROM trial_pairs WHERE write_key = ? AND lifetime = ?', victim_key)
     await _count_gap(unit, epoch_id, GapReason.SHED)
     return True
 
@@ -905,8 +907,9 @@ class TriageStore:
     async def settle(self, receipt: Receipt) -> SettleResult:
         """Settle the trial bound to *receipt.write_op_id* from the journal's account, once.
 
-        The pair text stays only for a SETTLED trial whose stored id was never
-        erased; any other ending deletes it in the same unit.
+        The pair text stays only for a SETTLED trial whose evaluation is still
+        pending and whose stored id was never erased; any other ending deletes
+        it in the same unit.
         """
         async with self._unit('settle') as access, access.write() as unit:
             row = await _first(
@@ -934,7 +937,9 @@ class TriageStore:
                 unit, 'SELECT 1 FROM trial_pairs WHERE write_key = ? AND lifetime = ?', key,
             ) is not None
             erased = has_pair and await _erased(unit, receipt.stored_ids)
-            keep_pair = has_pair and state is TrialState.SETTLED and not erased
+            keep_pair = (
+                has_pair and state is TrialState.SETTLED and trial.work is WorkState.PENDING and not erased
+            )
             work = trial.work
             if work is WorkState.PENDING and not keep_pair:
                 work = WorkState.DONE

@@ -1209,6 +1209,31 @@ class TestRetentionAndErasure:
         assert await _pending_keys(store) == fillers
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('settled_before_shed', [False, True], ids=['shed-then-settled', 'settled-then-shed'])
+    async def test_a_shed_trial_keeps_no_pair(self, store: TriageStore, settled_before_shed: bool):
+        """A shed trial is never evaluated, so its text goes at once rather than at the 35-day purge."""
+        epoch = await _shadow(store)
+        await _enrolled(store, _offer(epoch, 'wk-shed', _minutes(0),
+                                      pair=_secret_pair('mem-shed-parent', overflow=True)))
+        if settled_before_shed:
+            early = await store.settle(_receipt('op-wk-shed', _minutes(1), ids=('m-shed',)))
+            assert early.trial is not None
+            assert early.trial.work is WorkState.PENDING
+        fillers = [await _filler(store, epoch, n, _minutes(2 + n)) for n in range(3)]
+        assert _all_secrets_on_disk(store), 'positive control: the text is on disk'
+
+        await _enrolled(store, _offer(epoch, 'wk-live', _minutes(6), priority=WorkPriority.LIVE))
+        ended = await store.settle(_receipt('op-wk-shed', _minutes(7), ids=('m-shed',)))
+        checkpointed = await store.purge_expired(_minutes(8), limit=100)
+
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.SHED] == 1
+        assert ended.trial is not None
+        assert (ended.trial.state, ended.trial.work) == (TrialState.SETTLED, WorkState.SHED)
+        assert (checkpointed.pair_texts_deleted, checkpointed.wal_truncated) == (0, True)
+        assert _leaks(store) == []
+        assert await _pending_keys(store) == fillers
+
+    @pytest.mark.asyncio
     async def test_an_erased_parent_is_never_stored_by_a_later_offer(self, store: TriageStore):
         epoch = await _shadow(store)
         await store.erase_memory('mem-gone', at=_minutes(0))
