@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 
 import pytest
+from shared.task_metadata import RetryLedger
 
 from orchestrator.main_probe_record import (
     MAIN_PROBE_INFO_FORMAT,
@@ -43,7 +44,6 @@ from orchestrator.verify_evidence import (
     per_test_unit_id,
     plan_hash,
 )
-from shared.task_metadata import RetryLedger
 
 _SHA = '0123456789abcdef0123456789abcdef01234567'
 
