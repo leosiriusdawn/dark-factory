@@ -59,9 +59,13 @@ _PROJECT = 'dark_factory'
 _AGENT = 'claude-task-14596'
 _PARENT_ID = sequential_id(7)
 _PARENT_TEXT = 'Rotate the signing key only after the worker queue has drained.'
+#: A near-verbatim repeat of the parent: only that keeps a restate-band write `restated` (task 7155).
+_RESTATEMENT = _PARENT_TEXT
 _CHILD_TEXT = 'Drain the worker queue before rotating the signing key, or jobs fail mid-sign.'
 _OTHER_TEXT = 'Invoices are batched hourly by the billing worker.'
 _SETTLE_GRACE = timedelta(minutes=10)
+#: A topic no slug folding can rescue: an enforcing service refuses it before any journal row.
+_UNFOLDABLE_TOPIC = '!!!'
 _RESTATED_SCORE = 0.97
 _IN_BAND_SCORE = (T_HIGH + T_LOW) / 2
 _JUDGE_USAGE = types.SimpleNamespace(
@@ -104,7 +108,7 @@ class Rig:
     service: Any
     server: Any
 
-    async def add(self, content: str = _CHILD_TEXT, **arguments: Any) -> dict:
+    async def add(self, content: str = _RESTATEMENT, **arguments: Any) -> dict:
         ack = await self.server._tool_manager.call_tool('add_memory', {
             'content': content,
             'category': 'procedural_knowledge',
@@ -222,7 +226,7 @@ class TestTheShadowSeesEachFreshWriteOnce:
             mem0=_mem0_with_parent(_IN_BAND_SCORE), clock=_now_clock(),
         ) as rig:
             with patch('openai.AsyncOpenAI', return_value=client):
-                ack = await rig.add()
+                ack = await rig.add(_CHILD_TEXT)
             [trial] = await rig.unsettled()
             assert rig.observer is not None and rig.store is not None
             await rig.observer.settle_offered(100)
@@ -297,7 +301,7 @@ class TestATrialSettlesOnlyFromTheJournal:
         async with _rig(
             tmp_path, config, build_memory_service, mem0=ShadowMem0(), clock=clock,
         ) as rig:
-            ack = await rig.add(metadata={'topic': 'Not A Slug'})
+            ack = await rig.add(metadata={'topic': _UNFOLDABLE_TOPIC})
             [trial] = await rig.unsettled()
             assert rig.observer is not None and rig.store is not None
             clock.advance(_SETTLE_GRACE + timedelta(minutes=1))
@@ -324,15 +328,40 @@ class TestTheShadowChangesNoAck:
                 data_dir, config, build_memory_service,
                 mem0=_mem0_with_parent(), clock=SettableClock(start), shadow=shadow,
             ) as rig:
-                return [
+                written = [
                     await rig.add(),
                     await rig.add(),
                     await rig.add(_OTHER_TEXT),
                     await rig.add(_OTHER_TEXT, category='observations_and_summaries'),
                 ]
+                if shadow:
+                    # Three fresh writes reached the shadow; the replayed retry did not.
+                    assert rig.observer is not None
+                    assert rig.observer.status().attempts == 3
+                    assert len(await rig.unsettled()) == 3
+                return written
 
         disabled = await acks(tmp_path / 'disabled', shadow=False)
         shadowed = await acks(tmp_path / 'shadow', shadow=True)
 
         assert disabled[0].get('canonical_id') == _PARENT_ID, disabled[0]
         assert json.dumps(shadowed, sort_keys=True) == json.dumps(disabled, sort_keys=True)
+
+    @pytest.mark.asyncio
+    async def test_a_capture_that_cannot_be_built_never_fails_the_write(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with _rig(
+            tmp_path, _config(mock_config), build_memory_service,
+            mem0=_mem0_with_parent(), clock=_now_clock(),
+        ) as rig:
+            with patch(
+                'fused_memory.server.tools.settings_digest', side_effect=RuntimeError('bad config'),
+            ):
+                ack = await rig.add()
+
+            assert ack.get('canonical_id') == _PARENT_ID, ack
+            assert ack['memory_ids'] and ack['memory_ids'][0] in rig.mem0.points
+            assert rig.observer is not None
+            assert rig.observer.status().attempts == 0
+            assert await rig.unsettled() == ()

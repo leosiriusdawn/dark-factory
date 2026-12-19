@@ -279,10 +279,10 @@ class CandidateTransport:
     def __init__(
         self,
         scripts: Mapping[str, ResponsesReply | BaseException] | None = None,
-        latency: float = 0.02,
+        yields: int = 5,
     ) -> None:
         self.scripts = dict(scripts or {})
-        self.latency = latency
+        self.yields = yields
         self.sent: list[str] = []
         self._active: collections.Counter[str] = collections.Counter()
         self.peak_trials = 0
@@ -303,7 +303,10 @@ class CandidateTransport:
         self._active[user_content] += 1
         self.peak_trials = max(self.peak_trials, len(+self._active))
         try:
-            await asyncio.sleep(self.latency)
+            # Yields to the loop rather than sleeping, so concurrent trials
+            # overlap here without any wall-clock dependence.
+            for _ in range(self.yields):
+                await asyncio.sleep(0)
         finally:
             self._active[user_content] -= 1
         for marker, answer in self.scripts.items():

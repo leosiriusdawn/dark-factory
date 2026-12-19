@@ -6,7 +6,6 @@ reads the store's public methods or the observer's own status.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import logging
 from collections.abc import AsyncIterator
@@ -123,8 +122,7 @@ async def observer(
 
 async def _drain(observer: TriageObserver) -> None:
     observer.start()
-    async with asyncio.timeout(10):
-        await observer.drained()
+    await observer.drained()
 
 
 async def _only_trial(store: TriageStore) -> TrialRecord:
@@ -371,11 +369,9 @@ class TestClose:
         blocked = _observer(store, journal, reader, read_deadline_s=600.0)
         blocked.offer(capture(decision=attach_decision('mem-parent')))
         blocked.start()
-        async with asyncio.timeout(5):
-            await reader.entered.wait()
+        await reader.entered.wait()
 
-        async with asyncio.timeout(5):
-            await blocked.aclose()
+        await blocked.aclose()
 
         assert not blocked.status().running
         op = blocked.offer(capture('wk-after'))
@@ -679,7 +675,7 @@ class TestScorePending:
         assert transport.trials_sent([f'trial-{n}' for n in [*scored, *unscored]]) == {
             f'trial-{n}' for n in scored
         }
-        assert transport.peak_trials <= 2
+        assert transport.peak_trials == 2
         assert summary.stopped_by is None
         assert summary.counts[CandidateAction.KEEP] == 1
         assert sum(summary.counts.values()) == 4
