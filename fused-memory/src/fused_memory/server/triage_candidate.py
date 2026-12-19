@@ -1,0 +1,512 @@
+"""Write-triage candidate v1: may an ordinary amendment be filed standalone instead?
+
+plans/write-triage-shadow-prd.md §2. :func:`decide_candidate` checks one
+baseline amendment against its FINAL parent and answers keep, standalone, or
+standalone with a related-note preview. It never chooses another parent and
+writes nothing: the shadow observer records the answer and the live writer
+applies it. Every keep names a :class:`KeepReason`, and every model call
+carries its latency and spend. The frozen texts are
+:mod:`fused_memory.server.triage_prompts`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+from fused_memory.llm.list_prices import ListPrice, list_price
+from fused_memory.llm.openai_responses import ResponsesCall, ResponsesReply, TokenUsage
+from fused_memory.maintenance.link_heal_store import text_sha256
+from fused_memory.server import triage_prompts
+from fused_memory.server.write_triage import (
+    OUTCOME_AMENDED,
+    OUTCOME_CONTESTED,
+    OUTCOME_RESTATED,
+    BandDecision,
+)
+
+
+class Check(StrEnum):
+    """The three checks, by their Appendix A names."""
+
+    SHARED_CLAIM = 'A'
+    INDEPENDENT_SUMMARIES = 'B'
+    PROTECT_READER = 'P'
+
+
+class Relation(StrEnum):
+    """The relation vocabulary every check answers in."""
+
+    CORRECTION = 'correction'
+    SAME = 'same'
+    EXTENSION = 'extension'
+    DOUBTFUL = 'doubtful'
+    SEPARATE = 'separate'
+
+
+class CallerControl(StrEnum):
+    """A caller's own say over filing, which triage never overrides (``write_triage.triage_write``)."""
+
+    ALLOW_NEAR_DUPLICATE = 'allow_near_duplicate'
+    OWNS_ATTACH_KEYS = 'owns_attach_keys'
+    DECLARES_SUPERSESSION = 'declares_supersession'
+    COMPLETION_RECORD = 'completion_record'
+
+
+class CandidateAction(StrEnum):
+    #: File the baseline amendment unchanged.
+    KEEP = 'keep'
+    #: File the note as an ordinary standalone record.
+    STANDALONE = 'standalone'
+    #: Standalone, and the earlier record must show a related-note reference to it.
+    STANDALONE_WITH_PREVIEW = 'standalone_with_preview'
+
+
+class KeepReason(StrEnum):
+    """Why the baseline amendment stands."""
+
+    # Nothing to veto, or the caller has decided.
+    CALLER_CONTROL = 'caller_control'
+    NOT_ATTACHED = 'not_attached'
+    RESTATEMENT = 'restatement'
+    DISPUTE = 'dispute'
+    # The pair cannot be judged as the study judged it.
+    STALE_TARGET = 'stale_target'
+    AMBIGUOUS_TARGET = 'ambiguous_target'
+    ABSENT_TEXT = 'absent_text'
+    LONG_INPUT = 'long_input'
+    # A check answered, and its answer keeps the link.
+    CHECK_KEPT = 'check_kept'
+    # A check gave no usable answer, or no time was left to ask one.
+    MALFORMED = 'malformed'
+    INCOMPLETE = 'incomplete'
+    MODEL_DRIFT = 'model_drift'
+    MISSING_USAGE = 'missing_usage'
+    THROTTLED = 'throttled'
+    LATE = 'late'
+    TRANSPORT = 'transport'
+
+
+class CallFault(StrEnum):
+    """Why one call gave no usable answer."""
+
+    #: Not exactly the check's JSON reply.
+    MALFORMED = 'malformed'
+    #: The provider says the answer was cut off.
+    INCOMPLETE = 'incomplete'
+    #: Answered by a model other than the policy's, or by an unnamed one.
+    MODEL_DRIFT = 'model_drift'
+    MISSING_USAGE = 'missing_usage'
+    #: HTTP 429.
+    THROTTLED = 'throttled'
+    #: The call's timeout or the decision's budget expired.
+    LATE = 'late'
+    #: Any other SDK failure.
+    TRANSPORT = 'transport'
+    #: Stopped because the other check had already kept the link.
+    CANCELLED = 'cancelled'
+
+
+@dataclass(frozen=True)
+class TargetRecord:
+    """The final parent as the writer re-read it, just before the check."""
+
+    memory_id: str
+    text: str
+    #: The record's own parent pointer: set means it has since been filed under another record.
+    parent_id: str | None = None
+
+
+@dataclass(frozen=True)
+class CandidateRequest:
+    """One baseline filing, and the pair the candidate would judge."""
+
+    #: The final guarded decision ``write_triage.triage_write`` returned.
+    decision: BandDecision
+    child_text: str
+    #: ``None`` when the final parent could not be re-read.
+    target: TargetRecord | None
+    caller_controls: frozenset[CallerControl] = frozenset()
+
+
+@dataclass(frozen=True)
+class CheckAnswer:
+    """A validated reply. Its free-text fields are checked and dropped, never kept."""
+
+    relation: Relation
+    separation: int
+
+
+RELATION_KEY = 'relation'
+SEPARATION_KEY = 'separation'
+
+
+@dataclass(frozen=True)
+class CheckRule:
+    """One check: its prompt, the shape of its reply and the bar a reply must clear."""
+
+    check: Check
+    prompt: str
+    #: The reply's free-text keys.
+    text_keys: frozenset[str]
+    #: The text keys whose value may be null.
+    nullable_keys: frozenset[str]
+    #: Every separation score a reply may give.
+    scores: range
+    passing_relations: frozenset[Relation]
+    passing_scores: range
+
+    @property
+    def reply_keys(self) -> frozenset[str]:
+        return self.text_keys | {RELATION_KEY, SEPARATION_KEY}
+
+    def passes(self, answer: CheckAnswer) -> bool:
+        return answer.relation in self.passing_relations and answer.separation in self.passing_scores
+
+    def material(self) -> dict[str, Any]:
+        """Everything about this rule a digest must cover."""
+        return {
+            'check': self.check.value,
+            'prompt_sha256': text_sha256(self.prompt),
+            'text_keys': sorted(self.text_keys),
+            'nullable_keys': sorted(self.nullable_keys),
+            'scores': [self.scores.start, self.scores.stop],
+            'passing_relations': sorted(self.passing_relations),
+            'passing_scores': [self.passing_scores.start, self.passing_scores.stop],
+        }
+
+
+@dataclass(frozen=True)
+class CandidatePolicy:
+    """Candidate v1's frozen call settings and rules (PRD §2)."""
+
+    version: str
+    model: str
+    reasoning_effort: str
+    max_output_tokens: int
+    #: The ceiling on any one call.
+    call_timeout_seconds: float
+    #: The ceiling on one whole decision, every call included.
+    budget_seconds: float
+    #: The longest text, in code points, either side may have.
+    max_input_chars: int
+    price: ListPrice
+    shared_claim: CheckRule
+    independent_summaries: CheckRule
+    protect_reader: CheckRule
+
+    def __post_init__(self) -> None:
+        if list_price(self.model) != self.price:
+            raise ValueError(f'candidate price {self.price} is not the list price of {self.model!r}')
+        if not 0 < self.call_timeout_seconds <= self.budget_seconds:
+            raise ValueError(
+                f'call timeout {self.call_timeout_seconds} s must be positive and within '
+                f'the budget of {self.budget_seconds} s',
+            )
+
+    def digest(self) -> str:
+        """sha256 over everything that can change a decision, the prompts by their own digest."""
+        material = {
+            'version': self.version,
+            'prompts_digest': triage_prompts.prompts_digest(),
+            'model': self.model,
+            'reasoning_effort': self.reasoning_effort,
+            'max_output_tokens': self.max_output_tokens,
+            'call_timeout_seconds': self.call_timeout_seconds,
+            'budget_seconds': self.budget_seconds,
+            'max_input_chars': self.max_input_chars,
+            'price': [self.price.usd_per_mtok_input, self.price.usd_per_mtok_output],
+            'checks': [
+                rule.material()
+                for rule in (self.shared_claim, self.independent_summaries, self.protect_reader)
+            ],
+        }
+        encoded = json.dumps(material, sort_keys=True, ensure_ascii=False).encode('utf-8')
+        return hashlib.sha256(encoded).hexdigest()
+
+
+def _list_price_of(model: str) -> ListPrice:
+    price = list_price(model)
+    if price is None:
+        raise ValueError(f'candidate model {model!r} has no list price')
+    return price
+
+
+_MODEL = 'gpt-6.1-sol'
+
+CANDIDATE_POLICY = CandidatePolicy(
+    version='write_triage_candidate_v1',
+    model=_MODEL,
+    reasoning_effort='low',
+    max_output_tokens=1024,
+    call_timeout_seconds=12.0,
+    budget_seconds=15.0,
+    max_input_chars=4000,
+    price=_list_price_of(_MODEL),
+    shared_claim=CheckRule(
+        check=Check.SHARED_CLAIM,
+        prompt=triage_prompts.SHARED_CLAIM_PROMPT,
+        text_keys=frozenset({'shared'}),
+        nullable_keys=frozenset({'shared'}),
+        scores=range(0, 101),
+        passing_relations=frozenset({Relation.EXTENSION, Relation.SEPARATE}),
+        passing_scores=range(20, 101),
+    ),
+    independent_summaries=CheckRule(
+        check=Check.INDEPENDENT_SUMMARIES,
+        prompt=triage_prompts.INDEPENDENT_SUMMARIES_PROMPT,
+        text_keys=frozenset({'earlier', 'incoming'}),
+        nullable_keys=frozenset(),
+        scores=range(0, 101),
+        passing_relations=frozenset({Relation.SEPARATE}),
+        passing_scores=range(70, 101),
+    ),
+    # P's score is categorical: any valid one passes, zero included.
+    protect_reader=CheckRule(
+        check=Check.PROTECT_READER,
+        prompt=triage_prompts.PROTECT_READER_PROMPT,
+        text_keys=frozenset({'risk'}),
+        nullable_keys=frozenset({'risk'}),
+        scores=range(0, 3),
+        passing_relations=frozenset({Relation.EXTENSION, Relation.SEPARATE}),
+        passing_scores=range(0, 3),
+    ),
+)
+
+CANDIDATE_POLICY_DIGEST = CANDIDATE_POLICY.digest()
+
+
+@dataclass(frozen=True)
+class CallRecord:
+    """One model call: what it answered or why not, how long it took and what it cost."""
+
+    check: Check
+    #: The validated reply; ``None`` exactly when :attr:`fault` is set.
+    answer: CheckAnswer | None
+    fault: CallFault | None
+    #: Whether :attr:`answer` clears the check's bar.
+    passed: bool
+    latency_seconds: float
+    resolved_model: str | None
+    usage: TokenUsage | None
+    #: :attr:`usage` at list price, or the conservative bound when usage is missing.
+    spend_usd: float
+    spend_is_bound: bool
+    #: A throttled call's Retry-After, when the upstream named one.
+    retry_after_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        if (self.answer is None) == (self.fault is None):
+            raise ValueError(f'a call record has an answer or a fault, never both or neither: {self}')
+        if self.passed and self.answer is None:
+            raise ValueError(f'a call that passed must carry its answer: {self}')
+
+
+@dataclass(frozen=True)
+class CandidateDecision:
+    """The candidate's answer for one request, and what reaching it cost."""
+
+    action: CandidateAction
+    #: Why the baseline stands; ``None`` exactly when :attr:`action` is not KEEP.
+    keep_reason: KeepReason | None
+    #: The check whose call kept the link; ``None`` when no call decided the keep.
+    keep_check: Check | None
+    calls: tuple[CallRecord, ...]
+    #: Loop-clock seconds from entry to answer: what the check adds to a write's critical path.
+    critical_path_seconds: float
+    policy_digest: str
+    #: ``text_sha256`` of the re-read parent text; ``None`` when there was no target.
+    parent_sha256: str | None
+    child_sha256: str
+
+    def __post_init__(self) -> None:
+        problem = _decision_problem(self)
+        if problem is not None:
+            raise ValueError(f'invalid candidate decision ({problem}): {self}')
+
+    @property
+    def spend_usd(self) -> float:
+        return sum(call.spend_usd for call in self.calls)
+
+    @property
+    def spend_is_bound(self) -> bool:
+        return any(call.spend_is_bound for call in self.calls)
+
+
+def _decision_problem(decision: CandidateDecision) -> str | None:
+    keeps = decision.action is CandidateAction.KEEP
+    if keeps != (decision.keep_reason is not None):
+        return 'a keep, and only a keep, names its reason'
+    if not keeps and not (len(decision.calls) == 3 and all(c.passed for c in decision.calls)):
+        return 'a veto needs all three checks passed'
+    if decision.keep_check is not None and not any(
+        c.check is decision.keep_check and not c.passed for c in decision.calls
+    ):
+        return 'the deciding check has no call that kept the link'
+    return None
+
+
+def _baseline_reason(request: CandidateRequest) -> KeepReason | None:
+    """Why the baseline filing is not an ordinary amendment the candidate may veto."""
+    decision = request.decision
+    if request.caller_controls:
+        return KeepReason.CALLER_CONTROL
+    if decision.outcome == OUTCOME_RESTATED:
+        return KeepReason.RESTATEMENT
+    if decision.outcome == OUTCOME_CONTESTED:
+        return KeepReason.DISPUTE
+    if (
+        decision.outcome != OUTCOME_AMENDED or decision.canonical_id is None
+        or decision.fail_open_stage is not None or decision.attach_refusals
+    ):
+        return KeepReason.NOT_ATTACHED
+    return None
+
+
+def _judgeable_target(request: CandidateRequest, max_chars: int) -> TargetRecord | KeepReason:
+    """The re-read final parent, or why the pair cannot be judged as the study judged one."""
+    target = request.target
+    if target is None:
+        return KeepReason.STALE_TARGET
+    if target.memory_id != request.decision.canonical_id:
+        return KeepReason.AMBIGUOUS_TARGET
+    if target.parent_id is not None:
+        return KeepReason.STALE_TARGET
+    if not target.text.strip() or not request.child_text.strip():
+        return KeepReason.ABSENT_TEXT
+    if max(len(target.text), len(request.child_text)) > max_chars:
+        return KeepReason.LONG_INPUT
+    return target
+
+
+def _parse_answer(rule: CheckRule, text: str | None) -> CheckAnswer | None:
+    """*text* as the check's answer, or ``None`` when it is not exactly the check's JSON reply."""
+    try:
+        body = json.loads(text or '')
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.keys() != rule.reply_keys:
+        return None
+    relation, separation = body[RELATION_KEY], body[SEPARATION_KEY]
+    if relation not in frozenset(Relation) or not isinstance(separation, int):
+        return None
+    if separation not in rule.scores:
+        return None
+    return CheckAnswer(Relation(relation), separation)
+
+
+def _spend(rule: CheckRule, usage: TokenUsage | None, user_message: str) -> tuple[float, bool]:
+    """*usage* at list price, else an upper bound: request UTF-8 bytes in, the output cap out.
+
+    A token covers at least one byte of text, and the request's fixed framing
+    is a few tokens against a slack of hundreds, so the bound is never low.
+    """
+    price = CANDIDATE_POLICY.price
+    if usage is not None:
+        return price.usd(usage.input_tokens, usage.output_tokens), False
+    request_bytes = len((rule.prompt + user_message).encode('utf-8'))
+    return price.usd(request_bytes, CANDIDATE_POLICY.max_output_tokens), True
+
+
+def _answered(
+    rule: CheckRule, reply: ResponsesReply, *, latency_seconds: float, user_message: str,
+) -> CallRecord:
+    answer = _parse_answer(rule, reply.text)
+    spend, bound = _spend(rule, reply.usage, user_message)
+    return CallRecord(
+        check=rule.check,
+        answer=answer,
+        fault=None if answer is not None else CallFault.MALFORMED,
+        passed=answer is not None and rule.passes(answer),
+        latency_seconds=latency_seconds,
+        resolved_model=reply.resolved_model,
+        usage=reply.usage,
+        spend_usd=spend,
+        spend_is_bound=bound,
+    )
+
+
+@dataclass(frozen=True)
+class _Session:
+    """What every call of one decision shares."""
+
+    model_call: ResponsesCall
+    loop: asyncio.AbstractEventLoop
+    user_message: str
+
+    async def call(self, rule: CheckRule) -> CallRecord:
+        policy = CANDIDATE_POLICY
+        started = self.loop.time()
+        reply = await self.model_call(
+            model=policy.model,
+            instructions=rule.prompt,
+            user_content=self.user_message,
+            text_format={'type': 'json_object'},
+            max_output_tokens=policy.max_output_tokens,
+            timeout=policy.call_timeout_seconds,
+            reasoning_effort=policy.reasoning_effort,
+        )
+        return _answered(
+            rule, reply,
+            latency_seconds=self.loop.time() - started, user_message=self.user_message,
+        )
+
+
+def _keep_reason(call: CallRecord) -> KeepReason:
+    return KeepReason.CHECK_KEPT if call.fault is None else KeepReason(call.fault.value)
+
+
+async def decide_candidate(
+    request: CandidateRequest, *, model_call: ResponsesCall,
+) -> CandidateDecision:
+    """Check *request*'s baseline amendment against its final parent (PRD §2).
+
+    A request that is not an ordinary amendment of a re-read, unchanged parent
+    keeps the baseline without a call. Otherwise check A runs alone, and only
+    when it passes do B and P run together. A veto needs all three to pass.
+    """
+    policy = CANDIDATE_POLICY
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    target = request.target
+
+    def decided(
+        action: CandidateAction,
+        reason: KeepReason | None,
+        calls: tuple[CallRecord, ...] = (),
+        keep_check: Check | None = None,
+    ) -> CandidateDecision:
+        return CandidateDecision(
+            action=action,
+            keep_reason=reason,
+            keep_check=keep_check,
+            calls=calls,
+            critical_path_seconds=loop.time() - started,
+            policy_digest=CANDIDATE_POLICY_DIGEST,
+            parent_sha256=text_sha256(target.text) if target is not None else None,
+            child_sha256=text_sha256(request.child_text),
+        )
+
+    screened = _baseline_reason(request) or _judgeable_target(request, policy.max_input_chars)
+    if isinstance(screened, KeepReason):
+        return decided(CandidateAction.KEEP, screened)
+    session = _Session(
+        model_call, loop, triage_prompts.render_user_message(screened.text, request.child_text),
+    )
+    shared_claim = await session.call(policy.shared_claim)
+    if not shared_claim.passed:
+        return decided(
+            CandidateAction.KEEP, _keep_reason(shared_claim), (shared_claim,), shared_claim.check,
+        )
+    pair = await asyncio.gather(
+        session.call(policy.independent_summaries), session.call(policy.protect_reader),
+    )
+    calls = (shared_claim, *pair)
+    deciding = next((call for call in pair if not call.passed), None)
+    if deciding is not None:
+        return decided(CandidateAction.KEEP, _keep_reason(deciding), calls, deciding.check)
+    return decided(CandidateAction.STANDALONE, None, calls)

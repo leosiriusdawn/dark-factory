@@ -44,6 +44,7 @@ SOURCE_ID = 'child-0002'
 WINNER_ID = 'winner-0003'
 PARENT_TEXT = 'Restart the ingest worker with --drain before rotating its key.'
 CHILD_TEXT = 'The billing exporter now batches invoices hourly.'
+FINAL_PARENT = TargetRecord(PARENT_ID, PARENT_TEXT)
 
 RESOLVED_MODEL = 'gpt-6.1-sol-2026-10-01'
 USAGE = TokenUsage(input_tokens=1_000, output_tokens=100, reasoning_tokens=40)
@@ -187,7 +188,7 @@ def candidate(
     decision: BandDecision | None = None,
     *,
     child_text: str = CHILD_TEXT,
-    target: TargetRecord | None = TargetRecord(PARENT_ID, PARENT_TEXT),
+    target: TargetRecord | None = FINAL_PARENT,
     caller_controls: frozenset[CallerControl] = frozenset(),
 ) -> CandidateRequest:
     return CandidateRequest(
