@@ -33,7 +33,11 @@ from shared.usage_gate import UsageGate
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.evals import runner
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import (
+    EvalConfig,
+    IncumbentImplementerUnresolved,
+    get_config_by_name,
+)
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.outcome import EXCLUDED_OUTCOMES, EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
@@ -47,7 +51,6 @@ from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     EndToEndShadowRunner,
     ImplementerShadowRunner,
-    IncumbentImplementerUnresolved,
     ProductionPlanMissing,
     fresh_plan,
 )

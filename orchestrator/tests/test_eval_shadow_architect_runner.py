@@ -29,7 +29,11 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.evals import runner
 from orchestrator.evals.architect_eval import open_eval_artifacts
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import (
+    EvalConfig,
+    IncumbentImplementerUnresolved,
+    get_config_by_name,
+)
 from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import Scored
@@ -40,7 +44,6 @@ from orchestrator.evals.shadow_architect_runner import (
     ArchitectShadowRunner,
 )
 from orchestrator.evals.shadow_cell import ShapeNotWired
-from orchestrator.evals.shadow_runner import IncumbentImplementerUnresolved
 from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_run_contract import CellRequest, RunEnd

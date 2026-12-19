@@ -13,7 +13,7 @@ always loses to an existing ``config.prices`` entry).
 
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 
 from shared.vllm_bridge_route import bridge_off_env
@@ -594,6 +594,28 @@ def registered_configs() -> Iterator[EvalConfig]:
 
 def _find_registered(name: str) -> EvalConfig | None:
     return next((cfg for cfg in registered_configs() if cfg.name == name), None)
+
+
+class IncumbentImplementerUnresolved(ValueError):
+    """``shadow_eval.consequence_implementer`` names no implementer-role ``EvalConfig``."""
+
+    def __init__(self, name: str, found: EvalConfig | None) -> None:
+        what = 'no EvalConfig' if found is None else f'a {found.role.value}-role EvalConfig'
+        super().__init__(
+            f'shadow_eval.consequence_implementer={name!r} names {what} '
+            f'(evals/configs.py::get_config_by_name); consequence leg 2 needs an implementer-role incumbent'
+        )
+        self.name = name
+
+
+def resolve_incumbent_implementer(
+    name: str, resolve: Callable[[str], EvalConfig | None] = get_config_by_name,
+) -> EvalConfig:
+    """The implementer-role ``EvalConfig`` that *resolve* finds for *name*; raises otherwise."""
+    found = resolve(name)
+    if found is None or found.role is not RoleUnderTest.IMPLEMENTER:
+        raise IncumbentImplementerUnresolved(name, found)
+    return found
 
 
 # ===== μ OFAT→matrix→confirm driver substrate (eval-revival μ / C4) =====

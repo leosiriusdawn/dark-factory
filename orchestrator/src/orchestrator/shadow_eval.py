@@ -33,7 +33,12 @@ from shared.psi import PsiSample
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import (
+    EvalConfig,
+    IncumbentImplementerUnresolved,
+    get_config_by_name,
+    resolve_incumbent_implementer,
+)
 from orchestrator.evals.live_fixture import live_stratum
 from orchestrator.evals.task_sampler import repo_of_project
 from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
@@ -271,6 +276,8 @@ class _BlockSpec:
     parent_cell_id: str | None = None
     plan: dict | None = None
     steward: StewardL0 | None = None
+    # The config its cells run when it is not the arm's own: consequence leg 2's incumbent implementer.
+    runs: EvalConfig | None = None
 
 
 @dataclass
@@ -684,6 +691,7 @@ class ShadowCoordinator:
         *,
         parent_cell_id: str | None = None,
         plan: dict | None = None,
+        runs: EvalConfig | None = None,
     ) -> _BlockSpec:
         """A phase block: based where production's branch was, against the shape's static incumbent."""
         if shape.subject is not ShadowSubject.PHASE:
@@ -696,6 +704,7 @@ class ShadowCoordinator:
             incumbent=self._incumbents[shape],
             parent_cell_id=parent_cell_id,
             plan=plan,
+            runs=runs,
         )
 
     async def on_phase(
@@ -1000,7 +1009,7 @@ class ShadowCoordinator:
             base_sha=block.base_sha,
             plan_source=_PLAN_SOURCE_BY_SHAPE.get(block.shape),
             state=ShadowCellState.SAMPLED,
-            cost_basis=cost_basis_of(candidate),
+            cost_basis=cost_basis_of(spec.runs or candidate),
             configured_model=candidate.model,
             run_id=self.run_id,
             opened_at=now,
@@ -1084,24 +1093,35 @@ class ShadowCoordinator:
             await self._maybe_open_leg_two(request, outcome)
 
     async def _maybe_open_leg_two(self, leg_one: CellRequest, outcome: CellRunOutcome) -> None:
-        """Open consequence leg 2 on the candidate's plan when leg 1 produced one to run."""
+        """Open consequence leg 2 on the candidate's plan when leg 1 produced one to run.
+
+        Leg 2 is opened for every architect whatever its cost basis: its row
+        carries the basis of the incumbent implementer it runs
+        (``shadow_eval.consequence_implementer``). An incumbent that does not
+        resolve to an implementer-role config opens no leg 2 and is an
+        ``unknown_candidate`` skip naming the architect, with detail ``incumbent``.
+        """
         if ShadowShape.ARCHITECT_CONSEQUENCE not in self._config.shapes:
             return
         if outcome.metrics is None or not consequence_leg_warranted(outcome.metrics):
             return
-        if leg_one.cell.cost_basis.imputes_dollars:
-            logger.warning(
-                'shadow cell %s: no consequence leg 2 for a %s-basis architect (%s): leg 2 spends '
-                "the incumbent's metered dollars, which that line's cost basis would tag imputed",
-                leg_one.cell.cell_id, leg_one.cell.cost_basis.value, leg_one.candidate.name,
-            )
-            return
         try:
+            try:
+                incumbent = resolve_incumbent_implementer(
+                    self._config.consequence_implementer, self._deps.resolve_candidate,
+                )
+            except IncumbentImplementerUnresolved as exc:
+                await self._emit_skip(
+                    leg_one.cell.task_id, ShadowShape.ARCHITECT_CONSEQUENCE, leg_one.candidate.name,
+                    ShadowSkipReason.UNKNOWN_CANDIDATE, incumbent=exc.name,
+                )
+                return
             await self._open_block(self._phase_spec(
                 leg_one.task,
                 ShadowShape.ARCHITECT_CONSEQUENCE,
                 parent_cell_id=leg_one.cell.cell_id,
                 plan=outcome.plan,
+                runs=incumbent,
             ), (leg_one.candidate,))
         except Exception:
             logger.exception('shadow cell %s: opening consequence leg 2 failed', leg_one.cell.cell_id)
