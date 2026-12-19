@@ -23,8 +23,12 @@ from shared.task_metadata import RetryLedger
 
 from orchestrator import verify
 from orchestrator.config import ModuleConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.git_ops import EphemeralWorktreeError, GitOps, WorktreeKind
 from orchestrator.verify import _PROBE_CACHE, VerifyResult
+
+#: ``EphemeralWorktreeError`` is re-exported so a test can set ``worktree_error``
+#: without importing ``orchestrator.git_ops`` itself.
+__all__ = ['PROBE_MODULES', 'EphemeralWorktreeError', 'MainProbeHarness', 'script_bare_main']
 
 PROBE_MODULES = {
     prefix: ModuleConfig(
@@ -50,6 +54,10 @@ class MainProbeHarness:
     :meth:`patched`.
 
     ``leg_categories[prefix]`` is that module's recorded failing-leg categories on main.
+
+    ``scoped_result``, when set, is what every main-side ``run_scoped_verification``
+    answers (an exception is raised instead), for the signature probe. A
+    ``worktree_error`` set is raised by ``ephemeral_worktree`` before it yields.
     """
 
     def __init__(self, config: OrchestratorConfig, main_sha: str, probe_dir: Path) -> None:
@@ -58,6 +66,8 @@ class MainProbeHarness:
         self.main_ids: dict[str, list[str] | None | Exception] = {}
         self.whole_tree_ids: list[str] | None = None
         self.leg_categories: dict[str, list[str]] = {}
+        self.scoped_result: VerifyResult | Exception | None = None
+        self.worktree_error: Exception | None = None
         self.worktrees: list[tuple[WorktreeKind, str, bool]] = []
         self.module_runs: list[tuple[ModuleConfig, dict]] = []
         self.whole_tree_runs: list[dict] = []
@@ -89,6 +99,8 @@ class MainProbeHarness:
 
     @contextlib.asynccontextmanager
     async def _ephemeral_worktree(self, kind, sha, *, warm_seed=False):
+        if self.worktree_error is not None:
+            raise self.worktree_error
         self.worktrees.append((kind, sha, warm_seed))
         yield self._probe_dir
 
@@ -113,6 +125,10 @@ class MainProbeHarness:
 
     async def run_scoped_verification(self, worktree, config, module_configs, task_files=None, **kwargs):
         self.whole_tree_runs.append({'task_files': task_files, **kwargs})
+        if isinstance(self.scoped_result, Exception):
+            raise self.scoped_result
+        if self.scoped_result is not None:
+            return self.scoped_result
         if self.whole_tree_ids is None:
             raise AssertionError('the whole-tree probe must not run on this path')
         return VerifyResult(
