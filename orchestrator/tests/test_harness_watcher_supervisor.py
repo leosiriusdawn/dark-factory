@@ -2947,64 +2947,21 @@ class TestStartWatcherSupervisorDisabledFilesL2:
 
 
 # ---------------------------------------------------------------------------
-# task 1501: _enforce_cost_ceilings watcher ceiling trip must file outage L2
+# task 14413: the dispatch-tick cost check never acts on watcher spend
 # ---------------------------------------------------------------------------
 
-class TestEnforceCostCeilingsFilesL2:
-    """_enforce_cost_ceilings watcher ceiling trip must file an L2 outage escalation."""
+class TestDispatchTickIgnoresWatcherSpend:
+    """Watcher spend over its ceiling never pauses dispatch from the dispatch tick.
+
+    Leo ruled at gate 14412 (2026-12-17) that the watcher cost ceiling stops
+    only the watcher; the supervisor loop enforces it, so the dispatch-tick
+    check sees only the orch-wide ceiling.
+    """
 
     @pytest.mark.asyncio
-    async def test_watcher_ceiling_trip_files_outage_l2(self, tmp_path: Path) -> None:
-        """When the watcher 24h cost ceiling trips, an L2 outage escalation is filed.
-
-        Build a Harness with a real EscalationQueue, stub cost_store whose
-        cost_totals_in_window returns (0.0, watcher_ceiling + 1.0) so the
-        watcher branch trips.  Stub pause_scheduler as AsyncMock and scheduler
-        with is_paused=False.  Assert:
-        - pause_scheduler was awaited once with 'cost_ceiling_watcher_exceeded'
-        - queue.get_pending() contains an L2 with root_cause='watcher_supervisor_down'
-          and summary containing 'cost_ceiling_watcher_exceeded'
-        """
-        h, queue = _make_harness_with_queue(tmp_path)
-
-        watcher_ceiling = h.config.watcher_daily_cost_ceiling_usd
-        # Stub scheduler with is_paused=False so the early return is not triggered
-        h.scheduler = MagicMock()
-        h.scheduler.is_paused = False
-        # Stub cost_store so the watcher branch trips
-        h.cost_store = MagicMock()
-        h.cost_store.cost_totals_in_window = AsyncMock(
-            return_value=(0.0, watcher_ceiling + 1.0)
-        )
-        h.pause_scheduler = AsyncMock()
-
-        await h._enforce_cost_ceilings()
-
-        h.pause_scheduler.assert_awaited_once_with(
-            'cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING,
-        )
-
-        l2s = [e for e in queue.get_pending() if e.level == 2]
-        assert len(l2s) == 1, (
-            f'Expected 1 L2 outage escalation after watcher ceiling trip; got {len(l2s)}'
-        )
-        assert l2s[0].root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE, (
-            f'Expected root_cause={h._WATCHER_OUTAGE_ROOT_CAUSE!r}; got {l2s[0].root_cause!r}'
-        )
-        assert 'cost_ceiling_watcher_exceeded' in l2s[0].summary, (
-            f'L2 summary must contain "cost_ceiling_watcher_exceeded"; got {l2s[0].summary!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_outage_l2_says_dispatch_is_paused_when_the_ceiling_paused_it(
+    async def test_watcher_spend_over_ceiling_neither_pauses_nor_files_l2(
         self, tmp_path: Path,
     ) -> None:
-        """The shared alarm reads the live dispatch state, so it never lies.
-
-        The watcher cost-ceiling trip pauses dispatch (cost_ceiling) before it
-        files the outage L2 that a watcher-guard trip also files; that L2 must
-        say the scheduler is paused, not that it is still dispatching.
-        """
         h, queue = _make_loop_harness_with_queue(tmp_path)
         h._run_store = None
         h.event_store = None
@@ -3014,11 +2971,11 @@ class TestEnforceCostCeilingsFilesL2:
         )
         h.cost_store = cost_store
 
-        await h._enforce_cost_ceilings()
+        await h._enforce_orch_cost_ceiling()
 
-        [l2] = [e for e in queue.get_pending() if e.level == 2]
-        assert 'scheduler paused (cost_ceiling)' in l2.summary, l2.summary
-        assert 'still dispatching' not in l2.summary
+        assert h.scheduler.is_paused is False
+        assert not h.scheduler.active_holds.classes()
+        assert [e for e in queue.get_pending() if e.level == 2] == []
 
 
 # ---------------------------------------------------------------------------
@@ -4337,24 +4294,26 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
     async def test_cost_ceiling_pause_with_drained_queue_keeps_outage_l2_open(
         self, tmp_path: Path,
     ) -> None:
-        """The real watcher cost trip, then a drained precheck, leaves the L2 open.
+        """A real orch cost trip, then a drained precheck, leaves a guard-trip L2 open.
 
-        _enforce_cost_ceilings pauses with COST_CEILING and files both the
-        scheduler-pause L1 and the outage L2. Promoting that L1 into a cluster
-        drains the actionable queue, which is the state in which the precheck
-        used to mark the L2 'watcher recovered' while the hold still stood,
-        and _enforce_cost_ceilings' paused early return never re-files it.
+        A watcher-guard trip files the outage L2; _enforce_orch_cost_ceiling
+        then pauses with COST_CEILING and files the scheduler-pause L1.
+        Promoting that L1 into a cluster drains the actionable queue, which is
+        the state in which the precheck used to mark the L2 'watcher recovered'
+        while the hold still stood, and _enforce_orch_cost_ceiling's paused
+        early return never re-files it.
         """
         h, queue = _make_loop_harness_with_queue(tmp_path)
         h._run_store = None
         h.event_store = None
         cost_store = MagicMock()
         cost_store.cost_totals_in_window = AsyncMock(
-            return_value=(0.0, h.config.watcher_daily_cost_ceiling_usd + 1.0),
+            return_value=(h.config.orch_daily_cost_ceiling_usd + 1.0, 0.0),
         )
         h.cost_store = cost_store
+        h._file_watcher_outage_l2('watcher_crashloop')
 
-        await h._enforce_cost_ceilings()
+        await h._enforce_orch_cost_ceiling()
 
         pause_l1_ids = [e.id for e in queue.get_pending() if e.level == 1]
         assert len(pause_l1_ids) == 1, f'Expected the one scheduler-pause L1; got {pause_l1_ids}'
@@ -4385,7 +4344,7 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
         h, queue = _make_loop_harness_with_queue(tmp_path)
         min_secs = 30.0
         h.config = h.config.model_copy(update={'watcher_misconfigured_min_rotation_secs': min_secs})
-        h.scheduler.pause('cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING)
+        h.scheduler.pause('cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
         h._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
         _submit_sample_l1(queue)
         l2_id = _pending_outage_l2_id(h, queue)
@@ -4430,7 +4389,7 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
     ) -> None:
         """Once a human resumes, the next drained poll clears the held L2."""
         h, queue = _make_loop_harness_with_queue(tmp_path)
-        h.scheduler.pause('cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING)
+        h.scheduler.pause('cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
         h._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
         l2_id = _pending_outage_l2_id(h, queue)
         h.scheduler.resume(PauseClass.COST_CEILING)
