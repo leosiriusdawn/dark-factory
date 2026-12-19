@@ -123,6 +123,7 @@ from orchestrator.isolated_rerun_reach import (
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_probe_record import (
+    BaselineShadow,
     ColdFill,
     MainProbeRecord,
     MainProbeSink,
@@ -134,6 +135,7 @@ from orchestrator.main_probe_record import (
     ProbeScope,
     ProbeVerdict,
     StageTimes,
+    TipSeeded,
     probe_cpu_secs,
 )
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
@@ -12308,16 +12310,14 @@ async def verify_failure_is_preexisting_on_main(
     changes the verdict. The caller owns the store (this module imports none).
     """
     started = time.monotonic()
-    main_sha, decision = await _main_probe_decision(
+    outcome = await _main_probe_decision(
         failing_result, config, module_configs, task_files, git_ops,
         role=role, flake_sink=flake_sink,
     )
     if record_sink is not None:
-        await _hand_main_probe_record(
-            record_sink, failing_result, decision, main_sha, time.monotonic() - started,
-        )
-    if decision.inherited and main_sha:
-        return True, main_sha
+        await _hand_main_probe_record(record_sink, failing_result, outcome, time.monotonic() - started)
+    if outcome.decision.inherited and outcome.main_sha:
+        return True, outcome.main_sha
     return False, ''
 
 
@@ -12333,24 +12333,77 @@ def _failsafe(path: ProbePath) -> ProbeDecision:
     return ProbeDecision(path, ProbeVerdict.FAILSAFE)
 
 
+@dataclass(frozen=True)
+class _GuardOutcome:
+    """One guard call's decision, main's SHA once it resolved, and the shadow facts measured right after."""
+
+    main_sha: str | None
+    decision: ProbeDecision
+    tip_seeded: TipSeeded | None = None
+    ids_wholly_in_baseline: BaselineShadow | None = None
+
+
 async def _hand_main_probe_record(
     record_sink: MainProbeSink,
     failing_result: VerifyResult,
-    decision: ProbeDecision,
-    main_sha: str | None,
+    outcome: _GuardOutcome,
     duration_secs: float,
 ) -> None:
     """Build this call's record and await *record_sink* with it; any failure is logged, never raised."""
     try:
         record = MainProbeRecord(
-            probed_failure(failing_result), decision, main_sha=main_sha or None, duration_secs=duration_secs,
+            probed_failure(failing_result), outcome.decision,
+            main_sha=outcome.main_sha or None, duration_secs=duration_secs,
+            tip_seeded=outcome.tip_seeded, ids_wholly_in_baseline=outcome.ids_wholly_in_baseline,
         )
         await record_sink(record)
     except Exception:
         logger.warning(
             'verify_failure_is_preexisting_on_main: handing the main_probe record to record_sink '
-            'failed (path=%s); the verdict is unaffected', decision.path.value, exc_info=True,
+            'failed (path=%s); the verdict is unaffected', outcome.decision.path.value, exc_info=True,
         )
+
+
+def _entry_shadows(
+    failing_result: VerifyResult, config: 'OrchestratorConfig', module_configs: 'list[ModuleConfig]', main_sha: str,
+) -> tuple[TipSeeded | None, BaselineShadow | None]:
+    """What the baseline cache could have said about *failing_result* when the guard was entered. Cache-only, never raised."""
+    try:
+        seeded = _recall_main_baseline(main_sha, touch=False) is not None
+        tip_seeded = TipSeeded(seeded, _baseline_entry_age(main_sha) if seeded else None)
+        if not seeded:
+            return tip_seeded, None
+        prefixes = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
+        return tip_seeded, _ids_wholly_in_baseline(
+            _extract_failing_test_ids(failing_result.test_output), known_failing_ids_on_main(main_sha), prefixes,
+        )
+    except Exception:
+        logger.debug('verify_failure_is_preexisting_on_main: entry shadow facts unreadable', exc_info=True)
+        return None, None
+
+
+def _ids_wholly_in_baseline(
+    node_ids: Sequence[str], baseline: frozenset[str], module_prefixes: Iterable[str],
+) -> BaselineShadow | None:
+    """Would an id diff of *node_ids* against *baseline* call them all preexisting; None when there is no id.
+
+    Each id is compared in junit spelling as it stands, and failing that with a
+    leading registered module prefix stripped: a repo-root-relative stdout id
+    is spelled module-relative in the baseline.
+    """
+    if not node_ids:
+        return None
+    prefixes = sorted((p for p in module_prefixes if p), key=len, reverse=True)
+    wholly, mapped = True, False
+    for node_id in node_ids:
+        if _junit_spelling(node_id) in baseline:
+            continue
+        rest = next((node_id[len(p) + 1:] for p in prefixes if node_id.startswith(f'{p}/')), None)
+        if rest is not None and _junit_spelling(rest) in baseline:
+            mapped = True
+            continue
+        wholly = False
+    return BaselineShadow(wholly, mapped)
 
 
 async def _main_probe_decision(
@@ -12362,34 +12415,39 @@ async def _main_probe_decision(
     *,
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None,
-) -> tuple[str | None, ProbeDecision]:
-    """The guard's decision, and main's SHA once it resolved (None before)."""
+) -> _GuardOutcome:
+    """The guard's decision, with main's SHA once it resolved and the shadow facts measured right then."""
     from orchestrator.git_ops import EphemeralWorktreeError
 
     main_sha: str | None = None
+    tip_seeded: TipSeeded | None = None
+    ids_wholly: BaselineShadow | None = None
     try:
         if failing_result.category == verify_fallback_floor.NO_TESTS_RAN_CATEGORY:
-            return None, _failsafe(ProbePath.SKIPPED_NO_TESTS_RAN)
+            return _GuardOutcome(None, _failsafe(ProbePath.SKIPPED_NO_TESTS_RAN))
         # Resolve the current main SHA.
         try:
             main_sha = await git_ops.get_main_sha()
         except Exception:
             logger.debug('verify_failure_is_preexisting_on_main: get_main_sha failed', exc_info=True)
-            return None, _failsafe(ProbePath.NO_MAIN_SHA)
+            return _GuardOutcome(None, _failsafe(ProbePath.NO_MAIN_SHA))
         if not main_sha:
-            return None, _failsafe(ProbePath.NO_MAIN_SHA)
-        return main_sha, await _routed_main_probe_decision(
+            return _GuardOutcome(None, _failsafe(ProbePath.NO_MAIN_SHA))
+        # Measured before any route can probe or seed the baseline cache.
+        tip_seeded, ids_wholly = _entry_shadows(failing_result, config, module_configs, main_sha)
+        decision = await _routed_main_probe_decision(
             failing_result, config, module_configs, task_files, git_ops, main_sha, flake_sink, role=role,
         )
+        return _GuardOutcome(main_sha, decision, tip_seeded, ids_wholly)
     except EphemeralWorktreeError as e:
         logger.warning(
             'verify_failure_is_preexisting_on_main: %s — contagion guard '
             'disabled for this attempt', e,
         )
-        return main_sha, _failsafe(ProbePath.WORKTREE_ERROR)
+        return _GuardOutcome(main_sha, _failsafe(ProbePath.WORKTREE_ERROR), tip_seeded, ids_wholly)
     except Exception:
         logger.debug('verify_failure_is_preexisting_on_main: unexpected error', exc_info=True)
-        return main_sha, _failsafe(ProbePath.ERROR)
+        return _GuardOutcome(main_sha, _failsafe(ProbePath.ERROR), tip_seeded, ids_wholly)
 
 
 async def _routed_main_probe_decision(
