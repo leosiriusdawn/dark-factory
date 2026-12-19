@@ -25,6 +25,7 @@ import pytest_asyncio
 from shared.async_sqlite_base import AtomicConnection
 
 from fused_memory.services.triage_evidence import (
+    UNENROLLED_GAPS,
     ArmRequest,
     EpochChange,
     EpochState,
@@ -1591,16 +1592,16 @@ class TestObservationEvidence:
         assert await store.pending_work(10) == ()
 
     @pytest.mark.asyncio
-    async def test_handoff_and_missing_offer_gaps_are_counted(self, store: TriageStore):
+    async def test_missing_offer_gaps_are_counted(self, store: TriageStore):
+        """A bare count is only for writes no producer saw; offers that never became trials go per id."""
         epoch = await _shadow(store)
 
-        await store.record_gaps(epoch.epoch_id, GapReason.HANDOFF_FULL, 3)
-        await store.record_gaps(epoch.epoch_id, GapReason.HANDOFF_FULL, 2)
-        await store.record_gaps(epoch.epoch_id, GapReason.MISSING_OFFER, 1)
+        await store.record_gaps(epoch.epoch_id, GapReason.MISSING_OFFER, 3)
+        await store.record_gaps(epoch.epoch_id, GapReason.MISSING_OFFER, 2)
 
         counts = await store.gap_counts(epoch.epoch_id)
-        assert counts[GapReason.HANDOFF_FULL] == 5
-        assert counts[GapReason.MISSING_OFFER] == 1
+        assert counts[GapReason.MISSING_OFFER] == 5
+        assert counts[GapReason.HANDOFF_FULL] == 0
 
     @pytest.mark.asyncio
     async def test_redirects_count_only_settled_linked_trials_of_the_epoch(
@@ -1673,3 +1674,97 @@ def _linked(
     return Receipt(
         write_op_id=op, state=ReceiptState.DURABLE, stored_ids=ids, at=at, linked_parent_id=parent,
     )
+
+
+class TestUnenrolledOffers:
+    """An offer that never became a trial keeps one text-free row, so its write is counted once, by id."""
+
+    @pytest.mark.asyncio
+    async def test_a_refused_offer_settles_unenrolled_and_its_id_stays_bound(self, store: TriageStore):
+        epoch = await _shadow(store)
+        live = [
+            await _enrolled(store, _offer(epoch, f'wk-{n}', _minutes(n), priority=WorkPriority.LIVE))
+            for n in range(4)
+        ]
+
+        refused = await store.offer(_offer(epoch, 'wk-full', _minutes(5), priority=WorkPriority.LIVE))
+
+        assert refused == OfferResult(OfferOutcome.QUEUE_FULL, None)
+        settled = await store.settle(_receipt('op-wk-full', _minutes(6)))
+        assert settled == SettleResult(SettleOutcome.UNENROLLED, None)
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.QUEUE_FULL] == 1
+        await store.finish_work(live[0].key)
+        again = await store.offer(_offer(epoch, 'wk-full', _minutes(7), priority=WorkPriority.LIVE))
+        assert again == OfferResult(OfferOutcome.WRITE_OP_CONFLICT, None)
+        assert len(await store.unsettled(10)) == 4
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.QUEUE_FULL] == 1
+
+    @pytest.mark.asyncio
+    async def test_record_unenrolled_counts_each_id_once(self, store: TriageStore):
+        epoch = await _shadow(store)
+
+        first = await store.record_unenrolled(
+            epoch.epoch_id, GapReason.HANDOFF_FULL, ['op-a', 'op-b'], _minutes(0),
+        )
+        assert first == 2
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.HANDOFF_FULL] == 2
+        retried = await store.record_unenrolled(
+            epoch.epoch_id, GapReason.HANDOFF_FULL, ['op-a', 'op-b', 'op-c'], _minutes(1),
+        )
+        assert retried == 1
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.HANDOFF_FULL] == 3
+
+        trial = await _enrolled(store, _offer(epoch, 'wk-e', _minutes(2)))
+        bound = await store.record_unenrolled(
+            epoch.epoch_id, GapReason.HANDOFF_FULL, ['op-wk-e'], _minutes(3),
+        )
+        assert bound == 0
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.HANDOFF_FULL] == 3
+        assert await store.unsettled(10) == (trial,)
+
+        for op in ('op-a', 'op-b', 'op-c'):
+            assert await store.settle(_receipt(op, _minutes(4))) == SettleResult(SettleOutcome.UNENROLLED, None)
+        clash = await store.offer(_offer(epoch, 'wk-a', _minutes(5), op='op-a'))
+        assert clash == OfferResult(OfferOutcome.WRITE_OP_CONFLICT, None)
+
+        async with _restarted(store) as second:
+            for op in ('op-a', 'op-b', 'op-c'):
+                assert await second.settle(_receipt(op, _minutes(6))) == SettleResult(
+                    SettleOutcome.UNENROLLED, None,
+                )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('reason', [GapReason.OBSERVER_CLOSED, GapReason.LIFETIME_TAKEN])
+    async def test_every_unenrolled_reason_is_counted_under_itself(
+        self, store: TriageStore, reason: GapReason,
+    ):
+        epoch = await _shadow(store)
+
+        assert await store.record_unenrolled(epoch.epoch_id, reason, ['op-x'], _minutes(0)) == 1
+
+        counts = await store.gap_counts(epoch.epoch_id)
+        assert counts[reason] == 1
+        assert sum(counts.values()) == 1
+
+    @pytest.mark.asyncio
+    async def test_refusals_name_the_value_and_count_nothing(self, store: TriageStore):
+        epoch = await _shadow(store)
+        assert GapReason.MISSING_OFFER not in UNENROLLED_GAPS
+
+        with pytest.raises(ValueError, match=GapReason.MISSING_OFFER.value):
+            await store.record_unenrolled(epoch.epoch_id, GapReason.MISSING_OFFER, ['op-a'], _minutes(0))
+        with pytest.raises(ValueError, match='epoch-nope'):
+            await store.record_unenrolled('epoch-nope', GapReason.HANDOFF_FULL, ['op-a'], _minutes(0))
+        with pytest.raises(ValueError, match=str(MAX_PAGE + 1)):
+            await store.record_unenrolled(
+                epoch.epoch_id, GapReason.HANDOFF_FULL,
+                [f'op-{n}' for n in range(MAX_PAGE + 1)], _minutes(0),
+            )
+        with pytest.raises(ValueError, match=GapReason.HANDOFF_FULL.value):
+            await store.record_gaps(epoch.epoch_id, GapReason.HANDOFF_FULL, 1)
+
+        assert set((await store.gap_counts(epoch.epoch_id)).values()) == {0}
+        assert await store.settle(_receipt('op-a', _minutes(1))) == SettleResult(
+            SettleOutcome.UNKNOWN_WRITE_OP, None,
+        )
+        assert await store.record_unenrolled(epoch.epoch_id, GapReason.HANDOFF_FULL, [], _minutes(0)) == 0
