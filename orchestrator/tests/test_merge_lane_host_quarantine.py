@@ -37,6 +37,7 @@ _HOST = 'laptop'
 _OTHER = 'desktop'
 _LANE_LOGGER = 'orchestrator.merge_lane'
 _STILL_DOWN = 'still unavailable'
+_DIVERGENCE = 'cross-check abc123 task t-1: remote PASS, local FAIL'
 
 
 class _RemoteWithoutProbeClean:
@@ -532,7 +533,7 @@ def test_host_states_is_the_snapshot_hosts_block(tmp_path: Path) -> None:
     scene = _Scene(tmp_path, hosts=(_HOST, _OTHER))
     started = scene.clock.now()
     scene.bench()
-    scene.quarantine.quarantine_divergent(_OTHER)
+    scene.quarantine.quarantine_divergent(_OTHER, _DIVERGENCE)
     scene.quarantine.quarantine_unreachable('gone', 'renamed away', started)
     now = started + 30.0
 
@@ -544,7 +545,9 @@ def test_host_states_is_the_snapshot_hosts_block(tmp_path: Path) -> None:
          'streak': 1, 'reason': 'boom', 'kind': 'transport', 'sticky': False, 'identity': None,
          'task_held_by': None},
         {'name': _OTHER, 'is_local': False, 'slot_state': 'free', 'quarantined': True,
-         'quarantine_class': 'divergence', **_UNTRACKED},
+         'quarantine_class': 'divergence', 'unavailable_since': started,
+         'unavailable_secs': 30.0, 'streak': None, 'reason': _DIVERGENCE, 'kind': None,
+         'sticky': None, 'identity': None, 'task_held_by': None},
         {'name': 'gone', 'is_local': False, 'slot_state': None, 'quarantined': True,
          'quarantine_class': 'ru', 'unavailable_since': started, 'unavailable_secs': 30.0,
          'streak': 1, 'reason': 'renamed away', 'kind': 'transport', 'sticky': False,
@@ -579,7 +582,7 @@ def test_host_states_is_empty_before_an_allocator_exists(tmp_path: Path) -> None
 async def test_a_divergence_quarantine_is_lifted_by_the_operator_and_never_by_reprobe(
     scene: _Scene,
 ) -> None:
-    scene.quarantine.quarantine_divergent(_HOST)
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
 
     assert scene.quarantine.is_quarantined(_HOST)
     assert scene.handed_out() is None
@@ -604,7 +607,7 @@ def _assert_held_for_divergence(scene: _Scene) -> None:
 @pytest.mark.asyncio
 async def test_a_divergence_after_an_ru_bench_is_not_lifted_by_reprobe(scene: _Scene) -> None:
     scene.bench()
-    scene.quarantine.quarantine_divergent(_HOST)
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
 
     await scene.sweep()
 
@@ -617,7 +620,7 @@ async def test_a_divergence_after_an_ru_bench_is_not_lifted_by_reprobe(scene: _S
 
 @pytest.mark.asyncio
 async def test_an_ru_bench_after_a_divergence_opens_no_readmittable_episode(scene: _Scene) -> None:
-    scene.quarantine.quarantine_divergent(_HOST)
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
     scene.bench()
 
     await scene.sweep()
@@ -639,7 +642,7 @@ async def test_a_parked_strand_after_a_divergence_opens_no_readmittable_episode(
     assert isinstance(remote, _Remote)
     lease = allocator.acquire_remote()
     assert lease is not None
-    scene.quarantine.quarantine_divergent(_HOST)
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
     remote.clean = False
     await allocator.cancel_and_release(lease, sleep=_no_sleep, max_attempts=1)
     assert allocator.is_parked(_HOST)
@@ -660,7 +663,7 @@ async def test_a_parked_strand_after_a_divergence_opens_no_readmittable_episode(
 async def test_readmit_host_refuses_a_divergence_bench_on_anything_but_an_operator_clear(
     scene: _Scene,
 ) -> None:
-    scene.quarantine.quarantine_divergent(_HOST)
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
 
     assert scene.quarantine.readmit_host(
         _HOST, now=scene.clock.now(), evidence=RecoveryEvidence.SSH_HEALTH_PROBE,
@@ -683,7 +686,32 @@ async def test_a_host_already_in_an_injected_set_is_held_as_divergence(tmp_path:
     await scene.sweep()
 
     assert scene.quarantine.is_quarantined(_HOST)
-    assert scene.row()['quarantine_class'] == 'divergence'
+    row = scene.row()
+    assert row['quarantine_class'] == 'divergence'
+    assert (row['reason'], row['unavailable_since']) == (None, None), (
+        'no reason is fabricated for a host this lane did not bench'
+    )
+
+
+def test_a_divergence_on_a_host_held_from_an_injected_set_records_its_reason(
+    tmp_path: Path,
+) -> None:
+    scene = _Scene(tmp_path, shared_set={_HOST})
+
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
+
+    row = scene.row()
+    assert (row['reason'], row['unavailable_since']) == (_DIVERGENCE, scene.clock.now())
+
+
+def test_a_repeat_divergence_keeps_the_first_benchs_reason_and_time(scene: _Scene) -> None:
+    t0 = scene.clock.now()
+    scene.quarantine.quarantine_divergent(_HOST, 'first')
+    scene.clock.time += 60.0
+    scene.quarantine.quarantine_divergent(_HOST, 'second')
+
+    row = scene.row()
+    assert (row['reason'], row['unavailable_since'], row['unavailable_secs']) == ('first', t0, 60.0)
 
 
 @pytest.mark.asyncio
@@ -693,7 +721,9 @@ async def test_a_divergence_mid_sweep_skips_the_closed_episode_quietly(
     scene = _Scene(tmp_path, hosts=(_HOST, _OTHER))
     scene.bench(host=_HOST)
     scene.bench(host=_OTHER)
-    scene.remotes[_HOST].during_next_health = lambda: scene.quarantine.quarantine_divergent(_OTHER)
+    scene.remotes[_HOST].during_next_health = (
+        lambda: scene.quarantine.quarantine_divergent(_OTHER, _DIVERGENCE)
+    )
 
     with caplog.at_level(logging.INFO, logger=_LANE_LOGGER):
         await scene.sweep()
@@ -711,7 +741,7 @@ def test_an_ru_bench_keeps_a_divergence_benched_host_out_whoever_emptied_the_set
 ) -> None:
     shared: set[str] = set()
     scene = _Scene(tmp_path, shared_set=shared)
-    scene.quarantine.quarantine_divergent(_HOST)
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
     shared.discard(_HOST)  # another writer of the shared set, e.g. the task path
 
     scene.bench()

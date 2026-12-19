@@ -905,7 +905,7 @@ class TestCrossCheckLeaseContentionFailsSafe:
             event_store=FakeEventStore(),
             merge_sha='abc123',
             runner=fake_remote,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             escalation_queue=fake_eq,
             verifier=verifier,
         )
@@ -2181,7 +2181,7 @@ class TestFinalizeInflightRunnerUnavailableEscalation:
 
         # Simulate quarantine_and_release adding to the shared set
         async def _fake_qar(lease):
-            quarantine.quarantine_divergent(lease.name)
+            quarantine.quarantine_divergent(lease.name, 'simulated divergence')
 
         fake_alloc.quarantine_and_release = AsyncMock(side_effect=_fake_qar)
 
@@ -3203,7 +3203,7 @@ class TestReprobeIsTrackerDriven:
         """RU-then-divergence: the stale RU episode must not readmit the host."""
         scene = _HostBenchScene(tmp_path, remotes=('diverged-host',))
         scene.bench('diverged-host')
-        scene.quarantine.quarantine_divergent('diverged-host')
+        scene.quarantine.quarantine_divergent('diverged-host', 'simulated divergence')
 
         await scene.sweep(advance=30.0)
 
@@ -3214,7 +3214,7 @@ class TestReprobeIsTrackerDriven:
     async def test_an_ru_bench_after_a_divergence_is_never_reprobed(self, tmp_path):
         """Divergence-then-RU: the later bench must open no readmittable episode."""
         scene = _HostBenchScene(tmp_path, remotes=('diverged-host',))
-        scene.quarantine.quarantine_divergent('diverged-host')
+        scene.quarantine.quarantine_divergent('diverged-host', 'simulated divergence')
         scene.bench('diverged-host')
 
         await scene.sweep(advance=30.0)
