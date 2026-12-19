@@ -4732,12 +4732,11 @@ class TestDigestRunsRegardlessOfEmptyQueuePrecheck:
         the tripped EWA is frozen forever.
         """
         h, _queue = _make_loop_harness_with_queue(tmp_path)
-        h._watcher_actionable_l1s = lambda **_: ()  # type: ignore[method-assign]
-
         digest_spy = AsyncMock()
         h._maybe_write_digest = digest_spy  # type: ignore[method-assign]
 
-        rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
+        with patch.object(h, '_watcher_actionable_l1s', return_value=()):
+            rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
