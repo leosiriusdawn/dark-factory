@@ -6336,8 +6336,8 @@ class OrchestratorConfig(BaseSettings):
 
     # Escalation-watcher subprocess supervisor (AFK hardening, task 1326).
     # Keeps a fresh escalation-watcher-auto agent alive across multi-day AFK
-    # windows with rotation, exponential backoff, and a crashloop→pause_scheduler
-    # guard.  The supervisor restarts the agent after each clean rotation exit
+    # windows with rotation, exponential backoff, and a crashloop guard that
+    # stops only the supervisor.  The supervisor restarts the agent after each clean rotation exit
     # (agent self-exits after ROTATION_ESCALATIONS or ROTATION_HOURS) with no
     # backoff.  Unclean exits (crash, timeout-kill) incur exponential backoff.
     # When ≥watcher_max_crashloop_restarts unclean exits occur within
