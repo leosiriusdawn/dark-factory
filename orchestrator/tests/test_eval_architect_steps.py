@@ -1035,9 +1035,8 @@ class TestInvokeArchitectBounds:
         monkeypatch.setattr('orchestrator.evals.architect_eval.WALL_CLOCK_WIND_DOWN_SECS', 0.05)
         cell = _cell(tmp_path, invoke=AsyncMock(side_effect=never_returns))
 
-        attempt = await asyncio.wait_for(
-            _invoke(cell, config=dataclasses.replace(_CFG, backend='zcode'), timeout_minutes=0.001),
-            timeout=30,
+        attempt = await _invoke(
+            cell, config=dataclasses.replace(_CFG, backend='zcode'), timeout_minutes=0.001,
         )
 
         assert attempt.outcome is EvalOutcome.TIMEOUT
