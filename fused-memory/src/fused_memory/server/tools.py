@@ -232,8 +232,7 @@ from fused_memory.server.grouped_read import (
     PARENT_ID_KEY,
     SIGHTING_KIND,
     group_memory_document,
-    group_search_results,
-    grouping_skipped_marker,
+    group_search_reply,
 )
 from fused_memory.server.guard_excerpt import excerpt_fields
 from fused_memory.server.link_ack import LINK_ACK_KEY, link_ack
@@ -4906,9 +4905,10 @@ def create_mcp_server(
             to, and a child-only match is replaced by that canonical. So a
             search with limit=10 can legitimately return FEWER than 10 top-level
             results, and a matched child's id/body is found INSIDE its parent's
-            entry, not beside it.  Above GROUPED_SEARCH_HIT_CEILING (100) hits,
-            results are returned UNGROUPED (children appear as their own hits)
-            and the reply carries 'grouping_skipped': {'hit_count', 'ceiling'}.
+            entry, not beside it.  Above a fixed hit ceiling, results are
+            returned UNGROUPED (children appear as their own hits) and the
+            reply carries 'grouping_skipped': {'hit_count', 'ceiling'}, where
+            'ceiling' is the threshold applied.
 
             A result carrying children gains a 'grouped' block:
             {'amendments': [{'id','content','created_at','kind'}],
@@ -5042,8 +5042,11 @@ def create_mcp_server(
             # degraded/failed_stores/failure_diagnostics are read BELOW off
             # `results` (the SearchResults object), never off the grouped list —
             # that metadata does not survive a list transform.
+            # The skip marker comes back WITH the list, so the reply stamps what
+            # grouping did rather than re-deriving it from the hit count.
+            skipped: dict[str, int] | None = None
             try:
-                grouped_results = await group_search_results(
+                grouped_results, skipped = await group_search_reply(
                     memory_service,
                     project_id,
                     results,
@@ -5060,7 +5063,7 @@ def create_mcp_server(
                 )
                 grouped_results = [r.model_dump() for r in results]
             response: dict[str, Any] = {'results': grouped_results}
-            if (skipped := grouping_skipped_marker(len(results))) is not None:
+            if skipped is not None:
                 response[GROUPING_SKIPPED_KEY] = skipped
             task_facts = await task_facts_field(
                 results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,

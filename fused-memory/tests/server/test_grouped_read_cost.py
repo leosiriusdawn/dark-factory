@@ -14,6 +14,7 @@ from fused_memory.server.grouped_read import (
     GROUPED_SEARCH_HIT_CEILING,
     SIGHTING_KIND,
     build_grouped_document,
+    group_search_reply,
     group_search_results,
     grouping_skipped_marker,
 )
@@ -267,6 +268,21 @@ class TestSearchHitCeiling:
         assert AMEND_1 not in ids, f'At the ceiling the child must still fold, got {ids[:3]!r}'
         assert grouped[0]['id'] == CANONICAL_ID
         assert grouped[0]['grouped']['sighting_count'] == 3
+
+    @pytest.mark.asyncio
+    async def test_the_reply_carries_the_marker_only_when_it_skipped(self):
+        """``group_search_reply`` decides the skip and reports it in one place."""
+        service = stub_service(two_amendments_three_sightings())
+        wide = self._hits_with_a_foldable_pair(GROUPED_SEARCH_HIT_CEILING + 1)
+        narrow = self._hits_with_a_foldable_pair(GROUPED_SEARCH_HIT_CEILING)
+
+        skipped = await group_search_reply(service, PROJECT_ID, wide)
+        grouped = await group_search_reply(service, PROJECT_ID, narrow)
+
+        assert skipped.grouping_skipped == grouping_skipped_marker(len(wide))
+        assert skipped.results == [hit.model_dump() for hit in wide]
+        assert grouped.grouping_skipped is None
+        assert grouped.results == await group_search_results(service, PROJECT_ID, narrow)
 
     def test_the_marker_names_the_count_and_the_ceiling_only_above_it(self):
         assert grouping_skipped_marker(0) is None

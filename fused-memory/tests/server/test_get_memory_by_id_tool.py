@@ -23,7 +23,12 @@ from _injected_backends import injected_backends
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.server.tools import create_mcp_server
-from server.grouped_read_doubles import childless_read_service
+from server.grouped_read_doubles import (
+    child_row,
+    childless_read_service,
+    parent_record,
+    stub_service,
+)
 
 _PROJECT_ID = 'dark_factory'
 _MEMORY_ID = '77a3f6bc-0000-0000-0000-000000000000'
@@ -391,33 +396,26 @@ _CANONICAL_ID = '11111111-1111-4111-8111-111111111111'
 _AMEND_ID = '22222222-2222-4222-8222-222222222221'
 
 
-def _grouped_read_service(record: dict, *, total: int = 5) -> AsyncMock:
+def _grouped_read_service(record: dict, *, childless: bool = False) -> AsyncMock:
+    """*record* read back by its own id over a live canonical with 2 amendments and 3 sightings.
+
+    *childless* leaves the canonical with no children at all.
+    """
     rows = [
-        {
-            'id': _AMEND_ID,
-            'created_at': '2026-08-01T00:00:00+00:00',
-            'metadata': {'data': 'a correction', 'parent_id': _CANONICAL_ID, 'kind': 'amendment'},
-        },
-        {
-            'id': '22222222-2222-4222-8222-222222222222',
-            'created_at': '2026-08-02T00:00:00+00:00',
-            'metadata': {'data': 'another correction', 'parent_id': _CANONICAL_ID, 'kind': 'amendment'},
-        },
+        child_row(_AMEND_ID, _CANONICAL_ID, 'amendment', 'a correction', '2026-08-01T00:00:00+00:00'),
+        child_row(
+            '22222222-2222-4222-8222-222222222222', _CANONICAL_ID, 'amendment',
+            'another correction', '2026-08-02T00:00:00+00:00',
+        ),
     ]
-
-    def _count(*, project_id: str, filters: dict):
-        if filters.get('parent_id') != _CANONICAL_ID:
-            return 0
-        return {'sighting': 3, 'amendment': 2}.get(filters.get('kind', ''), total)
-
-    def _scroll(*, project_id: str, filters: dict, limit: int = 1000):
-        return rows[:limit]
-
-    service = AsyncMock()
-    service.get_memory_by_id = AsyncMock(return_value=record)
-    service.count_memories_by_metadata = AsyncMock(side_effect=_count)
-    service.get_memories_by_metadata = AsyncMock(side_effect=_scroll)
-    return service
+    rows += [
+        child_row(f'33333333-3333-4333-8333-33333333333{index}', _CANONICAL_ID, 'sighting', 'seen again')
+        for index in range(3)
+    ]
+    return stub_service(
+        [] if childless else rows,
+        parents={_CANONICAL_ID: parent_record(_CANONICAL_ID), record['id']: record},
+    )
 
 
 class TestGetMemoryByIdGroupedReads:
@@ -476,13 +474,13 @@ class TestGetMemoryByIdGroupedReads:
 
     @pytest.mark.asyncio
     async def test_childless_canonical_response_is_unchanged(self):
-        """Zero-child corpus: no grouped key at all — byte-identical to today."""
+        """A childless canonical: no grouped key at all, the ungrouped response."""
         record = {
             'id': _CANONICAL_ID,
             'content': 'a plain memory',
             'metadata': {'data': 'a plain memory'},
         }
-        server = create_mcp_server(_grouped_read_service(record, total=0))
+        server = create_mcp_server(_grouped_read_service(record, childless=True))
 
         result = await server._tool_manager.call_tool(
             'get_memory_by_id',

@@ -1421,9 +1421,10 @@ class TestPromotedParentMetadataShape:
 
     @pytest.mark.asyncio
     async def test_promoted_parent_carries_writer_task_and_scope(self):
-        record = self._raw_record()
-        record['metadata'].update({'agent_id': 'claude-task-7', 'task_id': '3137'})
-        service = stub_service(two_amendments_three_sightings(), parents={CANONICAL_ID: record})
+        """The writer, task and scope come from the stored payload, ``_PAYLOAD``."""
+        service = stub_service(
+            two_amendments_three_sightings(), parents={CANONICAL_ID: self._raw_record()}
+        )
 
         promoted = (
             await group_search_results(service, PROJECT_ID, [child_search_hit(AMEND_1, 0.77)])
@@ -1431,7 +1432,7 @@ class TestPromotedParentMetadataShape:
 
         assert promoted['id'] == CANONICAL_ID
         assert (promoted['agent_id'], promoted['task_id'], promoted['project_id']) == (
-            'claude-task-7', '3137', 'dark_factory',
+            self._PAYLOAD['agent_id'], self._PAYLOAD['task_id'], self._PAYLOAD['user_id'],
         )
 
 

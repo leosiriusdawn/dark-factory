@@ -17,6 +17,7 @@ import pytest_asyncio
 
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
+from fused_memory.server.grouped_read import GroupedSearchReply
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_reads import SearchResults
 from fused_memory.services.write_journal import WriteJournal
@@ -328,7 +329,7 @@ class TestGroupedPayloadIsWhatIsSummarised:
         folded_child_id = '55555555-5555-4555-8555-555555555555'
 
         async def _fake_group(_service, _project_id, _results, **_kwargs):
-            return [
+            return GroupedSearchReply([
                 {
                     'id': parent_id,
                     'content': 'canonical body',
@@ -345,9 +346,9 @@ class TestGroupedPayloadIsWhatIsSummarised:
                         'sighting_count': 0,
                     },
                 }
-            ]
+            ], None)
 
-        monkeypatch.setattr(tools_mod, 'group_search_results', _fake_group)
+        monkeypatch.setattr(tools_mod, 'group_search_reply', _fake_group)
         _, server = _make_server(write_journal)
 
         await server._tool_manager.call_tool(
@@ -544,7 +545,7 @@ class TestTelemetryFaultCannotBreakSearch:
         import fused_memory.server.tools as tools_mod
 
         async def _fold_into_one(_service, _project_id, _results, **_kwargs):
-            return [
+            return GroupedSearchReply([
                 {
                     'id': _RESULT_A_ID,
                     'content': 'canonical body',
@@ -553,12 +554,12 @@ class TestTelemetryFaultCannotBreakSearch:
                     'metadata': {},
                     'topic_anchored': False,
                 }
-            ]
+            ], None)
 
         def _boom(*_args, **_kwargs):
             raise ValueError('summariser exploded')
 
-        monkeypatch.setattr(tools_mod, 'group_search_results', _fold_into_one)
+        monkeypatch.setattr(tools_mod, 'group_search_reply', _fold_into_one)
         monkeypatch.setattr(tools_mod, 'summarize_search_results', _boom)
         _, server = _make_server(write_journal)
 
