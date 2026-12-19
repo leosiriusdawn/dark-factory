@@ -60,6 +60,7 @@ from orchestrator.harness import (
 )
 from orchestrator.pause_policy import PAUSE_POLICY, PauseClass
 from orchestrator.scheduler import Scheduler
+from orchestrator.watcher_rotation_exit import WATCHER_EXIT_SCHEMA
 
 pytestmark = pytest.mark.medium
 
@@ -366,6 +367,23 @@ class TestRunWatcherRotation:
 
         assert captured['max_budget_usd'] == h.config.watcher_rotation_budget_usd
         assert captured['model'] == h.config.watcher_model
+
+    @pytest.mark.asyncio
+    async def test_rotation_passes_the_exit_reason_output_schema(self, tmp_path: Path) -> None:
+        """The rotation ends with a CLI-validated {exit_reason, digest} payload (task 4000)."""
+        from shared.cli_result import AgentResult
+
+        h = _make_rotation_harness(tmp_path)
+        captured: dict = {}
+
+        async def fake_invoke(usage_gate, label, *, invoke_fn, **kwargs):
+            captured.update(kwargs)
+            return AgentResult(success=True, output='')
+
+        with patch('orchestrator.harness.invoke_with_cap_retry', fake_invoke):
+            await h._run_watcher_rotation()
+
+        assert captured.get('output_schema') == WATCHER_EXIT_SCHEMA
 
     @pytest.mark.asyncio
     async def test_user_prompt_contains_rotation_limits(self, tmp_path: Path) -> None:
