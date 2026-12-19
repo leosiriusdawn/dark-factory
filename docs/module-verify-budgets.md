@@ -68,7 +68,10 @@ re-measure rather than trusting the multiple.
 ## (e) Sizing
 
 W is the leg's worst GREEN run on record, of any role and any command the leg
-runs, never the mean: this host shows a ~3x spread for a byte-identical command
+runs, never the mean. The one ruled way an old run stops counting is a
+registered leg-run retirement
+(`scripts/timeout_headroom_selfcheck.py::registered_leg_retirements`; rules in
+OPERATIONS.md, "Timeout headroom self-check (01:30)", Check 2). This host shows a ~3x spread for a byte-identical command
 on a byte-identical tree, which is load, not suite variance. Loadavg does not
 predict wall clock here, so a figure cannot be normalised to a clean host.
 
@@ -77,7 +80,8 @@ Re-measure by
 (OPERATIONS.md, "Timeout headroom self-check (01:30)"), never by scaling an old
 W by a test-count ratio. Archive records age out after about seven days, so a W
 that drops between two dry-runs means records left the window, not that the
-suite got faster: the recorded W is the all-time worst and does not fall.
+suite got faster: the recorded W is the all-time worst and does not fall,
+except by a registered leg-run retirement.
 
 The key declares the larger of the two gated floors:
 `max(min_budget(W), min_leg_budget_for_ceiling(W, ceiling))`

@@ -19,7 +19,8 @@ Two checks, each judged from the durable verify archive alone:
   min_leg_budget_for_ceiling(W, ceiling)``, the ceiling being the longest one
   they spell (``shared.testing_ceiling_anchors.longest_spelled_ceiling``) and W
   the leg's longest green ``test`` command in the archive, of any role and any
-  command.  The recorded W lives in
+  command, except the runs a registered leg-run retirement
+  (:func:`registered_leg_retirements`) covers.  The recorded W lives in
   ``tests/scripts/test_module_verify_budgets.py`` and is cited, never read.
 
 Each breach is one :class:`Finding`, filed as an ``escalate_info`` in the
