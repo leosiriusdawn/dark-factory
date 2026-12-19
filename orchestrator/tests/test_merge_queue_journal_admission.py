@@ -114,6 +114,7 @@ async def test_an_admitted_request_is_journaled_with_its_lane_and_tip(
         id='other-blocked',
     ),
     pytest.param(lambda fut: fut.set_exception(RuntimeError('merger error')), id='exception'),
+    pytest.param(lambda fut: fut.cancel(), id='bare-cancel'),
 ])
 async def test_a_final_terminal_removes_the_admitted_record(
     tmp_path: Path, store: MergeQueueStore, settle: SettleFuture,
@@ -126,17 +127,13 @@ async def test_a_final_terminal_removes_the_admitted_record(
     assert journaled(store) == {}
 
 
-@pytest.mark.parametrize('settle', [
-    pytest.param(shut_down, id='shutdown-outcome'),
-    pytest.param(lambda fut: fut.cancel(), id='bare-cancel'),
-])
-async def test_a_terminal_that_survives_a_restart_keeps_the_admitted_record(
-    tmp_path: Path, store: MergeQueueStore, settle: SettleFuture,
+async def test_the_shutdown_outcome_keeps_the_admitted_record(
+    tmp_path: Path, store: MergeQueueStore,
 ) -> None:
     req = make_request(tmp_path, '103')
     store.admit(req)
 
-    await settle_and_yield(req, settle)
+    await settle_and_yield(req, shut_down)
 
     assert list(journaled(store)) == [req.request_id]
 
@@ -419,7 +416,7 @@ async def test_an_operator_merge_cancel_of_an_mcp_submitted_request_abandons_the
     assert report['recovered'] == 0, report
 
 
-async def test_a_shutdown_cancel_before_buffering_keeps_the_request_for_recovery(
+async def test_a_cancel_before_buffering_drops_the_request(
     tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
 ) -> None:
     store_path = tmp_path / 'data' / 'merge_queue.json'
@@ -429,9 +426,9 @@ async def test_a_shutdown_cancel_before_buffering_keeps_the_request_for_recovery
 
     await settle_and_yield(req, lambda fut: fut.cancel())
 
-    assert [record.request_id for record in store.load()] == [req.request_id]
+    assert store.load() == []
     report = await recover_from_a_fresh_process(store_path, git_ops, lane_config)
-    assert report['recovered'] == 1, report
+    assert report['recovered'] == 0, report
 
 
 async def test_a_request_replaced_by_a_newer_tip_leaves_the_journal(
@@ -521,7 +518,7 @@ async def test_the_shutdown_sentinel_is_not_journaled(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(('settle', 'shut_down', 'survives'), [
     pytest.param(lambda fut: None, False, False, id='still-pending'),
-    pytest.param(lambda fut: fut.cancel(), False, True, id='bare-cancel'),
+    pytest.param(lambda fut: fut.cancel(), False, False, id='bare-cancel'),
     pytest.param(
         lambda fut: fut.cancel(OperatorMergeCancel('mr-x')), False, False,
         id='operator-cancelled',
@@ -542,7 +539,7 @@ async def test_the_shutdown_sentinel_is_not_journaled(tmp_path: Path) -> None:
         id='exception-set',
     ),
 ])
-async def test_only_a_bare_cancel_or_a_shutdown_survives_a_restart(
+async def test_only_a_shutdown_survives_a_restart(
     settle: SettleFuture, shut_down: bool, survives: bool,
 ) -> None:
     result: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()

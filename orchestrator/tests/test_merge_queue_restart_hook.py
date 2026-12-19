@@ -564,20 +564,23 @@ async def test_idempotency_already_landed_branch_dropped(
 
 
 # ---------------------------------------------------------------------------
-# step-21 (task 1772) — a CANCELLED owned request stays in the durable journal
+# step-21 (task 1772) — a CANCELLED owned request leaves the durable journal
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_cancelled_owned_request_is_kept_in_the_journal(
+async def test_a_cancelled_owned_request_is_removed_from_the_journal(
     git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
 ) -> None:
-    """A cancelled result Future must be KEPT, so the next boot re-enqueues it.
+    """A cancelled result Future is REMOVED, so the next boot does not replay it.
 
-    The owned-request done-callback discriminates by MergeOutcome.reason, not
-    by status. Its other three cases are each covered end-to-end elsewhere in
-    this module, so only the cancelled one is driven here:
+    No shutdown cancels a merge future: the worker's stop() resolves it with
+    the shutdown outcome instead (task 6267), so every cancel abandons the
+    merge. The owned-request done-callback keeps only that shutdown outcome.
+    Its other three cases are each covered end-to-end elsewhere in this
+    module, so only the cancelled one is driven here:
 
+      cancelled                    -> REMOVED
       blocked / reason != shutdown -> REMOVED
         test_anti_retry_deterministic_failure_not_requeued
       blocked / reason == shutdown -> KEPT
@@ -586,7 +589,7 @@ async def test_cancelled_owned_request_is_kept_in_the_journal(
         test_worker_merge_store_record_and_clear
 
     A cancellation carries no MergeOutcome at all, so it is the one case with
-    no outcome-carrying end-to-end driver; it is reached here by cancelling a
+    no outcome-carrying end-to-end driver. It is reached here by cancelling a
     real enqueued request while its verify hangs. The worker is then stopped
     gracefully, so nothing it started outlives the test.
     """
@@ -615,9 +618,9 @@ async def test_cancelled_owned_request_is_kept_in_the_journal(
         await asyncio.sleep(0)
 
         ids = {r.request_id for r in store.load()}
-        assert req.request_id in ids, (
-            f'a cancelled request must be KEPT so the next boot can re-enqueue '
-            f'it; ids={ids}'
+        assert req.request_id not in ids, (
+            f'a cancelled request must be REMOVED so the next boot does not '
+            f'replay an abandoned merge; ids={ids}'
         )
 
     leftover = _pending_tasks()
