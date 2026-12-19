@@ -6354,7 +6354,8 @@ class OrchestratorConfig(BaseSettings):
     watcher_crashloop_window_secs: int = Field(default=600)
     # Cost-runaway guard for degenerate-clean exits (task 1388).
     # A clean rotation shorter than watcher_misconfigured_min_rotation_secs seconds
-    # is classified as degenerate (empty queue, SKILL.md drift, misconfigured env).
+    # is classified as degenerate (empty queue, SKILL.md drift, misconfigured env),
+    # unless it exits with a supervisor-corroborated exit_reason=drained (task 4000).
     # After watcher_max_misconfigured_clean_exits such exits within
     # watcher_crashloop_window_secs ('watcher_misconfigured'), the supervisor stops
     # and files the watcher_supervisor_down L2; dispatch continues.  Reuses
@@ -6362,6 +6363,12 @@ class OrchestratorConfig(BaseSettings):
     # identical for both failure modes.
     watcher_misconfigured_min_rotation_secs: float = Field(default=120.0)
     watcher_max_misconfigured_clean_exits: int = Field(default=5)
+    # Drained exits bypass the misconfigured guard above, so their rate gets its
+    # own INV-4 visibility alarm (task 4000): at this many corroborated drained
+    # exits within the window, the supervisor files a watcher_drained_exit_storm
+    # born-at-L2.  An alarm only, never a trip.
+    watcher_drained_exit_alarm_threshold: int = Field(default=20, ge=1)
+    watcher_drained_exit_alarm_window_secs: int = Field(default=3600, gt=0)
 
     # Empty-queue rotation skip (task 2629): idle re-check cadence when
     # _watcher_has_actionable_l1() finds no actionable L1 work. Polling is a
@@ -8427,6 +8434,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Empty-queue rotation-skip poll cadence (task 2629) — read live per
         # loop iteration, same reload tier as the crashloop-window params above.
         'watcher_empty_queue_poll_secs',
+        # Drained-exit rate alarm (task 4000) — passed per call to StormCounter.record.
+        'watcher_drained_exit_alarm_threshold',
+        'watcher_drained_exit_alarm_window_secs',
         # Read live by the supervisor loop's cost gate each iteration and by the
         # digest's cost_spike flag; raising it resumes rotations (task 14413).
         'watcher_daily_cost_ceiling_usd',

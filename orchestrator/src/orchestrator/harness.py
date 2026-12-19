@@ -433,6 +433,7 @@ from orchestrator.verify_hosts import HostPool, remote_runner_factory, task_veri
 from orchestrator.verify_runner import RunnerUnavailable
 from orchestrator.watcher_rotation_exit import (
     WATCHER_DRAINED_CLAIM_DISPUTED_ALARM,
+    WATCHER_DRAINED_EXIT_STORM_ALARM,
     WATCHER_EXIT_SCHEMA,
     DrainCorroboration,
     DrainVerdict,
@@ -16690,6 +16691,43 @@ class Harness:
             )
             return None
 
+    def _count_drained_exit(self, drained_exits: StormCounter) -> None:
+        """Record one drained exit; file the storm born-at-L2 when their rate crosses the threshold.
+
+        Drained exits bypass the watcher_misconfigured guard, so this alarm is
+        what keeps a rotation claiming drained too readily visible (INV-4).
+        It never stops the supervisor, and never raises into its loop.
+        """
+        cfg = self.config
+        try:
+            storm = drained_exits.record(
+                threshold=cfg.watcher_drained_exit_alarm_threshold,
+                window_seconds=cfg.watcher_drained_exit_alarm_window_secs,
+                label=None,
+            )
+            if storm is None:
+                return
+            self._file_deduped_born_at_l2(
+                WATCHER_DRAINED_EXIT_STORM_ALARM,
+                summary=(
+                    f'{storm["count"]} drained watcher exits in '
+                    f'{storm["window_seconds"]:g}s (alarm threshold {storm["threshold"]})'
+                ),
+                detail=(
+                    'Corroborated exit_reason=drained exits bypass the '
+                    'watcher_misconfigured guard, so this rate alarm is their only '
+                    'bound.  A rate this high means either an L1 arrival storm, each '
+                    'L1 launching a rotation that drains it, or a rotation claiming '
+                    'drained too readily.  The supervisor keeps running.  Tune with '
+                    'watcher_drained_exit_alarm_threshold / '
+                    'watcher_drained_exit_alarm_window_secs (green tier).'
+                ),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning('Escalation-watcher-auto: drained-exit rate alarm failed', exc_info=True)
+
     def _report_unhonoured_drained_claim(
         self, corroboration: DrainCorroboration, *, duration: float, launched_at: datetime,
     ) -> None:
@@ -16838,6 +16876,7 @@ class Harness:
         consecutive_unclean: int = 0
         consecutive_degenerate_clean: int = 0  # task 1430: exponential floor on fast-clean exits
         cost_suspended = False  # task 14413: the watcher cost ceiling holds rotations back
+        drained_exits = StormCounter(time_provider=clock)  # task 4000: INV-4 drained-exit rate alarm
         while True:
             # Best-effort digest check (task 1327) — runs on EVERY supervisor
             # iteration, ahead of the empty-queue precheck below (task 4559).
@@ -16961,6 +17000,7 @@ class Harness:
                     consecutive_unclean = 0
                     consecutive_degenerate_clean = 0
                     self._resolve_watcher_outage_l2(WatcherRecoveryEvidence.DRAINED_ROTATION)
+                    self._count_drained_exit(drained_exits)
                     continue
                 case RotationExit.DEGENERATE_CLEAN:
                     consecutive_unclean = 0
