@@ -82,6 +82,7 @@ __all__ = [
     'Observation',
     'Ports',
     'Report',
+    'RetiredLegRuns',
     'RunConfig',
     'RunResult',
     'WorstRow',
@@ -173,6 +174,36 @@ class GreenRun:
     role: str | None
     # The remote runner that ran the leg (scripts/verify_budget_census.py::RecordPath.runner), None for this host.
     runner: str | None
+
+
+def _require_leg_retirement(holds: bool, invariant: str, field: str, value: object) -> None:
+    if not holds:
+        raise ValueError(f'a leg-run retirement {invariant}; got {field}={value!r}')
+
+
+@dataclass(frozen=True)
+class RetiredLegRuns:
+    """The green runs of one verify leg started before ``before``, which measured the leg before its definition changed.
+
+    ``leg`` is the verify leg prefix (``orchestrator``, ``tests/scripts``);
+    ``replaced_by`` a citation of the change, for display only.
+    """
+
+    leg: str
+    before: datetime
+    replaced_by: str
+
+    def __post_init__(self) -> None:
+        _require_leg_retirement(bool(self.leg), 'names its verify leg', 'leg', self.leg)
+        _require_leg_retirement(self.before.tzinfo is not None, 'is cut at an aware instant', 'before', self.before)
+        _require_leg_retirement(bool(self.replaced_by), 'cites what changed the leg', 'replaced_by', self.replaced_by)
+
+    def covers(self, infix: str, started_at: datetime | None) -> bool:
+        """True iff a run of the leg archived under *infix*, started at *started_at*, measured the leg before it changed.
+
+        A run of unknown age is never retired.
+        """
+        return infix == sanitise_prefix(self.leg) and started_at is not None and started_at < self.before
 
 
 @dataclass(frozen=True)
