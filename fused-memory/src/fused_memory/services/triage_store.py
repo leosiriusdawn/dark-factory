@@ -35,17 +35,33 @@ from shared.async_sqlite_base import (
 )
 
 from fused_memory.services.triage_evidence import (
+    TRIAL_PHASES,
     ArmRequest,
     EpochChange,
     EpochState,
     FrozenReport,
+    GapReason,
+    OfferOutcome,
+    OfferResult,
+    PendingTrial,
     Phase,
     PhaseChange,
+    Receipt,
+    ReceiptState,
+    SettleOutcome,
+    SettleResult,
     TransitionCause,
     TransitionRefusal,
     TransitionRequest,
     TriageLimits,
+    TrialKey,
+    TrialOffer,
+    TrialPair,
+    TrialRecord,
+    TrialState,
     WatermarkSource,
+    WorkPriority,
+    WorkState,
     may_transition,
 )
 
@@ -154,6 +170,15 @@ _EPOCH_COLUMNS = (
     'epoch_id, phase, version, routing_salt, policy_digest, release_id, phase_started_at, armed_at'
 )
 _LATEST_EPOCH = f'SELECT {_EPOCH_COLUMNS} FROM epochs ORDER BY seq DESC LIMIT 1'
+_TRIAL_COLUMN_NAMES = (
+    'write_key', 'lifetime', 'epoch_id', 'phase_version', 'write_op_id', 'project_id', 'bucket',
+    'priority', 'state', 'work', 'offered_at', 'settled_at', 'stored_id', 'parent_id',
+    'parent_sha256', 'child_sha256',
+)
+_TRIAL_COLUMNS = ', '.join(_TRIAL_COLUMN_NAMES)
+_TRIAL_JOIN_COLUMNS = ', '.join(f't.{name}' for name in _TRIAL_COLUMN_NAMES)
+#: Live work first, then the oldest.
+_WORK_ORDER = "(t.priority = 'live') DESC, t.offered_at, t.rowid"
 
 
 class UnavailableReason(StrEnum):
@@ -216,6 +241,94 @@ def _phase_change(row: aiosqlite.Row) -> PhaseChange:
         at=_instant(row['at']),
         report_id=row['report_id'],
     )
+
+
+def _optional_instant(stamp: str | None) -> datetime | None:
+    return None if stamp is None else _instant(stamp)
+
+
+def _trial_record(row: aiosqlite.Row) -> TrialRecord:
+    return TrialRecord(
+        key=TrialKey(row['write_key'], row['lifetime']),
+        epoch_id=row['epoch_id'],
+        phase_version=row['phase_version'],
+        write_op_id=row['write_op_id'],
+        project_id=row['project_id'],
+        bucket=row['bucket'],
+        priority=WorkPriority(row['priority']),
+        state=TrialState(row['state']),
+        work=WorkState(row['work']),
+        offered_at=_instant(row['offered_at']),
+        settled_at=_optional_instant(row['settled_at']),
+        stored_id=row['stored_id'],
+        parent_id=row['parent_id'],
+        parent_sha256=row['parent_sha256'],
+        child_sha256=row['child_sha256'],
+    )
+
+
+def _pending_trial(row: aiosqlite.Row) -> PendingTrial:
+    """A trial row joined with its pair row: the trial carries the ids and digests, the pair the text."""
+    return PendingTrial(
+        trial=_trial_record(row),
+        pair=TrialPair(
+            parent_id=row['parent_id'],
+            parent_sha256=row['parent_sha256'],
+            child_sha256=row['child_sha256'],
+            parent_text=row['parent_text'],
+            child_text=row['child_text'],
+        ),
+    )
+
+
+def _page(limit: int) -> int:
+    """*limit*, refused unless it is in ``1..MAX_PAGE``, so no list read is unbounded."""
+    if not 1 <= limit <= MAX_PAGE:
+        raise ValueError(f'a page holds 1 to {MAX_PAGE} rows; got {limit}')
+    return limit
+
+
+async def _count_gap(unit: aiosqlite.Connection, epoch_id: str, reason: GapReason) -> None:
+    await unit.execute(
+        'INSERT INTO gaps (epoch_id, reason, count) VALUES (?, ?, 1)'
+        ' ON CONFLICT (epoch_id, reason) DO UPDATE SET count = count + 1',
+        (epoch_id, reason.value),
+    )
+
+
+async def _first(unit: aiosqlite.Connection, sql: str, params: tuple) -> aiosqlite.Row | None:
+    """The first row of a bounded query run inside a write unit."""
+    rows = list(await unit.execute_fetchall(sql, params))
+    return rows[0] if rows else None
+
+
+async def _make_room(
+    unit: aiosqlite.Connection, epoch_id: str, priority: WorkPriority, capacity: int,
+) -> bool:
+    """Whether one more pending trial fits, shedding the oldest background one for live work.
+
+    Every refusal and every shed is counted as a gap of *epoch_id*.
+    """
+    count_row = await _first(unit, "SELECT COUNT(*) AS n FROM trials WHERE work = 'pending'", ())
+    if count_row is None or count_row['n'] < capacity:
+        return True
+    victim = None
+    if priority is WorkPriority.LIVE:
+        victim = await _first(
+            unit,
+            "SELECT write_key, lifetime FROM trials WHERE work = 'pending' AND priority = 'background'"
+            ' ORDER BY offered_at, rowid LIMIT 1',
+            (),
+        )
+    if victim is None:
+        await _count_gap(unit, epoch_id, GapReason.QUEUE_FULL)
+        return False
+    await unit.execute(
+        "UPDATE trials SET work = 'shed' WHERE write_key = ? AND lifetime = ?",
+        (victim['write_key'], victim['lifetime']),
+    )
+    await _count_gap(unit, epoch_id, GapReason.SHED)
+    return True
 
 
 class _Refused(Exception):
@@ -602,3 +715,186 @@ class TriageStore:
             if not known:
                 raise ValueError(f'no epoch {epoch_id!r} to hold a watermark')
             return await _advance_watermark(unit, epoch_id, source, position, stamp)
+
+    async def offer(self, offer: TrialOffer) -> OfferResult:
+        """Enroll one trial for a fresh write, at most once per write_key replay lifetime.
+
+        Never infers the write's outcome: the trial stays OFFERED until a
+        :class:`Receipt` settles it.
+        """
+        stamp = _stamp(offer.at)
+        window_start = _stamp(offer.at - self._replay_window)
+        async with self._unit('offer') as access, access.write() as unit:
+            epoch = await _latest_epoch(unit)
+            if epoch is None or epoch.epoch_id != offer.epoch_id or epoch.phase not in TRIAL_PHASES:
+                return OfferResult(OfferOutcome.NO_LIVE_EPOCH, None)
+            prior = await _first(
+                unit,
+                f'SELECT {_TRIAL_COLUMNS} FROM trials WHERE write_key = ?'
+                ' ORDER BY lifetime DESC LIMIT 1',
+                (offer.write_key,),
+            )
+            if (
+                prior is not None
+                and prior['state'] != TrialState.FAILED.value
+                and prior['offered_at'] >= window_start
+            ):
+                return OfferResult(OfferOutcome.SAME_LIFETIME, _trial_record(prior))
+            if await _first(
+                unit, 'SELECT 1 FROM trials WHERE write_op_id = ?', (offer.write_op_id,),
+            ) is not None:
+                return OfferResult(OfferOutcome.WRITE_OP_CONFLICT, None)
+            if not await _make_room(
+                unit, epoch.epoch_id, offer.priority, self._limits.pending_capacity,
+            ):
+                return OfferResult(OfferOutcome.QUEUE_FULL, None)
+            pair = offer.pair
+            trial = TrialRecord(
+                key=TrialKey(offer.write_key, 1 if prior is None else prior['lifetime'] + 1),
+                epoch_id=epoch.epoch_id,
+                phase_version=offer.phase_version,
+                write_op_id=offer.write_op_id,
+                project_id=offer.project_id,
+                bucket=epoch.bucket(offer.write_key),
+                priority=offer.priority,
+                state=TrialState.OFFERED,
+                work=WorkState.PENDING,
+                offered_at=_instant(stamp),
+                settled_at=None,
+                stored_id=None,
+                parent_id=None if pair is None else pair.parent_id,
+                parent_sha256=None if pair is None else pair.parent_sha256,
+                child_sha256=None if pair is None else pair.child_sha256,
+            )
+            await unit.execute(
+                f'INSERT INTO trials ({_TRIAL_COLUMNS})'
+                f' VALUES ({", ".join("?" for _ in _TRIAL_COLUMN_NAMES)})',
+                (
+                    trial.key.write_key, trial.key.lifetime, trial.epoch_id, trial.phase_version,
+                    trial.write_op_id, trial.project_id, trial.bucket, trial.priority.value,
+                    trial.state.value, trial.work.value, stamp, None, None, trial.parent_id,
+                    trial.parent_sha256, trial.child_sha256,
+                ),
+            )
+            if pair is not None:
+                await unit.execute(
+                    'INSERT INTO trial_pairs'
+                    ' (write_key, lifetime, parent_id, parent_text, child_text, captured_at)'
+                    ' VALUES (?, ?, ?, ?, ?, ?)',
+                    (
+                        trial.key.write_key, trial.key.lifetime, pair.parent_id,
+                        pair.parent_text, pair.child_text, stamp,
+                    ),
+                )
+        return OfferResult(OfferOutcome.ENROLLED, trial)
+
+    async def settle(self, receipt: Receipt) -> SettleResult:
+        """Settle the trial bound to *receipt.write_op_id* from the journal's account, once."""
+        async with self._unit('settle') as access, access.write() as unit:
+            row = await _first(
+                unit,
+                f'SELECT {_TRIAL_COLUMNS} FROM trials WHERE write_op_id = ?',
+                (receipt.write_op_id,),
+            )
+            if row is None:
+                return SettleResult(SettleOutcome.UNKNOWN_WRITE_OP, None)
+            trial = _trial_record(row)
+            if trial.state is not TrialState.OFFERED:
+                return SettleResult(SettleOutcome.ALREADY_TERMINAL, trial)
+            if receipt.state is ReceiptState.PENDING:
+                return SettleResult(SettleOutcome.STILL_PENDING, trial)
+            stored_id: str | None = None
+            if receipt.state is ReceiptState.FAILED:
+                state, outcome = TrialState.FAILED, SettleOutcome.FAILED
+            elif len(receipt.stored_ids) == 1:
+                state, outcome = TrialState.SETTLED, SettleOutcome.SETTLED
+                stored_id = receipt.stored_ids[0]
+            else:
+                state, outcome = TrialState.AMBIGUOUS, SettleOutcome.AMBIGUOUS
+            has_pair = await _first(
+                unit,
+                'SELECT 1 FROM trial_pairs WHERE write_key = ? AND lifetime = ?',
+                (trial.key.write_key, trial.key.lifetime),
+            ) is not None
+            work = trial.work
+            if work is WorkState.PENDING and not (state is TrialState.SETTLED and has_pair):
+                work = WorkState.DONE
+            settled_stamp = _stamp(receipt.at)
+            await unit.execute(
+                'UPDATE trials SET state = ?, work = ?, settled_at = ?, stored_id = ?'
+                ' WHERE write_key = ? AND lifetime = ?',
+                (
+                    state.value, work.value, settled_stamp, stored_id,
+                    trial.key.write_key, trial.key.lifetime,
+                ),
+            )
+            if stored_id is not None and has_pair:
+                await unit.execute(
+                    'UPDATE trial_pairs SET child_id = ? WHERE write_key = ? AND lifetime = ?',
+                    (stored_id, trial.key.write_key, trial.key.lifetime),
+                )
+        return SettleResult(outcome, TrialRecord(
+            key=trial.key,
+            epoch_id=trial.epoch_id,
+            phase_version=trial.phase_version,
+            write_op_id=trial.write_op_id,
+            project_id=trial.project_id,
+            bucket=trial.bucket,
+            priority=trial.priority,
+            state=state,
+            work=work,
+            offered_at=trial.offered_at,
+            settled_at=_instant(settled_stamp),
+            stored_id=stored_id,
+            parent_id=trial.parent_id,
+            parent_sha256=trial.parent_sha256,
+            child_sha256=trial.child_sha256,
+        ))
+
+    async def unsettled(self, limit: int) -> tuple[TrialRecord, ...]:
+        """OFFERED trials awaiting a receipt, oldest first."""
+        page = _page(limit)
+        async with self._unit('unsettled') as access:
+            rows = await access.read_all(
+                f"SELECT {_TRIAL_COLUMNS} FROM trials WHERE state = 'offered'"
+                ' ORDER BY offered_at, rowid LIMIT ?',
+                (page,),
+            )
+        return tuple(_trial_record(row) for row in rows)
+
+    async def pending_work(self, limit: int) -> tuple[PendingTrial, ...]:
+        """Settled trials whose evaluation is still due, with their frozen pair; live first, then oldest."""
+        page = _page(limit)
+        async with self._unit('pending_work') as access:
+            rows = await access.read_all(
+                f'SELECT {_TRIAL_JOIN_COLUMNS}, p.parent_text, p.child_text'
+                ' FROM trials t JOIN trial_pairs p'
+                ' ON p.write_key = t.write_key AND p.lifetime = t.lifetime'
+                f" WHERE t.state = 'settled' AND t.work = 'pending' ORDER BY {_WORK_ORDER} LIMIT ?",
+                (page,),
+            )
+        return tuple(_pending_trial(row) for row in rows)
+
+    async def finish_work(self, key: TrialKey) -> None:
+        """Mark *key*'s evaluation done, freeing its capacity; finishing twice changes nothing."""
+        async with self._unit('finish_work') as access, access.write() as unit:
+            await unit.execute(
+                "UPDATE trials SET work = 'done' WHERE write_key = ? AND lifetime = ? AND work = 'pending'",
+                (key.write_key, key.lifetime),
+            )
+
+    async def pending_count(self) -> int:
+        async with self._unit('pending_count') as access:
+            row = await access.read_one("SELECT COUNT(*) AS n FROM trials WHERE work = 'pending'")
+        return 0 if row is None else row['n']
+
+    async def gap_counts(self, epoch_id: str) -> Mapping[GapReason, int]:
+        """Every gap reason's count for *epoch_id*, zero where none was recorded."""
+        async with self._unit('gap_counts') as access:
+            rows = await access.read_all(
+                'SELECT reason, count FROM gaps WHERE epoch_id = ? LIMIT ?',
+                (epoch_id, len(GapReason)),
+            )
+        counts = dict.fromkeys(GapReason, 0)
+        counts.update({GapReason(row['reason']): row['count'] for row in rows})
+        return MappingProxyType(counts)
