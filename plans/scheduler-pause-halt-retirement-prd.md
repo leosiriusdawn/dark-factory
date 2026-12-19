@@ -38,7 +38,8 @@ What an operator observes if this PRD lands:
   still says breached, and the merge queue's `wip_conflict` rehydration (leaf η) gains the
   same re-test. `operator` and `watcher_guard` re-assert deliberately — a quiesce and a
   crashloop guard are *meant* to survive a restart — and that is a policy-table entry an
-  operator can read, not an accident. (Corrected at decompose: the earlier blanket phrasing
+  operator can read, not an accident. (Amended 2026-12-19, task 6473: `watcher_guard` no
+  longer halts at all, see decision 9; only `operator` re-asserts deliberately.) (Corrected at decompose: the earlier blanket phrasing
   "no halt of any class … without its predicate being re-tested" contradicted the two
   re-assert rows in §6's own table.)
 
@@ -170,6 +171,18 @@ No other novel substrate; the rest is deletion and re-wiring of existing calls.
    watcher trip would be **rejected at set time and silently fail to halt** — during the
    cost runaway the guard exists to stop.
 
+   **Amended 2026-12-19 (task 6473): the exception is withdrawn.** Leo ruled on 2026-10-07
+   at gate task 4721, from principle and without waiting for task 4703's measurement, that
+   a watcher-guard trip must not pause the scheduler. Task 6473 implements it:
+   `watcher_guard` may no longer halt (its §6 row now matches `ewa_rate` and `park_stop`),
+   and a `watcher_crashloop` or `watcher_misconfigured` trip stops only the watcher
+   supervisor and files the born-at-L2 `watcher_supervisor_down` escalation
+   (`orchestrator/src/orchestrator/harness.py::Harness._check_watcher_guard`). The supervisor
+   stop is what caps the watcher burn (see §10), so the cost bound survives the change.
+   The `WATCHER_GUARD` enum member stays: a legacy persisted `watcher_guard` row must parse
+   as its own class so the restart declines and clears it, rather than reading it as an
+   `operator` hold that would re-assert forever.
+
 
 ## 5. Cross-PRD relationship + seam owners (G4)
 
@@ -211,7 +224,7 @@ class PauseClass(StrEnum):
 | `park_stop` | **no** — escalate only | no (halt stops `blocked` transitions) | n/a | n/a | n/a | n/a |
 | `cost_ceiling` | yes | **yes** — trailing-24h spend query | yes | re-test; halt only if still breached | **auto-resume on re-test** | predicate self-clears |
 | `no_landings` | yes | partly (disk yes, landings no) | yes | re-test the disk limb; else re-assert | its own evidence resume, **scoped to its own class** | leaf θ backstop |
-| `watcher_guard` | yes — **recorded exception, see decision 9** | no (the guard stops the supervisor, so no further exits are recorded) | yes | re-assert | **never** automatic | leaf θ backstop |
+| `watcher_guard` | **no** — stops the watcher supervisor and files the born-at-L2 `watcher_supervisor_down` escalation (decision 9, amended by task 6473) | no (the guard stops the supervisor, so no further exits are recorded) | n/a | n/a (a legacy row is declined and cleared) | n/a | n/a |
 | `operator` | yes | n/a (deliberate) | yes | re-assert — deliberate holds survive by design | **never** automatic | `hold_owner` + `expires_at` required at set time; expiry escalates, never resumes |
 
 **Invariants.**
@@ -248,7 +261,7 @@ Each row faces both the producer (the trip site) and the consumer (the operator 
 | 10 | Merge-halt rehydration re-tests (3876) | preserved pending `wip_conflict` L1; `project_root` clean, no unmerged index | merge queue is **not** halted after restart; a distinguishable log line names the re-tested predicate |
 | 11 | Merge-halt still re-asserts when dirty (3876) | preserved `wip_conflict` L1; `project_root` genuinely has conflict markers | merge queue halted after restart, as today |
 | 12 | A `no_landings` halt needs no owner/expiry | the no-landings breaker trips and calls `force_halt_scheduler(reason=trip.reason)` with no `hold_owner`/`expires_at` | the halt is ACCEPTED and the scheduler pauses; decision 5's mandatory-field check applies only to `pause_class = operator` |
-| 13 | A watcher-guard halt still halts and re-asserts | `watcher_crashloop` threshold reached, then a restart | `scheduler_paused(watcher_guard)`; after restart `scheduler_pause_restored` re-asserts it; no owner/expiry demanded; θ's bound applies |
+| 13 | A watcher-guard trip does not halt (amended by task 6473) | `watcher_crashloop` threshold reached; separately, a restart over a legacy persisted `watcher_guard` row | no `scheduler_paused`; the supervisor stops; one `watcher_supervisor_down` L2 is filed; a legacy row is declined at restart (`scheduler_pause_restored` with `reasserted=false`) and cleared |
 
 ## 8. Decomposition plan (leaf → user-observable signal)
 
@@ -369,6 +382,9 @@ No waivers required.
   `pause_scheduler` succeeds. So the cost rationale recorded above may not survive
   contact with the code; 4703 owns refuting or confirming it. Note task **4000** owns the
   adjacent misconfigured-counter change and 4703 must not re-open it.
+  **Closed 2026-12-19 by task 6473:** gate 4721 was ruled (Leo, 2026-10-07) and the trip's
+  `pause_scheduler` call is removed; `watcher_guard` may no longer halt (decision 9 as
+  amended).
 
 ## 11. Open questions (tactical)
 
