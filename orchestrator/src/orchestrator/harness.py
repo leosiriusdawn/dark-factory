@@ -432,7 +432,10 @@ from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_hosts import HostPool, remote_runner_factory, task_verify_hosts
 from orchestrator.verify_runner import RunnerUnavailable
 from orchestrator.watcher_rotation_exit import (
+    WATCHER_DRAINED_CLAIM_DISPUTED_ALARM,
     WATCHER_EXIT_SCHEMA,
+    DrainCorroboration,
+    DrainVerdict,
     RotationExit,
     WatcherExitReason,
     claimed_exit_reason,
@@ -16687,6 +16690,45 @@ class Harness:
             )
             return None
 
+    def _report_unhonoured_drained_claim(
+        self, corroboration: DrainCorroboration, *, duration: float, launched_at: datetime,
+    ) -> None:
+        """Say why a rotation's drained claim did not earn the guard bypass.
+
+        A DISPUTED claim files the deduped born-at-L2; a late arrival or an
+        unreadable queue is only logged.  Other verdicts say nothing.
+        """
+        match corroboration.verdict:
+            case DrainVerdict.DISPUTED:
+                ids = ', '.join(corroboration.disputed_ids)
+                self._file_deduped_born_at_l2(
+                    WATCHER_DRAINED_CLAIM_DISPUTED_ALARM,
+                    summary=(
+                        'escalation-watcher-auto claimed exit_reason=drained but '
+                        f'{len(corroboration.disputed_ids)} actionable L1 predating its '
+                        f'launch remain: {ids}'
+                    ),
+                    detail=(
+                        f'A watcher rotation launched at {launched_at.isoformat()} ran '
+                        f'{duration:.1f}s and ended with exit_reason=drained, yet the '
+                        "supervisor's own actionable-L1 read still holds L1s filed before "
+                        f'that launch: {ids}.  The supervisor refused the '
+                        'watcher_misconfigured guard bypass and treated the exit as an '
+                        'unmarked one.  A drained claim the queue contradicts is the '
+                        'charter-loss signature (plans/resume-charter-loss-remediation-prd.md '
+                        "INV-3): read that rotation's transcript through its session id and "
+                        'check the named L1s.'
+                    ),
+                )
+            case DrainVerdict.LATE_ARRIVAL | DrainVerdict.UNVERIFIABLE:
+                logger.warning(
+                    'Escalation-watcher-auto: drained claim not corroborated (%s); '
+                    'treating the exit as unmarked',
+                    corroboration.verdict.name,
+                )
+            case DrainVerdict.NOT_CLAIMED | DrainVerdict.AGREED:
+                pass
+
     async def _trailing_24h_watcher_spend(
         self, *, wall_clock: Callable[[], datetime] = _utc_now,
     ) -> float | None:
@@ -16906,6 +16948,9 @@ class Harness:
             logger.info(
                 'Escalation-watcher-auto rotation exited: exit_reason=%s arm=%s duration=%.1fs',
                 exit_reason, rotation_exit.name, duration,
+            )
+            self._report_unhonoured_drained_claim(
+                corroboration, duration=duration, launched_at=launched_at,
             )
 
             match rotation_exit:
