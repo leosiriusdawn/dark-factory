@@ -228,10 +228,11 @@ from fused_memory.server.grouped_read import (
     # loss without being one.
     AMENDMENT_KIND,
     CONTESTED_METADATA_KEY,
+    GROUPING_SKIPPED_KEY,
     PARENT_ID_KEY,
     SIGHTING_KIND,
     group_memory_document,
-    group_search_results,
+    group_search_reply,
 )
 from fused_memory.server.guard_excerpt import excerpt_fields
 from fused_memory.server.link_ack import LINK_ACK_KEY, link_ack
@@ -4904,7 +4905,10 @@ def create_mcp_server(
             to, and a child-only match is replaced by that canonical. So a
             search with limit=10 can legitimately return FEWER than 10 top-level
             results, and a matched child's id/body is found INSIDE its parent's
-            entry, not beside it.
+            entry, not beside it.  Above a fixed hit ceiling, results are
+            returned UNGROUPED (children appear as their own hits) and the
+            reply carries 'grouping_skipped': {'hit_count', 'ceiling'}, where
+            'ceiling' is the threshold applied.
 
             A result carrying children gains a 'grouped' block:
             {'amendments': [{'id','content','created_at','kind'}],
@@ -4928,8 +4932,11 @@ def create_mcp_server(
             reads FAILED — not that there are no children — and such a hit
             suppresses nothing; a top-level 'parent_unresolved': True means the
             hit is a child whose parent_id no store could resolve, and it stays
-            a top-level hit.  A record that is neither a child nor has children
-            carries no 'grouped' key at all.
+            a top-level hit; a top-level 'parent_unavailable': True (+
+            'error_type') means the parent LOOKUP failed, so whether the
+            pointer dangles is unknown, and the hit stays top-level too.  A
+            record that is neither a child nor has children carries no
+            'grouped' key at all.
 
             ATTRIBUTION (task 3137).  Every top-level result carries 'agent_id' (the writer),
             'task_id' (the writer's metadata task_id, as a string) and 'project_id' (the
@@ -5035,8 +5042,11 @@ def create_mcp_server(
             # degraded/failed_stores/failure_diagnostics are read BELOW off
             # `results` (the SearchResults object), never off the grouped list —
             # that metadata does not survive a list transform.
+            # The skip marker comes back WITH the list, so the reply stamps what
+            # grouping did rather than re-deriving it from the hit count.
+            skipped: dict[str, int] | None = None
             try:
-                grouped_results = await group_search_results(
+                grouped_results, skipped = await group_search_reply(
                     memory_service,
                     project_id,
                     results,
@@ -5053,6 +5063,8 @@ def create_mcp_server(
                 )
                 grouped_results = [r.model_dump() for r in results]
             response: dict[str, Any] = {'results': grouped_results}
+            if skipped is not None:
+                response[GROUPING_SKIPPED_KEY] = skipped
             task_facts = await task_facts_field(
                 results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
                 declared_links_unavailable=getattr(results, 'declared_links_unavailable', None),
@@ -5105,7 +5117,7 @@ def create_mcp_server(
                     extra={'project_id': project_id},
                 )
                 search_summary = fallback_search_summary(
-                    len(results), failed_stores=degraded_stores,
+                    len(grouped_results), failed_stores=degraded_stores,
                 )
             await _log_read(
                 operation='search',

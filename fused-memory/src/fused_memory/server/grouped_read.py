@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 # ``split_managed_metadata`` / ``MEM0_MANAGED_METADATA_KEYS`` — the DECIDED
 # HOME (INV-5 / PRD D12) for "which payload keys are mem0's own".  A raw
@@ -163,10 +163,12 @@ NESTED_ENTRY_METADATA_KEYS = (*ORIGIN_PROJECT_TAG_KEYS, SUPERSEDED_BY_METADATA_K
 #: learns the dangling-pointer fault by the same key everywhere.
 PARENT_UNRESOLVED_KEY = 'parent_unresolved'
 
-#: Marks a parent whose EXISTENCE probe itself failed: we did not learn whether
-#: the pointer dangles.  Deliberately distinct from
-#: :data:`PARENT_UNRESOLVED_KEY` (which asserts a genuine miss) for the same
-#: reason ``children_unavailable`` is distinct from a zero count.
+#: Marks a parent whose LOOKUP itself failed: we did not learn whether the
+#: pointer dangles.  Carried, with the failure's ``error_type``, by the same two
+#: surfaces as :data:`PARENT_UNRESOLVED_KEY` — the search entry and the grouped
+#: block of a point-id read — and deliberately distinct from it (which asserts a
+#: genuine miss) for the same reason ``children_unavailable`` is distinct from a
+#: zero count.  Both are derived by :func:`_parent_pointer_markers`.
 PARENT_UNAVAILABLE_KEY = 'parent_unavailable'
 
 #: Ceiling on grouped-document builds (and parent lookups) in flight at once.
@@ -177,6 +179,15 @@ PARENT_UNAVAILABLE_KEY = 'parent_unavailable'
 #: repo's other bounded fan-outs (``memory_service`` rebuild: ``Semaphore(20)``,
 #: ``task_curator``: ``Semaphore(10)``).
 _MAX_CONCURRENT_GROUP_READS = 10
+
+#: Above this many hits, :func:`group_search_results` returns the list UNGROUPED
+#: at zero backend reads.  Grouping costs one child count per Mem0 hit, so the
+#: caller's ``limit`` sets its price; at the ceiling the worst case is ten waves
+#: of :data:`_MAX_CONCURRENT_GROUP_READS`.
+GROUPED_SEARCH_HIT_CEILING = 100
+
+#: The reply key carrying :func:`grouping_skipped_marker`.
+GROUPING_SKIPPED_KEY = 'grouping_skipped'
 
 
 async def _bounded_gather(coros: Iterable[Awaitable[Any]]) -> list:
@@ -201,6 +212,20 @@ async def _bounded_gather(coros: Iterable[Awaitable[Any]]) -> list:
             return await coro
 
     return await gather_collect(_run(coro) for coro in coros)
+
+
+def grouping_skipped_marker(hit_count: int) -> dict[str, int] | None:
+    """The ``grouping_skipped`` value for *hit_count* hits, or ``None`` when they are grouped.
+
+    The single home of the ceiling test, applied once per search by
+    :func:`group_search_reply`, which hands the search tool the marker together
+    with the list it describes.  An ungrouped list is a superset of the
+    grouped one, so skipping loses no content, but an unmarked skipped reply
+    would read as a childless one.
+    """
+    if hit_count <= GROUPED_SEARCH_HIT_CEILING:
+        return None
+    return {'hit_count': hit_count, 'ceiling': GROUPED_SEARCH_HIT_CEILING}
 
 
 def is_contested_child(meta: Mapping[str, Any] | None) -> bool:
@@ -301,9 +326,8 @@ async def build_grouped_document(
     under-report a fan-out wider than the scroll limit.
 
     COST ORDERING (mirrors task 3197's delete gate, for the same reason): the
-    un-kinded TOTAL child count runs FIRST and short-circuits on zero, so the
-    common path — every canonical on today's corpus, where ``parent_id`` has
-    zero live footprint — pays one cheap exact count and issues no scroll at
+    un-kinded TOTAL child count runs FIRST and short-circuits on zero, so a
+    childless canonical pays one cheap exact count and issues no scroll at
     all.  The detail reads are paid only when they buy something the total
     cannot: the per-kind split and the child bodies the entries need, and they
     then run CONCURRENTLY with each other (they share no data dependency).
@@ -479,38 +503,68 @@ def _promoted_parent(parent_id: str, record: Mapping[str, Any]) -> MemoryResult:
     )
 
 
+def _parent_pointer_markers(
+    outcome: object, *, project_id: str, parent_id: str,
+) -> dict[str, Any]:
+    """What a parent lookup's *outcome* lets a child's entry claim about its pointer.
+
+    *outcome* is the ``get_memory_by_id`` result for the parent, or the
+    Exception that read raised.  A failed lookup is :data:`PARENT_UNAVAILABLE_KEY`
+    plus its ``error_type``, and is logged: we did not learn whether the pointer
+    dangles.  A falsy record is :data:`PARENT_UNRESOLVED_KEY`, a genuine miss.  A
+    record earns no marker, so an EMPTY result means the parent resolved.  The
+    one rule both surfaces stamp and log by.
+    """
+    if isinstance(outcome, Exception):
+        logger.warning(
+            'grouped_read: parent lookup FAILED for parent_id=%s in project=%s; '
+            'marking the pointer %s rather than claiming it resolves or dangles',
+            parent_id,
+            project_id,
+            PARENT_UNAVAILABLE_KEY,
+            exc_info=outcome,
+            extra={'project_id': project_id, 'parent_id': parent_id},
+        )
+        return {PARENT_UNAVAILABLE_KEY: True, 'error_type': type(outcome).__name__}
+    if not outcome:
+        return {PARENT_UNRESOLVED_KEY: True}
+    return {}
+
+
+class _ParentLookups(NamedTuple):
+    """Each absent parent's lookup: promoted to a hit, or the markers it earned."""
+
+    resolved: dict[str, MemoryResult]
+    markers: dict[str, dict[str, Any]]
+
+
 async def _resolve_absent_parents(
     service: Any,
     project_id: str,
     parent_ids: list[str],
-) -> dict[str, MemoryResult]:
+) -> _ParentLookups:
     """Fetch each parent NOT already present in the hit list, once, concurrently.
 
-    A parent that does not resolve is simply absent from the returned mapping —
-    the caller keeps that child as a top-level hit rather than dropping it, so
-    a dangling pointer can never make a child's content unreachable.
+    A parent that does not resolve is absent from ``resolved`` and carries its
+    :func:`_parent_pointer_markers` in ``markers`` — the caller keeps that child
+    as a top-level hit rather than dropping it, so neither a dangling pointer
+    nor a failed lookup can make a child's content unreachable.
     """
+    resolved: dict[str, MemoryResult] = {}
+    markers: dict[str, dict[str, Any]] = {}
     if not parent_ids:
-        return {}
+        return _ParentLookups(resolved, markers)
     records = await _bounded_gather(
         service.get_memory_by_id(project_id=project_id, memory_id=parent_id)
         for parent_id in parent_ids
     )
-    resolved: dict[str, MemoryResult] = {}
     for parent_id, record in zip(parent_ids, records, strict=True):
-        if isinstance(record, Exception):
-            logger.warning(
-                'grouped_read: parent lookup FAILED for parent_id=%s in project=%s; '
-                'keeping the child as a top-level hit',
-                parent_id,
-                project_id,
-                exc_info=record,
-                extra={'project_id': project_id, 'parent_id': parent_id},
-            )
-            continue
-        if record:
+        found = _parent_pointer_markers(record, project_id=project_id, parent_id=parent_id)
+        if found:
+            markers[parent_id] = found
+        else:
             resolved[parent_id] = _promoted_parent(parent_id, record)
-    return resolved
+    return _ParentLookups(resolved, markers)
 
 
 def _carve_outs_allow_suppression(
@@ -678,11 +732,17 @@ async def group_search_results(
       the child's rank slot (D6), so a child's content is never unreachable.
     * A parent reached both ways is emitted EXACTLY once, keeping the higher
       ``relevance_score``.
-    * A child the grouping cannot account for — contested, dangling parent, or
-      failed parent grouping — survives untouched; see :func:`_suppress_child`.
+    * A child the grouping cannot account for — contested, dangling or
+      unreadable parent, or failed parent grouping — survives untouched; see
+      :func:`_suppress_child`.  One whose parent did not resolve carries the
+      :func:`_parent_pointer_markers` saying why.
     * Every child that IS swallowed is first pinned into its parent's block
       with its full body (:func:`_pin_matched_child`), so a suppressed child's
       text is never lost from the response.
+    * Above :data:`GROUPED_SEARCH_HIT_CEILING` hits the list is returned
+      UNGROUPED, at zero backend reads.  This function drops the marker that
+      says so; a caller that must report the skip uses
+      :func:`group_search_reply`, which returns both.
 
     The list only ever shrinks, and survivors keep their relative order.
 
@@ -692,8 +752,55 @@ async def group_search_results(
         own warning) — this function returns a plain ``list``.  Read those
         attributes BEFORE calling it.
     """
+    reply = await group_search_reply(
+        service, project_id, results, amendment_text_chars=amendment_text_chars,
+    )
+    return reply.results
+
+
+class GroupedSearchReply(NamedTuple):
+    """A grouped hit list and the ``grouping_skipped`` marker, decided together."""
+
+    results: list[dict[str, Any]]
+    #: :func:`grouping_skipped_marker`'s value when grouping was skipped, else ``None``.
+    grouping_skipped: dict[str, int] | None
+
+
+async def group_search_reply(
+    service: Any,
+    project_id: str,
+    results: Sequence[Any],
+    *,
+    amendment_text_chars: int = DEFAULT_AMENDMENT_TEXT_CHARS,
+) -> GroupedSearchReply:
+    """:func:`group_search_results`, plus the marker saying whether it skipped.
+
+    The search tool's entry point: the decision to skip grouping and the marker
+    reporting it are taken in ONE place, so the tool stamps what grouping did
+    rather than re-deriving it from the hit count.
+    """
     _require_positive_text_cap(amendment_text_chars)
     hits = list(results)
+    skipped = grouping_skipped_marker(len(hits))
+    if skipped is not None:
+        return GroupedSearchReply([hit.model_dump() for hit in hits], skipped)
+    grouped = await _group_hits(
+        service, project_id, hits, amendment_text_chars=amendment_text_chars,
+    )
+    return GroupedSearchReply(grouped, None)
+
+
+async def _group_hits(
+    service: Any,
+    project_id: str,
+    hits: list[Any],
+    *,
+    amendment_text_chars: int,
+) -> list[dict[str, Any]]:
+    """The grouping itself, for a hit list already under the ceiling.
+
+    Behaviour is documented on :func:`group_search_results`.
+    """
     # NON-EMPTY is part of "usable id" everywhere in this module: mem0 hits are
     # built with ``id=item.get('id', '')``, so '' is reachable, and it is not an
     # identity — treating it as one would make two id-less hits the same hit.
@@ -713,7 +820,7 @@ async def group_search_results(
         for parent_id in dict.fromkeys(child_parents.values())
         if parent_id not in hit_by_id
     ]
-    resolved = await _resolve_absent_parents(service, project_id, absent)
+    lookups = await _resolve_absent_parents(service, project_id, absent)
 
     # Grouped documents are built BEFORE any suppression decision, because
     # "did this parent's grouping actually succeed?" is itself a carve-out:
@@ -733,7 +840,7 @@ async def group_search_results(
             + [
                 parent_id
                 for parent_id in dict.fromkeys(child_parents.values())
-                if parent_id in hit_by_id or parent_id in resolved
+                if parent_id in hit_by_id or parent_id in lookups.resolved
             ]
         )
     )
@@ -774,7 +881,7 @@ async def group_search_results(
         parent_id = child_parents.get(index)
         if parent_id is None:
             continue
-        parent_base = hit_by_id.get(parent_id) or resolved.get(parent_id)
+        parent_base = hit_by_id.get(parent_id) or lookups.resolved.get(parent_id)
         block = block_by_id.get(parent_id)
         if block is None or not _carve_outs_allow_suppression(
             getattr(hit, 'metadata', None), parent_base, block
@@ -786,7 +893,9 @@ async def group_search_results(
     entries: dict[str, dict[str, Any]] = {}
     for index, hit in enumerate(hits):
         parent_id = child_parents.get(index)
-        parent_base = (hit_by_id.get(parent_id) or resolved.get(parent_id)) if parent_id else None
+        parent_base = (
+            (hit_by_id.get(parent_id) or lookups.resolved.get(parent_id)) if parent_id else None
+        )
         child_meta = getattr(hit, 'metadata', None) if parent_id else None
         if parent_id and _suppress_child(
             getattr(hit, 'id', None), child_meta, parent_base, block_by_id.get(parent_id)
@@ -794,7 +903,8 @@ async def group_search_results(
             # _suppress_child's UNRESOLVABLE-PARENT carve-out already returned
             # False for a None parent_base; restated so the checker sees it too.
             assert parent_base is not None
-            target_id, base, parent_unresolved = parent_id, parent_base, False
+            target_id, base = parent_id, parent_base
+            pointer_markers: dict[str, Any] = {}
         else:
             # Not a child, or a child a carve-out keeps: it stays a top-level
             # hit in its own right.  A hit with no usable id — absent, non-str,
@@ -807,7 +917,7 @@ async def group_search_results(
             hit_id = getattr(hit, 'id', None)
             target_id = hit_id if isinstance(hit_id, str) and hit_id else f'\x00no-id:{index}'
             base = hit
-            parent_unresolved = bool(parent_id) and parent_base is None
+            pointer_markers = lookups.markers.get(parent_id, {}) if parent_id else {}
         score = getattr(hit, 'relevance_score', 0.0)
         existing = entries.get(target_id)
         if existing is not None:
@@ -815,10 +925,9 @@ async def group_search_results(
             continue
         entry = base.model_dump()
         entry['relevance_score'] = score
-        if parent_unresolved:
-            # Loud rather than silent: this hit points at a parent no store
-            # could resolve, so its group is genuinely unknown — not empty.
-            entry[PARENT_UNRESOLVED_KEY] = True
+        # Loud rather than silent: a kept child whose parent did not resolve
+        # says whether the pointer dangles or its lookup failed.
+        entry.update(pointer_markers)
         block = block_by_id.get(target_id)
         if block:
             entry['grouped'] = block
@@ -884,17 +993,7 @@ async def group_memory_document(
     if block:
         parent.update(block)
     grouped: dict[str, Any] = {'parent': parent}
-    if isinstance(parent_record, Exception):
-        logger.warning(
-            'grouped_read: parent existence probe FAILED for parent_id=%s in '
-            'project=%s; marking the pointer UNVERIFIED rather than claiming it resolves',
-            parent_id,
-            project_id,
-            exc_info=parent_record,
-            extra={'project_id': project_id, 'parent_id': parent_id},
-        )
-        grouped[PARENT_UNAVAILABLE_KEY] = True
-        grouped['error_type'] = type(parent_record).__name__
-    elif not parent_record:
-        grouped[PARENT_UNRESOLVED_KEY] = True
+    grouped.update(
+        _parent_pointer_markers(parent_record, project_id=project_id, parent_id=parent_id)
+    )
     return grouped
