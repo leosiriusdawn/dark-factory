@@ -3479,8 +3479,13 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   both knobs are restart-only. The hard floor is the laptop's own low-battery
   guard (task 9051, below).
 - **`divergence`**: held after the land-time cross-check found a local/remote
-  verdict divergence (the drift check never benches a host). It has no stored
-  reason today and is cleared only by an operator.
+  verdict divergence (the drift check never benches a host). Its `reason`
+  names the cross-check that benched it (merge commit, task, and both arms'
+  categories), and `unavailable_since` / `unavailable_secs` say when (task
+  7267). It shows in `get_merge_queue()`'s hosts block, the merge heartbeat
+  and `--report`'s `VERIFY-HOST-BENCHES` line, as the other classes do. A
+  host's first bench wins. `reason` is None for a host held over from an
+  earlier merge worker of the same process. Only an operator clears it.
 
 A restart clears every bench. So when a restarted orchestrator's merge worker
 starts, it resolves the unreachability and skew L1s, and any L2 promoted from
@@ -3501,7 +3506,10 @@ makes a bench sticky and never downgrades a skew bench.
 The operator clear is the escalation MCP tool
 `clear_verify_host_quarantine(host)`. It frees the host without probing it
 (use it once the cause is fixed), resolves the open unreachability and skew
-L1s, and returns `{host, cleared, quarantine_class, was_sticky}`. A PARKED
+L1s, and returns `{host, cleared, quarantine_class, was_sticky, bench_reason,
+benched_since}`, plus `reason` only when nothing was cleared. `bench_reason`
+and `benched_since` are the bench that was cleared (None when the host was not
+benched), and a clear drops a divergence bench's stored reason. A PARKED
 slot is still freed only after a clean probe shows no stale verify running
 there. Like a restart, a clear resets the host's per-commit sticky count, so
 its next skew bench is a first one again.

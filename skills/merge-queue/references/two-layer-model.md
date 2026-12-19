@@ -125,7 +125,9 @@ RU-tracked, independent of quarantine, so a host accumulating failures below the
 quarantine threshold is visible too — `unavailable_since` is an absolute epoch
 (for log correlation), `unavailable_secs` the derived downtime relative to the
 snapshot's own clock (the "how long has this host been down" form, matching every
-other age field). `hosts == []` means the allocator has not been built yet (no
+other age field). For a divergence bench, `reason` and `unavailable_since` /
+`unavailable_secs` come from its stored record (task 7267), not from an RU
+episode. `hosts == []` means the allocator has not been built yet (no
 verify dispatched) — deliberately not a fabricated `local` entry.
 
 An RU-tracked host with **no allocator slot** (an orphan — e.g. a remote dropped

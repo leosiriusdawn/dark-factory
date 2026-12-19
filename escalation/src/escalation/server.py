@@ -5367,15 +5367,15 @@ def create_server(
         """Return a benched remote verify host to this orchestrator's verify pool.
 
         The operator clear for a host the merge worker benched (task 6565,
-        design D6): an unreachable ('ru') or gate-skew ('skew') bench —
-        including a STICKY skew bench, which is never re-admitted
-        automatically — or a verdict-divergence quarantine.  It does not probe
-        the host first; use it once the cause is fixed.  A PARKED slot is still
-        freed only after a clean probe that no stale verify runs there.  The
-        open unreachability and skew L1s for the host are resolved.
+        design D6): an unreachable ('ru'), gate-skew ('skew', even STICKY) or
+        verdict-divergence bench.  It does not probe the host first; use it
+        once the cause is fixed.  A PARKED slot is still freed only after a
+        clean probe that no stale verify runs there.  The open unreachability
+        and skew L1s for the host are resolved.
 
-        Returns ``{host, cleared, quarantine_class, was_sticky}`` plus
-        ``reason`` when nothing was cleared (no orchestrator, no merge worker,
+        Returns ``{host, cleared, quarantine_class, was_sticky, bench_reason,
+        benched_since}`` (the bench cleared, None if none) plus ``reason``
+        when nothing was cleared (no orchestrator, no merge worker,
         an unknown or un-benched host, or a PARKED slot not yet clean).
         """
         if harness is None:
