@@ -6,9 +6,8 @@ axes (smooth instants, bin edges with their exposure, labelled ticks), per
 ``plans/dashboard-unified-rate-card-prd.md`` §5 C1 (ladder table, item 1).
 
 Split out of :mod:`dashboard.data.rate_series` (task 14545's heuristic-14
-decision): this layer imports nothing from it. ``rate_series`` re-exports
-the public names, so the PRD's single home for alignment and the ladder
-still answers ``from dashboard.data.rate_series import align_floor``.
+decision): this layer imports nothing from it. This module is the one home
+of these names (PRD §4), and consumers import them from here.
 Pure: nothing here reads a clock.
 """
 
