@@ -435,6 +435,8 @@ from orchestrator.watcher_rotation_exit import (
     WATCHER_DRAINED_CLAIM_DISPUTED_ALARM,
     WATCHER_DRAINED_EXIT_STORM_ALARM,
     WATCHER_EXIT_SCHEMA,
+    WATCHER_SUPERVISOR_ROLE,
+    WATCHER_SUPERVISOR_SENTINEL,
     DrainCorroboration,
     DrainVerdict,
     RotationExit,
@@ -10324,12 +10326,13 @@ class Harness:
     # escalations.  One canonical root_cause keys all watcher-outage L2s
     # regardless of trip reason (crashloop / misconfigured / cost-ceiling /
     # disabled) — the dedup contract from plans/escalation-l2-tiering.md.
-    _WATCHER_OUTAGE_SENTINEL: str = '__watcher_supervisor__'
+    # Sentinel and role come from the leaf module, shared with the drained-exit alarms.
+    _WATCHER_OUTAGE_SENTINEL: str = WATCHER_SUPERVISOR_SENTINEL
     _WATCHER_OUTAGE_ROOT_CAUSE: str = 'watcher_supervisor_down'
     _WATCHER_OUTAGE_ALARM: ClassVar[BornAtL2Alarm] = BornAtL2Alarm(
         root_cause=_WATCHER_OUTAGE_ROOT_CAUSE,
         task_id=_WATCHER_OUTAGE_SENTINEL,
-        role='orchestrator-watcher-supervisor',
+        role=WATCHER_SUPERVISOR_ROLE,
         category=EscalationCategory.INFRA_ISSUE,
         suggested_action='investigate_watcher_supervisor',
         created_reason='watcher-supervisor-outage',

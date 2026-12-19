@@ -159,6 +159,7 @@ def classify_rotation_exit(
     return RotationExit.HEALTHY_CLEAN
 
 
+# Every watcher-supervisor alarm's identity (Harness._WATCHER_OUTAGE_ALARM too); role duplicated in escalation/src/escalation/authority.py::SUPERVISOR_OUTAGE_ROLES.
 WATCHER_SUPERVISOR_SENTINEL = '__watcher_supervisor__'
 WATCHER_SUPERVISOR_ROLE = 'orchestrator-watcher-supervisor'
 

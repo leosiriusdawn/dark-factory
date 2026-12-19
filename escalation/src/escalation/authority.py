@@ -230,9 +230,11 @@ HOST_FILER_ROLES: frozenset[str] = frozenset({
     'orchestrator-watchdog', 'harness-dashboard-watchdog',
 })
 
-# The roles a rotation supervisor's outage alarm files under:
-# orchestrator/src/orchestrator/harness.py::Harness._WATCHER_OUTAGE_ALARM and task
-# 8423's orchestrator/src/orchestrator/executor_rotation.py::executor_outage_alarm.
+# The roles a rotation supervisor's alarms file under. The watcher role's home is
+# orchestrator/src/orchestrator/watcher_rotation_exit.py::WATCHER_SUPERVISOR_ROLE,
+# which every watcher-supervisor alarm files under, the outage alarm
+# Harness._WATCHER_OUTAGE_ALARM included; the executor role is task 8423's
+# orchestrator/src/orchestrator/executor_rotation.py::executor_outage_alarm.
 # The executor must never claim an alarm saying its own or a sibling rotation's
 # supervisor is down: the host resolves each on recovery. Like
 # 'orchestrator-watchdog', the executor role is reserved until its filer lands;
