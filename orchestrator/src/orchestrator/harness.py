@@ -431,6 +431,7 @@ from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_hosts import HostPool, remote_runner_factory, task_verify_hosts
 from orchestrator.verify_runner import RunnerUnavailable
+from orchestrator.watcher_rotation_exit import WATCHER_EXIT_SCHEMA
 from orchestrator.workflow import (
     ResumeFailure,
     TaskWorkflow,
@@ -16447,9 +16448,11 @@ class Harness:
         _scan_for_terminal_active_tasks).  Returns the AgentResult from
         invoke_with_cap_retry.
 
-        The agent is instructed to exit cleanly after ROTATION_ESCALATIONS or
-        ROTATION_HOURS — whichever fires first — and to emit its digest as its
-        final message.  The supervisor-side timeout is rotation_hours*3600 +
+        The agent is instructed to exit cleanly as soon as a drain finds no
+        actionable L1, or after ROTATION_ESCALATIONS or ROTATION_HOURS, and to
+        end every rotation with the structured output {exit_reason, digest}
+        that ``output_schema=WATCHER_EXIT_SCHEMA`` makes the CLI validate
+        (orchestrator/src/orchestrator/watcher_rotation_exit.py).  The supervisor-side timeout is rotation_hours*3600 +
         _WATCHER_TIMEOUT_GRACE_SECS so that a wedged agent that ignores its
         own rotation instructions is force-killed (classified as unclean, feeds
         the crashloop guard).  An exhausted cap-retry bound raises
@@ -16526,9 +16529,16 @@ class Harness:
             f'  ROTATION_ESCALATIONS={cfg.watcher_rotation_escalations}\n'
             f'  ROTATION_HOURS={cfg.watcher_rotation_hours}\n'
             f'\n'
-            f'When you have handled ROTATION_ESCALATIONS escalations '
-            f'or {cfg.watcher_rotation_hours} hours have elapsed since startup, '
-            f'emit your digest as the final message and exit cleanly.\n'
+            f'End the rotation with the structured output {{exit_reason, digest}}; '
+            f'the digest goes in `digest`. Choose exit_reason as follows:\n'
+            f'  drained -- as soon as a drain finds no actionable L1 (do NOT arm '
+            f'the wait);\n'
+            f'  escalation_limit -- you have handled ROTATION_ESCALATIONS escalations;\n'
+            f'  time_limit -- {cfg.watcher_rotation_hours} hours have elapsed since '
+            f'startup;\n'
+            f'  rearm_stopped -- the re-arm of the wait, or a STOP directive, ends '
+            f'the rotation.\n'
+            f"The skill's 'Rotation Limits' section has the full rule.\n"
             f'\n'
             f'Project root: {cfg.project_root}\n'
             f'Escalation queue: {queue_dir}\n'
@@ -16586,6 +16596,7 @@ class Harness:
             env_overrides=env_overrides,
             allowed_tools=_WATCHER_ALLOWED_TOOLS,
             disallowed_tools=_WATCHER_DISALLOWED_TOOLS,
+            output_schema=WATCHER_EXIT_SCHEMA,
             # Isolate this rotation's capped `escalation` connection: its server
             # name + URL are IDENTICAL to the interactive header-less block, so
             # under the non-strict ambient .mcp.json merge the capped block can
