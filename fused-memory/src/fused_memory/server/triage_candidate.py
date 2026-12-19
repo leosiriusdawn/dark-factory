@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -383,20 +385,68 @@ def _judgeable_target(request: CandidateRequest, max_chars: int) -> TargetRecord
     return target
 
 
+_RELATION_WORDS = frozenset(Relation)
+
+#: What follows the policy model's name in a dated snapshot of it, e.g. ``-2026-10-01``.
+_SNAPSHOT_DATE = re.compile(r'-\d{4}-\d{2}-\d{2}')
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    body = dict(pairs)
+    if len(body) != len(pairs):
+        raise ValueError('a JSON object repeats a key')
+    return body
+
+
+def _finite_only(constant: str) -> Any:
+    raise ValueError(f'{constant} is not a JSON number')
+
+
+def _is_text(value: object, *, nullable: bool) -> bool:
+    return isinstance(value, str) or (nullable and value is None)
+
+
 def _parse_answer(rule: CheckRule, text: str | None) -> CheckAnswer | None:
-    """*text* as the check's answer, or ``None`` when it is not exactly the check's JSON reply."""
+    """*text* as the check's answer, or ``None`` when it is not exactly the check's JSON reply.
+
+    Exactly: one JSON object, no repeated key, the rule's keys and no others,
+    text where text belongs, a relation word, and an ``int`` score (never a
+    ``bool``) inside the rule's range.
+    """
     try:
-        body = json.loads(text or '')
+        body = json.loads(text or '', object_pairs_hook=_unique_keys, parse_constant=_finite_only)
     except ValueError:
         return None
     if not isinstance(body, dict) or body.keys() != rule.reply_keys:
         return None
-    relation, separation = body[RELATION_KEY], body[SEPARATION_KEY]
-    if relation not in frozenset(Relation) or not isinstance(separation, int):
+    if not all(_is_text(body[key], nullable=key in rule.nullable_keys) for key in rule.text_keys):
         return None
-    if separation not in rule.scores:
+    relation, separation = body[RELATION_KEY], body[SEPARATION_KEY]
+    if not (isinstance(relation, str) and relation in _RELATION_WORDS):
+        return None
+    if type(separation) is not int or separation not in rule.scores:
         return None
     return CheckAnswer(Relation(relation), separation)
+
+
+def _is_policy_model(resolved_model: str | None) -> bool:
+    """Whether the provider says the policy model answered: by its name, or a dated snapshot of it."""
+    model = CANDIDATE_POLICY.model
+    if resolved_model is None or not resolved_model.startswith(model):
+        return False
+    return resolved_model == model or _SNAPSHOT_DATE.fullmatch(resolved_model, len(model)) is not None
+
+
+def _read_reply(rule: CheckRule, reply: ResponsesReply) -> CheckAnswer | CallFault:
+    """*reply* as *rule*'s answer, or why it is not a usable one."""
+    if reply.incomplete:
+        return CallFault.INCOMPLETE
+    if not _is_policy_model(reply.resolved_model):
+        return CallFault.MODEL_DRIFT
+    if reply.usage is None:
+        return CallFault.MISSING_USAGE
+    answer = _parse_answer(rule, reply.text)
+    return CallFault.MALFORMED if answer is None else answer
 
 
 def _spend(rule: CheckRule, usage: TokenUsage | None, user_message: str) -> tuple[float, bool]:
@@ -415,12 +465,13 @@ def _spend(rule: CheckRule, usage: TokenUsage | None, user_message: str) -> tupl
 def _answered(
     rule: CheckRule, reply: ResponsesReply, *, latency_seconds: float, user_message: str,
 ) -> CallRecord:
-    answer = _parse_answer(rule, reply.text)
+    read = _read_reply(rule, reply)
+    answer = read if isinstance(read, CheckAnswer) else None
     spend, bound = _spend(rule, reply.usage, user_message)
     return CallRecord(
         check=rule.check,
         answer=answer,
-        fault=None if answer is not None else CallFault.MALFORMED,
+        fault=read if isinstance(read, CallFault) else None,
         passed=answer is not None and rule.passes(answer),
         latency_seconds=latency_seconds,
         resolved_model=reply.resolved_model,
@@ -455,9 +506,54 @@ class _Session:
             latency_seconds=self.loop.time() - started, user_message=self.user_message,
         )
 
+    def cancelled(self, rule: CheckRule, started: float) -> CallRecord:
+        """*rule*'s call, stopped at the loop's current time; it may have been billed, so the bound is charged."""
+        spend, bound = _spend(rule, None, self.user_message)
+        return CallRecord(
+            check=rule.check, answer=None, fault=CallFault.CANCELLED, passed=False,
+            latency_seconds=self.loop.time() - started, resolved_model=None, usage=None,
+            spend_usd=spend, spend_is_bound=bound,
+        )
+
+    async def call_together(self, *rules: CheckRule) -> tuple[CallRecord, ...]:
+        """Every rule's call at once, until all pass or one keeps the link.
+
+        The calls still in flight when one keeps are cancelled and joined, and
+        recorded as cancelled. Cancelling this coroutine cancels and joins them all.
+        """
+        started = self.loop.time()
+        tasks = [asyncio.ensure_future(self.call(rule)) for rule in rules]
+        try:
+            await _until_one_keeps(tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait(tasks)
+        return tuple(
+            self.cancelled(rule, started) if task.cancelled() else task.result()
+            for rule, task in zip(rules, tasks, strict=True)
+        )
+
+
+async def _until_one_keeps(tasks: Sequence[asyncio.Future[CallRecord]]) -> None:
+    pending = set(tasks)
+    while pending:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        if any(not task.result().passed for task in done):
+            return
+
 
 def _keep_reason(call: CallRecord) -> KeepReason:
     return KeepReason.CHECK_KEPT if call.fault is None else KeepReason(call.fault.value)
+
+
+def _filing(shared_claim: CallRecord, protect_reader: CallRecord) -> CandidateAction:
+    """A passing veto's filing: with a preview exactly when A and P both say extension."""
+    both_extend = all(
+        call.answer is not None and call.answer.relation is Relation.EXTENSION
+        for call in (shared_claim, protect_reader)
+    )
+    return CandidateAction.STANDALONE_WITH_PREVIEW if both_extend else CandidateAction.STANDALONE
 
 
 async def decide_candidate(
@@ -502,11 +598,17 @@ async def decide_candidate(
         return decided(
             CandidateAction.KEEP, _keep_reason(shared_claim), (shared_claim,), shared_claim.check,
         )
-    pair = await asyncio.gather(
-        session.call(policy.independent_summaries), session.call(policy.protect_reader),
+    summaries, protect_reader = await session.call_together(
+        policy.independent_summaries, policy.protect_reader,
     )
-    calls = (shared_claim, *pair)
-    deciding = next((call for call in pair if not call.passed), None)
+    calls = (shared_claim, summaries, protect_reader)
+    deciding = next(
+        (
+            call for call in (summaries, protect_reader)
+            if not call.passed and call.fault is not CallFault.CANCELLED
+        ),
+        None,
+    )
     if deciding is not None:
         return decided(CandidateAction.KEEP, _keep_reason(deciding), calls, deciding.check)
-    return decided(CandidateAction.STANDALONE, None, calls)
+    return decided(_filing(shared_claim, protect_reader), None, calls)

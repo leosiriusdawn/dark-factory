@@ -105,6 +105,10 @@ def scripted(body: Mapping[str, Any] | str | None, latency: float = 1.0, **reply
     return Scripted(reply(body, **reply_kwargs), latency)
 
 
+@pytest.mark.timing(
+    reason='scripted model latency on the loop clock: the candidate deadlines are the behaviour '
+    'under test, and every scenario runs under virtual_clock_test',
+)
 class ReplayTransport:
     """Answers each check from its script and records what it was asked and when.
 
