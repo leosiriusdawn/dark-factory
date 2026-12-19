@@ -5374,7 +5374,7 @@ def create_server(
         and skew L1s for the host are resolved.
 
         Returns ``{host, cleared, quarantine_class, was_sticky, bench_reason,
-        benched_since}`` (the bench cleared, None if none) plus ``reason``
+        benched_since}`` (the bench the clear found, None if none) plus ``reason``
         when nothing was cleared (no orchestrator, no merge worker,
         an unknown or un-benched host, or a PARKED slot not yet clean).
         """

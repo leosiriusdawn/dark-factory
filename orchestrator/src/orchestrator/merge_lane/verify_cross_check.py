@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import itertools
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -262,12 +263,15 @@ def _divergence_bench_reason(
 
     It leads with the merge sha and the task, so they survive the watchdog's
     cut of a bench reason, and leaves out the remote, which is the bench's
-    own host.
+    own host.  The category pair is spelled by _arm_categories, as in the
+    parity and mismatch events.
     """
+    categories = ', '.join(itertools.starmap('{}={!r}'.format, _arm_categories(
+        local_verify=local_verify, remote_green=remote_green,
+    ).items()))
     return (
         f'cross-check {check.merge_sha} task {check.req.task_id}: remote PASS, local FAIL '
-        f'(local_category={local_verify.category!r}, '
-        f'remote_category={remote_green.category!r})'
+        f'({categories})'
     )
 
 

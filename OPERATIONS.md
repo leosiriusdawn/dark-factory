@@ -3508,8 +3508,8 @@ The operator clear is the escalation MCP tool
 (use it once the cause is fixed), resolves the open unreachability and skew
 L1s, and returns `{host, cleared, quarantine_class, was_sticky, bench_reason,
 benched_since}`, plus `reason` only when nothing was cleared. `bench_reason`
-and `benched_since` are the bench that was cleared (None when the host was not
-benched), and a clear drops a divergence bench's stored reason. A PARKED
+and `benched_since` describe the bench the clear found, even when it did not
+clear it (None when the host was not benched), and a clear drops a divergence bench's stored reason. A PARKED
 slot is still freed only after a clean probe shows no stale verify running
 there. Like a restart, a clear resets the host's per-commit sticky count, so
 its next skew bench is a first one again.
