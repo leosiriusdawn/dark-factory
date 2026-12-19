@@ -122,6 +122,19 @@ from orchestrator.isolated_rerun_reach import (
 )
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
+from orchestrator.main_probe_record import (
+    MainProbeRecord,
+    MainProbeSink,
+    ProbeDecision,
+    ProbedFailure,
+    ProbePath,
+    ProbeReason,
+    ProbeRun,
+    ProbeScope,
+    ProbeVerdict,
+    StageTimes,
+    probe_cpu_secs,
+)
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.narrow_gate_class import (
     ChangedPath,
@@ -12144,6 +12157,7 @@ async def verify_failure_is_preexisting_on_main(
     *,
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
+    record_sink: MainProbeSink | None = None,
 ) -> tuple[bool, str]:
     """Detect whether *failing_result* is inherited from the current main HEAD.
 
@@ -12262,46 +12276,133 @@ async def verify_failure_is_preexisting_on_main(
     distinct from ``_merge-`` so the disk-pressure prune
     (``prune_stale_merge_worktrees``, targeting ``_merge-*`` only) never
     reclaims the probe mid-run.
+
+    RECORD (task 12045): each call decides through exactly one
+    :class:`~orchestrator.main_probe_record.ProbeDecision`, and the returned
+    tuple is derived from it, so the two cannot disagree. When *record_sink* is
+    given it receives the call's
+    :class:`~orchestrator.main_probe_record.MainProbeRecord` once, after the
+    verdict is fixed; building the record or a raising sink is logged and never
+    changes the verdict. The caller owns the store (this module imports none).
     """
+    started = time.monotonic()
+    main_sha, decision = await _main_probe_decision(
+        failing_result, config, module_configs, task_files, git_ops,
+        role=role, flake_sink=flake_sink,
+    )
+    if record_sink is not None:
+        await _hand_main_probe_record(
+            record_sink, failing_result, decision, main_sha, time.monotonic() - started,
+        )
+    if decision.inherited and main_sha:
+        return True, main_sha
+    return False, ''
+
+
+def probed_failure(result: VerifyResult) -> ProbedFailure:
+    """*result* as the contagion guard's record names the failure it was asked about (task 12045)."""
+    units = None if result.units is None else verify_evidence.units_from_wire(result.units)
+    return ProbedFailure.of(
+        result.category or '', result.cause_hint, units, _extract_failing_test_ids(result.test_output),
+    )
+
+
+def _failsafe(path: ProbePath) -> ProbeDecision:
+    return ProbeDecision(path, ProbeVerdict.FAILSAFE)
+
+
+async def _hand_main_probe_record(
+    record_sink: MainProbeSink,
+    failing_result: VerifyResult,
+    decision: ProbeDecision,
+    main_sha: str | None,
+    duration_secs: float,
+) -> None:
+    """Build this call's record and await *record_sink* with it; any failure is logged, never raised."""
+    try:
+        record = MainProbeRecord(
+            probed_failure(failing_result), decision, main_sha=main_sha or None, duration_secs=duration_secs,
+        )
+        await record_sink(record)
+    except Exception:
+        logger.warning(
+            'verify_failure_is_preexisting_on_main: handing the main_probe record to record_sink '
+            'failed (path=%s); the verdict is unaffected', decision.path.value, exc_info=True,
+        )
+
+
+async def _main_probe_decision(
+    failing_result: VerifyResult,
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    task_files: 'list[str] | None',
+    git_ops: 'GitOps',
+    *,
+    role: CallerVerifyRole,
+    flake_sink: FlakeObservationSink | None,
+) -> tuple[str | None, ProbeDecision]:
+    """The guard's decision, and main's SHA once it resolved (None before)."""
     from orchestrator.git_ops import EphemeralWorktreeError
 
+    main_sha: str | None = None
     try:
         if failing_result.category == verify_fallback_floor.NO_TESTS_RAN_CATEGORY:
-            return False, ''
+            return None, _failsafe(ProbePath.SKIPPED_NO_TESTS_RAN)
         # Resolve the current main SHA.
         try:
-            main_sha: str = await git_ops.get_main_sha()
+            main_sha = await git_ops.get_main_sha()
         except Exception:
             logger.debug('verify_failure_is_preexisting_on_main: get_main_sha failed', exc_info=True)
-            return False, ''
+            return None, _failsafe(ProbePath.NO_MAIN_SHA)
         if not main_sha:
-            return False, ''
-
-        candidates = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
-        reds = main_probe_units.lint_type_reds(failing_result.units, candidates)
-        if reds is not None:
-            return await _verdict_with_lint_type_reds(
-                failing_result, reds, config, module_configs, task_files, git_ops, main_sha,
-                flake_sink, role=role,
-            )
-        if role == 'merge' and failing_result.failing_test_ids is not None:
-            verdict = await _id_diff_verdict(
-                failing_result, config, module_configs, git_ops, main_sha, flake_sink, role=role,
-            )
-            if verdict is not None:
-                return verdict
-        return await _signature_probe_verdict(
-            failing_result, config, module_configs, task_files, git_ops, main_sha, role=role,
+            return None, _failsafe(ProbePath.NO_MAIN_SHA)
+        return main_sha, await _routed_main_probe_decision(
+            failing_result, config, module_configs, task_files, git_ops, main_sha, flake_sink, role=role,
         )
     except EphemeralWorktreeError as e:
         logger.warning(
             'verify_failure_is_preexisting_on_main: %s — contagion guard '
             'disabled for this attempt', e,
         )
-        return False, ''
+        return main_sha, _failsafe(ProbePath.WORKTREE_ERROR)
     except Exception:
         logger.debug('verify_failure_is_preexisting_on_main: unexpected error', exc_info=True)
-        return False, ''
+        return main_sha, _failsafe(ProbePath.ERROR)
+
+
+async def _routed_main_probe_decision(
+    failing_result: VerifyResult,
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    task_files: 'list[str] | None',
+    git_ops: 'GitOps',
+    main_sha: str,
+    flake_sink: FlakeObservationSink | None,
+    *,
+    role: CallerVerifyRole,
+) -> ProbeDecision:
+    """The decision of whichever route *failing_result* takes once main's SHA is known."""
+    candidates = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
+    reds = main_probe_units.lint_type_reds(failing_result.units, candidates)
+    if reds is not None:
+        inherited, _ = await _verdict_with_lint_type_reds(
+            failing_result, reds, config, module_configs, task_files, git_ops, main_sha,
+            flake_sink, role=role,
+        )
+        if inherited:
+            return ProbeDecision(ProbePath.UNIT_PROBE, ProbeVerdict.INHERITED, ProbeReason.UNITS_REPRODUCED)
+        return ProbeDecision(ProbePath.UNIT_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.UNITS_NOT_REPRODUCED)
+    if role == 'merge' and failing_result.failing_test_ids is not None:
+        verdict = await _id_diff_verdict(
+            failing_result, config, module_configs, git_ops, main_sha, flake_sink, role=role,
+        )
+        if verdict is not None:
+            if verdict[0]:
+                return ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.INHERITED, ProbeReason.ID_DIFF_PREEXISTING)
+            return ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.TASK_OWN, ProbeReason.ID_DIFF_ATTRIBUTABLE)
+    return await _signature_probe_verdict(
+        failing_result, config, module_configs, task_files, git_ops, main_sha, role=role,
+    )
 
 
 
@@ -12378,7 +12479,7 @@ async def _signature_probe_verdict(
     main_sha: str,
     *,
     role: CallerVerifyRole,
-) -> tuple[bool, str]:
+) -> ProbeDecision:
     """Whether main reproduces *failing_result*'s run-wide (category, normalised cause_hint) signature."""
     from orchestrator.git_ops import WorktreeKind
 
@@ -12394,7 +12495,11 @@ async def _signature_probe_verdict(
                 'verify_failure_is_preexisting_on_main: cache hit '
                 '(main_sha=%.8s, preexisting=%s)', main_sha, _cached,
             )
-            return _cached, (main_sha if _cached else '')
+            return ProbeDecision(
+                ProbePath.PROBE_CACHE_HIT,
+                ProbeVerdict.INHERITED if _cached else ProbeVerdict.TASK_OWN,
+                cache_entry_age_secs=_now - _cached_at,
+            )
 
     def _remember(verdict: bool, tree: _ProvisionedTree) -> None:
         if tree.provisioned:
@@ -12419,90 +12524,140 @@ async def _signature_probe_verdict(
     # periodic cold control plus the cold '_mainsweepconfirm-' confirm
     # worktree (task 5812, superseding 2026-08-12 — cold here would
     # cost 30-45min per probe on the contagion-guard hot path).
+    started = time.monotonic()
     async with _provisioned_ephemeral_worktree(
         config, git_ops, WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
     ) as probe_tree:
-        tmp_path = probe_tree.path
+        ready = time.monotonic()
         # A task-role probe re-runs only the modules red in the failing
         # verify, each scoped as the full plan scopes it: module level is
         # sound per the task-4585 note above. Under breadth='full' a
         # merge-role probe runs every registered module, the gate's breadth.
+        only_modules = _red_modules_to_probe(failing_result, config, module_configs) if role == 'task' else None
         try:
-            main_result = await run_scoped_verification(
-                tmp_path, config, module_configs,
+            main_result: VerifyResult | None = await run_scoped_verification(
+                probe_tree.path, config, module_configs,
                 task_files=task_files,
                 max_retries=0,
                 role=role,
-                only_modules=(
-                    _red_modules_to_probe(failing_result, config, module_configs) if role == 'task' else None
-                ),
+                only_modules=only_modules,
             )
         except Exception:
             logger.debug(
                 'verify_failure_is_preexisting_on_main: probe verify raised', exc_info=True,
             )
-            return False, ''
-
-        if main_result.passed:
-            # Main is clean — the break is task-own.
-            _remember(False, probe_tree)
-            return False, ''
-
-        # Compare (category, normalised cause_hint).
-        branch_sig = (failing_result.category or '', _norm_hint)
-        main_sig = (main_result.category or '', RetryLedger.normalize_cause_hint(main_result.cause_hint))
-        is_preexisting = branch_sig == main_sig
-
-        if is_preexisting:
-            # CONFIRM GATE (task 3597): a signature match alone is not
-            # trusted blindly — see _main_probe_failure_is_isolated_flake's
-            # docstring for the full contract.
-            flake_ids = await _main_probe_failure_is_isolated_flake(
-                tmp_path, config, module_configs, main_result, role=role,
+            main_result = None
+        probed = time.monotonic()
+        if main_result is None:
+            verdict, reason, flake_gate_secs = ProbeVerdict.FAILSAFE, None, None
+        else:
+            verdict, reason, flake_gate_secs = await _signature_verdict_on_main(
+                failing_result, main_result, probe_tree, config, module_configs, main_sha,
+                _cache_key, lambda inherited: _remember(inherited, probe_tree), role=role,
             )
-            if flake_ids is not None:
-                # Repeat-count observability (reviewer_comprehensive
-                # finding 4, task 3597 amendment): the downgrade below is
-                # deliberately not cached (see comment further down), so
-                # a sustained load-flake storm re-pays the full probe +
-                # isolated-rerun cost on every sibling task that hits
-                # this exact signature. That no-cache decision is
-                # unchanged — caching would reintroduce the false-
-                # negative risk it exists to avoid — but the repetition
-                # itself is now named in the WARNING and recorded on the
-                # audit entry instead of recurring silently.
-                _repeat_count = _MAIN_PROBE_DOWNGRADE_REPEAT_COUNTS.get(_cache_key, 0) + 1
-                _MAIN_PROBE_DOWNGRADE_REPEAT_COUNTS[_cache_key] = _repeat_count
-                logger.warning(
-                    'verify_failure_is_preexisting_on_main: %s passed on '
-                    'isolated re-run on the main probe (sha=%.8s) — '
-                    'downgrading from preexisting-main-break to '
-                    'task-own (main is not red for these tests)%s',
-                    flake_ids, main_sha,
-                    (
-                        f' [repeat #{_repeat_count} for this exact '
-                        f'signature — the verdict is deliberately not '
-                        f'cached, so a persistent load-flake storm '
-                        f're-probes and re-downgrades every time]'
-                    ) if _repeat_count > 1 else '',
-                )
-                _suppressed_flake_records.append({
-                    'sha': main_sha,
-                    'node_ids': flake_ids,
-                    'first_pass_category': main_result.category,
-                    'first_pass_cause_hint': main_result.cause_hint,
-                    'suppressed_via': 'main_probe_isolated_rerun',
-                    'repeat_count': _repeat_count,
-                })
-                # Deliberately NOT cached: a load-flake verdict is a
-                # statement about transient host state, not the main
-                # tip, so caching it would mis-attribute a LATER genuine
-                # red main (same signature) to every sibling task that
-                # hits this cache key within the TTL.
-                return False, ''
+        body_end = time.monotonic()
+    times = StageTimes(ready - started, probed - ready, time.monotonic() - body_end)
+    probe_modules = (
+        only_modules if only_modules is not None
+        else {mc.prefix for mc in verify_plan.effective_merge_module_configs(config, module_configs)}
+    )
+    return ProbeDecision(
+        ProbePath.LEGACY_PROBE, verdict, reason,
+        probe=_probe_run(times, [] if main_result is None else [main_result], probe_modules),
+        flake_gate_secs=flake_gate_secs,
+    )
 
-        _remember(is_preexisting, probe_tree)
-        return is_preexisting, (main_sha if is_preexisting else '')
+
+def _probe_run(times: StageTimes | None, results: Sequence[VerifyResult], modules: Iterable[str]) -> ProbeRun:
+    """The record of verifies run on a main worktree; a scope or CPU it cannot read is None, never raised."""
+    try:
+        scope = ProbeScope.of([result.plan for result in results], modules) if results else None
+    except Exception:
+        logger.debug('verify_failure_is_preexisting_on_main: probe scope unreadable', exc_info=True)
+        scope = None
+    try:
+        cpu_secs = probe_cpu_secs([result.command_resources for result in results])
+    except Exception:
+        logger.debug('verify_failure_is_preexisting_on_main: probe CPU unreadable', exc_info=True)
+        cpu_secs = None
+    return ProbeRun(host=LOCAL_VERIFY_HOST_NAME, times=times, cpu_secs=cpu_secs, scope=scope)
+
+
+async def _signature_verdict_on_main(
+    failing_result: VerifyResult,
+    main_result: VerifyResult,
+    probe_tree: _ProvisionedTree,
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    main_sha: str,
+    cache_key: tuple[str, str, str],
+    remember: Callable[[bool], None],
+    *,
+    role: CallerVerifyRole,
+) -> tuple[ProbeVerdict, ProbeReason, float | None]:
+    """The signature probe's verdict and reason once *main_result* answered, and the 3597 flake gate's wall time when it ran."""
+    if main_result.passed:
+        # Main is clean — the break is task-own.
+        remember(False)
+        return ProbeVerdict.TASK_OWN, ProbeReason.PROBE_PASSED, None
+
+    # Compare (category, normalised cause_hint).
+    branch_sig = (failing_result.category or '', cache_key[2])
+    main_sig = (main_result.category or '', RetryLedger.normalize_cause_hint(main_result.cause_hint))
+    if branch_sig != main_sig:
+        remember(False)
+        return ProbeVerdict.TASK_OWN, ProbeReason.SIGNATURE_MISMATCH, None
+
+    # CONFIRM GATE (task 3597): a signature match alone is not
+    # trusted blindly — see _main_probe_failure_is_isolated_flake's
+    # docstring for the full contract.
+    gate_started = time.monotonic()
+    flake_ids = await _main_probe_failure_is_isolated_flake(
+        probe_tree.path, config, module_configs, main_result, role=role,
+    )
+    flake_gate_secs = time.monotonic() - gate_started
+    if flake_ids is None:
+        remember(True)
+        return ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH, flake_gate_secs
+    # Repeat-count observability (reviewer_comprehensive
+    # finding 4, task 3597 amendment): the downgrade below is
+    # deliberately not cached (see comment further down), so
+    # a sustained load-flake storm re-pays the full probe +
+    # isolated-rerun cost on every sibling task that hits
+    # this exact signature. That no-cache decision is
+    # unchanged — caching would reintroduce the false-
+    # negative risk it exists to avoid — but the repetition
+    # itself is now named in the WARNING and recorded on the
+    # audit entry instead of recurring silently.
+    _repeat_count = _MAIN_PROBE_DOWNGRADE_REPEAT_COUNTS.get(cache_key, 0) + 1
+    _MAIN_PROBE_DOWNGRADE_REPEAT_COUNTS[cache_key] = _repeat_count
+    logger.warning(
+        'verify_failure_is_preexisting_on_main: %s passed on '
+        'isolated re-run on the main probe (sha=%.8s) — '
+        'downgrading from preexisting-main-break to '
+        'task-own (main is not red for these tests)%s',
+        flake_ids, main_sha,
+        (
+            f' [repeat #{_repeat_count} for this exact '
+            f'signature — the verdict is deliberately not '
+            f'cached, so a persistent load-flake storm '
+            f're-probes and re-downgrades every time]'
+        ) if _repeat_count > 1 else '',
+    )
+    _suppressed_flake_records.append({
+        'sha': main_sha,
+        'node_ids': flake_ids,
+        'first_pass_category': main_result.category,
+        'first_pass_cause_hint': main_result.cause_hint,
+        'suppressed_via': 'main_probe_isolated_rerun',
+        'repeat_count': _repeat_count,
+    })
+    # Deliberately NOT cached: a load-flake verdict is a
+    # statement about transient host state, not the main
+    # tip, so caching it would mis-attribute a LATER genuine
+    # red main (same signature) to every sibling task that
+    # hits this cache key within the TTL.
+    return ProbeVerdict.TASK_OWN, ProbeReason.FLAKE_DOWNGRADE_3597, flake_gate_secs
 
 
 
@@ -12534,9 +12689,10 @@ async def _verdict_with_lint_type_reds(
     if coverage is main_probe_units.IdCoverage.UNEXPLAINED or (
         coverage is main_probe_units.IdCoverage.EXPLAINED and id_verdict is None
     ):
-        return await _signature_probe_verdict(
+        decision = await _signature_probe_verdict(
             failing_result, config, module_configs, task_files, git_ops, main_sha, role=role,
         )
+        return (True, main_sha) if decision.inherited else (False, '')
     if not main_probe_units.probeable(reds):
         return False, ''
     main_units = await _probe_units_on_main(
