@@ -132,6 +132,16 @@ No other novel substrate; the rest is deletion and re-wiring of existing calls.
    decays is never re-asked. Removing that early return — while keeping the *re-pause*
    suppressed — lets the halt clear itself when trailing-24h spend ages below the ceiling.
    This is the only class that gains an automatic live resume.
+
+   **Amended 2026-12-19 (task 14413): the watcher limb no longer pauses dispatch.** Leo
+   ruled on 2026-12-17 at gate 14412 (option A) that a watcher cost-ceiling trip stops only
+   the watcher: the escalation-watcher-auto supervisor launches no rotation while
+   trailing-24h watcher spend is at or above `watcher_daily_cost_ceiling_usd`, resumes by
+   itself when it falls under, and files the born-at-L2 `watcher_supervisor_down`
+   escalation (`orchestrator/src/orchestrator/harness.py::Harness._watcher_supervisor_loop`).
+   The `cost_ceiling` class's halt now applies to the orch limb
+   (`cost_ceiling_orch_exceeded`,
+   `orchestrator/src/orchestrator/harness.py::Harness._enforce_orch_cost_ceiling`) only.
 5. **Operator halts get an owner and a declared expiry, and never auto-resume.** The
    requirement is keyed on `pause_class` **through the policy table**, never on the
    `force_halt_scheduler` entry point (ratified 2026-08-24 at decompose): `no_landings`
@@ -222,7 +232,7 @@ class PauseClass(StrEnum):
 |---|---|---|---|---|---|---|
 | `ewa_rate` | **no** — escalate only | no (halt zeroes the denominator) | n/a | n/a | n/a | n/a |
 | `park_stop` | **no** — escalate only | no (halt stops `blocked` transitions) | n/a | n/a | n/a | n/a |
-| `cost_ceiling` | yes | **yes** — trailing-24h spend query | yes | re-test; halt only if still breached | **auto-resume on re-test** | predicate self-clears |
+| `cost_ceiling` | yes — orch limb only; the watcher limb suspends the watcher supervisor instead (amended 2026-12-19, task 14413, gate 14412) | **yes** — trailing-24h spend query | yes | re-test; halt only if still breached | **auto-resume on re-test** | predicate self-clears |
 | `no_landings` | yes | partly (disk yes, landings no) | yes | re-test the disk limb; else re-assert | its own evidence resume, **scoped to its own class** | leaf θ backstop |
 | `watcher_guard` | **no** — stops the watcher supervisor and files the born-at-L2 `watcher_supervisor_down` escalation (decision 9, amended by task 6473) | no (the guard stops the supervisor, so no further exits are recorded) | n/a | n/a (a legacy row is declined and cleared) | n/a | n/a |
 | `operator` | yes | n/a (deliberate) | yes | re-assert — deliberate holds survive by design | **never** automatic | `hold_owner` + `expires_at` required at set time; expiry escalates, never resumes |

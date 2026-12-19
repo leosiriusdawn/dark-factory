@@ -20227,8 +20227,8 @@ class Harness:
         6. Flushes scheduler_state.json (``_flush_scheduler_snapshot``) last,
            after the runs.db row, so steps 1-5 run without yielding.
 
-        ``file_escalation`` defaults True for every automatic trip
-        (cost-ceiling, watcher) so an AFK operator is notified.  A *deliberate*
+        ``file_escalation`` defaults True for every automatic trip (the
+        orch-wide cost ceiling) so an AFK operator is notified.  A *deliberate*
         operator halt (``force_halt_scheduler``) passes False: notifying the
         operator of their own action is noise.  Resolving the L1 never releases
         an operator hold (``PausePolicy.released_by_pause_escalation``).
@@ -20260,8 +20260,9 @@ class Harness:
             )
 
         # File an L1 so an AFK operator is actually notified (a WARNING log +
-        # timeline event are invisible otherwise).  Covers the cost-ceiling /
-        # watcher halts — all route through here.  Deduped via has_open_l1.
+        # timeline event are invisible otherwise).  Covers the orch-wide
+        # cost-ceiling halt; no watcher trip halts (tasks 6473, 14413).
+        # Deduped via has_open_l1.
         # Skipped for a deliberate operator halt (force_halt_scheduler) — see
         # the file_escalation docstring above.
         if file_escalation:

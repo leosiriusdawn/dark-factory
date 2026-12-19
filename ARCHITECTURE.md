@@ -155,7 +155,9 @@ triage, and if so spawns a **Claude CLI child process**
 `escalation-watcher-auto` skill against the escalation server over loopback
 HTTP, bounded by crashloop/backoff/cost-ceiling guards. A crashloop or
 misconfigured guard trip stops only the supervisor and files the born-at-L2
-`watcher_supervisor_down` escalation; it never pauses the scheduler (task 6473). This is a different
+`watcher_supervisor_down` escalation; it never pauses the scheduler (task 6473).
+The watcher cost ceiling suspends rotations, never dispatch, and they resume
+once trailing-24h watcher spend falls under it (task 14413). This is a different
 "watcher" from the inotify-based CLI helper
 (`escalation/src/escalation/watcher.py`) that a per-task steward spawns just
 to wake itself on new escalation files — don't conflate the two.
@@ -1102,6 +1104,8 @@ flowchart LR
   stops only the supervisor, never pauses the scheduler, and files the
   born-at-L2 `watcher_supervisor_down` escalation, so L1s accumulate for the
   human while dispatch continues (ruling 2026-10-07, task 4721; task 6473).
+  The watcher cost ceiling suspends rotations, never dispatch, and they
+  resume once trailing-24h watcher spend falls under it (task 14413).
 - **L1 → L2 (`promote_to_l2`).** The auto-watcher promotes by minting or
   updating a root-cause-deduplicated `level=2` escalation whose `members`
   list references the contributing L1 escalation ids (which stay at level

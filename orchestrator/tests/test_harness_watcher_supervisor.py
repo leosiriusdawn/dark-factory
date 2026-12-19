@@ -4423,6 +4423,13 @@ def _pending_outage_l2s(h: Harness, queue: EscalationQueue) -> list[Escalation]:
     ]
 
 
+def _measure_watcher_spend(h: Harness, cost_totals_in_window: AsyncMock) -> None:
+    """Install a cost store whose (total, watcher) trailing-window query is *cost_totals_in_window*."""
+    cost_store = MagicMock()
+    cost_store.cost_totals_in_window = cost_totals_in_window
+    h.cost_store = cost_store
+
+
 class TestWatcherCostCeilingSuspendsRotations:
     """Leo ruled at gate 14412 (2026-12-17) that a watcher cost-ceiling trip
     stops only the watcher: while trailing-24h watcher spend is at or above
@@ -4438,7 +4445,7 @@ class TestWatcherCostCeilingSuspendsRotations:
         h, queue = _make_loop_harness_with_queue(tmp_path)
         ceiling = h.config.watcher_daily_cost_ceiling_usd
         spend = ceiling + 1.0
-        h.cost_store.cost_totals_in_window = AsyncMock(return_value=(0.0, spend))
+        _measure_watcher_spend(h, AsyncMock(return_value=(0.0, spend)))
         _submit_sample_l1(queue)
 
         rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
@@ -4465,9 +4472,9 @@ class TestWatcherCostCeilingSuspendsRotations:
         min_secs = 30.0
         h.config = h.config.model_copy(update={'watcher_misconfigured_min_rotation_secs': min_secs})
         spends = iter([h.config.watcher_daily_cost_ceiling_usd + 1.0])
-        h.cost_store.cost_totals_in_window = AsyncMock(
+        _measure_watcher_spend(h, AsyncMock(
             side_effect=lambda *_args, **_kwargs: (0.0, next(spends, 0.0)),
-        )
+        ))
         _submit_sample_l1(queue)
 
         # Iteration 1 is suspended (poll sleep); iteration 2 runs one healthy
@@ -4490,7 +4497,7 @@ class TestWatcherCostCeilingSuspendsRotations:
     ) -> None:
         h, queue = _make_loop_harness_with_queue(tmp_path)
         spend = h.config.watcher_daily_cost_ceiling_usd + 1.0
-        h.cost_store.cost_totals_in_window = AsyncMock(return_value=(0.0, spend))
+        _measure_watcher_spend(h, AsyncMock(return_value=(0.0, spend)))
         _submit_sample_l1(queue)
         sleep_durations: list[float] = []
 
@@ -4517,9 +4524,9 @@ class TestWatcherCostCeilingSuspendsRotations:
     @pytest.mark.asyncio
     async def test_one_suspension_files_one_l2(self, tmp_path: Path) -> None:
         h, queue = _make_loop_harness_with_queue(tmp_path)
-        h.cost_store.cost_totals_in_window = AsyncMock(
+        _measure_watcher_spend(h, AsyncMock(
             return_value=(0.0, h.config.watcher_daily_cost_ceiling_usd + 1.0),
-        )
+        ))
         _submit_sample_l1(queue)
         sleep_durations: list[float] = []
 
@@ -4549,7 +4556,7 @@ class TestWatcherCostCeilingSuspendsRotations:
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         h, queue = _make_loop_harness_with_queue(tmp_path)
-        h.cost_store.cost_totals_in_window = AsyncMock(side_effect=RuntimeError('db gone'))
+        _measure_watcher_spend(h, AsyncMock(side_effect=RuntimeError('db gone')))
         _submit_sample_l1(queue)
         rotation_spy = AsyncMock(side_effect=asyncio.CancelledError())
 
