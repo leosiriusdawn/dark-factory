@@ -369,12 +369,17 @@ class AnchorReport:
 
 @dataclass(frozen=True)
 class LegReport:
-    """One registered leg's night."""
+    """One registered leg's night, and how many green runs it was judged on and how many a leg retirement covers.
+
+    A leg whose every green run is retired has no worst run, so it is NO_RUN, never OK.
+    """
 
     prefix: str
     budget_secs: int
     held_ceiling: CeilingAnchor | None
     worst_run: GreenRun | None
+    judged_runs: int
+    retired_runs: int
     required_budget_secs: int | None
     status: LegStatus
     finding: Finding | None
@@ -388,6 +393,8 @@ class LegReport:
             if self.held_ceiling is None
             else {'anchor_id': self.held_ceiling.anchor_id, 'ceiling_secs': self.held_ceiling.ceiling_secs},
             'worst_run': None if self.worst_run is None else asdict(self.worst_run),
+            'judged_runs': self.judged_runs,
+            'retired_runs': self.retired_runs,
             'required_budget_secs': self.required_budget_secs,
             'status': self.status.value,
             'slot': None if self.finding is None else self.finding.slot(),
@@ -548,23 +555,32 @@ def _green_run(infix: str, record: Record, command: Mapping[str, Any]) -> GreenR
 def judge_legs(
     budgets: Mapping[str, int],
     ceilings: Mapping[str, CeilingAnchor | None],
-    worst_green: Mapping[str, GreenRun],
+    runs: Mapping[str, LegRuns],
 ) -> tuple[LegReport, ...]:
-    """Judge every registered leg's budget against the longest anchored ceiling it holds; *worst_green* is keyed by the leg's sanitised infix."""
+    """Judge every registered leg's budget against the longest anchored ceiling it holds; *runs* is keyed by the leg's sanitised infix."""
     return tuple(
-        _judge_leg(prefix, budgets[prefix], ceilings.get(prefix), worst_green.get(sanitise_prefix(prefix)))
+        _judge_leg(prefix, budgets[prefix], ceilings.get(prefix), runs.get(sanitise_prefix(prefix)))
         for prefix in sorted(budgets)
     )
 
 
-def _judge_leg(prefix: str, budget: int, held: CeilingAnchor | None, worst_run: GreenRun | None) -> LegReport:
+_NO_RUNS = LegRuns(judged=0, retired=0, worst=None)
+
+
+def _judge_leg(prefix: str, budget: int, held: CeilingAnchor | None, runs: LegRuns | None) -> LegReport:
+    runs = _NO_RUNS if runs is None else runs
+    worst_run = runs.worst
+
+    def report(required: int | None, status: LegStatus, finding: Finding | None) -> LegReport:
+        return LegReport(prefix, budget, held, worst_run, runs.judged, runs.retired, required, status, finding)
+
     if held is None:
-        return LegReport(prefix, budget, None, worst_run, None, LegStatus.NO_ANCHORED_CEILING, None)
+        return report(None, LegStatus.NO_ANCHORED_CEILING, None)
     if worst_run is None:
-        return LegReport(prefix, budget, held, None, None, LegStatus.NO_RUN, None)
+        return report(None, LegStatus.NO_RUN, None)
     required = min_leg_budget_for_ceiling(worst_run.seconds, held.ceiling_secs)
     if budget >= required:
-        return LegReport(prefix, budget, held, worst_run, required, LegStatus.OK, None)
+        return report(required, LegStatus.OK, None)
     finding = Finding(
         LegEvidence(
             prefix=prefix,
@@ -577,7 +593,7 @@ def _judge_leg(prefix: str, budget: int, held: CeilingAnchor | None, worst_run: 
             worst_run=worst_run,
         )
     )
-    return LegReport(prefix, budget, held, worst_run, required, LegStatus.BREACH, finding)
+    return report(required, LegStatus.BREACH, finding)
 
 
 # ---------------------------------------------------------------------------
@@ -647,10 +663,11 @@ class Ports:
 
 @dataclass(frozen=True)
 class LegFacts:
-    """Every registered verify leg's budget, and the longest anchored ceiling each leg's tests hold."""
+    """Every registered verify leg's budget, the longest anchored ceiling each leg's tests hold, and the registered retirements of its runs."""
 
     budgets: Mapping[str, int]
     ceilings: Mapping[str, CeilingAnchor | None]
+    retirements: tuple[RetiredLegRuns, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -768,9 +785,10 @@ def _anchor_line(report: AnchorReport) -> str:
 
 def _leg_line(report: LegReport) -> str:
     run = report.worst_run
+    counts = f'{report.judged_runs} green runs, {report.retired_runs} retired'
     worst = (
-        'no green run' if run is None
-        else f'W {run.seconds:.2f}s ({_LOCAL_RUNNER_LABEL if run.runner is None else run.runner})'
+        f'no green run ({counts})' if run is None
+        else f'W {run.seconds:.2f}s ({_LOCAL_RUNNER_LABEL if run.runner is None else run.runner}) of {counts}'
     )
     held = report.held_ceiling
     holds = 'no anchored ceiling' if held is None else f'holds {held.anchor_id} {held.ceiling_secs:g}s'
@@ -827,11 +845,10 @@ def measure(config: RunConfig, legs: LegFacts) -> Report:
             observations, unresolved = _observe(corpus, marks, prefixes)
     except OSError as exc:
         raise SelfcheckFailure(FailureStage.ARCHIVE, f'{type(exc).__name__}: {exc}') from exc
-    leg_runs = green_leg_runs(load_records([config.project_root]), prefixes, ())
-    worst_green = {infix: runs.worst for infix, runs in leg_runs.items() if runs.worst is not None}
+    leg_runs = green_leg_runs(load_records([config.project_root]), prefixes, legs.retirements)
     return Report(
         anchors=judge_anchors(anchors, observations, registered_retirements()),
-        legs=judge_legs(legs.budgets, legs.ceilings, worst_green),
+        legs=judge_legs(legs.budgets, legs.ceilings, leg_runs),
         corpus=_tally(corpus, floor, unresolved),
     )
 
