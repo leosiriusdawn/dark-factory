@@ -1001,24 +1001,29 @@ watcher_backend: claude
 
 # Daily cost ceilings (AFK hardening, task 1323)
 #
-# Two trailing-24h cost sums from the invocations table that trip the
-# scheduler-pause mechanism when exceeded.  Both checks run every
-# Harness.run() loop tick, immediately before scheduler.acquire_next().
-# Resume is human-driven (same as park-and-stop — no auto-resume).
+# Two trailing-24h cost sums from the invocations table.
 #
 # watcher_daily_cost_ceiling_usd: ceiling for escalation-watcher invocations
-#   only (role LIKE '%watcher%').  This is the early-warning trip — runaway
-#   watcher dispatch is the most likely cost source during AFK windows.
-#   Trip reason: cost_ceiling_watcher_exceeded (default 150.0).
+#   only (role LIKE '%watcher%').  Caps a runaway watcher: on breach the
+#   watcher supervisor launches no rotation and files the
+#   watcher_supervisor_down L2 (reason cost_ceiling_watcher_exceeded); it
+#   never pauses dispatch, and rotations resume by themselves once the spend
+#   falls under the ceiling (task 14413, Leo ruling on gate 14412).  Checked
+#   every supervisor poll and read live: hot-reloadable (green tier), so
+#   raising it and reloading resumes rotations at the next poll.  Default
+#   500.0: ~34x the worst 60-day trailing-24h watcher spend measured on
+#   2026-12-19 ($14.74) and ~8.7x the all-time worst ($57.63).
 #
 # orch_daily_cost_ceiling_usd: ceiling for ALL orchestrator invocations
-#   (entire invocations table, trailing 24h).  Final safety net.
-#   Trip reason: cost_ceiling_orch_exceeded (default 10000.0).
+#   (entire invocations table, trailing 24h).  Final safety net, checked
+#   every Harness.run() loop tick before scheduler.acquire_next(): on breach
+#   it pauses the scheduler (reason cost_ceiling_orch_exceeded), and resume
+#   is human-driven.  Restart-tier.  Default 10000.0.
 #
 # Disable a ceiling by setting it to a very high value.  The orch-wide
 # default is effectively off: it stays as an opt-in tripwire (task 8262;
 # ruling in plans/cross-project-weights-study-2026-11-12/rulings.md).
-watcher_daily_cost_ceiling_usd: 150.0
+watcher_daily_cost_ceiling_usd: 500.0
 orch_daily_cost_ceiling_usd: 10000.0
 
 # Merge-queue train coalescing (tasks 1717-1722)

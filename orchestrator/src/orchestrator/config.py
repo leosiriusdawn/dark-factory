@@ -6393,20 +6393,26 @@ class OrchestratorConfig(BaseSettings):
 
     # Daily cost ceilings (AFK hardening, task 1323).
     # Both measure the trailing-24h SUM(cost_usd) from the invocations table.
-    # The watcher ceiling is the early-warning trip (runaway dispatch is the
-    # most likely cost source); the orch-wide ceiling is the final safety net.
-    # On breach, Harness.pause_scheduler() is called with reason
-    # 'cost_ceiling_watcher_exceeded' or 'cost_ceiling_orch_exceeded'.
-    # Watcher check runs first; when both would trip, the watcher reason wins.
+    # The watcher ceiling caps a runaway escalation watcher: on breach the
+    # watcher supervisor launches no rotation until the spend falls under it,
+    # and dispatch is never paused (task 14413).  The orch-wide ceiling is the
+    # final safety net: on breach Harness.pause_scheduler() is called with
+    # reason 'cost_ceiling_orch_exceeded'.
     # Disable either ceiling by setting to a very high value (no enable-flag
     # needed — mirrors auto_eval_redo_budget_usd pattern).
     watcher_daily_cost_ceiling_usd: float = Field(
-        default=150.0,
+        default=500.0,
         description=(
             'Daily USD ceiling for escalation-watcher invocations (trailing 24h '
-            'sum of cost_usd WHERE role LIKE \'%watcher%\'). On breach, '
-            'pause_scheduler is called with reason cost_ceiling_watcher_exceeded. '
-            'Task 1323.'
+            'sum of cost_usd WHERE role LIKE \'%watcher%\'). On breach the '
+            'watcher supervisor launches no rotation until the spend falls '
+            'under the ceiling, and dispatch is never paused (task 14413, Leo '
+            'ruling on gate 14412, 2026-12-17). Sized to cap a runaway without '
+            'binding normal operation: the worst trailing-24h watcher spend '
+            'over the 60 days to 2026-12-19 across the ten hosted projects was '
+            '$14.74 (dark-factory) and the all-time worst $57.63 (reify, '
+            '2026-06-21), so 500 is ~34x and ~8.7x those, about 12 full-budget '
+            '$40 rotations a day. Task 1323.'
         ),
     )
     orch_daily_cost_ceiling_usd: float = Field(
@@ -8421,6 +8427,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Empty-queue rotation-skip poll cadence (task 2629) — read live per
         # loop iteration, same reload tier as the crashloop-window params above.
         'watcher_empty_queue_poll_secs',
+        # Read live by the supervisor loop's cost gate each iteration and by the
+        # digest's cost_spike flag; raising it resumes rotations (task 14413).
+        'watcher_daily_cost_ceiling_usd',
         # Review knobs
         'review.enabled',
         'review.interval',
