@@ -1049,8 +1049,9 @@ def _codex_astra_config() -> EvalConfig:
     )
 
 
-def _glm_zcode_config() -> EvalConfig:
-    return replace(_glm_endpoint_config(), name='glm-5.4-zcode', backend='zcode')
+def _glm_zcode_config(endpoint: EvalConfig | None = None) -> EvalConfig:
+    """GLM-5.4 on ZCode, built from *endpoint*, its endpoint control, when the caller already holds it."""
+    return replace(endpoint or _glm_endpoint_config(), name='glm-5.4-zcode', backend='zcode')
 
 
 def zcode_candidates() -> list[EvalConfig]:
@@ -1091,9 +1092,8 @@ def antigravity_plan_models() -> frozenset[str]:
 
 def vendor_architect_candidates() -> list[EvalConfig]:
     """The non-Claude architect arms Leo ruled in at gate 5393, each its implementer sibling at role architect and never in ofat_candidates."""
+    glm = _glm_endpoint_config()
     return [
         replace(sibling, name=f'architect-{sibling.name}', role=RoleUnderTest.ARCHITECT)
-        for sibling in (
-            _codex_astra_config(), _glm_endpoint_config(), _glm_zcode_config(), _gemini_neon_config(),
-        )
+        for sibling in (_codex_astra_config(), glm, _glm_zcode_config(glm), _gemini_neon_config())
     ]

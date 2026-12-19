@@ -37,6 +37,7 @@ from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult
 from shared.project_layout import escalation_queue_dir
 
+from orchestrator.agents.invoke import WALL_CLOCK_ONLY_BACKENDS
 from orchestrator.agents.write_set import compute_write_set, sandbox_tool_env
 from orchestrator.artifacts import MARKUP_OUTBOX
 from orchestrator.config import OrchestratorConfig, SandboxConfig
@@ -1547,6 +1548,31 @@ class TestArchitectInvocationSandbox:
         assert kwargs['sandbox_extras'] == [str(p) for p in write_set.writable_paths()]
         assert sandbox_tool_env(write_set).items() <= kwargs['env_overrides'].items()
         assert _plan_tools_args(kwargs).count('--markup-outbox') == 1
+
+    @pytest.mark.medium
+    @pytest.mark.parametrize('backend', sorted(WALL_CLOCK_ONLY_BACKENDS))
+    def test_a_wall_clock_only_architect_is_confined_scoped_and_bounded(
+        self, tmp_path: Path, backend: str,
+    ):
+        """The vendor architect's wiring under a sandboxed orchestrator: sandbox, plan-tools alone, a wall clock."""
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        task = _sandbox_task(checkout)
+        candidate = EvalConfig('probe', backend, 'm', 'high', role=RoleUnderTest.ARCHITECT)
+
+        dispatch = architect_invocation(
+            task, candidate, 'P', worktree, _sandboxed_orch(checkout), ceiling_secs=_CEILING_SECS,
+        )
+
+        write_set = compute_write_set(
+            worktree, task_id=task['id'], task_root=open_eval_artifacts(worktree).task_root,
+        )
+        kwargs = dispatch.kwargs
+        assert dispatch.write_set == write_set
+        assert kwargs['sandbox_modules'] == []
+        assert kwargs['sandbox_extras'] == [str(p) for p in write_set.writable_paths()]
+        assert set(kwargs['mcp_config']['mcpServers']) == {'plan-tools'}
+        assert kwargs['strict_mcp_config'] is True
+        assert kwargs['timeout_seconds'] == _CEILING_SECS
 
     @pytest.mark.medium
     def test_the_candidates_env_wins_over_the_tool_cache_redirect(self, tmp_path: Path):

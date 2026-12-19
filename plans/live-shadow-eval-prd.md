@@ -697,9 +697,12 @@ are asked the same question, so a family's bias toward its own kind shows as a g
      **Amended 2026-12-19 (task 14534).** A wall-clock-only backend
      (`agents/invoke.py::WALL_CLOCK_ONLY_BACKENDS`: codex, gemini, pi, zcode, mimo) enforces
      no turn or budget cap, so it receives that ceiling as its watchdog's `timeout_seconds`
-     (`evals/architect_eval.py::architect_invocation`). Its own timeout ends the cell as the
-     architect's `timeout`, candidate-attributable, never as a zero-output wedge. A claude
-     architect's dispatch is unchanged.
+     (`evals/architect_eval.py::architect_invocation`). The cell's own clock waits that ceiling
+     plus the backend's wind-down (`agents/invoke.py::WALL_CLOCK_WIND_DOWN_SECS`), so the
+     backend's watchdog fires first and what the run spent is banked; the cell's clock is only a
+     backstop for a watchdog that never returns. Either way the cell ends as the architect's
+     `timeout`, candidate-attributable, never as a zero-output wedge. A claude architect's
+     dispatch and clock are unchanged.
 
    A `cap_excluded` cell neither extends nor breaks a failure streak. Capped cells are not
    re-sampled.

@@ -24,12 +24,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _campaign_gate_helpers import eval_base_config
 from _orch_helpers import build_usage_gate
+from shared.backends import AGENT_CLI_BACKENDS, Backend
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig
 from shared.testing import make_gate_mock
 
-from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.invoke import WALL_CLOCK_ONLY_BACKENDS, invoke_agent
 from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.evals import eval_gate, runner, snapshots
 from orchestrator.evals.architect_eval import (
@@ -1003,7 +1004,50 @@ class TestInvokeArchitectBounds:
 
         attempt = await _invoke(cell, timeout_minutes=7)
 
-        assert attempt.outcome is not EvalOutcome.TIMEOUT
+        assert (attempt.outcome, attempt.unmeasured) == (EvalOutcome.BLOCKED, None)
+        assert attempt.cost_usd == pytest.approx(0.4)
+
+    @pytest.mark.parametrize(('backend', 'banked_usd'), [('gemini', 0.4), ('claude', 0.0)])
+    async def test_only_a_wall_clock_only_backends_watchdog_outlasts_the_cells_ceiling(
+        self, tmp_path: Path, backend: str, banked_usd: float,
+    ):
+        """A vendor watchdog handed the ceiling returns after it, and the cell's clock waits for it."""
+        async def returns_past_the_ceiling(**_kwargs) -> AgentResult:
+            await _REAL_SLEEP(0.3)
+            return _vendor_timed_out()
+
+        cell = _cell(tmp_path, invoke=AsyncMock(side_effect=returns_past_the_ceiling))
+
+        attempt = await _invoke(
+            cell, config=dataclasses.replace(_CFG, backend=backend), timeout_minutes=0.001,
+        )
+
+        assert attempt.outcome is EvalOutcome.TIMEOUT
+        assert _marker(attempt).cost_usd == pytest.approx(banked_usd)
+
+    async def test_the_cells_clock_backstops_a_vendor_watchdog_that_never_returns(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        async def never_returns(**_kwargs) -> AgentResult:
+            await asyncio.Event().wait()
+            raise AssertionError('unreachable')
+
+        monkeypatch.setattr('orchestrator.evals.architect_eval.WALL_CLOCK_WIND_DOWN_SECS', 0.05)
+        cell = _cell(tmp_path, invoke=AsyncMock(side_effect=never_returns))
+
+        attempt = await asyncio.wait_for(
+            _invoke(cell, config=dataclasses.replace(_CFG, backend='zcode'), timeout_minutes=0.001),
+            timeout=30,
+        )
+
+        assert attempt.outcome is EvalOutcome.TIMEOUT
+        assert _marker(attempt).cause is UnmeasuredCause.TIMEOUT
+
+
+def test_every_agent_cli_but_claudes_is_wall_clock_only():
+    """A new agent CLI is handed a wall clock, and the wiring test above covers every member."""
+    assert WALL_CLOCK_ONLY_BACKENDS | {Backend.CLAUDE} == AGENT_CLI_BACKENDS
+    assert sorted(WALL_CLOCK_ONLY_BACKENDS) == sorted(_WALL_CLOCK_ONLY)
 
 
 @pytest.mark.asyncio

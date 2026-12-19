@@ -20,7 +20,11 @@ from shared.backends import parse_backend
 from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
 
 from orchestrator.agents.invocation_scope import invocation_scope
-from orchestrator.agents.invoke import WALL_CLOCK_ONLY_BACKENDS, invoke_agent
+from orchestrator.agents.invoke import (
+    WALL_CLOCK_ONLY_BACKENDS,
+    WALL_CLOCK_WIND_DOWN_SECS,
+    invoke_agent,
+)
 from orchestrator.agents.roles import ARCHITECT
 from orchestrator.agents.sandbox_dispatch import SandboxUnavailable
 from orchestrator.agents.token_pricing import TokenUsage
@@ -340,16 +344,21 @@ class _ArchitectCall:
         prompt = await self.deps.build_prompt(orch_config, task_def, self.worktree, pre)
 
         ceiling_secs = self.timeout_minutes * 60
+        wall_clock_only = _wall_clock_only(self.config)
+        backstop_secs = ceiling_secs + WALL_CLOCK_WIND_DOWN_SECS if wall_clock_only else ceiling_secs
 
         async def timed_attempt(**kwargs: Any) -> AgentResult:
             """One attempt bounded by the operator's timeout, its spend banked as it returns.
 
             A wall-clock-only CLI's own timeout is that same ceiling, so it ends
-            the cell as the architect's timeout.
+            the cell as the architect's timeout. This clock waits its wind-down
+            too (``agents/invoke.py::WALL_CLOCK_WIND_DOWN_SECS``), so that
+            watchdog fires first and its spend is banked; this clock is only a
+            backstop for a CLI whose watchdog never returns.
             """
-            result = await asyncio.wait_for(self.deps.invoke(**kwargs), timeout=ceiling_secs)
+            result = await asyncio.wait_for(self.deps.invoke(**kwargs), timeout=backstop_secs)
             progress.spent_usd += coerce_cost_usd(result.cost_usd)
-            if result.timed_out and _wall_clock_only(self.config):
+            if result.timed_out and wall_clock_only:
                 raise TimeoutError
             return result
 

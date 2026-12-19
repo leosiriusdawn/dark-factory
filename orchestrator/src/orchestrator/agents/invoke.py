@@ -19,7 +19,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from shared.backends import Backend
+from shared.backends import AGENT_CLI_BACKENDS, Backend
 from shared.claude_md_system_prompt import claude_md_dispatch
 from shared.cli_invoke import (
     AgentResult,
@@ -54,6 +54,7 @@ from orchestrator.agents.agy_backend import (
     refuse_workspace_mcp,
 )
 from orchestrator.agents.mimo_backend import (
+    SESSION_READ_TIMEOUT_SECS,
     MimoEndpoint,
     mimo_config_document,
     mimo_permission_rules,
@@ -79,10 +80,21 @@ from orchestrator.mcp_connect_limit import apply_mcp_startup_env
 logger = logging.getLogger(__name__)
 
 
-WALL_CLOCK_ONLY_BACKENDS: frozenset[Backend] = frozenset(
-    {Backend.CODEX, Backend.GEMINI, Backend.PI, Backend.ZCODE, Backend.MIMO},
-)
-"""The agent CLIs that enforce neither max_turns nor max_budget_usd, so timeout_seconds is their only ceiling."""
+WALL_CLOCK_ONLY_BACKENDS: frozenset[Backend] = AGENT_CLI_BACKENDS - {Backend.CLAUDE}
+"""The agent CLIs that enforce neither max_turns nor max_budget_usd, so timeout_seconds is their only ceiling.
+
+Every agent CLI but claude's, so a new one is handed a wall clock until it is shown to need none.
+"""
+
+WALL_CLOCK_WIND_DOWN_SECS: float = max(
+    AGY_SHUTDOWN_GRACE_SECS + USAGE_READ_TIMEOUT_SECS, 2 * SESSION_READ_TIMEOUT_SECS,
+) + 60
+"""How long past timeout_seconds a wall-clock-only backend may take to return what it spent.
+
+agy's shutdown grace and quota read, or mimo's session list and one export,
+plus a minute for the runner's SIGTERM-then-SIGKILL. A caller bounding such
+a call with its own clock adds this, so the backend's watchdog fires first.
+"""
 
 
 def _estimate_cost(
