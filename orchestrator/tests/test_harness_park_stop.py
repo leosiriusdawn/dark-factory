@@ -1452,7 +1452,9 @@ class TestHarnessCostCeiling:
 
         Watcher sum (11.0) > watcher ceiling (10.0); total still under the orch
         ceiling.  The dispatch-tick check enforces only the orch-wide ceiling:
-        no pause, no hold, no persisted pause row.
+        no pause, no hold, no persisted pause row, and no escalation (neither
+        the scheduler-pause L1 nor the watcher_supervisor_down L2, which only
+        the supervisor loop files for watcher spend).
         """
         config = OrchestratorConfig(
             project_root=tmp_path,
@@ -1463,6 +1465,8 @@ class TestHarnessCostCeiling:
         mock_run_store = MagicMock(spec=RunStore)
         harness._run_store = mock_run_store
         harness._run_id = 'run-test-ceil-0001'
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
         store = await _cost_store_factory()
         harness.cost_store = store
 
@@ -1485,6 +1489,8 @@ class TestHarnessCostCeiling:
         )
         assert not harness.scheduler.active_holds.classes()
         mock_run_store.save_scheduler_pause.assert_not_called()
+        assert queue.find_pending_l2_by_root_cause(harness._WATCHER_OUTAGE_ROOT_CAUSE) is None
+        assert queue.get_pending() == [], queue.get_pending()
 
     # ------------------------------------------------------------------
     # Step 9 — _enforce_orch_cost_ceiling: orch-wide, ordering, idempotency

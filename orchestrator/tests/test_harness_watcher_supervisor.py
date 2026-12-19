@@ -2955,38 +2955,6 @@ class TestStartWatcherSupervisorDisabledFilesL2:
 
 
 # ---------------------------------------------------------------------------
-# task 14413: the dispatch-tick cost check never acts on watcher spend
-# ---------------------------------------------------------------------------
-
-class TestDispatchTickIgnoresWatcherSpend:
-    """Watcher spend over its ceiling never pauses dispatch from the dispatch tick.
-
-    Leo ruled at gate 14412 (2026-12-17) that the watcher cost ceiling stops
-    only the watcher; the supervisor loop enforces it, so the dispatch-tick
-    check sees only the orch-wide ceiling.
-    """
-
-    @pytest.mark.asyncio
-    async def test_watcher_spend_over_ceiling_neither_pauses_nor_files_l2(
-        self, tmp_path: Path,
-    ) -> None:
-        h, queue = _make_loop_harness_with_queue(tmp_path)
-        h._run_store = None
-        h.event_store = None
-        cost_store = MagicMock()
-        cost_store.cost_totals_in_window = AsyncMock(
-            return_value=(0.0, h.config.watcher_daily_cost_ceiling_usd + 1.0),
-        )
-        h.cost_store = cost_store
-
-        await h._enforce_orch_cost_ceiling()
-
-        assert h.scheduler.is_paused is False
-        assert not h.scheduler.active_holds.classes()
-        assert [e for e in queue.get_pending() if e.level == 2] == []
-
-
-# ---------------------------------------------------------------------------
 # task 1501: _watcher_supervisor_loop healthy-clean branch resolves outage L2
 # ---------------------------------------------------------------------------
 
@@ -4133,8 +4101,9 @@ class TestLaunchCheckAndWaitAgree:
 # task 2629 step-5: _watcher_supervisor_loop consults the empty-queue precheck
 # ---------------------------------------------------------------------------
 
-async def _run_one_drained_supervisor_iteration(h: Harness) -> tuple[AsyncMock, list[float]]:
-    """Drive one supervisor iteration that ends at the empty-queue poll sleep.
+async def _run_one_polling_supervisor_iteration(h: Harness) -> tuple[AsyncMock, list[float]]:
+    """Drive one supervisor iteration that ends at its first poll sleep: the
+    drained precheck's, or a cost suspension's.
 
     Returns the rotation spy and the recorded sleep durations; the fake sleep
     raises CancelledError so the loop stops after its first poll.
@@ -4167,7 +4136,7 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
         """
         h, _queue = _make_loop_harness_with_queue(tmp_path)
 
-        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+        rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
@@ -4199,7 +4168,7 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
         assert len(pending_before) == 1, 'Pre-condition: outage L2 must be filed before loop runs'
         l2_id = pending_before[0].id
 
-        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+        rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
@@ -4228,7 +4197,7 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
         l1_id = _submit_sample_l1(queue, 'task-acked')
         queue.stamp_triage(l1_id, triage_note='left pending on purpose')
 
-        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+        rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
@@ -4332,7 +4301,7 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
         assert h.scheduler.pause_class is PauseClass.COST_CEILING
         l2_id = _pending_outage_l2_id(h, queue)
 
-        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+        rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs]
@@ -4402,7 +4371,7 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
         l2_id = _pending_outage_l2_id(h, queue)
         h.scheduler.resume(PauseClass.COST_CEILING)
 
-        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+        rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs]
@@ -4448,7 +4417,7 @@ class TestWatcherCostCeilingSuspendsRotations:
         _measure_watcher_spend(h, AsyncMock(return_value=(0.0, spend)))
         _submit_sample_l1(queue)
 
-        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+        rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs]
@@ -4682,7 +4651,7 @@ class TestDigestRunsRegardlessOfEmptyQueuePrecheck:
         digest_spy = AsyncMock()
         h._maybe_write_digest = digest_spy  # type: ignore[method-assign]
 
-        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+        rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
