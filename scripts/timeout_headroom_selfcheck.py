@@ -93,6 +93,7 @@ __all__ = [
     'leg_ceilings',
     'main',
     'registered_leg_budgets',
+    'registered_leg_retirements',
     'run',
 ]
 
@@ -1021,11 +1022,20 @@ def _source_or_none(path: Path) -> str | None:
         return None
 
 
+# The landing of the last orchestrator-suite trim task (281752502f, 'Merge task/13883 into main'); rationale in OPERATIONS.md §'Timeout headroom self-check'.
+_TASK_13883_MERGED = datetime(2026, 12, 14, 23, 11, 58, tzinfo=UTC)
+
+
+def registered_leg_retirements() -> tuple[RetiredLegRuns, ...]:
+    """Every registered leg-run retirement, one per leg: a later redefinition of a leg moves its ``before``."""
+    return (RetiredLegRuns('orchestrator', _TASK_13883_MERGED, 'task 13848: trim programme 13878-13883'),)
+
+
 def read_leg_facts(project_root: Path) -> LegFacts:
-    """:func:`registered_leg_budgets` and :func:`leg_ceilings`, or a CONFIG failure."""
+    """:func:`registered_leg_budgets`, :func:`leg_ceilings` and :func:`registered_leg_retirements`, or a CONFIG failure."""
     try:
         budgets = registered_leg_budgets(project_root)
-        return LegFacts(budgets, leg_ceilings(project_root, budgets))
+        return LegFacts(budgets, leg_ceilings(project_root, budgets), registered_leg_retirements())
     except Exception as exc:
         raise SelfcheckFailure(FailureStage.CONFIG, f'{type(exc).__name__}: {exc}') from exc
 
