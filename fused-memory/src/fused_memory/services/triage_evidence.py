@@ -61,6 +61,16 @@ class GapReason(StrEnum):
     HANDOFF_FULL = 'handoff_full'
     #: The journal shows an eligible write that no trial was offered for.
     MISSING_OFFER = 'missing_offer'
+    #: The observer stopped before a handed-off write was enrolled.
+    OBSERVER_CLOSED = 'observer_closed'
+    #: A fresh write of a key whose replay lifetime already holds a trial; this write is not observed.
+    LIFETIME_TAKEN = 'lifetime_taken'
+
+
+#: The gaps counted per write_op_id: an offer that never became a trial, recorded once by its id.
+UNENROLLED_GAPS: frozenset[GapReason] = frozenset({
+    GapReason.QUEUE_FULL, GapReason.HANDOFF_FULL, GapReason.OBSERVER_CLOSED, GapReason.LIFETIME_TAKEN,
+})
 
 
 class Tally(StrEnum):
@@ -116,6 +126,8 @@ class SettleOutcome(StrEnum):
     STILL_PENDING = 'still_pending'
     ALREADY_TERMINAL = 'already_terminal'
     UNKNOWN_WRITE_OP = 'unknown_write_op'
+    #: The write's offer never became a trial and is already counted as a gap.
+    UNENROLLED = 'unenrolled'
 
 
 #: The one table of legal phase edges. STOPPED has no successor: a stop is latched.

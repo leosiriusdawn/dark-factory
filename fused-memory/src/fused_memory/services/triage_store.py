@@ -39,6 +39,7 @@ from shared.async_sqlite_base import (
 
 from fused_memory.services.triage_evidence import (
     TRIAL_PHASES,
+    UNENROLLED_GAPS,
     ArmRequest,
     EpochChange,
     EpochState,
@@ -194,6 +195,13 @@ _DDL: tuple[str, ...] = (
         erased_at TEXT NOT NULL
     )""",
     'CREATE INDEX erased_ids_by_time ON erased_ids (erased_at)',
+    # Text-free: an offer that never became a trial, so its write is counted once, under its own reason.
+    """CREATE TABLE unenrolled_offers (
+        write_op_id TEXT PRIMARY KEY,
+        epoch_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        at TEXT NOT NULL
+    )""",
 )
 
 REQUIRED_TABLES: frozenset[str] = frozenset(
@@ -406,8 +414,9 @@ async def _make_room(
 ) -> bool:
     """Whether one more pending trial fits, shedding the oldest background one for live work.
 
-    Every refusal and every shed is counted as a gap of *epoch_id*. A shed
-    trial is never evaluated, so its pair text goes with its pending work.
+    Every shed is counted as a gap of *epoch_id*; a refusal is the caller's
+    to record, by its write_op_id. A shed trial is never evaluated, so its
+    pair text goes with its pending work.
     """
     count_row = await _first(unit, _PENDING_COUNT, (WorkState.PENDING.value,))
     if count_row is None or count_row['n'] < capacity:
@@ -421,7 +430,6 @@ async def _make_room(
             (WorkState.PENDING.value, WorkPriority.BACKGROUND.value),
         )
     if victim is None:
-        await _count_gap(unit, epoch_id, GapReason.QUEUE_FULL)
         return False
     victim_key = (victim['write_key'], victim['lifetime'])
     await unit.execute(
@@ -431,6 +439,38 @@ async def _make_room(
     await unit.execute('DELETE FROM trial_pairs WHERE write_key = ? AND lifetime = ?', victim_key)
     await _count_gap(unit, epoch_id, GapReason.SHED)
     return True
+
+
+async def _record_unenrolled(
+    unit: aiosqlite.Connection,
+    epoch_id: str,
+    reason: GapReason,
+    write_op_ids: Sequence[str],
+    stamp: str,
+) -> int:
+    """Record each of *write_op_ids* as an offer that never became a trial; how many were new.
+
+    The single home of the rule: an id already bound to a trial or already
+    recorded is skipped, and only the newly recorded ones count as *reason* gaps.
+    """
+    inserted = 0
+    for write_op_id in write_op_ids:
+        async with unit.execute(
+            'INSERT INTO unenrolled_offers (write_op_id, epoch_id, reason, at)'
+            ' SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM trials WHERE write_op_id = ?)'
+            ' ON CONFLICT (write_op_id) DO NOTHING',
+            (write_op_id, epoch_id, reason.value, stamp, write_op_id),
+        ) as cursor:
+            inserted += max(cursor.rowcount, 0)
+    if inserted > 0:
+        await _count_gap(unit, epoch_id, reason, inserted)
+    return inserted
+
+
+async def _unenrolled(unit: aiosqlite.Connection, write_op_id: str) -> bool:
+    return await _first(
+        unit, 'SELECT 1 FROM unenrolled_offers WHERE write_op_id = ?', (write_op_id,),
+    ) is not None
 
 
 async def _drop_pairs(
@@ -1004,11 +1044,14 @@ class TriageStore:
                 return OfferResult(OfferOutcome.SAME_LIFETIME, _trial_record(prior))
             if await _first(
                 unit, 'SELECT 1 FROM trials WHERE write_op_id = ?', (offer.write_op_id,),
-            ) is not None:
+            ) is not None or await _unenrolled(unit, offer.write_op_id):
                 return OfferResult(OfferOutcome.WRITE_OP_CONFLICT, None)
             if not await _make_room(
                 unit, epoch.epoch_id, offer.priority, self._limits.pending_capacity,
             ):
+                await _record_unenrolled(
+                    unit, epoch.epoch_id, GapReason.QUEUE_FULL, (offer.write_op_id,), stamp,
+                )
                 return OfferResult(OfferOutcome.QUEUE_FULL, None)
             pair = offer.pair
             trial = TrialRecord(
@@ -1068,6 +1111,8 @@ class TriageStore:
                 (receipt.write_op_id,),
             )
             if row is None:
+                if await _unenrolled(unit, receipt.write_op_id):
+                    return SettleResult(SettleOutcome.UNENROLLED, None)
                 return SettleResult(SettleOutcome.UNKNOWN_WRITE_OP, None)
             trial = _trial_record(row)
             if trial.state is not TrialState.OFFERED:
@@ -1159,13 +1204,45 @@ class TriageStore:
         )
 
     async def record_gaps(self, epoch_id: str, reason: GapReason, count: int) -> None:
-        """Count *count* *reason* gaps for *epoch_id*, for events the store itself never saw."""
+        """Count *count* *reason* gaps for *epoch_id*, for events the store itself never saw.
+
+        An offer that never became a trial is counted by its id through
+        :meth:`record_unenrolled`, never by a bare count here.
+        """
+        if reason in UNENROLLED_GAPS:
+            raise ValueError(
+                f'{reason.value!r} is counted per write_op_id; use record_unenrolled, not record_gaps',
+            )
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise ValueError(f'a gap count is a non-negative int; got {count!r}')
         if count == 0:
             return
         async with self._write('record_gaps') as unit:
             await _count_gap(unit, epoch_id, reason, count)
+
+    async def record_unenrolled(
+        self, epoch_id: str, reason: GapReason, write_op_ids: Sequence[str], at: datetime,
+    ) -> int:
+        """Record offers that never became trials, one row and one *reason* gap per new id; how many were new.
+
+        An id already recorded, or bound to a trial, counts nothing, so a
+        retried flush never counts twice. A recorded id settles UNENROLLED and
+        refuses a later offer as WRITE_OP_CONFLICT.
+        """
+        if reason not in UNENROLLED_GAPS:
+            raise ValueError(
+                f'{reason.value!r} is not an unenrolled-offer gap; expected one of'
+                f' {sorted(r.value for r in UNENROLLED_GAPS)}',
+            )
+        unique = tuple(dict.fromkeys(write_op_ids))
+        if not unique:
+            return 0
+        _page(len(unique))
+        stamp = _stamp(at)
+        async with self._write('record_unenrolled') as unit:
+            if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,)) is None:
+                raise ValueError(f'no epoch {epoch_id!r} to hold an unenrolled offer')
+            return await _record_unenrolled(unit, epoch_id, reason, unique, stamp)
 
     async def count_redirects(self, epoch_id: str, ids: Sequence[str]) -> int:
         """Add one REDIRECT per id that is a settled, linked trial's stored id in *epoch_id*; returns how many."""

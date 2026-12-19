@@ -79,7 +79,7 @@ from fused_memory.services.triage_observation import (
     TrialMeasures,
     VerdictCall,
 )
-from fused_memory.services.triage_store import TriageStore, TriageStoreUnavailable
+from fused_memory.services.triage_store import MAX_PAGE, TriageStore, TriageStoreUnavailable
 from fused_memory.services.write_journal import (
     Mem0IntentStatus,
     Mem0WriteReceipt,
@@ -92,6 +92,8 @@ logger = logging.getLogger(__name__)
 ParentReader = Callable[[str, str], Awaitable[TargetRecord | None]]
 
 HANDOFF_CAPACITY = 128
+#: Dropped write_op_ids held for the store; past this a drop is counted in status() only.
+DROP_ID_CAPACITY = 256
 #: Candidate decisions in flight at once (PRD §6: two candidate requests in flight total).
 SCORE_CONCURRENCY = 2
 #: A fault that clears only with time or a human: once seen, a scoring pass starts nothing more.
@@ -131,6 +133,10 @@ class ObserverStatus:
     errors: int
     redirects_dropped: int
     running: bool
+    #: Dropped writes whose ids wait to be recorded in the store.
+    drops_pending_record: int
+    #: Dropped writes past the id buffer's bound: counted here, never in the store.
+    drops_unrecorded: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +161,13 @@ class ScoreSummary:
 class _Offered:
     write_op_id: str
     capture: TriageCapture
+    at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class _Drop:
+    write_op_id: str
+    reason: GapReason
     at: datetime
 
 
@@ -248,9 +261,12 @@ class TriageObserver:
         handoff_capacity: int = HANDOFF_CAPACITY,
         read_deadline_s: float = 2.0,
         settle_grace: timedelta = timedelta(minutes=10),
+        drop_id_capacity: int = DROP_ID_CAPACITY,
     ) -> None:
         if handoff_capacity < 1:
             raise ValueError(f'handoff_capacity must be positive; got {handoff_capacity}')
+        if drop_id_capacity < 1:
+            raise ValueError(f'drop_id_capacity must be positive; got {drop_id_capacity}')
         if read_deadline_s <= 0:
             raise ValueError(f'read_deadline_s must be positive; got {read_deadline_s}')
         if settle_grace <= timedelta(0):
@@ -266,7 +282,9 @@ class TriageObserver:
         self._closed = False
         self._attempts = 0
         self._dropped = 0
-        self._unflushed_drops = 0
+        self._drop_id_capacity = drop_id_capacity
+        self._drops: list[_Drop] = []
+        self._drops_unrecorded = 0
         self._offers: collections.Counter[OfferOutcome] = collections.Counter()
         self._store_faults = 0
         self._journal_faults = 0
@@ -290,7 +308,7 @@ class TriageObserver:
         except asyncio.QueueFull:
             self._dropped += 1
             if not self._closed:
-                self._unflushed_drops += 1
+                self._buffer_drops([_Drop(write_op_id, GapReason.HANDOFF_FULL, self._clock())])
         except Exception:  # the handler must never see an observer fault
             self._errors += 1
             logger.warning('triage observer: offer failed for write_op_id=%s', write_op_id)
@@ -344,7 +362,53 @@ class TriageObserver:
             errors=self._errors,
             redirects_dropped=self._redirects_dropped,
             running=self._drainer is not None and not self._drainer.done(),
+            drops_pending_record=len(self._drops),
+            drops_unrecorded=self._drops_unrecorded,
         )
+
+    # -- dropped write_op_ids ------------------------------------------------
+
+    def _buffer_drops(self, drops: Sequence[_Drop], *, front: bool = False) -> None:
+        """Hold *drops* for the store up to the bound; the overflow is counted, its ids kept nowhere."""
+        merged = [*drops, *self._drops] if front else [*self._drops, *drops]
+        self._drops = merged[:self._drop_id_capacity]
+        self._drops_unrecorded += len(merged) - len(self._drops)
+
+    async def _flush_drops(self) -> None:
+        """Record every buffered drop in the store by its write_op_id, under the live epoch.
+
+        The buffer is taken before the first await, so a drop made meanwhile
+        waits for the next flush. With no live epoch the drops are discarded;
+        a drop older than the epoch's arming is not the epoch's. On a failure
+        the drops not yet recorded go back to the front of the buffer, and
+        the error propagates.
+        """
+        drops, self._drops = self._drops, []
+        if not drops:
+            return
+        remaining = drops
+        try:
+            epoch = await self._store.current_epoch()
+            if epoch is None or epoch.phase not in TRIAL_PHASES:
+                return
+            by_reason: dict[GapReason, list[_Drop]] = {}
+            for drop in drops:
+                if drop.at >= epoch.armed_at:
+                    by_reason.setdefault(drop.reason, []).append(drop)
+            pages = [
+                group[start:start + MAX_PAGE]
+                for group in by_reason.values()
+                for start in range(0, len(group), MAX_PAGE)
+            ]
+            remaining = [drop for page in pages for drop in page]
+            for page in pages:
+                await self._store.record_unenrolled(
+                    epoch.epoch_id, page[0].reason, [drop.write_op_id for drop in page], page[0].at,
+                )
+                remaining = remaining[len(page):]
+        except BaseException:
+            self._buffer_drops(remaining, front=True)
+            raise
 
     # -- the drainer ---------------------------------------------------------
 
@@ -378,17 +442,11 @@ class TriageObserver:
         await self._store.count_redirects(epoch.epoch_id, notice.ids)
 
     async def _process(self, notice: _Offered) -> None:
+        await self._flush_drops()
         epoch = await self._store.current_epoch()
         if epoch is None or epoch.phase not in TRIAL_PHASES:
             self._offers[OfferOutcome.NO_LIVE_EPOCH] += 1
             return
-        if self._unflushed_drops:
-            drops, self._unflushed_drops = self._unflushed_drops, 0
-            try:
-                await self._store.record_gaps(epoch.epoch_id, GapReason.HANDOFF_FULL, drops)
-            except TriageStoreUnavailable:
-                self._unflushed_drops += drops
-                raise
         capture = notice.capture
         target_state, target = await self._read_target(capture)
         child_sha256 = text_sha256(capture.content)
