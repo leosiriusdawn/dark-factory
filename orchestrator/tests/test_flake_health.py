@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 from _flake_ledger_fakes import FakeLedgerTaskClient
-from _flake_ledger_seed import seed_debt, seed_occurrence
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_debt, seed_occurrence
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -296,8 +296,6 @@ class TestGateBlind:
         assert 'offline_lane' in record.summary
         assert 'merge_gate' not in record.summary
 
-
-REIFY_ROOT_TEST_COMMAND = './scripts/verify.sh test --scope branch --include-infra'
 
 # reify's 2026-08-30..12-07 merge_gate unconfirmable mix, scaled down to twelve rows.
 _REIFY_UNCONFIRMABLE_REASONS = (

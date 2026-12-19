@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND
 
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.flake_ledger import FlakeCallSite
@@ -23,7 +24,6 @@ from orchestrator.isolated_rerun_reach import (
     rerun_unreachable_reason,
 )
 
-REIFY_ROOT_TEST_COMMAND = './scripts/verify.sh test --scope branch --include-infra'
 SCP_ROOT_TEST_COMMAND = "uv run --extra dev pytest -m 'not slow' -n auto --dist loadgroup"
 SC_ROOT_TEST_COMMAND = "uv run --locked --extra dev --extra web pytest -m 'not slow' --ignore=tests/e2e"
 SI_ROOT_TEST_COMMAND = 'uv run pytest'

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _flake_ledger_seed import seed_debt, seed_occurrence
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_debt, seed_occurrence
 from click.testing import CliRunner
 from shared.testing_mcp_stub import StubMcpServer
 
@@ -1926,7 +1926,7 @@ class TestFlakeLedgerCommand:
 
     def test_a_project_the_rerun_cannot_reach_reads_not_applicable(self, tmp_path):
         cfg, project = self._project(
-            tmp_path, seed=False, test_command='./scripts/verify.sh test --scope branch',
+            tmp_path, seed=False, test_command=REIFY_ROOT_TEST_COMMAND,
         )
         self._seed_merge_gate_unconfirmables(project)
 

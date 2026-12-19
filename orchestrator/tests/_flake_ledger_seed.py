@@ -2,7 +2,8 @@
 
 Shared by the flake-ledger report, health-sweep and harness tests so none of them has to
 import another test file.  The caller creates the schema first with
-``orchestrator.flake_ledger.ensure_schema``.
+``orchestrator.flake_ledger.ensure_schema``.  The module also holds the one fixture value
+those suites share for a project the isolated rerun cannot reach.
 """
 
 from __future__ import annotations
@@ -11,6 +12,10 @@ import sqlite3
 from pathlib import Path
 
 from orchestrator.flake_ledger import FlakeCallSite, FlakeVerdict
+
+# reify's root test_command. It is an opaque script, not one pytest run, and reify
+# registers no module, so the isolated rerun cannot reach its tests (task 13157).
+REIFY_ROOT_TEST_COMMAND = './scripts/verify.sh test --scope branch --include-infra'
 
 
 def seed_occurrence(
