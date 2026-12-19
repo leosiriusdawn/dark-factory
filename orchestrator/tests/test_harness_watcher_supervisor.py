@@ -36,6 +36,7 @@ from escalation.models import (
     BORN_AT_L2_SEVERITIES,
     HARNESS_SENTINEL_ROLE_PREFIXES,
     RESOLUTION_CLASSES,
+    Escalation,
 )
 from escalation.queue import EscalationQueue
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
@@ -950,6 +951,9 @@ def _make_loop_harness(tmp_path: Path) -> Harness:
     h._watcher_degenerate_clean_exits = deque()  # cost-runaway guard (task 1388)
     h.usage_gate = None
     h.cost_store = MagicMock()
+    # Zero watcher spend, so the loop's cost-ceiling gate (task 14413) lets
+    # every rotation launch instead of failing open on an un-awaitable mock.
+    h.cost_store.cost_totals_in_window = AsyncMock(return_value=(0.0, 0.0))
     h._run_id = 'run-loop-test-001'
     h.mcp = MagicMock()
     h.mcp.mcp_config_json.return_value = {'mcp': 'stub'}
@@ -4402,6 +4406,187 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
         assert resolved is not None
         assert resolved.status == 'resolved'
         assert resolved.resolution == WatcherRecoveryEvidence.DRAINED_QUEUE
+
+
+# ---------------------------------------------------------------------------
+# task 14413: the watcher cost ceiling suspends rotations, never dispatch
+# ---------------------------------------------------------------------------
+
+def _pending_outage_l2s(h: Harness, queue: EscalationQueue) -> list[Escalation]:
+    return [
+        e for e in queue.get_pending()
+        if e.level == 2 and e.root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE
+    ]
+
+
+class TestWatcherCostCeilingSuspendsRotations:
+    """Leo ruled at gate 14412 (2026-12-17) that a watcher cost-ceiling trip
+    stops only the watcher: while trailing-24h watcher spend is at or above
+    watcher_daily_cost_ceiling_usd the supervisor launches no rotation, files
+    the outage L2 once, keeps dispatch running, and resumes by itself once the
+    spend falls under the ceiling.
+    """
+
+    @pytest.mark.asyncio
+    async def test_over_ceiling_launches_no_rotation_and_never_pauses_dispatch(
+        self, tmp_path: Path,
+    ) -> None:
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        ceiling = h.config.watcher_daily_cost_ceiling_usd
+        spend = ceiling + 1.0
+        h.cost_store.cost_totals_in_window = AsyncMock(return_value=(0.0, spend))
+        _submit_sample_l1(queue)
+
+        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+
+        rotation_spy.assert_not_called()
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs]
+        [l2] = _pending_outage_l2s(h, queue)
+        assert 'cost_ceiling_watcher_exceeded' in l2.summary, l2.summary
+        assert f'${spend:.2f}' in l2.summary, l2.summary
+        assert f'${ceiling:.2f}' in l2.summary, l2.summary
+        assert 'scheduler still dispatching' in l2.summary, l2.summary
+        assert h.scheduler.is_paused is False
+        assert not h.scheduler.active_holds.classes()
+
+    @pytest.mark.asyncio
+    async def test_rotations_resume_and_l2_closes_once_spend_falls_under(
+        self, tmp_path: Path,
+    ) -> None:
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        min_secs = 30.0
+        h.config = h.config.model_copy(update={'watcher_misconfigured_min_rotation_secs': min_secs})
+        spends = iter([h.config.watcher_daily_cost_ceiling_usd + 1.0])
+        h.cost_store.cost_totals_in_window = AsyncMock(
+            side_effect=lambda *_args, **_kwargs: (0.0, next(spends, 0.0)),
+        )
+        _submit_sample_l1(queue)
+
+        # Iteration 1 is suspended (poll sleep); iteration 2 runs one healthy
+        # rotation (restart-backoff sleep); the next launch cancels the loop.
+        sleep_durations = await _run_supervisor_with_rotation_durations(h, [min_secs + 1.0])
+
+        assert sleep_durations == [
+            h.config.watcher_empty_queue_poll_secs,
+            h.config.watcher_subprocess_restart_backoff_secs,
+        ]
+        assert _pending_outage_l2s(h, queue) == []
+        [l2] = queue.get_by_task(h._WATCHER_OUTAGE_ALARM.task_id, level=2)
+        assert l2.status == 'resolved'
+        assert l2.resolution == WatcherRecoveryEvidence.HEALTHY_ROTATION
+        assert h.scheduler.is_paused is False
+
+    @pytest.mark.asyncio
+    async def test_raising_the_ceiling_resumes_at_the_next_poll(
+        self, tmp_path: Path,
+    ) -> None:
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        spend = h.config.watcher_daily_cost_ceiling_usd + 1.0
+        h.cost_store.cost_totals_in_window = AsyncMock(return_value=(0.0, spend))
+        _submit_sample_l1(queue)
+        sleep_durations: list[float] = []
+
+        async def fake_sleep(duration: float) -> None:
+            sleep_durations.append(duration)
+            if len(sleep_durations) > 1:
+                raise asyncio.CancelledError()
+            # What reload_config does to a green-tier key while suspended.
+            h.config = h.config.model_copy(
+                update={'watcher_daily_cost_ceiling_usd': spend + 100.0},
+            )
+
+        rotation_spy = AsyncMock(side_effect=asyncio.CancelledError())
+        with (
+            patch.object(h, '_run_watcher_rotation', rotation_spy),
+            patch('orchestrator.harness.asyncio.sleep', fake_sleep),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await h._watcher_supervisor_loop(clock=lambda: 0.0)
+
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs]
+        rotation_spy.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_one_suspension_files_one_l2(self, tmp_path: Path) -> None:
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        h.cost_store.cost_totals_in_window = AsyncMock(
+            return_value=(0.0, h.config.watcher_daily_cost_ceiling_usd + 1.0),
+        )
+        _submit_sample_l1(queue)
+        sleep_durations: list[float] = []
+
+        async def fake_sleep(duration: float) -> None:
+            sleep_durations.append(duration)
+            if len(sleep_durations) > 1:
+                raise asyncio.CancelledError()
+            [l2] = _pending_outage_l2s(h, queue)
+            queue.resolve(l2.id, 'dismissed by a human', resolved_by='human')
+
+        rotation_spy = AsyncMock()
+        with (
+            patch.object(h, '_run_watcher_rotation', rotation_spy),
+            patch('orchestrator.harness.asyncio.sleep', fake_sleep),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await h._watcher_supervisor_loop()
+
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs] * 2
+        rotation_spy.assert_not_called()
+        assert _pending_outage_l2s(h, queue) == []
+
+    @pytest.mark.asyncio
+    async def test_spend_query_failure_fails_open(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        h.cost_store.cost_totals_in_window = AsyncMock(side_effect=RuntimeError('db gone'))
+        _submit_sample_l1(queue)
+        rotation_spy = AsyncMock(side_effect=asyncio.CancelledError())
+
+        with (
+            caplog.at_level(logging.WARNING, logger='orchestrator.harness'),
+            patch.object(h, '_run_watcher_rotation', rotation_spy),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await h._watcher_supervisor_loop(clock=lambda: 0.0)
+
+        rotation_spy.assert_awaited_once()
+        assert _pending_outage_l2s(h, queue) == []
+        assert any(
+            r.levelno == logging.WARNING
+            and 'cost' in r.getMessage()
+            and 'fail-open' in r.getMessage()
+            for r in caplog.records
+        ), [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.asyncio
+    async def test_spend_window_is_trailing_24h_of_watcher_rows(
+        self, tmp_path: Path, _cost_store_factory,
+    ) -> None:
+        h = _make_loop_harness(tmp_path)
+        h.config = h.config.model_copy(update={'watcher_daily_cost_ceiling_usd': 10.0})
+        store = await _cost_store_factory()
+        h.cost_store = store
+        now = datetime.now(UTC)
+        an_hour_ago = (now - timedelta(hours=1)).isoformat()
+        for run_id, role, cost in (
+            ('r-watcher', 'escalation-watcher-auto', 12.5),
+            ('r-orch', 'orchestrator', 100.0),
+        ):
+            await store.save_invocation(
+                run_id=run_id, task_id=None, project_id='dark_factory',
+                account_name='acct', model='sonnet', role=role,
+                cost_usd=cost, input_tokens=None, output_tokens=None,
+                cache_read_tokens=None, cache_create_tokens=None,
+                duration_ms=100, capped=False,
+                started_at=an_hour_ago, completed_at=an_hour_ago,
+            )
+
+        assert await h._watcher_spend_over_ceiling(wall_clock=lambda: now) == pytest.approx(12.5)
+        later = now + timedelta(hours=25)
+        assert await h._watcher_spend_over_ceiling(wall_clock=lambda: later) is None
+        h.cost_store = None
+        assert await h._watcher_spend_over_ceiling(wall_clock=lambda: now) is None
 
 
 # ---------------------------------------------------------------------------
