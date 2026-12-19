@@ -1,0 +1,365 @@
+"""The typed, I/O-free vocabulary of the write-triage rollout store: phases, routing, trials and limits.
+
+Contract: ``plans/write-triage-shadow-prd.md`` §§4–6. The store that persists
+these records is ``fused_memory/services/triage_store.py::TriageStore``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from enum import StrEnum
+from types import MappingProxyType
+
+
+class Phase(StrEnum):
+    OFF = 'off'
+    BASELINE = 'baseline'
+    SHADOW = 'shadow'
+    CANARY = 'canary'
+    FULL = 'full'
+    STOPPED = 'stopped'
+
+
+class TransitionCause(StrEnum):
+    ARMED = 'armed'
+    PROMOTED = 'promoted'
+    POLICY_STOP = 'policy_stop'
+    OPERATOR_STOP = 'operator_stop'
+
+
+class TransitionRefusal(StrEnum):
+    """Why an arm, transition or stop changed nothing."""
+
+    STALE_EPOCH = 'stale_epoch'
+    STALE_VERSION = 'stale_version'
+    ILLEGAL_EDGE = 'illegal_edge'
+    RELEASE_CONSUMED = 'release_consumed'
+    EPOCH_LIVE = 'epoch_live'
+    DUPLICATE_REPORT = 'duplicate_report'
+
+
+class WatermarkSource(StrEnum):
+    JOURNAL = 'journal'
+    LEDGER = 'ledger'
+
+
+class GapReason(StrEnum):
+    """A trial or evaluation that was not observed, counted rather than dropped silently."""
+
+    QUEUE_FULL = 'queue_full'
+    SHED = 'shed'
+    RECEIPT_EXPIRED = 'receipt_expired'
+    EVIDENCE_EXPIRED = 'evidence_expired'
+    SOURCE_ERASED = 'source_erased'
+
+
+class WorkPriority(StrEnum):
+    """Live traffic is served first; background work is shed first."""
+
+    LIVE = 'live'
+    BACKGROUND = 'background'
+
+
+class TrialState(StrEnum):
+    OFFERED = 'offered'
+    SETTLED = 'settled'
+    AMBIGUOUS = 'ambiguous'
+    FAILED = 'failed'
+    EXPIRED = 'expired'
+
+
+class WorkState(StrEnum):
+    """Where a trial's evaluation work stands; only PENDING counts against capacity."""
+
+    PENDING = 'pending'
+    DONE = 'done'
+    SHED = 'shed'
+
+
+class ReceiptState(StrEnum):
+    """What the write journal says about a trial's write."""
+
+    DURABLE = 'durable'
+    PENDING = 'pending'
+    FAILED = 'failed'
+
+
+class OfferOutcome(StrEnum):
+    ENROLLED = 'enrolled'
+    SAME_LIFETIME = 'same_lifetime'
+    WRITE_OP_CONFLICT = 'write_op_conflict'
+    QUEUE_FULL = 'queue_full'
+    NO_LIVE_EPOCH = 'no_live_epoch'
+
+
+class SettleOutcome(StrEnum):
+    SETTLED = 'settled'
+    AMBIGUOUS = 'ambiguous'
+    FAILED = 'failed'
+    STILL_PENDING = 'still_pending'
+    ALREADY_TERMINAL = 'already_terminal'
+    UNKNOWN_WRITE_OP = 'unknown_write_op'
+
+
+#: The one table of legal phase edges. STOPPED has no successor: a stop is latched.
+PHASE_SUCCESSORS: Mapping[Phase, frozenset[Phase]] = MappingProxyType({
+    Phase.OFF: frozenset({Phase.BASELINE}),
+    Phase.BASELINE: frozenset({Phase.SHADOW, Phase.STOPPED}),
+    Phase.SHADOW: frozenset({Phase.CANARY, Phase.STOPPED}),
+    Phase.CANARY: frozenset({Phase.FULL, Phase.STOPPED}),
+    Phase.FULL: frozenset({Phase.STOPPED}),
+    Phase.STOPPED: frozenset(),
+})
+
+#: The causes the history may record for a move into each phase: an arm, a promotion or a stop, never one for another.
+TARGET_CAUSES: Mapping[Phase, frozenset[TransitionCause]] = MappingProxyType({
+    Phase.OFF: frozenset(),
+    Phase.BASELINE: frozenset({TransitionCause.ARMED}),
+    Phase.SHADOW: frozenset({TransitionCause.PROMOTED}),
+    Phase.CANARY: frozenset({TransitionCause.PROMOTED}),
+    Phase.FULL: frozenset({TransitionCause.PROMOTED}),
+    Phase.STOPPED: frozenset({TransitionCause.POLICY_STOP, TransitionCause.OPERATOR_STOP}),
+})
+
+#: The phases of a live epoch, in which trials are enrolled.
+TRIAL_PHASES: frozenset[Phase] = frozenset({Phase.BASELINE, Phase.SHADOW, Phase.CANARY, Phase.FULL})
+
+ROUTING_BUCKETS = 10_000
+
+_SHA256_HEX = re.compile(r'[0-9a-f]{64}')
+
+#: A frozen report's metric values: numbers only, so no text can be frozen into one.
+MetricValue = int | float | bool | None
+
+
+def may_transition(current: Phase, target: Phase) -> bool:
+    return target in PHASE_SUCCESSORS[current]
+
+
+def may_record(target: Phase, cause: TransitionCause) -> bool:
+    return cause in TARGET_CAUSES[target]
+
+
+def require_cause(target: Phase, cause: TransitionCause) -> None:
+    """Raise ValueError unless *cause* may be recorded for a move to *target*."""
+    if not may_record(target, cause):
+        raise ValueError(f'a {cause.value} cause cannot record a move to {target.value}')
+
+
+def routing_bucket(salt: str, write_key: str) -> int:
+    """The bucket in ``range(ROUTING_BUCKETS)`` that routes *write_key* under *salt*.
+
+    Stable across retries and restarts because both inputs are; a re-armed
+    epoch draws a new salt and so a new partition.
+    """
+    digest = hashlib.sha256(salt.encode() + b'\x00' + write_key.encode()).digest()
+    return int.from_bytes(digest[:8], 'big') % ROUTING_BUCKETS
+
+
+@dataclass(frozen=True, slots=True)
+class EpochState:
+    epoch_id: str
+    phase: Phase
+    version: int
+    routing_salt: str
+    policy_digest: str
+    release_id: str
+    phase_started_at: datetime
+    armed_at: datetime
+
+    def bucket(self, write_key: str) -> int:
+        return routing_bucket(self.routing_salt, write_key)
+
+
+@dataclass(frozen=True, slots=True)
+class ArmRequest:
+    """Arm a fresh epoch from *release_id*, provided the latest epoch is still *expected_prior_epoch*."""
+
+    release_id: str
+    policy_digest: str
+    expected_prior_epoch: str | None
+    at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenReport:
+    """An immutable aggregate report: numeric metrics only, copied into a read-only mapping."""
+
+    report_id: str
+    metrics: Mapping[str, MetricValue]
+
+    def __post_init__(self) -> None:
+        for key, value in self.metrics.items():
+            if not isinstance(key, str):
+                raise ValueError(
+                    f'a frozen report names its metrics with str; got a {type(key).__name__} key',
+                )
+            if value is not None and not isinstance(value, int | float):
+                raise ValueError(
+                    f'metric {key!r} has type {type(value).__name__}; '
+                    'a frozen report holds int, float, bool or None only',
+                )
+        object.__setattr__(self, 'metrics', MappingProxyType(dict(self.metrics)))
+
+
+@dataclass(frozen=True, slots=True)
+class TransitionRequest:
+    """Move *epoch_id* from *expected_version* to *target*, with its report and watermarks, atomically.
+
+    Its *cause* must name the move (:data:`TARGET_CAUSES`), so the durable
+    history never records a promotion as a stop or a stop as a promotion.
+    """
+
+    epoch_id: str
+    expected_version: int
+    target: Phase
+    cause: TransitionCause
+    at: datetime
+    report: FrozenReport | None = None
+    watermarks: Mapping[WatermarkSource, int] = field(
+        default_factory=lambda: MappingProxyType({}),
+    )
+
+    def __post_init__(self) -> None:
+        require_cause(self.target, self.cause)
+        object.__setattr__(self, 'watermarks', MappingProxyType(dict(self.watermarks)))
+
+
+@dataclass(frozen=True, slots=True)
+class EpochChange:
+    """The epoch as it stands after a request, and why nothing changed when *refusal* is set."""
+
+    state: EpochState | None
+    refusal: TransitionRefusal | None
+
+    @property
+    def applied(self) -> bool:
+        return self.refusal is None
+
+
+@dataclass(frozen=True, slots=True)
+class PhaseChange:
+    """One row of an epoch's transition history."""
+
+    epoch_id: str
+    version: int
+    from_phase: Phase
+    to_phase: Phase
+    cause: TransitionCause
+    at: datetime
+    report_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class TrialPair:
+    """The exact frozen pair a trial is evaluated on. Its texts never appear in a repr."""
+
+    parent_id: str
+    parent_sha256: str
+    child_sha256: str
+    parent_text: str = field(repr=False)
+    child_text: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        for name in ('parent_sha256', 'child_sha256'):
+            if _SHA256_HEX.fullmatch(getattr(self, name)) is None:
+                raise ValueError(f'{name} must be 64 lowercase hex characters')
+
+
+@dataclass(frozen=True, slots=True)
+class TrialOffer:
+    epoch_id: str
+    phase_version: int
+    write_key: str
+    write_op_id: str
+    project_id: str
+    priority: WorkPriority
+    at: datetime
+    pair: TrialPair | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TrialKey:
+    """A trial's identity: its write_key and the replay lifetime it was enrolled in."""
+
+    write_key: str
+    lifetime: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrialRecord:
+    """A trial as stored: ids and digests, never text."""
+
+    key: TrialKey
+    epoch_id: str
+    phase_version: int
+    write_op_id: str
+    project_id: str
+    bucket: int
+    priority: WorkPriority
+    state: TrialState
+    work: WorkState
+    offered_at: datetime
+    settled_at: datetime | None
+    stored_id: str | None
+    parent_id: str | None
+    parent_sha256: str | None
+    child_sha256: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Receipt:
+    """The write journal's account of one write_op_id: the only thing that settles a trial."""
+
+    write_op_id: str
+    state: ReceiptState
+    stored_ids: tuple[str, ...]
+    at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class OfferResult:
+    outcome: OfferOutcome
+    trial: TrialRecord | None
+
+
+@dataclass(frozen=True, slots=True)
+class SettleResult:
+    outcome: SettleOutcome
+    trial: TrialRecord | None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingTrial:
+    """A settled trial whose evaluation is still due, with the exact pair it is evaluated on."""
+
+    trial: TrialRecord
+    pair: TrialPair
+
+
+@dataclass(frozen=True, slots=True)
+class PurgeReport:
+    """What a retention purge or an erasure removed, and whether the WAL copies went with it."""
+
+    pair_texts_deleted: int
+    receipts_expired: int
+    more_remaining: bool
+    wal_truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TriageLimits:
+    pending_capacity: int = 2000
+    pair_text_retention: timedelta = timedelta(days=35)
+    receipt_hold: timedelta = timedelta(hours=72)
+
+    def __post_init__(self) -> None:
+        if self.pending_capacity < 1:
+            raise ValueError(f'pending_capacity must be positive; got {self.pending_capacity}')
+        for name in ('pair_text_retention', 'receipt_hold'):
+            if getattr(self, name) <= timedelta(0):
+                raise ValueError(f'{name} must be positive; got {getattr(self, name)}')
