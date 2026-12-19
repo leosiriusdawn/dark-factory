@@ -7,6 +7,7 @@ first is still open, so nothing a graceful close would flush is relied on.
 
 import asyncio
 import hashlib
+import logging
 import os
 import sqlite3
 import stat
@@ -27,6 +28,7 @@ from fused_memory.services.triage_evidence import (
     OfferOutcome,
     OfferResult,
     Phase,
+    PurgeReport,
     Receipt,
     ReceiptState,
     SettleOutcome,
@@ -855,3 +857,241 @@ class TestTrialJoins:
             )
         finally:
             await second.close()
+
+
+SECRET_PARENT = 'parent-note-7f3a-SECRET: rotate the staging token every Tuesday'
+SECRET_CHILD = 'child-note-91c4-SECRET: staging token rotation moved to Thursdays'
+#: Pads a parent past one 4096-byte page, so its tail lives on an overflow page.
+OVERFLOW_TAIL = 'overflow-tail-5e2b ' * 300
+SECRETS = (SECRET_PARENT, SECRET_CHILD, OVERFLOW_TAIL.strip())
+
+
+def _secret_pair(parent_id: str, *, overflow: bool = False) -> TrialPair:
+    parent = SECRET_PARENT + (' ' + OVERFLOW_TAIL if overflow else '')
+    return TrialPair(
+        parent_id=parent_id,
+        parent_sha256=hashlib.sha256(parent.encode()).hexdigest(),
+        child_sha256=hashlib.sha256(SECRET_CHILD.encode()).hexdigest(),
+        parent_text=parent,
+        child_text=SECRET_CHILD,
+    )
+
+
+def _disk(store: TriageStore) -> dict[str, bytes]:
+    """The raw bytes of the db file and every sibling SQLite keeps beside it."""
+    files = [store.db_path] + [
+        store.db_path.with_name(store.db_path.name + suffix) for suffix in ('-wal', '-shm', '-journal')
+    ]
+    return {path.name: path.read_bytes() for path in files if path.exists()}
+
+
+def _leaks(store: TriageStore, needles: tuple[str, ...] = SECRETS) -> list[str]:
+    return [
+        f'{needle[:24]}… in {name}'
+        for name, content in _disk(store).items()
+        for needle in needles
+        if needle.encode() in content
+    ]
+
+
+async def _settled(store: TriageStore, offer: TrialOffer, stored_id: str, at: datetime) -> TrialRecord:
+    await _enrolled(store, offer)
+    result = await store.settle(_receipt(offer.write_op_id, at, ids=(stored_id,)))
+    assert result.outcome is SettleOutcome.SETTLED
+    assert result.trial is not None
+    return result.trial
+
+
+@pytest_asyncio.fixture
+async def roomy_store(tmp_path: Path) -> AsyncIterator[TriageStore]:
+    opened = _store(tmp_path, limits=TriageLimits(pending_capacity=50))
+    await opened.open()
+    try:
+        yield opened
+    finally:
+        await opened.close()
+
+
+class TestRetentionAndErasure:
+    @pytest.mark.asyncio
+    async def test_pair_text_expires_and_the_trial_keeps_its_ids(self, store: TriageStore):
+        epoch = await _shadow(store)
+        old_pair, young_pair = _pair('mem-old', tag=' [old]'), _pair('mem-young', tag=' [young]')
+        old = await _settled(store, _offer(epoch, 'wk-old', _at(2), pair=old_pair), 'm-old', _at(3))
+        await _settled(store, _offer(epoch, 'wk-young', _at(2) + timedelta(days=2), pair=young_pair),
+                       'm-young', _at(3) + timedelta(days=2))
+
+        report = await store.purge_expired(_at(2) + timedelta(days=36), limit=100)
+
+        assert report == PurgeReport(
+            pair_texts_deleted=1, receipts_expired=0, more_remaining=False, wal_truncated=True,
+        )
+        assert [w.pair for w in await store.pending_work(10)] == [young_pair]
+        kept = await store.settle(_receipt('op-wk-old', _at(4), ids=('m-old',)))
+        assert kept.outcome is SettleOutcome.ALREADY_TERMINAL
+        assert kept.trial is not None
+        assert (kept.trial.parent_id, kept.trial.parent_sha256, kept.trial.child_sha256) == (
+            'mem-old', old_pair.parent_sha256, old_pair.child_sha256,
+        )
+        assert (kept.trial.stored_id, kept.trial.state, kept.trial.work) == (
+            old.stored_id, TrialState.SETTLED, WorkState.DONE,
+        )
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.EVIDENCE_EXPIRED] == 1
+
+    @pytest.mark.asyncio
+    async def test_an_unreceipted_trial_expires_after_the_hold(self, store: TriageStore):
+        epoch = await _shadow(store)
+        await _enrolled(store, _offer(epoch, 'wk-stale', _at(2)))
+        fresh = await _enrolled(store, _offer(epoch, 'wk-fresh', _at(2) + timedelta(hours=71)))
+
+        report = await store.purge_expired(_at(2) + timedelta(hours=73), limit=100)
+
+        assert (report.pair_texts_deleted, report.receipts_expired, report.more_remaining) == (0, 1, False)
+        assert await store.unsettled(10) == (fresh,)
+        late = await store.settle(_receipt('op-wk-stale', _at(80)))
+        assert late.outcome is SettleOutcome.ALREADY_TERMINAL
+        assert late.trial is not None
+        assert (late.trial.state, late.trial.work) == (TrialState.EXPIRED, WorkState.DONE)
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.RECEIPT_EXPIRED] == 1
+        assert await store.pending_count() == 1
+
+    @pytest.mark.asyncio
+    async def test_a_purge_is_bounded_and_says_when_more_remain(self, store: TriageStore):
+        epoch = await _shadow(store)
+        for n in range(3):
+            await _settled(store, _offer(epoch, f'wk-{n}', _at(2) + timedelta(minutes=n),
+                                         pair=_pair(f'mem-{n}', tag=f' [{n}]')), f'm-{n}', _at(3))
+        now = _at(2) + timedelta(days=40)
+
+        first = await store.purge_expired(now, limit=2)
+        second = await store.purge_expired(now, limit=2)
+
+        assert (first.pair_texts_deleted, first.more_remaining) == (2, True)
+        assert (second.pair_texts_deleted, second.more_remaining) == (1, False)
+        assert await store.pending_work(10) == ()
+
+    @pytest.mark.asyncio
+    async def test_erasure_by_parent_or_child_id_drops_the_pending_evaluation(self, store: TriageStore):
+        epoch = await _shadow(store)
+        for name in ('s1', 's2'):
+            await _settled(store, _offer(epoch, f'wk-{name}', _minutes(0),
+                                         pair=_pair('mem-shared', tag=f' [{name}]')), f'm-{name}', _minutes(1))
+        await _settled(store, _offer(epoch, 'wk-c', _minutes(2), pair=_pair('mem-other', tag=' [c]')),
+                       'm-child-c', _minutes(3))
+
+        by_parent = await store.erase_memory('mem-shared')
+
+        assert by_parent == PurgeReport(
+            pair_texts_deleted=2, receipts_expired=0, more_remaining=False, wal_truncated=True,
+        )
+        assert [w.trial.key.write_key for w in await store.pending_work(10)] == ['wk-c']
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.SOURCE_ERASED] == 2
+        by_child = await store.erase_memory('m-child-c')
+        assert by_child.pair_texts_deleted == 1
+        assert await store.pending_work(10) == ()
+        assert await store.pending_count() == 0
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.SOURCE_ERASED] == 3
+        unknown = await store.erase_memory('mem-never-seen')
+        assert (unknown.pair_texts_deleted, unknown.wal_truncated) == (0, True)
+
+    @pytest.mark.asyncio
+    async def test_durable_authority_survives_purge_and_erasure(self, store: TriageStore):
+        epoch = await _armed(store)
+        report = FrozenReport(report_id='kept-report', metrics={'w': 10})
+        shadow = (await store.transition(_move(
+            epoch, Phase.SHADOW, _at(1), report=report, watermarks={WatermarkSource.LEDGER: 3},
+        ))).state
+        assert shadow is not None
+        await _settled(store, _offer(shadow, 'wk-a', _at(2), pair=_pair('mem-a')), 'm-a', _at(3))
+
+        await store.purge_expired(_at(2) + timedelta(days=400), limit=100)
+        await store.erase_memory('mem-a')
+        stopped = await store.stop(shadow.epoch_id, cause=TransitionCause.OPERATOR_STOP, at=_at(5))
+        assert stopped.applied
+
+        rearm = await store.arm_epoch(_arm('rel-1', prior=shadow.epoch_id, at=_at(6)))
+        assert rearm.refusal is TransitionRefusal.RELEASE_CONSUMED
+        assert await store.report('kept-report') == report
+        assert [h.to_phase for h in await store.transitions(shadow.epoch_id)] == [
+            Phase.BASELINE, Phase.SHADOW, Phase.STOPPED,
+        ]
+        assert dict(await store.watermarks(shadow.epoch_id)) == {WatermarkSource.LEDGER: 3}
+
+    @pytest.mark.asyncio
+    async def test_no_note_bytes_survive_on_disk_while_open(self, roomy_store: TriageStore):
+        store = roomy_store
+        epoch = await _shadow(store)
+        for n in range(3):
+            await _settled(store, _offer(epoch, f'wk-fill-{n}', _at(2) + timedelta(days=30, minutes=n),
+                                         pair=_pair(f'mem-fill-{n}', tag=f' [{n}]')), f'm-fill-{n}', _at(800))
+        await _settled(store, _offer(epoch, 'wk-erase', _at(2) + timedelta(days=30, minutes=5),
+                                     pair=_secret_pair('mem-secret-erase', overflow=True)), 'm-erase', _at(800))
+        for n in range(3, 6):
+            await _settled(store, _offer(epoch, f'wk-fill-{n}', _at(2) + timedelta(days=30, minutes=10 + n),
+                                         pair=_pair(f'mem-fill-{n}', tag=f' [{n}]')), f'm-fill-{n}', _at(800))
+        assert _leaks(store, (SECRET_PARENT, OVERFLOW_TAIL.strip())), 'positive control: the text is on disk'
+        for suffix in ('-wal', '-shm'):
+            assert _mode(store.db_path.with_name(store.db_path.name + suffix)) == 0o600
+
+        erased = await store.erase_memory('mem-secret-erase')
+
+        assert erased.wal_truncated
+        assert erased.pair_texts_deleted == 1
+        assert _leaks(store) == []
+        assert len(await store.pending_work(10)) == 6
+
+        await _settled(store, _offer(epoch, 'wk-expire', _at(2), pair=_secret_pair('mem-secret-old')),
+                       'm-old', _at(3))
+        assert _leaks(store, (SECRET_PARENT,)), 'positive control: the text is on disk again'
+        purged = await store.purge_expired(_at(2) + timedelta(days=36), limit=100)
+        assert (purged.pair_texts_deleted, purged.wal_truncated) == (1, True)
+        assert _leaks(store) == []
+        assert len(await store.pending_work(10)) == 6
+        for path_name in _disk(store):
+            assert _mode(store.db_path.with_name(path_name)) == 0o600
+
+    @pytest.mark.asyncio
+    async def test_no_note_text_reaches_a_log_record_or_an_error(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        caplog.set_level(logging.DEBUG)
+        store = _store(tmp_path, busy_timeout_ms=50, limits=TriageLimits(pending_capacity=1))
+        seen: list[object] = []
+        await store.open()
+        try:
+            epoch = await _shadow(store)
+            seen.append(await store.offer(_offer(epoch, 'wk-1', _minutes(0), pair=_secret_pair('mem-p1'))))
+            seen.append(await store.settle(_receipt('op-wk-1', _minutes(1), ids=('m-c1',))))
+            work = await store.pending_work(10)
+            assert len(work) == 1
+            seen.extend(work)
+            await store.finish_work(work[0].trial.key)
+            seen.append(await store.offer(_offer(epoch, 'wk-2', _minutes(2), pair=_secret_pair('mem-p2'))))
+            full = await store.offer(_offer(epoch, 'wk-3', _minutes(3), pair=_secret_pair('mem-p3')))
+            assert full.outcome is OfferOutcome.QUEUE_FULL
+            clash = await store.offer(_offer(epoch, 'wk-4', _minutes(4), op='op-wk-2',
+                                             pair=_secret_pair('mem-p4', overflow=True)))
+            assert clash.outcome is OfferOutcome.WRITE_OP_CONFLICT
+            seen.extend((full, clash))
+            await store.finish_work(TrialKey('wk-2', 1))
+            with _lock_holder(store) as holder:
+                holder.execute('BEGIN IMMEDIATE')
+                with pytest.raises(TriageStoreUnavailable) as busy:
+                    await store.offer(_offer(epoch, 'wk-5', _minutes(5),
+                                             pair=_secret_pair('mem-p5', overflow=True)))
+                holder.execute('ROLLBACK')
+            assert busy.value.reason is UnavailableReason.BUSY
+            seen.append(busy.value)
+            seen.append(await store.purge_expired(_minutes(0) + timedelta(days=40), limit=100))
+            seen.append(await store.erase_memory('mem-p1'))
+        finally:
+            await store.close()
+
+        assert any(record.name == 'aiosqlite' for record in caplog.records), (
+            'positive control: the driver logs every statement at DEBUG'
+        )
+        for needle in SECRETS:
+            assert needle not in caplog.text
+            for item in seen:
+                assert needle not in repr(item)
+                assert needle not in str(item)
