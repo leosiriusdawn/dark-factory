@@ -214,6 +214,9 @@ memory write.
 `architect-consequence` is the instrument for Leo's hypothesis: same task, same base, same
 implementer; only the plan differs.
 
+**Amended 2026-12-19 (task 14534).** Leg 2 is opened for every architect that plans, whatever
+its cost basis, and its row carries the incumbent implementer's basis (decision 16).
+
 **Amended 2026-11-25 (Leo, task 5388). The implementer trigger is an edge, not the first
 `phase_exit(PLAN)`.** The workflow reports every raw state-machine move to the coordinator as
 `notify_transition(task_id, prev, new)` and applies no shadow policy. The coordinator's pure
@@ -691,6 +694,12 @@ are asked the same question, so a family's bias toward its own kind shows as a g
      (consequence leg 1) keeps its cap-wait-sized wall ceiling
      (`evals/shadow_architect_runner.py::_PLAN_ONLY_CELL_CEILING_MINUTES`) until task
      13613 gives it the stuck-catcher.
+     **Amended 2026-12-19 (task 14534).** A wall-clock-only backend
+     (`agents/invoke.py::WALL_CLOCK_ONLY_BACKENDS`: codex, gemini, pi, zcode, mimo) enforces
+     no turn or budget cap, so it receives that ceiling as its watchdog's `timeout_seconds`
+     (`evals/architect_eval.py::architect_invocation`). Its own timeout ends the cell as the
+     architect's `timeout`, candidate-attributable, never as a zero-output wedge. A claude
+     architect's dispatch is unchanged.
 
    A `cap_excluded` cell neither extends nor breaks a failure streak. Capped cells are not
    re-sampled.
@@ -968,6 +977,31 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     `init.model`, the id agy was asked for after alias resolution, so a change behind
     `gemini-4-neon` is detectable only by Google's announcement, as for the Codex arms
     (`plans/antigravity-harness-probe-2026-12.md` (c)).
+
+    **Amended 2026-12-19 (task 14534): the non-Claude architect arms.** Leo's gate-5393 rulings
+    readmit Astra "as architect and implementer candidates", admit Gemini 4 Neon on the
+    Antigravity plan, and move GLM to `glm-5.4`. Four architect arms follow. Each is its
+    implementer sibling's model, backend and effort at role `architect`
+    (`orchestrator/src/orchestrator/evals/configs.py::vendor_architect_candidates`):
+    `architect-codex-gpt6.3-astra`, `architect-glm-5.4-endpoint`, `architect-glm-5.4-zcode` and
+    `architect-gemini-4-neon-high-antigravity`. No MiMo architect is registered, because none was
+    ruled. The arms resolve by name only, never through `ofat_candidates()`, and none is enabled.
+
+    Route proof. A dispatched agent session cannot run either required route: `ZAI_API_KEY` is
+    unset there, and `~/.codex` is unwritable, as task 14579 recorded. So the routes are proved
+    here only by wiring tests that call no model
+    (`orchestrator/tests/test_eval_architect_steps.py::TestInvokeArchitectBounds`): a vendor
+    architect's dispatch carries the plan-tools MCP server alone under strict scope, its backend
+    and the cell's wall clock. **Whether a vendor architect produces plan.json through the plan
+    tools is UNMEASURED.** The operator runs it under ticket `tkt_0RY9WDQHA33ZA90J7R3CQ3SE1T`:
+    `orchestrator eval --config dark-factory-orchestrator.yaml --task <fixture>.json
+    --config-name architect-glm-5.4-endpoint`, and the same with `--config-name
+    architect-codex-gpt6.3-astra` once task 14423 lands. No arm is enabled before its route's
+    run is recorded here, and a route that leaves no plan.json loses its arm.
+
+    Residuals. codex reads the servers in `~/.codex/config.toml` and ignores
+    `strict_mcp_config`; agy enforces no tool lists; the isolation probe does not certify a
+    codex, zcode or agy leg.
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**
@@ -1081,6 +1115,15 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     reason `usage_cap`; a run that otherwise ends blocked on the 429 ends `cap_excluded` with
     reason `provider_limit` (`orchestrator/src/orchestrator/evals/cell_run_limit.py`). The
     failure streak counts neither.
+
+    **Amended 2026-12-19 (task 14534): each consequence leg carries its own model's basis.**
+    Leg 1's row records the candidate architect's cost basis. Leg 2's records the incumbent
+    implementer's (`shadow_eval.consequence_implementer`), the model leg 2 runs
+    (`orchestrator/src/orchestrator/shadow_eval.py::ShadowCoordinator._sampled_cell`). So a
+    plan-bought architect (GLM Coding Plan, Antigravity plan) gets leg 2, which it was refused
+    while leg 2 inherited leg 1's basis. The daily budget (decision 10, task 14422) counts both
+    legs, each at its own model's plan basis. The consequence view's chain stays tagged on the
+    leg-1 basis, because a sum holding an imputed leg is imputed.
 
 ## Pre-conditions for activating
 
@@ -1281,7 +1324,10 @@ cell with the exception class in `reason`).
 >   per arm once the block is admitted, for `shadow_open_policy.py::decide_arm`, which
 >   reports `no_credentials` and `credits_exhausted` per arm (task 11756).
 >   Two skip reasons were added: `unknown_candidate` and `no_base_sha`. A resolver that raises is still `unknown_candidate`, logged at ERROR, and
->   its skip carries `resolver_error`.
+>   its skip carries `resolver_error`. A third, `role_not_admitted` (task 14534), is emitted once
+>   per block for a configured name, or a steward arm, whose `EvalConfig.role` the shape does not
+>   admit, with detail `role`. It is not an arm-gate reason
+>   (`shadow_open_policy.py::ARM_SKIP_REASONS`), so the report counts no missed block for it.
 > - **A block's snapshot, decision and inserts share one lock** per coordinator, so a block's
 >   decision and its inserts are atomic: a concurrent opener of the same block reads it as
 >   already open (task 11756). The daily cap still counts dollars already spent, so runs in
@@ -1801,9 +1847,12 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   >   a window fitted to the implementer shape, so it can omit production's early implementer spend
   >   or include its architect spend. A follow-up (ticket `tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C`) bounds
   >   it by role or phase.
-  > - **A subscription-basis architect opens no leg 2:** leg 2 spends the incumbent's metered
-  >   dollars, which that line's cost basis would tag imputed
-  >   (`orchestrator/src/orchestrator/shadow_eval.py::ShadowCoordinator._maybe_open_leg_two`).
+  > - **Leg 2's row carries the incumbent implementer's cost basis,** the model it runs, whatever
+  >   the architect's basis (task 14534, decision 16;
+  >   `orchestrator/src/orchestrator/shadow_eval.py::ShadowCoordinator._maybe_open_leg_two`). An
+  >   incumbent that does not resolve to an implementer-role config at leg-2 open opens no leg 2,
+  >   and the coordinator emits an `unknown_candidate` skip naming the architect, with detail
+  >   `incumbent`.
   > - **With leg 2 enabled, leg 1 refuses a cell whose incumbent does not resolve** before any spend
   >   (`orchestrator/src/orchestrator/evals/shadow_architect_runner.py::ArchitectShadowRunner.prepare`);
   >   leg 2 still checks it at use.
