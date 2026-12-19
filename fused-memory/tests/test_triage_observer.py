@@ -12,6 +12,7 @@ import logging
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -32,11 +33,12 @@ from _triage_observer_fixtures import (
     store_at,
     stored_decision,
 )
+from server.write_triage_harness import configure_triage_config
 
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server import triage_candidate, write_triage
 from fused_memory.server.triage_candidate import CallerControl
-from fused_memory.server.triage_observer import TriageObserver
+from fused_memory.server.triage_observer import TriageObserver, settings_digest
 from fused_memory.services.triage_evidence import (
     EpochState,
     GapReason,
@@ -369,3 +371,24 @@ class TestClose:
         assert blocked.status().dropped == 1
         assert await store.unsettled(10) == ()
         await blocked.aclose()
+
+
+class TestSettingsDigest:
+    def _service(self, **overrides) -> AsyncMock:
+        service = AsyncMock()
+        configure_triage_config(service, **overrides)
+        return service
+
+    def test_same_settings_same_digest(self):
+        digest, model = settings_digest(self._service())
+        again, _ = settings_digest(self._service())
+        assert digest == again
+        assert len(digest) == 64 and int(digest, 16) >= 0
+        assert isinstance(model, str) and model
+
+    @pytest.mark.parametrize('override', [
+        {'candidate_k': 7}, {'t_high': 0.95}, {'t_low': 0.6}, {'min_parent_cosine': 0.5},
+        {'hoist_max_cosine_gap': 0.1},
+    ])
+    def test_any_triage_setting_changes_the_digest(self, override):
+        assert settings_digest(self._service(**override))[0] != settings_digest(self._service())[0]
