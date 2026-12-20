@@ -216,7 +216,7 @@ from orchestrator.restored_hold import RestoredHold, RestoredHoldKind, start_fir
 from orchestrator.resume_record import ResumeRecord
 from orchestrator.resume_row_faults import ResumeRowFaults
 from orchestrator.run_slots import DispatchScope
-from orchestrator.scheduler_priority_lookup import LookupPins, PinsInForce, last_written_tiers
+from orchestrator.scheduler_priority_lookup import LookupPins, PinsInForce, read_last_written
 from orchestrator.scheduler_reads import (
     DeliveredCheckSweep,
     DepStatusRead,
@@ -2007,14 +2007,15 @@ class Scheduler:
         # lookup key.  Mirrors the _read_psi_sample-style constructor-vs-
         # instance-attr seam pattern used elsewhere in this class.
         self._state_snapshot_path: Path | None = state_snapshot_path
-        # Effective-priority cache: seeded from the last-written snapshot, then
-        # replaced at the end of each acquire_next tick so get_state_snapshot()
-        # can include it without re-fetching tasks.
-        self._last_effective_priorities: dict[str, str] = last_written_tiers(self._snapshot_path())
-        # The last tick's pin reach (pinned_tier.py::PinReach): which tasks a
-        # pin reaches and at what order. Kept beside the base map above, which
-        # every internal reader keeps reading.
-        self._last_pin_reach: PinReach = PinReach.empty()
+        # Base-tier cache and pin reach (pinned_tier.py::PinReach): seeded from
+        # the last-written snapshot (PRD 6.2 start-up fill), then replaced at
+        # each acquire_next tick so get_state_snapshot() and task_priority()
+        # can read them without re-fetching tasks. Every internal reader keeps
+        # reading the base map; the reach says which tasks a pin reaches and at
+        # what order.
+        last_written = read_last_written(self._snapshot_path())
+        self._last_effective_priorities: dict[str, str] = dict(last_written.base_tiers)
+        self._last_pin_reach: PinReach = last_written.pin_reach
         # --- Priority-override state ---
         self._override_store: OverrideStore | None = override_store
         self._lookup_pins = LookupPins(
@@ -9132,15 +9133,20 @@ class Scheduler:
     def task_priority(self, task_id: str) -> TaskPriority:
         """*task_id*'s effective tier, base tier and pin, read from this scheduler's memory.
 
-        The base tier is the one :meth:`get_state_snapshot` exports as
-        ``effective_priorities`` (unknown for a task no tick ranked); the pin
-        comes from the lookup's own pin map (unknown when no override store is
-        wired); the age anchor is the task's first-eligible stamp, also read
-        from memory (eligibility_clock.py::EligibilityClock.first_eligible_at).
-        A pure dict read: never touches the override store.
+        The base tier and an inherited pin (the order a pinned dependent passes
+        down) are the last tick's, as :meth:`get_state_snapshot` exports them
+        in ``base_tiers`` and ``pin_orders`` (unknown for a task no tick
+        ranked); the task's own pin comes from the lookup's own pin map, kept
+        fresh while paused (unknown when no override store is wired); the age
+        anchor is the task's first-eligible stamp, also read from memory
+        (eligibility_clock.py::EligibilityClock.first_eligible_at). A pure dict
+        read: never touches the override store.
         """
         return replace(
-            self._lookup_pins.priority(task_id, self._last_effective_priorities.get(task_id)),
+            self._lookup_pins.priority(
+                task_id, self._last_effective_priorities.get(task_id),
+                inherited=self._last_pin_reach.inherited(task_id),
+            ),
             age_anchor=self._eligibility.first_eligible_at(task_id),
         )
 
