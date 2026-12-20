@@ -17,7 +17,7 @@ from _packaged_defaults import load_packaged_defaults
 from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
 from shared.project_id import project_id_for_root
-from shared.task_priorities import PRIORITY_TIERS
+from shared.task_priorities import PINNED, PRIORITY_TIERS
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import (
@@ -4697,6 +4697,24 @@ class TestCoerceTierObservability:
         ]
         assert warning_records == [], (
             f"coerce_tier() on a known tier must not warn; got: "
+            f"{[r.getMessage() for r in warning_records]}"
+        )
+
+    def test_pinned_effective_tier_passes_through_silently(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """PINNED, the effective-only tier, is returned unchanged with zero
+        WARNING records: an effective 'pinned' must not read as medium."""
+        with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
+            result = coerce_tier(PINNED)
+
+        assert result == PINNED
+        warning_records = [
+            r for r in caplog.records
+            if r.levelno >= logging.WARNING and r.name == 'orchestrator.config'
+        ]
+        assert warning_records == [], (
+            f"coerce_tier(PINNED) must not warn; got: "
             f"{[r.getMessage() for r in warning_records]}"
         )
 
