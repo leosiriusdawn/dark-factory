@@ -708,6 +708,12 @@ class TestVendorArchitectArms:
         assert cfg is not None, f'{name!r} does not resolve'
         return cfg
 
+    def test_the_registered_vendor_arms_are_exactly_the_literal_list(self):
+        """``_VENDOR_ARCHITECT_ARMS`` is the one reviewed list of admitted vendor architects."""
+        from orchestrator.evals.configs import vendor_architect_candidates
+
+        assert {c.name for c in vendor_architect_candidates()} == set(_VENDOR_ARCHITECT_ARMS)
+
     @pytest.mark.parametrize(('name', 'expected'), list(_VENDOR_ARCHITECT_ARMS.items()))
     def test_each_arm_resolves_to_an_architect_with_its_literal_fields(self, name, expected):
         _, backend, model, effort = expected
@@ -781,9 +787,7 @@ class TestVendorArchitectArms:
         ]
 
     def test_the_unable_zcode_architect_name_resolves_to_none(self):
-        """Removing the architect arm leaves its implementer sibling registered."""
+        """The ZCode architect arm is removed (plans/live-shadow-eval-prd.md decision 12)."""
         from orchestrator.evals.configs import get_config_by_name
 
         assert get_config_by_name('architect-glm-5.4-zcode') is None
-        sibling = get_config_by_name('glm-5.4-zcode')
-        assert sibling is not None and sibling.role == 'implementer'
