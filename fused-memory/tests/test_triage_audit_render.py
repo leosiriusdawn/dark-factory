@@ -13,6 +13,7 @@ ended, and one past the 4,000-character preview cap.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -131,17 +132,20 @@ def occurrences(rendering: Rendering, span: str) -> int:
     return normalized(rendering.text).count(normalized(span))
 
 
+#: The module fixture's users run on one xdist worker, so its renderings are computed once.
+SHARED_RENDERINGS = pytest.mark.xdist_group('triage_audit_render_shared')
+
+
 @pytest.fixture(scope='module')
 def two_separations() -> tuple[Rendering, ...]:
     """One preview-bearing and one STANDALONE separation on the earlier record, both once filed under it."""
-    import asyncio
-
     return asyncio.run(counterfactual_renderings(
         EARLIER, siblings(PREVIEW_ID, STANDALONE_ID), (PREVIEWED, STANDALONE),
         renderer=renderer(), text_cap=TEXT_CAP,
     ))
 
 
+@SHARED_RENDERINGS
 class TestEveryReadIsRendered:
     def test_each_surface_and_permutation_is_rendered_once(self, two_separations):
         found = {(r.surface, r.permutation, r.source_id) for r in two_separations}
@@ -193,6 +197,7 @@ class TestEveryReadIsRendered:
             assert alone.preview_ids == (PREVIEW_ID,)
 
 
+@SHARED_RENDERINGS
 class TestSpanVisibility:
     def test_the_preview_shows_the_necessary_spans_and_reports_the_cut_one_missing(self, two_separations):
         for surface in Surface:
@@ -259,8 +264,9 @@ class TestAccumulatedSiblings:
         spans = {s.source_id: child_with_spans(f'sibling{n}', (120,))[1] for n, s in
                  enumerate((first, second, third), start=1)}
 
-        before = await self._alone((first, second))
-        after = await self._alone((first, second, third))
+        before, after = await asyncio.gather(
+            self._alone((first, second)), self._alone((first, second, third)),
+        )
 
         assert before.capacity_suppressed == 0
         assert span_visibility(before, spans[first.source_id]) == (SpanState.VISIBLE,)
@@ -272,6 +278,7 @@ class TestAccumulatedSiblings:
         assert after.digest != before.digest
 
 
+@SHARED_RENDERINGS
 class TestWorstRendering:
     def test_it_is_the_search_read_of_the_earlier_record_alone(self, two_separations):
         worst = worst_rendering(two_separations)
