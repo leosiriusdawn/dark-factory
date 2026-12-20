@@ -69,6 +69,7 @@ from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.memory_hints import executed_hint_queries
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
+from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pending_stamp
 from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.python_env import without_python_env_selection
@@ -311,10 +312,6 @@ from orchestrator.merge_rejoin import (
     RejoinStep,
     emit_task_rejoined_merge,
     merge_entry,
-)
-from orchestrator.merge_retry_stamp import (
-    MERGE_RETRY_PENDING_KEY,
-    merge_retry_pending_stamp,
 )
 from orchestrator.merger_failure import merger_failure_report
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
@@ -4677,7 +4674,7 @@ class TaskWorkflow:
         re-blocks and the steward resolves again, ``_requeue`` re-stamps a fresh
         obligation.
         """
-        stamp = (self.task.get('metadata') or {}).get('merge_retry_pending')
+        stamp = (self.task.get('metadata') or {}).get(MERGE_RETRY_PENDING_KEY)
         if not isinstance(stamp, dict):
             return None
         try:
@@ -8991,7 +8988,7 @@ class TaskWorkflow:
         unconditionally on every merge success (the common case never stamped).
         """
         metadata = self.task.get('metadata') or {}
-        if 'merge_retry_pending' not in metadata:
+        if MERGE_RETRY_PENDING_KEY not in metadata:
             return
         try:
             # require_fresh: a 'replace' write deletes every omitted key, so an
@@ -9002,7 +8999,7 @@ class TaskWorkflow:
                 metadata, log_context='merge_retry_pending clear',
                 require_fresh=True,
             )
-            fresh.pop('merge_retry_pending', None)
+            fresh.pop(MERGE_RETRY_PENDING_KEY, None)
             ok = await self.scheduler.update_task(
                 self.task_id, metadata=fresh,
                 # SchedulerFacade's Protocol (scheduler.py:681) predates

@@ -57,6 +57,7 @@ from shared.eval_lane import eval_lane_provenance
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
+from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pending_stamp
 from shared.project_layout import (
     escalation_queue_dir,
     orchestrator_data_dir,
@@ -268,10 +269,6 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.merge_phase_strand import MergePhaseStrandSweep, StrandRecovery, StrandSources
 from orchestrator.merge_rejoin import pending_stamps
-from orchestrator.merge_retry_stamp import (
-    MERGE_RETRY_PENDING_KEY,
-    merge_retry_pending_stamp,
-)
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
@@ -19031,9 +19028,9 @@ class Harness:
                 )
                 return
             metadata = task.get('metadata')
-            if not isinstance(metadata, dict) or 'merge_retry_pending' not in metadata:
+            if not isinstance(metadata, dict) or MERGE_RETRY_PENDING_KEY not in metadata:
                 return
-            cleaned = {k: v for k, v in metadata.items() if k != 'merge_retry_pending'}
+            cleaned = {k: v for k, v in metadata.items() if k != MERGE_RETRY_PENDING_KEY}
             ok = await self.scheduler.update_task(
                 task_id, metadata=cleaned, metadata_mode='replace',
             )
