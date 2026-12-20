@@ -4,7 +4,7 @@ heartbeat producer (task 2395, α of the fleet-redeploy PRD).
 Covers the pure module functions in isolation (no Harness required):
   - ``DEFAULT_FLEET_DIR`` / ``resolve_fleet_dir`` — fleet-common directory resolution.
   - ``build_heartbeat_payload`` — the ten-field on-disk payload shape.
-  - ``related_note_renderer_verdict`` — whether a unit runs the required renderer.
+  - ``renderer_verdict`` — whether a unit runs the required renderer.
   - ``verify_host_benches`` — the benched verify hosts the payload carries.
   - ``write_heartbeat`` — the atomic tmp-file + os.replace writer.
 
@@ -19,12 +19,12 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.agents.related_notes import RENDERER_VERSION
+from orchestrator.agents.related_notes import RELATED_NOTES_KEY, RENDERER_VERSION
 from orchestrator.fleet_heartbeat import (
     DEFAULT_FLEET_DIR,
-    RendererWitness,
+    RendererWitnessVerdict,
     build_heartbeat_payload,
-    related_note_renderer_verdict,
+    renderer_verdict,
     resolve_fleet_dir,
     verify_host_benches,
     write_heartbeat,
@@ -502,7 +502,7 @@ class TestDelegatesToSharedAtomicWriter:
 
 
 # ---------------------------------------------------------------------------
-# related_note_renderer_verdict
+# renderer_verdict
 # ---------------------------------------------------------------------------
 
 
@@ -521,8 +521,10 @@ def _heartbeat(ts_epoch: float = 100.0) -> dict:
     )))
 
 
-def _verdict(payload: dict, *, required: int = RENDERER_VERSION, after: float = 50.0) -> RendererWitness:
-    return related_note_renderer_verdict(payload, required_version=required, refreshed_after=after)
+def _verdict(
+    payload: dict, *, required: int = RENDERER_VERSION, after: float = 50.0, renderer: str = RELATED_NOTES_KEY,
+) -> RendererWitnessVerdict:
+    return renderer_verdict(payload, renderer=renderer, required_version=required, refreshed_after=after)
 
 
 class TestRelatedNoteRendererVerdict:
@@ -536,27 +538,31 @@ class TestRelatedNoteRendererVerdict:
     def test_this_processs_heartbeat_is_current(self):
         verdict = _verdict(_heartbeat())
 
-        assert verdict is RendererWitness.CURRENT
+        assert verdict is RendererWitnessVerdict.CURRENT
         assert not verdict.blocks_promotion
 
     def test_a_newer_renderer_is_current(self):
-        assert _verdict(_heartbeat(), required=RENDERER_VERSION - 1) is RendererWitness.CURRENT
+        assert _verdict(_heartbeat(), required=RENDERER_VERSION - 1) is RendererWitnessVerdict.CURRENT
 
     def test_a_heartbeat_from_a_consumer_predating_the_witness_is_absent(self):
         old = _heartbeat()
         del old['renderer_witness']
 
-        assert _verdict(old) is RendererWitness.ABSENT
-        assert _verdict({**old, 'renderer_witness': {}}) is RendererWitness.ABSENT
+        assert _verdict(old) is RendererWitnessVerdict.ABSENT
+        assert _verdict({**old, 'renderer_witness': {}}) is RendererWitnessVerdict.ABSENT
+
+    def test_a_renderer_the_witness_does_not_name_is_absent(self):
+        """The verdict judges the renderer it is asked about, not only related notes."""
+        assert _verdict(_heartbeat(), renderer='some_later_renderer') is RendererWitnessVerdict.ABSENT
 
     def test_an_older_renderer_is_outdated(self):
         verdict = _verdict(_heartbeat(), required=RENDERER_VERSION + 1)
 
-        assert verdict is RendererWitness.OUTDATED
+        assert verdict is RendererWitnessVerdict.OUTDATED
         assert verdict.blocks_promotion
 
     def test_a_heartbeat_not_rewritten_since_the_restart_is_unrefreshed(self):
-        assert _verdict(_heartbeat(ts_epoch=40.0), after=50.0) is RendererWitness.UNREFRESHED
+        assert _verdict(_heartbeat(ts_epoch=40.0), after=50.0) is RendererWitnessVerdict.UNREFRESHED
 
     @pytest.mark.parametrize('field, value', [
         ('renderer_witness', 'related_notes_v1'),
@@ -566,9 +572,9 @@ class TestRelatedNoteRendererVerdict:
         ('ts_epoch', True),
     ])
     def test_a_malformed_witness_or_timestamp_is_malformed(self, field, value):
-        assert _verdict({**_heartbeat(), field: value}) is RendererWitness.MALFORMED
+        assert _verdict({**_heartbeat(), field: value}) is RendererWitnessVerdict.MALFORMED
 
     def test_every_verdict_but_current_blocks_promotion(self):
-        assert [verdict for verdict in RendererWitness if not verdict.blocks_promotion] == [
-            RendererWitness.CURRENT,
+        assert [verdict for verdict in RendererWitnessVerdict if not verdict.blocks_promotion] == [
+            RendererWitnessVerdict.CURRENT,
         ]

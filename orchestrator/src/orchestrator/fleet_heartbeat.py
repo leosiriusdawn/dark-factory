@@ -25,7 +25,7 @@ from typing import Any
 
 from shared import safe_io
 
-from orchestrator.agents.related_notes import RELATED_NOTES_KEY, renderer_witness
+from orchestrator.agents.related_notes import renderer_witness
 
 # Fleet-common heartbeat directory default.  Matches the stdlib watchdog's
 # hardcoded REPO_DIR (scripts/orchestrator-watchdog.py:70) so this producer
@@ -101,7 +101,7 @@ def build_heartbeat_payload(
     ``orchestrator.agents.related_notes.renderer_witness()`` of the code THIS
     process loaded, not a parameter: it changes only when the unit restarts on
     new code, and no producer can omit or misstate it.
-    :func:`related_note_renderer_verdict` reads it.
+    :func:`renderer_verdict` reads it.
     """
     return {
         'unit': unit,
@@ -121,13 +121,15 @@ RENDERER_WITNESS_FIELD = 'renderer_witness'
 """The heartbeat field naming the renderer versions the unit's running code performs."""
 
 
-class RendererWitness(Enum):
-    """What one unit's heartbeat says about the related-note renderer it runs (PRD write-triage-shadow §3).
+class RendererWitnessVerdict(Enum):
+    """What one unit's heartbeat says about one renderer it runs (PRD write-triage-shadow §3).
 
-    ``ABSENT`` is a unit whose code predates the witness, so it ignores the
-    ``related_notes`` field; ``UNREFRESHED`` a heartbeat not rewritten since the
-    time given, such as the restart onto new code. Only ``CURRENT`` lets
-    write-triage promotion proceed.
+    The witness is the ``{renderer: version}`` dict in the heartbeat's
+    :data:`RENDERER_WITNESS_FIELD`; this is a verdict about it.
+    ``ABSENT`` is a unit whose code predates the witness, or that does not
+    perform that renderer, so it ignores what the renderer shows;
+    ``UNREFRESHED`` a heartbeat not rewritten since the time given, such as the
+    restart onto new code. Only ``CURRENT`` lets write-triage promotion proceed.
     """
 
     CURRENT = 'current'
@@ -138,29 +140,38 @@ class RendererWitness(Enum):
 
     @property
     def blocks_promotion(self) -> bool:
-        return self is not RendererWitness.CURRENT
+        return self is not RendererWitnessVerdict.CURRENT
 
 
-def related_note_renderer_verdict(
-    payload: Mapping[str, Any], *, required_version: int, refreshed_after: float,
-) -> RendererWitness:
-    """Whether the heartbeat *payload*, written at or after *refreshed_after*, runs at least *required_version*."""
+def renderer_verdict(
+    payload: Mapping[str, Any], *, renderer: str, required_version: int, refreshed_after: float,
+) -> RendererWitnessVerdict:
+    """Whether the heartbeat *payload*, written at or after *refreshed_after*, runs *renderer* at *required_version* or later.
+
+    *renderer* is a key of the witness, such as
+    ``orchestrator.agents.related_notes.RELATED_NOTES_KEY``. A reader that
+    cannot import orchestrator (the stdlib watchdog) needs its own mirror of
+    this rule, pinned against :func:`build_heartbeat_payload` as
+    ``scripts/drain_check.py::classify`` is for the drain field.
+    """
     ts_epoch = payload.get('ts_epoch')
     if isinstance(ts_epoch, bool) or not isinstance(ts_epoch, int | float):
-        return RendererWitness.MALFORMED
+        return RendererWitnessVerdict.MALFORMED
     if ts_epoch < refreshed_after:
-        return RendererWitness.UNREFRESHED
+        return RendererWitnessVerdict.UNREFRESHED
     witness = payload.get(RENDERER_WITNESS_FIELD)
     if witness is None:
-        return RendererWitness.ABSENT
+        return RendererWitnessVerdict.ABSENT
     if not isinstance(witness, Mapping):
-        return RendererWitness.MALFORMED
-    if RELATED_NOTES_KEY not in witness:
-        return RendererWitness.ABSENT
-    version = witness[RELATED_NOTES_KEY]
+        return RendererWitnessVerdict.MALFORMED
+    if renderer not in witness:
+        return RendererWitnessVerdict.ABSENT
+    version = witness[renderer]
     if isinstance(version, bool) or not isinstance(version, int):
-        return RendererWitness.MALFORMED
-    return RendererWitness.OUTDATED if version < required_version else RendererWitness.CURRENT
+        return RendererWitnessVerdict.MALFORMED
+    if version < required_version:
+        return RendererWitnessVerdict.OUTDATED
+    return RendererWitnessVerdict.CURRENT
 
 
 def is_bare_unit_name(unit: str) -> bool:
