@@ -43,10 +43,10 @@ class TestBranchTouchedSection:
         assert all(f'`{path}`' in section for path in touched)
 
     async def test_an_unreadable_set_renders_its_reason_instead_of_a_list(self, briefing: BriefingAssembler):
-        prompt = await _brief(briefing, branch_touched=BranchTouched.unreadable('git log failed: rc=128'))
+        prompt = await _brief(briefing, branch_touched=BranchTouched.unreadable('CalledProcessError: rc=128'))
 
         section = prompt.split(_TOUCHED_HEADING, 1)[1]
-        assert 'git log failed: rc=128' in section
+        assert 'CalledProcessError: rc=128' in section
 
     async def test_no_touched_set_renders_no_section(self, briefing: BriefingAssembler):
         prompt = await _brief(briefing, branch_touched=None)

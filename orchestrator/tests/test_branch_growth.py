@@ -189,11 +189,11 @@ class TestValues:
 
     def test_read_and_unreadable_are_distinguishable(self):
         read = BranchTouched.read(('pkg/a.py', 'pkg/b.py'))
-        unreadable = BranchTouched.unreadable('git log failed: rc=128')
+        unreadable = BranchTouched.unreadable('CalledProcessError: rc=128')
 
         assert read.files == ('pkg/a.py', 'pkg/b.py')
         assert read.unreadable_reason is None
         assert unreadable.files == ()
-        assert unreadable.unreadable_reason == 'git log failed: rc=128'
+        assert unreadable.unreadable_reason == 'CalledProcessError: rc=128'
         assert read != unreadable
         assert BranchTouched.read(()) != BranchTouched.unreadable('')
