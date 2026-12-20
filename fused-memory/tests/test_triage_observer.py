@@ -917,7 +917,7 @@ class TestUnenrolledOffers:
             await observer.aclose()
 
     @pytest.mark.asyncio
-    @pytest.mark.defect('review:14596:06b6977830d9')
+    @pytest.mark.defect('review:14596:06e15b1dac44')
     async def test_an_audit_during_a_failing_drainer_flush_counts_a_dropped_write_once(
         self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
         clock: SettableClock, monkeypatch: pytest.MonkeyPatch,
