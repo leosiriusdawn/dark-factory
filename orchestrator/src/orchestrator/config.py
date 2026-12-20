@@ -455,6 +455,8 @@ class TimeoutsConfig(BaseModel):
     # Per-invocation ceiling of the classification-only adjudicator
     # dispatched through workflow.py::TaskWorkflow._invoke.
     resettled_adjudicator: float = Field(default=1200.0)
+    # Per-invocation ceiling of the read-only blocker severity checker (task 12182).
+    blocker_severity_checker: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
         ge=0,
@@ -6655,7 +6657,7 @@ class OrchestratorConfig(BaseSettings):
     # derivation), so this only engages for a role whose full name has no
     # matching TimeoutsConfig field — every role _invoke currently routes
     # (architect/implementer/debugger/judge/merger/reviewer_*/simple_task/
-    # resettled_adjudicator) has one, so today this is a defensive
+    # resettled_adjudicator/blocker_severity_checker) has one, so today this is a defensive
     # catch-all for a future role added without a submodel field, not a
     # live fallback, and _invoke logs a WARNING whenever it engages.
     # deep_reviewer never reaches this path at all — it is dispatched

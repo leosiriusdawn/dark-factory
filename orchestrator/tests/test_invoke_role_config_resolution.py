@@ -316,6 +316,7 @@ class TestInvokeBlockerSeverityCheckerTimeout:
         assert TimeoutsConfig().blocker_severity_checker == 1200.0
 
 
+@pytest.mark.asyncio
 class TestInvokeResettledAdjudicatorTimeout:
     """The production ``RESETTLED_ADJUDICATOR`` role (task 7382) resolves its
     per-role ceiling from its own ``timeouts.resettled_adjudicator`` field
