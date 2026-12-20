@@ -2,7 +2,11 @@
 
 The fake records what a real ZCode process would see (argv, environ and the
 run-home files) and prints the result shape measured in
-plans/zcode-harness-probe-2026-11.md. Its environ includes the ``.env`` file
+plans/zcode-harness-probe-2026-11.md. It is also a minimal MCP client: it
+lists the tools of every stdio server in the run home's cli config, records
+which servers were already serving when it launched, and writes ZCode's own
+JSONL MCP log lines (``ZCODE_FAKE_MCP_LOG=late`` writes the measured 0.17.1
+startup-window miss, ``none`` writes no log). Its environ includes the ``.env`` file
 upstream would load: zai-org/ZCode a9fe401eed
 packages/cli/src/env.ts::findDotenv and ::loadCliDotenv walk lexically up
 from ``--cwd`` to the first regular ``.env`` and merge it without override.
@@ -12,18 +16,19 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _fake_stdio_mcp_server import fake_server_entry
 from _operator_home_fixture import (
     OPERATOR_EMAIL,
     OPERATOR_ENV_VARS,
     OPERATOR_IGNORED_FILE,
     write_operator_home,
 )
-from _plan_tools_mcp_fixture import plan_tools_mcp
 from _zcode_fixture import BASE_URL, measured_output
 from shared.claude_runner import run_cli_subprocess
 from shared.cli_result import SubprocessResult
@@ -31,7 +36,10 @@ from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.agents.zcode_backend import ZCodeEndpointMissing
+from orchestrator.evals.architect_eval import architect_eval_mcp_scope
+from orchestrator.mcp_lifecycle import plan_tools_mcp_server
 
 pytestmark = pytest.mark.medium
 
@@ -40,6 +48,7 @@ ENDPOINT_OVERRIDES = {'ANTHROPIC_BASE_URL': BASE_URL, 'ANTHROPIC_AUTH_TOKEN': SE
 PRICES = {'glm-5.3': {'input_per_1m': 1.0, 'output_per_1m': 2.0}}
 
 FAKE_ZCODE = '''#!/usr/bin/env python3
+import datetime
 import json
 import os
 import stat
@@ -47,6 +56,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+PROTOCOL_VERSION = '2025-06-18'
 
 
 def snapshot(path):
@@ -98,8 +109,110 @@ def dotenv_loaded_environ(dotenv_path):
     return environ
 
 
+def ready_markers():
+    ready_dir = os.environ.get('ZCODE_FAKE_READY_DIR')
+    if not ready_dir or not os.path.isdir(ready_dir):
+        return []
+    return sorted(os.listdir(ready_dir))
+
+
+def mcp_call(proc, request_id, method, params):
+    proc.stdin.write(json.dumps(
+        {'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params},
+    ) + '\\n')
+    proc.stdin.flush()
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            return None
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, dict) and message.get('id') == request_id:
+            return message
+
+
+def list_server_tools(server, cwd):
+    """initialize, notifications/initialized and tools/list over one stdio server; None if it never answered."""
+    env = dict(os.environ)
+    env.update(server.get('env') or {})
+    proc = subprocess.Popen(
+        [server['command'], *server.get('args', [])], cwd=cwd, env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        initialized = mcp_call(proc, 1, 'initialize', {
+            'protocolVersion': PROTOCOL_VERSION, 'capabilities': {},
+            'clientInfo': {'name': 'fake-zcode', 'version': '0'},
+        })
+        if initialized is None or 'result' not in initialized:
+            return None
+        proc.stdin.write(json.dumps(
+            {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+        ) + '\\n')
+        proc.stdin.flush()
+        listed = mcp_call(proc, 2, 'tools/list', {})
+        if listed is None or 'result' not in listed:
+            return None
+        return sorted(tool['name'] for tool in listed['result']['tools'])
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def log_line(event, duration_ms, **context):
+    """One line in ZCode 0.17.1's JSONL log layout (adapters/src/logging/index.ts)."""
+    return json.dumps({
+        'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        'level': 'info', 'event': event, 'module': 'mcp', 'message': event,
+        'durationMs': duration_ms, 'status': 'ok', 'context': context,
+    })
+
+
+def write_mcp_log(home, connected, tool_count):
+    mode = os.environ.get('ZCODE_FAKE_MCP_LOG') or 'ontime'
+    if mode == 'none':
+        return
+    connected_lines = [
+        log_line('mcp.server.connected', 860, mcpServerName=name) for name in connected
+    ]
+    if mode == 'late':
+        lines = [
+            log_line('mcp.startup.completed', 15015,
+                     statusCounts={'connecting': len(connected)}, toolCount=0),
+            log_line('mcp.tools.registered', 0, registeredToolCount=0),
+            *connected_lines,
+        ]
+    else:
+        lines = [
+            *connected_lines,
+            log_line('mcp.startup.completed', 900,
+                     statusCounts={'connected': len(connected)}, toolCount=tool_count),
+            log_line('mcp.tools.registered', 0, registeredToolCount=tool_count),
+        ]
+    log_dir = Path(os.environ.get('ZCODE_LOG_DIR') or Path(home, '.zcode', 'cli', 'log'))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / f'zcode-{datetime.date.today().isoformat()}.jsonl'
+    with log_file.open('a') as handle:
+        handle.write(''.join(line + '\\n' for line in lines))
+
+
+ready_at_launch = ready_markers()
 home = os.environ.get('HOME', '')
 cwd_argument = sys.argv[sys.argv.index('--cwd') + 1]
+cli_config_path = Path(home, '.zcode', 'cli', 'config.json')
+mcp_tools = {}
+if cli_config_path.is_file():
+    for name, server in json.loads(cli_config_path.read_text())['mcp']['servers'].items():
+        if server.get('type') == 'stdio':
+            mcp_tools[name] = list_server_tools(server, cwd_argument)
+connected = [name for name, tools in mcp_tools.items() if tools is not None]
+write_mcp_log(home, connected, sum(len(mcp_tools[name]) for name in connected))
 dotenv_path = find_dotenv(cwd_argument)
 capture = {
     'argv': sys.argv[1:],
@@ -111,6 +224,8 @@ capture = {
     'provider_config': snapshot(os.environ.get('ZCODE_PERSONAL_PROVIDER_CONFIG_FILE', '')),
     'cli_config': snapshot(Path(home, '.zcode', 'cli', 'config.json')),
     'agents_md': snapshot(Path(home, '.zcode', 'AGENTS.md')),
+    'ready_at_launch': ready_at_launch,
+    'mcp_tools': mcp_tools,
 }
 if os.environ.get('ZCODE_FAKE_GIT_PROBE'):
     capture['git_probe'] = git_probe()
@@ -123,9 +238,14 @@ sys.stdout.write(MEASURED_JSON)
 @dataclass(frozen=True)
 class FakeZCode:
     capture_path: Path
+    ready_dir: Path
 
     def capture(self) -> dict[str, Any]:
         return json.loads(self.capture_path.read_text())
+
+    def plan_tools(self, tools: tuple[str, ...] = ('mark_step_done',)) -> dict[str, Any]:
+        """A Claude-format mcp_config whose 'plan-tools' is the fake stdio server."""
+        return {'mcpServers': {'plan-tools': fake_server_entry('plan-tools', self.ready_dir, tools)}}
 
 
 @pytest.fixture
@@ -142,7 +262,10 @@ def fake_zcode(tmp_path, monkeypatch) -> FakeZCode:
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ.get("PATH", "")}')
     capture_path = tmp_path / 'capture.json'
     monkeypatch.setenv('ZCODE_FAKE_CAPTURE', str(capture_path))
-    return FakeZCode(capture_path=capture_path)
+    ready_dir = tmp_path / 'mcp-ready'
+    ready_dir.mkdir()
+    monkeypatch.setenv('ZCODE_FAKE_READY_DIR', str(ready_dir))
+    return FakeZCode(capture_path=capture_path, ready_dir=ready_dir)
 
 
 @pytest.fixture
@@ -167,7 +290,7 @@ def _listing(directory: Path) -> list[Path]:
     return sorted(path.relative_to(directory) for path in directory.rglob('*'))
 
 
-async def _invoke(worktree: Path, **overrides: Any):
+async def _invoke(fake: FakeZCode, worktree: Path, **overrides: Any):
     kwargs: dict[str, Any] = {
         'prompt': 'do step-1',
         'system_prompt': 'SYS',
@@ -175,7 +298,7 @@ async def _invoke(worktree: Path, **overrides: Any):
         'model': 'glm-5.3',
         'backend': 'zcode',
         'env_overrides': dict(ENDPOINT_OVERRIDES),
-        'mcp_config': plan_tools_mcp(),
+        'mcp_config': fake.plan_tools(),
         'disallowed_tools': ['Bash(git push:*)', 'Write'],
         'timeout_seconds': 30,
         'prices': PRICES,
@@ -198,7 +321,7 @@ def _inline_value(argv: list[str], flag: str) -> str:
 class TestInvokeZCode:
 
     async def test_the_result_is_parsed_from_the_json_zcode_prints(self, fake_zcode, worktree):
-        result = await _invoke(worktree)
+        result = await _invoke(fake_zcode, worktree)
         assert result.success is True
         assert result.output == 'probe complete'
         assert result.session_id == 'sess-123'
@@ -211,7 +334,7 @@ class TestInvokeZCode:
         assert result.cost_basis is ProcessCostBasis.USAGE_ESTIMATE
 
     async def test_the_argv_runs_one_headless_prompt_in_the_worktree(self, fake_zcode, worktree):
-        await _invoke(worktree)
+        await _invoke(fake_zcode, worktree)
         capture = fake_zcode.capture()
         argv = capture['argv']
         assert _inline_value(argv, '--prompt') == 'do step-1'
@@ -231,7 +354,7 @@ class TestInvokeZCode:
         wt = checkout / '.worktrees' / 'wt'
         wt.mkdir(parents=True)
         (wt / 'README.md').write_text('fixture\n')
-        await _invoke(wt)
+        await _invoke(fake_zcode, wt)
         capture = fake_zcode.capture()
         assert 'ZCODE_DOTENV_CANARY' not in capture['environ']
         assert Path(capture['dotenv_path']) == Path(capture['home']) / '.env'
@@ -239,7 +362,7 @@ class TestInvokeZCode:
     async def test_the_run_home_carries_the_endpoint_mcp_and_system_prompt(
         self, fake_zcode, worktree,
     ):
-        await _invoke(worktree)
+        await _invoke(fake_zcode, worktree)
         capture = fake_zcode.capture()
         provider = capture['provider_config']
         assert provider['mode'] == 0o600
@@ -249,12 +372,12 @@ class TestInvokeZCode:
         assert rule['config']['personalModelIds'] == ['glm-5.3']
         assert capture['agents_md']['text'] == 'SYS'
         servers = json.loads(capture['cli_config']['text'])['mcp']['servers']
-        assert servers['plan-tools']['command'] == '/venv/bin/python'
+        assert 'plan-tools' in servers
 
     async def test_the_key_reaches_zcode_only_through_its_provider_file(
         self, fake_zcode, worktree,
     ):
-        await _invoke(worktree)
+        await _invoke(fake_zcode, worktree)
         environ = fake_zcode.capture()['environ']
         assert not [name for name, value in environ.items() if SECRET in value]
 
@@ -262,7 +385,7 @@ class TestInvokeZCode:
         self, fake_zcode, worktree,
     ):
         before = _listing(worktree)
-        await _invoke(worktree)
+        await _invoke(fake_zcode, worktree)
         assert not Path(fake_zcode.capture()['home']).exists()
         assert _listing(worktree) == before
 
@@ -280,7 +403,9 @@ class TestInvokeZCode:
             spawns.append((home, home.is_dir()))
             return await run_cli_subprocess(cmd, cwd, env, **kwargs)
 
-        result = await _invoke(worktree, timeout_seconds=1, runner=recording_runner)
+        result = await _invoke(
+            fake_zcode, worktree, mcp_config=None, timeout_seconds=1, runner=recording_runner,
+        )
         assert result.timed_out is True
         assert result.success is False
         [(home, existed_at_spawn)] = spawns
@@ -291,7 +416,7 @@ class TestInvokeZCode:
         self, fake_zcode, worktree,
     ):
         with pytest.raises(ValueError, match='wall-clock') as excinfo:
-            await _invoke(worktree, timeout_seconds=None)
+            await _invoke(fake_zcode, worktree, timeout_seconds=None)
         assert not isinstance(excinfo.value, ZCodeEndpointMissing)
         assert not fake_zcode.capture_path.exists()
 
@@ -299,7 +424,7 @@ class TestInvokeZCode:
         self, fake_zcode, worktree,
     ):
         with pytest.raises(ZCodeEndpointMissing):
-            await _invoke(worktree, env_overrides={'ANTHROPIC_BASE_URL': BASE_URL})
+            await _invoke(fake_zcode, worktree, env_overrides={'ANTHROPIC_BASE_URL': BASE_URL})
         assert not fake_zcode.capture_path.exists()
 
     async def test_a_missing_home_is_refused_naming_zcode_before_any_spawn(
@@ -307,7 +432,7 @@ class TestInvokeZCode:
     ):
         monkeypatch.delenv('HOME')
         with pytest.raises(ValueError, match='HOME.*zcode|zcode.*HOME'):
-            await _invoke(worktree)
+            await _invoke(fake_zcode, worktree)
         assert not fake_zcode.capture_path.exists()
 
     async def test_the_sandbox_is_anchored_on_the_worktree_and_admits_the_run_home(
@@ -322,7 +447,7 @@ class TestInvokeZCode:
             return inner_cmd
 
         monkeypatch.setattr(sandbox_dispatch, 'wrap_command', record_wrap)
-        await _invoke(worktree, sandbox_modules=['orchestrator'], sandbox_extras=['/x'])
+        await _invoke(fake_zcode, worktree, sandbox_modules=['orchestrator'], sandbox_extras=['/x'])
         [call] = wrapped
         assert call['cwd'] == worktree
         assert call['modules'] == ['orchestrator']
@@ -333,7 +458,7 @@ class TestInvokeZCode:
         self, fake_zcode, worktree, operator_home, monkeypatch,
     ):
         monkeypatch.setenv('ZCODE_FAKE_GIT_PROBE', '1')
-        await _invoke(worktree)
+        await _invoke(fake_zcode, worktree)
         capture = fake_zcode.capture()
         probe = capture['git_probe']
         assert probe['commit_rc'] == 0, probe['commit_stderr']
@@ -344,3 +469,51 @@ class TestInvokeZCode:
         assert environ['RUSTUP_HOME'] == str(operator_home / '.rustup')
         assert environ['XDG_CACHE_HOME'] == str(operator_home / '.cache')
         assert environ['HOME'] == capture['home']
+
+    @pytest.mark.defect('followup:14743:6f5c5be12bf39b6c')
+    async def test_the_implementer_reaches_a_plan_tools_server_already_serving_at_launch(
+        self, fake_zcode, worktree,
+    ):
+        result = await _invoke(fake_zcode, worktree, mcp_config=fake_zcode.plan_tools())
+        capture = fake_zcode.capture()
+        assert 'plan-tools' in capture['ready_at_launch']
+        assert capture['mcp_tools']['plan-tools'] == ['mark_step_done']
+        assert result.success is True
+
+
+def _architect_mcp_config(worktree: Path) -> dict[str, Any]:
+    return architect_eval_mcp_scope(worktree)['mcp_config']
+
+
+def _implementer_mcp_config(worktree: Path) -> dict[str, Any]:
+    meta_root = worktree.parent / '.task-meta' / worktree.name
+    task_root = worktree.parent / '.task-meta' / 'task-1'
+    task_root.mkdir(parents=True)
+    return {'mcpServers': {'plan-tools': plan_tools_mcp_server(
+        Path(__file__).resolve().parents[1], worktree, python_executable=sys.executable,
+        meta_root=meta_root, task_root=task_root,
+        granted_tools=IMPLEMENTER.plan_tools_grants, caller_role='implementer',
+    )}}
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+@pytest.mark.spawns_agent_cli
+@pytest.mark.parametrize(('mcp_config_of', 'expected_tools'), [
+    pytest.param(_architect_mcp_config, {'create_plan', 'confirm_plan'}, id='architect'),
+    pytest.param(_implementer_mcp_config, {'mark_step_done'}, id='implementer'),
+])
+async def test_each_role_lists_its_tools_through_the_real_plan_tools_relay(
+    fake_zcode, worktree, mcp_config_of, expected_tools,
+):
+    (worktree.parent / '.task-meta' / worktree.name).mkdir(parents=True)
+    result = await _invoke(
+        fake_zcode, worktree, mcp_config=mcp_config_of(worktree), timeout_seconds=120,
+    )
+    capture = fake_zcode.capture()
+    assert expected_tools <= set(capture['mcp_tools']['plan-tools'] or ()), capture['mcp_tools']
+    entry = json.loads(capture['cli_config']['text'])['mcp']['servers']['plan-tools']
+    assert 'orchestrator.mcp.plan_tools' not in entry['args']
+    [socket_arg] = [arg for arg in entry['args'] if arg.endswith('.sock')]
+    assert Path(socket_arg).is_relative_to(capture['home'])
+    assert result.success is True
