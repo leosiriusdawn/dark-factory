@@ -5,6 +5,7 @@ The measured evidence behind every shape here is plans/zcode-harness-probe-2026-
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import re
@@ -22,7 +23,8 @@ from orchestrator.agents.agent_run_home import (
     redirected_home_env,
     write_owner_only_json,
 )
-from orchestrator.agents.mcp_prestart import StdioRelay, stdio_relays
+from orchestrator.agents.mcp_prestart import McpServersNotReady, StdioRelay, stdio_relays
+from orchestrator.session_mcp_registration import PER_INVOCATION_MCP_SERVERS
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,13 @@ PROMPT_FLAG = '--prompt'
 
 _PLAIN_TOOL_NAME = re.compile(r'[A-Za-z0-9_-]+')
 _RESPONSE_STATUS = re.compile(r'\bresponseStatus:\s*(\d{3})\b')
+
+# ZCode's own log vocabulary (zai-org/ZCode a9fe401e adapters/src/mcp), parsed at this boundary.
+LOG_GLOB = 'zcode-*.jsonl'
+LOG_SERVER_CONNECTED = 'mcp.server.connected'
+LOG_TOOLS_REGISTERED = 'mcp.tools.registered'
+LOG_SERVER_NAME = 'mcpServerName'
+MCP_STARTUP_WINDOW_DOC = 'plans/zcode-harness-probe-2026-11.md §"MCP startup window"'
 
 CostOf = Callable[[int, int, int], float]
 
@@ -291,4 +300,81 @@ def _success(result: SubprocessResult, payload: dict[str, Any], cost_of: CostOf)
         output_tokens=output_tokens,
         cache_read_tokens=cache_read,
         cache_create_tokens=cache_write,
+    )
+
+
+def required_mcp_servers(mcp_config: Mapping[str, Any] | None) -> frozenset[str]:
+    """The configured per-invocation servers, whose tools are the role's contract, whatever their transport."""
+    return frozenset((mcp_config or {}).get('mcpServers', {})) & PER_INVOCATION_MCP_SERVERS
+
+
+def unregistered_mcp_servers(
+    log_dir: Path, required: frozenset[str], *, run_succeeded: bool,
+) -> frozenset[str]:
+    """The *required* servers ZCode's log shows missing its startup tool snapshot.
+
+    A server registered only if ``mcp.server.connected`` names it before the
+    first ``mcp.tools.registered``. With no registration event at all, a
+    successful run flags every required server (the log vocabulary may have
+    drifted) and a failed run flags none (it keeps its own cause). See
+    MCP_STARTUP_WINDOW_DOC.
+    """
+    if not required:
+        return frozenset()
+    connected: set[str] = set()
+    for event in _log_events(log_dir):
+        name = event.get('event')
+        if name == LOG_TOOLS_REGISTERED:
+            return required - connected
+        if name == LOG_SERVER_CONNECTED:
+            context = event.get('context')
+            if isinstance(context, dict) and isinstance(context.get(LOG_SERVER_NAME), str):
+                connected.add(context[LOG_SERVER_NAME])
+    return required if run_succeeded else frozenset()
+
+
+def _log_events(log_dir: Path) -> Iterator[dict[str, Any]]:
+    """Every JSON object in *log_dir*'s ZCode logs, in file-name then line order."""
+    if not log_dir.is_dir():
+        return
+    for path in sorted(log_dir.glob(LOG_GLOB)):
+        for line in path.read_text(errors='replace').splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict):
+                yield event
+
+
+def with_unregistered_mcp_servers(result: AgentResult, servers: frozenset[str]) -> AgentResult:
+    """*result* failed and stamped with *servers*, keeping its usage: the model did run, without their tools."""
+    if not servers:
+        return result
+    line = (
+        f'MCP server(s) {sorted(servers)} missed ZCode\'s startup tool snapshot, so their '
+        f'tools never reached the model (see {MCP_STARTUP_WINDOW_DOC})'
+    )
+    return dataclasses.replace(
+        result,
+        success=False,
+        subtype=CliSubtype.ERROR,
+        unregistered_mcp_servers=servers,
+        output='\n'.join(filter(None, [line, result.output])),
+    )
+
+
+def mcp_not_ready_result(error: McpServersNotReady, duration_ms: int) -> AgentResult:
+    """The result of a run never launched because a prestarted server never answered."""
+    detail = str(error)
+    return AgentResult(
+        success=False,
+        output=detail,
+        subtype=CliSubtype.ERROR,
+        cost_basis=ProcessCostBasis.USAGE_ESTIMATE,
+        duration_ms=duration_ms,
+        stderr=detail,
+        unregistered_mcp_servers=error.servers,
     )
