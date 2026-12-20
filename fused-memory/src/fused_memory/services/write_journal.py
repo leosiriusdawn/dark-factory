@@ -639,12 +639,14 @@ class WriteJournal:
         *,
         index_clock: related_note_index.IndexClock = related_note_index.index_clock,
     ):
-        """*index_clock* stamps related-note index rows and incidents (``services/related_note_index.py``)."""
+        """*index_clock* stamps the related-note index store's rows and incidents (:meth:`related_note_index_store`)."""
         self.data_dir = Path(data_dir)
-        self._index_clock = index_clock
         self._access: AtomicConnection | None = None
         self._dropped: collections.Counter[str] = collections.Counter()
         self._pruned_below: dict[str, str] = {}
+        self._related_note_index_store = related_note_index.RelatedNoteIndexStore(
+            self._require_access, clock=index_clock,
+        )
 
     @property
     def db_path(self) -> Path:
@@ -722,6 +724,10 @@ class WriteJournal:
         if self._access is None:
             raise RuntimeError('WriteJournal not initialized — call initialize() first')
         return self._access
+
+    def related_note_index_store(self) -> related_note_index.RelatedNoteIndexStore:
+        """The related-note index over this journal's connection (``services/related_note_index.py``)."""
+        return self._related_note_index_store
 
     async def _migrate(self) -> None:
         """Add columns introduced after initial schema (idempotent)."""
@@ -1341,7 +1347,9 @@ class WriteJournal:
         id, in the same transaction, when the reference is scoped to the
         intent's project (``services/related_note_index.py``). Every landing,
         a retried one included, resolves here, so the index is keyed on the
-        actual standalone id.
+        actual standalone id. The index step runs under a savepoint: a fault in
+        it is rolled back to the savepoint, counted in :meth:`journal_drop_stats`
+        as ``related_note_index`` and logged, and never un-stamps the landing.
 
         Fire-and-forget — logs loudly on failure and returns ``False``, never
         raises.
@@ -1380,8 +1388,29 @@ class WriteJournal:
             )
             return False
 
-    async def _index_related_note(self, db: Any, intent_id: str, *, source_id: str) -> None:
-        """Index the reference a just-completed intent carries, inside the resolving transaction."""
+    async def _index_related_note(self, db: aiosqlite.Connection, intent_id: str, *, source_id: str) -> None:
+        """Index the reference a just-completed intent carries, under a savepoint of the resolving transaction.
+
+        A fault in the step is rolled back to the savepoint, counted as a lost
+        ``related_note_index`` row and logged, so the COMPLETED stamp still
+        commits. A failure of the savepoint statements themselves propagates.
+        """
+        await db.execute('SAVEPOINT related_note_index')
+        try:
+            await self._read_and_index_related_note(db, intent_id, source_id=source_id)
+        except Exception as exc:
+            await db.execute('ROLLBACK TO related_note_index')
+            self._dropped['related_note_index'] += 1
+            # Class name only: a message could carry record text.
+            logger.error(
+                'related-note reference not indexed (index fault %s): intent=%s source=%s',
+                type(exc).__name__, intent_id, source_id,
+            )
+        await db.execute('RELEASE related_note_index')
+
+    async def _read_and_index_related_note(
+        self, db: aiosqlite.Connection, intent_id: str, *, source_id: str,
+    ) -> None:
         cursor = await db.execute(
             'SELECT metadata, project_id FROM mem0_intents WHERE id = ?', (intent_id,),
         )
@@ -1396,9 +1425,8 @@ class WriteJournal:
                 'intent=%s source=%s', intent_id, source_id,
             )
             return
-        await related_note_index.index_reference(
-            db, metadata, intent_id=intent_id, source_id=source_id,
-            project_id=row['project_id'], indexed_at=self._index_clock(),
+        await self._related_note_index_store.index_reference(
+            db, metadata, intent_id=intent_id, source_id=source_id, project_id=row['project_id'],
         )
 
     async def schedule_mem0_retry(
@@ -1511,36 +1539,6 @@ class WriteJournal:
         sql, params = count_rejected_writes_by_gate_query(since=since, until=until)
         rows = await self._require_access().read_all(sql, params)
         return {row[0]: row[1] for row in rows}
-
-    # Related-note index (task 14597): delegates to services/related_note_index.py, which documents each.
-
-    async def related_note_sources(
-        self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
-    ) -> Mapping[str, tuple[related_note_index.IndexedRelatedNote, ...]]:
-        return await related_note_index.read_related_note_sources(
-            self._require_access(), project_id, earlier_ids, per_earlier=per_earlier,
-        )
-
-    async def related_note_index_page(
-        self, *, after: int, limit: int,
-    ) -> tuple[related_note_index.IndexedRelatedNote, ...]:
-        return await related_note_index.read_index_page(self._require_access(), after=after, limit=limit)
-
-    async def erase_related_notes(self, source_ids: Sequence[str]) -> int:
-        return await related_note_index.erase_related_notes(self._require_access(), source_ids)
-
-    async def open_related_note_incidents(
-        self, incidents: Sequence[related_note_index.RelatedNoteIncident],
-    ) -> int:
-        # Stamped by this journal's index clock, as index rows are.
-        return await related_note_index.open_incidents(
-            self._require_access(), incidents, opened_at=self._index_clock(),
-        )
-
-    async def related_note_incidents(
-        self, *, limit: int,
-    ) -> tuple[related_note_index.RelatedNoteIncident, ...]:
-        return await related_note_index.read_incidents(self._require_access(), limit=limit)
 
     async def record_terminal_outcome(
         self,
