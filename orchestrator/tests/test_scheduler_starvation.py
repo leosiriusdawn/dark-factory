@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,7 +36,11 @@ from orchestrator.event_store import EventStore
 from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.starvation_state import StarvationStateStore, WatchdogPin, WatchdogState
-from orchestrator.starvation_watchdog import AUTO_PIN_CAP_SENTINEL, STARVATION_WATCHDOG_ROLE
+from orchestrator.starvation_watchdog import (
+    AUTO_PIN_CAP_SENTINEL,
+    STARVATION_WATCHDOG_ROLE,
+    HaltedLaneWaiter,
+)
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
 FLOOR = 259200.0
@@ -167,6 +172,7 @@ def _rig(
     psi: PsiAdmissionConfig | None = None,
     tasks: list[dict] | None = None,
     wall: list[datetime] | None = None,
+    halted_lane_merge_waiter: Callable[[str], HaltedLaneWaiter | None] | None = None,
     **watchdog: Any,
 ) -> _Rig:
     config = OrchestratorConfig(
@@ -188,7 +194,10 @@ def _rig(
     scheduler = schedulers.own(Scheduler(
         config,
         event_store=EventStore(events_db, run_id='run-starvation'),
-        callbacks=SchedulerCallbacks(on_starvation_warn=warn, on_starvation_resolve=resolve),
+        callbacks=SchedulerCallbacks(
+            on_starvation_warn=warn, on_starvation_resolve=resolve,
+            halted_lane_merge_waiter=halted_lane_merge_waiter,
+        ),
         time_source=lambda: mono[0],
         wall_time_source=lambda: wall[0],
         override_store=overrides,
@@ -382,11 +391,11 @@ async def test_leaving_pending_restarts_the_eligibility_age(
 PARK_FLOOR = 14400.0
 
 
-async def _parked_behind_holder(rig: _Rig) -> None:
+async def _parked_behind_holder(rig: _Rig, **p_metadata: Any) -> None:
     """H dispatches holding park/m2.py; P then parks over park/m1.py and park/m2.py."""
     rig.set_tasks([_task('H', 'critical', 'park/m2.py')])
     assert await rig.tick_id() == 'H'
-    rig.tasks.append(_task('P', 'medium', 'park/m1.py', 'park/m2.py'))
+    rig.tasks.append(_task('P', 'medium', 'park/m1.py', 'park/m2.py', **p_metadata))
 
 
 @pytest.mark.asyncio
@@ -410,6 +419,107 @@ async def test_park_blocked_fires_naming_the_live_holder(schedulers: Schedulers,
     rig.warn.assert_called_once()
     assert rig.warn.call_args.args[0] == 'P'
     assert rig.warn.call_args.kwargs['level'] == 1
+
+
+# ---------------------------------------------------------------------------
+# A main-health fix parked behind a halted-lane merge-waiter (task 12013)
+
+
+def _halted_waiter_for(*holders: str) -> Callable[[str], HaltedLaneWaiter | None]:
+    """A merge-lane lookup naming each of *holders* as waiting in the halted normal lane."""
+    def lookup(task_id: str) -> HaltedLaneWaiter | None:
+        if task_id in holders:
+            return HaltedLaneWaiter(task_id, f'mr-{task_id}', 'normal')
+        return None
+    return lookup
+
+
+def _raising_lookup(task_id: str) -> HaltedLaneWaiter | None:
+    raise RuntimeError(f'merge lane unreadable for {task_id}')
+
+
+async def _heal_parked(rig: _Rig, *, heal: bool = True) -> None:
+    """P (a main-health fix when *heal*) parks behind H's held park/m2.py."""
+    if heal:
+        await _parked_behind_holder(rig, main_health_signature='sig')
+    else:
+        await _parked_behind_holder(rig)
+    rig.scheduler.lock_table.install_parks('P', ['park/m1.py', 'park/m2.py'], 'medium')
+
+
+@pytest.mark.asyncio
+async def test_a_heal_parked_behind_a_halted_lane_waiter_files_an_l1_at_once(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    rig = _rig(schedulers, tmp_path, halted_lane_merge_waiter=_halted_waiter_for('H'))
+    await _heal_parked(rig)
+
+    assert await rig.tick() is None
+
+    [event] = rig.detected('P')
+    assert event['gate'] == 'heal_blocked_by_merge_waiter'
+    assert event['disposition'] == 'escalated_l1'
+    assert event['auto_pinned'] is False
+    assert event['heal_blocked_by'] == [
+        {'task_id': 'H', 'request_id': 'mr-H', 'lane': 'normal'},
+    ]
+    assert event['blocking_holder'] == 'H'
+    rig.warn.assert_called_once()
+    assert rig.warn.call_args.args[0] == 'P'
+    assert rig.warn.call_args.kwargs['level'] == 1
+    assert 'H' in rig.warn.call_args.kwargs['detail']
+    assert 'mr-H' in rig.warn.call_args.kwargs['detail']
+    assert 'P' not in rig.override_rows()
+
+    for _ in range(2):
+        assert await rig.tick() is None
+    assert len(rig.detected('P')) == 1
+    rig.warn.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('heal', 'lookup'), [
+    pytest.param(False, _halted_waiter_for('H'), id='not-a-main-health-fix'),
+    pytest.param(True, _halted_waiter_for(), id='holder-not-a-halted-lane-waiter'),
+    pytest.param(True, _raising_lookup, id='lookup-raises'),
+])
+async def test_otherwise_the_park_waits_for_the_park_blocked_floor(
+    schedulers: Schedulers, tmp_path: Path, heal: bool,
+    lookup: Callable[[str], HaltedLaneWaiter | None],
+) -> None:
+    rig = _rig(schedulers, tmp_path, halted_lane_merge_waiter=lookup)
+    await _heal_parked(rig, heal=heal)
+
+    assert await rig.tick() is None
+    assert rig.detected() == []
+    rig.warn.assert_not_called()
+
+    rig.advance(PARK_FLOOR)
+    assert await rig.tick() is None
+
+    [event] = rig.detected('P')
+    assert event['gate'] == 'park_blocked'
+    assert event['heal_blocked_by'] == []
+    assert event['blocking_holder'] == 'H'
+
+
+@pytest.mark.asyncio
+async def test_the_heal_gate_honours_its_age_floor(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(
+        schedulers, tmp_path, halted_lane_merge_waiter=_halted_waiter_for('H'),
+        heal_blocked_by_merge_waiter_age_secs=600.0,
+    )
+    await _heal_parked(rig)
+    rig.advance(599.0)
+
+    assert await rig.tick() is None
+    assert rig.detected() == []
+
+    rig.advance(1.0)
+    assert await rig.tick() is None
+
+    [event] = rig.detected('P')
+    assert event['gate'] == 'heal_blocked_by_merge_waiter'
 
 
 @pytest.mark.asyncio
