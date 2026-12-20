@@ -5584,17 +5584,15 @@ def create_server(
     async def unhalt_merge_queue(reason: str) -> dict[str, Any]:
         """Force-unhalt the orchestrator merge queue when a lane halt was orphaned.
 
-        REFUSES to act if the halt has an active owning escalation — for those,
-        use resolve_issue(escalation_id, resolution).  Use this tool only when
-        get_merge_halt_status reports lane_halted=True with owner_esc_id=None or
-        a stale owner_esc_id whose escalation no longer exists / is already
-        resolved.
+        REFUSES while an active escalation owns the halt (lane_halt_kind
+        escalation) — resolve_issue that one.  It lifts an orphan
+        (lane_halt_kind unowned, or a gone/resolved owner) and the sanctioned
+        operator halt (lane_halt_kind operator).
 
         It lifts the lane halt only.  A non-null admission_halt is the restart
-        drain's admission halt: this tool names it (holder, since_ts, reason)
-        in its answer and never lifts it.  It lifts when its holder withdraws
-        it — for the drain, when the request is removed, its sweep exits, or
-        it ages out (OPERATIONS.md §"Reading a drain").
+        drain's: named in the answer (holder, since_ts, reason), never lifted;
+        it lifts when its holder withdraws it (OPERATIONS.md §"Reading a
+        drain").
         """
         if harness is None:
             return {
@@ -5631,21 +5629,16 @@ def create_server(
     def get_merge_halt_status() -> dict[str, Any]:
         """Report whether this orchestrator's merge queue is halted.
 
-        Wired, the answer is ``{wired: True, halted, lane_halted, owner_esc_id,
-        admission_halt}``: ``halted`` — true while any halt holds new merges,
-        the lane halt or the restart drain's admission halt; ``lane_halted`` —
-        the lane halt alone; ``owner_esc_id`` — the escalation owning the lane
-        halt, or null for an operator halt (``halt_merge_queue``) or an
-        orphaned one; ``admission_halt`` — the restart drain's admission halt
-        as {holder, since_ts, reason} (since_ts in epoch seconds), or null.
-
-        A lane halt owned by an open escalation is lifted by resolving that
-        escalation (``resolve_issue``); one with no owner, or whose owner is
-        resolved, dismissed or gone, is lifted with ``unhalt_merge_queue``.
-        The admission halt lifts only when its holder withdraws it.  Returns
-        ``{wired: False}`` when no merge worker is attached, and
-        ``{wired: False, error: ...}`` when the server runs without an
-        orchestrator.
+        Wired: ``{wired: True, halted, lane_halted, owner_esc_id,
+        admission_halt, lane_halt_kind, operator_halt}``.  ``halted``: any halt
+        holds new merges; ``lane_halted``: the lane halt alone;
+        ``owner_esc_id``: the escalation owning it, or null;
+        ``lane_halt_kind``: ``escalation`` (resolve that owner), ``operator``
+        (a sanctioned halt, not an orphan; lifted by unhalt_merge_queue),
+        ``unowned`` (the orphan) or null; ``operator_halt`` and
+        ``admission_halt`` (the restart drain's): {reason, holder, since_ts}
+        (epoch seconds) or null.  The admission halt lifts only when its holder
+        withdraws it.  ``{wired: False}``: no merge worker or no orchestrator.
         """
         if harness is None:
             return {'wired': False, 'error': 'escalation server running standalone'}
@@ -5700,7 +5693,9 @@ def create_server(
         ``verify_in_progress`` (``{task_id, phase, age_secs, verify_age_secs}``
         for the verify running now, the head's or one the merger runs inline,
         else None), ``is_wip_halted`` and ``halt_owner_esc_id`` (the lane halt
-        and the escalation that owns it), ``occupancy`` and ``hosts``
+        and the escalation that owns it), ``lane_halt_kind`` and
+        ``operator_halt`` (as get_merge_halt_status; ``operator`` is
+        sanctioned, ``unowned`` the orphan), ``occupancy`` and ``hosts``
         (verify-host usage and health) and ``restart_drain``
         (``admission_halted`` is true while a restart drain refuses new work),
         plus further diagnostic sections.
