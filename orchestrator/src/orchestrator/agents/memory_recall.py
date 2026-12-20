@@ -35,6 +35,7 @@ from orchestrator.agents.live_task_status import (
     parse_task_facts,
     render_live_task_status,
 )
+from orchestrator.agents.related_notes import RELATED_NOTES_KEY
 from orchestrator.mcp_lifecycle import (
     mcp_call,
     tool_error_text,
@@ -170,6 +171,29 @@ def _filter_grouped_children(entry: dict, target: str) -> tuple[dict, int]:
     return {**entry, 'grouped': {**grouped, **shortened}}, dropped
 
 
+def _filter_related_notes(entry: dict, target: str) -> tuple[dict, int]:
+    """Drop cross-project previews from a kept result by the grouped-children rule, never editing *entry*.
+
+    A preview carries its source's projected origin tags as ``metadata``, so
+    :func:`_filter_child_list` judges it exactly as a nested child, a
+    relocated ``src_project`` included. Fails open like the grouped descent: a
+    value that is not a list is left as received and logged at WARNING.
+    """
+    previews = entry.get(RELATED_NOTES_KEY)
+    if previews is None:
+        return entry, 0
+    if not isinstance(previews, list):
+        logger.warning(
+            f'filter_foreign_project_results: entry {entry.get("id")!r} has '
+            f'{RELATED_NOTES_KEY!r} of type {type(previews).__name__}, not a list; left unfiltered'
+        )
+        return entry, 0
+    kept = _filter_child_list(previews, entry.get('id'), target)
+    if len(kept) == len(previews):
+        return entry, 0
+    return {**entry, RELATED_NOTES_KEY: kept}, len(previews) - len(kept)
+
+
 @dataclass(frozen=True)
 class FilteredResults:
     """What survived the cross-project filter, and how much did not.
@@ -186,7 +210,7 @@ class FilteredResults:
 
 
 def filter_foreign_project_results(results: Sequence[Any], project_id: str) -> FilteredResults:
-    """Drop results, and children nested in kept results, tagged to another project.
+    """Drop results, and children and related-note previews nested in kept results, tagged to another project.
 
     Untagged results are KEPT: Graphiti-sourced results carry no project tag,
     so dropping untagged ones would empty the block for most queries;
@@ -212,7 +236,8 @@ def filter_foreign_project_results(results: Sequence[Any], project_id: str) -> F
         # Only a KEPT entry is descended into: a dropped parent takes its
         # subtree with it, so counting its children would double-count.
         entry, nested = _filter_grouped_children(entry, target)
-        nested_dropped += nested
+        entry, previews = _filter_related_notes(entry, target)
+        nested_dropped += nested + previews
         kept.append(entry)
     return FilteredResults(tuple(kept), dropped, nested_dropped)
 
