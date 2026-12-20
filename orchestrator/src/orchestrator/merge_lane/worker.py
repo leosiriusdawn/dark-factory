@@ -309,7 +309,6 @@ from orchestrator.merge_lane.types import (
     SpecPermit,
     SpeculativeItem,
     SubmitterLane,
-    TerminalOutcomeRetention,
     TrainCallbackFactory,
     VerifyBaseDivergence,
     VerifyInFlight,
@@ -888,7 +887,6 @@ async def _maybe_auto_chain_generation(
     counts: dict[str, int],
     queue: asyncio.Queue,
     max_auto_generations: int,
-    retention: TerminalOutcomeRetention | None = None,
 ) -> MergeOutcome | None:
     """Check whether a post-merge equivalence failure was caused by a tip advance,
     and if so, enqueue a gen-(n+1) MergeRequest for the delta (γ2).
@@ -911,9 +909,9 @@ async def _maybe_auto_chain_generation(
     is ``True`` (the kill-switch in _finalize_advanced_merge gates the call site).
     The in-flight-registry SLOT HANDOFF for gen-(n+1) (re-acquiring the branch
     slot without tripping the gen-1 done-callback double-release, plus threading
-    InFlightMergeRegistry and TerminalOutcomeRetention from the harness into the
-    workers — harness.py:3238 omits both) belongs to γ3's ATTACH_AND_CHAIN scope
-    and is the second precondition guarded by the kill-switch.
+    InFlightMergeRegistry from the harness into the workers) belongs to γ3's
+    ATTACH_AND_CHAIN scope and is the second precondition guarded by the
+    kill-switch.
 
     KNOWN RACE (accepted until γ3 slot-handoff lands):
     :func:`_inflight_entry_is_stale` has a sub-tick window in this code path.
@@ -988,8 +986,8 @@ async def _maybe_auto_chain_generation(
     # gen-(n+2) successor and incremented counts[branch] for it; popping
     # there would reset the MAX_AUTO_CHAINED_GENERATIONS bound to 0 every
     # generation.  This is a SECOND, independent add_done_callback alongside
-    # the retention _on_finalized registered by enqueue_merge_request — both
-    # coexist on gen_next.result.  The callback fires whichever path
+    # the _on_finalized registered by enqueue_merge_request (which emits
+    # merge_finalized) — both coexist on gen_next.result.  The callback fires whichever path
     # finalizes gen_next.
     _branch = req.branch.bare_id  # close over the bare branch name (dict key)
     def _cleanup_chain_counter(fut: asyncio.Future) -> None:
@@ -1017,7 +1015,7 @@ async def _maybe_auto_chain_generation(
             )
 
     gen_next.result.add_done_callback(_cleanup_chain_counter)
-    await enqueue_merge_request(queue, gen_next, event_store, retention=retention)
+    await enqueue_merge_request(queue, gen_next, event_store)
     return MergeOutcome('superseded', superseded_by=gen_next.request_id, merge_sha=advanced_sha)
 
 

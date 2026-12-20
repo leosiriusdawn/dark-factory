@@ -2088,8 +2088,7 @@ class TestMergeCancel:
             EventStore,
             EventType,
         )
-        from orchestrator.merge_lane.types import TerminalOutcomeRecord
-        from orchestrator.merge_lane.worker import TerminalOutcomeRetention
+        from orchestrator.merge_lane.types import TerminalOutcomeRecord, TerminalOutcomeRetention
 
         event_store = EventStore(db_path=tmp_path / 'events-cancel.db', run_id='cancel')
         event_store.emit(
@@ -2935,9 +2934,9 @@ class TestBoundaryTableMcpSurface:
             EventStore,
             EventType,
         )
+        from orchestrator.merge_lane.types import TerminalOutcomeRetention
         from orchestrator.merge_lane.worker import (
             InFlightMergeRegistry,
-            TerminalOutcomeRetention,
         )
 
         db_path = tmp_path / 'events-sup3.db'
@@ -3010,9 +3009,9 @@ class TestBoundaryTableMcpSurface:
             EventStore,
             EventType,
         )
+        from orchestrator.merge_lane.types import TerminalOutcomeRetention
         from orchestrator.merge_lane.worker import (
             InFlightMergeRegistry,
-            TerminalOutcomeRetention,
         )
 
         db_path = tmp_path / 'events-sup-branch.db'
@@ -3544,9 +3543,9 @@ class TestMergeRequestRetentionParity:
     async def test_dispatched_merge_records_terminal_outcome_in_ring(
         self, tmp_path: Path,
     ) -> None:
+        from orchestrator.merge_lane.types import TerminalOutcomeRetention
         from orchestrator.merge_lane.worker import (
             MergeOutcome,
-            TerminalOutcomeRetention,
         )
 
         ring = TerminalOutcomeRetention()
@@ -3586,9 +3585,7 @@ class TestMergeRequestRetentionParity:
     async def test_coalesced_merge_registers_retention_alias(
         self, tmp_path: Path,
     ) -> None:
-        from orchestrator.merge_lane.worker import (
-            TerminalOutcomeRetention,
-        )
+        from orchestrator.merge_lane.types import TerminalOutcomeRetention
 
         class _RecordingRetention(TerminalOutcomeRetention):
             """Captures record_alias(alias, primary) args for assertion.

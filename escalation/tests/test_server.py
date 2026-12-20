@@ -56,14 +56,13 @@ from escalation.server import (
 try:
     from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
     from orchestrator.event_store import EventStore, EventType  # type: ignore[reportMissingImports]
-    from orchestrator.merge_lane.types import TerminalOutcomeRecord
+    from orchestrator.merge_lane.types import TerminalOutcomeRecord, TerminalOutcomeRetention
     from orchestrator.merge_lane.worker import (
         MergeRequest,
         QueuedBranch,
         RealMergeItem,
         SpeculativeItem,
         SpeculativeMergeWorker,
-        TerminalOutcomeRetention,
     )
     _ORCHESTRATOR_AVAILABLE = True
 except ImportError:

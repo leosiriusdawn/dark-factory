@@ -89,6 +89,7 @@ from orchestrator.merge_lane.types import (
     RemergeBase,
     RemergeReason,
     TerminalOutcomeRecord,
+    TerminalOutcomeRetention,
 )
 from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import (
@@ -112,7 +113,6 @@ from orchestrator.merge_lane.worker import (
     RealMergeItem,
     SpeculativeItem,
     SpeculativeMergeWorker,
-    TerminalOutcomeRetention,
     _check_plan_targets_in_tree,
     _check_post_merge_equivalence,
     _classify_branch_presence,
