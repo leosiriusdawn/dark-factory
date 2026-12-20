@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _agy_signin_fixture import SIGNIN_TOKEN, SIGNIN_TOKEN_RELPATH, provision_agy_signin
+from _agy_signin_fixture import (
+    SIGNIN_MARKER_RELPATH,
+    SIGNIN_TOKEN,
+    SIGNIN_TOKEN_RELPATH,
+    provision_agy_signin,
+)
 from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _plan_tools_mcp_fixture import plan_tools_mcp
 from shared.cli_result import SubprocessResult
@@ -184,6 +189,7 @@ class TestTheRunHome:
         await _invoke(worktree, runner)
         [run] = runner.spawns
         assert run.files[str(SIGNIN_TOKEN_RELPATH)] == SIGNIN_TOKEN
+        assert run.files[str(SIGNIN_MARKER_RELPATH)] == ''
         assert json.loads(run.files['.gemini/config/mcp_config.json']) == {'mcpServers': {
             'plan-tools': {'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'], 'env': {}},
         }}
