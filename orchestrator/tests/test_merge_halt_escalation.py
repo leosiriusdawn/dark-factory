@@ -12,8 +12,8 @@ import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-from orchestrator.agents.roles import MERGE_HALT_ESCALATION_CATEGORIES
 from orchestrator.merge_halt_escalation import (
+    MERGE_HALT_CATEGORIES,
     MERGE_HALT_CATEGORY_BY_STATUS,
     MERGE_HALT_STATUSES,
     build_merge_halt_escalation_text,
@@ -98,9 +98,12 @@ class TestHaltStatusesMapToTheirCategory:
         assert frozenset(_EXPECTED_CATEGORY) == MERGE_HALT_STATUSES
 
     def test_every_category_is_one_a_restart_re_owns(self) -> None:
-        # test_roles_merge_halt_safety.py pins this tuple to the set
-        # orchestrator/src/orchestrator/harness.py::Harness._rehydrate_merge_halt re-owns.
-        assert set(MERGE_HALT_CATEGORY_BY_STATUS.values()) <= set(MERGE_HALT_ESCALATION_CATEGORIES)
+        # One spelling of the halt-category set, derived from the status map
+        # in a deterministic order. Harness._rehydrate_merge_halt imports it,
+        # and test_roles_merge_halt_safety.py drives a restart once per member.
+        assert isinstance(MERGE_HALT_CATEGORIES, tuple)
+        derived = tuple(dict.fromkeys(MERGE_HALT_CATEGORY_BY_STATUS.values()))
+        assert derived == MERGE_HALT_CATEGORIES
 
 
 class TestTextCarriesTheOutcomesFacts:

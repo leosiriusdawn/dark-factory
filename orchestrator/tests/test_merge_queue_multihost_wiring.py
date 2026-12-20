@@ -35,6 +35,7 @@ from _verify_result_doubles import real_verify_result
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventStore
+from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.types import QueuedBranch, RecoveryEvidence
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
@@ -1760,21 +1761,21 @@ class TestAlarmVerifyHostUnreachable:
         assert esc.category == 'verify_host_unreachable'
 
     def test_category_is_not_halting(self):
-        """category is NOT in {wip_conflict, unmerged_state, stash_failed}.
+        """category is NOT one of the merge-halt categories.
 
         The non-halting invariant: an unreachable verify host must not stop the
-        whole merge queue.  The authority for the halting set is the
-        `esc.category in {...}` gate in `Harness._rehydrate_merge_halt` (cited by
-        name, not line number -- harness.py churns and a hand-copied offset goes
-        stale silently).  This assertion previously listed only two of that
-        gate's three members, so it under-specified the invariant it exists to
-        guard.  `test_roles_merge_halt_safety.py` pins the same set from the
-        other direction.
+        whole merge queue.  The authority for the halting set is
+        `orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES`,
+        which `Harness._rehydrate_merge_halt` imports.  This assertion once
+        hand-listed only two of the set's three members, so it under-specified
+        the invariant it exists to guard; it now reads the constant.
+        `test_roles_merge_halt_safety.py` pins the same set from the other
+        direction.
         """
         eq = _FakeEscalationQueue(open_l1=False)
         self._call(eq, 'host1', 'err', streak=3, duration_s=120.0)
         esc = eq.submitted[0]
-        assert esc.category not in {'wip_conflict', 'unmerged_state', 'stash_failed'}
+        assert esc.category not in MERGE_HALT_CATEGORIES
 
     def test_escalation_task_id_is_per_host_sentinel(self):
         """task_id is the per-host sentinel __verify_host_unreachable__<host>."""

@@ -2730,10 +2730,12 @@ def _make_wip_conflict_workflow(*, task_id: str = '2282') -> TaskWorkflow:
 @pytest.mark.asyncio
 class TestWorktreeConflictErrorRouting:
     """run(): a WorktreeConflictError escaping the execute/verify path routes
-    to _mark_blocked(category='wip_conflict', escalate_to_human=True) —
-    not the generic 'Workflow error:' handler (task 2282)."""
+    to _mark_blocked(category='worktree_rebase_conflict',
+    escalate_to_human=True) — not the generic 'Workflow error:' handler
+    (task 2282).  The category is outside MERGE_HALT_CATEGORIES because a
+    task-worktree conflict owns no merge-queue halt (task 4838)."""
 
-    async def test_worktree_conflict_error_routes_to_wip_conflict_block(self):
+    async def test_worktree_conflict_error_routes_to_worktree_rebase_conflict_block(self):
         wf = _make_wip_conflict_workflow()
         worktree = wf.worktree
         assert worktree is not None
@@ -2758,13 +2760,18 @@ class TestWorktreeConflictErrorRouting:
 
         wf._mark_blocked.assert_awaited_once()  # type: ignore[attr-defined]
         call_kwargs = wf._mark_blocked.await_args.kwargs  # type: ignore[attr-defined]
-        assert call_kwargs.get('category') == 'wip_conflict', (
-            f"Expected _mark_blocked(category='wip_conflict') but got "
+        assert call_kwargs.get('category') == 'worktree_rebase_conflict', (
+            f"Expected _mark_blocked(category='worktree_rebase_conflict') but got "
             f"category={call_kwargs.get('category')!r}. A WorktreeConflictError "
             f"must not fall through to the generic 'Workflow error:' handler."
         )
+        # A record that owns no halt must never reach the halt-owner /
+        # never-auto-resolve path (rehydration, the owner check, Rule 6).
+        from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
+        assert call_kwargs.get('category') not in MERGE_HALT_CATEGORIES
         assert call_kwargs.get('escalate_to_human') is True, (
-            'wip_conflict block must set escalate_to_human=True (L1, skips steward)'
+            'worktree_rebase_conflict block must set escalate_to_human=True '
+            '(L1, skips steward)'
         )
 
         # No commit was attempted while handling the conflict — run() must not

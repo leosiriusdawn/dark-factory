@@ -36,6 +36,7 @@ import pytest
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler
 from escalation.queue import EscalationQueue
 
+from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
 from orchestrator.merge_lane.worker import MergeOutcome
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import _ORPHAN_HALT_NO_QUEUE_TOKENS, TaskWorkflow, WorkflowOutcome
@@ -686,10 +687,6 @@ _HALT_HANDLERS = [
 
 _HALT_HANDLER_IDS = [row[0] for row in _HALT_HANDLERS]
 
-#: The categories ``harness._rehydrate_merge_halt`` selects a halt owner from,
-#: and that ``_on_escalation_resolved``'s owner check can therefore unhalt on.
-_HALT_CATEGORIES = {'wip_conflict', 'unmerged_state', 'stash_failed'}
-
 #: A representative ``_build_train_state()`` payload (escalation.models.TrainState).
 _TRAIN_STATE = {
     'id': 'T7',
@@ -871,7 +868,7 @@ async def test_trio_never_refiles_sibling_halt_category(
     )
     record = pending[0]
     assert record.level == 1, f'{handler_id}: the record must be human-facing'
-    assert record.category not in _HALT_CATEGORIES, (
+    assert record.category not in MERGE_HALT_CATEGORIES, (
         f'{handler_id}: a sibling already owns the halt — a second record in '
         f'halt category {record.category!r} would join rehydration\'s '
         f'most-recent-wins candidate set and make a restart re-own the wrong '
