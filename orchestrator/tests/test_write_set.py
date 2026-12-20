@@ -1036,3 +1036,69 @@ class TestCodexHomeGrants:
 
         assert str(outside) in str(refused.value)
         assert str(grants.root) in str(refused.value)
+
+
+class TestEnsureCodexHome:
+    """ensure_sandbox_dirs pre-creates the codex rows outside the sandbox, fail-loud."""
+
+    def test_creates_the_codex_dir_rows_and_an_empty_auth_lock(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        ws = _codex_ws(worktree, tmp_home)
+
+        assert ensure_sandbox_dirs(ws) == []
+
+        for name in ('sessions', 'tmp', 'thread-writer-locks', 'shell_snapshots'):
+            assert (codex_layout / name).is_dir()
+        assert (codex_layout / 'auth.lock').read_bytes() == b''
+
+    def test_is_idempotent(self, worktree: Path, tmp_home: Path, codex_layout: Path):
+        ws = _codex_ws(worktree, tmp_home)
+        ensure_sandbox_dirs(ws)
+
+        assert ensure_sandbox_dirs(ws) == []
+
+    def test_keeps_an_existing_auth_lock(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        (codex_layout / 'auth.lock').write_text('held\n')
+
+        ensure_sandbox_dirs(_codex_ws(worktree, tmp_home))
+
+        assert (codex_layout / 'auth.lock').read_text() == 'held\n'
+
+    def test_never_creates_installation_id(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        (codex_layout / 'installation_id').unlink()
+
+        ensure_sandbox_dirs(_codex_ws(worktree, tmp_home))
+
+        assert not (codex_layout / 'installation_id').exists()
+
+    def test_no_auth_json_creates_no_auth_lock(self, worktree: Path, tmp_home: Path):
+        root = tmp_home / '.codex'
+        root.mkdir()
+
+        ensure_sandbox_dirs(_codex_ws(worktree, tmp_home))
+
+        assert not (root / 'auth.lock').exists()
+        assert (root / 'thread-writer-locks').is_dir()
+
+    def test_a_codex_row_that_cannot_be_created_raises(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        (codex_layout / 'sessions').write_text('i am a regular file, not a directory\n')
+        ws = _codex_ws(worktree, tmp_home)
+
+        with pytest.raises(OSError):
+            ensure_sandbox_dirs(ws)
+
+    def test_a_claude_shaped_write_set_touches_no_codex_path(
+        self, worktree: Path, tmp_home: Path, codex_layout: Path,
+    ):
+        before = _tree(codex_layout)
+
+        assert ensure_sandbox_dirs(compute_write_set(worktree, task_id='2904', home=tmp_home)) == []
+
+        assert _tree(codex_layout) == before
