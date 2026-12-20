@@ -255,7 +255,8 @@ function deepFailPips(container) {
 test('tabs.jsx::MergeTab reads the Deep chains card off the served chains summary', t => {
   const { harness, container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, chains: DF_CHAINS }));
   const {
-    deepFailRateText, itemsPerDeepVerifyText, singleVerifyPassText, chainLengthRows, deepChainsCaption,
+    deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
+    singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
   } = harness.window.DF_MERGE_QUEUE;
   const card = panelTitled(container, 'Deep chains');
 
@@ -270,8 +271,11 @@ test('tabs.jsx::MergeTab reads the Deep chains card off the served chains summar
   DEEP_CHAIN_LABELS.forEach((label, i) => {
     assert.equal(cellReading(card, label).firstChild.textContent, texts[i], `"${label}" reading`);
   });
-  assert.equal(cellHint(card, 'items landed / deep verify'), '153/138');
-  assert.equal(cellHint(card, SINGLE_VERIFY_LABEL), '237/304');
+  // Each hint is merge_queue.js's, the module its cell's reading comes from.
+  assert.equal(itemsPerDeepVerifyHint(DF_CHAINS), '153/138');
+  assert.equal(singleVerifyPassHint(DF_CHAINS), '237/304');
+  assert.equal(cellHint(card, 'items landed / deep verify'), itemsPerDeepVerifyHint(DF_CHAINS));
+  assert.equal(cellHint(card, SINGLE_VERIFY_LABEL), singleVerifyPassHint(DF_CHAINS));
 
   assert.equal(panelMeta(container, 'Deep chains'), deepChainsCaption(DF_CHAINS));
   const rows = histogramRows(card);
@@ -295,13 +299,16 @@ test('tabs.jsx::MergeTab renders an unread chains Datum as unknown in every Deep
     const reading = cellReading(card, label);
     assert.equal(reading.firstChild.textContent, EM_DASH, `"${label}" reading`);
     assert.equal(reading.title, view.title, `"${label}" reading's title`);
+    assert.equal(cellHint(card, label), undefined, `"${label}" has no counts to hint at`);
   }
   assert.deepEqual(histogramRows(card), []);
 });
 
 test('tabs.jsx::MergeTab reads a measured window with no deep chain as one, never as 0%', t => {
   const { harness, container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60 }));
-  const { projectChains, deepFailRateText, itemsPerDeepVerifyText, deepChainsCaption } = harness.window.DF_MERGE_QUEUE;
+  const {
+    projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint, deepChainsCaption,
+  } = harness.window.DF_MERGE_QUEUE;
   const value = projectChains(harness.window.DF_DATA, PROJECT).value;
   assert.equal(value.deep_verifies, 0);
   const card = panelTitled(container, 'Deep chains');
@@ -316,6 +323,7 @@ test('tabs.jsx::MergeTab reads a measured window with no deep chain as one, neve
     assert.equal(text, 'no deep chains');
     assert.notEqual(text, '0%');
   }
+  assert.equal(itemsPerDeepVerifyHint(value), undefined);
   assert.equal(cellHint(card, 'items landed / deep verify'), undefined, 'no ratio, so no hint');
 });
 

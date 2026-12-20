@@ -11,8 +11,9 @@ node runs:
     and the latency panel's caption is ``merge_queue.js::latencyCaption``.
   * The Deep chains card and the per-project "deep-fail" pip read the served
     ``chains`` Datum through ``merge_queue.js`` (``projectChains``,
-    ``deepFailRateText``, ``itemsPerDeepVerifyText``,
-    ``singleVerifyPassText``, ``chainLengthRows``, ``deepChainsCaption``);
+    ``deepFailRateText``, ``itemsPerDeepVerifyText``, ``itemsPerDeepVerifyHint``,
+    ``singleVerifyPassText``, ``singleVerifyPassHint``, ``chainLengthRows``,
+    ``deepChainsCaption``);
     the Recent-merges window total is ``merge_queue.js::recentTotal``; a
     queued row's "When", and its instant in the Overview live feed, is
     ``merge_queue.js::queuedSince``. All of these are covered by

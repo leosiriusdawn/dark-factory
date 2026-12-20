@@ -43,7 +43,9 @@ _DEEP_CHAINS_READERS = (
     'projectChains',
     'deepFailRateText',
     'itemsPerDeepVerifyText',
+    'itemsPerDeepVerifyHint',
     'singleVerifyPassText',
+    'singleVerifyPassHint',
     'chainLengthRows',
     'deepChainsCaption',
 )

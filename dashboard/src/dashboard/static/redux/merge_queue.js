@@ -268,16 +268,33 @@ function itemsPerDeepVerifyText(chains) {
   return perVerify.toFixed(2);
 }
 
+// The counts behind items landed per deep verify ('153/138'), or undefined for
+// a window with no deep verify, whose reading names no ratio.
+function itemsPerDeepVerifyHint(chains) {
+  if (!hasDeepVerifies(chains)) return undefined;
+  return `${chains.items_landed_via_chain}/${chains.deep_verifies}`;
+}
+
 // The single-verify pass rate: the bucket the server labelled chain length 1.
-// It is the reference a deep chain's landings are read against.
+// It is the reference a deep chain's landings are read against. A window that
+// holds no single verify has no such bucket: null, never an empty one.
 function singleVerifyBucket(chains) {
-  return chains.histogram.find(row => row.chain_items === 1) || null;
+  const single = chains.histogram.find(row => row.chain_items === 1);
+  return single && single.total > 0 ? single : null;
 }
 
 function singleVerifyPassText(chains) {
   const single = singleVerifyBucket(chains);
-  if (!single || !(single.total > 0)) return NO_SINGLE_VERIFIES;
+  if (!single) return NO_SINGLE_VERIFIES;
   return (single.passed / single.total).toFixed(2);
+}
+
+// The counts behind the single-verify pass rate ('237/304'), or undefined for
+// a window with no single verify, whose reading names no rate.
+function singleVerifyPassHint(chains) {
+  const single = singleVerifyBucket(chains);
+  if (!single) return undefined;
+  return `${single.passed}/${single.total}`;
 }
 
 // One bar row per served bucket, in the server's ascending order.
@@ -363,7 +380,9 @@ const MERGE_QUEUE_API = {
   projectChains,
   deepFailRateText,
   itemsPerDeepVerifyText,
+  itemsPerDeepVerifyHint,
   singleVerifyPassText,
+  singleVerifyPassHint,
   chainLengthRows,
   deepChainsCaption,
 };

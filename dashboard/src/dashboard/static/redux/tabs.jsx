@@ -34,8 +34,8 @@ const {
   queuedSince, recentTotal,
   attemptCount, attemptsOver, attemptsHistory, worstP95Over, projectAttempts, totalHint,
   projectLandingRate, landingRateCaption, landingRateReading,
-  projectChains, deepFailRateText, itemsPerDeepVerifyText, singleVerifyPassText,
-  chainLengthRows, deepChainsCaption,
+  projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
+  singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
 } = window.DF_MERGE_QUEUE;
 const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
 // The one health -> tone mapping the Overview's rows read too — system_health.js.
@@ -921,7 +921,6 @@ function MergeTab({ projectFilter }) {
       {projects.map(([pid, d]) => {
         const chains = projectChains(DF, pid);
         const chained = chains.value;
-        const singleVerify = chained && chained.histogram.find(row => row.chain_items === 1);
         const windowTotal = recentTotal(DF, pid);
         const attempts = projectAttempts(DF, pid);
         const landingRate = projectLandingRate(DF, pid);
@@ -971,11 +970,11 @@ function MergeTab({ projectFilter }) {
                     { label: 'deep-fail rate', datum: chains, format: deepFailRateText },
                     {
                       label: 'items landed / deep verify', datum: chains, format: itemsPerDeepVerifyText,
-                      hint: chained && chained.deep_verifies > 0 ? `${chained.items_landed_via_chain}/${chained.deep_verifies}` : undefined,
+                      hint: chained ? itemsPerDeepVerifyHint(chained) : undefined,
                     },
                     {
                       label: 'single-verify pass rate (an upper bound on landings per single verify)', datum: chains, format: singleVerifyPassText,
-                      hint: singleVerify ? `${singleVerify.passed}/${singleVerify.total}` : undefined,
+                      hint: chained ? singleVerifyPassHint(chained) : undefined,
                     },
                   ]}>
                     {chained && chained.histogram.length > 0 && (

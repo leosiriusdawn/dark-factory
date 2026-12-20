@@ -39,8 +39,8 @@ const {
   queuedSince, recentTotal,
   projectDepth, projectAttempts, attemptCount, attemptsOver, attemptsHistory, worstP95Over,
   totalHint, projectLandingRate, landingRateCaption, landingRateReading,
-  projectChains, deepFailRateText, itemsPerDeepVerifyText, singleVerifyPassText,
-  chainLengthRows, deepChainsCaption,
+  projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
+  singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
 } = mergeQueue;
 const { isDatum, datumView, EM_DASH, LOWER_BOUND_PREFIX, missingParts } = loadedWindow.DF_DATUM;
 const { recentMergesCaption } = loadedWindow.DF_WINDOW_CHIP;
@@ -199,11 +199,11 @@ test('the module exposes its readers and assigns window.DF_MERGE_QUEUE', () => {
     [
       'attemptCount', 'attemptsHistory', 'attemptsOver',
       'chainLengthRows', 'deepChainsCaption', 'deepFailRateText',
-      'inQueueHistory', 'inQueueOver', 'itemsPerDeepVerifyText',
+      'inQueueHistory', 'inQueueOver', 'itemsPerDeepVerifyHint', 'itemsPerDeepVerifyText',
       'landingRateCaption', 'landingRateReading', 'latencyCaption',
       'projectAttempts', 'projectChains', 'projectDepth',
       'projectInQueue', 'projectLandingRate', 'queuedSince', 'recentTotal',
-      'singleVerifyPassText',
+      'singleVerifyPassHint', 'singleVerifyPassText',
       'totalHint', 'worstP95Over',
     ],
   );
@@ -599,6 +599,30 @@ test('singleVerifyPassText: a window with no single verify has no reference rate
   assert.equal(singleVerifyPassText(chainsValue({})), 'no single verifies');
 });
 
+test('itemsPerDeepVerifyHint: the landed items over the deep verifies behind the ratio', () => {
+  assert.equal(itemsPerDeepVerifyHint(DF_CHAINS), '153/138');
+  assert.equal(itemsPerDeepVerifyHint(chainsValue({ 2: [1, 2] }, { landed: 3 })), '3/2');
+});
+
+test('itemsPerDeepVerifyHint: a window with no deep verify has no ratio to explain', () => {
+  for (const chains of [chainsValue({ 1: [3, 4] }, { landed: 0 }), chainsValue({})]) {
+    assert.equal(itemsPerDeepVerifyText(chains), 'no deep chains');
+    assert.equal(itemsPerDeepVerifyHint(chains), undefined);
+  }
+});
+
+test('singleVerifyPassHint: the chain_items 1 bucket\'s passed over total behind the rate', () => {
+  assert.equal(singleVerifyPassHint(DF_CHAINS), '237/304');
+});
+
+test('singleVerifyPassHint: a window with no single verify has no rate to explain', () => {
+  // An empty chain_items 1 bucket is no single verify, for the hint as for the reading.
+  for (const chains of [chainsValue({ 2: [1, 2] }), chainsValue({}), chainsValue({ 1: [0, 0], 2: [1, 2] })]) {
+    assert.equal(singleVerifyPassText(chains), 'no single verifies');
+    assert.equal(singleVerifyPassHint(chains), undefined);
+  }
+});
+
 test('the chains readers format the served summary, never a threshold of their own', () => {
   // A served summary whose deep figures the histogram would not give: the
   // readers show the server's, so the deep threshold lives in one place.
@@ -633,7 +657,8 @@ test('the chains readers read their input and alter none of it', () => {
   const pristine = structuredClone(chains);
 
   for (const reader of [
-    deepFailRateText, itemsPerDeepVerifyText, singleVerifyPassText, chainLengthRows, deepChainsCaption,
+    deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
+    singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
   ]) {
     reader(chains);
   }
