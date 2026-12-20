@@ -680,6 +680,26 @@ def test_unresolved_full_evidence_stops_only_after_seventy_two_hours() -> None:
     assert {GateReason.EVIDENCE_EXPIRED, GateReason.UNRESOLVED_EVIDENCE} <= old.reasons
 
 
+@pytest.mark.defect('review:14600:eb732ff200ef')
+@pytest.mark.parametrize(('field', 'check'), [
+    ('delivered', GateReason.UNDELIVERED_CHANGE),
+    ('duplicate', GateReason.DUPLICATE_STANDALONE),
+])
+def test_a_missing_full_measurement_fails_closed_once_its_change_is_due(field: str, check: GateReason) -> None:
+    ops = live_ops(FULL_HEALTHY)
+    first = _changed(ops)[0]
+    unmeasured = [dataclasses.replace(op, **{field: None}) if op.changed else op for op in ops]
+    decision = _full(ops=unmeasured)
+    assert decision.outcome is GateOutcome.STOP
+    assert decision.reasons == {GateReason.MISSING_MEASUREMENT}
+    assert {f.check for f in decision.findings} == {check}
+    assert all(first.op_id in f.op_ids for f in decision.findings)
+    # A change younger than the evidence grace is not scored yet.
+    young = [dataclasses.replace(op, **{field: None}) if op is first else op for op in ops]
+    not_due = _full(ops=young, now=first.settled_at + timedelta(hours=71))
+    assert GateReason.MISSING_MEASUREMENT not in not_due.reasons
+
+
 def test_trailing_health_is_enforced_only_on_a_hundred_recent_writes() -> None:
     def recent(writes: int) -> list[CohortOp]:
         spec = CohortSpec(writes=writes, linked=0, matched_wrong=0, matched_useful=0, vetoed_wrong=0,
