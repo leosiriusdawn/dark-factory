@@ -47,6 +47,7 @@ from server.write_triage_harness import configure_triage_config
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server import triage_candidate, write_triage
 from fused_memory.server.triage_candidate import CallerControl, CallFault, CandidateAction
+from fused_memory.server.triage_observer import ParentReader as ParentReaderFn
 from fused_memory.server.triage_observer import TriageCapture, TriageObserver, settings_digest
 from fused_memory.services.triage_evidence import (
     EpochState,
@@ -110,7 +111,7 @@ def reader() -> ParentReader:
 
 
 def _observer(
-    store: TriageStore, journal: WriteJournal, reader: ParentReader, **kwargs,
+    store: TriageStore, journal: WriteJournal, reader: ParentReaderFn, **kwargs,
 ) -> TriageObserver:
     kwargs.setdefault('clock', SettableClock())
     kwargs.setdefault('read_deadline_s', 1.0)
