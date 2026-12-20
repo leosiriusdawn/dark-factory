@@ -300,20 +300,11 @@ def find_paths(text: str, prefixes: tuple[str, ...]) -> list[str]:
 # to a neutral name is a tracked followup.
 _ERROR_TYPE: str = 'DarkFactoryPathScopeViolation'
 
-#: The remedy a rejection carries besides re-routing, so the caller learns the
-#: override where it is bounced. This hint is the rule's one agent-facing home:
-#: submit_task's agent-facing description only points at it; its docstring
-#: keeps the full rationale.
-_REJECTION_HINT = (
-    'If the task does belong to this project, correct metadata.files to the '
-    "files it changes here: declared files that are this project's own pass "
-    'with no bypass and no audit record. Only when the task must cite another '
-    "project's paths and still be filed here (e.g. a task about this path "
-    "guard), resubmit with submit_task's TOP-LEVEL parameter "
-    'routing_override_reason=<why>; as a metadata key it has no effect. It '
-    'skips every path-scope check, and every use files a scope_violation '
-    'audit escalation.'
-)
+#: A rejection's ``remedies`` list (:meth:`PathGuardVerdict._remedies`) is the
+#: rule's one agent-facing home for how to recover: each entry names the
+#: condition it applies under and the exact resubmission.
+#: fused-memory/src/fused_memory/server/agent_tool_descriptions.py::SUBMIT_TASK_DESCRIPTION
+#: only points at it.
 
 
 @dataclass(frozen=True)
@@ -332,6 +323,9 @@ class PathGuardVerdict:
         suggested_project: project_id whose prefix matched first; ``None``
             when the matched prefix has no owner in the registry, or when
             multiple owners were matched and we cannot pick one.
+        suggested_project_root: the registry's configured root for
+            ``suggested_project`` — the ``project_root`` a resubmission
+            passes to submit_task — or ``None`` when there is no single owner.
         error_type: Stable error-type string for callers to branch on.
     """
 
@@ -340,6 +334,7 @@ class PathGuardVerdict:
     matched_paths: tuple[str, ...] = field(default_factory=tuple)
     suggested_project: str | None = None
     error_type: str = _ERROR_TYPE
+    suggested_project_root: str | None = None
 
     @property
     def is_rejection(self) -> bool:
@@ -348,21 +343,26 @@ class PathGuardVerdict:
     def to_error_dict(self) -> dict:
         """Return a structured MCP error dict, or ``{}`` on ok.
 
-        The error message names the matched paths, the wrong project_id,
-        and the suggested target project (when known) so the caller can
-        re-submit without a second round-trip to figure out where the
-        task belongs.
+        The error message names the matched paths, the wrong project_id and
+        the single owning project (when there is one). ``remedies`` gives each
+        recovery with the condition it applies under, so the caller can
+        re-submit without a second round-trip.
         """
         if not self.is_rejection:
             return {}
         paths_str = ', '.join(self.matched_paths)
         if self.suggested_project:
-            tail = f'Resubmit to the {self.suggested_project} project instead.'
+            tail = (
+                f'They belong to the {self.suggested_project} project. '
+                'See remedies for each recovery and the condition it '
+                'applies under.'
+            )
         else:
             tail = (
-                'No single suggested target — the matched prefixes belong to '
-                'multiple projects or none.  Inspect matched_paths and route '
-                'manually.'
+                'No single suggested target — the matched paths belong to '
+                'more than one project.  Inspect matched_paths and route '
+                'manually; see remedies for each recovery and the condition '
+                'it applies under.'
             )
         return {
             'error': (
@@ -374,8 +374,83 @@ class PathGuardVerdict:
             'project_id': self.project_id,
             'matched_paths': list(self.matched_paths),
             'suggested_project': self.suggested_project,
-            'hint': _REJECTION_HINT,
+            'suggested_project_root': self.suggested_project_root,
+            'remedies': self._remedies(),
         }
+
+    def _remedies(self) -> list[dict]:
+        """The condition-keyed recoveries for this rejection, in order.
+
+        Each entry carries ``remedy`` (a stable id), ``when`` (the condition
+        under which it is the right recovery), ``action`` (the exact
+        resubmission) and one structured key specific to that remedy. The
+        audited bypass comes last.
+        """
+        remedies: list[dict] = []
+        if self.suggested_project:
+            remedies.append({
+                'remedy': 'resubmit_to_suggested_project',
+                'when': (
+                    f"The task's work lands in {self.suggested_project}, "
+                    'which owns every matched path.'
+                ),
+                'action': (
+                    f'Call submit_task with '
+                    f'project_root={self.suggested_project_root!r} and '
+                    f"metadata.files listing only {self.suggested_project}'s "
+                    f'files; an entry {self.project_id} owns would be refused '
+                    'there the same way.'
+                ),
+                'project_root': self.suggested_project_root,
+            })
+        remedies.append({
+            'remedy': 'correct_metadata_files',
+            'when': f'The task belongs to {self.project_id}.',
+            'action': (
+                'Resubmit here with the remove_from_metadata_files entries '
+                "removed from metadata.files; files this project owns pass "
+                'with no bypass and no audit record.'
+            ),
+            'remove_from_metadata_files': list(self.matched_paths),
+        })
+        remedies.append({
+            'remedy': 'resubmit_with_routing_override_reason',
+            'when': (
+                "The task must declare another project's files and still be "
+                f'filed in {self.project_id} (e.g. a task about this path '
+                'guard).'
+            ),
+            'action': (
+                "Resubmit with submit_task's TOP-LEVEL parameter "
+                'routing_override_reason=<why>; as a metadata key it has no '
+                'effect. It skips every path-scope check, and every use files '
+                'a scope_violation audit escalation.'
+            ),
+            'parameter': 'routing_override_reason',
+        })
+        return remedies
+
+
+def _rejection(
+    project_id: str,
+    mismatched: list[str],
+    suggested: str | None,
+    registry: ProjectPrefixRegistry,
+) -> PathGuardVerdict:
+    """Build the rejection verdict every check function returns.
+
+    One builder, so no rejection can be built without the owner's
+    ``suggested_project_root``.
+    """
+    return PathGuardVerdict(
+        outcome='rejection',
+        project_id=project_id,
+        matched_paths=tuple(mismatched),
+        suggested_project=suggested,
+        suggested_project_root=(
+            registry.root_for_project(suggested) if suggested else None
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -476,12 +551,7 @@ def check_candidate_for_scope(
     matched = find_paths(combined, registry.all_prefixes())
     mismatched, suggested = _resolve_mismatches(matched, project_id, registry)
     if mismatched:
-        return PathGuardVerdict(
-            outcome='rejection',
-            project_id=project_id,
-            matched_paths=tuple(mismatched),
-            suggested_project=suggested,
-        )
+        return _rejection(project_id, mismatched, suggested, registry)
     return PathGuardVerdict(outcome='ok', project_id=project_id)
 
 
@@ -523,12 +593,7 @@ def check_files_for_scope(
     )
     if not mismatched:
         return PathGuardVerdict(outcome='ok', project_id=project_id)
-    return PathGuardVerdict(
-        outcome='rejection',
-        project_id=project_id,
-        matched_paths=tuple(mismatched),
-        suggested_project=suggested,
-    )
+    return _rejection(project_id, mismatched, suggested, registry)
 
 
 def all_files_foreign_owner(
@@ -723,10 +788,5 @@ def check_text_for_scope(
     matched = find_paths(text or '', registry.all_prefixes())
     mismatched, suggested = _resolve_mismatches(matched, project_id, registry)
     if mismatched:
-        return PathGuardVerdict(
-            outcome='rejection',
-            project_id=project_id,
-            matched_paths=tuple(mismatched),
-            suggested_project=suggested,
-        )
+        return _rejection(project_id, mismatched, suggested, registry)
     return PathGuardVerdict(outcome='ok', project_id=project_id)
