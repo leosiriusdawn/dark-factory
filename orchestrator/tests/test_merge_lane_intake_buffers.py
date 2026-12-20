@@ -18,6 +18,7 @@ import asyncio
 import dataclasses
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,6 +26,7 @@ from _git_fixtures import README_SEED, seed_repo
 from _merge_intake_fixtures import RecordingLifecycle
 from _merge_lane_fakes import (
     FakeVerifier,
+    RecordingEscalations,
     hangs_until,
     lane_scene_config,
     make_lane,
@@ -163,29 +165,6 @@ def deduplicated_sources(scene: Scene) -> list[str]:
         event['data']['source']
         for event in scene.events.fetch_events_by_type(EventType.merge_deduplicated)
     ]
-
-
-class RecordingEscalations:
-    """The escalation queue surface the live-original alarm uses, recording each call.
-
-    ``has_open_l1`` records the task id it was asked about and answers from
-    ``open_sentinels``; ``submit`` records the escalation it was handed.
-    """
-
-    def __init__(self, *, open_sentinels: set[str] | None = None) -> None:
-        self.open_sentinels = open_sentinels or set()
-        self.asked: list[str] = []
-        self.submitted: list[Any] = []
-
-    def has_open_l1(self, task_id: str) -> bool:
-        self.asked.append(task_id)
-        return task_id in self.open_sentinels
-
-    def make_id(self, task_id: str) -> str:
-        return f'esc-{task_id}-{len(self.submitted) + 1}'
-
-    def submit(self, esc: Any) -> None:
-        self.submitted.append(esc)
 
 
 def task_ids(requests: tuple[MergeRequest, ...]) -> list[str]:
@@ -382,16 +361,16 @@ LIVE_ORIGINAL_SENTINEL = '__merge_coalesce_live_original__'
 async def test_a_redrain_of_the_live_original_files_one_escalation_under_its_sentinel(
     tmp_path: Path,
 ) -> None:
-    escalations = RecordingEscalations()
+    escalations = RecordingEscalations(open_once_filed=True)
     scene = build_scene(tmp_path, assert_merger_owns=any_writer, escalation_queue=escalations)
     original = request(scene, '101')
     scene.lifecycle.register(original, State.VERIFYING)
 
     scene.intake.buffer_owned_request(original)
+    scene.intake.buffer_owned_request(original)
 
     sentinel = LIVE_ORIGINAL_SENTINEL + original.request_id
-    assert escalations.asked == [sentinel]
-    assert [(esc.task_id, esc.category) for esc in escalations.submitted] == [
+    assert [(esc.task_id, esc.category) for esc in escalations.filed] == [
         (sentinel, 'merge_coalesce_live_original'),
     ]
 
@@ -399,16 +378,18 @@ async def test_a_redrain_of_the_live_original_files_one_escalation_under_its_sen
 async def test_a_redrain_of_the_live_original_files_nothing_while_its_sentinel_is_open(
     tmp_path: Path,
 ) -> None:
-    escalations = RecordingEscalations()
+    escalations = RecordingEscalations(open_once_filed=True)
     scene = build_scene(tmp_path, assert_merger_owns=any_writer, escalation_queue=escalations)
     original = request(scene, '101')
-    escalations.open_sentinels.add(LIVE_ORIGINAL_SENTINEL + original.request_id)
+    filed_before_the_rename = SimpleNamespace(
+        task_id=LIVE_ORIGINAL_SENTINEL + original.request_id, level=1,
+    )
+    escalations.filed.append(filed_before_the_rename)
     scene.lifecycle.register(original, State.VERIFYING)
 
     scene.intake.buffer_owned_request(original)
 
-    assert escalations.asked == [LIVE_ORIGINAL_SENTINEL + original.request_id]
-    assert escalations.submitted == []
+    assert escalations.filed == [filed_before_the_rename]
 
 
 # ---------------------------------------------------------------------------
