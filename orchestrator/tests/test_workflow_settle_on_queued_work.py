@@ -149,8 +149,9 @@ class TestRows17And39AWaitThenAReplayOntoMain:
 
 
 async def _commit_on_main(scene: BoundaryScene, writes: dict[str, str], message: str) -> str:
-    """Commit *writes* on main from a scratch worktree: the lane's landings leave
-    the main checkout's working tree behind, so a commit there would undo them."""
+    """Commit *writes* on main from a scratch worktree, then carry the main
+    checkout's index and tree from the old main to the new one, as a landing
+    does: the lane's merge guard reads a stale main checkout as WIP."""
     root = scene.git_ops.project_root
     old_main = await scene.main()
     scratch = root.parent / f'main-commit-{old_main[:12]}'
@@ -159,6 +160,7 @@ async def _commit_on_main(scene: BoundaryScene, writes: dict[str, str], message:
     await git(scratch, 'config', 'user.name', 'Test')
     new_main = await commit_files(scratch, writes, message)
     await git(root, 'update-ref', 'refs/heads/main', new_main, old_main)
+    await git(root, 'read-tree', '-m', '-u', old_main, new_main)
     await git(root, 'worktree', 'remove', '--force', str(scratch))
     return new_main
 

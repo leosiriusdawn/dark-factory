@@ -55,10 +55,15 @@ from orchestrator.landed_question import (
 from orchestrator.lock_table import Edge
 from orchestrator.main_health_fix_owner import is_main_health_fix
 from orchestrator.own_work_replay import (
+    CarryEvidence,
+    CarryEvidenceKind,
+    CarryOutcome,
     OwnWorkReplay,
     ReplayOutcome,
     abort_own_work_replay,
+    carry_resolved_tree_onto_main,
     continue_own_work_replay,
+    read_carry_evidence,
     replay_own_work_onto_main,
 )
 from orchestrator.queued_work_launch import first_enqueued_at
@@ -500,13 +505,19 @@ SETTLE_BLOCK_REASON_PREFIX = 'The settle at merge entry stopped'
 
 @dataclass(frozen=True)
 class Settled:
-    """The task's own commits are on main and its record is dropped: the merge phase runs from its top."""
+    """The task's own work is on main and its record is dropped: the merge phase runs from its top.
+
+    *carried_from* is the tip a branch that merged main was carried from as
+    one commit of its resolved tree (task 14699); None when its own commits
+    were replayed.
+    """
 
     edges: tuple[EdgeAnswer, ...]
     restacks: int
     waited_secs: float
     conflict_resolved: bool
     verify_rerun: bool
+    carried_from: str | None = None
 
     def event_data(self) -> dict[str, Any]:
         return {
@@ -518,6 +529,8 @@ class Settled:
             'waited_secs': self.waited_secs,
             'conflict_resolved': self.conflict_resolved,
             'verify_rerun': self.verify_rerun,
+            'own_work': 'carried' if self.carried_from else 'replayed',
+            'carried_from': self.carried_from,
         }
 
 
@@ -1022,9 +1035,30 @@ class QueuedWorkSettle:
             self._waited_secs += waited
 
     async def _onto_main(self, attempt: AttemptId, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
-        """PRD 5.6 steps 3 and 4: commit what is uncommitted, replay the own commits onto main, verify once more unless nothing changed."""
+        """PRD 5.6 steps 3 and 4: commit what is uncommitted, move the own work onto main, verify once more unless nothing changed.
+
+        A branch that merged main above its base is carried onto that main
+        with its resolved tree; any other is replayed (task 14699).
+        """
         self._register.work(attempt)
         await self._git_ops.commit(self._worktree, f'WIP of task {self._task_id} before its settle onto main')
+        evidence = await read_carry_evidence(
+            self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
+            main_ref=self._git_ops.config.main_branch,
+        )
+        match evidence.kind:
+            case CarryEvidenceKind.NO_MAIN_MERGE:
+                return await self._replay_onto_main(answers)
+            case CarryEvidenceKind.REJECTED:
+                return Blocked(
+                    f'{SETTLE_BLOCK_REASON_PREFIX}: {self._full_branch} merged main, and its resolved tree '
+                    f'cannot be carried onto main: {evidence.detail}',
+                )
+            case CarryEvidenceKind.CARRIABLE | CarryEvidenceKind.CARRIED:
+                return await self._carry_onto_main(evidence, answers)
+
+    async def _replay_onto_main(self, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
+        """Replay the own commits onto main, handing each pause to the merger."""
         replay = await replay_own_work_onto_main(
             self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
             main_ref=self._git_ops.config.main_branch,
@@ -1045,12 +1079,43 @@ class QueuedWorkSettle:
                 f'{SETTLE_BLOCK_REASON_PREFIX}: the replay of {self._full_branch} onto main ended '
                 f'{replay.outcome.value}: {replay.detail or ", ".join(replay.conflicted_paths)}',
             )
+        return await self._settled(answers, conflict_resolved=conflict_resolved)
+
+    async def _carry_onto_main(self, evidence: CarryEvidence, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
+        """Carry the resolved tree of a branch that merged main onto that main.
+
+        Every edge of this round must have landed as built on, though the git
+        evidence already holds every edge tip on that main: the landing rows
+        and git are two sources, and either refuses alone (heuristic 10).
+        """
+        unlanded = [answer for answer in answers if answer.state is not EdgeState.LANDED_AS_BUILT_ON]
+        if unlanded:
+            return Blocked(
+                f'{SETTLE_BLOCK_REASON_PREFIX}: {self._full_branch} merged main, and not every edge it is '
+                f'built on landed as built on: '
+                + ', '.join(f'task {answer.edge.task} {answer.state.value}' for answer in unlanded),
+            )
+        carry = await carry_resolved_tree_onto_main(
+            self._run, evidence, ledger=self._ledger, main_ref=self._git_ops.config.main_branch,
+        )
+        if carry.outcome is not CarryOutcome.COMPLETED:
+            return Blocked(
+                f'{SETTLE_BLOCK_REASON_PREFIX}: the carry of {self._full_branch} onto main ended '
+                f'{carry.outcome.value}: {carry.detail}',
+            )
+        carried_from = evidence.old_tip if evidence.kind is CarryEvidenceKind.CARRIABLE else evidence.carried_from
+        return await self._settled(answers, conflict_resolved=False, carried_from=carried_from)
+
+    async def _settled(
+        self, answers: tuple[EdgeAnswer, ...], *, conflict_resolved: bool, carried_from: str | None = None,
+    ) -> SettleVerdict:
+        """The own work is on main: keep no edge, record the settle, and verify unless nothing changed (PRD 5.6 step 4)."""
         self._scheduler.keep_edges(self._task_id, ())
         edges = (*self._left_out_by_restacks, *answers)
         verify_rerun = conflict_resolved or not all(answer.state is EdgeState.LANDED_AS_BUILT_ON for answer in edges)
         settled = Settled(
             edges=edges, restacks=self._restacks, waited_secs=self._waited_secs,
-            conflict_resolved=conflict_resolved, verify_rerun=verify_rerun,
+            conflict_resolved=conflict_resolved, verify_rerun=verify_rerun, carried_from=carried_from,
         )
         self._events.emit(EventType.early_start_settled, task_id=self._task_id, data=settled.event_data())
         if verify_rerun and not await self._verify():
