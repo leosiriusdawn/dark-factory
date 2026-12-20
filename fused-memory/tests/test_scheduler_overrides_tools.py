@@ -293,6 +293,21 @@ async def test_set_task_priority_override_rejects_unknown_boost_tier(
 
 
 @pytest.mark.asyncio
+async def test_set_task_priority_override_refuses_pinned_boost_tier_naming_pinned_true(
+    tmp_path, mcp_server,
+):
+    """boost_tier='pinned' is refused with the text that names pinned=True; no DB is created."""
+    result = await mcp_server._tool_manager.call_tool(
+        'set_task_priority_override',
+        {'project_root': str(tmp_path), 'task_id': '5', 'boost_tier': 'pinned'},
+    )
+
+    assert result.get('error_type') == 'ValidationError'
+    assert 'set_task_priority_override(pinned=True)' in result.get('error', '')
+    assert not _db_path(tmp_path).exists()
+
+
+@pytest.mark.asyncio
 async def test_set_task_priority_override_pin_order_collision_returns_structured_error(
     tmp_path, mcp_server, memory_service,
 ):
