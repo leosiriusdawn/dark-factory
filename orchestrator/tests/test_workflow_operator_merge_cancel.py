@@ -5,6 +5,10 @@ cancelled merge future into BLOCKED through the existing block path, filing an
 L1 that names the operator cancel and the request id. A cancel that does not
 come from an operator keeps propagating as a cancellation.
 
+A declared merge train's tip workflow blocks the same way when an operator
+cancels its train (task 7309). Its peers stay merge-deferred, so a human
+unblocking the tip re-runs it and re-fires the train.
+
 The workflow's request goes onto a real (not running) lane's queue through the
 production enqueue path, and the operator's cancel is the lane's own
 ``cancel_request``. Harness mirrors ``test_workflow_merge_blocked_surfacing.py``.
@@ -41,7 +45,9 @@ def _config(tmp_path: Path) -> OrchestratorConfig:
     )
 
 
-def _workflow(tmp_path: Path, escalations: EscalationQueue) -> TaskWorkflow:
+def _workflow(
+    tmp_path: Path, escalations: EscalationQueue, metadata: dict | None = None,
+) -> TaskWorkflow:
     config = _config(tmp_path)
     worktree = tmp_path / 'task-wt'
     worktree.mkdir()
@@ -56,7 +62,7 @@ def _workflow(tmp_path: Path, escalations: EscalationQueue) -> TaskWorkflow:
             task_id='42',
             task={
                 'id': '42', 'title': 'X', 'description': '', 'status': 'pending',
-                'metadata': {'files': ['lib']}, 'dependencies': [],
+                'metadata': metadata or {'files': ['lib']}, 'dependencies': [],
             },
             modules=['lib'],
         ),
@@ -120,4 +126,68 @@ async def test_a_cancel_without_an_operator_still_propagates(tmp_path: Path) -> 
 
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(submit, 10.0)
+    assert escalations.get_by_task('42') == []
+
+
+def _train_member(task_id: str, order: int) -> dict:
+    return {
+        'id': task_id, 'status': 'merge-deferred',
+        'metadata': {'files': ['lib'], 'train': {'id': 'train-1', 'order': order}},
+    }
+
+
+def _train_tip(tmp_path: Path, escalations: EscalationQueue) -> TaskWorkflow:
+    """Task '42', the tip of declared train 'train-1' over '41' then '42'."""
+    workflow = _workflow(
+        tmp_path, escalations, _train_member('42', 1)['metadata'],
+    )
+    workflow.scheduler.tasks_by_train = AsyncMock(
+        return_value=[_train_member('41', 0), _train_member('42', 1)],
+    )
+    workflow.scheduler.clear_requeue_count = MagicMock()
+    return workflow
+
+
+async def test_an_operator_cancel_of_a_declared_train_blocks_the_tip_and_files_an_l1(
+    tmp_path: Path,
+) -> None:
+    escalations = EscalationQueue(tmp_path / 'esc')
+    workflow = _train_tip(tmp_path, escalations)
+    queue: asyncio.Queue = asyncio.Queue()
+    workflow.merge_queue = queue
+    lane = make_lane(MagicMock(spec=GitOps), queue)
+    enqueue = asyncio.create_task(workflow._maybe_enqueue_group_merge())
+    request_id = await _enqueued_request_id(lane)
+
+    verdict = lane.cancel_request(request_id)
+    outcome = await asyncio.wait_for(enqueue, 10.0)
+
+    assert verdict.cancelled
+    assert verdict.awaited_by_workflow is True, 'the tip workflow awaits its train'
+    assert outcome is WorkflowOutcome.BLOCKED
+    [escalation] = escalations.get_by_task('42')
+    assert escalation.category == 'merge_cancelled_by_operator'
+    assert escalation.level == 1
+    assert request_id in escalation.summary
+    assert 'cancelled by an operator' in escalation.summary
+    assert escalations.get_by_task('41') == []
+    peer_writes = [
+        call for call in workflow.scheduler.set_task_status.await_args_list
+        if call.args and call.args[0] == '41'
+    ]
+    assert peer_writes == [], 'the peer stays merge-deferred for the tip to re-fire'
+
+
+async def test_a_train_cancel_without_an_operator_still_propagates(tmp_path: Path) -> None:
+    escalations = EscalationQueue(tmp_path / 'esc')
+    workflow = _train_tip(tmp_path, escalations)
+    queue: asyncio.Queue = asyncio.Queue()
+    workflow.merge_queue = queue
+    enqueue = asyncio.create_task(workflow._maybe_enqueue_group_merge())
+    request = await asyncio.wait_for(queue.get(), 10.0)
+
+    request.result.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(enqueue, 10.0)
     assert escalations.get_by_task('42') == []
