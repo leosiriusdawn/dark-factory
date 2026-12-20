@@ -15872,7 +15872,10 @@ class TaskWorkflow:
         else:
             self._warn_orphan_halt_no_queue(result.status, train_id=train_id)
 
-        return await self._mark_blocked(reason, detail=detail, skip_escalation=True)
+        return await self._mark_blocked(
+            reason, detail=detail, skip_escalation=True,
+            dry_run_spawn=DryRunSpawn.NEVER,
+        )
 
     def _file_halt_owning_l1(
         self, category: str, summary: str, detail: str,
@@ -15931,6 +15934,11 @@ class TaskWorkflow:
         stray cancellation away from un-halting over a dirty project_root.
         The sole unhalt edge is the record's resolution (harness
         ``_on_escalation_resolved`` → ``is_halt_owner`` → ``unhalt_wip``).
+
+        Every caller then parks its block with
+        ``dry_run_spawn=DryRunSpawn.NEVER``: the block's cause is
+        project_root, outside the task worktree, so a worktree-scoped unblock
+        investigation cannot unblock it and would race the worktree teardown.
         """
         assert self.escalation_queue is not None, (
             '_file_halt_owning_l1 requires escalation_queue; callers must '
@@ -16075,6 +16083,7 @@ class TaskWorkflow:
             f'merge diff for task {self.task_id}',
             detail=detail,
             skip_escalation=True,
+            dry_run_spawn=DryRunSpawn.NEVER,
         )
 
     async def _handle_wip_recovery(self, result) -> WorkflowOutcome:
@@ -16157,6 +16166,7 @@ class TaskWorkflow:
             f'{recovery_branch}',
             detail=detail,
             skip_escalation=True,
+            dry_run_spawn=DryRunSpawn.NEVER,
         )
 
     async def _handle_unmerged_state(
@@ -16197,6 +16207,7 @@ class TaskWorkflow:
             f'merge markers, merge for task {self.task_id} did not land',
             detail=detail,
             skip_escalation=True,
+            dry_run_spawn=DryRunSpawn.NEVER,
         )
 
     async def _handle_stash_failed(
@@ -16253,6 +16264,7 @@ class TaskWorkflow:
             f'for task {self.task_id}',
             detail=detail,
             skip_escalation=True,
+            dry_run_spawn=DryRunSpawn.NEVER,
         )
 
     def _write_merge_failure_review(self, category: str, detail: str) -> None:
