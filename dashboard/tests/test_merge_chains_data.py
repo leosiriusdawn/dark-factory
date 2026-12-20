@@ -18,13 +18,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from _dashboard_helpers import mcp_init_response, mcp_notify_response, mcp_tool_response
 
+from dashboard.data.datum import Datum, DatumState
 from dashboard.data.merge_chains import (
     LinkFlag,
     ReplyUnreadable,
     VerifyingNow,
     project_verifying_now,
+)
+from dashboard.data.merge_queue import (
+    LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
+    fetch_live_merge_queues,
+    resolve_verifying_now,
 )
 
 FIXTURE_PATH = (
@@ -289,3 +297,137 @@ class TestToWire:
 
     def test_an_empty_reading_renders_empty_lists(self):
         assert VerifyingNow((), ()).to_wire() == {'verifies': [], 'held_without_verify': []}
+
+
+# ---------------------------------------------------------------------------
+# The probe: fetch_live_merge_queues stamps the reading as a Datum (D20).
+# ---------------------------------------------------------------------------
+
+NOW = datetime(2026, 12, 20, 7, 47, 30, tzinfo=UTC)
+
+
+class _PerPortHandler:
+    """Mock MCP server per port: *replies* answers get_merge_queue, *fail_ports* refuse."""
+
+    def __init__(self, replies: dict[int, dict], *, fail_ports: frozenset[int] = frozenset()):
+        self.replies = replies
+        self.fail_ports = fail_ports
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        port = request.url.port
+        assert port is not None
+        if port in self.fail_ports:
+            raise httpx.ConnectError('refused')
+        body = json.loads(request.content)
+        method = body.get('method', '')
+        request_id = body.get('id', 1)
+        if method == 'initialize':
+            return mcp_init_response(request_id)
+        if method.startswith('notifications/'):
+            return mcp_notify_response()
+        return mcp_tool_response(self.replies[port], request_id)
+
+
+@pytest.fixture()
+def _clean_sessions():
+    from dashboard.data.memory import reset_sessions
+    reset_sessions()
+    yield
+    reset_sessions()
+
+
+def _urls(*ports: int) -> dict[str, str]:
+    return {f'proj{port}': f'http://127.0.0.1:{port}/mcp' for port in ports}
+
+
+async def _probe(handler: _PerPortHandler, *ports: int) -> dict[str, dict]:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        return await fetch_live_merge_queues(client, _urls(*ports), now=NOW)
+
+
+@pytest.mark.usefixtures('_clean_sessions')
+class TestTheProbeStampsTheReading:
+    async def test_a_reachable_reply_is_fresh_at_the_passed_instant(self):
+        result = await _probe(_PerPortHandler({8611: _reply()}), 8611)
+
+        assert result['proj8611']['verifying_now'] == Datum(
+            project_verifying_now(FIXTURE), NOW, DatumState.FRESH, None,
+            LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
+        )
+
+    async def test_a_refused_probe_is_unknown_with_its_error(self):
+        """L4, probe half: the probe's own error is the reason."""
+        result = await _probe(_PerPortHandler({}, fail_ports=frozenset({8612})), 8612)
+
+        live = result['proj8612']
+        datum = live['verifying_now']
+        assert datum.state is DatumState.UNKNOWN
+        assert datum.value is None
+        assert datum.as_of is None
+        assert live['error'] in (datum.reason or '')
+        assert datum.freshness_bound_seconds == LIVE_QUEUE_FRESHNESS_BOUND_SECONDS
+
+    async def test_a_tool_error_is_unknown_with_that_error(self):
+        result = await _probe(
+            _PerPortHandler({8613: {'error': 'no merge worker attached'}}), 8613,
+        )
+
+        datum = result['proj8613']['verifying_now']
+        assert datum.state is DatumState.UNKNOWN
+        assert 'no merge worker attached' in (datum.reason or '')
+
+    async def test_a_reply_that_predates_task_5371_is_unknown_and_keeps_its_entries(self):
+        """L4: no restart_drain reads unknown, while the queue itself still serves."""
+        reply = _reply()
+        del reply['restart_drain']
+
+        result = await _probe(_PerPortHandler({8614: reply}), 8614)
+
+        live = result['proj8614']
+        assert live['reachable'] is True
+        assert [entry['task_id'] for entry in live['entries']] == ['14669', '10621']
+        assert live['verifying_now'].state is DatumState.UNKNOWN
+        assert 'predates task 5371' in (live['verifying_now'].reason or '')
+
+    async def test_a_malformed_reply_is_unknown_naming_the_key_and_keeps_its_entries(self):
+        reply = _reply()
+        _verify_wire(reply)['started_ts'] = 'x'
+
+        result = await _probe(_PerPortHandler({8615: reply}), 8615)
+
+        live = result['proj8615']
+        assert live['reachable'] is True
+        assert len(live['entries']) == 2
+        assert live['verifying_now'].state is DatumState.UNKNOWN
+        assert 'restart_drain.verifies_in_flight[0].started_ts' in (
+            live['verifying_now'].reason or ''
+        )
+
+    async def test_one_label_refused_and_one_answering(self):
+        """L8, probe half: each label reads its own probe."""
+        result = await _probe(
+            _PerPortHandler({8617: _reply()}, fail_ports=frozenset({8616})), 8616, 8617,
+        )
+
+        refused, answering = result['proj8616'], result['proj8617']
+        assert refused['verifying_now'].state is DatumState.UNKNOWN
+        assert refused['error'] in (refused['verifying_now'].reason or '')
+        assert answering['verifying_now'].state is DatumState.FRESH
+        assert answering['verifying_now'].value == project_verifying_now(FIXTURE)
+
+
+@pytest.mark.usefixtures('_clean_sessions')
+class TestResolveVerifyingNow:
+    async def test_a_label_with_no_probe_is_unknown_naming_it(self):
+        live_map = await _probe(_PerPortHandler({8618: _reply()}), 8618)
+
+        datum = resolve_verifying_now('nolabel', live_map)
+
+        assert datum.state is DatumState.UNKNOWN
+        assert 'nolabel' in (datum.reason or '')
+        assert datum.freshness_bound_seconds == LIVE_QUEUE_FRESHNESS_BOUND_SECONDS
+
+    async def test_a_probed_label_reads_its_probe(self):
+        live_map = await _probe(_PerPortHandler({8619: _reply()}), 8619)
+
+        assert resolve_verifying_now('proj8619', live_map) is live_map['proj8619']['verifying_now']
