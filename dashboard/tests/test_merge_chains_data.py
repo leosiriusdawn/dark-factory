@@ -280,8 +280,8 @@ class TestToWire:
             {'owner_task_id': '888', 'link_task_ids': ['10621'], 'tip': None, 'seconds_left': None},
         )
 
-        wire = project_verifying_now(reply).to_wire()
-        json.dumps(wire)
+        # Round-trip through JSON: the served body is what the client reads.
+        wire = json.loads(json.dumps(project_verifying_now(reply).to_wire()))
 
         assert set(wire) == {'verifies', 'held_without_verify'}
         row = wire['verifies'][0]
