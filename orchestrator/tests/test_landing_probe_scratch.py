@@ -14,7 +14,7 @@ from _orch_helpers import git_env_with_ceiling
 from orchestrator.landing_probe.landing_diff import ModifiedTestFile
 from orchestrator.landing_probe.scratch import ProvisionFailed, scratch_checkout
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
 _TIMEOUT_S = 60.0
 
