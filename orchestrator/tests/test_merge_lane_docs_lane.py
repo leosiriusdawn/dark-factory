@@ -23,7 +23,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import ClockPort, MergeLane, MergeOutcome, intake, types, worker
-from orchestrator.merge_lane.types import MergeRequest, QueuedBranch, TerminalOutcomeRetention
+from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
 pytestmark = pytest.mark.medium
@@ -195,11 +195,9 @@ class TestTheQueueAssignsTheDocsLaneAtIntake:
         assert again.lane == 'normal'
 
 
-async def _finalized(
-    req: MergeRequest, events: _RecordingEventStore, retention: TerminalOutcomeRetention,
-) -> dict:
+async def _finalized(req: MergeRequest, events: _RecordingEventStore) -> dict:
     """*req* enqueued, then resolved done: its merge_finalized row."""
-    await intake.enqueue_merge_request(asyncio.Queue(), req, events, retention=retention)
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events)
     req.result.set_result(MergeOutcome('done', merge_sha='a' * 40))
     await asyncio.sleep(0)
     (row,) = [data for data in _data_of(events, EventType.merge_finalized) if data['request_id'] == req.request_id]
@@ -212,24 +210,18 @@ class TestTheTerminalRecordCarriesTheLane:
     async def test_a_docs_lane_request_finalizes_with_lane_docs(self, repo: LandingRepo) -> None:
         tip = _branch(repo, '1', {'docs/a.md': 'reworded\n'})
         req = _request(_config(repo), '1', tip=tip)
-        retention = TerminalOutcomeRetention()
 
-        row = await _finalized(req, _RecordingEventStore(), retention)
+        row = await _finalized(req, _RecordingEventStore())
 
         assert row['lane'] == 'docs'
-        record = retention.get(req.request_id)
-        assert record is not None and record.lane == 'docs'
 
     async def test_a_normal_request_finalizes_with_lane_normal(self, repo: LandingRepo) -> None:
         tip = _branch(repo, '4', {_PY: '"""Module."""\nx = 2\n'})
         req = _request(_config(repo), '4', tip=tip)
-        retention = TerminalOutcomeRetention()
 
-        row = await _finalized(req, _RecordingEventStore(), retention)
+        row = await _finalized(req, _RecordingEventStore())
 
         assert row['lane'] == 'normal'
-        record = retention.get(req.request_id)
-        assert record is not None and record.lane == 'normal'
 
 
 _SETTLE_SECS = 30.0

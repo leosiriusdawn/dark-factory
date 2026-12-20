@@ -141,7 +141,7 @@ class TestMergeStatusTier1EmitsLiveStates:
         self, tmp_path: Path, raw: str, expected: MergeState
     ) -> None:
         harness = types.SimpleNamespace(
-            _merge_worker=_live_worker(raw), _terminal_retention=None
+            _merge_worker=_live_worker(raw)
         )
         result = await call_merge_status(_server(tmp_path, harness), request_id='mr-live')
 
@@ -159,7 +159,7 @@ class TestMergeStatusTier1EmitsLiveStates:
         branch as deliberate.
         """
         harness = types.SimpleNamespace(
-            _merge_worker=_live_worker('some_future_worker_state'), _terminal_retention=None
+            _merge_worker=_live_worker('some_future_worker_state')
         )
         result = await call_merge_status(_server(tmp_path, harness), request_id='mr-live')
 
@@ -249,7 +249,7 @@ class TestMergeStatusTier35EmitsDone:
             find_merge_marker=AsyncMock(return_value=None),
         )
         harness = types.SimpleNamespace(
-            _merge_worker=None, _terminal_retention=None, git_ops=stub_git
+            _merge_worker=None, git_ops=stub_git
         )
         config = OrchestratorConfig(
             project_root=tmp_path,

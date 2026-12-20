@@ -3,7 +3,7 @@
 ``coalesce_or_enqueue_merge_request`` is the ``merge_request`` MCP tool's
 door: it dispatches a request, coalesces it onto a live merge of the same
 branch, or rejects it. Every case here drives that public function with a
-real ``InFlightMergeRegistry``, a real ``TerminalOutcomeRetention`` and the
+real ``InFlightMergeRegistry`` and the
 function's own injected seams (``git_ops``, ``classifier_git_ops``,
 ``live_snapshot``), and observes only what a caller can see: the returned
 ``MergeDispatchResult``, the queue, the registry, the futures, and the
@@ -52,7 +52,6 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     MergeRoute,
     QueuedBranch,
-    TerminalOutcomeRetention,
 )
 
 pytestmark = pytest.mark.medium
@@ -143,11 +142,6 @@ def registry() -> InFlightMergeRegistry:
     return InFlightMergeRegistry()
 
 
-@pytest.fixture
-def retention() -> TerminalOutcomeRetention:
-    return TerminalOutcomeRetention()
-
-
 def merge_request(
     config: OrchestratorConfig,
     branch: str = '900',
@@ -212,20 +206,19 @@ async def test_a_second_request_for_a_branch_coalesces_onto_the_first(
     config: OrchestratorConfig,
     events: RecordingEvents,
     registry: InFlightMergeRegistry,
-    retention: TerminalOutcomeRetention,
 ) -> None:
     queue: asyncio.Queue = asyncio.Queue()
     first = merge_request(config)
     second = merge_request(config)
 
     dispatched = await facade.coalesce_or_enqueue_merge_request(
-        queue, first, events, registry, retention=retention,
+        queue, first, events, registry,
     )
     assert dispatched == MergeDispatchResult(dispatched=True, in_flight=False, branch='900')
     assert queue.get_nowait() is first
 
     coalesced = await facade.coalesce_or_enqueue_merge_request(
-        queue, second, events, registry, retention=retention,
+        queue, second, events, registry,
     )
     assert coalesced.in_flight is True
     assert coalesced.dispatched is False
@@ -240,10 +233,9 @@ async def test_a_second_request_for_a_branch_coalesces_onto_the_first(
     first.result.set_result(MergeOutcome('done', merge_sha='abc123'))
     await settle()
 
-    for request_id in (first.request_id, second.request_id):
-        record = retention.get(request_id)
-        assert record is not None
-        assert (record.request_id, record.state) == (first.request_id, 'done')
+    [finalized] = events.data_of(EventType.merge_finalized)
+    assert (finalized['request_id'], finalized['state']) == (first.request_id, 'done')
+    assert finalized['absorbed_request_ids'] == [second.request_id]
     assert not registry.is_inflight('900')
 
 
@@ -344,19 +336,18 @@ async def test_a_rival_that_claims_the_slot_during_the_disk_scan_absorbs_the_req
     config: OrchestratorConfig,
     events: RecordingEvents,
     registry: InFlightMergeRegistry,
-    retention: TerminalOutcomeRetention,
 ) -> None:
     rival = merge_request(config, request_id='mr-rival')
     late = merge_request(config, request_id='mr-late')
     queue: asyncio.Queue = asyncio.Queue()
     disk = RivalWinsTheScan(
         lambda: register_and_enqueue_merge_request(
-            queue, rival, events, registry, retention=retention,
+            queue, rival, events, registry,
         ),
     )
 
     result = await coalesce_or_enqueue_merge_request(
-        queue, late, events, registry, disk, retention=retention,
+        queue, late, events, registry, disk,
     )
 
     assert result.in_flight is True
@@ -369,8 +360,9 @@ async def test_a_rival_that_claims_the_slot_during_the_disk_scan_absorbs_the_req
     ]
     rival.result.set_result(MergeOutcome('done'))
     await settle()
-    record = retention.get('mr-late')
-    assert record is not None and record.request_id == 'mr-rival'
+    [finalized] = events.data_of(EventType.merge_finalized)
+    assert finalized['request_id'] == 'mr-rival'
+    assert 'mr-late' in finalized['absorbed_request_ids']
 
 
 @pytest.mark.asyncio
