@@ -63,7 +63,11 @@ from fused_memory.services.triage_evidence import (
     TransitionRequest,
 )
 from fused_memory.services.triage_observation import ObservedAction
-from fused_memory.services.triage_store import TriageStore, TriageStoreUnavailable, UnavailableReason
+from fused_memory.services.triage_store import (
+    TriageStore,
+    TriageStoreUnavailable,
+    UnavailableReason,
+)
 from fused_memory.services.write_journal import WriteJournal
 
 # Medium: real sqlite stores, and the preflight test runs the δ2 renderer subprocess.

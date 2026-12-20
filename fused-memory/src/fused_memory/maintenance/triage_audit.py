@@ -29,15 +29,20 @@ shortfall each keep the membership incomplete, and so the snapshot refused.
 Each member is asked about through opaque per-question item ids
 (:meth:`Membership.items`), so a changed op and a control look alike.
 
-:func:`audit_snapshot` hands ζ the whole picture, text-free: both readers'
-answers separately, the earliest exact sweep examination of every baseline
-link, the repair backlog, the rendering facts of every changed op and the
-reader lineage (Opus shares the sweep's family and brief, so there are never
-three independent raters). Any drift or unreadable store is a typed
+:func:`audit_snapshot` hands ζ the whole picture of a membership, text-free:
+both readers' answers separately, the earliest exact sweep examination of
+every baseline link, the repair backlog, the rendering facts of every changed
+op and the reader lineage (Opus shares the sweep's family and brief, so there
+are never three independent raters). Any drift or unreadable store is a typed
 :class:`AuditRefusal`, and a refused snapshot is never decisive. Each op also
 carries typed :class:`OpFlag` facts ζ blocks on (a CORRECTS sweep match, a
 reader's conflict, a loss span a read hides, a hidden dispute, an unresolved
 or overdue answer).
+
+:func:`survey_epoch` is the one membership read: it reads the epoch's
+membership once, renders its changed ops and takes the snapshot of both. A
+run asks about exactly those members, and its closing snapshot reports them,
+so a trial settled mid-run waits for the next run.
 
 :func:`run_audit` is one bounded run of the queue: it refuses before calling
 on any refusal but an incomplete membership, withdraws the open receipts of
@@ -132,6 +137,7 @@ from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.triage_store import MAX_PAGE, TriageStore, TriageStoreUnavailable
 
 __all__ = [
+    'AUDITED_PHASES',
     'CONTROL_SAMPLER_VERSION',
     'SWEEP_FAMILY',
     'AuditDeps',
@@ -149,11 +155,13 @@ __all__ = [
     'RenderReport',
     'RunReport',
     'SiblingSource',
+    'Survey',
     'audit_snapshot',
     'collect_membership',
     'render_separations',
     'run_audit',
     'select_controls',
+    'survey_epoch',
 ]
 
 logger = logging.getLogger(__name__)
@@ -761,20 +769,23 @@ def _ledger_view(audit_ledger: AuditLedger, epoch_id: str, now: datetime) -> _Le
 
 
 async def audit_snapshot(
-    store: TriageStore,
     ledger_path: Path,
     audit_ledger: AuditLedger,
     *,
     epoch: EpochState,
+    membership: Membership | None,
     expected: AuditExpectations,
     now: datetime,
     renders: RenderReport | None,
     read_timeout: float = READ_TIMEOUT_SECONDS,
 ) -> AuditSnapshot:
-    """*epoch*'s audit as ζ reads it. Never raises for an unreadable store: it refuses instead.
+    """*epoch*'s audit as ζ reads it. Never raises for an unreadable ledger: it refuses instead.
 
-    *renders* is the :func:`render_separations` report of the same epoch;
-    ``None`` refuses a snapshot that has changed ops (RENDERINGS_ABSENT).
+    *membership* is :func:`collect_membership`'s read of the same epoch,
+    ``None`` when the rollout store could not be read (STORE_UNAVAILABLE);
+    this reads no rollout store itself. *renders* is the
+    :func:`render_separations` report of that membership; ``None`` refuses a
+    snapshot that has changed ops (RENDERINGS_ABSENT).
     """
     refusals: set[AuditRefusal] = set()
     if epoch.policy_digest != expected.policy_digest:
@@ -782,13 +793,9 @@ async def audit_snapshot(
     if await asyncio.to_thread(questions_digest) != expected.questions_digest:
         refusals.add(AuditRefusal.DRIFT_QUESTIONS)
 
-    membership: Membership | None = None
-    try:
-        async with asyncio.timeout(read_timeout):
-            membership = await collect_membership(store, epoch, sampler=expected.sampler)
-    except (TriageStoreUnavailable, TimeoutError):
+    if membership is None:
         refusals.add(AuditRefusal.STORE_UNAVAILABLE)
-    if membership is not None and not membership.complete:
+    elif not membership.complete:
         refusals.add(AuditRefusal.MEMBERSHIP_INCOMPLETE)
 
     links = membership.baseline_links if membership is not None else ()
@@ -1000,7 +1007,7 @@ def _rendering_facts(
 # ---------------------------------------------------------------------------
 
 #: The phases whose separations are audited (PRD §4: "in shadow and canary", and on).
-_AUDITED_PHASES: Final = frozenset({Phase.SHADOW, Phase.CANARY, Phase.FULL})
+AUDITED_PHASES: Final = frozenset({Phase.SHADOW, Phase.CANARY, Phase.FULL})
 #: A refusal that makes any reader call pointless or unsafe. An incomplete membership is not one:
 #: in a live epoch some verdict is nearly always pending, and the members already known can be asked.
 _CALL_BLOCKING: Final = frozenset(AuditRefusal) - {AuditRefusal.MEMBERSHIP_INCOMPLETE}
@@ -1097,10 +1104,11 @@ async def _run(
             epoch = await deps.store.current_epoch()
     except (TriageStoreUnavailable, TimeoutError):
         return report(RunOutcome.REFUSED, refusals=frozenset({AuditRefusal.STORE_UNAVAILABLE}))
-    if epoch is None or epoch.phase not in _AUDITED_PHASES:
+    if epoch is None or epoch.phase not in AUDITED_PHASES:
         return report(RunOutcome.IDLE)
 
-    membership, renders, snapshot = await _survey(deps, epoch, now)
+    surveyed = await survey_epoch(deps, epoch, now=now)
+    membership, renders, snapshot = surveyed.membership, surveyed.renders, surveyed.snapshot
     if membership is None or snapshot.refusals & _CALL_BLOCKING:
         return report(RunOutcome.REFUSED, refusals=snapshot.refusals, epoch_id=epoch.epoch_id, snapshot=snapshot)
 
@@ -1118,17 +1126,36 @@ async def _run(
     readings = await asyncio.to_thread(deps.audit_ledger.readings, epoch.epoch_id)
     work = _work(askable, readings, renders, held=enrolled.askable)
     outcome = await _drain(deps, epoch, work, counts, deadline=deadline) if work else RunOutcome.IDLE
+    # The run's own membership and renderings: a trial settled since the survey waits for the next
+    # run. The sweep evidence and the ledger view (which the drain wrote) are read again.
     after = await audit_snapshot(
-        deps.store, deps.link_heal_path, deps.audit_ledger, epoch=epoch, expected=deps.expected,
-        now=deps.clock(), renders=renders, read_timeout=deps.read_timeout,
+        deps.link_heal_path, deps.audit_ledger, epoch=epoch, membership=membership,
+        expected=deps.expected, now=deps.clock(), renders=renders, read_timeout=deps.read_timeout,
     )
     return report(outcome, refusals=after.refusals, epoch_id=epoch.epoch_id, snapshot=after)
 
 
-async def _survey(
-    deps: AuditDeps, epoch: EpochState, now: datetime,
-) -> tuple[Membership | None, RenderReport | None, AuditSnapshot]:
-    """The epoch's membership, its renderings and the snapshot they make, before any call."""
+@dataclass(frozen=True)
+class Survey:
+    """One read of an epoch's audit before any call: its membership, their renderings and the snapshot they make.
+
+    ``membership`` is ``None`` when the rollout store could not be read, and
+    ``renders`` is ``None`` with it.
+    """
+
+    membership: Membership | None
+    renders: RenderReport | None
+    snapshot: AuditSnapshot
+
+
+async def survey_epoch(deps: AuditDeps, epoch: EpochState, *, now: datetime) -> Survey:
+    """*epoch*'s membership, read ONCE, its renderings and the snapshot they make, as of *now*.
+
+    The one place an audit reads membership: a run asks about exactly the
+    members this read, and its closing snapshot reports those. Never raises
+    for an unreadable store: a membership read that fails or outlives
+    ``deps.read_timeout`` gives a snapshot refused STORE_UNAVAILABLE.
+    """
     membership: Membership | None = None
     renders: RenderReport | None = None
     try:
@@ -1141,10 +1168,10 @@ async def _survey(
             membership, siblings=deps.siblings, renderer=deps.renderer, text_cap=deps.text_cap,
         )
     snapshot = await audit_snapshot(
-        deps.store, deps.link_heal_path, deps.audit_ledger, epoch=epoch, expected=deps.expected,
-        now=now, renders=renders, read_timeout=deps.read_timeout,
+        deps.link_heal_path, deps.audit_ledger, epoch=epoch, membership=membership,
+        expected=deps.expected, now=now, renders=renders, read_timeout=deps.read_timeout,
     )
-    return membership, renders, snapshot
+    return Survey(membership=membership, renders=renders, snapshot=snapshot)
 
 
 def _work(

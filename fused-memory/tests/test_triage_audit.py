@@ -56,6 +56,7 @@ from fused_memory.maintenance.triage_audit import (
     collect_membership,
     render_separations,
     run_audit,
+    survey_epoch,
 )
 from fused_memory.maintenance.triage_audit_ledger import (
     AuditKey,
@@ -172,7 +173,7 @@ async def snapshot_of(world, *, expected: AuditExpectations | None = None,
     membership = await collect_membership(store, epoch, sampler=SAMPLER)
     renders = await render_separations(membership, siblings=NoSiblings(), renderer=renderer)
     return await audit_snapshot(
-        store, link_heal_path or ledger.path, audit or own_audit, epoch=epoch,
+        link_heal_path or ledger.path, audit or own_audit, epoch=epoch, membership=membership,
         expected=expected or expectations(), now=NOW, renders=renders,
     )
 
@@ -485,17 +486,19 @@ class TestSnapshot:
         await trials.trial('w-sep', minute=2, action=STANDALONE)
         ledger.run([swept('w-keep'), swept('w-sep')])
 
+        membership = await collect_membership(store, epoch, sampler=SAMPLER)
         snapshot = await audit_snapshot(
-            store, ledger.path, audit, epoch=epoch, expected=expectations(), now=NOW, renders=None,
+            ledger.path, audit, epoch=epoch, membership=membership, expected=expectations(), now=NOW,
+            renders=None,
         )
 
         assert snapshot.refusals == frozenset({AuditRefusal.RENDERINGS_ABSENT})
         assert snapshot.decisive is False
 
     @pytest.mark.asyncio
-    async def test_unreadable_ledgers_and_stores_refuse_with_their_own_reason(self, world, tmp_path: Path):
+    async def test_unreadable_ledgers_and_stores_refuse_with_their_own_reason(self, rig, tmp_path: Path):
+        world = rig_world(rig)
         store, epoch = await _populated(world)
-        _, _, _, ledger, audit = world
 
         missing = await snapshot_of(world, link_heal_path=tmp_path / 'absent' / LEDGER_FILENAME)
         assert AuditRefusal.LEDGER_UNAVAILABLE in missing.refusals
@@ -506,14 +509,11 @@ class TestSnapshot:
         unreadable = await snapshot_of(world, audit=broken)
         assert AuditRefusal.AUDIT_LEDGER_UNAVAILABLE in unreadable.refusals
 
-        membership = await collect_membership(store, epoch, sampler=SAMPLER)
-        renders = await render_separations(membership, siblings=NoSiblings(), renderer=FAKE_RENDERER)
         await store.close()
-        closed = await audit_snapshot(
-            store, ledger.path, audit, epoch=epoch, expected=expectations(), now=NOW, renders=renders,
-        )
-        assert AuditRefusal.STORE_UNAVAILABLE in closed.refusals
-        assert closed.decisive is False
+        closed = await survey_epoch(rig.deps(), epoch, now=NOW)
+        assert AuditRefusal.STORE_UNAVAILABLE in closed.snapshot.refusals
+        assert closed.membership is None
+        assert closed.snapshot.decisive is False
 
     @pytest.mark.asyncio
     async def test_a_renderer_witness_mismatch_refuses(self, world):
@@ -592,7 +592,8 @@ class TestSnapshotJson:
 
         renders = await render_separations(membership, siblings=NoSiblings(), renderer=_renderer())
         snapshot = await audit_snapshot(
-            store, ledger.path, audit, epoch=epoch, expected=expectations(), now=NOW, renders=renders,
+            ledger.path, audit, epoch=epoch, membership=membership, expected=expectations(), now=NOW,
+            renders=renders,
         )
 
         text = snapshot.to_json()
@@ -902,6 +903,7 @@ class TestOneSurveyPerRun:
     async def test_a_run_reads_the_epochs_membership_once(self, rig, tmp_path: Path):
         await two_changed(rig)
         counting = CountingStore.in_data_dir(tmp_path / 'store', replay_window=REPLAY_WINDOW)
+        assert isinstance(counting, CountingStore)
         await counting.open()
         try:
             report = await rig.run(store=counting)
