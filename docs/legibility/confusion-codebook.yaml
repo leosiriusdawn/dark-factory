@@ -25939,6 +25939,13 @@ entries:
     manifested_phase: unknown
     note: Repeated 'no such file or directory' on the same missing /tmp/12594-full.rc path across about ten calls, with no other diagnostic signal. The session never resolved why the rc file was absent before retrying.
     evidence_quote: '(record 534) [no such file or directory] cat: /tmp/12594-full.rc: No such file or directory'
+  - date: '2026-12-18'
+    project: dark_factory
+    session: 5ee106fe-bb71-40fb-9fac-a352e9f8522c
+    origin_phase: implement
+    manifested_phase: implement
+    note: Orchestrated worktree task (cwd .worktrees/8423) shows 'no such file or directory' failures with no accompanying diagnostic. The digest's own text marks the bare message as departing from the designed exit-2 diagnostic. Phase inferred from the task text's new-module and test-seam work. The digest does not state the phase outright.
+    evidence_quote: bare "No such file or directory" instead of the designed exit-2 diagnostic.
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -32175,6 +32182,13 @@ entries:
     manifested_phase: recon
     note: The __fallback__ verify profile runs bare pytest/ruff/pyright with no config discovery, so each command fails as command-not-found. The recon session surfaced this as a not_found signal.
     evidence_quote: '- (record 43) [command not found] ...s''s __fallback__ profile, which runs bare pytest/ruff/pyright — all fail with "command not found". Fix: tests/orchestrator.yaml with test_command/"uv run pytest -q", lint_command/"uv run ruff check", type_check_command/"uv run pyright" makes _discover_module_configs return a non-empty map...'
+  - date: '2026-12-18'
+    project: dark_factory
+    session: 0cdeadb8-25c9-4828-9996-3c58abb295c9
+    origin_phase: verify
+    manifested_phase: recon
+    note: The digest shows the __fallback__ verify profile running bare pytest/ruff/pyright, which fail as command-not-found because no config is discovered. This is the mechanism the entry title names.
+    evidence_quote: __fallback__ profile, which runs bare pytest/ruff/pyright — all fail with "command not found"
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/dark-factory
@@ -32769,6 +32783,13 @@ entries:
     session: 44c78978-f1f5-4480-839c-6373b900f367
     origin_phase: unknown
     manifested_phase: unknown
+    evidence_quote: 'A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply''s suggested_project, or follow the reply''s hint, which says when to correct metadata.files instead and when the audited TOP-LEVEL routing_override_reason applies.'
+  - date: '2026-12-18'
+    project: dark_factory
+    session: 4dc92d12-0b3f-48a0-8a6c-c981f9fb00f5
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The guard reply packs three conditional remedies (resubmit to suggested_project, correct metadata.files, or the audited routing_override_reason) into one prose line, leaving the refused agent to choose its own recovery. The phase cannot be determined from the digest.
     evidence_quote: 'A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply''s suggested_project, or follow the reply''s hint, which says when to correct metadata.files instead and when the audited TOP-LEVEL routing_override_reason applies.'
   filed_tickets:
   - ticket: tkt_0RYBD5H2VGV5J95NDSX2236PQK
@@ -52222,6 +52243,19 @@ candidates:
   finding_tags:
   - h1
   - kind:confusion
+- id: cand-20261218-2
+  title: Antigravity read_file denies skill paths injected via symlink chains that resolve into a protected repo path
+  cause: Skills listed in the Antigravity <skills> prompt point at T3 config-dir paths that are symlinks (config/skills -> ~/.gemini/config/skills -> ~/.claude/skills). The read_file permission check appears to evaluate the resolved target, which falls under the repo's hardcoded system-protection boundary, so the agent can discover a skill but cannot read it. Successful reads of other paths in the same session show the denial is path-specific, not a blanket read failure.
+  area: tooling/host-config
+  first_seen: '2026-12-18'
+  disposition: pending
+  sightings:
+  - date: '2026-12-18'
+    project: dark_factory
+    session: d76c02ce-b825-4b06-942b-d04df8b330b5
+    origin_phase: ops
+    manifested_phase: ops
+    evidence_quote: Permission denied for read_file(/home/leo/src/dark-factory/skills/prd/SKILL.md). Matches hardcoded system protection boundary rule.
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
