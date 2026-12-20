@@ -263,6 +263,7 @@ from orchestrator.mcp.verdict_tools import (
 )
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server, verdict_tools_mcp_server
 from orchestrator.merge_halt_escalation import (
+    MERGE_HALT_CATEGORIES,
     MergeHaltEscalationText,
     build_merge_halt_escalation_text,
     submit_halt_owning_escalation,
@@ -15884,6 +15885,7 @@ class TaskWorkflow:
     def _file_halt_owning_l1(
         self, category: str, summary: str, detail: str,
         *, train_state: object = None,
+        non_owning_category: str = EscalationCategory.TASK_FAILURE.value,
     ) -> None:
         """File the halt-owning L1 for a merge-halt handler.  Non-waiting.
 
@@ -15923,11 +15925,18 @@ class TaskWorkflow:
         queue but has no edge back to this task, which would strand blocked
         indefinitely with no human-visible reason.  So the branch files a
         NON-OWNING record naming the owner instead.  It is deliberately filed
-        under ``'task_failure'``, NOT under *category*: a non-halt category is
-        invisible to ``_rehydrate_merge_halt``'s filter and to
-        ``_on_escalation_resolved``'s owner check, which is exactly what keeps
-        constraint (c) intact — one halt-OWNING record, plus one plain
-        per-task record that resolves this task and nothing else.
+        under *non_owning_category* (``'task_failure'`` by default), NOT under
+        *category*: a non-halt category is invisible to
+        ``_rehydrate_merge_halt``'s filter and to ``_on_escalation_resolved``'s
+        owner check, which is exactly what keeps constraint (c) intact — one
+        halt-OWNING record, plus one plain per-task record that resolves this
+        task and nothing else.  A caller that exits DONE passes a category
+        outside the default ``escalation_revalidation_allowlist``:
+        ``task_failure`` is inside it, so the moot sweep would close the
+        record on its done subject (see :meth:`_handle_wip_recovery`).
+
+        Both branches emit ``EventType.escalation_created`` for the record
+        they filed, from here, so every caller gets the event.
 
         Delegates to :meth:`_submit_halt_owning_escalation` (submit →
         set_halt_owner) and never waits.  §7.9 constraint (a) requires these
@@ -15961,9 +15970,12 @@ class TaskWorkflow:
                 'unhalts the queue',
                 self.task_id, owner, category,
             )
-            self._file_non_owning_halt_blocked_record(
+            filed = self._file_non_owning_halt_blocked_record(
                 category, summary, detail, owner=owner, train_state=train_state,
+                record_category=non_owning_category,
             )
+            if filed is not None:
+                self._emit_halt_escalation_created(filed)
             return
 
         esc = Escalation(
@@ -15982,23 +15994,38 @@ class TaskWorkflow:
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
         self._submit_halt_owning_escalation(esc)
+        self._emit_halt_escalation_created(esc)
         logger.info(
             'Task %s: halt-owning L1 %r submitted (category=%s); the merge '
             'queue stays halted until it is resolved',
             self.task_id, esc.id, category,
         )
 
+    def _emit_halt_escalation_created(self, esc: Escalation) -> None:
+        """Emit ``escalation_created`` for a record :meth:`_file_halt_owning_l1` filed."""
+        if self.event_store:
+            self.event_store.emit(
+                EventType.escalation_created,
+                task_id=self.task_id, phase=self.state.value,
+                data={
+                    'escalation_id': esc.id, 'category': esc.category,
+                    'severity': esc.severity, 'level': esc.level,
+                    'summary': clip_summary(esc.summary),
+                },
+            )
+
     def _file_non_owning_halt_blocked_record(
         self, category: str, summary: str, detail: str,
         *, owner: str, train_state: object = None,
-    ) -> None:
+        record_category: str,
+    ) -> Escalation | None:
         """File this task's human-facing record when a SIBLING owns the halt.
 
         Purely a discoverability/resolvability record — see the "...but that
         branch still owes THIS task a record" paragraph in
         :meth:`_file_halt_owning_l1`.  Two properties are load-bearing:
 
-        * category ``'task_failure'``, never *category*: a halt category here
+        * category *record_category*, never *category*: a halt category here
           would join ``_rehydrate_merge_halt``'s most-recent-wins candidate set
           and make a restart re-own the WRONG escalation (§7.9 constraint (c)).
           The halt category is still named in the text, for the human.
@@ -16008,9 +16035,11 @@ class TaskWorkflow:
         Best-effort: a submit failure is logged loudly and swallowed, because
         the caller's ``_mark_blocked`` row write (INV-6) is the higher-order
         obligation and must not be lost with it.  Unlike the owning path there
-        is nothing to orphan — the halt already has an owner.
+        is nothing to orphan — the halt already has an owner.  Returns the
+        filed record, or ``None`` when the submit failed.
         """
         assert self.escalation_queue is not None
+        assert record_category not in MERGE_HALT_CATEGORIES, record_category
 
         try:
             esc = Escalation(
@@ -16018,7 +16047,7 @@ class TaskWorkflow:
                 task_id=self.task_id,
                 agent_role='orchestrator',
                 severity='blocking',
-                category='task_failure',
+                category=record_category,
                 summary=clip_summary(
                     f'Task {self.task_id} blocked behind an already-owned '
                     f'merge halt ({category})'
@@ -16046,12 +16075,13 @@ class TaskWorkflow:
                 'with no escalation naming it',
                 self.task_id, owner,
             )
-            return
+            return None
         logger.info(
             'Task %s: non-owning L1 %r submitted (halt owned by %r); '
             'resolving it re-pends this task without touching the halt',
             self.task_id, esc.id, owner,
         )
+        return esc
 
     async def _handle_wip_conflict(
         self, result, branch_name: str,
@@ -16119,10 +16149,18 @@ class TaskWorkflow:
           ``skills/escalation-watcher-auto/SKILL.md`` (the merge-halt record
           rule beside the carve-out table) keeps a rotation from closing it on
           ``status=done``.  That is prose, not enforcement; a server-side
-          refusal is owned by ticket tkt_0RYB8YT9J28ZHR0KHNBQN0Z9CB.
+          refusal is owned by task 14655.
 
         Any other closer (a human, the steward, an operator) unhalts the queue
         by resolving the record, which is the intended edge.
+
+        When a sibling already owns the halt, the record filed is a NON-owning
+        one (:meth:`_file_halt_owning_l1`), and it is the only notice naming
+        the recovery branch.  It is filed as ``cleanup_needed``, not the
+        default ``task_failure``: ``task_failure`` is in the default
+        ``escalation_revalidation_allowlist``, so the moot sweep would close it
+        on this DONE subject (pinned by the ``foreign_owner`` rows of the
+        moot-sweep test cited above).
         """
         # Capture the on-main SHA so the success-path set_task_status('done', ...)
         # in run() can build a valid done_provenance. Without this, _merge_sha
@@ -16139,7 +16177,10 @@ class TaskWorkflow:
         )
 
         if self.escalation_queue:
-            self._file_halt_owning_l1(category, summary, detail)
+            self._file_halt_owning_l1(
+                category, summary, detail,
+                non_owning_category=EscalationCategory.CLEANUP_NEEDED.value,
+            )
         else:
             self._warn_orphan_halt_no_queue(result.status, recovery_branch=recovery_branch)
 

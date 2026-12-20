@@ -47,9 +47,11 @@ from orchestrator.escalation_moot import (
     judge,
     moot_class,
 )
+from orchestrator.event_store import EventType
 from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
 from orchestrator.merge_lane.worker import MergeOutcome
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.triage_text import clip_summary
 from orchestrator.workflow import _ORPHAN_HALT_NO_QUEUE_TOKENS, TaskWorkflow, WorkflowOutcome
 
 # medium: ``_handle_wip_conflict`` stamps ``merge_retry_pending``, which reads
@@ -825,9 +827,11 @@ async def test_trio_never_refiles_sibling_halt_category(
     would be parked ``blocked`` with ZERO escalations referencing it — a
     LEAVE-shaped row for the ground-truth sweep, while resolving the SIBLING's
     L1 unhalts the queue with no edge back to this task.  That is a silent
-    permanent strand.  So the branch files a NON-OWNING ``task_failure`` record
-    naming the owner: invisible to rehydration's filter and to the owner
-    check, but discoverable and resolvable for this task.
+    permanent strand.  So the branch files a NON-OWNING record naming the
+    owner (``task_failure``; ``cleanup_needed`` for the DONE exit, see
+    ``test_done_recovery_record_is_flagged_not_mooted_on_its_done_subject``):
+    invisible to rehydration's filter and to the owner check, but
+    discoverable and resolvable for this task.
     """
     fake_worker.halt_for_wip(handler_id)
     fake_worker.force_owner('esc-foreign-1')
@@ -1000,21 +1004,34 @@ async def test_wip_conflict_stamps_merge_retry_pending(
 @pytest.mark.parametrize(
     'state', [SubjectState.DONE, SubjectState.DONE_MERGED], ids=['done', 'done_merged'],
 )
+@pytest.mark.parametrize('foreign_owner', [False, True], ids=['owning', 'foreign_owner'])
 async def test_done_recovery_record_is_flagged_not_mooted_on_its_done_subject(
     workflow: TaskWorkflow, fake_worker: _FakeMergeWorker,
-    state: SubjectState, level: int,
+    state: SubjectState, level: int, foreign_owner: bool,
 ) -> None:
-    """``_handle_wip_recovery``'s halt-owning record outlives its DONE task.
+    """``_handle_wip_recovery``'s record outlives its DONE task.
 
-    The handler returns DONE (the merge landed) while the L1 it filed still
-    owns the merge-queue halt.  The open-record moot sweep
+    The handler returns DONE (the merge landed) while the L1 it filed is the
+    only notice that names the ``wip/recovery-*`` branch holding the user's
+    WIP.  The open-record moot sweep
     (``orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep``)
     judges that record against a done subject; it must FLAG it for a human,
-    never CLOSE it, because ``wip_conflict`` is outside the CODE default
-    ``escalation_revalidation_allowlist``.  Read from the field default, so a
-    widening of that default trips this pin.
+    never CLOSE it.  Read from the CODE default
+    ``escalation_revalidation_allowlist``, so a widening of that default
+    trips this pin.
+
+    Two rows, because the record differs by who owns the halt:
+
+    * ``owning`` — the record is the halt-owning ``wip_conflict`` L1; a CLOSE
+      would unhalt the merge queue with no human ruling.
+    * ``foreign_owner`` — a sibling already owns the halt, so
+      ``_file_halt_owning_l1`` files a NON-owning record.  Its category must
+      still be outside the allowlist (``task_failure`` is inside it): a CLOSE
+      would archive the only notice that the WIP needs reapplying.
     """
     fake_worker.halt_for_wip('done_wip_recovery')
+    if foreign_owner:
+        fake_worker.force_owner('esc-foreign-1')
     outcome = await _invoke_halt_handler(workflow, 'done_wip_recovery')
     assert outcome == WorkflowOutcome.DONE
 
@@ -1032,13 +1049,50 @@ async def test_done_recovery_record_is_flagged_not_mooted_on_its_done_subject(
     assert (verdict.verdict, verdict.reason) == (
         Verdict.FLAG, MootReason.CLASS_NOT_COVERED,
     ), (
-        f'the moot judge returned {verdict!r} for the halt-owning '
-        f'{record.category} record on a {state} subject. A CLOSE means MootSweep '
-        'would resolve the record that owns the merge-queue halt, and '
+        f'the moot judge returned {verdict!r} for the {record.category} record '
+        f'on a {state} subject (foreign_owner={foreign_owner}). A CLOSE means '
+        'MootSweep would resolve it: for the halt-owning record '
         'Harness._on_escalation_resolved would then unhalt the queue over '
-        'project_root with no human ruling'
+        'project_root with no human ruling; for the non-owning record the only '
+        'notice naming the WIP recovery branch would be archived'
     )
     assert moot_class(record, allowlist) is MootClass.UNCOVERED
+    assert 'wip/r1' in record.summary + record.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('foreign_owner', [False, True], ids=['owning', 'foreign_owner'])
+async def test_merge_halt_record_emits_escalation_created(
+    workflow: TaskWorkflow, fake_worker: _FakeMergeWorker, foreign_owner: bool,
+) -> None:
+    """Every record ``_file_halt_owning_l1`` files emits ``escalation_created``.
+
+    The event's readers (``orchestrator/src/orchestrator/evals/reviewer_trial/mining.py``
+    and ``shared/src/shared/run_events.py``) see a merge-halt L1 only through
+    it.  Emitted from the one shared filing helper, so all six callers (five
+    handlers plus ``_escalate_train_halt``) and both branches get it.
+    """
+    workflow.event_store = MagicMock()
+    fake_worker.halt_for_wip('wip_halted')
+    if foreign_owner:
+        fake_worker.force_owner('esc-foreign-1')
+
+    await _invoke_halt_handler(workflow, 'wip_halted')
+
+    assert workflow.escalation_queue is not None
+    pending = workflow.escalation_queue.get_pending()
+    assert len(pending) == 1, pending
+    created = [
+        c.kwargs['data'] for c in workflow.event_store.emit.call_args_list
+        if c.args and c.args[0] == EventType.escalation_created
+    ]
+    assert created == [{
+        'escalation_id': pending[0].id,
+        'category': pending[0].category,
+        'severity': pending[0].severity,
+        'level': 1,
+        'summary': clip_summary(pending[0].summary),
+    }], workflow.event_store.emit.call_args_list
 
 
 # ---------------------------------------------------------------------------
