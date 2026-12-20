@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import asyncio
 import shlex
-import socket
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -51,7 +50,7 @@ from _xdist_crash_fixtures import (
 )
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.verify import VerifyResult
+from orchestrator.verify import VerifyResult, this_verify_host
 from orchestrator.verify_categories import FailureCategory
 
 
@@ -165,7 +164,7 @@ NO_NODEID_TEST_OUTPUT = 'ruff: 3 errors found in src/\n'
 
 
 #: This machine, as ``verify.this_verify_host`` names it (task 10240).
-_THIS_HOST = socket.gethostname()
+_THIS_HOST = this_verify_host()
 
 
 def _failing_result(

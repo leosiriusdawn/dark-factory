@@ -31,7 +31,6 @@ import json
 import logging
 import os
 import shlex
-import socket
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -148,7 +147,7 @@ def _failing_result(*, node_id: str = PROBE_NODE_ID, kind: str = 'FAILED') -> Ve
         failing_leg_categories=['test_failure'],
         # Stamped with this machine, as LocalRunner.run_merge_verify stamps a real
         # merge-gate red: the gate re-runs only on the red's own host (task 10240).
-        ran_on_host=socket.gethostname(),
+        ran_on_host=verify_module.this_verify_host(),
     )
 
 
@@ -514,7 +513,7 @@ def test_an_unmarked_red_beside_it_is_still_suppressed_and_records_both_hosts(tm
         if r.call_site == 'merge_gate'
     ]
     assert row.test_id == SECURITY_UNMARKED_NODE_ID
-    assert (row.failing_host, row.rerun_host) == (socket.gethostname(), socket.gethostname())
+    assert (row.failing_host, row.rerun_host) == (verify_module.this_verify_host(), verify_module.this_verify_host())
 
 ROOT_PROBE_REL = 'tests/test_root_probe.py'
 ROOT_PROBE_NODE_ID = f'{ROOT_PROBE_REL}::test_ok'

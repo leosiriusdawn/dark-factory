@@ -1170,6 +1170,7 @@ class LocalRunner:
                 build_cache=scoped.build_cache,
                 # The scoped commands did run, so their C4 records stand (task 10459).
                 command_resources=scoped.command_resources,
+                ran_on_host=scoped.ran_on_host,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):

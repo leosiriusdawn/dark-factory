@@ -15119,8 +15119,18 @@ class _ObservationStamp:
     rerun_host: str | None
 
 
+def _same_host_refusal(stamp: _ObservationStamp) -> str | None:
+    """Why a re-run on this machine is no evidence about the red *stamp* describes,
+    or None when the red ran here."""
+    if stamp.failing_host is None:
+        return 'failing_host_unknown'
+    if stamp.failing_host != stamp.rerun_host:
+        return 'rerun_host_differs_from_failing_host'
+    return None
+
+
 def _observation_stamp(
-    failing_result: object,
+    failing_result: VerifyResult,
     *,
     call_site: FlakeCallSite | str,
     runner: str,
@@ -15128,10 +15138,7 @@ def _observation_stamp(
 ) -> _ObservationStamp:
     """Bind one call's :class:`_ObservationStamp`.  Never raises: an unreadable host
     is recorded as None, which the merge gate's same-host rule refuses."""
-    try:
-        failing_host = getattr(failing_result, 'ran_on_host', None)
-    except Exception:
-        failing_host = None
+    failing_host = failing_result.ran_on_host
     try:
         rerun_host: str | None = this_verify_host()
     except Exception:
@@ -15417,12 +15424,7 @@ async def confirm_isolated_rerun_verdict(
         # A failing result that names no host, or another one, is refused before
         # any re-run, naming the ids so the ledger counts them.
         if policy.requires_same_host_rerun:
-            host_reason = (
-                'failing_host_unknown' if stamp.failing_host is None
-                else 'rerun_host_differs_from_failing_host'
-                if stamp.failing_host != stamp.rerun_host
-                else None
-            )
+            host_reason = _same_host_refusal(stamp)
             if host_reason is not None:
                 logger.info(
                     '%s: failing result ran on %r, this host is %r (%s) — '
@@ -15934,28 +15936,12 @@ def this_verify_host() -> str:
     return socket.gethostname()
 
 
-_Stamped = TypeVar('_Stamped')
-
-#: The attribute :func:`on_this_host` stamps; ``_Stamped`` names no attribute, so it is set by name.
-_RAN_ON_HOST = 'ran_on_host'
-
-
-def on_this_host(result: _Stamped) -> _Stamped:
+def on_this_host(result: VerifyResult) -> VerifyResult:
     """*result*, with ``ran_on_host`` set to :func:`this_verify_host`.
 
-    For a runner that ran *result*'s commands in this process.  The stamp is set IN
-    PLACE on the result the runner just received, not through ``dataclasses.replace``:
-    ``replace`` re-runs ``VerifyResult.__post_init__``, which re-validates and can
-    raise (a FULL ``narrow_gate``) or re-log its attribution warning, and it would
-    cost every caller that holds the object its identity.  Anything that is not a
-    dataclass instance (a test fake), or refuses the attribute, passes through
-    unchanged, per :func:`_is_attachable`: the stamp is evidence about a verdict and
-    must never cost the verdict.
+    For a runner that ran *result*'s commands in this process.  A test fake that is
+    not a dataclass instance passes through unchanged, per :func:`_is_attachable`.
     """
     if not _is_attachable(result):
         return result
-    try:
-        setattr(result, _RAN_ON_HOST, this_verify_host())
-    except Exception:
-        logger.warning('on_this_host: could not stamp %s', type(result).__name__, exc_info=True)
-    return result
+    return replace(result, ran_on_host=this_verify_host())

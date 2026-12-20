@@ -97,7 +97,7 @@ CREATE TABLE IF NOT EXISTS flake_occurrence (   -- append-only; many rows per te
     project_id      TEXT    NOT NULL,   -- denormalised: the dashboard aggregates across runs.db files
     verdict         TEXT    NOT NULL,   -- passes_in_isolation | fails_in_isolation | unconfirmable
     call_site       TEXT    NOT NULL,   -- merge_gate | main_probe | chronic_marker | offline_lane
-    runner          TEXT,               -- 'local' | remote host name — WHERE the discriminator ran
+    runner          TEXT,               -- the dispatcher's runner name ('local' | remote runner name); the machine is rerun_host
     merge_sha       TEXT,
     task_id         TEXT,
     psi_cpu_some10  REAL,               -- host pressure AT observation (shared.psi), NULL if read_ok=False
@@ -715,9 +715,8 @@ def _occurrence_rows(
             task_id,
             s.psi_cpu_some10,  # bound directly, so None becomes SQL NULL, never 0.0
             _row_detail(s.unconfirmable_reason, evidence.get(test_id)),
-            # getattr: a hand-built or wire-rebuilt observation may predate the fields.
-            getattr(s, 'failing_host', None),
-            getattr(s, 'rerun_host', None),
+            s.failing_host,
+            s.rerun_host,
         )
         for test_id in test_ids
     ]

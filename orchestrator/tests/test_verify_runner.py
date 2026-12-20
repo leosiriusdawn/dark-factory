@@ -1456,7 +1456,8 @@ class TestLocalRunnerHandsTheUnscopedGateWhatRan:
         await runner.run_merge_verify('abc123', _make_spec())
 
         (options,) = calls
-        assert options['executed'] is scoped
+        # The runner hands on its own stamped copy (task 10240); ran_on_host is compare=False.
+        assert options['executed'] == scoped
         assert options['block_on_timeout'] is True
 
     async def test_the_gate_sees_the_flake_suppressed_result_not_the_raw_red(self):
@@ -1466,7 +1467,7 @@ class TestLocalRunnerHandsTheUnscopedGateWhatRan:
         suppressed = _make_pass_result(summary='suppressed')
 
         async def suppress(result: VerifyResult, **_kwargs: Any) -> VerifyResult:
-            assert result is red
+            assert result == red
             return suppressed
 
         calls, gate = self._recording_gate()
@@ -1559,7 +1560,7 @@ class TestLocalRunnerNarrowGate:
 
         assert run_scoped.await_args is not None
         assert run_scoped.await_args.kwargs['narrow_gate'] is _DOCS_DECISION
-        assert result is narrow
+        assert result == narrow
         run_unscoped.assert_not_awaited()
 
     async def test_without_a_decision_run_scoped_gets_no_narrow_keyword(self):
@@ -1595,13 +1596,18 @@ class TestLocalRunnerNarrowGate:
         run_unscoped.assert_not_awaited()
 
     async def test_a_full_stamped_verdict_still_meets_the_unscoped_gate(self):
+        from orchestrator import verify as verify_module
+
         full_stamped = _make_pass_result()
+        # A state VerifyResult's constructor refuses, set past it; the host stamp
+        # re-validates through dataclasses.replace, so it is passed through here.
         full_stamped.narrow_gate = MergeGateResolution.FULL
         run_scoped = AsyncMock(return_value=full_stamped)
         run_unscoped = AsyncMock(return_value=MagicMock(broken=False, timed_out=False))
         runner = _narrow_local_runner(run_scoped, run_unscoped, narrow_gate=_DOCS_DECISION)
 
-        await runner.run_merge_verify('abc123', _make_spec())
+        with patch.object(verify_module, 'on_this_host', lambda result: result):
+            await runner.run_merge_verify('abc123', _make_spec())
 
         run_unscoped.assert_awaited_once()
 
@@ -1662,7 +1668,7 @@ class TestLocalRunnerReportsTheTypeGateTree:
 
         result = await runner.run_merge_verify('c0ffee', _make_spec())
 
-        assert result is scoped
+        assert result == scoped
         assert result.typecheck_gate_passed_tree is None
 
     async def test_a_red_scoped_verify_reports_no_tree(self):
