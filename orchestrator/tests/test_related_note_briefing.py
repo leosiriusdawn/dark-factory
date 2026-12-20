@@ -4,84 +4,63 @@ fused-memory shows a separate warning beside the earlier record it qualifies,
 in a labelled ``related_notes`` field. Every test here answers the memory
 service at its one transport seam with replies recorded from the real producer
 (``fixtures/related_notes/PROVENANCE.md``), or a mutation of one, and reads the
-final text a dispatched agent receives.
+final text a dispatched agent receives. The recorded-recall command has its own
+file, ``test_recorded_recall.py``.
 """
 
 from __future__ import annotations
 
 import copy
 import importlib.util
-import io
-import json
-import re
-import subprocess
+import logging
 import sys
-from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
 from _briefing_helpers import (
+    RELATED_NOTE_HINTS,
+    RELATED_NOTE_LABEL,
+    RELATED_NOTE_PROJECT,
+    RELATED_NOTE_QUERIES,
+    RELATED_NOTE_SCOPE,
+    RELATED_NOTE_SECTIONS,
+    RELATED_WARNING_ID,
+    WORST_CASE_RELATED_NOTE_CHARS,
+    _search_arguments,
     answering_by_query,
     answering_by_tool,
     memory_transport,
     recorded_related_reply,
+    related_note_chars,
+    related_note_context,
+    related_note_lines,
+    related_warning,
+    warning_spans,
 )
-from shared.briefing_queries import TASK_HINT, BriefingScope, queries_for
+from shared.briefing_queries import TASK_HINT, BriefingScope
+from shared.memory_hints import HINT_QUERIES_EXECUTED
 
-from orchestrator.agents import recorded_recall, related_notes
+from orchestrator.agents import memory_recall, related_notes
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.memory_recall import (
     MEMORY_HINT_RELATED_NOTES_UNAVAILABLE_NOTICE,
+    MEMORY_OUTAGE_NOTICE,
     MEMORY_RELATED_NOTES_UNAVAILABLE_NOTICE,
     MemoryRecall,
 )
 
-# Medium: one test runs the command as a module, in a subprocess (docs/test-cost-classes.md).
-pytestmark = pytest.mark.medium
-
-PROJECT = 'dark_factory'
-LABEL = 'Related note (separate record)'
+PROJECT = RELATED_NOTE_PROJECT
+LABEL = RELATED_NOTE_LABEL
+WARNING_ID = RELATED_WARNING_ID
+SCOPE = RELATED_NOTE_SCOPE
+SECTIONS = RELATED_NOTE_SECTIONS
+QUERIES = RELATED_NOTE_QUERIES
+HINTS = RELATED_NOTE_HINTS
 EARLIER_ID = '11111111-1111-4111-8111-111111111111'
 CONTESTING_ID = '22222222-2222-4222-8222-222222222222'
-WARNING_ID = '33333333-3333-4333-8333-333333333331'
 LONG_WARNING_ID = '33333333-3333-4333-8333-333333333332'
 FOREIGN_WARNING_ID = '33333333-3333-4333-8333-333333333333'
-
-HINTS = ('related note hint one', 'related note hint two')
-SCOPE = BriefingScope(
-    task_id='14598',
-    title='Render related notes in dispatched context',
-    files=('orchestrator/src/orchestrator/agents/memory_recall.py',),
-    hint_queries=HINTS,
-)
-SECTIONS = queries_for(SCOPE)
-QUERIES = tuple(query for _spec, query in SECTIONS)
 ALL_QUERIES = (*QUERIES, *HINTS)
-
-_SPAN = re.compile(r'"warning \d: [^"]*"')
-
-
-def _warning(name: str = 'earlier-with-warning') -> dict:
-    """The one preview the recorded reply *name* carries."""
-    [entry] = recorded_related_reply(name)['results']
-    [preview] = entry['related_notes']
-    return preview
-
-
-def _spans(text: str) -> list[tuple[str, int]]:
-    """Each quoted safety span in *text*, with the character position it ends at."""
-    return [(match.group(), match.end()) for match in _SPAN.finditer(text)]
-
-
-async def _context(searches: Mapping[str, dict | str], scope: BriefingScope = SCOPE) -> str:
-    """The ``# Context`` block one dispatch about *scope* gets when each query is answered from *searches*."""
-    recall = MemoryRecall('http://memory.test', PROJECT)
-    with memory_transport(answering_by_query(searches)):
-        return await recall.context_block(scope, 'claude-task-14598-test')
-
-
-def _preview_lines(context: str) -> list[str]:
-    return [line for line in context.splitlines() if f'[{LABEL} · ' in line]
 
 
 def test_the_scope_fires_two_sections_and_two_hints():
@@ -92,7 +71,7 @@ def test_the_scope_fires_two_sections_and_two_hints():
 class TestTheWarningInTheContextBlock:
     async def test_related_note_context(self):
         """The labelled warning follows the earlier record's children, contesting child first."""
-        context = await _context({QUERIES[0]: recorded_related_reply('earlier-with-warning')})
+        context = await related_note_context({QUERIES[0]: recorded_related_reply('earlier-with-warning')})
 
         lines = context.splitlines()
         [earlier] = [i for i, line in enumerate(lines) if line.startswith('- [') and 'Run the schema' in line]
@@ -100,28 +79,28 @@ class TestTheWarningInTheContextBlock:
         [ordinary] = [i for i, line in enumerate(lines) if 'merge lane runs it after' in line]
         [warning] = [i for i, line in enumerate(lines) if line.startswith(f'  - [{LABEL} · {WARNING_ID}')]
         assert earlier < contesting < ordinary < warning
-        assert _warning()['content'][:60] in lines[warning]
+        assert related_warning()['content'][:60] in lines[warning]
         assert context.count(LABEL) == 1
 
     async def test_every_necessary_span_survives_whole(self):
-        spans = _spans(_warning()['content'])
+        spans = warning_spans(related_warning()['content'])
         assert [end for _span, end in spans] == [324, 665, 924]
         assert all(end > 400 for _span, end in spans[1:]), 'PREMISE: a 400-char prefix loses two spans'
 
-        context = await _context({QUERIES[0]: recorded_related_reply('earlier-with-warning')})
+        context = await related_note_context({QUERIES[0]: recorded_related_reply('earlier-with-warning')})
 
         for span, _end in spans:
             assert context.count(span) == 1, span
 
     async def test_a_warning_over_the_cap_says_it_was_cut(self):
-        preview = _warning('warning-over-the-cap')
+        preview = related_warning('warning-over-the-cap')
         inside = '"warning 0: never run the migration twice"'
-        assert _spans(preview['content']) == [(inside, 3990)]
+        assert warning_spans(preview['content']) == [(inside, 3990)]
         assert preview['truncation_facts'] == [{'field': 'content', 'cap': 4000, 'elided': 600}]
 
-        context = await _context({QUERIES[0]: recorded_related_reply('warning-over-the-cap')})
+        context = await related_note_context({QUERIES[0]: recorded_related_reply('warning-over-the-cap')})
 
-        [line] = _preview_lines(context)
+        [line] = related_note_lines(context)
         assert LONG_WARNING_ID in line
         assert context.count(inside) == 1
         assert '"warning 1:' not in context
@@ -130,55 +109,55 @@ class TestTheWarningInTheContextBlock:
     async def test_the_warning_renders_once_across_sections_and_hints(self):
         reply = recorded_related_reply('earlier-with-warning')
 
-        context = await _context(dict.fromkeys(ALL_QUERIES, reply))
+        context = await related_note_context(dict.fromkeys(ALL_QUERIES, reply))
 
-        assert len(_preview_lines(context)) == 1
-        for span, _end in _spans(_warning()['content']):
+        assert len(related_note_lines(context)) == 1
+        for span, _end in warning_spans(related_warning()['content']):
             assert context.count(span) == 1
 
     @pytest.mark.parametrize('late_query', [QUERIES[1], HINTS[0], HINTS[1]])
     async def test_a_later_direct_hit_wins_over_the_preview(self, late_query: str):
-        context = await _context({
+        context = await related_note_context({
             QUERIES[0]: recorded_related_reply('earlier-with-warning'),
             late_query: recorded_related_reply('source-alone'),
         })
 
-        assert _preview_lines(context) == []
+        assert related_note_lines(context) == []
         [direct] = [line for line in context.splitlines() if line.startswith('- [') and '"warning 0' in line]
         assert LABEL not in direct
-        for span, _end in _spans(_warning()['content']):
+        for span, _end in warning_spans(related_warning()['content']):
             assert context.count(span) == 1
 
     async def test_an_earlier_direct_hit_wins_too(self):
-        context = await _context({
+        context = await related_note_context({
             QUERIES[0]: recorded_related_reply('source-alone'),
             HINTS[0]: recorded_related_reply('earlier-with-warning'),
         })
 
-        assert _preview_lines(context) == []
-        assert context.count(_spans(_warning()['content'])[0][0]) == 1
+        assert related_note_lines(context) == []
+        assert context.count(warning_spans(related_warning()['content'])[0][0]) == 1
 
     async def test_a_warning_first_seen_in_a_hint_renders_in_the_hint(self):
-        context = await _context({HINTS[1]: recorded_related_reply('earlier-with-warning')})
+        context = await related_note_context({HINTS[1]: recorded_related_reply('earlier-with-warning')})
 
         hints = context.split('## Task Hints', 1)[1]
         assert f'**Hint:** {HINTS[1]}' in hints
-        assert len(_preview_lines(hints)) == 1
-        assert len(_preview_lines(context)) == 1
+        assert len(related_note_lines(hints)) == 1
+        assert len(related_note_lines(context)) == 1
 
     async def test_a_foreign_origin_warning_never_renders(self):
-        preview = _warning('foreign-warning')
+        preview = related_warning('foreign-warning')
         assert preview['metadata'] == {'src_project': 'reify', 'project_id': PROJECT}
 
-        context = await _context({QUERIES[0]: recorded_related_reply('foreign-warning')})
+        context = await related_note_context({QUERIES[0]: recorded_related_reply('foreign-warning')})
 
-        assert _preview_lines(context) == []
+        assert related_note_lines(context) == []
         assert preview['content'] not in context
         assert FOREIGN_WARNING_ID not in context
         assert '1 nested memory record(s)' in context
 
     async def test_a_failed_decoration_says_so_in_its_section(self):
-        context = await _context({QUERIES[0]: recorded_related_reply('decoration-failed')})
+        context = await related_note_context({QUERIES[0]: recorded_related_reply('decoration-failed')})
 
         notice = MEMORY_RELATED_NOTES_UNAVAILABLE_NOTICE.format(
             section=SECTIONS[0][0].section_title, error_type='RuntimeError',
@@ -187,7 +166,7 @@ class TestTheWarningInTheContextBlock:
         assert 'Run the schema migration' in context
 
     async def test_a_failed_decoration_in_a_hint_names_the_hint(self):
-        context = await _context({
+        context = await related_note_context({
             QUERIES[0]: recorded_related_reply('source-alone'),
             HINTS[0]: recorded_related_reply('decoration-failed'),
         })
@@ -256,12 +235,12 @@ class TestSpoofedAndMalformedPreviews:
         reply = recorded_related_reply('earlier-with-warning')
         mutate(reply)
 
-        context = await _context({QUERIES[0]: reply})
+        context = await related_note_context({QUERIES[0]: reply})
 
-        assert _spans(_warning()['content'])[0][0] not in context
+        assert warning_spans(related_warning()['content'])[0][0] not in context
         assert 'Run the schema migration' in context
         assert 'contests its parent' in context
-        assert len(_preview_lines(context)) == (1 if mutate is _two_hops else 0)
+        assert len(related_note_lines(context)) == (1 if mutate is _two_hops else 0)
 
     async def test_a_valid_sibling_of_a_malformed_preview_still_renders(self):
         reply = recorded_related_reply('earlier-with-warning')
@@ -270,9 +249,9 @@ class TestSpoofedAndMalformedPreviews:
                   'id': '44444444-4444-4444-8444-444444444441'}
         entry['related_notes'].insert(0, broken)
 
-        context = await _context({QUERIES[0]: reply})
+        context = await related_note_context({QUERIES[0]: reply})
 
-        [line] = _preview_lines(context)
+        [line] = related_note_lines(context)
         assert WARNING_ID in line
 
 
@@ -288,9 +267,9 @@ class TestTheContextBudget:
         warning = _earlier_entry(reply)['related_notes'][0]
         _earlier_entry(reply)['related_notes'] = [_sibling(warning, n) for n in range(3)]
 
-        context = await _context({QUERIES[0]: reply})
+        context = await related_note_context({QUERIES[0]: reply})
 
-        assert [line.split(' · ')[1] for line in _preview_lines(context)] == [
+        assert [line.split(' · ')[1] for line in related_note_lines(context)] == [
             '55555555-5555-4555-8555-555555555550', '55555555-5555-4555-8555-555555555551',
         ]
 
@@ -307,9 +286,9 @@ class TestTheContextBudget:
             hits.append(hit)
         reply['results'] = hits
 
-        context = await _context({QUERIES[0]: reply})
+        context = await related_note_context({QUERIES[0]: reply})
 
-        assert len(_preview_lines(context)) == 4
+        assert len(related_note_lines(context)) == 4
         for n in range(3):
             assert f'Earlier record number {n}.' in context
         assert 'Sibling warning number 4.' not in context
@@ -325,7 +304,7 @@ class TestTheContextBudget:
         del contesting_hit['grouped']
         reply['results'] = [earlier, contesting_hit]
 
-        context = await _context({QUERIES[0]: reply})
+        context = await related_note_context({QUERIES[0]: reply})
 
         lines = context.splitlines()
         [contesting] = [i for i, line in enumerate(lines) if 'contests its parent' in line]
@@ -340,8 +319,8 @@ async def test_the_final_dispatch_prompt_carries_the_warning_once(briefing: Brie
     with memory_transport(answering_by_tool({'search': recorded_related_reply('earlier-with-warning')})):
         prompt = await briefing.build_implementer_prompt(plan)
 
-    assert len(_preview_lines(prompt)) == 1
-    for span, _end in _spans(_warning()['content']):
+    assert len(related_note_lines(prompt)) == 1
+    for span, _end in warning_spans(related_warning()['content']):
         assert prompt.count(span) == 1
 
 
@@ -374,80 +353,108 @@ class TestTheWireNamesMatchTheProducer:
         }
 
 
-def _document(searches: Mapping[str, dict]) -> dict:
-    """The command's input for a dispatch about SCOPE whose queries *searches* answers, as serialized replies."""
-    empty = json.dumps({'results': []})
-    return {
-        'project_id': PROJECT,
-        'task_id': SCOPE.task_id,
-        'sections': [
-            {'title': spec.section_title, 'query': query,
-             'reply': json.dumps(searches[query]) if query in searches else empty}
-            for spec, query in SECTIONS
-        ],
-        'hints': [
-            {'query': query, 'reply': json.dumps(searches[query]) if query in searches else empty}
-            for query in HINTS
-        ],
-    }
-
-
-def _run(document: object) -> tuple[int, str, str]:
-    stdout, stderr = io.StringIO(), io.StringIO()
-    code = recorded_recall.main([], stdin=io.StringIO(json.dumps(document)), stdout=stdout, stderr=stderr)
-    return code, stdout.getvalue(), stderr.getvalue()
+_UNPLACED = 'related note(s) had no place in the briefing'
 
 
 @pytest.mark.asyncio
-class TestTheRecordedRecallCommand:
-    """ε passes real serialized replies through the dispatch renderer, without importing fused-memory."""
+class TestAWarningThatCannotBePlacedIsLogged:
+    """A preview the weave cannot place is never shown, so its loss is logged at WARNING."""
 
-    async def test_it_renders_what_a_dispatch_renders_and_names_the_renderer(self):
-        searches = {
-            QUERIES[0]: recorded_related_reply('earlier-with-warning'),
-            HINTS[1]: recorded_related_reply('source-alone'),
-        }
-        live = await _context(searches)
+    async def test_an_earlier_record_with_no_bullet_loses_its_warning_loudly(self, caplog):
+        reply = recorded_related_reply('earlier-with-warning')
+        _earlier_entry(reply)['content'] = ' '
 
-        code, out, err = _run(_document(searches))
+        with caplog.at_level(logging.WARNING, logger=memory_recall.__name__):
+            context = await related_note_context({QUERIES[0]: reply})
 
-        assert (code, err) == (0, '')
-        rendered = json.loads(out)
-        assert rendered == {'renderer': {'related_notes': related_notes.RENDERER_VERSION}, 'context': live}
+        assert related_note_lines(context) == []
+        [record] = [r for r in caplog.records if _UNPLACED in r.getMessage()]
+        assert record.levelno == logging.WARNING
+        assert record.getMessage().startswith('MemoryRecall: 1 related note(s)')
 
-    async def test_the_warning_reaches_the_final_text_once_with_its_source_id(self):
-        searches = dict.fromkeys(ALL_QUERIES, recorded_related_reply('earlier-with-warning'))
+    async def test_warnings_past_the_per_record_limit_across_replies_are_counted(self, caplog):
+        first = recorded_related_reply('earlier-with-warning')
+        second = recorded_related_reply('earlier-with-warning')
+        warning = _earlier_entry(first)['related_notes'][0]
+        _earlier_entry(first)['related_notes'] = [_sibling(warning, 0), _sibling(warning, 1)]
+        _earlier_entry(second)['related_notes'] = [_sibling(warning, 2), _sibling(warning, 3)]
 
-        code, out, _err = _run(_document(searches))
+        with caplog.at_level(logging.WARNING, logger=memory_recall.__name__):
+            context = await related_note_context({QUERIES[0]: first, QUERIES[1]: second})
 
-        context = json.loads(out)['context']
-        assert code == 0
-        [line] = _preview_lines(context)
-        assert WARNING_ID in line
-        for span, _end in _spans(_warning()['content']):
-            assert context.count(span) == 1
+        assert len(related_note_lines(context)) == 2
+        [record] = [r for r in caplog.records if _UNPLACED in r.getMessage()]
+        assert record.getMessage().startswith('MemoryRecall: 2 related note(s)')
 
-    @pytest.mark.parametrize('document', [
-        [],
-        {'sections': []},
-        {'project_id': PROJECT, 'sections': [{'title': 'Conventions'}]},
-        {'project_id': PROJECT, 'sections': [{'title': 'Conventions', 'reply': {'results': []}}]},
-        {'project_id': PROJECT, 'hints': [{'reply': '{"results": []}'}]},
-    ])
-    async def test_a_malformed_document_is_refused(self, document):
-        code, out, err = _run(document)
+    async def test_a_warning_shown_once_from_several_replies_is_not_counted(self, caplog):
+        reply = recorded_related_reply('earlier-with-warning')
 
-        assert code == 2
-        assert out == ''
-        assert err
+        with caplog.at_level(logging.WARNING, logger=memory_recall.__name__):
+            context = await related_note_context(dict.fromkeys(ALL_QUERIES, reply))
 
-    async def test_it_runs_as_a_module(self):
-        document = _document({QUERIES[0]: recorded_related_reply('earlier-with-warning')})
+        assert len(related_note_lines(context)) == 1
+        assert not [r for r in caplog.records if _UNPLACED in r.getMessage()]
 
-        completed = subprocess.run(
-            [sys.executable, '-m', 'orchestrator.agents.recorded_recall'],
-            input=json.dumps(document), capture_output=True, text=True, check=False,
-        )
 
-        assert completed.returncode == 0, completed.stderr
-        assert len(_preview_lines(json.loads(completed.stdout)['context'])) == 1
+@pytest.mark.asyncio
+async def test_a_rendering_fault_degrades_to_no_memory_rather_than_failing_the_prompt(
+    monkeypatch: pytest.MonkeyPatch, caplog,
+):
+    """A renderer fault takes the loop-failure path: the briefing still builds, and the traceback is logged.
+
+    Memory is best effort: one reply the renderer cannot handle must not stop
+    every dispatch.
+    """
+    def broken_weave(*_args, **_kwargs):
+        raise RuntimeError('renderer bug')
+
+    monkeypatch.setattr(memory_recall, 'weave_related_notes', broken_weave)
+
+    with caplog.at_level(logging.ERROR, logger=memory_recall.__name__):
+        context = await related_note_context({QUERIES[0]: recorded_related_reply('earlier-with-warning')})
+
+    assert MEMORY_OUTAGE_NOTICE.format(reasons='transport') in context
+    assert 'Run the schema migration' not in context
+    [record] = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert record.exc_info is not None and 'renderer bug' in str(record.exc_info[1])
+
+
+def _capped_reply(n: int, template: dict, warning: dict) -> dict:
+    """A reply of four earlier records, each carrying two previews at the field cap, all ids unique to reply *n*."""
+    hits = []
+    for record in range(4):
+        hit = {**copy.deepcopy(template), 'id': f'77777777-7777-4777-8777-7777777{n}{record}000',
+               'content': f'Earlier record {n}.{record}.'}
+        del hit['grouped']
+        hit['related_notes'] = [
+            {**copy.deepcopy(warning), 'id': f'88888888-8888-4888-8888-888888{n}{record}{side}000'}
+            for side in range(2)
+        ]
+        hits.append(hit)
+    return {**copy.deepcopy(recorded_related_reply('earlier-with-warning')), 'results': hits}
+
+
+@pytest.mark.asyncio
+async def test_the_previews_of_a_whole_briefing_stay_within_the_named_budget():
+    """Every executed hint and section at its per-reply limit, each preview at the field cap.
+
+    The figure bounds the briefing per search fired, as
+    ``WORST_CASE_AMENDMENT_LIST_CHARS`` does for amendment bullets.
+    """
+    hints = tuple(f'related note budget hint {n}' for n in range(HINT_QUERIES_EXECUTED))
+    scope = BriefingScope(task_id=SCOPE.task_id, title=SCOPE.title, files=SCOPE.files, hint_queries=hints)
+    template = _earlier_entry(recorded_related_reply('earlier-with-warning'))
+    warning = related_warning('warning-over-the-cap')
+    queries = (*QUERIES, *hints)
+    searches = {query: _capped_reply(n, template, warning) for n, query in enumerate(queries)}
+    transport = answering_by_query(searches)
+
+    with memory_transport(transport):
+        context = await MemoryRecall('http://memory.test', PROJECT).context_block(scope, 'claude-task-14598-test')
+
+    fired = len(_search_arguments(transport))
+    assert fired == len(queries) == 5
+    assert len(related_note_lines(context)) == fired * related_notes.PER_REPLY_LIMIT
+    spent = related_note_chars(context)
+    assert spent <= fired * WORST_CASE_RELATED_NOTE_CHARS, spent
+    assert spent > fired * (WORST_CASE_RELATED_NOTE_CHARS - 500), 'PREMISE: every preview is at the cap'

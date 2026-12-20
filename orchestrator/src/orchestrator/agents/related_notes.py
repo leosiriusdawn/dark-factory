@@ -147,9 +147,23 @@ class BulletLine:
     depth: int
 
 
+@dataclass(frozen=True)
+class WovenReplies:
+    """Each reply's text with its related notes placed, and how many warnings could not be placed.
+
+    ``unplaced`` counts distinct source records that some preview offered,
+    that no bullet shows directly, and that were placed nowhere: their earlier
+    record rendered no bullet, or every place beside it was already taken
+    (:data:`PER_EARLIER_LIMIT`). Each is a warning the reader never sees.
+    """
+
+    texts: tuple[str, ...]
+    unplaced: int = 0
+
+
 def weave_related_notes(
     replies: Sequence[Sequence[BulletLine]], previews: Sequence[RelatedNotePreview],
-) -> tuple[str, ...]:
+) -> WovenReplies:
     """Each reply's bullets as text, with every preview placed at most once across all *replies*.
 
     *replies* are a whole briefing's laid-out replies in reading order, and
@@ -158,13 +172,15 @@ def weave_related_notes(
     the bullet is a result, directly beneath it when it is nested. A preview
     whose source any bullet shows directly is not placed, wherever that bullet
     is, and neither is one whose source was already placed. At most
-    :data:`PER_EARLIER_LIMIT` are placed beside one record.
+    :data:`PER_EARLIER_LIMIT` are placed beside one record; what could not be
+    placed is counted, not shown.
     """
     direct = {line.record_id for lines in replies for line in lines if line.record_id is not None}
     pending: dict[str, list[RelatedNotePreview]] = {}
     for preview in previews:
         if preview.source_id not in direct:
             pending.setdefault(preview.earlier_id, []).append(preview)
+    offered = {preview.source_id for waiting in pending.values() for preview in waiting}
     placed: set[str] = set()
     texts: list[str] = []
     for lines in replies:
@@ -181,7 +197,7 @@ def weave_related_notes(
                 out.extend(owed)
         out.extend(owed_to_result)
         texts.append('\n'.join(out))
-    return tuple(texts)
+    return WovenReplies(tuple(texts), len(offered - placed))
 
 
 def _take(

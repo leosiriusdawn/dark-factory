@@ -448,7 +448,7 @@ def render_results(results: Sequence[Any]) -> RenderedResults:
     children (:func:`orchestrator.agents.related_notes.weave_related_notes`).
     """
     lines = _lay_out(results)
-    [text] = weave_related_notes([lines], reply_previews(results).previews)
+    [text] = weave_related_notes([lines], reply_previews(results).previews).texts
     return RenderedResults(text, _shown_ids(lines))
 
 
@@ -979,13 +979,23 @@ def _parse_search(
 
 
 def _place_related_notes(parsed: Sequence[_ParsedSearch]) -> tuple[MemoryQueryOutcome, ...]:
-    """Each reply's final outcome, rendered with the related notes the whole of *parsed* carried."""
-    woven = iter(weave_related_notes(
+    """Each reply's final outcome, rendered with the related notes the whole of *parsed* carried.
+
+    A warning that could not be placed anywhere is logged at WARNING, so a lost
+    warning is never silent.
+    """
+    woven = weave_related_notes(
         [lines for search in parsed if (lines := search.lines) is not None],
         [preview for search in parsed for preview in search.previews.previews],
-    ))
+    )
+    if woven.unplaced:
+        logger.warning(
+            f'MemoryRecall: {woven.unplaced} related note(s) had no place in the briefing '
+            '(their earlier record rendered no bullet, or its places were taken); none of them is rendered'
+        )
+    texts = iter(woven.texts)
     return tuple(
-        search.outcome if search.lines is None else replace(search.outcome, rendered=next(woven))
+        search.outcome if search.lines is None else replace(search.outcome, rendered=next(texts))
         for search in parsed
     )
 
@@ -1038,11 +1048,12 @@ def compose_recall(
         seen.update(hint_search.outcome.shown_ids)
         parsed.append(hint_search)
     searches = _place_related_notes(parsed)
+    section_outcomes, hint_outcomes = searches[:len(sections)], searches[len(sections):]
 
     rendered: list[str] = []
     notices: list[str] = []
     replies: list[MemoryQueryOutcome] = []
-    for section, outcome in zip(sections, searches, strict=False):
+    for section, outcome in zip(sections, section_outcomes, strict=True):
         replies.append(outcome)
         notices.extend(_section_notices(section.title, outcome))
         blocks = [outcome.rendered]
@@ -1052,7 +1063,7 @@ def compose_recall(
             blocks.append(section.entity.rendered)
         if body := '\n\n'.join(block for block in blocks if block):
             rendered.append(f'## {section.title}\n\n{body}')
-    pairs = [(hint.query, outcome) for hint, outcome in zip(hints, searches[len(sections):], strict=True)]
+    pairs = [(hint.query, outcome) for hint, outcome in zip(hints, hint_outcomes, strict=True)]
     for query, outcome in pairs:
         replies.append(outcome)
         notices.extend(_hint_notices(query, outcome))
@@ -1149,7 +1160,14 @@ class MemoryRecall:
             # name it; it still counts toward the outage verdict.
             logger.warning(f'Failed to fetch memory context: {e}')
             loop_failure = MemoryFailure.TRANSPORT
-        return compose_recall(sections, hints, self._project_id, loop_failure=loop_failure)
+        try:
+            return compose_recall(sections, hints, self._project_id, loop_failure=loop_failure)
+        except Exception:
+            # A renderer fault degrades like a broken fetch loop rather than
+            # failing every dispatch prompt: memory is best effort, and one
+            # bad reply must not stop the fleet. The traceback is the signal.
+            logger.exception('Failed to render memory context; the briefing carries none')
+            return RecallTally(loop_failure=MemoryFailure.TRANSPORT)
 
     async def _fetch_hints(self, scope: BriefingScope, caller_agent_id: str) -> list[HintReply]:
         """Fire the task's own hint queries together, so hint latency is the slowest hint rather than their sum."""

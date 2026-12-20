@@ -13,7 +13,13 @@ The document is one JSON object: ``project_id`` (a string), an optional
 optional ``"query"``) and ``hints`` (a list of ``{"query", "reply"}``). Each
 ``reply`` is the ``search`` tool's reply text exactly as it came over the wire.
 The output is one JSON object, ``{"renderer": <witness>, "context": <block>}``.
-A malformed document exits 2 with the reason on stderr and nothing on stdout.
+A malformed document, including one with a key not named here, exits 2 with
+the reason on stderr and nothing on stdout.
+
+A document carries the search channel only. A dispatch's block also holds the
+graph channel's task-entity block under a section, and a notice when a fetch
+fails; neither can be recorded here, so the output equals a dispatch's block
+only when that channel rendered nothing and every fetch was answered.
 """
 
 from __future__ import annotations
@@ -48,6 +54,16 @@ class RecordedRecall:
     hints: tuple[HintReply, ...]
 
 
+_DOCUMENT_KEYS = frozenset({'project_id', 'task_id', 'sections', 'hints'})
+_SECTION_KEYS = frozenset({'title', 'query', 'reply'})
+_HINT_KEYS = frozenset({'query', 'reply'})
+
+
+def _known_keys(value: Mapping[str, Any], known: frozenset[str], where: str) -> None:
+    if unknown := sorted(set(value) - known):
+        raise DocumentError(f'{where} has unknown key(s) {", ".join(map(repr, unknown))}')
+
+
 def _string(value: Mapping[str, Any], key: str, where: str) -> str:
     text = value.get(key)
     if not isinstance(text, str):
@@ -62,25 +78,30 @@ def _items(document: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
     return items
 
 
+def _section(item: Mapping[str, Any], index: int) -> SectionReply:
+    where = f'section {index}'
+    _known_keys(item, _SECTION_KEYS, where)
+    title = _string(item, 'title', where)
+    query = _string(item, 'query', where) if 'query' in item else title
+    return SectionReply(title=title, query=query, search=_string(item, 'reply', where))
+
+
+def _hint(item: Mapping[str, Any], index: int) -> HintReply:
+    where = f'hint {index}'
+    _known_keys(item, _HINT_KEYS, where)
+    return HintReply(_string(item, 'query', where), _string(item, 'reply', where))
+
+
 def parse_document(raw: Any) -> RecordedRecall:
     """The recorded recall *raw* describes; :class:`DocumentError` when it is not that shape."""
     if not isinstance(raw, Mapping):
         raise DocumentError('the document is not a JSON object')
+    _known_keys(raw, _DOCUMENT_KEYS, 'the document')
     task_id = raw.get('task_id')
     if task_id is not None and not isinstance(task_id, str):
         raise DocumentError(f"'task_id' must be a string or absent, got {type(task_id).__name__}")
-    sections = tuple(
-        SectionReply(
-            title=(title := _string(item, 'title', f'section {index}')),
-            query=item['query'] if isinstance(item.get('query'), str) else title,
-            search=_string(item, 'reply', f'section {index}'),
-        )
-        for index, item in enumerate(_items(raw, 'sections'))
-    )
-    hints = tuple(
-        HintReply(_string(item, 'query', f'hint {index}'), _string(item, 'reply', f'hint {index}'))
-        for index, item in enumerate(_items(raw, 'hints'))
-    )
+    sections = tuple(_section(item, index) for index, item in enumerate(_items(raw, 'sections')))
+    hints = tuple(_hint(item, index) for index, item in enumerate(_items(raw, 'hints')))
     return RecordedRecall(_string(raw, 'project_id', 'the document'), task_id, sections, hints)
 
 
