@@ -26,6 +26,7 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.git_ops import GitOps
 from orchestrator.mcp.ops_tools import (
+    OPS_TOOL_NAMES,
     HarnessOps,
     ParkingScheduler,
     WorkflowSlots,
@@ -142,9 +143,10 @@ def dark_factory_server(
     """``create_server(queue, **create_server_kwargs)`` with the operator tools registered on it.
 
     *ops*, *slots* and *scheduler* default to loud stubs; *git_ops* defaults
-    to None, the warm-worktree verbs' no-git-authority answer.
+    to None, the warm-worktree verbs' no-git-authority answer.  Like the
+    harness, it declares the operator tools to ``create_server``.
     """
-    mcp = create_server(queue, **create_server_kwargs)
+    mcp = create_server(queue, composed_tool_names=OPS_TOOL_NAMES, **create_server_kwargs)
     register_ops_tools(
         mcp,
         ops=StubHarnessOps() if ops is None else ops,

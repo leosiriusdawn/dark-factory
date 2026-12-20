@@ -5,9 +5,10 @@ Each real stage's ``run()`` spawns a fake ``claude``, reached through
 those are checked against the tool surface of a real reconciliation-identity
 escalation server. PRD §11 open question 4 was resolved during α (task 3163) as
 OMISSION — ``--disallowed-tools`` drops a tool from the agent's surface — so no
-rejection is asserted. The same seam also covers the widened half of PRD §11
-open question 3 (task 6553): the orchestrator runtime snapshot, which the
-harness-less reconciliation server can only answer as "online, nothing running".
+rejection is asserted. The widened half of PRD §11 open question 3 (task
+6553), the orchestrator runtime snapshot, is closed by its absence: since S3 δ
+the orchestrator registers ``get_task_runtime_state`` on its own server, so
+the reconciliation server never carries it.
 """
 
 from __future__ import annotations
@@ -177,24 +178,12 @@ async def test_b8_recon_stage_cannot_obtain_an_escalation_read_result(
         assert f'mcp__{key}__{read}' not in visible, read
 
 
-@STAGES
 @pytest.mark.asyncio
-async def test_recon_stage_cannot_obtain_the_task_runtime_snapshot(
-    stage_cls: type[BaseStage],
-    stage_id: StageId,
-    tmp_path: Path,
-    fake_claude: Path,
+async def test_the_reconciliation_server_does_not_register_the_task_runtime_snapshot(
     recon_escalation_server: FastMCP,
 ) -> None:
-    received = await spawn(stage_cls, stage_id, tmp_path, fake_claude)
+    """Harness-less, this server could only answer "online, nothing running"; it has no such tool."""
     async with Client(recon_escalation_server) as client:
         registered = {tool.name for tool in await client.list_tools()}
-        answer = await client.call_tool('get_task_runtime_state', {})
 
-    key, visible = visible_escalation_tools(received, registered)
-
-    assert 'get_task_runtime_state' in registered
-    assert answer.structured_content is not None
-    assert answer.structured_content['offline'] is False
-    assert answer.structured_content['tasks'] == []
-    assert f'mcp__{key}__get_task_runtime_state' not in visible
+    assert 'get_task_runtime_state' not in registered

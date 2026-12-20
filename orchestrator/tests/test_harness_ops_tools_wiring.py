@@ -14,7 +14,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _escalation_server_capture import composed_escalation_server
+from _escalation_server_capture import composed_escalation_server, create_server_kwargs
 from fastmcp import Client, FastMCP
 
 from orchestrator.harness import Harness
@@ -87,3 +87,11 @@ async def test_get_merge_halt_status_answers_from_the_harness(
     server = await composed_escalation_server(_build_harness(mock_orch_config))
 
     assert await _served_answer(server, 'get_merge_halt_status') == {'wired': False}
+
+
+@pytest.mark.asyncio
+async def test_the_operator_tools_are_declared_to_create_server(mock_orch_config) -> None:
+    """So the server's uuid-prefix guard forwards on ambiguity for them, as for its own tools."""
+    kwargs = await create_server_kwargs(_build_harness(mock_orch_config))
+
+    assert kwargs.get('composed_tool_names') == _OPS_TOOL_NAMES

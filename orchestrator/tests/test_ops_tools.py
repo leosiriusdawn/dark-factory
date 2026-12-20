@@ -39,6 +39,7 @@ from shared.tool_description_budget import (
     budget_breaches,
     served_surface,
 )
+from shared.uuid_prefix_guard import UuidPrefixGuardMiddleware
 
 from orchestrator.attempt_register import AttemptOrigin, AttemptRegister
 from orchestrator.config import GitConfig, load_config
@@ -46,6 +47,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, InteractiveWorktreeLimitError, _run
 from orchestrator.harness import Harness
 from orchestrator.lock_table import Edge
+from orchestrator.mcp import ops_tools
 from orchestrator.mcp.ops_tools import PollingWorkflowSlots, register_ops_tools
 from orchestrator.queued_work_view import QueuedWorkView, queued_work_view
 from orchestrator.run_store import RunStore
@@ -97,8 +99,18 @@ async def test_the_composed_server_adds_exactly_the_eleven_operator_tools(tmp_pa
     base = await _tool_names(create_server(EscalationQueue(tmp_path / 'base')))
     composed = await _tool_names(dark_factory_server(EscalationQueue(tmp_path / 'composed')))
 
-    assert composed - base == OPS_TOOL_NAMES
+    assert composed - base == OPS_TOOL_NAMES == ops_tools.OPS_TOOL_NAMES
     assert base <= composed
+
+
+@pytest.mark.asyncio
+async def test_the_composed_servers_prefix_guard_forwards_for_every_tool_it_serves(queue):
+    """PRD uuid-prefix-resolution C3: every tool on the server forwards on ambiguity, the composed ones too."""
+    server = dark_factory_server(queue, startup_sweep=False, prefix_resolver=MagicMock())
+    guards = [m for m in server.middleware if isinstance(m, UuidPrefixGuardMiddleware)]
+
+    assert len(guards) == 1
+    assert guards[0].forward_on_ambiguity_tools == await _tool_names(server)
 
 
 # ---------------------------------------------------------------------------

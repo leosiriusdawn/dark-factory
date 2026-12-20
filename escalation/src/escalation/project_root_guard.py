@@ -7,14 +7,16 @@ back as ``{'error': ...}`` after feeding the per-root
 :class:`~escalation.mismatch_streak.MismatchStreak` (§6.4).
 
 The verdict — which roots this store refuses, and in what words — is
-``escalation.server::_project_root_refusal``, beside the mismatch wording it
-shares with the warm-worktree verbs.
+``escalation.server::_project_root_refusal``. Its mismatch wording is
+:func:`project_root_mismatch`, which the orchestrator's warm-worktree verbs
+(``orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools``) share.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from escalation.store_identity import StoreIdentity
@@ -23,6 +25,27 @@ if TYPE_CHECKING:
     from escalation.mismatch_streak import MismatchStreak
 
 Verdict = Callable[[StoreIdentity, str], str | None]
+
+
+def project_root_mismatch(wired_root: Path, project_root: str) -> str | None:
+    """Return an error message if *project_root* doesn't match *wired_root*, else None.
+
+    A server closes over exactly one project, so *project_root* can never be
+    used to route a call — it is a defensive validation guard.
+    Resolved-path equality (not string equality) so trailing slashes /
+    relative segments / symlink differences don't produce false-positive
+    mismatches.  A caller that mis-targets an escalation MCP endpoint gets
+    one clean, testable failure wording.
+    """
+    wired_resolved = wired_root.resolve()
+    given_root = Path(project_root).resolve()
+    if given_root != wired_resolved:
+        return (
+            f'project_root mismatch: {project_root!r} does not match this '
+            f"server's wired project ({wired_root!s}, "
+            f'resolved {wired_resolved!s}).'
+        )
+    return None
 
 
 class ProjectRootGuard:
