@@ -2130,7 +2130,7 @@ session:
 | `mcp__escalation__get_task_escalation_history` | Every escalation ever filed for one task, archive included; its `count: 0` is attributable to the query, and it answers for this server's queue only |
 | `mcp__escalation__get_merge_queue` | Live merge-queue snapshot: in-flight/queued items, conflict graph, frozen verify prefix |
 | `mcp__escalation__merge_status` | One merge request's state, by `request_id` / `task_id` / `branch` |
-| `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted (`halted`): by a lane halt (`lane_halted`, owning escalation `owner_esc_id`) or by the restart drain's admission halt (`admission_halt`: `holder`, `since_ts`, `reason`) |
+| `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted (`halted`): by a lane halt (`lane_halted`, owning escalation `owner_esc_id`) or by the restart drain's admission halt (`admission_halt`: `holder`, `since_ts`, `reason`). `lane_halt_kind` says why the lane is halted: `escalation` (resolve `owner_esc_id`), `operator` (a sanctioned halt, `operator_halt`: `reason`, `holder`, `since_ts`; lifted by `unhalt_merge_queue`) or `unowned` (the orphan) |
 | `mcp__escalation__get_task_runtime_state` | Live per-task phase/loop/attempt projection (what a task is doing *right now*) |
 | `mcp__fused-memory__get_tasks` / `get_task` | Full task tree, or one task's full record |
 | `mcp__fused-memory__get_statuses` | Compact `{id: status}` map — cheap when you only need status, not full records |
@@ -2775,6 +2775,12 @@ does **not** release the halt.
   `project_root` or task worktree, for the reasons stated canonically in
   CLAUDE.md § "Working in the main checkout" (incident 13674d3c68). Park WIP as
   commits on a branch instead.
+- Contrast `worktree_rebase_conflict` — a conflict inside one task's worktree
+  (a requeue or inter-iteration `git merge main` stopped on conflicts in
+  `.worktrees/<id>`). It owns **no** halt and blocks only that task; it is
+  outside
+  `orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES`,
+  so restart rehydration never sees it (task 4838).
 
 Resolve the halt-owner escalation specifically (check `get_merge_halt_status`
 if unsure which one owns it) — `resolve_issue` on it un-halts the whole
@@ -2789,9 +2795,10 @@ predicate cannot be measured
 task 3876). A record measured clean does **not** halt the queue: the journal
 carries a WARNING beginning `Merge halt NOT rehydrated`, and the record is
 stamped `halt_released_at` / `halt_release_note`, so it never re-owns a halt at
-any later restart. A conflict confined to a task worktree does not by itself
-re-halt the queue; such a record re-owns the halt only if `project_root` is
-itself dirty, unmerged or unmeasurable at the restart. A released record still
+any later restart. Conflicts confined to a task worktree are now filed as
+`worktree_rebase_conflict`, which is never a rehydration candidate. Records
+filed as `wip_conflict` for such a conflict before task 4838 remain
+candidates, subject to the same `project_root` re-test. A released record still
 needs its human disposition (for example, a WIP recovery branch to reapply),
 but it no longer appears as `owner_esc_id` in `get_merge_halt_status`.
 

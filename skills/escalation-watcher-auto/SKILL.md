@@ -61,6 +61,13 @@ Understanding the system helps you form accurate root-cause hypotheses without p
 | **merge queue** | Serialized merges via `mcp__escalation__merge_request` (bounded submit→poll; this skill never calls it) | `wip_conflict` / halt-owner escalations; queue stall |
 | **per-project targets** | reify (Rust CAD kernel), know-live, etc. — each has its own queue dir | Project-specific failures isolated to one queue; cross-project bursts suggest shared infra |
 
+**Merge-queue halt state.** A halted lane is not by itself an anomaly. Read `get_merge_queue`'s `lane_halt_kind` and `operator_halt` before calling it one:
+- `operator` — a sanctioned halt, raised by `halt_merge_queue` (holder `halt_merge_queue`) or by the post-merge cross-check divergence hook (holder null, which files its own escalation). Never cite "halted with no owning escalation" or "pipeline idle" as a fault for it, and never file or promote a critical on it. If it is long-lived, note in the digest "operator halt in effect since <since_ts>, reason: <reason>", quoting any UNHALT condition the reason states.
+- `unowned` — the genuine orphan anomaly: a lane halt with no owning escalation and no operator halt. It may be escalated as before.
+- `escalation` — `halt_owner_esc_id` names the record that owns the halt; resolving it lifts the halt.
+
+The rule exists because a rotation once promoted a false critical on a sanctioned operator halt read as an orphan (esc-__merge_lifecycle_transition_rejected__mr-7e9a0a17-2, 2026-08-07).
+
 ### Root-cause classes and where they surface
 
 **Infra** — fused-memory, FalkorDB, Qdrant or the jobserver down, or disk full:
@@ -117,7 +124,7 @@ The auto-watcher's allowed tools strictly limit what you can access. Use these f
 | `mcp__escalation__get_escalation` | One full escalation record by id, archive included |
 | `mcp__escalation__get_task_escalation_history` | Every escalation ever filed for one task, archive included, as a `{task_id, count, level_filter, escalations}` envelope. It has no `compact`, so the drain's cross-check keeps `get_task_escalations(compact=True)` ([Draining pending escalations](#draining-pending-escalations)) |
 | `mcp__escalation__merge_status` | One merge request's state, including its `failure_diagnostic` |
-| `mcp__escalation__get_merge_queue` | Live merge-queue snapshot. Its occupancy is lease bookkeeping, never recovery evidence: see `skills/escalation-watcher/SKILL.md` §"`verify_host_unreachable` / `verify_host_skew`" |
+| `mcp__escalation__get_merge_queue` | Live merge-queue snapshot. Its occupancy is lease bookkeeping, never recovery evidence: see `skills/escalation-watcher/SKILL.md` §"`verify_host_unreachable` / `verify_host_skew`". Read a halt through its `lane_halt_kind` / `operator_halt`: see "Merge-queue halt state" above |
 
 The filing pair `mcp__fused-memory__submit_task` / `mcp__fused-memory__resolve_ticket` is not an investigation read: it is a mutating Tier-1 action ([Hard Constraints](#hard-constraints--never-violate)).
 

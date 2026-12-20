@@ -1347,7 +1347,7 @@ switches on and off. Three behavioural shifts:
      gate procedure and applicability rule). If the gate does not launch (abort / over-cap /
      already-attempted) OR the launched sub-agent aborts, leave the escalation pending and add
      it to the digest — do NOT spawn an interactive `/unblock`.
-   - **`wip_conflict` / `unmerged_state` / `stash_failed` / `dependency_discovered`-with-no-task / `design_concern` /
+   - **`wip_conflict` / `unmerged_state` / `stash_failed` / `worktree_rebase_conflict` / `dependency_discovered`-with-no-task / `design_concern` /
      `risk_identified` / `infra_issue` / `recon_*`:** leave pending + digest. These need a human;
      a session nobody attends just clutters. Append `<esc-id>` to the wrapper-owned exclude-file
      (see "Starting the watcher" above) for each item left pending so the initial scan does not
@@ -2146,9 +2146,9 @@ If the low-risk auto-unblock gate applies — see [Low-risk auto-unblock gate (B
 These escalations mean the **merge queue is globally halted** — no other task can merge until exactly one of them (the "halt owner") is resolved. The orchestrator records which escalation owns the halt on the merge worker (`_halt_owner_esc_id`); resolving that specific escalation via MCP un-halts the queue. Resolving any other escalation — even another `wip_conflict` — will NOT release the halt.
 
 Three flavours:
-- **`wip_conflict`** — the merge queue tripped on uncommitted work in `project_root`. Three sub-variants distinguishable from the `detail`:
-  - WIP overlaps the merge diff (merge did not land; workflow will retry after resolution).
-  - Stash pop conflicted after the merge landed (merge IS on main; WIP preserved on `wip/recovery-<task>-<ts>`).
+- **`wip_conflict`** — the merge queue tripped on uncommitted work in `project_root`. It is ALWAYS a `project_root` halt owner: a conflict inside one task's worktree files `worktree_rebase_conflict` instead (see its section below). Three sub-variants distinguishable from the `detail`:
+  - WIP overlaps the merge diff (merge did not land; the task is parked blocked and resumes straight to the merge once this record is resolved).
+  - Stash pop conflicted after the merge landed (merge on main; task done; the record still owns the halt; WIP preserved on `wip/recovery-<task>-<ts>`).
   - Stash pop conflicted on CAS-failure path (merge did NOT land; WIP on recovery branch; task blocks).
 - **`unmerged_state`** — `project_root` already had UU/AA/DD markers before the merge attempted to advance (pre-existing corruption, not caused by this merge).
 - **`stash_failed`** — the merge queue could not park `project_root`'s dirty tracked WIP before advancing (task 2758). Like the other two this is a shared main-checkout-hygiene fault rather than a fault of the merging task, so the queue halts once instead of failing task after task.
@@ -2162,13 +2162,28 @@ resolution, and is never a flake.
 **Never auto-resolve** — `manual_intervention` is authoritative. The human has to inspect `project_root`:
 - For `wip_conflict`: recovery branch named in the detail preserves the user's WIP; they may need to cherry-pick or reapply before resolving.
 - For `unmerged_state`: run `git status` in `project_root`; UU/AA/DD files need `git mergetool`, manual edit, or `git reset` depending on intent.
-- For a record carrying `halt_released_at` (any of the three; on the full record from `mcp__escalation__get_escalation`, not in a compact row): it was re-tested clean at a restart and no longer halts the queue, so it is not `get_merge_halt_status`'s `owner_esc_id`. Read its `halt_release_note`, then give it the disposition its category calls for here — still never auto-resolved. See `OPERATIONS.md` §"Merge-halt semantics" → "Across a restart".
+- For a record carrying `halt_released_at` (any of the three; on the full record from `mcp__escalation__get_escalation`, not in a compact row): it was re-tested clean at a restart and no longer halts the queue, so it is not `get_merge_halt_status`'s `owner_esc_id`. Read its `halt_release_note`, then give it the disposition its category calls for here — still never auto-resolved. Legacy `wip_conflict` records filed before task 4838 by the old task-worktree branch are the usual carriers. See `OPERATIONS.md` §"Merge-halt semantics" → "Across a restart".
 - For `stash_failed`: inspect the main checkout's uncommitted work and commit it — or get its owner to. **Do not reach for `git stash`**: CLAUDE.md forbids it in *any* dark-factory checkout, `project_root` or task worktree, because `refs/stash` is a single ref shared by every worktree in the checkout (it is not per-worktree) and the merge worker's advance path consumes the same stack — so a stash you push can be popped out from under you, and a pop on a clean tree can apply an unrelated task's WIP into it (incident 13674d3c68). Park WIP as commits on a branch.
   - **Sub-variant:** if the detail/log instead shows `CRITICAL: stale refs/dark-factory/merge-park present`, that's a stale `MERGE_PARK_REF` left over from a prior crash — it holds real, unrecovered WIP that the code deliberately refuses to overwrite. Committing `project_root`'s current dirty files is not enough here: the stale ref itself is what's blocking the next park attempt, so the halt recurs immediately on the next advance. Recovery means inspecting and draining that ref first — e.g. `git branch <recovery-name> refs/dark-factory/merge-park` to make its WIP reachable, then `git update-ref -d refs/dark-factory/merge-park` to free it — before cleaning up `project_root`.
 
 **Spawn an interactive `/unblock` session** via `/spawn` (`prompt="/unblock <task_id> (esc <escalation_id>, <wip_conflict|unmerged_state|stash_failed>, <severity>: <summary>)"`, `terminal_title="unblock:<project>#<task_id> <short-slug>"` — e.g. `unblock:df#2085 routing-mechanism`; abbreviate the project token per the emergent convention — `cwd=<project_root>`, `skip_permissions=true`) so the human can see the recovery branch, inspect `project_root`, and resolve the escalation when finished. The trailing `(esc ...)` context is additive only (see the additive-context convention note above).
 
 **Phantom-halt check:** if the orchestrator log shows "Merge queue un-halted: halt owner &lt;esc.id&gt; resolved" but the escalation file still has `status: pending`, that is a bug — report to the human; do **not** silently dismiss.
+
+**Reading the halt itself.** `mcp__escalation__get_merge_halt_status` reports `lane_halt_kind` and `operator_halt`:
+- `escalation` — `owner_esc_id` owns the halt; resolving that record lifts it.
+- `operator` — the sanctioned operator halt, read with `operator_halt {reason, holder, since_ts}`. Holder `halt_merge_queue` is a deliberate operator action: leave it unless its reason's UNHALT condition holds. Holder null is the post-merge cross-check divergence hook, whose own escalation explains it. Not an orphan.
+- `unowned` — the genuine orphan: a lane halt with neither. Only this kind is a case for `unhalt_merge_queue`.
+
+### `worktree_rebase_conflict` (blocking, NOT halt-owning)
+
+A requeue or inter-iteration `git merge main` stopped on conflicts inside `.worktrees/<id>`, and the WIP-save correctly refused to commit the conflict markers. The record owns **no** merge-queue halt (`get_merge_halt_status` never names it), and there is nothing in `project_root` to inspect: it blocks one task, not the fleet.
+
+It is often a mechanical per-file resolution, so read the task's `dry_run_proposals[-1]` when present and pass it into the spawn prompt.
+- **Attended:** spawn an interactive `/unblock` via `/spawn` (same arguments as above, category `worktree_rebase_conflict`, `cwd=<project_root>`).
+- **AFK:** leave it pending and put it in the digest.
+
+It is **not** B3-eligible: `skills/unblock-low-risk/SKILL.md` hard-ABORTs on any rebase conflict, so a launch would abort by construction.
 
 ### `scope_violation` (info or blocking)
 
