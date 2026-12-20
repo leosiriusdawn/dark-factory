@@ -230,6 +230,9 @@ class CohortOp:
     #: that found it owing nothing, carried through every owing evaluation since;
     #: :func:`cohort_ops` derives it and falls back on it once the pair text is
     #: gone. ``None`` when the op owes nothing or has never owed nothing.
+    #: An op carries ``owed_since`` exactly when it carries ``last_resolved``: only
+    #: evidence it once resolved can be re-owed from a later time, so evidence it
+    #: never resolved is always owed from *settled_at*, on a clock nothing resets.
     last_resolved: ResolvedEvidence | None = None
 
     def __post_init__(self) -> None:
@@ -254,6 +257,11 @@ class CohortOp:
         object.__setattr__(self, 'flags', frozenset(self.flags))
         if self.last_resolved is not None and not self.owes_evidence:
             raise ValueError(f'op {self.op_id!r} owes nothing, so it carries no earlier resolved evidence')
+        if (self.owed_since is None) != (self.last_resolved is None):
+            raise ValueError(
+                f'op {self.op_id!r} carries owed_since={self.owed_since!r} with last_resolved={self.last_resolved!r}; '
+                f'only evidence it once resolved is re-owed from a later time, so it needs both or neither'
+            )
 
     @property
     def linked(self) -> bool:
@@ -310,10 +318,9 @@ class CohortOp:
         kept = self.last_resolved
         if kept is None:
             return self
-        op = dataclasses.replace(
-            self, readers=kept.readers, flags=kept.standing_flags(self.flags), last_resolved=None,
+        return dataclasses.replace(
+            self, readers=kept.readers, flags=kept.standing_flags(self.flags), owed_since=None, last_resolved=None,
         )
-        return op if op.owes_evidence else dataclasses.replace(op, owed_since=None)
 
     def as_record(self) -> dict[str, Any]:
         return {

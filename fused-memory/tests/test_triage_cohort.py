@@ -538,8 +538,20 @@ def test_only_an_op_that_owes_evidence_carries_earlier_resolved_evidence() -> No
     })
     with pytest.raises(ValueError, match='owes nothing'):
         dataclasses.replace(answered, last_resolved=ResolvedEvidence())
-    owing = dataclasses.replace(answered, readers={}, last_resolved=ResolvedEvidence(readers=answered.readers))
+    owing = dataclasses.replace(
+        answered, readers={}, owed_since=T0, last_resolved=ResolvedEvidence(readers=answered.readers),
+    )
     assert owing.as_record()['last_resolved']['readers']['opus'] == {'membership': 'RELATED', 'clutter': None}
+
+
+def test_an_op_is_reowed_from_a_later_time_only_with_the_answers_it_last_resolved() -> None:
+    reopened = _reopened('c', T0)
+    with pytest.raises(ValueError, match='owed_since=.*last_resolved=None'):
+        dataclasses.replace(reopened, last_resolved=None)
+    with pytest.raises(ValueError, match='owed_since=None with last_resolved='):
+        dataclasses.replace(reopened, owed_since=None)
+    with pytest.raises(ValueError, match="'o1' carries owed_since"):
+        _op('o1', owed_since=T0)
 
 
 @pytest.mark.defect('review:14600:cabf77c52b40')
@@ -547,15 +559,24 @@ def test_owed_evidence_is_owed_from_settling_unless_it_was_reopened_later() -> N
     settled = _op('o1').settled_at
     assert _op('o1').owed_from == settled
     later = settled + timedelta(days=36)
-    assert _op('o1', owed_since=later).owed_from == later
+    assert _reopened('o1', later).owed_from == later
     with pytest.raises(ValueError, match='before it settled'):
-        _op('o1', owed_since=settled - timedelta(seconds=1))
+        _reopened('o1', settled - timedelta(seconds=1))
     with pytest.raises(ValueError, match='owed_since'):
-        _op('o1', owed_since=datetime(2026, 1, 1))
+        _reopened('o1', datetime(2026, 1, 1))
 
 
 def _op(op_id: str, **fields: Any) -> CohortOp:
     return CohortOp(op_id=op_id, project_id=PROJECT, settled_at=T0, arm=Arm.SHADOW, **fields)
+
+
+def _reopened(op_id: str, owed_since: datetime) -> CohortOp:
+    """A change whose answers re-opened at *owed_since*, carrying the answers it last resolved."""
+    answers = {reader: ReaderAnswers(membership=Verdict.RELATED) for reader in ReaderId}
+    return _op(
+        op_id, parent_id='p1', action=ObservedAction.STANDALONE, owed_since=owed_since,
+        last_resolved=ResolvedEvidence(readers=answers),
+    )
 
 
 def test_a_change_without_the_parent_it_separates_from_is_refused() -> None:
@@ -618,8 +639,8 @@ def test_inputs_refuse_duplicate_ops_and_naive_times() -> None:
 def test_an_op_cannot_owe_evidence_since_after_now() -> None:
     now = T0 + timedelta(days=20)
     with pytest.raises(ValueError, match='after now'):
-        _inputs((_op('a', parent_id='p1', owed_since=now + timedelta(seconds=1)),))
-    assert _inputs((_op('a', parent_id='p1', owed_since=now),)).ops[0].owed_since == now
+        _inputs((_reopened('a', now + timedelta(seconds=1)),))
+    assert _inputs((_reopened('a', now),)).ops[0].owed_since == now
 
 
 @pytest.mark.defect('review:14600:2b877d1bbba5')
