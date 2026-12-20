@@ -463,7 +463,9 @@ class _StampGitOps:
         return self._main
 
 
-def _ordered_call_log(sched: FakeScheduler) -> list[tuple[str, str, Any]]:
+def _ordered_call_log(
+    sched: FakeScheduler, monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, str, Any]]:
     """Wrap the fake's two writers so their relative order is recorded."""
     log: list[tuple[str, str, Any]] = []
     orig_update, orig_status = sched.update_task, sched.set_task_status
@@ -476,8 +478,8 @@ def _ordered_call_log(sched: FakeScheduler) -> list[tuple[str, str, Any]]:
         log.append(('set_task_status', task_id, status))
         return await orig_status(task_id, status, **kwargs)
 
-    sched.update_task = update_task  # type: ignore[method-assign]
-    sched.set_task_status = set_task_status  # type: ignore[method-assign]
+    monkeypatch.setattr(sched, 'update_task', update_task)
+    monkeypatch.setattr(sched, 'set_task_status', set_task_status)
     return log
 
 
@@ -490,14 +492,16 @@ class TestRedriveStampsMergeRetryPending:
     'pending' also reads the stamp that the 2795 resume guard accepts.
     """
 
-    async def test_not_on_main_stamps_branch_tip_before_the_pending_flip(self) -> None:
+    async def test_not_on_main_stamps_branch_tip_before_the_pending_flip(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         from datetime import datetime
 
         from orchestrator.harness import build_train_callback_factory
 
         sched = FakeScheduler()
         await sched.set_task_status('5001', 'merge-deferred')
-        log = _ordered_call_log(sched)
+        log = _ordered_call_log(sched, monkeypatch)
         git_ops = _StampGitOps()
 
         cbs = build_train_callback_factory(sched, git_ops)('train-xyz')
@@ -554,7 +558,7 @@ class TestRedriveStampsMergeRetryPending:
 
     @pytest.mark.parametrize('failure', ['tip_unresolved', 'update_raises', 'update_false'])
     async def test_stamp_failure_never_blocks_the_pending_flip(
-        self, failure: str, caplog,
+        self, failure: str, caplog, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from orchestrator.harness import build_train_callback_factory
 
@@ -562,9 +566,9 @@ class TestRedriveStampsMergeRetryPending:
         await sched.set_task_status('5001', 'merge-deferred')
         git_ops = _StampGitOps(tip=None if failure == 'tip_unresolved' else 'TIP-SHA')
         if failure == 'update_raises':
-            sched.update_task = AsyncMock(side_effect=RuntimeError('mcp down'))  # type: ignore[method-assign]
+            monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=RuntimeError('mcp down')))
         elif failure == 'update_false':
-            sched.update_task = AsyncMock(return_value=False)  # type: ignore[method-assign]
+            monkeypatch.setattr(sched, 'update_task', AsyncMock(return_value=False))
 
         cbs = build_train_callback_factory(sched, git_ops)('train-xyz')
         assert cbs.redrive_member is not None

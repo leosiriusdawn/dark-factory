@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -871,7 +872,7 @@ class TestRedrivenTrainMemberResumes:
         from orchestrator.harness import build_train_callback_factory
 
         class _GitOps:
-            config = MagicMock(branch_prefix='task/', main_branch='main')
+            config = SimpleNamespace(branch_prefix='task/', main_branch='main')
             release_lane_for_terminal_task = AsyncMock()
 
             async def resolve_branch_sha(self, branch_name: str) -> str | None:

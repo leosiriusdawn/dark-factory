@@ -322,13 +322,15 @@ class TestTrainGroupMergeMainHealthRouting:
     """
 
     @pytest.mark.asyncio
-    async def test_main_health_red_routes_to_the_shared_l1(self, tmp_path: Path) -> None:
+    async def test_main_health_red_routes_to_the_shared_l1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         from _merge_lane_fakes import drive_merge
 
         workflow, scheduler, merge_queue = _make_train_tip_workflow(tmp_path)
         mark_blocked_mock = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
-        workflow._mark_blocked = mark_blocked_mock  # type: ignore[method-assign]
-        workflow._write_merge_failure_review = MagicMock()
+        monkeypatch.setattr(workflow, '_mark_blocked', mark_blocked_mock)
+        monkeypatch.setattr(workflow, '_write_merge_failure_review', MagicMock())
 
         outcome = MergeOutcome(
             'blocked',
@@ -347,6 +349,7 @@ class TestTrainGroupMergeMainHealthRouting:
         assert esc.dedupe_fingerprint == 'fp-train-1'
 
         mark_blocked_mock.assert_awaited_once()
+        assert mark_blocked_mock.await_args is not None
         args, kwargs = mark_blocked_mock.await_args
         assert kwargs.get('skip_escalation') is True, kwargs
         assert kwargs.get('escalate_to_human') is not True, kwargs
@@ -359,14 +362,14 @@ class TestTrainGroupMergeMainHealthRouting:
 
     @pytest.mark.asyncio
     async def test_non_main_health_blocked_keeps_the_generic_train_arm(
-        self, tmp_path: Path,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from _merge_lane_fakes import drive_merge
 
         workflow, _scheduler, merge_queue = _make_train_tip_workflow(tmp_path)
         mark_blocked_mock = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
-        workflow._mark_blocked = mark_blocked_mock  # type: ignore[method-assign]
-        workflow._write_merge_failure_review = MagicMock()
+        monkeypatch.setattr(workflow, '_mark_blocked', mark_blocked_mock)
+        monkeypatch.setattr(workflow, '_write_merge_failure_review', MagicMock())
 
         outcome = MergeOutcome(
             'blocked', reason='Train merge rejected: tip branch rebase conflict on main',
@@ -375,6 +378,7 @@ class TestTrainGroupMergeMainHealthRouting:
 
         assert driven.result == WorkflowOutcome.BLOCKED
         mark_blocked_mock.assert_awaited_once()
+        assert mark_blocked_mock.await_args is not None
         args, kwargs = mark_blocked_mock.await_args
         assert kwargs.get('escalate_to_human') is True, kwargs
         assert args[0].startswith('Group merge for train'), args
