@@ -89,7 +89,7 @@ __all__ = [
 ]
 
 #: Bump whenever a threshold, a definition or the evaluation's order changes.
-GATE_POLICY_VERSION: Final = 4
+GATE_POLICY_VERSION: Final = 5
 
 _DAY: Final = timedelta(days=1)
 _P95: Final = Fraction(19, 20)
