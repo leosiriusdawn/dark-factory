@@ -73,7 +73,6 @@ from orchestrator.agents.mimo_backend import (
 )
 from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
-from orchestrator.agents.write_set import codex_sandbox_env
 from orchestrator.agents.zcode_backend import (
     ZCodeEndpoint,
     run_zcode_with_mcp,
@@ -749,6 +748,9 @@ async def _invoke_codex(
         cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
     )
     if sandbox_modules is not None:
+        # Lazy: write_set loads orchestrator.config (via artifacts), which this
+        # low-level module keeps off its import-time path (see _estimate_cost).
+        from orchestrator.agents.write_set import codex_sandbox_env
         env.update(codex_sandbox_env(cwd))
 
     result = await runner(
