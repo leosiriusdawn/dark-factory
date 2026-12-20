@@ -9,7 +9,9 @@ durable add that the caller did not steer (PRD §1). Membership follows from
 its fields:
 
 * L, the writes with a baseline child link: ``parent_id`` is set. For a
-  treated separation it is the parent the baseline would have linked.
+  treated separation it is the parent the baseline would have linked. A link
+  to a parent other than the one the write's pair froze (an unhashed link)
+  stays in L with a MISSING sweep rating, so it never enters M.
 * M, the decisive links: L with a WRONG or USEFUL earliest exact sweep rating.
 * changed: the candidate separates (STANDALONE, with or without a preview).
 * R: M minus changed.
@@ -41,7 +43,7 @@ from fused_memory.maintenance.triage_audit import (
 )
 from fused_memory.maintenance.triage_readers import Clutter, Question, ReaderId
 from fused_memory.maintenance.triage_sweep_evidence import SweepRating
-from fused_memory.services.triage_evidence import EvaluatedTrial, Phase, TrialRecord
+from fused_memory.services.triage_evidence import EvaluatedTrial, Phase, TrialRecord, WorkState
 from fused_memory.services.triage_observation import (
     ObservedAction,
     ShadowVerdict,
@@ -184,9 +186,16 @@ class CohortOp:
     #: The separated note duplicates, by exact normalized content, a standalone already in scope.
     duplicate: bool | None = None
     near_duplicate: bool | None = None
+    #: The candidate's verdict on this linked write is still being computed: evidence still owed.
+    verdict_pending: bool = False
 
     def __post_init__(self) -> None:
         _require_aware('settled_at', self.settled_at)
+        if self.verdict_pending and (self.action is not None or self.parent_id is None):
+            raise ValueError(
+                f'op {self.op_id!r} has a verdict pending, so it needs a baseline link and no action yet; '
+                f'got action={self.action} parent_id={self.parent_id!r}'
+            )
         if self.action in SEPARATIONS and self.parent_id is None:
             raise ValueError(f'op {self.op_id!r} separates ({self.action}) but names no parent it separates from')
         if self.sweep is not None and self.parent_id is None:
@@ -234,6 +243,7 @@ class CohortOp:
             'delivered': self.delivered,
             'duplicate': self.duplicate,
             'near_duplicate': self.near_duplicate,
+            'verdict_pending': self.verdict_pending,
         }
 
 
@@ -303,8 +313,8 @@ class RolloutInputs:
     ops: tuple[CohortOp, ...] = ()
     health: OperationalHealth = field(default_factory=OperationalHealth)
     liveness: frozenset[Component] = frozenset()
-    #: Why ε's snapshot refused to be decisive, if it did.
-    audit_refusals: frozenset[AuditRefusal] = frozenset()
+    #: Each refusal of ε's latest snapshot, with when it was first seen in an unbroken run of refusing snapshots.
+    audit_refusals: Mapping[AuditRefusal, datetime] = field(default_factory=lambda: MappingProxyType({}))
     #: The cut an earlier evaluation chose and the caller persisted; it is never re-selected.
     frozen_cut: datetime | None = None
 
@@ -319,7 +329,14 @@ class RolloutInputs:
         object.__setattr__(self, 'ops', ops)
         object.__setattr__(self, 'phase', Phase(self.phase))
         object.__setattr__(self, 'liveness', frozenset(self.liveness))
-        object.__setattr__(self, 'audit_refusals', frozenset(self.audit_refusals))
+        refusals = {AuditRefusal(refusal): seen for refusal, seen in self.audit_refusals.items()}
+        for refusal, seen in refusals.items():
+            _require_aware(f'audit_refusals[{refusal.value}]', seen)
+            if seen > self.now:
+                raise ValueError(
+                    f'refusal {refusal.value} first seen at {seen.isoformat()}, after now {self.now.isoformat()}'
+                )
+        object.__setattr__(self, 'audit_refusals', MappingProxyType(refusals))
 
     def as_record(self) -> dict[str, Any]:
         return {
@@ -330,7 +347,9 @@ class RolloutInputs:
             'ops': [op.as_record() for op in self.ops],
             'health': self.health.as_record(),
             'liveness': sorted(component.value for component in self.liveness),
-            'audit_refusals': sorted(refusal.value for refusal in self.audit_refusals),
+            'audit_refusals': {
+                refusal.value: seen.isoformat() for refusal, seen in sorted(self.audit_refusals.items())
+            },
             'frozen_cut': None if self.frozen_cut is None else self.frozen_cut.isoformat(),
         }
 
@@ -429,8 +448,9 @@ def cohort_ops(
 
     A trial the caller steered (``measures.excluded``) or with no stored id is
     not comparable. A baseline link absent from the snapshot's sweep matches is
-    MISSING. Delivery and duplicate checks are left unknown for the caller to
-    supply.
+    MISSING, and so is an unhashed link. A linked write with no verdict while
+    its work is pending has its verdict pending. Delivery and duplicate checks
+    are left unknown for the caller to supply.
     """
     audits = {audit.key: audit for audit in snapshot.ops}
     sweeps = {match.link: match.rating for match in snapshot.sweep_matches}
@@ -441,7 +461,15 @@ def cohort_ops(
             continue
         link = baseline_link(trial)
         action = None if verdict is None else verdict.action
-        parent_id = link.parent_id if link is not None else (record.parent_id if action in SEPARATIONS else None)
+        separated = action in SEPARATIONS
+        candidate_due = link is not None or separated
+        if link is not None:
+            parent_id, sweep = link.parent_id, sweeps.get(link, SweepRating.MISSING)
+        elif record.linked_parent_id is not None:
+            # An unhashed link: in L, never in M; the pair was dropped, so the candidate was not due.
+            parent_id, sweep = record.linked_parent_id, SweepRating.MISSING
+        else:
+            parent_id, sweep = (record.parent_id if separated else None), None
         audit = audits.get(record.key)
         ops.append(CohortOp(
             op_id=_op_id(record),
@@ -449,10 +477,11 @@ def cohort_ops(
             settled_at=record.settled_at,
             arm=arm_of(record),
             parent_id=parent_id,
-            sweep=None if link is None else sweeps.get(link, SweepRating.MISSING),
+            sweep=sweep,
             action=action,
             readers=reader_answers(audit) if audit is not None else {},
             flags=audit.flags if audit is not None else frozenset(),
-            cost=write_cost(measures, verdict, candidate_due=parent_id is not None),
+            cost=write_cost(measures, verdict, candidate_due=candidate_due),
+            verdict_pending=parent_id is not None and verdict is None and record.work is WorkState.PENDING,
         ))
     return tuple(ops)

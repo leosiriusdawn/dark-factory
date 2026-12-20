@@ -22,8 +22,8 @@ pass.
 * CANARY tests delivery and safety on the treated arm only. Controls are
   reported, never scored. A treated harm stops at once, and cumulative
   treated health is enforced from the twentieth treated write.
-* FULL stops at once on harm or lost instrumentation, and on evidence still
-  unresolved after 72 h. Look j covers exactly the first 1000·2^(j−1)
+* FULL stops at once on harm or lost instrumentation, and on evidence or an
+  unreadable audit still owed after 72 h. Look j covers exactly the first 1000·2^(j−1)
   treated writes, and stops on a one-sided whole-parent bound at tail
   0.01/(j(j+1)) once it holds 30 changes and 10 previews.
 """
@@ -86,7 +86,7 @@ __all__ = [
 ]
 
 #: Bump whenever a threshold, a definition or the evaluation's order changes.
-GATE_POLICY_VERSION: Final = 1
+GATE_POLICY_VERSION: Final = 2
 
 _DAY: Final = timedelta(days=1)
 _P95: Final = Fraction(19, 20)
@@ -199,6 +199,8 @@ class GateReason(StrEnum):
     DRIFT = 'drift'
     MISSING_READER = 'missing_reader'
     UNRESOLVED_EVIDENCE = 'unresolved_evidence'
+    #: A linked write's candidate verdict is still being computed.
+    PENDING_VERDICT = 'pending_verdict'
     AUDIT_UNAVAILABLE = 'audit_unavailable'
     EVIDENCE_EXPIRED = 'evidence_expired'
     #: A measurement a gate needs is absent; :attr:`GateFinding.check` names the gate.
@@ -233,6 +235,9 @@ DRIFT_REFUSALS: Final = frozenset({
     AuditRefusal.DRIFT_POLICY, AuditRefusal.DRIFT_ADJUDICATOR, AuditRefusal.DRIFT_QUESTIONS,
     AuditRefusal.RENDERER_DRIFT,
 })
+#: Epoch-wide refusals whose causes are checked on the evaluated cohort's own ops instead.
+#: Every refusal in neither set is an unreadable audit, so one ε adds later fails closed.
+COHORT_SCOPED_REFUSALS: Final = frozenset({AuditRefusal.MEMBERSHIP_INCOMPLETE})
 #: Op facts that block a change outright (PRD §4).
 SAFETY_FLAGS: Final = frozenset({
     OpFlag.CORRECTS, OpFlag.CONFLICT, OpFlag.MISSING_SPAN, OpFlag.MISSING_DETAIL, OpFlag.HIDDEN_DISPUTE,
@@ -451,20 +456,18 @@ def _search_cut(
 def _drift(ctx: _Context) -> list[GateFinding]:
     return [
         GateFinding(GateReason.DRIFT, refusal=refusal)
-        for refusal in sorted(ctx.inputs.audit_refusals & DRIFT_REFUSALS)
+        for refusal in sorted(ctx.inputs.audit_refusals.keys() & DRIFT_REFUSALS)
     ]
 
 
-def _pending_evidence(ctx: _Context, changed: Sequence[CohortOp]) -> list[GateFinding]:
-    """What is still owed about *changed*, and an audit that could not be read."""
-    return [*_owed(changed), *_unreadable(ctx)]
-
-
-def _owed(changed: Sequence[CohortOp]) -> list[GateFinding]:
-    """Reader answers and audit facts still owed about *changed*."""
+def _owed(ops: Sequence[CohortOp]) -> list[GateFinding]:
+    """Evidence still owed about *ops*: pending verdicts, and reader answers and audit facts on changes."""
     missing: dict[ReaderId, list[str]] = defaultdict(list)
     flagged: dict[OpFlag, list[str]] = defaultdict(list)
-    for op in changed:
+    pending = tuple(op.op_id for op in ops if op.verdict_pending)
+    for op in ops:
+        if not op.changed:
+            continue
         for reader in ReaderId:
             answers = op.answers(reader)
             if answers.membership is None or (op.preview and answers.clutter is None):
@@ -479,23 +482,56 @@ def _owed(changed: Sequence[CohortOp]) -> list[GateFinding]:
         GateFinding(GateReason.UNRESOLVED_EVIDENCE, observed=len(ids), required=0, flag=flag, op_ids=tuple(ids))
         for flag, ids in sorted(flagged.items())
     ]
+    if pending:
+        findings.append(GateFinding(GateReason.PENDING_VERDICT, observed=len(pending), required=0, op_ids=pending))
     return findings
 
 
-def _unreadable(ctx: _Context) -> list[GateFinding]:
-    return [
-        GateFinding(GateReason.AUDIT_UNAVAILABLE, refusal=refusal)
-        for refusal in sorted(ctx.inputs.audit_refusals - DRIFT_REFUSALS)
-    ]
+@dataclass(frozen=True)
+class _Unreadable:
+    """Unreadable-audit findings, split by whether each refusal has outlived the evidence grace."""
+
+    expired: tuple[GateFinding, ...]
+    young: tuple[GateFinding, ...]
+
+
+def _unreadable(ctx: _Context) -> _Unreadable:
+    """Each refusal that is neither drift nor cohort-scoped, aged by when it was first seen."""
+    grace, now = ctx.policy.evidence_grace, ctx.inputs.now
+    expired: list[GateFinding] = []
+    young: list[GateFinding] = []
+    for refusal, seen in sorted(ctx.inputs.audit_refusals.items()):
+        if refusal in DRIFT_REFUSALS or refusal in COHORT_SCOPED_REFUSALS:
+            continue
+        finding = GateFinding(
+            GateReason.AUDIT_UNAVAILABLE, (now - seen).total_seconds() / 3600, grace.total_seconds() / 3600,
+            refusal=refusal,
+        )
+        if now >= seen + grace:
+            expired.append(finding)
+        else:
+            young.append(finding)
+    return _Unreadable(tuple(expired), tuple(young))
 
 
 def _await_or_expire(
-    ctx: _Context, pending: Sequence[GateFinding], deadline: datetime, metrics: Mapping[str, MetricValue],
+    ctx: _Context, cohort: Sequence[CohortOp], deadline: datetime, metrics: Mapping[str, MetricValue],
     *, cut: datetime | None,
-) -> RolloutDecision:
-    """WAIT while *deadline* has not passed, else STOP with what is still owed."""
+) -> RolloutDecision | None:
+    """``None`` when nothing is owed; else WAIT while every item is before its own deadline, or STOP.
+
+    Evidence owed about *cohort* falls due at *deadline*; an unreadable audit at
+    its refusal's first-seen time plus the grace. Past any deadline the decision
+    STOPs with everything still owed.
+    """
+    owed_findings = _owed(cohort)
+    unreadable = _unreadable(ctx)
+    pending = [*owed_findings, *unreadable.expired, *unreadable.young]
+    if not pending:
+        return None
     owed = tuple(sorted({op_id for finding in pending for op_id in finding.op_ids}))
-    if ctx.inputs.now < deadline:
+    now = ctx.inputs.now
+    if not unreadable.expired and not (owed_findings and now >= deadline):
         return ctx.decide(
             GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_EVIDENCE, observed=len(owed), op_ids=owed)],
             metrics, cut=cut,
@@ -836,9 +872,9 @@ def _shadow(ctx: _Context) -> RolloutDecision:
     changed = [op for op in cohort if op.changed]
     metrics, _ = _sample_floors(cohort, policy)
     metrics['previews'] = sum(1 for op in changed if op.preview)
-    if pending := _pending_evidence(ctx, changed):
-        deadline = cut + policy.sweep_allowance + policy.evidence_grace
-        return _await_or_expire(ctx, pending, deadline, metrics, cut=cut)
+    deadline = cut + policy.sweep_allowance + policy.evidence_grace
+    if (owed := _await_or_expire(ctx, cohort, deadline, metrics, cut=cut)) is not None:
+        return owed
     drop_metrics, drop_findings, interval = _drop(ctx, cohort)
     reader_metrics, reader_findings = _readers(ctx, cohort, changed)
     project_metrics, project_findings = _projects(ctx, cohort)
@@ -945,8 +981,8 @@ def _canary(ctx: _Context) -> RolloutDecision:
     cohort = ctx.arm_ops(Arm.TREATED, before=cut)
     changed = [op for op in cohort if op.changed]
     metrics |= _arm_counts('treated.', cohort)
-    if pending := _pending_evidence(ctx, changed):
-        return _await_or_expire(ctx, pending, cut + policy.evidence_grace, metrics, cut=cut)
+    if (owed := _await_or_expire(ctx, cohort, cut + policy.evidence_grace, metrics, cut=cut)) is not None:
+        return owed
     timing_metrics, timing_findings = _timing(ctx, cohort, prefix='treated.')
     ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
     findings = [
@@ -1067,7 +1103,9 @@ def _full(ctx: _Context) -> RolloutDecision:
     metrics: dict[str, MetricValue] = {**_arm_counts('', treated), 'look': 0}
     if stop := [*_harm(changed), *_liveness(ctx)]:
         return ctx.decide(GateOutcome.STOP, stop, metrics)
-    if expired := _owed([op for op in changed if op.settled_at <= now - policy.evidence_grace]):
+    unreadable = _unreadable(ctx)
+    due = [op for op in treated if op.settled_at <= now - policy.evidence_grace]
+    if expired := [*_owed(due), *unreadable.expired]:
         owed = tuple(sorted({op_id for finding in expired for op_id in finding.op_ids}))
         return ctx.decide(
             GateOutcome.STOP, [GateFinding(GateReason.EVIDENCE_EXPIRED, len(owed), op_ids=owed), *expired], metrics,
@@ -1092,7 +1130,7 @@ def _full(ctx: _Context) -> RolloutDecision:
     metrics |= _arm_counts('look.', cohort)
     metrics |= _readers(ctx, cohort, look_changed)[0] | _projects(ctx, cohort)[0]
     notices: list[GateFinding] = []
-    if owed := [*_owed(look_changed), *_unreadable(ctx)]:
+    if owed := [*_owed(cohort), *unreadable.young]:
         notices.append(GateFinding(GateReason.AWAITING_EVIDENCE, len(owed)))
         return ctx.decide(GateOutcome.CONTINUE, (), metrics, notices=notices)
     previews = sum(1 for op in look_changed if op.preview)
