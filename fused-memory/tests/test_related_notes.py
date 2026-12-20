@@ -580,3 +580,117 @@ class TestSearchDecoration:
         )
         assert projection.entries == reply['results']
         assert _decorated_entries(reply)
+
+
+def _without_reply_previews(reply: dict[str, Any]) -> dict[str, Any]:
+    return {
+        name: value for name, value in reply.items()
+        if name not in (RELATED_NOTES_KEY, RELATED_NOTES_UNAVAILABLE_KEY)
+    }
+
+
+async def _by_id(server: FastMCP, memory_id: str) -> dict[str, Any]:
+    return await _call(server, 'get_memory_by_id', memory_id=memory_id)
+
+
+async def _by_metadata(server: FastMCP, filters: dict[str, Any]) -> dict[str, Any]:
+    return await _call(server, 'get_memories_by_metadata', filters=filters)
+
+
+class TestExactAndMetadataDecoration:
+    @pytest.mark.asyncio
+    async def test_an_earlier_read_by_id_gains_one_preview(self, service, notes, decorated, baseline):
+        earlier_id = _seed_earlier(notes)
+        source_id = await _write_source(service, earlier_id)
+
+        reply = await _by_id(decorated, earlier_id)
+
+        [preview] = reply[RELATED_NOTES_KEY]
+        assert preview['label'] == RELATED_NOTE_LABEL
+        assert preview['id'] == source_id
+        assert preview['content'] == _SOURCE_TEXT
+        assert _without_reply_previews(reply) == await _by_id(baseline, earlier_id)
+
+    @pytest.mark.asyncio
+    async def test_the_source_read_by_id_stays_itself(self, service, notes, decorated, baseline):
+        earlier_id = _seed_earlier(notes)
+        source_id = await _write_source(service, earlier_id)
+
+        reply = await _by_id(decorated, source_id)
+
+        assert RELATED_NOTES_KEY not in reply
+        assert reply == await _by_id(baseline, source_id)
+
+    @pytest.mark.asyncio
+    async def test_an_earlier_that_is_a_child_keeps_its_parent_block(self, service, notes, decorated, baseline):
+        parent_id = seed(notes, 'The canonical record the earlier advice amends.', category=_SOURCE_CATEGORY)
+        earlier_id = seed(notes, _EARLIER_TEXT, category=_EARLIER_CATEGORY, parent_id=parent_id, kind='amendment')
+        source_id = await _write_source(service, earlier_id)
+
+        reply = await _by_id(decorated, earlier_id)
+        plain = await _by_id(baseline, earlier_id)
+
+        assert reply['grouped'] == plain['grouped']
+        assert reply['grouped']['parent']['id'] == parent_id
+        assert [preview['id'] for preview in reply[RELATED_NOTES_KEY]] == [source_id]
+
+    @pytest.mark.asyncio
+    async def test_a_long_warning_shows_every_span_in_the_exact_reply(self, service, notes, decorated):
+        earlier_id = _seed_earlier(notes)
+        text, spans = _text_with_spans([324, 665, 924], 1200)
+        await _write_source(service, earlier_id, text=text)
+
+        reply = await _by_id(decorated, earlier_id)
+
+        [preview] = reply[RELATED_NOTES_KEY]
+        assert preview['content'] == text
+        for span in spans:
+            assert span in preview['content']
+
+    @pytest.mark.asyncio
+    async def test_a_visible_source_leaves_a_metadata_read_undecorated(self, service, notes, decorated, baseline):
+        earlier_id = _seed_earlier(notes)
+        source_id = await _write_source(service, earlier_id)
+        filters = {'project_id': PROJECT}
+
+        reply = await _by_metadata(decorated, filters)
+
+        assert {record['id'] for record in reply['memories']} == {earlier_id, source_id}
+        assert _decorated_entries(reply, key='memories') == []
+        assert reply == await _by_metadata(baseline, filters)
+
+    @pytest.mark.asyncio
+    async def test_an_earlier_alone_in_a_metadata_read_gains_one_preview(self, service, notes, decorated, baseline):
+        earlier_id = _seed_earlier(notes)
+        source_id = await _write_source(service, earlier_id)
+        filters = {'category': _EARLIER_CATEGORY}
+
+        reply = await _by_metadata(decorated, filters)
+        plain = await _by_metadata(baseline, filters)
+
+        [entry] = _decorated_entries(reply, key='memories')
+        assert entry['id'] == earlier_id
+        assert [preview['id'] for preview in entry[RELATED_NOTES_KEY]] == [source_id]
+        assert reply['total'] == plain['total'] == 1
+        assert _without_previews(reply, key='memories') == plain
+
+    @pytest.mark.parametrize('surface', ['exact', 'metadata'])
+    @pytest.mark.asyncio
+    async def test_a_hydration_fault_yields_the_baseline_reply_and_says_so(
+        self, service, notes, decorated, baseline, related, monkeypatch, surface,
+    ):
+        earlier_id = _seed_earlier(notes)
+        await _write_source(service, earlier_id)
+
+        async def read(server: FastMCP) -> dict[str, Any]:
+            if surface == 'exact':
+                return await _by_id(server, earlier_id)
+            return await _by_metadata(server, {'category': _EARLIER_CATEGORY})
+
+        plain = await read(baseline)
+        monkeypatch.setattr(notes, 'get_points_by_ids', AsyncMock(side_effect=RuntimeError('qdrant down')))
+
+        reply = await read(decorated)
+
+        assert reply == {**plain, RELATED_NOTES_UNAVAILABLE_KEY: {'error_type': 'RuntimeError'}}
+        assert related.status().faults == 1
