@@ -685,7 +685,6 @@ class TestEndpointBundlesReachTheVendorDirectly:
 _VENDOR_ARCHITECT_ARMS = {
     'architect-codex-gpt6.3-astra': ('codex-gpt6.3-astra', 'codex', 'gpt-6.3-astra', 'xhigh'),
     'architect-glm-5.4-endpoint': ('glm-5.4-endpoint', 'claude', 'glm-5.4', 'high'),
-    'architect-glm-5.4-zcode': ('glm-5.4-zcode', 'zcode', 'glm-5.4', 'high'),
     'architect-gemini-4-neon-high-antigravity': (
         'gemini-4-neon-high-antigravity', 'gemini', 'gemini-4-neon', 'high',
     ),
@@ -719,9 +718,8 @@ class TestVendorArchitectArms:
         assert cfg.role == 'architect'
         assert (cfg.backend, cfg.model, cfg.effort) == (backend, model, effort)
 
-    @pytest.mark.parametrize('name', ['architect-glm-5.4-endpoint', 'architect-glm-5.4-zcode'])
-    def test_the_glm_arms_carry_the_zai_endpoint_and_the_key_read_at_call_time(self, name):
-        cfg = self._arm(name)
+    def test_the_glm_arm_carries_the_zai_endpoint_and_the_key_read_at_call_time(self):
+        cfg = self._arm('architect-glm-5.4-endpoint')
 
         assert cfg.env_overrides['ANTHROPIC_BASE_URL'] == 'https://api.z.ai/api/anthropic'
         assert cfg.env_overrides['ANTHROPIC_AUTH_TOKEN'] == 'zai-test-key'
@@ -751,7 +749,6 @@ class TestVendorArchitectArms:
         [
             ('architect-codex-gpt6.3-astra', 'metered'),
             ('architect-glm-5.4-endpoint', 'subscription'),
-            ('architect-glm-5.4-zcode', 'subscription'),
             ('architect-gemini-4-neon-high-antigravity', 'subscription'),
         ],
     )
@@ -774,3 +771,19 @@ class TestVendorArchitectArms:
         assert not [
             c.name for c in registered_configs() if c.role == 'architect' and c.backend == 'mimo'
         ]
+
+    def test_no_registered_architect_runs_on_zcode(self):
+        """The ZCode route left no plan.json on 2026-12-20, so it has no arm (plans/live-shadow-eval-prd.md decision 12)."""
+        from orchestrator.evals.configs import registered_configs
+
+        assert not [
+            c.name for c in registered_configs() if c.role == 'architect' and c.backend == 'zcode'
+        ]
+
+    def test_the_unable_zcode_architect_name_resolves_to_none(self):
+        """Removing the architect arm leaves its implementer sibling registered."""
+        from orchestrator.evals.configs import get_config_by_name
+
+        assert get_config_by_name('architect-glm-5.4-zcode') is None
+        sibling = get_config_by_name('glm-5.4-zcode')
+        assert sibling is not None and sibling.role == 'implementer'
