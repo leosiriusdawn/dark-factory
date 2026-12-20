@@ -3,10 +3,11 @@
 Pure aggregation over already-parsed ``merge_verify`` and ``merge_finalized``
 payloads (task 3188, PRD ε of plans/deep-merge-ahead-prd.md).  The fields it
 reads are defined by the payload contracts on
-orchestrator/src/orchestrator/event_store.py::EventType (``merge_verify`` and
+shared/src/shared/run_events.py::EventType (``merge_verify`` and
 ``merge_finalized``); this module consumes them and does not restate them.
-Windowing and I/O belong to the caller
-(orchestrator/src/orchestrator/digest.py::chain_telemetry_in_window).
+Windowing and I/O belong to each caller:
+orchestrator/src/orchestrator/digest.py::chain_telemetry_in_window and
+dashboard/src/dashboard/data/merge_queue.py::chains_in_window.
 """
 
 from __future__ import annotations

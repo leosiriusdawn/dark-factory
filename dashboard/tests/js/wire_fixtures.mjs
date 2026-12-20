@@ -225,6 +225,21 @@ export function escalationsPayload(subsections) {
   };
 }
 
+// A measured window that exercised no deep chain, as redux_api.py::_shape_chains
+// serves shared/src/shared/chain_telemetry.py::ChainTelemetry(): no buckets, and
+// both rates null, never 0.
+export function noDeepChains() {
+  return {
+    histogram: [],
+    deep_verifies: 0,
+    deep_failures: 0,
+    deep_fail_rate: null,
+    items_landed_via_chain: 0,
+    items_landed_per_deep_verify: null,
+    excluded_legacy_depth: 0,
+  };
+}
+
 // The unknown triad data/datum.py::unknown_datum emits, for a runs.db that
 // could not be read.
 function unreadWireDatum(reason) {
@@ -241,11 +256,14 @@ function unreadWireDatum(reason) {
 // attempts by outcome. With `unread`, the project's runs.db could not be read,
 // so its depth, landing rate and attempts are unknown. With `noRunsDb`, the
 // project has no runs.db file at all: it is served runs_db_present false, its
-// depth, landing rate and attempts unknown saying so. `active`, `recent` and
-// `metrics` are served as given.
+// depth, landing rate and attempts unknown saying so. `chains` is the window's
+// deep-chain telemetry as redux_api.py::_shape_chains serves it; when null, a
+// measured window with no deep chains (noDeepChains()). With `unread` or
+// `noRunsDb` it is unknown, as the depth is. `active`, `recent` and `metrics`
+// are served as given.
 export function mergeQueueBlock({
   bucketMinutes = null, buckets = 3, trailingMinutes = 1440, rates = null, meanPerDay = 1, outcomes = {},
-  unread = false, noRunsDb = false, active = [], recent = [], metrics = {},
+  unread = false, noRunsDb = false, active = [], recent = [], metrics = {}, chains = null,
 } = {}) {
   const labels = sampleLabels(buckets, bucketMinutes ?? 60);
   const rateLabels = rates ? sampleLabels(rates.length, bucketMinutes ?? 60) : labels;
@@ -275,7 +293,6 @@ export function mergeQueueBlock({
     recent,
     active,
     recent_total: wireDatum(0),
-    speculative: wireDatum({ hit_count: 0, discard_count: 0, total: 0, hit_rate: null }),
     in_queue: wireDatum(0),
     live_probe_configured: true,
     runs_db_present: !noRunsDb,
@@ -283,6 +300,7 @@ export function mergeQueueBlock({
     halt: { offline: true },
     train_events: [],
     train_throughput: wireDatum({}),
+    chains: unread ? unreadWireDatum(unreadReason) : wireDatum(chains ?? noDeepChains()),
     metrics,
   };
 }

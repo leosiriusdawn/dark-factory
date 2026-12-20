@@ -1,4 +1,4 @@
-"""Tests for orchestrator.chain_telemetry — the deep merge-ahead chain aggregation core (task 3188 ε)."""
+"""Tests for shared.chain_telemetry — the deep merge-ahead chain aggregation core (task 3188 ε)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import dataclasses
 
 import pytest
 
-from orchestrator.chain_telemetry import ChainBucket, ChainTelemetry, summarize_chain_telemetry
+from shared.chain_telemetry import ChainBucket, ChainTelemetry, summarize_chain_telemetry
 
 
 def _histogram_counts(telemetry: ChainTelemetry) -> dict[int, tuple[int, int]]:

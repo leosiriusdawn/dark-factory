@@ -30,6 +30,7 @@ from typing import Any, TypedDict, TypeVar
 
 import aiosqlite
 import httpx
+from shared.chain_telemetry import ChainTelemetry, summarize_chain_telemetry
 from shared.quality_series.landings import UnrecognisedTrainEvent, recorded_landing_instants
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 
@@ -605,68 +606,7 @@ async def recent_train_events(
 
 
 # ---------------------------------------------------------------------------
-# 5. Speculative stats
-# ---------------------------------------------------------------------------
-
-async def speculative_stats(
-    db: aiosqlite.Connection | None,
-    *,
-    hours: int = 24,
-    now: datetime | None = None,
-) -> Datum[dict]:
-    """Hit/discard counts and hit rate for speculative merge events.
-
-    Args:
-        db: aiosqlite connection, or None (no runs.db is open for the project).
-        hours: Look-back window in hours (default 24).
-        now: Reference timestamp for the cutoff. When None, ``datetime.now(UTC)``
-            is used. Pass an explicit value to share a timestamp with sibling calls.
-
-    Returns:
-        One ``Datum`` over ``{'hit_count', 'discard_count', 'total',
-        'hit_rate'}``, FRESH at *now* when the window was read. ``hit_rate`` is
-        None for a zero-attempt window, which has no rate. With no runs.db, or
-        when the read fails, the Datum is UNKNOWN with a reason saying which —
-        never measured-looking zeros.
-    """
-    bound = RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
-    if db is None:
-        return _no_runs_db()
-
-    async def _query(conn: aiosqlite.Connection) -> Datum[dict]:
-        since = _cutoff_iso(hours, now=now)
-        rows = await conn.execute_fetchall(
-            "SELECT event_type, COUNT(*) AS cnt "
-            "FROM events "
-            "WHERE event_type IN ('speculative_merge', 'speculative_discard') "
-            "  AND timestamp >= ? "
-            "GROUP BY event_type",
-            (since,),
-        )
-        hit_count = 0
-        discard_count = 0
-        for row in rows:
-            if row['event_type'] == 'speculative_merge':
-                hit_count = row['cnt']
-            else:
-                discard_count = row['cnt']
-        total = hit_count + discard_count
-        stats = {
-            'hit_count': hit_count,
-            'discard_count': discard_count,
-            'total': total,
-            'hit_rate': hit_count / total if total > 0 else None,
-        }
-        return Datum(stats, resolve_now(now), DatumState.FRESH, None, bound)
-
-    return await with_db(
-        db, _query,
-        unknown_datum('the speculative-merge events could not be read from runs.db', bound),
-    )
-
-
-# ---------------------------------------------------------------------------
-# 5b. Train throughput stats
+# 5. Train throughput stats
 # ---------------------------------------------------------------------------
 
 class TrainThroughput(TypedDict):
@@ -834,6 +774,71 @@ async def train_throughput_stats(
 
 
 # ---------------------------------------------------------------------------
+# 6. Deep-chain telemetry — the window's merge_verify and merge_finalized
+#    payloads, summarised by shared/src/shared/chain_telemetry.py
+# ---------------------------------------------------------------------------
+
+def _json_object(raw: str | None) -> dict[str, Any] | None:
+    """*raw* parsed, when it is a JSON object; None for anything else."""
+    try:
+        parsed = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+async def chains_in_window(
+    db: aiosqlite.Connection | None,
+    *,
+    hours: int = 24,
+    now: datetime | None = None,
+) -> Datum[ChainTelemetry]:
+    """Summarise the window's deep merge-ahead chains with ONE query.
+
+    Both event types are read over the one cutoff, so the items-landed
+    numerator and the deep-verify denominator cover the same span. A row
+    whose ``data`` is not a JSON object is skipped. Every rule (the deep
+    threshold, both rates, the legacy label) is
+    shared/src/shared/chain_telemetry.py::summarize_chain_telemetry's.
+
+    Args:
+        db: aiosqlite connection, or None (no runs.db is open for the project).
+        hours: Look-back window in hours (default 24).
+        now: Reference timestamp for the cutoff. When None, ``datetime.now(UTC)``
+            is used. Pass an explicit value to share a timestamp with sibling calls.
+
+    Returns:
+        One ``Datum[ChainTelemetry]``, FRESH at *now* when the window was read.
+        A window with no deep verifies is a measured record with null rates.
+        With no runs.db, or when the read fails, the Datum is UNKNOWN with a
+        reason saying which.
+    """
+    bound = RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
+    if db is None:
+        return _no_runs_db()
+
+    async def _query(conn: aiosqlite.Connection) -> Datum[ChainTelemetry]:
+        rows = await conn.execute_fetchall(
+            "SELECT event_type, data FROM events "
+            "WHERE event_type IN ('merge_verify', 'merge_finalized') AND timestamp >= ? "
+            "ORDER BY id",
+            (_cutoff_iso(hours, now=now),),
+        )
+        payloads: dict[str, list[dict[str, Any]]] = {'merge_verify': [], 'merge_finalized': []}
+        for row in rows:
+            data = _json_object(row['data'])
+            if data is not None:
+                payloads[row['event_type']].append(data)
+        telemetry = summarize_chain_telemetry(payloads['merge_verify'], payloads['merge_finalized'])
+        return Datum(telemetry, resolve_now(now), DatumState.FRESH, None, bound)
+
+    return await with_db(
+        db, _query,
+        unknown_datum('the merge_verify and merge_finalized events could not be read from runs.db', bound),
+    )
+
+
+# ---------------------------------------------------------------------------
 # 7. Per-project helpers
 # ---------------------------------------------------------------------------
 
@@ -928,10 +933,10 @@ def _unread_project(unread: Datum[Any], *, runs_db_present: bool) -> dict:
         'attempts': unread,
         'recent': [],
         'recent_total': unread,
-        'speculative': unread,
         'train_events': [],
         'train_throughput': unread,
         'landing_rate': unread,
+        'chains': unread,
         'runs_db_present': runs_db_present,
     }
 
@@ -953,8 +958,8 @@ async def build_per_project_merge_queue(
     the same ``hours`` window every other leg uses, and ``recent_total`` is
     how many that window holds (see :func:`recent_merges`).
 
-    ``depth_timeseries``, ``attempts``, ``recent_total``, ``speculative``,
-    ``train_throughput`` and ``landing_rate`` are Datums: a ``db=None`` project, a
+    ``depth_timeseries``, ``attempts``, ``recent_total``, ``train_throughput``,
+    ``landing_rate`` and ``chains`` are Datums: a ``db=None`` project, a
     leg that raises, or a project whose whole build fails serves them UNKNOWN
     with a reason rather than zeros that read as measured. ``landing_rate``
     reads the file at the project's ``path``, not through the connection.
@@ -968,13 +973,14 @@ async def build_per_project_merge_queue(
             for a ``db=None`` project; a label it omits is never assumed absent.
 
     Returns:
-        Dict ``{pid: {depth_timeseries, attempts, recent, recent_total, speculative, train_events, train_throughput, landing_rate, runs_db_present}}``,
+        Dict ``{pid: {depth_timeseries, attempts, recent, recent_total, train_events, train_throughput, landing_rate, chains, runs_db_present}}``,
         where ``depth_timeseries`` is a ``Datum[ChartData]``, ``attempts`` a
         ``Datum[MergeAttempts]``
         (the shaper projects its outcome chart and latency), ``recent_total``
-        a ``Datum[int]``, ``speculative`` a ``Datum[dict]``,
-        ``train_throughput`` a ``Datum[TrainThroughput]`` and ``landing_rate``
-        a ``Datum[LandingRateSeries]``. ``runs_db_present``
+        a ``Datum[int]``,
+        ``train_throughput`` a ``Datum[TrainThroughput]``, ``landing_rate``
+        a ``Datum[LandingRateSeries]`` and ``chains`` a
+        ``Datum[ChainTelemetry]``. ``runs_db_present``
         is False only for a project with no runs.db file, which keeps that
         project out of the client's runs.db totals.
     """
@@ -991,9 +997,9 @@ async def build_per_project_merge_queue(
                     queue_depth_timeseries(db, hours=hours, now=now),
                     merge_attempts(db, hours=hours, now=now),
                     recent_merges(db, limit=RECENT_MERGES_CAP, hours=hours, now=now),
-                    speculative_stats(db, hours=hours, now=now),
                     recent_train_events(db, hours=hours, now=now),
                     train_throughput_stats(db, hours=hours, now=now),
+                    chains_in_window(db, hours=hours, now=now),
                     return_exceptions=True,
                 ),
                 landing_rate(None if db is None else project.path, hours=hours, now=now),
@@ -1001,7 +1007,7 @@ async def build_per_project_merge_queue(
             )
             if isinstance(connection_legs, BaseException):
                 raise connection_legs
-            depth_r, attempts_r, recent_r, spec_r, train_r, throughput_r = connection_legs
+            depth_r, attempts_r, recent_r, train_r, throughput_r, chains_r = connection_legs
             depth = _leg_or_unread(depth_r, _unread_leg(pid, 'merge depth'), f'{pid}/depth')
             attempts = _leg_or_unread(attempts_r, _unread_leg(pid, 'merge attempts'), f'{pid}/attempts')
             unread_total = _unread_leg(pid, 'recent merges')
@@ -1010,21 +1016,21 @@ async def build_per_project_merge_queue(
                 lambda cause: {'rows': [], 'total': unread_total(cause)},
                 f'{pid}/recent',
             )
-            spec = _leg_or_unread(spec_r, _unread_leg(pid, 'speculative-merge stats'), f'{pid}/speculative')
             train_events_list = safe_gather_result(train_r, [], f'{pid}/train_events')
             train_throughput = _leg_or_unread(
                 throughput_r, _unread_leg(pid, 'train throughput'), f'{pid}/train_throughput',
             )
             rate = _leg_or_unread(rate_r, _unread_leg(pid, 'landing rate'), f'{pid}/landing_rate')
+            chains = _leg_or_unread(chains_r, _unread_leg(pid, 'deep-chain telemetry'), f'{pid}/chains')
             return pid, {
                 'depth_timeseries': depth,
                 'attempts': attempts,
                 'recent': recent['rows'],
                 'recent_total': recent['total'],
-                'speculative': spec,
                 'train_events': train_events_list,
                 'train_throughput': train_throughput,
                 'landing_rate': rate,
+                'chains': chains,
                 'runs_db_present': True,
             }
         except Exception as exc:

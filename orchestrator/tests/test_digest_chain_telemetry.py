@@ -9,10 +9,10 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from shared.chain_telemetry import ChainBucket, ChainTelemetry
 from test_digest import _make_digest_inputs
 
 import orchestrator.digest as digest
-from orchestrator.chain_telemetry import ChainBucket, ChainTelemetry
 from orchestrator.event_store import EventStore
 
 _WINDOW_START = '2026-05-10T00:00:00+00:00'
