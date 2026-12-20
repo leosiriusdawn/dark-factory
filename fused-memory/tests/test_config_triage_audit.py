@@ -36,6 +36,7 @@ class TestDefaults:
         assert section.renderer_timeout_seconds > 0
         assert section.run_deadline_seconds > 0
         assert section.renderer_version == 1
+        assert section.answer_fault_limit == 3
 
     def test_no_field_can_substitute_a_model(self):
         for model in (TriageAuditConfig, OpusRouteConfig, AstraRouteConfig):
@@ -98,7 +99,7 @@ class TestBounds:
     @pytest.mark.parametrize('field', [
         'daily_call_cap', 'pending_capacity', 'throttle_floor_seconds', 'latch_after_failures',
         'receipt_deadline_hours', 'call_timeout_seconds', 'run_deadline_seconds',
-        'renderer_timeout_seconds', 'renderer_version',
+        'renderer_timeout_seconds', 'renderer_version', 'answer_fault_limit',
     ])
     @pytest.mark.parametrize('value', [0, -1])
     def test_a_non_positive_bound_is_refused_naming_its_field(self, field: str, value: int):

@@ -315,6 +315,66 @@ class TestReadings:
             assert needle.encode('utf-8') not in blob, needle
 
 
+def answer_fault(item_id: str, fault: ReaderFault = ReaderFault.INVALID_EVIDENCE) -> ReaderOutcome:
+    return ReaderOutcome(reader=ReaderId.OPUS, question=Question.HARM, item_id=item_id, fault=fault)
+
+
+@pytest.fixture
+def limited(data_dir: Path):
+    """A ledger that exhausts a key at its second answer fault."""
+    opened = AuditLedger(ledger_path(data_dir), config=CONFIG.model_copy(update={'answer_fault_limit': 2}))
+    yield opened
+    opened.close()
+
+
+class TestAnswerFaults:
+    @pytest.mark.defect('review:14599:c163d0b95146')
+    @pytest.mark.parametrize('faults', [
+        (ReaderFault.INVALID_EVIDENCE, ReaderFault.INVALID_EVIDENCE),
+        (ReaderFault.MALFORMED, ReaderFault.INCOMPLETE),
+    ])
+    def test_answer_faults_exhaust_a_key_at_the_limit(self, limited: AuditLedger, faults):
+        keys = [key(f'i{n}') for n in range(4)]
+        limited.enroll(EPOCH, keys, at=T0)
+        for fault in faults:
+            limited.record_reading(EPOCH, key('i0'), rendering_digest=None, outcome=answer_fault('i0', fault), at=T0)
+
+        assert key('i0') not in {d.key for d in limited.due(EPOCH, at=T0)}
+        again = limited.enroll(EPOCH, [*keys, key('i4')], at=T0)
+        assert key('i0') not in again.askable
+        assert (again.enrolled, again.already, again.shed) == (1, 4, 0), 'its place is freed for i4'
+        with pytest.raises(LookupError):
+            limited.record_reading(
+                EPOCH, key('i0'), rendering_digest=None, outcome=answer_fault('i0'), at=T0,
+            )
+        assert limited.queue_summary(EPOCH, at=T0).exhausted == 1
+
+    @pytest.mark.defect('review:14599:c163d0b95146')
+    def test_route_faults_never_exhaust_a_key(self, limited: AuditLedger):
+        limited.enroll(EPOCH, [key('i0')], at=T0)
+        for _ in range(3):
+            limited.record_reading(EPOCH, key('i0'), rendering_digest=None, outcome=throttled('i0'), at=T0)
+
+        assert [d.key for d in limited.due(EPOCH, at=T0)] == [key('i0')]
+        assert limited.queue_summary(EPOCH, at=T0).exhausted == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14599:c163d0b95146')
+    async def test_a_stale_rendered_reask_that_keeps_faulting_is_exhausted(self, limited: AuditLedger):
+        rendered = key('i0', question=Question.RENDERED)
+        limited.enroll(EPOCH, [rendered], at=T0)
+        answered = await harm_outcome('i0')
+        limited.record_reading(EPOCH, rendered, rendering_digest=DIGEST_A, outcome=answered, at=T0)
+        for _ in range(2):
+            limited.record_reading(EPOCH, rendered, rendering_digest=DIGEST_B, outcome=answer_fault('i0'), at=T0)
+
+        assert limited.queue_summary(EPOCH, at=T0).exhausted == 1
+        assert rendered not in limited.enroll(EPOCH, [rendered], at=T0).askable
+        [stored] = limited.readings(EPOCH)
+        assert (stored.key, stored.rendering_digest) == (rendered, DIGEST_A)
+        assert stored.record == answered.as_record()
+
+
 class TestDailyCallBudget:
     def test_calls_are_counted_per_utc_day_across_readers(self, ledger: AuditLedger):
         assert ledger.calls_left(T0) == 5

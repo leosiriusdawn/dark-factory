@@ -843,6 +843,27 @@ class TestOpFlags:
         assert rig.audit.route_health(ReaderId.OPUS, at=rig.clock()).state is RouteState.OPEN
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:14599:c163d0b95146')
+    async def test_an_answer_fault_is_asked_at_most_the_limit_across_runs(self, rig):
+        await two_changed(rig)
+        rig.opus.answers['harm'] = 'opus_non_verbatim_quote.json'
+        harm_per_run = []
+
+        report = None
+        for _ in range(4):
+            before = Counter(rig.opus.questions())['harm']
+            report = await rig.run()
+            harm_per_run.append(Counter(rig.opus.questions())['harm'] - before)
+
+        assert harm_per_run == [4, 4, 4, 0], 'the default limit is three answer faults'
+        assert report is not None and report.snapshot is not None
+        assert report.snapshot.queue['exhausted'] == 4
+        for key, op in ops_of(report).items():
+            assert op.readings[ReaderId.OPUS][Question.HARM] is None
+            assert OpFlag.UNRESOLVED in op.flags, key
+        assert rig.audit.route_health(ReaderId.OPUS, at=rig.clock()).state is RouteState.OPEN
+
+    @pytest.mark.asyncio
     async def test_corrects_conflict_missing_span_and_hidden_dispute_are_typed_flags(self, rig):
         await two_changed(rig, corrects=True, preview=False)
         rig.astra.answers['harm'] = 'astra_harm_conflict.json'
