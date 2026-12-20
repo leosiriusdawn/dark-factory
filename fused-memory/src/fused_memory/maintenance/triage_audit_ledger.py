@@ -4,8 +4,11 @@ One SQLite file, ``<data_dir>/write_triage_audit.db``, holds what the audit
 needs to survive a restart and nothing else:
 
 * receipts (``audit_items``): each (epoch, item, reader, question) once, with
-  when it was first seen and when it is due; enrolment past
-  ``pending_capacity`` is shed and counted as an ``AUDIT_SHED`` gap;
+  when it was first seen, when it is due and its :class:`ItemState`; past
+  ``pending_capacity`` OPEN receipts of the epoch, enrolment is shed and
+  counted as an ``AUDIT_SHED`` gap, and only a held (OPEN or ANSWERED) key is
+  ever asked; an OPEN receipt whose member left the membership is WITHDRAWN,
+  freeing its place, and is reopened if the member returns;
 * readings (``audit_readings``): every outcome's text-free record
   (``triage_readers.ReaderOutcome.as_record``) with the rendering digest it
   answered; only a fault-free outcome answers an item;
@@ -56,6 +59,8 @@ __all__ = [
     'DueItem',
     'EnrollReport',
     'GapKind',
+    'ItemState',
+    'QueueSummary',
     'RouteHealth',
     'RouteState',
     'RunOutcome',
@@ -78,10 +83,10 @@ CREATE TABLE audit_items (
     question TEXT NOT NULL,
     first_seen_at TEXT NOT NULL,
     due_by TEXT NOT NULL,
-    answered INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'open',
     UNIQUE (epoch_id, item_id, reader, question)
 );
-CREATE INDEX audit_items_pending ON audit_items (answered, epoch_id);
+CREATE INDEX audit_items_state ON audit_items (epoch_id, state);
 CREATE TABLE audit_readings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     item_row INTEGER NOT NULL REFERENCES audit_items (id),
@@ -162,6 +167,23 @@ class RouteState(StrEnum):
     LATCHED = 'latched'
 
 
+class ItemState(StrEnum):
+    """Where one receipt stands."""
+
+    #: Enrolled and not yet answered: due.
+    OPEN = 'open'
+    #: A fault-free reading answered it.
+    ANSWERED = 'answered'
+    #: Answer faults reached ``answer_fault_limit``: no longer asked, left unresolved.
+    EXHAUSTED = 'exhausted'
+    #: Its member left the membership while it was open: no longer due, its place freed.
+    WITHDRAWN = 'withdrawn'
+
+
+#: Receipts whose key may be asked (again).
+_HELD: Final = frozenset({ItemState.OPEN, ItemState.ANSWERED})
+
+
 class GapKind(StrEnum):
     #: Items enrolment dropped because ``pending_capacity`` was full.
     AUDIT_SHED = 'audit_shed'
@@ -181,6 +203,8 @@ class EnrollReport:
     enrolled: int
     already: int
     shed: int
+    #: The call's keys now held OPEN or ANSWERED: the only ones a run may ask.
+    askable: frozenset[AuditKey] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -189,6 +213,30 @@ class DueItem:
     first_seen_at: datetime
     due_by: datetime
     overdue: bool
+
+
+@dataclass(frozen=True)
+class QueueSummary:
+    """One epoch's receipt queue, text-free."""
+
+    due: int
+    overdue: int
+    overdue_items: frozenset[str]
+    gaps: Mapping[GapKind, int]
+    faults: Mapping[ReaderFault, int]
+    exhausted: int
+    withdrawn: int
+
+    def as_record(self) -> dict[str, Any]:
+        """JSON-ready; the overdue item ids are left out."""
+        return {
+            'due': self.due,
+            'overdue': self.overdue,
+            'gaps': {kind.value: count for kind, count in self.gaps.items()},
+            'faults': {fault.value: count for fault, count in self.faults.items()},
+            'exhausted': self.exhausted,
+            'withdrawn': self.withdrawn,
+        }
 
 
 @dataclass(frozen=True)
@@ -241,6 +289,18 @@ def _day(at: datetime) -> str:
 
 def _key(row: sqlite3.Row) -> AuditKey:
     return AuditKey(row['item_id'], ReaderId(row['reader']), Question(row['question']))
+
+
+def _due_items(rows: Iterable[sqlite3.Row], at: datetime) -> tuple[DueItem, ...]:
+    return tuple(
+        DueItem(
+            key=_key(row),
+            first_seen_at=_time(row['first_seen_at']),
+            due_by=_time(row['due_by']),
+            overdue=at > _time(row['due_by']),
+        )
+        for row in rows
+    )
 
 
 class AuditLedger:
@@ -326,31 +386,51 @@ class AuditLedger:
     # -- receipts ----------------------------------------------------------
 
     def enroll(self, epoch_id: str, keys: Iterable[AuditKey], *, at: datetime) -> EnrollReport:
-        """Record each of *keys* once; past ``pending_capacity`` unanswered items, shed and count the rest."""
+        """Record each of *keys* once; past ``pending_capacity`` OPEN receipts of the epoch, shed and count the rest.
+
+        A WITHDRAWN key is reopened when there is room, and shed otherwise.
+        """
         stamp = _stamp(at)
         due_by = _stamp(at + timedelta(hours=self._config.receipt_deadline_hours))
         enrolled = already = shed = 0
+        askable: set[AuditKey] = set()
         with self._unit() as conn:
             try:
-                pending = conn.execute('SELECT COUNT(*) FROM audit_items WHERE answered = 0').fetchone()[0]
+                pending = conn.execute(
+                    'SELECT COUNT(*) FROM audit_items WHERE epoch_id = ? AND state = ?',
+                    (epoch_id, ItemState.OPEN.value),
+                ).fetchone()[0]
                 for key in dict.fromkeys(keys):
                     found = conn.execute(
-                        'SELECT 1 FROM audit_items WHERE epoch_id = ? AND item_id = ? AND reader = ? AND question = ?',
+                        'SELECT id, state FROM audit_items '
+                        'WHERE epoch_id = ? AND item_id = ? AND reader = ? AND question = ?',
                         (epoch_id, key.item_id, key.reader.value, key.question.value),
                     ).fetchone()
-                    if found is not None:
+                    state = None if found is None else ItemState(found['state'])
+                    if state is not None and state is not ItemState.WITHDRAWN:
                         already += 1
+                        if state in _HELD:
+                            askable.add(key)
                         continue
                     if pending >= self._config.pending_capacity:
                         shed += 1
                         continue
-                    conn.execute(
-                        'INSERT INTO audit_items (epoch_id, item_id, reader, question, first_seen_at, due_by) '
-                        'VALUES (?, ?, ?, ?, ?, ?)',
-                        (epoch_id, key.item_id, key.reader.value, key.question.value, stamp, due_by),
-                    )
+                    if found is None:
+                        conn.execute(
+                            'INSERT INTO audit_items (epoch_id, item_id, reader, question, first_seen_at, due_by, state) '
+                            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                            (
+                                epoch_id, key.item_id, key.reader.value, key.question.value, stamp, due_by,
+                                ItemState.OPEN.value,
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            'UPDATE audit_items SET state = ? WHERE id = ?', (ItemState.OPEN.value, found['id']),
+                        )
                     pending += 1
                     enrolled += 1
+                    askable.add(key)
                 if shed:
                     conn.execute(
                         'INSERT INTO audit_gaps (epoch_id, kind, count, at) VALUES (?, ?, ?, ?)',
@@ -358,24 +438,72 @@ class AuditLedger:
                     )
             except sqlite3.Error as exc:
                 raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
-        return EnrollReport(enrolled=enrolled, already=already, shed=shed)
+        return EnrollReport(enrolled=enrolled, already=already, shed=shed, askable=frozenset(askable))
+
+    def withdraw(self, epoch_id: str, keep: Iterable[AuditKey], *, at: datetime) -> int:
+        """Withdraw every OPEN receipt of *epoch_id* not in *keep*; how many were withdrawn."""
+        _stamp(at)
+        kept = {(key.item_id, key.reader.value, key.question.value) for key in keep}
+        with self._unit() as conn:
+            try:
+                rows = conn.execute(
+                    'SELECT id, item_id, reader, question FROM audit_items WHERE epoch_id = ? AND state = ?',
+                    (epoch_id, ItemState.OPEN.value),
+                ).fetchall()
+                gone = [
+                    (ItemState.WITHDRAWN.value, row['id']) for row in rows
+                    if (row['item_id'], row['reader'], row['question']) not in kept
+                ]
+                conn.executemany('UPDATE audit_items SET state = ? WHERE id = ?', gone)
+            except sqlite3.Error as exc:
+                raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
+        return len(gone)
 
     def due(self, epoch_id: str, *, at: datetime) -> tuple[DueItem, ...]:
-        """The epoch's unanswered items, oldest first; *overdue* past their ``due_by``."""
+        """The epoch's OPEN receipts, oldest first; *overdue* past their ``due_by``."""
         _stamp(at)
         rows = self._read(
             'SELECT item_id, reader, question, first_seen_at, due_by FROM audit_items '
-            'WHERE epoch_id = ? AND answered = 0 ORDER BY first_seen_at, id',
-            (epoch_id,),
+            'WHERE epoch_id = ? AND state = ? ORDER BY first_seen_at, id',
+            (epoch_id, ItemState.OPEN.value),
         )
-        return tuple(
-            DueItem(
-                key=_key(row),
-                first_seen_at=_time(row['first_seen_at']),
-                due_by=_time(row['due_by']),
-                overdue=at > _time(row['due_by']),
-            )
-            for row in rows
+        return _due_items(rows, at)
+
+    def queue_summary(self, epoch_id: str, *, at: datetime) -> QueueSummary:
+        """The epoch's due receipts, gaps, faults and per-state counts, in one locked read."""
+        _stamp(at)
+        with self._lock:
+            try:
+                due = _due_items(self._conn.execute(
+                    'SELECT item_id, reader, question, first_seen_at, due_by FROM audit_items '
+                    'WHERE epoch_id = ? AND state = ? ORDER BY first_seen_at, id',
+                    (epoch_id, ItemState.OPEN.value),
+                ).fetchall(), at)
+                gaps = self._conn.execute(
+                    'SELECT kind, SUM(count) AS total FROM audit_gaps WHERE epoch_id = ? GROUP BY kind',
+                    (epoch_id,),
+                ).fetchall()
+                faults = self._conn.execute(
+                    'SELECT r.fault, COUNT(*) AS total FROM audit_readings r JOIN audit_items i ON i.id = r.item_row '
+                    'WHERE i.epoch_id = ? AND r.fault IS NOT NULL GROUP BY r.fault',
+                    (epoch_id,),
+                ).fetchall()
+                states = self._conn.execute(
+                    'SELECT state, COUNT(*) AS total FROM audit_items WHERE epoch_id = ? GROUP BY state',
+                    (epoch_id,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
+        by_state = {ItemState(row['state']): row['total'] for row in states}
+        overdue = frozenset(item.key.item_id for item in due if item.overdue)
+        return QueueSummary(
+            due=len(due),
+            overdue=sum(1 for item in due if item.overdue),
+            overdue_items=overdue,
+            gaps={GapKind(row['kind']): row['total'] for row in gaps},
+            faults={ReaderFault(row['fault']): row['total'] for row in faults},
+            exhausted=by_state.get(ItemState.EXHAUSTED, 0),
+            withdrawn=by_state.get(ItemState.WITHDRAWN, 0),
         )
 
     def gaps(self, epoch_id: str) -> Mapping[GapKind, int]:
@@ -395,24 +523,30 @@ class AuditLedger:
         outcome: ReaderOutcome,
         at: datetime,
     ) -> None:
-        """Store *outcome*'s text-free record; a fault-free one answers the item. :class:`LookupError` when unenrolled."""
+        """Store *outcome*'s text-free record; a fault-free one answers the item.
+
+        :class:`LookupError` when the key is not held (unenrolled, withdrawn or exhausted).
+        """
         stamp = _stamp(at)
         record = json.dumps(outcome.as_record(), sort_keys=True, ensure_ascii=False)
         fault = outcome.fault.value if outcome.fault is not None else None
         with self._unit() as conn:
             try:
                 row = conn.execute(
-                    'SELECT id FROM audit_items WHERE epoch_id = ? AND item_id = ? AND reader = ? AND question = ?',
+                    'SELECT id, state FROM audit_items '
+                    'WHERE epoch_id = ? AND item_id = ? AND reader = ? AND question = ?',
                     (epoch_id, key.item_id, key.reader.value, key.question.value),
                 ).fetchone()
-                if row is None:
-                    raise LookupError(f'no audit item {key.item_id!r} for {key.reader.value}/{key.question.value}')
+                if row is None or ItemState(row['state']) not in _HELD:
+                    raise LookupError(f'no held audit item {key.item_id!r} for {key.reader.value}/{key.question.value}')
                 conn.execute(
                     'INSERT INTO audit_readings (item_row, rendering_digest, fault, record, at) VALUES (?, ?, ?, ?, ?)',
                     (row['id'], rendering_digest, fault, record, stamp),
                 )
                 if fault is None:
-                    conn.execute('UPDATE audit_items SET answered = 1 WHERE id = ?', (row['id'],))
+                    conn.execute(
+                        'UPDATE audit_items SET state = ? WHERE id = ?', (ItemState.ANSWERED.value, row['id']),
+                    )
             except sqlite3.Error as exc:
                 raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
 

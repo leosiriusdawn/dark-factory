@@ -36,9 +36,12 @@ reader's conflict, a loss span a read hides, a hidden dispute, an unresolved
 or overdue answer).
 
 :func:`run_audit` is one bounded run of the queue: it refuses before calling
-on any refusal but an incomplete membership, enrolls every member's questions
-as receipts, renders each earlier record once, then asks the due questions one
-request at a time, MEMBERSHIP before HARM before RENDERED, in item-id order. A
+on any refusal but an incomplete membership, withdraws the open receipts of
+questions that left the membership (a member whose pair is gone), enrolls
+every askable member's questions as receipts, renders each earlier record
+once, then asks the due questions one request at a time, MEMBERSHIP before
+HARM before RENDERED, in item-id order. Only a key the ledger holds is asked:
+one shed at ``pending_capacity`` waits for a later run. A
 RENDERED answer is due again when its earlier record's worst rendering changed.
 A route fault (a 429, a timeout, a refused key, a drifted model) is recorded
 on the route and sheds that reader's remaining work for the run, so a route
@@ -712,16 +715,11 @@ class _LedgerView:
 
 
 def _ledger_view(audit_ledger: AuditLedger, epoch_id: str, now: datetime) -> _LedgerView:
-    due = audit_ledger.due(epoch_id, at=now)
+    summary = audit_ledger.queue_summary(epoch_id, at=now)
     return _LedgerView(
-        overdue_items=frozenset(item.key.item_id for item in due if item.overdue),
+        overdue_items=summary.overdue_items,
         readings=audit_ledger.readings(epoch_id),
-        queue={
-            'due': len(due),
-            'overdue': sum(1 for item in due if item.overdue),
-            'gaps': {kind.value: count for kind, count in audit_ledger.gaps(epoch_id).items()},
-            'faults': {fault.value: count for fault, count in audit_ledger.fault_counts(epoch_id).items()},
-        },
+        queue=summary.as_record(),
     )
 
 
@@ -977,7 +975,7 @@ _CALL_BLOCKING: Final = frozenset(AuditRefusal) - {AuditRefusal.MEMBERSHIP_INCOM
 _QUESTION_ORDER: Final[Mapping[Question, int]] = {
     Question.MEMBERSHIP: 0, Question.HARM: 1, Question.RENDERED: 2,
 }
-_COUNT_KEYS: Final = ('calls', 'readings', 'faults', 'enrolled', 'shed', 'skipped', 'unrouted')
+_COUNT_KEYS: Final = ('calls', 'readings', 'faults', 'enrolled', 'shed', 'withdrawn', 'skipped', 'unrouted')
 
 
 @dataclass(frozen=True)
@@ -1075,19 +1073,18 @@ async def _run(
         return report(RunOutcome.REFUSED, refusals=snapshot.refusals, epoch_id=epoch.epoch_id, snapshot=snapshot)
 
     askable = [item for item in membership.items() if item.trial.pair is not None]
-    enrolled = await asyncio.to_thread(
-        deps.audit_ledger.enroll,
-        epoch.epoch_id,
-        [AuditKey(item.item_id, reader, item.question) for item in askable for reader in ReaderId],
-        at=now,
+    keys = [AuditKey(item.item_id, reader, item.question) for item in askable for reader in ReaderId]
+    counts['withdrawn'] += await asyncio.to_thread(
+        deps.audit_ledger.withdraw, epoch.epoch_id, keep=keys, at=now,
     )
+    enrolled = await asyncio.to_thread(deps.audit_ledger.enroll, epoch.epoch_id, keys, at=now)
     counts['enrolled'] += enrolled.enrolled
     counts['shed'] += enrolled.shed
     if not deps.routes:
         return report(RunOutcome.REFUSED, refusals=snapshot.refusals, epoch_id=epoch.epoch_id, snapshot=snapshot)
 
     readings = await asyncio.to_thread(deps.audit_ledger.readings, epoch.epoch_id)
-    work = _work(askable, readings, renders)
+    work = _work(askable, readings, renders, held=enrolled.askable)
     outcome = await _drain(deps, epoch, work, counts, deadline=deadline) if work else RunOutcome.IDLE
     after = await audit_snapshot(
         deps.store, deps.link_heal_path, deps.audit_ledger, epoch=epoch, expected=deps.expected,
@@ -1119,9 +1116,13 @@ async def _survey(
 
 
 def _work(
-    items: Sequence[AuditItem], readings: Sequence[StoredReading], renders: RenderReport | None,
+    items: Sequence[AuditItem],
+    readings: Sequence[StoredReading],
+    renders: RenderReport | None,
+    *,
+    held: frozenset[AuditKey],
 ) -> list[_Work]:
-    """What is due: each unanswered (item, reader), and each RENDERED answer whose worst rendering changed.
+    """What is due: each unanswered held (item, reader), and each RENDERED answer whose worst rendering changed.
 
     MEMBERSHIP, then HARM, then RENDERED; item-id order within each.
     """
@@ -1135,6 +1136,8 @@ def _work(
             if rendering is None:
                 continue
         for reader in ReaderId:
+            if AuditKey(item.item_id, reader, item.question) not in held:
+                continue
             key = (item.item_id, reader)
             if key in answered and (rendering is None or answered[key] == rendering.digest):
                 continue

@@ -382,14 +382,9 @@ def _status_record(deps: CommandDeps, epoch: EpochState | None, now: datetime) -
         }
         for record in ledger.last_runs(limit=STATUS_RUNS)
     ]
-    queue: dict[str, Any] = {'due': 0, 'overdue': 0, 'gaps': {}}
+    queue: dict[str, Any] = {'due': 0, 'overdue': 0, 'gaps': {}, 'faults': {}, 'exhausted': 0, 'withdrawn': 0}
     if epoch is not None:
-        due = ledger.due(epoch.epoch_id, at=now)
-        queue = {
-            'due': len(due),
-            'overdue': sum(1 for item in due if item.overdue),
-            'gaps': {kind.value: count for kind, count in ledger.gaps(epoch.epoch_id).items()},
-        }
+        queue = ledger.queue_summary(epoch.epoch_id, at=now).as_record()
     return {
         'epoch_id': None if epoch is None else epoch.epoch_id,
         'enabled': deps.config.triage_audit.enabled,
