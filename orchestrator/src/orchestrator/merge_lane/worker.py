@@ -1402,6 +1402,8 @@ class _TrainMergeHost(_GateHost, Protocol):
     # retry's separate, larger budget.
     _post_merge_verify_narrowed_retries: MutableMapping[str, int]
     _cas_retries: dict[str, int]
+    # The declared train whose CAS is in progress (task 7309).
+    _train_landing: TrainLandingWindow
 
     # ── Class-level thresholds ────────────────────────────────────────────
     MAX_POST_MERGE_VERIFY_NARROWED_RETRIES: int
@@ -3098,8 +3100,18 @@ class _TrainCasPorts:
     started_monotonic: float
 
     async def advance(self, cursor: CasCursor) -> AdvanceOutcome:
+        """One CAS attempt, lost-CAS retries included, behind the abandonment checkpoint.
+
+        A train an operator cancelled raises :class:`TrainMergeAbandoned` here,
+        before anything is journalled.  Otherwise the train enters its landing
+        window with no await in between, and leaves it again only when main did
+        not move to this tree (``cas_failed``, ``rebased_pending_reverify``).
+        """
+        if self.req.result.cancelled():
+            raise TrainMergeAbandoned(TrainAbandonPoint.BEFORE_CAS)
+        self.worker._train_landing.enter(self.req.request_id)
         _log_contended_advance(f'Train {self.req.train_id}', cursor, self.worker.MAX_CAS_RETRIES)
-        return await _journal_landed_then_advance(
+        adv = await _journal_landed_then_advance(
             getattr(self.worker, '_landed_outbox', None), self.worker._git_ops,
             task_id=self.req.task_id,
             branch_tip_sha=self.branch_tip_sha,
@@ -3111,6 +3123,9 @@ class _TrainCasPorts:
             expected_main=cursor.expected_main,
             reverify_on_rebase=True,
         )
+        if adv.result in ('cas_failed', 'rebased_pending_reverify'):
+            self.worker._train_landing.leave(self.req.request_id)
+        return adv
 
     async def main_sha(self) -> str:
         return await self.worker._git_ops.get_main_sha()
@@ -3249,7 +3264,9 @@ async def _advance_train(
     (task 5070).  A cleared gate makes the rebased tip the next candidate; a
     red re-verify ends the loop.  Every lost CAS and every rebase spends one
     retry of ``worker.MAX_CAS_RETRIES``, and running out ends the loop as
-    ``'cas_failed'``.
+    ``'cas_failed'``.  Each CAS holds the train in its landing window, which
+    refuses an operator's cancel (task 7309), and a cancelled train stops
+    before its next CAS.
     """
     ports = _TrainCasPorts(worker, req, merge_wt, branch_tip_sha, started_monotonic)
     cursor = CasCursor.start(merge_commit, verified_on=main_sha)
@@ -11787,6 +11804,82 @@ class SpeculativeMergeWorker:
             train.result.set_result(MergeOutcome('superseded', reason=_COALESCE_DISSOLVED_REASON))
         self._retire_item(train.request_id)
 
+    async def _merge_and_hand_on_train(
+        self, req: GroupMergeRequest, actual_main: str, t0: float,
+    ) -> None:
+        """Run the dequeued train *req*'s merge and hand its outcome to the verifier.
+
+        A train an operator cancelled (:class:`TrainAbandoned`) is dropped
+        instead.  The caller leaves the train's landing window once this returns
+        or raises, so the train is never cancellable between a landed CAS and
+        its outcome's handover.
+        """
+        outcome = await _do_train_merge(self, req)
+        if isinstance(outcome, TrainAbandoned):
+            # An operator cancelled it (task 7309): nothing landed and nothing
+            # awaits an outcome.
+            self._drop_abandoned(req)
+            return
+        # 1867: coalesce-train derail recovery.
+        # Both hooks below are gated on the coalesce prefix so
+        # declared trains (kept alive by the tip workflow's re-fire)
+        # are never touched.
+        if req.train_id.startswith(_COALESCE_TRAIN_ID_PREFIX):
+            # δ/1720: one-strike exclusion on risky outcomes so
+            # derailed members are not immediately re-coalesced.
+            # Kept on the narrower _COALESCE_RISKY_TERMINAL_STATES
+            # set ('blocked','error') — conflicts and wip_halted are
+            # excluded intentionally (conflict may resolve, wip_halted
+            # is policy-driven).
+            if outcome.status in _COALESCE_RISKY_TERMINAL_STATES:
+                self._mark_coalesce_derailed(req.member_task_ids)
+            # 1867: durable re-drive — re-drive any absorbed members
+            # that are still merge-deferred to solo merge, after
+            # handing each back on its pre-stack tip (task 4953,
+            # _unwind_coalesce_train).  Gated on
+            # outcome != 'done' (success path owns all member flips).
+            # Broader than _COALESCE_RISKY_TERMINAL_STATES: the
+            # per-member is_ancestor guard makes all non-done outcomes
+            # safe (already-landed members flip done, genuinely-
+            # unlanded members flip pending for solo re-dispatch).
+            #
+            # Note — wip_halted IS included here (unlike one-strike
+            # exclusion).  A coalesce GroupMergeRequest with
+            # wip_halted has no awaiter to re-fire it, so absorbed
+            # members would be permanently stranded in merge-deferred
+            # if we skipped re-drive.  Re-pending sends them back to
+            # the scheduler as solo candidates; each fresh workflow
+            # will hit the WIP-halt barrier independently and wait
+            # correctly.  The one-strike exclusion rationale (wip_halted
+            # is "policy-driven") governs whether to EXCLUDE members
+            # from the NEXT coalescing pass, which is a separate gate.
+            #
+            # Known gap (out of scope): if _do_train_merge returns
+            # 'done' but mark_member_done suffers a transient
+            # get_statuses error, one or more members may be left
+            # un-flipped in merge-deferred.  The re-drive below is
+            # intentionally excluded for the 'done' path because the
+            # success flow already logs "manual cleanup required" for
+            # TRAIN_PARTIAL_FLIP.  Covering the done-path gap is a
+            # follow-up task.
+            if outcome.status != 'done':
+                await self._unwind_coalesce_train(req, actual_main)
+        _train_decided_item = DecidedItem(
+            request=req,
+            base_sha=actual_main, speculative=False,
+            immediate_outcome=outcome,
+            started_monotonic=t0,
+        )
+        await self._verifier_queue.put(_train_decided_item)
+        # Train is put with speculative=False so the verifier
+        # will NOT release the slot on drain.  Release explicitly
+        # if the train was prefetched as a speculative item.
+        self._speculation_controller.on_abort()
+        self._note_transition(
+            req.request_id, ItemLifecycleState.MERGING,
+            ItemLifecycleState.AWAITING_VERIFY, live_obj=_train_decided_item,
+        )
+
     async def _await_unadvanced_predecessor(self, train_id: str) -> bool:
         """Park a dequeued train until the previous merge has finalized.
 
@@ -12366,72 +12459,12 @@ class SpeculativeMergeWorker:
                             # verifier, so the finally's MERGING gate passes
                             # over it.
                             continue
-                        outcome = await _do_train_merge(self, req)
-                        if isinstance(outcome, TrainAbandoned):
-                            # An operator cancelled it (task 7309): nothing
-                            # landed and nothing awaits an outcome.
-                            self._drop_abandoned(req)
-                            merging = None
-                            continue
-                        # 1867: coalesce-train derail recovery.
-                        # Both hooks below are gated on the coalesce prefix so
-                        # declared trains (kept alive by the tip workflow's re-fire)
-                        # are never touched.
-                        if req.train_id.startswith(_COALESCE_TRAIN_ID_PREFIX):
-                            # δ/1720: one-strike exclusion on risky outcomes so
-                            # derailed members are not immediately re-coalesced.
-                            # Kept on the narrower _COALESCE_RISKY_TERMINAL_STATES
-                            # set ('blocked','error') — conflicts and wip_halted are
-                            # excluded intentionally (conflict may resolve, wip_halted
-                            # is policy-driven).
-                            if outcome.status in _COALESCE_RISKY_TERMINAL_STATES:
-                                self._mark_coalesce_derailed(req.member_task_ids)
-                            # 1867: durable re-drive — re-drive any absorbed members
-                            # that are still merge-deferred to solo merge, after
-                            # handing each back on its pre-stack tip (task 4953,
-                            # _unwind_coalesce_train).  Gated on
-                            # outcome != 'done' (success path owns all member flips).
-                            # Broader than _COALESCE_RISKY_TERMINAL_STATES: the
-                            # per-member is_ancestor guard makes all non-done outcomes
-                            # safe (already-landed members flip done, genuinely-
-                            # unlanded members flip pending for solo re-dispatch).
-                            #
-                            # Note — wip_halted IS included here (unlike one-strike
-                            # exclusion).  A coalesce GroupMergeRequest with
-                            # wip_halted has no awaiter to re-fire it, so absorbed
-                            # members would be permanently stranded in merge-deferred
-                            # if we skipped re-drive.  Re-pending sends them back to
-                            # the scheduler as solo candidates; each fresh workflow
-                            # will hit the WIP-halt barrier independently and wait
-                            # correctly.  The one-strike exclusion rationale (wip_halted
-                            # is "policy-driven") governs whether to EXCLUDE members
-                            # from the NEXT coalescing pass, which is a separate gate.
-                            #
-                            # Known gap (out of scope): if _do_train_merge returns
-                            # 'done' but mark_member_done suffers a transient
-                            # get_statuses error, one or more members may be left
-                            # un-flipped in merge-deferred.  The re-drive below is
-                            # intentionally excluded for the 'done' path because the
-                            # success flow already logs "manual cleanup required" for
-                            # TRAIN_PARTIAL_FLIP.  Covering the done-path gap is a
-                            # follow-up task.
-                            if outcome.status != 'done':
-                                await self._unwind_coalesce_train(req, actual_main)
-                        _train_decided_item = DecidedItem(
-                            request=req,
-                            base_sha=actual_main, speculative=False,
-                            immediate_outcome=outcome,
-                            started_monotonic=t0,
-                        )
-                        await self._verifier_queue.put(_train_decided_item)
-                        # Train is put with speculative=False so the verifier
-                        # will NOT release the slot on drain.  Release explicitly
-                        # if the train was prefetched as a speculative item.
-                        self._speculation_controller.on_abort()
-                        self._note_transition(
-                            req.request_id, ItemLifecycleState.MERGING,
-                            ItemLifecycleState.AWAITING_VERIFY, live_obj=_train_decided_item,
-                        )
+                        try:
+                            await self._merge_and_hand_on_train(req, actual_main, t0)
+                        finally:
+                            # The train is out of MERGING, or dropped: its
+                            # outcome is decided (task 7309).
+                            self._train_landing.leave(req.request_id)
                         merging = None
                         continue
 
