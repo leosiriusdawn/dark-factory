@@ -258,6 +258,7 @@ class TestRowBackendWindow:
         result = _cap()
         decision = _decision(result)
         assert isinstance(decision.outcome, CapHit)
+        assert decision.outcome.resets_at is not None
         # REAL_CLI_CAP_HIT_MESSAGES[2] names a reset 3h after the moment it
         # was classified; observe it then so the expected wait is exact.
         observed_at = decision.outcome.resets_at - timedelta(hours=3)
@@ -267,6 +268,8 @@ class TestRowBackendWindow:
     def test_an_unattributed_cap_waits_its_window_then_resumes_if_eligible(self) -> None:
         result = _cap()
         decision = _decision(result, AccountVerdict.UNATTRIBUTED_CAP)
+        assert isinstance(decision.outcome, CapHit)
+        assert decision.outcome.resets_at is not None
         observed_at = decision.outcome.resets_at - timedelta(hours=3)
         step = decide(decision, _facts(result, observed_at=observed_at), _policy())
         assert step == Wait(seconds=10800.0, then=Then.RESUME_IF_ELIGIBLE, cap_hits=1)
@@ -458,6 +461,7 @@ class TestUngated:
             classify_invocation(result, strict_confirm=True), AccountVerdict.NOT_ACCOUNT, '', None,
         )
         assert isinstance(decision.outcome, CapHit)
+        assert decision.outcome.resets_at is not None
         observed_at = decision.outcome.resets_at - timedelta(hours=3)
         step = decide(decision, _facts(result, observed_at=observed_at), _policy())
         assert step == Wait(seconds=10800.0, then=Then.RESUME_IF_ELIGIBLE, cap_hits=1)
