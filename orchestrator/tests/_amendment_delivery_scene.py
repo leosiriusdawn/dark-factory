@@ -3,7 +3,8 @@
 Its dispatch chains run ``plans/task-amendment-delivery-prd.md`` §10 rows 1–12
 in ``test_amendment_delivery_boundary.py`` (task 4037, η), and the
 premise-correction write-back in ``test_workflow_premise_correction.py``
-(task 4560).
+(task 4560), and the branch-growth revalidation in
+``test_workflow_branch_growth.py`` (task 5732).
 
 The scene holds what outlives a dispatch: a real repo and task worktree, a real
 GitOps, the task's durable ``.task-meta`` roots, a real EventStore, a
@@ -42,6 +43,7 @@ from _briefing_helpers import memory_transport
 from _git_fixtures import RepoSeed, seed_repo
 from _merged_in_branch import git
 from _raising_merge_queue import Enqueued, QueuedRequest, RaisingMergeQueue
+from _stacked_repo import ledger_of
 from _workflow_helpers import (
     FakeMcp,
     FakeMetadataBackend,
@@ -191,6 +193,9 @@ class Execution:
     outcome: WorkflowOutcome
     session_id: str
     prompts: list[str]
+    roles: list[str] = field(default_factory=list)
+    """The role name of each agent invocation, in order, beside *prompts*."""
+    terminal_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -205,15 +210,20 @@ class Submission:
 
 
 class AmendmentScene:
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, **config_overrides: Any) -> None:
+        """*config_overrides* are OrchestratorConfig fields set over the scene's own."""
         self.repo = seed_repo(tmp_path / 'repo', _SEED)
         self.worktree = tmp_path / 'wt'
         git(self.repo, 'worktree', 'add', '-q', '-b', f'task/{TASK_ID}', str(self.worktree))
         self.git_ops = _make_git_ops(self.repo)
         self.config = _config(
-            self.repo, revalidation_skip_enabled=True, plan_text_fp_gate_enabled=True,
-            max_execute_iterations=1,
+            self.repo, **{
+                'revalidation_skip_enabled': True, 'plan_text_fp_gate_enabled': True,
+                'max_execute_iterations': 1, **config_overrides,
+            },
         )
+        self.lock_grants = True
+        """Whether the scheduler grants a dispatch's widened module locks (``blast_radius_result.applied``)."""
         self.artifacts = TaskArtifacts.for_task(self.worktree, TASK_ID)
         """The plan tools' view of the task's artifacts, outside any one dispatch."""
         self.event_store = EventStore(tmp_path / 'runs.db', run_id='amendment-delivery')
@@ -304,6 +314,23 @@ class AmendmentScene:
 
     def rebase_onto_main(self) -> None:
         git(self.worktree, 'rebase', '-q', 'main')
+
+    async def stack_on_predecessor(self, commits: int) -> str:
+        """Put the task branch on a predecessor branch *commits* commits above main, recorded as its stack base.
+
+        The predecessor's commits write ``pred/p<i>.py``. Returns its tip.
+        """
+        predecessor = self.worktree.parent / 'predecessor'
+        git(self.repo, 'worktree', 'add', '-q', '-b', 'task/predecessor', str(predecessor), 'main')
+        for i in range(commits):
+            (predecessor / 'pred').mkdir(exist_ok=True)
+            (predecessor / 'pred' / f'p{i}.py').write_text(f'p = {i}\n')
+            git(predecessor, 'add', '--', f'pred/p{i}.py')
+            git(predecessor, 'commit', '-q', '-m', f'predecessor commit {i}')
+        tip = git(predecessor, 'rev-parse', 'HEAD')
+        git(self.worktree, 'reset', '-q', '--hard', tip)
+        await ledger_of(self.git_ops).record(f'task/{TASK_ID}', tip)
+        return tip
 
     def plan(self) -> dict:
         return self.artifacts.read_plan()
@@ -405,6 +432,28 @@ class AmendmentScene:
             outcome = await workflow._execute_iterations()
         return Execution(outcome=outcome, session_id=workflow.session_id, prompts=prompts)
 
+    async def execute_passes(
+        self, description: str, details: str | None = None, *, passes: Sequence[Sequence[Action]],
+    ) -> Execution:
+        """A dispatch that takes the plan as it stands, then runs EXECUTE with the agent running *passes* in order.
+
+        Invocation n, whatever its role, runs ``passes[n]``. The PLAN phase
+        must take the revalidation skip, as in :meth:`execute`.
+        """
+        workflow = self._workflow(description, details)
+        with self._agent([], []):
+            planned = await workflow._plan()
+        assert planned is WorkflowOutcome.PLANNED, planned
+        prompts: list[str] = []
+        roles: list[str] = []
+        with self._agent(prompts, passes, roles):
+            outcome = await workflow._execute_iterations()
+        report = workflow._terminal_report
+        return Execution(
+            outcome=outcome, session_id=workflow.session_id, prompts=prompts, roles=roles,
+            terminal_reason=report.reason if report else None,
+        )
+
     async def submit(self) -> Submission:
         """A fresh workflow's merge submission of the plan on disk, from MERGE.
 
@@ -433,12 +482,12 @@ class AmendmentScene:
 
     @contextmanager
     def _agent(
-        self, prompts: list[str], passes: Sequence[Sequence[Action]],
+        self, prompts: list[str], passes: Sequence[Sequence[Action]], roles: list[str] | None = None,
     ) -> Iterator[None]:
         """Stand in for the agent subprocess: record the prompt, run the next pass, succeed.
 
         Invocation n runs ``passes[n]``; an invocation no pass was scripted
-        for fails the row.
+        for fails the row. *roles*, when given, gets each invocation's role name.
         """
         async def stand_in_agent(**kwargs: Any) -> AgentResult:
             assert len(prompts) < len(passes), (
@@ -446,6 +495,8 @@ class AmendmentScene:
                 f'{len(passes)} pass(es) were scripted'
             )
             actions = passes[len(prompts)]
+            if roles is not None:
+                roles.append(kwargs['label'].rsplit('[', 1)[1].rstrip(']'))
             prompts.append(await built_prompt(kwargs))
             for action in actions:
                 action(self)
@@ -494,7 +545,7 @@ class AmendmentScene:
         task = self._stored_task()
         scheduler = MagicMock()
         scheduler.set_task_status = AsyncMock()
-        wire_metadata_backend(scheduler, self._metadata, seed=task['metadata'], grants=True)
+        wire_metadata_backend(scheduler, self._metadata, seed=task['metadata'], grants=self.lock_grants)
         scheduler.get_task = AsyncMock(side_effect=lambda _task_id: self._stored_task())
         scheduler.amend_task_text = AsyncMock(side_effect=self._amend_task_text)
         workflow = TaskWorkflow(
