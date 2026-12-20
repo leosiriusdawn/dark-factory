@@ -24,7 +24,7 @@ from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _eval_refusal import answered, server_refused_agent_result
+from _eval_refusal import answered, refused_agent_result, server_refused_agent_result
 from _orch_helpers import build_usage_gate
 from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_result import AgentResult, CliSubtype
@@ -929,6 +929,43 @@ class TestRunnerIsolation:
         assert declared.role == 'reviewer_trial'
         assert result.reviews['r1']['verdict'] == 'PASS'
 
+    @pytest.mark.defect('followup:14766:010fbf3dfec533f3')
+    @pytest.mark.parametrize('gated_with_spec_token', [False, True], ids=['no-gate', 'gate-but-spec-token'])
+    @pytest.mark.asyncio
+    async def test_an_ungated_reviewer_waits_out_a_cap(
+        self, monkeypatch, source: _Source, gated_with_spec_token: bool,
+    ) -> None:
+        """A dispatch outside the pool (no gate, or a spec token) still waits out a cap and is answered."""
+        if gated_with_spec_token:
+            monkeypatch.setenv('TOK', 'secret')
+            spec = ReviewerSpec(name='r1', model='opus', specialization='Testing.', oauth_token_env='TOK')
+            gate: UsageGate | None = cast(UsageGate, object())
+        else:
+            spec = ReviewerSpec(name='r1', model='opus', specialization='Testing.')
+            gate = None
+        variant = VariantConfig(name='cap_variant', description='Test', reviewers=[spec])
+        answer = _make_verdict_writing_invoke(verdict='PASS')
+        calls = {'n': 0}
+
+        async def _capped_then_answered(**kwargs):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return refused_agent_result()
+            return await answer(**kwargs)
+
+        sleep = AsyncMock()
+        with (
+            patch('orchestrator.evals.reviewer_trial.runner.invoke_agent', side_effect=_capped_then_answered) as mock_invoke,
+            patch('shared.cli_invoke.asyncio.sleep', sleep),
+        ):
+            result = await run_panel(variant, _diff_in(source), stagger_secs=0, max_retries=1, usage_gate=gate)
+
+        assert result.reviews['r1']['verdict'] == 'PASS'
+        assert mock_invoke.await_count == 2
+        sleep.assert_awaited_once()
+        if gated_with_spec_token:
+            assert [c.kwargs['oauth_token'] for c in mock_invoke.await_args_list] == ['secret', 'secret']
+
 
 def _capturing_invoke(seen: list[dict]):
     """A live-transport reviewer stub that also records what the clone looked like."""
@@ -1149,7 +1186,7 @@ def _counted_reviewers() -> Iterator[list[str]]:
         return await write_verdict(**kwargs)
 
     async def _cap_retry(usage_gate, label, *, invoke_fn, backend, **kwargs):
-        dispatched.append('gated')
+        dispatched.append('gated' if usage_gate is not None else 'ungated')
         return await write_verdict(**kwargs)
 
     with (
