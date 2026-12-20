@@ -1689,8 +1689,28 @@ class TestObservationEvidence:
 
         with pytest.raises(ValueError, match=reason.value):
             await store.record_gaps(epoch.epoch_id, reason, 1)
+        await store.record_gaps(epoch.epoch_id, GapReason.SHED, 2)
 
-        assert set((await store.gap_counts(epoch.epoch_id)).values()) == {0}
+        counts = await store.gap_counts(epoch.epoch_id)
+        assert counts[GapReason.SHED] == 2
+        assert sum(counts.values()) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('count', [True, -1], ids=['bool', 'negative'])
+    async def test_record_gaps_refuses_a_count_that_is_not_a_non_negative_int(
+        self, store: TriageStore, count: int,
+    ):
+        epoch = await _shadow(store)
+
+        with pytest.raises(ValueError, match='non-negative int'):
+            await store.record_gaps(epoch.epoch_id, GapReason.SHED, count)
+        await store.record_gaps(epoch.epoch_id, GapReason.SHED, 0)
+        await store.record_gaps(epoch.epoch_id, GapReason.RECEIPT_EXPIRED, 3)
+
+        counts = await store.gap_counts(epoch.epoch_id)
+        assert counts[GapReason.SHED] == 0
+        assert counts[GapReason.RECEIPT_EXPIRED] == 3
+        assert sum(counts.values()) == 3
 
     @pytest.mark.asyncio
     async def test_redirects_count_only_settled_linked_trials_of_the_epoch(
