@@ -13,17 +13,28 @@ exactly: D as a Fraction, every count rule in integers. Nothing is rounded to
 pass.
 
 * OFF and STOPPED are inert. A stop is latched, and nothing here reopens it.
+* BASELINE promotes after seven complete UTC days with every component's
+  liveness proven and its health measured; missing evidence then stops.
 * SHADOW freezes the first complete UTC day d in [14, 28] whose counts alone
   meet the floors, once the 48 h sweep allowance after it has passed. A cut
   the caller persisted is never re-selected. The frozen cohort is scored
   once, after its evidence is complete or the 72 h grace has run out.
+* CANARY tests delivery and safety on the treated arm only. Controls are
+  reported, never scored. A treated harm stops at once, and cumulative
+  treated health is enforced from the twentieth treated write.
+* FULL stops at once on harm or lost instrumentation, and on evidence still
+  unresolved after 72 h. Look j covers exactly the first 1000·2^(j−1)
+  treated writes, and stops on a one-sided whole-parent bound at tail
+  0.01/(j(j+1)) once it holds 30 changes and 10 previews.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
+import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -46,12 +57,18 @@ from fused_memory.maintenance.triage_readers import ReaderId
 from fused_memory.maintenance.triage_statistics import (
     DECISION_DRAWS,
     DECISION_SEED,
+    MAX_DRAWS,
     PairedCluster,
     PairedInterval,
     RateBound,
+    RatioStatistic,
+    Side,
+    look_draws,
+    look_tail,
     nearest_rank,
     paired_difference,
     paired_interval,
+    ratio_bounds,
 )
 from fused_memory.maintenance.triage_sweep_evidence import SweepRating
 from fused_memory.services.triage_evidence import MetricValue, Phase
@@ -65,6 +82,7 @@ __all__ = [
     'GateReason',
     'RolloutDecision',
     'evaluate_rollout',
+    'evaluate_rollout_off_loop',
 ]
 
 #: Bump whenever a threshold, a definition or the evaluation's order changes.
@@ -97,6 +115,21 @@ class GatePolicy:
     concentration_min_changes: int = 5
     max_distracting_percent: int = 20
     min_previews: int = 10
+    # Baseline.
+    baseline_days: int = 7
+    # Canary.
+    canary_min_days: int = 7
+    canary_min_treated: int = 100
+    canary_min_changes: int = 5
+    canary_min_previews: int = 2
+    canary_health_from: int = 20
+    # Full monitoring.
+    first_look_writes: int = 1000
+    look_min_changes: int = 30
+    look_min_previews: int = 10
+    sparse_alert_days: int = 28
+    health_window: timedelta = timedelta(hours=24)
+    health_min_observations: int = 100
     # Operational health.
     max_judge_p95_seconds: float = 10.0
     max_spend_per_write_usd: float = 0.01
@@ -143,6 +176,7 @@ class GateReason(StrEnum):
 
     NOT_ARMED = 'not_armed'
     LATCHED = 'latched'
+    AWAITING_DAYS = 'awaiting_days'
     AWAITING_CUT = 'awaiting_cut'
     AWAITING_EVIDENCE = 'awaiting_evidence'
     #: No daily cut met the sample floors by the enrollment cap.
@@ -160,6 +194,8 @@ class GateReason(StrEnum):
     CLUTTER_ABOVE_CEILING = 'clutter_above_ceiling'
     SAFETY_FAILURE = 'safety_failure'
     DUPLICATE_STANDALONE = 'duplicate_standalone'
+    #: A treated change did not reach the store as the candidate decided.
+    UNDELIVERED_CHANGE = 'undelivered_change'
     DRIFT = 'drift'
     MISSING_READER = 'missing_reader'
     UNRESOLVED_EVIDENCE = 'unresolved_evidence'
@@ -178,6 +214,18 @@ class GateReason(StrEnum):
     SWEEP_OVERDUE = 'sweep_overdue'
     READ_LATENCY = 'read_latency'
     ADD_LATENCY = 'add_latency'
+    #: Full monitoring: the upper bound on mean wrong links avoided fell below the floor.
+    AVOIDANCE_DETERIORATED = 'avoidance_deteriorated'
+    #: Full monitoring: a reader's lower bound on useful links lost exceeds the ceiling.
+    LOSS_DETERIORATED = 'loss_deteriorated'
+    #: Full monitoring: a reader's lower bound on distracting previews exceeds the ceiling.
+    CLUTTER_DETERIORATED = 'clutter_deteriorated'
+    #: The next look needs more than the draw cap: a fresh measurement epoch is required.
+    MONITORING_CAP = 'monitoring_cap'
+    #: A notice: the look holds too few changes or previews to bound.
+    SPARSE_DATA = 'sparse_data'
+    #: A notice: the full phase is still sparse after the alert horizon.
+    SPARSE_ALERT = 'sparse_alert'
 
 
 #: Refusals that mean the evidence was produced under other rules: a fresh shadow is required (PRD §5).
@@ -408,7 +456,12 @@ def _drift(ctx: _Context) -> list[GateFinding]:
 
 
 def _pending_evidence(ctx: _Context, changed: Sequence[CohortOp]) -> list[GateFinding]:
-    """What is still owed about *changed*: reader answers, unresolved audits, an unreadable audit."""
+    """What is still owed about *changed*, and an audit that could not be read."""
+    return [*_owed(changed), *_unreadable(ctx)]
+
+
+def _owed(changed: Sequence[CohortOp]) -> list[GateFinding]:
+    """Reader answers and audit facts still owed about *changed*."""
     missing: dict[ReaderId, list[str]] = defaultdict(list)
     flagged: dict[OpFlag, list[str]] = defaultdict(list)
     for op in changed:
@@ -426,11 +479,14 @@ def _pending_evidence(ctx: _Context, changed: Sequence[CohortOp]) -> list[GateFi
         GateFinding(GateReason.UNRESOLVED_EVIDENCE, observed=len(ids), required=0, flag=flag, op_ids=tuple(ids))
         for flag, ids in sorted(flagged.items())
     ]
-    findings += [
+    return findings
+
+
+def _unreadable(ctx: _Context) -> list[GateFinding]:
+    return [
         GateFinding(GateReason.AUDIT_UNAVAILABLE, refusal=refusal)
         for refusal in sorted(ctx.inputs.audit_refusals - DRIFT_REFUSALS)
     ]
-    return findings
 
 
 def _await_or_expire(
@@ -455,21 +511,31 @@ def _liveness(ctx: _Context) -> list[GateFinding]:
     ]
 
 
-def _safety(changed: Sequence[CohortOp]) -> list[GateFinding]:
-    """Safety flags and duplicate standalones among *changed*; an unchecked duplicate is missing evidence."""
+def _harm(changed: Sequence[CohortOp]) -> list[GateFinding]:
+    """Known harm among *changed*: safety flags, duplicate standalones and undelivered treated changes."""
     findings: list[GateFinding] = []
     for flag in sorted(SAFETY_FLAGS):
         ids = tuple(op.op_id for op in changed if flag in op.flags)
         if ids:
             findings.append(GateFinding(GateReason.SAFETY_FAILURE, len(ids), 0, flag=flag, op_ids=ids))
-    duplicates = tuple(op.op_id for op in changed if op.duplicate)
-    if duplicates:
-        findings.append(GateFinding(GateReason.DUPLICATE_STANDALONE, len(duplicates), 0, op_ids=duplicates))
-    unchecked = tuple(op.op_id for op in changed if op.duplicate is None)
-    if unchecked:
-        findings.append(GateFinding(
-            GateReason.MISSING_MEASUREMENT, check=GateReason.DUPLICATE_STANDALONE, op_ids=unchecked,
-        ))
+    for reason, ids in (
+        (GateReason.DUPLICATE_STANDALONE, tuple(op.op_id for op in changed if op.duplicate)),
+        (GateReason.UNDELIVERED_CHANGE, tuple(op.op_id for op in changed if op.delivered is False)),
+    ):
+        if ids:
+            findings.append(GateFinding(reason, len(ids), 0, op_ids=ids))
+    return findings
+
+
+def _unchecked(changed: Sequence[CohortOp], *, delivery: bool) -> list[GateFinding]:
+    """Changes whose duplicate check, or (for treated changes) delivery, was never measured."""
+    findings: list[GateFinding] = []
+    for check, ids in (
+        (GateReason.DUPLICATE_STANDALONE, tuple(op.op_id for op in changed if op.duplicate is None)),
+        (GateReason.UNDELIVERED_CHANGE, tuple(op.op_id for op in changed if delivery and op.delivered is None)),
+    ):
+        if ids:
+            findings.append(_missing(check, ids))
     return findings
 
 
@@ -636,7 +702,7 @@ def _missing(check: GateReason, op_ids: tuple[str, ...] = ()) -> GateFinding:
 
 
 def _timing(
-    ctx: _Context, window: Sequence[CohortOp],
+    ctx: _Context, window: Sequence[CohortOp], *, prefix: str = '',
 ) -> tuple[dict[str, MetricValue], list[GateFinding]]:
     """Judge p95 over each write's critical path and the average spend per write (PRD §6)."""
     unmeasured = tuple(op.op_id for op in window if op.cost is None)
@@ -647,17 +713,19 @@ def _timing(
     changed = sorted(op.cost.total_seconds for op in window if op.changed and op.cost is not None)
     spend = math.fsum(cost.spend_usd for cost in costs) / len(costs)
     metrics: dict[str, MetricValue] = {
-        'judge_p95_seconds': p95,
-        'changed_judge_p95_seconds': nearest_rank(changed, _P95) if changed else None,
-        'spend_per_write_usd': spend,
-        'spend_bounded_writes': sum(1 for cost in costs if cost.spend_is_bound),
+        f'{prefix}judge_p95_seconds': p95,
+        f'{prefix}changed_judge_p95_seconds': nearest_rank(changed, _P95) if changed else None,
+        f'{prefix}spend_per_write_usd': spend,
+        f'{prefix}spend_bounded_writes': sum(1 for cost in costs if cost.spend_is_bound),
     }
     findings: list[GateFinding] = []
     if p95 > ctx.policy.max_judge_p95_seconds:
-        findings.append(GateFinding(GateReason.JUDGE_P95, p95, ctx.policy.max_judge_p95_seconds, 'judge_p95_seconds'))
+        findings.append(GateFinding(
+            GateReason.JUDGE_P95, p95, ctx.policy.max_judge_p95_seconds, f'{prefix}judge_p95_seconds',
+        ))
     if spend > ctx.policy.max_spend_per_write_usd:
         findings.append(GateFinding(
-            GateReason.SPEND, spend, ctx.policy.max_spend_per_write_usd, 'spend_per_write_usd',
+            GateReason.SPEND, spend, ctx.policy.max_spend_per_write_usd, f'{prefix}spend_per_write_usd',
         ))
     return metrics, findings
 
@@ -778,7 +846,8 @@ def _shadow(ctx: _Context) -> RolloutDecision:
     ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=True)
     findings = [
         *drop_findings, *reader_findings, *project_findings,
-        *_clutter(ctx, changed, min_previews=policy.min_previews), *_safety(changed),
+        *_clutter(ctx, changed, min_previews=policy.min_previews),
+        *_harm(changed), *_unchecked(changed, delivery=False),
         *timing_findings, *ops_findings, *_liveness(ctx),
     ]
     metrics |= drop_metrics | reader_metrics | project_metrics | timing_metrics | ops_metrics
@@ -786,10 +855,271 @@ def _shadow(ctx: _Context) -> RolloutDecision:
     return ctx.decide(outcome, findings, metrics, target=Phase.CANARY, cut=cut, interval=interval)
 
 
+def _arm_counts(prefix: str, ops: Sequence[CohortOp]) -> dict[str, MetricValue]:
+    return {
+        f'{prefix}writes': len(ops),
+        f'{prefix}linked': sum(1 for op in ops if op.linked),
+        f'{prefix}changes': sum(1 for op in ops if op.changed),
+        f'{prefix}previews': sum(1 for op in ops if op.preview),
+    }
+
+
+def _baseline(ctx: _Context) -> RolloutDecision:
+    """Promote after seven complete healthy days with every component proven live (PRD §5 Off → baseline)."""
+    if drift := _drift(ctx):
+        return ctx.decide(GateOutcome.STOP, drift)
+    policy, health = ctx.policy, ctx.inputs.health
+    (end,) = _complete_day_ends(ctx.inputs.phase_started_at, policy.baseline_days, policy.baseline_days)
+    window = ctx.arm_ops(Arm.SHADOW, before=end)
+    metrics: dict[str, MetricValue] = {'writes': len(window)}
+    if ctx.inputs.now < end:
+        return ctx.decide(GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_DAYS)], metrics)
+    timing_metrics, findings = _timing(ctx, window)
+    metrics |= timing_metrics
+    fail_open = health.fail_open
+    if fail_open is None or fail_open.attempts == 0:
+        metrics['baseline_fail_open_percent'] = None
+        findings.append(_missing(GateReason.FAIL_OPEN_RISE))
+    else:
+        metrics['baseline_fail_open_percent'] = _percent(fail_open.fail_opens, fail_open.attempts)
+    reconciliation_metrics, reconciliation = _share(
+        GateReason.RECONCILIATION, health.reconciled_writes, health.journal_writes,
+        policy.min_reconciliation_percent, 'reconciliation_percent',
+    )
+    metrics |= reconciliation_metrics
+    metrics['baseline_overdue_repair_max'] = health.baseline_overdue_repair_max
+    if health.baseline_overdue_repair_max is None:
+        findings.append(_missing(GateReason.REPAIR_BACKLOG))
+    if health.sweep_overdue is None:
+        findings.append(_missing(GateReason.SWEEP_OVERDUE))
+    elif health.sweep_overdue:
+        findings.append(GateFinding(GateReason.SWEEP_OVERDUE, 1, 0, 'sweep_overdue'))
+    findings += [*reconciliation, *_liveness(ctx)]
+    outcome = GateOutcome.STOP if findings else GateOutcome.PROMOTE
+    return ctx.decide(outcome, findings, metrics, target=Phase.SHADOW)
+
+
+def _canary_floors(ops: Sequence[CohortOp], policy: GatePolicy) -> tuple[dict[str, MetricValue], list[GateFinding]]:
+    """The canary cut's count-only floors: treated W, actual changes and actual previews (PRD §5)."""
+    counts = _arm_counts('treated.', ops)
+    unmet = [
+        GateFinding(GateReason.INSUFFICIENT_SAMPLE, counts[metric], required, metric=metric)
+        for metric, required in (
+            ('treated.writes', policy.canary_min_treated),
+            ('treated.changes', policy.canary_min_changes),
+            ('treated.previews', policy.canary_min_previews),
+        )
+        if (counts[metric] or 0) < required
+    ]
+    return counts, unmet
+
+
+def _canary(ctx: _Context) -> RolloutDecision:
+    """A delivery and safety test of the treated arm (PRD §5 Canary); the shadow benefit estimate stands."""
+    if drift := _drift(ctx):
+        return ctx.decide(GateOutcome.STOP, drift)
+    policy = ctx.policy
+    treated = ctx.arm_ops(Arm.TREATED)
+    metrics = _arm_counts('treated.', treated) | _arm_counts('control.', ctx.arm_ops(Arm.CONTROL))
+    if harm := _harm([op for op in treated if op.changed]):
+        return ctx.decide(GateOutcome.STOP, harm, metrics)
+    health_metrics, health_findings = _timing(ctx, treated, prefix='treated.')
+    metrics |= health_metrics
+    if len(treated) >= policy.canary_health_from:
+        ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
+        metrics |= ops_metrics
+        if findings := [*health_findings, *ops_findings]:
+            return ctx.decide(GateOutcome.STOP, findings, metrics)
+    cut = ctx.inputs.frozen_cut
+    if cut is None:
+        search = _search_cut(
+            ctx, Arm.TREATED, first_day=policy.canary_min_days, last_day=policy.enrollment_days,
+            allowance=timedelta(0), floors=lambda ops: _canary_floors(ops, policy),
+        )
+        metrics |= search.counts
+        if search.cut is None:
+            if search.exhausted:
+                return ctx.decide(GateOutcome.STOP, search.unmet, metrics)
+            return ctx.decide(GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_CUT)], metrics)
+        cut = search.cut
+    cohort = ctx.arm_ops(Arm.TREATED, before=cut)
+    changed = [op for op in cohort if op.changed]
+    metrics |= _arm_counts('treated.', cohort)
+    if pending := _pending_evidence(ctx, changed):
+        return _await_or_expire(ctx, pending, cut + policy.evidence_grace, metrics, cut=cut)
+    timing_metrics, timing_findings = _timing(ctx, cohort, prefix='treated.')
+    ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
+    findings = [
+        *_unchecked(changed, delivery=True), *_clutter(ctx, changed, min_previews=policy.canary_min_previews),
+        *timing_findings, *ops_findings, *_liveness(ctx),
+    ]
+    metrics |= timing_metrics | ops_metrics | _readers(ctx, cohort, changed)[0]
+    outcome = GateOutcome.STOP if findings else GateOutcome.PROMOTE
+    return ctx.decide(outcome, findings, metrics, target=Phase.FULL, cut=cut)
+
+
+#: A look profile's layout: writes, avoided per reader, lost per reader, previews, distracting per reader.
+_READERS: Final = tuple(ReaderId)
+_WRITES_DIM: Final = 0
+_PREVIEWS_DIM: Final = 1 + 2 * len(_READERS)
+
+
+def _avoided_dim(slot: int) -> int:
+    return 1 + slot
+
+
+def _lost_dim(slot: int) -> int:
+    return 1 + len(_READERS) + slot
+
+
+def _distracting_dim(slot: int) -> int:
+    return _PREVIEWS_DIM + 1 + slot
+
+
+def _look_profiles(ops: Sequence[CohortOp]) -> list[tuple[int, ...]]:
+    """Each whole-parent cluster of *ops* as one look profile; a standalone write is its own cluster."""
+    totals: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0] * (_PREVIEWS_DIM + 1 + len(_READERS)))
+    for op in ops:
+        row = totals[op.cluster]
+        row[_WRITES_DIM] += 1
+        row[_PREVIEWS_DIM] += op.preview
+        if not op.changed:
+            continue
+        for slot, reader in enumerate(_READERS):
+            answers = op.answers(reader)
+            row[_avoided_dim(slot)] += answers.avoided
+            row[_lost_dim(slot)] += answers.lost
+            row[_distracting_dim(slot)] += op.preview and answers.distracting
+    return [tuple(row) for _, row in sorted(totals.items())]
+
+
+@dataclass(frozen=True)
+class _Monitor:
+    """One full-phase monitoring heuristic: its ratio, the bound's side, and what breaching it means."""
+
+    name: str
+    statistic: RatioStatistic
+    reason: GateReason
+    limit: Fraction
+    reader: ReaderId | None = None
+    #: Resampled over preview-bearing clusters only, so no draw has an empty denominator.
+    per_preview: bool = False
+
+    def breached(self, bound: float) -> bool:
+        return bound < self.limit if self.statistic.side is Side.UPPER else bound > self.limit
+
+
+def _monitors(policy: GatePolicy) -> tuple[_Monitor, ...]:
+    """PRD §5 Full: mean wrong avoided per 100 W (upper bound), each reader's loss and clutter (lower bounds)."""
+    n = len(_READERS)
+    monitors = [_Monitor(
+        'mean_avoided',
+        RatioStatistic(tuple(_avoided_dim(slot) for slot in range(n)), (_WRITES_DIM,), Fraction(100, n), Side.UPPER),
+        GateReason.AVOIDANCE_DETERIORATED, policy.min_mean_avoided_per_100,
+    )]
+    for slot, reader in enumerate(_READERS):
+        monitors.append(_Monitor(
+            f'lost.{reader.value}',
+            RatioStatistic((_lost_dim(slot),), (_WRITES_DIM,), Fraction(100), Side.LOWER),
+            GateReason.LOSS_DETERIORATED, policy.max_lost_per_100, reader,
+        ))
+        monitors.append(_Monitor(
+            f'distracting.{reader.value}',
+            RatioStatistic((_distracting_dim(slot),), (_PREVIEWS_DIM,), Fraction(100), Side.LOWER),
+            GateReason.CLUTTER_DETERIORATED, Fraction(policy.max_distracting_percent), reader, per_preview=True,
+        ))
+    return tuple(monitors)
+
+
+def _look_bounds(
+    ctx: _Context, ops: Sequence[CohortOp], look: int, monitors: Sequence[_Monitor],
+) -> dict[str, RateBound]:
+    """Look *look*'s one-sided bounds at tail 0.01/(j(j+1)), each set from one pass of whole-parent resamples."""
+    profiles = _look_profiles(ops)
+    shown = [profile for profile in profiles if profile[_PREVIEWS_DIM]]
+    tail, seed = look_tail(look), ctx.policy.decision_seed
+    bounds: dict[str, RateBound] = {}
+    for population, per_preview in ((profiles, False), (shown, True)):
+        statistics = {m.name: m.statistic for m in monitors if m.per_preview is per_preview}
+        bounds |= ratio_bounds(population, statistics, tail=tail, seed=seed, cancel=ctx.cancel)
+    return bounds
+
+
+def _deterioration(monitors: Sequence[_Monitor], bounds: Mapping[str, RateBound]) -> list[GateFinding]:
+    findings: list[GateFinding] = []
+    for monitor in monitors:
+        bound = bounds[monitor.name].bound
+        metric = f'look.{monitor.name}.bound'
+        if bound is None:
+            findings.append(GateFinding(GateReason.INVALID_INTERVAL, bounds[monitor.name].invalid, 0, metric))
+        elif monitor.breached(bound):
+            findings.append(GateFinding(monitor.reason, bound, _number(monitor.limit), metric, reader=monitor.reader))
+    return findings
+
+
+def _full(ctx: _Context) -> RolloutDecision:
+    """Cumulative monitoring of the full phase (PRD §5 Full); CONTINUE when nothing stops it."""
+    if drift := _drift(ctx):
+        return ctx.decide(GateOutcome.STOP, drift)
+    policy, now = ctx.policy, ctx.inputs.now
+    treated = sorted(ctx.arm_ops(Arm.TREATED), key=lambda op: (op.settled_at, op.op_id))
+    changed = [op for op in treated if op.changed]
+    metrics: dict[str, MetricValue] = {**_arm_counts('', treated), 'look': 0}
+    if stop := [*_harm(changed), *_liveness(ctx)]:
+        return ctx.decide(GateOutcome.STOP, stop, metrics)
+    if expired := _owed([op for op in changed if op.settled_at <= now - policy.evidence_grace]):
+        owed = tuple(sorted({op_id for finding in expired for op_id in finding.op_ids}))
+        return ctx.decide(
+            GateOutcome.STOP, [GateFinding(GateReason.EVIDENCE_EXPIRED, len(owed), op_ids=owed), *expired], metrics,
+        )
+    window = [op for op in treated if op.settled_at > now - policy.health_window]
+    if len(window) >= policy.health_min_observations:
+        timing_metrics, timing_findings = _timing(ctx, window, prefix='window.')
+        ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
+        metrics |= timing_metrics | ops_metrics
+        if findings := [*timing_findings, *ops_findings]:
+            return ctx.decide(GateOutcome.STOP, findings, metrics)
+    if len(treated) < policy.first_look_writes:
+        return ctx.decide(GateOutcome.CONTINUE, (), metrics)
+    look = (len(treated) // policy.first_look_writes).bit_length()
+    metrics['look'] = look
+    if look_draws(look) > MAX_DRAWS:
+        return ctx.decide(GateOutcome.STOP, [GateFinding(
+            GateReason.MONITORING_CAP, look_draws(look), MAX_DRAWS, 'look',
+        )], metrics)
+    cohort = treated[:policy.first_look_writes * 2 ** (look - 1)]
+    look_changed = [op for op in cohort if op.changed]
+    metrics |= _arm_counts('look.', cohort)
+    metrics |= _readers(ctx, cohort, look_changed)[0] | _projects(ctx, cohort)[0]
+    notices: list[GateFinding] = []
+    if owed := [*_owed(look_changed), *_unreadable(ctx)]:
+        notices.append(GateFinding(GateReason.AWAITING_EVIDENCE, len(owed)))
+        return ctx.decide(GateOutcome.CONTINUE, (), metrics, notices=notices)
+    previews = sum(1 for op in look_changed if op.preview)
+    if len(look_changed) < policy.look_min_changes or previews < policy.look_min_previews:
+        notices.append(GateFinding(GateReason.SPARSE_DATA, len(look_changed), policy.look_min_changes, 'look.changes'))
+        if now - ctx.inputs.phase_started_at >= policy.sparse_alert_days * _DAY:
+            notices.append(GateFinding(GateReason.SPARSE_ALERT))
+        return ctx.decide(GateOutcome.CONTINUE, (), metrics, notices=notices)
+    monitors = _monitors(policy)
+    bounds = _look_bounds(ctx, cohort, look, monitors)
+    metrics |= {f'look.{name}.bound': bound.bound for name, bound in bounds.items()}
+    findings = [
+        GateFinding(GateReason.READER_NOT_POSITIVE, 0, 1, f'reader.{reader.value}.avoided', reader=reader)
+        for reader in ReaderId if not metrics[f'reader.{reader.value}.avoided']
+    ]
+    findings += _deterioration(monitors, bounds)
+    outcome = GateOutcome.STOP if findings else GateOutcome.CONTINUE
+    return ctx.decide(outcome, findings, metrics, bounds=bounds)
+
+
 _EVALUATORS: Final[Mapping[Phase, Callable[[_Context], RolloutDecision]]] = MappingProxyType({
     Phase.OFF: _inert,
-    Phase.STOPPED: _inert,
+    Phase.BASELINE: _baseline,
     Phase.SHADOW: _shadow,
+    Phase.CANARY: _canary,
+    Phase.FULL: _full,
+    Phase.STOPPED: _inert,
 })
 
 
@@ -798,3 +1128,19 @@ def evaluate_rollout(
 ) -> RolloutDecision:
     """*inputs*' decision under *policy*. Pure; *cancel* may stop a long resample between batches."""
     return _EVALUATORS[inputs.phase](_Context(inputs, policy, cancel))
+
+
+async def evaluate_rollout_off_loop(
+    inputs: RolloutInputs, *, policy: GatePolicy = GATE_POLICY, timeout: float,
+) -> RolloutDecision:
+    """:func:`evaluate_rollout` in a worker thread, bounded by *timeout* seconds.
+
+    On timeout or cancellation the worker's resampler is told to stop at its
+    next batch, so no abandoned thread keeps computing.
+    """
+    stop = threading.Event()
+    try:
+        async with asyncio.timeout(timeout):
+            return await asyncio.to_thread(evaluate_rollout, inputs, policy=policy, cancel=stop.is_set)
+    finally:
+        stop.set()
