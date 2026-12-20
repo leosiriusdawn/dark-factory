@@ -26,6 +26,7 @@ import pytest
 from _dispatch_argv import UNCALLED_BUILTINS, assert_uncalled_builtins_denied, claude_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from shared.cli_invoke import no_mcp_servers_config
 
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
@@ -46,7 +47,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.workflow import TaskWorkflow
+from orchestrator.workflow import TaskWorkflow, compose_invocation_mcp_config
 
 pytestmark = pytest.mark.medium
 
@@ -201,6 +202,35 @@ class TestShippedRoleCapabilityDeclarations:
         so it runs strictly scoped to its verdict server."""
 
         assert ROLES['judge'].strict_mcp_scope is True
+
+    def test_role_without_mcp_families_is_strictly_scoped(self):
+        """A role that declares no family and grants no mcp__ tool has an
+        empty MCP surface, so it is strictly scoped to zero servers."""
+
+        role = AgentRole(name='probe', system_prompt='x', mcp_families=frozenset())
+
+        assert role.strict_mcp_scope is True
+
+    def test_no_family_role_with_an_ambient_mcp_grant_is_not_strict(self):
+        """Only an ambient server can serve an mcp__ grant outside every
+        family, so such a role must keep the ambient .mcp.json."""
+
+        role = AgentRole(
+            name='probe', system_prompt='x', mcp_families=frozenset(),
+            allowed_tools=['mcp__context7__resolve'],
+        )
+
+        assert role.strict_mcp_scope is False
+
+    def test_no_family_role_composes_the_zero_server_config(self, tmp_path):
+        role = AgentRole(name='probe', system_prompt='x', mcp_families=frozenset())
+
+        config = compose_invocation_mcp_config(
+            role, mcp=None, escalation_url=None, cwd=tmp_path, task_root=tmp_path,
+            strict_mcp_config=role.strict_mcp_scope, sandboxed=False,
+        )
+
+        assert config == no_mcp_servers_config()
 
     def test_simple_task_has_both_families(self):
         """Explicit regression guard for reify esc-4943-54: simple_task's
