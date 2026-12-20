@@ -69,7 +69,7 @@ async def api_merge_queue(request: Request) -> JSONResponse:
             runs_db_absent=roots_without_file(config, RUNS_DB),
         ),
         get_merge_halt_status(http_client, config.escalation_urls),
-        fetch_live_merge_queues(http_client, config.escalation_urls),
+        fetch_live_merge_queues(http_client, config.escalation_urls, now=render_at),
     )
     metrics_db = await pool.get(config.metrics_db)
     active_sparks = {
