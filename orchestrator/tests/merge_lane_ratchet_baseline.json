@@ -139,7 +139,7 @@
     "orchestrator/src/orchestrator/merge_lane/gate_reaper_watch.py": {"cognitive": 12, "function_local_imports": 0, "lines": 179, "prose_lines": 28, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/gates.py": {"cognitive": 426, "function_local_imports": 0, "lines": 4309, "prose_lines": 1716, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/git_read.py": {"cognitive": 6, "function_local_imports": 0, "lines": 104, "prose_lines": 28, "reexport_names": 0},
-    "orchestrator/src/orchestrator/merge_lane/halt.py": {"cognitive": 37, "function_local_imports": 0, "lines": 296, "prose_lines": 92, "reexport_names": 0},
+    "orchestrator/src/orchestrator/merge_lane/halt.py": {"cognitive": 37, "function_local_imports": 0, "lines": 299, "prose_lines": 92, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/history_leg.py": {"cognitive": 0, "function_local_imports": 0, "lines": 67, "prose_lines": 16, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/host_quarantine.py": {"cognitive": 110, "function_local_imports": 0, "lines": 1188, "prose_lines": 567, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/inflight_verify.py": {"cognitive": 83, "function_local_imports": 0, "lines": 1073, "prose_lines": 235, "reexport_names": 0},
