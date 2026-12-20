@@ -43,6 +43,8 @@ import shlex
 import tomllib
 import unicodedata
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from enum import Enum
 
 from shared.pytest_mark_grammar import mark_elements, marker_name, pytestmark_elements
 
@@ -159,21 +161,50 @@ def _declares_pytest_config(name: str, text: str) -> bool | None:
     return _SETUP_CFG_PYTEST_SECTION.search(text) is not None
 
 
-def locate_pytest_config(start_dir: str, read: Callable[[str], str | None]) -> str | None:
-    """The config file pytest reads for a run rooted at *start_dir*, else None.
+@dataclass(frozen=True)
+class LocatedPytestConfig:
+    """The config file pytest reads (*path*, relative to the reader root) and the
+    content the walk read from it (*text*)."""
+
+    path: str
+    text: str
+
+
+class NoPytestConfig(Enum):
+    """Why :func:`lookup_pytest_config` names no config file."""
+
+    #: The walk reached the reader root and no file on it declares pytest
+    #: config. The one absence a consumer may read as "pytest reads no config
+    #: inside this tree"; pytest itself would keep walking above the root.
+    NONE_IN_TREE = 'none_in_tree'
+    #: A malformed ``pyproject.toml`` on the walk, where pytest raises a
+    #: UsageError rather than reading any config at all.
+    MALFORMED = 'malformed'
+    #: The question was not asked of the walk: here an absolute or escaping
+    #: start_dir (``verify_plan.py::pytest_config_lookup_for_command`` adds its
+    #: own refusals).
+    REFUSED = 'refused'
+
+
+#: The outcome of one pytest config walk.
+PytestConfigLookup = LocatedPytestConfig | NoPytestConfig
+
+
+def lookup_pytest_config(start_dir: str, read: Callable[[str], str | None]) -> PytestConfigLookup:
+    """The config file pytest reads for a run rooted at *start_dir*, as a structured outcome.
 
     pytest's own walk (``_pytest/config/findpaths.py::locate_config``):
     *start_dir*, then each ancestor, checking ``_PYTEST_CONFIG_NAMES`` in
-    order; the first file that declares pytest config wins. *start_dir* and
-    the result are relative to *read*'s root ('' or '.' is the root itself),
-    and the walk never looks above that root, so the answer is the config
-    pytest finds first or None. A malformed ``pyproject.toml`` on the way
-    also yields None. A *start_dir* that is absolute or escapes the root is
-    refused rather than walked.
+    order; the first file that declares pytest config wins and is returned as
+    a :class:`LocatedPytestConfig`. *start_dir* and the path are relative to
+    *read*'s root ('' or '.' is the root itself), and the walk never looks
+    above that root. Otherwise the :class:`NoPytestConfig` member says why:
+    NONE_IN_TREE, MALFORMED (a malformed ``pyproject.toml`` on the way), or
+    REFUSED (a *start_dir* that is absolute or escapes the root, never read).
     """
     directory = posixpath.normpath(start_dir or '.')
     if posixpath.isabs(directory) or directory == '..' or directory.startswith('../'):
-        return None
+        return NoPytestConfig.REFUSED
     while True:
         for name in _PYTEST_CONFIG_NAMES:
             path = name if directory == '.' else posixpath.join(directory, name)
@@ -182,12 +213,46 @@ def locate_pytest_config(start_dir: str, read: Callable[[str], str | None]) -> s
                 continue
             declares = _declares_pytest_config(name, text)
             if declares is None:
-                return None
+                return NoPytestConfig.MALFORMED
             if declares:
-                return path
+                return LocatedPytestConfig(path=path, text=text)
         if directory == '.':
-            return None
+            return NoPytestConfig.NONE_IN_TREE
         directory = posixpath.dirname(directory) or '.'
+
+
+def locate_pytest_config(start_dir: str, read: Callable[[str], str | None]) -> str | None:
+    """The path projection of :func:`lookup_pytest_config`: the config's path, else None.
+
+    None conflates the three absences; :func:`lookup_pytest_config` is the one
+    walk that tells them apart.
+    """
+    found = lookup_pytest_config(start_dir, read)
+    return found.path if isinstance(found, LocatedPytestConfig) else None
+
+
+def marker_provably_unregistered(lookup: PytestConfigLookup, marker: str) -> bool:
+    """Whether *lookup* positively proves that pytest's config registers no *marker*.
+
+    The single home of which lookup outcomes are proof:
+
+    - NONE_IN_TREE is proof: pytest reads no config inside the tree, so
+      nothing there registers *marker*.
+    - A :class:`LocatedPytestConfig` is proof only when
+      :func:`registered_marker_names` can read its markers (a
+      ``[tool.pytest.ini_options]`` pyproject) and *marker* is not among them.
+      An ini-style config or a native ``[tool.pytest]`` table is not read, so
+      it proves nothing.
+    - MALFORMED and REFUSED prove nothing.
+
+    Never raises.
+    """
+    if lookup is NoPytestConfig.NONE_IN_TREE:
+        return True
+    if isinstance(lookup, LocatedPytestConfig):
+        names = registered_marker_names(lookup.path, lookup.text)
+        return names is not None and marker not in names
+    return False
 
 
 #: Shell chain operators that terminate one clause of a chained command.
