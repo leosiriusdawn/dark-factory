@@ -35,13 +35,14 @@ from _workflow_helpers import (
     fixed_prompt,
 )
 from escalation.queue import EscalationQueue
+from shared.account_state import SessionBudgetExhausted
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import outcome_allows_status
-from shared.usage_gate import SessionBudgetExhausted
 
 from orchestrator import session_records
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, JUDGE, MERGER
+from orchestrator.architect_phase_verdict import read_exit_reports
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import (
     CpuGovernConfig,
@@ -675,10 +676,13 @@ class TestCompletionJudge:
         judge_env = stub.env_overrides_by_role.get('judge')
         assert set(judge_cfg.env_overrides).isdisjoint(judge_env or {})
 
-    async def test_implementer_receives_reify_debug_port(
+    async def test_every_invoked_role_receives_reify_debug_port(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        """Implementer env includes REIFY_DEBUG_PORT when setup script is present."""
+        """Every invoked role's env includes the lane's REIFY_DEBUG_PORT when
+        the setup script is present: any session in the lane may load its
+        .mcp.json, whose reify-debug URL reify templates on that variable
+        (reify task 12230)."""
         # Commit a fake setup-worktree-debug-port.sh into the repo so
         # _provision_reify_debug_port picks it up during worktree creation.
         scripts_dir = config.project_root / 'scripts'
@@ -704,12 +708,13 @@ class TestCompletionJudge:
         outcome = (await workflow.run()).outcome
 
         assert outcome == WorkflowOutcome.DONE
-        # Implementer must receive REIFY_DEBUG_PORT in its env.
-        impl_env = stub.env_overrides_by_role.get('implementer') or {}
-        assert impl_env.get('REIFY_DEBUG_PORT') == '39411'
-        # Architect must NOT receive REIFY_DEBUG_PORT.
-        arch_env = stub.env_overrides_by_role.get('architect') or {}
-        assert 'REIFY_DEBUG_PORT' not in arch_env
+        assert 'architect' in stub.env_overrides_by_role
+        assert 'implementer' in stub.env_overrides_by_role
+        ports = {
+            role: (env or {}).get('REIFY_DEBUG_PORT')
+            for role, env in stub.env_overrides_by_role.items()
+        }
+        assert ports == dict.fromkeys(ports, '39411')
 
     async def test_judge_invocation_recorded_with_role_judge(
         self, config, git_ops, task_assignment, monkeypatch
@@ -802,10 +807,10 @@ class TestVerifyDebugfixLoop:
     async def test_debugger_receives_reify_debug_port(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        """Debugger (as well as implementer) must receive REIFY_DEBUG_PORT.
-
-        Architect must NOT receive REIFY_DEBUG_PORT — only the implementer/
-        debugger pair that runs inside the provisioned worktree needs the port.
+        """Debugger (as well as implementer and architect) must receive
+        REIFY_DEBUG_PORT: every session in the lane may load its .mcp.json,
+        whose reify-debug URL reify templates on that variable (reify task
+        12230).
         """
         # Commit a fake setup-worktree-debug-port.sh so _provision_reify_debug_port
         # populates reify_debug_port during worktree creation.
@@ -853,9 +858,8 @@ class TestVerifyDebugfixLoop:
         debugger_env = stub.env_overrides_by_role.get('debugger') or {}
         assert debugger_env.get('REIFY_DEBUG_PORT') == '39411'
 
-        # Architect must NOT receive REIFY_DEBUG_PORT.
         arch_env = stub.env_overrides_by_role.get('architect') or {}
-        assert 'REIFY_DEBUG_PORT' not in arch_env
+        assert arch_env.get('REIFY_DEBUG_PORT') == '39411'
 
     @pytest.mark.large
     async def test_verify_exhaustion_blocks(
@@ -2752,8 +2756,9 @@ class TestPlanFinalizeMarker:
     async def test_block_unfinalized_plan_on_cap(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
-        """A non-finalized plan is NOT salvaged on a failed run — the task blocks
-        and the partial is preserved on disk for the completion pass."""
+        """A non-finalized plan is NOT salvaged on a capped run: it gets one
+        in-process completion pass, then the task blocks planning_stalled and
+        the partial is preserved on disk for the next session."""
 
         class CappedBeforeFinalizeStub(AgentStub):
             async def _architect(self, cwd: Path) -> AgentResult:
@@ -2786,8 +2791,11 @@ class TestPlanFinalizeMarker:
         outcome = (await workflow.run()).outcome
 
         assert outcome == WorkflowOutcome.BLOCKED
+        # The capped run, then its completion pass (capped again).
+        assert stub.calls.count('architect') == 2
         l0 = queue.get_by_task('42', level=0)
-        assert l0 and 'Planning failed' in l0[0].summary
+        assert l0 and 'Planning stalled' in l0[0].summary
+        assert l0[0].category == 'planning_stalled'
         # The partial is left on disk so the next session can finish it.
         assert workflow.worktree is not None
         assert TaskArtifacts(workflow.worktree).read_plan().get('steps')
@@ -2796,7 +2804,8 @@ class TestPlanFinalizeMarker:
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
         """An architect that exits success but never called confirm_plan leaves a
-        plan with no _finalized_at — the workflow treats it as incomplete."""
+        plan with no _finalized_at — the workflow treats it as incomplete: one
+        completion pass, then a planning_stalled block."""
 
         class SuccessNoFinalizeStub(AgentStub):
             async def _architect(self, cwd: Path) -> AgentResult:
@@ -2826,9 +2835,11 @@ class TestPlanFinalizeMarker:
         outcome = (await workflow.run()).outcome
 
         assert outcome == WorkflowOutcome.BLOCKED
+        assert stub.calls.count('architect') == 2
         l0 = queue.get_by_task('42', level=0)
         assert l0
-        assert 'not finalized' in (l0[0].summary + (l0[0].detail or '')).lower()
+        assert 'still partial' in l0[0].summary
+        assert l0[0].category == 'planning_stalled'
 
     async def test_partial_plan_routes_to_completion(
         self, config, git_ops, task_assignment, monkeypatch
@@ -5125,7 +5136,11 @@ class TestRedispatchIterationLogHygiene:
     """e2e regression tests for Layer B (task 2372): ``_setup_worktree_and_artifacts``
     wipes a stale ``iterations.jsonl`` inherited from a prior dispatch when
     re-dispatch lands on a NEW fork point, and preserves it when the fork
-    point is unchanged (same-base crash-resume).
+    point is unchanged (same-base crash-resume). The same predicate clears
+    every architect exit report (task 5763, SCP task 202 / esc-202-5): a
+    report written against the old base must not win a dispatch on the new
+    one, while a same-base resume keeps the report a raising handler left on
+    disk on purpose for the next attempt to file again.
 
     Each test pre-seeds the sibling ``.task-meta/<task_id>`` root — the exact
     location a prior, since-abandoned dispatch would have left behind — via
@@ -5136,7 +5151,7 @@ class TestRedispatchIterationLogHygiene:
     (eval mode) branch.
     """
 
-    async def test_redispatch_clears_stale_iteration_log_when_base_changed(
+    async def test_redispatch_clears_stale_iteration_log_and_exit_reports_when_base_changed(
         self, config, git_ops, task_assignment, tmp_path,
     ):
         """OLD base_commit != NEW base_commit (re-dispatch onto a new fork
@@ -5163,6 +5178,8 @@ class TestRedispatchIterationLogHygiene:
             'steps_attempted': [], 'steps_completed': [],
             'commit': old_base, 'summary': 'No new steps completed',
         })
+        stale_artifacts.write_false_premise('false', 'the premise', 'ev', 'respec')
+        stale_artifacts.write_blocking_dependency('202', 'needs it', old_base)
 
         # 2. Build a workflow with worktree=None so _setup_worktree_and_artifacts
         #    performs its own real git_ops.create_worktree — a genuinely fresh
@@ -5188,8 +5205,9 @@ class TestRedispatchIterationLogHygiene:
             f'Expected iterations.jsonl to be wiped on re-dispatch onto a new '
             f'base, but found entries={entries!r} corrupted={corrupted!r}'
         )
+        assert read_exit_reports(workflow.artifacts) == {}
 
-    async def test_redispatch_preserves_iteration_log_when_base_unchanged(
+    async def test_redispatch_preserves_iteration_log_and_exit_reports_when_base_unchanged(
         self, config, git_ops, task_assignment, tmp_path,
     ):
         """OLD base_commit == NEW base_commit (same-base crash-resume) must
@@ -5213,6 +5231,7 @@ class TestRedispatchIterationLogHygiene:
             'steps_attempted': ['step-1'], 'steps_completed': ['step-1'],
             'commit': main_sha, 'summary': 'Completed step-1',
         })
+        stale_artifacts.write_false_premise('false', 'the premise', 'ev', 'respec')
 
         # 2. Build a workflow with worktree=None so _setup_worktree_and_artifacts
         #    performs its own real git_ops.create_worktree.
@@ -5236,6 +5255,7 @@ class TestRedispatchIterationLogHygiene:
             f'got entries={entries!r}'
         )
         assert entries[0]['steps_completed'] == ['step-1']
+        assert workflow.artifacts.read_false_premise() is not None
 
 
 # ---------------------------------------------------------------------------
@@ -8256,24 +8276,6 @@ class TestBuildAgentEnvJobserver:
         workflow.config.jobserver = JobserverConfig(enabled=True, task_fifo=str(fifo))
 
         assert workflow._build_agent_env(JUDGE) is None
-
-    async def test_architect_no_reify_debug_port(self, config, git_ops, task_assignment, tmp_path):
-        """ARCHITECT carries CARGO_MAKEFLAGS but NOT REIFY_DEBUG_PORT."""
-        fifo = tmp_path / 'task.fifo'
-        os.mkfifo(fifo)
-        workflow = self._make_workflow(config, git_ops, task_assignment)
-        workflow.config.jobserver = JobserverConfig(enabled=True, task_fifo=str(fifo))
-        workflow._reify_debug_port = 39411
-
-        arch_env = workflow._build_agent_env(ARCHITECT)
-        assert arch_env is not None
-        assert 'CARGO_MAKEFLAGS' in arch_env
-        assert 'REIFY_DEBUG_PORT' not in arch_env
-
-        impl_env = workflow._build_agent_env(IMPLEMENTER)
-        assert impl_env is not None
-        assert 'CARGO_MAKEFLAGS' in impl_env
-        assert impl_env.get('REIFY_DEBUG_PORT') == '39411'
 
     async def test_fifo_absent_architect_no_cargo_makeflags(self, config, git_ops, task_assignment, tmp_path):
         """FIFO-absent → ARCHITECT env has no CARGO_MAKEFLAGS (jobserver not injected).

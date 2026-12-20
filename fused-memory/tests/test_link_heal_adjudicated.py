@@ -560,6 +560,7 @@ async def adjudicated_apply(
         limits=LIMITS,
         filer=filer,
         source=RunSource.ADJUDICATOR,
+        projects=PROJECTS,
         approved_plan_sha256=approved_plan_sha256,
     )
 
@@ -687,7 +688,7 @@ async def replan_on_reused_verdicts(
     stale = await run_apply(
         store=harness.store(), ledger=ledger,
         limits=dataclasses.replace(LIMITS, misfile_share_ceiling=1.0),
-        filer=RecordingFiler(), source=RunSource.ADJUDICATOR,
+        filer=RecordingFiler(), source=RunSource.ADJUDICATOR, projects=PROJECTS,
     )
     assert stale.counts.skipped_stale == 30
     never_asked = always(Verdict.EXTENDS)

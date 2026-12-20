@@ -22,6 +22,7 @@ from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_reads import SearchResults
 from fused_memory.services.memory_service import MemoryService
+from server.grouped_read_doubles import childless_read_service
 
 PROJECT = 'dark_factory'
 NO_STORE = {'unavailable': 'no task store configured'}
@@ -41,10 +42,8 @@ def _served(store: TaskFactsStore, service: Any) -> FastMCP:
 
 
 def _search_service(results: SearchResults) -> AsyncMock:
-    service = AsyncMock()
+    service = childless_read_service()
     service.search = AsyncMock(return_value=results)
-    service.count_memories_by_metadata = AsyncMock(return_value=0)
-    service.get_memories_by_metadata = AsyncMock(return_value=[])
     return service
 
 
@@ -299,4 +298,50 @@ class TestGetEpisodes:
         reply = await _get_episodes(_served(store, graph_service))
 
         assert reply['episodes'][0]['content'] == NOT_TEXT
+        _assert_join_failed(reply['task_facts'])
+
+
+async def _get_episode_by_uuid(server: FastMCP) -> dict[str, Any]:
+    return await server._tool_manager.call_tool(
+        'get_episode_by_uuid', {'episode_uuid': 'ep1', 'project_id': PROJECT},
+    )
+
+
+class TestGetEpisodeByUuid:
+    @pytest.mark.asyncio
+    async def test_a_task_the_episode_mentions_carries_its_live_status(
+        self, store: TaskFactsStore, graph_service: MemoryService,
+    ):
+        task_id = await store.add('Land the store read')
+        store.merge(task_id, 'abc123def')
+        text = f'Merged after task {task_id} landed'
+        injected_backends(graph_service).graphiti.get_episode_by_uuid = AsyncMock(return_value=_episode(text))
+
+        reply = await _get_episode_by_uuid(_served(store, graph_service))
+
+        [entry] = reply['task_facts']['tasks']
+        assert (entry['ref'], entry['binding'], entry['result_ids'], entry['status']) == (
+            f'{PROJECT}:{task_id}', 'mentioned', ['ep1'], 'done',
+        )
+        assert (reply['uuid'], reply['content']) == ('ep1', text)
+
+    @pytest.mark.asyncio
+    async def test_no_task_store_is_unavailable(self, graph_service: MemoryService):
+        injected_backends(graph_service).graphiti.get_episode_by_uuid = AsyncMock(
+            return_value=_episode('Task 12 merged'),
+        )
+
+        reply = await _get_episode_by_uuid(create_mcp_server(graph_service))
+
+        assert reply['task_facts'] == NO_STORE
+
+    @pytest.mark.asyncio
+    async def test_an_episode_the_join_cannot_read_keeps_the_reply_and_reports_the_join_failed(
+        self, store: TaskFactsStore, graph_service: MemoryService,
+    ):
+        injected_backends(graph_service).graphiti.get_episode_by_uuid = AsyncMock(return_value=_episode(NOT_TEXT))
+
+        reply = await _get_episode_by_uuid(_served(store, graph_service))
+
+        assert reply['content'] == NOT_TEXT
         _assert_join_failed(reply['task_facts'])

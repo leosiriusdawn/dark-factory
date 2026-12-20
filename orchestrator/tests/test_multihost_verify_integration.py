@@ -63,9 +63,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _drift_probes import ReplayProbe
-from _gate_fixtures import gated_remote_runner
+from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
+    FakeClock,
     FakeVerifier,
     VerifyScript,
     fails,
@@ -74,6 +75,7 @@ from _merge_lane_fakes import (
     passes,
 )
 from _orch_helpers import PYPROJECT_DEFAULT_TIMEOUT, wait_responsive
+from _verify_host_drive import runner_double
 from test_merge_queue_concurrent_verify import (
     _inject_two_host_allocator,
     _make_branch_with_file,
@@ -81,8 +83,10 @@ from test_merge_queue_concurrent_verify import (
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.fleet_heartbeat import verify_host_benches
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.liveness import (
     PersistentWorktreeConfigError,
     check_merge_liveness_margin,
@@ -95,6 +99,7 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import (
     DriftDetector,
     DriftVerdict,
+    HostAllocator,
     MergeVerifySpec,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
@@ -1988,8 +1993,8 @@ class TestUnreachableHostCapstone:
 # is withheld, quarantine the remote, file a dedup'd blocking escalation);
 # local RunnerUnavailable -> fail-safe (verify_cross_check_inconclusive, TRUST
 # the remote green — never block a land on a local infra hiccup).  Gated by
-# config.verify_cross_check_remote_green (default True, provably inert on main
-# today because runner is always None until Lever C is enabled).
+# config.verify_cross_check_remote_green, opt-in (default False since task
+# 5291), so every test here sets it explicitly.
 #
 # step-7 (RED) / step-8 (GREEN).
 # ===========================================================================
@@ -2092,7 +2097,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha01',
             runner=remote,
             escalation_queue=eq,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             halt_hook=halt_hook,
             verifier=verifier,
         )
@@ -2160,7 +2165,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha07',
             runner=remote,
             escalation_queue=eq,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             halt_hook=halt_hook,
             verifier=verifier,
         )
@@ -2222,7 +2227,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha0h',
             runner=remote,
             escalation_queue=eq,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             halt_hook=halt_hook,
             verifier=verifier,
         )
@@ -2257,7 +2262,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha0n',
             runner=remote,
             escalation_queue=eq,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             # halt_hook omitted -> None default (byte-identical non-production callers)
             verifier=verifier,
         )
@@ -2291,7 +2296,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha02',
             runner=remote,
             escalation_queue=eq,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
 
@@ -2324,7 +2329,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha03',
             runner=remote,
             escalation_queue=eq,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
 
@@ -2358,7 +2363,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha04',
             runner=remote,
             escalation_queue=eq,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
 
@@ -2394,7 +2399,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha05',
             runner=remote,
             escalation_queue=eq,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
 
@@ -2429,7 +2434,7 @@ class TestPerLandCrossCheck:
             merge_sha='mergesha06',
             runner=None,  # LOCAL dispatch
             escalation_queue=eq,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
 
@@ -2439,6 +2444,48 @@ class TestPerLandCrossCheck:
         assert not es.events_of(EventType.verify_cross_check_mismatch)
         assert not es.events_of(EventType.verify_cross_check_inconclusive)
         assert not es.events_of(EventType.verdict_parity_ok)
+
+
+@pytest.mark.asyncio
+class TestCrossCheckDivergenceOutlivesAnRuBench:
+    """A cross-check DIVERGE on a host already RU-benched is never lifted by a reprobe (task 5291)."""
+
+    async def test_an_ru_benched_host_that_diverges_stays_out_after_a_healthy_sweep(
+        self, tmp_path,
+    ):
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
+
+        clock = FakeClock()
+        remote = runner_double('laptop', is_local=False, result=_make_result(True))
+        remote.probe_clean = AsyncMock(return_value=True)
+        alloc: HostAllocator | None = None
+        hq = HostQuarantine(
+            clock=clock, allocator=lambda: alloc, event_store=lambda: None,
+            escalation_queue=lambda: None, deployed_sha=TEST_DEPLOYED_SHA,
+        )
+        alloc = hq.allocator_over([remote])
+        hq.bench('laptop', RunnerUnavailable('ssh down'))
+
+        config = _xcheck_config(project_root=tmp_path / 'proj', cross_check=True)
+        outcome = await run_post_merge_verify(
+            _xcheck_git_ops(), _xcheck_req(config, worktree=tmp_path), tmp_path,
+            timeouts={}, enospc_retries={},
+            max_timeouts=2, max_enospc=1,
+            merge_sha='mergesha01',
+            runner=remote,
+            escalation_queue=_FakeEscalationQueue(),
+            quarantine_divergent=hq.quarantine_divergent,
+            halt_hook=MagicMock(),
+            verifier=_xcheck_verifier(result=_make_result(False)),
+        )
+        assert outcome is not None and outcome.status == 'blocked'
+
+        clock.time += 120.0
+        await hq.sweep(clock.now())
+
+        assert hq.is_quarantined('laptop')
+        assert alloc.acquire_remote() is None
+        remote.health.assert_not_awaited()
 
 
 # ===========================================================================
@@ -2566,6 +2613,40 @@ class TestTwoHostFalseGreenCapstone:
             'the effective remote config breadth must be overridden to full by the spec'
         )
 
+    @staticmethod
+    def _diverging_verifier(prefix: str, anchor_gate: asyncio.Event) -> FakeVerifier:
+        """A verifier whose ``<prefix>-a`` anchor parks and whose ``<prefix>-b`` FAILs.
+
+        The parked anchor keeps the local slot busy so ``<prefix>-b`` is
+        dispatched to the laptop; ``<prefix>-b`` is the cross-check's own local
+        trust anchor, and it is the leg that disagrees with the remote PASS.
+        """
+        return FakeVerifier(scripts={
+            f'{prefix}-a': VerifyScript(result=passes().result, release=anchor_gate),
+            f'{prefix}-b': VerifyScript(result=_make_result(False)),
+        })
+
+    @staticmethod
+    async def _diverge_the_laptop(queue, git_ops, config, verifier, events, prefix: str):
+        """Submit the parked anchor, then the request the laptop false-greens.
+
+        Returns both requests once the cross-check has concluded divergence
+        (its ``verify_cross_check_mismatch`` event is recorded).  The anchor
+        stays parked: the caller releases its gate.
+        """
+        req_a = await _submitted(git_ops, config, f'{prefix}-a', f'{prefix}_a.py', 'a = 1\n')
+        await queue.put(req_a)
+        await _until(
+            lambda: f'{prefix}-a' in verifier.verified, what="the anchor's verify to enter",
+        )
+        req_b = await _submitted(git_ops, config, f'{prefix}-b', f'{prefix}_b.py', 'b = 2\n')
+        await queue.put(req_b)
+        await _until(
+            lambda: bool(events.events_of(EventType.verify_cross_check_mismatch)),
+            what='the cross-check to conclude divergence',
+        )
+        return req_a, req_b
+
     async def test_b_false_green_is_withheld_quarantined_and_halts_the_lane(
         self, host_git_ops: GitOps, host_config: OrchestratorConfig,
     ) -> None:
@@ -2580,13 +2661,7 @@ class TestTwoHostFalseGreenCapstone:
         CAS-advance).
         """
         anchor_gate = asyncio.Event()
-        verifier = FakeVerifier(scripts={
-            # The parked anchor keeps the local slot busy so 'fg-b' is dispatched
-            # to the laptop; 'fg-b' is the cross-check's own local trust anchor,
-            # and it is the leg that disagrees.
-            'fg-a': VerifyScript(result=passes().result, release=anchor_gate),
-            'fg-b': VerifyScript(result=_make_result(False)),
-        })
+        verifier = self._diverging_verifier('fg', anchor_gate)
         escalations = _HostEscalationQueue()
         events = _RecordingEventStore()
         laptop = _FlakyRemoteRunner(reachable=True)
@@ -2595,14 +2670,8 @@ class TestTwoHostFalseGreenCapstone:
             host_git_ops, host_config, laptop,
             verifier=verifier, escalation_queue=escalations, event_store=events,
         ) as (lane, queue):
-            req_a = await _submitted(host_git_ops, host_config, 'fg-a', 'fg_a.py', 'a = 1\n')
-            await queue.put(req_a)
-            await _until(lambda: 'fg-a' in verifier.verified, what="the anchor's verify to enter")
-            req_b = await _submitted(host_git_ops, host_config, 'fg-b', 'fg_b.py', 'b = 2\n')
-            await queue.put(req_b)
-            await _until(
-                lambda: bool(events.events_of(EventType.verify_cross_check_mismatch)),
-                what='the cross-check to conclude divergence',
+            _, req_b = await self._diverge_the_laptop(
+                queue, host_git_ops, host_config, verifier, events, 'fg',
             )
 
             # (b5) the divergence halted the lane SYNCHRONOUSLY -- observable
@@ -2638,6 +2707,56 @@ class TestTwoHostFalseGreenCapstone:
         assert 'fg_b.py' not in main_files, (
             'the branch behind a remote false-green must never reach main'
         )
+
+    async def test_d_an_operator_clear_readmits_a_divergence_bench_and_drops_its_reason(
+        self, host_git_ops: GitOps, host_config: OrchestratorConfig,
+    ) -> None:
+        """(d) a divergence bench says why and since when, and the operator clear reports it.
+
+        The production cross-check benches the laptop as in test_b.  Its
+        snapshot row, and the fleet heartbeat's reading of the same rows,
+        carry the bench's reason and time (task 7267).  The worker's
+        ``clear_host_quarantine`` -- the entry ``Harness.clear_verify_host_quarantine``
+        and so the escalation tool delegate to -- readmits it, reports the
+        bench it cleared, and drops the stored reason.
+        """
+        anchor_gate = asyncio.Event()
+        verifier = self._diverging_verifier('dc', anchor_gate)
+        events = _RecordingEventStore()
+
+        async with _lane_with_remote(
+            host_git_ops, host_config, _FlakyRemoteRunner(reachable=True),
+            verifier=verifier, escalation_queue=_HostEscalationQueue(), event_store=events,
+        ) as (lane, queue):
+            await self._diverge_the_laptop(
+                queue, host_git_ops, host_config, verifier, events, 'dc',
+            )
+            [(_, _, mismatch)] = events.events_of(EventType.verify_cross_check_mismatch)
+
+            row = _host_row(lane, 'leo-laptop')
+            assert row['quarantine_class'] == 'divergence', row
+            local_category = f"local_category={mismatch['local_category']!r}"
+            for fact in ('dc-b', mismatch['merge_sha'], local_category):
+                assert fact in row['reason'], (fact, row)
+            assert isinstance(row['unavailable_since'], float), row
+            assert (row['streak'], row['kind']) == (None, None), row
+            assert {
+                'host': 'leo-laptop', 'quarantine_class': 'divergence', 'kind': None,
+                'reason': row['reason'], 'unavailable_since': row['unavailable_since'],
+            } in verify_host_benches(lane.snapshot()['hosts'])
+
+            outcome = await lane.clear_host_quarantine('leo-laptop')
+
+            assert (outcome['cleared'], outcome['quarantine_class']) == (True, 'divergence')
+            assert outcome['bench_reason'] == row['reason']
+            assert outcome['benched_since'] == row['unavailable_since']
+            cleared = _host_row(lane, 'leo-laptop')
+            assert cleared['quarantined'] is False, cleared
+            assert (cleared['reason'], cleared['unavailable_since']) == (None, None), cleared
+            again = await lane.clear_host_quarantine('leo-laptop')
+            assert (again['cleared'], again['bench_reason']) == (False, None), again
+
+            anchor_gate.set()
 
 
 # ===========================================================================
@@ -2727,7 +2846,7 @@ class TestIndeterminateLocalLegDoesNotVeto:
             merge_sha=merge_sha,
             runner=remote,
             escalation_queue=eq,
-            quarantine_divergent=quarantine.add,
+            quarantine_divergent=lambda name, _reason: quarantine.add(name),
             verifier=verifier,
         )
         return outcome, git_ops, eq, es, quarantine, verifier

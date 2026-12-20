@@ -11,12 +11,14 @@ import dataclasses
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _edge_detail_builder import EDGE_UUID, edge_detail
+from _edge_detail_builder import EDGE_UUID, SOURCE_UUID, TARGET_UUID, edge_detail
+from _id_resolver_fakes import FakeGraphiti, make_resolver
 from _injected_backends import injected_backends
 from graphiti_core.errors import EdgeNotFoundError
 
 from fused_memory.backends.edge_detail import EdgeUuidNotUniqueError
-from fused_memory.server.tools import create_mcp_server
+from fused_memory.server.boundary_guards import install_boundary_guards
+from fused_memory.server.tools import create_mcp_server, per_use_prefix_resolver
 from fused_memory.services.write_journal import WriteJournal
 
 
@@ -106,3 +108,36 @@ class TestGetEdgeByUuid:
         assert result['error_type'] == 'ValidationError'
         assert result['hint']
         _backend_read(service).assert_not_awaited()
+
+
+class TestAPrefixIsExpandedAtTheServedBoundary:
+    """The reify acceptance case (task 3010): a unique 8-char edge prefix reads the edge.
+
+    The bare tool refuses a prefix (above), but the served server installs the
+    boundary uuid-prefix guard, which expands a prefix naming exactly one
+    graphiti edge before the tool runs. Exempting get_edge_by_uuid from that
+    guard (``boundary_guards.py::UUID_PREFIX_EXEMPT_TOOLS``), or dropping the
+    guard, fails this.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_unique_edge_prefix_reaches_the_read_as_the_full_uuid(self, service):
+        server = create_mcp_server(service)
+        resolver = make_resolver(graphiti=FakeGraphiti(edges={EDGE_UUID: 'fact'}))
+        install_boundary_guards(
+            server,
+            known_projects={'dark_factory': '/df'},
+            prefix_resolver=per_use_prefix_resolver(service, resolver),
+        )
+
+        result = await server._tool_manager.call_tool(
+            'get_edge_by_uuid', {'edge_uuid': EDGE_UUID[:8], 'project_id': 'dark_factory'},
+        )
+
+        _backend_read(service).assert_awaited_once_with(EDGE_UUID, group_id='dark_factory')
+        assert result['source']['uuid'] == SOURCE_UUID
+        assert result['target']['uuid'] == TARGET_UUID
+        [substitution] = result['uuid_prefix_repair']['substitutions']
+        assert (substitution['from'], substitution['to'], substitution['namespace']) == (
+            EDGE_UUID[:8], EDGE_UUID, 'graphiti_edge',
+        )

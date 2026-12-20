@@ -27,6 +27,7 @@ from _identity_hold_children import holding
 from _json_event_records import json_event_records
 from _offline_graphiti import connect_offline
 from _run_server_ast import run_server_ast
+from _served_queue import serve_queue_folder
 
 from fused_memory.backends import graphiti_client
 from fused_memory.backends.falkor_indices import expected_index_set, plan_index_statements
@@ -135,6 +136,9 @@ class TestOnlyTheServerMaintainsTheGraph:
     @pytest.mark.asyncio
     async def test_a_full_opening_writes_nothing_to_the_graph(self, offline_registered_graph):
         config, recorder, _falkor = offline_registered_graph
+        # A FULL opening requires a folder a server has served (PRD ζ). The
+        # stamp is written to the queue's sqlite store only, never the graph.
+        await serve_queue_folder(config.queue.data_dir)
 
         async with maintenance_service(config=config) as (_, service):
             assert service is not None

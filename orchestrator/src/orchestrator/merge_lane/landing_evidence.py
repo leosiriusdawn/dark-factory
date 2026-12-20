@@ -220,6 +220,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 from escalation.models import Escalation
 from shared.storm_counter import StormCounter
 
+from orchestrator.branch_stack import StackRecordState
 from orchestrator.config import RecoveryEmissionConfig
 from orchestrator.git_ops import CitationPatternInvalid, GitQueryFailed, _run, task_citation_pattern
 from orchestrator.merge_lane.branch_landing import branch_landing_membership
@@ -236,13 +237,14 @@ logger = logging.getLogger('orchestrator.merge_lane')
 
 
 class PatchContainment(enum.StrEnum):
-    """What ``git cherry <upstream> <head>`` says about *head*'s commits."""
+    """What ``git cherry <upstream> <head> [<limit>]`` says about *head*'s commits."""
 
     #: Output is non-empty and every line is ``-``: each commit is in upstream.
     contained = 'contained'
-    #: rc 0 and no output: *head* has no non-merge commit outside upstream.
-    #: Either it is already ON upstream, or (git cherry skips merges) every
-    #: commit it has beyond upstream is a merge.
+    #: rc 0 and no output: *head* has no non-merge commit outside upstream
+    #: (and outside *limit*, when one is given).  Either it is already ON
+    #: upstream, or (git cherry skips merges) every commit it has beyond
+    #: upstream, and the limit, is a merge.
     vacuous = 'vacuous'
     #: Some ``+`` line: at least one commit is absent from upstream.
     not_contained = 'not_contained'
@@ -251,10 +253,11 @@ class PatchContainment(enum.StrEnum):
 
 
 async def _classify_patch_containment(
-    head: str, upstream: str, git_ops: GitOps,
+    head: str, upstream: str, git_ops: GitOps, *, limit: str | None = None,
 ) -> PatchContainment:
+    """``git cherry <upstream> <head> [<limit>]``: *limit* drops every commit it reaches."""
     rc, out, _ = await _run(
-        ['git', 'cherry', upstream, head],
+        ['git', 'cherry', upstream, head, *([limit] if limit is not None else [])],
         cwd=git_ops.project_root,
     )
     if rc != 0:
@@ -1235,7 +1238,7 @@ async def _differential_leg(
     script check execs against the LIVE CHECKOUT, so running it three times
     would answer identically each time.
 
-    LAZY import (``# noqa: PLC0415``), mirroring
+    LAZY import, mirroring
     :func:`file_unattributed_landing_escalation`'s ``escalation.models``
     import: this module deliberately imports nothing from ``orchestrator`` at
     module level (see the module docstring) because
@@ -1708,10 +1711,16 @@ def _reject_verdict(
 
 
 async def _containment_rejection(
-    git_ops: GitOps, head: str, upstream: str, probe: dict[str, Any],
+    git_ops: GitOps, branch: str, head: str, upstream: str, probe: dict[str, Any],
 ) -> LandingReason | None:
-    """The containment arm of :func:`branch_work_landed`: None when contained."""
-    containment = await _classify_patch_containment(head, upstream, git_ops)
+    """The containment arm of :func:`branch_work_landed`, over the branch's own commits: None when contained."""
+    record = await git_ops.stack_base_read(branch)
+    probe['stack_base'] = record.base
+    if record.state is StackRecordState.UNREADABLE:
+        probe['stack_base_detail'] = record.detail
+        probe['git_error_stage'] = 'stack_base_read'
+        return LandingReason.git_error
+    containment = await _classify_patch_containment(head, upstream, git_ops, limit=record.base)
     probe['patch_id_containment'] = containment
     if containment is PatchContainment.contained:
         return None
@@ -1812,10 +1821,14 @@ async def branch_work_landed(
     makes a sync-merge tip safe here: a branch that pulled main in to resolve
     a conflict has a merge commit at its tip carrying main's own history, and
     a containment check that counted it would report a landed branch as
-    unlanded.  The containment question is therefore already restricted to the
-    branch's OWN non-merge commits, with no extra filtering needed.  EMPTY
+    unlanded.  The containment question is restricted to the branch's OWN
+    commits: its non-merge commits above its recorded stack base, if it has
+    one, which ``git cherry``'s third argument cuts off.  An early-start base
+    brings other tasks' commits in, and they are not this task's work
+    (``orchestrator/src/orchestrator/branch_stack.py::StackBaseLedger``;
+    ``plans/start-on-queued-work-prd.md`` section 5.3).  EMPTY
     output from a tip that is NOT an ancestor of main is refused as
-    ``not_landed``: a branch with no non-merge commit beyond main has nothing
+    ``not_landed``: a branch with no own non-merge commit beyond main has nothing
     whose containment could be proven.  That is the same rule as check (c) in
     ``skills/_shared/deriving-landed-sha.md``, which likewise applies only off
     the ancestor arm; a tip already on main prints nothing for a genuine
@@ -1904,6 +1917,8 @@ async def branch_work_landed(
       shape", which is recorded as ``no_op_baseline == 'unavailable'`` and is
       not an error).
     - ``net_diff_is_empty`` — the tri-state primitive returned ``None``.
+    - ``stack_base_read`` — the branch's stack-base record was unreadable,
+      so its own commits cannot be told from its base's.
     - ``patch_id_containment`` — ``git cherry`` itself failed
       (``probe['patch_id_containment'] == 'unreadable'``), the re-probe below
       found an endpoint unresolvable, or the ancestry answer on empty cherry
@@ -2034,7 +2049,7 @@ async def branch_work_landed(
             if no_op is not None:
                 return _reject(no_op)
 
-        rejection = await _containment_rejection(git_ops, head, upstream, probe)
+        rejection = await _containment_rejection(git_ops, branch, head, upstream, probe)
         if rejection is not None:
             return _reject(rejection)
 

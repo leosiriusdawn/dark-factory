@@ -351,7 +351,8 @@ class TestLocalRunner:
         result = await self._runner(repo, _RecordingScoped(canned), test_selection=None).run_merge_verify(
             repo.head(), spec,
         )
-        assert result is canned
+        # Equal, not identical: the local runner stamps its host on a copy (task 10240).
+        assert result == canned
         assert result.schedule_report is None
 
     async def test_a_selection_reports_on_its_own_worktree(self, tmp_path):

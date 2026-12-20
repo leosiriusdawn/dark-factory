@@ -19,6 +19,7 @@ from fused_memory.middleware.recurrence_mint import (
     run_remint_sweep_loop,
 )
 from fused_memory.models.scope import is_phantom_project_root
+from fused_memory.server.manifest_resync import ManifestResyncSweeper, ResyncTaskStore
 from fused_memory.server.tools import _checkpoint_overrides_db_if_exists
 from fused_memory.server.wal_status import CHECKPOINT_STATUS
 from fused_memory.services.mem0_write_retry import run_periodic_mem0_retry
@@ -508,7 +509,7 @@ async def backfill_followup_holds_at_startup(
     if not config.followup_hold.backfill_enabled:
         logger.info('  Follow-up hold backfill: disabled (followup_hold.backfill_enabled)')
         return
-    real_roots = await _real_project_roots(project_roots)
+    real_roots = await _real_project_roots(project_roots, label='Follow-up hold backfill')
     for root in real_roots:
         try:
             held = await interceptor.backfill_followup_holds(root, known_roots=real_roots)
@@ -535,7 +536,7 @@ def start_followup_repromote_sweep(
     roots = tuple(project_roots)
 
     async def sweep_real_roots() -> None:
-        real_roots = await _real_project_roots(roots)
+        real_roots = await _real_project_roots(roots, label='Follow-up repromote sweep')
         logger.info(
             '  Follow-up repromote sweep: at startup, then every %.0fs, %d project root(s)',
             interval_secs,
@@ -552,11 +553,47 @@ def start_followup_repromote_sweep(
     return asyncio.create_task(sweep_real_roots(), name='followup_repromote_sweep')
 
 
-async def _real_project_roots(project_roots: Iterable[str]) -> tuple[str, ...]:
+def start_manifest_resync_sweep(
+    config: FusedMemoryConfig,
+    task_interceptor: ResyncTaskStore,
+    project_roots: Iterable[str],
+) -> asyncio.Task[None] | None:
+    """Spawn the capability-manifest re-sync sweep, and RETURN its handle for teardown.
+
+    Each pass re-syncs, in every real root, the sidecars whose blob at main
+    changed since their last clean pass (server/manifest_resync.py::ManifestResyncSweeper).
+    """
+    if not config.manifest_resync.enabled:
+        logger.info('  Manifest re-sync sweep: disabled (manifest_resync.enabled)')
+        return None
+    interval_secs = config.manifest_resync.interval_seconds
+    roots = tuple(project_roots)
+    sweeper = ManifestResyncSweeper(task_interceptor)
+
+    async def sweep_real_roots() -> None:
+        real_roots = await _real_project_roots(roots, label='Manifest re-sync sweep')
+        logger.info(
+            '  Manifest re-sync sweep: at startup, then every %.0fs, %d project root(s)',
+            interval_secs,
+            len(real_roots),
+        )
+        await run_per_root_sweep(
+            sweeper.sweep_root,
+            real_roots,
+            interval_secs=interval_secs,
+            log=logger,
+            failure_label='manifest_resync_sweep_failed',
+        )
+
+    return asyncio.create_task(sweep_real_roots(), name='manifest_resync_sweep')
+
+
+async def _real_project_roots(project_roots: Iterable[str], *, label: str) -> tuple[str, ...]:
+    """*project_roots* minus the phantom ones; *label* names the caller in each skip line."""
     real_roots: list[str] = []
     for root in project_roots:
         if await asyncio.to_thread(is_phantom_project_root, root):
-            logger.warning('  Follow-up hold: skipping %s, not a directory', root)
+            logger.warning('  %s: skipping %s, not a directory', label, root)
         else:
             real_roots.append(root)
     return tuple(real_roots)

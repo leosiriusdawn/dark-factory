@@ -29,6 +29,7 @@ from typing import (
 )
 
 from escalation.abandon_children import ViewUnavailable, refusal_rows
+from escalation.models import Escalation, ParkStopTripFacts, RetryCapTripFacts
 from pydantic import ValidationError
 from shared import safe_io
 from shared.account_reserve import WorkClass
@@ -59,6 +60,7 @@ from shared.psi import PsiSample, read_psi_sample
 from shared.scheduler_state import (
     BuiltOnRecord,
     HolderRoles,
+    HoldRecord,
     OverrideRecord,
     ParkRecord,
     PinQueueEntry,
@@ -76,6 +78,7 @@ from shared.task_claimant import has_live_claimant, is_stranded_blocked
 from shared.task_fields import train_id as train_id_of
 from shared.task_metadata import Milestone
 from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_priorities import DEFAULT_TIER, PRIORITY_RANK, PRIORITY_TIERS
 from shared.task_read import (
     TaskAbsent,
     TaskFound,
@@ -111,9 +114,6 @@ from orchestrator.attempt_register import (
 from orchestrator.auto_eval_pair import AutoEvalPair
 from orchestrator.blocker_liveness import LockWorld
 from orchestrator.config import (
-    DEFAULT_TIER,
-    PRIORITY_RANK,
-    PRIORITY_TIERS,
     TIER_BASE,
     TIER_WIDTH,
     OrchestratorConfig,
@@ -157,6 +157,7 @@ from orchestrator.module_charter import derive_modules, sanitize_files_for_persi
 from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.park_refusal import ParkRefusalEpisodes, is_park_refusal
+from orchestrator.pause_holds import ActiveHolds, PauseHold
 from orchestrator.pause_policy import PauseClass, PausePolicy, policy_for
 from orchestrator.pending_age import AnchorReading, read_pending_age
 from orchestrator.pin_reservation import (
@@ -230,6 +231,7 @@ from orchestrator.starvation_watchdog import (
     STARVATION_WATCHDOG_ROLE,
     CandidateFacts,
     Finding,
+    HaltedLaneWaiter,
     ParkBlock,
     PinOutcome,
     StarvationDisposition,
@@ -255,9 +257,7 @@ from orchestrator.work_product import (
 if TYPE_CHECKING:
     # Task 2408 mechanism 2: the scheduler only ever calls read-only methods
     # (get_by_task) on an injected EscalationQueue instance (harness.py wires
-    # the real one at startup) — no runtime import needed, avoiding a
-    # scheduler<->escalation module-load coupling.
-    from escalation.models import Escalation, ParkStopTripFacts
+    # the real one at startup), so it needs only the type.
     from escalation.queue import EscalationQueue
 
 # Geometric emission schedule for per-task diagnostics that can repeat every
@@ -890,6 +890,9 @@ class SchedulerCallbacks:
     paired auto-eval task this tick: its partner is in flight, or the partner
     landed and this task is being closed found_on_main
     (``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate``).
+
+    ``halted_lane_merge_waiter(task_id)`` is the merge lane's answer to "does
+    this lock holder's merge request wait in a halted lane" (task 12013).
     """
 
     on_park_stop_trip: Callable[[ParkStopTripFacts], None] | None = None
@@ -908,6 +911,7 @@ class SchedulerCallbacks:
     ) = None
     allowance_reserve_refusal: ReserveRefusalQuery | None = None
     auto_eval_pair_gate: Callable[[Mapping[str, Any], Mapping[str, str]], Awaitable[bool]] | None = None
+    halted_lane_merge_waiter: Callable[[str], HaltedLaneWaiter | None] | None = None
 
 
 _ConsultSnapshotT = TypeVar('_ConsultSnapshotT')
@@ -2042,10 +2046,8 @@ class Scheduler:
         # this — a runtime check for the "startup reconcile sweeps run
         # before the first dispatch tick" invariant (previously comment-only).
         self._started: bool = False
-        # --- Pause state (task 1322) ---
-        self._paused: bool = False
-        self._pause_reason: str | None = None
-        self._pause_class: PauseClass | None = None
+        # --- Pause state: one hold per pause class (tasks 1322, 4691) ---
+        self._holds: ActiveHolds = ActiveHolds()
         # --- Park-stop trip window (escalates, never pauses; task 4688) ---
         # Rolling deque of (task_id, monotonic_timestamp) pairs for each
         # successful blocked transition.  Entries older than
@@ -2245,11 +2247,15 @@ class Scheduler:
         # The cap report the queue last reflected; the cap L1 is re-synced
         # only when the report changes (a failed sync retries next tick).
         self._last_cap_report: CapReport | None = None
+        # Whether the halted-lane merge-waiter lookup raised and has not
+        # succeeded since: its traceback is logged once per failing spell,
+        # not on every tick (task 12013).
+        self._heal_lookup_failing = False
         # --- Warm-base hard-down watchdog state (task 2061) ---
         # SINGLETON latch — one host-scoped warm-lane CoW seed base, so exactly
         # one signal/window/L2 (unlike the starvation watchdog's per-task dict/
         # set above).  True while the base is a definite ABSENT; also HALTS
-        # acquire_next (mirrors the _paused short-circuit) so no
+        # acquire_next (mirrors the paused short-circuit) so no
         # task is dispatched into a base that cannot seed it.
         self._warm_base_hard_down: bool = False
         # Wall-clock timestamp (from _time_source) the latch was engaged —
@@ -2359,18 +2365,24 @@ class Scheduler:
 
     @property
     def is_paused(self) -> bool:
-        """True when the scheduler is paused and acquire_next() returns None."""
-        return self._paused
+        """True while any hold is active; acquire_next() then returns None."""
+        return bool(self._holds)
+
+    @property
+    def active_holds(self) -> ActiveHolds:
+        return self._holds
 
     @property
     def pause_reason(self) -> str | None:
-        """Human-readable reason for the current pause, or None if not paused."""
-        return self._pause_reason
+        """The oldest hold's reason, or None if not paused."""
+        oldest = self._holds.oldest()
+        return oldest.reason if oldest is not None else None
 
     @property
     def pause_class(self) -> PauseClass | None:
-        """The class of the current pause, or None if not paused."""
-        return self._pause_class
+        """The oldest hold's class, or None if not paused."""
+        oldest = self._holds.oldest()
+        return oldest.pause_class if oldest is not None else None
 
     @property
     def parked_live_count(self) -> int:
@@ -2392,46 +2404,53 @@ class Scheduler:
         """
         return len(self._blocked_transitions)
 
-    def pause(self, reason: str, pause_class: PauseClass) -> None:
-        """Pause the scheduler.  acquire_next() will return None until resume().
+    def pause(
+        self, reason: str, pause_class: PauseClass, *, held_since: datetime | None = None,
+    ) -> bool:
+        """Hold *pause_class*; acquire_next() returns None while any class is held.
 
         Every halt passes through here, so this is where a class whose policy
-        forbids halting is refused (PRD §6 invariant 1).
+        forbids halting is refused (PRD §6 invariant 1).  First-wins per class:
+        a class already held keeps its original reason and ``held_since``.
+        In-memory only; Harness.pause_scheduler persists.
 
-        Idempotent: if already paused, the original reason and class are kept
-        and a DEBUG log is emitted.  The pause state is in-memory only; callers
-        that need persistence (e.g. Harness.pause_scheduler) must persist
-        separately.
+        Returns:
+            True when *pause_class* is newly held, False when it already was.
 
         Raises:
             HaltNotPermittedError: *pause_class* may not halt.
         """
         self._pause_policy_lookup(pause_class).require_may_halt()
-        if self._paused:
+        existing = self._holds.get(pause_class)
+        if existing is not None:
             logger.debug(
-                'Scheduler.pause() called while already paused '
-                '(existing reason=%r class=%s, new reason=%r class=%s) '
-                '— keeping original',
-                self._pause_reason, self._pause_class, reason, pause_class,
+                'Scheduler.pause(): %s already held (reason=%r) — keeping it over %r',
+                pause_class, existing.reason, reason,
             )
-            return
-        self._paused = True
-        self._pause_reason = reason
-        self._pause_class = pause_class
+            return False
+        self._holds = self._holds.with_hold(PauseHold(
+            pause_class=pause_class,
+            reason=reason,
+            held_since=held_since if held_since is not None else self._wall_now(),
+        ))
         logger.info('Scheduler paused (%s): %s', pause_class, reason)
+        return True
 
-    def resume(self) -> None:
-        """Resume the scheduler.  Next acquire_next() tick will dispatch normally.
+    def resume(self, pause_class: PauseClass) -> bool:
+        """Release *pause_class*'s hold; dispatch resumes once no hold remains.
 
-        Idempotent: if not paused, this is a no-op.
+        Returns:
+            True when *pause_class* was held, False when it was not (no change).
         """
-        if not self._paused:
-            logger.debug('Scheduler.resume() called while not paused — no-op')
-            return
-        self._paused = False
-        self._pause_reason = None
-        self._pause_class = None
-        logger.info('Scheduler resumed')
+        if pause_class not in self._holds:
+            logger.debug('Scheduler.resume(%s): not held — no-op', pause_class)
+            return False
+        self._holds = self._holds.without(pause_class)
+        logger.info(
+            'Scheduler hold released (%s); still held: %s',
+            pause_class, [str(cls) for cls in self._holds.classes()] or 'none',
+        )
+        return True
 
     def _maybe_fire_park_stop_trip(self) -> None:
         """Report a park-stop trip when the window reaches the threshold; never pause.
@@ -4198,12 +4217,17 @@ class Scheduler:
             escalated = self._streak_starvation.is_escalated(tid)
             if escalated and not self._may_pin_again(tid, overrides):
                 continue
+            held = self._park_holders(tid, parks)
+            park_block = self._park_blocked(tid, held, now)
             facts = CandidateFacts(
                 task_id=tid,
                 eligible_age_secs=self._eligibility.age_secs(tid, now),
                 skip_count=self._skip_count.get(tid, 0),
                 lock_refusals=self._watchdog_state.refusals(tid),
-                park_block=self._park_blocked(tid, parks, now),
+                park_block=park_block,
+                heal_blocked_by=(
+                    () if park_block is None else self._heal_blocked_by(tid, task, held)
+                ),
             )
             gate = classify(facts, cfg)
             if gate is None or (escalated and not gate.pins):
@@ -4306,22 +4330,26 @@ class Scheduler:
     ) -> PinOutcome:
         """Pin a pin-gate finding's task unless it has a row or the cap is full.
 
-        An existing row is never written: an operator's row wins, and a row the
-        watchdog already owns is reported as it stands.
+        An existing row is never written: it is reported as its owner's
+        (:meth:`PinOutcome.of_standing_row`).  A row that appears between this
+        tick's override read and the watchdog insert is re-read and reported
+        the same way; if it has vanished again, LookupError leaves the finding
+        undelivered, to retry next tick.
         """
         if row is not None:
-            owned = row.source is OverrideSource.STARVATION_WATCHDOG
-            return PinOutcome.of_row(
-                StarvationDisposition.AUTO_PINNED if owned
-                else StarvationDisposition.OPERATOR_OVERRIDE,
-                row,
-            )
+            return PinOutcome.of_standing_row(row)
         if not slot_free:
             return PinOutcome(StarvationDisposition.CAP_REACHED)
         ttl_until = now + timedelta(seconds=self.config.starvation_watchdog.auto_pin_ttl_secs)
         pin_order = store.create_watchdog_pin(self._project_root, task_id, ttl_until=ttl_until)
         if pin_order is None:
-            return PinOutcome(StarvationDisposition.OPERATOR_OVERRIDE)
+            standing = store.get_overrides(self._project_root).get(task_id)
+            if standing is None:
+                raise LookupError(
+                    f'create_watchdog_pin refused {task_id} on an override row '
+                    'it can no longer read',
+                )
+            return PinOutcome.of_standing_row(standing)
         self._watchdog_state.note_pinned(task_id, now)
         return PinOutcome(
             StarvationDisposition.AUTO_PINNED,
@@ -4383,20 +4411,29 @@ class Scheduler:
                 released.append(tid)
         return released
 
-    def _park_blocked(
-        self, task_id: str, parks: Mapping[str, Mapping[str, Any]], now: datetime,
-    ) -> ParkBlock | None:
-        """The live holder *task_id*'s active park waits on, or None.
+    def _park_holders(
+        self, task_id: str, parks: Mapping[str, Mapping[str, Any]],
+    ) -> Mapping[str, list[str]]:
+        """``{module: [holders]}`` that *task_id*'s active park waits on; empty without a park.
 
         *parks* is this pass's ``snapshot_parks()``.  The holder test is the
-        lock table's own ``blocking_holders`` (INV-5).  An unreadable park age
-        yields None: the gate refuses rather than guess, as ``park_age_secs``
-        requires.
+        lock table's own ``blocking_holders`` (INV-5): writers and refusing
+        sealed holders alike.
         """
         park = parks.get(task_id)
         if park is None:
-            return None
-        held = self.lock_table.blocking_holders(list(park['modules']), exclude_task=task_id)
+            return {}
+        return self.lock_table.blocking_holders(list(park['modules']), exclude_task=task_id)
+
+    def _park_blocked(
+        self, task_id: str, held: Mapping[str, list[str]], now: datetime,
+    ) -> ParkBlock | None:
+        """The live holder *task_id*'s active park waits on, or None.
+
+        *held* is :meth:`_park_holders`' answer for *task_id*.  An unreadable
+        park age yields None: the gate refuses rather than guess, as
+        ``park_age_secs`` requires.
+        """
         if not held:
             return None
         park_age = self.lock_table.park_age_secs(task_id, now=now)
@@ -4406,6 +4443,44 @@ class Scheduler:
         return ParkBlock(
             blocking_holder=held[module][0], blocking_module=module, park_age_secs=park_age,
         )
+
+    def _heal_blocked_by(
+        self, task_id: str, task: Mapping[str, Any], held: Mapping[str, list[str]],
+    ) -> tuple[HaltedLaneWaiter, ...]:
+        """The holders a main-health fix's park waits on whose merge request waits in a halted lane.
+
+        Empty unless the merge-lane lookup is wired and *task* is a main-health
+        fix.  A raising lookup yields (), so the ``park_blocked`` gate stays the
+        backstop and the tick never aborts (PROPERTY 1).  Its first failure is
+        logged at ERROR with the traceback; repeats log at DEBUG until a lookup
+        succeeds, so a broken lookup is reported without flooding every tick.
+        """
+        lookup = self._callbacks.halted_lane_merge_waiter
+        if lookup is None or not is_main_health_fix(task):
+            return ()
+        owners = sorted({owner for holders in held.values() for owner in holders})
+        try:
+            waiters = [lookup(owner) for owner in owners]
+        except Exception:
+            if self._heal_lookup_failing:
+                logger.debug(
+                    'Starvation watchdog: the halted-lane merge-waiter lookup for %s '
+                    'still raises', task_id, exc_info=True,
+                )
+            else:
+                self._heal_lookup_failing = True
+                logger.error(
+                    'Starvation watchdog: the halted-lane merge-waiter lookup for %s '
+                    'raised; heal_blocked_by_merge_waiter cannot fire, and a parked '
+                    'main-health fix waits for park_blocked_age_secs instead.  '
+                    'Repeats are logged at DEBUG until a lookup succeeds',
+                    task_id, exc_info=True,
+                )
+            return ()
+        if self._heal_lookup_failing:
+            self._heal_lookup_failing = False
+            logger.info('Starvation watchdog: the halted-lane merge-waiter lookup recovered')
+        return tuple(w for w in waiters if w is not None)
 
     async def _deliver_starvation_finding(self, finding: Finding, outcome: PinOutcome) -> None:
         """Emit ``starvation_detected``, then file the task's escalation trail.
@@ -4422,6 +4497,7 @@ class Scheduler:
             'skip_count': facts.skip_count,
             'lock_refusals': facts.lock_refusals,
             'blockers': [b.as_payload() for b in finding.blockers],
+            'heal_blocked_by': [w.as_payload() for w in facts.heal_blocked_by],
             **outcome.as_payload(),
         }
         if facts.park_block is not None:
@@ -6016,7 +6092,6 @@ class Scheduler:
         try:
             if self.escalation_queue.has_open_l1(self._FM_READ_STORM_SENTINEL):
                 return                          # dedup: one open L1 at a time
-            from escalation.models import Escalation
             esc = Escalation(
                 id=self.escalation_queue.make_id(self._FM_READ_STORM_SENTINEL),
                 task_id=self._FM_READ_STORM_SENTINEL,
@@ -8863,10 +8938,10 @@ class Scheduler:
             '(task 2235)'
         )
         self._last_tick_reserve_hold = None
-        if self._paused:
+        if self._holds:
             logger.debug(
-                'acquire_next() short-circuit: scheduler is paused (reason=%r)',
-                self._pause_reason,
+                'acquire_next() short-circuit: scheduler is paused (held: %s)',
+                [str(cls) for cls in self._holds.classes()],
             )
             await self._lookup_pins.refresh_if_due()
             return None
@@ -9121,6 +9196,14 @@ class Scheduler:
             is_paused=self.is_paused,
             pause_reason=self.pause_reason,
             pause_class=self.pause_class.value if self.pause_class else None,
+            active_holds=tuple(
+                HoldRecord(
+                    pause_class=hold.pause_class.value,
+                    reason=hold.reason,
+                    held_since=hold.held_since.isoformat(),
+                )
+                for hold in self._holds
+            ),
             requeue_cooldowns=dict(self._requeue_cooldown_meta),
             snapshot_at=datetime.now(UTC),
         )
@@ -9408,7 +9491,7 @@ class Scheduler:
         self, task_id: str, modules: list[str], *, reason: str, kind: RestoredHoldKind,
         attempt_origin: AttemptOrigin, waiting_since: datetime | None = None,
     ) -> UncontestedAcquisition:
-        """Re-take, for a task no workflow runs, every free key of *modules*; name the rest.
+        """Take, for a task no workflow runs, every free key of *modules*; name the rest.
 
         Unlike :meth:`acquire_uncontested` it writes no module cache (a partial
         set cached there would under-lock a later dispatch), status or park.
@@ -9417,7 +9500,8 @@ class Scheduler:
         task or a confirmed dispatch of it ends that (:meth:`restored_hold`); a
         put-back of that dispatch (:meth:`put_back`) restores it. The dispatch's acquire is a union with it, and
         a claim refused before its dispatch leaves it as it was. The caller is
-        ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``.
+        ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``,
+        at start-up and when a merge is submitted for the task (task 10214).
         A *kind* that waits for a start needs *waiting_since*, any other kind
         refuses one; an invalid pair raises before any key is taken.
 
@@ -9476,6 +9560,10 @@ class Scheduler:
         if self.lock_table.is_held(task_id):
             return RequestHolder.HAND_CARRY
         return RequestHolder.NONE
+
+    def held_lock_keys(self, tid: str) -> frozenset[str]:
+        """The lock keys *tid* holds now. A READ."""
+        return self.lock_table.held_modules(tid)
 
     def restored_hold(self, tid: str) -> RestoredHold | None:
         """*tid*'s hold :meth:`restore_hold` took, while no release or confirmed dispatch has ended it; a put-back of that dispatch restores it."""
@@ -10039,6 +10127,22 @@ class Scheduler:
             or self.workflow_cancel_recent(tid)
         )
 
+    def is_workflow_held(self, tid: str) -> bool:
+        """True if a workflow holds *tid*: it is dispatched, was recently
+        cancelled, or holds module locks that are not a restored hold.
+
+        Narrower than :meth:`is_actively_held`: a restored hold no claim is on,
+        such as the hold of a merge no workflow awaits (task 10214), keeps its
+        task's files but is not a workflow. It answers who owns a task's
+        outcome, not whether the task is live; a reconcile sweep keeps asking
+        :meth:`is_actively_held`.
+        """
+        return (
+            tid in self._dispatched
+            or self.workflow_cancel_recent(tid)
+            or (self.lock_table.is_held(tid) and tid not in self._restored_holds)
+        )
+
     # --- Startup gate (task 2235, W10-α) ---
 
     @property
@@ -10470,8 +10574,6 @@ class Scheduler:
         try:
             if self.escalation_queue.has_open_l1(_BACKFILL_OVERSTAY_SENTINEL):
                 return  # dedup: one open L1 per episode
-            from escalation.models import Escalation
-
             factor = self.config.backfill_safety_factor
             esc = Escalation(
                 id=self.escalation_queue.make_id(_BACKFILL_OVERSTAY_SENTINEL),
@@ -10914,7 +11016,6 @@ class Scheduler:
 
         if escalation_queue is not None:
             try:
-                from escalation.models import Escalation, RetryCapTripFacts
                 outage_clause = (
                     f'provider outage: {outage.distribution()}; '
                     if outage is not None else ''

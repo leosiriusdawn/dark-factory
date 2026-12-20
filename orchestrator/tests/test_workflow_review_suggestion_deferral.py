@@ -24,7 +24,7 @@ from _review_loop_harness import review_loop_workflow
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing, FakeMcp
 from _workflow_run import WorkflowRun
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.agents.review_briefing import ReviewBriefing

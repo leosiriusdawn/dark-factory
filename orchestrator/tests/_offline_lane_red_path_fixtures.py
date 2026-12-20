@@ -154,7 +154,8 @@ class Run:
     """One scripted sub-run of the stub: what it prints, reports in junit, and how it ends.
 
     ``exit`` defaults to 1 when any test failed or errored, else 0; ``signal`` kills
-    the stub with that signal after its output is flushed.
+    the stub with that signal after its output is flushed.  ``writes`` maps a path
+    relative to the stub's cwd to the text it writes there before printing anything.
     """
 
     failed: Mapping[str, str] = field(default_factory=dict)
@@ -166,6 +167,7 @@ class Run:
     complete: bool = True
     exit: int | None = None
     signal: int | None = None
+    writes: Mapping[str, str] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         red = bool(self.failed or self.errors)
@@ -179,6 +181,7 @@ class Run:
             'complete': self.complete,
             'exit': int(red) if self.exit is None else self.exit,
             'signal': None if self.signal is None else int(self.signal),
+            'writes': dict(self.writes),
         }
 
 
@@ -198,7 +201,7 @@ RUNS = Path(CTL, 'runs.json')
 INVOCATIONS = Path(CTL, 'invocations.jsonl')
 GREEN = {
     'failed': [], 'errors': [], 'passed': [], 'skipped': [], 'printed': [],
-    'junit': True, 'complete': True, 'exit': 0, 'signal': None,
+    'junit': True, 'complete': True, 'exit': 0, 'signal': None, 'writes': {},
 }
 
 
@@ -262,6 +265,10 @@ def main():
     with INVOCATIONS.open('a') as log:
         log.write(json.dumps({'program': Path(sys.argv[0]).name, 'argv': argv, 'cwd': os.getcwd()}) + '\n')
     run = pop_run()
+    for relative, text in run['writes'].items():
+        written = Path(relative)
+        written.parent.mkdir(parents=True, exist_ok=True)
+        written.write_text(text)
     for line in run['printed']:
         print(line)
     for node, line in run['failed']:

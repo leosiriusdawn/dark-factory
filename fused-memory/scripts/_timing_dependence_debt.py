@@ -29,10 +29,19 @@
 # by 2 and test_info_l2_never_gates.py by 1, so 1,880 in 442.  Re-measured over
 # main 873e979e48: main added one sleep in test_main_ticket_janitor_wiring.py, so
 # 1,881 in 443.  Task 11733 removed that sleep, and with it that file's entry.
+# Task 4852 made the one sleep in fused-memory/tests/server/test_grouped_read.py
+# a zero-sleep yield when moving it to test_grouped_read_cost.py, and removed
+# that file's entry.
 # Task 10941 deleted the per-workflow claimant heartbeat loop and its reaper, and
 # with them test_workflow_claimant.py's entry and one _orch_helpers.py site.
 # Task 5741 moved _drain_leaked_tasks' literal wait out of conftest.py into
 # orchestrator/tests/_leaked_task_drain.py, so conftest.py dropped from 3 to 2.
+# Task 9850 moved test_cli_invoke.py's runner tests, and with them its two sites,
+# into test_claude_runner_watchdog.py, which covers them; that entry left.
+# Task 9863 moved orchestrator/tests/test_usage_gate.py,
+# shared/tests/test_usage_gate_scope_attribution.py,
+# shared/tests/test_concurrency.py and shared/tests/test_usage_gate.py onto the
+# gate's public seam, removing their wall-clock waits; those entries left.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -40,7 +49,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_steward_outcome.py': 35,
     'orchestrator/tests/test_verify_boundary_harness.py': 30,
     'orchestrator/tests/test_deterministic_runner.py': 29,
-    'orchestrator/tests/test_usage_gate.py': 25,
     'orchestrator/tests/test_cli.py': 22,
     'orchestrator/tests/test_merge_queue_multihost_wiring.py': 19,
     'orchestrator/tests/test_verify.py': 16,
@@ -254,7 +262,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_event_loop_lag.py': 11,
     'fused-memory/tests/test_ticket_worker.py': 11,
     'fused-memory/tests/test_sqlite_watchdog.py': 10,
-    'fused-memory/tests/test_billing_exhaustion_e2e.py': 10,
+    'fused-memory/tests/test_billing_exhaustion_e2e.py': 7,
     'fused-memory/tests/test_memory_service.py': 8,
     'fused-memory/tests/test_cleanup_test_collections.py': 7,
     'fused-memory/tests/test_dead_letter_writer.py': 7,
@@ -292,7 +300,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/_stub_qdrant_server.py': 1,
     'fused-memory/tests/arm_harness/_fakes.py': 1,
     'fused-memory/tests/middleware/test_dead_letter_escalator.py': 1,
-    'fused-memory/tests/server/test_grouped_read.py': 1,
     'fused-memory/tests/server/test_write_triage_judged_attach.py': 1,
     'fused-memory/tests/test_async_httpx_leak_isolation.py': 1,
     'fused-memory/tests/test_audit_duplicate_memories.py': 1,
@@ -346,17 +353,13 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_write_triage_judge_wording.py': 1,
     'fused-memory/tests/test_link_heal_theta_seam.py': 1,
     # shared/tests
-    'shared/tests/test_concurrency.py': 46,
-    'shared/tests/test_probe_loop.py': 24,
     'shared/tests/test_asyncio_tasks.py': 15,
     'shared/tests/test_git_async.py': 14,
     'shared/tests/test_usage_gate_reserve.py': 14,
     'shared/tests/test_async_sqlite_base.py': 12,
     'shared/tests/test_failover_integration.py': 11,
-    'shared/tests/test_usage_gate.py': 9,
     'shared/tests/test_proc_group.py': 8,
     'shared/tests/test_testing_virtual_clock.py': 4,
-    'shared/tests/test_usage_gate_exhaustive.py': 7,
     'shared/tests/test_usage_gate_park_visibility.py': 9,
     'shared/tests/test_verify_admission.py': 7,
     'shared/tests/test_systemd_listeners.py': 6,
@@ -364,11 +367,8 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'shared/tests/test_cli_invoke_transcript_offloop.py': 5,
     'shared/tests/test_loop_stall.py': 5,
     'shared/tests/test_usage_gate_scope_selection.py': 5,
-    'shared/tests/test_usage_gate_scope_attribution.py': 4,
-    'shared/tests/test_auth_failed.py': 3,
     'shared/tests/test_cli_runner.py': 4,
     'shared/tests/test_auth_reprobe_opt_out.py': 2,
-    'shared/tests/test_cli_invoke.py': 2,
     'shared/tests/test_invocation_outcome_boundary.py': 2,
     'shared/tests/test_mcp_post.py': 2,
     'shared/tests/test_park_free_invocation.py': 2,

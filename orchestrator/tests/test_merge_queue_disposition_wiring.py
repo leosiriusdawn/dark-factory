@@ -827,6 +827,9 @@ class TestRunInflightVerifyFreezesDispatchTimeMainSha:
             f'filter prunes. INTEGRATION_SKEW here means the caller re-read '
             f'main; got {outcome.disposition!r}'
         )
+        # The deferred main-health probe it spawned awaits git for its
+        # main_probe row (task 12045); stopping the worker drains it.
+        await worker.stop()
 
 
 # ---------------------------------------------------------------------------

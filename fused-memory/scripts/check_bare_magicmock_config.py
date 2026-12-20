@@ -752,7 +752,6 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_periodic_rebuild_summaries.py': 4,
     'fused-memory/tests/test_task_interceptor.py': 4,
     'fused-memory/tests/_fm_polling.py': 2,
-    'fused-memory/tests/server/test_grouped_read.py': 2,
     'fused-memory/tests/test_dependency_direction_check.py': 2,
     'fused-memory/tests/test_e2e_durable_queue.py': 2,
     'fused-memory/tests/test_journaling_integration.py': 2,
@@ -762,10 +761,8 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_event_queue.py': 1,
     'fused-memory/tests/test_main_curator_usage_gate.py': 1,
     # shared/tests
-    'shared/tests/test_cli_invoke.py': 2,
     'shared/tests/test_uuid_prefix_guard.py': 2,
     'shared/tests/test_async_sqlite_base.py': 1,
-    'shared/tests/test_auth_failed.py': 1,
     'shared/tests/test_auth_reprobe_opt_out.py': 1,
     'shared/tests/test_cli_invoke_transcript_offloop.py': 1,
     'shared/tests/test_failover_integration.py': 1,

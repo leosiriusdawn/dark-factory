@@ -73,7 +73,7 @@ CONFIG_DIR_ARCHIVAL_EXCEPTIONS = governed_exceptions(
     'being archived first, either by design or as a recorded gap.',
     _occurrence_keys((site['path'], site['qualname']) for site in _UNARCHIVED_CONFIG_DIR_SITES),
     default=Policy('inv12-config-dir-unarchived-by-design'),
-    default_covers=5,
+    default_covers=4,
 )
 
 
@@ -84,7 +84,6 @@ LOOP_BLOCKING_LEDGER = governed_exceptions(
     'justification until it is offloaded.',
     _occurrence_keys(row[:3] for row in loop_blocking_allowlist.AUDITED_SITES),
     dispositions={
-        'fused-memory/src/fused_memory/mcp_tools/scheduler_state.py::read_scheduler_events::14947dd93734': Debt(TaskRef(7572)),
         'fused-memory/src/fused_memory/middleware/task_curator.py::TaskCurator._invoke_curator::2be781b317a0': Debt(TaskRef(7572)),
         'fused-memory/src/fused_memory/server/main.py::run_server::91313b9744f3': Debt(TaskRef(10518)),
         'fused-memory/src/fused_memory/server/main.py::run_server::8a884f86a26c': Debt(TaskRef(7572)),
@@ -92,7 +91,7 @@ LOOP_BLOCKING_LEDGER = governed_exceptions(
         'fused-memory/src/fused_memory/server/main.py::run_server::43c97372205c': Debt(TaskRef(7572)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.get_tasks::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.get_statuses::81d0d2709341': Debt(TaskRef(9822)),
-        'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.get_external_statuses::81d0d2709341': Debt(TaskRef(9822)),
+        'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.get_external_statuses._read_statuses::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.set_task_status::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.set_task_claimant::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.submit_task::81d0d2709341': Debt(TaskRef(9822)),
@@ -112,7 +111,6 @@ LOOP_BLOCKING_LEDGER = governed_exceptions(
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.get_scheduler_events::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.request_park_eviction::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.request_park_eviction::a0b1b5c60eed': Debt(TaskRef(7572)),
-        'fused-memory/src/fused_memory/server/tools.py::create_mcp_server.find_tasks_by_metadata::81d0d2709341': Debt(TaskRef(9822)),
         'fused-memory/src/fused_memory/services/overreach_shadow.py::OverreachShadowStore.open_read_only::fa698adde643': Debt(TaskRef(7572)),
     },
 )

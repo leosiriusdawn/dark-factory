@@ -1,7 +1,8 @@
 """Tests for shared/src/shared/runs_read/events.py (S22 beta, contract C5).
 
-events_of_types builds a RunsQuery over runs.db's events table; each DB here
-is written with write_runs_db_fixture and read through read_runs_db.
+events_of_types and events_of_any_type build RunsQuery values over runs.db's
+events table; each DB here is written with write_runs_db_fixture and read
+through read_runs_db.
 """
 from __future__ import annotations
 
@@ -12,9 +13,14 @@ from pathlib import Path
 import pytest
 
 from shared.run_events import EventType
-from shared.runs_read.events import EventRow, events_of_types
+from shared.runs_read.events import (
+    EventRow,
+    MalformedEventRow,
+    events_of_any_type,
+    events_of_types,
+)
 from shared.runs_read.fixture import write_runs_db_fixture
-from shared.runs_read.query import Read, RunsQuery, read_runs_db
+from shared.runs_read.query import Read, read_runs_db
 
 pytestmark = pytest.mark.medium
 
@@ -125,18 +131,14 @@ def test_an_event_row_is_typed(tmp_path):
 
 
 def test_a_retired_event_type_stays_a_plain_string(tmp_path):
-    """events_of_types only selects members, so a retired type reaches the
-    decode only through another query sharing it; read every row with it."""
-    db = _db(tmp_path, [{"event_type": _STARTED}, {"event_type": "retired_kind"}])
-    every_row = RunsQuery(
-        sql="SELECT id, timestamp, run_id, task_id, event_type, data FROM events ORDER BY id",
-        params=(),
-        decode=events_of_types([_STARTED]).decode,
-    )
+    """events_of_types only selects members; events_of_any_type reads every
+    row, so a retired type reaches the decode beside a member."""
+    db = _db(tmp_path, [{"event_type": _STARTED}, {"event_type": "drift_check_deferred"}])
 
-    rows = _read(db, every_row)
+    rows = _read(db, events_of_any_type())
 
-    assert [r.event_type for r in rows] == [_STARTED, "retired_kind"]
+    assert [r.event_type for r in rows] == [_STARTED, "drift_check_deferred"]
+    assert rows[0].event_type is _STARTED
     assert type(rows[1].event_type) is str
 
 
@@ -152,8 +154,97 @@ def test_an_empty_payload_is_an_empty_mapping(tmp_path, payload):
 def test_a_payload_that_is_not_an_object_names_the_row(tmp_path):
     db = _db(tmp_path, [{"event_type": _STARTED, "data": "[1, 2]"}])
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(MalformedEventRow) as excinfo:
         read_runs_db(db, events_of_types([_STARTED]))
+
+    assert "events row 1:" in str(excinfo.value)
+
+
+def test_after_id_returns_only_rows_past_the_cursor(tmp_path):
+    db = _db(tmp_path, [{"event_type": _STARTED} for _ in range(5)])
+
+    rows = _read(db, events_of_types([_STARTED], after_id=2))
+
+    assert [r.id for r in rows] == [3, 4, 5]
+
+
+def test_after_id_with_limit_is_the_next_page_in_id_order(tmp_path):
+    db = _db(tmp_path, [{"event_type": t} for t in (_STARTED, _END, _STARTED, _STARTED, _STARTED)])
+
+    first = _read(db, events_of_types([_STARTED], after_id=0, limit=2))
+    second = _read(db, events_of_types([_STARTED], after_id=first[-1].id, limit=2))
+
+    assert [r.id for r in first] == [1, 3]
+    assert [r.id for r in second] == [4, 5]
+
+
+def test_an_event_row_carries_its_phase(tmp_path):
+    db = _db(tmp_path, [
+        {"event_type": _PHASE, "phase": "execute"},
+        {"event_type": _PHASE},
+    ])
+
+    rows = _read(db, events_of_types([_PHASE]))
+
+    assert rows[0].phase == "execute"
+    assert rows[1].phase is None
+
+
+def test_events_of_any_type_returns_every_row_in_id_order(tmp_path):
+    db = _db(tmp_path, [{"event_type": t} for t in (_STARTED, "retired_kind", _END)])
+
+    rows = _read(db, events_of_any_type())
+
+    assert [r.id for r in rows] == [1, 2, 3]
+    assert [r.event_type for r in rows] == [_STARTED, "retired_kind", _END]
+
+
+def test_events_of_any_type_newest_first_with_limit_one_is_the_highest_id(tmp_path):
+    db = _db(tmp_path, [{"event_type": t} for t in (_STARTED, _END, "retired_kind")])
+
+    (row,) = _read(db, events_of_any_type(newest_first=True, limit=1))
+
+    assert row.id == 3
+    assert row.event_type == "retired_kind"
+
+
+def test_events_of_any_type_filters_on_window_tasks_and_cursor(tmp_path):
+    stamps = [
+        "2026-03-01T11:00:00+00:00",
+        "2026-03-01T12:00:00+00:00",
+        "2026-03-01T13:00:00+00:00",
+        "2026-03-01T14:00:00+00:00",
+    ]
+    db = _db(tmp_path, [
+        {"event_type": t, "timestamp": s, "task_id": task}
+        for t, s, task in zip((_STARTED, _END, "retired_kind", _PHASE), stamps, ("1", "2", "1", "1"), strict=True)
+    ])
+
+    rows = _read(db, events_of_any_type(
+        since=datetime(2026, 3, 1, 11, 30, tzinfo=UTC),
+        until=datetime(2026, 3, 1, 14, 0, tzinfo=UTC),
+        task_ids=["1"],
+    ))
+    paged = _read(db, events_of_any_type(after_id=3))
+
+    assert [r.id for r in rows] == [3]
+    assert [r.id for r in paged] == [4]
+
+
+def test_a_payload_that_is_not_json_names_the_row(tmp_path):
+    db = _db(tmp_path, [{"event_type": _STARTED}, {"event_type": _STARTED, "data": "{not json"}])
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(db, events_of_types([_STARTED]))
+
+    assert "events row 2:" in str(excinfo.value)
+
+
+def test_a_timestamp_that_is_not_iso_names_the_row(tmp_path):
+    db = _db(tmp_path, [{"event_type": _STARTED, "timestamp": "yesterday"}])
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(db, events_of_any_type())
 
     assert "events row 1:" in str(excinfo.value)
 
@@ -209,5 +300,37 @@ def test_a_naive_bound_is_refused_naming_it(bound):
 def test_a_limit_below_one_is_refused_naming_it(limit):
     with pytest.raises(ValueError) as excinfo:
         events_of_types([_STARTED], limit=limit)
+
+    assert str(limit) in str(excinfo.value)
+
+
+def _untyped_any_type_filters(task_ids):
+    return events_of_any_type(task_ids=task_ids)
+
+
+def test_events_of_any_type_refuses_a_plain_string_task_ids_naming_it():
+    with pytest.raises(TypeError) as excinfo:
+        _untyped_any_type_filters("4242")
+
+    assert "'4242'" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("bound", ["since", "until"])
+def test_events_of_any_type_refuses_a_naive_bound_naming_it(bound):
+    naive = datetime(2026, 3, 1, 12, 0)
+
+    with pytest.raises(ValueError) as excinfo:
+        if bound == "since":
+            events_of_any_type(since=naive)
+        else:
+            events_of_any_type(until=naive)
+
+    assert repr(naive) in str(excinfo.value)
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_events_of_any_type_refuses_a_limit_below_one_naming_it(limit):
+    with pytest.raises(ValueError) as excinfo:
+        events_of_any_type(limit=limit)
 
     assert str(limit) in str(excinfo.value)

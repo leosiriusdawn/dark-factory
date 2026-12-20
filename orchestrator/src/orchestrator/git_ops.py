@@ -67,7 +67,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Concatenate, Literal, NamedTuple, ParamSpec, TypedDict, TypeGuard
 
-from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
+from shared.branch_names import (
+    bare_queued_branch_id,
+    canonical_queued_branch_name,
+    resolve_queued_ref,
+)
 from shared.git_async import run_git
 from shared.merge_subject import (
     MergeSubject,
@@ -5479,11 +5483,8 @@ class GitOps:
                     _log_reused_on_old_base(worktree_path, train, actual_base)
 
                 await arm_worktree_hooks(worktree_path)
-                # Re-run on reuse so the requeued agent re-acquires a free
-                # port and re-patches its .mcp.json.  The script must be
-                # idempotent (return the same port for the same worktree dir)
-                # to avoid leaking ports across requeues — see the docstring
-                # of _provision_reify_debug_port for the full contract.
+                # Re-run on reuse so the requeued task gets this
+                # provisioning's port; see _provision_reify_debug_port.
                 port = await self._provision_reify_debug_port(worktree_path)
                 reused = WorktreeInfo(
                     path=worktree_path,
@@ -9194,7 +9195,7 @@ class GitOps:
         :meth:`_reattach_cold_worktree`.  Mirrors :meth:`create_worktree`'s
         cold-requeue reuse block:
         0. Lift skip-worktree flags (orchestrator/src/orchestrator/skip_worktree.py);
-           step 6 re-applies the per-lane patch.
+           step 6 re-runs the debug-port script.
         1. Attach the lane onto *full_branch* without moving the branch
            backward or sideways — :meth:`_attach_lane_to_branch` — then
            restore the entry tip and raise :class:`BranchResetError` if the
@@ -10145,20 +10146,23 @@ class GitOps:
     async def _provision_reify_debug_port(self, worktree_path: Path) -> int | None:
         """Run setup-worktree-debug-port.sh in the worktree and return the allocated port.
 
+        The port is the last non-blank line the script prints on stdout.
         Best-effort and fail-open: returns None on any miss or failure so
         worktree creation is never blocked by a debug-port hiccup.
 
-        **Idempotency contract**: This helper is invoked on *both* the
-        fresh-create and reuse/requeue return paths of ``create_worktree``.
-        On reuse the script is re-run to re-acquire a free port and re-patch
-        ``<worktree>/.mcp.json``.  The script (``scripts/setup-worktree-
-        debug-port.sh`` in the provisioned worktree) is therefore expected to
-        be idempotent with respect to the worktree directory — successive calls
-        for the same worktree must return the same port rather than allocating
-        a new one each time.  If the script is not idempotent it may churn
-        (leak) ports across requeues; the existence guard and ``try/except``
-        wrapper below ensure this function itself is always safe to call, but
-        port stability is the script's responsibility.
+        The script's contract is its own header in reify. It picks a free
+        port on each run unless REIFY_DEBUG_PORT is already set, so every
+        provisioning path that runs it (fresh create, cold reuse, warm
+        acquire or reuse) may yield a new port. A task's sessions agree
+        because the workflow reads the port once from
+        ``WorktreeInfo.reify_debug_port`` and exports it as REIFY_DEBUG_PORT
+        (orchestrator/src/orchestrator/workflow.py::TaskWorkflow._build_agent_env).
+
+        A script that predates reify task 12230 also writes the port into the
+        lane's .mcp.json and flags it skip-worktree
+        (orchestrator/src/orchestrator/skip_worktree.py). From 12230 on,
+        .mcp.json templates the URL on REIFY_DEBUG_PORT and the script only
+        prints the port and lifts a flag an older run left.
         """
         try:
             script = worktree_path / 'scripts' / 'setup-worktree-debug-port.sh'
@@ -10733,40 +10737,23 @@ class GitOps:
         )
 
     async def resolve_queued_branch_ref(self, branch: str) -> str | None:
-        """Resolve a caller-submitted *branch* to its canonical full ref, or None.
+        """Resolve a caller-submitted *branch* to its real full ref, or None.
 
-        Accepts three input shapes and resolves them deterministically:
-
-        1. **Bare task id** (e.g. ``'4778'``) — the common case.  The prefixed
-           form ``{branch_prefix}{branch}`` (``'task/4778'``) is tried first;
-           if it resolves, it is returned.  This preserves the bare-id contract
-           and wins the tie-break when both forms happen to exist.
-
-        2. **Already-prefixed** (e.g. ``'task/4778'``) — submitted by automated
-           callers (auto-unblock, steward) that supply the full branch name.
-           Rule 1 tries ``'task/task/4778'`` (absent), then rule 2 tries
-           ``'task/4778'`` directly and returns it.
-
-        3. **Full non-task name** (e.g. ``'cost-min-prd'``, ``'feature/x'``) —
-           rule 1 tries ``'task/cost-min-prd'`` (absent), rule 2 tries
-           ``'cost-min-prd'`` and returns it.
-
-        4. **Neither form resolves** → returns ``None`` (genuine misroute;
-           caller emits ``unknown_branch``).
-
-        **Tie-break**: when both ``{branch_prefix}{branch}`` and ``branch`` exist
-        as live refs, rule 1 wins and the prefixed form is returned.  The
-        orchestrator-owned ``task/*`` namespace is authoritative.
+        Probes the candidates of
+        ``shared/src/shared/branch_names.py::queued_branch_ref_candidates`` in
+        order — the canonical prefixed name (``'4778'`` and ``'task/4778'``
+        both probe ``'task/4778'``), then the name as-is when it differs (a
+        full non-task name such as ``'cost-min-prd'`` or ``'docs/x'``) — and
+        returns the first that resolves.  The prefixed form wins a tie: the
+        orchestrator-owned ``task/*`` namespace is authoritative.  ``None``
+        means no candidate resolved (a genuine misroute; the caller emits
+        ``unknown_branch``).
 
         Built on :meth:`resolve_branch_sha` which constrains resolution to
         ``refs/heads/*``, preventing ambiguity against tags or remote refs.
         """
-        prefixed = f'{self.config.branch_prefix}{branch}'
-        if await self.resolve_branch_sha(prefixed) is not None:
-            return prefixed
-        if await self.resolve_branch_sha(branch) is not None:
-            return branch
-        return None
+        found = await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        return found.ref if found.sha is not None else None
 
     async def find_merge_marker(
         self, branch: str, *, gate_on_existing_ref: bool = True,
@@ -13741,8 +13728,8 @@ class GitOps:
         ``merge_branch_into_worktree`` does not — see divergence 4 there), so
         that decision stays in the callers rather than being folded in here.
         """
-        resolved = await self.resolve_queued_branch_ref(branch)
-        return resolved, resolved or f'{self.config.branch_prefix}{branch}'
+        found = await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        return (found.ref if found.sha is not None else None), found.ref
 
     async def _run_no_ff_merge(
         self,
@@ -13799,11 +13786,12 @@ class GitOps:
         Never touches ``project_root``'s working tree or index.
         Called by the MergeWorker (serialized via the merge queue).
 
-        **Absent-ref fallback**: when ``resolve_queued_branch_ref(branch)``
-        returns None (the named ``task/<id>`` ref was deleted while the work
+        **Absent-ref fallback**: when no candidate ref of *branch* resolves
+        (the named ``task/<id>`` ref was deleted while the work
         still sat in the worktree), the merge SOURCE is derived from the
         worktree HEAD via :meth:`worktree_head_beyond_main`.  The merge-commit
-        subject remains the canonical ``Merge task/<id> into main`` form so
+        subject remains the canonical ``Merge task/<id> into main`` form
+        (``task/<id>`` and ``<id>`` alike, never ``task/task/<id>``) so
         that ``find_merge_marker`` keeps already_merged idempotency on
         re-dispatch.  If the worktree HEAD cannot be resolved or is already an
         ancestor of main, the prior ``full_branch`` fallback is preserved so a
@@ -15322,7 +15310,8 @@ class GitOps:
         For each candidate, reads its HEAD commit subject with
         ``git log -1 --format=%s`` and compares it by **literal equality** to
         ``shared/src/shared/merge_subject.py::format_merge_subject``
-        over ``f'{branch_prefix}{branch}'`` and ``main_branch``.
+        over *branch*'s resolved ref (the canonical name when none resolves,
+        the same name :meth:`merge_to_main` writes) and ``main_branch``.
 
         Returns the first matching :class:`~pathlib.Path`, or ``None`` if no
         match is found.
@@ -15339,9 +15328,8 @@ class GitOps:
         correctly detected here.
         """
         full_branch = (
-            await self.resolve_queued_branch_ref(branch)
-            or f'{self.config.branch_prefix}{branch}'
-        )
+            await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        ).ref
         target_subject = format_merge_subject(full_branch, self.config.main_branch)
 
         async for wt_path, _ in self._iter_merge_worktrees():
@@ -15822,7 +15810,7 @@ class GitOps:
         main respectively).
         """
         full_branch = (
-            (await self.resolve_queued_branch_ref(branch) or f'{self.config.branch_prefix}{branch}')
+            (await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)).ref
             if branch else None
         )
         rebased = False  # Track whether any rebase/re-merge occurred this call

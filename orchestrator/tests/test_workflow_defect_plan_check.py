@@ -24,7 +24,7 @@ from _info_l0_router_fixtures import TASK_ID as RUN_TASK_ID
 from _orch_helpers import pydantic_spec
 from _replanning_review_stub import ReplanningReviewStub
 from _workflow_helpers import FakeBriefing, FakeScheduler, agent_side_artifacts
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.defects import (
     DEFECT_TEST_RETIREMENTS_METADATA_KEY,
     DEFECTS_METADATA_KEY,
@@ -45,9 +45,10 @@ from shared.defects import (
     mint_human_ref,
     mint_review_ref,
 )
+from shared.execution_path import ExecutionPath
 from shared.governed_exceptions import Debt, TicketRef
 
-from orchestrator.artifacts import PlanConfirmation, TaskArtifacts
+from orchestrator.artifacts import Plan, PlanConfirmation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.defect_tests_config import DefectTestsConfig, DefectTestsMode
 from orchestrator.event_store import EventStore, EventType
@@ -513,7 +514,7 @@ class TestRevalidationSkipSite:
         f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE)
         plan = _stamped_missing_plan(f.artifacts)
 
-        assert await f.wf._apply_revalidation_skip(plan, 'currentmain') is None
+        assert await f.wf._apply_revalidation_skip(Plan.from_json(plan), 'currentmain') is None
 
         assert f.artifacts.read_plan() == plan
         assert not f.artifacts.is_plan_locked()
@@ -526,7 +527,7 @@ class TestRevalidationSkipSite:
         f = _make(tmp_path, monkeypatch, DefectTestsMode.SHADOW)
         plan = _stamped_missing_plan(f.artifacts)
 
-        assert await f.wf._apply_revalidation_skip(plan, 'currentmain') is WorkflowOutcome.PLANNED
+        assert await f.wf._apply_revalidation_skip(Plan.from_json(plan), 'currentmain') is WorkflowOutcome.PLANNED
 
         assert [(record['site'], record['action']) for record in f.plan_checks()] == [
             ('revalidation_skip', 'proceed'),
@@ -647,7 +648,7 @@ class TestSimplePathVeto:
         f = _make(tmp_path, monkeypatch, mode, extra_metadata=_SIMPLE)
         f.wf.config.simple_task_enabled = True
 
-        assert f.wf._should_run_simple_task() is expected
+        assert (f.wf._select_execution_path().path is ExecutionPath.SIMPLE_TASK) is expected
 
     def test_a_pending_defect_does_not_veto(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         f = _make(
@@ -656,7 +657,7 @@ class TestSimplePathVeto:
         )
         f.wf.config.simple_task_enabled = True
 
-        assert f.wf._should_run_simple_task() is True
+        assert f.wf._select_execution_path().path is ExecutionPath.SIMPLE_TASK
 
 
 def _simple_task_plan(artifacts: TaskArtifacts) -> None:
@@ -677,7 +678,7 @@ class TestSimpleTaskSite:
         )
         f.wf.briefing.build_simple_task_prompt = AsyncMock(return_value='SIMPLE PROMPT')
 
-        assert await f.wf._run_simple_task() is WorkflowOutcome.PLANNED
+        assert await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK) is WorkflowOutcome.PLANNED
 
         assert f.plan_checks() == [_check_record(
             site='simple_task', mode='shadow', outcome='missing', refs=[REF], action='proceed', repairs=0,
@@ -688,3 +689,20 @@ class TestSimpleTaskSite:
         }
         assert defects[SECOND_REF].status is DefectStatus.PENDING
         assert defects[REF].status is DefectStatus.OPEN
+
+
+@pytest.mark.asyncio
+class TestLeafOwnerSite:
+    async def test_shadow_records_the_leaf_owner_plan_at_its_own_site(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(
+            tmp_path, monkeypatch, DefectTestsMode.SHADOW, defects=(REF, SECOND_REF), architects=[_simple_task_plan],
+            extra_metadata={'execution_path': 'leaf_owner'},
+        )
+        f.wf.briefing.build_leaf_owner_prompt = AsyncMock(return_value='LEAF OWNER PROMPT')
+        f.wf._detect_committed_branch_work = AsyncMock(return_value=[])
+
+        assert await f.wf._run_single_session(ExecutionPath.LEAF_OWNER) is WorkflowOutcome.PLANNED
+
+        assert f.plan_checks() == [_check_record(
+            site='leaf_owner', mode='shadow', outcome='missing', refs=[REF], action='proceed', repairs=0,
+        )]

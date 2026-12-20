@@ -530,8 +530,8 @@
         "Where to write the rendered probe artifact YAML (default: routing.DEFAULT_PROBE_ARTIFACT_PATH, i.e. config/model-availability.yaml)."
       ],
       [
-        "--budget-usd FLOAT RANGE",
-        "Per-invocation USD ceiling for each probe turn (default: routing.DEFAULT_PROBE_BUDGET_USD). Must exceed one turn of the most expensive probed model \u2014 undershooting it reports budget_too_low, not unavailability.  [x>0.0]"
+        "--budget-usd FLOAT",
+        "Per-invocation USD ceiling for each probe turn (default: routing.DEFAULT_PROBE_BUDGET_USD). Must be at least the invocation cost floor (shared.claude_argv.INVOCATION_COST_FLOOR_USD) \u2014 a lower value is rejected before any probe runs \u2014 and must exceed one turn of the most expensive probed model: undershooting that reports budget_too_low, not unavailability."
       ],
       [
         "--help",

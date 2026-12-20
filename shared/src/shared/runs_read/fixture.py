@@ -1,14 +1,16 @@
 """Write a runs.db for tests: the read model's fixture writer (contract C5).
 
-:func:`write_runs_db_fixture` creates the five tables the read model queries
-(events, task_results, runs, invocations, account_events) and inserts the
+:func:`write_runs_db_fixture` creates the six tables the read model queries
+(events, task_results, runs, invocations, account_events, scheduler_state)
+and inserts the
 given rows, defaulting the NOT NULL columns a row omits, except
 events.event_type, which every events row must give.
 
 The DDL here is a CHECKED COPY of the producers' current schemas:
 
 - events: orchestrator/src/orchestrator/event_store.py::_SCHEMA
-- task_results, runs: orchestrator/src/orchestrator/run_store.py::_SCHEMA
+- task_results, runs, scheduler_state:
+  orchestrator/src/orchestrator/run_store.py::_SCHEMA
 - invocations, account_events: shared/src/shared/cost_store.py::_SCHEMA
 
 shared cannot import orchestrator's DDL, so the copy is held to the real
@@ -138,6 +140,16 @@ _TABLES: Mapping[str, _Table] = {
         _Column("details", "TEXT"),
         _Column("created_at", "TEXT", "NOT NULL", _stamp),
     )),
+    "scheduler_state": _Table((
+        _Column("project_id", "TEXT", "PRIMARY KEY"),
+        _Column("pause_reason", "TEXT", "NOT NULL", "paused-fixture"),
+        _Column("pause_at", "TEXT", "NOT NULL", _stamp),
+        _Column("set_by_run_id", "TEXT", "NOT NULL", _DEFAULT_RUN_ID),
+        _Column("ewa_value", "REAL"),
+        _Column("pause_class", "TEXT"),
+        _Column("hold_owner", "TEXT"),
+        _Column("expires_at", "TEXT"),
+    )),
 }
 
 
@@ -184,6 +196,7 @@ def write_runs_db_fixture(
     runs: Iterable[Mapping[str, object]] = (),
     invocations: Iterable[Mapping[str, object]] = (),
     account_events: Iterable[Mapping[str, object]] = (),
+    scheduler_state: Iterable[Mapping[str, object]] = (),
 ) -> Path:
     """Create a runs.db at *path* holding the given rows; return its path.
 
@@ -206,6 +219,7 @@ def write_runs_db_fixture(
         "task_results": task_results,
         "invocations": invocations,
         "account_events": account_events,
+        "scheduler_state": scheduler_state,
     }
     completed = {
         table: [_complete(table, index, row) for index, row in enumerate(rows)]

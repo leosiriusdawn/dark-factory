@@ -366,6 +366,7 @@ class ReviewCheckpoint:
                 mcp_config=mcp_config,
                 strict_mcp_config=isolation.strict_mcp_config,
                 claude_md_in_system_prompt=isolation.claude_md_in_system_prompt,
+                codex_auth=isolation.codex_auth,
                 effort=decision.effort,
                 backend=backend,
                 work_class=WorkClass(

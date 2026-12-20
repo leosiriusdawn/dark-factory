@@ -145,6 +145,7 @@ class Request:
     branch: QueuedBranch = QueuedBranch.parse(_TID, 'task/')
     task_files: list[str] | None = field(default_factory=lambda: ['orchestrator/a.py', 'docs/b.md'])
     snapshot_tip: str | None = None
+    route: str = 'restart-recovery'
 
 
 @dataclass

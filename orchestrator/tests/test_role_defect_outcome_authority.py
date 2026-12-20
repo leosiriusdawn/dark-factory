@@ -40,7 +40,7 @@ RECORD_DEFECT_OUTCOME = 'mcp__fused-memory__' + RECORD_DEFECT_OUTCOME_TOOL
 DECLARE_DEFECT = 'mcp__fused-memory__' + DECLARE_DEFECT_TOOL
 
 #: The roles that declare defects, closures and retirements off the planning path.
-_DECLARING_ROLES = frozenset({'implementer', 'debugger', 'steward', 'simple_task'})
+_DECLARING_ROLES = frozenset({'implementer', 'debugger', 'steward', 'simple_task', 'leaf_owner'})
 
 
 def _server_of(tool: str) -> str:

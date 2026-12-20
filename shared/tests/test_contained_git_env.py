@@ -5,7 +5,11 @@ The variable names are git's external contract, so each is spelled as a literal 
 
 from __future__ import annotations
 
+import pytest
+
 from shared.contained_git_env import contained_git_env
+
+pytestmark = pytest.mark.security_invariant
 
 REDIRECTING = (
     'GIT_DIR',

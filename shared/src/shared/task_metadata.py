@@ -52,6 +52,7 @@ from shared.followup_hold_records import (
 )
 from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
+from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPending
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
@@ -71,7 +72,6 @@ __all__ = [
     'DoneProvenance',
     'ExternalDep',
     'MemoryHints',
-    'MergeRetryPending',
     'Milestone',
     'Recurrence',
     'RetryLedger',
@@ -138,6 +138,7 @@ KNOWN_ROLE_NAMES: frozenset[str] = (
             'deep_reviewer',
             'judge',
             'simple_task',
+            'leaf_owner',
             'resettled_adjudicator',
         }
     )
@@ -946,9 +947,11 @@ class RoutingState(BaseModel):
     ``latest`` mirrors the most recent per-invocation routing resolution;
     ``history`` retains up to :data:`_ROUTING_HISTORY_MAX` of the most
     recent decisions (oldest dropped first — see :meth:`with_decision`).
-    ``routing_tier``/``simple_saturated`` are counter/flag storage stamped
-    by later tasks (μ/ν) — this task only provides the typed slice, so
-    their defaults (0 / False) are inert until then.
+    ``routing_tier`` is counter storage; ``simple_saturated`` and
+    ``leaf_owner_saturated`` are the cap-saturation flags the SIMPLE_TASK and
+    LEAF_OWNER single-session paths stamp, each sending its task to the full
+    pipeline on the next dispatch. Their defaults (0 / False) mean "never
+    stamped".
     """
 
     model_config = ConfigDict(extra='allow')
@@ -957,6 +960,7 @@ class RoutingState(BaseModel):
     history: list[RoutingDecisionMirror] = Field(default_factory=list)
     routing_tier: int = 0
     simple_saturated: bool = False
+    leaf_owner_saturated: bool = False
 
     def with_decision(
         self,
@@ -968,7 +972,7 @@ class RoutingState(BaseModel):
 
         Bounds ``history`` to the newest ``history_max`` entries (oldest
         dropped first, order preserved). ``routing_tier``, ``simple_saturated``,
-        and any ``extra`` fields are preserved unchanged (``model_copy`` update
+        ``leaf_owner_saturated`` and any ``extra`` fields are preserved unchanged (``model_copy`` update
         semantics) — this is a pure, unit-testable transform with no implicit
         trimming of unrelated state.
         """
@@ -998,30 +1002,6 @@ class RoutingState(BaseModel):
             return cls(**raw)
         except (ValidationError, TypeError):
             return cls()
-
-
-class MergeRetryPending(BaseModel):
-    """``metadata.merge_retry_pending`` — a durable merge-phase resume obligation (task 2795).
-
-    Stamped by the orchestrator when a merge-phase escalation is resolved via
-    ``resume``: the in-place merge retry that ``_requeue`` performs is
-    otherwise IN-RAM ONLY (the task stays ``in-progress`` and its merge-queue
-    entry was already finalised), so a restart mid-retry silently loses the
-    "this task owes a merge resubmission" obligation (Reify 5166). Persisting
-    ``{branch_head, base_sha, resolved_at}`` lets the resume guard in
-    ``_drive`` reconstruct that obligation on re-dispatch and jump straight
-    back to the merge phase when the post-rebase worktree HEAD still equals
-    ``branch_head``.
-
-    ``extra='allow'`` matches the milestone/routing precedent so a newer
-    writer's field survives round-trip untouched (I1).
-    """
-
-    model_config = ConfigDict(extra='allow')
-
-    branch_head: str
-    base_sha: str
-    resolved_at: str
 
 
 class TaskMetadata(BaseModel):
@@ -1243,7 +1223,7 @@ register_metadata_submodel('routing', RoutingState, cardinality='dict')
 # write boundary — while, as a registered sub-model rather than an optional
 # `| None = None` field, staying absent from model_dump() when unset (no
 # None-noise on every task).
-register_metadata_submodel('merge_retry_pending', MergeRetryPending, cardinality='dict')
+register_metadata_submodel(MERGE_RETRY_PENDING_KEY, MergeRetryPending, cardinality='dict')
 
 # merge_rejoin: plans/one-merge-request-per-task-prd.md D18.
 register_metadata_submodel(MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, cardinality='dict')
@@ -1432,6 +1412,8 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'modules',
         'spawn_context',
         'complexity',
+        # the leaf-owner path declaration; its vocabulary is shared/execution_path.py
+        'execution_path',
         'force_full_path',
         'branch_base_sha',
         '_causation_id',

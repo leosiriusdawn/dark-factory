@@ -70,8 +70,12 @@ async def test_an_unhalted_queue_reports_neither_halt(harness: Harness) -> None:
     assert {key: value for key, value in status.items() if key != 'schedule'} == {
         'wired': True, 'halted': False, 'lane_halted': False,
         'owner_esc_id': None, 'admission_halt': None,
+        'lane_halt_kind': None, 'operator_halt': None,
     }
-    assert set(status) == {'wired', 'halted', 'lane_halted', 'owner_esc_id', 'admission_halt', 'schedule'}
+    assert set(status) == {
+        'wired', 'halted', 'lane_halted', 'owner_esc_id', 'admission_halt',
+        'lane_halt_kind', 'operator_halt', 'schedule',
+    }
 
 
 # ── the rotating merge test schedule's entry (task 12427) ─────────────────
@@ -173,6 +177,45 @@ async def test_an_unwired_harness_reports_only_that(tmp_path: Path, fleet_dir: P
     assert merge_lane_harness_factory(tmp_path)().get_merge_halt_status() == {'wired': False}
 
 
+async def test_an_operator_halt_reads_as_the_operator_kind_with_its_record(
+    harness: Harness,
+) -> None:
+    t0 = time.time()
+    harness.halt_merge_queue('stop: csv outage; UNHALT when X')
+
+    status = harness.get_merge_halt_status()
+    assert (status['lane_halt_kind'], status['owner_esc_id']) == ('operator', None)
+    record = status['operator_halt']
+    assert record is not None
+    assert record['reason'] == 'stop: csv outage; UNHALT when X'
+    assert record['holder'] == 'halt_merge_queue'
+    assert t0 <= record['since_ts'] <= time.time()
+
+
+async def test_an_ownerless_lane_halt_reads_as_the_unowned_kind(harness: Harness) -> None:
+    worker = harness._merge_worker
+    assert worker is not None
+    worker.halt_for_wip('x')
+
+    status = harness.get_merge_halt_status()
+    assert (status['lane_halt_kind'], status['operator_halt']) == ('unowned', None)
+
+
+async def test_the_snapshot_reports_the_same_kind_and_record_as_the_status(
+    harness: Harness,
+) -> None:
+    # The auto-watcher reads the halt through get_merge_queue (the worker
+    # snapshot), not get_merge_halt_status, so the two must agree.
+    worker = harness._merge_worker
+    assert worker is not None
+    harness.halt_merge_queue('stop: csv outage; UNHALT when X')
+
+    status = harness.get_merge_halt_status()
+    snapshot = worker.snapshot()
+    assert snapshot['lane_halt_kind'] == status['lane_halt_kind'] == 'operator'
+    assert snapshot['operator_halt'] == status['operator_halt']
+
+
 async def test_a_drain_halt_reads_as_halted_and_names_its_holder(
     harness: Harness, fleet_dir: Path,
 ) -> None:
@@ -236,6 +279,7 @@ async def test_the_active_owner_refusal_still_reports_the_admission_halt(
     queue.submit(owner)
     worker.halt_for_wip('wip conflict')
     worker.set_halt_owner(owner.id)
+    assert harness.get_merge_halt_status()['lane_halt_kind'] == 'escalation'
     request_drain(fleet_dir)
     await _heartbeat(harness)
     admission = harness.get_merge_halt_status()['admission_halt']

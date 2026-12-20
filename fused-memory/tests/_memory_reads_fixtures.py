@@ -16,6 +16,7 @@ from fused_memory.routing.router import ReadRouter
 from fused_memory.services.memory_reads import MemoryReads
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.referent_resolution import DeclaredLink
+from fused_memory.utils.validation import canonicalize_project_id
 
 #: A name get_nodes_by_exact_name resolves; any other name falls to the fuzzy branch.
 EXACT_NAME_PREFIX = 'Task '
@@ -94,8 +95,13 @@ def seeded_graphiti() -> MagicMock:
         )
         for n in range(last_n)
     ])
+    # The real read canonicalizes group_id (_canonicalize_group_args) and a
+    # stored node carries the canonical one, so a 'proj-a' read answers 'proj_a'.
     graphiti.get_episode_by_uuid = _answering(
-        lambda uuid, *, group_id: SimpleNamespace(content=f'body of {uuid} in {group_id}'),
+        lambda uuid, *, group_id: SimpleNamespace(
+            uuid=uuid, name=f'episode {uuid}', content=f'body of {uuid} in {group_id}',
+            created_at=None, source='text', group_id=canonicalize_project_id(group_id),
+        ),
     )
     graphiti.get_valid_edges_for_node = _answering(lambda uuid, *, group_id: [
         {'uuid': f'edge-of-{uuid}', 'fact': f'fact in {group_id}', 'name': 'RELATES_TO',

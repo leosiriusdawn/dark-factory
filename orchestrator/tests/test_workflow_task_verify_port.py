@@ -179,6 +179,7 @@ def _done_plan_artifacts(wf: TaskWorkflow) -> TaskArtifacts:
             'id': 'step-1', 'type': 'impl', 'description': 'd', 'status': 'done', 'commit': _TIP,
         }],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(wf.session_id)
     return artifacts
 

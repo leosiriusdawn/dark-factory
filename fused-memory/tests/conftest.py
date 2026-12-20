@@ -52,6 +52,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_pytest_stable_ids import arm_stable_node_id_guard
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
@@ -132,6 +133,7 @@ def pytest_configure(config):
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
@@ -1014,6 +1016,9 @@ def mock_config(tmp_path) -> FusedMemoryConfig:
     process-shared, xdist-contended, sandbox-read-only
     ``$MEM0_DIR/history.db`` rather than a private in-memory DB; a test of the
     persisted default opts in on its own config.
+    ``memory_metadata.enforce`` is pinned off as well: the tracked YAML ships it
+    on (task 14414, gate 6326), while the write-seam tests assert the
+    warn-and-proceed default and turn enforcement on explicitly where they need it.
     """
     config = FusedMemoryConfig(
         llm=LLMConfig(
@@ -1047,6 +1052,7 @@ def mock_config(tmp_path) -> FusedMemoryConfig:
     config.write_triage.enabled = False
     config.overreach_guard.shadow_enabled = False
     config.mem0.persist_history = False
+    config.memory_metadata.enforce = False
     return config
 
 

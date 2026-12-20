@@ -42,6 +42,7 @@ from orchestrator.config import package_defaults_config
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.batch_rule import RulePlan
+from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
@@ -149,7 +150,7 @@ class _InFlightEntry:
 
     γ1 extended fields (all have defaults — existing callers unaffected):
     - ``branch`` / ``snapshot_tip`` / ``generation`` / ``verifying``:
-      substrate for the PRD §7.2 multi-waiter coalescing model.
+      substrate for the PRD §7.2 multi-waiter model of deduplicated submissions.
     - ``waiters``: ordered list of :class:`WaiterRecord` objects; the
       dispatcher is seeded as waiter #1 by :meth:`InFlightMergeRegistry.acquire`.
     - ``primary_future``: the future owned by the dispatcher (waiter #1).
@@ -181,8 +182,8 @@ class _InFlightEntry:
     primary_future: asyncio.Future | None = field(default=None, repr=False)
     """The dispatcher's future (waiter #1).  Resolved by the worker;
     its done-callbacks fan the terminal outcome out to all attached waiters."""
-    coalesced_request_ids: list[str] = field(default_factory=list)
-    """request_ids coalesced onto this entry at the merge_request door.  They
+    deduplicated_request_ids: list[str] = field(default_factory=list)
+    """request_ids deduplicated onto this entry at the merge_request door.  They
     are not waiters: no future mirror, no detach."""
     released_waiter_ids: tuple[str, ...] = ()
     """request_ids of the waiters :meth:`release_waiters` cancelled and dropped."""
@@ -208,13 +209,13 @@ class _InFlightEntry:
         """Every other request whose outcome is this entry's primary's outcome.
 
         The current waiters (so a detached one has already dropped out), the
-        released waiters, then the door-coalesced ids, de-duplicated in order,
+        released waiters, then the door-deduplicated ids, de-duplicated in order,
         without the entry's own request_id.
         """
         candidates = [
             *(w.request_id for w in self.waiters),
             *self.released_waiter_ids,
-            *self.coalesced_request_ids,
+            *self.deduplicated_request_ids,
         ]
         return tuple(
             rid for rid in dict.fromkeys(candidates) if rid and rid != self.request_id
@@ -223,7 +224,7 @@ class _InFlightEntry:
 
 _INFLIGHT_MERGE_ETA_ESTIMATE_SECS: int = 600
 """Coarse estimate (seconds) for how long a full post-merge verify takes.
-Used ONLY to compute a best-effort ETA for coalesced callers.  NOT a
+Used ONLY to compute a best-effort ETA for deduplicated callers.  NOT a
 guaranteed bound — cold npm+cargo builds vary widely.  Tests must NOT
 assert a specific numeric value for ETA."""
 
@@ -329,7 +330,7 @@ class TerminalOutcomeRetention:
     a secondary-index entry that is now owned by a newer live record (see
     ``record()`` docstring).
 
-    A fourth ``_aliases`` ordered dict maps coalesced/absorbed request_ids to
+    A fourth ``_aliases`` ordered dict maps deduplicated/absorbed request_ids to
     the primary request_id whose terminal record they should resolve to.
     Aliases resolve lazily through ``_index``; a dangling alias (primary
     evicted or not-yet-recorded) returns None — matching the ring's existing
@@ -400,14 +401,14 @@ class TerminalOutcomeRetention:
 
         Aliases resolve lazily through ``_index`` in ``get()``, so the primary
         record need not be recorded before the alias is registered — useful when
-        a coalesced request_id is registered at coalesce time before the primary
+        a deduplicated request_id is registered at dedupe time before the primary
         finalises.  Dangling aliases (primary evicted or never recorded) return
         None, matching the ring's lossless eviction contract.
 
         ``_aliases`` is capped at ``maxlen * 4`` entries (default 800).  When
         the cap is exceeded the oldest alias is dropped first (FIFO); oldest
         aliases are most likely dangling and least likely to be polled.  The
-        cap prevents unbounded growth proportional to total coalesce traffic
+        cap prevents unbounded growth proportional to total dedupe traffic
         for long-running orchestrator processes.
         """
         self._aliases[alias_id] = primary_request_id
@@ -436,7 +437,7 @@ class TerminalOutcomeRetention:
         guard ``record()`` uses for eviction (delete a secondary key only when
         it still ``is`` that record) so a newer record that already claimed the
         same branch/task key is never clobbered.  Also drops every alias whose
-        key OR value equals *request_id* (a coalesced id resolving to it, or an
+        key OR value equals *request_id* (a deduplicated id resolving to it, or an
         alias registered under it).  The deque slot is left untouched — the
         lossy-eviction contract tolerates a missing ``_index`` entry, so the
         stale deque record simply becomes unreachable and ages out normally.
@@ -454,7 +455,7 @@ class TerminalOutcomeRetention:
             if self._by_task.get(rec.task_id) is rec:
                 del self._by_task[rec.task_id]
         # Drop aliases where *request_id* is the alias key or its resolution
-        # target — a stale coalesced id must not resolve to a forgotten record.
+        # target — a stale deduplicated id must not resolve to a forgotten record.
         if self._aliases:
             stale = [
                 k for k, v in self._aliases.items()
@@ -524,7 +525,7 @@ class InFlightMergeRegistry:
         """Atomic check-and-set: claim *branch* for *task_id*.
 
         Returns True if the slot was free and has been claimed; False if
-        *branch* was already in-flight (caller should coalesce).
+        *branch* was already in-flight (caller should dedupe onto it).
 
         On success, registers a ``done_callback`` on *future* so that
         ``_release_if_current(branch, entry)`` fires automatically on every
@@ -603,15 +604,15 @@ class InFlightMergeRegistry:
             return None
         return entry
 
-    def record_coalesced(self, branch: str, request_id: str) -> bool:
-        """Note *request_id* as coalesced onto the live entry for *branch*.
+    def record_deduplicated(self, branch: str, request_id: str) -> bool:
+        """Note *request_id* as deduplicated onto the live entry for *branch*.
 
         Returns False, and records nothing, when *branch* is free.
         """
         entry = self._slots.get(branch)
         if entry is None:
             return False
-        entry.coalesced_request_ids.append(request_id)
+        entry.deduplicated_request_ids.append(request_id)
         return True
 
     def eta_seconds(self, branch: str) -> int | None:
@@ -745,7 +746,7 @@ class InFlightMergeRegistry:
         :meth:`acquire` is the normal release path; this method is the
         explicit fallback used by the slot-leak guards in
         :func:`register_and_enqueue_merge_request` and
-        :func:`coalesce_or_enqueue_merge_request`.
+        :func:`dedupe_merge_request`.
 
         *detach_waiters* (keyword-only, default False):
         When True, every still-pending waiter future (including the primary,
@@ -758,7 +759,7 @@ class InFlightMergeRegistry:
         terminal resolution path**: the acquire-time done-callback
         (``_release`` alias) fires BEFORE the attach() ``_mirror``
         callbacks; cancelling waiters here would make ``_mirror`` see them
-        as already-done and skip delivery — regressing coalesced waiters
+        as already-done and skip delivery — regressing deduplicated waiters
         from receiving the real outcome to being cancelled instead.
         """
         entry = self._slots.pop(branch, None)
@@ -777,13 +778,13 @@ class InFlightMergeRegistry:
         **Why identity matters.**  ``Future.cancel()`` / ``Future.set_result()``
         schedule done-callbacks via ``loop.call_soon``, so they run on a LATER
         event-loop turn — not synchronously.  The stale-reap path in
-        :func:`coalesce_or_enqueue_merge_request` calls
+        :func:`dedupe_merge_request` calls
         ``release(branch, detach_waiters=True)``, which cancels the stale
         primary future and immediately re-acquires the slot for the same branch
         with a fresh request.  A branch-keyed ``_release(branch)`` would then
         pop the FRESH entry on the next loop turn, leaving the branch with no
         registry slot for the rest of the freshly-dispatched merge — so a
-        concurrent :func:`merge_request` would not coalesce and would
+        concurrent :func:`merge_request` would not dedupe and would
         double-dispatch, the exact failure the registry exists to prevent.
 
         The identity guard makes the late callback a no-op once the slot has
@@ -801,14 +802,66 @@ class InFlightMergeRegistry:
     _release = release
 
 
+@dataclass(frozen=True)
+class HeldElsewhere:
+    """One lock key a merge's task could not take at intake: *holder* holds it as *kind*."""
+
+    key: str
+    holder: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class MergeHold:
+    """What an intake hold took for a merge's task (task 10214).
+
+    *held* are the lock keys taken for the task until its merge resolves;
+    *held_by_others* names each key another task holds, once per holder.
+    """
+
+    held: tuple[str, ...]
+    held_by_others: tuple[HeldElsewhere, ...]
+
+    def as_payload(self) -> dict[str, list]:
+        """The ``merge_queued`` event keys: sorted keys, holders grouped per key."""
+        holders: dict[str, list[dict[str, str]]] = {}
+        for other in self.held_by_others:
+            holders.setdefault(other.key, []).append(
+                {'task_id': other.holder, 'kind': other.kind},
+            )
+        return {
+            'held_for_merge': sorted(self.held),
+            'held_by_others': [
+                {'key': key, 'holders': holders[key]} for key in sorted(holders)
+            ],
+        }
+
+
+class IntakeHold(Protocol):
+    """Takes a merge's file hold at intake, synchronously, before the request is queued.
+
+    :func:`orchestrator.merge_lane.intake.enqueue_merge_request` calls
+    :meth:`take` once per enqueue, so the journal record written at the put
+    carries the keys, and :meth:`abandon` when the put itself raises.
+    """
+
+    def take(self, req: MergeRequest) -> MergeHold | None:
+        """Take what is free for *req*'s task; the receipt, or None when nothing was taken."""
+        ...
+
+    def abandon(self, req: MergeRequest) -> None:
+        """Give back what :meth:`take` took for *req*, whose put failed."""
+        ...
+
+
 @dataclass
 class MergeDispatchResult:
-    """Structured return value from :func:`coalesce_or_enqueue_merge_request`.
+    """Structured return value from :func:`dedupe_merge_request`.
 
     Attributes:
         dispatched: True when the request was enqueued (new work item added).
         in_flight: True when a merge for *branch* was already in-flight and
-            the caller was coalesced rather than enqueued.
+            the caller was deduplicated rather than enqueued.
         branch: The bare branch name (e.g. ``"591"``).
         inflight_task_id: task_id of the existing in-flight merger, or None
             when dispatched=True.
@@ -827,7 +880,7 @@ class MergeDispatchResult:
     source: str | None = None
     inflight_request_id: str | None = None
     """request_id of the already-in-flight MergeRequest for *branch* (D8).
-    Set on coalesce from the _InFlightEntry's stored request_id; None when
+    Set on dedupe from the _InFlightEntry's stored request_id; None when
     dispatched=True or the entry predates request_id tracking."""
 
     rejected: bool = False
@@ -835,7 +888,7 @@ class MergeDispatchResult:
     submitted for *branch* while its EARLIER SHA is already in verify
     (PRD §5 D3).  The live in-flight entry is left undisturbed.  Mutually
     exclusive with ``dispatched``/``in_flight`` — a rejected result is neither
-    enqueued nor coalesced."""
+    enqueued nor deduplicated."""
     reject_code: str | None = None
     """Machine-readable reject code (e.g. ``'duplicate_in_verify'``) when
     ``rejected=True``; None otherwise.  Surfaced as ``code`` in the
@@ -847,6 +900,10 @@ class MergeDispatchResult:
     verify_age_secs: int | None = None
     """Age in seconds of the in-flight verify at reject time, sourced from the
     live worker snapshot entry.  Set on a C3 reject; None otherwise."""
+    merge_hold: MergeHold | None = None
+    """What the intake hold took for a dispatched request's task (task 10214);
+    None when no hold was given, it took nothing, or the request was
+    deduplicated or rejected."""
 
 
 class MergeCancelRefusal(StrEnum):
@@ -944,16 +1001,21 @@ class WaiterRecord:
 class QueuedBranch:
     """A merge-queue branch name in both its bare and full-ref shapes.
 
-    ``bare_id`` is the task id alone (e.g. ``'4778'``); ``full_name`` is the
-    branch name with the configured prefix applied (e.g. ``'task/4778'``).
+    ``full_name`` is the branch's real git ref; ``bare_id`` is that ref with
+    the configured prefix stripped (``'task/4778'`` -> ``'4778'``), or the
+    ref itself for a branch outside the prefix namespace (``'docs/x'``).
 
-    :meth:`parse` is the ONLY place bare/full pairing logic lives
+    Bare/full pairing lives only in this class's two constructors
     (parse-don't-validate, ``plans/merge-queue-reliability-prd.md`` DD7) —
-    construct instances through it rather than the dataclass constructor
-    directly. It delegates the actual prefix-prepend rule to
-    :func:`shared.branch_names.canonical_queued_branch_name`, the existing
-    single source of truth for that rule, so the two never diverge. Git
-    refs should always be built from ``.full_name``; task/branch
+    construct instances through them rather than the dataclass constructor
+    directly. :meth:`parse` serves task ids, bare or prefixed, and pairs
+    them in the prefix namespace via
+    :func:`shared.branch_names.canonical_queued_branch_name`. :meth:`of_ref`
+    serves a name already known to be a full ref, inside or outside that
+    namespace. A raw external name, which could be either, is resolved
+    against the live refs by
+    ``orchestrator/src/orchestrator/merge_lane/branch_resolution.py::resolve_queued_branch``.
+    Git refs should always be built from ``.full_name``; task/branch
     bookkeeping keys should use ``.bare_id``.
 
     Frozen (immutable) so two independently-parsed values compare equal by
@@ -969,7 +1031,7 @@ class QueuedBranch:
     (still load-bearing for raw-input and str-branch callers); only the
     orchestrator-internal journal strip/re-add and re-exports were removed. Do
     not add further ad hoc prefix-stripping/prepending call sites; route them
-    through :meth:`parse` instead.
+    through :meth:`parse` or :meth:`of_ref` instead.
     """
 
     bare_id: str
@@ -978,22 +1040,21 @@ class QueuedBranch:
     def __post_init__(self) -> None:
         """Reject the grossest incoherent pairs: full_name must end with bare_id.
 
-        :meth:`parse` always produces this shape — ``full_name`` is always
-        ``branch_prefix + bare_id``, so ``full_name.endswith(bare_id)`` holds
-        for every prefix (including the empty-prefix case, where
-        ``full_name == bare_id``). This guard never rejects ``parse()``
-        output built from a non-empty raw id (the only kind any current
-        caller ever passes).
+        :meth:`parse` and :meth:`of_ref` always produce this shape —
+        ``full_name`` is ``branch_prefix + bare_id``, or equals ``bare_id``
+        for a ref outside the prefix namespace — so
+        ``full_name.endswith(bare_id)`` holds for every prefix. This guard
+        never rejects their output for a non-empty bare id.
 
         This is a partial, not complete, realization of "mixed shape
         unrepresentable" (PRD DD7): ``__post_init__`` has no ``branch_prefix``
         to check against, so it cannot enforce the stronger invariant
-        ``full_name == branch_prefix + bare_id`` — only the weaker
-        ``endswith`` consequence of it. A pathological hand-built pair can
+        (``full_name`` is ``branch_prefix + bare_id``, or ``bare_id`` itself)
+        — only the weaker ``endswith`` consequence of it. A pathological hand-built pair can
         still slip through, e.g. ``QueuedBranch(bare_id='778',
         full_name='task/4778')`` satisfies ``endswith`` even though
-        ``bare_id`` is a truncation of the real id. ``parse()`` is the sole
-        intended constructor and always satisfies the stronger invariant;
+        ``bare_id`` is a truncation of the real id. ``parse()`` and
+        ``of_ref()`` are the intended constructors and always satisfy it;
         this guard exists to catch gross incoherence (e.g. an unrelated or
         wrongly-prefixed ``full_name``) in pairs built by bypassing it.
 
@@ -1028,13 +1089,22 @@ class QueuedBranch:
         existing single source of truth for the prepend-unless-present rule
         — rather than reimplementing it here; ``bare_id`` is derived by
         :func:`shared.branch_names.bare_queued_branch_id`, the inverse
-        direction of that same rule. This is the ONLY place branch-prefix *pairing*
-        logic should live — callers should not reimplement prefix
-        stripping/prepending elsewhere.
+        direction of that same rule. This and :meth:`of_ref` are the ONLY
+        places branch-prefix *pairing* logic should live — callers should not
+        reimplement prefix stripping/prepending elsewhere.
         """
         full_name = canonical_queued_branch_name(raw, branch_prefix)
         bare_id = bare_queued_branch_id(raw, branch_prefix)
         return cls(bare_id=bare_id, full_name=full_name)
+
+    @classmethod
+    def of_ref(cls, ref: str, branch_prefix: str) -> QueuedBranch:
+        """Return the branch whose full git ref is exactly *ref*.
+
+        A task ref (``'task/4778'``) gives the same value as :meth:`parse`;
+        a ref outside the prefix namespace (``'docs/x'``) is its own bare id.
+        """
+        return cls(bare_id=ref.removeprefix(branch_prefix), full_name=ref)
 
 
 @dataclass(frozen=True)
@@ -1075,6 +1145,26 @@ names a :data:`SubmitterLane`."""
 
 SubmitterLane: TypeAlias = Literal['high', 'normal']
 """The lanes a submitter may name: every :data:`MergeLaneName` but the queue-assigned ``'docs'``."""
+
+
+class MergeRoute(StrEnum):
+    """The door a merge request entered the lane by, when not by a workflow's ordinary merge phase.
+
+    Read by :func:`orchestrator.merge_lane.intake._emit_merge_queued`, which
+    writes it as the ``merge_queued`` event's ``data['source']``, and by
+    ``orchestrator/src/orchestrator/recovered_merge_owner.py::RecoveredMergeOwner``,
+    whose log lines and L1 text name the door of a request it owns.
+    """
+
+    MCP = 'mcp'
+    """The ``merge_request`` MCP tool (a hand carry)."""
+    RESTART_RECOVERY = 'restart-recovery'
+    """Rebuilt from the journal at start-up
+    (``merge_lane/queue_store.py::reconstruct_merge_request``)."""
+    STRANDED_REAPER = 'stranded-reaper'
+    """The stranded verified-green reaper (``stranded_verified_green.py``)."""
+    ARCHITECT_DESYNC = 'architect-desync'
+    """The architect's ready-to-merge desync exit (``workflow.py``)."""
 
 
 @dataclass
@@ -1168,6 +1258,18 @@ class MergeRequest:
     says False and joins its lane at the back in recovery order, as every
     recovered request does. Owner: task 11062, the merge lane's register of
     restart state."""
+    route: MergeRoute | None = field(default=None, kw_only=True)
+    """The door this request entered by; None for an ordinary workflow merge phase.
+
+    Restart disposition (INV-15): replaced. The journal does not carry it; a
+    request rebuilt at start-up says :attr:`MergeRoute.RESTART_RECOVERY`."""
+    held_lock_keys: tuple[str, ...] = field(default=(), kw_only=True)
+    """Lock keys taken for this request's task at intake because no workflow
+    held them (task 10214); empty when nothing was taken.
+
+    Restart disposition (INV-15): kept. The journal
+    (``merge_lane/queue_store.py::PersistedMergeRequest.held_lock_keys``)
+    carries them, so a restart restores the hold its request had."""
 
     @property
     def first_enqueued_at(self) -> float:
@@ -1540,6 +1642,10 @@ class RealMergeItem:
     # The commit a gate-rebased head supersedes, set only by
     # rebased_head.py::rebased_head_item (plans/merge-lane-policy-prd.md D3).
     gate_rebase_of: str | None = None
+    # The CAS retries a gate-rebased head spent before it was re-dispatched, set
+    # by rebased_head.py::rebased_head_item and kept across every re-merge of the
+    # item by carry_cas_retries, so one budget spans the request.
+    cas_retries: int = 0
 
 
 @dataclass
@@ -1595,6 +1701,19 @@ def item_merge_wt(item: SpeculativeItem) -> Path | None:
             return None
         case _:
             assert_never(item)
+
+
+def carry_cas_retries(replacement: SpeculativeItem, *, prior: SpeculativeItem) -> SpeculativeItem:
+    """A re-merge of *prior*'s request keeps the CAS retries that request already spent.
+
+    Every re-merge of a built item passes through here, whatever voided it, so
+    a request's one CAS budget spans all of its merges.  Only the budget
+    travels, because ``gate_rebase_of`` names a commit the re-merge discarded.
+    """
+    match replacement, prior:
+        case RealMergeItem(), RealMergeItem(cas_retries=spent):
+            return dataclasses.replace(replacement, cas_retries=spent)
+    return replacement
 
 
 @dataclass
@@ -2006,8 +2125,10 @@ class VerifyBaseDivergence:
 class LandingCandidate:
     """A verified tree the finalize CAS loop is landing on main (task 6155).
 
-    ``item.base_sha`` is the main the CAS expects, ``sha`` the tree it moves
-    main onto, and ``verified_commit`` the merge commit whose verify passed.
+    ``cursor`` is where the landing stands in its CAS loop
+    (``cas_cursor.py::CasCursor``): the commit it moves main onto, the main
+    the CAS expects, which ``item.base_sha`` always equals, and the retries
+    it has spent.  ``verified_commit`` is the merge commit whose verify passed.
     ``merge_wt`` and ``spec_warm`` travel together, as ``_release_or_cleanup``
     needs both. ``docs_superseded`` holds the pre-rebase commits this
     candidate superseded through ``GateClearance.docs_delta`` gate clearances
@@ -2026,7 +2147,7 @@ class LandingCandidate:
     """
 
     item: RealMergeItem
-    sha: str
+    cursor: CasCursor
     merge_wt: Path
     spec_warm: bool
     warm_results: Mapping[str, str]
@@ -2037,15 +2158,34 @@ class LandingCandidate:
     typecheck_coverage: TypecheckCoverage | None = None
     schedule_dispatch: ScheduledDispatch | None = None
 
+    def __post_init__(self) -> None:
+        if self.item.base_sha != self.cursor.expected_main:
+            raise ValueError(
+                f'a landing candidate expects main at {self.cursor.expected_main!r} '
+                f'but its item is based on {self.item.base_sha!r}'
+            )
+
     @property
     def built_commit(self) -> str | None:
         return self.verified_commit if self.own_verify_passed else None
 
     def reanchored(
-        self, item: RealMergeItem, sha: str, *, docs_superseded: tuple[str, ...],
+        self, cursor: CasCursor, *, docs_superseded: tuple[str, ...],
     ) -> LandingCandidate:
-        """The same verified tree, landing *sha* as the rebuilt *item*, having superseded *docs_superseded*."""
-        return dataclasses.replace(self, item=item, sha=sha, docs_superseded=docs_superseded)
+        """The same verified tree at *cursor*, having superseded *docs_superseded*.
+
+        An item whose base moved is rebuilt on the main *cursor* expects.  The
+        rebuild copies every field but ``remerge_base`` (task 1990's I3): the
+        anchor ``_remerge`` recorded describes the old base, and left set on a
+        fell-to-main anchor it would keep the §5.3 carve-out on a base it never
+        justified.
+        """
+        item = self.item
+        if item.base_sha != cursor.expected_main:
+            item = dataclasses.replace(item, base_sha=cursor.expected_main, remerge_base=None)
+        return dataclasses.replace(
+            self, item=item, cursor=cursor, docs_superseded=docs_superseded,
+        )
 
 
 @dataclass(frozen=True)
@@ -2066,6 +2206,12 @@ class PendingGate:
     rebased_sha: str
     rebased_onto: str
     started_at: float | None = None
+
+    @property
+    def tip(self) -> RebasedTip:
+        """The rebased tip as the advance that rebased it reported it: from the
+        main the parked candidate's CAS expected, onto ``rebased_onto``."""
+        return RebasedTip(self.rebased_sha, self.candidate.cursor.expected_main, self.rebased_onto)
 
 
 class LeaseActivity(StrEnum):

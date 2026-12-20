@@ -104,9 +104,31 @@ class TestModuleLevelAll:
             'PROGRESS_TIMEOUT_RESUME_PROMPT',
             'PromptBuilder',
             'AllAccountsCappedException',
-            'claude_binary_spec',
-            'invoke_claude_agent',
             'invoke_with_cap_retry',
+        }
+
+    def test_claude_runner_all(self):
+        from shared import claude_runner
+
+        assert set(claude_runner.__all__) == {
+            'ArgvWrapper',
+            'CliRunner',
+            'TranscriptWatch',
+            'invoke_claude_agent',
+            'run_cli_subprocess',
+        }
+
+    def test_claude_argv_all(self):
+        from shared import claude_argv
+
+        assert set(claude_argv.__all__) == {
+            'INVOCATION_COST_FLOOR_USD',
+            'InvocationBudgetBelowFloor',
+            'apply_spawn_env',
+            'build_claude_argv',
+            'claude_binary_spec',
+            'no_mcp_servers_config',
+            'require_budget_at_floor',
             'require_non_blank_prompt',
             'resolve_claude_binary',
         }
@@ -159,14 +181,18 @@ class TestModuleLevelAll:
         from shared import usage_gate
 
         assert hasattr(usage_gate, '__all__'), 'usage_gate must define __all__'
-        assert set(usage_gate.__all__) == {
-            'UsageGate',
-            'AccountState',
+        assert set(usage_gate.__all__) == {'UsageGate', 'InvokeSlot'}
+
+    def test_account_state_all(self):
+        from shared import account_state
+
+        assert set(account_state.__all__) == {
             'AccountPhase',
-            'InvokeSlot',
-            'SessionBudgetExhausted',
+            'AccountSnapshot',
+            'AccountState',
             'IllegalTransitionError',
             'ProbeSpawnError',
+            'SessionBudgetExhausted',
         }
 
     def test_config_models_all(self):
@@ -218,7 +244,7 @@ class TestModuleLevelAll:
         from shared import safe_io
 
         assert hasattr(safe_io, '__all__'), 'safe_io must define __all__'
-        assert set(safe_io.__all__) == {'atomic_write_text', 'load_json_or_warn'}
+        assert set(safe_io.__all__) == {'atomic_write_text', 'load_json_or_warn', 'write_staged_texts'}
 
     def test_mcp_idempotency_all(self):
         from shared import mcp_idempotency
@@ -236,9 +262,12 @@ class TestInitAllCompleteness:
     def test_init_all_covers_all_module_symbols(self):
         import shared
         from shared import (
+            account_state,
             agent_failure,
             agent_result,
             async_sqlite_base,
+            claude_argv,
+            claude_runner,
             cli_invoke,
             cli_result,
             config_models,
@@ -252,8 +281,11 @@ class TestInitAllCompleteness:
         )
 
         union = (
-            set(agent_result.__all__)
+            set(account_state.__all__)
+            | set(agent_result.__all__)
             | set(agent_failure.__all__)
+            | set(claude_argv.__all__)
+            | set(claude_runner.__all__)
             | set(cli_invoke.__all__)
             | set(cli_result.__all__)
             | set(usage_gate.__all__)
@@ -275,9 +307,12 @@ class TestInitAllCompleteness:
     def test_no_private_symbols_in_any_all(self):
         import shared
         from shared import (
+            account_state,
             agent_failure,
             agent_result,
             async_sqlite_base,
+            claude_argv,
+            claude_runner,
             cli_invoke,
             cli_result,
             config_models,
@@ -292,8 +327,11 @@ class TestInitAllCompleteness:
 
         for module, name in [
             (shared, 'shared'),
+            (account_state, 'account_state'),
             (agent_result, 'agent_result'),
             (agent_failure, 'agent_failure'),
+            (claude_argv, 'claude_argv'),
+            (claude_runner, 'claude_runner'),
             (cli_invoke, 'cli_invoke'),
             (cli_result, 'cli_result'),
             (usage_gate, 'usage_gate'),
@@ -333,7 +371,7 @@ class TestProbeSpawnErrorContract:
     """
 
     def test_probe_spawn_error_is_a_plain_exception_not_an_oserror(self):
-        from shared.usage_gate import ProbeSpawnError
+        from shared.account_state import ProbeSpawnError
 
         assert issubclass(ProbeSpawnError, Exception)
         assert not issubclass(ProbeSpawnError, OSError), (
@@ -343,7 +381,7 @@ class TestProbeSpawnErrorContract:
         )
 
     def test_probe_spawn_error_exposes_binary_and_cause(self):
-        from shared.usage_gate import ProbeSpawnError
+        from shared.account_state import ProbeSpawnError
 
         cause = FileNotFoundError(2, 'No such file or directory', 'claude')
         exc = ProbeSpawnError('claude', cause)
@@ -353,7 +391,7 @@ class TestProbeSpawnErrorContract:
         assert isinstance(exc.cause, OSError)
 
     def test_probe_spawn_error_message_names_binary_and_cause(self):
-        from shared.usage_gate import ProbeSpawnError
+        from shared.account_state import ProbeSpawnError
 
         cause = FileNotFoundError(2, 'No such file or directory', 'claude')
         rendered = str(ProbeSpawnError('claude', cause))

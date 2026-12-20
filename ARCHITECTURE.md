@@ -126,14 +126,15 @@ Entry point: `orchestrator/pyproject.toml` (`orchestrator = "orchestrator.cli:ma
 It is **one process** — no separate scheduler daemon, merge daemon, or
 escalation server binary; all of it is asyncio tasks inside `Harness`.
 `Harness._build_lifecycle_registry()` registers an ordered `LifecycleRegistry`
-(`orchestrator/src/orchestrator/background_service.py`) that starts, in
-order: `escalation-server`, `merge-worker`, `offline-lane`,
-`orphan-l0-reaper` (conditional), `terminal-status-watcher` (conditional),
-`watcher-supervisor`, then the conditional sweeps `stranded-reconcile`,
-`main-tip-sweep`, `no-landings-breaker`, `deterministic-recon-sweep`,
-`warm-lane-gc`. `escalation-server` and `merge-worker` start first so the
-rest of the system has somewhere to file problems and somewhere to land
-code from the moment it comes up.
+(`orchestrator/src/orchestrator/background_service.py`) of the process's
+long-running services. The one list of them, in start order, is that
+method's docstring
+(`orchestrator/src/orchestrator/harness.py::Harness._build_lifecycle_registry`).
+`loop-stall-monitor` starts first so it watches every other service's whole
+life. `escalation-server` and `merge-worker` start next, so the rest of the
+system has somewhere to file problems and somewhere to land code from the
+moment it comes up. Many of the periodic sweeps after them register only
+when their own `config.*_enabled` gate is on.
 
 The **scheduler** (`scheduler.py`, class `Scheduler`) is not a lifecycle
 entry — it's driven directly by `Harness.run()`'s own loop, calling
@@ -153,7 +154,11 @@ in-process: it periodically checks whether there's anything actionable to
 triage, and if so spawns a **Claude CLI child process**
 (`asyncio.create_subprocess_exec` in `agents/invoke.py`) running the
 `escalation-watcher-auto` skill against the escalation server over loopback
-HTTP, bounded by crashloop/backoff/cost-ceiling guards. This is a different
+HTTP, bounded by crashloop/backoff/cost-ceiling guards. A crashloop or
+misconfigured guard trip stops only the supervisor and files the born-at-L2
+`watcher_supervisor_down` escalation; it never pauses the scheduler (task 6473).
+The watcher cost ceiling suspends rotations, never dispatch, and they resume
+once trailing-24h watcher spend falls under it (task 14413). This is a different
 "watcher" from the inotify-based CLI helper
 (`escalation/src/escalation/watcher.py`) that a per-task steward spawns just
 to wake itself on new escalation files — don't conflate the two.
@@ -247,7 +252,7 @@ default `.worktrees`), alongside ephemeral merge/probe/sweep worktrees
 default off and are not enabled for this project.
 
 An OS-level write sandbox for the implementer, debugger, simple_task,
-architect, reviewer_comprehensive and judge agents is **enabled per project** (`SandboxConfig`,
+leaf_owner, architect, reviewer_comprehensive and judge agents is **enabled per project** (`SandboxConfig`,
 `agents/sandbox_dispatch.py`). The shipped default stays off; a project
 enables it with a `sandbox:` block (this fleet's convention is to pin
 `backend: landlock`), and one that declares none inherits `enabled: false`
@@ -450,16 +455,28 @@ For a normal task, `TaskWorkflow._drive()`
    the architect creates the plan, the iterations link until the first
    iteration is logged. A ghost-loop check (`_recover_if_already_merged`) sends an already-landed
    branch straight to `done`.
-2. **Simple-task fast path (optional).** If `metadata.complexity == 'simple'`
-   and no hard-blocker token vetoes it (`migration`, `architecture`,
-   `integration test`, `design ... new`, `implement ... new feature`) and
-   `metadata.force_full_path` isn't set, `_run_simple_task()` runs: **one**
-   Sonnet agent (role `simple_task`) explores, plans, implements, and
-   commits in a single session. Success falls through to VERIFY; any other
-   verdict ends the dispatch there — done, blocked, or a requeue when the
-   plan's file scope needs a module lock another task holds. Only a give-up
-   (no plan, no step marked done, agent failure) discards the plan and runs
-   the full architect path instead.
+2. **Single-session paths (optional).** `_select_execution_path()` adapts the
+   task to `orchestrator/execution_path.py::select_execution_path`, the one
+   place the precedence lives, and every dispatch records its choice as an
+   `execution_path_selected` event. Two declarations can take a single
+   session instead of PLAN and EXECUTE:
+   `metadata.execution_path == 'leaf_owner'` runs one Opus agent (role
+   `leaf_owner`) on the full task record, and `metadata.complexity ==
+   'simple'` runs one Sonnet agent (role `simple_task`), unless a
+   hard-blocker token (`migration`, `architecture`, `integration test`,
+   `design ... new`, `implement ... new feature`) vetoes it.
+   `metadata.force_full_path` and the other runtime vetoes force the full
+   path for both. `_run_single_session()` then runs the chosen role, which
+   explores, plans, implements and commits in one session. Success falls
+   through to VERIFY. Any other verdict ends the dispatch there: done,
+   blocked, or a requeue when the plan's file scope needs a module lock
+   another task holds. Only a give-up (no plan, no step marked done, agent
+   failure) discards the plan and runs the full architect path instead. A
+   give-up at the turn or budget cap also stamps the path's
+   `metadata.routing` saturation flag, so later dispatches skip it. A
+   re-dispatch whose worktree already holds an accepted plan with every step
+   done runs no new session: it resumes that plan through PLAN's
+   revalidation.
 3. **PLAN.** `architect` explores the codebase, verifies its premises, and
    builds a step-by-step TDD plan (alternating test-step, implementation-
    step) via plan-tools (`create_plan`/`add_plan_step`/`confirm_plan`).
@@ -786,11 +803,13 @@ and are not restated here.
   `max_consecutive_merge_thrash`, `max_failure_signature_repeat`; shipped
   values in `orchestrator/src/orchestrator/defaults.yaml`) — past the cap,
   the task escalates instead of looping.
-- **Park-and-stop.** If 15 or more distinct tasks land in `blocked` within
-  an hour, the scheduler pauses itself entirely (in-flight work and the
-  merge queue drain, then dispatch halts) until a human calls
-  `resume_scheduler` — a circuit breaker against systemic breakage, not a
-  per-task response.
+- **Park-and-stop** escalates and never pauses: 15 or more distinct tasks
+  landing in `blocked` within an hour files `park_stop_exceeded` on
+  `__park_stop__` (task 4688). What does pause dispatch is the **hold set**
+  (`orchestrator/src/orchestrator/pause_holds.py::ActiveHolds`): one hold per
+  pause class, with dispatch held while any is active. `resume_scheduler`
+  releases one class (default `operator`), and resolving the `__scheduler__`
+  L1 releases only the automatic holds (task 4691).
 
 ### 3.8 Deterministic tasks (no LLM in the loop)
 
@@ -824,8 +843,8 @@ most for reasoning about safety:
   (`_mark_blocked`, `_finalise_merged_done`, `DeterministicRunner`) — no
   other agent can unilaterally declare a task's fate.
 - **`sandboxed=True`** is set on `implementer`, `debugger`, `simple_task`,
-  `architect`, `reviewer_comprehensive` and `judge` (the last three since
-  task 3262). For those roles it is an OS-enforced write boundary in
+  `leaf_owner`, `architect`, `reviewer_comprehensive` and `judge` (the last
+  three since task 3262, `leaf_owner` since task 5372). For those roles it is an OS-enforced write boundary in
   every project that enables the sandbox (Landlock; census:
   `docs/sandbox-fleet-status.md`), not just a scope declaration. §9 lists
   what it does not cover.
@@ -842,6 +861,7 @@ most for reasoning about safety:
 | `steward` | ESCALATED (persistent, per task) | L0 escalation handling; the only role that may set task status | opus / high / $5 / 100 |
 | `deep_reviewer` | ReviewCheckpoint (every ~40 merges) | Cross-task integration review; can file its own tasks/escalations | opus / xhigh / $15 / 100 |
 | `simple_task` | Fast path (`complexity='simple'`) | Single-agent explore → plan → implement → commit; sandboxed | sonnet / high / $2.50 / 50 |
+| `leaf_owner` | Leaf-owner path (`execution_path='leaf_owner'`) | One session plans, implements and self-checks a band leaf; sandboxed | opus / max / $25 / 200 (4 h absolute cap, `invocation_timeout_by_role`) |
 | `module_tagger` (retired) | None: deleted by task 4523 (`plans/module-tagger-retirement-prd.md`) | Formerly predicted `metadata.files` for module-lock prediction; the name survives only in historical `runs.db` invocation rows and old `model_overrides` pins | — |
 | `unblock_auto` (skill-level) | `/unblock-low-risk`, watcher dry-run | Read-only, risk-labelled fix proposal | sonnet / high / $5 / 50 / 1200s |
 | `escalation-watcher-auto` (skill-level) | L1 rotations | Triage loop over pending escalations; rotates on a time/count limit | sonnet / high / $40 per rotation / 400 turns |
@@ -872,7 +892,7 @@ there is no separate merge process).
 `merge_request` (on the escalation server, §2.1) takes a bounded wait
 (`wait_secs`, capped at 100s — never unbounded) and either returns
 `already_merged` immediately (fast path) or enqueues via
-`coalesce_or_enqueue_merge_request`, which dedupes an in-flight branch by
+`dedupe_merge_request`, which dedupes an in-flight branch by
 marking the new request `attached` rather than double-queuing it.
 `merge_status(request_id)` answers one of three kinds of `state`:
 
@@ -1080,7 +1100,13 @@ flowchart LR
   stale strands.
 - **L1 auto-watcher.** A repeatedly-spawned Claude CLI rotation (§2.1) that
   only launches when there's an actionable pending L1, running the
-  `escalation-watcher-auto` skill.
+  `escalation-watcher-auto` skill. A crashloop or misconfigured guard trip
+  (`orchestrator/src/orchestrator/harness.py::Harness._check_watcher_guard`)
+  stops only the supervisor, never pauses the scheduler, and files the
+  born-at-L2 `watcher_supervisor_down` escalation, so L1s accumulate for the
+  human while dispatch continues (ruling 2026-10-07, task 4721; task 6473).
+  The watcher cost ceiling suspends rotations, never dispatch, and they
+  resume once trailing-24h watcher spend falls under it (task 14413).
 - **L1 → L2 (`promote_to_l2`).** The auto-watcher promotes by minting or
   updating a root-cause-deduplicated `level=2` escalation whose `members`
   list references the contributing L1 escalation ids (which stay at level
@@ -1211,8 +1237,8 @@ capture (crashes, startup, stack traces).
 Being direct about what's built but not (yet) turned on, so you don't assume
 a defense is active when it isn't:
 
-- **The OS sandbox confines writes only, and only for six roles.**
-  `implementer`, `debugger`, `simple_task`, `architect`,
+- **The OS sandbox confines writes only, and only for seven roles.**
+  `implementer`, `debugger`, `simple_task`, `leaf_owner`, `architect`,
   `reviewer_comprehensive` and `judge` run under Landlock in
   projects that enable it (the census lists which; a project without a
   `sandbox:` block runs them unconfined), with the whole worktree as their

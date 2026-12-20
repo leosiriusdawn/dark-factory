@@ -23,11 +23,10 @@ from _curator_helpers import (
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import PointsList, UpdateResult
+from shared.task_priorities import DEFAULT_TIER
 
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig
-from fused_memory.middleware.curator_types import DEFAULT_PRIORITY
 from fused_memory.middleware.task_curator import (
-    _PRIORITY_RANK,
     BACKFILL_DEFAULT_CONCURRENCY,
     BACKFILL_MAX_CONSECUTIVE_FAILED_BATCHES,
     BACKFILL_UPSERT_ATTEMPTS,
@@ -671,20 +670,8 @@ class TestBackfillPointIdConsistency:
         assert captured_payload['files_to_modify'] == [], (
             f"Expected [], got {captured_payload['files_to_modify']!r}"
         )
-        assert captured_payload['priority'] == DEFAULT_PRIORITY, (
-            f"Expected {DEFAULT_PRIORITY!r}, got {captured_payload['priority']!r}"
-        )
-
-    def test_default_priority_in_priority_rank(self):
-        """DEFAULT_PRIORITY must be a key in _PRIORITY_RANK so sort-key fallback of 99 is never used.
-
-        NOTE: This test is intentionally redundant with the module-level ValueError guard in
-        task_curator.py.  If that guard fires, the module won't import and *all* tests in this
-        file will fail before this assertion is ever reached.  The test is kept for documentation
-        purposes — it makes the invariant explicit and searchable in the test suite.
-        """
-        assert DEFAULT_PRIORITY in _PRIORITY_RANK, (
-            f"DEFAULT_PRIORITY {DEFAULT_PRIORITY!r} is not a key in _PRIORITY_RANK {_PRIORITY_RANK}"
+        assert captured_payload['priority'] == DEFAULT_TIER, (
+            f"Expected {DEFAULT_TIER!r}, got {captured_payload['priority']!r}"
         )
 
     @pytest.mark.asyncio
@@ -849,12 +836,12 @@ class TestBackfillPointIdConsistency:
 
         assert backfill_payload is not None
 
-        # Both paths must produce DEFAULT_PRIORITY as the canonical default priority
-        assert record_payload['priority'] == DEFAULT_PRIORITY, (
-            f"record_task default priority: expected {DEFAULT_PRIORITY!r}, got {record_payload['priority']!r}"
+        # Both paths must produce DEFAULT_TIER as the canonical default priority
+        assert record_payload['priority'] == DEFAULT_TIER, (
+            f"record_task default priority: expected {DEFAULT_TIER!r}, got {record_payload['priority']!r}"
         )
-        assert backfill_payload['priority'] == DEFAULT_PRIORITY, (
-            f"backfill_corpus default priority: expected {DEFAULT_PRIORITY!r}, got {backfill_payload['priority']!r}"
+        assert backfill_payload['priority'] == DEFAULT_TIER, (
+            f"backfill_corpus default priority: expected {DEFAULT_TIER!r}, got {backfill_payload['priority']!r}"
         )
 
 

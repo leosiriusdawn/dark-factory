@@ -39,6 +39,7 @@ from _merge_lane_fakes import (
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.cas_cursor import CasCursor
 from orchestrator.merge_lane.types import (
     DecidedItem,
     InflightEntry,
@@ -306,7 +307,8 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
         entry.gate = PendingGate(
             task=live_task,
             candidate=LandingCandidate(
-                item=item, sha='def456', merge_wt=merge_wt, spec_warm=False,
+                item=item, cursor=CasCursor.start('def456', verified_on=item.base_sha),
+                merge_wt=merge_wt, spec_warm=False,
                 warm_results={}, verified_commit='def456',
             ),
             rebased_sha='fed654', rebased_onto='cba321',

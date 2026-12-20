@@ -1,6 +1,8 @@
 """File an ``entity_mint_storm`` escalation when MCP node-minting bursts.
 
-The INV-4 storm escape for the ``ensure_entity_node`` MCP tool (task 4932).
+The INV-4 storm escape for the MCP tools that mint a Graphiti Entity node:
+``ensure_entity_node`` (task 4932) and ``split_entity`` (task 3010), named once
+in :data:`ENTITY_MINT_OPERATIONS`.
 This is the FIRE half of the alarm; the counter half is
 ``services/graph_mutations.py::GraphMutations._entity_mint_storm_counters``, an
 :class:`fused_memory.services.agent_project_storm_counters.AgentProjectStormCounters`:
@@ -96,6 +98,13 @@ _CATEGORY: str = 'entity_mint_storm'
 # Finding-category component of the dedupe fingerprint.
 _FINDING_CATEGORY: str = 'entity_mint_burst'
 
+# The journaled operations whose MINT is counted toward this alarm, and so the
+# write-journal ``operation`` values an operator sums to reproduce the filed
+# count. The one home of that set: the detail body renders it, and
+# tests/middleware/test_entity_mint_storm_escalator.py pins that every
+# GraphMutations method calling ``_record_entity_mint`` journals one of these.
+ENTITY_MINT_OPERATIONS: tuple[str, ...] = ('ensure_entity_node', 'split_entity')
+
 
 def emit_entity_mint_storm_escalation(
     project_root: str,
@@ -160,6 +169,8 @@ def emit_entity_mint_storm_escalation(
         )
         return None
 
+    via = ' or '.join(ENTITY_MINT_OPERATIONS)
+    journal_ops = ' and '.join(f"`operation='{op}'`" for op in ENTITY_MINT_OPERATIONS)
     detail = '\n'.join([
         f'project_id={project_id!r}',
         f'project_root={project_root!r}',
@@ -169,7 +180,7 @@ def emit_entity_mint_storm_escalation(
         f'window_seconds={window_seconds}',
         '',
         f'Agent {agent_id!r} MINTED {count} Graphiti Entity node(s) in project '
-        f'{project_id!r} via the ensure_entity_node MCP tool within '
+        f'{project_id!r} via the {via} MCP tool within '
         f'{window_seconds}s, at or above '
         f'the storm threshold of {threshold}.',
         '',
@@ -182,15 +193,22 @@ def emit_entity_mint_storm_escalation(
         'is individually well-formed and passed every gate, so a mint loop '
         'produces no other signal — this alarm is it. Check whether the caller '
         'is looping over the same referent, and whether the nodes it created '
-        'are edgeless (a still-edgeless minted node can be removed with '
-        'delete_entity at force=False; once an edge has been reassigned onto '
-        'one, reversal is no longer clean).',
+        'are edgeless (a still-edgeless node minted by ensure_entity_node can '
+        'be removed with delete_entity at force=False; once an edge has been '
+        'reassigned onto one, reversal is no longer clean). For a node minted '
+        'by split_entity, read its journal row\'s result_summary.moved_edges: '
+        'reverse each listed edge with reassign_edge back onto the row\'s '
+        'entity_uuid. If moved_edges is empty (every move failed), the node '
+        'is edgeless and delete_entity at force=False removes it.',
         '',
-        'EVIDENCE TRAIL: the write journal carries one '
-        "`operation='ensure_entity_node'` row per call, whose params hold the "
-        'name and summary and whose result_summary distinguishes MINTED from '
-        'RESOLVED from each refusal — enough to reconstruct exactly what the '
-        'loop created and what it merely looked up.',
+        f'EVIDENCE TRAIL: the write journal carries one {journal_ops} row per '
+        'call. An ensure_entity_node row\'s params hold the name and summary, '
+        'and its result_summary distinguishes MINTED from RESOLVED from each '
+        'refusal. A split_entity row\'s params hold entity_uuid, new_name and '
+        'edge_uuids, and its result_summary carries new_entity_uuid and '
+        'moved_edges (a refused split minted nothing and is not counted). '
+        'Together they reconstruct exactly what the loop created and what it '
+        'merely looked up.',
         '',
         'THE MINTS WERE NOT BLOCKED and minting continues while this is open: '
         'this counter is a monitoring alarm, not a rate limiter, so a '

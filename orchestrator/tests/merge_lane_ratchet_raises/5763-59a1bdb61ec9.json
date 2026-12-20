@@ -1,0 +1,18 @@
+{
+  "task_id": "5763",
+  "reason": "Net-additive test coverage: TestRedispatchExitReportHygiene adds the two Layer-B tests for the new re-dispatch hygiene (a re-dispatch onto a new base clears every architect exit report; a same-base resume keeps them). Like its sibling TestRedispatchIterationLogHygiene it drives TaskWorkflow._setup_worktree_and_artifacts directly, the method that holds Layer B and has no public seam short of a full run(), and asserts which base branch was taken through _old_plan_base / _base_commit: 5 private reads.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_e2e.py",
+      "baseline": 184,
+      "current": 189
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6100,
+      "current": 6105
+    }
+  ]
+}

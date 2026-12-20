@@ -18,16 +18,18 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import click
 from shared.config_key_lookup import ConfigKey, describe_config_key, render_config_key_lookup
+from shared.project_layout import CheckoutRootError, escalation_queue_dir, main_checkout_of, runs_db
 from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
+from orchestrator import routing
 from orchestrator.cli_config import (
     CONFIG_OPTION_HELP_PREFIX,
     load_program_dotenv,
     pass_config,
     pass_config_loader,
 )
-from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig
-from orchestrator.config_census_ignore import audit_census_ignore_entries
+from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig, census_config_keys
+from orchestrator.config_census_ignore import HARD_KINDS, audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
 from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT, checked_plain_every
@@ -37,6 +39,7 @@ from orchestrator.verify_cache.stage1_report_limits import (
     KEY_FILES_PER_MODULE_DEFAULT,
     KEY_UNITS_PER_RUN_DEFAULT,
     LANDINGS_PER_RUN_DEFAULT,
+    LANE_BOUND_SHARE,
 )
 from orchestrator.verify_cancel import (
     WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
@@ -488,6 +491,7 @@ def flake_ledger_cmd(config: OrchestratorConfig):
         corroborate_owners,
         render_report,
     )
+    from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 
     # Built only when there are owners to read, so an absent ledger never builds one.
     async def read_statuses(ids: list[str]) -> tuple[dict[str, str], Exception | None]:
@@ -497,7 +501,10 @@ def flake_ledger_cmd(config: OrchestratorConfig):
         client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
         return await client.get_statuses(ids)
 
-    report = build_configured_report(ledger_db_path(Path(config.project_root)), config.flake_ledger)
+    report = build_configured_report(
+        ledger_db_path(Path(config.project_root)), config.flake_ledger,
+        rerun_unreachable_by_call_site=rerun_unreachable_by_call_site(config),
+    )
     report = asyncio.run(corroborate_owners(report, read_statuses))
     click.echo(render_report(report))
 
@@ -667,6 +674,8 @@ def verify_cache_report_cmd(
     test. The key figures say how often a narrow key would have held at a merge verify, what differed between runs
     under the same key, and which fall-back places tests reach; they file nothing.
     The work per run is bounded: each run keys at most the given units and landings and keeps the rest for later.
+    It starts no work after LANE_BOUND_SHARE of git.offline_lane_run_timeout_secs from its start, and running out
+    while reading the tables pass is a failure to read.
     Exits 1 only when it could not read what the observed passes wrote, and then files nothing (I19);
     an unreachable task server or a filing already in progress is printed and exits 0.
 
@@ -676,11 +685,10 @@ def verify_cache_report_cmd(
     """
     from datetime import UTC, datetime
 
-    from shared.project_layout import CheckoutRootError, main_checkout_of, runs_db
-
     from orchestrator.verify_cache.defect_filing import file_rows
     from orchestrator.verify_cache.observation_store import store_of
     from orchestrator.verify_cache.observed_pass import say
+    from orchestrator.verify_cache.run_budget import RunBudget
     from orchestrator.verify_cache.stage1.keying_run import KeyingLimits
     from orchestrator.verify_cache.stage1_report import (
         EXIT_COULD_NOT_READ,
@@ -714,17 +722,19 @@ def verify_cache_report_cmd(
     except CheckoutRootError as exc:
         say(f'{STATE_TEXT[SectionState.COULD_NOT_READ]}: no main checkout for {tree}: {exc}')
         sys.exit(EXIT_COULD_NOT_READ)
+    now = datetime.now(UTC)
     inputs = ReportInputs(
         tree=tree,
         store=store_of(tree),
         main_checkout=main_checkout,
         filer=functools.partial(file_rows, config.fused_memory.url),
         file_every_hours=file_every_hours,
-        now=datetime.now(UTC),
+        now=now,
         home=Path.home(),
         runs_db=runs_db(main_checkout),
         main_ref=config.git.main_branch,
         keying=KeyingLimits(key_units_per_run, landings_per_run, key_files_per_module),
+        budget=RunBudget.within(now, config.git.offline_lane_run_timeout_secs, share=LANE_BOUND_SHARE),
     )
     sys.exit(asyncio.run(run_report(inputs)))
 
@@ -742,8 +752,6 @@ def verify_cache_record_run_cmd(config: OrchestratorConfig, log_dir: Path | None
 
     The offline lane's verify-cache-record command (plans/verify-result-cache-prd.md A3).
     """
-    from shared.project_layout import CheckoutRootError, main_checkout_of
-
     from orchestrator.verify_cache.audit_run import drop_runner_only_env
     from orchestrator.verify_cache.record_run import DEFAULT_LOG_DIR, run_record
     from orchestrator.verify_cache.registry import Registry, registry_db_path
@@ -769,7 +777,6 @@ def verify_cache_enable_cmd(reason: str, config: OrchestratorConfig):
     from datetime import UTC, datetime
 
     from escalation.queue import EscalationQueue
-    from shared.project_layout import escalation_queue_dir
 
     from orchestrator.verify_cache.audit import enable
     from orchestrator.verify_cache.audit_hook import resolve_ended_blockers
@@ -830,6 +837,32 @@ def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
         click.echo(line)
 
 
+def _require_probe_budget_at_floor(
+        ctx: click.Context, param: click.Parameter, value: float | None) -> float | None:
+    """Refuse a ``--budget-usd`` below the invocation cost floor at parse time.
+
+    Past this point a sub-floor budget would make every pair's argv build raise
+    ``InvocationBudgetBelowFloor``, which ``routing.probe_models`` records as
+    'invoke_error' -- an artifact that reads as unavailability, written with
+    exit 0.  The comparison is the floor's one definition,
+    ``shared/src/shared/claude_argv.py::require_budget_at_floor``.
+    """
+    if value is None:
+        return None
+    from shared.claude_argv import InvocationBudgetBelowFloor, require_budget_at_floor
+
+    try:
+        require_budget_at_floor(value)
+    except InvocationBudgetBelowFloor as exc:
+        raise click.BadParameter(
+            f'{value} is below the invocation cost floor of {exc.floor_usd} USD '
+            f'(INVOCATION_COST_FLOOR_USD); the claude CLI would end every probe '
+            f'turn before it did useful work.',
+            ctx=ctx, param=param,
+        ) from exc
+    return value
+
+
 @main.command('probe-models')
 @pass_config()
 @click.option('--models', 'models_csv', default=None,
@@ -840,12 +873,15 @@ def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
               help='Where to write the rendered probe artifact YAML (default: '
                    'routing.DEFAULT_PROBE_ARTIFACT_PATH, i.e. config/model-availability.yaml).')
 @click.option('--budget-usd', 'budget_usd',
-              type=click.FloatRange(min=0.0, min_open=True),
+              type=float,
               default=None,
+              callback=_require_probe_budget_at_floor,
               help='Per-invocation USD ceiling for each probe turn (default: '
-                   'routing.DEFAULT_PROBE_BUDGET_USD). Must exceed one turn of the '
-                   'most expensive probed model — undershooting it reports '
-                   'budget_too_low, not unavailability.')
+                   'routing.DEFAULT_PROBE_BUDGET_USD). Must be at least the '
+                   'invocation cost floor (shared.claude_argv.INVOCATION_COST_FLOOR_USD) '
+                   '— a lower value is rejected before any probe runs — and must '
+                   'exceed one turn of the most expensive probed model: undershooting '
+                   'that reports budget_too_low, not unavailability.')
 def probe_models(config: OrchestratorConfig, models_csv: str | None, output_path: Path | None,
                  budget_usd: float | None):
     """Probe every configured pool account x candidate model for availability
@@ -863,8 +899,6 @@ def probe_models(config: OrchestratorConfig, models_csv: str | None, output_path
     evidence at all, so it must not read as a successful probe.
     """
     from datetime import UTC, datetime
-
-    from orchestrator import routing
 
     models = (
         [m.strip() for m in models_csv.split(',') if m.strip()] or None
@@ -887,7 +921,7 @@ def probe_models(config: OrchestratorConfig, models_csv: str | None, output_path
 
     click.echo(f'Wrote model availability artifact to {out_path}')
 
-    # A POSITIVE but mis-sized ceiling passes the parse-time FloatRange check
+    # An at-floor but mis-sized ceiling passes the parse-time floor check
     # and still yields an artifact that is uniformly and plausibly wrong, so
     # the artifact alone cannot be the only signal: an operator who never
     # opens the YAML would read exit 0 as evidence the models are available.
@@ -965,9 +999,6 @@ def check_config(config_path: Path | None):
       2 — no unknown keys, but at least one HARD ignore-entry finding
           (self-refuting / missing-cite / orphaned).
     """
-    from orchestrator.config import census_config_keys
-    from orchestrator.config_census_ignore import HARD_KINDS
-
     # Resolve the config path (arg wins, then ORCH_CONFIG_PATH) without
     # constructing a validated config — census only needs the raw YAML path.
     if config_path is None:

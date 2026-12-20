@@ -50,14 +50,15 @@ from _eval_config_lookup import named_eval_config
 from _git_fixtures import seed_repo
 from _orch_helpers import build_usage_gate, wait_responsive
 from _workflow_helpers import AgentStub, FakeScheduler, agent_side_artifacts
+from shared.account_state import AccountPhase, AccountState
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.config_models import AccountConfig
 from shared.cost_store import CostStore
 from shared.eval_lane import is_eval_worktree_path
-from shared.invocation_outcome import CapHit
 from shared.psi import PsiSample
 from shared.task_read import TaskAbsent, TaskFound
-from shared.usage_gate import AccountState, UsageGate
+from shared.testing import drive_to
+from shared.usage_gate import UsageGate
 
 from orchestrator import shadow_wiring
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS, BriefingAssembler
@@ -226,11 +227,16 @@ def probe_blocked_until(thaw: asyncio.Event) -> Callable[[AccountState], Awaitab
 
 
 async def freeze_pool(gate: UsageGate, *, reset_in: timedelta) -> None:
-    """Cap every account of *gate* until *reset_in* from now: a Claude pool with nothing to lease."""
-    resets_at = datetime.now(UTC) + reset_in
-    for _ in gate.account_names:
-        async with gate.invoke_slot(park=False) as slot:
-            slot.report(CapHit(resets_at=resets_at, reason=REAL_CLI_CAP_HIT_MESSAGES[0]))
+    """Cap every account of *gate* until *reset_in* from now: a Claude pool with nothing to lease.
+
+    The reset is rounded up to the next whole minute, as ``drive_to`` requires.
+    """
+    due = datetime.now(UTC) + reset_in
+    resets_at = due.replace(second=0, microsecond=0)
+    if resets_at < due:
+        resets_at += timedelta(minutes=1)
+    for name in gate.account_names:
+        drive_to(gate, name, AccountPhase.CAPPED, resets_at=resets_at)
     assert pool_frozen(gate)
 
 

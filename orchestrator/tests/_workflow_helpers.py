@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -37,6 +37,7 @@ from shared.testing import make_gate_mock
 from shared.testing_parking_gate import make_parking_gate_mock
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.artifacts import TaskArtifacts
@@ -517,6 +518,19 @@ def start_session(iwcr_kwargs: dict[str, Any]) -> str:
     return session_id
 
 
+async def built_prompt(iwcr_kwargs: Mapping[str, Any]) -> str:
+    """The first dispatch's prompt, built the way ``invoke_with_cap_retry`` builds it.
+
+    ``TaskWorkflow._invoke`` hands its prompt builder down as the call's only
+    prompt source (task 6657); the real loop awaits it inside the acquired slot.
+    The one way a test double of ``invoke_with_cap_retry`` reads the prompt the
+    agent would get.
+    """
+    prompt = await iwcr_kwargs['build_prompt']()
+    assert prompt is not None, 'the prompt builder declined the first dispatch'
+    return prompt
+
+
 def _invoke_gate_attrs() -> dict[str, Any]:
     """What ``TaskWorkflow._invoke`` reads off its usage gate beyond ``make_gate_mock``'s defaults."""
     return {'scope_capacity_snapshot': MagicMock(return_value={})}
@@ -575,6 +589,7 @@ class FakeBriefing:
         wip_notice: list[dict] | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         return 'Implement the plan'
 
@@ -583,6 +598,7 @@ class FakeBriefing:
         task_id: str | None = None,
         *, attempt_context=None, scope_drift=None,
         rulings: Sequence[Ruling] = (),
+        hint_queries: Sequence[str] = (),
     ) -> str:
         return f'Fix: {failures[:100]}'
 
@@ -686,6 +702,12 @@ class FakeBriefing:
         *, rulings: Sequence[Ruling] = (),
     ) -> str:
         return f'Simple task: {task.get("title", "")}'
+
+    async def build_leaf_owner_prompt(
+        self, task: dict, worktree=None, context: str | None = None,
+        *, committed_work: list[dict] | None = None, rulings: Sequence[Ruling] = (),
+    ) -> str:
+        return f'Leaf owner: {task.get("title", "")}'
 
 
 def lib_task_assignment(task_id: str) -> TaskAssignment:
@@ -1187,6 +1209,7 @@ class AgentStub:
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
         canon_root: str = '',
+        codex_auth: CodexAuth = CodexAuth.ANY,
     ) -> AgentResult:
         """Determine role from system_prompt content, perform side effects."""
         role = self._detect_role(system_prompt)

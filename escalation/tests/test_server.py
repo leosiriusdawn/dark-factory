@@ -4026,13 +4026,13 @@ class TestMergeRequestDedup:
         # The disk-scan arm needs a real git repo + worktree to reach, so return
         # its exact result shape directly: no inflight_task_id, no
         # inflight_request_id, source='worktree'.
-        async def _fake_coalesce(*args, **kwargs):
+        async def _fake_dedupe(*args, **kwargs):
             return MergeDispatchResult(
                 dispatched=False, in_flight=True, branch='X', source='worktree',
             )
 
         monkeypatch.setattr(
-            intake, 'coalesce_or_enqueue_merge_request', _fake_coalesce,
+            intake, 'dedupe_merge_request', _fake_dedupe,
         )
 
         server = create_server(
@@ -4509,7 +4509,7 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
     The server reads it through the façade, whose home for it is
     ``orchestrator.merge_lane.landing_evidence``; the C3 gate of
-    ``coalesce_or_enqueue_merge_request`` reads it through
+    ``dedupe_merge_request`` reads it through
     ``orchestrator.merge_lane.tip_relation.resolve_divergent``.
     """
     import orchestrator.merge_lane.landing_evidence as landing_evidence
@@ -5625,16 +5625,18 @@ class TestGetMergeQueue:
             f'reverify, got: {captured_snapshot_reverify}'
         )
 
-        # The SHAs forwarded to the reverify gate must come from the
-        # AdvanceOutcome return value — the stub has no getattr side channel.
+        # The rebased SHAs forwarded to the reverify gate come from the
+        # AdvanceOutcome return value — the stub has no getattr side channel —
+        # and the delta is measured from the verified base (the item's
+        # base_sha), never from advance_main's rebased_from echo (task 6232).
         assert captured_reverify_kwargs == {
-            'rebased_from': REBASED_FROM,
+            'rebased_from': 'base0sha',
             'rebased_onto': REBASED_ONTO,
             'merge_sha': REBASED_SHA,
         }, (
             f'_reverify_rebased_tree must be called with the AdvanceOutcome '
-            f'fields, not the (unset) getattr side channel; got '
-            f'{captured_reverify_kwargs!r}'
+            f'rebased fields from the verified base, not the echo '
+            f'{REBASED_FROM!r}; got {captured_reverify_kwargs!r}'
         )
 
         # advance_main must have been called twice
@@ -6820,6 +6822,72 @@ class TestOperatorHaltTools:
         assert 'reason' in result['error']
         assert called == [], 'harness must NOT be invoked on an empty reason'
 
+    # ── resume_scheduler ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _resume_stub(
+        reply: dict[str, Any] | None = None,
+    ) -> tuple[types.SimpleNamespace, list[tuple[str, str]]]:
+        calls: list[tuple[str, str]] = []
+
+        async def _force_resume(reason: str, *, pause_class: str) -> dict[str, Any]:
+            calls.append((reason, pause_class))
+            return reply if reply is not None else {'resumed': True, 'reason': reason}
+
+        return types.SimpleNamespace(force_resume_scheduler=_force_resume), calls
+
+    async def test_resume_scheduler_registered(self, tmp_path: Path) -> None:
+        server: Any = create_server(EscalationQueue(tmp_path / 'esc'))
+        assert await server.get_tool('resume_scheduler') is not None
+
+    async def test_resume_scheduler_standalone_returns_wired_error(
+        self, tmp_path: Path,
+    ) -> None:
+        server = create_server(EscalationQueue(tmp_path / 'esc'))  # no harness wired
+        result = await call_tool(server, 'resume_scheduler', reason='all clear')
+        assert result['resumed'] is False
+        assert 'standalone' in result['error']
+
+    async def test_resume_scheduler_rejects_empty_reason(self, tmp_path: Path) -> None:
+        stub_harness, calls = self._resume_stub()
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=stub_harness)
+
+        result = await call_tool(server, 'resume_scheduler', reason='  ')
+
+        assert result == {'resumed': False, 'error': 'reason is required for audit'}
+        assert calls == [], 'harness must NOT be invoked on an empty reason'
+
+    async def test_resume_scheduler_defaults_to_the_operator_class(
+        self, tmp_path: Path,
+    ) -> None:
+        stub_harness, calls = self._resume_stub()
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=stub_harness)
+
+        await call_tool(server, 'resume_scheduler', reason='  all clear  ')
+
+        assert calls == [('all clear', 'operator')]
+
+    @pytest.mark.parametrize(
+        'reply',
+        [
+            {'resumed': True, 'cleared': True, 'pause_class': 'cost_ceiling'},
+            {'resumed': False, 'error': "'bogus' is not a pause class"},
+        ],
+        ids=['cleared', 'harness-error'],
+    )
+    async def test_resume_scheduler_forwards_an_explicit_class_and_returns_the_reply(
+        self, tmp_path: Path, reply: dict[str, Any],
+    ) -> None:
+        stub_harness, calls = self._resume_stub(reply)
+        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=stub_harness)
+
+        result = await call_tool(
+            server, 'resume_scheduler', reason='ceiling raised', pause_class='cost_ceiling',
+        )
+
+        assert calls == [('ceiling raised', 'cost_ceiling')]
+        assert result == reply
+
 
 @pytest.mark.asyncio
 class TestReloadConfigTool:
@@ -7023,6 +7091,27 @@ class TestResolveIssueEscalateModel:
         )
 
         harness.pre_increment_routing_tier.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_restart_with_flag_on_an_l2_bumps_each_member_task(self, tmp_path: Path):
+        from unittest.mock import call
+
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness = self._harness()
+        server = create_server(queue, harness=harness)
+        first = seed_escalation(queue, level=1, task_id='t-em-1')
+        second = seed_escalation(queue, level=1, task_id='t-em-2')
+        head = seed_escalation(queue, level=2, task_id='t-em-1', members=[first.id, second.id])
+
+        result = await call_resolve_issue(
+            server, escalation_id=head.id, resolution='fixed',
+            action='restart', escalate_model=True, resolution_class='actionable',
+        )
+
+        assert 'error' not in result, f'Unexpected error: {result}'
+        assert harness.pre_increment_routing_tier.call_args_list == [
+            call('t-em-1'), call('t-em-2'),
+        ]
 
 
 # ---------------------------------------------------------------------------

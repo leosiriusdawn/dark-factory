@@ -311,10 +311,12 @@ MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
     'sampler': 65.20401696674526,
     'cockpit': 130.50,
     'client-feed': 140.89,
-    # Worst green archive run of the verbatim test_command, task 9158
-    # attempt-2, task role, 2026-12-01 (self-check dry-run, task 9396); it
-    # superseded task 11824's 258.77 scoped run. Runs in its orchestrator.yaml.
-    'tests/repo_guards': 279.85364110860974,
+    # Worst green archive run of the verbatim test_command, task 8599
+    # attempt-1, task role, remote laptop runner, 2026-12-18, read by
+    # `scripts/timeout_headroom_selfcheck.py --dry-run` on 2026-12-19 (task
+    # 14620). It superseded task 9158's 279.85, which had superseded task
+    # 11824's 258.77 scoped run. Runs in its orchestrator.yaml.
+    'tests/repo_guards': 301.43090512696654,
     # REFRESHED 2026-09-14 from ORCHESTRATOR_BUDGET_CENSUS (5288.0 was a
     # RETIRED-REGIME figure — D17 orders the refresh). This is the prevailing
     # regime's worst GREEN full-suite run.

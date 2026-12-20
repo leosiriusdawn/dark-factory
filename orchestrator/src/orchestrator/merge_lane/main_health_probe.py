@@ -30,6 +30,8 @@ from orchestrator.flake_recorder import record_flake_observation
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.main_probe_answer import MainProbeVerdict
+from orchestrator.main_probe_events import main_probe_sink
+from orchestrator.main_probe_record import ProbeCallContext
 from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.gates import _emit_merge_attempt
@@ -180,13 +182,26 @@ async def _bare_main_fails_alike(
     *,
     event_store: EventStore | None,
     escalation_queue: Any,
+    origin_is_local: bool,
 ) -> MainProbeVerdict:
-    """Whether bare main fails *verify*'s way, at which sha, or that the probe could not answer."""
+    """Whether bare main fails *verify*'s way, at which sha, or that the probe could not answer.
+
+    The guard's record of the call becomes one ``main_probe`` row and one INFO
+    line (``orchestrator/src/orchestrator/main_probe_events.py::main_probe_sink``).
+    """
     return await main_probe_verdict(
         req.worktree, req.config, req.module_configs, req.task_files,
         verify, git_ops, role='merge',
         flake_sink=_main_probe_flake_sink(
             req, event_store=event_store, escalation_queue=escalation_queue,
+        ),
+        record_sink=main_probe_sink(
+            ProbeCallContext.merge(req.task_id, req.generation, origin_is_local),
+            event_store=event_store,
+            project_root=req.config.project_root,
+            task_tree=req.worktree,
+            module_configs=req.module_configs,
+            registry=req.config.module_configs_or_empty,
         ),
     )
 
@@ -199,11 +214,15 @@ async def classify_main_health_red(
     *,
     escalation_queue: Any = None,
     on_answer: ProbeAnswer | None = None,
+    origin_is_local: bool = True,
 ) -> MergeOutcome | None:
     """Probe whether *verify* is a pre-existing break already on bare main HEAD.
 
     *on_answer* is told whether bare main fails alike once the probe answers; never when it is
     skipped, raises or is dropped (the merge test schedule settles its would-leaks on it).
+
+    *origin_is_local* only records where the failing verify ran, as the
+    ``main_probe`` row's ``origin_host``; the probe always runs locally.
 
     Returns a :class:`MergeOutcome` with reason starting with
     :data:`MAIN_HEALTH_RED_REASON_PREFIX` when the break is confirmed
@@ -227,6 +246,7 @@ async def classify_main_health_red(
     try:
         verdict = await _bare_main_fails_alike(
             git_ops, req, verify, event_store=event_store, escalation_queue=escalation_queue,
+            origin_is_local=origin_is_local,
         )
     except Exception:
         return None
@@ -398,6 +418,7 @@ async def _run_deferred_main_health_probe(
     try:
         verdict = await _bare_main_fails_alike(
             git_ops, req, verify, event_store=event_store, escalation_queue=escalation_queue,
+            origin_is_local=origin_is_local,
         )
     except Exception:
         logger.warning(

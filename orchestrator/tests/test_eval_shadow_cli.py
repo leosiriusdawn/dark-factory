@@ -51,7 +51,7 @@ from _shadow_report_seed import (
     write_landed_record,
 )
 from click.testing import CliRunner, Result
-from shared.cli_invoke import AgentResult, SubprocessResult
+from shared.cli_result import AgentResult, SubprocessResult
 from shared.project_layout import runs_db
 
 from orchestrator.cli import main

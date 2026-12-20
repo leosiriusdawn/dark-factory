@@ -51,12 +51,12 @@ test('sketch #9: the recent-merges caption counts only its own window\'s merges,
   for (const win of ['7d', '24h']) {
     const { client, body, block, echo } = await mergeBlock(win);
     const { recentMergesCaption } = client.window.DF_WINDOW_CHIP;
-    const { latencyCaption, recentTotal, projectSpeculative, projectAttempts, attemptCount } = client.window.DF_MERGE_QUEUE;
+    const { latencyCaption, recentTotal, projectChains, projectAttempts, attemptCount } = client.window.DF_MERGE_QUEUE;
     const D = client.window.DF_DATA;
     const windowTotal = recentTotal(D, 'dark-factory');
 
     assert.equal(windowTotal.state, 'fresh', `${win}: a readable runs.db window total is measured`);
-    assert.equal(projectSpeculative(D, 'dark-factory').state, 'fresh', `${win}: so is its speculative count`);
+    assert.equal(projectChains(D, 'dark-factory').state, 'fresh', `${win}: so is its chains reading`);
     assert.equal(
       recentMergesCaption(block.recent.length, windowTotal.value, echo),
       `showing ${block.recent.length} of ${windowTotal.value} in ${win}`,
@@ -90,8 +90,10 @@ test('sketch #9: the donut centre, attemptCount over the served attempts Datum, 
   }
 });
 
-// The done merges land 2h, 20h, 30h and 70h before T0: two in the day, four in the week.
-const THROUGHPUT_READING = { '24h': 'now 2/day · mean 2/day', '7d': 'now 2/day · mean 0.57/day' };
+// The done merges land 2h, 20h, 30h and 70h before T0: one in the trailing 6 h, two in the day,
+// four in the week.
+const THROUGHPUT_READING = { '24h': 'now 4/day · mean 2/day', '7d': 'now 2/day · mean 0.57/day' };
+const THROUGHPUT_CAPTION = { '24h': 'landings/day · 6-h trailing', '7d': 'landings/day · 1-day trailing' };
 
 test('the throughput panel names the trailing window its served rate was computed over', async () => {
   for (const win of ['24h', '7d']) {
@@ -99,7 +101,7 @@ test('the throughput panel names the trailing window its served rate was compute
     const { projectLandingRate, landingRateCaption, landingRateReading } = client.window.DF_MERGE_QUEUE;
     const rate = projectLandingRate(client.window.DF_DATA, 'dark-factory').value;
 
-    assert.equal(landingRateCaption(rate), 'landings/day · 1-day trailing', win);
+    assert.equal(landingRateCaption(rate), THROUGHPUT_CAPTION[win], win);
     const reading = landingRateReading(rate);
     assert.ok(reading.startsWith(THROUGHPUT_READING[win]), `${win}: ${reading}`);
   }

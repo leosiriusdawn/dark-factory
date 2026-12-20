@@ -74,8 +74,10 @@ every act gated by :func:`executor_refusal`) and ``COORDINATOR_IDENTITY``
 Task 12940 adds ``RESIDUE_CLOSE_FORBIDDEN`` and :func:`residue_close_blockers`: the
 auto-watcher and executor may not archive a pending record carrying ``cancel_children``,
 directly or through an L2's cascade, enforced by
-``escalation/src/escalation/policy_gate.py::residue_close_refusal`` from ``resolve_issue`` and,
-for the executor's claim, ``claim_policy_class``.
+``escalation/src/escalation/policy_gate.py::RESIDUE_CLOSE_POLICY`` from ``resolve_issue`` and,
+for the executor's claim, ``claim_policy_class``. Task 14655 adds ``MERGE_HALT_CATEGORIES``,
+``HALT_CLOSE_FORBIDDEN`` and :func:`halt_close_blockers`, the same rule for a pending
+merge-halt record, enforced by ``escalation/src/escalation/policy_gate.py::MERGE_HALT_CLOSE_POLICY``.
 """
 
 from __future__ import annotations
@@ -136,6 +138,33 @@ def residue_close_blockers(identity: str | None, records: Iterable[Escalation]) 
     if identity not in RESIDUE_CLOSE_FORBIDDEN:
         return ()
     return tuple(record for record in records if record.status == 'pending' and record.cancel_children)
+
+
+# The categories that own (or, after a restart, rehydrate) the merge-queue halt. Must equal
+# orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES; duplicated per
+# the module docstring's layer rule and pinned in lockstep by tests/test_authority.py.
+MERGE_HALT_CATEGORIES: frozenset[str] = frozenset({
+    EscalationCategory.WIP_CONFLICT,
+    EscalationCategory.UNMERGED_STATE,
+    EscalationCategory.STASH_FAILED,
+})
+
+# Resolving a halt record unhalts the merge queue
+# (orchestrator/src/orchestrator/harness.py::Harness._on_escalation_resolved): a human ruling.
+HALT_CLOSE_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+
+def halt_close_blockers(identity: str | None, records: Iterable[Escalation]) -> tuple[Escalation, ...]:
+    """The pending merge-halt records among *records* that *identity* may not archive.
+
+    The caller passes the resolve or claim target plus its readable cascade members; order is kept.
+    """
+    if identity not in HALT_CLOSE_FORBIDDEN:
+        return ()
+    return tuple(
+        record for record in records
+        if record.status == 'pending' and record.category in MERGE_HALT_CATEGORIES
+    )
 
 # Identities permitted to mint a new L2 via promote_to_l2. Header-less
 # (absent identity) callers are unaffected — this only gates identified
@@ -230,9 +259,24 @@ HOST_FILER_ROLES: frozenset[str] = frozenset({
     'orchestrator-watchdog', 'harness-dashboard-watchdog',
 })
 
-# The executor's deny roles: the sentinel role above plus the host alarms.
-# Its deny categories ARE L2_AUTO_CLOSE_DENY_CATEGORIES.
-EXECUTOR_DENY_ROLES: frozenset[str] = L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES
+# The roles a rotation supervisor's alarms file under. The watcher role's home is
+# orchestrator/src/orchestrator/watcher_rotation_exit.py::WATCHER_SUPERVISOR_ROLE,
+# which every watcher-supervisor alarm files under, the outage alarm
+# Harness._WATCHER_OUTAGE_ALARM included; the executor role is task 8423's
+# orchestrator/src/orchestrator/executor_rotation.py::executor_outage_alarm.
+# The executor must never claim an alarm saying its own or a sibling rotation's
+# supervisor is down: the host resolves each on recovery. Like
+# 'orchestrator-watchdog', the executor role is reserved until its filer lands;
+# tests/test_authority.py pins the watcher role in lockstep.
+SUPERVISOR_OUTAGE_ROLES: frozenset[str] = frozenset({
+    'orchestrator-watcher-supervisor', 'orchestrator-executor-supervisor',
+})
+
+# The executor's deny roles: the sentinel role above, the host alarms and the
+# supervisor outage alarms. Its deny categories ARE L2_AUTO_CLOSE_DENY_CATEGORIES.
+EXECUTOR_DENY_ROLES: frozenset[str] = (
+    L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES | SUPERVISOR_OUTAGE_ROLES
+)
 
 # How long an executor claim stays fresh: it expires with the triage-ack
 # freshness window (plans/decision-stream-prd.md §3 decision 4).

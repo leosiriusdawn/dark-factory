@@ -233,21 +233,24 @@ class TestCrossCheckOfARemoteGreen:
     async def test_a_local_fail_withholds_the_land_halts_and_quarantines(
         self, scene: _Scene,
     ) -> None:
-        quarantined: list[str] = []
+        quarantined: list[tuple[str, str]] = []
         halts: list[str] = []
         escalations = RecordingEscalations()
 
         outcome = await scene.verify(
             FakeVerifier(fails(category='test_failure', summary='red on the anchor')),
             runner=FakeRemoteRunner('laptop'),
-            quarantine_divergent=quarantined.append,
+            quarantine_divergent=lambda host, reason: quarantined.append((host, reason)),
             halt_hook=halts.append,
             escalation_queue=escalations,
         )
 
         assert outcome is not None and outcome.status == 'blocked'
         assert 'red on the anchor' in outcome.reason
-        assert quarantined == ['laptop']
+        [(host, reason)] = quarantined
+        assert host == 'laptop'
+        for fact in (scene.merge_sha, TASK_ID, 'test_failure'):
+            assert fact in reason, (fact, reason)
         assert len(halts) == 1 and 'suspected red main' in halts[0]
         [divergence] = escalations.filed
         assert divergence.category == 'verify_cross_check_mismatch'
@@ -256,13 +259,13 @@ class TestCrossCheckOfARemoteGreen:
     async def test_an_unavailable_anchor_is_inconclusive_and_trusts_the_remote(
         self, scene: _Scene,
     ) -> None:
-        quarantined: list[str] = []
+        quarantined: list[tuple[str, str]] = []
         halts: list[str] = []
 
         outcome = await scene.verify(
             FakeVerifier(raises(RunnerUnavailable('anchor down'))),
             runner=FakeRemoteRunner('laptop'),
-            quarantine_divergent=quarantined.append,
+            quarantine_divergent=lambda host, reason: quarantined.append((host, reason)),
             halt_hook=halts.append,
         )
 
@@ -386,7 +389,7 @@ class TestVerdictSink:
         outcome = await scene.verify(
             FakeVerifier(fails(category='test_failure', summary='red on the anchor')),
             runner=FakeRemoteRunner('laptop'),
-            quarantine_divergent=[].append,
+            quarantine_divergent=lambda _host, _reason: None,
             halt_hook=[].append,
             escalation_queue=RecordingEscalations(),
             verdict_sink=verdicts,

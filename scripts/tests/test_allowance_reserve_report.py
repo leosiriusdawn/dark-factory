@@ -21,6 +21,7 @@ from pathlib import Path
 import allowance_reserve_report as report
 import pytest
 from allowance_reserve_report_fixtures import (
+    RECON_CALL_USD,
     SCRIPT,
     Fleet,
     build_fleet,
@@ -36,6 +37,8 @@ from allowance_reserve_report_fixtures import (
     store_with_config,
     write_rotated_proxy_log,
 )
+from fused_memory.models.invocation_ledger import INVOCATIONS_LEDGER_FILENAME
+from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 from orchestrator.event_store import EventType
 from shared.account_reserve import ReserveEvent
 from shared.cost_store import CostStore
@@ -71,6 +74,12 @@ class TestLocalCopies:
         for path in (legacy, migrated):
             with closing(sqlite3.connect(path)) as conn:
                 assert report.returned_attempt_sql_sync(conn) == returned_attempt_sql_sync(conn), path
+
+    def test_reconciliation_role_is_the_recon_work_class_role(self):
+        assert RECONCILIATION_WORK_CLASS.role == report.RECONCILIATION_ROLE
+
+    def test_memory_service_store_name_is_its_invocations_ledgers(self):
+        assert report.MEMORY_SERVICE_STORE_NAME == INVOCATIONS_LEDGER_FILENAME
 
     def test_default_calendar_is_the_shipped_default_block(self):
         calendar = report.DEFAULT_CALENDAR
@@ -544,6 +553,24 @@ class TestWeeklyReport:
         assert '1 call' in capped[0]
         assert 'no recorded cost' in capped[0]
 
+    def test_reconciliation_in_the_protected_window_is_counted_on_its_own(self, fleet_report):
+        previous, current = _weeks(fleet_report.stdout)
+        heading = 'Reconciliation on max-h in the protected window'
+        assert _line_with(current, heading).endswith(f': 1 call, {report.usd(RECON_CALL_USD)}')
+        assert _line_with(previous, heading).endswith(': 0 calls, $0.00')
+
+    def test_without_the_memory_services_store_reconciliation_is_not_read_rather_than_zero(self, fleet: Fleet):
+        result = run_report(
+            ['--weeks', '2', '--project-root', str(fleet.alpha), '--project-root', str(fleet.beta)],
+            {'HOME': str(fleet.home)},
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        for week in _weeks(result.stdout):
+            line = _line_with(week, 'Reconciliation on max-h in the protected window')
+            assert line.endswith(f"not read: pass --store with the memory service's {INVOCATIONS_LEDGER_FILENAME}")
+            assert 'call' not in line
+
     def test_release_window_calls_by_project(self, fleet_report):
         previous = _weeks(fleet_report.stdout)[0]
         assert _block(previous, 'Release window on max-h') == ['alpha: 1 call, $10.00']
@@ -690,8 +717,9 @@ class TestReportStates:
         assert _store_line(stores, fleet.alpha).startswith(f'{fleet.alpha}: active')
         assert _store_line(stores, fleet.curator_store).startswith(f'{fleet.curator_store}: active')
         assert _store_line(stores, fleet.beta) == f'{fleet.beta}: reserve not active in this process'
-        for consumer in ('reconciliation', 'the nightly census', 'evals'):
+        for consumer in ('the nightly census', 'evals'):
             assert f'{consumer}: not recorded (keeps no store)' in stores
+        assert 'reconciliation: not recorded (keeps no store)' not in stores
 
     def test_unreadable_stores_are_named_and_the_rest_still_prints(self, fleet: Fleet, tmp_path: Path):
         not_a_db = tmp_path / 'not_a_database.db'

@@ -994,7 +994,10 @@ class TestRehydratedRequestVerifiesAsWideAsItsOriginal:
         store = MergeQueueStore(tmp_path / 'merge_queue.json')
         store.record(original)
         [persisted] = store.load()
-        return reconstruct_merge_request(persisted, config)
+        return reconstruct_merge_request(
+            persisted, config,
+            branch=QueuedBranch.parse(persisted.branch, config.git.branch_prefix),
+        )
 
     @pytest.mark.asyncio
     async def test_rehydrated_request_plans_the_same_full_suite_set_as_its_original(

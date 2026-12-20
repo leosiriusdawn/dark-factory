@@ -41,7 +41,7 @@ from _task_db_scan import (
 )
 from escalation.authority import HOST_FILER_ROLES
 from escalation.models import Escalation
-from escalation.queue import iter_all_escalation_paths
+from escalation.scan import iter_all_escalation_paths
 from escalation.shadow_ruling import AgreementReport, ClassAgreement, agreement_report
 from orchestrator.decision_registry import (
     DecisionRecord,

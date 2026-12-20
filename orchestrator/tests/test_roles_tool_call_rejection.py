@@ -96,6 +96,7 @@ _UNPINNED_PROMPT_ROLES = frozenset({
     'deep_reviewer',
     'implementer',
     'judge',
+    'leaf_owner',
     'merger',
     'simple_task',
     'steward',

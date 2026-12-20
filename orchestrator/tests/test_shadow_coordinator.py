@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import logging
 import sqlite3
 import threading
@@ -16,7 +17,10 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _codex_login_fixture import CountingLoginProbe, codex_sol_candidate
 from _orch_helpers import wait_responsive
+from _shadow_all_in_seed import RULES, SHEET
+from _shadow_budget_seed import write_roles_result
 from _shadow_coordinator_doubles import (
     INCUMBENTS,
     PROJECT_ID,
@@ -33,6 +37,7 @@ from _shadow_coordinator_doubles import (
     calm_sample,
     completed,
     glm_subscription_config,
+    incumbent_implementer_config,
     make_task,
     metered_native_config,
     minimax_metered_config,
@@ -45,6 +50,7 @@ from orchestrator.config import PsiAdmissionConfig
 from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
 from orchestrator.evals.metrics import RoleUnderTest
+from orchestrator.evals.shadow_budget_pricing import price_window
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import (
     CellChange,
@@ -53,6 +59,7 @@ from orchestrator.run_store import (
     ShadowCellInputs,
     ShadowCellQuery,
 )
+from orchestrator.shadow_budget import BudgetSpend
 from orchestrator.shadow_eval import CREDIT_WINDOW, ShadowCoordinator, ShadowCoordinatorDeps
 from orchestrator.shadow_open_policy import HostVerdict, cost_basis_of
 from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
@@ -413,6 +420,35 @@ async def test_a_stuck_run_neither_extends_nor_breaks_the_failure_streak(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_a_login_absent_run_neither_extends_nor_breaks_the_failure_streak(tmp_path, costs):
+    candidate = 'codex-gpt6.2-sol'
+    rig = build_coordinator(
+        tmp_path, costs, config=shadow_config(failure_streak_pause=2, candidates=[candidate]),
+        candidates=_codex_block_candidates(),
+    )
+
+    async def run_ending(task_id: str, **script) -> None:
+        rig.runner.script(ShadowShape.IMPLEMENTER, candidate, **script)
+        await _plan_exit(rig, make_task(task_id))
+        await rig.coordinator.join()
+        rig.clock.advance(timedelta(minutes=1))
+        await rig.coordinator.expire(rig.clock.now())
+
+    await run_ending('failed-1', run_raises=RuntimeError('runner broke'))
+    for task_id in ('login-absent-1', 'login-absent-2', 'login-absent-3'):
+        await run_ending(task_id, outcome=CellRunOutcome(end=RunEnd.CHATGPT_LOGIN_ABSENT))
+
+    assert rig.coordinator.storm_state().paused is False
+    excluded = [cell for cell in _cells(rig) if cell.state is _S.CAP_EXCLUDED]
+    assert sorted(cell.task_id for cell in excluded) == ['login-absent-1', 'login-absent-2', 'login-absent-3']
+    assert {cell.reason for cell in excluded} == {'chatgpt_login_absent'}
+
+    await run_ending('failed-2', run_raises=RuntimeError('runner broke'))
+
+    assert rig.coordinator.storm_state().paused is True
+
+
+@pytest.mark.asyncio
 async def test_credits_exhaustion_holds_the_candidate_for_the_credit_window(tmp_path, costs):
     rig = build_coordinator(tmp_path, costs, config=shadow_config(candidates=['glm-5.3-endpoint']))
     rig.runner.script(
@@ -542,8 +578,23 @@ def _seed_cell(
     reason: str | None = None,
 ) -> None:
     """Store a metered implementer cell already in *state*, opened and ended now."""
+    rig.store.insert_shadow_cell(_cell_row(
+        rig, task_id=task_id, candidate=candidate, state=state, cost_usd=cost_usd, reason=reason,
+    ))
+
+
+def _cell_row(
+    rig: CoordinatorRig,
+    *,
+    task_id: str,
+    candidate: str,
+    state: ShadowCellState,
+    cost_usd: float = 0.0,
+    reason: str | None = None,
+) -> ShadowCell:
+    """A metered implementer cell already in *state*, opened and ended now, not yet stored."""
     now = rig.clock.now()
-    rig.store.insert_shadow_cell(ShadowCell(
+    return ShadowCell(
         cell_id=f'seed-{task_id}-{candidate}',
         project_id=PROJECT_ID,
         task_id=task_id,
@@ -563,7 +614,7 @@ def _seed_cell(
         running_at=now,
         run_ended_at=now,
         settle_deadline=now + timedelta(hours=168),
-    ))
+    )
 
 
 def _over_the_psi_threshold() -> tuple[PsiAdmissionConfig, PsiSample]:
@@ -628,7 +679,7 @@ async def test_a_saturated_host_opens_no_arm_of_the_block(tmp_path, costs):
 
 
 @pytest.mark.asyncio
-async def test_metered_spend_at_the_daily_cap_refuses_the_whole_block(tmp_path, costs):
+async def test_spend_at_the_daily_cap_refuses_the_whole_block(tmp_path, costs):
     rig = _block_rig(tmp_path, costs)
     _seed_cell(
         rig, task_id='another-task', candidate='claude-sonnet-max',
@@ -641,6 +692,28 @@ async def test_metered_spend_at_the_daily_cap_refuses_the_whole_block(tmp_path, 
     assert opened == []
     assert [cell.task_id for cell in _cells(rig)] == ['another-task']
     assert _skips(rig) == sorted((name, 'budget_exhausted') for name in _SLATE)
+
+
+@pytest.mark.asyncio
+async def test_the_open_gate_counts_the_plan_basis_figure(tmp_path, costs):
+    rig = _block_rig(
+        tmp_path, costs, budget_spend=functools.partial(price_window, sheet=SHEET, rules=RULES),
+    )
+    cap = rig.config.daily_budget_usd
+    row = _cell_row(
+        rig, task_id='another-task', candidate='claude-sonnet-max',
+        state=_S.AWAITING_REFERENCE, cost_usd=cap + 0.5,
+    )
+    result = write_roles_result(tmp_path / 'results', row, {
+        'implementer': ('sonnet', cap, 'cli'), 'judge': ('sonnet', 0.5, 'cli'),
+    })
+    rig.store.insert_shadow_cell(dataclasses.replace(row, result_path=result))
+
+    opened = await _plan_exit(rig, make_task('11756'))
+    await rig.coordinator.join()
+
+    assert len(opened) == len(_SLATE)
+    assert _skips(rig) == []
 
 
 @pytest.mark.asyncio
@@ -660,6 +733,53 @@ async def test_a_blank_credential_drops_only_its_own_arm(tmp_path, costs):
         name for name in _SLATE if name != blank.name
     )
     assert _skips(rig) == [(blank.name, 'no_credentials')]
+
+
+def _codex_block_candidates() -> dict[str, EvalConfig]:
+    return {
+        config.name: config
+        for config in (codex_sol_candidate(), metered_native_config(), glm_subscription_config())
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_codex_arm_without_the_chatgpt_login_drops_only_its_own_arm(tmp_path, costs):
+    candidates = _codex_block_candidates()
+    login = CountingLoginProbe(present=False)
+    rig = _block_rig(
+        tmp_path, costs, names=list(candidates), candidates=candidates, chatgpt_login=login,
+    )
+
+    opened = await _plan_exit(rig, make_task('14423'))
+    await rig.coordinator.join()
+
+    assert len(opened) == 2
+    assert sorted(cell.candidate for cell in _cells(rig)) == sorted(
+        name for name in candidates if name != 'codex-gpt6.2-sol'
+    )
+    assert _skips(rig) == [('codex-gpt6.2-sol', 'no_credentials')]
+    [skip] = rig.events_of(EventType.shadow_cell_skipped)
+    assert skip['data'] == {
+        'reason': 'no_credentials', 'shape': ShadowShape.IMPLEMENTER.value, 'candidate': 'codex-gpt6.2-sol',
+    }
+    assert login.reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_codex_arm_with_the_chatgpt_login_opens_beside_the_others(tmp_path, costs):
+    candidates = _codex_block_candidates()
+    login = CountingLoginProbe(present=True)
+    rig = _block_rig(
+        tmp_path, costs, names=list(candidates), candidates=candidates, chatgpt_login=login,
+    )
+
+    opened = await _plan_exit(rig, make_task('14423'))
+    await rig.coordinator.join()
+
+    assert len(opened) == 3
+    assert sorted(cell.candidate for cell in _cells(rig)) == sorted(candidates)
+    assert _skips(rig) == []
+    assert login.reads == 1
 
 
 @pytest.mark.asyncio
@@ -903,6 +1023,8 @@ def _deps_only(tmp_path: Path) -> ShadowCoordinatorDeps:
         psi_config=PsiAdmissionConfig(),
         read_task=FakeTaskReader(),
         read_production_plan=FakePlanReader(),
+        budget_spend=lambda cells: BudgetSpend.all_at_list(cells, 'deps-only rig: no price sheet'),
+        chatgpt_login=lambda: True,
     )
 
 
@@ -1016,29 +1138,117 @@ async def test_a_planned_leg_one_opens_leg_two_on_the_candidate_plan(tmp_path, c
     assert leg_two_request.plan == _CANDIDATE_PLAN
 
 
-@pytest.mark.asyncio
-async def test_a_subscription_architect_opens_no_leg_two(tmp_path, costs, caplog):
-    subscription_architect = dataclasses.replace(
+def _subscription_architect() -> EvalConfig:
+    architect = dataclasses.replace(
         glm_subscription_config(), name='glm-architect-endpoint', role=RoleUnderTest.ARCHITECT,
     )
-    assert cost_basis_of(subscription_architect) is CostBasis.SUBSCRIPTION
+    assert cost_basis_of(architect) is CostBasis.SUBSCRIPTION
+    return architect
+
+
+def _planned_subscription_architect_rig(
+    tmp_path, costs, candidates: dict[str, EvalConfig], **kwargs,
+) -> CoordinatorRig:
+    architect = _subscription_architect()
     rig = build_coordinator(
         tmp_path, costs,
-        config=shadow_config(
-            shapes=[ShadowShape.ARCHITECT_CONSEQUENCE], candidates=[subscription_architect.name],
-        ),
-        candidates={subscription_architect.name: subscription_architect},
+        config=shadow_config(shapes=[ShadowShape.ARCHITECT_CONSEQUENCE], candidates=[architect.name]),
+        candidates=candidates,
+        **kwargs,
     )
     rig.runner.script(
-        ShadowShape.ARCHITECT, subscription_architect.name,
+        ShadowShape.ARCHITECT, architect.name,
         outcome=completed(plan=_CANDIDATE_PLAN, terminal_kind='planned', plan_steps=3),
     )
+    return rig
 
-    with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_eval'):
+
+@pytest.mark.asyncio
+async def test_a_subscription_architect_opens_leg_two_on_the_incumbents_basis(tmp_path, costs):
+    architect, incumbent = _subscription_architect(), incumbent_implementer_config()
+    windows: list[set[str]] = []
+
+    def recording_pricer(cells) -> BudgetSpend:
+        windows.append({cell.cell_id for cell in cells})
+        return BudgetSpend.all_at_list(cells, 'recording pricer: no price sheet')
+
+    rig = _planned_subscription_architect_rig(
+        tmp_path, costs, {architect.name: architect, incumbent.name: incumbent},
+        budget_spend=recording_pricer,
+    )
+
+    [leg_one_id] = await _plan_entry(rig, make_task('5387'))
+
+    leg_one = rig.store.get_shadow_cell(leg_one_id)
+    assert leg_one is not None
+    assert leg_one.cost_basis is CostBasis.SUBSCRIPTION
+    [leg_two] = _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE)
+    assert (leg_two.parent_cell_id, leg_two.candidate, leg_two.configured_model) == (
+        leg_one_id, architect.name, architect.model,
+    )
+    assert leg_two.cost_basis is cost_basis_of(incumbent) is CostBasis.METERED
+
+    windows.clear()
+    await _plan_entry(rig, make_task('5388'))
+
+    assert any({leg_one_id, leg_two.cell_id} <= window for window in windows), windows
+
+
+@pytest.mark.asyncio
+async def test_an_unresolvable_incumbent_opens_no_leg_two_and_says_so(tmp_path, costs):
+    architect = _subscription_architect()
+    rig = _planned_subscription_architect_rig(tmp_path, costs, {architect.name: architect})
+
+    await _plan_entry(rig, make_task('5387'))
+
+    assert _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE) == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason', 'incumbent') == [
+        ('architect-consequence', architect.name, 'unknown_candidate', 'implementer-opus-xhigh-control'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_incumbent_of_another_role_is_a_role_not_admitted_skip_naming_that_role(
+    tmp_path, costs,
+):
+    architect = _subscription_architect()
+    mis_roled = dataclasses.replace(incumbent_implementer_config(), role=RoleUnderTest.ARCHITECT)
+    rig = _planned_subscription_architect_rig(
+        tmp_path, costs, {architect.name: architect, mis_roled.name: mis_roled},
+    )
+
+    await _plan_entry(rig, make_task('5387'))
+
+    assert _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE) == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason', 'incumbent', 'incumbent_role') == [
+        ('architect-consequence', architect.name, 'role_not_admitted', mis_roled.name, 'architect'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_raising_incumbent_resolver_is_an_unknown_candidate_skip_naming_its_error(
+    tmp_path, costs, caplog,
+):
+    architect = _subscription_architect()
+
+    def resolve(name: str) -> EvalConfig | None:
+        if name == architect.name:
+            return architect
+        raise RuntimeError('resolver exploded')
+
+    rig = _planned_subscription_architect_rig(
+        tmp_path, costs, {architect.name: architect}, resolve_candidate=resolve,
+    )
+
+    with caplog.at_level(logging.ERROR, logger='orchestrator.shadow_eval'):
         await _plan_entry(rig, make_task('5387'))
 
-    assert [cell.shape for cell in _cells(rig)] == [ShadowShape.ARCHITECT]
-    assert 'subscription' in caplog.text
+    assert _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE) == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason', 'incumbent', 'resolver_error') == [
+        ('architect-consequence', architect.name, 'unknown_candidate',
+         'implementer-opus-xhigh-control', 'RuntimeError'),
+    ]
+    assert 'resolving the incumbent implementer' in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1094,6 +1304,12 @@ def _shape_candidate_pairs(cells: list[ShadowCell]) -> list[tuple[ShadowShape, s
     return [(cell.shape, cell.candidate) for cell in cells]
 
 
+def _skip_rows(rig: CoordinatorRig, *keys: str) -> list[tuple[str, ...]]:
+    return [
+        tuple(row['data'][key] for key in keys) for row in rig.events_of(EventType.shadow_cell_skipped)
+    ]
+
+
 @pytest.mark.asyncio
 async def test_plan_entry_opens_an_architect_cell_only_for_the_architect_role_candidate(
     tmp_path, costs,
@@ -1105,7 +1321,9 @@ async def test_plan_entry_opens_an_architect_cell_only_for_the_architect_role_ca
     [cell] = _cells(rig)
     assert opened == [cell.cell_id]
     assert _shape_candidate_pairs([cell]) == [(ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE)]
-    assert rig.events_of(EventType.shadow_cell_skipped) == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason', 'role') == [
+        ('architect', 'claude-sonnet-max', 'role_not_admitted', 'implementer'),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1120,7 +1338,37 @@ async def test_planning_done_opens_an_implementer_cell_only_for_the_implementer_
     [cell] = _cells(rig)
     assert opened == [cell.cell_id]
     assert _shape_candidate_pairs([cell]) == [(ShadowShape.IMPLEMENTER, 'claude-sonnet-max')]
-    assert rig.events_of(EventType.shadow_cell_skipped) == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason', 'role') == [
+        ('implementer', _ARCHITECT_CANDIDATE, 'role_not_admitted', 'architect'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_mis_roled_configured_name_is_a_role_not_admitted_skip_once_per_block(
+    tmp_path, costs,
+):
+    implementer = metered_native_config().name
+    rig = build_coordinator(tmp_path, costs, config=shadow_config(
+        shapes=[ShadowShape.ARCHITECT], candidates=[implementer, _ARCHITECT_CANDIDATE],
+    ))
+
+    def skips_naming_the_implementer() -> list[dict]:
+        return [
+            row['data'] for row in rig.events_of(EventType.shadow_cell_skipped)
+            if row['data']['candidate'] == implementer
+        ]
+
+    await _plan_entry(rig, make_task('14534'))
+
+    [skip] = skips_naming_the_implementer()
+    assert (skip['shape'], skip['reason'], skip['role']) == (
+        'architect', 'role_not_admitted', 'implementer',
+    )
+    assert _shape_candidate_pairs(_cells(rig)) == [(ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE)]
+
+    await _plan_entry(rig, make_task('14535'))
+
+    assert len(skips_naming_the_implementer()) == 2
 
 
 @pytest.mark.asyncio
@@ -1131,10 +1379,10 @@ async def test_an_unknown_candidate_is_still_named_for_each_shape_tried(tmp_path
     await _plan_exit(rig, make_task('5390'))
     await rig.coordinator.join()
 
-    skipped = rig.events_of(EventType.shadow_cell_skipped)
-    assert sorted((row['data']['shape'], row['data']['candidate'], row['data']['reason'])
-                  for row in skipped) == [
+    assert sorted(_skip_rows(rig, 'shape', 'candidate', 'reason')) == [
+        ('architect', 'claude-sonnet-max', 'role_not_admitted'),
         ('architect', 'no-such-candidate', 'unknown_candidate'),
+        ('implementer', _ARCHITECT_CANDIDATE, 'role_not_admitted'),
         ('implementer', 'no-such-candidate', 'unknown_candidate'),
     ]
     assert sorted(_shape_candidate_pairs(_cells(rig))) == sorted([
@@ -1220,9 +1468,12 @@ async def test_implementer_and_architect_role_candidates_each_open_an_end_to_end
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('listed', [True, False], ids=['listed-for-end-to-end', 'shared-list-only'])
-async def test_a_judge_role_candidate_opens_no_end_to_end_cell_and_is_warned_of_only_when_listed(
-    tmp_path, costs, caplog, listed: bool,
+@pytest.mark.parametrize(('listed', 'skip'), [
+    (True, ('end-to-end', 'judge-sonnet-high', 'role_not_admitted')),
+    (False, ('end-to-end', 'judge-sonnet-high', 'shape_disabled')),
+], ids=['listed-for-end-to-end', 'shared-list-only'])
+async def test_a_judge_role_candidate_opens_no_end_to_end_cell_and_its_skip_names_why(
+    tmp_path, costs, listed: bool, skip: tuple[str, str, str],
 ):
     judge = EvalConfig('judge-sonnet-high', 'claude', 'sonnet', 'high', role=RoleUnderTest.JUDGE)
     rig = _end_to_end_rig(
@@ -1230,20 +1481,11 @@ async def test_a_judge_role_candidate_opens_no_end_to_end_cell_and_is_warned_of_
         configs={judge.name: judge},
     )
 
-    with caplog.at_level(logging.DEBUG, logger='orchestrator.shadow_eval'):
-        assert await _plan_entry(rig, make_task('5391')) == []
+    assert await _plan_entry(rig, make_task('5391')) == []
 
     assert _cells(rig) == []
     assert rig.runner.prepared == []
-    warnings = [
-        record.getMessage() for record in caplog.records
-        if record.name == 'orchestrator.shadow_eval' and record.levelno >= logging.WARNING
-    ]
-    if listed:
-        [warning] = warnings
-        assert judge.name in warning and 'end_to_end_candidates' in warning
-    else:
-        assert warnings == []
+    assert _skip_rows(rig, 'shape', 'candidate', 'reason') == [skip]
 
 
 @pytest.mark.asyncio

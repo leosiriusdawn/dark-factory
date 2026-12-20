@@ -16,13 +16,17 @@ historical ``wait_for_reset=True`` default -- see that file.
 
 from __future__ import annotations
 
+import json
+import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
-from shared.cli_invoke import AgentResult
+from shared.account_state import ProbeSpawnError, ScopeCap
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
-from shared.usage_gate import ProbeSpawnError, ScopeCap, UsageGate
+from shared.invocation_outcome import CapHit
+from shared.usage_gate import Decision, UsageGate
 
 SCOPE = 'claude-fable-5'
 
@@ -112,11 +116,84 @@ def cap_result(stderr: str, output: str = 'partial') -> AgentResult:
     """A capped AgentResult carrying a cap-hit stderr pattern.
 
     ``success=False`` because a genuine cap reaches ``invoke_with_cap_retry`` as
-    a failed turn; only failed results are offered to ``slot.detect_cap_hit``.
+    a failed turn, and the slot's ``observe`` classifies it from there.  Pair it
+    with :func:`cap_banner` for a stderr the classifier reads as a cap.
     """
     return AgentResult(success=False, output=output, stderr=stderr, cost_usd=0.5)
+
+
+_CAP_BANNER = "You've hit your usage limit"
+
+
+def cap_banner(resets_in: timedelta | None = None) -> str:
+    """The CLI's usage-limit banner, which the classifier reads as a cap.
+
+    With no *resets_in* the banner names no reset, so the cap's ``resets_at``
+    is None.  Otherwise it says the cap ``resets in {N}m``, which the
+    classifier turns into now + N minutes on the wall clock;
+    ``timedelta(0)`` spells a cap that is already due.
+
+    The classifier reads a relative reset to the whole minute and in one
+    unit only (``2h 30m`` would read as 2h), so the banner always spells
+    minutes, and a negative or non-whole-minute *resets_in* is refused
+    rather than silently rounded.
+    """
+    if resets_in is None:
+        return _CAP_BANNER
+    minutes, remainder = divmod(resets_in, timedelta(minutes=1))
+    if resets_in < timedelta(0) or remainder:
+        raise ValueError(
+            f'cap_banner cannot spell resets_in={resets_in!r}: the classifier '
+            'reads a relative reset to the whole minute, in one unit, so it '
+            'must be a non-negative whole number of minutes'
+        )
+    return f'{_CAP_BANNER} · resets in {minutes}m'
+
+
+def observed_reset(decision: Decision) -> datetime:
+    """The reset of the cap *decision* observed, as the gate recorded it.
+
+    A banner's relative reset is read against the classifier's own clock, so a
+    test that needs the exact instant (to stand in for the clock reaching it,
+    or to compare a snapshot against it) reads it back from the Decision.
+    Fails the test unless *decision* observed a cap with a known reset.
+    """
+    outcome = decision.outcome
+    if not isinstance(outcome, CapHit) or outcome.resets_at is None:
+        raise AssertionError(f'expected an observed cap with a known reset, got {decision!r}')
+    return outcome.resets_at
 
 
 def ok_result(output: str = 'complete') -> AgentResult:
     """A successful AgentResult (mirrors make_result in test_cap_retry.py)."""
     return AgentResult(success=True, output=output, cost_usd=0.5)
+
+
+# The logger the gate's park heartbeats are emitted on, and the fully-capped
+# park's event name (``shared/usage_gate.py::UsageGate._park_heartbeat``).
+GATE_LOGGER = 'shared.usage_gate'
+PARK_EVENT = 'all_capped_park'
+
+
+def park_records(
+    caplog, event: str = PARK_EVENT,
+) -> list[tuple[logging.LogRecord, dict]]:
+    """Every structured *event* record the gate logged, with its decoded payload.
+
+    A park heartbeat is a JSON object naming its ``event``; this reads it as
+    one, so a record matches on the decoded ``event`` field, never on a
+    substring of the message.  Records from other loggers, and the gate's
+    plain-string logs, are skipped.  Pass ``event='scoped_park'`` for the
+    scoped park's heartbeat.
+    """
+    found = []
+    for rec in caplog.records:
+        if rec.name != GATE_LOGGER:
+            continue
+        try:
+            payload = json.loads(rec.getMessage())
+        except (ValueError, TypeError):
+            continue  # the gate's co-occurring plain-string logs
+        if isinstance(payload, dict) and payload.get('event') == event:
+            found.append((rec, payload))
+    return found

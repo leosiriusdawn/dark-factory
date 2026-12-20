@@ -162,12 +162,17 @@ class TestTrackedConfigShipsTheSweepWithWritesOn:
     def test_the_sweep_ships_with_the_default_adjudication_cap(self, tracked_config):
         assert tracked_config.link_heal.max_adjudications_per_run == 200
 
-    def test_the_sweep_covers_the_projects_with_triage_children_in_the_soak(self, tracked_config):
+    def test_the_sweep_drains_a_hundred_heals_a_night(self, tracked_config):
+        # Leo re-based the cap on 2026-12-17 (esc-link-heal-backlog-2): the shipped 25
+        # was below the measured inflow of 36 new heals a night.
+        assert tracked_config.link_heal.max_actions_per_run == 100
+
+    def test_the_sweep_covers_every_project_found_with_triage_children(self, tracked_config):
         projects = tracked_config.link_heal.projects
         assert len(projects) == len(set(projects))
         assert set(projects) == {
             'dark_factory', 'reify', 'solar_challenge', 'solar_challenge_platform',
-            'scoping_intake',
+            'scoping_intake', 'know_live', 'pump_web_ui', 'stream_touch',
         }
 
 

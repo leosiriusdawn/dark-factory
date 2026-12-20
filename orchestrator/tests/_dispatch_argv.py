@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from shared.cli_invoke import build_claude_argv
+from shared.claude_argv import build_claude_argv
 
 # An INDEPENDENT literal of the six built-ins task 10451 denies for every
 # dispatched role, deliberately not imported from roles.py: asserting an argv

@@ -16,6 +16,14 @@ if TYPE_CHECKING:
     # (Python executes a package's __init__ before any submodule), dragging
     # pydantic, yaml, aiosqlite, dotenv and aiohttp into stdlib-only consumers
     # such as `shared.locking` and `shared.task_claimant`.
+    from shared.account_state import (
+        AccountPhase,
+        AccountSnapshot,
+        AccountState,
+        IllegalTransitionError,
+        ProbeSpawnError,
+        SessionBudgetExhausted,
+    )
     from shared.agent_failure import (
         AgentFailureClass,
         AgentFailureKind,
@@ -31,6 +39,24 @@ if TYPE_CHECKING:
         apply_wal_pragmas,
         connect_daemon,
     )
+    from shared.claude_argv import (
+        INVOCATION_COST_FLOOR_USD,
+        InvocationBudgetBelowFloor,
+        apply_spawn_env,
+        build_claude_argv,
+        claude_binary_spec,
+        no_mcp_servers_config,
+        require_budget_at_floor,
+        require_non_blank_prompt,
+        resolve_claude_binary,
+    )
+    from shared.claude_runner import (
+        ArgvWrapper,
+        CliRunner,
+        TranscriptWatch,
+        invoke_claude_agent,
+        run_cli_subprocess,
+    )
     from shared.cli_invoke import (
         BUDGET_EXHAUSTED_SUBTYPE,
         CAP_HIT_RESUME_PROMPT,
@@ -38,11 +64,7 @@ if TYPE_CHECKING:
         PROGRESS_TIMEOUT_RESUME_PROMPT,
         AllAccountsCappedException,
         PromptBuilder,
-        claude_binary_spec,
-        invoke_claude_agent,
         invoke_with_cap_retry,
-        require_non_blank_prompt,
-        resolve_claude_binary,
     )
     from shared.cli_result import (
         AgentResult,
@@ -66,7 +88,7 @@ if TYPE_CHECKING:
         strip_directory_locks,
     )
     from shared.mcp_idempotency import MUTATING_TASK_TOOLS, maybe_inject_client_op_id
-    from shared.safe_io import atomic_write_text, load_json_or_warn
+    from shared.safe_io import atomic_write_text, load_json_or_warn, write_staged_texts
     from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
     from shared.transcript import (
         TranscriptEvidence,
@@ -85,15 +107,7 @@ if TYPE_CHECKING:
         transcript_model_id_for_session,
         transcript_path,
     )
-    from shared.usage_gate import (
-        AccountPhase,
-        AccountState,
-        IllegalTransitionError,
-        InvokeSlot,
-        ProbeSpawnError,
-        SessionBudgetExhausted,
-        UsageGate,
-    )
+    from shared.usage_gate import InvokeSlot, UsageGate
 
 __version__ = '0.1.0'
 
@@ -109,6 +123,13 @@ __version__ = '0.1.0'
 #: the TYPE_CHECKING block — in neither this map nor __all__ — type-checks
 #: cleanly and fails at the consumer's import site; add all three together.
 _SYMBOL_MODULE: dict[str, str] = {
+    # shared.account_state
+    'AccountPhase': 'account_state',
+    'AccountSnapshot': 'account_state',
+    'AccountState': 'account_state',
+    'IllegalTransitionError': 'account_state',
+    'ProbeSpawnError': 'account_state',
+    'SessionBudgetExhausted': 'account_state',
     # shared.agent_failure
     'AgentFailureClass': 'agent_failure',
     'AgentFailureKind': 'agent_failure',
@@ -124,6 +145,22 @@ _SYMBOL_MODULE: dict[str, str] = {
     'apply_full_durability_pragmas': 'async_sqlite_base',
     'apply_wal_pragmas': 'async_sqlite_base',
     'connect_daemon': 'async_sqlite_base',
+    # shared.claude_argv
+    'INVOCATION_COST_FLOOR_USD': 'claude_argv',
+    'InvocationBudgetBelowFloor': 'claude_argv',
+    'apply_spawn_env': 'claude_argv',
+    'build_claude_argv': 'claude_argv',
+    'claude_binary_spec': 'claude_argv',
+    'no_mcp_servers_config': 'claude_argv',
+    'require_budget_at_floor': 'claude_argv',
+    'require_non_blank_prompt': 'claude_argv',
+    'resolve_claude_binary': 'claude_argv',
+    # shared.claude_runner
+    'ArgvWrapper': 'claude_runner',
+    'CliRunner': 'claude_runner',
+    'TranscriptWatch': 'claude_runner',
+    'invoke_claude_agent': 'claude_runner',
+    'run_cli_subprocess': 'claude_runner',
     # shared.cli_invoke
     # The transitional alias of CliSubtype.ERROR_MAX_BUDGET_USD; ο3 (task
     # 9898) deletes it with cli_invoke's re-export block.
@@ -133,11 +170,7 @@ _SYMBOL_MODULE: dict[str, str] = {
     'PROGRESS_TIMEOUT_RESUME_PROMPT': 'cli_invoke',
     'PromptBuilder': 'cli_invoke',
     'AllAccountsCappedException': 'cli_invoke',
-    'claude_binary_spec': 'cli_invoke',
-    'invoke_claude_agent': 'cli_invoke',
     'invoke_with_cap_retry': 'cli_invoke',
-    'require_non_blank_prompt': 'cli_invoke',
-    'resolve_claude_binary': 'cli_invoke',
     # shared.cli_result
     'AgentResult': 'cli_result',
     'classify_cap_kill': 'cli_result',
@@ -166,6 +199,7 @@ _SYMBOL_MODULE: dict[str, str] = {
     # shared.safe_io
     'load_json_or_warn': 'safe_io',
     'atomic_write_text': 'safe_io',
+    'write_staged_texts': 'safe_io',
     # shared.sqlite_sync_base
     'apply_full_durability_pragmas_sync': 'sqlite_sync_base',
     # shared.transcript
@@ -185,12 +219,7 @@ _SYMBOL_MODULE: dict[str, str] = {
     'transcript_path': 'transcript',
     'TranscriptEvidence': 'transcript',
     # shared.usage_gate
-    'AccountPhase': 'usage_gate',
-    'AccountState': 'usage_gate',
-    'IllegalTransitionError': 'usage_gate',
     'InvokeSlot': 'usage_gate',
-    'ProbeSpawnError': 'usage_gate',
-    'SessionBudgetExhausted': 'usage_gate',
     'UsageGate': 'usage_gate',
 }
 
@@ -268,6 +297,10 @@ __all__ = [
     'PromptBuilder',
     'AllAccountsCappedException',
     'TranscriptEvidence',
+    'INVOCATION_COST_FLOOR_USD',
+    'InvocationBudgetBelowFloor',
+    'apply_spawn_env',
+    'build_claude_argv',
     'build_failure_message',
     'classify_agent_failure',
     'classify_cap_kill',
@@ -278,13 +311,19 @@ __all__ = [
     'detect_resumable_progress',
     'detect_transcript_model_id',
     'ended_awaiting_background_for_session',
+    'ArgvWrapper',
+    'CliRunner',
+    'TranscriptWatch',
     'invoke_claude_agent',
+    'run_cli_subprocess',
     'invoke_with_cap_retry',
     'is_cli_invocation_rejected',
     'is_server_error_status',
     'is_timed_out_with_progress',
     'is_zero_output_timeout',
+    'no_mcp_servers_config',
     'read_transcript_records',
+    'require_budget_at_floor',
     'require_non_blank_prompt',
     'resolve_claude_binary',
     'resumable_progress_for_session',
@@ -300,6 +339,7 @@ __all__ = [
     'UsageGate',
     'AccountState',
     'AccountPhase',
+    'AccountSnapshot',
     'InvokeSlot',
     'SessionBudgetExhausted',
     'IllegalTransitionError',
@@ -316,4 +356,5 @@ __all__ = [
     'maybe_inject_client_op_id',
     'load_json_or_warn',
     'atomic_write_text',
+    'write_staged_texts',
 ]

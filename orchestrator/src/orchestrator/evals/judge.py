@@ -22,9 +22,9 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from shared.cli_invoke import CliRunner, no_mcp_servers_config, run_cli_subprocess
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import invoke_agent
 
-from .chatgpt_login import chatgpt_login_runner, init_empty_repo
 from .elo import (
     MAX_UNMEASURED_PER_PAIR,
     PAIRWISE_RESULT,
@@ -34,6 +34,7 @@ from .elo import (
     next_matchup,
     record_match,
 )
+from .empty_repo import init_empty_repo
 from .measurement import (
     MeasurementStage,
     Scored,
@@ -289,7 +290,7 @@ class CodexJudge:
         self._timeout_seconds = timeout_seconds
         self._invoke = invoke
         self._usage_gate = usage_gate
-        self._runner = chatgpt_login_runner(cli_runner)
+        self._runner = cli_runner
 
     async def answer(
         self, prompt: str, system_prompt: str, *, label: str,
@@ -319,6 +320,7 @@ class CodexJudge:
                 timeout_seconds=self._timeout_seconds,
                 allowed_tools=list(CODEX_JUDGE_TOOLS),
                 runner=self._runner,
+                codex_auth=CodexAuth.CHATGPT_LOGIN,
             )
 
 

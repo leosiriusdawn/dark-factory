@@ -33,9 +33,12 @@ from _markup_helpers import closer
 from _markup_records import residue_record
 from _markup_sink_rig import LossRecorder
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 from shared.project_layout import escalation_queue_dir
 
+from orchestrator.agents.codex_login import CodexAuth
+from orchestrator.agents.invoke import WALL_CLOCK_ONLY_BACKENDS
 from orchestrator.agents.write_set import compute_write_set, sandbox_tool_env
 from orchestrator.artifacts import MARKUP_OUTBOX
 from orchestrator.config import OrchestratorConfig, SandboxConfig
@@ -60,6 +63,7 @@ from orchestrator.evals.measurement import (
     UnmeasuredCause,
 )
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
+from orchestrator.evals.profile import apply_eval_profile
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.runner import CellProfile
 from orchestrator.mcp import markup_outbox, plan_tools
@@ -165,8 +169,6 @@ def _codex_cap_agent_result():
     the payload is a live probe of whether ``backend=`` actually reached
     ``classify_invocation``.
     """
-    from shared.cli_invoke import AgentResult
-
     return AgentResult(
         success=False,
         output='stream error: usage limit reached for this account',
@@ -179,8 +181,6 @@ def _codex_cap_agent_result():
 
 def _wedged_agent_result():
     """A zero-output CLI wedge: full timeout, zero transcript turns, zero cost."""
-    from shared.cli_invoke import AgentResult
-
     return AgentResult(
         success=False,
         output='',
@@ -595,20 +595,20 @@ class TestRunArchitectEval:
         # 'plan-tools' entry launches the direct-interpreter no-uv hot path against
         # the RELOCATED .task-meta/<name>/ root (matching production
         # _inject_plan_tools_mcp), so the plan-tools server writes plan.json where
-        # the TaskArtifacts(worktree, meta_root=_meta_root_for_worktree(worktree))
+        # the TaskArtifacts(worktree, meta_root=meta_root_for_worktree(worktree))
         # readback reads it. That meta root is also its task root (task 3155):
         # the eval stays single-root, since parallel trials of one task id would
         # otherwise share one .task-meta/task-<id>.
         import sys
 
         from orchestrator.agents.roles import ARCHITECT
-        from orchestrator.workflow import _meta_root_for_worktree
+        from orchestrator.artifacts import meta_root_for_worktree
 
         _, mocks = await run_architect_eval_hermetic(
             self._cfg(), produced_plan=well_formed_plan(),
         )
 
-        expected_meta_root = _meta_root_for_worktree(Path('/fake/wt'))
+        expected_meta_root = meta_root_for_worktree(Path('/fake/wt'))
         assert str(expected_meta_root) == '/fake/.task-meta/wt'
 
         mcp_config = mocks['invoke'].call_args.kwargs.get('mcp_config')
@@ -1526,6 +1526,9 @@ def _plan_tools_args(kwargs: dict) -> list[str]:
     return kwargs['mcp_config']['mcpServers']['plan-tools']['args']
 
 
+_CEILING_SECS = 3600.0
+
+
 @pytest.mark.usefixtures('code_default_config')
 class TestArchitectInvocationSandbox:
     @pytest.mark.medium
@@ -1535,7 +1538,7 @@ class TestArchitectInvocationSandbox:
         candidate = EvalConfig('probe', 'claude', 'sonnet', 'high')
 
         dispatch = architect_invocation(
-            task, candidate, 'P', worktree, _sandboxed_orch(checkout),
+            task, candidate, 'P', worktree, _sandboxed_orch(checkout), ceiling_secs=_CEILING_SECS,
         )
 
         write_set = compute_write_set(
@@ -1549,6 +1552,31 @@ class TestArchitectInvocationSandbox:
         assert _plan_tools_args(kwargs).count('--markup-outbox') == 1
 
     @pytest.mark.medium
+    @pytest.mark.parametrize('backend', sorted(WALL_CLOCK_ONLY_BACKENDS))
+    def test_a_wall_clock_only_architect_is_confined_scoped_and_bounded(
+        self, tmp_path: Path, backend: str,
+    ):
+        """The vendor architect's wiring under a sandboxed orchestrator: sandbox, plan-tools alone, a wall clock."""
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        task = _sandbox_task(checkout)
+        candidate = EvalConfig('probe', backend, 'm', 'high', role=RoleUnderTest.ARCHITECT)
+
+        dispatch = architect_invocation(
+            task, candidate, 'P', worktree, _sandboxed_orch(checkout), ceiling_secs=_CEILING_SECS,
+        )
+
+        write_set = compute_write_set(
+            worktree, task_id=task['id'], task_root=open_eval_artifacts(worktree).task_root,
+        )
+        kwargs = dispatch.kwargs
+        assert dispatch.write_set == write_set
+        assert kwargs['sandbox_modules'] == []
+        assert kwargs['sandbox_extras'] == [str(p) for p in write_set.writable_paths()]
+        assert set(kwargs['mcp_config']['mcpServers']) == {'plan-tools'}
+        assert kwargs['strict_mcp_config'] is True
+        assert kwargs['timeout_seconds'] == _CEILING_SECS
+
+    @pytest.mark.medium
     def test_the_candidates_env_wins_over_the_tool_cache_redirect(self, tmp_path: Path):
         checkout, worktree = main_checkout_with_lane(tmp_path)
         candidate = EvalConfig(
@@ -1558,6 +1586,7 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(checkout), candidate, 'P', worktree, _sandboxed_orch(checkout),
+            ceiling_secs=_CEILING_SECS,
         ).kwargs
 
         assert kwargs['env_overrides']['npm_config_cache'] == '/candidate/npm'
@@ -1568,6 +1597,7 @@ class TestArchitectInvocationSandbox:
 
         dispatch = architect_invocation(
             _sandbox_task(tmp_path), candidate, 'P', Path('/fake/wt'), _unsandboxed_orch(tmp_path),
+            ceiling_secs=_CEILING_SECS,
         )
 
         kwargs = dispatch.kwargs
@@ -1589,7 +1619,7 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(checkout), EvalConfig('probe', 'claude', 'sonnet', 'high'),
-            'P', worktree, orch,
+            'P', worktree, orch, ceiling_secs=_CEILING_SECS,
         ).kwargs
 
         env = kwargs['env_overrides']
@@ -1606,7 +1636,9 @@ class TestArchitectInvocationSandbox:
         )
         orch = _sandboxed_orch(checkout, role_env_overrides={'architect': {'SHARED': 'project'}})
 
-        kwargs = architect_invocation(_sandbox_task(checkout), candidate, 'P', worktree, orch).kwargs
+        kwargs = architect_invocation(
+            _sandbox_task(checkout), candidate, 'P', worktree, orch, ceiling_secs=_CEILING_SECS,
+        ).kwargs
 
         assert kwargs['env_overrides']['EXTRA'] == '1'
         assert kwargs['env_overrides']['SHARED'] == 'project'
@@ -1618,7 +1650,7 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(tmp_path), EvalConfig('probe', 'claude', 'sonnet', 'high'),
-            'P', Path('/fake/wt'), orch,
+            'P', Path('/fake/wt'), orch, ceiling_secs=_CEILING_SECS,
         ).kwargs
 
         assert kwargs['env_overrides'] == {'CARGO_HOME': '/tmp/fixture-cargo'}
@@ -1634,7 +1666,7 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(checkout), EvalConfig('probe', 'claude', 'sonnet', 'high'),
-            'P', worktree, orch,
+            'P', worktree, orch, ceiling_secs=_CEILING_SECS,
         ).kwargs
 
         assert architect_eval_isolation(orch, worktree).items() <= kwargs.items()
@@ -1644,10 +1676,21 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(tmp_path), EvalConfig('probe', 'claude', 'sonnet', 'high'),
-            'P', Path('/fake/wt'), orch,
+            'P', Path('/fake/wt'), orch, ceiling_secs=_CEILING_SECS,
         ).kwargs
 
         assert architect_eval_isolation(orch, Path('/fake/wt')).items() <= kwargs.items()
+
+    def test_an_eval_profiled_dispatch_runs_codex_on_the_chatgpt_login(self, tmp_path: Path):
+        orch = apply_eval_profile(_unsandboxed_orch(tmp_path))
+
+        kwargs = architect_invocation(
+            _sandbox_task(tmp_path), EvalConfig('probe', 'codex', 'gpt-6.2-sol', 'xhigh'),
+            'P', Path('/fake/wt'), orch, ceiling_secs=_CEILING_SECS,
+        ).kwargs
+
+        assert architect_eval_isolation(orch, Path('/fake/wt'))['codex_auth'] is CodexAuth.CHATGPT_LOGIN
+        assert kwargs['codex_auth'] is CodexAuth.CHATGPT_LOGIN
 
 
 def _sandbox_cell_deps(tmp_path: Path, worktree: Path, invoke: AsyncMock) -> ArchitectEvalDeps:

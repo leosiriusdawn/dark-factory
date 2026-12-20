@@ -48,6 +48,7 @@ import pytest
 from _falkor_index_doubles import LIVE_HEADER, TRAP_PRESENT
 from _graph_access_fake import FakeGraphAccess
 from graphiti_core.driver.driver import GraphProvider
+from graphiti_core.driver.falkordb import STOPWORDS
 from graphiti_core.graph_queries import get_fulltext_indices, get_range_indices
 
 from fused_memory.backends.falkor_indices import (
@@ -56,6 +57,7 @@ from fused_memory.backends.falkor_indices import (
     IndexRecordShapeError,
     UnparsedIndexStatementError,
     expected_index_set,
+    fulltext_create_statement,
     normalize_index_record,
     normalize_index_records,
     parse_index_statement,
@@ -242,6 +244,51 @@ class TestParseFulltextStatements:
     def test_config_map_without_a_label_key_raises_rather_than_yielding_an_empty_label(self):
         """Strictness survives the new branch — no silent ('', 'NODE', 'name', 'FULLTEXT')."""
         statement = "CALL db.idx.fulltext.createNodeIndex({stopwords: []}, 'name')"
+        with pytest.raises(UnparsedIndexStatementError) as excinfo:
+            parse_index_statement(statement)
+        assert statement in str(excinfo.value)
+
+
+class TestParseFulltextOptionsTail:
+    """The planner's node form, ``CREATE FULLTEXT INDEX ... OPTIONS {stopwords: [...]}``.
+
+    Properties come only from the ``ON (...)`` clause; the map after ``OPTIONS``
+    holds a quoted, comma-separated word list that must never be read as
+    properties, and anything the parser cannot account for still raises.
+    """
+
+    NODE_WITH_OPTIONS = (
+        "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name, n.group_id) "
+        "OPTIONS {stopwords: ['a', 'the', 'name']}"
+    )
+
+    def test_node_statement_with_options_parses_to_exactly_its_properties(self):
+        assert parse_index_statement(self.NODE_WITH_OPTIONS) == [
+            ('Entity', 'NODE', 'name', 'FULLTEXT'),
+            ('Entity', 'NODE', 'group_id', 'FULLTEXT'),
+        ]
+
+    def test_relationship_statement_with_options_parses(self):
+        statement = (
+            "CREATE FULLTEXT INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact) "
+            "OPTIONS {stopwords: ['the']}"
+        )
+        assert parse_index_statement(statement) == [
+            ('RELATES_TO', 'RELATIONSHIP', 'fact', 'FULLTEXT'),
+        ]
+
+    @pytest.mark.parametrize(
+        'statement',
+        [
+            "CREATE INDEX FOR (n:Entity) ON (n.name) OPTIONS {stopwords: ['the']}",
+            "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) OPTIONS {stopwords: ['the']",
+            "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) OPTIONS {stopwords: ['the']} x",
+            'CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) OPTIONS',
+            "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name) {stopwords: ['the']}",
+        ],
+        ids=['range-with-options', 'unbalanced-map', 'text-after-map', 'no-map', 'no-keyword'],
+    )
+    def test_a_tail_the_parser_cannot_account_for_raises(self, statement):
         with pytest.raises(UnparsedIndexStatementError) as excinfo:
             parse_index_statement(statement)
         assert statement in str(excinfo.value)
@@ -1359,14 +1406,8 @@ class TestRangeCreateStatement:
             == 'CREATE INDEX FOR ()-[e:RELATES_TO]-() ON (e.uuid)'
         )
 
-    def test_fulltext_spec_raises_because_fulltext_is_issued_verbatim(self):
-        """D1: fulltext is emitted as upstream emits it, never synthesized here.
-
-        Synthesizing it would mean re-deriving the node-side
-        ``CALL db.idx.fulltext.createNodeIndex`` form — including its 33-word
-        stopwords map — which was measured to succeed VERBATIM against the same
-        trap state.  Rebuilding a form that already works is unmeasured churn.
-        """
+    def test_fulltext_spec_raises(self):
+        """A fulltext spec belongs to ``fulltext_create_statement``, never a per-property range form."""
         with pytest.raises(ValueError) as excinfo:
             range_create_statement(('Entity', 'NODE', 'name', 'FULLTEXT'))
         assert 'FULLTEXT' in str(excinfo.value)
@@ -1390,8 +1431,82 @@ class TestRangeCreateStatement:
         assert parse_index_statement(range_create_statement(spec)) == [spec]
 
 
+ENTITY_NAME_FT = ('Entity', 'NODE', 'name', 'FULLTEXT')
+ENTITY_GROUP_FT = ('Entity', 'NODE', 'group_id', 'FULLTEXT')
+EDGE_FACT_FT = ('RELATES_TO', 'RELATIONSHIP', 'fact', 'FULLTEXT')
+
+
+def _upstream_fulltext_specs() -> list[list]:
+    """Each graphiti fulltext statement's specs, in graphiti's label and property order."""
+    return [parse_index_statement(s) for s in get_fulltext_indices(GraphProvider.FALKORDB)]
+
+
+class TestFulltextCreateStatement:
+    """One ``CREATE FULLTEXT INDEX`` built from IndexSpec values, never from upstream text."""
+
+    def test_stopwords_are_carried_as_an_options_map(self):
+        assert fulltext_create_statement(
+            [ENTITY_NAME_FT, ENTITY_GROUP_FT], stopwords=['a', 'the'],
+        ) == (
+            'CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name, n.group_id) '
+            "OPTIONS {stopwords: ['a', 'the']}"
+        )
+
+    def test_no_stopwords_gives_the_bare_statement(self):
+        assert fulltext_create_statement([ENTITY_NAME_FT], stopwords=()) == (
+            'CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name)'
+        )
+
+    def test_relationship_form(self):
+        assert fulltext_create_statement([EDGE_FACT_FT], stopwords=()) == (
+            'CREATE FULLTEXT INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact)'
+        )
+
+    @pytest.mark.parametrize('stopwords', [(), STOPWORDS], ids=['bare', 'graphiti-stopwords'])
+    def test_every_expected_label_round_trips_through_the_parser(self, stopwords):
+        for specs in _upstream_fulltext_specs():
+            statement = fulltext_create_statement(specs, stopwords=stopwords)
+            assert parse_index_statement(statement) == specs
+
+    @pytest.mark.parametrize(
+        ('specs', 'stopwords'),
+        [
+            ([], ()),
+            ([ENTITY_NAME_FT, EDGE_FACT_FT], ()),
+            ([ENTITY_NAME_FT, ('Entity', 'NODE', 'uuid', 'RANGE')], ()),
+            ([('Entity', 'EDGE', 'name', 'FULLTEXT')], ()),
+            ([ENTITY_NAME_FT], ["don't"]),
+            ([ENTITY_NAME_FT], ['two words']),
+            ([ENTITY_NAME_FT], 'the'),
+        ],
+        ids=['no-specs', 'two-labels', 'range-spec', 'unknown-entity-type',
+             'quoted-stopword', 'spaced-stopword', 'bare-string'],
+    )
+    def test_a_statement_it_cannot_build_exactly_raises(self, specs, stopwords):
+        with pytest.raises(ValueError):
+            fulltext_create_statement(specs, stopwords=stopwords)
+
+
 def _trap_missing() -> set:
     return expected_index_set() - TRAP_PRESENT
+
+
+def _missing_sets() -> list:
+    """Virgin, trap, and every single fulltext spec missing on an otherwise full graph.
+
+    Each case's id names it (``virgin``, ``trap``, ``<label>.<field>``), so a
+    failure says which label or property broke.
+    """
+    expected = expected_index_set()
+    one_fulltext_missing = [
+        pytest.param({spec}, id=f'{spec[0]}.{spec[2]}')
+        for spec in sorted(expected) if spec[3] == 'FULLTEXT'
+    ]
+    return [
+        pytest.param(expected, id='virgin'),
+        pytest.param(_trap_missing(), id='trap'),
+        *one_fulltext_missing,
+    ]
 
 
 class TestPlanIndexStatements:
@@ -1447,37 +1562,55 @@ class TestPlanIndexStatements:
         for _statement, specs in plan_index_statements(missing):
             assert set(specs) <= missing
 
-    def test_fulltext_statements_are_upstream_byte_identical(self):
-        """Asserted against upstream's own output, never against a pasted literal.
+    @pytest.mark.parametrize('missing', _missing_sets())
+    def test_the_create_node_index_procedure_is_never_planned(self, missing):
+        """FalkorDB 6.x refuses it (FalkorDB#2540); the DDL runs on every version."""
+        for statement, _covered in plan_index_statements(missing):
+            assert 'createNodeIndex' not in statement
 
-        A graphiti upgrade that changes the fulltext syntax must not leave a
-        stale hard-coded string silently passing here (INV-5: single home, never
-        restate).
-        """
-        upstream_fulltext = list(get_fulltext_indices(GraphProvider.FALKORDB))
+    @pytest.mark.parametrize('missing', _missing_sets())
+    def test_every_planned_statement_parses_back_to_exactly_what_it_covers(self, missing):
+        for statement, covered in plan_index_statements(missing):
+            assert sorted(parse_index_statement(statement)) == sorted(covered)
+
+    def test_a_node_label_with_no_fulltext_index_gets_graphitis_stopwords(self):
+        """Without OPTIONS FalkorDB applies no stopwords at all (measured on 4.18 and 6.2.1)."""
         planned = [s for s, _ in plan_index_statements(expected_index_set())]
-        fulltext_planned = [s for s in planned if s not in _synthesized_range_forms()]
+        node_label_specs = [specs for specs in _upstream_fulltext_specs() if specs[0][1] == 'NODE']
 
-        assert fulltext_planned
-        for statement in fulltext_planned:
-            assert statement in upstream_fulltext
+        assert node_label_specs
+        for specs in node_label_specs:
+            assert fulltext_create_statement(specs, stopwords=STOPWORDS) in planned
 
-    def test_fulltext_statement_is_paired_with_only_the_missing_subset(self):
-        """One missing fulltext property → the statement once, covering that one spec.
+    def test_the_relationship_statement_on_a_virgin_graph_is_graphitis_own(self):
+        """Pins that graphiti's edge form carries no stopword config, as the planner assumes."""
+        upstream = list(get_fulltext_indices(GraphProvider.FALKORDB))
+        planned_edges = [
+            statement for statement, covered in plan_index_statements(expected_index_set())
+            if (covered[0][1], covered[0][3]) == ('RELATIONSHIP', 'FULLTEXT')
+        ]
 
-        The statement necessarily re-covers its sibling properties when FalkorDB
-        executes it; the PLAN must still claim only what was actually missing.
-        """
-        one_fulltext = next(
-            spec for spec in sorted(expected_index_set())
-            if spec[3] == 'FULLTEXT' and spec[0] == 'Entity'
-        )
-        plan = plan_index_statements({one_fulltext})
+        assert planned_edges
+        for statement in planned_edges:
+            assert statement in upstream
 
-        assert len(plan) == 1
-        statement, covered = plan[0]
-        assert covered == (one_fulltext,)
-        assert statement in list(get_fulltext_indices(GraphProvider.FALKORDB))
+    @pytest.mark.parametrize(
+        'spec',
+        sorted(s for s in expected_index_set() if s[3] == 'FULLTEXT'),
+        ids=lambda s: f'{s[0]}.{s[2]}',
+    )
+    def test_a_partly_covered_label_gets_a_bare_statement_over_the_missing_property_only(self, spec):
+        """Every whole-label form is refused on a covered label; only the bare DDL repairs it."""
+        assert plan_index_statements({spec}) == [
+            (fulltext_create_statement([spec], stopwords=()), (spec,)),
+        ]
+
+    def test_fulltext_statements_are_planned_before_range_statements(self):
+        """On 6.2.1 a label's stopwords applied only when its fulltext index came first."""
+        index_types = [covered[0][3] for _s, covered in plan_index_statements(_trap_missing())]
+
+        assert index_types == sorted(index_types, key=lambda t: t != 'FULLTEXT')
+        assert {'FULLTEXT', 'RANGE'} <= set(index_types)
 
     def test_no_planned_statement_carries_if_not_exists(self):
         """``IF NOT EXISTS`` is a FalkorDB syntax error — every statement would fail."""
@@ -1507,12 +1640,3 @@ class TestPlanIndexStatements:
         """A stable order keeps the issued-statement log diffable across runs."""
         missing = _trap_missing()
         assert plan_index_statements(missing) == plan_index_statements(missing)
-
-
-def _synthesized_range_forms() -> set:
-    """Every statement β would synthesize for the full expected RANGE set."""
-    return {
-        range_create_statement(spec)
-        for spec in expected_index_set()
-        if spec[3] == 'RANGE'
-    }

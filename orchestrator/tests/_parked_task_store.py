@@ -19,20 +19,25 @@ from escalation.queue import EscalationQueue
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_deferred_recovery import MERGE_DEFERRED_ABANDONED_CATEGORY
 from orchestrator.merge_lane import InFlightMergeRegistry, MergeRequest, QueuedBranch
-from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+from orchestrator.merge_lane.intake import dedupe_merge_request
 
 
 class ParkedScheduler(FakeScheduler):
-    """FakeScheduler plus the two reads the abandoned-member sweep makes.
+    """FakeScheduler plus the reads the abandoned-member sweep and the carrier closer make.
 
-    ``held`` is the set of ids ``is_actively_held`` answers True for, and
-    ``unreadable_status`` the set of ids whose ``get_status`` answers None, as
-    the real scheduler does when the task store cannot be read.
+    ``held`` is the set of ids a workflow holds: ``is_actively_held`` and
+    ``is_workflow_held`` both answer True for them. ``merge_held`` is the set of
+    ids whose only locks are a hold no workflow runs, such as a merge's
+    (task 10214): ``is_actively_held`` answers True for them and
+    ``is_workflow_held`` False. ``unreadable_status`` is the set of ids whose
+    ``get_status`` answers None, as the real scheduler does when the task store
+    cannot be read.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self.held: set[str] = set()
+        self.merge_held: set[str] = set()
         self.unreadable_status: set[str] = set()
 
     async def get_status(self, task_id: str) -> str | None:
@@ -55,6 +60,9 @@ class ParkedScheduler(FakeScheduler):
         ]
 
     def is_actively_held(self, tid: str) -> bool:
+        return tid in self.held or tid in self.merge_held
+
+    def is_workflow_held(self, tid: str) -> bool:
         return tid in self.held
 
     async def park(self, *tids: str, train_id: str | None = None) -> None:
@@ -93,7 +101,7 @@ async def submit_single(
 ) -> None:
     """Submit *req* the way the ``merge_request`` MCP tool does; nothing drains a
     fresh *intake*, so the request stays queued."""
-    dispatch = await coalesce_or_enqueue_merge_request(
+    dispatch = await dedupe_merge_request(
         asyncio.Queue() if intake is None else intake, req, None, registry,
     )
     assert dispatch.dispatched

@@ -50,6 +50,7 @@ from fused_memory.models.scope import (
 from fused_memory.recon_state.backlog_policy import BacklogPolicy
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.journal import ReconciliationJournal
+from fused_memory.reconciliation import context_assembler
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.reconciliation.cli_stage_runner import (
     announce_recon_archive_root,
@@ -136,6 +137,7 @@ from fused_memory.services.live_workflow_detector import (
 )
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.async_utils import ThreadStartError, run_to_completion_in_thread
+from fused_memory.utils.gate_recording import attach_recording_store, mint_process_run_id
 from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
@@ -818,9 +820,21 @@ def _log_dropped_escalation(category: str, run_id: str, summary: str, *, reason:
     )
 
 
-def build_reconciliation_usage_gate(config: ReconciliationConfig) -> UsageGate | None:
-    """The reconciliation subsystem's usage gate; the harness given it owns its shutdown."""
-    return UsageGate(config.usage_cap) if config.usage_cap.enabled else None
+#: The reconciliation gate's run ids start with this, apart from the curator gate's in the same store.
+RECONCILIATION_RUN_PREFIX = 'reconciliation'
+
+
+def build_reconciliation_usage_gate(
+    config: ReconciliationConfig, *, cost_store: CostStore | None = None,
+) -> UsageGate | None:
+    """The reconciliation subsystem's usage gate, recording to *cost_store* under its own run id
+    when given one; the harness given it owns its shutdown."""
+    if not config.usage_cap.enabled:
+        return None
+    gate = UsageGate(config.usage_cap)
+    if cost_store is not None:
+        attach_recording_store(gate, cost_store, mint_process_run_id(RECONCILIATION_RUN_PREFIX))
+    return gate
 
 
 class ReconciliationHarness:
@@ -972,7 +986,8 @@ class ReconciliationHarness:
             usage_gate if usage_gate is not None else build_reconciliation_usage_gate(self.config)
         )
         self._reserve_step_aside = ReserveStepAside(self.usage_gate)
-        # The invocations ledger the stages and judge write their LLM calls to; not the gate's.
+        # The invocations ledger the stages and judge write their LLM calls to. The gate records
+        # its account events only to a store build_reconciliation_usage_gate attached.
         self._cost_store = cost_store
 
         # Judge — receives a callback that clears _halt_escalated so a
@@ -6257,8 +6272,6 @@ class BacklogIterator:
         come back unless it completed, and TimeoutError propagates to the
         caller's log (tasks 6453, 6695).
         """
-        from fused_memory.reconciliation.context_assembler import ContextAssembler
-
         opus_tier = TierConfig(
             model=self.config.opus_model,
             episode_limit=self.config.opus_episode_limit,
@@ -6271,7 +6284,7 @@ class BacklogIterator:
         # task 1143: hard-bind project_root from registry — event payloads are informational only.
         scope = self.harness._known_project_scope_for(project_id)
 
-        assembler = ContextAssembler(
+        assembler = context_assembler.ContextAssembler(
             memory_service=self.harness.memory,
             taskmaster=self.harness.taskmaster,
             config=self.config,

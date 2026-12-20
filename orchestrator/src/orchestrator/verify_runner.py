@@ -61,11 +61,21 @@ from typing import (
     runtime_checkable,
 )
 
+from escalation.models import Escalation
 from shared.git_async import run_git
 
 from orchestrator import flake_ledger, verify, verify_outcome_store
 from orchestrator.attempt_summary import AttemptSummary, attempt_summaries_from_wire
-from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
+from orchestrator.build_cache_facts import build_cache_from_wire
+from orchestrator.build_cache_observer import VerifyOrigin, observe_verify
+from orchestrator.command_resources_event import emit_command_resources_off_loop
+from orchestrator.config import (
+    LOCAL_VERIFY_HOST_NAME,
+    EnvProbeConfig,
+    ModuleConfig,
+    VerifyCacheConfig,
+    VerifyHostPolicy,
+)
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
     DRIFT_ESCALATION_TASK_ID,
@@ -77,6 +87,13 @@ from orchestrator.drift_conclusion import (
     NoResultReason,
     conclude,
     divergence_escalation,
+)
+from orchestrator.env_probe_seam import (
+    EnvProbeSeam,
+    ProbeRun,
+    ProjectRoots,
+    home_relative,
+    usable_home,
 )
 from orchestrator.event_store import EventType
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
@@ -560,8 +577,8 @@ def result_from_dict(d: dict) -> VerifyResult:
     """Reconstruct a VerifyResult from a dict (as produced by result_to_dict).
 
     Generic ``VerifyResult(**d)`` for every field but the nested wire fields
-    ``flake_suppression``, ``cache_report``, ``case_timings``, ``leg_outcomes`` and
-    ``attempt_summaries``, each rebuilt typed by
+    ``flake_suppression``, ``cache_report``, ``case_timings``, ``leg_outcomes``,
+    ``attempt_summaries`` and ``build_cache``, each rebuilt typed by
     its own ``*_from_wire``.  ``flake_suppression`` (task
     3789 ε) is a nested dataclass, so ``asdict``/JSON hands it back as a plain dict with
     ``verdict``/``call_site`` as strings and ``test_ids`` as a list — passing that
@@ -572,11 +589,14 @@ def result_from_dict(d: dict) -> VerifyResult:
     its optional nested ``global_verify_command`` — this file's established idiom for a
     newly-added optional field.
 
-    None of the five rebuilds raises: a malformed sub-payload degrades to
+    None of the six rebuilds raises: a malformed sub-payload degrades to
     ``None`` with a loud warning, because anything raising out of here becomes a
     ``RunnerUnavailable`` in
     ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.run_merge_verify`` and
     costs a whole local re-verify.
+
+    ``admission_legs``, ``units`` and ``command_resources`` are nested wire fields
+    too, rebuilt typed by ``VerifyResult.__post_init__`` instead of here.
 
     The codec's strictness is otherwise UNCHANGED — an unknown top-level key is still a
     ``TypeError`` (pinned by test_verify_runner's characterization tests), the
@@ -608,6 +628,9 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_schedule = d.get('schedule_report')
         if isinstance(raw_schedule, Mapping):
             d = {**d, 'schedule_report': _schedule_report_from_wire(raw_schedule)}
+        raw_build_cache = d.get('build_cache')
+        if raw_build_cache is not None:
+            d = {**d, 'build_cache': build_cache_from_wire(raw_build_cache)}
     return VerifyResult(**d)
 
 
@@ -760,13 +783,10 @@ async def run_merge_verify_on_worktree(
         run_scoped:   Injected callable for scoped verification (default: real global).
         run_unscoped: Injected callable for unscoped typecheck gate (default: real global).
     """
-    # Deferred imports break the merge_queue↔verify_runner module-level cycle
-    # (merge_queue imports verify_runner at module level; a module-level import of
-    # merge_queue here would re-introduce the cycle). Defaults are wired in step-6.
     if run_scoped is None:
-        from orchestrator.verify import run_scoped_verification  # type: ignore[attr-defined]
-        run_scoped = run_scoped_verification
+        run_scoped = verify.run_scoped_verification
     if run_unscoped is None:
+        # Local: orchestrator.merge_lane.worker imports this module at module level.
         from orchestrator.merge_lane.worker import _run_unscoped_typechecks
         run_unscoped = _run_unscoped_typechecks
 
@@ -973,7 +993,7 @@ class LocalRunner:
     A narrow verdict skips the unscoped gate: its command set already type-checked what changed.
     """
 
-    name: str = 'local'
+    name: str = LOCAL_VERIFY_HOST_NAME
     is_local: ClassVar[bool] = True
 
     def __init__(
@@ -1079,7 +1099,8 @@ class LocalRunner:
         (preserving today's short-circuit). An unscoped-gate-broken outcome is
         encoded into a VerifyResult via a sentinel category so callers can branch
         byte-identically. A passed gate's checked tree rides the result as
-        ``typecheck_gate_passed_tree`` (task 10998).
+        ``typecheck_gate_passed_tree`` (task 10998). The scoped result is stamped
+        with this machine (``ran_on_host``, task 10240) before the flake hook reads it.
 
         NOTE: ``spec`` is accepted for VerifyRunner protocol conformance.
         LocalRunner drives execution from its injected callables + live config,
@@ -1116,6 +1137,9 @@ class LocalRunner:
             verify_cache=self._verify_cache,
             **options_when_set,
         )
+        # Task 10240: `_run_scoped` ran in this process, so this machine ran it.  The
+        # merge gate's discriminator refuses a re-run on any other host.
+        scoped = verify.on_this_host(scoped)
         if not scoped.passed:
             # PRD task α: single flake-retry gate. Re-run the named failing tests
             # isolated + serial in THIS merge worktree; if they all pass, the red
@@ -1185,6 +1209,10 @@ class LocalRunner:
                 cache_mode=scoped.cache_mode,
                 junit_reports=scoped.junit_reports,
                 run_key=scoped.run_key,
+                build_cache=scoped.build_cache,
+                # The scoped commands did run, so their C4 records stand (task 10459).
+                command_resources=scoped.command_resources,
+                ran_on_host=scoped.ran_on_host,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):
@@ -1275,6 +1303,10 @@ _SSH_TRANSPORT_ERROR_RC = 255
 # REMOTE side, so this is never passed through shlex.quote.
 REMOTE_TOOL_PATH_PRELUDE = 'PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"'
 
+# The env-probe master open, which also learns the remote $HOME.  Like the
+# prelude above, it is never shlex-quoted: $HOME must expand remotely.
+_ENV_PROBE_OPEN_CMD = 'printf %s "$HOME"'
+
 # How much of a failed ensure's stderr (git and uv output included) its
 # RunnerUnavailable keeps: the cause is at the end, and the message reaches an L1.
 _ENSURE_STDERR_TAIL_CHARS = 1500
@@ -1339,6 +1371,11 @@ async def _default_subprocess_run(
     return (result.returncode, result.stdout, result.stderr)
 
 
+def _env_probe_local_home() -> str:
+    """The local host's ``$HOME``, the one an env_probe_local_run child inherits."""
+    return os.path.expanduser('~')
+
+
 def _env_probe_local_cwd() -> str | None:
     """Working directory for a LOCAL env probe: ``$HOME``, or None to inherit.
 
@@ -1359,7 +1396,7 @@ def _env_probe_local_cwd() -> str | None:
     side only, i.e. manufacture exactly the divergence this seam exists to
     prevent).
     """
-    home = os.path.expanduser('~')
+    home = _env_probe_local_home()
     return home if os.path.isdir(home) else None
 
 
@@ -1666,6 +1703,16 @@ def _no_verdict_record_payload(
     }
 
 
+def _command_resources_payload(result: VerifyResult) -> list[dict[str, object]] | None:
+    """*result*'s C4 records as a pass summary copies them; None when the runner reported none.
+
+    The same records ``RemoteRunner._dispatch`` stores as events (task 10459).
+    """
+    if result.command_resources is None:
+        return None
+    return [record.to_dict() for record in result.command_resources]
+
+
 def _merge_pass_summary_payload(
     runner_name: str,
     spec: MergeVerifySpec,
@@ -1674,13 +1721,15 @@ def _merge_pass_summary_payload(
     duration_ms: int,
 ) -> dict[str, Any]:
     """A remote merge GREEN's audit record: SCOPE (read from the spec, the single
-    source of truth after task 2822 fix a — not the host config), RESULT and TIMING."""
+    source of truth after task 2822 fix a — not the host config), RESULT, TIMING and
+    each command's C4 record."""
     return {
         'merge_sha': merge_sha,
         'runner': runner_name,
         'passed': result.passed,
         'category': result.category,
         'duration_ms': duration_ms,
+        'command_resources': _command_resources_payload(result),
         'scope': {
             'task_files': list(spec.task_files) if spec.task_files is not None else None,
             'merge_verify_workspace': spec.merge_verify_workspace,
@@ -1695,7 +1744,7 @@ def _task_pass_summary_payload(
     result: VerifyResult,
     duration_ms: int,
 ) -> dict[str, Any]:
-    """A remote task GREEN's audit record: identity, RESULT, TIMING and the spec's SCOPE."""
+    """A remote task GREEN's audit record: identity, RESULT, TIMING, each command's C4 record and the spec's SCOPE."""
     return {
         'tip_sha': spec.tip_sha,
         'task_id': spec.task_id,
@@ -1704,6 +1753,7 @@ def _task_pass_summary_payload(
         'passed': result.passed,
         'category': result.category,
         'duration_ms': duration_ms,
+        'command_resources': _command_resources_payload(result),
         'scope': {
             'task_files': list(spec.task_files),
             'force_workspace': spec.force_workspace,
@@ -1760,6 +1810,7 @@ class RemoteRunner:
         id_factory: Callable[[], str] | None = None,
         watchdog_heartbeat_timeout_secs: float | None = None,
         outcomes_db: Path | None = None,
+        project_roots: ProjectRoots | None = None,
     ) -> None:
         if not posixpath.isabs(gate_checkouts_path):
             raise ValueError(
@@ -1777,6 +1828,8 @@ class RemoteRunner:
         self._cwd = cwd
         self._config_path = config_path
         self._main_branch = main_branch
+        # Env probes only: re-roots the local project root onto this host's checkout.
+        self._project_roots = project_roots
         # The remote Dark-Factory repository gate checkouts are cloned from;
         # _git_remote/_cwd are the PROJECT checkout the verified sha travels to.
         self._df_remote_checkout = df_remote_checkout
@@ -2467,7 +2520,9 @@ class RemoteRunner:
         timings tables to *archive* (when given), before the callers stamp
         their pass-summary or no-verdict record.  It then records its per-test
         outcomes under *outcome_run* (when given) and is returned carrying that
-        run's key and never its outcomes (:meth:`_recorded`).
+        run's key and never its outcomes (:meth:`_recorded`).  Each command it
+        ran, a no-verdict's included, is then recorded as one
+        ``verify_command_resources`` event to *event_store* (task 10459).
 
         Otherwise raises RunnerUnavailable, whose ``kind`` says why, whenever
         the host produced no usable verdict — a parseable no-verdict result
@@ -2490,6 +2545,11 @@ class RemoteRunner:
                 if archive is not None:
                     self._archive_case_timings(archive, outcome.result)
                 outcome = await self._recorded(outcome, outcome_run)
+                await emit_command_resources_off_loop(
+                    event_store, outcome.result.command_resources or (),
+                    runner=self.name, task_id=task_id,
+                    merge_sha=sha if subcommand == 'verify-merge' else None, request_id=request_id,
+                )
                 if verify.is_no_verdict_summary(outcome.result.summary):
                     if self._cancelled_by_this_dispatcher(request_id):
                         raise VerifyCancelledByDispatcher(
@@ -2823,6 +2883,12 @@ class RemoteRunner:
         The load-bearing distinguishability fields — ``timed_out``, ``category``,
         ``cause_hint`` — are threaded from the real VerifyResult so summary.json can
         distinguish infra_timeout from test_failure without re-running (task 1921 goal).
+        ``leg_resources`` lists the C4 record of each command of that leg (task 10459),
+        or is None when the result carries no records: a stream stands for every
+        command of its leg, never for one. A leg with no output stream (a green
+        lint or type leg reports '') gets no run, so this archive holds NO record
+        of its commands; the ``verify_command_resources`` events ``_dispatch``
+        writes are the complete copy.
 
         Returns the written paths; ``[]`` when all three streams are empty (no
         orphan summary.json emitted).
@@ -2832,6 +2898,7 @@ class RemoteRunner:
         archive_verify_logs already swallows OSError internally; this outer
         guard additionally swallows non-OSError failures as a backstop (task 1921 step-4).
         """
+        records = result.command_resources
         try:
             runs = [
                 {
@@ -2842,6 +2909,9 @@ class RemoteRunner:
                     'timed_out': result.timed_out,
                     'started_at': '',
                     'duration_secs': 0.0,
+                    'leg_resources': (
+                        None if records is None else [r.to_dict() for r in records if r.leg == label]
+                    ),
                 }
                 for label, output in (
                     ('test', result.test_output),
@@ -2942,10 +3012,17 @@ class RemoteRunner:
         except Exception:
             return False  # fail-safe: stay PARKED on any transport error
 
-    async def env_probe_run(self) -> Callable[..., Awaitable[tuple[int, str, str]]]:
-        """Open (or reuse) the probe ssh master, then return a run adapter for it.
+    async def env_probe_run(self) -> EnvProbeSeam:
+        """Open (or reuse) the probe ssh master, then return a probe seam for it.
 
-        The adapter has :func:`capture_env_fingerprint`'s ``(argv, *, cwd=None)
+        The open also learns the remote ``$HOME`` (``seam.home``; None when the
+        open exits non-zero or its reply is not a usable home, see
+        :func:`env_probe_seam.usable_home`), so capture can compare probe values
+        home-relative.  ``seam.run`` re-roots any argv element that is the local
+        project root, or a path under it, onto this runner's remote checkout
+        (``project_roots``); without one the argv is sent verbatim.
+
+        The seam's run has :func:`capture_env_fingerprint`'s ``(argv, *, cwd=None)
         -> (rc, stdout, stderr)`` shape and dispatches each probe as::
 
             ssh <_SSH_PROBE_OPTS> <host> <REMOTE_TOOL_PATH_PRELUDE> <shlex-joined argv>
@@ -2956,7 +3033,7 @@ class RemoteRunner:
         prelude (task 7097) puts ``~/.local/bin`` on the non-login shell's PATH,
         as for RemoteRunner's own remote ``uv sync``.
 
-        THE OPEN IS ITS OWN AWAITED STEP.  ``ssh ... true`` establishes the
+        THE OPEN IS ITS OWN AWAITED STEP.  ``ssh ... printf`` establishes the
         master under its own ``_SSH_PROBE_TIMEOUT_SECS`` bound before any probe
         runs.  Folded into the first adapter call, open plus probe could exceed
         that bound and race the longer ``_PROBE_TIMEOUT_SECS`` that
@@ -2978,8 +3055,9 @@ class RemoteRunner:
         both hosts compares equal while a tool missing on one side is the real
         finding this detector exists to produce.
         """
-        await self._probe_ssh('true')
-        return self._run_env_probe
+        rc, stdout, _ = await self._probe_ssh(_ENV_PROBE_OPEN_CMD)
+        home = usable_home(stdout) if rc == 0 else None
+        return EnvProbeSeam(run=self._run_env_probe, home=home)
 
     async def _run_env_probe(
         self,
@@ -2987,6 +3065,8 @@ class RemoteRunner:
         *,
         cwd: str | Path | None = None,
     ) -> tuple[int, str, str]:
+        if self._project_roots is not None:
+            argv = self._project_roots.rebase(argv)
         remote_cmd = ' '.join(shlex.quote(a) for a in argv)
         return await self._probe_ssh(f'{REMOTE_TOOL_PATH_PRELUDE} {remote_cmd}')
 
@@ -3405,6 +3485,10 @@ class VerifyRunnerPool:
             else:
                 raise
         duration_ms = round((time.monotonic() - t0) * 1000)
+        await observe_verify(getattr(result, 'build_cache', None), VerifyOrigin(
+            host=None if actual_runner.is_local else actual_runner.name,
+            role='merge', task_id=self._task_id, merge_commit=merge_sha,
+        ))
 
         # Task 3789 (ε): re-stamp the carried observation's `runner`.
         #
@@ -3751,7 +3835,7 @@ _PROBE_TIMEOUT_RC = 124
 # task merge_lane/drift.py::DriftCheck spawns at the tick that owes a drift
 # check, holding no host slot, and applies no timeout of its own — so nothing
 # above this would ever end a hung probe.  The local seam
-# (env_probe_local_run, and capture's own _default_subprocess_run fallback) is
+# (env_probe_local_run) is
 # a bare create_subprocess_exec + communicate()
 # with no bound at all, and the committed probe set includes
 # `npx pyright --version`, which on a cold npm cache reaches the npm registry.
@@ -3771,7 +3855,7 @@ _SSH_PROBE_TIMEOUT_SECS = 20.0
 
 
 async def _probe_run_safe(
-    run: Callable[..., Awaitable[tuple[int, str, str]]],
+    run: ProbeRun,
     argv: list[str],
     *,
     timeout: float | None = None,
@@ -3813,7 +3897,7 @@ async def _probe_run_safe(
 
 
 async def capture_env_fingerprint(
-    run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
+    seam: EnvProbeSeam,
     *,
     verify_env: Mapping[str, str] | None = None,
     extra_probe_specs: Sequence[tuple[str, list[str]]] = (),
@@ -3823,16 +3907,24 @@ async def capture_env_fingerprint(
 
     Parameters
     ----------
-    run:
-        Injected async callable ``(argv, *, cwd=None) -> (rc, stdout, stderr)``.
-        Defaults to ``_default_subprocess_run`` for local capture; pass an
-        ssh-wrapping adapter for remote capture.
+    seam:
+        The probed host: ``seam.run`` is the async callable
+        ``(argv, *, cwd=None) -> (rc, stdout, stderr)`` every probe is issued
+        through (:func:`env_probe_local_run` locally, the adapter
+        ``RemoteRunner.env_probe_run`` returns remotely), and ``seam.home`` is
+        that host's ``$HOME``.  Every recorded probe value has that prefix
+        rewritten to ``~`` (see :func:`env_probe_seam.home_relative`), so the
+        same interpreter installed under two different home directories
+        compares equal.  The home travels on the seam, with no default, so a
+        caller cannot capture one side home-relative and forget the other.
+        Only the stored value is home-relative; the probe's own printed output
+        stays absolute.  ``home=None`` stores values verbatim.
     verify_env:
         The verify_env mapping to embed verbatim (not probed — it is operator-
         supplied configuration, not a discovered fact).
     extra_probe_specs:
         Sequence of ``(key, argv)`` pairs for operator-supplied OS-level probes.
-        Each argv is issued through ``run``; trimmed stdout is stored under
+        Each argv is issued through ``seam.run``; trimmed stdout is stored under
         ``key``.  When a probe exits non-zero the value is
         ``'<unavailable rc=N>'``.
     include_toolchain:
@@ -3858,7 +3950,8 @@ async def capture_env_fingerprint(
     the local and the remote side, so it compares equal instead of
     manufacturing drift.
     """
-    _run = run if run is not None else _default_subprocess_run
+    _run = seam.run
+    home = seam.home
 
     toolchain = ''
     sccache_reachable = False
@@ -3866,7 +3959,9 @@ async def capture_env_fingerprint(
         # Toolchain: rustc --version + cargo --version
         _, rustc_out, _ = await _probe_run_safe(_run, ['rustc', '--version'])
         _, cargo_out, _ = await _probe_run_safe(_run, ['cargo', '--version'])
-        toolchain = (rustc_out.strip() + '\n' + cargo_out.strip()).strip()
+        toolchain = home_relative(
+            (rustc_out.strip() + '\n' + cargo_out.strip()).strip(), home,
+        )
 
         # sccache reachability
         sccache_rc, _, _ = await _probe_run_safe(_run, ['sccache', '--show-stats'])
@@ -3877,7 +3972,7 @@ async def capture_env_fingerprint(
     for key, argv in extra_probe_specs:
         probe_rc, probe_out, _ = await _probe_run_safe(_run, list(argv))
         if probe_rc == 0:
-            extra_probes[key] = probe_out.strip()
+            extra_probes[key] = home_relative(probe_out.strip(), home)
         else:
             extra_probes[key] = f'<unavailable rc={probe_rc}>'
 
@@ -4397,7 +4492,7 @@ class DriftDetector:
         self,
         probe_specs: Sequence[tuple[str, list[str]]],
         *,
-        local_run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
+        local_run: ProbeRun | None = None,
         dimensions: Sequence[str] = ('extra_probes',),
     ) -> EnvDriftCheckResult:
         """Compare the local and remote hosts' ENVIRONMENTS, not their verdicts.
@@ -4412,7 +4507,8 @@ class DriftDetector:
         :func:`capture_env_fingerprint` (local via *local_run* /
         :func:`env_probe_local_run`, remote via ``await remote.env_probe_run()``),
         then compares them under :func:`compare_env_fingerprints` scoped to
-        *dimensions*.
+        *dimensions*.  Both fingerprints are home-relative, so the same tool
+        installed under two different ``$HOME`` directories compares equal.
 
         THE PROBE SEAM IS THE VERIFY SEAM, on both sides: the remote probes go
         through the same non-login ssh shell a remote verify runs in, and the
@@ -4507,14 +4603,14 @@ class DriftDetector:
         # RemoteRunner affordance, and widening the VerifyRunner Protocol for
         # it would force every stand-in and test double to grow an ssh probe
         # seam it has no use for.
-        probe_run = getattr(remote, 'env_probe_run', None)
-        if probe_run is None:
+        open_remote_seam = getattr(remote, 'env_probe_run', None)
+        if open_remote_seam is None:
             return inconclusive
 
         # REMOTE FIRST, deliberately.  The remote capture is the one that can
         # fail — it is an ssh round trip to a host that may be asleep — while
         # the local capture spawns a real subprocess per probe (plus the three
-        # hardcoded Rust ones) through capture's default seam.  Probing the
+        # hardcoded Rust ones) through env_probe_local_run.  Probing the
         # local host first spends all of that building a fingerprint that is
         # then discarded the moment the remote turns out to be unreachable,
         # which on the production path is EVERY drift check taken while the
@@ -4531,17 +4627,22 @@ class DriftDetector:
             {'toolchain', 'sccache_reachable'} & selected_dimensions
         )
         try:
+            remote_seam: EnvProbeSeam = await open_remote_seam()
             remote_fp = await capture_env_fingerprint(
-                await probe_run(),
+                remote_seam,
                 extra_probe_specs=probe_specs,
                 include_toolchain=include_toolchain,
             )
+            local_seam = EnvProbeSeam(
+                # NOT _default_subprocess_run: that is a bare
+                # create_subprocess_exec with no env=, so it would probe under
+                # the orchestrator daemon's venv activation rather than under
+                # the verify environment.  See env_probe_local_run.
+                run=local_run if local_run is not None else env_probe_local_run,
+                home=_env_probe_local_home(),
+            )
             local_fp = await capture_env_fingerprint(
-                # NOT capture's own default (_default_subprocess_run): that is
-                # a bare create_subprocess_exec with no env=, so it would probe
-                # under the orchestrator daemon's venv activation rather than
-                # under the verify environment.  See env_probe_local_run.
-                local_run if local_run is not None else env_probe_local_run,
+                local_seam,
                 extra_probe_specs=probe_specs,
                 include_toolchain=include_toolchain,
             )
@@ -4565,7 +4666,6 @@ class DriftDetector:
 
         if parity.is_faithful:
             if self._event_store is not None:
-                from orchestrator.event_store import EventType
                 self._event_store.emit(
                     EventType.verify_env_parity_ok,
                     task_id=self._task_id,
@@ -4596,7 +4696,6 @@ class DriftDetector:
         }
 
         if self._event_store is not None:
-            from orchestrator.event_store import EventType
             self._event_store.emit(
                 EventType.verify_env_divergence,
                 task_id=self._task_id,
@@ -4612,7 +4711,6 @@ class DriftDetector:
         if self._escalation_queue is not None and not self._escalation_queue.has_open_l1(
             _ENV_DRIFT_SENTINEL, category=_ENV_DIVERGENCE_CATEGORY
         ):
-            from escalation.models import Escalation
             # diverging_probes is empty whenever a caller scopes `dimensions`
             # at something with no per-probe detail (toolchain, verify_env,
             # sccache_reachable).  The production path never does, but this is
@@ -5067,7 +5165,7 @@ class HostAllocator:
         remote_runners: list,
         *,
         quarantine: set[str] | None = None,
-        local_name: str = 'local',
+        local_name: str = LOCAL_VERIFY_HOST_NAME,
     ) -> None:
         self._local_name = local_name
         # Preserve insertion order: remote runners keyed by name

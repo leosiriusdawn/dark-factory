@@ -10,15 +10,17 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import get_args
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from _steward_helpers import _make_escalation, _make_result
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from pydantic import ValidationError
-from shared.cli_invoke import AgentResult
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.cli_result import AgentResult
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.steward_digest import EarlierAttempts, HandledL0
@@ -197,11 +199,12 @@ class TestFreshPerL0:
         await driver.handle(steward, first)
 
         steward.usage_gate = make_gate_mock(
-            account_count=2, detect_cap_hit=MagicMock(side_effect=[True, False]),
+            account_count=2, verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         driver.scripted = [
             AgentResult(
-                success=False, output='usage limit', cost_usd=0.4, session_id='sess-cap',
+                success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.4,
+                session_id='sess-cap',
             ),
         ]
         with patch(_SLEEP_PATCH, new_callable=AsyncMock):
@@ -220,10 +223,12 @@ class TestFreshPerL0:
         await driver.handle(steward, second)
 
         steward.usage_gate = make_gate_mock(
-            account_count=2, detect_cap_hit=MagicMock(side_effect=[True, False]),
+            account_count=2, verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         driver.scripted = [
-            AgentResult(success=False, output='usage limit', cost_usd=0.4, session_id=''),
+            AgentResult(
+                success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.4, session_id='',
+            ),
         ]
         with patch(_SLEEP_PATCH, new_callable=AsyncMock):
             await driver.handle(steward, second)

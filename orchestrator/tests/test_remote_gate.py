@@ -102,7 +102,7 @@ def test_wire_fingerprint_is_pinned_for_todays_wire_classes():
     change re-pins only this vector.
     """
     assert wire_fingerprint(wire_classes()) == (
-        'e010d7faae9db88b81ffa3b3fefa22059039cbe6a421510b64b2028cb77e857f'
+        'a013aa17487259a384f2d3010489def66f72be8beac2b2b62b0df7031214c72b'
     )
 
 
@@ -1294,7 +1294,7 @@ async def test_the_default_transport_hands_ssh_the_dispatchers_own_locale(
         code_checkout=str(tmp_path),
     )
 
-    rc, stdout, _ = await (await runner.env_probe_run())(['true'])
+    rc, stdout, _ = await (await runner.env_probe_run()).run(['true'])
 
     assert (rc, stdout) == (0, 'unset|en_GB.UTF-8')
 

@@ -33,6 +33,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from shared.task_priorities import PRIORITY_TIERS
 
 from fused_memory.server.tools import create_mcp_server
 
@@ -200,6 +201,31 @@ async def test_set_task_priority_override_writes_row(
         assert row[idx] == val, f'{col} mismatch: expected {val}, got {row[idx]}'
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tier', PRIORITY_TIERS)
+async def test_set_task_priority_override_accepts_every_shared_priority_tier(
+    tmp_path, mcp_server, tier,
+):
+    """Every tier of the shared vocabulary is a valid boost_tier, written verbatim."""
+    result = await mcp_server._tool_manager.call_tool(
+        'set_task_priority_override',
+        {'project_root': str(tmp_path), 'task_id': '5', 'boost_tier': tier},
+    )
+    assert 'error' not in result
+
+    conn = _open_db(tmp_path)
+    try:
+        row = conn.execute(
+            'SELECT boost_tier FROM overrides WHERE project_root=? AND task_id=?',
+            (str(tmp_path), '5'),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert row is not None
+    assert row[0] == tier
+
+
 # ===========================================================================
 # set_task_priority_override — validation errors
 # ===========================================================================
@@ -218,6 +244,8 @@ async def test_set_task_priority_override_rejects_unknown_boost_tier(
     )
     assert result.get('error_type') == 'ValidationError'
     assert bad_tier in result.get('error', '')
+    for tier in PRIORITY_TIERS:
+        assert repr(tier) in result.get('error', '')
 
     # DB may not exist at all (validation fires before any DB open).
     assert _row_count(tmp_path) == 0

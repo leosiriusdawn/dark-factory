@@ -72,6 +72,14 @@ class EventType(StrEnum):
     # restart noise.  `WHERE event_type = 'stale_l0_strand_dismissed'` answers
     # it directly; a json_extract discriminator over every resolution would not.
     stale_l0_strand_dismissed = 'stale_l0_strand_dismissed'
+    # A level-0 still pending past stale_l0_surface_threshold_secs, surfaced
+    # mid-run by stale_l0_strands.py::StaleL0SurfaceSweep (task 5543), once
+    # per process per record.  The record itself is left untouched.  Keyed on
+    # the record's REAL task_id.  `attended` means the task had a live
+    # workflow signal at that pass.
+    # data: {escalation_id, pending_secs, severity, workflow_blocked, category,
+    #        agent_role, attended, threshold_secs}
+    stale_l0_strand_surfaced = 'stale_l0_strand_surfaced'
     # One info-severity L0 was dispositioned by the router or the reviewer leg
     # (plans/info-l0-disposition-router-prd.md D11).  The escalation record is
     # the fact's home; this row is telemetry naming it, keyed on the subject's
@@ -201,7 +209,7 @@ class EventType(StrEnum):
     #                one release and task 4767 retires it; where both are
     #                present `chain_items` is authoritative, and a `depth`-only
     #                row is counted by
-    #                orchestrator/src/orchestrator/chain_telemetry.py::_is_legacy_deep_label,
+    #                shared/src/shared/chain_telemetry.py::_is_legacy_deep_label,
     #                never bucketed.
     # PLUS its always-present-but-NULLABLE companion (task 3185 amend,
     # reviewer_comprehensive performance):
@@ -315,6 +323,17 @@ class EventType(StrEnum):
     # and ::GreenAfterRed.event_data.
     task_verify_red = 'task_verify_red'
     task_verify_green_after_red = 'task_verify_green_after_red'
+    # One per call of the contagion guard (orchestrator/src/orchestrator/verify.py::
+    # verify_failure_is_preexisting_on_main) and per call-site skip in the task
+    # workflow (task 12045).  Producer: orchestrator/src/orchestrator/
+    # main_probe_events.py::main_probe_sink, called from
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._verify_debugfix_loop
+    # and orchestrator/src/orchestrator/merge_lane/main_health_probe.py::
+    # _bare_main_fails_alike.  task_id-keyed, phase='verify', role task|merge,
+    # duration_ms = time in the guard; data is defined by
+    # orchestrator/src/orchestrator/main_probe_record.py::MainProbeEvent.event_data.
+    # Readers: OPERATIONS.md "The contagion guard's main_probe events".
+    main_probe = 'main_probe'
     # Client-feed θ (plans/client-feed-prd.md §4 decision 16). Producer:
     # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._emit_review_completed; data:
     # orchestrator/src/orchestrator/review_outcome.py::review_completed_payload.
@@ -333,8 +352,9 @@ class EventType(StrEnum):
     #     marks an arm whose green came from a flake-suppression rerun
     #     (verify.apply_merge_flake_suppression) rather than a clean first pass —
     #     i.e. the two hosts agreed, but one of them only agreed on a retry.
-    #   - merge_queue's land-time remote-green cross-check emits the same first
-    #     four keys WITHOUT the categories.
+    #   - merge_lane/verify_cross_check.py::cross_check_remote_green emits
+    #     {merge_sha, local_runner, remote_runner, passed, local_category,
+    #     remote_category}, under the same ''-for-clean rule.
     #   - merge_shadow's warm/cold compare emits a wholly different
     #     {merge_commit, shadow_compare, warm_test_count, cold_test_count}.
     verdict_parity_ok = 'verdict_parity_ok'
@@ -361,7 +381,9 @@ class EventType(StrEnum):
     # and local-infra-inconclusive outcomes their own auditable types.
     # verify_cross_check_mismatch: remote PASS vs local trust-anchor FAIL — the
     # land is withheld (fail-closed), the remote runner quarantined, and a
-    # blocking escalation filed. verify_cross_check_inconclusive: the local
+    # blocking escalation filed; payload {merge_sha, remote_runner,
+    # remote_passed, local_passed, local_category, remote_category}.
+    # verify_cross_check_inconclusive: the local
     # cross-check runner was unavailable (RunnerUnavailable) so the remote green
     # is trusted (fail-safe) — the land proceeds but the skipped second opinion
     # is recorded.
@@ -385,19 +407,32 @@ class EventType(StrEnum):
     # verify host.  Absent when verify_env_probes is [] (the shipped default).
     verify_env_parity_ok = 'verify_env_parity_ok'
     verify_env_divergence = 'verify_env_divergence'
-    # data.queue_depth = depth-at-enqueue INCLUDING the newly-queued item
-    # (CAS-retry: qsize()+len(urgent)+1; plain enqueue: qsize() after put)
+    # data.queue_depth = the merge pipeline's depth right after the put,
+    # INCLUDING the newly-queued request: the count that
+    # orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.pipeline_depth,
+    # snapshot()['depth'] and merge_heartbeat.depth share (task 5622).
+    # Absent when the enqueuer holds no merge worker or the read failed.
     # PLUS the merge-pool facts of task 9908, always present and null when
     # unknown: orchestrator/src/orchestrator/merge_pool_facts.py::queued_request_fields.
     merge_queued = 'merge_queued'
-    # data.queue_depth = remaining depth AFTER removal (excludes the dequeued item)
+    # data.queue_depth = the same merge pipeline depth as merge_queued's, read
+    # at the pick, INCLUDING the picked request, which is now merging (task
+    # 5622); absent when the read failed.
     # PLUS the pick record of task 9908 (absent if recording failed): the
     # picked request's id, lane, tier and pin and what still waited, from
     # orchestrator/src/orchestrator/merge_pool_facts.py::PickRecords; the pick
     # and each waiting entry also carry rank, age_secs and, when promotion moved
     # it, base_rank (task 9935).
     merge_dequeued = 'merge_dequeued'
+    # Legacy: merge_deduplicated's name before task 9152, kept so historical rows still parse; nothing writes it.
     merge_coalesced = 'merge_coalesced'
+    # A merge submission deduplicated onto one already in flight (task 9152).
+    # data: {branch, source, eta_seconds when known}. source is 'registry' or
+    # 'worktree' (merge_lane/intake.py), 'workflow'
+    # (workflow.py::TaskWorkflow._submit_to_merge_queue), or
+    # 'duplicate_submission' / 'live_original_redrain'
+    # (merge_lane/intake_buffers.py).
+    merge_deduplicated = 'merge_deduplicated'
     # Periodic queue-depth heartbeat: emitted while items wait in the pipeline.
     # Queue-scoped (task_id=None). Payload: {depth, oldest_age_secs, head_of_line,
     # verify_in_progress}.  Closes the journalctl blind spot during long queue waits.
@@ -935,7 +970,10 @@ class EventType(StrEnum):
     # scheduler_paused: emitted when Harness.pause_scheduler() is called
     #   (whether by the park-stop trip, a sibling cost-ceiling watcher, or a
     #   human operator).  Data payload: {reason, threshold, window_hours}.
-    # scheduler_resumed: emitted when Harness.resume_scheduler() clears the pause.
+    # scheduler_resumed: emitted when Harness.resume_scheduler() releases the
+    #   last hold, so dispatch resumes.  Data payload: {pause_class}.
+    # scheduler_hold_cleared: a partial release (task 4691); other holds remain
+    #   and dispatch stays paused.  Data payload: {pause_class, active_holds}.
     # scheduler_pause_restored: emitted on orchestrator restart when a persisted
     #   pause is loaded from runs.db.  Distinct from scheduler_paused so the
     #   event timeline self-documents cross-run continuity.  Data payload:
@@ -944,6 +982,7 @@ class EventType(StrEnum):
     #   digest.py::repended_during_current_pause).
     scheduler_paused = 'scheduler_paused'
     scheduler_resumed = 'scheduler_resumed'
+    scheduler_hold_cleared = 'scheduler_hold_cleared'
     scheduler_pause_restored = 'scheduler_pause_restored'
     # A resolution re-pended a task while dispatch is paused (task 5311).
     #   Emitted by Harness._flag_repend_while_paused; payload {escalation_id, pause_reason}.
@@ -972,6 +1011,14 @@ class EventType(StrEnum):
     # workflow uses that plan instead of discarding it and re-planning.
     plan_salvaged = 'plan_salvaged'
 
+    # Plan lifecycle restored (PRD S9 D3, boundary row 5c) — emitted by
+    # TaskWorkflow._restamp_after_implementer when an implementer iteration
+    # left plan.json with its lifecycle stripped (a raw edit, not plan-tools)
+    # and orchestrator/plan_restamp.py::restamp_after_agent_edit put back the
+    # lifecycle captured before the iteration. Data payload =
+    # {restored_markers: [<on-disk lifecycle keys put back>]}.
+    plan_lifecycle_restored = 'plan_lifecycle_restored'
+
     # Architect merge-landing-desync exit (plans/architect-already-complete-
     # exits.md §β) — emitted once per `.task/ready_to_merge.json` report by
     # TaskWorkflow._handle_ready_to_merge_report, on BOTH dispositions, so the
@@ -989,6 +1036,16 @@ class EventType(StrEnum):
     # short-circuits a workflow phase (B: revalidation skipped on overlap=0;
     # C: full architect+implementer skipped via SIMPLE_TASK).
     phase_skipped = 'phase_skipped'
+
+    # Execution path selected — emitted on every dispatch by
+    # TaskWorkflow._drive once orchestrator/execution_path.py::
+    # select_execution_path has chosen the pipeline, SIMPLE_TASK or LEAF_OWNER
+    # path. payload = {path, reason, trial_arm, declared_execution_path,
+    # declared_files}. declared_files is the dispatch-time metadata.files,
+    # which the plan-boundary heal later overwrites, so this event is the
+    # durable record of the author's declared footprint
+    # (docs/leaf-owner-trial.md).
+    execution_path_selected = 'execution_path_selected'
 
     # Auto-eval — original task's branch + worktree renamed and a sibling
     # redo task dispatched on the full-architect path so the optimistic
@@ -1336,6 +1393,19 @@ class EventType(StrEnum):
     #                          # began; null for a plan with no priority lookup or no task (task 8261)
     #    legs: [verify_admission_record.py::AdmissionLeg.to_dict()]}
     verify_admission_plan = 'verify_admission_plan'
+    # verify_command_resources — one row per verify command run
+    #   (plans/per-consumer-resource-recording-prd.md C4, D8; task 10459), emitted
+    #   by the DISPATCHING orchestrator: for a local run when its scoped or full
+    #   verify returns (verify.py::_recorded_verify); for a remote run when
+    #   RemoteRunner parses its verdict, no-verdict included. task_id and role are
+    #   also first-class columns (role is the record's); phase 'verify'. About
+    #   4,000 rows a day (projection). Payload:
+    #   {runner,      # 'local', or the remote runner's name
+    #    task_id,     # the dispatcher's; null for a verify with none
+    #    merge_sha,   # the commit a remote merge verify ran; else null
+    #    request_id,  # the remote dispatch's; null for a local run
+    #    record}      # verify_command_resources.py::CommandResources.to_dict(), verbatim
+    verify_command_resources = 'verify_command_resources'
     # verify_admission_heartbeat — from the harness watch
     #   (verify_admission_watch.py::AdmissionWatch), once per tick and only
     #   while any waiter is queued. Payload:
@@ -1365,6 +1435,10 @@ class EventType(StrEnum):
     shadow_cell_skipped = 'shadow_cell_skipped'
     shadow_cell_settled = 'shadow_cell_settled'
     shadow_cell_ended = 'shadow_cell_ended'
+    # shadow_storm_resumed — one row per storm pause lifted. task_id null.
+    #   Producer: orchestrator/src/orchestrator/shadow_eval.py::ShadowCoordinator.resume.
+    #   Payload: {lifted_by, escalation_id, cause, detail, paused_at, resumed_at}
+    shadow_storm_resumed = 'shadow_storm_resumed'
 
     # startup_step_failed — one row per startup step whose outcome is not ok
     #   (plans/startup-hardening-prd.md §3.1). Producer:

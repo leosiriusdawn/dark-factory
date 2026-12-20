@@ -10,7 +10,7 @@ report calls it off its event loop (INV-8). Imports no df_* module.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -54,6 +54,7 @@ from orchestrator.verify_cache.observation_store import (
     Unusable,
     observed_usability,
 )
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.source_model import RULE_VERSION, Place
 from orchestrator.verify_cache.stage1.keying_run import (
     KeyingLimits,
@@ -675,7 +676,8 @@ def _reaching(place: Place, tree: KeyedTree, record: KeyedPass) -> float:
 @dataclass(frozen=True)
 class FigureInputs:
     """What the figures read: the observed tree, the main checkout whose records and runs.db they use, the keying
-    budgets, the time they are measured at, and the ref of main the landings run up to."""
+    budgets, the time they are measured at, the ref of main the landings run up to, and the time budget after which
+    keying starts no more work."""
 
     tree: Path
     main_checkout: Path
@@ -683,6 +685,7 @@ class FigureInputs:
     keying: KeyingLimits
     now: datetime
     main_ref: str
+    budget: RunBudget = field(default_factory=RunBudget.unbounded)
 
 
 @dataclass(frozen=True)
@@ -713,7 +716,7 @@ def measure_figures(inputs: FigureInputs, read: ReadPasses | NoProducer) -> Figu
     git = GitCli(inputs.main_checkout)
     progress = advance(
         observed, inputs.runs_db, inputs.tree, inputs.main_checkout, git, inputs.keying,
-        now=inputs.now, main_ref=inputs.main_ref,
+        now=inputs.now, main_ref=inputs.main_ref, budget=inputs.budget,
     )
     spec = SampleSpec(inputs.keying.files_per_module)
     if not observed:
@@ -990,5 +993,7 @@ def _keying_lines(figures: Figures) -> Iterator[str]:
             )
             yield from (f'  record rebuilt: {reason}' for reason in progress.rebuilt)
             yield from (f'  observations not read: {reason}' for reason in progress.unreadable_observations)
+            if progress.stopped is not None:
+                yield f'  keying stopped: {progress.stopped}'
     yield f'  trees that could not be read: {len(figures.unreadable_trees)}'
     yield from (f'    {reason}' for reason in figures.unreadable_trees)

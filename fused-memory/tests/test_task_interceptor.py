@@ -7092,23 +7092,24 @@ async def test_submit_task_persists_ticket_and_returns_id(
 
 
 # ---------------------------------------------------------------------------
-# step-57: start() flushes prior pending tickets
+# step-57: start() re-parks prior pending tickets for replay (task 3264)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_start_flushes_prior_pending_tickets(
+async def test_start_reparks_prior_pending_tickets_for_replay(
     taskmaster,
     reconciler,
     event_buffer,
     tmp_path,
 ):
-    """interceptor.start() flushes tickets left pending by a previous run.
+    """interceptor.start() re-parks tickets left pending by a previous run.
 
     Scenario: a previous server run submitted a ticket but crashed before
     resolving it.  On restart, a fresh TaskInterceptor with the same
-    tickets.db calls start(), which marks the orphaned pending ticket as
-    failed with reason='server_restart'.
+    tickets.db calls start(), which re-parks the orphaned pending ticket
+    ``awaiting_curation``, due now, with reason 'curation-replay: server_restart',
+    for the ticket janitor's drain to replay.
     """
     from fused_memory.middleware.ticket_store import TicketStore
 
@@ -7132,15 +7133,12 @@ async def test_start_flushes_prior_pending_tickets(
     try:
         await ti.start()
 
-        # The orphaned ticket must now be failed with reason='server_restart'.
         row_after = await fresh_store.get(orphan_id)
         assert row_after is not None, 'Ticket row should still exist after start()'
-        assert row_after['status'] == 'failed', (
-            f'Expected status=failed after start(), got {row_after["status"]!r}'
-        )
-        assert row_after.get('reason') == 'server_restart', (
-            f'Expected reason=server_restart, got {row_after.get("reason")!r}'
-        )
+        assert (
+            row_after['status'], row_after['reason'], row_after['next_attempt_at'],
+            row_after['resolved_at'], row_after['orphan_replays'],
+        ) == ('awaiting_curation', 'curation-replay: server_restart', None, None, 1), row_after
     finally:
         await ti.close()
 
@@ -8555,7 +8553,8 @@ class TestSubmitTaskGuardrailMultiProject:
         dark_factory file), which is NOT all-foreign and stays a hard reject.
         The offending foreign path is still the only entry in matched_paths.
         """
-        interceptor_with_store._prefix_registry = _two_project_registry(tmp_path)
+        registry = _two_project_registry(tmp_path)
+        interceptor_with_store._prefix_registry = registry
 
         try:
             result = await interceptor_with_store.submit_task(
@@ -8575,6 +8574,10 @@ class TestSubmitTaskGuardrailMultiProject:
             f'Expected the offending file in matched_paths: {result}'
         )
         assert result.get('suggested_project') == 'dark_factory'
+        owner_root = registry.root_for_project('dark_factory')
+        assert owner_root is not None
+        remedies = {r['remedy']: r for r in result.get('remedies', [])}
+        assert remedies['resubmit_to_suggested_project']['project_root'] == owner_root
 
         db = ticket_store._require_access().connection
         cursor = await db.execute('SELECT COUNT(*) FROM tickets')
@@ -12061,6 +12064,44 @@ async def test_index_committed_tasks_per_task_failure_does_not_abort_batch(
     assert attempted == ['1', '2']
 
 
+@pytest.mark.asyncio
+async def test_index_committed_tasks_has_every_record_task_in_flight_together(
+    make_curator_interceptor,
+):
+    """commit_planning blocks on this call, so a batch's corpus round-trips
+    must overlap rather than queue (task 4141).
+
+    Each record_task waits, for a bounded number of event-loop turns, until
+    every sibling has arrived; the bound lets a serial loop finish with a
+    peak of one instead of hanging.
+    """
+    curator_mock = curator_double()
+    curator_interceptor = make_curator_interceptor(curator_mock)
+    tasks = [{'id': i, 'title': f'Task {i}', 'metadata': {}} for i in range(1, 4)]
+
+    arrived = 0
+    in_flight = 0
+    peak = 0
+
+    async def rendezvous_record_task(task_id, candidate, project_id):
+        nonlocal arrived, in_flight, peak
+        arrived += 1
+        in_flight += 1
+        peak = max(peak, in_flight)
+        for _ in range(50):
+            if arrived == len(tasks):
+                break
+            await asyncio.sleep(0)
+        in_flight -= 1
+
+    curator_mock.record_task = AsyncMock(side_effect=rendezvous_record_task)
+
+    await curator_interceptor.index_committed_tasks(tasks, '/project')
+
+    assert peak == len(tasks)
+    assert curator_mock.record_task.await_count == len(tasks)
+
+
 # ─────────────────────────────────────────────────────────────────────
 # commit_planning -> search_tasks acceptance (task 2562 item 1, step-3)
 #
@@ -12216,7 +12257,10 @@ async def test_commit_planning_cancelled_does_not_index(
 
     commit_result = await server._tool_manager.call_tool(
         'commit_planning',
-        {'project_root': '/project', 'task_ids': '201', 'target_status': 'cancelled'},
+        {
+            'project_root': '/project', 'task_ids': '201', 'target_status': 'cancelled',
+            'cancel_reason': {'kind': 'moot'},
+        },
     )
     assert 'error' not in commit_result
     assert commit_result['success'] is True

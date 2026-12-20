@@ -2,15 +2,15 @@
 
 This is task kappa, the SOLE leaf / terminal integration gate for wave W4.
 Every producer artifact it exercises (classify_invocation, UsageGate's
-AccountPhase state machine, InvokeSlot.report, invoke_with_cap_retry, the
+AccountPhase state machine, InvokeSlot.observe, invoke_with_cap_retry, the
 per-(account,pid) probe config dirs, and the _shutting_down guard) already
 exists and is green — this module owns NO production code, only the test
 file itself.
 
 Each B-scenario below drives a REAL UsageGate (never a MagicMock) through
 invoke_with_cap_retry with a scripted fake CLI (invoke_fn=), so the full
-production path — account selection -> lease -> classify_invocation ->
-InvokeSlot.report -> UsageGate._transition -> cost-store attribution -- runs
+production path — account selection -> lease -> InvokeSlot.observe
+(classify_invocation) -> UsageGate._transition -> cost-store attribution -- runs
 end to end. Every scenario asserts BOTH sides of the seam: the producer-side
 gate/account state AND the consumer-side observable (retry-loop outcome,
 cost-store record, or steward-inherited loop behaviour).
@@ -35,11 +35,16 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _usage_gate_test_helpers import cap_banner
 
-from shared.cli_invoke import (
-    AgentResult,
-    invoke_with_cap_retry,
+from shared.account_state import (
+    _LEGAL_TRANSITIONS,
+    AccountPhase,
+    AccountState,
+    IllegalTransitionError,
 )
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.cost_store import CostStore
 from shared.invocation_outcome import (
@@ -54,13 +59,8 @@ from shared.invocation_outcome import (
     ZeroOutputWedge,
     classify_invocation,
 )
-from shared.usage_gate import (
-    _LEGAL_TRANSITIONS,
-    AccountPhase,
-    AccountState,
-    IllegalTransitionError,
-    UsageGate,
-)
+from shared.testing_retry_clock import fake_retry_clock
+from shared.usage_gate import AccountVerdict, UsageGate
 
 # ---------------------------------------------------------------------------
 # Harness primitives shared by every B-scenario below (pre-1). Pure
@@ -437,45 +437,27 @@ async def _drive_caphit_record_to_capped(record: dict) -> None:
 
     Uses a 2-account gate so the retry loop can complete: the first
     (scripted) invocation delivers the corpus record's cap output on
-    account[0]. ``UsageGate.detect_cap_hit`` -- the real, non-heuristic
-    recognizer this drive means to exercise -- is hardcoded to
-    ``strict_confirm=True`` regardless of the record's own strict_confirm
-    field (usage_gate.py:795). When the record is ALSO recognized under
-    that hardcoded regime, ``cap_result.cost_usd`` is forced non-zero so
-    the zero-cost/near-instant heuristic net (cli_invoke.py:1030) cannot
-    fire -- without this, every corpus record's untouched
-    turns=0/cost_usd=0.0/duration_ms=0 defaults would trip that fallback
-    net regardless of whether detect_cap_hit's string matcher actually
-    recognized the record, silently masking a real classifier regression
-    behind the same CAPPED end state. The sole exception is
-    claude_toggle_strict_false_cap, whose cap text is recognized ONLY
-    under strict_confirm=False and therefore legitimately depends on the
-    heuristic net; it is left at the corpus's zero-cost defaults so it
-    keeps exercising that fallback path on purpose. Either way, the loop
-    then fails over to account[1], whose scripted OK result ends the
-    retry.
+    account[0], the slot's one classification (``strict_confirm=True``, the
+    only regime for a dispatched attempt, S20 C1) caps it, and the loop fails
+    over to account[1], whose scripted OK result ends the retry.  There is no
+    heuristic net to mask a classifier regression (S20 η, D3): a record the
+    strict classifier does not recognise is returned instead, which
+    TestB3StrictFalseOnlyCapIsReturned pins.
     """
     gate = make_boundary_gate(['acct-0', 'acct-1'])
     capped_acct = gate._accounts[0]
     backend = record.get('backend', 'claude')
     cap_result = agent_result_from_record(record)
-
-    recognized_by_detect_cap_hit = isinstance(
-        classify_invocation(cap_result, strict_confirm=True, backend=backend),
-        CapHit,
-    )
-    if recognized_by_detect_cap_hit:
-        cap_result.cost_usd = 0.01  # blocks the heuristic net -- see docstring
-
     ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
 
-    with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-        result = await invoke_with_cap_retry(
-            gate, f'B3[{record["id"]}]',
-            invoke_fn=scripted_cli(cap_result, ok_result),
-            backend=backend,
-            prompt='hi',
-        )
+    fake, clock = fake_retry_clock()
+    result = await invoke_with_cap_retry(
+        gate, f'B3[{record["id"]}]',
+        invoke_fn=scripted_cli(cap_result, ok_result),
+        backend=backend,
+        prompt='hi',
+        clock=clock,
+    )
 
     assert result.success is True, f'{record["id"]}: expected the loop to end in success'
     assert capped_acct.phase == AccountPhase.CAPPED, (
@@ -484,7 +466,20 @@ async def _drive_caphit_record_to_capped(record: dict) -> None:
     )
 
 
+def _is_strict_cap(record: dict) -> bool:
+    return isinstance(
+        classify_invocation(
+            agent_result_from_record(record),
+            strict_confirm=True,
+            backend=record.get('backend', 'claude'),
+        ),
+        CapHit,
+    )
+
+
 _CLAUDE_CAP_HIT_RECORDS = [r for r in _CAP_HIT_RECORDS if r.get('backend', 'claude') == 'claude']
+_STRICT_CLAUDE_CAP_HIT_RECORDS = [r for r in _CLAUDE_CAP_HIT_RECORDS if _is_strict_cap(r)]
+_STRICT_FALSE_ONLY_CAP_HIT_RECORDS = [r for r in _CLAUDE_CAP_HIT_RECORDS if not _is_strict_cap(r)]
 _BACKEND_WINDOW_CAP_HIT_RECORDS = [
     r for r in _CAP_HIT_RECORDS if r.get('backend') in ('codex', 'gemini')
 ]
@@ -498,16 +493,60 @@ def test_b3_cap_hit_partition_covers_every_record():
     )
 
 
+def test_b3_strict_false_only_records_are_the_known_toggle():
+    """Only the strict_confirm=False toggle row escapes the strict classifier."""
+    assert [r['id'] for r in _STRICT_FALSE_ONLY_CAP_HIT_RECORDS] == [
+        'claude_toggle_strict_false_cap',
+    ]
+
+
 @pytest.mark.asyncio
 class TestB3CapHitDrivesAccountCapped:
-    """Consumer side (two-way): every claude CapHit corpus record, replayed
-    through the fake-CLI harness, transitions the selected account to CAPPED."""
+    """Consumer side (two-way): every claude CapHit corpus record the strict
+    classifier recognises, replayed through the fake-CLI harness, transitions
+    the selected account to CAPPED."""
 
     @pytest.mark.parametrize(
-        'record', _CLAUDE_CAP_HIT_RECORDS, ids=[r['id'] for r in _CLAUDE_CAP_HIT_RECORDS],
+        'record',
+        _STRICT_CLAUDE_CAP_HIT_RECORDS,
+        ids=[r['id'] for r in _STRICT_CLAUDE_CAP_HIT_RECORDS],
     )
     async def test_cap_hit_record_drives_account_to_capped(self, record):
         await _drive_caphit_record_to_capped(record)
+
+
+@pytest.mark.asyncio
+class TestB3StrictFalseOnlyCapIsReturned:
+    """A cap text recognised ONLY under strict_confirm=False is not a cap for a
+    dispatched attempt (S20 C1: strict_confirm=True is its only regime).
+
+    Before S20 η the zero-cost heuristic net turned this record into a
+    synthetic cap; with the net deleted (D3) the failure is returned after one
+    dispatch and the account stays in service.
+    """
+
+    @pytest.mark.parametrize(
+        'record',
+        _STRICT_FALSE_ONLY_CAP_HIT_RECORDS,
+        ids=[r['id'] for r in _STRICT_FALSE_ONLY_CAP_HIT_RECORDS],
+    )
+    async def test_the_failure_is_returned_and_the_account_stays_available(self, record):
+        gate = make_boundary_gate(['acct-0', 'acct-1'])
+        cli = scripted_cli(
+            agent_result_from_record(record),
+            AgentResult(success=True, output='done', cost_usd=0.01),
+        )
+
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, f'B3[{record["id"]}]', invoke_fn=cli, prompt='hi', clock=clock,
+        )
+
+        assert result.success is False
+        assert len(cli.calls) == 1
+        assert fake.sleeps == ()
+        assert gate._accounts[0].phase == AccountPhase.AVAILABLE
+        assert gate.capped_account_names == ()
 
 
 @pytest.mark.asyncio
@@ -534,16 +573,17 @@ class TestB3BackendWindowCapLeavesAccountAvailable:
             AgentResult(success=True, output='done', cost_usd=0.01),
         )
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
-            result = await invoke_with_cap_retry(
-                gate, f'B3[{record["id"]}]',
-                invoke_fn=cli,
-                backend=record['backend'],
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, f'B3[{record["id"]}]',
+            invoke_fn=cli,
+            backend=record['backend'],
+            prompt='hi',
+            clock=clock,
+        )
 
         assert result.success is True
-        assert mock_sleep.await_count == 1
+        assert len(fake.sleeps) == 1
         assert [c['oauth_token'] for c in cli.calls] == [None] * 2
         assert gate.capped_account_names == ()
         assert gate.active_account_name == 'acct-0'
@@ -576,14 +616,15 @@ async def _drive_non_cap_error_and_assert_bounded(result: AgentResult) -> None:
     acct = gate._accounts[0]
     cli = scripted_cli(result)
 
-    with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-        returned = await invoke_with_cap_retry(
-            gate, 'B4[non-cap-marker]',
-            invoke_fn=cli,
-            max_cap_retries=2,
-            backend='claude',
-            prompt='hi',
-        )
+    fake, clock = fake_retry_clock()
+    returned = await invoke_with_cap_retry(
+        gate, 'B4[non-cap-marker]',
+        invoke_fn=cli,
+        max_cap_retries=2,
+        backend='claude',
+        prompt='hi',
+        clock=clock,
+    )
 
     assert returned.success is False, 'expected the local-error result to be returned as-is'
     assert len(cli.calls) == 1, (
@@ -660,14 +701,15 @@ async def _assert_probe_in_flight_skew_does_not_skew_attribution(gate: UsageGate
     # sibling), not the skewed PROBE_IN_FLIGHT account.
     cost_store = RecordingCostStore()
     ok_result = AgentResult(success=True, output='done', cost_usd=0.02)
-    with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-        result = await invoke_with_cap_retry(
-            gate, 'B5[attribution]',
-            invoke_fn=scripted_cli(ok_result),
-            cost_store=cast(CostStore, cost_store),
-            backend='claude',
-            prompt='hi',
-        )
+    fake, clock = fake_retry_clock()
+    result = await invoke_with_cap_retry(
+        gate, 'B5[attribution]',
+        invoke_fn=scripted_cli(ok_result),
+        cost_store=cast(CostStore, cost_store),
+        backend='claude',
+        prompt='hi',
+        clock=clock,
+    )
 
     assert result.success is True
     assert len(cost_store.invocations) == 1
@@ -690,10 +732,10 @@ class TestB5AttributionUnderProbeInFlightSkew:
 
 
 # ---------------------------------------------------------------------------
-# B6 -- InvokeSlot.report() applies its matching gate transition AND settles
+# B6 -- InvokeSlot.observe() applies its matching gate transition AND settles
 # the slot atomically (producer side), so invoke_slot()'s __aexit__ safety
-# net never double-releases/re-transitions once report() has already run.
-# When the invoked fn raises BEFORE report() ever gets a chance to run at
+# net never double-releases/re-transitions once observe() has already run.
+# When the invoked fn raises BEFORE observe() ever gets a chance to run at
 # all, that SAME __aexit__ safety net still releases the claimed probe slot
 # on the exception exit path (consumer side).
 # ---------------------------------------------------------------------------
@@ -701,7 +743,7 @@ class TestB5AttributionUnderProbeInFlightSkew:
 
 async def _assert_probe_released_after_exception(gate: UsageGate, acct: AccountState) -> None:
     """B6 support: after an exception aborts an invocation mid-flight --
-    before ``report()`` ever gets a chance to run -- the claimed probe slot
+    before ``observe()`` ever gets a chance to run -- the claimed probe slot
     must still be released: the account is back to AVAILABLE (not stuck in
     PROBE_IN_FLIGHT), and the gate's DD-5 ``_open`` invariant holds."""
     assert acct.phase == AccountPhase.AVAILABLE
@@ -709,14 +751,14 @@ async def _assert_probe_released_after_exception(gate: UsageGate, acct: AccountS
 
 
 @pytest.mark.asyncio
-class TestB6ReportAtomicity:
-    """InvokeSlot.report() applies its matching gate transition and settles
+class TestB6ObserveAtomicity:
+    """InvokeSlot.observe() applies its matching gate transition and settles
     the slot atomically -- so invoke_slot()'s __aexit__ safety net never
-    double-releases/re-transitions once report() has run, and still
+    double-releases/re-transitions once observe() has run, and still
     releases the claimed probe slot when the invoked fn raises before
-    report() ever gets a chance to run at all."""
+    observe() ever gets a chance to run at all."""
 
-    async def test_report_settles_and_transitions_atomically(self):
+    async def test_observe_settles_and_transitions_atomically(self):
         gate = make_boundary_gate(['acct-a'])
         acct = gate._accounts[0]
         gate._transition(acct, AccountPhase.CAPPED)
@@ -724,30 +766,30 @@ class TestB6ReportAtomicity:
 
         async with gate.invoke_slot() as slot:
             assert acct.phase == AccountPhase.PROBE_IN_FLIGHT  # claimed on entry
-            slot.report(CapHit(resets_at=None, reason='x'))
-            assert slot._settled is True
+            decision = slot.observe(AgentResult(success=False, output='', stderr=cap_banner()))
+            assert decision.verdict is AccountVerdict.CAPPED
+            assert slot.verdict is AccountVerdict.CAPPED
             assert acct.phase == AccountPhase.CAPPED
 
         # Producer side: __aexit__ found the slot already settled and did
         # NOT double-release/re-transition -- the CAPPED verdict from
-        # report() stands untouched.
+        # observe() stands untouched.
         assert acct.phase == AccountPhase.CAPPED
 
-    async def test_exception_before_report_still_releases_probe_slot(self):
+    async def test_exception_before_observe_still_releases_probe_slot(self):
         gate = make_boundary_gate(['acct-0', 'acct-1'])
         probing_acct = gate._accounts[0]
         gate._transition(probing_acct, AccountPhase.CAPPED)
         gate._transition(probing_acct, AccountPhase.PROBING)
 
-        with (
-            pytest.raises(RuntimeError, match='boom'),
-            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-        ):
+        fake, clock = fake_retry_clock()
+        with pytest.raises(RuntimeError, match='boom'):
             await invoke_with_cap_retry(
                 gate, 'B6[exception]',
                 invoke_fn=scripted_cli(RuntimeError('boom')),
                 backend='claude',
                 prompt='hi',
+                clock=clock,
             )
 
         # Consumer side: the exception propagated (not swallowed), and the
@@ -758,7 +800,7 @@ class TestB6ReportAtomicity:
 # ---------------------------------------------------------------------------
 # B7 -- the shared invoke_with_cap_retry loop's zero-output-wedge fresh-
 # fallback guard -- the exact mechanism the steward inherits via its
-# rebuild_prompt + max_cap_retries wiring (task W4-eta), tested at THIS
+# build_prompt + max_cap_retries wiring (task W4-eta), tested at THIS
 # shared seam rather than by importing orchestrator.steward (shared/ must
 # not import orchestrator/ -- see this task's plan design_decisions). A
 # cap-hit resume that then wedges (zero-output timeout on the resumed
@@ -801,20 +843,21 @@ class TestB7StewardWedgeGuardInherited:
         cli = scripted_cli(cap_result, wedge_result, ok_result)
         builds = 0
 
-        async def rebuild_prompt() -> str:
+        async def build_prompt() -> str:
             nonlocal builds
             builds += 1
             return 'rebuilt fresh prompt'
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            result = await invoke_with_cap_retry(
-                gate, 'B7[wedge-guard]',
-                invoke_fn=cli,
-                rebuild_prompt=rebuild_prompt,
-                max_cap_retries=16,
-                backend='claude',
-                prompt='original task prompt',
-            )
+        fake, clock = fake_retry_clock()
+        result = await invoke_with_cap_retry(
+            gate, 'B7[wedge-guard]',
+            invoke_fn=cli,
+            build_prompt=build_prompt,
+            max_cap_retries=16,
+            backend='claude',
+            prompt='original task prompt',
+            clock=clock,
+        )
 
         # Consumer side: the fresh-session fallback fired exactly once, the
         # wedged session was never re-resumed, and the loop terminated

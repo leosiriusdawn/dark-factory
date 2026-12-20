@@ -54,6 +54,8 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_pytest_scratch_temp import arm_scratch_temp_root
+from df_pytest_stable_ids import arm_stable_node_id_guard
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
@@ -99,15 +101,15 @@ from _orch_helpers import (  # noqa: E402
     unchanged_dispatch_row,
 )
 from shared.config_models import UsageCapConfig  # noqa: E402
+from shared.durability import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    Durability,
+    use_durability,
+)
 from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     fake_clock as fake_clock,
 )
 from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     scrub_secret_env as scrub_secret_env,
-)
-from shared.sqlite_durability import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
-    Durability,
-    use_durability,
 )
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
@@ -655,9 +657,13 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Refuse an unsafe ``--basetemp``, arm the suite-wide defences, register plugins and markers.
+    """Choose the scratch temp root, refuse an unsafe ``--basetemp``, arm the suite-wide defences, register plugins and markers.
 
-    The ``reject_unsafe_basetemp`` call comes FIRST and is unrelated to the
+    ``arm_scratch_temp_root`` comes first, so ``reject_unsafe_basetemp`` and
+    ``arm_cost_class_enforcement`` both see the basetemp and temp root it chose
+    (df_pytest_scratch_temp.py, task 13893).
+
+    The ``reject_unsafe_basetemp`` call comes next and is unrelated to the
     marker below: it aborts collection when ``--basetemp`` points inside a live
     task worktree, where every git command this suite runs would resolve against
     the enclosing worktree's repo (task 3355, incident esc-3072-3).
@@ -679,9 +685,11 @@ def pytest_configure(config: pytest.Config) -> None:
     ``addopts`` doesn't set that flag, so this is precautionary rather than
     load-bearing yet.
     """
+    arm_scratch_temp_root(config)
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_fleet_dir_isolation(config)
@@ -811,10 +819,11 @@ def _hermetic_disk_usage(monkeypatch):
 
 
 @pytest.fixture(scope='session', autouse=True)
-def _scratch_sqlite_durability():
+def _scratch_durability():
     """The suite's throwaway tmp-dir stores apply ``shared.sqlite_durability.SCRATCH_TRIAD``: synchronous OFF only.
 
-    A ``production_durability`` test sees FULL. Guard: test_scratch_sqlite_durability.py. The selection
+    SCRATCH also skips Python-level fsync through ``shared.durability.durable_fsync``. A
+    ``production_durability`` test sees FULL. Guard: test_scratch_durability.py. The selection
     lasts the whole session, so a package tested after this one in a shared session would inherit SCRATCH.
     """
     with use_durability(Durability.SCRATCH):
@@ -823,7 +832,7 @@ def _scratch_sqlite_durability():
 
 @pytest.fixture(autouse=True)
 def _production_durability_when_marked(request):
-    """A ``production_durability`` test's stores apply ``shared.sqlite_durability.DURABILITY_TRIAD``."""
+    """A ``production_durability`` test's stores apply ``shared.sqlite_durability.DURABILITY_TRIAD`` and its files fsync."""
     if request.node.get_closest_marker('production_durability') is None:
         yield
         return
@@ -855,6 +864,16 @@ def _isolate_mcp_lifecycle_session(monkeypatch):
     global, only stop() clears it, and ``mcp_call`` prefers it over its url (task 9528).
     """
     monkeypatch.setattr('orchestrator.mcp_lifecycle._session', None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_build_cache_observer(monkeypatch):
+    """Every test starts with no process build-cache observer, and one bound during it is undone at teardown.
+
+    ``orchestrator/src/orchestrator/harness.py::Harness._start_escalation_server`` binds
+    one and only ``_stop_escalation_server`` unbinds it (task 10786, esc-10786-1).
+    """
+    monkeypatch.setattr('orchestrator.build_cache_observer._PROCESS.observer', None)
 
 
 @pytest.fixture(autouse=True)
@@ -1374,6 +1393,9 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     config.orphan_l0_check_interval_secs = 60.0
     config.orphan_l0_reaper_enabled = False
     config.orphan_l0_timeout_secs = 600.0
+    config.stale_l0_surface_enabled = False
+    config.stale_l0_surface_interval_secs = 900.0
+    config.stale_l0_surface_threshold_secs = 3600.0
     config.terminal_status_watcher_enabled = False
     config.terminal_status_poll_interval_secs = 30.0
     # Stranded-in-progress reconcile sweep — disabled by default in tests so

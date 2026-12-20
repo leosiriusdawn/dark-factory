@@ -1,4 +1,4 @@
-"""The public CLI runner contract: ``shared.cli_invoke.run_cli_subprocess``.
+"""The public CLI runner contract: ``shared.claude_runner.run_cli_subprocess``.
 
 Every spawning test drives a REAL child written into ``tmp_path``. The
 group-kill tests use a fake that Popen-s a ``sleep 30`` grandchild into its
@@ -25,12 +25,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.cli_invoke import (
-    SubprocessResult,
-    TranscriptWatch,
-    invoke_claude_agent,
-    run_cli_subprocess,
-)
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_invoke import invoke_claude_agent
+from shared.cli_result import SubprocessResult
 from shared.proc_group import pid_running, process_group_terminated
 from shared.testing_cli_runner import (
     CANNED_CLAUDE_OUTPUT,
@@ -358,9 +355,9 @@ class TestCancellation:
                 await hang_forever.wait()
 
         with (
-            patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
+            patch('shared.claude_runner.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch(
-                'shared.cli_invoke.terminate_process_group',
+                'shared.claude_runner.terminate_process_group',
                 side_effect=fake_terminate_process_group,
             ),
         ):
@@ -383,9 +380,7 @@ class TestCancellation:
 def test_subprocess_result_is_frozen() -> None:
     result = SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        mutable: Any = result
-        mutable.returncode = 1
+    pytest.raises(dataclasses.FrozenInstanceError, setattr, result, 'returncode', 1)
 
 
 @pytest.fixture

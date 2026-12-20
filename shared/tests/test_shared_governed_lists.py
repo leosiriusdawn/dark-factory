@@ -122,6 +122,7 @@ BLESSED_TASK_METADATA_KEYS = governed_exceptions(
     dispositions={
         'cancel_dispositions': Policy('inv12-task-metadata-blessed-keys'),
         'cancel_reason': Policy('inv12-task-metadata-blessed-keys'),
+        'execution_path': Policy('inv12-task-metadata-blessed-keys'),
         'filed_from_project': Policy('inv12-task-metadata-blessed-keys'),
         'gate_escalated_preconditions': Policy('inv12-task-metadata-blessed-keys'),
         'merge_carrier_hold': Policy('inv12-task-metadata-blessed-keys'),
@@ -149,6 +150,15 @@ RUFF_CONFIG_SUPPRESSIONS = governed_exceptions(
     },
 )
 
+
+USAGE_GATE_PRIVATE_REACH_BASELINE = governed_exceptions(
+    'shared_tests.usage_gate_private_reach_baseline',
+    'A test file that reaches a UsageGate private name (gate._<name>) instead of its public '
+    'test seam; its count may only fall.',
+    ['shared/tests/usage_gate_private_reach_baseline.json'],
+    default=Debt(TaskRef(14517)),
+    default_covers=1,
+)
 
 def _write_tree(root: Path, files: Mapping[str, str]) -> None:
     for relpath, text in files.items():

@@ -170,6 +170,15 @@ class AddMemoryReplay:
         self._clock = clock
         self._in_flight: dict[str, asyncio.Task[_FlightOutcome]] = {}
 
+    @property
+    def window(self) -> timedelta:
+        """How long a landed write answers its retries: the one source of a write key's replay lifetime.
+
+        ``services/triage_store.py::TriageStore`` is built with this value, so a
+        shadow trial's lifetime is the replay's own (task 14596).
+        """
+        return self._window
+
     @classmethod
     def from_config(
         cls,

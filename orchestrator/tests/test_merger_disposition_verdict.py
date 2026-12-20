@@ -27,7 +27,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _workflow_helpers import _make
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing_elision import ends_in_elided
 
 from orchestrator.mcp.verdict_tools import _envelope

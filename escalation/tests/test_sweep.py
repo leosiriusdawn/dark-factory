@@ -373,7 +373,7 @@ class TestSweepSafety:
         )
 
         with (
-            caplog.at_level(logging.DEBUG, logger='escalation.queue'),
+            caplog.at_level(logging.DEBUG, logger='escalation.scan'),
             patch.object(Path, 'read_text', unreadable_read_text(doomed)),
         ):
             report = sweep.sweep(tmp_path, apply=True)
@@ -1715,8 +1715,8 @@ class TestScanLogsNameTheScanThatHitTheFile:
     Before the shared helper, sweep()'s and reap_loose_archive_files()' parse
     failures were distinguishable by their own wording ('skipping unparsable
     %s' vs 'reap_loose: skipping unparsable %s') on the ``escalation.sweep``
-    logger.  Routing both through a helper that lives in queue.py moved them
-    onto the ``escalation.queue`` logger with one shared message, so the
+    logger.  Routing both through ``scan.py::read_escalation_for_scan`` moved
+    them onto the ``escalation.scan`` logger with one shared message, so the
     ``context`` prefix is now the ONLY thing that tells an operator which of
     the two passes hit the file — and a logger-name filter no longer helps.
     That makes it a contract, not a nicety.
@@ -1730,7 +1730,7 @@ class TestScanLogsNameTheScanThatHitTheFile:
     def test_root_sweep_parse_failure_names_the_root_sweep(self, tmp_path: Path, caplog):
         (tmp_path / 'esc-99-1.json').write_text('{not valid json')
 
-        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
+        with caplog.at_level(logging.WARNING, logger='escalation.scan'):
             sweep.sweep(tmp_path, apply=True)
 
         msgs = self._messages(caplog)
@@ -1743,7 +1743,7 @@ class TestScanLogsNameTheScanThatHitTheFile:
         archive_root.mkdir(parents=True)
         (archive_root / 'esc-99-1.json').write_text('{not valid json')
 
-        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
+        with caplog.at_level(logging.WARNING, logger='escalation.scan'):
             sweep.reap_loose_archive_files(tmp_path, apply=True)
 
         msgs = self._messages(caplog)
@@ -1769,7 +1769,7 @@ class TestScanLogsNameTheScanThatHitTheFile:
             resolved_at=self.RESOLVED_AT, resolved_by='steward',
         )
 
-        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
+        with caplog.at_level(logging.WARNING, logger='escalation.scan'):
             sweep.sweep(tmp_path, apply=True)
 
         msgs = self._messages(caplog)

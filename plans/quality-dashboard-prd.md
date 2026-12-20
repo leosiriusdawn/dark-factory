@@ -708,6 +708,25 @@ newest marker. "Absent" means only that no segment has yet reached 100. Artefact
 are dropped from the EWMA and CUSUM inputs. Homes:
 `dashboard/src/dashboard/data/quality_series.py::_control_chart` and `::_cost_analysis`.
 
+**Correction (task 12325, 2026-12-18).** Two shrinks of the served wire. Their single home is
+`dashboard/src/dashboard/data/quality_series.py`.
+- Replaced: Correction (γ)'s "each axis point carries `git_first_parent` and `late_claim`". An axis
+  point always carries `{ordinal, merge_sha, task_id, landed_at}`. It carries `unit_id` only when
+  the unit is not its own `merge_sha` (a late claim's own unit), `git_first_parent` only when it is
+  false, and `late_claim` only when it is true. An absent key reads as the plain landing's value:
+  `unit_id` = `merge_sha`, `git_first_parent` = true, `late_claim` = false. Off-first-parent
+  landings and late claims still stay on the axis (sketch row 3). Home: `::AxisPoint.to_wire`.
+- Changed: `rolling.center`, `rolling.lo`, `rolling.hi`, `ewma.line` and `ewma.ucl` are served at
+  4 significant digits (`::SERIES_SIGNIFICANT_DIGITS`, rounded only in `::Rolling.to_wire` and
+  `::Ewma.to_wire`). The relative error is at most 5e-4, under a tenth of a pixel on the tab's
+  charts. Every statistic, alarm and baseline is computed at full precision before that rounding,
+  so no alarm or baseline moves. `points`, headlines, `baseline`, `cost_model`, `modules` and
+  `before_after` are not rounded; `rolling.n` stays an exact count.
+- Why: the `window=all` body for df was 5,011,081 bytes at 5,316 landings on 2026-12-18 13:58Z,
+  over its 4,900,000-byte payload budget. On that body the rounding saves 1,240,451 bytes and the
+  sparse axis 509,952. Served by this change's code over the same store, the body is 3,260,946
+  bytes at 5,317 landings.
+
 ### Markers (`dashboard/src/dashboard/data/quality_markers.py`)
 
 `derived_markers(runs_db, project_id, snapshots) -> list[Marker]` (decision 11 rules, idempotent, persisted

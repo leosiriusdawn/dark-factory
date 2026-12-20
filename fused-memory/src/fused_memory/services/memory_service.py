@@ -27,7 +27,12 @@ from fused_memory.backends.mem0_client import (
 from fused_memory.config.schema import (
     FusedMemoryConfig,
 )
-from fused_memory.memory_metadata import stamp_declaration
+from fused_memory.memory_metadata import (
+    CHILD_KINDS,
+    RelatedNoteReference,
+    stamp_declaration,
+    stamp_related_note,
+)
 from fused_memory.middleware import dead_letter_escalator
 from fused_memory.models.enums import (
     CATEGORY_SOURCE_METADATA_KEY,
@@ -201,6 +206,30 @@ _MEM0_GROUP_PREFIX = 'mem0_'
 # result and an empty one is anomalous (the empty-result WARNING). Flip this in
 # lockstep if that pin is ever lifted.
 _MEM0_ADD_INFER_PINNED_FALSE = True
+
+
+def _require_standalone_mem0_note(meta: dict[str, Any], *, write_mem0: bool) -> None:
+    """Refuse a related-note reference on a write that keeps no standalone Mem0 note.
+
+    Invariant (PRD write-triage-shadow §3): the reference rides on the NEW
+    standalone note, so the write must reach Mem0 and must not be a child.
+    The child test restates ``server/grouped_read.py::child_parent_id``
+    because services must not import server. A non-``str`` ``kind`` means
+    "not a child" (task 6720's target rule), left for the kind validator to
+    refuse. Task 6720 replaces this body with ``memory_metadata.child_parent_id``.
+    """
+    kind = meta.get('kind')
+    parent_id = meta.get('parent_id')
+    is_child = (
+        isinstance(kind, str) and kind in CHILD_KINDS
+        and isinstance(parent_id, str) and bool(parent_id)
+    )
+    if not write_mem0 or is_child:
+        raise ValueError(
+            'related_note needs a standalone Mem0 note: '
+            f'reaches_mem0={write_mem0}, child={is_child} '
+            '(the reference is never carried by a Graphiti-only write or a child)'
+        )
 
 
 class MemoryService:
@@ -1183,6 +1212,8 @@ class MemoryService:
         _source: str = 'mcp_tool',
         declared_referents: list[dict] | None = None,
         defer_transient_mem0_failure: bool = True,
+        write_op_id: str | None = None,
+        related_note: RelatedNoteReference | None = None,
     ) -> AddMemoryResponse:
         """Classified write: the Graphiti-primary leg enqueues a full Graphiti extraction, the Mem0-primary leg writes Mem0 directly.
 
@@ -1207,6 +1238,18 @@ class MemoryService:
         failure is then reported failed, not queued, and is safe to re-run
         (a transient failure proves nothing persisted, per
         ``mem0_write_retry.classify_transient_provider_failure``).
+
+        ``write_op_id`` journals the write under a caller-chosen id instead of a
+        fresh one, so the caller can read its durable receipt
+        (``WriteJournal.mem0_receipt``); the triage observer shares one id
+        between an attach and its fallback (task 14596).
+
+        ``related_note`` is a server-only binding of the new standalone note to
+        an earlier record (``memory_metadata.RELATED_NOTE``); only the
+        write-triage live writer passes it. A caller's value in ``metadata``
+        is always discarded. It needs a Mem0 standalone to ride on, so a write
+        that keeps no Mem0 note, or whose metadata makes it a child, raises
+        ``ValueError`` before anything is written.
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
 
@@ -1238,6 +1281,7 @@ class MemoryService:
             else parse_declaration(declared_referents, group_id=scope.graphiti_group_id)
         )
         stamp_declaration(meta, declaration, project_id=scope.project_id)
+        stamp_related_note(meta, related_note)
 
         normalize_task_id_metadata(meta)
         apply_cycle_summary_metadata_tagging(
@@ -1248,6 +1292,8 @@ class MemoryService:
         # censused as unknown, and before any intent or backend call, so a
         # rejection leaves nothing half-written on either store.
         write_mem0 = routes_to_mem0(resolved_category, dual_write=dual_write)
+        if related_note is not None:
+            _require_standalone_mem0_note(meta, write_mem0=write_mem0)
 
         await apply_memory_metadata_validation(
             meta,
@@ -1294,7 +1340,7 @@ class MemoryService:
                 **journal_params(classification_fallback),
             },
             source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
+            session_id=session_id, causation_id=causation_id, write_op_id=write_op_id,
         ) as op:
             # Graphiti: enqueue via durable queue (async, but durably persisted)
             if graphiti_referents is not None:
@@ -1475,7 +1521,7 @@ class MemoryService:
             )
         else:
             await self._write_journal.resolve_mem0_intent(
-                intent_id, Mem0IntentStatus.COMPLETED
+                intent_id, Mem0IntentStatus.COMPLETED, memory_ids=outcome.memory_ids
             )
         return Mem0LegResult(outcome)
 
@@ -1669,6 +1715,7 @@ class MemoryService:
                         intent_id,
                         Mem0IntentStatus.COMPLETED,
                         reason='reconciled: re-issued after failed-only mem0 backend_op',
+                        memory_ids=landed.memory_ids,
                     )
                     summary['reissued'] += 1
                     logger.warning(
@@ -1757,8 +1804,10 @@ class MemoryService:
         meta[CATEGORY_SOURCE_METADATA_KEY] = CategorySource.explicit.value
         # No completion-claim gate runs on this path, so it never tags.
         stamp_unverified_claim(meta, False)
-        # A system record carries no declaration: a forged link key is dropped.
+        # A system record carries no declaration and no related note: a forged
+        # link key or reference is dropped.
         stamp_declaration(meta, None, project_id=project_id)
+        stamp_related_note(meta, None)
 
         # The same task_id, cycle_summary and vocabulary handling as add_memory.
         normalize_task_id_metadata(meta)
@@ -1980,6 +2029,9 @@ class MemoryService:
     async def get_episodes(self, project_id: str = 'main', last_n: int = 10) -> list[dict]:
         return await self._reads.get_episodes(project_id=project_id, last_n=last_n)
 
+    async def get_episode(self, episode_uuid: str, project_id: str) -> dict:
+        return await self._reads.get_episode(episode_uuid=episode_uuid, project_id=project_id)
+
     async def get_episode_content(self, episode_uuid: str, project_id: str) -> str | None:
         return await self._reads.get_episode_content(episode_uuid=episode_uuid, project_id=project_id)
 
@@ -2007,6 +2059,9 @@ class MemoryService:
 
     async def get_memory_by_id(self, project_id: str, memory_id: str) -> dict | None:
         return await self._reads.get_memory_by_id(project_id=project_id, memory_id=memory_id)
+
+    async def get_memories_by_ids(self, project_id: str, memory_ids: Sequence[str]) -> dict[str, dict]:
+        return await self._reads.get_memories_by_ids(project_id=project_id, memory_ids=memory_ids)
 
     async def cosine_to_memories(
         self, *, query: str, memory_ids: Sequence[str], project_id: str,
@@ -2084,6 +2139,13 @@ class MemoryService:
     async def refuse_if_children(self, memory_id: str, *, project_id: str) -> None:
         await self._memory_mutations.refuse_if_children(memory_id, project_id=project_id)
 
+    async def refuse_if_curator_retained(
+        self, memory_ids: Sequence[str], *, project_id: str, cascade: bool = False
+    ) -> None:
+        await self._memory_mutations.refuse_if_curator_retained(
+            memory_ids, project_id=project_id, cascade=cascade,
+        )
+
     async def memory_exists(
         self, memory_id: str, *, store: SourceStore, project_id: str
     ) -> bool:
@@ -2160,9 +2222,30 @@ class MemoryService:
         session_id: str | None = None,
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
+        *,
+        expected_old_endpoint_uuid: str | None = None,
     ) -> dict:
         return await self._graph_mutations.reassign_edge(
             edge_uuid=edge_uuid, new_endpoint_uuid=new_endpoint_uuid, which_end=which_end,
+            project_id=project_id, agent_id=agent_id, session_id=session_id,
+            causation_id=causation_id, _source=_source,
+            expected_old_endpoint_uuid=expected_old_endpoint_uuid,
+        )
+
+    async def split_entity(
+        self,
+        entity_uuid: str,
+        new_name: str,
+        edge_uuids: list[str],
+        *,
+        project_id: str,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        causation_id: str | None = None,
+        _source: str = 'mcp_tool',
+    ) -> dict:
+        return await self._graph_mutations.split_entity(
+            entity_uuid=entity_uuid, new_name=new_name, edge_uuids=edge_uuids,
             project_id=project_id, agent_id=agent_id, session_id=session_id,
             causation_id=causation_id, _source=_source,
         )

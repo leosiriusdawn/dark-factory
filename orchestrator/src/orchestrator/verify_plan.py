@@ -23,10 +23,13 @@ from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.pytest_markers import (
+    LocatedPytestConfig,
+    NoPytestConfig,
+    PytestConfigLookup,
     _module_scope_statements,
     addopts_tokens,
     deselecting_expression_for_targets,
-    locate_pytest_config,
+    lookup_pytest_config,
 )
 from orchestrator.screen_manifest import ManifestCheck, parse_screen_manifest_text
 from orchestrator.verify_artifact_consumers import (
@@ -610,7 +613,16 @@ def pytest_config_path_for_command(
     cmd: VerifyCmd,
     worktree_reader: Callable[[str], str | None],
 ) -> str | None:
-    """The worktree-relative config file pytest reads for *cmd*, else None.
+    """The path projection of :func:`pytest_config_lookup_for_command`: the config's path, else None."""
+    found = pytest_config_lookup_for_command(cmd, worktree_reader)
+    return found.path if isinstance(found, LocatedPytestConfig) else None
+
+
+def pytest_config_lookup_for_command(
+    cmd: VerifyCmd,
+    worktree_reader: Callable[[str], str | None],
+) -> PytestConfigLookup:
+    """The worktree-relative config file pytest reads for *cmd*, as a structured outcome.
 
     THE one answer to "where is the ini file", shared by the marker-deselection
     probe (:func:`deselecting_expression_for_command`) and the serial-recovery
@@ -636,10 +648,12 @@ def pytest_config_path_for_command(
     the root's.
 
     BOUNDED at the reader's root: the walk never looks above it, so any config
-    it finds is the same one pytest finds first, and finding none refuses —
-    correct-or-None (``pytest_markers.py::locate_pytest_config``).
+    it finds is the same one pytest finds first, and the walk's other outcomes
+    (NONE_IN_TREE, MALFORMED) say why it found none
+    (``pytest_markers.py::lookup_pytest_config``).
 
-    REFUSES rather than guesses, each fail-safe for every consumer:
+    Answers ``NoPytestConfig.REFUSED`` rather than guesses, without a read,
+    each fail-safe for every consumer:
 
     1. a *cmd* that is not PYTEST at all (``npm test``, a shell script): a
        pyproject's ``addopts`` describe a suite this command never invokes;
@@ -652,19 +666,19 @@ def pytest_config_path_for_command(
     4. a target or cwd that is absolute or escapes the reader's root.
     """
     if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None:
-        return None
+        return NoPytestConfig.REFUSED
     if any(names_a_config_file(flag) for flag in cmd.base_flags):
-        return None
+        return NoPytestConfig.REFUSED
     cwd = posixpath.normpath(cmd.cwd_rel or '.')
     paths = _resolved_target_paths(cmd)
     if escapes_reader_root(cwd) or any(escapes_reader_root(path) for path in paths):
-        return None
+        return NoPytestConfig.REFUSED
     start_dirs = [
         posixpath.dirname(path) if worktree_reader(path) is not None else path
         for path in paths
     ]
     start = posixpath.commonpath(start_dirs) if start_dirs else cwd
-    return locate_pytest_config(start, worktree_reader)
+    return lookup_pytest_config(start, worktree_reader)
 
 
 def _governing_pyproject(

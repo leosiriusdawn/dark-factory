@@ -16,7 +16,8 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from shared.cli_invoke import SubprocessResult
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD
+from shared.cli_result import SubprocessResult
 from shared.sysprompt_digest import sysprompt_sha
 
 from orchestrator.agents.invoke import invoke_agent
@@ -117,7 +118,7 @@ async def _dispatch(
             cwd=workdir,
             model='opus',
             max_turns=1,
-            max_budget_usd=0.01,
+            max_budget_usd=INVOCATION_COST_FLOOR_USD,
             sandbox_modules=sandbox_modules,
             runner=runner,
             **kwargs,
@@ -201,7 +202,7 @@ async def test_result_digest_names_the_composed_bytes_the_cli_read(
     with dispatch_context():
         result = await invoke_agent(
             prompt='hi', system_prompt=_ROLE_PROMPT, cwd=session_dir, model='opus',
-            max_turns=1, max_budget_usd=0.01, sandbox_modules=sandbox_modules,
+            max_turns=1, max_budget_usd=INVOCATION_COST_FLOOR_USD, sandbox_modules=sandbox_modules,
             runner=runner, claude_md_in_system_prompt=True,
         )
     [spawn] = runner.spawns

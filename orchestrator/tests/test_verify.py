@@ -9186,7 +9186,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9232,7 +9232,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         # No orchestrator.yaml in tmp_path → discovery returns {} → global fallback fires
         passing = self._make_passing_result()
@@ -9267,7 +9267,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         # Pass a different root → resolved paths differ → must re-discover
         other_root = tmp_path / 'other_root'
@@ -9311,7 +9311,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9371,7 +9371,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9442,7 +9442,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -10043,6 +10043,16 @@ class TestBuildSummaryPayload:
         payload = self._build(runs, 'passed', '')
         assert payload['rc'] == 0
         assert payload['commands'] == []
+
+    def test_leg_resources_rides_through_and_reads_none_on_a_run_without_it(self):
+        """A remote stream's ``leg_resources`` list survives the whitelist; any other entry carries None (task 10459)."""
+        leg_records = [{'leg': 'test', 'capture': 'unavailable'}]
+        runs = _make_runs(include_lint=True)
+        runs[0] = {**runs[0], 'leg_resources': leg_records}
+
+        commands = self._build(runs)['commands']
+
+        assert [c['leg_resources'] for c in commands] == [leg_records, None]
 
 
 class TestArchiveVerifyLogs:

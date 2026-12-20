@@ -24,7 +24,7 @@ import inspect
 import pkgutil
 import sqlite3
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,7 +34,7 @@ import pytest
 import shared.runs_read
 from shared.cost_store import CostStore
 from shared.run_events import EventType
-from shared.runs_read.events import EventRow, events_of_types
+from shared.runs_read.events import EventRow, events_of_any_type, events_of_types
 from shared.runs_read.fixture import write_runs_db_fixture
 from shared.runs_read.flake import FlakeObservation, first_flake_observed_at, flake_verdicts
 from shared.runs_read.markers import (
@@ -75,7 +75,12 @@ from shared.runs_read.quality import (
     unrecognised_train_event_ids,
 )
 from shared.runs_read.query import Read, RunsQuery, parse_producer_timestamp, read_runs_db
-from shared.runs_read.task_results import TaskResultRow, task_results_in_window
+from shared.runs_read.scheduler import SchedulerStateRow, scheduler_state_rows
+from shared.runs_read.task_results import (
+    TaskResultRow,
+    review_cycle_totals,
+    task_results_in_window,
+)
 
 from orchestrator.event_store import EventStore
 from orchestrator.flake_ledger import (
@@ -85,6 +90,7 @@ from orchestrator.flake_ledger import (
     ensure_schema,
     record_flake_occurrence,
 )
+from orchestrator.pause_policy import PauseClass
 from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow_types import WorkflowOutcome
@@ -97,6 +103,7 @@ _PROJECT = "project-c"
 _TASK = "4242"
 _LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
 _EMITTED = (EventType.task_started, EventType.task_completed)
+_PAUSE_REASON = "halted by contract"
 _DONE_SHA = "d" * 40
 _TRAIN_SHA = "e" * 40
 _ATTRIBUTED_SHA = "f" * 40
@@ -128,6 +135,18 @@ def _check_events(rows: list[EventRow]) -> None:
     assert all(r.run_id == _RUN_ID and r.task_id == _TASK for r in rows)
     assert all(r.timestamp.tzinfo is not None for r in rows)
     assert dict(rows[1].data) == {"outcome": "done"}
+    assert rows[0].phase == "execute"
+    assert rows[1].phase is None
+
+
+def _check_every_event(rows: list[EventRow]) -> None:
+    """Every row the producers wrote, newest first; the two task events among them."""
+    ids = [r.id for r in rows]
+    assert ids == sorted(ids, reverse=True)
+    assert all(isinstance(r.event_type, EventType) for r in rows)
+    assert all(r.timestamp.tzinfo is not None for r in rows)
+    emitted = [r.event_type for r in rows if r.event_type in _EMITTED]
+    assert emitted == list(reversed(_EMITTED))
 
 
 def _check_task_results(rows: list[TaskResultRow]) -> None:
@@ -136,6 +155,19 @@ def _check_task_results(rows: list[TaskResultRow]) -> None:
     assert (row.run_id, row.task_id, row.project_id) == (_RUN_ID, _TASK, _PROJECT)
     assert row.outcome == "done"
     assert row.completed_at.tzinfo is not None
+
+
+def _check_review_cycle_totals(totals: Mapping[str, int | None]) -> None:
+    assert dict(totals) == {_TASK: 0}
+    assert type(totals[_TASK]) is int
+
+
+def _check_scheduler_state_rows(rows: list[SchedulerStateRow]) -> None:
+    (row,) = rows
+    assert isinstance(row, SchedulerStateRow)
+    assert (row.project_id, row.pause_reason) == (_PROJECT, _PAUSE_REASON)
+    assert isinstance(row.pause_at, str)
+    assert row.pause_class == "operator"
 
 
 def _check_done_merge_landings(rows: list[LandingEvent]) -> None:
@@ -243,9 +275,21 @@ _ROWS: dict[str, _Row[Any]] = {
         build=lambda: events_of_types(_EMITTED),
         check_real=_check_events,
     ),
+    "shared.runs_read.events.events_of_any_type": _Row(
+        build=lambda: events_of_any_type(newest_first=True),
+        check_real=_check_every_event,
+    ),
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
         check_real=_check_task_results,
+    ),
+    "shared.runs_read.scheduler.scheduler_state_rows": _Row(
+        build=scheduler_state_rows,
+        check_real=_check_scheduler_state_rows,
+    ),
+    "shared.runs_read.task_results.review_cycle_totals": _Row(
+        build=lambda: review_cycle_totals([_TASK]),
+        check_real=_check_review_cycle_totals,
     ),
     "shared.runs_read.quality.done_merge_landings": _Row(
         build=done_merge_landings,
@@ -361,7 +405,7 @@ def _write_through_the_real_producers(db: Path) -> Path:
     now = datetime.now(UTC).isoformat()
 
     events = EventStore(db, _RUN_ID)
-    assert events.emit(EventType.task_started, task_id=_TASK) is not None
+    assert events.emit(EventType.task_started, task_id=_TASK, phase="execute") is not None
     assert events.emit(EventType.task_completed, task_id=_TASK, data={"outcome": "done"}) is not None
     assert events.emit(
         EventType.merge_finalized, task_id=_TASK,
@@ -408,6 +452,13 @@ def _write_through_the_real_producers(db: Path) -> Path:
         _RUN_ID,
         TaskReport(_TASK, "contract task", WorkflowOutcome.DONE, completed_at=now),
         _PROJECT,
+    )
+    runs.save_scheduler_pause(
+        project_id=_PROJECT,
+        reason=_PAUSE_REASON,
+        pause_at_iso=now,
+        set_by_run_id=_RUN_ID,
+        pause_class=PauseClass.OPERATOR,
     )
 
     async def write_costs() -> None:

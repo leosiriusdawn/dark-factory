@@ -49,7 +49,6 @@ def _vendor_credentials(monkeypatch):
         configs.GLM_AUTH_TOKEN_ENV,
         configs.DEEPSEEK_AUTH_TOKEN_ENV,
         configs.MINIMAX_AUTH_TOKEN_ENV,
-        configs.KIMI_AUTH_TOKEN_ENV,
     ):
         monkeypatch.setenv(token_env, 'k')
 

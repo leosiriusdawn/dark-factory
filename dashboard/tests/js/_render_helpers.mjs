@@ -2,12 +2,13 @@
 // jsx_render_quality.test.mjs, jsx_render_memory.test.mjs,
 // jsx_render_overview.test.mjs, jsx_render_task_deps.test.mjs,
 // jsx_render_task_built_on.test.mjs,
-// jsx_render_escalations.test.mjs, render_app_shell.test.mjs,
-// render_asset_skew.test.mjs): opening a dashboard window that must stay
-// console.error-free, or one whose contained throws the test checks itself;
-// clicking, switching the page's tab from its rail, and finding a task's graph
-// node, its Orchestrators-table row and its Tasks-tab detail pane; finding the
-// one element carrying a data-testid; mounting a child inside a
+// jsx_render_escalations.test.mjs, jsx_render_merge.test.mjs,
+// render_app_shell.test.mjs, render_asset_skew.test.mjs): opening a dashboard
+// window that must stay console.error-free, or one whose contained throws the
+// test checks itself; clicking, switching the page's tab from its rail, and
+// finding a task's graph node, its Orchestrators-table row and its Tasks-tab
+// detail pane; finding the one element carrying a data-testid, the one
+// StatTile with a label and the one panel with a title; mounting a child inside a
 // RenderFailureBoundary and reading render-failure notices; letting React's
 // async act() run; and answering on-demand fetches by url.
 import assert from 'node:assert/strict';
@@ -92,6 +93,22 @@ export function oneByTestId(root, testId) {
   const found = root.querySelectorAll(`[data-testid="${testId}"]`);
   assert.equal(found.length, 1, `expected exactly one [data-testid="${testId}"], found ${found.length}`);
   return found[0];
+}
+
+// The one StatTile whose label reads `label`.
+export function statTile(container, label) {
+  const tiles = [...container.querySelectorAll('.kpi')].filter(
+    tile => tile.querySelector('.lbl')?.firstChild?.textContent === label,
+  );
+  assert.equal(tiles.length, 1, `expected exactly one "${label}" StatTile`);
+  return tiles[0];
+}
+
+// The one panel whose title starts with `prefix`.
+export function panelTitled(container, prefix) {
+  const titles = [...container.querySelectorAll('.panel-head > .title')].filter(title => title.textContent.startsWith(prefix));
+  assert.equal(titles.length, 1, `expected exactly one panel titled "${prefix}…"`);
+  return titles[0].closest('.panel');
 }
 
 export const NOTICE_SELECTOR = '[data-testid$="-render-failure-banner"]';

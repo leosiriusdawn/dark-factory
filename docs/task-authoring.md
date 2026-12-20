@@ -607,6 +607,15 @@ carrying this metadata against `main` and caches the result per
 very next tick with no operator action, since a new SHA prunes the stale
 cache entry.
 
+`metadata.delivered_checks` is the executable copy: the gate reads nothing
+else, and a capability-manifest sidecar is the authored record it is synced
+from. A producer whose checks the stamper copied also carries
+`metadata.delivered_checks_stamp`
+(`shared/src/shared/capability_manifest.py::DeliveredChecksStamp`), the base
+of that copy, with which the manifest re-sync tells a sidecar edit from a
+task-record repair
+(`fused-memory/src/fused_memory/server/manifest_resync.py`).
+
 **Descriptor shape** (`shared.capability_manifest.DeliveredCheckMeta`; the
 per-kind fields are mutually exclusive and cross-validated):
 
@@ -758,6 +767,16 @@ with two deliberately different contracts:
   `manifest_stamping.sidecars[].errors`. Dropping
   degrades toward the safe direction (a dependent dispatched ungated, the
   pre-gate status quo) rather than the wedge (a dependent blocked forever).
+- **The capability-manifest re-sync** (the `resync_capability_manifests`
+  tool and its hourly sweep,
+  `fused-memory/src/fused_memory/server/manifest_resync.py`), which carries a
+  sidecar edit that has landed on `main` into its producer. It is
+  never-raising, like the stamper, and screens only the entries its write
+  introduces or changes. It **refuses** rather than rejects: a check that
+  fails the lint is dropped and named under the entry's `refused`, a
+  prescribed `kind: "path"` substitute is reported under `substitutions`, and
+  the rest of the write still lands. It never writes a `done` or `cancelled`
+  producer (reported `skipped: terminal`), and never writes a sidecar.
 
 **Fail closed on a verdict, fail open on infrastructure.** The validation is
 applied unconditionally, but "git could not answer" is never a verdict: an
@@ -1176,13 +1195,24 @@ and it promotes every held follow-up at once (below), whichever of the
 three statuses the holder takes.
 
 **Promotion** removes a held task's holder edge and stamps
-`followup_hold.promoted {by, at, ref}` in one backend write
-(`followup_hold.py::promote`), then journals one
-`followup_promoted {task_id, by, ref}` event. The exception is a human
+`followup_hold.promoted {by, at, ref}`, then journals one
+`followup_promoted {task_id, by, ref}` event. Its closure is walked level by
+level, and each level's tasks land in one backend write
+(`followup_hold.py::promote`,
+`TaskBackendProtocol.drop_edges_with_metadata`); a task's event is journaled
+only after its write. The exception is a human
 `update_task` replacement. There, the caller's own write drops the edge, and
 the stamp follows as a second write under the same lock, only once that
 write has landed (`followup_hold.py::promote_after_update`). It never writes
-`metadata.pending_since`, so a promoted task keeps its wait age. The
+`metadata.pending_since`, so a promoted task keeps its wait age. Every
+follow-up hold event (`followup_held`, `followup_promoted`,
+`followup_promotion_deferred`, `followup_hold_backfilled`,
+`followup_holder_protected`) and a registered holder's `holder_protected`
+refusal (`models/reconciliation.py::LEDGER_EVENT_TYPES`)
+is a recorded row in the event buffer: it never counts toward
+`reconciliation.backlog_hard_limit`, never starts a reconciliation run and
+never reaches a stage, and it is swept with the drained rows once older than
+`EventBuffer.cleanup_drained`'s max age. The
 contract is `plans/follow-up-filing-shape-prd.md` §3 decision 14 and §4.3.
 Every promotion runs under the write lock of the held task's project. For a
 trigger in the same project that is the trigger's own lock; an external
@@ -1238,13 +1268,17 @@ citation (below) takes it after the trigger's lock is released:
   so the cancelled-dependency sweep finds no held dependents. The same call
   on a holder already at that status releases whatever is still held, so a
   release that stopped partway, or that a guard deferred in part, can be
-  finished. Measured on 2026-11-22, df's holder had 2,903 held follow-ups;
-  releasing that many on a test SQLite store held the project's write lock
-  for 22.6 s. It also journals one `followup_promoted` per task, which is
-  more than the default reconciliation backlog limit of 500
-  (`reconciliation.backlog_hard_limit`). Until reconciliation drains those
-  events, the project's backlog gate escalates writes while an orchestrator
-  is live, and refuses them otherwise.
+  finished. The release journals its `followup_promoted` events in one
+  buffer write (`TaskInterceptor.hold_emit_batch`, `EventBuffer.push_many`),
+  not through the event queue, so neither the queue nor the backlog grows
+  with it; if that write fails, each event falls back to the queue with a
+  WARNING. df's holder had 2,903 held follow-ups on 2026-11-22. Measured on
+  2026-12-17 (task 11406) on a test SQLite store, a `set_task_status` that
+  released 3,000 took 8.8 s and 10.5 s in two runs, against 109.4 s for the
+  code before it, on the same host under heavy load. The backlog grew by 1,
+  the holder's own `task_status_changed` event. Before, it grew by 3,001,
+  which the default limit of 500 (`reconciliation.backlog_hard_limit`)
+  refused.
 
 **When a promotion fails.** A promotion that another write set off runs
 after that write has landed, and its failure never fails the write: the
@@ -1488,6 +1522,44 @@ at create. On the treated arm of `routing-exp-2`,
 also gets `metadata.complexity = "simple"`. A filer's own `complexity` always wins, and
 `planning_mode` is untouched. The policy:
 `fused-memory/src/fused_memory/middleware/curator_complexity_hint.py::with_complexity_hint`.
+
+### Leaf-owner path (`metadata.execution_path`)
+
+Set `metadata.execution_path = "leaf_owner"` to give a task to one Opus
+session (role `leaf_owner`) that explores, plans, implements and self-checks
+it, in place of the architect and implementer pair. Verify, review and merge
+still run. The only meaningful value is `"leaf_owner"`, matched
+case-insensitively and whitespace-stripped; absent or any other value
+declares nothing. The vocabulary's home is
+`shared/src/shared/execution_path.py`. The key says which pipeline shape runs
+the task, and is independent of `complexity`, which says how big the change
+is.
+
+**What the role gets:** opus, a $25 budget, 200 turns and a 4 h absolute cap
+(`invocation_timeout_by_role.leaf_owner`). Its briefing is the full task
+record, `metadata.files` and `details` included. Per-task test direction goes
+in `details` (see "`test_strategy` is closed" in §1).
+
+**Precedence:** the declaration wins over `complexity="simple"`. The runtime
+vetoes still force the full pipeline: `metadata.force_full_path`,
+`metadata.auto_eval_redo`, and an open declared defect while defect tests are
+in enforce mode. The order is defined once, in
+`orchestrator/src/orchestrator/execution_path.py::select_execution_path`.
+
+**A cap retires the path:** a session that ends at its turn or budget cap
+stamps `metadata.routing.leaf_owner_saturated`, and every later dispatch of
+the task takes the full architect path.
+
+**A finished plan is resumed, not redone:** a re-dispatch whose worktree
+already holds an accepted plan with every step done (after a lock-conflict
+requeue, a resumed escalation or a timeout) runs no new session. It resumes
+that plan through the pipeline's revalidation. The same holds for
+`complexity="simple"`.
+
+**The trial:** while `leaf_owner_path.trial_arms` is `"task_id_parity"`, a
+declaring task with an even id takes the path and one with an odd id runs the
+full pipeline as the control arm. The pre-registration is
+`docs/leaf-owner-trial.md`.
 
 ### `execution_class` routes to a HUMAN — it is not "non-code work"
 
@@ -2336,7 +2408,7 @@ flows) — is exempted from the `unknown_key` scan even though these are not
 
 <!-- tier-a-blessed-keys-mirror:begin -->
 ```
-source, modules, spawn_context, complexity, force_full_path,
+source, modules, spawn_context, complexity, execution_path, force_full_path,
 branch_base_sha, _causation_id, dry_run_proposals, reblock_guard,
 agent_id, escalation_id, suggestion_hash, prd_path, prd_task_label,
 user_observable_signal, consumer_ref, substrate_confirmed,
@@ -2455,7 +2527,10 @@ project's store, where a bare id names a different task.
 task"); its shapes live in `shared/src/shared/cancel_dispositions.py`
 (`CancelReason`, `CancelReasonRecord`). Its writer is the status write that
 enters `cancelled`, plus `scripts/migrate_cancel_reasons.py`, which stamps
-the `legacy` kind on cancelled rows filed before the gate. A stored
+the `legacy` kind on cancelled rows filed before the gate through the
+`stamp_legacy_cancel_reason` seam. `update_task` and `submit_task` refuse any
+add, alter or removal with `cancel_reason_write_authority`; an unchanged echo
+of the stored value passes (task 14074). A stored
 `cancel_reason` that is not a record (pre-gate free text, or any other value,
 kept as its JSON) moves aside in the write that stamps a record, whether the
 migration's or a later cancel's: to `x_cancel_reason`, or, when that already
@@ -3305,24 +3380,28 @@ The kinds:
   `target` (a live task, not one of the ids being cancelled).
 - `wont_fix`, `false_positive`, `moot`: no `target`.
 - Every kind takes an optional `note` (at most 500 characters).
-- `legacy` is written only by `scripts/migrate_cancel_reasons.py`, pointing
-  at the old reason keys a pre-gate row carries (`legacy_keys`); a caller
-  sending it is refused. A free-text `cancel_reason` on such a row moves to
+- `legacy` is written only through the `stamp_legacy_cancel_reason` seam
+  that `scripts/migrate_cancel_reasons.py` drives, on an already-cancelled
+  row with no record, pointing at the old reason keys it carries
+  (`legacy_keys`); a caller sending it is refused. A free-text `cancel_reason` on such a row moves to
   `x_cancel_reason` (or the next free `x_cancel_reason_<n>`), which
   `legacy_keys` then names (§8).
 
 A malformed reason is refused `cancel_reason_invalid`, with `reason_code`,
 `field` and `value`; a missing one, while required, is refused
-`cancel_reason_required`. Both carry `accepted_kinds` and write nothing. A
+`cancel_reason_required`. Both carry `accepted_kinds` and write nothing.
+`update_task` or `submit_task` touching the stored value is refused
+`cancel_reason_write_authority`. A
 landed reason is stamped as `metadata.cancel_reason` (with `stamped_at` and
 `stamped_by`) and echoed as `cancel_reason`: no echo means none was written.
 Reopening a cancelled task clears a stamped record; a pre-gate free-text
 reason stays until the next cancel moves it aside (§8). Children the cancel-with-children gate
 folds or moots get a reason derived from their disposition. A missing reason
-is refused only while fused-memory's `cancel_reason.enforce` leaf is on. It
-ships off until every orchestrator runs callers that pass a reason, and
-after the flip it stays a hot-reloadable kill switch until task 13129
-removes it. A supplied reason is checked and stamped either way.
+is refused `cancel_reason_required` while fused-memory's `cancel_reason.enforce`
+leaf is on, and the tracked config ships it on since task 14073. It stays a
+hot-reloadable kill switch until task 13129 removes it: turned off, a cancel
+with no reason lands with no record. A supplied reason is checked and stamped
+either way.
 
 **Adding an escalation category.** Every filed category must be a member of
 `escalation/src/escalation/categories.py::EscalationCategory`; its module
@@ -3639,14 +3718,14 @@ were prose.
   `execution_class`). It keeps the stored `pending_since` and
   `pending_since_backfilled` whatever the blob carries, since no caller may
   write or remove them (§8).
-- Four keys are the exception: a `replace` must carry `done_provenance`,
-  `defects` and `defect_test_retirements` (§8) and `deferral` (§9
-  "Deferring a task") exactly as stored, present if stored and absent if
-  not; a stored blob that is corrupt or not a JSON object counts as
-  storing none of them. Otherwise the call is refused and nothing is
-  written. Send those keys back exactly as you read them
-  (`sqlite_task_backend.py::_assert_passthrough_only_keys`,
-  `sqlite_task_backend.py::_assert_deferral_unchanged`).
+- Five keys are the exception: a `replace` must carry `done_provenance`,
+  `defects` and `defect_test_retirements` (§8), `deferral` (§9
+  "Deferring a task") and `cancel_reason` (§9 "Retiring a task") exactly
+  as stored, present if stored and absent if not; a stored blob that is
+  corrupt or not a JSON object counts as storing none of them. Otherwise
+  the call is refused and nothing is written. Send those keys back exactly
+  as you read them (`sqlite_task_backend.py::_assert_passthrough_only_keys`,
+  `sqlite_task_backend.py::_assert_status_owned_keys_unchanged`).
 - `title`, `description` and `priority` are replace-only. Combining any of
   them with `append=True` is refused with `AppendUnsupportedFieldError`
   (task 4039), and nothing is written. `append=True` concatenates onto
@@ -3728,6 +3807,27 @@ the sanctioned way for a task agent to correct the store — or file a
 follow-up task for a curator sitting to perform the amendment. Adopting a
 `curator-` `agent_id` to get past the refusal is explicitly forbidden: that
 is self-authorization for a silent-rewrite primitive.
+
+**Filing the curator-sitting follow-up.** File it as human-only curation
+(§4, "Human-only work is a `decision`, never a normal task"): metadata
+`execution_class='decision'` plus `human_curator_gate=true`
+(`shared/src/shared/curation_gate_filing.py::CURATION_GATE_METADATA`),
+`files` empty, and no `followup_items`, since a follow-up item must name a file
+(`shared/src/shared/followup_items.py::FollowupItem`). `submit_task` converts
+it into a deterministic pure gate, so no architect ever runs it (§4, and §8
+"The human-curator-gate contract"). A low one is not held behind the
+follow-up holder either (§3.4), which holds only normal tasks. An agent
+follow-up is born depending on its unfinished `spawned_from` task (§3.5), so
+the gate fires only after that task closes. A filing that carries no
+`spawned_from` gets no such edge: name the task the amendment waits on in
+`dependencies` then, and whenever it waits on a different task. Its
+description says it is curator-sitting work, says it edits no repository
+file, and names every memory to amend. Those are the three things the curator-sitting exception in
+`skills/escalation-watcher/SKILL.md` checks before the L2 watcher curates it
+under self-execute line 14. The prompt half of this rule, which every role
+carrying the `## Memory` block reads, is
+`orchestrator/src/orchestrator/agents/roles.py::MEMORY_AMEND_ROUTING_RULE`
+(the incident: reify task 11258, filed as a normal task).
 
 **Widening the allowlist is not the remedy.** The narrow bar on
 `mem0_update.content_amend_allowed_agent_prefixes` is ratified as

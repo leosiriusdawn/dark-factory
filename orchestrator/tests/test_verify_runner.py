@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import threading
@@ -13,6 +14,7 @@ from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _build_cache_fakes import SHARED_OK, observation_rows
 from _drift_probes import ReplayProbe, UncalledProbe
 from _gate_fixtures import (
     TEST_CODE_CHECKOUT,
@@ -37,8 +39,10 @@ from _verify_cache_fixtures import (
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_virtual_clock import virtual_clock_test
 
+from orchestrator.build_cache_observer import BuildCacheObserver, bound_process_observer
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
+from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.merge_lane.gates import PostMergePyrightResult
@@ -56,6 +60,7 @@ from orchestrator.verify_runner import (
     LocalRunner,
     MergeVerifySpec,
     RemoteRunner,
+    RunnerUnavailable,
     SshHealthProbe,
     UnscopedTypecheckSpec,
     VerifyCommand,
@@ -1075,6 +1080,27 @@ class TestGoldenRoundTrip:
         vr = self._make_result()
         assert result_to_json(vr) == result_to_json(vr)
 
+    def test_result_round_trips_ran_on_host(self):
+        """Task 10240: the host a result's commands ran on is a WIRE field, so a
+        dispatcher holding a remote result sees the remote's host."""
+        import dataclasses
+
+        vr = dataclasses.replace(self._make_result(), ran_on_host='leo-laptop')
+        s = result_to_json(vr)
+        assert json.loads(s)['ran_on_host'] == 'leo-laptop'
+        assert result_from_json(s).ran_on_host == 'leo-laptop'
+        assert result_to_json(result_from_json(s)) == s
+
+    def test_ran_on_host_does_not_take_part_in_equality(self):
+        """compare=False, like duration_secs: equality-based runner tests are
+        unaffected by which machine stamped a result."""
+        import dataclasses
+
+        vr = self._make_result()
+        assert dataclasses.replace(vr, ran_on_host='host-a') == dataclasses.replace(
+            vr, ran_on_host='host-b',
+        )
+
     def test_spec_byte_identical_with_int_cold_timeout(self):
         """A spec constructed with an integer cold_timeout_secs round-trips byte-identically.
 
@@ -1430,7 +1456,8 @@ class TestLocalRunnerHandsTheUnscopedGateWhatRan:
         await runner.run_merge_verify('abc123', _make_spec())
 
         (options,) = calls
-        assert options['executed'] is scoped
+        # The runner hands on its own stamped copy (task 10240); ran_on_host is compare=False.
+        assert options['executed'] == scoped
         assert options['block_on_timeout'] is True
 
     async def test_the_gate_sees_the_flake_suppressed_result_not_the_raw_red(self):
@@ -1440,7 +1467,7 @@ class TestLocalRunnerHandsTheUnscopedGateWhatRan:
         suppressed = _make_pass_result(summary='suppressed')
 
         async def suppress(result: VerifyResult, **_kwargs: Any) -> VerifyResult:
-            assert result is red
+            assert result == red
             return suppressed
 
         calls, gate = self._recording_gate()
@@ -1533,7 +1560,7 @@ class TestLocalRunnerNarrowGate:
 
         assert run_scoped.await_args is not None
         assert run_scoped.await_args.kwargs['narrow_gate'] is _DOCS_DECISION
-        assert result is narrow
+        assert result == narrow
         run_unscoped.assert_not_awaited()
 
     async def test_without_a_decision_run_scoped_gets_no_narrow_keyword(self):
@@ -1569,13 +1596,18 @@ class TestLocalRunnerNarrowGate:
         run_unscoped.assert_not_awaited()
 
     async def test_a_full_stamped_verdict_still_meets_the_unscoped_gate(self):
+        from orchestrator import verify as verify_module
+
         full_stamped = _make_pass_result()
+        # A state VerifyResult's constructor refuses, set past it; the host stamp
+        # re-validates through dataclasses.replace, so it is passed through here.
         full_stamped.narrow_gate = MergeGateResolution.FULL
         run_scoped = AsyncMock(return_value=full_stamped)
         run_unscoped = AsyncMock(return_value=MagicMock(broken=False, timed_out=False))
         runner = _narrow_local_runner(run_scoped, run_unscoped, narrow_gate=_DOCS_DECISION)
 
-        await runner.run_merge_verify('abc123', _make_spec())
+        with patch.object(verify_module, 'on_this_host', lambda result: result):
+            await runner.run_merge_verify('abc123', _make_spec())
 
         run_unscoped.assert_awaited_once()
 
@@ -1636,7 +1668,7 @@ class TestLocalRunnerReportsTheTypeGateTree:
 
         result = await runner.run_merge_verify('c0ffee', _make_spec())
 
-        assert result is scoped
+        assert result == scoped
         assert result.typecheck_gate_passed_tree is None
 
     async def test_a_red_scoped_verify_reports_no_tree(self):
@@ -3777,6 +3809,55 @@ class TestRunMergeVerifyOnWorktree:
         assert result.category == UNSCOPED_TYPECHECK_FAILED_CATEGORY
         assert 'src/a' in result.summary
 
+    async def test_gate_broken_keeps_the_scoped_runs_build_cache(self):
+        """The unscoped gate's red still carries the facts of the scoped run that built (task 10786, PRD C10)."""
+        from orchestrator.verify_runner import run_merge_verify_on_worktree
+        run_scoped = AsyncMock(return_value=_make_pass_result(build_cache=SHARED_OK))
+        run_unscoped = AsyncMock(
+            return_value=MagicMock(
+                broken=True,
+                timed_out=False,
+                timed_out_subprojects=[],
+                failing_subprojects=['src/a'],
+                detail='type err',
+            )
+        )
+
+        result = await run_merge_verify_on_worktree(
+            MagicMock(), _narrow_config(), self._make_two_command_spec(),
+            run_scoped=run_scoped, run_unscoped=run_unscoped,
+        )
+
+        assert result.passed is False
+        assert result.build_cache == SHARED_OK
+
+    async def test_gate_broken_keeps_the_scoped_runs_command_resources(self):
+        """The scoped commands did run, so the unscoped gate's red still carries their C4 records (task 10459)."""
+        from orchestrator.verify_command_resources import Capture, CommandResources
+        from orchestrator.verify_runner import run_merge_verify_on_worktree
+        records = tuple(
+            CommandResources(capture=Capture.UNAVAILABLE, capture_reason='no cgroup scope', leg=leg)
+            for leg in ('test', 'lint')
+        )
+        run_scoped = AsyncMock(return_value=_make_pass_result(command_resources=records))
+        run_unscoped = AsyncMock(
+            return_value=MagicMock(
+                broken=True,
+                timed_out=False,
+                timed_out_subprojects=[],
+                failing_subprojects=['src/a'],
+                detail='type err',
+            )
+        )
+
+        result = await run_merge_verify_on_worktree(
+            MagicMock(), _narrow_config(), self._make_two_command_spec(),
+            run_scoped=run_scoped, run_unscoped=run_unscoped,
+        )
+
+        assert result.passed is False
+        assert result.command_resources == records
+
     async def test_type_check_command_survives_into_unscoped_module_configs(self):
         """type_check_command on verify_commands survives into module_configs passed to run_unscoped.
 
@@ -4431,6 +4512,59 @@ class TestRemoteRunnerRefCleanup:
 
 
 # ---------------------------------------------------------------------------
+# Task 10786 (PRD canonical-build-path C10): VerifyRunnerPool.dispatch reports
+# each merge verify's build_cache facts to the process observer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestVerifyRunnerPoolObservesBuildCache:
+    """Task 10786 (PRD canonical-build-path C10): every merge verify dispatch returns
+    through the process observer, keyed by the runner that actually ran it."""
+
+    @staticmethod
+    def _runner(name: str, *, result: VerifyResult | None = None, raises: Exception | None = None) -> Any:
+        fake = MagicMock(spec=VerifyRunner)
+        fake.name = name
+        fake.is_local = name == 'local'
+        fake.run_merge_verify = AsyncMock(return_value=result, side_effect=raises)
+        return fake
+
+    async def _dispatch(self, tmp_path: Path, runners: list[Any]) -> list[dict[str, Any]]:
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await VerifyRunnerPool(runners, task_id='T').dispatch('sha-merge', _make_spec())
+        return observation_rows(tmp_path / 'obs')
+
+    async def test_a_local_merge_verify_is_observed_on_this_host(self, tmp_path: Path) -> None:
+        rows = await self._dispatch(
+            tmp_path, [self._runner('local', result=_make_pass_result(build_cache=SHARED_OK))],
+        )
+
+        [row] = rows
+        assert (row['host'], row['role'], row['task_id'], row['merge_commit']) == ('ws', 'merge', 'T', 'sha-merge')
+        assert row['build_cache'] == SHARED_OK.to_wire()
+
+    async def test_a_remote_merge_verify_is_observed_on_its_runner(self, tmp_path: Path) -> None:
+        rows = await self._dispatch(tmp_path, [
+            self._runner('local', result=_make_pass_result()),
+            self._runner('laptop', result=_make_pass_result(build_cache=SHARED_OK)),
+        ])
+
+        assert [row['host'] for row in rows] == ['laptop']
+
+    async def test_the_local_fallback_is_observed_on_this_host(self, tmp_path: Path) -> None:
+        rows = await self._dispatch(tmp_path, [
+            self._runner('local', result=_make_pass_result(build_cache=SHARED_OK)),
+            self._runner('laptop', raises=RunnerUnavailable('host down')),
+        ])
+
+        assert [row['host'] for row in rows] == ['ws']
+
+    async def test_a_result_without_facts_writes_no_row(self, tmp_path: Path) -> None:
+        assert await self._dispatch(tmp_path, [self._runner('local', result=_make_pass_result())]) == []
+
+
+# ---------------------------------------------------------------------------
 # δ step-11: VerifyRunnerPool prefers remote runner over local
 # ---------------------------------------------------------------------------
 
@@ -4727,7 +4861,7 @@ class TestCaptureEnvFingerprint:
             (0, 'cargo 1.80.0 (def 2024-01-01)\n', ''),  # cargo --version
             (0, 'sccache stats\n', ''),                   # sccache --show-stats
         ])
-        fp = await capture_env_fingerprint(fake_run)
+        fp = await capture_env_fingerprint(EnvProbeSeam(fake_run, home=None))
         assert fp.toolchain == 'rustc 1.80.0 (abc 2024-01-01)\ncargo 1.80.0 (def 2024-01-01)'
 
     async def test_sccache_reachable_when_rc_zero(self):
@@ -4738,7 +4872,7 @@ class TestCaptureEnvFingerprint:
             (0, 'cargo 1.80.0\n', ''),
             (0, 'stats here\n', ''),   # sccache rc=0
         ])
-        fp = await capture_env_fingerprint(fake_run)
+        fp = await capture_env_fingerprint(EnvProbeSeam(fake_run, home=None))
         assert fp.sccache_reachable is True
 
     async def test_sccache_not_reachable_when_rc_nonzero(self):
@@ -4749,7 +4883,7 @@ class TestCaptureEnvFingerprint:
             (0, 'cargo 1.80.0\n', ''),
             (1, '', 'connection refused'),  # sccache rc=1
         ])
-        fp = await capture_env_fingerprint(fake_run)
+        fp = await capture_env_fingerprint(EnvProbeSeam(fake_run, home=None))
         assert fp.sccache_reachable is False
 
     async def test_verify_env_carried_through_verbatim(self):
@@ -4761,7 +4895,7 @@ class TestCaptureEnvFingerprint:
             (0, '', ''),
         ])
         env = {'FOO': 'bar', 'SCCACHE_BUCKET': 'builds'}
-        fp = await capture_env_fingerprint(fake_run, verify_env=env)
+        fp = await capture_env_fingerprint(EnvProbeSeam(fake_run, home=None), verify_env=env)
         assert dict(fp.verify_env) == env
 
     async def test_extra_probe_specs_populate_extra_probes(self):
@@ -4778,7 +4912,7 @@ class TestCaptureEnvFingerprint:
             ('python_version', ['python3', '--version']),
             ('os_release', ['lsb_release', '-d']),
         ]
-        fp = await capture_env_fingerprint(fake_run, extra_probe_specs=probes)
+        fp = await capture_env_fingerprint(EnvProbeSeam(fake_run, home=None), extra_probe_specs=probes)
         assert dict(fp.extra_probes) == {
             'python_version': 'Python 3.11.9',
             'os_release': 'Ubuntu 22.04',
@@ -4794,7 +4928,7 @@ class TestCaptureEnvFingerprint:
             (2, '', 'not found'), # extra probe with rc=2
         ])
         probes = [('missing_tool', ['missing_tool', '--version'])]
-        fp = await capture_env_fingerprint(fake_run, extra_probe_specs=probes)
+        fp = await capture_env_fingerprint(EnvProbeSeam(fake_run, home=None), extra_probe_specs=probes)
         assert fp.extra_probes['missing_tool'] == '<unavailable rc=2>'
 
     async def test_exact_argv_lists_issued_to_run(self):
@@ -4807,7 +4941,7 @@ class TestCaptureEnvFingerprint:
             (0, 'Python 3.11.9\n', ''),
         ])
         probes = [('python_version', ['python3', '--version'])]
-        await capture_env_fingerprint(fake_run, extra_probe_specs=probes)
+        await capture_env_fingerprint(EnvProbeSeam(fake_run, home=None), extra_probe_specs=probes)
         assert fake_run.issued == [
             ['rustc', '--version'],
             ['cargo', '--version'],
@@ -4823,7 +4957,7 @@ class TestCaptureEnvFingerprint:
             (0, 'cargo 1.80.0\n', ''),
             (0, '', ''),
         ])
-        fp = await capture_env_fingerprint(fake_run)
+        fp = await capture_env_fingerprint(EnvProbeSeam(fake_run, home=None))
         assert dict(fp.extra_probes) == {}
 
     async def test_default_verify_env_empty(self):
@@ -4834,7 +4968,7 @@ class TestCaptureEnvFingerprint:
             (0, 'cargo 1.80.0\n', ''),
             (0, '', ''),
         ])
-        fp = await capture_env_fingerprint(fake_run)
+        fp = await capture_env_fingerprint(EnvProbeSeam(fake_run, home=None))
         assert dict(fp.verify_env) == {}
 
 
@@ -4886,7 +5020,7 @@ class TestCaptureEnvFingerprintMissingBinary:
             ],
         )
         fp = await capture_env_fingerprint(
-            run, extra_probe_specs=[('nosuchtool', ['nosuchtool', '--version'])],
+            EnvProbeSeam(run, home=None), extra_probe_specs=[('nosuchtool', ['nosuchtool', '--version'])],
         )
         assert fp.extra_probes['nosuchtool'] == '<unavailable rc=127>'
 
@@ -4897,7 +5031,7 @@ class TestCaptureEnvFingerprintMissingBinary:
             missing=['rustc', 'cargo'],
             responses=[(0, 'stats\n', '')],
         )
-        fp = await capture_env_fingerprint(run)
+        fp = await capture_env_fingerprint(EnvProbeSeam(run, home=None))
         assert isinstance(fp, EnvFingerprint)
         assert fp.toolchain == ''
 
@@ -4911,7 +5045,7 @@ class TestCaptureEnvFingerprintMissingBinary:
                 (0, 'cargo 1.80.0\n', ''),
             ],
         )
-        fp = await capture_env_fingerprint(run)
+        fp = await capture_env_fingerprint(EnvProbeSeam(run, home=None))
         assert fp.sccache_reachable is False
 
     async def test_uniformly_absent_on_both_hosts_compares_equal(self):
@@ -4928,10 +5062,10 @@ class TestCaptureEnvFingerprintMissingBinary:
         missing = ['rustc', 'cargo', 'sccache', 'npx']
 
         local_fp = await capture_env_fingerprint(
-            self._make_run(missing=missing), extra_probe_specs=probes,
+            EnvProbeSeam(self._make_run(missing=missing), home=None), extra_probe_specs=probes,
         )
         remote_fp = await capture_env_fingerprint(
-            self._make_run(missing=missing), extra_probe_specs=probes,
+            EnvProbeSeam(self._make_run(missing=missing), home=None), extra_probe_specs=probes,
         )
 
         verdict = compare_env_fingerprints(local_fp, remote_fp)
@@ -4964,7 +5098,7 @@ class TestCaptureEnvFingerprintIncludeToolchain:
         """Byte-identical for every existing caller — run_verdict_parity included."""
         from orchestrator.verify_runner import capture_env_fingerprint
         run = self._make_run()
-        await capture_env_fingerprint(run, extra_probe_specs=[('uv', ['uv', '--version'])])
+        await capture_env_fingerprint(EnvProbeSeam(run, home=None), extra_probe_specs=[('uv', ['uv', '--version'])])
         assert run.issued == [
             ['rustc', '--version'],
             ['cargo', '--version'],
@@ -4976,7 +5110,7 @@ class TestCaptureEnvFingerprintIncludeToolchain:
         from orchestrator.verify_runner import capture_env_fingerprint
         run = self._make_run()
         await capture_env_fingerprint(
-            run,
+            EnvProbeSeam(run, home=None),
             extra_probe_specs=[('uv', ['uv', '--version'])],
             include_toolchain=False,
         )
@@ -4985,18 +5119,83 @@ class TestCaptureEnvFingerprintIncludeToolchain:
     async def test_opt_out_yields_empty_toolchain_and_unreachable_sccache(self):
         """The skipped fields report their not-measured values, not stale ones."""
         from orchestrator.verify_runner import capture_env_fingerprint
-        fp = await capture_env_fingerprint(self._make_run(), include_toolchain=False)
+        fp = await capture_env_fingerprint(EnvProbeSeam(self._make_run(), home=None), include_toolchain=False)
         assert fp.toolchain == ''
         assert fp.sccache_reachable is False
 
     async def test_opt_out_preserves_the_extra_probe_values(self):
         from orchestrator.verify_runner import capture_env_fingerprint
         fp = await capture_env_fingerprint(
-            self._make_run(),
+            EnvProbeSeam(self._make_run(), home=None),
             extra_probe_specs=[('uv', ['uv', '--version'])],
             include_toolchain=False,
         )
         assert fp.extra_probes == {'uv': 'uv 1.0.0'}
+
+
+_VERIFY_HOME_INTERPRETER = (
+    '/home/verify/.local/share/uv/python/cpython-3.11.15/bin/python3.11 '
+    '3.11.15 3.50.4'
+)
+
+
+@pytest.mark.asyncio
+class TestCaptureEnvFingerprintHomeRelative:
+    """Every recorded probe value is made relative to the probed host's $HOME.
+
+    The same uv-managed interpreter under /home/leo and /home/verify must
+    compare equal; capture is the one normalisation point for both sides.
+    """
+
+    _UV_PYTHON = [('uv-python', ['uv', 'python', 'find'])]
+
+    def _run(self, stdout_by_head, rc=0):
+        async def fake_run(argv, *, cwd=None):
+            return (rc, stdout_by_head.get(argv[0], ''), '')
+
+        return fake_run
+
+    async def test_an_extra_probe_value_is_stored_home_relative(self):
+        from orchestrator.verify_runner import capture_env_fingerprint
+        fp = await capture_env_fingerprint(
+            EnvProbeSeam(self._run({'uv': _VERIFY_HOME_INTERPRETER + '\n'}), home='/home/verify'),
+            extra_probe_specs=self._UV_PYTHON,
+            include_toolchain=False,
+        )
+        assert fp.extra_probes['uv-python'] == (
+            '~/.local/share/uv/python/cpython-3.11.15/bin/python3.11 3.11.15 3.50.4'
+        )
+
+    async def test_without_a_home_the_value_is_stored_verbatim(self):
+        from orchestrator.verify_runner import capture_env_fingerprint
+        fp = await capture_env_fingerprint(
+            EnvProbeSeam(self._run({'uv': _VERIFY_HOME_INTERPRETER + '\n'}), home=None),
+            extra_probe_specs=self._UV_PYTHON,
+            include_toolchain=False,
+        )
+        assert fp.extra_probes['uv-python'] == _VERIFY_HOME_INTERPRETER
+
+    async def test_a_failing_probe_still_records_unavailable_with_a_home(self):
+        from orchestrator.verify_runner import capture_env_fingerprint
+        fp = await capture_env_fingerprint(
+            EnvProbeSeam(self._run({}, rc=2), home='/home/verify'),
+            extra_probe_specs=self._UV_PYTHON,
+            include_toolchain=False,
+        )
+        assert fp.extra_probes['uv-python'] == '<unavailable rc=2>'
+
+    async def test_the_toolchain_text_is_stored_home_relative(self):
+        from orchestrator.verify_runner import capture_env_fingerprint
+        fp = await capture_env_fingerprint(
+            EnvProbeSeam(self._run({
+                'rustc': 'rustc 1.80.0 /home/verify/.rustup/toolchains/stable\n',
+                'cargo': 'cargo 1.80.0\n',
+            }), home='/home/verify'),
+            include_toolchain=True,
+        )
+        assert fp.toolchain == (
+            'rustc 1.80.0 ~/.rustup/toolchains/stable\ncargo 1.80.0'
+        )
 
 
 @pytest.mark.asyncio
@@ -5075,7 +5274,7 @@ class TestCaptureEnvFingerprintProbeTimeout:
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_PROBE_TIMEOUT_SECS', 0.05)
         fp = await vr.capture_env_fingerprint(
-            self._hanging_run(hangs=['npx']),
+            EnvProbeSeam(self._hanging_run(hangs=['npx']), home=None),
             extra_probe_specs=[('pyright', ['npx', 'pyright', '--version'])],
         )
         assert fp.extra_probes['pyright'] == '<unavailable rc=124>'
@@ -5085,7 +5284,7 @@ class TestCaptureEnvFingerprintProbeTimeout:
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_PROBE_TIMEOUT_SECS', 0.05)
         fp = await vr.capture_env_fingerprint(
-            self._hanging_run(hangs=['npx']),
+            EnvProbeSeam(self._hanging_run(hangs=['npx']), home=None),
             extra_probe_specs=[
                 ('pyright', ['npx', 'pyright', '--version']),
                 ('uv', ['uv', '--version']),
@@ -5100,7 +5299,7 @@ class TestCaptureEnvFingerprintProbeTimeout:
         monkeypatch.setattr(vr, '_PROBE_TIMEOUT_SECS', 0.05)
         started = time.monotonic()
         await vr.capture_env_fingerprint(
-            self._hanging_run(hangs=['npx', 'rustc', 'cargo', 'sccache']),
+            EnvProbeSeam(self._hanging_run(hangs=['npx', 'rustc', 'cargo', 'sccache']), home=None),
             extra_probe_specs=[('pyright', ['npx', 'pyright', '--version'])],
         )
         elapsed = time.monotonic() - started
@@ -5115,7 +5314,7 @@ class TestCaptureEnvFingerprintProbeTimeout:
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_PROBE_TIMEOUT_SECS', 0.05)
         fp = await vr.capture_env_fingerprint(
-            self._hanging_run(hangs=['rustc', 'sccache']),
+            EnvProbeSeam(self._hanging_run(hangs=['rustc', 'sccache']), home=None),
         )
         assert fp.toolchain == 'cargo 1.0.0'
         assert fp.sccache_reachable is False
@@ -5126,10 +5325,10 @@ class TestCaptureEnvFingerprintProbeTimeout:
         monkeypatch.setattr(vr, '_PROBE_TIMEOUT_SECS', 0.05)
         probes = [('pyright', ['npx', 'pyright', '--version'])]
         local_fp = await vr.capture_env_fingerprint(
-            self._hanging_run(hangs=['npx']), extra_probe_specs=probes,
+            EnvProbeSeam(self._hanging_run(hangs=['npx']), home=None), extra_probe_specs=probes,
         )
         remote_fp = await vr.capture_env_fingerprint(
-            self._hanging_run(hangs=['npx']), extra_probe_specs=probes,
+            EnvProbeSeam(self._hanging_run(hangs=['npx']), home=None), extra_probe_specs=probes,
         )
         verdict = vr.compare_env_fingerprints(
             local_fp, remote_fp, dimensions=('extra_probes',),
@@ -5146,7 +5345,7 @@ class TestCaptureEnvFingerprintProbeTimeout:
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_PROBE_TIMEOUT_SECS', 0.05)
         fp = await vr.capture_env_fingerprint(
-            self._hanging_run(hangs=['npx']),
+            EnvProbeSeam(self._hanging_run(hangs=['npx']), home=None),
             extra_probe_specs=[('pyright', ['npx', 'pyright', '--version'])],
         )
         assert fp.extra_probes['pyright'] != '<unavailable rc=127>'
@@ -6897,7 +7096,7 @@ def _make_env_drift_pool(*, local_output=None, remote_output=None, remote_raises
             return True
 
         async def env_probe_run(self):
-            return self.probe_run
+            return EnvProbeSeam(self.probe_run, home=None)
 
     remote_fake = _FakeRemote()
 
@@ -7239,7 +7438,7 @@ class TestEnvProbeSshTimeout:
 
     def _hanging_runner(self):
         async def fake_run(argv, *, cwd=None):
-            if argv[-1] == 'true':
+            if argv[-1] == _ENV_PROBE_OPEN:
                 return (0, '', '')
             await asyncio.sleep(60)
             return (0, '', '')
@@ -7256,7 +7455,7 @@ class TestEnvProbeSshTimeout:
         """Transport failure, NOT a recorded rc: a wedged link is not a finding."""
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_SSH_PROBE_TIMEOUT_SECS', 0.05)
-        adapter = await self._hanging_runner().env_probe_run()
+        adapter = (await self._hanging_runner().env_probe_run()).run
         with pytest.raises(vr.RunnerUnavailable) as excinfo:
             await adapter(['uv', '--version'])
         assert 'laptop.local' in str(excinfo.value)
@@ -7534,7 +7733,8 @@ class TestDriftDetectorCheckEnvSafelyInconclusiveReason:
         from orchestrator.config import EnvProbeConfig
         from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
         reason = (
-            "ssh laptop.local exited 255 probing 'true': unix_listener: cannot "
+            'ssh laptop.local exited 255 probing \'printf %s "$HOME"\': '
+            'unix_listener: cannot '
             'bind to path /home/leo/.df-env-probe-0123abcd.XyZ: Permission denied'
         )
         pool, _, _ = _make_env_drift_pool(remote_raises=RunnerUnavailable(reason))
@@ -7596,6 +7796,10 @@ class TestDriftDetectorCheckEnvSafelyInconclusiveReason:
 _SSH_UNREACHABLE_RC = 255
 
 
+# RemoteRunner.env_probe_run's master open: it also learns the remote $HOME.
+_ENV_PROBE_OPEN = 'printf %s "$HOME"'
+
+
 def _make_ssh_seam(rc_by_probe=None, *, default=None):
     """Return a `self._run` stand-in shaped EXACTLY like _default_subprocess_run.
 
@@ -7626,12 +7830,13 @@ def _make_ssh_seam(rc_by_probe=None, *, default=None):
     return recording
 
 
-def _make_real_remote_pool(ssh_run):
+def _make_real_remote_pool(ssh_run, *, project_roots=None):
     """Pool of (local stand-in, REAL RemoteRunner) driven by *ssh_run*.
 
     A real RemoteRunner — not a fake with an env_probe_run attribute — because
     the defect this class pins lives in the adapter RemoteRunner.env_probe_run
     returns, between ``self._run`` and capture_env_fingerprint.
+    *project_roots* is forwarded to the RemoteRunner.
     """
     from orchestrator.verify_runner import VerifyRunnerPool
 
@@ -7644,8 +7849,89 @@ def _make_real_remote_pool(ssh_run):
         git_remote='origin',
         cwd='/repo',
         run=ssh_run,
+        project_roots=project_roots,
     )
     return VerifyRunnerPool([local_fake, remote]), remote
+
+
+_SCP_LOCAL_ROOT = '/home/leo/src/scp'
+_SCP_REMOTE_ROOT = '/home/verify/src/scp'
+_UV_PYTHON_SCRIPT = (
+    'cd "$1" && py=$(uv python find --directory "$1") && '
+    '"$py" -c \'import sys, sqlite3; '
+    'print(sys.executable, sys.version.split()[0], sqlite3.sqlite_version)\''
+)
+_UV_PYTHON_SPECS = [
+    ('uv-python', ['sh', '-c', _UV_PYTHON_SCRIPT, 'sh', _SCP_LOCAL_ROOT]),
+]
+_UV_PYTHON_TAIL = '/.local/share/uv/python/cpython-3.11.15-linux-x86_64-gnu/bin/python3.11 3.11.15 3.50.4'
+
+
+@pytest.mark.asyncio
+class TestDriftDetectorCheckEnvAcrossHomes:
+    """A remote verify host running as another user (verify-trial's `verify`).
+
+    The probe names the LOCAL project root as its own argv element, and its
+    output embeds each host's $HOME.  Through a REAL RemoteRunner, the remote
+    must be asked about ITS checkout, and the same interpreter under
+    /home/leo and /home/verify must compare equal, while a missing or
+    genuinely different interpreter still diverges.
+    """
+
+    async def _check(self, monkeypatch, remote_reply):
+        """Run check_env with the remote answering *remote_reply*; (result, queue)."""
+        from orchestrator.env_probe_seam import ProjectRoots
+        from orchestrator.verify_runner import DriftDetector
+
+        monkeypatch.setenv('HOME', '/home/leo')
+        local_argv = _UV_PYTHON_SPECS[0][1]
+        rebased_argv = [*local_argv[:-1], _SCP_REMOTE_ROOT]
+        ssh_run = _make_ssh_seam({
+            _ENV_PROBE_OPEN: (0, '/home/verify', ''),
+            shlex.join(rebased_argv): remote_reply,
+            shlex.join(local_argv): (2, '', 'error: directory not found'),
+        })
+        pool, _ = _make_real_remote_pool(
+            ssh_run, project_roots=ProjectRoots(_SCP_LOCAL_ROOT, _SCP_REMOTE_ROOT),
+        )
+        queue = _FakeEscQueue()
+        detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=queue)
+        local_run = _make_probe_run({' '.join(local_argv): f'/home/leo{_UV_PYTHON_TAIL}\n'})
+        return await detector.check_env(_UV_PYTHON_SPECS, local_run=local_run), queue
+
+    async def test_the_same_interpreter_under_two_homes_agrees(self, monkeypatch):
+        from orchestrator.verify_runner import DriftVerdict
+
+        result, queue = await self._check(
+            monkeypatch, (0, f'/home/verify{_UV_PYTHON_TAIL}\n', ''),
+        )
+
+        assert result.verdict == DriftVerdict.AGREE, result
+        assert result.local_probes['uv-python'] == f'~{_UV_PYTHON_TAIL}'
+        assert result.remote_probes['uv-python'] == f'~{_UV_PYTHON_TAIL}'
+        assert queue.submitted == []
+
+    @pytest.mark.parametrize('rc', [2, 127])
+    async def test_an_interpreter_missing_on_the_remote_still_diverges(self, monkeypatch, rc):
+        from orchestrator.verify_runner import DriftVerdict
+
+        result, _ = await self._check(monkeypatch, (rc, '', 'uv: no python found'))
+
+        assert result.verdict == DriftVerdict.DIVERGE
+        assert result.remote_probes['uv-python'] == f'<unavailable rc={rc}>'
+        assert result.local_probes['uv-python'] == f'~{_UV_PYTHON_TAIL}'
+
+    async def test_a_different_interpreter_build_still_diverges(self, monkeypatch):
+        from orchestrator.verify_runner import DriftVerdict
+
+        other = (
+            '/home/verify/.local/share/uv/python/cpython-3.11.14-linux-x86_64-gnu/'
+            'bin/python3.11 3.11.14 3.50.4'
+        )
+        result, _ = await self._check(monkeypatch, (0, other + '\n', ''))
+
+        assert result.verdict == DriftVerdict.DIVERGE
+        assert result.remote_probes['uv-python'] == '~' + other.removeprefix('/home/verify')
 
 
 @pytest.mark.asyncio
@@ -7797,7 +8083,7 @@ class TestDriftDetectorCheckEnvUnreachableRemote:
         """
         from orchestrator.verify_runner import DriftVerdict
         ssh_run = _make_ssh_seam({
-            'true': (0, '', ''),
+            _ENV_PROBE_OPEN: (0, '', ''),
             'npx pyright --version': (127, '', 'npx: command not found'),
             'uv --version': (0, 'uv 0.11.6\n', ''),
             'rustc --version': (127, '', 'rustc: command not found'),
@@ -8680,28 +8966,29 @@ class TestRemoteRunnerEnvProbeRun:
     ~/.local/bin tools the way RemoteRunner's own `uv sync` does."""
 
     @staticmethod
-    def _runner_over(run):
+    def _runner_over(run, **kwargs):
         return gated_remote_runner(
             name='laptop',
             ssh_host='laptop.local',
             git_remote='origin',
             cwd='/repo',
             run=run,
+            **kwargs,
         )
 
-    def _make_runner(self, *, responses=None, open_reply=None):
+    def _make_runner(self, *, responses=None, open_reply=None, **kwargs):
         calls = []
         queue = list(responses or [])
 
         async def fake_run(argv, *, cwd=None):
             calls.append(argv[:])
-            if argv[-1] == 'true':
+            if argv[-1] == _ENV_PROBE_OPEN:
                 return await open_reply() if open_reply is not None else (0, '', '')
             if queue:
                 return queue.pop(0)
             return (0, 'ok\n', '')
 
-        return self._runner_over(fake_run), calls
+        return self._runner_over(fake_run, **kwargs), calls
 
     @staticmethod
     def _probe_opts():
@@ -8715,29 +9002,29 @@ class TestRemoteRunnerEnvProbeRun:
 
     @pytest.mark.asyncio
     async def test_opens_the_probe_master_then_probes_over_it(self):
-        """The probe-only option set is spelled literally; the open is a bare `true`."""
+        """The probe-only option set is spelled literally; the open asks for $HOME."""
         from orchestrator import verify_runner as vr
 
         opts = self._probe_opts()
         runner, calls = self._make_runner()
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         await adapter(['uv', '--version'])
 
         assert calls == [
-            ['ssh', *opts, 'laptop.local', 'true'],
+            ['ssh', *opts, 'laptop.local', _ENV_PROBE_OPEN],
             ['ssh', *opts, 'laptop.local', f'{vr.REMOTE_TOOL_PATH_PRELUDE} uv --version'],
         ]
 
     @pytest.mark.asyncio
     async def test_one_open_serves_every_probe_of_an_adapter(self):
         runner, calls = self._make_runner()
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         for argv in (['uv', '--version'], ['npx', 'pyright', '--version'], ['rustc', '--version']):
             await adapter(argv)
 
         remote_cmds = [argv[-1] for argv in calls]
-        assert remote_cmds.count('true') == 1
-        assert remote_cmds[0] == 'true'
+        assert remote_cmds.count(_ENV_PROBE_OPEN) == 1
+        assert remote_cmds[0] == _ENV_PROBE_OPEN
         assert len(remote_cmds) == 4
 
     @pytest.mark.timing(reason='the per-call ssh probe budget is the behaviour under test; the blocking stall is deliberate')
@@ -8750,14 +9037,14 @@ class TestRemoteRunnerEnvProbeRun:
         monkeypatch.setattr(vr, '_SSH_PROBE_TIMEOUT_SECS', 1.0)
 
         async def slow_ssh(argv, *, cwd=None):
-            if argv[-1] == 'true':
+            if argv[-1] == _ENV_PROBE_OPEN:
                 time.sleep(0.5)
                 await asyncio.sleep(0.6)
                 return (0, '', '')
             await asyncio.sleep(0.6)
             return (0, 'uv 0.11.6\n', '')
 
-        adapter = await self._runner_over(slow_ssh).env_probe_run()
+        adapter = (await self._runner_over(slow_ssh).env_probe_run()).run
 
         assert await adapter(['uv', '--version']) == (0, 'uv 0.11.6\n', '')
 
@@ -8771,7 +9058,7 @@ class TestRemoteRunnerEnvProbeRun:
             await runner.env_probe_run()
 
         assert 'laptop.local' in str(excinfo.value)
-        assert calls == [['ssh', *self._probe_opts(), 'laptop.local', 'true']]
+        assert calls == [['ssh', *self._probe_opts(), 'laptop.local', _ENV_PROBE_OPEN]]
 
     @pytest.mark.parametrize(
         'open_reply',
@@ -8799,7 +9086,7 @@ class TestRemoteRunnerEnvProbeRun:
         from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
 
         runner, calls = self._make_runner()
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         await adapter(['sh', '-c', 'echo a b'])
 
         remote_cmd = calls[-1][-1]
@@ -8811,7 +9098,7 @@ class TestRemoteRunnerEnvProbeRun:
     async def test_returns_run_result_tuple_unchanged(self):
         """(rc, stdout, stderr) passes through — satisfies capture's run contract."""
         runner, _ = self._make_runner(responses=[(0, 'uv 0.10.6\n', 'warn')])
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         assert await adapter(['uv', '--version']) == (0, 'uv 0.10.6\n', 'warn')
 
     @pytest.mark.asyncio
@@ -8820,14 +9107,14 @@ class TestRemoteRunnerEnvProbeRun:
         from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
 
         runner, calls = self._make_runner()
-        adapter = await runner.env_probe_run()
+        adapter = (await runner.env_probe_run()).run
         await adapter(['sh', '-c', 'echo a b'])
 
         assert calls[-1][-1] == f"{REMOTE_TOOL_PATH_PRELUDE} sh -c 'echo a b'"
 
     @pytest.mark.asyncio
     async def test_capture_env_fingerprint_drives_probes_over_ssh(self):
-        """End-to-end: capture_env_fingerprint(adapter) populates extra_probes."""
+        """End-to-end: capture_env_fingerprint(seam) populates extra_probes."""
         from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE, capture_env_fingerprint
 
         runner, calls = self._make_runner(responses=[
@@ -8837,8 +9124,7 @@ class TestRemoteRunnerEnvProbeRun:
             (0, '1.1.377\n', ''),                    # pyright probe
             (0, 'uv 0.10.6\n', ''),                  # uv probe
         ])
-        adapter = await runner.env_probe_run()
-        fp = await capture_env_fingerprint(adapter, extra_probe_specs=[
+        fp = await capture_env_fingerprint(await runner.env_probe_run(), extra_probe_specs=[
             ('pyright', ['npx', 'pyright', '--version']),
             ('uv', ['uv', '--version']),
         ])
@@ -8850,13 +9136,89 @@ class TestRemoteRunnerEnvProbeRun:
         assert calls[-1][-1] == f'{REMOTE_TOOL_PATH_PRELUDE} uv --version'
 
     @pytest.mark.asyncio
+    async def test_the_seam_carries_the_home_the_open_printed(self):
+        """The open is ONE ssh whose unquoted command expands $HOME remotely."""
+        from orchestrator.env_probe_seam import EnvProbeSeam
+
+        async def open_prints_home():
+            return (0, '/home/verify\n', '')
+
+        runner, calls = self._make_runner(open_reply=open_prints_home)
+        seam = await runner.env_probe_run()
+
+        assert isinstance(seam, EnvProbeSeam)
+        assert seam.home == '/home/verify'
+        assert calls == [['ssh', *self._probe_opts(), 'laptop.local', _ENV_PROBE_OPEN]]
+
+    @pytest.mark.parametrize(
+        ('rc', 'printed'),
+        [
+            (0, ''), (0, '\n'), (0, 'verify'), (0, '/'), (0, '/\n'), (0, '//'),
+            (1, '/home/verify'),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_degenerate_home_reply_gives_no_home(self, rc, printed):
+        """An unusable reply, or an open that exits non-zero, carries no home."""
+        async def open_prints(rc=rc, printed=printed):
+            return (rc, printed, '')
+
+        runner, _ = self._make_runner(open_reply=open_prints)
+        assert (await runner.env_probe_run()).home is None
+
+    @pytest.mark.asyncio
+    async def test_the_local_project_root_is_sent_re_rooted(self):
+        """A whole argv element naming the local root reaches the remote checkout;
+        script text that merely mentions the root is sent untouched."""
+        from orchestrator.env_probe_seam import ProjectRoots
+        from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
+
+        script = 'cd /home/leo/src/scp && uv python find --directory "$1"'
+        runner, calls = self._make_runner(
+            project_roots=ProjectRoots('/home/leo/src/scp', '/home/verify/src/scp'),
+        )
+        seam = await runner.env_probe_run()
+        await seam.run(['sh', '-c', script, 'sh', '/home/leo/src/scp'])
+
+        words = shlex.split(calls[-1][-1].removeprefix(f'{REMOTE_TOOL_PATH_PRELUDE} '))
+        assert words == ['sh', '-c', script, 'sh', '/home/verify/src/scp']
+
+    @pytest.mark.asyncio
+    async def test_without_project_roots_the_argv_is_sent_verbatim(self):
+        from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
+
+        runner, calls = self._make_runner()
+        seam = await runner.env_probe_run()
+        await seam.run(['sh', '-c', 'x', 'sh', '/home/leo/src/scp'])
+
+        words = shlex.split(calls[-1][-1].removeprefix(f'{REMOTE_TOOL_PATH_PRELUDE} '))
+        assert words == ['sh', '-c', 'x', 'sh', '/home/leo/src/scp']
+
+    @pytest.mark.asyncio
+    async def test_rebasing_changes_only_what_is_sent(self):
+        """The reply tuple comes back raw: home rewriting is capture's job."""
+        from orchestrator.env_probe_seam import ProjectRoots
+
+        async def open_prints_home():
+            return (0, '/home/verify', '')
+
+        reply = (0, '/home/verify/.local/bin/python3 3.11.15\n', 'warn')
+        runner, _ = self._make_runner(
+            responses=[reply],
+            open_reply=open_prints_home,
+            project_roots=ProjectRoots('/home/leo/src/scp', '/home/verify/src/scp'),
+        )
+        seam = await runner.env_probe_run()
+        assert await seam.run(['uv', 'python', 'find', '/home/leo/src/scp']) == reply
+
+    @pytest.mark.asyncio
     async def test_check_env_opens_one_master_then_one_ssh_per_declared_probe(self):
         """Through DriftDetector.check_env and a REAL RemoteRunner: the remote
         side costs one handshake, not one per probe."""
         from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE, DriftDetector, DriftVerdict
 
         ssh_run = _make_ssh_seam({
-            'true': (0, '', ''),
+            _ENV_PROBE_OPEN: (0, '', ''),
             'npx pyright --version': (0, 'pyright 1.1.377\n', ''),
             'uv --version': (0, 'uv 0.11.6\n', ''),
         })
@@ -8867,7 +9229,7 @@ class TestRemoteRunnerEnvProbeRun:
 
         assert result.verdict == DriftVerdict.AGREE
         assert [argv[-1] for argv in ssh_run.issued] == [
-            'true',
+            _ENV_PROBE_OPEN,
             *(f'{REMOTE_TOOL_PATH_PRELUDE} {" ".join(argv)}' for _, argv in _ENV_PROBE_SPECS),
         ]
         prefix = ['ssh', *self._probe_opts()]
@@ -8897,8 +9259,8 @@ async def test_env_probe_master_against_a_real_sshd():
     )
     _, check_stderr = await check.communicate()
     assert check.returncode == 0, check_stderr
-    assert (await probe(['uname', '-s']))[0] == 0
-    assert (await probe(['df-env-probe-absent-tool', '--version']))[0] == 127
+    assert (await probe.run(['uname', '-s']))[0] == 0
+    assert (await probe.run(['df-env-probe-absent-tool', '--version']))[0] == 127
 
 
 # ---------------------------------------------------------------------------

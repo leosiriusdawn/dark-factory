@@ -138,7 +138,7 @@ def is_legacy_deep_label(data: dict[str, Any]) -> bool:
     """True for a row whose only depth signal is a legacy ``depth >= 2`` label.
 
     The rules are stated once in
-    orchestrator/src/orchestrator/chain_telemetry.py::summarize_chain_telemetry;
+    shared/src/shared/chain_telemetry.py::summarize_chain_telemetry;
     this stdlib-only copy is locked to them by
     scripts/tests/test_chain_telemetry_agreement.py.
     """
@@ -158,7 +158,7 @@ def compute_per_chain_items(
 
     A row without a usable ``chain_items`` contributes to no bucket.  The
     rules are stated once in
-    orchestrator/src/orchestrator/chain_telemetry.py::summarize_chain_telemetry;
+    shared/src/shared/chain_telemetry.py::summarize_chain_telemetry;
     this stdlib-only copy is locked to them by
     scripts/tests/test_chain_telemetry_agreement.py.
 

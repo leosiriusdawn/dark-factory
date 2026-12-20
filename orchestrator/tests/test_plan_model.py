@@ -8,6 +8,7 @@ import os
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,8 +30,6 @@ from orchestrator.artifacts import (
     PlanState,
     TaskArtifacts,
     drops_not_redeclared,
-    plan_base_commit,
-    plan_task_text_fp,
 )
 from orchestrator.mcp import plan_markup_stamp
 from orchestrator.mcp.plan_tools import (
@@ -214,6 +213,17 @@ class TestConfirmation:
         assert plan.lifecycle.confirmed_by is None
         assert plan.body['_confirmed_by'] == 'nobody'
 
+    @pytest.mark.parametrize(('confirmed_at', 'expected'), [
+        pytest.param(None, None, id='unconfirmed'),
+        pytest.param('2026-12-01T05:00:00+02:00', datetime(2026, 12, 1, 3, tzinfo=UTC), id='aware'),
+        pytest.param('2026-12-01T03:00:00', datetime(2026, 12, 1, 3, tzinfo=UTC), id='naive-reads-as-utc'),
+        pytest.param('yesterday', None, id='not-iso-8601'),
+    ])
+    def test_the_confirmation_time_reads_as_an_aware_datetime(
+        self, confirmed_at: str | None, expected: datetime | None,
+    ):
+        assert PlanLifecycle(confirmed_at=confirmed_at).confirmed_at_utc() == expected
+
 
 class TestLifecycleConstruction:
     @pytest.mark.parametrize(('kwargs', 'field', 'value'), [
@@ -257,28 +267,6 @@ class TestLifecycleConstruction:
         self, lifecycle: PlanLifecycle, session: str, owned: bool,
     ):
         assert lifecycle.owned_by(session) is owned
-
-
-_MALFORMED_STAMPS = [
-    pytest.param({}, id='absent'),
-    pytest.param('', id='empty'),
-    pytest.param(None, id='none'),
-    pytest.param(7, id='int'),
-]
-
-
-class TestStampReadersAgreeWithTheModel:
-    @pytest.mark.parametrize('value', [*_MALFORMED_STAMPS, pytest.param('sha-or-fp', id='set')])
-    def test_plan_base_commit(self, value: object):
-        document = {} if value == {} else {PLAN_BASE_COMMIT_KEY: value}
-        assert plan_base_commit(document) == Plan.from_json(document).lifecycle.base_commit
-        assert plan_base_commit(document) == (value if value == 'sha-or-fp' else None)
-
-    @pytest.mark.parametrize('value', [*_MALFORMED_STAMPS, pytest.param('sha-or-fp', id='set')])
-    def test_plan_task_text_fp(self, value: object):
-        document = {} if value == {} else {PLAN_TASK_TEXT_FP_KEY: value}
-        assert plan_task_text_fp(document) == Plan.from_json(document).lifecycle.task_text_fp
-        assert plan_task_text_fp(document) == (value if value == 'sha-or-fp' else None)
 
 
 _LATER = '2026-11-12T00:00:00+00:00'

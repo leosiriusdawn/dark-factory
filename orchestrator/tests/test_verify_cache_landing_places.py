@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from _scene_git import commit
 from _stage1_figures_fixtures import FixtureRepo
+from _stage1_report_fixtures import budget_spent_once, spent_budget
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache.graph_parts import MemoizedParts, PartStore
@@ -27,6 +30,7 @@ from orchestrator.verify_cache.landing_places import (
     read_landings,
     write_landings,
 )
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.source_model import RULE_VERSION, FallbackReason, Place
 
 pytestmark = pytest.mark.medium
@@ -45,6 +49,27 @@ def repo(tmp_path: Path) -> FixtureRepo:
 
 def _parts(tmp_path: Path) -> MemoizedParts:
     return MemoizedParts(PartStore(tmp_path / 'parts.db'))
+
+
+@dataclass
+class _DiffWatchingGit:
+    """*cli*'s landing reads, noting the commit of each landing it is asked to diff."""
+
+    cli: GitCli
+    diffed: list[str] = field(default_factory=list)
+
+    def first_parent(self, commit: str, limit: int) -> tuple[str, ...] | None:
+        return self.cli.first_parent(commit, limit)
+
+    def changed_paths(self, a: str, b: str) -> frozenset[str] | None:
+        self.diffed.append(b)
+        return self.cli.changed_paths(a, b)
+
+    def tree_entries(self, commit: str) -> Mapping[str, str] | None:
+        return self.cli.tree_entries(commit)
+
+    def blobs(self, ids: Iterable[str]) -> Mapping[str, bytes] | None:
+        return self.cli.blobs(ids)
 
 
 class TestLandings:
@@ -180,9 +205,9 @@ class TestAdvance:
         main = tmp_path / 'main'
         git = GitCli(repo.checkout)
 
-        first = advance_landings(git, _parts(tmp_path), main, base, three, limit=2, now=NOW)
-        second = advance_landings(git, _parts(tmp_path), main, base, three, limit=2, now=NOW)
-        third = advance_landings(git, _parts(tmp_path), main, base, three, limit=2, now=NOW)
+        first = advance_landings(git, _parts(tmp_path), main, base, three, limit=2, now=NOW, budget=RunBudget.unbounded())
+        second = advance_landings(git, _parts(tmp_path), main, base, three, limit=2, now=NOW, budget=RunBudget.unbounded())
+        third = advance_landings(git, _parts(tmp_path), main, base, three, limit=2, now=NOW, budget=RunBudget.unbounded())
 
         assert (first.computed, first.remaining) == (2, 1)
         assert (second.computed, second.remaining) == (1, 0)
@@ -203,9 +228,9 @@ class TestAdvance:
         three = repo.commit_on_main({'a.txt': '3'}, 'three')
         main = tmp_path / 'main'
         git = GitCli(repo.checkout)
-        advance_landings(git, _parts(tmp_path), main, base, three, limit=5, now=NOW)
+        advance_landings(git, _parts(tmp_path), main, base, three, limit=5, now=NOW, budget=RunBudget.unbounded())
 
-        later = advance_landings(git, _parts(tmp_path), main, two, three, limit=5, now=NOW)
+        later = advance_landings(git, _parts(tmp_path), main, two, three, limit=5, now=NOW, budget=RunBudget.unbounded())
 
         assert (later.computed, later.remaining) == (0, 0)
         stored = read_landings(main)
@@ -216,7 +241,44 @@ class TestAdvance:
         tip = repo.commit_on_main({'pkg/m.py': PLAIN}, 'base')
         side = commit(repo.lane, 'side', {'side.txt': 'x'})
 
-        found = advance_landings(GitCli(repo.checkout), _parts(tmp_path), tmp_path / 'main', side, tip, limit=5, now=NOW)
+        found = advance_landings(
+            GitCli(repo.checkout), _parts(tmp_path), tmp_path / 'main', side, tip, limit=5, now=NOW,
+            budget=RunBudget.unbounded(),
+        )
 
         assert found.computed == 0
         assert isinstance(found.line, NotOnLine)
+
+    def test_a_spent_budget_computes_no_landing_and_leaves_the_record_unwritten(
+        self, repo: FixtureRepo, tmp_path: Path,
+    ) -> None:
+        base = repo.commit_on_main({'pkg/m.py': PLAIN}, 'base')
+        repo.commit_on_main({'a.txt': '1'}, 'one')
+        two = repo.commit_on_main({'a.txt': '2'}, 'two')
+        main = tmp_path / 'main'
+
+        found = advance_landings(
+            GitCli(repo.checkout), _parts(tmp_path), main, base, two, limit=5, now=NOW, budget=spent_budget(),
+        )
+
+        assert (found.computed, found.remaining) == (0, 2)
+        assert not landings_path(main).exists()
+
+    def test_a_budget_spent_part_way_keeps_the_landings_computed_before_it(
+        self, repo: FixtureRepo, tmp_path: Path,
+    ) -> None:
+        base = repo.commit_on_main({'pkg/m.py': PLAIN}, 'base')
+        one = repo.commit_on_main({'a.txt': '1'}, 'one')
+        two = repo.commit_on_main({'a.txt': '2'}, 'two')
+        main = tmp_path / 'main'
+        watched = _DiffWatchingGit(GitCli(repo.checkout))
+
+        found = advance_landings(
+            watched, _parts(tmp_path), main, base, two, limit=5, now=NOW,
+            budget=budget_spent_once(lambda: bool(watched.diffed)),
+        )
+
+        assert (found.computed, found.remaining) == (1, 1)
+        stored = read_landings(main)
+        assert isinstance(stored, LandingsRecord)
+        assert stored.landings == {one: LandingPlaces(base, one, added=(), removed=())}

@@ -27,6 +27,7 @@ from _dispatch_argv import UNCALLED_BUILTINS, assert_uncalled_builtins_denied, c
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -175,6 +176,7 @@ class TestShippedRoleCapabilityDeclarations:
         'merger': (frozenset({'orchestrator', 'verdict_tools'}), False),
         'judge': (frozenset({'verdict_tools'}), True),
         'simple_task': (frozenset({'orchestrator', 'plan_tools'}), True),
+        'leaf_owner': (frozenset({'orchestrator', 'plan_tools'}), True),
         'reviewer_comprehensive': (frozenset({'verdict_tools'}), True),
         'steward': (frozenset({'orchestrator'}), False),
         'deep_reviewer': (frozenset({'orchestrator'}), False),
@@ -215,7 +217,7 @@ class TestShippedRoleCapabilityDeclarations:
         sandboxed_names = {name for name, role in ROLES.items() if role.sandboxed}
 
         assert sandboxed_names == {
-            'implementer', 'debugger', 'simple_task',
+            'implementer', 'debugger', 'simple_task', 'leaf_owner',
             'architect', 'reviewer_comprehensive', 'judge',
         }
 
@@ -499,7 +501,10 @@ class TestInvokeDerivesGatingFromRole:
 
     @pytest.mark.parametrize(
         'role_name',
-        ['implementer', 'debugger', 'simple_task', 'architect', 'reviewer_comprehensive', 'judge'],
+        [
+            'implementer', 'debugger', 'simple_task', 'leaf_owner', 'architect',
+            'reviewer_comprehensive', 'judge',
+        ],
     )
     async def test_shipped_sandboxed_roles_wire_full_contract_write_set(
         self, role_name, config, git_ops, task_assignment,
@@ -862,3 +867,27 @@ class TestInvokeForwardsClaudeMdSwitch:
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
         assert call_kwargs['claude_md_in_system_prompt'] is expected
+
+
+@pytest.mark.asyncio
+class TestInvokeForwardsCodexAuth:
+    """TaskWorkflow._invoke forwards the config's codex_auth to every role it dispatches (task 14423)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    @pytest.mark.parametrize('role', _roles_invoke_dispatches())
+    async def test_the_default_config_lets_codex_use_any_credential(
+        self, role, config, git_ops, task_assignment,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        assert call_kwargs['codex_auth'] is CodexAuth.ANY
+
+    @pytest.mark.parametrize('role', _roles_invoke_dispatches())
+    async def test_a_chatgpt_login_config_holds_every_role_to_it(
+        self, role, config, git_ops, task_assignment,
+    ):
+        config.codex_auth = CodexAuth.CHATGPT_LOGIN
+
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        assert call_kwargs['codex_auth'] is CodexAuth.CHATGPT_LOGIN

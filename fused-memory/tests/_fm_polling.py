@@ -1,4 +1,4 @@
-"""Bounded wait barriers that replace fixed sleeps in tests.
+"""Wait barriers that replace fixed sleeps in tests, bounded unless a caller opts out.
 
 Three asyncio barrier primitives -- poll_until (liveness), poll_until_stable
 (settle) and retry_until_observed (observation) -- plus poll_until_sync,
@@ -11,6 +11,7 @@ _fm_helpers' module docstring.
 
 import asyncio
 import inspect
+import math
 import time
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -25,14 +26,16 @@ from typing import Any, Protocol
 # background work is done" sites — fragile under host CPU oversubscription,
 # since the hardcoded window may elapse before the background
 # drainer/worker/watchdog is even scheduled — into a bounded poll on the same
-# post-condition. A genuinely stuck background task still surfaces as a clear
-# AssertionError once the (generous) deadline passes.
+# post-condition. With a numeric timeout, a genuinely stuck background task
+# still surfaces as a clear AssertionError once the (generous) deadline
+# passes. timeout=None (task 14311) sets no deadline: a stuck task then
+# surfaces only as the per-test pytest-timeout.
 # ---------------------------------------------------------------------------
 
 async def poll_until(
     predicate: Callable[[], Any],
     *,
-    timeout: float = 10.0,
+    timeout: float | None = 10.0,
     interval: float = 0.02,
     message: str | None = None,
 ) -> Any:
@@ -53,23 +56,28 @@ async def poll_until(
         predicate: Zero-arg sync or async callable evaluated each iteration.
         timeout: Seconds to keep polling before giving up. Defaults to 10s —
             generous enough to absorb host CPU oversubscription while still
-            catching a genuinely-stuck post-condition.
+            catching a genuinely-stuck post-condition. None sets no deadline:
+            it waits until the predicate holds, for a state the caller has made
+            reachable, and the per-test pytest-timeout is then the hang floor.
         interval: Seconds to sleep between polls. Defaults to 0.02s.
         message: Custom AssertionError message on timeout. When None, a
-            default message naming *timeout* is used.
+            default message naming *timeout* is used. When *timeout* is None
+            nothing is ever raised, so it then serves only as a label for
+            the reader.
 
     Returns:
         The predicate's truthy result, returned verbatim (not coerced to
         ``True``) so callers can chain on it (e.g. a stats dict).
 
     Raises:
-        AssertionError: *predicate* never became truthy within *timeout*
-            seconds — signals a genuinely-stuck background task, the same
+        AssertionError: only when *timeout* is a number, and *predicate*
+            never became truthy within that many seconds. It signals a
+            genuinely-stuck background task, the same
             failure class the fixed-sleep asserts this helper replaces used
             to (accidentally) surface.
     """
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    deadline = math.inf if timeout is None else loop.time() + timeout
     while True:
         result = predicate()
         if inspect.isawaitable(result):

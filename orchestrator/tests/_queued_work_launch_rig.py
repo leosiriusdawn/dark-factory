@@ -27,6 +27,7 @@ from _orch_helpers import HermeticMcpSession
 from _queued_work_rig import build_rig, offer, pending, rig_config, running
 from _scheduler_owner import Schedulers
 from _stacked_repo import commit_files, git, make_repo, rev_parse
+from _workflow_helpers import built_prompt
 from escalation.queue import EscalationQueue
 
 from orchestrator.attempt_register import AttemptOrigin
@@ -79,7 +80,7 @@ class FirstAgentCall:
         self.view: AgentView | None = None
 
     async def __call__(self, **kwargs: Any) -> Any:
-        prompt, cwd = str(kwargs['prompt']), Path(kwargs['cwd'])
+        prompt, cwd = await built_prompt(kwargs), Path(kwargs['cwd'])
         if self.view is None:
             self.view = AgentView(
                 prompt=prompt,
@@ -256,7 +257,7 @@ async def build_launch_rig(
     config = rig_config(
         git_ops.project_root,
         early_start=EarlyStartConfig(
-            enabled=True, settle_poll_secs=settle_poll_secs, refusal_streak_pause=refusal_streak_pause,
+            settle_poll_secs=settle_poll_secs, refusal_streak_pause=refusal_streak_pause,
         ),
         zero_progress_requeue=ZeroProgressRequeueConfig(threshold=1, min_span_seconds=0.0),
         sandbox=SandboxConfig(enabled=False),

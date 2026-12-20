@@ -204,6 +204,60 @@ def _format_commit_bullets(commits: list[dict], limit: int | None = None) -> str
         )
     return '\n'.join(lines)
 
+
+COMMITTED_WORK_HEADING = "## Already-Committed Work On This Branch — Pre-Satisfy, Don't Re-Plan-As-Pending"
+"""The heading of :func:`format_committed_work_section`, which the architect and leaf-owner briefings share."""
+
+
+def format_committed_work_section(committed_work: list[dict] | None) -> str:
+    """The already-committed-work section for *committed_work*, or ``''`` when it is None or empty.
+
+    *committed_work* is HEAD-first ``[{'sha': ..., 'subject': ...}]`` as
+    ``TaskWorkflow._detect_committed_branch_work`` produces it (task 3033 /
+    PRD §A1). The section teaches a planning session, the architect's or the
+    leaf owner's, to pre-satisfy already-implemented steps via
+    ``mark_step_committed`` instead of leaving them pending, so its wording
+    names no role. It mirrors ``build_implementer_prompt``'s wip_section
+    structurally (same bullet format, same corroborate-then-attribute numbered
+    protocol) so both briefings teach one consistent habit; the substantive
+    differences are the tool named (mark_step_committed, an authoring-time
+    authority, vs mark_step_done) and the explicit VERIFY-is-the-gate warning.
+    """
+    if not committed_work:
+        return ''
+    commits_list = _format_commit_bullets(committed_work, limit=COMMIT_BULLET_LIMIT)
+    return f"""
+{COMMITTED_WORK_HEADING}
+
+This branch already carries the commit(s) below beyond its base. A prior
+dispatch may have implemented some (or all) of this task before the plan was
+lost, so part of the work you are about to plan may already be done, committed,
+and green on this very branch.
+
+{commits_list}
+
+Protocol:
+
+1. Run `git show <sha>` for each commit above to see exactly what it contains.
+2. Author the plan's steps as normal — do NOT drop or merge steps just because
+   the work exists. The full TDD structure and its provenance must be preserved.
+3. For every step the committed work ALREADY satisfies — confirmed first-hand by
+   running that step's tests on this branch and seeing them pass — call
+   `mark_step_committed(step_id, <sha>)` with the commit that carries it,
+   instead of leaving the step pending. That marks the step done and tags its
+   description `[COMMITTED <sha>]` so the provenance is durable.
+4. Leave genuinely-unsatisfied steps pending, so only the remaining work is
+   done.
+5. If EVERY step is pre-satisfied, no implementation work remains and the
+   branch flows straight on to VERIFY → REVIEW → MERGE.
+
+VERIFY is the semantic gate, not `mark_step_committed`. A falsely pre-satisfied
+step surfaces as a VERIFY failure and BLOCKS the task — so never pre-satisfy a
+step you have not actually seen pass on this branch. When in doubt, leave it
+pending: redoing a step is cheap, a false green is not.
+"""
+
+
 DELIVERED_CHECK_BULLET_LIMIT = 20
 """Max delivered-check bullets rendered in one briefing section (task 5359).
 
@@ -498,15 +552,18 @@ def _caller(scope: BriefingScope, role: str) -> Caller:
     return Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
 
 
-def _plan_scope(plan: dict, task_id: str | None) -> BriefingScope:
+def _plan_scope(
+    plan: dict, task_id: str | None, hint_queries: Sequence[str] = (),
+) -> BriefingScope:
     """Scope a post-planning role from the plan it was handed.
 
     An explicitly-passed *task_id* wins over the plan's own copy, exactly as
     the ``task_id or plan.get('task_id')`` these call sites used to spell did:
     the workflow holds the authoritative id, and a plan written in an earlier
-    session can carry a stale one.
+    session can carry a stale one. A plan carries no memory hints, so
+    *hint_queries* are the ones the workflow relays from the task row.
     """
-    scope = BriefingScope.from_plan(plan)
+    scope = replace(BriefingScope.from_plan(plan), hint_queries=tuple(hint_queries))
     return replace(scope, task_id=str(task_id)) if task_id else scope
 
 
@@ -708,46 +765,7 @@ class BriefingAssembler:
         if include_prior_proposals:
             prior_proposal_section = self._format_prior_proposal(task)
 
-        # Mirrors build_implementer_prompt's wip_section structurally (same
-        # bullet format, same corroborate-then-attribute numbered protocol) so
-        # both briefings teach one consistent habit; the substantive differences
-        # are the tool named (mark_step_committed, an authoring-time authority,
-        # vs mark_step_done) and the explicit VERIFY-is-the-gate warning.
-        committed_section = ''
-        if committed_work:
-            commits_list = _format_commit_bullets(
-                committed_work, limit=COMMIT_BULLET_LIMIT,
-            )
-            committed_section = f"""
-## Already-Committed Work On This Branch — Pre-Satisfy, Don't Re-Plan-As-Pending
-
-This branch already carries the commit(s) below beyond its base. A prior
-dispatch may have implemented some (or all) of this task before the plan was
-lost, so part of the work you are about to plan may already be done, committed,
-and green on this very branch.
-
-{commits_list}
-
-Protocol:
-
-1. Run `git show <sha>` for each commit above to see exactly what it contains.
-2. Author the plan's steps as normal — do NOT drop or merge steps just because
-   the work exists. The full TDD structure and its provenance must be preserved.
-3. For every step the committed work ALREADY satisfies — confirmed first-hand by
-   running that step's tests on this branch and seeing them pass — call
-   `mark_step_committed(step_id, <sha>)` with the commit that carries it,
-   instead of leaving the step pending. That marks the step done and tags its
-   description `[COMMITTED <sha>]` so the provenance is durable.
-4. Leave genuinely-unsatisfied steps pending, so the implementer does only the
-   remaining work.
-5. If EVERY step is pre-satisfied, the EXECUTE loop is skipped entirely and the
-   branch flows PLAN → VERIFY → REVIEW → MERGE with zero implementer turns.
-
-VERIFY is the semantic gate, not `mark_step_committed`. A falsely pre-satisfied
-step surfaces as a VERIFY failure and BLOCKS the task — so never pre-satisfy a
-step you have not actually seen pass on this branch. When in doubt, leave it
-pending: an unnecessary implementer turn is cheap, a false green is not.
-"""
+        committed_section = format_committed_work_section(committed_work)
 
         return f"""\
 {preamble}
@@ -1187,6 +1205,39 @@ instead.
 {files_section}
 """
 
+    async def build_leaf_owner_prompt(
+        self,
+        task: dict,
+        worktree: Path | None = None,
+        context: str | None = None,
+        *,
+        committed_work: list[dict] | None = None,
+        rulings: Sequence[Ruling] = (),
+    ) -> str:
+        """Build prompt for the LEAF_OWNER agent (task 5372).
+
+        The workflow, its exits and its stop rule live in
+        ``orchestrator/src/orchestrator/agents/roles.py::_leaf_owner_system_prompt``,
+        which ``LEAF_OWNER.system_prompt`` carries, so this briefing adds only
+        the task preamble with its files, the already-committed-work section
+        (:func:`format_committed_work_section`, shared with the architect, so a
+        re-dispatch pre-satisfies the steps an earlier session committed) and
+        the rulings, rendered for the PLAN_AND_EXECUTE audience since this one
+        agent both plans and implements.
+        """
+        preamble = await self._task_preamble(task, 'leaf_owner', context)
+
+        return f"""\
+{preamble}
+
+{format_committed_work_section(committed_work)}
+{render_rulings_section(rulings, RulingAudience.PLAN_AND_EXECUTE)}# Action
+
+Own this leaf end to end in this one session: plan it, implement it step by
+step and commit each step, following the workflow in your role instructions,
+which also give the exits and say when to stop.
+"""
+
     async def build_implementer_prompt(
         self,
         plan: dict,
@@ -1197,6 +1248,7 @@ instead.
         *,
         rulings: Sequence[Ruling] = (),
         scope_drift: ScopeDriftReport | None = None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         """Build prompt for the implementer agent.
 
@@ -1209,9 +1261,11 @@ instead.
         orchestrator/tests/test_briefing_progress_spot.py. The Action paragraph
         follows config.implementer_brief_variant and, for the same reason, names
         no step id. *rulings* are rendered by ``orchestrator/escalation_rulings.py``
-        for the EXECUTE audience.
+        for the EXECUTE audience. *hint_queries* are the task's executed
+        memory-hint queries, relayed by the workflow because a plan-scoped
+        builder never sees the task row.
         """
-        scope = _plan_scope(plan, task_id)
+        scope = _plan_scope(plan, task_id, hint_queries)
         if context is None:
             context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
 
@@ -1450,6 +1504,7 @@ This task holds locks for the following modules:
         *, attempt_context: VerifyAttemptContext | None = None,
         rulings: Sequence[Ruling] = (),
         scope_drift: ScopeDriftReport | None = None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         """Build prompt for the debugger agent.
 
@@ -1457,9 +1512,11 @@ This task holds locks for the following modules:
         failed attempt and the causes of earlier ones in the same loop; with
         ``None`` the prompt is byte-identical to the attempt-less form.
         *rulings* are rendered by ``orchestrator/escalation_rulings.py`` for the
-        EXECUTE audience.
+        EXECUTE audience. *hint_queries* are the task's executed memory-hint
+        queries, relayed by the workflow because a plan-scoped builder never
+        sees the task row.
         """
-        scope = _plan_scope(plan, task_id)
+        scope = _plan_scope(plan, task_id, hint_queries)
         if context is None:
             context = await self._get_memory_context(scope, 'debugger', landed_paths=scope.files)
 

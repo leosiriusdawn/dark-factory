@@ -159,7 +159,7 @@ class TestHarnessCallsRunInTheMainCheckout:
     ) -> None:
         monkeypatch.setenv('CURATOR_REPO_ROOT', str(tmp_path / 'decoy'))
         payload = {'action': 'create', 'justification': 'new work'}
-        with patch('orchestrator.agents.invoke.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+        with patch('orchestrator.evals.prompt_opt.curator_corpus.invoke_agent', new_callable=AsyncMock) as mock_invoke:
             mock_invoke.return_value = answered(payload, cost_usd=0.2)
             await curator_corpus.propose_curator_label_frontier({'title': 't'})
         assert mock_invoke.call_args.kwargs['cwd'] == main_checkout_at

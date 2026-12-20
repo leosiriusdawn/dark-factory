@@ -1364,9 +1364,9 @@ class TestRestoreArchivedTranscript:
         path is RETURNED (not a bool), the archive's own ``<enc>/<name>``
         relative path is mirrored VERBATIM with no cwd re-encoding, the bytes
         round-trip, and — the property the CLI actually keys on —
-        :func:`shared.cli_invoke.transcript_exists` now answers True.
+        :func:`shared.transcript.transcript_exists` now answers True.
         """
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         sid = 'sess-restore-happy'
         task_id = '42'
@@ -1440,7 +1440,7 @@ class TestRestoreArchivedTranscript:
         """
         import gzip
 
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         sid = 'sess-restore-gz'
         task_id = '42'
@@ -1601,7 +1601,7 @@ class TestRestoreArchivedTranscript:
         # The predicate the dispatch path corroborates on still says "absent",
         # so the arm-site veto fires and the invocation starts fresh — cheap —
         # instead of resuming into a file the CLI will reject.
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         assert transcript_exists(config_dir, sid) is False
 
@@ -1616,7 +1616,7 @@ class TestRestoreArchivedTranscript:
         """
         import gzip
 
-        from shared.cli_invoke import transcript_exists
+        from shared.transcript import transcript_exists
 
         sid = 'sess-torn-gz'
         task_id = '42'

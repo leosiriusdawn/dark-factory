@@ -24,16 +24,27 @@ from uuid import uuid4
 
 import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
+from _codex_dispatch_probe import CodexDispatchAnswers, CodexDispatchProbe
+from _codex_login_fixture import (
+    CODEX_CREDENTIAL_NAMES,
+    CountingLoginProbe,
+    codex_sol_candidate,
+    write_chatgpt_login,
+)
 from _git_fixtures import seed_repo
 from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN, AgentStub
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult, CliSubtype
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.token_pricing import TokenUsage
-from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.config import OrchestratorConfig, SandboxConfig, load_config
 from orchestrator.evals import runner
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import (
+    EvalConfig,
+    IncumbentImplementerUnresolved,
+    get_config_by_name,
+)
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.outcome import EXCLUDED_OUTCOMES, EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
@@ -47,7 +58,6 @@ from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     EndToEndShadowRunner,
     ImplementerShadowRunner,
-    IncumbentImplementerUnresolved,
     ProductionPlanMissing,
     fresh_plan,
 )
@@ -62,7 +72,7 @@ _GATES = {'test': 'true', 'lint': 'true', 'typecheck': 'true'}
 _CANDIDATE = EvalConfig('probe', 'claude', 'sonnet', 'high')
 _OTHER_CANDIDATE = EvalConfig('other-probe', 'claude', 'haiku', 'high')
 _MIMO = EvalConfig('mimo-arm', 'claude', 'mimo-v2.6-pro', 'high')
-_GLM = EvalConfig('glm-arm', 'claude', 'glm-5.3', 'high')
+_GLM = EvalConfig('glm-arm', 'claude', 'glm-5.4', 'high')
 _TASK = {'id': '4242', 'title': PLAN['title'], 'description': PLAN['analysis'], 'metadata': {}}
 _OPENED_AT = datetime(2026, 12, 8, tzinfo=UTC)
 
@@ -114,6 +124,7 @@ class _Rig:
 
     def runner(
         self, *, clock: Callable[[], datetime] | None = None, verify_commands: dict[str, str] | None = None,
+        chatgpt_login: Callable[[], bool] | None = None,
     ) -> ImplementerShadowRunner:
         gates = verify_commands or _GATES
         return ImplementerShadowRunner(
@@ -122,10 +133,12 @@ class _Rig:
             results=self.results,
             verify_commands=lambda _project: dict(gates),
             clock=clock,
+            chatgpt_login=chatgpt_login,
         )
 
     def end_to_end_runner(
         self, *, clock: Callable[[], datetime] | None = None, verify_commands: dict[str, str] | None = None,
+        chatgpt_login: Callable[[], bool] | None = None,
     ) -> EndToEndShadowRunner:
         gates = verify_commands or _GATES
         return EndToEndShadowRunner(
@@ -134,6 +147,7 @@ class _Rig:
             results=self.results,
             verify_commands=lambda _project: dict(gates),
             clock=clock,
+            chatgpt_login=chatgpt_login,
         )
 
     def end_to_end_request(
@@ -464,6 +478,56 @@ async def test_no_excluded_outcome_ends_as_a_completed_run(
     assert run.end is not RunEnd.COMPLETED
 
 
+_SOL = codex_sol_candidate()
+
+# (candidate, eval outcome, login present, run end, login reads): only a codex
+# run that did not reach done reads the login, and only its absence excludes it.
+_LOGIN_RUN_ENDS = pytest.mark.parametrize(('candidate', 'outcome', 'present', 'end', 'reads'), [
+    (_SOL, EvalOutcome.BLOCKED, False, RunEnd.CHATGPT_LOGIN_ABSENT, 1),
+    (_SOL, EvalOutcome.BLOCKED, True, RunEnd.COMPLETED, 1),
+    (_CANDIDATE, EvalOutcome.BLOCKED, False, RunEnd.COMPLETED, 0),
+    (_SOL, EvalOutcome.DONE, False, RunEnd.COMPLETED, 0),
+], ids=['codex-failed-no-login', 'codex-failed-with-login', 'claude-failed-no-login', 'codex-done-no-login'])
+
+
+@pytest.mark.asyncio
+@_LOGIN_RUN_ENDS
+async def test_a_codex_cell_that_failed_without_its_login_ends_chatgpt_login_absent(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    candidate: EvalConfig, outcome: str, present: bool, end: RunEnd, reads: int,
+) -> None:
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval(outcome))
+    login = CountingLoginProbe(present=present)
+    request = rig.request(candidate=candidate)
+
+    with caplog.at_level(logging.WARNING, logger=_LOGIN_LOGGER):
+        run = await _run(rig.runner(chatgpt_login=login), request)
+
+    assert run.end is end
+    assert login.reads == reads
+    warnings = [record.getMessage() for record in caplog.records if record.name == _LOGIN_LOGGER]
+    if end is RunEnd.CHATGPT_LOGIN_ABSENT:
+        [warning] = warnings
+        assert request.cell.cell_id in warning
+        assert candidate.name in warning
+        assert 'auth.json' in warning
+
+
+@pytest.mark.asyncio
+@_LOGIN_RUN_ENDS
+async def test_an_end_to_end_codex_cell_that_failed_without_its_login_ends_chatgpt_login_absent(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+    candidate: EvalConfig, outcome: str, present: bool, end: RunEnd, reads: int,
+) -> None:
+    _end_to_end_double(monkeypatch, outcome)
+    login = CountingLoginProbe(present=present)
+
+    run = await _run(rig.end_to_end_runner(chatgpt_login=login), rig.end_to_end_request(candidate=candidate))
+
+    assert run.end is end
+    assert login.reads == reads
+
+
 def _refuse_memory(monkeypatch: pytest.MonkeyPatch) -> None:
     """A real cell's briefing recalls memory at the null sentinel; refuse it as an unreachable server would."""
     monkeypatch.setattr(
@@ -493,7 +557,52 @@ async def test_a_real_cell_runs_the_frozen_production_plan_to_completion(
     assert str(worktree) not in rig.worktrees()
 
 
-_SHADOW_RUNNER_LOGGER = 'orchestrator.evals.shadow_runner'
+@pytest.mark.asyncio
+async def test_a_codex_shadow_cells_children_keep_no_codex_api_key(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Acceptance (a), shadow: the shadow profile holds every codex child of the cell to the ChatGPT login."""
+    # Unsandboxed, so the real codex dispatch the probe renders wraps nothing.
+    rig.base = rig.base.model_copy(update={'sandbox': SandboxConfig(enabled=False)})
+    for name in CODEX_CREDENTIAL_NAMES:
+        monkeypatch.setenv(name, f'parent-{name.lower()}-value')
+    write_chatgpt_login(tmp_path / 'codex-home')
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'codex-home'))
+    probe = CodexDispatchProbe(AgentStub().invoke_agent)
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', probe.invoke_agent)
+    _refuse_memory(monkeypatch)
+
+    await _run(rig.runner(), rig.request(candidate=_SOL))
+
+    assert probe.envs, 'the cell dispatched no codex child'
+    assert [sorted(set(env) & set(CODEX_CREDENTIAL_NAMES)) for env in probe.envs] == [[] for _ in probe.envs]
+    assert [result.success for result in probe.results] == [True for _ in probe.envs]
+
+
+@pytest.mark.asyncio
+async def test_a_real_codex_cell_refused_its_login_at_dispatch_ends_chatgpt_login_absent(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The dispatch's own refusal, through a real cell's workflow, to the run end the runner's default probe reads."""
+    rig.base = rig.base.model_copy(update={'sandbox': SandboxConfig(enabled=False)})
+    for name in CODEX_CREDENTIAL_NAMES:
+        monkeypatch.setenv(name, f'parent-{name.lower()}-value')
+    (tmp_path / 'empty-codex-home').mkdir()
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'empty-codex-home'))
+    dispatch = CodexDispatchAnswers(AgentStub().invoke_agent)
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', dispatch.invoke_agent)
+    _refuse_memory(monkeypatch)
+
+    run = await _run(rig.runner(), rig.request(candidate=_SOL))
+
+    assert run.end is RunEnd.CHATGPT_LOGIN_ABSENT
+    assert dispatch.results, 'the cell dispatched no codex call'
+    assert {result.subtype for result in dispatch.results} == {CliSubtype.ERROR_CHATGPT_LOGIN_ABSENT}
+    assert dispatch.envs == [], 'a codex child was spawned without the login'
+
+
+_SHADOW_RUNNER_LOGGER ='orchestrator.evals.shadow_runner'
+_LOGIN_LOGGER = 'orchestrator.evals.shadow_chatgpt_login'
 _SHADOW_CELL_LOGGER = 'orchestrator.evals.shadow_cell'
 _IMPLEMENTER_TOKENS = {'input_tokens': 1_000, 'cache_create_tokens': 200, 'cache_read_tokens': 5_000, 'output_tokens': 300}
 _IMPLEMENTER_CREDITS = 552_500
@@ -674,8 +783,8 @@ _GLM_USAGE = TokenUsage(input_tokens=1_000, cache_create_tokens=200, cache_read_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('started_at', 'ended_at', 'credits', 'coefficient'), [
-    (datetime(2026, 12, 7, 12, 0, tzinfo=UTC), datetime(2026, 12, 7, 12, 30, tzinfo=UTC), 1.199, '0.5'),
-    (datetime(2026, 12, 7, 7, 0, tzinfo=UTC), datetime(2026, 12, 7, 7, 30, tzinfo=UTC), 2.398, '1.0'),
+    (datetime(2026, 12, 7, 12, 0, tzinfo=UTC), datetime(2026, 12, 7, 12, 30, tzinfo=UTC), 0.791, '0.5'),
+    (datetime(2026, 12, 7, 7, 0, tzinfo=UTC), datetime(2026, 12, 7, 7, 30, tzinfo=UTC), 1.582, '1.0'),
 ])
 async def test_the_runner_charges_at_its_own_clock(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
@@ -946,7 +1055,7 @@ async def test_a_subscription_end_to_end_cell_is_charged_for_its_candidate_usage
 
     run = await _run(rig.end_to_end_runner(clock=off_peak), request)
 
-    assert run.cost_credits == pytest.approx(1.199)
+    assert run.cost_credits == pytest.approx(0.791)
 
 
 @pytest.mark.asyncio

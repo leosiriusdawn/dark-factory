@@ -42,6 +42,10 @@ curator stage for real and scripts only the LLM's verdicts:
     llm = CuratorLlm()
     async with built_stack(tmp_path, invoke=llm.invoke) as stack:
         ...
+
+``built_stack(tmp_path, queued=True)`` wires the interceptor to an UNSTARTED ``EventQueue``, exposed as
+``stack.event_queue``: no drainer runs, so ``stack.event_queue.stats()['queue_depth']`` counts exactly
+the events journaled through the queue, and those events never reach the buffer or ``stack.events``.
 """
 
 from __future__ import annotations
@@ -78,6 +82,7 @@ from fused_memory.middleware.ticket_store import ResolveReason, TicketStatus, Ti
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.event_queue import EventQueue
 from fused_memory.server.tools import create_mcp_server
 
 Seed = Callable[..., Awaitable[str]]
@@ -107,6 +112,7 @@ class Stack:
     ticket_store: TicketStore
     event_buffer: EventBuffer
     config: FusedMemoryConfig
+    event_queue: EventQueue | None = None
 
     async def call(self, tool: str, **args: Any) -> Any:
         return await self.server._tool_manager.call_tool(tool, {'project_root': self.root, **args})
@@ -114,9 +120,18 @@ class Stack:
     async def events(self, event_type: EventType) -> list[dict[str, Any]]:
         """The payloads of this project's journaled events of *event_type*, oldest first.
 
+        Reads buffered and recorded rows alike, so a follow-up hold event (a recorded ledger row,
+        ``models.reconciliation.LEDGER_EVENT_TYPES``) is seen as every other journaled event is.
         The interceptor's ``_project_root`` envelope key is dropped, so a payload reads as emitted.
         """
-        journaled = await self.event_buffer.peek_buffered(resolve_project_id(self.root), limit=10_000)
+        project_id = resolve_project_id(self.root)
+        journaled = sorted(
+            [
+                *await self.event_buffer.peek_buffered(project_id, limit=10_000),
+                *await self.event_buffer.peek_recorded(project_id, limit=10_000),
+            ],
+            key=lambda event: event.timestamp,
+        )
         return [
             {key: value for key, value in event.payload.items() if key != '_project_root'}
             for event in journaled if event.type == event_type
@@ -248,6 +263,7 @@ async def built_stack(
     invoke: AsyncMock | None = None,
     prefix_registry: ProjectPrefixRegistry | None = None,
     holders: HoldersConfig | HoldersFactory | None = None,
+    queued: bool = False,
 ) -> AsyncIterator[Stack]:
     """A stack at ``tmp_path/'proj'``; with no *prefix_registry* its interceptor knows that root alone.
 
@@ -257,7 +273,7 @@ async def built_stack(
     directory, as a deployed project's is, so no startup pass skips it as a phantom root.
     *holders*, when given, replaces the config's ``holders`` section before the interceptor is
     built (a :data:`HoldersFactory` is awaited first); otherwise the section is the default
-    config's.
+    config's. *queued* wires the interceptor to an unstarted ``EventQueue`` (module docstring).
     """
     root = str(tmp_path / 'proj')
     Path(root).mkdir(parents=True, exist_ok=True)
@@ -279,18 +295,23 @@ async def built_stack(
     curator = in_memory_corpus_curator(
         ExhaustibleEmbedder(config.embedder.dimensions), config, taskmaster=backend, invoke=invoke,
     )
+    event_queue = EventQueue(event_buffer, dead_letter_path=tmp_path / 'dead.jsonl') if queued else None
     interceptor = TaskInterceptor(
         backend, None, event_buffer, config,
         ticket_store=ticket_store, curator=curator, prefix_registry=prefix_registry,
+        event_queue=event_queue,
     )
     server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
     try:
         yield Stack(
             root=root, backend=backend, interceptor=interceptor, curator=curator,
             server=server, ticket_store=ticket_store, event_buffer=event_buffer, config=config,
+            event_queue=event_queue,
         )
     finally:
         await interceptor.close()
+        if event_queue is not None:
+            await event_queue.close()
         await event_buffer.close()
         await backend.close()
 

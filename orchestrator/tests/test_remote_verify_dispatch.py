@@ -47,7 +47,7 @@ from shared.testing_own_time import run_on_own_time
 from orchestrator import verify
 from orchestrator.attempt_summary import AttemptSummary
 from orchestrator.config import OrchestratorConfig
-from orchestrator.event_store import EventType
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.leg_timings import LegCaseTimings
 from orchestrator.task_verify_spec import TaskVerifySpec, task_spec_from_json, task_spec_to_json
 from orchestrator.verify import (
@@ -55,6 +55,7 @@ from orchestrator.verify import (
     WORKER_DEATH_SUMMARY_MARKER,
     VerifyResult,
 )
+from orchestrator.verify_command_resources import Capture, CommandResources
 from orchestrator.verify_runner import (
     REMOTE_VERIFY_PROCESS_PATTERN,
     ConcurrentDispatchError,
@@ -582,6 +583,7 @@ class TestRunTaskVerifyArchive:
             'runner': 'laptop',
             'passed': True,
             'category': 'passed',
+            'command_resources': None,
             'scope': {
                 'task_files': ['orchestrator/src/orchestrator/x.py'],
                 'force_workspace': False,
@@ -778,6 +780,159 @@ class TestNoVerdictArchive:
         assert excinfo.value.kind == 'no_verdict'
         assert 'archived at' not in str(excinfo.value)
         assert runner.dispatch_in_flight is False
+
+
+_TEST_RECORD = CommandResources(
+    capture=Capture.EXIT,
+    capture_reason='read by the scope script after the command exited',
+    cpu_usec=4_200_000,
+    memory_peak_bytes=209_715_200,
+    scope_unit='df-verify-test.scope',
+    host='leo-laptop',
+    role='task',
+    task_id='6667',
+    attempt=4,
+    module='orchestrator',
+    leg='test',
+    started_at='2026-12-17T13:00:00+00:00',
+    ended_at='2026-12-17T13:01:00+00:00',
+)
+_LINT_RECORD = CommandResources(
+    capture=Capture.UNAVAILABLE,
+    capture_reason='no cgroup scope',
+    host='leo-laptop',
+    role='task',
+    task_id='6667',
+    attempt=4,
+    module='orchestrator',
+    leg='lint',
+)
+_RECORDS = (_TEST_RECORD, _LINT_RECORD)
+
+
+def _with_records(result: VerifyResult) -> VerifyResult:
+    return dataclasses.replace(result, command_resources=_RECORDS)
+
+
+def _resource_rows(store: EventStore) -> list[dict]:
+    return store.fetch_events_by_type(EventType.verify_command_resources)
+
+
+class TestRemoteCommandResources:
+    """The C4 records a remote verdict carries are stored as runs.db events and copied to its archive (task 10459)."""
+
+    @pytest.mark.asyncio
+    async def test_a_green_task_verify_records_each_command_and_copies_them_to_its_pass_summary(
+        self, tmp_path: Path,
+    ):
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+        transport = _FakeTransport(ssh_stdout=result_to_json(_with_records(_green())))
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path / 'archive', event_store=store,
+        )
+
+        rows = _resource_rows(store)
+        assert [row['task_id'] for row in rows] == ['6667', '6667']
+        assert [row['data'] for row in rows] == [
+            {
+                'runner': 'laptop',
+                'task_id': '6667',
+                'merge_sha': None,
+                'request_id': 'fixed-id',
+                'record': record.to_dict(),
+            }
+            for record in _RECORDS
+        ]
+        assert result.command_resources == _RECORDS
+        pass_summary = _one(tmp_path / 'archive' / '6667', 'attempt-4.remote-laptop.pass-summary-*.json')
+        payload = json.loads(pass_summary.read_text())
+        assert payload['command_resources'] == [row['data']['record'] for row in rows]
+
+    @pytest.mark.asyncio
+    async def test_a_green_merge_verify_records_its_merge_sha(self, tmp_path: Path):
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+        transport = _FakeTransport(ssh_stdout=result_to_json(_with_records(_green())))
+
+        await _remote_runner(transport).run_merge_verify(
+            'abc123', _merge_spec(), task_id='6667', archive_root=tmp_path / 'archive', event_store=store,
+        )
+
+        rows = _resource_rows(store)
+        assert [row['data'] for row in rows] == [
+            {
+                'runner': 'laptop',
+                'task_id': '6667',
+                'merge_sha': 'abc123',
+                'request_id': 'fixed-id',
+                'record': record.to_dict(),
+            }
+            for record in _RECORDS
+        ]
+        assert [row['role'] for row in rows] == ['task', 'task']
+        pass_summary = _one(tmp_path / 'archive' / '6667', 'attempt-1.remote-laptop.pass-summary-*.json')
+        assert json.loads(pass_summary.read_text())['command_resources'] == [
+            record.to_dict() for record in _RECORDS
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_green_carrying_no_records_records_nothing_and_says_so(self, tmp_path: Path):
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+        transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path / 'archive', event_store=store,
+        )
+
+        assert _resource_rows(store) == []
+        pass_summary = _one(tmp_path / 'archive' / '6667', 'attempt-4.remote-laptop.pass-summary-*.json')
+        payload = json.loads(pass_summary.read_text())
+        assert 'command_resources' in payload
+        assert payload['command_resources'] is None
+
+    @pytest.mark.asyncio
+    async def test_a_no_verdict_records_its_commands_before_it_raises(self, tmp_path: Path):
+        worktree = tmp_path / 'worktree'
+        worktree.mkdir()
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+        executed = _with_records(await _xdist_worker_death_result(worktree))
+        transport = _FakeTransport(ssh_stdout=result_to_json(executed), ssh_stderr='LAPTOP LOG')
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await _remote_runner(transport).run_task_verify(
+                _task_spec(), task_id='6667', archive_root=tmp_path / 'archive', event_store=store,
+            )
+
+        assert excinfo.value.kind == 'no_verdict'
+        assert [row['data']['record'] for row in _resource_rows(store)] == [
+            record.to_dict() for record in _RECORDS
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_red_task_verify_stream_summary_lists_each_legs_records(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_with_records(_red())), ssh_stderr='LAPTOP LOG')
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        summary = json.loads(_one(tmp_path / '6667', 'attempt-4.remote-laptop.summary-*.json').read_text())
+        leg_resources = {entry['label']: entry['leg_resources'] for entry in summary['commands']}
+        # The green lint leg printed nothing, so it has no entry and _LINT_RECORD is
+        # in no copy here: the verify_command_resources events are the complete one.
+        assert leg_resources == {'test': [_TEST_RECORD.to_dict()], 'type': []}
+        assert all(entry['resources'] is None for entry in summary['commands'])
+
+    @pytest.mark.asyncio
+    async def test_a_red_carrying_no_records_lists_none_on_each_stream(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_red()), ssh_stderr='LAPTOP LOG')
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        summary = json.loads(_one(tmp_path / '6667', 'attempt-4.remote-laptop.summary-*.json').read_text())
+        assert [entry['leg_resources'] for entry in summary['commands']] == [None, None]
 
 
 _CASE_TIMINGS = (

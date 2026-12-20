@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, TypeGuard
 
+from shared.cgroup_placement import AttemptResources
 from shared.cost_store import CapReason
 from shared.mcp_connect_status import FailedMcpServer
 from shared.process_cost import ProcessCostBasis, derive_process_cost
@@ -71,6 +72,12 @@ class CliSubtype(StrEnum):
     ERROR_CLI_INPUT_REJECTED = 'error_cli_input_rejected'
     ERROR_TIMEOUT_KILLED_WITH_PROGRESS = 'error_timeout_killed_with_progress'
     TEXT_OUTPUT = 'text_output'
+    # Minted by non-claude backends when the session store has no usable session.
+    ERROR_NO_SESSION = 'error_no_session'
+    ERROR_NO_ROOT_SESSION = 'error_no_root_session'
+    # Minted by a backend restricted to one login: it refused to spawn because
+    # that login is absent.
+    ERROR_CHATGPT_LOGIN_ABSENT = 'error_chatgpt_login_absent'
 
     def __repr__(self) -> str:
         return repr(self.value)
@@ -271,6 +278,11 @@ class AgentResult:
     schema_tool_denied: bool = False
     ended_awaiting_background: bool = False
     api_error_status: int | None = None
+    api_error: str | None = None
+    """The CLI result JSON's ``api_error`` verbatim when it is a str, else None.
+    ``'usage_limit_reached'`` marks an account usage cap, which
+    ``shared/src/shared/invocation_outcome.py::classify_invocation`` reads; it
+    carries no reset time."""
     proc_tree: str = ''
     resume_fallbacks: int = 0
     resume_fallback_session_ids: tuple[str, ...] = ()
@@ -337,6 +349,8 @@ class AgentResult:
     never dispatched is absent.  ``shared`` has no event store, so this is the
     carrier the orchestrator reads to emit ``cap_hit_resume``.  Stamped only
     by ``invoke_with_cap_retry``, at its single exit."""
+    cgroup_resources: AttemptResources | None = None
+    """This attempt's C5 cgroup reading; None when no placement was attempted."""
 
 
 @dataclass(frozen=True)
@@ -368,6 +382,8 @@ class SubprocessResult:
     """The required MCP servers this process's transcript reported failed to
     connect. Only an ``MCP_CONNECT_FAILED`` watchdog kill sets it
     (``shared/src/shared/watchdog_bounds.py::KillRegime``)."""
+    cgroup_resources: AttemptResources | None = None
+    """This attempt's C5 cgroup reading; None when no placement was attempted."""
 
 
 def is_zero_output_timeout(result: AgentResult) -> bool:
@@ -750,8 +766,8 @@ def parse_claude_output(
 ) -> AgentResult:
     """Parse Claude Code JSON output into AgentResult.
 
-    timed_out, transcript_turns, model_id and agentic_turns are propagated
-    directly from result on every return path.  So is failed_mcp_servers, and
+    timed_out, transcript_turns, model_id, agentic_turns and cgroup_resources
+    are propagated directly from result on every return path.  So is failed_mcp_servers, and
     a run carrying it is never a success, whatever its output says.
 
     *resumed* and *prior_total_cost_usd* must come from the argv the caller
@@ -799,6 +815,7 @@ def parse_claude_output(
             model_id=result.model_id,
             agentic_turns=result.agentic_turns,
             resumed=resumed,
+            cgroup_resources=result.cgroup_resources,
         )
 
     try:
@@ -819,6 +836,7 @@ def parse_claude_output(
             model_id=result.model_id,
             agentic_turns=result.agentic_turns,
             resumed=resumed,
+            cgroup_resources=result.cgroup_resources,
         )
 
     process_cost = derive_process_cost(
@@ -836,6 +854,8 @@ def parse_claude_output(
     api_error_status = (
         raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else None
     )
+    raw_api_error = data.get('api_error')
+    api_error = raw_api_error if isinstance(raw_api_error, str) else None
     raw_stop_reason = data.get('stop_reason')
     stop_reason = raw_stop_reason if isinstance(raw_stop_reason, str) else None
 
@@ -915,12 +935,14 @@ def parse_claude_output(
         permission_denied_tools=denied,
         ended_awaiting_background=result.ended_awaiting_background,
         api_error_status=api_error_status,
+        api_error=api_error,
         stop_reason=stop_reason,
         proc_tree=result.proc_tree,
         transcript_turns=result.transcript_turns,
         model_id=result.model_id,
         agentic_turns=result.agentic_turns,
         resumed=resumed,
+        cgroup_resources=result.cgroup_resources,
         cost_basis=process_cost.basis,
         reported_total_cost_usd=process_cost.reported_total_usd,
         cost_delta_clamped=process_cost.delta_clamped,

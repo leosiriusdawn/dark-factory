@@ -857,6 +857,7 @@ class TestRoutingState:
         assert s.history == []
         assert s.routing_tier == 0
         assert s.simple_saturated is False
+        assert s.leaf_owner_saturated is False
 
     def test_routing_state_coerces_nested_latest_and_history_dicts(self):
         s = RoutingState(
@@ -914,6 +915,27 @@ class TestRoutingStateTransforms:
         assert updated.routing_tier == 2
         assert updated.simple_saturated is True
         assert updated.model_dump()['x_extra'] == 'keep'
+
+    def test_with_decision_preserves_leaf_owner_saturated(self):
+        s = RoutingState(leaf_owner_saturated=True)
+        updated = s.with_decision(self._decision())
+        assert updated.leaf_owner_saturated is True
+
+    def test_from_metadata_reads_leaf_owner_saturated(self):
+        state = RoutingState.from_metadata({'routing': {'leaf_owner_saturated': True}})
+        assert state.leaf_owner_saturated is True
+
+    @pytest.mark.parametrize(
+        ('simple', 'leaf_owner'),
+        [(True, False), (False, True)],
+        ids=['simple-only', 'leaf-owner-only'],
+    )
+    def test_the_two_single_session_saturation_flags_are_independent(self, simple, leaf_owner):
+        state = RoutingState.from_metadata(
+            {'routing': {'simple_saturated': simple, 'leaf_owner_saturated': leaf_owner}}
+        )
+        assert state.simple_saturated is simple
+        assert state.leaf_owner_saturated is leaf_owner
 
     def test_from_metadata_none_returns_default(self):
         assert RoutingState.from_metadata(None) == RoutingState()
@@ -986,6 +1008,10 @@ class TestModelOverridesShapeAuthority:
 
     def test_resettled_adjudicator_model_is_pinnable(self):
         assert validate_model_overrides({'resettled_adjudicator': 'sonnet'}) is None
+
+    def test_leaf_owner_model_is_pinnable(self):
+        assert 'leaf_owner' in KNOWN_ROLE_NAMES
+        assert validate_model_overrides({'leaf_owner': 'opus'}) is None
 
 
 class TestModelOverridesField:
@@ -2069,6 +2095,19 @@ class TestParseMetadataFailurePolicy:
         _, warnings = parse_metadata({blessed_key: 'v'}, direction='read')
         unknown_key_fields = {w.field for w in warnings if w.code == 'unknown_key'}
         assert blessed_key not in unknown_key_fields
+
+    def test_execution_path_metadata_key_is_blessed(self):
+        """The leaf-owner path declaration must not census-warn (task 5372).
+
+        Its vocabulary lives in shared/execution_path.py; the unblessed
+        control key shows the scan is live for this blob.
+        """
+        _, warnings = parse_metadata(
+            {'execution_path': 'leaf_owner', 'mystery_zzz': 1}, direction='read'
+        )
+        unknown_key_fields = {w.field for w in warnings if w.code == 'unknown_key'}
+        assert 'execution_path' not in unknown_key_fields
+        assert 'mystery_zzz' in unknown_key_fields
 
     def test_files_tagged_at_metadata_key_is_blessed(self):
         """The module tagger's tagged-at sentinel must not census-warn (task 2561).

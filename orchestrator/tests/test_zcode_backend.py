@@ -19,7 +19,8 @@ from _operator_home_fixture import OPERATOR_EMAIL, OPERATOR_IGNORED_FILE, write_
 from _orch_helpers import build_usage_gate
 from _plan_tools_mcp_fixture import plan_tools_mcp
 from _zcode_fixture import BASE_URL, measured_output, refused_stderr
-from shared.cli_invoke import SubprocessResult, invoke_with_cap_retry, is_timed_out_with_progress
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import CliSubtype, SubprocessResult, is_timed_out_with_progress
 from shared.config_models import AccountConfig
 from shared.process_cost import ProcessCostBasis
 
@@ -269,7 +270,7 @@ class TestParseZCodeOutput:
             _subprocess_result(stdout=json.dumps(measured_output())), cost_of=cost_of,
         )
         assert result.success is True
-        assert result.subtype == 'success'
+        assert result.subtype is CliSubtype.SUCCESS
         assert result.output == 'probe complete'
         assert result.session_id == 'sess-123'
         assert result.turns == 2
@@ -302,6 +303,7 @@ class TestParseZCodeOutput:
             cost_of=cost_of,
         )
         assert result.success is False
+        assert result.subtype is CliSubtype.ERROR
         assert 'boom' in result.output
         assert 'partial reply text' not in result.output
         assert result.stderr == 'Error: boom'
@@ -340,18 +342,20 @@ class TestParseZCodeOutput:
             cost_of=cost_of,
         )
         assert result.success is False
+        assert result.subtype is CliSubtype.ERROR
         assert result.api_error_status == 529
 
     def test_empty_stdout_is_an_empty_output_failure(self):
         cost_of, _ = _recording_cost_of()
         result = parse_zcode_output(_subprocess_result(stdout='  \n'), cost_of=cost_of)
         assert result.success is False
-        assert result.subtype == 'error_empty_output'
+        assert result.subtype is CliSubtype.ERROR_EMPTY_OUTPUT
 
     def test_non_json_stdout_on_a_clean_exit_is_a_failure(self):
         cost_of, _ = _recording_cost_of()
         result = parse_zcode_output(_subprocess_result(stdout='not json'), cost_of=cost_of)
         assert result.success is False
+        assert result.subtype is CliSubtype.ERROR
 
     @pytest.mark.parametrize('timed_out', [False, True])
     @pytest.mark.parametrize(('stdout', 'stderr', 'returncode'), [

@@ -4172,3 +4172,60 @@ class TestWithCollectOnly:
         cmd = parse_config_command(raw)
 
         assert with_collect_only(cmd) is cmd
+
+
+class TestWithMarkerExpression:
+    """``with_marker_expression`` makes a structured pytest command select by one
+    marker expression (task 10240's security_invariant collection probe)."""
+
+    @staticmethod
+    def _m_values(cmd) -> list[str]:
+        flags = cmd.base_flags
+        assert not any(f.startswith('-m') and f != '-m' for f in flags), flags
+        return [value for flag, value in zip(flags, flags[1:], strict=False) if flag == '-m']
+
+    def test_a_structured_pytest_command_gains_the_expression(self):
+        from orchestrator.verify_cmd import with_marker_expression
+
+        cmd = parse_config_command('pytest tests/ -q')
+
+        out = with_marker_expression(cmd, 'security_invariant')
+
+        assert self._m_values(out) == ['security_invariant']
+        assert out.targets == cmd.targets
+
+    @pytest.mark.parametrize(
+        'raw', ["pytest -m 'not slow' tests/", 'pytest -mnot_slow tests/'],
+        ids=['separate-value', 'attached-value'],
+    )
+    def test_an_existing_expression_is_replaced_not_doubled(self, raw):
+        from orchestrator.verify_cmd import with_marker_expression
+
+        out = with_marker_expression(parse_config_command(raw), 'security_invariant')
+
+        assert self._m_values(out) == ['security_invariant']
+        assert out.targets == ('tests/',)
+
+    def test_the_expression_survives_a_render_parse_round_trip_bound_to_m(self):
+        from orchestrator.verify_cmd import with_marker_expression
+
+        scoped = scope_to(parse_config_command('pytest tests/'), ['pkg/tests/test_a.py::test_x'])
+
+        reparsed = parse_config_command(
+            render(with_marker_expression(scoped, 'security_invariant')),
+        )
+
+        assert self._m_values(reparsed) == ['security_invariant']
+        assert 'security_invariant' not in reparsed.targets
+        assert reparsed.targets == ('pkg/tests/test_a.py::test_x',)
+
+    @pytest.mark.parametrize(
+        'raw', ['make test', 'pytest tests/ && echo done', 'ruff check src'],
+        ids=['opaque', 'raw-retained-pytest-chain', 'non-pytest-tool'],
+    )
+    def test_anything_else_comes_back_unchanged(self, raw):
+        from orchestrator.verify_cmd import with_marker_expression
+
+        cmd = parse_config_command(raw)
+
+        assert with_marker_expression(cmd, 'security_invariant') is cmd

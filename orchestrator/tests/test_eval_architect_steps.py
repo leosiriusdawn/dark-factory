@@ -24,18 +24,17 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _campaign_gate_helpers import eval_base_config
 from _orch_helpers import build_usage_gate
-from shared.cli_invoke import (
-    AgentResult,
-    AllAccountsCappedException,
-    invoke_with_cap_retry,
-)
+from shared.backends import AGENT_CLI_BACKENDS, Backend
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig
 from shared.testing import make_gate_mock
 
-from orchestrator.agents.invoke import invoke_agent
+from orchestrator.agents.invoke import WALL_CLOCK_ONLY_BACKENDS, invoke_agent
 from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.evals import eval_gate, runner, snapshots
 from orchestrator.evals.architect_eval import (
+    CANDIDATE_ATTRIBUTABLE_CAUSES,
     ArchitectAttempt,
     ArchitectEvalDeps,
     ArchitectUsage,
@@ -914,6 +913,14 @@ class TestInvokeArchitectCleansUpLast:
         assert not _DECLINE_READS & set(cell.events)
 
 
+_WALL_CLOCK_ONLY = ['codex', 'gemini', 'pi', 'zcode', 'mimo']
+
+
+def _vendor_timed_out() -> AgentResult:
+    """What a vendor CLI's own watchdog returns once the wall clock it was handed runs out."""
+    return AgentResult(success=False, output='', timed_out=True, turns=0, cost_usd=0.4)
+
+
 @pytest.mark.asyncio
 class TestInvokeArchitectBounds:
     async def test_the_operator_timeout_bounds_an_attempt_not_the_cap_wait(
@@ -956,6 +963,90 @@ class TestInvokeArchitectBounds:
 
         assert attempt.outcome is EvalOutcome.BLOCKED
         assert _marker(attempt).cause is UnmeasuredCause.CAP_EXHAUSTED
+
+    @pytest.mark.parametrize('backend', _WALL_CLOCK_ONLY)
+    async def test_a_wall_clock_only_backend_is_handed_the_cells_ceiling_with_plan_tools_alone(
+        self, tmp_path: Path, backend: str,
+    ):
+        """The wiring proof of a vendor architect: plan-tools under strict scope, and a wall clock."""
+        cell = _cell(tmp_path, plan=_scorable_plan())
+
+        await _invoke(cell, config=dataclasses.replace(_CFG, backend=backend), timeout_minutes=7)
+
+        assert cell.invoke.await_args is not None
+        kwargs = cell.invoke.await_args.kwargs
+        assert kwargs['timeout_seconds'] == 420
+        assert kwargs['backend'] == backend
+        assert set(kwargs['mcp_config']['mcpServers']) == {'plan-tools'}
+        assert kwargs['strict_mcp_config'] is True
+
+    async def test_a_claude_architect_is_handed_no_wall_clock(self, tmp_path: Path):
+        cell = _cell(tmp_path, plan=_scorable_plan())
+
+        await _invoke(cell, timeout_minutes=7)
+
+        assert cell.invoke.await_args is not None
+        assert 'timeout_seconds' not in cell.invoke.await_args.kwargs
+
+    async def test_a_wall_clock_only_backends_own_timeout_is_the_cells_timeout(self, tmp_path: Path):
+        cell = _cell(tmp_path, invoke=AsyncMock(return_value=_vendor_timed_out()))
+
+        attempt = await _invoke(cell, config=dataclasses.replace(_CFG, backend='zcode'), timeout_minutes=7)
+
+        assert attempt.outcome is EvalOutcome.TIMEOUT
+        marker = _marker(attempt)
+        assert marker.cause is UnmeasuredCause.TIMEOUT
+        assert marker.cause in CANDIDATE_ATTRIBUTABLE_CAUSES
+        assert marker.cost_usd == pytest.approx(0.4)
+
+    async def test_a_timed_out_claude_result_keeps_its_classification(self, tmp_path: Path):
+        cell = _cell(tmp_path, invoke=AsyncMock(return_value=_vendor_timed_out()))
+
+        attempt = await _invoke(cell, timeout_minutes=7)
+
+        assert (attempt.outcome, attempt.unmeasured) == (EvalOutcome.BLOCKED, None)
+        assert attempt.cost_usd == pytest.approx(0.4)
+
+    @pytest.mark.parametrize(('backend', 'banked_usd'), [('gemini', 0.4), ('claude', 0.0)])
+    async def test_only_a_wall_clock_only_backends_watchdog_outlasts_the_cells_ceiling(
+        self, tmp_path: Path, backend: str, banked_usd: float,
+    ):
+        """A vendor watchdog handed the ceiling returns after it, and the cell's clock waits for it."""
+        async def returns_past_the_ceiling(**_kwargs) -> AgentResult:
+            await _REAL_SLEEP(0.3)
+            return _vendor_timed_out()
+
+        cell = _cell(tmp_path, invoke=AsyncMock(side_effect=returns_past_the_ceiling))
+
+        attempt = await _invoke(
+            cell, config=dataclasses.replace(_CFG, backend=backend), timeout_minutes=0.001,
+        )
+
+        assert attempt.outcome is EvalOutcome.TIMEOUT
+        assert _marker(attempt).cost_usd == pytest.approx(banked_usd)
+
+    async def test_the_cells_clock_backstops_a_vendor_watchdog_that_never_returns(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        async def never_returns(**_kwargs) -> AgentResult:
+            await asyncio.Event().wait()
+            raise AssertionError('unreachable')
+
+        monkeypatch.setattr('orchestrator.evals.architect_eval.WALL_CLOCK_WIND_DOWN_SECS', 0.05)
+        cell = _cell(tmp_path, invoke=AsyncMock(side_effect=never_returns))
+
+        attempt = await _invoke(
+            cell, config=dataclasses.replace(_CFG, backend='zcode'), timeout_minutes=0.001,
+        )
+
+        assert attempt.outcome is EvalOutcome.TIMEOUT
+        assert _marker(attempt).cause is UnmeasuredCause.TIMEOUT
+
+
+def test_every_agent_cli_but_claudes_is_wall_clock_only():
+    """A new agent CLI is handed a wall clock, and the wiring test above covers every member."""
+    assert WALL_CLOCK_ONLY_BACKENDS | {Backend.CLAUDE} == AGENT_CLI_BACKENDS
+    assert sorted(WALL_CLOCK_ONLY_BACKENDS) == sorted(_WALL_CLOCK_ONLY)
 
 
 @pytest.mark.asyncio

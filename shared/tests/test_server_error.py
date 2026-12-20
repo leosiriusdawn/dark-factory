@@ -26,13 +26,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from shared.cli_invoke import (
-    BUDGET_EXHAUSTED_SUBTYPE,
-    AgentFailureKind,
+from shared.account_state import AccountPhase
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import (
     AgentResult,
-    AllAccountsCappedException,
-    classify_agent_failure,
-    invoke_with_cap_retry,
+    CliSubtype,
     is_server_error_status,
     is_zero_output_timeout,
 )
@@ -48,7 +47,8 @@ from shared.invocation_outcome import (
     ZeroOutputWedge,
     classify_invocation,
 )
-from shared.usage_gate import AccountPhase, UsageGate
+from shared.testing_retry_clock import fake_retry_clock
+from shared.usage_gate import UsageGate
 
 # The 529 "Overloaded" body the provider returns during a server-side outage.
 OVERLOADED_BODY = (
@@ -411,7 +411,7 @@ class TestClassifyAgentFailureServerErrorPrecedence:
         result = AgentResult(
             success=False,
             output='',
-            subtype=BUDGET_EXHAUSTED_SUBTYPE,
+            subtype=CliSubtype.ERROR_MAX_BUDGET_USD,
             turns=40,
             cost_usd=5.01,
             api_error_status=503,
@@ -589,22 +589,22 @@ class TestInvokeWithCapRetryServerError:
         cli = _CountingCli(result)
         store = _SpyCostStore()
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            try:
-                returned = await invoke_with_cap_retry(
-                    gate, 'server-error[row9]',
-                    invoke_fn=cli,
-                    max_cap_retries=2,
-                    backend='claude',
-                    cost_store=store,  # type: ignore[arg-type]
-                    prompt='hi',
-                )
-            except AllAccountsCappedException as exc:
-                pytest.fail(
-                    f'invoke_with_cap_retry raised AllAccountsCappedException after '
-                    f'{cli.calls} call(s) for a server-side 529 — expected the result '
-                    f'returned directly with no cross-account failover: {exc}'
-                )
+        fake, clock = fake_retry_clock()
+        try:
+            returned = await invoke_with_cap_retry(
+                gate, 'server-error[row9]',
+                invoke_fn=cli,
+                max_cap_retries=2,
+                backend='claude',
+                cost_store=store,  # type: ignore[arg-type]
+                prompt='hi', clock=clock,
+            )
+        except AllAccountsCappedException as exc:
+            pytest.fail(
+                f'invoke_with_cap_retry raised AllAccountsCappedException after '
+                f'{cli.calls} call(s) for a server-side 529 — expected the result '
+                f'returned directly with no cross-account failover: {exc}'
+            )
 
         assert cli.calls == 1, (
             f'expected exactly one invocation (no cross-account failover on a '
@@ -633,22 +633,23 @@ class TestInvokeWithCapRetryServerError:
         cli = _CountingCli(result)
         store = _SpyCostStore()
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            try:
-                returned = await invoke_with_cap_retry(
-                    gate, 'server-error[row1]',
-                    invoke_fn=cli,
-                    max_cap_retries=2,
-                    backend='claude',
-                    cost_store=store,  # type: ignore[arg-type]
-                    prompt='hi',
-                    resume_session_id='sess-wedged-529',
-                )
-            except AllAccountsCappedException as exc:
-                pytest.fail(
-                    f'invoke_with_cap_retry raised AllAccountsCappedException after '
-                    f'{cli.calls} call(s) for a timed-out 529: {exc}'
-                )
+        fake, clock = fake_retry_clock()
+        try:
+            returned = await invoke_with_cap_retry(
+                gate, 'server-error[row1]',
+                invoke_fn=cli,
+                max_cap_retries=2,
+                backend='claude',
+                cost_store=store,  # type: ignore[arg-type]
+                prompt='hi',
+                resume_session_id='sess-wedged-529',
+                clock=clock,
+            )
+        except AllAccountsCappedException as exc:
+            pytest.fail(
+                f'invoke_with_cap_retry raised AllAccountsCappedException after '
+                f'{cli.calls} call(s) for a timed-out 529: {exc}'
+            )
 
         assert cli.calls == 1, (
             f'expected exactly one invocation (no fresh-retry churn), the retry '
@@ -683,13 +684,14 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
         cli = _ScriptedCli(cap_result, ok_result)
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            returned = await invoke_with_cap_retry(
-                gate, 'server-error[row10-cap]',
-                invoke_fn=cli,
-                backend='claude',
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        returned = await invoke_with_cap_retry(
+            gate, 'server-error[row10-cap]',
+            invoke_fn=cli,
+            backend='claude',
+            prompt='hi',
+            clock=clock,
+        )
 
         assert returned.success is True
         assert cli.calls == 2, f'expected cap-then-failover (2 calls), got {cli.calls}'
@@ -707,24 +709,28 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
         cli = _ScriptedCli(auth_result, ok_result)
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            returned = await invoke_with_cap_retry(
-                gate, 'server-error[row10-auth]',
-                invoke_fn=cli,
-                backend='claude',
-                prompt='hi',
-            )
+        fake, clock = fake_retry_clock()
+        returned = await invoke_with_cap_retry(
+            gate, 'server-error[row10-auth]',
+            invoke_fn=cli,
+            backend='claude',
+            prompt='hi',
+            clock=clock,
+        )
 
         assert returned.success is True
         assert cli.calls == 2, f'expected auth-then-failover (2 calls), got {cli.calls}'
         assert auth_acct.phase == AccountPhase.AUTH_FAILED
 
-    async def test_non_5xx_zero_cost_instant_failure_still_trips_the_heuristic_net(self):
-        """Pins that the cap-net guard is NARROWED to ServerError, not a blanket
-        disable: a zero-cost instant 499 with no recognisable body still reaches
-        the heuristic net and caps the account exactly as it does today."""
+    async def test_non_5xx_zero_cost_instant_failure_is_returned_not_capped(self):
+        """A zero-cost instant 499 with no recognisable body is not a cap.
+
+        Inverted in S20 η: this pinned the heuristic cap net (deleted by D3)
+        firing on a non-5xx.  A cap is now only what the classifier
+        recognises, so the failure is returned after one dispatch, no sleep,
+        and the account stays in service (B10)."""
         gate = _make_gate(['acct-0', 'acct-1'])
-        capped = gate._accounts[0]
+        first = gate._accounts[0]
         result = AgentResult(
             success=False,
             output='client closed request',
@@ -736,16 +742,16 @@ class TestInvokeWithCapRetryNonServerErrorUnchanged:
         ok_result = AgentResult(success=True, output='done', cost_usd=0.01)
         cli = _ScriptedCli(result, ok_result)
 
-        with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-            returned = await invoke_with_cap_retry(
-                gate, 'server-error[non-5xx-net]',
-                invoke_fn=cli,
-                backend='claude',
-                prompt='hi',
-            )
-
-        assert returned.success is True
-        assert capped.phase == AccountPhase.CAPPED, (
-            'the heuristic cap net must still fire for a non-5xx zero-cost '
-            'instant failure'
+        fake, clock = fake_retry_clock()
+        returned = await invoke_with_cap_retry(
+            gate, 'server-error[non-5xx-no-net]',
+            invoke_fn=cli,
+            backend='claude',
+            prompt='hi',
+            clock=clock,
         )
+
+        assert returned.success is False
+        assert cli.calls == 1
+        assert fake.sleeps == ()
+        assert first.phase == AccountPhase.AVAILABLE

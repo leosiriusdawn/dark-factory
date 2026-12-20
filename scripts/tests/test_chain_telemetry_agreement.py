@@ -1,6 +1,6 @@
 """Every deep merge-ahead chain-telemetry reader agrees with hand-derived truth on one fixture (task 3188 ε).
 
-The four readers are orchestrator/src/orchestrator/chain_telemetry.py::summarize_chain_telemetry
+The four readers are shared/src/shared/chain_telemetry.py::summarize_chain_telemetry
 (the operator digest), scripts/analyze_speculation_depth.py (the forensic miner),
 scripts/merge_lane_throughput.py::compute_chains (the throughput report) and
 scripts/merge-deep-canary-predicate.sh (the η1 canary gate, run here as shipped);
@@ -19,8 +19,8 @@ import merge_lane_throughput
 import pytest
 from canary_predicate_summary import metric, n_deep_verifies, population
 from cli_subprocess_timeout import cli_timeout_from_env
-from orchestrator.chain_telemetry import ChainBucket, summarize_chain_telemetry
 from orchestrator.event_store import EventStore
+from shared.chain_telemetry import ChainBucket, summarize_chain_telemetry
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 

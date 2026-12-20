@@ -708,6 +708,7 @@ class TestHaltMergeQueue:
         assert {key: value for key, value in initial.items() if key != 'schedule'} == {
             'wired': True, 'halted': False, 'lane_halted': False,
             'owner_esc_id': None, 'admission_halt': None,
+            'lane_halt_kind': None, 'operator_halt': None,
         }
 
         result = harness.halt_merge_queue('operator halt: bad main')
@@ -717,6 +718,7 @@ class TestHaltMergeQueue:
         status = harness.get_merge_halt_status()
         assert status['halted'] is True
         assert status['owner_esc_id'] is None
+        assert status['lane_halt_kind'] == 'operator'
         assert worker.is_operator_halted is True
 
         # The existing force_unhalt_merge_queue cleanly reverses it (no owner →

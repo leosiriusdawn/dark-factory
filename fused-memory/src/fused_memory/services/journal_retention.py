@@ -11,6 +11,10 @@ from fused_memory.services.write_ops_retention import prune_write_ops_pass
 TABLES_WITHOUT_RETENTION: frozenset[str] = frozenset({
     'read_op_counts',  # debt: task 7968
     'rejected_writes',  # the gates' false-positive baseline: kept whole, like a dead intent
+    # Erased by the related-note orphan sweep when either end vanishes, never by age:
+    # a live reference must keep showing (server/related_notes.py::RelatedNotes.sweep_orphans).
+    'related_note_refs',
+    'related_note_incidents',  # a vanished required warning: kept whole, like a dead intent
 })
 
 

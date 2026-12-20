@@ -27,7 +27,7 @@ from _workflow_run import WorkflowRun as _WorkflowRun
 from escalation.models import Escalation
 from escalation.note_to_file import file_note_to_file
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from test_plan_revalidation_skip import (
     _A,
     _beta_fixture,
@@ -93,6 +93,7 @@ class _RulingRecordingBriefing(FakeBriefing):
         wip_notice: list[dict] | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         self._record('build_implementer_prompt', rulings)
         return await super().build_implementer_prompt(plan, context)
@@ -440,7 +441,8 @@ async def _briefed_rulings(
 
 @pytest.mark.asyncio
 class TestEachDispatchSiteBriefsTheRulings:
-    @pytest.mark.parametrize('site', ['completion', 'revalidation', 'debugger', 'amender'])
+    # Revalidation takes only a STAMPED plan, so an unconfirmed one reaches the completion pass instead.
+    @pytest.mark.parametrize('site', ['completion', 'debugger', 'amender'])
     async def test_an_unconfirmed_plan_briefs_every_ruling(self, tmp_path, site):
         ruling, briefed = await _briefed_rulings(tmp_path, site, finalized_at=None)
 

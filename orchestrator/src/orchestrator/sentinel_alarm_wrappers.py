@@ -60,7 +60,7 @@ def discharge_sentinel_wrappers(
     """
     discharged = 0
     try:
-        from escalation.declared_pins import (  # optional dep
+        from escalation.declared_pins import (
             blocking_pin_declarations,
         )
 
