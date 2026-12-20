@@ -1110,7 +1110,9 @@ def _full(ctx: _Context) -> RolloutDecision:
         return ctx.decide(
             GateOutcome.STOP, [GateFinding(GateReason.EVIDENCE_EXPIRED, len(owed), op_ids=owed), *expired], metrics,
         )
-    window = [op for op in treated if op.settled_at > now - policy.health_window]
+    if unchecked := _unchecked([op for op in due if op.changed], delivery=True):
+        return ctx.decide(GateOutcome.STOP, unchecked, metrics)
+    window =[op for op in treated if op.settled_at > now - policy.health_window]
     if len(window) >= policy.health_min_observations:
         timing_metrics, timing_findings = _timing(ctx, window, prefix='window.')
         ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
