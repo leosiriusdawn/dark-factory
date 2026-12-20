@@ -15,11 +15,11 @@ import pytest
 import pytest_asyncio
 from _related_note_fixtures import (
     PROJECT,
-    journal_fixture,  # noqa: F401
-    notes_fixture,  # noqa: F401
     seed,
-    service_fixture,  # noqa: F401
 )
+from _related_note_fixtures import journal_fixture as journal_fixture
+from _related_note_fixtures import notes_fixture as notes_fixture
+from _related_note_fixtures import service_fixture as service_fixture
 from _triage_observer_fixtures import (
     CHILD_TEXT,
     PARENT_TEXT,

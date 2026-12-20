@@ -8,8 +8,10 @@ real ``MemoryService`` built through the conftest ``build_memory_service``
 fixture factory.
 
 The ``journal``, ``notes`` and ``service`` fixtures are activated by import, per
-module: ``from _related_note_fixtures import journal_fixture, notes_fixture,
-service_fixture  # noqa: F401``. Each attribute ends in ``_fixture`` while the
+module: ``from _related_note_fixtures import journal_fixture as journal_fixture``
+(and likewise ``notes_fixture`` and ``service_fixture``); the redundant alias
+marks an explicit re-export, so ruff does not report it as F401 and no
+suppression is needed. Each attribute ends in ``_fixture`` while the
 fixture NAME does not, because a module-level ``journal`` binding would be
 shadowed by every ``journal`` test parameter, which ruff reports as F811
 (the ``_fm_helpers.py::lease_dir_fixture`` precedent).

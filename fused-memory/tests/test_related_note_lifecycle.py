@@ -25,14 +25,14 @@ from _related_note_fixtures import (
     IndexSpy,
     RelatedNotesStore,
     build_service,
-    journal_fixture,  # noqa: F401
     new_id,
-    notes_fixture,  # noqa: F401
     reference_for,
     seed_earlier,
-    service_fixture,  # noqa: F401
     write_source,
 )
+from _related_note_fixtures import journal_fixture as journal_fixture
+from _related_note_fixtures import notes_fixture as notes_fixture
+from _related_note_fixtures import service_fixture as service_fixture
 
 from fused_memory.maintenance.link_heal import LinkImage
 from fused_memory.memory_metadata import (
@@ -487,7 +487,7 @@ class TestIndexGuards:
             metadata={RELATED_NOTE: _ref(earlier_id).to_payload()},
             payload_digest=None, write_method=Mem0WriteMethod.ADD,
         )
-        with sqlite3.connect(journal.db_path, timeout=5) as raw:
+        with sqlite3.connect(journal.db_path) as raw:
             raw.execute("UPDATE mem0_intents SET metadata = 'not json' WHERE id = ?", (intent_id,))
         raw.close()
 

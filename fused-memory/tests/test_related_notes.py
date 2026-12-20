@@ -24,15 +24,15 @@ from _related_note_fixtures import (
     CountingIncidentIndex,
     FailingIncidentIndex,
     IndexSpy,
-    journal_fixture,  # noqa: F401
     new_id,
-    notes_fixture,  # noqa: F401
     reference_for,
     seed,
     seed_earlier,
-    service_fixture,  # noqa: F401
     write_source,
 )
+from _related_note_fixtures import journal_fixture as journal_fixture
+from _related_note_fixtures import notes_fixture as notes_fixture
+from _related_note_fixtures import service_fixture as service_fixture
 from mcp.server.fastmcp import FastMCP
 
 from fused_memory.memory_metadata import RELATED_NOTE
