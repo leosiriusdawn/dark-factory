@@ -319,7 +319,10 @@ window.DF_DATA = {
   //   speculative: Datum, active, in_queue: Datum, live_probe_configured,
   //   runs_db_present, active_spark, halt, train_events:
   //   [{event_type, task_id, run_id, timestamp, data: {train_id,
-  //   member_task_ids, ...event-specific keys}}], train_throughput: Datum}};
+  //   member_task_ids, ...event-specific keys}}], train_throughput: Datum,
+  //   chains: Datum ({histogram: [{chain_items, passed, total}], deep_verifies,
+  //   deep_failures, deep_fail_rate, items_landed_via_chain,
+  //   items_landed_per_deep_verify, excluded_legacy_depth})}};
   //   every recent and active row's title is a Datum. The payload's top-level
   //   served_at is the receipt merge_queue.js stamps those Datums with.
   MERGE_QUEUE: {},

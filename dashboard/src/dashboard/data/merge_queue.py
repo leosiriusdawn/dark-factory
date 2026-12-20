@@ -998,6 +998,7 @@ def _unread_project(unread: Datum[Any], *, runs_db_present: bool) -> dict:
         'train_events': [],
         'train_throughput': unread,
         'landing_rate': unread,
+        'chains': unread,
         'runs_db_present': runs_db_present,
     }
 
@@ -1020,7 +1021,7 @@ async def build_per_project_merge_queue(
     how many that window holds (see :func:`recent_merges`).
 
     ``depth_timeseries``, ``attempts``, ``recent_total``, ``speculative``,
-    ``train_throughput`` and ``landing_rate`` are Datums: a ``db=None`` project, a
+    ``train_throughput``, ``landing_rate`` and ``chains`` are Datums: a ``db=None`` project, a
     leg that raises, or a project whose whole build fails serves them UNKNOWN
     with a reason rather than zeros that read as measured. ``landing_rate``
     reads the file at the project's ``path``, not through the connection.
@@ -1034,13 +1035,14 @@ async def build_per_project_merge_queue(
             for a ``db=None`` project; a label it omits is never assumed absent.
 
     Returns:
-        Dict ``{pid: {depth_timeseries, attempts, recent, recent_total, speculative, train_events, train_throughput, landing_rate, runs_db_present}}``,
+        Dict ``{pid: {depth_timeseries, attempts, recent, recent_total, speculative, train_events, train_throughput, landing_rate, chains, runs_db_present}}``,
         where ``depth_timeseries`` is a ``Datum[ChartData]``, ``attempts`` a
         ``Datum[MergeAttempts]``
         (the shaper projects its outcome chart and latency), ``recent_total``
         a ``Datum[int]``, ``speculative`` a ``Datum[dict]``,
-        ``train_throughput`` a ``Datum[TrainThroughput]`` and ``landing_rate``
-        a ``Datum[LandingRateSeries]``. ``runs_db_present``
+        ``train_throughput`` a ``Datum[TrainThroughput]``, ``landing_rate``
+        a ``Datum[LandingRateSeries]`` and ``chains`` a
+        ``Datum[ChainTelemetry]``. ``runs_db_present``
         is False only for a project with no runs.db file, which keeps that
         project out of the client's runs.db totals.
     """
@@ -1060,6 +1062,7 @@ async def build_per_project_merge_queue(
                     speculative_stats(db, hours=hours, now=now),
                     recent_train_events(db, hours=hours, now=now),
                     train_throughput_stats(db, hours=hours, now=now),
+                    chains_in_window(db, hours=hours, now=now),
                     return_exceptions=True,
                 ),
                 landing_rate(None if db is None else project.path, hours=hours, now=now),
@@ -1067,7 +1070,7 @@ async def build_per_project_merge_queue(
             )
             if isinstance(connection_legs, BaseException):
                 raise connection_legs
-            depth_r, attempts_r, recent_r, spec_r, train_r, throughput_r = connection_legs
+            depth_r, attempts_r, recent_r, spec_r, train_r, throughput_r, chains_r = connection_legs
             depth = _leg_or_unread(depth_r, _unread_leg(pid, 'merge depth'), f'{pid}/depth')
             attempts = _leg_or_unread(attempts_r, _unread_leg(pid, 'merge attempts'), f'{pid}/attempts')
             unread_total = _unread_leg(pid, 'recent merges')
@@ -1082,6 +1085,7 @@ async def build_per_project_merge_queue(
                 throughput_r, _unread_leg(pid, 'train throughput'), f'{pid}/train_throughput',
             )
             rate = _leg_or_unread(rate_r, _unread_leg(pid, 'landing rate'), f'{pid}/landing_rate')
+            chains = _leg_or_unread(chains_r, _unread_leg(pid, 'deep-chain telemetry'), f'{pid}/chains')
             return pid, {
                 'depth_timeseries': depth,
                 'attempts': attempts,
@@ -1091,6 +1095,7 @@ async def build_per_project_merge_queue(
                 'train_events': train_events_list,
                 'train_throughput': train_throughput,
                 'landing_rate': rate,
+                'chains': chains,
                 'runs_db_present': True,
             }
         except Exception as exc:
