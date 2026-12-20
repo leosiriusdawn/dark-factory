@@ -11880,7 +11880,9 @@ class SpeculativeMergeWorker:
             ItemLifecycleState.AWAITING_VERIFY, live_obj=_train_decided_item,
         )
 
-    async def _await_unadvanced_predecessor(self, train_id: str) -> bool:
+    async def _await_unadvanced_predecessor(
+        self, train_id: str, *, abandoned: asyncio.Future[Any] | None = None,
+    ) -> bool:
         """Park a dequeued train until the previous merge has finalized.
 
         Returns True when it actually waited (the caller must then re-read main).
@@ -11899,7 +11901,9 @@ class SpeculativeMergeWorker:
         the merger coroutine, so no further merge can start until the train
         finishes either way — the only thing this defers is the train's own
         start.  Fail-safe: on timeout it logs and proceeds, degrading to that
-        re-verify rather than stalling the merger forever.
+        re-verify rather than stalling the merger forever.  A train whose
+        *abandoned* future (its result) an operator cancelled stops waiting at
+        once (task 7309), for ``_do_train_merge``'s entry checkpoint to drop it.
         """
         pred = self._last_merged_request
         if pred is None or not self._still_unadvanced(pred):
@@ -11919,10 +11923,14 @@ class SpeculativeMergeWorker:
             self._running
             and self._still_unadvanced(pred)
             and not self.is_admission_halted
+            and not (abandoned is not None and abandoned.cancelled())
             and self._clock.monotonic() < deadline
         ):
             await self._clock.sleep(_TRAIN_PREDECESSOR_SETTLE_POLL_SECS)
-        self._log_park_end(train_id, pred, self._clock.monotonic() - t_wait)
+        self._log_park_end(
+            train_id, pred, self._clock.monotonic() - t_wait,
+            cancelled=abandoned is not None and abandoned.cancelled(),
+        )
         return True
 
     def _still_unadvanced(self, pred: MergeRequest) -> bool:
@@ -11937,8 +11945,12 @@ class SpeculativeMergeWorker:
             and self._lifecycle.current(pred.request_id) not in _REQUEUED_STATES
         )
 
-    def _log_park_end(self, train_id: str, pred: MergeRequest, waited_secs: float) -> None:
-        if not self._running:
+    def _log_park_end(
+        self, train_id: str, pred: MergeRequest, waited_secs: float, *, cancelled: bool = False,
+    ) -> None:
+        if cancelled:
+            logger.info('Train %s: cancelled while parked behind %s', train_id, pred.task_id)
+        elif not self._running:
             logger.info('Train %s: lane stopping while parked behind %s', train_id, pred.task_id)
         elif self.is_admission_halted:
             logger.info('Train %s: admission halted while parked behind %s', train_id, pred.task_id)
@@ -12446,7 +12458,9 @@ class SpeculativeMergeWorker:
                     # verify and cost it a re-verify of its rebased tip.  See
                     # _await_unadvanced_predecessor.
                     if isinstance(req, GroupMergeRequest):
-                        if await self._await_unadvanced_predecessor(req.train_id):
+                        if await self._await_unadvanced_predecessor(
+                            req.train_id, abandoned=req.result,
+                        ):
                             # main moved (or the predecessor failed) while we
                             # waited — actual_main above is stale, and it feeds
                             # the train's DecidedItem base_sha and the
