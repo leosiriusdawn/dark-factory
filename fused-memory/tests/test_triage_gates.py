@@ -876,6 +876,7 @@ def test_an_unreadable_full_audit_stops_once_refused_past_the_grace(refusal: Aud
 
 
 @pytest.mark.defect('review:14600:2b877d1bbba5')
+@pytest.mark.defect('review:14600:89bc389d2e50')
 @pytest.mark.parametrize('refusal', [AuditRefusal.STORE_UNAVAILABLE, AuditRefusal.LEDGER_UNAVAILABLE])
 def test_an_unreadable_canary_audit_stops_past_the_grace_before_any_cut(refusal: AuditRefusal) -> None:
     # Below its floors the canary has no cut yet; the refusal still ages.
@@ -896,6 +897,7 @@ def test_an_unreadable_canary_audit_stops_past_the_grace_before_any_cut(refusal:
 
 
 @pytest.mark.defect('review:14600:2b877d1bbba5')
+@pytest.mark.defect('review:14600:89bc389d2e50')
 def test_an_unreadable_shadow_audit_stops_past_the_grace_before_any_cut() -> None:
     now = START + 10 * DAY
     grace = GATE_POLICY.evidence_grace
