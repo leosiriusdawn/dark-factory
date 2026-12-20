@@ -67,10 +67,17 @@ class GapReason(StrEnum):
     LIFETIME_TAKEN = 'lifetime_taken'
 
 
-#: The gaps counted per write_op_id: an offer that never became a trial, recorded once by its id.
+#: Offers the observer or the store saw that never became trials, each recorded once by its write_op_id.
 UNENROLLED_GAPS: frozenset[GapReason] = frozenset({
     GapReason.QUEUE_FULL, GapReason.HANDOFF_FULL, GapReason.OBSERVER_CLOSED, GapReason.LIFETIME_TAKEN,
 })
+
+#: The writes the journal audit finds with no trial, recorded per write_op_id in the same unit as
+#: the watermark covering them.
+JOURNAL_AUDIT_GAPS: frozenset[GapReason] = frozenset({GapReason.MISSING_OFFER})
+
+#: Every gap counted once per write_op_id, never as a bare count.
+PER_WRITE_GAPS: frozenset[GapReason] = UNENROLLED_GAPS | JOURNAL_AUDIT_GAPS
 
 
 class Tally(StrEnum):

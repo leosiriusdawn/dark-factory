@@ -38,6 +38,7 @@ from shared.async_sqlite_base import (
 )
 
 from fused_memory.services.triage_evidence import (
+    PER_WRITE_GAPS,
     TRIAL_PHASES,
     UNENROLLED_GAPS,
     ArmRequest,
@@ -1207,12 +1208,15 @@ class TriageStore:
     async def record_gaps(self, epoch_id: str, reason: GapReason, count: int) -> None:
         """Count *count* *reason* gaps for *epoch_id*, for events the store itself never saw.
 
-        An offer that never became a trial is counted by its id through
-        :meth:`record_unenrolled`, never by a bare count here.
+        A per-write gap (:data:`PER_WRITE_GAPS`) is never a bare count here:
+        it enters only by its id, through :meth:`record_unenrolled` for
+        :data:`UNENROLLED_GAPS` or :meth:`record_journal_audit` for
+        :data:`JOURNAL_AUDIT_GAPS`.
         """
-        if reason in UNENROLLED_GAPS:
+        if reason in PER_WRITE_GAPS:
             raise ValueError(
-                f'{reason.value!r} is counted per write_op_id; use record_unenrolled, not record_gaps',
+                f'{reason.value!r} is counted per write_op_id; use record_unenrolled or'
+                ' record_journal_audit, not record_gaps',
             )
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise ValueError(f'a gap count is a non-negative int; got {count!r}')
@@ -1239,6 +1243,8 @@ class TriageStore:
         if isinstance(missing, str):
             raise ValueError(f'missing is a sequence of write_op_ids, not one str; got {missing!r}')
         unique = tuple(dict.fromkeys(missing))
+        if unique:
+            _page(len(unique))
         stamp = _stamp(at)
         async with self._write('record_journal_audit') as unit:
             if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,)) is None:
