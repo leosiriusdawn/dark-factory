@@ -102,7 +102,8 @@ __all__ = [
 # hand-maintained authority both sides read. It is a superset of
 # orchestrator.agents.roles.ROLES (full dispatch role_name keys, e.g.
 # 'reviewer_comprehensive'), of the dispatch identities outside ROLES (today
-# orchestrator/src/orchestrator/agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR)
+# orchestrator/src/orchestrator/agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR
+# and orchestrator/src/orchestrator/agents/blocker_severity_checker.py::BLOCKER_SEVERITY_CHECKER)
 # and of config.ModelsConfig's collapsed keys (e.g. 'reviewer'), so every
 # actually-dispatchable role is always pinnable.
 # orchestrator/tests carries a drift-guard test asserting
@@ -140,6 +141,7 @@ KNOWN_ROLE_NAMES: frozenset[str] = (
             'simple_task',
             'leaf_owner',
             'resettled_adjudicator',
+            'blocker_severity_checker',
         }
     )
     | RETIRED_ROLE_NAMES
