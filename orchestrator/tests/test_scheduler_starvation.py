@@ -173,6 +173,7 @@ def _rig(
     tasks: list[dict] | None = None,
     wall: list[datetime] | None = None,
     halted_lane_merge_waiter: Callable[[str], HaltedLaneWaiter | None] | None = None,
+    overrides: OverrideStore | None = None,
     **watchdog: Any,
 ) -> _Rig:
     config = OrchestratorConfig(
@@ -190,7 +191,8 @@ def _rig(
     warn, resolve = AsyncMock(), AsyncMock()
     task_list: list[dict] = tasks if tasks is not None else []
     events_db = tmp_path / 'runs.db'
-    overrides = OverrideStore(tmp_path / 'scheduler_overrides.db')
+    if overrides is None:
+        overrides = OverrideStore(tmp_path / 'scheduler_overrides.db')
     scheduler = schedulers.own(Scheduler(
         config,
         event_store=EventStore(events_db, run_id='run-starvation'),
@@ -610,6 +612,56 @@ async def test_an_operator_row_is_never_touched(schedulers: Schedulers, tmp_path
     assert event['disposition'] == 'operator_override'
     assert event['source'] == 'operator'
     assert rig.warned_ids() == ['2']
+
+
+@pytest.mark.asyncio
+async def test_a_main_health_fix_row_is_reported_as_its_owners(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    rig = _rig(schedulers, tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    rig.overrides.pin_main_health_fix(rig.root, '2')
+    # reserve_now's parks would suppress the lock_refused gate; the pin stays.
+    rig.overrides.clear_override(rig.root, '2', field='reserve_now')
+    before = rig.override_rows()['2']
+    assert before.source is OverrideSource.MAIN_HEALTH_FIX
+
+    await rig.tick_with_low_winner()
+
+    assert rig.override_rows()['2'] == before
+    [event] = rig.detected('2')
+    assert event['disposition'] == 'main_health_fix_pin'
+    assert event['source'] == 'main_health_fix'
+    assert event['auto_pinned'] is False
+
+
+class _GrantLandsBeforeTheWatchdogPin(OverrideStore):
+    """A main-health grant lands between the tick's override read and the watchdog insert."""
+
+    def create_watchdog_pin(
+        self, project_root: str, task_id: str, *, ttl_until: datetime,
+    ) -> int | None:
+        self.pin_main_health_fix(project_root, task_id)
+        self.clear_override(project_root, task_id, field='reserve_now')
+        return super().create_watchdog_pin(project_root, task_id, ttl_until=ttl_until)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_watchdog_pin_reports_the_row_that_stands(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    rig = _rig(
+        schedulers, tmp_path,
+        overrides=_GrantLandsBeforeTheWatchdogPin(tmp_path / 'scheduler_overrides.db'),
+    )
+    await _refused_while_lows_dispatch(rig)
+
+    await rig.tick_with_low_winner()
+
+    [event] = rig.detected('2')
+    assert event['disposition'] == 'main_health_fix_pin'
+    assert event['source'] == 'main_health_fix'
+    assert event['auto_pinned'] is False
 
 
 _COHORT_SCANS = 4

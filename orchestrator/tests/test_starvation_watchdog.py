@@ -9,12 +9,15 @@ from __future__ import annotations
 import pytest
 
 from orchestrator.config import StarvationWatchdogConfig
+from orchestrator.overrides import OverrideRow, OverrideSource
 from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.starvation_watchdog import (
     STARVATION_WATCHDOG_MARKER,
     CandidateFacts,
     HaltedLaneWaiter,
     ParkBlock,
+    PinOutcome,
+    StarvationDisposition,
     StarvationGate,
     classify,
     escalation_text,
@@ -157,3 +160,30 @@ class TestEscalationText:
             assert waiter.task_id in detail
             assert waiter.request_id in detail
             assert waiter.lane in detail
+
+
+_STANDING_ROW_DISPOSITION = {
+    OverrideSource.STARVATION_WATCHDOG: StarvationDisposition.AUTO_PINNED,
+    OverrideSource.OPERATOR: StarvationDisposition.OPERATOR_OVERRIDE,
+    OverrideSource.MAIN_HEALTH_FIX: StarvationDisposition.MAIN_HEALTH_FIX_PIN,
+}
+
+
+@pytest.mark.parametrize('source', list(OverrideSource))
+def test_a_standing_row_is_reported_as_its_owners(source: OverrideSource) -> None:
+    """Every OverrideSource has a rule: a new source with none fails here (task 12013)."""
+    row = OverrideRow(
+        boost_tier=None, pinned=True, pin_order=4, reserve_now=False,
+        ttl_until=None, source=source,
+    )
+
+    outcome = PinOutcome.of_standing_row(row)
+
+    assert outcome.disposition is _STANDING_ROW_DISPOSITION[source]
+    assert outcome.pin_order == 4
+    assert outcome.source is source
+    assert outcome.auto_pinned is (source is OverrideSource.STARVATION_WATCHDOG)
+
+
+def test_the_main_health_fix_pin_disposition_value() -> None:
+    assert StarvationDisposition.MAIN_HEALTH_FIX_PIN.value == 'main_health_fix_pin'
