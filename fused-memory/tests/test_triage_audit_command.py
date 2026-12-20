@@ -357,12 +357,13 @@ class TestPreflight:
 
 
 class TestRun:
-    def test_the_shipped_defaults_are_disabled_with_a_heartbeat(self, ws, capsys):
+    def test_the_shipped_defaults_are_disabled_with_a_heartbeat_and_open_no_store(self, ws, capsys):
         code, report = ws.main('run', capsys=capsys)
 
         assert code == 0
         assert report['outcome'] == RunOutcome.DISABLED.value
         assert ws.opus.requests == [] and ws.astra.requests == []
+        assert ws.stores is None, 'a disabled audit opens no READS service'
         audit = ws.audit()
         try:
             [heartbeat] = audit.last_runs(limit=5)
