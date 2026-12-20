@@ -9,7 +9,7 @@ reasons and published values.
 from __future__ import annotations
 
 import dataclasses
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from _triage_gate_fixtures import (
@@ -20,6 +20,7 @@ from _triage_gate_fixtures import (
     DECEMBER_ORIGINAL,
     EXPIRED_14,
     HEALTHY,
+    LIVE,
     NOVEMBER_GUARDED,
     NOVEMBER_ORIGINAL,
     READY_14,
@@ -35,7 +36,9 @@ from _triage_gate_fixtures import (
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.triage_audit import AuditRefusal, OpFlag
 from fused_memory.maintenance.triage_cohort import (
+    Arm,
     CohortOp,
+    Component,
     FailOpenCounts,
     OperationalHealth,
     ReaderAnswers,
@@ -43,11 +46,14 @@ from fused_memory.maintenance.triage_cohort import (
 from fused_memory.maintenance.triage_gates import (
     GATE_POLICY,
     GateOutcome,
+    GatePolicy,
     GateReason,
     RolloutDecision,
     evaluate_rollout,
+    evaluate_rollout_off_loop,
 )
 from fused_memory.maintenance.triage_readers import Clutter, ReaderId
+from fused_memory.maintenance.triage_statistics import ResamplingCancelled, look_tail
 from fused_memory.services.triage_evidence import FrozenReport, Phase
 
 #: Reasons that say live operational evidence is absent, never that the benefit failed.
@@ -426,3 +432,272 @@ def test_off_and_stopped_epochs_decide_nothing(phase: Phase, reason: GateReason)
     decision = evaluate_rollout(inputs(live_ops(SYNTHETIC), phase=phase))
     assert decision.outcome is GateOutcome.INERT and decision.target is None
     assert decision.reasons == {reason}
+
+
+
+# ---------------------------------------------------------------------------
+# Baseline: seven healthy complete days with proven liveness.
+# ---------------------------------------------------------------------------
+
+BASELINE_WRITES = CohortSpec(
+    writes=500, linked=0, matched_wrong=0, matched_useful=0, vetoed_wrong=0, vetoed_useful=0,
+)
+DAY_7 = START + 7 * DAY
+
+
+def _baseline(
+    now: datetime, *, liveness: frozenset[Component] = LIVE, health: OperationalHealth = HEALTHY,
+) -> RolloutDecision:
+    ops = with_live_evidence(build_ops(BASELINE_WRITES, span=7 * DAY))
+    return evaluate_rollout(inputs(ops, phase=Phase.BASELINE, now=now, liveness=liveness, health=health))
+
+
+def test_baseline_waits_seven_complete_days_then_promotes_to_shadow() -> None:
+    early = _baseline(DAY_7 - timedelta(minutes=1))
+    assert early.outcome is GateOutcome.WAIT and early.reasons == {GateReason.AWAITING_DAYS}
+    decision = _baseline(DAY_7)
+    _promoted(decision)
+    assert decision.target is Phase.SHADOW
+    assert decision.metrics['writes'] == 500
+    assert decision.metrics['baseline_fail_open_percent'] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(('liveness', 'health', 'reason'), [
+    (LIVE - {Component.SWEEP}, HEALTHY, GateReason.MISSING_INSTRUMENTATION),
+    (LIVE, dataclasses.replace(HEALTHY, fail_open=None), GateReason.MISSING_MEASUREMENT),
+    (LIVE, dataclasses.replace(HEALTHY, sweep_overdue=True), GateReason.SWEEP_OVERDUE),
+])
+def test_missing_preflight_evidence_at_seven_days_stops_the_epoch(
+    liveness: frozenset[Component], health: OperationalHealth, reason: GateReason,
+) -> None:
+    decision = _baseline(DAY_7, liveness=liveness, health=health)
+    assert decision.outcome is GateOutcome.STOP and decision.reasons == {reason}
+    if reason is GateReason.MISSING_INSTRUMENTATION:
+        assert decision.findings[0].component is Component.SWEEP
+
+
+# ---------------------------------------------------------------------------
+# Canary: a delivery and safety test of the treated tenth; controls reported apart.
+# ---------------------------------------------------------------------------
+
+TREATED = CohortSpec(
+    writes=120, linked=60, matched_wrong=20, matched_useful=40, vetoed_wrong=5, vetoed_useful=1,
+    preview_wrong=2, preview_useful=1, avoided=(5, 4), lost=(1, 1), distracting=(0, 0), arm=Arm.TREATED,
+)
+CONTROLS = CohortSpec(
+    writes=1000, linked=500, matched_wrong=150, matched_useful=350, vetoed_wrong=0, vetoed_useful=0,
+    arm=Arm.CONTROL,
+)
+CANARY_CUT = START + 7 * DAY
+
+
+def _canary_ops(treated: CohortSpec = TREATED, *, seconds: float = 1.0, span: timedelta = 7 * DAY) -> list[CohortOp]:
+    return [
+        *with_live_evidence(build_ops(treated, span=span, prefix='treated'), seconds=seconds),
+        *with_live_evidence(build_ops(CONTROLS, span=span, prefix='control')),
+    ]
+
+
+def _canary(ops: list[CohortOp], now: datetime = CANARY_CUT + timedelta(hours=1)) -> RolloutDecision:
+    return evaluate_rollout(inputs(ops, phase=Phase.CANARY, now=now))
+
+
+def test_a_clean_canary_cut_promotes_to_full_and_reports_controls_apart() -> None:
+    decision = _canary(_canary_ops())
+    _promoted(decision)
+    assert decision.target is Phase.FULL and decision.cut == CANARY_CUT
+    assert (decision.metrics['treated.writes'], decision.metrics['treated.changes']) == (120, 6)
+    assert decision.metrics['treated.previews'] == 3
+    assert decision.metrics['control.writes'] == 1000 and decision.metrics['control.changes'] == 0
+
+
+def test_the_canary_waits_for_its_floors_and_stops_at_the_cap() -> None:
+    ops = _canary_ops()
+    early = _canary(ops, now=CANARY_CUT - timedelta(minutes=1))
+    assert early.outcome is GateOutcome.WAIT and early.reasons == {GateReason.AWAITING_CUT}
+    few = _canary_ops(dataclasses.replace(TREATED, writes=99))
+    assert _canary(few).reasons == {GateReason.AWAITING_CUT}
+    closed = _canary(few, now=START + 28 * DAY)
+    assert closed.outcome is GateOutcome.STOP and closed.reasons == {GateReason.INSUFFICIENT_SAMPLE}
+    assert {f.metric for f in closed.findings} == {'treated.writes'}
+
+
+def test_cumulative_treated_health_is_enforced_from_twenty_writes() -> None:
+    def slow(writes: int) -> list[CohortOp]:
+        spec = CohortSpec(writes=writes, linked=0, matched_wrong=0, matched_useful=0, vetoed_wrong=0,
+                          vetoed_useful=0, arm=Arm.TREATED)
+        return with_live_evidence(build_ops(spec, span=DAY, prefix='treated'), seconds=11.0)
+
+    partial = _canary(slow(19), now=START + 2 * DAY)
+    assert partial.outcome is GateOutcome.WAIT and partial.reasons == {GateReason.AWAITING_CUT}
+    assert partial.metrics['treated.judge_p95_seconds'] == pytest.approx(11.0)
+    enforced = _canary(slow(20), now=START + 2 * DAY)
+    assert enforced.outcome is GateOutcome.STOP and enforced.reasons == {GateReason.JUDGE_P95}
+
+
+@pytest.mark.parametrize(('change', 'reason'), [
+    ({'flags': frozenset({OpFlag.CORRECTS})}, GateReason.SAFETY_FAILURE),
+    ({'delivered': False}, GateReason.UNDELIVERED_CHANGE),
+    ({'duplicate': True}, GateReason.DUPLICATE_STANDALONE),
+])
+def test_a_treated_safety_delivery_or_duplicate_failure_stops_at_once(
+    change: dict[str, object], reason: GateReason,
+) -> None:
+    ops = _canary_ops()
+    first = next(op for op in ops if op.changed and op.arm is Arm.TREATED)
+    ops = [dataclasses.replace(op, **change) if op is first else op for op in ops]
+    for now in (START + DAY, CANARY_CUT + timedelta(hours=1)):
+        decision = _canary(ops, now=now)
+        assert decision.outcome is GateOutcome.STOP and decision.reasons == {reason}
+        assert decision.findings[0].op_ids == (first.op_id,)
+
+
+def test_canary_clutter_is_judged_per_reader_over_actual_previews() -> None:
+    decision = _canary(_canary_ops(dataclasses.replace(TREATED, distracting=(0, 1))))
+    assert decision.reasons == {GateReason.CLUTTER_ABOVE_CEILING}
+    assert decision.findings[0].reader is ReaderId.ASTRA
+
+
+def test_an_unaudited_treated_change_waits_then_expires() -> None:
+    ops = _canary_ops()
+    first = next(op for op in ops if op.changed and op.arm is Arm.TREATED)
+    ops = [dataclasses.replace(op, readers={}) if op is first else op for op in ops]
+    assert _canary(ops).reasons == {GateReason.AWAITING_EVIDENCE}
+    expired = _canary(ops, now=CANARY_CUT + timedelta(hours=73))
+    assert expired.outcome is GateOutcome.STOP and GateReason.EVIDENCE_EXPIRED in expired.reasons
+
+
+# ---------------------------------------------------------------------------
+# Full: cumulative monitoring at each doubling of W, stops on strong deterioration.
+# ---------------------------------------------------------------------------
+
+FULL_HEALTHY = CohortSpec(
+    writes=1000, linked=400, matched_wrong=100, matched_useful=300, vetoed_wrong=40, vetoed_useful=2,
+    preview_wrong=12, preview_useful=0, avoided=(40, 36), lost=(1, 2), distracting=(0, 1), arm=Arm.TREATED,
+)
+FULL_NOW = START + 15 * DAY
+
+
+def _full(
+    spec: CohortSpec = FULL_HEALTHY, *, ops: list[CohortOp] | None = None, now: datetime = FULL_NOW,
+    liveness: frozenset[Component] = LIVE, policy: GatePolicy = GATE_POLICY,
+) -> RolloutDecision:
+    full_ops = live_ops(spec) if ops is None else ops
+    return evaluate_rollout(inputs(full_ops, phase=Phase.FULL, now=now, liveness=liveness), policy=policy)
+
+
+def test_healthy_full_monitoring_continues_with_its_first_look() -> None:
+    decision = _full()
+    assert decision.outcome is GateOutcome.CONTINUE and decision.target is None
+    assert decision.reasons == frozenset() and decision.notices == ()
+    assert decision.metrics['look'] == 1 and decision.metrics['look.writes'] == 1000
+    mean = decision.bounds['mean_avoided']
+    assert mean.tail == look_tail(1) and mean.draws == 20_000
+    assert mean.bound is not None and mean.bound >= 2
+    assert set(decision.bounds) == {
+        'mean_avoided', 'lost.opus', 'lost.astra', 'distracting.opus', 'distracting.astra',
+    }
+
+
+@pytest.mark.parametrize(('avoided', 'lost', 'distracting', 'reason', 'reader'), [
+    ((10, 9), (1, 2), (0, 1), GateReason.AVOIDANCE_DETERIORATED, None),
+    ((40, 15), (1, 25), (0, 1), GateReason.LOSS_DETERIORATED, ReaderId.ASTRA),
+    ((40, 36), (1, 2), (0, 9), GateReason.CLUTTER_DETERIORATED, ReaderId.ASTRA),
+    ((40, 0), (1, 2), (0, 1), GateReason.READER_NOT_POSITIVE, ReaderId.ASTRA),
+])
+def test_strong_deterioration_at_a_look_stops(
+    avoided: tuple[int, int], lost: tuple[int, int], distracting: tuple[int, int],
+    reason: GateReason, reader: ReaderId | None,
+) -> None:
+    decision = _full(dataclasses.replace(FULL_HEALTHY, avoided=avoided, lost=lost, distracting=distracting))
+    assert decision.outcome is GateOutcome.STOP and reason in decision.reasons
+    assert next(f for f in decision.findings if f.reason is reason).reader is reader
+
+
+def test_each_look_covers_exactly_the_first_doubling_of_writes() -> None:
+    early = live_ops(dataclasses.replace(FULL_HEALTHY, project='first'))
+    late = with_live_evidence(build_ops(
+        dataclasses.replace(FULL_HEALTHY, writes=1500, linked=0, matched_wrong=0, matched_useful=0,
+                            vetoed_wrong=0, vetoed_useful=0, preview_wrong=0, avoided=(0, 0), lost=(0, 0),
+                            distracting=(0, 0), project='later'),
+        start=START + 14 * DAY, span=DAY,
+    ))
+    decision = _full(ops=[*early, *late], now=START + 16 * DAY)
+    assert decision.metrics['look'] == 2 and decision.metrics['look.writes'] == 2000
+    assert decision.bounds['mean_avoided'].tail == look_tail(2)
+    assert decision.metrics['writes'] == 2500
+
+
+def test_before_a_thousand_writes_there_is_no_look() -> None:
+    decision = _full(dataclasses.replace(FULL_HEALTHY, writes=999))
+    assert decision.outcome is GateOutcome.CONTINUE and decision.bounds == {}
+    assert decision.metrics['look'] == 0
+
+
+def test_sparse_changes_never_stop_and_alert_at_twenty_eight_days() -> None:
+    sparse = dataclasses.replace(FULL_HEALTHY, vetoed_wrong=20, vetoed_useful=0, preview_wrong=5,
+                                 avoided=(15, 15), lost=(0, 0), distracting=(0, 0))
+    decision = _full(sparse)
+    assert decision.outcome is GateOutcome.CONTINUE and decision.reasons == frozenset()
+    assert {n.reason for n in decision.notices} == {GateReason.SPARSE_DATA}
+    alert = _full(sparse, now=START + 28 * DAY)
+    assert {n.reason for n in alert.notices} == {GateReason.SPARSE_DATA, GateReason.SPARSE_ALERT}
+
+
+def test_a_look_past_the_draw_cap_requires_a_fresh_epoch() -> None:
+    policy = dataclasses.replace(GATE_POLICY, first_look_writes=2)
+    spec = CohortSpec(writes=1024, linked=0, matched_wrong=0, matched_useful=0, vetoed_wrong=0,
+                      vetoed_useful=0, arm=Arm.TREATED)
+    decision = _full(spec, policy=policy)
+    assert decision.metrics['look'] == 10
+    assert decision.outcome is GateOutcome.STOP and decision.reasons == {GateReason.MONITORING_CAP}
+
+
+def test_full_stops_at_once_on_safety_and_on_missing_instrumentation() -> None:
+    ops = live_ops(dataclasses.replace(FULL_HEALTHY, writes=500, linked=400))
+    flagged = [dataclasses.replace(op, flags=frozenset({OpFlag.MISSING_SPAN})) if op is _changed(ops)[0] else op
+               for op in ops]
+    assert _full(ops=flagged).reasons == {GateReason.SAFETY_FAILURE}
+    blind = _full(ops=ops, liveness=LIVE - {Component.PRODUCER})
+    assert blind.outcome is GateOutcome.STOP and blind.reasons == {GateReason.MISSING_INSTRUMENTATION}
+
+
+def test_unresolved_full_evidence_stops_only_after_seventy_two_hours() -> None:
+    ops = live_ops(FULL_HEALTHY)
+    first = _changed(ops)[0]
+    pending = [dataclasses.replace(op, flags=frozenset({OpFlag.UNRESOLVED})) if op is first else op for op in ops]
+    young = _full(ops=pending, now=first.settled_at + timedelta(hours=71))
+    assert young.outcome is GateOutcome.CONTINUE
+    assert GateReason.AWAITING_EVIDENCE in {n.reason for n in young.notices}
+    old = _full(ops=pending, now=first.settled_at + timedelta(hours=73))
+    assert old.outcome is GateOutcome.STOP
+    assert {GateReason.EVIDENCE_EXPIRED, GateReason.UNRESOLVED_EVIDENCE} <= old.reasons
+
+
+def test_trailing_health_is_enforced_only_on_a_hundred_recent_writes() -> None:
+    def recent(writes: int) -> list[CohortOp]:
+        spec = CohortSpec(writes=writes, linked=0, matched_wrong=0, matched_useful=0, vetoed_wrong=0,
+                          vetoed_useful=0, arm=Arm.TREATED)
+        return with_live_evidence(build_ops(spec, start=FULL_NOW - DAY + timedelta(minutes=1),
+                                            span=DAY - timedelta(minutes=2)), seconds=12.0)
+
+    assert _full(ops=recent(99)).outcome is GateOutcome.CONTINUE
+    slow = _full(ops=recent(100))
+    assert slow.outcome is GateOutcome.STOP and slow.reasons == {GateReason.JUDGE_P95}
+
+
+# ---------------------------------------------------------------------------
+# Off the serving loop.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_off_loop_evaluation_returns_the_same_decision() -> None:
+    rollout_inputs = inputs(live_ops(SYNTHETIC))
+    off_loop = await evaluate_rollout_off_loop(rollout_inputs, timeout=120.0)
+    assert off_loop == evaluate_rollout(rollout_inputs)
+
+
+def test_cancellation_reaches_the_resampler() -> None:
+    with pytest.raises(ResamplingCancelled):
+        evaluate_rollout(inputs(live_ops(SYNTHETIC)), cancel=lambda: True)
