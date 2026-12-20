@@ -376,6 +376,29 @@ merge", the recovery and unmergeable-branch steps, and the rebase onto main.
    starts at main and that no replay is in progress, and only then drops the ledger record. If the agent cannot
    resolve the conflict, or the check fails, the replay is aborted and the task is blocked with an escalation that
    names the conflict.
+
+   **A branch that merged main** (ruling: Leo, 2026-12-20, esc-14423-5; task 14699). The replay above stays the rule
+   for a branch that has not merged main. A branch that has merged main above its base carries main's commits, and
+   its resolutions of them, above the base, so a replay would linearise main's commits and lose those resolutions.
+   Such a branch is instead moved onto main by carrying its resolved tree: one new commit whose tree is the tip's
+   tree and whose only parent is M, the main it merged, so the base never lands. It is carried only when all of these
+   hold, each checked with git
+   (`orchestrator/src/orchestrator/own_work_replay.py::read_carry_evidence`):
+   - The branch and main have exactly one merge base, M, and M is not below the base.
+   - The main the base was built on, and every edge tip it borrowed, is on M.
+   - The base's own build commits are its only commits not on M.
+   - Every other commit of the branch that is not on M lies on the task's own first-parent line, from its tip down
+     to the base.
+   - Every edge answered "landed as built on" in this round.
+   - The worktree has no uncommitted tracked change and no git operation in progress, and HEAD is on the branch.
+
+   Otherwise the task is blocked, with an escalation naming the condition that failed; it does not fall back to the
+   replay. The carry (`orchestrator/src/orchestrator/own_work_replay.py::carry_resolved_tree_onto_main`) first keeps
+   the original tip under `refs/dark-factory/settle-carried/<branch>/<tip>`. It moves the branch, and then drops the
+   record, each by compare-and-swap with a read-back, and it puts the branch back if either fails. A carry interrupted
+   after the branch moved is completed at the next settle: the carried commit names the kept tip, so the settle only
+   drops the record. Step 4's rule is unchanged. The tree is byte-identical to the one verified and reviewed, so the
+   review stays valid.
 4. **Verify once more, unless** every edge landed as built on, none was cut, and no conflict was resolved. No
    second review.
 5. **A red verify** (here, or after a re-stack in step 2). The task does not submit. Its workflow goes back from
@@ -759,6 +782,10 @@ task picture, the narrowed tier condition.
    on it. Suggested: no in this plan (the escalation of 5.6 names it); gate 2 reports how often it happened.
 5. Whether the remote verify hosts and the verify-result cache need anything for a branch whose base is not on
    main. Suggested: check in T5's harness test; the base commit is an ordinary commit in the object store.
+6. The re-stacks still replay `<recorded base>..HEAD` for a branch that merged main: the settle's re-stack in step 2
+   of 5.6 (`orchestrator/src/orchestrator/queued_work_settle.py::QueuedWorkSettle._restack`) and the later start's
+   trial. For such a branch that range also holds main's commits, so the re-stack loses the merge resolutions and
+   conflicts. Section 5.6 step 3's carry covers only the move onto main. Follow-up: task 14702.
 
 ## 15. What changed from the first draft (critic, 2026-12-03)
 
