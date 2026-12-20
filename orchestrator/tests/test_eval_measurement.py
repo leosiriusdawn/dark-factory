@@ -589,9 +589,9 @@ class TestMeasuredCall:
 
     async def test_an_ungated_cap_is_waited_out_then_scored(self):
         """Leo's rule (2026-12-20): with no gate there is no failover, but a cap still waits."""
-        invoke, calls = _recording_invoke(
-            _cap_agent_result(cost_usd=0.2), _answer('{"x": 2}', cost_usd=0.5),
-        )
+        # The capped attempt carries a session, so the retry loop COULD resume it.
+        capped = dataclasses.replace(_cap_agent_result(cost_usd=0.2), session_id='sess-judge')
+        invoke, calls = _recording_invoke(capped, _answer('{"x": 2}', cost_usd=0.5))
 
         with patch('shared.cli_invoke.asyncio.sleep', AsyncMock()) as sleep:
             outcome = await measured_call(
@@ -603,7 +603,8 @@ class TestMeasuredCall:
         assert outcome.value == {'x': 2}
         assert outcome.cost_usd == pytest.approx(0.7)
         assert len(calls) == 2
-        # A fresh retry resends the real prompt; a stateless judge is never resumed.
+        # The capped attempt had a session to resume, yet measured_call still
+        # retries fresh with the real prompt: a stateless judge is never resumed.
         assert calls[1]['prompt'] == 'P'
         assert 'resume_session_id' not in calls[1]
         sleep.assert_awaited_once()
@@ -713,9 +714,9 @@ class TestMeasuredCall:
             ],
             ['tok-a', 'tok-b'],
         )
-        invoke, calls = _recording_invoke(
-            _cap_agent_result(cost_usd=0.2), _answer('{"x": 2}', cost_usd=0.5),
-        )
+        # The capped attempt carries a session, so failover COULD resume it.
+        capped = dataclasses.replace(_cap_agent_result(cost_usd=0.2), session_id='sess-judge')
+        invoke, calls = _recording_invoke(capped, _answer('{"x": 2}', cost_usd=0.5))
 
         with patch('shared.cli_invoke.asyncio.sleep', AsyncMock()):
             outcome = await measured_call(
@@ -728,7 +729,9 @@ class TestMeasuredCall:
         assert outcome.cost_usd == pytest.approx(0.7)
         assert len(calls) == 2
         assert calls[1]['oauth_token'] == 'tok-b'
+        # Failover retries fresh with the real prompt: a stateless judge is never resumed.
         assert calls[1]['prompt'] == 'P'
+        assert 'resume_session_id' not in calls[1]
 
     async def test_a_gated_call_declares_background_work_named_for_its_stage(self):
         gate = make_gate_mock()
