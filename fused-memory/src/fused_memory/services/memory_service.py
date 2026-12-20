@@ -1183,6 +1183,7 @@ class MemoryService:
         _source: str = 'mcp_tool',
         declared_referents: list[dict] | None = None,
         defer_transient_mem0_failure: bool = True,
+        write_op_id: str | None = None,
     ) -> AddMemoryResponse:
         """Classified write: the Graphiti-primary leg enqueues a full Graphiti extraction, the Mem0-primary leg writes Mem0 directly.
 
@@ -1207,6 +1208,11 @@ class MemoryService:
         failure is then reported failed, not queued, and is safe to re-run
         (a transient failure proves nothing persisted, per
         ``mem0_write_retry.classify_transient_provider_failure``).
+
+        ``write_op_id`` journals the write under a caller-chosen id instead of a
+        fresh one, so the caller can read its durable receipt
+        (``WriteJournal.mem0_receipt``); the triage observer shares one id
+        between an attach and its fallback (task 14596).
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
 
@@ -1294,7 +1300,7 @@ class MemoryService:
                 **journal_params(classification_fallback),
             },
             source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
+            session_id=session_id, causation_id=causation_id, write_op_id=write_op_id,
         ) as op:
             # Graphiti: enqueue via durable queue (async, but durably persisted)
             if graphiti_referents is not None:
@@ -1475,7 +1481,7 @@ class MemoryService:
             )
         else:
             await self._write_journal.resolve_mem0_intent(
-                intent_id, Mem0IntentStatus.COMPLETED
+                intent_id, Mem0IntentStatus.COMPLETED, memory_ids=outcome.memory_ids
             )
         return Mem0LegResult(outcome)
 
@@ -1669,6 +1675,7 @@ class MemoryService:
                         intent_id,
                         Mem0IntentStatus.COMPLETED,
                         reason='reconciled: re-issued after failed-only mem0 backend_op',
+                        memory_ids=landed.memory_ids,
                     )
                     summary['reissued'] += 1
                     logger.warning(

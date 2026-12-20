@@ -14,6 +14,8 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 
+from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
+
 
 class Phase(StrEnum):
     OFF = 'off'
@@ -55,6 +57,27 @@ class GapReason(StrEnum):
     RECEIPT_EXPIRED = 'receipt_expired'
     EVIDENCE_EXPIRED = 'evidence_expired'
     SOURCE_ERASED = 'source_erased'
+    #: The observer's in-memory handoff was full, so a write was never offered.
+    HANDOFF_FULL = 'handoff_full'
+    #: The journal shows an eligible write that no trial was offered for.
+    MISSING_OFFER = 'missing_offer'
+    #: The observer stopped before a handed-off write was enrolled.
+    OBSERVER_CLOSED = 'observer_closed'
+    #: A fresh write of a key whose replay lifetime already holds a trial; this write is not observed.
+    LIFETIME_TAKEN = 'lifetime_taken'
+
+
+#: The gaps counted per write_op_id: an offer that never became a trial, recorded once by its id.
+UNENROLLED_GAPS: frozenset[GapReason] = frozenset({
+    GapReason.QUEUE_FULL, GapReason.HANDOFF_FULL, GapReason.OBSERVER_CLOSED, GapReason.LIFETIME_TAKEN,
+})
+
+
+class Tally(StrEnum):
+    """An independent per-epoch counter the observer keeps beside the trials."""
+
+    #: A read promoted a settled, linked trial's stored child to its parent.
+    REDIRECT = 'redirect'
 
 
 class WorkPriority(StrEnum):
@@ -103,6 +126,8 @@ class SettleOutcome(StrEnum):
     STILL_PENDING = 'still_pending'
     ALREADY_TERMINAL = 'already_terminal'
     UNKNOWN_WRITE_OP = 'unknown_write_op'
+    #: The write's offer never became a trial and is already counted as a gap.
+    UNENROLLED = 'unenrolled'
 
 
 #: The one table of legal phase edges. STOPPED has no successor: a stop is latched.
@@ -280,6 +305,8 @@ class TrialOffer:
     priority: WorkPriority
     at: datetime
     pair: TrialPair | None = None
+    #: What the shadow measured for this write, persisted in the offer's unit.
+    measures: TrialMeasures | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +336,8 @@ class TrialRecord:
     parent_id: str | None
     parent_sha256: str | None
     child_sha256: str | None
+    #: The parent the durable write actually linked to, from its receipt.
+    linked_parent_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +348,17 @@ class Receipt:
     state: ReceiptState
     stored_ids: tuple[str, ...]
     at: datetime
+    #: The parent the stored record links to, as its journaled intent says; ``None`` for a standalone.
+    linked_parent_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TrialEvidence:
+    """One trial with what the shadow measured at offer and decided at finish, for joins."""
+
+    record: TrialRecord
+    measures: TrialMeasures | None
+    verdict: ShadowVerdict | None
 
 
 @dataclass(frozen=True, slots=True)

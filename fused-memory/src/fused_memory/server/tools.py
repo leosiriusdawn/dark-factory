@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -292,6 +293,8 @@ from fused_memory.server.topic_ordinal import (
     TopicOrdinalAllocator,
     ordinal_topic,
 )
+from fused_memory.server.triage_candidate import CallerControl
+from fused_memory.server.triage_observer import TriageCapture, TriageObserver, settings_digest
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,
     FAIL_OPEN_ESCALATION_ID_KEY,
@@ -301,6 +304,7 @@ from fused_memory.server.write_triage import (
     OUTCOME_STORED,
     ROUTED_KEY,
     TRIAGE_FAIL_OPEN_KEY,
+    BandDecision,
     FailOpenStage,
     TriageFailOpenCounter,
     attach_write_durable,
@@ -319,7 +323,11 @@ from fused_memory.server.write_triage import (
 # dependency one-way, and leaves `_stub_judge` as `triage_write`'s default for
 # direct callers and for beta's judge-slot contract tests — which is what keeps
 # those tests meaningful rather than tautological.
-from fused_memory.server.write_triage_judge import judge_write, resolve_judge_field_chars
+from fused_memory.server.write_triage_judge import (
+    JudgeMeter,
+    judge_write,
+    resolve_judge_field_chars,
+)
 from fused_memory.services.completion_claim_gate import (
     UNRESOLVABLE,
     UNVERIFIED_CLAIM_TAG,
@@ -1560,6 +1568,64 @@ class _CitationSnapshot:
         return [dict(citer) for citer in self.citers_by_id[memory_id]]
 
 
+def _caller_controls(
+    *,
+    allow_near_duplicate: bool,
+    owns_attach_keys: bool,
+    declares_supersession: bool,
+    completion_record: bool,
+) -> frozenset[CallerControl]:
+    """The caller's own say over filing, from the four predicates add_memory derives off raw metadata."""
+    held = (
+        (allow_near_duplicate, CallerControl.ALLOW_NEAR_DUPLICATE),
+        (owns_attach_keys, CallerControl.OWNS_ATTACH_KEYS),
+        (declares_supersession, CallerControl.DECLARES_SUPERSESSION),
+        (completion_record, CallerControl.COMPLETION_RECORD),
+    )
+    return frozenset(control for present, control in held if present)
+
+
+def _offer_to_shadow(
+    observer: TriageObserver,
+    memory_service: MemoryService,
+    *,
+    write_key: str,
+    project_id: str,
+    agent_id: str | None,
+    category: str,
+    content: str,
+    decision: BandDecision,
+    caller_controls: frozenset[CallerControl],
+    judge_meter: JudgeMeter,
+) -> str | None:
+    """Hand one fresh, triaged write to the shadow observer; the write_op_id to journal it under.
+
+    Never raises into the write (PRD plans/write-triage-shadow-prd.md §6): a
+    capture that cannot be built is logged by class name and the write
+    journals under an id of its own, as it would with no observer.
+    """
+    try:
+        digest, judge_model = settings_digest(memory_service)
+        return observer.offer(TriageCapture(
+            write_key=write_key,
+            project_id=project_id,
+            agent_id=agent_id,
+            category=category,
+            content=content,
+            decision=decision,
+            caller_controls=caller_controls,
+            judge=judge_meter.measurement(),
+            settings_digest=digest,
+            judge_model=judge_model,
+        ))
+    except Exception as exc:  # the shadow must never fail a write
+        logger.warning(
+            'write_triage shadow: capture failed (%s) for project=%s; write proceeds unobserved',
+            type(exc).__name__, project_id,
+        )
+        return None
+
+
 def create_mcp_server(
     memory_service: MemoryService,
     task_interceptor: TaskInterceptor | None = None,
@@ -1578,8 +1644,13 @@ def create_mcp_server(
     width_sweep: WidthSweep | None = None,
     read_deadline: ReadDeadline | None = None,
     add_memory_replay: AddMemoryReplay | None = None,
+    triage_observer: TriageObserver | None = None,
 ) -> FastMCP:
-    """Create and configure the FastMCP server with all tools."""
+    """Create and configure the FastMCP server with all tools.
+
+    ``triage_observer`` (write-triage shadow, task 14596) is handed each fresh,
+    triaged add_memory write; ``None`` leaves the write path exactly as it was.
+    """
 
     mcp = SchemaCachingFastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
     _read_deadline = (
@@ -4009,6 +4080,7 @@ def create_mcp_server(
         return await _add_memory_replay.run(
             key,
             lambda: _add_memory_unkeyed(
+                write_key=key,
                 content=content,
                 project_id=project_id,
                 category=category,
@@ -4022,6 +4094,7 @@ def create_mcp_server(
 
     async def _add_memory_unkeyed(
         *,
+        write_key: str,
         content: str,
         project_id: str,
         category: str | None,
@@ -4141,6 +4214,9 @@ def create_mcp_server(
             and resolve_write_triage_enabled(memory_service)
         )
         triage_decision = None
+        # The shadow observer meters the baseline judge per write; without one
+        # the judge is passed unchanged.
+        judge_meter = JudgeMeter() if triage_observer is not None and triage_enabled else None
         if triage_enabled:
             triage_decision = await triage_write(
                 memory_service,
@@ -4155,7 +4231,10 @@ def create_mcp_server(
                 # apparatus around it (INV-4): `judge_write` raises on
                 # transport error, timeout and unparseable output, and that
                 # `except` arm counts it and returns `stored`.
-                judge=judge_write,
+                judge=(
+                    judge_write if judge_meter is None
+                    else functools.partial(judge_write, meter=judge_meter)
+                ),
                 # The predicates are already derived above, from the metadata
                 # and agent_id this body holds. Passed IN rather than
                 # recomputed inside triage_write: a second derivation is a
@@ -4421,6 +4500,29 @@ def create_mcp_server(
             )
             _triage_fail_open_counter.record(project=project_id)
             fail_open_stage = FailOpenStage.UNWIRED_VERDICT
+        # The write-triage shadow (task 14596): a sync, never-raising handoff
+        # of what this fresh write was decided on; the observer's id becomes
+        # the write's journal id, shared by an attach and its fallback, so the
+        # trial settles from the journal. Changes no ack.
+        write_op_id = None
+        if triage_observer is not None and triage_decision is not None and judge_meter is not None:
+            write_op_id = _offer_to_shadow(
+                triage_observer,
+                memory_service,
+                write_key=write_key,
+                project_id=project_id,
+                agent_id=agent_id,
+                category=category or '',
+                content=content,
+                decision=triage_decision,
+                caller_controls=_caller_controls(
+                    allow_near_duplicate=allow_near_duplicate,
+                    owns_attach_keys=caller_owns_attach_keys,
+                    declares_supersession=caller_declares_supersession,
+                    completion_record=caller_is_completion_record,
+                ),
+                judge_meter=judge_meter,
+            )
         write_meta = cleaned_meta
         if attached_to is not None:
             # Every key written here is an ATTACH_OWNED_KEY (the triage-contest
@@ -4481,6 +4583,7 @@ def create_mcp_server(
                 # and encodes it. Parsing twice would fork what `declared` means
                 # between this boundary and the producer.
                 declared_referents=entities,
+                write_op_id=write_op_id,
                 **claim_kwargs,
             )
         except Exception:
@@ -4523,6 +4626,7 @@ def create_mcp_server(
                 # telemetry dimension: the write would land stamped `derived`
                 # while the agent believes it declared, and nothing would say so.
                 declared_referents=entities,
+                write_op_id=write_op_id,
                 # Kept for the same reason: the pre-triage write carried the tag.
                 **claim_kwargs,
             )

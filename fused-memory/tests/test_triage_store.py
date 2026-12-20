@@ -6,8 +6,10 @@ first is still open, so nothing a graceful close would flush is relied on.
 """
 
 import asyncio
+import dataclasses
 import hashlib
 import logging
+import math
 import os
 import sqlite3
 import stat
@@ -15,6 +17,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 import pytest
@@ -22,6 +25,7 @@ import pytest_asyncio
 from shared.async_sqlite_base import AtomicConnection
 
 from fused_memory.services.triage_evidence import (
+    UNENROLLED_GAPS,
     ArmRequest,
     EpochChange,
     EpochState,
@@ -35,10 +39,12 @@ from fused_memory.services.triage_evidence import (
     ReceiptState,
     SettleOutcome,
     SettleResult,
+    Tally,
     TransitionCause,
     TransitionRefusal,
     TransitionRequest,
     TriageLimits,
+    TrialEvidence,
     TrialKey,
     TrialOffer,
     TrialPair,
@@ -47,6 +53,19 @@ from fused_memory.services.triage_evidence import (
     WatermarkSource,
     WorkPriority,
     WorkState,
+)
+from fused_memory.services.triage_observation import (
+    JudgeAttempt,
+    JudgeMeasurement,
+    ObservedAction,
+    ObservedCallerControl,
+    ObservedCheck,
+    ObservedKeepReason,
+    ObservedOutcome,
+    ShadowVerdict,
+    TargetState,
+    TrialMeasures,
+    VerdictCall,
 )
 from fused_memory.services.triage_store import (
     MAX_PAGE,
@@ -604,6 +623,34 @@ class TestEpochAuthority:
         assert dict(await store.watermarks(live.epoch_id)) == {WatermarkSource.JOURNAL: 12}
 
     @pytest.mark.asyncio
+    async def test_a_journal_audit_counts_and_advances_together_or_not_at_all(self, store: TriageStore):
+        live = await _armed(store)
+
+        assert await store.record_journal_audit(live.epoch_id, ['op-1', 'op-2'], 8, _at(1)) == 8
+        with pytest.raises(ValueError):
+            await store.record_journal_audit(live.epoch_id, ['op-3', 'op-4', 'op-5'], 7, _at(2))
+        with pytest.raises(ValueError):
+            await store.record_journal_audit('no-such-epoch', ['op-6'], 9, _at(3))
+
+        assert (await store.gap_counts(live.epoch_id))[GapReason.MISSING_OFFER] == 2
+        assert dict(await store.watermarks(live.epoch_id)) == {WatermarkSource.JOURNAL: 8}
+        for refused in ('op-3', 'op-6'):
+            assert (await store.settle(_receipt(refused, _at(4)))).outcome is SettleOutcome.UNKNOWN_WRITE_OP
+
+    @pytest.mark.asyncio
+    async def test_a_missing_offer_is_counted_once_per_write_op_id(self, store: TriageStore):
+        """One write journals an attach and its fallback under one id: a second sight of it counts nothing."""
+        live = await _armed(store)
+
+        await store.record_journal_audit(live.epoch_id, ['op-m', 'op-m'], 3, _at(1))
+        await store.record_journal_audit(live.epoch_id, ['op-m'], 4, _at(2))
+
+        assert (await store.gap_counts(live.epoch_id))[GapReason.MISSING_OFFER] == 1
+        assert await store.settle(_receipt('op-m', _at(3))) == SettleResult(SettleOutcome.UNENROLLED, None)
+        with pytest.raises(ValueError):
+            await store.record_journal_audit(live.epoch_id, 'op-m', 5, _at(4))
+
+    @pytest.mark.asyncio
     async def test_a_held_write_lock_is_busy_then_clears(self, tmp_path: Path):
         store = _store(tmp_path, busy_timeout_ms=50)
         await store.open()
@@ -665,7 +712,7 @@ NOTE_PARENT = 'parent-note-7f3a: deploy through the blue cluster, never green'
 NOTE_CHILD = 'child-note-91c4: the green cluster is retired as of the 12th'
 
 
-def _pair(parent_id: str = 'mem-parent-1', tag: str = '') -> TrialPair:
+def _pair(parent_id: str = 'mem-parent-1', tag: str = '') -> TrialPair:  # PAIR_PARENT
     parent, child = NOTE_PARENT + tag, NOTE_CHILD + tag
     return TrialPair(
         parent_id=parent_id,
@@ -702,10 +749,16 @@ def _offer(
     )
 
 
+#: The parent :func:`_pair` names by default.
+PAIR_PARENT = 'mem-parent-1'
+
+
 def _receipt(
     op: str, at: datetime, *, state: ReceiptState = ReceiptState.DURABLE, ids: tuple[str, ...] = ('m-1',),
+    parent: str | None = PAIR_PARENT,
 ) -> Receipt:
-    return Receipt(write_op_id=op, state=state, stored_ids=ids, at=at)
+    """A journal receipt; by default the stored record links to :func:`_pair`'s parent, which keeps the pair (task 14596)."""
+    return Receipt(write_op_id=op, state=state, stored_ids=ids, at=at, linked_parent_id=parent)
 
 
 async def _enrolled(store: TriageStore, offer: TrialOffer) -> TrialRecord:
@@ -907,7 +960,9 @@ class TestTrialJoins:
         await _enrolled(store, _offer(epoch, 'wk-c', _minutes(3), pair=pairs['c']))
         await _enrolled(store, _offer(epoch, 'wk-d', _minutes(4)))
         for n, name in enumerate('abcd'):
-            settled = await store.settle(_receipt(f'op-wk-{name}', _minutes(5 + n), ids=(f'm-{name}',)))
+            settled = await store.settle(
+                _receipt(f'op-wk-{name}', _minutes(5 + n), ids=(f'm-{name}',), parent=f'mem-{name}'),
+            )
             assert settled.outcome is SettleOutcome.SETTLED
         await _enrolled(store, _offer(epoch, 'wk-e', _minutes(10), pair=pairs['e']))
 
@@ -947,7 +1002,7 @@ class TestTrialJoins:
             await _enrolled(store, _offer(epoch, f'wk-{n}', _minutes(n), pair=pair))
         assert (await store.offer(_offer(epoch, 'wk-full', _minutes(5)))).outcome is OfferOutcome.QUEUE_FULL
         await _enrolled(store, _offer(epoch, 'wk-live', _minutes(6), priority=WorkPriority.LIVE))
-        settled = await store.settle(_receipt('op-wk-1', _minutes(7), ids=('m-1',)))
+        settled = await store.settle(_receipt('op-wk-1', _minutes(7), ids=('m-1',), parent='mem-1'))
         assert settled.outcome is SettleOutcome.SETTLED
 
         second = _store(tmp_path)
@@ -1013,7 +1068,8 @@ def _leaks(store: TriageStore, needles: tuple[str, ...] = SECRETS) -> list[str]:
 
 async def _settled(store: TriageStore, offer: TrialOffer, stored_id: str, at: datetime) -> TrialRecord:
     await _enrolled(store, offer)
-    result = await store.settle(_receipt(offer.write_op_id, at, ids=(stored_id,)))
+    parent = None if offer.pair is None else offer.pair.parent_id
+    result = await store.settle(_receipt(offer.write_op_id, at, ids=(stored_id,), parent=parent))
     assert result.outcome is SettleOutcome.SETTLED
     assert result.trial is not None
     return result.trial
@@ -1205,7 +1261,7 @@ class TestRetentionAndErasure:
         try:
             epoch = await _shadow(store)
             seen.append(await store.offer(_offer(epoch, 'wk-1', _minutes(0), pair=_secret_pair('mem-p1'))))
-            seen.append(await store.settle(_receipt('op-wk-1', _minutes(1), ids=('m-c1',))))
+            seen.append(await store.settle(_receipt('op-wk-1', _minutes(1), ids=('m-c1',), parent='mem-p1')))
             work = await store.pending_work(10)
             assert len(work) == 1
             seen.extend(work)
@@ -1331,7 +1387,9 @@ class TestRetentionAndErasure:
         await _enrolled(store, _offer(epoch, 'wk-shed', _minutes(0),
                                       pair=_secret_pair('mem-shed-parent', overflow=True)))
         if settled_before_shed:
-            early = await store.settle(_receipt('op-wk-shed', _minutes(1), ids=('m-shed',)))
+            early = await store.settle(
+                _receipt('op-wk-shed', _minutes(1), ids=('m-shed',), parent='mem-shed-parent'),
+            )
             assert early.trial is not None
             assert early.trial.work is WorkState.PENDING
         fillers = [await _filler(store, epoch, n, _minutes(2 + n)) for n in range(3)]
@@ -1420,3 +1478,321 @@ class TestRetentionAndErasure:
                                               pair=_pair('mem-c', tag=' [c]')), 'm-b', start + timedelta(hours=102))
         assert reused.work is WorkState.PENDING
         assert await _pending_keys(store) == ['wk-c']
+
+
+# ---------------------------------------------------------------------------
+# The shadow's typed evidence (task 14596, write-triage shadow PRD leaf gamma)
+# ---------------------------------------------------------------------------
+
+
+def _measures(**overrides: object) -> TrialMeasures:
+    fields: dict[str, Any] = {
+        'category': 'procedural_knowledge',
+        'caller_controls': frozenset(),
+        'outcome': ObservedOutcome.AMENDED,
+        'canonical_id': 'mem-parent-1',
+        'source_id': 'mem-source-1',
+        'hoisted': True,
+        'similarity': 0.81,
+        't_high': 0.92,
+        't_low': 0.70,
+        'fail_open_stage': None,
+        'attach_refusals': frozenset(),
+        'judge': JudgeMeasurement(
+            judge_called=True, budget_seconds=8.0, elapsed_seconds=0.9,
+            attempts=(
+                JudgeAttempt(0.3, None, None, None, 'InternalServerError'),
+                JudgeAttempt(0.5, 700, 30, 12, None),
+            ),
+        ),
+        'target_state': TargetState.READ,
+        'child_sha256': hashlib.sha256(NOTE_CHILD.encode()).hexdigest(),
+        'settings_digest': 'a' * 64,
+        'judge_model': 'gpt-judge-test',
+        'agent_id': 'agent-1',
+    }
+    fields.update(overrides)
+    return TrialMeasures(**fields)
+
+
+def _verdict(**overrides: object) -> ShadowVerdict:
+    fields: dict[str, Any] = {
+        'action': ObservedAction.KEEP,
+        'keep_reason': ObservedKeepReason.CHECK_KEPT,
+        'keep_check': ObservedCheck.SHARED_CLAIM,
+        'critical_path_seconds': 1.25,
+        'spend_usd': 0.0004,
+        'spend_is_bound': False,
+        'policy_digest': 'b' * 64,
+        'calls': (
+            VerdictCall(
+                check=ObservedCheck.SHARED_CLAIM, fault=None, passed=False,
+                latency_seconds=1.2, input_tokens=300, output_tokens=40,
+            ),
+        ),
+    }
+    fields.update(overrides)
+    return ShadowVerdict(**fields)
+
+
+def _measured_offer(
+    epoch: EpochState, write_key: str, at: datetime, *, pair: TrialPair | None = None,
+    measures: TrialMeasures | None = None,
+) -> TrialOffer:
+    return dataclasses.replace(
+        _offer(epoch, write_key, at, pair=pair),
+        measures=_measures() if measures is None else measures,
+    )
+
+
+class TestObservationEvidence:
+    @pytest.mark.asyncio
+    async def test_an_offer_persists_its_measures_in_the_same_unit(self, store: TriageStore):
+        epoch = await _shadow(store)
+        measures = _measures()
+        trial = await _enrolled(store, _measured_offer(epoch, 'wk-m', _minutes(0), measures=measures))
+
+        evidence = await store.trial_evidence('op-wk-m')
+
+        assert evidence == TrialEvidence(record=trial, measures=measures, verdict=None)
+        assert await store.trial_evidence('op-unknown') is None
+
+    def test_a_measure_outside_its_enum_is_refused_naming_it(self):
+        with pytest.raises(ValueError, match='bogus-outcome'):
+            _measures(outcome='bogus-outcome')
+        with pytest.raises(ValueError, match='bogus-control'):
+            _measures(caller_controls=frozenset({'bogus-control'}))
+        with pytest.raises(ValueError, match='bogus-state'):
+            _measures(target_state='bogus-state')
+
+    def test_the_records_round_trip_through_their_json_codec(self):
+        measures = _measures(caller_controls=frozenset({ObservedCallerControl.COMPLETION_RECORD}))
+        verdict = _verdict()
+        assert TrialMeasures.from_json(measures.to_json()) == measures
+        assert ShadowVerdict.from_json(verdict.to_json()) == verdict
+        unbounded = _measures(judge=JudgeMeasurement(True, math.inf, 0.1, ()))
+        assert TrialMeasures.from_json(unbounded.to_json()) == unbounded
+
+    @pytest.mark.asyncio
+    async def test_a_finish_persists_its_verdict_once(self, store: TriageStore):
+        epoch = await _shadow(store)
+        pair = _pair()
+        trial = await _enrolled(store, _measured_offer(epoch, 'wk-v', _minutes(0), pair=pair))
+        await store.settle(_linked('op-wk-v', _minutes(1), pair.parent_id))
+        first = _verdict()
+
+        await store.finish_work(trial.key, verdict=first)
+        await store.finish_work(trial.key, verdict=_verdict(action=ObservedAction.STANDALONE,
+                                                            keep_reason=None, keep_check=None))
+
+        evidence = await store.trial_evidence('op-wk-v')
+        assert evidence is not None
+        assert evidence.verdict == first
+        assert evidence.record.work is WorkState.DONE
+
+    @pytest.mark.asyncio
+    async def test_a_receipt_linking_the_pairs_parent_keeps_the_pair(self, store: TriageStore):
+        epoch = await _shadow(store)
+        pair = _pair()
+        await _enrolled(store, _measured_offer(epoch, 'wk-l', _minutes(0), pair=pair))
+
+        result = await store.settle(_linked('op-wk-l', _minutes(1), pair.parent_id))
+
+        assert result.outcome is SettleOutcome.SETTLED
+        assert result.trial is not None
+        assert result.trial.linked_parent_id == pair.parent_id
+        assert [w.trial.key.write_key for w in await store.pending_work(10)] == ['wk-l']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('linked', [None, 'mem-another-parent'], ids=['no-link', 'other-parent'])
+    async def test_a_receipt_not_linking_the_pairs_parent_ends_the_work(
+        self, store: TriageStore, linked: str | None,
+    ):
+        epoch = await _shadow(store)
+        await _enrolled(store, _measured_offer(epoch, 'wk-n', _minutes(0), pair=_pair()))
+
+        result = await store.settle(_linked('op-wk-n', _minutes(1), linked))
+
+        assert result.outcome is SettleOutcome.SETTLED
+        assert result.trial is not None
+        assert result.trial.linked_parent_id == linked
+        assert result.trial.work is WorkState.DONE
+        assert await store.pending_work(10) == ()
+
+    @pytest.mark.asyncio
+    async def test_missing_offer_gaps_are_counted(self, store: TriageStore):
+        """A bare count is only for writes no producer saw; offers that never became trials go per id."""
+        epoch = await _shadow(store)
+
+        await store.record_gaps(epoch.epoch_id, GapReason.MISSING_OFFER, 3)
+        await store.record_gaps(epoch.epoch_id, GapReason.MISSING_OFFER, 2)
+
+        counts = await store.gap_counts(epoch.epoch_id)
+        assert counts[GapReason.MISSING_OFFER] == 5
+        assert counts[GapReason.HANDOFF_FULL] == 0
+
+    @pytest.mark.asyncio
+    async def test_redirects_count_only_settled_linked_trials_of_the_epoch(
+        self, roomy_store: TriageStore,
+    ):
+        store = roomy_store
+        epoch = await _shadow(store)
+        pair = _pair()
+        await _enrolled(store, _measured_offer(epoch, 'wk-r1', _minutes(0), pair=pair))
+        await store.settle(_linked('op-wk-r1', _minutes(1), pair.parent_id, ids=('m-linked',)))
+        await _enrolled(store, _measured_offer(epoch, 'wk-r2', _minutes(0)))
+        await store.settle(_linked('op-wk-r2', _minutes(1), None, ids=('m-standalone',)))
+
+        added = await store.count_redirects(
+            epoch.epoch_id, ('m-linked', 'm-standalone', 'm-unknown'),
+        )
+        await store.count_redirects(epoch.epoch_id, ('m-linked',))
+
+        assert added == 1
+        assert (await store.tallies(epoch.epoch_id))[Tally.REDIRECT] == 2
+        assert (await store.tallies('another-epoch'))[Tally.REDIRECT] == 0
+
+    @pytest.mark.asyncio
+    async def test_measures_and_verdicts_survive_a_restart(self, store: TriageStore):
+        epoch = await _shadow(store)
+        pair = _pair()
+        trial = await _enrolled(store, _measured_offer(epoch, 'wk-s', _minutes(0), pair=pair))
+        await store.settle(_linked('op-wk-s', _minutes(1), pair.parent_id))
+        await store.finish_work(trial.key, verdict=_verdict())
+        before = await store.trial_evidence('op-wk-s')
+
+        async with _restarted(store) as second:
+            assert await second.trial_evidence('op-wk-s') == before
+
+    @pytest.mark.asyncio
+    async def test_a_version_1_file_is_refused(self, tmp_path: Path):
+        first = _store(tmp_path)
+        await first.open()
+        await first.close()
+        with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
+            raw.execute('PRAGMA user_version = 1')
+            raw.commit()
+
+        refusal = await _refused(_store(tmp_path))
+
+        assert SCHEMA_VERSION == 2
+        assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
+
+    @pytest.mark.asyncio
+    async def test_no_note_text_reaches_the_measures_or_verdicts(self, store: TriageStore):
+        epoch = await _shadow(store)
+        pair = _secret_pair('mem-secret-parent')
+        trial = await _enrolled(store, _measured_offer(epoch, 'wk-t', _minutes(0), pair=pair))
+        await store.settle(_linked('op-wk-t', _minutes(1), pair.parent_id))
+        await store.finish_work(trial.key, verdict=_verdict())
+
+        with closing(sqlite3.connect(store.db_path)) as raw:
+            rows = [
+                *raw.execute('SELECT * FROM trial_measures'),
+                *raw.execute('SELECT * FROM trial_verdicts'),
+            ]
+        assert len(rows) == 2
+        dumped = repr(rows)
+        assert not [needle for needle in SECRETS if needle in dumped]
+
+
+def _linked(
+    op: str, at: datetime, parent: str | None, *, ids: tuple[str, ...] = ('m-1',),
+) -> Receipt:
+    return Receipt(
+        write_op_id=op, state=ReceiptState.DURABLE, stored_ids=ids, at=at, linked_parent_id=parent,
+    )
+
+
+class TestUnenrolledOffers:
+    """An offer that never became a trial keeps one text-free row, so its write is counted once, by id."""
+
+    @pytest.mark.asyncio
+    async def test_a_refused_offer_settles_unenrolled_and_its_id_stays_bound(self, store: TriageStore):
+        epoch = await _shadow(store)
+        live = [
+            await _enrolled(store, _offer(epoch, f'wk-{n}', _minutes(n), priority=WorkPriority.LIVE))
+            for n in range(4)
+        ]
+
+        refused = await store.offer(_offer(epoch, 'wk-full', _minutes(5), priority=WorkPriority.LIVE))
+
+        assert refused == OfferResult(OfferOutcome.QUEUE_FULL, None)
+        settled = await store.settle(_receipt('op-wk-full', _minutes(6)))
+        assert settled == SettleResult(SettleOutcome.UNENROLLED, None)
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.QUEUE_FULL] == 1
+        await store.finish_work(live[0].key)
+        again = await store.offer(_offer(epoch, 'wk-full', _minutes(7), priority=WorkPriority.LIVE))
+        assert again == OfferResult(OfferOutcome.WRITE_OP_CONFLICT, None)
+        assert len(await store.unsettled(10)) == 4
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.QUEUE_FULL] == 1
+
+    @pytest.mark.asyncio
+    async def test_record_unenrolled_counts_each_id_once(self, store: TriageStore):
+        epoch = await _shadow(store)
+
+        first = await store.record_unenrolled(
+            epoch.epoch_id, GapReason.HANDOFF_FULL, ['op-a', 'op-b'], _minutes(0),
+        )
+        assert first == 2
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.HANDOFF_FULL] == 2
+        retried = await store.record_unenrolled(
+            epoch.epoch_id, GapReason.HANDOFF_FULL, ['op-a', 'op-b', 'op-c'], _minutes(1),
+        )
+        assert retried == 1
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.HANDOFF_FULL] == 3
+
+        trial = await _enrolled(store, _offer(epoch, 'wk-e', _minutes(2)))
+        bound = await store.record_unenrolled(
+            epoch.epoch_id, GapReason.HANDOFF_FULL, ['op-wk-e'], _minutes(3),
+        )
+        assert bound == 0
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.HANDOFF_FULL] == 3
+        assert await store.unsettled(10) == (trial,)
+
+        for op in ('op-a', 'op-b', 'op-c'):
+            assert await store.settle(_receipt(op, _minutes(4))) == SettleResult(SettleOutcome.UNENROLLED, None)
+        clash = await store.offer(_offer(epoch, 'wk-a', _minutes(5), op='op-a'))
+        assert clash == OfferResult(OfferOutcome.WRITE_OP_CONFLICT, None)
+
+        async with _restarted(store) as second:
+            for op in ('op-a', 'op-b', 'op-c'):
+                assert await second.settle(_receipt(op, _minutes(6))) == SettleResult(
+                    SettleOutcome.UNENROLLED, None,
+                )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('reason', [GapReason.OBSERVER_CLOSED, GapReason.LIFETIME_TAKEN])
+    async def test_every_unenrolled_reason_is_counted_under_itself(
+        self, store: TriageStore, reason: GapReason,
+    ):
+        epoch = await _shadow(store)
+
+        assert await store.record_unenrolled(epoch.epoch_id, reason, ['op-x'], _minutes(0)) == 1
+
+        counts = await store.gap_counts(epoch.epoch_id)
+        assert counts[reason] == 1
+        assert sum(counts.values()) == 1
+
+    @pytest.mark.asyncio
+    async def test_refusals_name_the_value_and_count_nothing(self, store: TriageStore):
+        epoch = await _shadow(store)
+        assert GapReason.MISSING_OFFER not in UNENROLLED_GAPS
+
+        with pytest.raises(ValueError, match=GapReason.MISSING_OFFER.value):
+            await store.record_unenrolled(epoch.epoch_id, GapReason.MISSING_OFFER, ['op-a'], _minutes(0))
+        with pytest.raises(ValueError, match='epoch-nope'):
+            await store.record_unenrolled('epoch-nope', GapReason.HANDOFF_FULL, ['op-a'], _minutes(0))
+        with pytest.raises(ValueError, match=str(MAX_PAGE + 1)):
+            await store.record_unenrolled(
+                epoch.epoch_id, GapReason.HANDOFF_FULL,
+                [f'op-{n}' for n in range(MAX_PAGE + 1)], _minutes(0),
+            )
+        with pytest.raises(ValueError, match=GapReason.HANDOFF_FULL.value):
+            await store.record_gaps(epoch.epoch_id, GapReason.HANDOFF_FULL, 1)
+
+        assert set((await store.gap_counts(epoch.epoch_id)).values()) == {0}
+        assert await store.settle(_receipt('op-a', _minutes(1))) == SettleResult(
+            SettleOutcome.UNKNOWN_WRITE_OP, None,
+        )
+        assert await store.record_unenrolled(epoch.epoch_id, GapReason.HANDOFF_FULL, [], _minutes(0)) == 0
