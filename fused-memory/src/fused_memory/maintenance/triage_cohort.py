@@ -188,9 +188,20 @@ class CohortOp:
     near_duplicate: bool | None = None
     #: The candidate's verdict on this linked write is still being computed: evidence still owed.
     verdict_pending: bool = False
+    #: When the evidence this op still owes first became owed, in an unbroken run of
+    #: evaluations that found it owed; the caller persists it, as it does a refusal's
+    #: first-seen time. ``None`` means owed since *settled_at*. An answer that went
+    #: stale long after the op settled falls due a grace after it went stale.
+    owed_since: datetime | None = None
 
     def __post_init__(self) -> None:
         _require_aware('settled_at', self.settled_at)
+        _require_aware('owed_since', self.owed_since)
+        if self.owed_since is not None and self.owed_since < self.settled_at:
+            raise ValueError(
+                f'op {self.op_id!r} owes evidence since {self.owed_since.isoformat()}, '
+                f'before it settled at {self.settled_at.isoformat()}'
+            )
         if self.verdict_pending and (self.action is not None or self.parent_id is None):
             raise ValueError(
                 f'op {self.op_id!r} has a verdict pending, so it needs a baseline link and no action yet; '
@@ -225,6 +236,11 @@ class CohortOp:
         """The whole-parent resampling unit: (project, parent), or the op alone when it links nothing."""
         return (self.project_id, self.parent_id if self.parent_id is not None else self.op_id)
 
+    @property
+    def owed_from(self) -> datetime:
+        """When the evidence this op still owes became owed: its deadline is this plus the grace."""
+        return self.settled_at if self.owed_since is None else self.owed_since
+
     def answers(self, reader: ReaderId) -> ReaderAnswers:
         return self.readers.get(reader, ReaderAnswers())
 
@@ -244,6 +260,7 @@ class CohortOp:
             'duplicate': self.duplicate,
             'near_duplicate': self.near_duplicate,
             'verdict_pending': self.verdict_pending,
+            'owed_since': None if self.owed_since is None else self.owed_since.isoformat(),
         }
 
 
@@ -441,11 +458,16 @@ def _op_id(record: TrialRecord) -> str:
     return f'{record.key.write_key}/{record.key.lifetime}'
 
 
+#: The flags ε raises on a purged op only because its answers can no longer be re-asked.
+_REOPENED_FLAGS: Final = frozenset({OpFlag.UNRESOLVED, OpFlag.OVERDUE})
+
+
 def cohort_ops(
     snapshot: AuditSnapshot,
     trials: Iterable[EvaluatedTrial],
     *,
     arm_of: Callable[[TrialRecord], Arm],
+    retained: Mapping[str, CohortOp] = MappingProxyType({}),
 ) -> tuple[CohortOp, ...]:
     """One op per comparable write among *trials*, joined to *snapshot*'s sweep matches and audits.
 
@@ -455,6 +477,12 @@ def cohort_ops(
     its work is pending has its verdict pending; one whose work ended without a
     verdict is priced baseline-only, the candidate never having run. Delivery and duplicate checks
     are left unknown for the caller to supply.
+
+    *retained* maps an op id to that op as an earlier evaluation saw it with
+    no evidence owed, which the caller persisted. Once a trial's pair text is
+    gone (purged or erased) ε can no longer re-render it, so its answers go
+    stale for good; such an op keeps its retained answers instead of owing
+    evidence nobody can ever supply.
     """
     audits = {audit.key: audit for audit in snapshot.ops}
     sweeps = {match.link: match.rating for match in snapshot.sweep_matches}
@@ -480,6 +508,10 @@ def cohort_ops(
         else:
             parent_id, sweep = (record.parent_id if separated else None), None
         audit = audits.get(record.key)
+        readers = reader_answers(audit) if audit is not None else {}
+        flags = audit.flags if audit is not None else frozenset()
+        if trial.pair is None and (kept := retained.get(_op_id(record))) is not None:
+            readers, flags = kept.readers, kept.flags | (flags - _REOPENED_FLAGS)
         ops.append(CohortOp(
             op_id=_op_id(record),
             project_id=record.project_id,
@@ -488,8 +520,8 @@ def cohort_ops(
             parent_id=parent_id,
             sweep=sweep,
             action=action,
-            readers=reader_answers(audit) if audit is not None else {},
-            flags=audit.flags if audit is not None else frozenset(),
+            readers=readers,
+            flags=flags,
             cost=write_cost(measures, verdict, candidate_due=candidate_due),
             verdict_pending=parent_id is not None and verdict is None and record.work is WorkState.PENDING,
         ))

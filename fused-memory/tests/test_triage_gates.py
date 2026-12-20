@@ -725,6 +725,25 @@ def test_unresolved_full_evidence_stops_only_after_seventy_two_hours() -> None:
     assert {GateReason.EVIDENCE_EXPIRED, GateReason.UNRESOLVED_EVIDENCE} <= old.reasons
 
 
+def test_full_evidence_reopened_long_after_settling_waits_its_own_grace_then_stops() -> None:
+    # An old preview change whose RENDERED answer just went stale (a later
+    # sibling changed its worst rendering) owes evidence from that moment on.
+    ops = live_ops(FULL_HEALTHY)
+    first = next(op for op in _changed(ops) if op.preview)
+    stale_at = first.settled_at + 36 * DAY
+    reopened = [
+        dataclasses.replace(op, flags=frozenset({OpFlag.UNRESOLVED}), owed_since=stale_at) if op is first else op
+        for op in ops
+    ]
+    young = _full(ops=reopened, now=stale_at + timedelta(hours=71))
+    assert young.outcome is GateOutcome.CONTINUE
+    assert GateReason.AWAITING_EVIDENCE in {n.reason for n in young.notices}
+    old = _full(ops=reopened, now=stale_at + timedelta(hours=73))
+    assert old.outcome is GateOutcome.STOP
+    assert {GateReason.EVIDENCE_EXPIRED, GateReason.UNRESOLVED_EVIDENCE} <= old.reasons
+    assert all(f.op_ids == (first.op_id,) for f in old.findings)
+
+
 @pytest.mark.defect('review:14600:eb732ff200ef')
 @pytest.mark.parametrize(('field', 'check'), [
     ('delivered', GateReason.UNDELIVERED_CHANGE),

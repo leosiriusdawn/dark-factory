@@ -374,6 +374,40 @@ def test_an_unhashed_link_counts_in_l_but_never_in_m() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_a_purged_op_keeps_the_answers_it_had_resolved_instead_of_owing_them_forever() -> None:
+    # What ε reports once a preview change's pair text is purged: its RENDERED
+    # answer is stale for good, and UNRESOLVED is raised on it.
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
+    assert trial.pair is None
+    stale = _answer({'missing_detail': 'NO', 'previews': [{'source_id': 'mem-w1', 'clutter': 'USEFUL'}]}, stale=True)
+    readings = {
+        reader: {Question.MEMBERSHIP: _answer({'verdict': 'RELATED'}), Question.RENDERED: stale}
+        for reader in ReaderId
+    }
+    audit = _op_audit(trial, readings, flags=frozenset({OpFlag.UNRESOLVED, OpFlag.CORRECTS}))
+    snapshot = _snapshot((audit,), (SweepMatch(_link(trial), SweepRating.WRONG, examination_id=1),))
+    reopened, = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.TREATED)
+    assert OpFlag.UNRESOLVED in reopened.flags
+    assert all(reopened.answers(reader).clutter is None for reader in ReaderId)
+    resolved = {reader: ReaderAnswers(membership=Verdict.RELATED, clutter=Clutter.USEFUL) for reader in ReaderId}
+    kept = dataclasses.replace(reopened, readers=resolved, flags=frozenset())
+    op, = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.TREATED, retained={kept.op_id: kept})
+    assert dict(op.readers) == resolved
+    # Only the flags a purge re-opens are dropped; a fact ε still reads stays.
+    assert op.flags == {OpFlag.CORRECTS}
+
+
+def test_owed_evidence_is_owed_from_settling_unless_it_was_reopened_later() -> None:
+    settled = _op('o1').settled_at
+    assert _op('o1').owed_from == settled
+    later = settled + timedelta(days=36)
+    assert _op('o1', owed_since=later).owed_from == later
+    with pytest.raises(ValueError, match='before it settled'):
+        _op('o1', owed_since=settled - timedelta(seconds=1))
+    with pytest.raises(ValueError, match='owed_since'):
+        _op('o1', owed_since=datetime(2026, 1, 1))
+
+
 def _op(op_id: str, **fields: Any) -> CohortOp:
     return CohortOp(op_id=op_id, project_id=PROJECT, settled_at=T0, arm=Arm.SHADOW, **fields)
 

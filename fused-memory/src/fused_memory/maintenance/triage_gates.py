@@ -86,7 +86,7 @@ __all__ = [
 ]
 
 #: Bump whenever a threshold, a definition or the evaluation's order changes.
-GATE_POLICY_VERSION: Final = 2
+GATE_POLICY_VERSION: Final = 3
 
 _DAY: Final = timedelta(days=1)
 _P95: Final = Fraction(19, 20)
@@ -1172,8 +1172,11 @@ def _full(ctx: _Context) -> RolloutDecision:
     if stop := [*_harm([op for op in live if op.changed]), *_liveness(ctx)]:
         return ctx.decide(GateOutcome.STOP, stop, metrics)
     unreadable = _unreadable(ctx)
+    # Owed evidence falls due a grace after it became owed, which for an answer
+    # that went stale long after its op settled is later than settled_at.
+    overdue = [op for op in live if op.owed_from <= now - policy.evidence_grace]
     due = [op for op in live if op.settled_at <= now - policy.evidence_grace]
-    if expired := [*_owed(due), *unreadable.expired]:
+    if expired := [*_owed(overdue), *unreadable.expired]:
         return ctx.decide(GateOutcome.STOP, _expired(expired), metrics)
     # Every due write's own measurements fail closed whatever the window's size;
     # only the sample-rate limits below wait for enough recent writes.
