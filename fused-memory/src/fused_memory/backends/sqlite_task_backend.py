@@ -98,6 +98,7 @@ from fused_memory.backends.task_backend_errors import (
     StatusWriteAuthorityError,
     TaskmasterError,
     TaskNotFoundError,
+    refuse_pinned_priority,
 )
 from fused_memory.backends.task_backend_types import (
     AddTaskResult,
@@ -3427,6 +3428,9 @@ class SqliteTaskBackend:
         # The backstop for creators that bypass TaskInterceptor.submit_task;
         # an unreadable blob is left to _validate_metadata_on_write.
         require_creation_floor(coerce_task_metadata(metadata))
+        # 'pinned' is an effective-only tier, never a stored priority; this
+        # and update_task are the only writers of the priority column.
+        refuse_pinned_priority(priority, task_id=None)
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
         if status not in _VALID_STATUSES:
@@ -3675,6 +3679,7 @@ class SqliteTaskBackend:
         # the stored row in every mode; an unchanged echo passes.
         if status is not None:
             raise StatusWriteAuthorityError(task_id, status)
+        refuse_pinned_priority(priority, task_id=task_id)
         parsed_metadata: dict | None = None
         if metadata is not None:
             # _metadata_past_pre_connect_floors runs, in order, the

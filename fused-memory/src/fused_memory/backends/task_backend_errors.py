@@ -25,6 +25,7 @@ from shared.followup_items import (
 )
 from shared.legacy_cancel_reason import LegacyRestampRefusal
 from shared.task_deferral import DeferralRefusalCode
+from shared.task_priorities import pinned_storage_refusal
 
 TASKMASTER_TOOL_ERROR: str = 'TASKMASTER_TOOL_ERROR'
 TASKMASTER_UNAVAILABLE: str = 'TASKMASTER_UNAVAILABLE'
@@ -431,6 +432,42 @@ class DeclaredScopeWriteAuthorityError(TaskmasterError):
         }
 
 
+class PinnedPriorityRefusedError(TaskmasterError):
+    """Raised when a caller would store the effective-only tier ``'pinned'`` as a priority.
+
+    PRD plans/priority-at-later-gates-prd.md D5: a pin is an override row, never a stored
+    priority. ``hint`` is ``shared.task_priorities.pinned_storage_refusal``'s text. Call
+    :meth:`to_error_dict` for the wire shape; callers branch on ``error == ERROR``.
+    """
+
+    ERROR: ClassVar[str] = 'pinned_priority_refused'
+
+    def __init__(self, task_id: str | None, hint: str) -> None:
+        self.task_id = task_id
+        self.hint = hint
+        super().__init__('TASKMASTER_TOOL_ERROR', hint)
+
+    def to_error_dict(self) -> dict[str, Any]:
+        return {
+            'success': False,
+            'error': self.ERROR,
+            'error_type': type(self).__name__,
+            'task_id': self.task_id,
+            'path': 'priority',
+            'hint': self.hint,
+        }
+
+
+def refuse_pinned_priority(priority: object, *, task_id: str | None) -> None:
+    """Raise :class:`PinnedPriorityRefusedError` when *priority* is ``'pinned'``.
+
+    Judges only the effective-only tier: the store validates no other priority.
+    """
+    refusal = pinned_storage_refusal('priority', priority)
+    if refusal is not None:
+        raise PinnedPriorityRefusedError(task_id, refusal)
+
+
 _FOLLOWUP_ITEMS_REFUSED_HINT = (
     f'metadata.followup_items is a bundle of 1..{MAX_FOLLOWUP_ITEMS} observations with unique '
     'keys, and every item file must also be in metadata.files. submit_task derives each item '
@@ -711,6 +748,7 @@ __all__ = [
     'CancelReasonWriteAuthorityError',
     'LegacyCancelReasonRefusedError',
     'DeclaredScopeWriteAuthorityError',
+    'PinnedPriorityRefusedError',
     'FollowupItemsRefusedError',
     'DependencyCycle',
     'MetadataNotAnObjectError',
@@ -721,4 +759,5 @@ __all__ = [
     'done_provenance_via_update_task_error',
     'metadata_not_an_object_error',
     'is_invalid_task_id',
+    'refuse_pinned_priority',
 ]
