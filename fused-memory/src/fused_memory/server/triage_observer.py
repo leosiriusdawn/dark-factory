@@ -293,6 +293,7 @@ class TriageObserver:
         self._dropped = 0
         self._drop_id_capacity = drop_id_capacity
         self._drops: list[_Drop] = []
+        self._drops_in_flush = 0
         self._drops_unrecorded = 0
         self._offers: collections.Counter[OfferOutcome] = collections.Counter()
         self._store_faults = 0
@@ -423,15 +424,17 @@ class TriageObserver:
         """Record every buffered drop in the store by its write_op_id, under the live epoch.
 
         The buffer is taken before the first await, so a drop made meanwhile
-        waits for the next flush. With no live epoch the drops are discarded;
-        a drop older than the epoch's arming is not the epoch's. On a failure
-        the drops not yet recorded go back to the front of the buffer, and
-        the error propagates.
+        waits for the next flush; the taken drops stay counted as held until
+        this flush ends, so a concurrent audit can see them. With no live
+        epoch the drops are discarded; a drop older than the epoch's arming
+        is not the epoch's. On a failure the drops not yet recorded go back
+        to the front of the buffer, and the error propagates.
         """
         drops, self._drops = self._drops, []
         if not drops:
             return
         remaining = drops
+        self._drops_in_flush += len(drops)
         try:
             epoch = await self._store.current_epoch()
             if epoch is None or epoch.phase not in TRIAL_PHASES:
@@ -454,6 +457,8 @@ class TriageObserver:
         except BaseException:
             self._buffer_drops(remaining, front=True)
             raise
+        finally:
+            self._drops_in_flush -= len(drops)
 
     # -- the drainer ---------------------------------------------------------
 
@@ -581,12 +586,13 @@ class TriageObserver:
         so a reopen never recounts. Adds younger than the settle grace wait.
         Dropped ids are flushed first, so a dropped write settles UNENROLLED
         rather than counting as missing; while any dropped id is still held
-        unrecorded the pass reads nothing, since a held write would read as
-        missing now and as dropped once recorded. The gap count and the
+        unrecorded, buffered or taken by a flush still in flight, the pass
+        reads nothing, since a held write would read as missing now and as
+        dropped once recorded. The gap count and the
         watermark covering it are persisted as one unit.
         """
         await self._counted_flush('audit')
-        if self._drops:
+        if self._drops or self._drops_in_flush:
             return AuditSummary(0, MappingProxyType({}), 0)
         epoch = await self._store.current_epoch()
         if epoch is None or epoch.phase not in TRIAL_PHASES:
