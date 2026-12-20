@@ -224,17 +224,17 @@ async def test_a_second_request_for_a_branch_coalesces_onto_the_first(
     assert dispatched == MergeDispatchResult(dispatched=True, in_flight=False, branch='900')
     assert queue.get_nowait() is first
 
-    coalesced = await facade.dedupe_merge_request(
+    deduplicated = await facade.dedupe_merge_request(
         queue, second, events, registry, retention=retention,
     )
-    assert coalesced.in_flight is True
-    assert coalesced.dispatched is False
-    assert coalesced.source == 'registry'
-    assert coalesced.inflight_request_id == first.request_id
-    assert coalesced.inflight_task_id == first.task_id
+    assert deduplicated.in_flight is True
+    assert deduplicated.dispatched is False
+    assert deduplicated.source == 'registry'
+    assert deduplicated.inflight_request_id == first.request_id
+    assert deduplicated.inflight_task_id == first.task_id
     assert queue.empty()
     assert events.data_of(EventType.merge_deduplicated) == [
-        deduplicated_data('900', 'registry', coalesced.eta_seconds),
+        deduplicated_data('900', 'registry', deduplicated.eta_seconds),
     ]
     assert events.data_of(EventType.merge_coalesced) == []
 

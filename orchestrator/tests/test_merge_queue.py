@@ -11398,12 +11398,12 @@ class TestDedupeMergeRequestRegistryOnly:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceSnapshotReconcile — 1756 step-3 RED
+# TestDedupeSnapshotReconcile — 1756 step-3 RED
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceSnapshotReconcile:
+class TestDedupeSnapshotReconcile:
     """1756 step-3 RED: coalesce gate reconciles stale registry slot with live snapshot.
 
     RED until step-4 impl: dedupe_merge_request has no
@@ -12005,12 +12005,12 @@ class TestDedupeMergeRequestStaleWorktreeReap:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceWorktreeCorpseReconcile — the 3148 incident regression
+# TestDedupeWorktreeCorpseReconcile — the 3148 incident regression
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceWorktreeCorpseReconcile:
+class TestDedupeWorktreeCorpseReconcile:
     """Disk-scan arm reconciles a HEARTBEAT-PINNED corpse against the snapshot.
 
     THE INCIDENT: a merge request finalized (as `blocked`) but its `_merge-*`
@@ -23347,12 +23347,12 @@ class TestResolveAttachAction:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceTipRecency — step-3/4: dedupe_merge_request recency check
+# TestDedupeTipRecency — step-3/4: dedupe_merge_request recency check
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceTipRecency:
+class TestDedupeTipRecency:
     """RED: dedupe_merge_request refuses to coalesce a SUPERSET
     re-submission when classifier_git_ops is wired.
 

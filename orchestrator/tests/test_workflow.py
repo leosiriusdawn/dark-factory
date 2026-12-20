@@ -1688,7 +1688,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         """ATTACH_AND_CHAIN (verifying=True + SUPERSET) → independent re-enqueue, no peer-attach.
 
         RED today: the code logs a warning then peer-attaches (qsize stays 0, waiters==2,
-        merge_coalesced IS emitted).  GREEN after the fix leaves attached=False so control
+        merge_deduplicated IS emitted).  GREEN after the fix leaves attached=False so control
         falls through to register_and_enqueue_merge_request (qsize==1, waiters==1, no event).
         """
         import asyncio

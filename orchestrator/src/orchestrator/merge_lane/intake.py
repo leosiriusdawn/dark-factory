@@ -186,7 +186,7 @@ async def enqueue_merge_request(
     warning and never propagates.
 
     That row's ``absorbed_request_ids`` lists the requests that resolve to this
-    one's outcome without a row of their own: the waiters and door-coalesced
+    one's outcome without a row of their own: the waiters and door-deduplicated
     ids of the *registry* slot *req* owns at enqueue time, else ``[]``
     (PRD plans/merge-status-durable-non-landed-prd.md D7).
 
@@ -520,14 +520,14 @@ def _inflight_entry_is_stale(
     None (legacy entries predating the request_id field) the match falls back
     to branch-name comparison.
 
-    Returns **False** (not stale → keep coalescing) in four cases:
+    Returns **False** (not stale → keep deduplicating) in four cases:
 
     1. *live_snapshot* is None — no provider wired (back-compat default; all
        existing callers without a worker).
-    2. ``live_snapshot()`` raises — transient error (fail-safe to coalesce;
+    2. ``live_snapshot()`` raises — transient error (fail-safe to dedupe;
        avoids double-dispatch storms on transient worker hiccups).
     3. The snapshot is not a dict or lacks the ``'entries'`` key — malformed
-       response (fail-safe to coalesce; mirrors case 2's philosophy: when the
+       response (fail-safe to dedupe; mirrors case 2's philosophy: when the
        snapshot cannot be trusted, assume live rather than risk a double-dispatch).
     4. The entry's ``request_id`` IS present in the snapshot — slot is live.
     """
@@ -536,9 +536,9 @@ def _inflight_entry_is_stale(
     try:
         snap = live_snapshot()
     except Exception:
-        return False  # fail-safe: transient error → not stale → coalesce
+        return False  # fail-safe: transient error → not stale → dedupe
     if not isinstance(snap, dict) or 'entries' not in snap:
-        return False  # malformed snapshot → fail-safe: not stale → coalesce
+        return False  # malformed snapshot → fail-safe: not stale → dedupe
     entries = snap['entries']
     rid = entry.request_id if entry is not None else None
     if rid is not None:
@@ -557,9 +557,9 @@ def _inflight_worktree_is_stale(
 
     The disk-scan companion to :func:`_inflight_entry_is_stale`, with the same
     polarity: **True = corpse → reap and dispatch fresh**, **False = keep
-    coalescing**.
+    deduplicating**.
 
-    Why a snapshot signal is needed at all.  The disk-scan coalesce arm decides
+    Why a snapshot signal is needed at all.  The disk-scan dedupe arm decides
     liveness from *wt*'s ROOT inode mtime.  But
     :meth:`SpeculativeMergeWorker._touch_owned_merge_worktrees` ``os.utime``s
     the root inode of every path in ``_owned_merge_worktrees`` on every
@@ -568,16 +568,16 @@ def _inflight_worktree_is_stale(
     *merge* liveness: once such a worktree outlives its request's terminal
     finalization while still in the ledger, the heartbeat pins its mtime fresh
     forever, ``age <= liveness_secs`` is permanently true, and every resubmit
-    for that branch coalesces onto a corpse until the process restarts.
+    for that branch dedupes onto a corpse until the process restarts.
     :func:`orchestrator.merge_lane.liveness.newest_content_mtime` states the same
     hazard for the in-flight verify no-progress budget ("the #1728 alpha
     owner-heartbeat ... can never mask a dead/hung verify subprocess"); this
-    predicate is that treatment for the coalesce arm.
+    predicate is that treatment for the dedupe arm.
 
     Why OWNERSHIP gates the verdict.  The disk-scan arm exists for
     cross-process / post-restart crash-safety: an in-progress merger's
     ``_merge-*`` worktree persists on disk even when the in-memory registry was
-    cleared by a restart, and it must still coalesce or two mergers race onto
+    cleared by a restart, and it must still dedupe or two mergers race onto
     one branch.  A foreign or pre-restart merger's worktree is BY CONSTRUCTION
     absent from *this* worker's snapshot entries, so a bare branch-absence test
     would reap genuinely live foreign merges.  Ownership is the precise
@@ -586,15 +586,15 @@ def _inflight_worktree_is_stale(
     the branch" proves the owning request already finalized.  Everything else
     keeps the pre-existing behaviour.
 
-    Returns **False** (not stale → keep coalescing) in six cases:
+    Returns **False** (not stale → keep deduplicating) in six cases:
 
     1. *live_snapshot* is None — no provider wired (back-compat default; all
        existing callers without a worker).
-    2. ``live_snapshot()`` raises — transient error (fail-safe to coalesce).
+    2. ``live_snapshot()`` raises — transient error (fail-safe to dedupe).
     3. The snapshot is not a dict or lacks the ``'entries'`` key — malformed
        response.  Same philosophy as the sibling predicate: when the snapshot
        cannot be trusted, assume live rather than risk a double-dispatch, which
-       is strictly worse because a delayed coalesce is self-healing while a
+       is strictly worse because a delayed dedupe is self-healing while a
        double-dispatch corrupts main.
     4. The snapshot lacks the ``'owned_merge_worktrees'`` key entirely — a
        producer predating that additive key (a test double, or a rolling deploy
@@ -604,7 +604,7 @@ def _inflight_worktree_is_stale(
     5. The ownership comparison cannot be computed — *wt* is unresolvable
        (OSError), or ``owned_merge_worktrees`` is not an iterable of
        path-likes (TypeError/ValueError, e.g. an int, or a list holding a
-       non-path element).  A malformed snapshot must degrade to "coalesce",
+       non-path element).  A malformed snapshot must degrade to "dedupe",
        never fail the caller's submission: this predicate is reached from the
        ``merge_request`` MCP tool, so an exception here would reject the
        submission outright instead of falling back to today's behaviour.
@@ -627,9 +627,9 @@ def _inflight_worktree_is_stale(
     try:
         snap = live_snapshot()
     except Exception:
-        return False  # fail-safe: transient error → not stale → coalesce
+        return False  # fail-safe: transient error → not stale → dedupe
     if not isinstance(snap, dict) or 'entries' not in snap:
-        return False  # malformed snapshot → fail-safe: not stale → coalesce
+        return False  # malformed snapshot → fail-safe: not stale → dedupe
     owned = snap.get('owned_merge_worktrees')
     if owned is None:
         # Key absent (not merely empty) → producer predates the additive key.
@@ -641,19 +641,19 @@ def _inflight_worktree_is_stale(
         owned_keys = {str(Path(p).resolve()) for p in owned}
     except (OSError, TypeError, ValueError):
         # Unresolvable path, or a ledger that is not an iterable of
-        # path-likes.  Fail-safe: not stale → coalesce.  Broader than OSError
+        # path-likes.  Fail-safe: not stale → dedupe.  Broader than OSError
         # alone because the realistically-malformed input is a wrong-typed
         # ledger (TypeError), not an unresolvable path — `Path.resolve()` is
         # non-strict and practically never raises.
         return False
     if wt_key not in owned_keys:
-        return False  # not ours → mtime is real evidence → keep coalescing
+        return False  # not ours → mtime is real evidence → keep deduplicating
     # Owned by this worker: mtime is heartbeat-pinned, so the ONLY liveness
     # signal is whether the live pipeline still carries this branch.
     try:
         return not any(e.get('branch') == branch for e in snap['entries'])
     except (TypeError, AttributeError):
-        return False  # malformed 'entries' → fail-safe: not stale → coalesce
+        return False  # malformed 'entries' → fail-safe: not stale → dedupe
 
 
 def _snapshot_verify_state(
@@ -1156,7 +1156,7 @@ def _disk_scan_reap_reason(
       heartbeat-pinned by _touch_owned_merge_worktrees and carries no
       information about merge liveness) while the live pipeline holds no
       entry for the branch: the owning request already finalized.  Without
-      this test the mtime test below coalesces onto the corpse forever and
+      this test the mtime test below dedupes onto the corpse forever and
       the branch can never re-enter the merge queue until the process
       restarts.
     'stale_inflight' — the pre-existing age test: an owner that died long

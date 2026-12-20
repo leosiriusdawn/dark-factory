@@ -140,9 +140,9 @@ async def test_door_coalesced_loser_resolves_to_the_primary_after_restart(
     primary = _make_req(tmp_path)
     loser = _make_req(tmp_path)
     dispatched = await dedupe_merge_request(queue, primary, store, registry)
-    coalesced = await dedupe_merge_request(queue, loser, store, registry)
+    deduplicated = await dedupe_merge_request(queue, loser, store, registry)
     assert dispatched.dispatched
-    assert coalesced.in_flight
+    assert deduplicated.in_flight
 
     await _finalize(primary, MergeOutcome('blocked', reason='x'))
 

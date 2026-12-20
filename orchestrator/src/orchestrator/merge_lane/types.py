@@ -149,7 +149,7 @@ class _InFlightEntry:
 
     γ1 extended fields (all have defaults — existing callers unaffected):
     - ``branch`` / ``snapshot_tip`` / ``generation`` / ``verifying``:
-      substrate for the PRD §7.2 multi-waiter coalescing model.
+      substrate for the PRD §7.2 multi-waiter model of deduplicated submissions.
     - ``waiters``: ordered list of :class:`WaiterRecord` objects; the
       dispatcher is seeded as waiter #1 by :meth:`InFlightMergeRegistry.acquire`.
     - ``primary_future``: the future owned by the dispatcher (waiter #1).
@@ -223,7 +223,7 @@ class _InFlightEntry:
 
 _INFLIGHT_MERGE_ETA_ESTIMATE_SECS: int = 600
 """Coarse estimate (seconds) for how long a full post-merge verify takes.
-Used ONLY to compute a best-effort ETA for coalesced callers.  NOT a
+Used ONLY to compute a best-effort ETA for deduplicated callers.  NOT a
 guaranteed bound — cold npm+cargo builds vary widely.  Tests must NOT
 assert a specific numeric value for ETA."""
 
@@ -329,7 +329,7 @@ class TerminalOutcomeRetention:
     a secondary-index entry that is now owned by a newer live record (see
     ``record()`` docstring).
 
-    A fourth ``_aliases`` ordered dict maps coalesced/absorbed request_ids to
+    A fourth ``_aliases`` ordered dict maps deduplicated/absorbed request_ids to
     the primary request_id whose terminal record they should resolve to.
     Aliases resolve lazily through ``_index``; a dangling alias (primary
     evicted or not-yet-recorded) returns None — matching the ring's existing
@@ -400,14 +400,14 @@ class TerminalOutcomeRetention:
 
         Aliases resolve lazily through ``_index`` in ``get()``, so the primary
         record need not be recorded before the alias is registered — useful when
-        a coalesced request_id is registered at coalesce time before the primary
+        a deduplicated request_id is registered at dedupe time before the primary
         finalises.  Dangling aliases (primary evicted or never recorded) return
         None, matching the ring's lossless eviction contract.
 
         ``_aliases`` is capped at ``maxlen * 4`` entries (default 800).  When
         the cap is exceeded the oldest alias is dropped first (FIFO); oldest
         aliases are most likely dangling and least likely to be polled.  The
-        cap prevents unbounded growth proportional to total coalesce traffic
+        cap prevents unbounded growth proportional to total dedupe traffic
         for long-running orchestrator processes.
         """
         self._aliases[alias_id] = primary_request_id
@@ -436,7 +436,7 @@ class TerminalOutcomeRetention:
         guard ``record()`` uses for eviction (delete a secondary key only when
         it still ``is`` that record) so a newer record that already claimed the
         same branch/task key is never clobbered.  Also drops every alias whose
-        key OR value equals *request_id* (a coalesced id resolving to it, or an
+        key OR value equals *request_id* (a deduplicated id resolving to it, or an
         alias registered under it).  The deque slot is left untouched — the
         lossy-eviction contract tolerates a missing ``_index`` entry, so the
         stale deque record simply becomes unreachable and ages out normally.
@@ -454,7 +454,7 @@ class TerminalOutcomeRetention:
             if self._by_task.get(rec.task_id) is rec:
                 del self._by_task[rec.task_id]
         # Drop aliases where *request_id* is the alias key or its resolution
-        # target — a stale coalesced id must not resolve to a forgotten record.
+        # target — a stale deduplicated id must not resolve to a forgotten record.
         if self._aliases:
             stale = [
                 k for k, v in self._aliases.items()
@@ -524,7 +524,7 @@ class InFlightMergeRegistry:
         """Atomic check-and-set: claim *branch* for *task_id*.
 
         Returns True if the slot was free and has been claimed; False if
-        *branch* was already in-flight (caller should coalesce).
+        *branch* was already in-flight (caller should dedupe onto it).
 
         On success, registers a ``done_callback`` on *future* so that
         ``_release_if_current(branch, entry)`` fires automatically on every
@@ -758,7 +758,7 @@ class InFlightMergeRegistry:
         terminal resolution path**: the acquire-time done-callback
         (``_release`` alias) fires BEFORE the attach() ``_mirror``
         callbacks; cancelling waiters here would make ``_mirror`` see them
-        as already-done and skip delivery — regressing coalesced waiters
+        as already-done and skip delivery — regressing deduplicated waiters
         from receiving the real outcome to being cancelled instead.
         """
         entry = self._slots.pop(branch, None)

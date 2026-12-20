@@ -152,7 +152,7 @@ def _alarm_dedupe_live_original(
         'identity), not a distinct journal-recovery twin. That means a requeue '
         'site put this request back on _queue WITHOUT returning the registry to '
         'QUEUED, so MergeIntake.buffer_owned_request classified a genuinely '
-        'live request as a duplicate and coalesced it away.\n'
+        'live request as a duplicate and deduplicated it away.\n'
         '\n'
         'The request was NOT buffered and its Future was deliberately left '
         'PENDING — resolving it would hand the real waiter a fabricated '
@@ -624,9 +624,9 @@ class MergeIntake:
         twin, which carries the established meaning at every other emission
         site (attached to an in-flight merge, will receive that merge's
         outcome), versus ``'live_original_redrain'`` for the live original,
-        where nothing is coalesced at all — the request is dropped, its
+        where nothing is deduplicated at all — the request is dropped, its
         future stays PENDING and no outcome will ever arrive. Consumers
-        aggregating coalesces must exclude the latter rather than count a
+        aggregating dedupes must exclude the latter rather than count a
         wedge as a benign attach.
         """
         # task 3082: is the arriving item the LIVE ORIGINAL, or a genuine twin?
@@ -656,7 +656,7 @@ class MergeIntake:
             logger.warning(
                 'merge_queue: _buffer_owned_request: dropping duplicate/re-entrant '
                 'merge submission for request_id=%s branch=%s; registry already at '
-                '%s. Coalescing as a benign no-op — NOT buffering a divergent '
+                '%s. Deduplicating as a benign no-op — NOT buffering a divergent '
                 'twin, NOT escalated.',
                 item.request_id, item.branch.bare_id, current_state,
             )
@@ -665,14 +665,14 @@ class MergeIntake:
                     MergeOutcome(
                         status='already_merged',
                         reason=(
-                            'duplicate/re-entrant merge submission coalesced onto '
+                            'duplicate/re-entrant merge submission deduplicated onto '
                             'in-flight/landed request'
                         ),
                     ),
                 )
         # Emitted UNCONDITIONALLY in both branches: observability must not depend
         # on which one was taken — but with a DISCRIMINATING source, since only
-        # the twin was actually coalesced onto a merge that will deliver it an
+        # the twin was actually deduplicated onto a merge that will deliver it an
         # outcome (see the docstring).
         emit_merge_deduplicated(
             self._event_store, item,
