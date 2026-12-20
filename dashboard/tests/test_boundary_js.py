@@ -299,7 +299,6 @@ def test_sketch_9_a_window_counts_its_own_merges_and_each_attempt_once(served_bo
 
     assert body['WINDOW']['served'] == window
     assert block['recent_total']['state'] == 'fresh', 'a readable runs.db window total is measured'
-    assert block['speculative']['state'] == 'fresh', 'a readable runs.db speculative count is measured'
     assert block['chains']['state'] == 'fresh', 'a readable runs.db deep-chain window is measured'
     assert block['recent_total']['value'] == len(block['recent']) == len(in_window)
     assert block['attempts']['state'] == 'fresh', 'a readable runs.db attempt window is measured'

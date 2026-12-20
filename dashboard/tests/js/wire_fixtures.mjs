@@ -293,7 +293,6 @@ export function mergeQueueBlock({
     recent,
     active,
     recent_total: wireDatum(0),
-    speculative: wireDatum({ hit_count: 0, discard_count: 0, total: 0, hit_rate: null }),
     in_queue: wireDatum(0),
     live_probe_configured: true,
     runs_db_present: !noRunsDb,

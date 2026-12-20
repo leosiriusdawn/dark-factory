@@ -886,6 +886,14 @@ _RETIRED: tuple[RetiredServedAsset | RetiredClientBinding | RetiredWireKey, ...]
         'DF_TASK_STATUS_COUNTS',
         "PRD decision 16: task_status_counts.js's export",
     ),
+    *(
+        RetiredClientBinding(
+            name,
+            'task 10621: the speculative hit rate measured adjacent speculation, '
+            'not chains; the Deep chains card replaces it',
+        )
+        for name in ('speculativeOver', 'projectSpeculative', 'hitRateText')
+    ),
     RetiredWireKey(
         '/api/v2/dashboard/orchestrators', 'summary',
         'PRD decision 16: discovery measures no task count, so it claims none',

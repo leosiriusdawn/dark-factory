@@ -156,7 +156,6 @@ from dashboard.data.merge_queue import (  # noqa: E402
     queue_depth_timeseries,
     recent_merges,
     resolve_active,
-    speculative_stats,
     trailing_landing_rates,
 )
 from dashboard.data.stats_utils import percentile  # noqa: E402
@@ -1269,105 +1268,6 @@ def test_recent_merges_cap_is_two_hundred():
 
 
 # ---------------------------------------------------------------------------
-# TestSpeculativeStats
-# ---------------------------------------------------------------------------
-
-async def _speculative_over(db_path, events, *, now):
-    conn_sync = sqlite3.connect(str(db_path))
-    for evt in events:
-        _insert_event(conn_sync, **evt)
-    conn_sync.commit()
-    conn_sync.close()
-    async with aiosqlite.connect(str(db_path)) as db:
-        db.row_factory = aiosqlite.Row
-        return await speculative_stats(db, hours=24, now=now)
-
-
-def _speculative_events(event_type, count, *, now, first_minutes_ago=1):
-    return [
-        {'event_type': event_type, 'timestamp': now - timedelta(minutes=i + first_minutes_ago)}
-        for i in range(count)
-    ]
-
-
-class TestSpeculativeStats:
-    @pytest.mark.asyncio
-    async def test_populated(self, merge_events_db):
-        """A readable window is one FRESH Datum carrying the counts and their rate."""
-        now = datetime.now(UTC)
-        datum = await _speculative_over(
-            merge_events_db,
-            _speculative_events('speculative_merge', 5, now=now)
-            + _speculative_events('speculative_discard', 3, now=now, first_minutes_ago=10),
-            now=now,
-        )
-
-        assert isinstance(datum, Datum)
-        assert datum.state is DatumState.FRESH
-        assert datum.reason is None
-        assert datum.as_of == now
-        assert datum.freshness_bound_seconds == merge_queue.RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
-        assert datum.value == {'hit_count': 5, 'discard_count': 3, 'total': 8, 'hit_rate': 5 / 8}
-        validate_datum(datum, now)
-
-    @pytest.mark.asyncio
-    async def test_empty_db(self, empty_merge_events_conn):
-        """A readable empty window is measured zeros, and a zero-attempt window has no rate."""
-        now = datetime.now(UTC)
-        datum = await speculative_stats(empty_merge_events_conn, hours=24, now=now)
-
-        assert datum.state is DatumState.FRESH
-        assert datum.as_of == now
-        assert datum.value == {'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': None}
-        validate_datum(datum, now)
-
-    @pytest.mark.asyncio
-    async def test_none_db(self):
-        """A project with no runs.db open has no counts, not zero counts."""
-        now = datetime.now(UTC)
-        datum = await speculative_stats(None, hours=24, now=now)
-
-        assert datum.state is DatumState.UNKNOWN
-        assert datum.value is None
-        assert datum.as_of is None
-        assert 'no runs.db is open' in (datum.reason or '')
-        validate_datum(datum, now)
-
-    @pytest.mark.asyncio
-    async def test_a_failed_read_is_unknown_not_zeros(self, tableless_runs_conn):
-        """with_db swallows the OperationalError; its default must still say the read failed."""
-        now = datetime.now(UTC)
-        datum = await speculative_stats(tableless_runs_conn, hours=24, now=now)
-
-        assert datum.state is DatumState.UNKNOWN
-        assert datum.value is None
-        assert 'speculative-merge events could not be read' in (datum.reason or '')
-        validate_datum(datum, now)
-
-    @pytest.mark.asyncio
-    async def test_all_hits(self, merge_events_db):
-        now = datetime.now(UTC)
-        datum = await _speculative_over(
-            merge_events_db, _speculative_events('speculative_merge', 3, now=now), now=now,
-        )
-
-        assert datum.value is not None
-        assert datum.value['hit_rate'] == pytest.approx(1.0)
-        assert datum.value['discard_count'] == 0
-
-    @pytest.mark.asyncio
-    async def test_all_discards(self, merge_events_db):
-        now = datetime.now(UTC)
-        datum = await _speculative_over(
-            merge_events_db, _speculative_events('speculative_discard', 3, now=now), now=now,
-        )
-
-        assert datum.value is not None
-        assert datum.value['hit_rate'] == pytest.approx(0.0)
-        assert datum.value['hit_count'] == 0
-
-
-# ---------------------------------------------------------------------------
 # TestChainsInWindow — the Deep chains card's window read (task 10621)
 # ---------------------------------------------------------------------------
 
@@ -1490,7 +1390,7 @@ class TestCutoffIso:
 
 @pytest.mark.parametrize(
     'fn_under_test',
-    [merge_attempts, speculative_stats, chains_in_window],
+    [merge_attempts, chains_in_window],
     ids=lambda fn: fn.__name__,
 )
 class TestNowThreadingToCutoffIso:
@@ -1736,7 +1636,7 @@ class TestBuildPerProjectMergeQueue:
 
         # (b) each value has the expected keys; one attempts Datum, no split outcomes/latency
         for pid_data in result.values():
-            assert set(pid_data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'speculative'}
+            assert set(pid_data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'chains'}
             assert not {'outcomes', 'latency'} & set(pid_data.keys())
 
     async def test_per_project_isolation(self, tmp_path):
@@ -1814,12 +1714,13 @@ class TestBuildPerProjectMergeQueue:
 
         assert '/tmp/nofile' in result
         data = result['/tmp/nofile']
-        assert set(data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'speculative'}
+        assert set(data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'chains'}
         assert not {'outcomes', 'latency'} & set(data.keys())
         assert_unread(data['depth_timeseries'], now, 'no runs.db is open')
         assert_unread(data['attempts'], now, 'no runs.db is open')
         assert data['recent'] == []
-        for field in ('speculative', 'recent_total'):
+        assert 'speculative' not in data, 'the speculative hit rate is retired (task 10621)'
+        for field in ('chains', 'recent_total'):
             assert data[field].state is DatumState.UNKNOWN, field
             validate_datum(data[field], now)
         assert 'active' not in data, (
@@ -1854,20 +1755,21 @@ class TestBuildPerProjectMergeQueue:
         none_data = result['/tmp/none']
         assert_unread(none_data['attempts'], now)
         assert none_data['recent'] == []
-        for field in ('speculative', 'recent_total'):
+        for field in ('chains', 'recent_total'):
             assert none_data[field].state is DatumState.UNKNOWN, field
 
         # Real-but-empty entry: its zeros were measured
         real_data = result['/tmp/real']
-        assert set(real_data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'speculative'}
+        assert set(real_data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'chains'}
         assert not {'outcomes', 'latency'} & set(real_data.keys())
         assert fresh_read(real_data['attempts'], now).outcome_chart() == {'labels': [], 'values': []}
-        assert real_data['speculative'].state is DatumState.FRESH
-        assert real_data['speculative'].value['total'] == 0
+        assert real_data['chains'].state is DatumState.FRESH
+        assert real_data['chains'].value.deep_verifies == 0
         assert real_data['recent_total'].state is DatumState.FRESH
         assert real_data['recent_total'].value == 0
         for data in result.values():
-            for field in ('speculative', 'recent_total'):
+            assert 'speculative' not in data, 'the speculative hit rate is retired (task 10621)'
+            for field in ('chains', 'recent_total'):
                 validate_datum(data[field], now)
 
     async def test_a_read_depth_is_spaced_at_the_windows_width_an_unread_one_is_unknown(self, tmp_path):
@@ -2093,12 +1995,11 @@ class TestBuildPerProjectMergeQueue:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('leg, field, sibling', [
-        ('speculative_stats', 'speculative', 'recent_total'),
-        ('recent_merges', 'recent_total', 'speculative'),
-        ('queue_depth_timeseries', 'depth_timeseries', 'speculative'),
-        ('merge_attempts', 'attempts', 'speculative'),
-        ('train_throughput_stats', 'train_throughput', 'speculative'),
-        ('landing_rate', 'landing_rate', 'speculative'),
+        ('recent_merges', 'recent_total', 'chains'),
+        ('queue_depth_timeseries', 'depth_timeseries', 'chains'),
+        ('merge_attempts', 'attempts', 'chains'),
+        ('train_throughput_stats', 'train_throughput', 'recent_total'),
+        ('landing_rate', 'landing_rate', 'recent_total'),
         ('chains_in_window', 'chains', 'recent_total'),
     ])
     async def test_a_raising_leg_serves_unknown_not_zeros(self, tmp_path, leg, field, sibling):
@@ -2143,8 +2044,9 @@ class TestBuildPerProjectMergeQueue:
         project = result['/tmp/P']
         assert project['recent'] == []
         assert project['runs_db_present'] is True, 'a project whose build raised had a db'
+        assert 'speculative' not in project, 'the speculative hit rate is retired (task 10621)'
         for field in (
-            'speculative', 'recent_total', 'depth_timeseries', 'attempts', 'train_throughput',
+            'recent_total', 'depth_timeseries', 'attempts', 'train_throughput',
             'landing_rate', 'chains',
         ):
             assert project[field].state is DatumState.UNKNOWN, field
@@ -2173,8 +2075,9 @@ class TestBuildPerProjectMergeQueue:
         presence = {pid: project['runs_db_present'] for pid, project in result.items()}
         assert presence == {'/tmp/real': True, '/tmp/nofile': False, '/tmp/unopenable': True}
         absent = result['/tmp/nofile']
+        assert 'speculative' not in absent, 'the speculative hit rate is retired (task 10621)'
         for field in (
-            'depth_timeseries', 'attempts', 'recent_total', 'speculative', 'train_throughput',
+            'depth_timeseries', 'attempts', 'recent_total', 'train_throughput',
             'landing_rate', 'chains',
         ):
             assert_unread(absent[field], now, 'no runs.db file')

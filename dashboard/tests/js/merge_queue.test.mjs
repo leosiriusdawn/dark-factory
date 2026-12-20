@@ -1,5 +1,5 @@
 // Module-contract tests for merge_queue.js, the CLIENT reader of the served
-// /merge-queue Datums (in_queue, speculative, recent_total, depth, attempts, chains) whose server half is
+// /merge-queue Datums (in_queue, recent_total, depth, attempts, landing_rate, chains) whose server half is
 // dashboard/src/dashboard/data/merge_queue.py, and of each queued row's enqueue
 // instant. The MergeTab tiles, its per-project pips, the live feed and the rail
 // badge all read the queue through this module, so the decisions it makes are asserted here,
@@ -36,7 +36,7 @@ function loadMergeQueue() {
 const { api: mergeQueue, window: loadedWindow } = loadMergeQueue();
 const {
   projectInQueue, inQueueOver, inQueueHistory, latencyCaption,
-  queuedSince, projectSpeculative, speculativeOver, hitRateText, recentTotal,
+  queuedSince, recentTotal,
   projectDepth, projectAttempts, attemptCount, attemptsOver, attemptsHistory, worstP95Over,
   totalHint, projectLandingRate, landingRateCaption, landingRateReading,
   projectChains, deepFailRateText, itemsPerDeepVerifyText, singleVerifyPassText,
@@ -97,7 +97,7 @@ const TWO_FRESH = () => mqData({
   b: entryWith(inQueue('fresh', 1)),
 });
 
-// A served runs.db reading (speculative, recent_total), honouring the unknown triad.
+// A served runs.db reading (recent_total, depth, attempts, chains), honouring the unknown triad.
 function runsDbRead(state, value, overrides) {
   const base =
     state === 'unknown'
@@ -106,13 +106,8 @@ function runsDbRead(state, value, overrides) {
   return { ...base, ...overrides };
 }
 
-function counts(hits, discards) {
-  const total = hits + discards;
-  return { hit_count: hits, discard_count: discards, total, hit_rate: total > 0 ? hits / total : null };
-}
-
-function entryReading(spec, recent, served = inQueue('fresh', 0)) {
-  return { ...entryWith(served), speculative: spec, recent_total: recent };
+function entryReading(recent, served = inQueue('fresh', 0)) {
+  return { ...entryWith(served), recent_total: recent };
 }
 
 // A served depth series value: merge_attempt counts per bucket, its leading
@@ -191,8 +186,8 @@ function noRunsDbEntry() {
     runs_db_present: false,
     depth: absent,
     attempts: absent,
-    speculative: absent,
     recent_total: absent,
+    chains: absent,
   };
 }
 
@@ -204,11 +199,11 @@ test('the module exposes its readers and assigns window.DF_MERGE_QUEUE', () => {
     [
       'attemptCount', 'attemptsHistory', 'attemptsOver',
       'chainLengthRows', 'deepChainsCaption', 'deepFailRateText',
-      'hitRateText', 'inQueueHistory', 'inQueueOver', 'itemsPerDeepVerifyText',
+      'inQueueHistory', 'inQueueOver', 'itemsPerDeepVerifyText',
       'landingRateCaption', 'landingRateReading', 'latencyCaption',
       'projectAttempts', 'projectChains', 'projectDepth',
-      'projectInQueue', 'projectLandingRate', 'projectSpeculative', 'queuedSince', 'recentTotal',
-      'singleVerifyPassText', 'speculativeOver',
+      'projectInQueue', 'projectLandingRate', 'queuedSince', 'recentTotal',
+      'singleVerifyPassText',
       'totalHint', 'worstP95Over',
     ],
   );
@@ -485,11 +480,10 @@ test('queuedSince: reads its inputs and alters neither', () => {
   assert.deepEqual([entry, row], pristine);
 });
 
-// ── projectSpeculative / recentTotal / projectDepth / projectLandingRate /
-// projectAttempts / projectChains: one project's runs.db readings, stamped ─
+// ── recentTotal / projectDepth / projectLandingRate / projectAttempts /
+// projectChains: one project's runs.db readings, stamped ──────────────────
 
 for (const [field, reader, value] of [
-  ['speculative', projectSpeculative, counts(5, 3)],
   ['recent_total', recentTotal, 228],
   ['depth', projectDepth, depthSeries([T1, T2], [2, 0])],
   ['landing_rate', projectLandingRate, landingRate([T1, T2], [2, 1.5])],
@@ -551,7 +545,7 @@ for (const [field, reader, value] of [
 test('recentTotal: a window total that is a hole captions as unknown, never "of 0"', () => {
   const echo = Object.freeze({ requested: '24h', served: '24h', days: 1 });
   const holes = [
-    ['an unread runs.db', { a: entryReading(runsDbRead('fresh', counts(0, 0)), runsDbRead('unknown')) }],
+    ['an unread runs.db', { a: entryReading(runsDbRead('unknown')) }],
     ['an entry with no recent_total', { a: entryWith(inQueue('fresh', 0)) }],
   ];
   for (const [label, entries] of holes) {
@@ -563,7 +557,7 @@ test('recentTotal: a window total that is a hole captions as unknown, never "of 
 
 test('recentTotal: a measured window total captions as its count', () => {
   const echo = Object.freeze({ requested: '24h', served: '24h', days: 1 });
-  const total = recentTotal(mqData({ a: entryReading(runsDbRead('fresh', counts(0, 0)), runsDbRead('fresh', 0)) }), 'a');
+  const total = recentTotal(mqData({ a: entryReading(runsDbRead('fresh', 0)) }), 'a');
   assert.equal(recentMergesCaption(0, total.value, echo), 'showing 0 of 0 in 24h');
 });
 
@@ -645,75 +639,6 @@ test('the chains readers read their input and alter none of it', () => {
   }
 
   assert.deepEqual(chains, pristine);
-});
-
-// ── speculativeOver: the cross-project speculative tile ────────────────────
-
-test('speculativeOver: sums the counts across every payload project, unprobed ones included', () => {
-  // live_probe_configured describes the live queue probe; speculative counts
-  // come from each project's runs.db whatever that probe can reach.
-  const data = mqData({
-    a: entryReading(runsDbRead('fresh', counts(3, 1)), runsDbRead('fresh', 4)),
-    c: { ...unprobedEntry('c'), speculative: runsDbRead('fresh', counts(2, 2)), recent_total: runsDbRead('fresh', 4) },
-  });
-
-  const total = speculativeOver(data, null);
-
-  assert.equal(total.state, 'fresh');
-  assert.deepEqual(total.value, { hit_count: 5, discard_count: 3, total: 8 });
-  assert.deepEqual(speculativeOver(data, ['a']).value, { hit_count: 3, discard_count: 1, total: 4 });
-});
-
-test('speculativeOver: a hole in any project is a hole in the total — a rate over a subset is no bound', () => {
-  const data = mqData({
-    a: entryReading(runsDbRead('fresh', counts(3, 1)), runsDbRead('fresh', 4)),
-    b: { ...entryReading(runsDbRead('unknown'), runsDbRead('unknown')), runs_db_present: true },
-  });
-
-  const total = speculativeOver(data, null);
-
-  assert.equal(total.state, 'unknown');
-  assert.match(total.reason, /\bb: /);
-  assert.deepEqual(missingParts(total), []);
-  assert.equal(speculativeOver(data, ['a', 'missing']).state, 'unknown');
-  assert.match(speculativeOver(data, ['a', 'missing']).reason, /missing/);
-});
-
-test('speculativeOver: a measured window with no attempts has no hit rate to show', () => {
-  const data = mqData({ a: entryReading(runsDbRead('fresh', counts(0, 0)), runsDbRead('fresh', 0)) });
-
-  const total = speculativeOver(data, null);
-
-  assert.equal(total.state, 'unknown');
-  assert.equal(total.reason, 'no speculative attempts in this window');
-});
-
-test('speculativeOver: before the first payload, the total is not yet fetched', () => {
-  const total = speculativeOver(mqData({}, null), null);
-  assert.equal(total.state, 'unknown');
-  assert.equal(total.reason, 'not yet fetched');
-});
-
-test('speculativeOver: a stale part makes the total stale', () => {
-  const data = mqData({
-    a: entryReading(runsDbRead('fresh', counts(1, 0)), runsDbRead('fresh', 1)),
-    b: entryReading(runsDbRead('stale', counts(1, 1)), runsDbRead('stale', 2)),
-  });
-
-  const total = speculativeOver(data, null);
-
-  assert.equal(total.state, 'stale');
-  assert.match(total.reason, /\bb: /);
-});
-
-// ── hitRateText ────────────────────────────────────────────────────────────
-
-test('hitRateText: hits over attempts, as a whole percentage', () => {
-  assert.equal(hitRateText({ hit_count: 3, total: 4 }), '75%');
-});
-
-test('hitRateText: zero attempts have no rate', () => {
-  assert.equal(hitRateText({ hit_count: 0, total: 0 }), EM_DASH);
 });
 
 // ── attemptCount: how many attempts one window's outcome chart holds ──────
@@ -892,13 +817,13 @@ test('worstP95Over: before the first payload, it is not yet fetched', () => {
 
 test('the runs.db totals leave out a project with no runs.db file — never a lower bound over it', () => {
   const measured = {
-    a: { ...timedWindow(900, 3), speculative: runsDbRead('fresh', counts(3, 1)) },
-    b: { ...timedWindow(4200, 2), speculative: runsDbRead('fresh', counts(1, 1)) },
+    a: timedWindow(900, 3),
+    b: timedWindow(4200, 2),
   };
   const without = mqData(measured);
   const withAbsent = mqData({ ...measured, gone: noRunsDbEntry() });
 
-  for (const total of [attemptsOver, worstP95Over, speculativeOver]) {
+  for (const total of [attemptsOver, worstP95Over]) {
     const expected = total(without, null);
     const actual = total(withAbsent, null);
     assert.equal(actual.state, expected.state, total.name);

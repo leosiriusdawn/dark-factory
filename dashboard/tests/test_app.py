@@ -1804,10 +1804,6 @@ def _proj_raw(*roots: str) -> dict:
             ),
             'recent': [],
             'recent_total': Datum(0, read_at, DatumState.FRESH, None, 30),
-            'speculative': Datum(
-                {'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': None},
-                read_at, DatumState.FRESH, None, 30,
-            ),
             'chains': Datum(ChainTelemetry(), read_at, DatumState.FRESH, None, 30),
             'train_events': [],
             'runs_db_present': True,
