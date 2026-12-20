@@ -1347,7 +1347,9 @@ class WriteJournal:
         id, in the same transaction, when the reference is scoped to the
         intent's project (``services/related_note_index.py``). Every landing,
         a retried one included, resolves here, so the index is keyed on the
-        actual standalone id.
+        actual standalone id. The index step runs under a savepoint: a fault in
+        it is rolled back to the savepoint, counted in :meth:`journal_drop_stats`
+        as ``related_note_index`` and logged, and never un-stamps the landing.
 
         Fire-and-forget — logs loudly on failure and returns ``False``, never
         raises.
@@ -1387,7 +1389,28 @@ class WriteJournal:
             return False
 
     async def _index_related_note(self, db: aiosqlite.Connection, intent_id: str, *, source_id: str) -> None:
-        """Index the reference a just-completed intent carries, inside the resolving transaction."""
+        """Index the reference a just-completed intent carries, under a savepoint of the resolving transaction.
+
+        A fault in the step is rolled back to the savepoint, counted as a lost
+        ``related_note_index`` row and logged, so the COMPLETED stamp still
+        commits. A failure of the savepoint statements themselves propagates.
+        """
+        await db.execute('SAVEPOINT related_note_index')
+        try:
+            await self._read_and_index_related_note(db, intent_id, source_id=source_id)
+        except Exception as exc:
+            await db.execute('ROLLBACK TO related_note_index')
+            self._dropped['related_note_index'] += 1
+            # Class name only: a message could carry record text.
+            logger.error(
+                'related-note reference not indexed (index fault %s): intent=%s source=%s',
+                type(exc).__name__, intent_id, source_id,
+            )
+        await db.execute('RELEASE related_note_index')
+
+    async def _read_and_index_related_note(
+        self, db: aiosqlite.Connection, intent_id: str, *, source_id: str,
+    ) -> None:
         cursor = await db.execute(
             'SELECT metadata, project_id FROM mem0_intents WHERE id = ?', (intent_id,),
         )
