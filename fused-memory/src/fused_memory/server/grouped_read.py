@@ -440,12 +440,13 @@ def child_parent_id(meta: Mapping[str, Any] | None) -> str | None:
     """The parent id *meta* points at, or ``None`` when it is not a child's.
 
     Modules that ask "is this Mem0 record a child, and of what?" call this
-    rather than restating the rule. One copy remains:
-    ``services/topic_anchor.py::_is_child_shaped``. That copy is
-    stricter: it answers "not a child" for a non-``str`` ``kind``, where this
-    function raises ``TypeError`` on an unhashable one, so swapping it for a
-    call to this function must keep that guard. Task 6720 moves this function
-    into ``memory_metadata.py`` and removes that copy.
+    rather than restating the rule. Two copies remain:
+    ``services/topic_anchor.py::_is_child_shaped`` and
+    ``services/memory_service.py::_require_standalone_mem0_note``. Both are
+    stricter: they answer "not a child" for a non-``str`` ``kind``, where this
+    function raises ``TypeError`` on an unhashable one, so swapping either
+    copy for a call to this function must keep that guard. Task 6720 moves
+    this function into ``memory_metadata.py`` and removes both copies.
 
     A child is identified STRICTLY by ``metadata.parent_id`` plus a child
     ``kind`` (D5): a shared ``topic`` is not a grouping key, and two entries

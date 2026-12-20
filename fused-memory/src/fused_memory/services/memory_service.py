@@ -212,12 +212,18 @@ def _require_standalone_mem0_note(meta: dict[str, Any], *, write_mem0: bool) -> 
     """Refuse a related-note reference on a write that keeps no standalone Mem0 note.
 
     Invariant (PRD write-triage-shadow §3): the reference rides on the NEW
-    standalone note, so the write must reach Mem0 and must not be a child
-    (``parent_id`` plus a ``memory_metadata.CHILD_KINDS`` kind, the grouped-read
-    child rule).
+    standalone note, so the write must reach Mem0 and must not be a child.
+    The child test restates ``server/grouped_read.py::child_parent_id``
+    because services must not import server. A non-``str`` ``kind`` means
+    "not a child" (task 6720's target rule), left for the kind validator to
+    refuse. Task 6720 replaces this body with ``memory_metadata.child_parent_id``.
     """
+    kind = meta.get('kind')
     parent_id = meta.get('parent_id')
-    is_child = meta.get('kind') in CHILD_KINDS and isinstance(parent_id, str) and bool(parent_id)
+    is_child = (
+        isinstance(kind, str) and kind in CHILD_KINDS
+        and isinstance(parent_id, str) and bool(parent_id)
+    )
     if not write_mem0 or is_child:
         raise ValueError(
             'related_note needs a standalone Mem0 note: '
