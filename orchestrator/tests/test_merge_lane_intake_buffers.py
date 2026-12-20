@@ -98,6 +98,7 @@ def scene(tmp_path: Path) -> Scene:
 def build_scene(
     tmp_path: Path, *, assert_merger_owns: Callable[[str], None], repo: Path | None = None,
     merge_store: MergeQueueStore | None = None,
+    escalation_queue: Any = None,
     **pool: Any,
 ) -> Scene:
     """*pool* passes merge_pool, task_priority, now and note_pick through to the intake."""
@@ -117,7 +118,7 @@ def build_scene(
         admission_halted=lambda: admission[0],
         merge_store=merge_store,
         event_store=events,
-        escalation_queue=None,
+        escalation_queue=escalation_queue,
         git_ops=lambda: git_ops,
         frozen_requests=lambda: (),
         frozen_prefix_tip=lambda sha: sha,
@@ -157,11 +158,34 @@ def parked(req: MergeRequest) -> DecidedItem:
     )
 
 
-def coalesced_sources(scene: Scene) -> list[str]:
+def deduplicated_sources(scene: Scene) -> list[str]:
     return [
         event['data']['source']
-        for event in scene.events.fetch_events_by_type(EventType.merge_coalesced)
+        for event in scene.events.fetch_events_by_type(EventType.merge_deduplicated)
     ]
+
+
+class RecordingEscalations:
+    """The escalation queue surface the live-original alarm uses, recording each call.
+
+    ``has_open_l1`` records the task id it was asked about and answers from
+    ``open_sentinels``; ``submit`` records the escalation it was handed.
+    """
+
+    def __init__(self, *, open_sentinels: set[str] | None = None) -> None:
+        self.open_sentinels = open_sentinels or set()
+        self.asked: list[str] = []
+        self.submitted: list[Any] = []
+
+    def has_open_l1(self, task_id: str) -> bool:
+        self.asked.append(task_id)
+        return task_id in self.open_sentinels
+
+    def make_id(self, task_id: str) -> str:
+        return f'esc-{task_id}-{len(self.submitted) + 1}'
+
+    def submit(self, esc: Any) -> None:
+        self.submitted.append(esc)
 
 
 def task_ids(requests: tuple[MergeRequest, ...]) -> list[str]:
@@ -313,7 +337,7 @@ async def test_a_distinct_twin_of_a_live_request_is_coalesced_as_already_merged(
     assert not original.result.done()
     assert scene.intake.buffered('normal') == ()
     assert scene.lifecycle.current(original.request_id) is State.VERIFYING
-    assert coalesced_sources(scene) == ['duplicate_submission']
+    assert deduplicated_sources(scene) == ['duplicate_submission']
 
 
 async def test_a_coalesced_twin_leaves_the_live_originals_journal_record(
@@ -347,7 +371,44 @@ async def test_a_redrain_of_the_live_original_leaves_its_future_pending(
     assert not original.result.done()
     assert scene.intake.buffered('normal') == ()
     assert scene.lifecycle.hops == []
-    assert coalesced_sources(scene) == ['live_original_redrain']
+    assert deduplicated_sources(scene) == ['live_original_redrain']
+
+
+# The alarm dedupes on the sentinel task id it stores on the escalation, so
+# open L1s filed before a rename keep matching only if the stored value stays.
+LIVE_ORIGINAL_SENTINEL = '__merge_coalesce_live_original__'
+
+
+async def test_a_redrain_of_the_live_original_files_one_escalation_under_its_sentinel(
+    tmp_path: Path,
+) -> None:
+    escalations = RecordingEscalations()
+    scene = build_scene(tmp_path, assert_merger_owns=any_writer, escalation_queue=escalations)
+    original = request(scene, '101')
+    scene.lifecycle.register(original, State.VERIFYING)
+
+    scene.intake.buffer_owned_request(original)
+
+    sentinel = LIVE_ORIGINAL_SENTINEL + original.request_id
+    assert escalations.asked == [sentinel]
+    assert [(esc.task_id, esc.category) for esc in escalations.submitted] == [
+        (sentinel, 'merge_coalesce_live_original'),
+    ]
+
+
+async def test_a_redrain_of_the_live_original_files_nothing_while_its_sentinel_is_open(
+    tmp_path: Path,
+) -> None:
+    escalations = RecordingEscalations()
+    scene = build_scene(tmp_path, assert_merger_owns=any_writer, escalation_queue=escalations)
+    original = request(scene, '101')
+    escalations.open_sentinels.add(LIVE_ORIGINAL_SENTINEL + original.request_id)
+    scene.lifecycle.register(original, State.VERIFYING)
+
+    scene.intake.buffer_owned_request(original)
+
+    assert escalations.asked == [LIVE_ORIGINAL_SENTINEL + original.request_id]
+    assert escalations.submitted == []
 
 
 # ---------------------------------------------------------------------------

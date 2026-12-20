@@ -11185,7 +11185,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
         self, config: OrchestratorConfig, tmp_path: Path,
     ):
         """(b) Second call for same branch: in_flight=True, no duplicate enqueue,
-        merge_coalesced event emitted."""
+        merge_deduplicated event emitted."""
         queue: asyncio.Queue = asyncio.Queue()
         registry = InFlightMergeRegistry()
         event_store = self._make_event_store(tmp_path)
@@ -11203,8 +11203,8 @@ class TestCoalesceOrEnqueueRegistryOnly:
         assert result2.dispatched is False
         # No duplicate enqueue
         assert queue.qsize() == 1
-        # Exactly one merge_coalesced event
-        assert _count_events(event_store.db_path, 'merge_coalesced') == 1
+        # Exactly one merge_deduplicated event
+        assert _count_events(event_store.db_path, 'merge_deduplicated') == 1
 
     async def test_third_call_dispatches_after_release(
         self, config: OrchestratorConfig, tmp_path: Path,
@@ -11254,7 +11254,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
         assert result_b.dispatched is True
         assert queue.qsize() == 2
         # No coalesce events
-        assert _count_events(event_store.db_path, 'merge_coalesced') == 0
+        assert _count_events(event_store.db_path, 'merge_deduplicated') == 0
 
     async def test_concurrent_acquire_during_scan_coalesces(
         self, config: OrchestratorConfig, tmp_path: Path,
@@ -11269,7 +11269,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
 
         The original caller should observe acquire returning False and fall
         through to the race-fallback coalesce path: ``in_flight=True``,
-        ``source='registry'``, one ``merge_coalesced`` event, empty queue.
+        ``source='registry'``, one ``merge_deduplicated`` event, empty queue.
         """
         queue: asyncio.Queue = asyncio.Queue()
         registry = InFlightMergeRegistry()
@@ -11311,7 +11311,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
             f'Expected source=registry (race-fallback path), got {result.source!r}'
         )
         assert queue.qsize() == 0, 'No enqueue should happen on race-fallback coalesce'
-        assert _count_events(event_store.db_path, 'merge_coalesced') == 1
+        assert _count_events(event_store.db_path, 'merge_deduplicated') == 1
 
         # Clean up the never-resolving future to avoid ResourceWarning
         other_future.cancel()
@@ -11928,8 +11928,8 @@ class TestCoalesceOrEnqueueWorktreePath:
             # Worktree must NOT have been removed (it is alive)
             assert merge_wt.exists(), f'Alive worktree {merge_wt} was unexpectedly removed'
 
-            # merge_coalesced event must be emitted
-            assert _count_events(event_store.db_path, 'merge_coalesced') == 1
+            # merge_deduplicated event must be emitted
+            assert _count_events(event_store.db_path, 'merge_deduplicated') == 1
 
         finally:
             # Clean up the merge worktree
@@ -12333,8 +12333,8 @@ class TestReaperHeartbeatLivenessBoundary:
             assert _count_events(event_store.db_path, 'worktree_reaped') == 0, (
                 'worktree_reaped must not fire when α heartbeat keeps the root fresh'
             )
-            assert _count_events(event_store.db_path, 'merge_coalesced') == 1, (
-                'merge_coalesced must fire once for the alive coalesce path'
+            assert _count_events(event_store.db_path, 'merge_deduplicated') == 1, (
+                'merge_deduplicated must fire once for the alive dedupe path'
             )
         finally:
             if merge_wt is not None and merge_wt.exists():

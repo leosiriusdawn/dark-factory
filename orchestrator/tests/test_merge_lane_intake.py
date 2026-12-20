@@ -179,7 +179,7 @@ def no_live_entries() -> dict:
     return {'entries': []}
 
 
-def coalesced_data(branch: str, source: str, eta: int | None) -> dict:
+def deduplicated_data(branch: str, source: str, eta: int | None) -> dict:
     data: dict = {'branch': branch, 'source': source}
     if eta is not None:
         data['eta_seconds'] = eta
@@ -233,9 +233,10 @@ async def test_a_second_request_for_a_branch_coalesces_onto_the_first(
     assert coalesced.inflight_request_id == first.request_id
     assert coalesced.inflight_task_id == first.task_id
     assert queue.empty()
-    assert events.data_of(EventType.merge_coalesced) == [
-        coalesced_data('900', 'registry', coalesced.eta_seconds),
+    assert events.data_of(EventType.merge_deduplicated) == [
+        deduplicated_data('900', 'registry', coalesced.eta_seconds),
     ]
+    assert events.data_of(EventType.merge_coalesced) == []
 
     first.result.set_result(MergeOutcome('done', merge_sha='abc123'))
     await settle()
@@ -270,7 +271,7 @@ async def test_a_slot_whose_request_left_the_worker_is_reaped_and_dispatched_fre
     entry = registry.entry('900')
     assert entry is not None and entry.request_id == 'mr-fresh'
     assert queue.get_nowait() is fresh
-    assert events.data_of(EventType.merge_coalesced) == []
+    assert events.data_of(EventType.merge_deduplicated) == []
 
 
 @pytest.mark.asyncio
@@ -295,7 +296,7 @@ async def test_a_live_merge_worktree_on_disk_coalesces_without_enqueueing(
     assert queue.empty()
     assert not registry.is_inflight('900')
     assert disk.cleaned == []
-    assert events.data_of(EventType.merge_coalesced) == [coalesced_data('900', 'worktree', None)]
+    assert events.data_of(EventType.merge_deduplicated) == [deduplicated_data('900', 'worktree', None)]
 
 
 @pytest.mark.asyncio
@@ -364,8 +365,8 @@ async def test_a_rival_that_claims_the_slot_during_the_disk_scan_absorbs_the_req
     assert result.inflight_request_id == 'mr-rival'
     assert queue.get_nowait() is rival
     assert queue.empty()
-    assert events.data_of(EventType.merge_coalesced) == [
-        coalesced_data('900', 'registry', result.eta_seconds),
+    assert events.data_of(EventType.merge_deduplicated) == [
+        deduplicated_data('900', 'registry', result.eta_seconds),
     ]
     rival.result.set_result(MergeOutcome('done'))
     await settle()
