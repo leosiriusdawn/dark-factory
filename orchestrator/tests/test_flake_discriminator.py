@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import shlex
+import socket
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -163,20 +164,28 @@ TEST_OUTPUT = (
 NO_NODEID_TEST_OUTPUT = 'ruff: 3 errors found in src/\n'
 
 
+#: This machine, as ``verify.this_verify_host`` names it (task 10240).
+_THIS_HOST = socket.gethostname()
+
+
 def _failing_result(
     test_output: str = TEST_OUTPUT,
     *,
     lint_output: str = '',
     type_output: str = '',
     failing_leg_categories: Sequence[str] | None = ('test_failure',),
+    ran_on_host: str | None = _THIS_HOST,
 ) -> VerifyResult:
     """The failing VerifyResult handed to the discriminator.
 
     Records one category per failing leg by default, as production
     ``run_verification`` always does; pass ``None`` or ``()`` to model a
-    result whose legs were never recorded.
+    result whose legs were never recorded.  Stamped with THIS machine by
+    default, as ``LocalRunner.run_merge_verify`` stamps a merge-gate red (task
+    10240), so the merge gate's same-host rule admits the re-run.
     """
     return VerifyResult(
+        ran_on_host=ran_on_host,
         passed=False,
         test_output=test_output,
         lint_output=lint_output,
@@ -700,6 +709,114 @@ class TestTheMergeGateReRunsOnlyAtMerge:
 
         rerun.assert_not_awaited()
 
+
+
+class TestMergeGateReRunsOnlyOnTheFailingHost:
+    """Task 10240: a merge-gate re-run is evidence about the red only on the machine
+    the red ran on.  The discriminator refuses before any re-run when the failing
+    result names another host, or none; every observation records both hosts."""
+
+    def _confirm(self, verify_module, tmp_path, failing, *, call_site='merge_gate'):
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        rerun = AsyncMock(return_value=_result(True))
+        with patch.object(verify_module, 'run_verification', rerun):
+            s = asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
+                    failing, call_site=call_site, role=_role_asked_at(call_site),
+                )
+            )
+        return s, rerun
+
+    def test_a_red_from_another_host_is_unconfirmable_and_not_re_run(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s, rerun = self._confirm(
+            verify_module, tmp_path, _failing_result(ran_on_host='some-other-host'),
+        )
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == 'rerun_host_differs_from_failing_host', s
+        assert (s.failing_host, s.rerun_host) == ('some-other-host', _THIS_HOST), s
+        assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s
+        rerun.assert_not_awaited()
+
+    def test_a_red_naming_no_host_is_unconfirmable_and_not_re_run(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s, rerun = self._confirm(
+            verify_module, tmp_path, _failing_result(ran_on_host=None),
+        )
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == 'failing_host_unknown', s
+        assert (s.failing_host, s.rerun_host) == (None, _THIS_HOST), s
+        assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s
+        rerun.assert_not_awaited()
+
+    def test_a_red_from_this_host_is_re_run_and_records_both_hosts(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s, rerun = self._confirm(verify_module, tmp_path, _failing_result())
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert (s.failing_host, s.rerun_host) == (_THIS_HOST, _THIS_HOST), s
+        rerun.assert_awaited()
+
+    def test_the_main_probe_still_re_runs_a_foreign_red_and_records_both_hosts(
+        self, tmp_path: Path,
+    ) -> None:
+        """The rule is merge-gate only: the main probe re-runs on a probe worktree
+        pinned at main, by design another tree, and its verdict lands nothing."""
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s, rerun = self._confirm(
+            verify_module, tmp_path, _failing_result(ran_on_host='some-other-host'),
+            call_site='main_probe',
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert (s.failing_host, s.rerun_host) == ('some-other-host', _THIS_HOST), s
+        rerun.assert_awaited()
+
+    def test_apply_returns_a_foreign_red_red_with_the_observation(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        failing = _failing_result(ran_on_host='some-other-host')
+        rerun = AsyncMock(return_value=_result(True))
+        with patch.object(verify_module, 'run_verification', rerun):
+            out = asyncio.run(
+                verify_module.apply_merge_flake_suppression(
+                    failing,
+                    worktree=tmp_path,
+                    config=_make_config(tmp_path),
+                    module_configs=[_module_config('orchestrator')],
+                )
+            )
+
+        assert out.passed is False, out
+        assert out.category != 'merge_flake_suppressed', out
+        assert out.flake_suppression is not None, out
+        assert out.flake_suppression.verdict is FlakeVerdict.unconfirmable
+        assert (
+            out.flake_suppression.unconfirmable_reason
+            == 'rerun_host_differs_from_failing_host'
+        )
+        rerun.assert_not_awaited()
 
 class TestConfirmIsolatedRerunVerdictTotality:
     """The whole point of β: the facts both gates drop today as a bare

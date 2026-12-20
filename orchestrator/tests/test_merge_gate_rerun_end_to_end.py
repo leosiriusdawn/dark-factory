@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import shlex
+import socket
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -145,6 +146,9 @@ def _failing_result(*, node_id: str = PROBE_NODE_ID, kind: str = 'FAILED') -> Ve
         category='test_failure',
         cause_hint=f'{kind} {node_id}',
         failing_leg_categories=['test_failure'],
+        # Stamped with this machine, as LocalRunner.run_merge_verify stamps a real
+        # merge-gate red: the gate re-runs only on the red's own host (task 10240).
+        ran_on_host=socket.gethostname(),
     )
 
 

@@ -20,6 +20,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import socket
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -125,15 +126,22 @@ def _result(passed: bool, *, category: str = '') -> VerifyResult:
     )
 
 
+#: This machine, as ``verify.this_verify_host`` names it.  A hand-built red
+#: handed straight to the merge-gate discriminator carries it, as
+#: ``LocalRunner.run_merge_verify`` stamps a real one (task 10240).
+_THIS_HOST = socket.gethostname()
+
+
 def _failing(test_output: str, **overrides) -> VerifyResult:
     """A failing scoped result handed to the REAL merge-gate discriminator,
     recording one category per failing leg as production run_verification
-    always does."""
+    always does, and stamped with this host as LocalRunner stamps it."""
     return dataclasses.replace(
         VerifyResult(
             passed=False, test_output=test_output, lint_output='',
             type_output='', summary='fail', category='test_failure',
             failing_leg_categories=['test_failure'],
+            ran_on_host=_THIS_HOST,
         ),
         **overrides,
     )
@@ -186,6 +194,7 @@ def _failing_with_logs() -> VerifyResult:
         category='test_failure',
         worktree_log_paths=['/wt/verify.log'],
         archive_log_paths=['/archive/verify.log'],
+        ran_on_host=_THIS_HOST,
     )
 
 
@@ -1106,6 +1115,7 @@ def _sibling_without_verdict_red(sibling_category: str = 'infra_kill') -> Verify
         summary=f'1 failed; sibling module leg reached no verdict ({sibling_category})',
         category=sibling_category,
         failing_leg_categories=legs,
+        ran_on_host=_THIS_HOST,
     )
 
 
