@@ -5,7 +5,7 @@ the harness's ``UnawaitedLandingSink``. Part 1 drives ``settle`` directly over
 real repositories (the landing-detection scenes of ``_landing_git_scenarios``),
 a real escalation queue and the parked-task scheduler fake. Part 2 puts a real
 closer behind a real merge lane, submits parked carriers through
-``coalesce_or_enqueue_merge_request``, and checks that the abandoned-member
+``dedupe_merge_request``, and checks that the abandoned-member
 sweep then leaves a closed carrier alone.
 """
 

@@ -100,7 +100,7 @@ pytestmark = [pytest.mark.usefixtures(
 _MERGE_CLIENTS = frozenset({
     'enqueue_merge_request',
     'register_and_enqueue_merge_request',
-    'coalesce_or_enqueue_merge_request',
+    'dedupe_merge_request',
 })
 
 LANDED_SHA = 'c' * 40

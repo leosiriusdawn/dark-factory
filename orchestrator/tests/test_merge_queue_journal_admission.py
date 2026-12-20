@@ -21,7 +21,7 @@ from _merge_lane_fakes import FakeVerifier, branch_merge_request, lane_scene_con
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import (
-    coalesce_or_enqueue_merge_request,
+    dedupe_merge_request,
     enqueue_merge_request,
     register_and_enqueue_merge_request,
 )
@@ -459,7 +459,7 @@ async def test_a_request_replaced_by_a_newer_tip_leaves_the_journal(
         snapshot_tip=await git_ops.resolve_branch_sha(first.branch.full_name),
     )
 
-    result = await coalesce_or_enqueue_merge_request(
+    result = await dedupe_merge_request(
         queue, second, None, registry, classifier_git_ops=git_ops,
     )
     await asyncio.sleep(0)

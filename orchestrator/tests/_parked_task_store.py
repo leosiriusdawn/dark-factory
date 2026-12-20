@@ -19,7 +19,7 @@ from escalation.queue import EscalationQueue
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_deferred_recovery import MERGE_DEFERRED_ABANDONED_CATEGORY
 from orchestrator.merge_lane import InFlightMergeRegistry, MergeRequest, QueuedBranch
-from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+from orchestrator.merge_lane.intake import dedupe_merge_request
 
 
 class ParkedScheduler(FakeScheduler):
@@ -101,7 +101,7 @@ async def submit_single(
 ) -> None:
     """Submit *req* the way the ``merge_request`` MCP tool does; nothing drains a
     fresh *intake*, so the request stays queued."""
-    dispatch = await coalesce_or_enqueue_merge_request(
+    dispatch = await dedupe_merge_request(
         asyncio.Queue() if intake is None else intake, req, None, registry,
     )
     assert dispatch.dispatched

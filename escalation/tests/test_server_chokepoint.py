@@ -637,7 +637,7 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
     The server reads it through the façade, whose home for it is
     ``orchestrator.merge_lane.landing_evidence``; the C3 gate of
-    ``coalesce_or_enqueue_merge_request`` reads it through
+    ``dedupe_merge_request`` reads it through
     ``orchestrator.merge_lane.tip_relation.resolve_divergent``.
     """
     import orchestrator.merge_lane.landing_evidence as landing_evidence
@@ -2777,15 +2777,15 @@ class TestBoundaryTableMcpSurface:
 
         First submit for branch B → 'queued', R1 in registry.
         Second submit for B at same tip → 'attached', request_id==R1.
-        merge_coalesced event emitted on second submit.
+        merge_deduplicated event emitted on second submit.
         Extends test_wait_secs_zero_inflight_returns_attached /
         test_default_call_inflight_branch_returns_attached with the
-        request_id-equality + merge_coalesced-event assertions.
+        request_id-equality + merge_deduplicated-event assertions.
         """
-        coalesced_spy: list[int] = []
+        deduplicated_spy: list[int] = []
         monkeypatch.setattr(
-            'orchestrator.merge_lane.intake.emit_merge_coalesced',
-            lambda *a, **kw: coalesced_spy.append(1),
+            'orchestrator.merge_lane.intake.emit_merge_deduplicated',
+            lambda *a, **kw: deduplicated_spy.append(1),
         )
 
         server, mq, _, _, _ = _build_merge_server(tmp_path)
@@ -2822,8 +2822,8 @@ class TestBoundaryTableMcpSurface:
         assert result2.get('request_id') == r1, (
             f"Expected request_id={r1!r} (existing entry's id, D8), got: {result2.get('request_id')!r}"
         )
-        assert len(coalesced_spy) == 1, (
-            f"Expected exactly 1 merge_coalesced event, got: {len(coalesced_spy)}"
+        assert len(deduplicated_spy) == 1, (
+            f"Expected exactly 1 merge_deduplicated event, got: {len(deduplicated_spy)}"
         )
 
         # Cleanup
@@ -3135,7 +3135,7 @@ class TestMergeRequestSnapshotReconcile:
     """1756 step-5 RED: server.merge_request reconciles stale slot with live snapshot.
 
     RED on (a): server.merge_request does not yet pass live_snapshot to
-    coalesce_or_enqueue_merge_request, so the gate trusts the stale registry
+    dedupe_merge_request, so the gate trusts the stale registry
     slot and returns status='attached' with the dead request_id instead of
     dispatching fresh.  GREEN after step-6 wires live_snapshot from the
     worker.
@@ -3278,7 +3278,7 @@ class TestMergeRequestSnapshotReconcile:
 @pytest.mark.asyncio
 class TestMergeRequestTipRecency:
     """RED: merge_request dispatches (not coalesces) a SUPERSET re-submission
-    when the server passes classifier_git_ops to coalesce_or_enqueue.
+    when the server passes classifier_git_ops to dedupe_merge_request.
 
     Step-5 tests fail until step-6 wires classifier_git_ops in server.py.
     Without the wiring, the MCP path always coalesces (returns 'attached').
@@ -3518,7 +3518,7 @@ class TestMergeRequestDuplicateInVerify:
 
 # ---------------------------------------------------------------------------
 # TestMergeRequestRetentionParity — task 3021: thread retention= into
-# coalesce_or_enqueue_merge_request (Tier-2 TerminalOutcomeRetention parity)
+# dedupe_merge_request (Tier-2 TerminalOutcomeRetention parity)
 # ---------------------------------------------------------------------------
 
 
@@ -3526,7 +3526,7 @@ class TestMergeRequestDuplicateInVerify:
 class TestMergeRequestRetentionParity:
     """The merge_request MCP path must populate the TerminalOutcomeRetention ring.
 
-    merge_request's coalesce_or_enqueue_merge_request call threads the
+    merge_request's dedupe_merge_request call threads the
     harness-mounted TerminalOutcomeRetention ring (harness._terminal_retention,
     read via _get_terminal_retention) through to the dispatch and coalesce
     arms, so:
@@ -3537,7 +3537,7 @@ class TestMergeRequestRetentionParity:
 
     Both tests below pin one invariant: there is no partial implementation
     that satisfies one without the other, since a single retention=... kwarg
-    at the coalesce_or_enqueue_merge_request call site is what makes both
+    at the dedupe_merge_request call site is what makes both
     true simultaneously.  merge_status does not read this ring.
     """
 
@@ -3575,7 +3575,7 @@ class TestMergeRequestRetentionParity:
         assert rec is not None, (
             f'Expected the retention ring to hold a terminal record for '
             f'{rid!r} — the merge_request tool must thread retention=... '
-            'through to coalesce_or_enqueue_merge_request so the '
+            'through to dedupe_merge_request so the '
             'enqueue_merge_request done-callback records it.'
         )
         assert rec.state == 'done', f'Expected state=done, got: {rec.state}'
@@ -3645,9 +3645,9 @@ class TestMergeRequestRetentionParity:
 
         assert len(ring.alias_calls) == 1, (
             f'Expected exactly one record_alias call, got: {ring.alias_calls} — '
-            'the coalesce arm in coalesce_or_enqueue_merge_request only calls '
+            'the coalesce arm in dedupe_merge_request only calls '
             'retention.record_alias when retention is not None, which '
-            "requires merge_request's coalesce_or_enqueue_merge_request call "
+            "requires merge_request's dedupe_merge_request call "
             'to pass retention=...'
         )
         _, alias_primary = ring.alias_calls[0]
