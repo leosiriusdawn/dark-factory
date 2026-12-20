@@ -304,6 +304,17 @@ class EventType(StrEnum):
     # and ::GreenAfterRed.event_data.
     task_verify_red = 'task_verify_red'
     task_verify_green_after_red = 'task_verify_green_after_red'
+    # One per call of the contagion guard (orchestrator/src/orchestrator/verify.py::
+    # verify_failure_is_preexisting_on_main) and per call-site skip in the task
+    # workflow (task 12045).  Producer: orchestrator/src/orchestrator/
+    # main_probe_events.py::main_probe_sink, called from
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._verify_debugfix_loop
+    # and orchestrator/src/orchestrator/merge_lane/main_health_probe.py::
+    # _bare_main_fails_alike.  task_id-keyed, phase='verify', role task|merge,
+    # duration_ms = time in the guard; data is defined by
+    # orchestrator/src/orchestrator/main_probe_record.py::MainProbeEvent.event_data.
+    # Readers: OPERATIONS.md "The contagion guard's main_probe events".
+    main_probe = 'main_probe'
     # Client-feed θ (plans/client-feed-prd.md §4 decision 16). Producer:
     # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._emit_review_completed; data:
     # orchestrator/src/orchestrator/review_outcome.py::review_completed_payload.

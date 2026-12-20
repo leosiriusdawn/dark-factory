@@ -253,6 +253,8 @@ from orchestrator.main_health_fix_owner import (
     ensure_main_fix_owner,
     verify_failure_key,
 )
+from orchestrator.main_probe_events import main_probe_sink
+from orchestrator.main_probe_record import ProbeCallContext, skip_path
 from orchestrator.mcp.plan_tools import (
     deliver_markup_outbox as deliver_plan_tools_markup_outbox,
 )
@@ -476,6 +478,7 @@ from orchestrator.verify import (
     VerifyInfraError,
     VerifyResult,
     _is_infra_oserror,
+    record_skipped_main_probe,
     run_scoped_verification,
     verify_failure_is_preexisting_on_main,
 )
@@ -483,7 +486,6 @@ from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import (
     INFRA_TRANSIENT_CATEGORIES,
-    PREEXISTING_BREAK_SKIP_CATEGORIES,
     FailureCategory,
 )
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
@@ -3262,6 +3264,38 @@ class TaskWorkflow:
             task_id=self.task_id,
             green_event_id=event_id,
             green_sha=tip if isinstance(tip, str) else None,
+        )
+
+    async def _contagion_guard(self, result: VerifyResult, *, attempt: int) -> tuple[bool, str]:
+        """Whether red *result* is inherited from main, as ``(is_preexisting, probe_main_sha)``.
+
+        The guard is skipped when switched off, when the verify timed out, or
+        for a category too flaky to re-check on main. Either way, the call or
+        the skip is recorded as one ``main_probe`` row and one INFO line
+        (task 12045). The returned sha is the one the probe used, so the
+        caller's fingerprint names the same main without a second
+        ``get_main_sha()`` call.
+        """
+        assert self.worktree is not None
+        sink = main_probe_sink(
+            ProbeCallContext.task(self.task_id, attempt, verdict_runner(self._task_verify, self.task_id, attempt)),
+            event_store=self.event_store,
+            project_root=self.config.project_root,
+            task_tree=self.worktree,
+            module_configs=self._module_configs,
+            registry=self.config.module_configs_or_empty,
+        )
+        skip = skip_path(
+            enabled=self.config.escalate_preexisting_main_break,
+            timed_out=result.timed_out,
+            category=result.category or '',
+        )
+        if skip is not None:
+            await record_skipped_main_probe(sink, result, skip)
+            return False, ''
+        return await verify_failure_is_preexisting_on_main(
+            self.worktree, self.config, self._module_configs,
+            self._task_files, result, self.git_ops, role='task', record_sink=sink,
         )
 
     async def _record_task_verify_red(self, result: VerifyResult, *, attempt_id: int) -> None:
@@ -12963,20 +12997,7 @@ class TaskWorkflow:
             # Skips flaky/env categories (infra_timeout, flock_error) that are
             # non-deterministic to re-check on main.
             self._inherited_break_info = None
-            if (
-                self.config.escalate_preexisting_main_break
-                and not result.timed_out
-                and (result.category or '') not in PREEXISTING_BREAK_SKIP_CATEGORIES
-            ):
-                # Helper returns (is_preexisting, probe_main_sha); we reuse probe_main_sha
-                # for fingerprint composition so probe and fingerprint reference the SAME
-                # main SHA — avoids the TOCTOU window of a second get_main_sha() call.
-                _is_inherited, _probe_sha = await verify_failure_is_preexisting_on_main(
-                    self.worktree, self.config, self._module_configs,
-                    self._task_files, result, self.git_ops, role='task',
-                )
-            else:
-                _is_inherited, _probe_sha = False, ''
+            _is_inherited, _probe_sha = await self._contagion_guard(result, attempt=verify_attempt)
             if _is_inherited:
                 # Fold key: same (category, cause_hint, main_sha) -> identical fp
                 # -> submit_or_dedupe collapses N sibling tasks to ONE parent.
