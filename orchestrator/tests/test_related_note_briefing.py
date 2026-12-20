@@ -36,6 +36,9 @@ from orchestrator.agents.memory_recall import (
     MemoryRecall,
 )
 
+# Medium: one test runs the command as a module, in a subprocess (docs/test-cost-classes.md).
+pytestmark = pytest.mark.medium
+
 PROJECT = 'dark_factory'
 LABEL = 'Related note (separate record)'
 EARLIER_ID = '11111111-1111-4111-8111-111111111111'
