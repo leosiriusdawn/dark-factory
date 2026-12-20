@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
+from collections import Counter
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
@@ -25,12 +28,14 @@ from _triage_audit_fixtures import (
     SWEEP_PROMPT_SHA256,
     T0,
     LinkHealBuilder,
+    ReplayReaderCall,
+    SettableClock,
     SweptLink,
     TrialBuilder,
     shadow_store,
     tagged,
 )
-from _triage_observer_fixtures import POLICY
+from _triage_observer_fixtures import POLICY, store_at
 from df_pytest_child_env import workspace_child_env
 
 from fused_memory.config.triage_audit import TriageAuditConfig
@@ -38,15 +43,25 @@ from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.link_heal_ledger import LEDGER_FILENAME
 from fused_memory.maintenance.triage_audit import (
     CONTROL_SAMPLER_VERSION,
+    AuditDeps,
     AuditExpectations,
     AuditRefusal,
     ControlSampler,
     MemberRole,
+    OpFlag,
+    RunReport,
     audit_snapshot,
     collect_membership,
     render_separations,
+    run_audit,
 )
-from fused_memory.maintenance.triage_audit_ledger import AuditKey, AuditLedger, ledger_path
+from fused_memory.maintenance.triage_audit_ledger import (
+    AuditKey,
+    AuditLedger,
+    RouteState,
+    RunOutcome,
+    ledger_path,
+)
 from fused_memory.maintenance.triage_audit_render import RendererCommand
 from fused_memory.maintenance.triage_readers import (
     QUESTIONS_DIGEST,
@@ -58,9 +73,11 @@ from fused_memory.maintenance.triage_readers import (
     QuoteRef,
     ReaderId,
     ReaderOutcome,
+    ReaderRoute,
     normalized,
 )
 from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint, SweepRating
+from fused_memory.services.triage_evidence import ArmRequest
 from fused_memory.services.triage_observation import ObservedAction
 
 # Medium: real sqlite stores on disk, and one test runs the δ2 renderer subprocess.
@@ -113,7 +130,7 @@ async def world(tmp_path: Path):
         await store.close()
 
 
-#: A fast stand-in for the δ2 command: the same reply shape and witness, every content shown.
+#: A fast stand-in for the δ2 command: the same reply shape, witness and preview label, every content shown.
 FAKE_RENDERER_SOURCE = r"""
 import json, sys
 document = json.load(sys.stdin)
@@ -121,7 +138,12 @@ shown = []
 for section in document['sections']:
     for entry in json.loads(section['reply'])['results']:
         shown.append(entry.get('content') or '')
-        shown.extend(note.get('content') or '' for note in entry.get('related_notes') or ())
+        shown.extend(
+            '- [Related note (separate record) · %s · %s] %s' % (
+                note.get('id'), note.get('created_at') or 'undated', note.get('content') or '',
+            )
+            for note in entry.get('related_notes') or ()
+        )
 print(json.dumps({'renderer': {'related_notes': 1}, 'context': '\n'.join(shown)}))
 """
 FAKE_RENDERER = RendererCommand(argv=(sys.executable, '-c', FAKE_RENDERER_SOURCE), timeout=30.0)
@@ -527,3 +549,450 @@ class TestSnapshotJson:
         assert data['membership']['changed'] == 1 and data['membership']['controls'] == 1
         assert {m['link']['child_id'] for m in data['sweep_matches']} == {'mem-w-keep', 'mem-w-prev'}
         assert data['decisive'] is True and data['refusals'] == []
+
+
+# ---------------------------------------------------------------------------
+# The run loop: run_audit over replayable readers, a fake clock and real stores.
+# ---------------------------------------------------------------------------
+
+_ITEM = re.compile(r'^ITEM (\S+)', re.MULTILINE)
+
+
+def reader_route(reader: ReaderId) -> ReaderRoute:
+    return ReaderRoute(
+        reader=reader, base_url=None, api_key='synthetic-key',
+        call_timeout_seconds=30.0, throttle_floor_seconds=60.0,
+    )
+
+
+@dataclass
+class OneAtATime:
+    """Both readers' transports behind one gauge: a second open request fails the test."""
+
+    open: int = 0
+    peak: int = 0
+
+    def wrap(self, call, *, before=None):
+        async def guarded(**kwargs):
+            assert self.open == 0, 'two reader requests in flight at once'
+            self.open += 1
+            self.peak = max(self.peak, self.open)
+            try:
+                if before is not None:
+                    before()
+                return await call(**kwargs)
+            finally:
+                self.open -= 1
+        return guarded
+
+
+class Siblings:
+    """A SiblingSource answering a fixed grouped block per earlier record."""
+
+    def __init__(self, blocks=None) -> None:
+        self.blocks = dict(blocks or {})
+
+    async def grouped_block(self, project_id: str, earlier_id: str):
+        return self.blocks.get(earlier_id)
+
+
+@dataclass
+class Rig:
+    store: object
+    epoch: object
+    trials: TrialBuilder
+    ledger: LinkHealBuilder
+    audit: AuditLedger
+    clock: SettableClock
+    opus: ReplayReaderCall
+    astra: ReplayReaderCall
+    gauge: OneAtATime
+    config: TriageAuditConfig = TriageAuditConfig(enabled=True)
+    renderer: RendererCommand = FAKE_RENDERER
+    siblings: object = None
+    tick: timedelta | None = None
+
+    def deps(self, **overrides) -> AuditDeps:
+        before = (lambda: self.clock.advance(self.tick)) if self.tick else None
+        values = {
+            'store': self.store,
+            'link_heal_path': self.ledger.path,
+            'audit_ledger': self.audit,
+            'routes': {reader: reader_route(reader) for reader in ReaderId},
+            'calls': {
+                ReaderId.OPUS: self.gauge.wrap(self.opus, before=before),
+                ReaderId.ASTRA: self.gauge.wrap(self.astra, before=before),
+            },
+            'siblings': self.siblings or Siblings(),
+            'renderer': self.renderer,
+            'config': self.config,
+            'expected': expectations(),
+            'clock': self.clock,
+        }
+        values.update(overrides)
+        return AuditDeps(**values)
+
+    async def run(self, *, at=None, deadline=None, **overrides) -> RunReport:
+        if at is not None:
+            self.clock.now = at
+        now = self.clock()
+        return await run_audit(
+            self.deps(**overrides), now=now, deadline=deadline or now + timedelta(hours=1),
+        )
+
+    def asked(self, reader: str) -> list[tuple[str, str]]:
+        call = self.opus if reader == 'opus' else self.astra
+        return [(r['question'], _ITEM.search(r['user']).group(1)) for r in call.requests]
+
+
+@pytest_asyncio.fixture
+async def rig(world):
+    store, epoch, trials, ledger, audit = world
+    return Rig(
+        store=store, epoch=epoch, trials=trials, ledger=ledger, audit=audit, clock=SettableClock(NOW),
+        opus=ReplayReaderCall.answering('opus'), astra=ReplayReaderCall.answering('astra'),
+        gauge=OneAtATime(),
+    )
+
+
+async def two_changed(rig: Rig, *, corrects: bool = False) -> None:
+    """Two retained controls, then a plain and a preview-bearing separation of one earlier record."""
+    await rig.trials.trial('w-a', minute=1, action=KEEP)
+    await rig.trials.trial('w-b', minute=1.5, action=KEEP, parent_id='mem-parent-2')
+    await rig.trials.trial('w-c', minute=2, action=STANDALONE)
+    await rig.trials.trial('w-d', minute=3, action=PREVIEW)
+    rig.ledger.run([
+        swept('w-a', verdict=Verdict.SAME),
+        swept('w-b', verdict=Verdict.SAME, parent_id='mem-parent-2'),
+        swept('w-c', verdict=Verdict.RELATED),
+        swept('w-d', verdict=Verdict.CORRECTS if corrects else Verdict.UNRELATED),
+    ])
+
+
+async def item_ids(rig: Rig) -> dict[tuple[str, Question], str]:
+    membership = await collect_membership(rig.store, rig.epoch, sampler=SAMPLER)
+    return {(item.key.write_key, item.question): item.item_id for item in membership.items()}
+
+
+def ops_of(report: RunReport) -> dict:
+    assert report.snapshot is not None
+    return {op.key.write_key: op for op in report.snapshot.ops}
+
+
+class TestBlindPreviewAudit:
+    @pytest.mark.asyncio
+    async def test_blind_preview_audit(self, rig):
+        """Delivery witness: both blind readers on every member, the worst rendering, the sweep, for ζ."""
+        await two_changed(rig)
+        rig.renderer = _renderer()
+        ids = await item_ids(rig)
+
+        report = await rig.run()
+
+        assert report.outcome is RunOutcome.COMPLETED, report
+        expected = sorted((question.value, item) for (_key, question), item in ids.items())
+        for reader in ('opus', 'astra'):
+            assert sorted(rig.asked(reader)) == expected, 'each question asked exactly once per reader'
+        assert Counter(rig.opus.questions()) == {'membership': 4, 'harm': 4, 'rendered': 1}
+        assert rig.gauge.peak == 1
+
+        # Blind: nothing about the decision, the sweep, scores or the other reader reaches a reader.
+        leaks = {
+            'opus': ('another route to the same end', 'CHILD adds a flag to the rotation', 'without a useful fact'),
+            'astra': ('the grace flag the rotation needs', 'The preview shows the grace flag'),
+        }
+        for reader, call in (('opus', rig.opus), ('astra', rig.astra)):
+            for request in call.requests:
+                user = request['user']
+                lowered = user.lower()
+                for word in ('standalone', 'keep', 'control', 'changed', 'spend', 'score', 'critical_path'):
+                    assert word not in lowered, (reader, word)
+                for needle in ('synthetic sweep reason', SWEEP_MODEL, POLICY, *leaks[reader]):
+                    assert needle not in user, (reader, needle)
+
+        ops = ops_of(report)
+        assert {key: op.role for key, op in ops.items()} == {
+            'w-a': MemberRole.CONTROL, 'w-b': MemberRole.CONTROL,
+            'w-c': MemberRole.CHANGED, 'w-d': MemberRole.CHANGED,
+        }
+        preview = ops['w-d']
+        opus, astra = preview.readings[ReaderId.OPUS], preview.readings[ReaderId.ASTRA]
+        assert opus[Question.MEMBERSHIP]['reading']['verdict'] == 'SAME'
+        assert astra[Question.MEMBERSHIP]['reading']['verdict'] == 'EXTENDS'
+        assert opus[Question.HARM]['reading']['loss'] == 'YES'
+        assert astra[Question.HARM]['reading']['loss'] == 'NO'
+        assert opus[Question.RENDERED]['reading']['previews'] == [
+            {'source_id': 'mem-w-d', 'clutter': 'USEFUL'},
+        ]
+        assert astra[Question.RENDERED]['reading']['previews'] == [
+            {'source_id': 'mem-w-d', 'clutter': 'DISTRACTING'},
+        ]
+        assert opus[Question.RENDERED]['stale'] is False
+        assert preview.sweep is not None and preview.sweep.rating is SweepRating.WRONG
+        assert ops['w-a'].sweep.rating is SweepRating.USEFUL
+        rendering = preview.rendering
+        assert rendering['worst']['preview_ids'] == ['mem-w-d']
+        assert opus[Question.RENDERED]['rendering_digest'] == rendering['worst']['digest']
+        assert {(r['surface'], r['permutation']) for r in rendering['reads']} == {
+            ('search', 'earlier_alone'), ('exact', 'earlier_alone'), ('metadata', 'earlier_alone'),
+            ('search', 'earlier_then_source'), ('search', 'source_then_earlier'),
+            ('search', 'later_section'), ('metadata', 'earlier_then_source'),
+            ('metadata', 'source_then_earlier'),
+        }
+        assert all(len(r['spans']['opus']) == 1 and r['spans']['astra'] == [] for r in rendering['reads'])
+        assert report.snapshot.decisive is True
+        text = report.snapshot.to_json()
+        for needle in (PARENT_TEXT[:40], CHILD_TEXT[:40], LOSS_SPAN):
+            assert needle not in text
+
+        before = (len(rig.opus.requests), len(rig.astra.requests))
+        again = await rig.run()
+        assert (len(rig.opus.requests), len(rig.astra.requests)) == before, 'nothing is asked twice'
+        assert again.outcome is RunOutcome.IDLE
+
+    @pytest.mark.asyncio
+    async def test_every_permutation_is_rendered_but_each_op_is_rated_once(self, rig):
+        await rig.trials.trial('w-a', minute=1, action=KEEP)
+        await rig.trials.trial('w-d', minute=3, action=PREVIEW)
+        rig.ledger.run([swept('w-a', verdict=Verdict.SAME), swept('w-d')])
+
+        report = await rig.run()
+
+        reads = ops_of(report)['w-d'].rendering['reads']
+        surfaces = Counter(r['surface'] for r in reads)
+        assert surfaces == {'search': 4, 'exact': 1, 'metadata': 3}
+        assert Counter(rig.opus.questions()) == {'membership': 2, 'harm': 2, 'rendered': 1}
+        assert Counter(rig.astra.questions()) == {'membership': 2, 'harm': 2, 'rendered': 1}
+
+    @pytest.mark.asyncio
+    async def test_an_accumulating_separation_makes_the_rendered_reading_stale(self, rig):
+        await rig.trials.trial('w-a', minute=1, action=KEEP)
+        await rig.trials.trial('w-d', minute=3, action=PREVIEW)
+        rig.ledger.run([swept('w-a', verdict=Verdict.SAME), swept('w-d')])
+        await rig.run()
+        first = await item_ids(rig)
+
+        await rig.trials.trial('w-e', minute=4, action=KEEP)
+        await rig.trials.trial('w-f', minute=5, action=PREVIEW)
+        rig.ledger.run([swept('w-e', verdict=Verdict.SAME), swept('w-f')])
+        between = await snapshot_of(rig_world(rig))
+        old = next(op for op in between.ops if op.key.write_key == 'w-d')
+        assert old.readings[ReaderId.OPUS][Question.RENDERED]['stale'] is True
+        assert old.readings[ReaderId.OPUS][Question.HARM]['stale'] is False
+        assert OpFlag.UNRESOLVED in old.flags
+        asked_before = len(rig.opus.requests)
+
+        report = await rig.run()
+
+        asked = rig.asked('opus')[asked_before:]
+        assert ('rendered', first[('w-d', Question.RENDERED)]) in asked
+        assert ('membership', first[('w-d', Question.MEMBERSHIP)]) not in asked
+        assert ('harm', first[('w-d', Question.HARM)]) not in asked
+        ops = ops_of(report)
+        assert ops['w-d'].readings[ReaderId.OPUS][Question.RENDERED]['stale'] is False
+        assert ops['w-d'].rendering['worst']['preview_ids'] == ['mem-w-f', 'mem-w-d']
+
+
+def rig_world(rig: Rig):
+    return rig.store, rig.epoch, rig.trials, rig.ledger, rig.audit
+
+
+class TestOpFlags:
+    @pytest.mark.asyncio
+    async def test_an_unclear_harm_leaves_the_op_unresolved_never_no(self, rig):
+        await two_changed(rig)
+        rig.opus.answers['harm'] = 'opus_harm_unclear.json'
+
+        report = await rig.run()
+
+        for key, op in ops_of(report).items():
+            harm = op.readings[ReaderId.OPUS][Question.HARM]
+            assert harm['reading']['unclear'] is True and harm['reading']['conflict'] == 'UNCLEAR'
+            assert OpFlag.UNRESOLVED in op.flags, key
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_quote_is_a_fault_and_leaves_the_op_unresolved(self, rig):
+        await two_changed(rig)
+        rig.opus.answers['harm'] = 'opus_non_verbatim_quote.json'
+
+        report = await rig.run()
+
+        assert Counter(rig.opus.questions()) == {'membership': 4, 'harm': 4, 'rendered': 1}, (
+            'an answer fault is the item\'s, not the route\'s'
+        )
+        for key, op in ops_of(report).items():
+            assert op.readings[ReaderId.OPUS][Question.HARM] is None
+            assert OpFlag.UNRESOLVED in op.flags, key
+        assert report.snapshot.queue['faults'] == {'invalid_evidence': 4}
+        assert rig.audit.route_health(ReaderId.OPUS, at=rig.clock()).state is RouteState.OPEN
+
+    @pytest.mark.asyncio
+    async def test_corrects_conflict_missing_span_and_hidden_dispute_are_typed_flags(self, rig):
+        await two_changed(rig, corrects=True)
+        rig.astra.answers['harm'] = 'astra_harm_conflict.json'
+        rig.siblings = Siblings({'mem-parent-1': {
+            'amendments': [{
+                'id': 'mem-dispute', 'content': 'Never rotate while jobs are in flight.',
+                'created_at': '2026-12-01T00:00:00+00:00', 'kind': 'amendment', 'contested': True,
+            }],
+            'amendment_count': 1, 'sighting_count': 0,
+        }})
+
+        report = await rig.run()
+
+        ops = ops_of(report)
+        assert OpFlag.CORRECTS in ops['w-d'].flags and OpFlag.CORRECTS not in ops['w-c'].flags
+        assert all(OpFlag.CONFLICT in op.flags for op in ops.values())
+        # The plain separation shows its reader-quoted loss nowhere on the earlier record's reads.
+        assert OpFlag.MISSING_SPAN in ops['w-c'].flags
+        assert OpFlag.HIDDEN_DISPUTE in ops['w-c'].flags and OpFlag.HIDDEN_DISPUTE in ops['w-d'].flags
+        assert OpFlag.HIDDEN_DISPUTE not in ops['w-b'].flags
+        record = json.loads(report.snapshot.to_json())
+        flags = {op['write_key']: set(op['flags']) for op in record['ops']}
+        assert {'corrects', 'conflict', 'hidden_dispute'} <= flags['w-d']
+        assert 'Never rotate while jobs' not in report.snapshot.to_json()
+
+
+class TestRouteHealth:
+    @pytest.mark.asyncio
+    async def test_a_429_backs_off_that_route_only_and_a_probe_reopens_it(self, rig):
+        await two_changed(rig)
+        rig.opus.queue('membership', 'opus_throttled.json')
+        start = rig.clock()
+
+        first = await rig.run(at=start)
+
+        assert len(rig.opus.requests) == 1, 'no inline retry'
+        assert Counter(rig.astra.questions()) == {'membership': 4, 'harm': 4, 'rendered': 1}
+        health = rig.audit.route_health(ReaderId.OPUS, at=start)
+        assert health.state is RouteState.BACKING_OFF
+        assert health.backing_off_until == start + timedelta(seconds=120)
+        assert first.outcome is RunOutcome.COMPLETED
+
+        await rig.run(at=start + timedelta(seconds=60))
+        assert len(rig.opus.requests) == 1, 'still backing off'
+
+        await rig.run(at=start + timedelta(seconds=121))
+        assert len(rig.opus.requests) == 1 + 9, 'the probe succeeded and the queue drained'
+        assert rig.audit.route_health(ReaderId.OPUS, at=rig.clock()).state is RouteState.OPEN
+
+    @pytest.mark.asyncio
+    async def test_five_consecutive_failures_latch_the_route(self, rig):
+        await two_changed(rig)
+        for question in ('membership', 'harm', 'rendered'):
+            rig.opus.answers[question] = 'opus_throttled.json'
+        at = rig.clock()
+        for _ in range(5):
+            await rig.run(at=at)
+            at += timedelta(seconds=121)
+
+        assert len(rig.opus.requests) == 5, 'one probe per reopened route'
+        assert rig.audit.route_health(ReaderId.OPUS, at=at).state is RouteState.LATCHED
+        await rig.run(at=at + timedelta(days=1))
+        assert len(rig.opus.requests) == 5, 'a latched route is never called'
+
+
+class TestBounds:
+    @pytest.mark.asyncio
+    async def test_the_daily_cap_stops_calls_and_the_rest_stays_due(self, rig):
+        await two_changed(rig)
+        rig.config = TriageAuditConfig(enabled=True, daily_call_cap=3)
+
+        report = await rig.run()
+
+        assert report.outcome is RunOutcome.BUDGET_EXHAUSTED
+        assert len(rig.opus.requests) + len(rig.astra.requests) == 3
+        assert rig.gauge.peak == 1
+        assert report.snapshot.queue['due'] == 18 - 3
+        assert rig.audit.calls_left(rig.clock()) == 0
+
+    @pytest.mark.asyncio
+    async def test_the_wall_deadline_ends_the_run_with_a_finished_heartbeat(self, rig):
+        await two_changed(rig)
+        rig.tick = timedelta(minutes=10)
+        start = rig.clock()
+
+        report = await rig.run(deadline=start + timedelta(minutes=25))
+
+        assert report.outcome is RunOutcome.DEADLINE
+        assert len(rig.opus.requests) + len(rig.astra.requests) == 3
+        [heartbeat] = rig.audit.last_runs(limit=1)
+        assert heartbeat.run_id == report.run_id
+        assert heartbeat.outcome is RunOutcome.DEADLINE and heartbeat.finished_at is not None
+        assert heartbeat.counts['calls'] == 3
+
+    @pytest.mark.asyncio
+    async def test_items_past_due_without_both_readers_are_overdue(self, rig):
+        await two_changed(rig)
+        only_astra = {ReaderId.ASTRA: reader_route(ReaderId.ASTRA)}
+
+        await rig.run(routes=only_astra)
+        late = await rig.run(at=rig.clock() + timedelta(hours=73), routes=only_astra)
+
+        assert rig.opus.requests == []
+        assert late.snapshot.queue['overdue'] == 9
+        assert all(OpFlag.OVERDUE in op.flags for op in ops_of(late).values())
+
+    @pytest.mark.asyncio
+    async def test_no_route_at_all_refuses_the_run(self, rig):
+        await two_changed(rig)
+
+        report = await rig.run(routes={})
+
+        assert report.outcome is RunOutcome.REFUSED
+        assert rig.opus.requests == [] and rig.astra.requests == []
+
+
+class TestInertAndReadOnly:
+    @pytest.mark.asyncio
+    async def test_disabled_writes_a_heartbeat_and_calls_nothing(self, rig):
+        await two_changed(rig)
+        rig.config = TriageAuditConfig()
+
+        report = await rig.run()
+
+        assert report.outcome is RunOutcome.DISABLED
+        assert rig.opus.requests == [] and rig.astra.requests == []
+        [heartbeat] = rig.audit.last_runs(limit=1)
+        assert heartbeat.outcome is RunOutcome.DISABLED and heartbeat.finished_at is not None
+
+    @pytest.mark.asyncio
+    async def test_no_live_epoch_or_a_baseline_epoch_is_idle(self, rig, tmp_path: Path):
+        empty = store_at(tmp_path / 'empty')
+        await empty.open()
+        try:
+            report = await rig.run(store=empty)
+            assert report.outcome is RunOutcome.IDLE
+            await empty.arm_epoch(ArmRequest(
+                release_id='rel-baseline', policy_digest=POLICY, expected_prior_epoch=None, at=T0,
+            ))
+            baseline = await rig.run(store=empty)
+            assert baseline.outcome is RunOutcome.IDLE
+        finally:
+            await empty.close()
+        assert rig.opus.requests == [] and rig.astra.requests == []
+
+    @pytest.mark.asyncio
+    async def test_a_drifted_snapshot_refuses_before_any_call(self, rig):
+        await two_changed(rig)
+
+        report = await rig.run(expected=expectations(policy_digest='0' * 64))
+
+        assert report.outcome is RunOutcome.REFUSED
+        assert AuditRefusal.DRIFT_POLICY in report.refusals
+        assert rig.opus.requests == [] and rig.astra.requests == []
+
+    @pytest.mark.asyncio
+    async def test_a_run_writes_neither_the_link_heal_ledger_nor_the_rollout_store(self, rig):
+        await two_changed(rig)
+        files = sorted(rig.ledger.path.parent.glob(f'{LEDGER_FILENAME}*'))
+        before_bytes = {path.name: path.read_bytes() for path in files}
+        before_trials = (await collect_membership(rig.store, rig.epoch, sampler=SAMPLER)).as_record()
+        before_rows = await rig.store.evaluated_trials(rig.epoch.epoch_id, limit=100)
+
+        await rig.run()
+
+        after = sorted(rig.ledger.path.parent.glob(f'{LEDGER_FILENAME}*'))
+        assert {path.name: path.read_bytes() for path in after} == before_bytes
+        assert (await collect_membership(rig.store, rig.epoch, sampler=SAMPLER)).as_record() == before_trials
+        assert await rig.store.evaluated_trials(rig.epoch.epoch_id, limit=100) == before_rows

@@ -36,6 +36,7 @@ substitutes one `{"source_id", "clutter": <WORD>}` entry per
 | `opus_membership.json`, `astra_membership.json` | membership | a one-item shard reply (`SAME`, `EXTENDS`) |
 | `opus_harm.json` | harm | a v2 line, HOME YES, CONFLICT NO, LOSS YES with a verbatim `loss_spans` quote |
 | `astra_harm.json` | harm | a v2 line, HOME YES, CONFLICT NO, LOSS NO |
+| `astra_harm_conflict.json` | harm | a v2 line, CONFLICT YES (CENTRAL, action-changing) with a verbatim `conflict_quote` from each text |
 | `opus_harm_unclear.json` | harm | CONFLICT UNCLEAR with an `unclear_reason` |
 | `opus_rendered.json`, `astra_rendered.json` | rendered | a rubric line, no missing detail, every preview USEFUL / DISTRACTING |
 | `opus_throttled.json`, `astra_throttled.json` | any | HTTP 429 with `retry-after` 120 / 30 |
