@@ -451,6 +451,20 @@ class MergeIntake:
             None,
         )
 
+    def halted_lane_waiter(self, task_id: str) -> MergeRequest | None:
+        """The undecided request of *task_id* waiting in a halted lane's buffer, or None.
+
+        :func:`answers_to` matches, so a coalesced train member matches by its
+        own task id.  A request already picked (merging or verifying) is not in
+        a buffer, so it never counts: its wait ends on its own (task 12013).
+        """
+        return next(
+            (req for lane in self._lanes if self._halt.is_lane_halted(lane)
+             for req in self._lane_buffers[lane]
+             if not req.result.done() and answers_to(req, None, task_id)),
+            None,
+        )
+
     def queued_arrivals(self) -> list[MergeRequest]:
         """Requests still on the external queue, not yet drained into a lane buffer.
 
