@@ -464,6 +464,15 @@ def _docs_shape_refusal(root: Path, target: Path, grant: Path) -> str | None:
     return None
 
 
+def ensure_codex_home(grants: CodexHomeGrants) -> None:
+    """Fail-loud pre-creation of the codex rows: a missing thread-writer-locks/tmp is fatal to codex
+    init, and a missing auth.lock re-opens the refresh-burn hazard (``plans/os-sandbox-codex-home-writer-audit.md``)."""
+    for path in (grants.sessions, grants.tmp, grants.thread_writer_locks, grants.shell_snapshots):
+        path.mkdir(parents=True, exist_ok=True)
+    if grants.auth is not None:
+        grants.auth.lock.touch(exist_ok=True)
+
+
 def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     """Best-effort, side-effecting pre-creation of every carve-out that must
     exist before the sandbox is built. The tuple below is the one list of them.
@@ -491,7 +500,12 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     path is attempted independently, so one failure never suppresses the
     rest. Does no logging: the caller (``TaskWorkflow._ensure_sandbox_dirs``)
     owns the operator-facing warning and the ``task_id`` triage context.
+
+    The codex rows, when present, are created first by ``ensure_codex_home``
+    and are fail-loud: its ``OSError`` propagates instead of being returned.
     """
+    if write_set.codex_home is not None:
+        ensure_codex_home(write_set.codex_home)
     failed: list[Path] = []
     for path in (
         write_set.claude_fleet, write_set.tree_sitter_cache, write_set.markup_guard_journal,
