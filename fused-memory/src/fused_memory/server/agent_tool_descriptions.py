@@ -100,6 +100,8 @@ Reply. {'results': [...]}, plus degraded, failed_stores and failed_store_diagnos
 
 Grouping. A child record (an amendment or sighting, whose metadata carries parent_id) folds into its parent's result, and a child-only match is replaced by the parent, so fewer than limit results is normal. A result with children carries a grouped block: amendment_count and sighting_count are exact, while the amendments list is truncated (marked truncated: True), so never read it as the whole set. A matched child's full text is in grouped['matched_children'], or in its amendments entry, marked matched: True. grouped['children_unavailable'] means the child read FAILED, not that there are none. A top-level parent_unresolved: True marks a child whose parent could not be found.
 
+related_notes lists separate records that qualify a result, each with its own id; related_notes_unavailable: that read FAILED.
+
 Attribution. Each top-level result carries agent_id (the writer), task_id (the writer's metadata task_id) and project_id beside created_at, null when unrecorded. project_id is the scope the record is stored under, not its origin; Graphiti results carry no agent_id or task_id.
 
 topic_anchored: True marks a topic's canonical record pinned into the window by rule because a returned result carries its metadata.topic. Its position is by order, so its relevance_score is meaningless. The window stays limit long.

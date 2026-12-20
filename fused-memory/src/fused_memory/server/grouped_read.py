@@ -54,7 +54,7 @@ from fused_memory.memory_metadata import EXPERIMENTAL_KEY_PREFIX, SUPERSEDED_BY_
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult, mem0_hit_attribution
 from fused_memory.utils.async_utils import gather_collect
-from fused_memory.utils.clip_disclosure import elide_text
+from fused_memory.utils.clip_disclosure import TextClip, elide_text
 from fused_memory.utils.mem0_content_keys import mem0_payload_text
 
 if TYPE_CHECKING:
@@ -78,8 +78,11 @@ PARENT_ID_KEY = 'parent_id'
 DEFAULT_AMENDMENT_TEXT_CHARS: int = WriteTriageConfig.model_fields['judge_field_chars'].default
 
 
-def _require_positive_text_cap(amendment_text_chars: object) -> None:
+def require_positive_text_cap(amendment_text_chars: object) -> None:
     """Reject a bad cap at the entry point, ahead of any fault containment.
+
+    The one owner of the text-cap rule: ``server/related_notes.py`` clips its
+    previews at the same cap and checks it here.
 
     Inside the child reads a bad cap would be reported as ``children_unavailable``
     — a caller's error mistaken for a backend fault.
@@ -238,12 +241,21 @@ def is_contested_child(meta: Mapping[str, Any] | None) -> bool:
     return bool((meta or {}).get(CONTESTED_METADATA_KEY))
 
 
+def amendment_clip(text: str, cap: int = DEFAULT_AMENDMENT_TEXT_CHARS) -> TextClip:
+    """The single text rule for a nested body: *text* up to *cap*, and the fact of any cut.
+
+    ``server/related_notes.py`` reads the fact too, so a related-note preview
+    quotes exactly what an amendment would and says when it was cut.
+    """
+    return elide_text(text, cap, field='content')
+
+
 def amendment_text(text: str, cap: int = DEFAULT_AMENDMENT_TEXT_CHARS) -> str:
     """What a reader of the parent sees of an amendment: *text* up to *cap*, a cut marked and counted."""
-    return elide_text(text, cap, field='content').text
+    return amendment_clip(text, cap).text
 
 
-def _nested_entry_metadata(meta: Mapping[str, Any] | None) -> dict[str, str]:
+def nested_entry_metadata(meta: Mapping[str, Any] | None) -> dict[str, str]:
     """The metadata a nested entry carries, projected from *meta* for the wire.
 
     A PROJECTION over :data:`NESTED_ENTRY_METADATA_KEYS`, never the payload
@@ -284,11 +296,11 @@ def _amendment_entry(row: Mapping[str, Any], amendment_text_chars: int) -> dict[
         entry['contested'] = True
     # The child's ORIGIN project and supersession mark, so a consumer holding
     # only this entry can still classify the body it carries — see
-    # :func:`_nested_entry_metadata`.  Omitted (never ``{}``) when the child
+    # :func:`nested_entry_metadata`.  Omitted (never ``{}``) when the child
     # carries none, matching the fault-only/omit-when-absent convention
     # ``contested`` and ``truncated`` already follow: the common corpus is
     # untagged and pays no wire cost.
-    if projected := _nested_entry_metadata(payload):
+    if projected := nested_entry_metadata(payload):
         entry['metadata'] = projected
     return entry
 
@@ -342,7 +354,7 @@ async def build_grouped_document(
     grouping as a whole one.  A bad *amendment_text_chars* is the caller's
     error, not a read fault, so it raises ``ValueError`` instead.
     """
-    _require_positive_text_cap(amendment_text_chars)
+    require_positive_text_cap(amendment_text_chars)
     try:
         return await _read_grouped_document(
             service, project_id, canonical_id, amendment_text_chars,
@@ -431,12 +443,13 @@ def child_parent_id(meta: Mapping[str, Any] | None) -> str | None:
     """The parent id *meta* points at, or ``None`` when it is not a child's.
 
     Modules that ask "is this Mem0 record a child, and of what?" call this
-    rather than restating the rule. One copy remains:
-    ``services/topic_anchor.py::_is_child_shaped``. That copy is
-    stricter: it answers "not a child" for a non-``str`` ``kind``, where this
-    function raises ``TypeError`` on an unhashable one, so swapping it for a
-    call to this function must keep that guard. Task 6720 moves this function
-    into ``memory_metadata.py`` and removes that copy.
+    rather than restating the rule. Two copies remain:
+    ``services/topic_anchor.py::_is_child_shaped`` and
+    ``services/memory_service.py::_require_standalone_mem0_note``. Both are
+    stricter: they answer "not a child" for a non-``str`` ``kind``, where this
+    function raises ``TypeError`` on an unhashable one, so swapping either
+    copy for a call to this function must keep that guard. Task 6720 moves
+    this function into ``memory_metadata.py`` and removes both copies.
 
     A child is identified STRICTLY by ``metadata.parent_id`` plus a child
     ``kind`` (D5): a shared ``topic`` is not a grouping key, and two entries
@@ -623,7 +636,7 @@ def _pin_matched_child(block: dict[str, Any], hit: Any) -> None:
     regression this function exists to stop.
 
     A pinned entry also carries the child's ORIGIN-PROJECT TAGS and
-    supersession mark (see :func:`_nested_entry_metadata`) alongside ``kind``,
+    supersession mark (see :func:`nested_entry_metadata`) alongside ``kind``,
     because a pinned body is agent-visible content — the orchestrator briefing
     renders it verbatim into a dispatched agent's prompt — and a reader can
     only classify it if that metadata rides along with the body.
@@ -662,13 +675,13 @@ def _pin_matched_child(block: dict[str, Any], hit: Any) -> None:
         'kind': meta.get('kind'),
         'matched': True,
     }
-    # Omitted (never ``{}``) when untagged — see :func:`_nested_entry_metadata`.
-    if projected := _nested_entry_metadata(meta):
+    # Omitted (never ``{}``) when untagged — see :func:`nested_entry_metadata`.
+    if projected := nested_entry_metadata(meta):
         entry['metadata'] = projected
     pinned.append(entry)
 
 
-def _represented_ids(parent_block: Mapping[str, Any] | None) -> set[str]:
+def represented_child_ids(parent_block: Mapping[str, Any] | None) -> set[str]:
     """Every child id *parent_block* demonstrably accounts for.
 
     A listed amendment names the child whose text it carries; a pin
@@ -682,6 +695,27 @@ def _represented_ids(parent_block: Mapping[str, Any] | None) -> set[str]:
         if isinstance(entry_id, str) and entry_id:
             ids.add(entry_id)
     return ids
+
+
+def matched_child_ids(results: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    """The ids of the children a grouped reply folded because they matched, in reply order.
+
+    A matched child is a nested entry marked ``matched`` by
+    :func:`_pin_matched_child`, in its parent's ``amendments`` or
+    ``matched_children``; this module owns that marker. Ids only, never text.
+    """
+    ids: dict[str, None] = {}
+    for entry in results:
+        block = entry.get('grouped') if isinstance(entry, dict) else None
+        if not isinstance(block, dict):
+            continue
+        for nested in [*(block.get('amendments') or []), *(block.get(MATCHED_CHILDREN_KEY) or [])]:
+            if not isinstance(nested, dict) or not nested.get('matched'):
+                continue
+            nested_id = nested.get('id')
+            if isinstance(nested_id, str) and nested_id:
+                ids[nested_id] = None
+    return tuple(ids)
 
 
 def _suppress_child(
@@ -714,7 +748,7 @@ def _suppress_child(
     if not isinstance(child_id, str) or not child_id:
         # Neither pinnable nor checkable — so it cannot be shown to be there.
         return False
-    return child_id in _represented_ids(parent_block)
+    return child_id in represented_child_ids(parent_block)
 
 
 async def group_search_results(
@@ -779,7 +813,7 @@ async def group_search_reply(
     reporting it are taken in ONE place, so the tool stamps what grouping did
     rather than re-deriving it from the hit count.
     """
-    _require_positive_text_cap(amendment_text_chars)
+    require_positive_text_cap(amendment_text_chars)
     hits = list(results)
     skipped = grouping_skipped_marker(len(hits))
     if skipped is not None:
@@ -972,7 +1006,7 @@ async def group_memory_document(
     satisfy D6 — a child's content is never unreachable — one by keeping the
     child, the other by surfacing the group.
     """
-    _require_positive_text_cap(amendment_text_chars)
+    require_positive_text_cap(amendment_text_chars)
     parent_id = child_parent_id(record.get('metadata'))
     if parent_id is None:
         return await build_grouped_document(

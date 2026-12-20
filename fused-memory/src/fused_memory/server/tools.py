@@ -234,6 +234,7 @@ from fused_memory.server.grouped_read import (
     SIGHTING_KIND,
     group_memory_document,
     group_search_reply,
+    matched_child_ids,
 )
 from fused_memory.server.guard_excerpt import excerpt_fields
 from fused_memory.server.link_ack import LINK_ACK_KEY, link_ack
@@ -271,6 +272,11 @@ from fused_memory.server.near_duplicate_guard import (
 )
 from fused_memory.server.read_deadline import ReadDeadline
 from fused_memory.server.rejected_write_recording import record_rejected_write
+from fused_memory.server.related_notes import (
+    RELATED_NOTES_UNAVAILABLE_KEY,
+    ReadSurface,
+    RelatedNotes,
+)
 from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
     resolver_unavailable_body,
@@ -1645,11 +1651,15 @@ def create_mcp_server(
     read_deadline: ReadDeadline | None = None,
     add_memory_replay: AddMemoryReplay | None = None,
     triage_observer: TriageObserver | None = None,
+    related_notes: RelatedNotes | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools.
 
     ``triage_observer`` (write-triage shadow, task 14596) is handed each fresh,
     triaged add_memory write; ``None`` leaves the write path exactly as it was.
+    ``related_notes`` (``server/related_notes.py``, task 14597) decorates the
+    search, get_memory_by_id and get_memories_by_metadata replies; ``None``
+    leaves every reply exactly as it was.
     """
 
     mcp = SchemaCachingFastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
@@ -1662,6 +1672,20 @@ def create_mcp_server(
     )
 
     _resolver = per_use_id_resolver(memory_service, id_resolver)
+
+    async def _decorate_related(
+        entries: list[dict[str, Any]], *, surface: ReadSurface, project_id: str,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """*entries* with their related notes, and the reply fields a contained fault adds (else ``{}``)."""
+        if related_notes is None:
+            return entries, {}
+        decorated = await related_notes.decorate(
+            entries, surface=surface, project_id=project_id,
+            text_cap=resolve_judge_field_chars(memory_service),
+        )
+        if decorated.unavailable is None:
+            return decorated.entries, {}
+        return decorated.entries, {RELATED_NOTES_UNAVAILABLE_KEY: decorated.unavailable}
     _taskmaster_configured = task_interceptor is not None
     _task_facts_reader: TaskFactsReader | None = task_interceptor
 
@@ -5166,9 +5190,23 @@ def create_mcp_server(
                     extra={'project_id': project_id},
                 )
                 grouped_results = [r.model_dump() for r in results]
-            response: dict[str, Any] = {'results': grouped_results}
+            response: dict[str, Any] = {}
             if skipped is not None:
                 response[GROUPING_SKIPPED_KEY] = skipped
+            # Pre-repair redirect count (write-triage shadow): the ids of the
+            # children this reply folded into their parents, never the query.
+            # note_redirects is synchronous and never raises.
+            if triage_observer is not None and (folded := matched_child_ids(grouped_results)):
+                triage_observer.note_redirects(project_id, folded)
+            # After ranking, promotion and grouping, so a related note never
+            # moves or groups a hit. The telemetry below summarises the ranked hits
+            # only: read_telemetry.summarize_search_results ignores related_notes,
+            # so a preview's source id never reaches result_summary.
+            grouped_results, related_fault = await _decorate_related(
+                grouped_results, surface=ReadSurface.SEARCH, project_id=project_id,
+            )
+            response.update(related_fault)
+            response['results'] = grouped_results
             task_facts = await task_facts_field(
                 results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
                 declared_links_unavailable=getattr(results, 'declared_links_unavailable', None),
@@ -5587,7 +5625,7 @@ def create_mcp_server(
         Returns:
             {'memories': [...], 'project_id': ..., 'filters': ..., 'limit': ...,
             'truncated': bool, 'total': int} on success, or {'error': ..., 'error_type': ...}
-            on failure.
+            on failure. A record may carry related_notes, separate records that qualify it.
         """
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
@@ -5608,6 +5646,12 @@ def create_mcp_server(
         else:
             total = returned
         truncated = total > returned
+        # Decorated after the counts, so total and truncated describe the raw list.
+        related_fault: dict[str, Any] = {}
+        if isinstance(memories, list):
+            memories, related_fault = await _decorate_related(
+                memories, surface=ReadSurface.METADATA, project_id=project_id,
+            )
         return {
             'memories': memories,
             'project_id': project_id,
@@ -5615,6 +5659,7 @@ def create_mcp_server(
             'limit': limit,
             'truncated': truncated,
             'total': total,
+            **related_fault,
         }
 
     @mcp.tool()
@@ -5701,7 +5746,8 @@ def create_mcp_server(
             read. Any other non-uuid id is a ``ValidationError`` with a ``hint``.
 
             ``{'found': True, 'memory_id', 'project_id', 'content', 'metadata'}``
-            on a hit (``metadata`` is the full raw Qdrant payload); ``{'found':
+            on a hit (``metadata`` is the full raw Qdrant payload; optional
+            ``related_notes``); ``{'found':
             False, 'memory_id', 'project_id'}`` on a genuine miss — plus
             ``'tombstone': {'deleter', 'deleting_run_id', 'deleting_agent_id',
             'deleted_at', 'absorbed_by', victim
@@ -5830,6 +5876,11 @@ def create_mcp_server(
             grouped = None
         if grouped:
             hit['grouped'] = grouped
+        # After grouping, so a child keeps its grouped.parent block as it is.
+        [hit], related_fault = await _decorate_related(
+            [hit], surface=ReadSurface.EXACT, project_id=project_id,
+        )
+        hit.update(related_fault)
         return hit
 
     @mcp.tool()

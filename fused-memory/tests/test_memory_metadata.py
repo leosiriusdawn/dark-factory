@@ -369,6 +369,9 @@ class TestKeyLayers:
             'task_links',
             'task_link_relations',
             'file_links',
+            # The related-note reference, written only by
+            # memory_metadata.stamp_related_note (task 14597).
+            'related_note',
         }) == SERVER_STAMPED_KEYS
 
     def test_unverified_claim_tag_is_a_server_stamped_key(self):
