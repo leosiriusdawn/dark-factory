@@ -5454,22 +5454,36 @@ command exit 1.
 
 **Antigravity (agy) sign-in.** The `gemini-4-neon-high-antigravity` arm runs
 Gemini 4 Neon through the Antigravity CLI on the Antigravity plan (task 14533).
-It signs in from ONE provisioned token file, which each run copies into its own
-home: `$ORCH_ANTIGRAVITY_HOME`, else `<operator config dir>/antigravity`
-(`~/.config/orchestrator/antigravity` unless `XDG_CONFIG_HOME` is set), at
+It signs in from ONE provisioned token file in ONE provisioned home, and each
+run copies that file into its own home. The home is `$ORCH_ANTIGRAVITY_HOME`,
+else `<operator config dir>/antigravity` (`~/.config/orchestrator/antigravity`
+unless `XDG_CONFIG_HOME` is set). Which file in it is the sign-in follows agy's
+own rule: `.gemini/antigravity-cli/antigravity-oauth-token-unified` while the
+0-byte marker `.gemini/antigravity-unified-session` exists, else
 `.gemini/antigravity-cli/antigravity-oauth-token`
-(`orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin_token_path`).
-Until that file exists the arm skips as `no_credentials`. The evidence is in
-[plans/antigravity-harness-probe-2026-12.md](plans/antigravity-harness-probe-2026-12.md).
+(`orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin`). Until the
+file that rule names exists the arm skips as `no_credentials`; a marker alone is
+not a sign-in. The evidence is in
+[plans/antigravity-harness-probe-2026-12.md](plans/antigravity-harness-probe-2026-12.md)
+(a) and (a2).
 
 - **Provision** (browser OAuth, so only Leo can do it):
-  `HOME=~/.config/orchestrator/antigravity env -u DBUS_SESSION_BUS_ADDRESS agy login --no-browser`.
-  D-Bus must be unset. With it set, agy copies the token into the desktop
-  keyring, and from then on every `agy` on the host is signed in, whatever its
-  `HOME` (probe note (a)). The arm's own child env drops it for the same reason.
-- **Check**: the same env with `agy login --status` (rc 0 means signed in) and
-  `agy usage`, which reads the plan's `gemini-weekly` and `gemini-5h` quota
-  without a model call.
+  `HOME=~/.config/orchestrator/antigravity DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent agy login --no-browser`.
+  The session bus must be unreachable. Unsetting the variable is NOT enough:
+  agy 1.6.1 then dials `/run/user/<uid>/bus`, copies the token into the
+  desktop keyring, and from then on every `agy` on the host is signed in,
+  whatever its `HOME` (probe note (a2)). The arm's own child env pins the same
+  unreachable address for the same reason.
+- **Check**, in the same env: `agy login --status` exits 0 (signed in), agy
+  logs `Failed to load stored token from keyring, falling back to file`, and
+  the token file the marker rule names is present. `agy usage` reads the plan's
+  `gemini-weekly` and `gemini-5h` quota without a model call.
+- **A token that leaked into the keyring** (a login with the bus reachable)
+  signs in every `agy` on the host. Remove the item ("Password for
+  'antigravity-unified' on 'gemini'" on 1.6.1, `'antigravity'` on 1.6.0) by
+  its D-Bus object path:
+  `busctl --user call org.freedesktop.secrets <item path> org.freedesktop.Secret.Item Delete`.
+  Never use `agy logout` for this: it may revoke the token server-side.
 - **Renewal**: re-run the login when `agy login --status` turns rc 1. No
   orchestrator restart is needed: the arm reads the file at every run, and agy
   refreshes an expired access token from the copy itself.

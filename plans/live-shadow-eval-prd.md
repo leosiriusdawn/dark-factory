@@ -1157,8 +1157,11 @@ are asked the same question, so a family's bias toward its own kind shows as a g
   allowance is spent settles the cell `cap_excluded` with reason `credits_exhausted`.
 - The orchestrator's own Antigravity sign-in file must exist before
   `gemini-4-neon-high-antigravity` can open a cell: `$ORCH_ANTIGRAVITY_HOME`, else
-  `~/.config/orchestrator/antigravity`, at `.gemini/antigravity-cli/antigravity-oauth-token`
-  (`orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin_token_path`). Only Leo can
+  `~/.config/orchestrator/antigravity`, at the token file agy's marker rule names
+  (`.gemini/antigravity-cli/antigravity-oauth-token-unified` while
+  `.gemini/antigravity-unified-session` exists, else
+  `.gemini/antigravity-cli/antigravity-oauth-token`;
+  `orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin`). Only Leo can
   create it (browser OAuth); operator task 14568 provisions it, by the recipe in `OPERATIONS.md`.
   Until it exists the arm skips as `no_credentials`.
 - The Codex arms run on the ChatGPT login only (task 14423). Every eval and shadow codex child
