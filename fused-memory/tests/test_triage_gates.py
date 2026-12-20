@@ -38,6 +38,7 @@ from _triage_gate_fixtures import (
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.triage_audit import AuditRefusal, OpFlag
 from fused_memory.maintenance.triage_cohort import (
+    PENDING_FLAGS,
     Arm,
     CohortOp,
     Component,
@@ -567,6 +568,17 @@ def test_a_treated_safety_delivery_or_duplicate_failure_stops_at_once(
         decision = _canary(ops, now=now)
         assert decision.outcome is GateOutcome.STOP and decision.reasons == {reason}
         assert decision.findings[0].op_ids == (first.op_id,)
+
+
+@pytest.mark.parametrize('flag', sorted(frozenset(OpFlag) - PENDING_FLAGS))
+def test_every_flag_that_owes_no_evidence_is_a_safety_failure(flag: OpFlag) -> None:
+    """Flags are classified fail-closed: one that is not pending blocks, so an added one cannot pass silently."""
+    ops = _canary_ops()
+    first = next(op for op in ops if op.changed and op.arm is Arm.TREATED)
+    ops = [dataclasses.replace(op, flags=frozenset({flag})) if op is first else op for op in ops]
+    decision = _canary(ops, now=START + DAY)
+    assert decision.outcome is GateOutcome.STOP and decision.reasons == {GateReason.SAFETY_FAILURE}
+    assert decision.findings[0].flag is flag and decision.findings[0].op_ids == (first.op_id,)
 
 
 def test_canary_clutter_is_judged_per_reader_over_actual_previews() -> None:

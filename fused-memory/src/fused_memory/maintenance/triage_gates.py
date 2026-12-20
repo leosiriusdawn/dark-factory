@@ -46,6 +46,7 @@ from typing import Any, Final
 
 from fused_memory.maintenance.triage_audit import AuditRefusal, OpFlag
 from fused_memory.maintenance.triage_cohort import (
+    PENDING_FLAGS,
     Arm,
     CohortOp,
     Component,
@@ -239,10 +240,9 @@ DRIFT_REFUSALS: Final = frozenset({
 #: Epoch-wide refusals whose causes are checked on the evaluated cohort's own ops instead.
 #: Every refusal in neither set is an unreadable audit, so one ε adds later fails closed.
 COHORT_SCOPED_REFUSALS: Final = frozenset({AuditRefusal.MEMBERSHIP_INCOMPLETE})
-#: Op facts that block a change outright (PRD §4).
-SAFETY_FLAGS: Final = frozenset({
-    OpFlag.CORRECTS, OpFlag.CONFLICT, OpFlag.MISSING_SPAN, OpFlag.MISSING_DETAIL, OpFlag.HIDDEN_DISPUTE,
-})
+#: Op facts that block a change outright (PRD §4): every flag that does not say evidence is
+#: still owed, so a flag ε adds later blocks until someone classifies it (fails closed).
+SAFETY_FLAGS: Final = frozenset(OpFlag) - PENDING_FLAGS
 
 
 @dataclass(frozen=True, slots=True)
