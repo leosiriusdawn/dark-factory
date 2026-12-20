@@ -987,12 +987,18 @@ watcher_max_crashloop_restarts: 5
 watcher_crashloop_window_secs: 600
 watcher_empty_queue_poll_secs: 60.0
 # Cost-runaway guard: a clean rotation shorter than watcher_misconfigured_min_rotation_secs
-# seconds is classified as degenerate (empty queue, SKILL.md drift, misconfigured env).
+# seconds is classified as degenerate (empty queue, SKILL.md drift, misconfigured env),
+# unless the supervisor honours its exit_reason=drained: that takes its own
+# arm, feeds no guard, and has its own rate alarm below (task 4000).
 # After watcher_max_misconfigured_clean_exits such exits within watcher_crashloop_window_secs
 # (reason 'watcher_misconfigured'), the supervisor stops and files the
 # watcher_supervisor_down L2; dispatch continues.
 watcher_misconfigured_min_rotation_secs: 120
 watcher_max_misconfigured_clean_exits: 5
+# Drained-exit rate alarm: this many honoured drained exits within the window files
+# a watcher_drained_exit_storm born-at-L2.  Never a trip; the supervisor keeps running.
+watcher_drained_exit_alarm_threshold: 20
+watcher_drained_exit_alarm_window_secs: 3600
 watcher_model: sonnet
 watcher_rotation_budget_usd: 40.0
 watcher_max_turns: 400

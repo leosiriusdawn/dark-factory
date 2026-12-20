@@ -1034,6 +1034,22 @@ class TestExecutorIdentity:
 
         assert Harness._WATCHER_OUTAGE_ALARM.role in SUPERVISOR_OUTAGE_ROLES
 
+    def test_every_watcher_supervisor_alarm_is_denied_to_the_executor(self) -> None:
+        from orchestrator.watcher_rotation_exit import (
+            WATCHER_DRAINED_CLAIM_DISPUTED_ALARM,
+            WATCHER_DRAINED_EXIT_STORM_ALARM,
+            WATCHER_SUPERVISOR_ROLE,
+        )
+
+        assert WATCHER_SUPERVISOR_ROLE in SUPERVISOR_OUTAGE_ROLES
+        for alarm in (WATCHER_DRAINED_CLAIM_DISPUTED_ALARM, WATCHER_DRAINED_EXIT_STORM_ALARM):
+            assert alarm.role in SUPERVISOR_OUTAGE_ROLES, (alarm.root_cause, alarm.role)
+            _assert_executor_never_claims_or_closes(Escalation(
+                id=f'esc-{alarm.root_cause}', task_id=alarm.task_id, agent_role=alarm.role,
+                severity='critical', category=alarm.category.value, summary=alarm.root_cause,
+                level=2, policy_class=None, claimed_at=None, claimed_by=None,
+            ))
+
     @pytest.mark.parametrize(
         ('agent_role', 'task_id'),
         (

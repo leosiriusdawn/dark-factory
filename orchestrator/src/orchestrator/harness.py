@@ -431,6 +431,20 @@ from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_hosts import HostPool, remote_runner_factory, task_verify_hosts
 from orchestrator.verify_runner import RunnerUnavailable
+from orchestrator.watcher_rotation_exit import (
+    WATCHER_DRAINED_CLAIM_DISPUTED_ALARM,
+    WATCHER_DRAINED_EXIT_STORM_ALARM,
+    WATCHER_EXIT_SCHEMA,
+    WATCHER_SUPERVISOR_ROLE,
+    WATCHER_SUPERVISOR_SENTINEL,
+    DrainCorroboration,
+    DrainVerdict,
+    RotationExit,
+    WatcherExitReason,
+    claimed_exit_reason,
+    classify_rotation_exit,
+    corroborate_drained_claim,
+)
 from orchestrator.workflow import (
     ResumeFailure,
     TaskWorkflow,
@@ -673,13 +687,17 @@ class WatcherRecoveryEvidence(StrEnum):
 
     HEALTHY_ROTATION = 'watcher recovered: a watcher rotation ran its full course and exited clean'
     DRAINED_QUEUE = 'watcher recovered: supervisor loop alive and no actionable L1 queued; no rotation ran'
+    DRAINED_ROTATION = (
+        'watcher recovered: a watcher rotation drained the L1 queue and exited with a '
+        'corroborated exit_reason=drained'
+    )
 
 
 # How a running supervisor loop clears the outage L2
 # (Harness._resolve_watcher_outage_l2); each cause below says when that applies.
 _WATCHER_OUTAGE_SELF_RESOLVES = (
-    'this escalation resolves itself at the next healthy rotation or drained poll '
-    'while no pause holds'
+    'this escalation resolves itself at the next healthy rotation, drained rotation '
+    'or drained poll while no pause holds'
 )
 
 
@@ -10308,12 +10326,13 @@ class Harness:
     # escalations.  One canonical root_cause keys all watcher-outage L2s
     # regardless of trip reason (crashloop / misconfigured / cost-ceiling /
     # disabled) — the dedup contract from plans/escalation-l2-tiering.md.
-    _WATCHER_OUTAGE_SENTINEL: str = '__watcher_supervisor__'
+    # Sentinel and role come from the leaf module, shared with the drained-exit alarms.
+    _WATCHER_OUTAGE_SENTINEL: str = WATCHER_SUPERVISOR_SENTINEL
     _WATCHER_OUTAGE_ROOT_CAUSE: str = 'watcher_supervisor_down'
     _WATCHER_OUTAGE_ALARM: ClassVar[BornAtL2Alarm] = BornAtL2Alarm(
         root_cause=_WATCHER_OUTAGE_ROOT_CAUSE,
         task_id=_WATCHER_OUTAGE_SENTINEL,
-        role='orchestrator-watcher-supervisor',
+        role=WATCHER_SUPERVISOR_ROLE,
         category=EscalationCategory.INFRA_ISSUE,
         suggested_action='investigate_watcher_supervisor',
         created_reason='watcher-supervisor-outage',
@@ -10440,7 +10459,7 @@ class Harness:
         """Resolve the pending watcher-outage L2 with *evidence*, unless the scheduler is paused.
 
         While any scheduler pause holds, the L2 stays open.  After a resume,
-        the next drained poll or healthy rotation clears it.
+        the next drained poll, healthy rotation or drained rotation clears it.
 
         No-op when no outage L2 is pending.  Best-effort: failures are
         swallowed (a missing scheduler fails closed) so the supervisor loop
@@ -16447,9 +16466,11 @@ class Harness:
         _scan_for_terminal_active_tasks).  Returns the AgentResult from
         invoke_with_cap_retry.
 
-        The agent is instructed to exit cleanly after ROTATION_ESCALATIONS or
-        ROTATION_HOURS — whichever fires first — and to emit its digest as its
-        final message.  The supervisor-side timeout is rotation_hours*3600 +
+        The agent is instructed to exit cleanly as soon as a drain finds no
+        actionable L1, or after ROTATION_ESCALATIONS or ROTATION_HOURS, and to
+        end every rotation with the structured output {exit_reason, digest}
+        that ``output_schema=WATCHER_EXIT_SCHEMA`` makes the CLI validate
+        (orchestrator/src/orchestrator/watcher_rotation_exit.py).  The supervisor-side timeout is rotation_hours*3600 +
         _WATCHER_TIMEOUT_GRACE_SECS so that a wedged agent that ignores its
         own rotation instructions is force-killed (classified as unclean, feeds
         the crashloop guard).  An exhausted cap-retry bound raises
@@ -16526,9 +16547,16 @@ class Harness:
             f'  ROTATION_ESCALATIONS={cfg.watcher_rotation_escalations}\n'
             f'  ROTATION_HOURS={cfg.watcher_rotation_hours}\n'
             f'\n'
-            f'When you have handled ROTATION_ESCALATIONS escalations '
-            f'or {cfg.watcher_rotation_hours} hours have elapsed since startup, '
-            f'emit your digest as the final message and exit cleanly.\n'
+            f'End the rotation with the structured output {{exit_reason, digest}}; '
+            f'the digest goes in `digest`. Choose exit_reason as follows:\n'
+            f'  drained -- as soon as a drain finds no actionable L1 (do NOT arm '
+            f'the wait);\n'
+            f'  escalation_limit -- you have handled ROTATION_ESCALATIONS escalations;\n'
+            f'  time_limit -- {cfg.watcher_rotation_hours} hours have elapsed since '
+            f'startup;\n'
+            f'  rearm_stopped -- the re-arm of the wait, or a STOP directive, ends '
+            f'the rotation.\n'
+            f"The skill's 'Rotation Limits' section has the full rule.\n"
             f'\n'
             f'Project root: {cfg.project_root}\n'
             f'Escalation queue: {queue_dir}\n'
@@ -16586,6 +16614,7 @@ class Harness:
             env_overrides=env_overrides,
             allowed_tools=_WATCHER_ALLOWED_TOOLS,
             disallowed_tools=_WATCHER_DISALLOWED_TOOLS,
+            output_schema=WATCHER_EXIT_SCHEMA,
             # Isolate this rotation's capped `escalation` connection: its server
             # name + URL are IDENTICAL to the interactive header-less block, so
             # under the non-strict ambient .mcp.json merge the capped block can
@@ -16618,30 +16647,26 @@ class Harness:
         owned by the separate ``_reap_orphan_l0_escalations`` loop, so
         skipping here does not starve that promotion path.
 
-        FAIL-OPEN: returns True (launch the rotation) whenever the
-        escalation queue is unset/None or the precheck raises (a queue read,
-        the clock, the triage check) — a bug in this precheck must never
-        silently stop L1 escalations from being handled
-        (loud-over-silent-degradation norm).  Accessed via ``getattr`` so
-        bare-Harness tests that never set ``_escalation_queue`` also fail
-        open.  When it returns True it logs the actionable L1 ids, so each
-        rotation launch names what it was launched for.
+        FAIL-OPEN: returns True (launch the rotation) whenever
+        ``_watcher_actionable_l1s`` cannot read the queue (unset, or a raising
+        read, clock or triage check, which that helper logs at WARNING) — a
+        bug in this precheck must never silently stop L1 escalations from
+        being handled (loud-over-silent-degradation norm).  When it returns
+        True it logs the actionable L1 ids, so each rotation launch names
+        what it was launched for.
         """
-        queue = getattr(self, '_escalation_queue', None)
-        if queue is None:
-            return True
-        try:
-            actionable_ids = sorted(
-                esc.id for esc in actionable_l1s(queue.get_pending(), now=wall_clock())
-            )
-        except Exception:
-            logger.warning(
-                'Escalation-watcher-auto: _watcher_has_actionable_l1 precheck '
-                'failed — failing open (launching rotation anyway)',
-                exc_info=True,
-            )
-            return True
+        return self._watcher_launches_for(self._watcher_actionable_l1s(wall_clock=wall_clock))
 
+    @staticmethod
+    def _watcher_launches_for(actionable: Sequence[Escalation] | None) -> bool:
+        """The precheck's decision over one actionable-L1 read (None fails open)."""
+        if actionable is None:
+            logger.debug(
+                'Escalation-watcher-auto: actionable L1s unreadable — failing open, '
+                'launching rotation',
+            )
+            return True
+        actionable_ids = sorted(esc.id for esc in actionable)
         if not actionable_ids:
             return False
         logger.info(
@@ -16649,6 +16674,110 @@ class Harness:
             ', '.join(actionable_ids),
         )
         return True
+
+    def _watcher_actionable_l1s(
+        self, *, wall_clock: Callable[[], datetime] = _utc_now,
+    ) -> tuple[Escalation, ...] | None:
+        """The actionable L1s right now, or None when the queue cannot be read.
+
+        None covers an unset ``_escalation_queue`` and a raising read, clock or
+        ``actionable_l1s`` (logged at WARNING).  Each caller decides which way
+        None fails: the launch precheck fails open, drained-claim
+        corroboration fails closed.
+        """
+        queue = getattr(self, '_escalation_queue', None)
+        if queue is None:
+            return None
+        try:
+            return actionable_l1s(queue.get_pending(), now=wall_clock())
+        except Exception:
+            logger.warning(
+                'Escalation-watcher-auto: reading the actionable L1s failed', exc_info=True,
+            )
+            return None
+
+    def _count_drained_exit(self, drained_exits: StormCounter) -> None:
+        """Record one drained exit; file the storm born-at-L2 when their rate crosses the threshold.
+
+        Drained exits bypass the watcher_misconfigured guard, so this alarm is
+        what keeps a rotation claiming drained too readily visible (INV-4).
+        It never stops the supervisor, and never raises into its loop.
+        """
+        cfg = self.config
+        try:
+            storm = drained_exits.record(
+                threshold=cfg.watcher_drained_exit_alarm_threshold,
+                window_seconds=cfg.watcher_drained_exit_alarm_window_secs,
+                label=None,
+            )
+            if storm is None:
+                return
+            self._file_deduped_born_at_l2(
+                WATCHER_DRAINED_EXIT_STORM_ALARM,
+                summary=(
+                    f'{storm["count"]} drained watcher exits in '
+                    f'{storm["window_seconds"]:g}s (alarm threshold {storm["threshold"]})'
+                ),
+                detail=(
+                    'Honoured exit_reason=drained exits (corroborated, or racing an '
+                    'L1 that became actionable after launch) bypass the '
+                    'watcher_misconfigured guard, so this rate alarm is their only '
+                    'bound.  A rate this high means either an L1 arrival storm, each '
+                    'L1 launching a rotation that drains it, or a rotation claiming '
+                    'drained too readily.  The supervisor keeps running.  Tune with '
+                    'watcher_drained_exit_alarm_threshold / '
+                    'watcher_drained_exit_alarm_window_secs (green tier).'
+                ),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning('Escalation-watcher-auto: drained-exit rate alarm failed', exc_info=True)
+
+    def _report_unhonoured_drained_claim(
+        self,
+        corroboration: DrainCorroboration,
+        *,
+        duration: float,
+        launched_at: datetime,
+        session_id: str | None,
+    ) -> None:
+        """Say why a rotation's drained claim did not earn the guard bypass.
+
+        A DISPUTED claim files the deduped born-at-L2; an unreadable queue is
+        only logged.  Other verdicts, a late arrival included, say nothing.
+        """
+        match corroboration.verdict:
+            case DrainVerdict.DISPUTED:
+                ids = ', '.join(corroboration.disputed_ids)
+                self._file_deduped_born_at_l2(
+                    WATCHER_DRAINED_CLAIM_DISPUTED_ALARM,
+                    summary=(
+                        'escalation-watcher-auto claimed exit_reason=drained but '
+                        f'{len(corroboration.disputed_ids)} actionable L1 predating its '
+                        f'launch remain: {ids}'
+                    ),
+                    detail=(
+                        f'A watcher rotation (session {session_id or "unknown"}) launched '
+                        f'at {launched_at.isoformat()} ran {duration:.1f}s and ended with '
+                        "exit_reason=drained, yet the supervisor's own actionable-L1 read "
+                        f'still holds L1s that were actionable at that launch: {ids}.  The '
+                        'supervisor refused the watcher_misconfigured guard bypass and '
+                        'treated the exit as an unmarked one.  A drained claim the queue '
+                        'contradicts is the charter-loss signature '
+                        '(plans/resume-charter-loss-remediation-prd.md INV-3): read that '
+                        "session's transcript (python3 scripts/locate_session_transcript.py "
+                        '<session id>) and check the named L1s.'
+                    ),
+                )
+            case DrainVerdict.UNVERIFIABLE:
+                logger.warning(
+                    'Escalation-watcher-auto: drained claim not corroborated (%s); '
+                    'treating the exit as unmarked',
+                    corroboration.verdict.name,
+                )
+            case DrainVerdict.NOT_CLAIMED | DrainVerdict.AGREED | DrainVerdict.LATE_ARRIVAL:
+                pass
 
     async def _trailing_24h_watcher_spend(
         self, *, wall_clock: Callable[[], datetime] = _utc_now,
@@ -16722,21 +16851,41 @@ class Harness:
             )
         return True
 
-    async def _watcher_supervisor_loop(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    async def _watcher_supervisor_loop(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
         """Supervisor loop — restart watcher rotations until shutdown.
 
         *clock* is the monotonic time source for rotation durations and guard
         windows, injectable so tests can script it.
 
-        Classification:
-          clean exit (success=True and not timed_out) → immediate restart,
-              reset consecutive-unclean counter.
-          unclean exit (success=False OR timed_out=True) → record timestamp,
-              apply exponential backoff, check crashloop guard (step-12).
-          asyncio.CancelledError → re-raise (clean shutdown signal).
-          generic Exception → treated as unclean (logged via logger.exception).
+        *wall_clock* is the ``now`` of both actionable-L1 reads around a
+        rotation: the launch precheck's, whose ids a drained claim's surviving
+        L1s are judged against, and the corroboration read after it exits.  It
+        also stamps the launch time the disputed-claim alarm names.
 
-        Crashloop detection is added in step-12.
+        Classification
+        (orchestrator/src/orchestrator/watcher_rotation_exit.py::classify_rotation_exit):
+          UNCLEAN (success=False, timed_out=True, or the rotation raised) →
+              record timestamp, apply exponential backoff, check the crashloop
+              guard.
+          DRAINED (clean, with an exit_reason=drained the supervisor's own
+              actionable-L1 read corroborates; any duration) → reset both
+              floors, feed no guard, resolve the outage L2 with
+              DRAINED_ROTATION, and return straight to the loop-top precheck.
+          LATE_ARRIVAL (clean, claiming drained, with every L1 still
+              actionable one that was not actionable at launch; any duration)
+              → as DRAINED, but resolve no outage L2: the precheck relaunches
+              at once for the arrival, and that rotation's exit is the evidence.
+          DEGENERATE_CLEAN (clean, shorter than
+              watcher_misconfigured_min_rotation_secs) → feed the
+              watcher_misconfigured guard and sleep an exponential floor.
+          HEALTHY_CLEAN (clean, at least that long) → reset the floor, resolve
+              the outage L2 with HEALTHY_ROTATION, sleep the base backoff.
+          asyncio.CancelledError → re-raise (clean shutdown signal).
 
         While trailing-24h watcher spend is at or above
         ``watcher_daily_cost_ceiling_usd`` no rotation launches and dispatch is
@@ -16745,6 +16894,7 @@ class Harness:
         consecutive_unclean: int = 0
         consecutive_degenerate_clean: int = 0  # task 1430: exponential floor on fast-clean exits
         cost_suspended = False  # task 14413: the watcher cost ceiling holds rotations back
+        drained_exits = StormCounter(time_provider=clock)  # task 4000: INV-4 drained-exit rate alarm
         while True:
             # Best-effort digest check (task 1327) — runs on EVERY supervisor
             # iteration, ahead of the empty-queue precheck below (task 4559).
@@ -16802,7 +16952,8 @@ class Harness:
             # unaffected by the digest check, which now runs ABOVE it (task
             # 4559); before that hoist this comment's claim was false, because
             # the `continue` below skipped the digest's only call site.
-            if not self._watcher_has_actionable_l1():
+            launch_actionable = self._watcher_actionable_l1s(wall_clock=wall_clock)
+            if not self._watcher_launches_for(launch_actionable):
                 poll = self.config.watcher_empty_queue_poll_secs
                 logger.debug(
                     'Escalation-watcher-auto: L1 queue has no actionable work; '
@@ -16819,6 +16970,7 @@ class Harness:
                 continue
 
             start = clock()
+            launched_at = wall_clock()
             try:
                 result = await self._run_watcher_rotation()
             except asyncio.CancelledError:
@@ -16837,25 +16989,68 @@ class Harness:
                 and not bool(getattr(result, 'timed_out', False))
             )
 
-            if clean:
-                # Healthy rotation completed — reset backoff.
-                # Enforce a minimum floor between rotations even on clean exit:
-                # prevents back-to-back opus invocations if the agent self-exits
-                # near-instantly due to misconfiguration (empty queue, SKILL.md
-                # drift, etc.).  Mirrors the terminal-status-watcher's always-sleep
-                # pattern.  watcher_subprocess_restart_backoff_secs (default 30s)
-                # doubles as the clean-restart floor.
-                consecutive_unclean = 0
-                # Cost-runaway guard: track degenerate-clean exits (task 1388).
-                # A healthy rotation takes at least watcher_misconfigured_min_rotation_secs
-                # seconds; one that exits faster is degenerate (empty queue, SKILL.md
-                # drift, misconfigured env).
-                duration = end - start
-                # _check_watcher_guard: append+evict+trip, fully defensive.
-                # Only called when duration is below the healthy-rotation floor;
-                # reuses watcher_crashloop_window_secs as the burst-detection
-                # window — semantically identical for both failure modes.
-                if duration < self.config.watcher_misconfigured_min_rotation_secs:
+            exit_reason = claimed_exit_reason(getattr(result, 'structured_output', None))
+            corroboration = corroborate_drained_claim(
+                exit_reason,
+                self._watcher_actionable_l1s(wall_clock=wall_clock)
+                if exit_reason is WatcherExitReason.DRAINED else None,
+                actionable_at_launch=(
+                    None if launch_actionable is None
+                    else frozenset(esc.id for esc in launch_actionable)
+                ),
+            )
+            duration = end - start
+            rotation_exit = classify_rotation_exit(
+                clean=clean,
+                duration=duration,
+                healthy_floor_secs=self.config.watcher_misconfigured_min_rotation_secs,
+                corroboration=corroboration,
+            )
+            logger.info(
+                'Escalation-watcher-auto rotation exited: exit_reason=%s arm=%s duration=%.1fs',
+                exit_reason, rotation_exit.name, duration,
+            )
+            self._report_unhonoured_drained_claim(
+                corroboration,
+                duration=duration,
+                launched_at=launched_at,
+                session_id=getattr(result, 'session_id', None),
+            )
+
+            match rotation_exit:
+                case RotationExit.DRAINED:
+                    # task 4000: a corroborated drained exit is fast by construction,
+                    # so it feeds no guard and sleeps no floor; the loop-top
+                    # precheck and watcher_empty_queue_poll_secs own the relaunch.
+                    consecutive_unclean = 0
+                    consecutive_degenerate_clean = 0
+                    self._resolve_watcher_outage_l2(WatcherRecoveryEvidence.DRAINED_ROTATION)
+                    self._count_drained_exit(drained_exits)
+                    continue
+                case RotationExit.LATE_ARRIVAL:
+                    # task 4000 review: every L1 actionable at launch was handled,
+                    # so this is an honest drained exit racing a new arrival.  No
+                    # floor delays the relaunch the arrival needs, and it counts
+                    # toward the drained-exit rate alarm because it bypasses the
+                    # guard.  The outage L2 waits for the next rotation's exit.
+                    consecutive_unclean = 0
+                    consecutive_degenerate_clean = 0
+                    logger.info(
+                        'Escalation-watcher-auto: drained claim honoured for the launch '
+                        'set; L1s arrived after launch, relaunching',
+                    )
+                    self._count_drained_exit(drained_exits)
+                    continue
+                case RotationExit.DEGENERATE_CLEAN:
+                    consecutive_unclean = 0
+                    # Cost-runaway guard: track degenerate-clean exits (task 1388).
+                    # A healthy rotation takes at least watcher_misconfigured_min_rotation_secs
+                    # seconds; one that exits faster, without a corroborated
+                    # exit_reason=drained, is degenerate (SKILL.md drift,
+                    # misconfigured env).
+                    # _check_watcher_guard: append+evict+trip, fully defensive.
+                    # Reuses watcher_crashloop_window_secs as the burst-detection
+                    # window — semantically identical for both failure modes.
                     # Increment before the guard call — mirrors the unclean path
                     # convention (consecutive_unclean += 1 before _check_watcher_guard).
                     consecutive_degenerate_clean += 1
@@ -16902,7 +17097,12 @@ class Harness:
                             )
                         except asyncio.CancelledError:
                             raise
-                else:
+                case RotationExit.HEALTHY_CLEAN:
+                    # Healthy rotation completed — reset backoff.  A minimum floor
+                    # still separates rotations: watcher_subprocess_restart_backoff_secs
+                    # (default 30s) doubles as the clean-restart floor, mirroring the
+                    # terminal-status-watcher's always-sleep pattern.
+                    consecutive_unclean = 0
                     # Healthy clean (duration >= watcher_misconfigured_min_rotation_secs):
                     # positive evidence the queue had real work — reset the cost-runaway
                     # counter so the next degenerate burst starts fresh from base.
@@ -16913,60 +17113,59 @@ class Harness:
                     # clears the watcher-outage L2.
                     self._resolve_watcher_outage_l2(WatcherRecoveryEvidence.HEALTHY_ROTATION)
                     await asyncio.sleep(self.config.watcher_subprocess_restart_backoff_secs)
-                continue
+                case RotationExit.UNCLEAN:
+                    # --- Unclean exit path ---
+                    # Symmetric with the clean arms' ``consecutive_unclean = 0`` reset (which
+                    # fires on every clean exit): an unclean exit breaks
+                    # any in-progress degenerate-clean burst, so reset the floor counter.
+                    # Without this, interleaved degen/unclean workloads grow
+                    # consecutive_degenerate_clean unboundedly across bursts (task 1443).
+                    consecutive_degenerate_clean = 0
+                    consecutive_unclean += 1
+                    # _check_watcher_guard handles append+evict+trip defensively.  Called
+                    # outside any broad try/except so a trip's return cannot be swallowed
+                    # by the backoff-degradation handler (S2 defect prevention).  A trip
+                    # stops this supervisor only; dispatch continues.
+                    if self._check_watcher_guard(
+                        self._watcher_unclean_exits,
+                        'watcher_crashloop',
+                        self.config.watcher_max_crashloop_restarts,
+                        self.config.watcher_crashloop_window_secs,
+                        end,
+                    ):
+                        return
 
-            # --- Unclean exit path ---
-            # Symmetric with the clean path's ``consecutive_unclean = 0`` reset (which
-            # fires on both healthy and degenerate-clean exits): an unclean exit breaks
-            # any in-progress degenerate-clean burst, so reset the floor counter.
-            # Without this, interleaved degen/unclean workloads grow
-            # consecutive_degenerate_clean unboundedly across bursts (task 1443).
-            consecutive_degenerate_clean = 0
-            consecutive_unclean += 1
-            # _check_watcher_guard handles append+evict+trip defensively.  Called
-            # outside any broad try/except so a trip's return cannot be swallowed
-            # by the backoff-degradation handler (S2 defect prevention).  A trip
-            # stops this supervisor only; dispatch continues.
-            if self._check_watcher_guard(
-                self._watcher_unclean_exits,
-                'watcher_crashloop',
-                self.config.watcher_max_crashloop_restarts,
-                self.config.watcher_crashloop_window_secs,
-                end,
-            ):
-                return
-
-            # No trip — apply exponential backoff.
-            try:
-                # Clamp exp to 60; see degenerate-clean path comment above re: overflow.
-                exp = min(consecutive_unclean - 1, 60)
-                backoff = min(
-                    self.config.watcher_subprocess_restart_backoff_secs * (2 ** exp),
-                    _WATCHER_MAX_BACKOFF_SECS,
-                )
-                logger.warning(
-                    'Escalation-watcher-auto rotation exited uncleanly '
-                    '(consecutive=%d backoff=%.1fs)',
-                    consecutive_unclean,
-                    backoff,
-                )
-                await asyncio.sleep(backoff)
-            except asyncio.CancelledError:
-                raise  # clean shutdown
-            except Exception:
-                logger.exception(
-                    'Escalation-watcher-auto supervisor: unexpected error in '
-                    'unclean-path backoff — sleeping base backoff to avoid '
-                    'silent supervisor death'
-                )
-                # Degrade gracefully: sleep base backoff then continue the loop.
-                # Re-raise CancelledError from the fallback sleep if received.
-                try:
-                    await asyncio.sleep(
-                        self.config.watcher_subprocess_restart_backoff_secs
-                    )
-                except asyncio.CancelledError:
-                    raise
+                    # No trip — apply exponential backoff.
+                    try:
+                        # Clamp exp to 60; see degenerate-clean path comment above re: overflow.
+                        exp = min(consecutive_unclean - 1, 60)
+                        backoff = min(
+                            self.config.watcher_subprocess_restart_backoff_secs * (2 ** exp),
+                            _WATCHER_MAX_BACKOFF_SECS,
+                        )
+                        logger.warning(
+                            'Escalation-watcher-auto rotation exited uncleanly '
+                            '(consecutive=%d backoff=%.1fs)',
+                            consecutive_unclean,
+                            backoff,
+                        )
+                        await asyncio.sleep(backoff)
+                    except asyncio.CancelledError:
+                        raise  # clean shutdown
+                    except Exception:
+                        logger.exception(
+                            'Escalation-watcher-auto supervisor: unexpected error in '
+                            'unclean-path backoff — sleeping base backoff to avoid '
+                            'silent supervisor death'
+                        )
+                        # Degrade gracefully: sleep base backoff then continue the loop.
+                        # Re-raise CancelledError from the fallback sleep if received.
+                        try:
+                            await asyncio.sleep(
+                                self.config.watcher_subprocess_restart_backoff_secs
+                            )
+                        except asyncio.CancelledError:
+                            raise
 
     def _check_watcher_guard(
         self,

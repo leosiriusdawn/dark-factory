@@ -22,6 +22,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -60,6 +61,7 @@ from orchestrator.harness import (
 )
 from orchestrator.pause_policy import PAUSE_POLICY, PauseClass
 from orchestrator.scheduler import Scheduler
+from orchestrator.watcher_rotation_exit import WATCHER_EXIT_SCHEMA
 
 pytestmark = pytest.mark.medium
 
@@ -132,6 +134,15 @@ class TestWatcherConfig:
         """After this many degenerate clean exits in the window, trip watcher_misconfigured."""
         config = OrchestratorConfig(project_root=tmp_path)
         assert config.watcher_max_misconfigured_clean_exits == 5
+
+    # Drained-exit rate alarm (task 4000): drained exits bypass the guard above
+    def test_watcher_drained_exit_alarm_threshold_default(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        assert config.watcher_drained_exit_alarm_threshold == 20
+
+    def test_watcher_drained_exit_alarm_window_secs_default(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        assert config.watcher_drained_exit_alarm_window_secs == 3600
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +377,23 @@ class TestRunWatcherRotation:
 
         assert captured['max_budget_usd'] == h.config.watcher_rotation_budget_usd
         assert captured['model'] == h.config.watcher_model
+
+    @pytest.mark.asyncio
+    async def test_rotation_passes_the_exit_reason_output_schema(self, tmp_path: Path) -> None:
+        """The rotation ends with a CLI-validated {exit_reason, digest} payload (task 4000)."""
+        from shared.cli_result import AgentResult
+
+        h = _make_rotation_harness(tmp_path)
+        captured: dict = {}
+
+        async def fake_invoke(usage_gate, label, *, invoke_fn, **kwargs):
+            captured.update(kwargs)
+            return AgentResult(success=True, output='')
+
+        with patch('orchestrator.harness.invoke_with_cap_retry', fake_invoke):
+            await h._run_watcher_rotation()
+
+        assert captured.get('output_schema') == WATCHER_EXIT_SCHEMA
 
     @pytest.mark.asyncio
     async def test_user_prompt_contains_rotation_limits(self, tmp_path: Path) -> None:
@@ -4704,12 +4732,11 @@ class TestDigestRunsRegardlessOfEmptyQueuePrecheck:
         the tripped EWA is frozen forever.
         """
         h, _queue = _make_loop_harness_with_queue(tmp_path)
-        h._watcher_has_actionable_l1 = lambda: False  # type: ignore[method-assign]
-
         digest_spy = AsyncMock()
         h._maybe_write_digest = digest_spy  # type: ignore[method-assign]
 
-        rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
+        with patch.object(h, '_watcher_actionable_l1s', return_value=()):
+            rotation_spy, sleep_durations = await _run_one_polling_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
@@ -4781,3 +4808,357 @@ class TestDigestRunsRegardlessOfEmptyQueuePrecheck:
             f'Expected _maybe_write_digest to be awaited exactly once per supervisor '
             f'iteration on the rotation path; await_count={digest_spy.await_count}'
         )
+
+
+# ---------------------------------------------------------------------------
+# task 4000: a corroborated exit_reason=drained takes its own loop arm
+# ---------------------------------------------------------------------------
+
+_DRAINED_PAYLOAD = {'exit_reason': 'drained', 'digest': 'drained the L1 queue'}
+
+
+@dataclass(frozen=True)
+class _Rotation:
+    """One scripted rotation: how long it ran, what it claimed, what it did to the queue."""
+
+    duration: float = 1.0
+    structured_output: object = None
+    resolves_l1s: bool = False
+    before_exit: Callable[[], None] | None = None
+
+
+def _drained(duration: float = 1.0) -> _Rotation:
+    return _Rotation(duration, _DRAINED_PAYLOAD, resolves_l1s=True)
+
+
+def _unmarked(duration: float = 1.0, structured_output: object = None) -> _Rotation:
+    return _Rotation(duration, structured_output)
+
+
+def _resolve_pending_l1s(queue: EscalationQueue) -> None:
+    for esc in queue.get_pending():
+        if esc.level == 1:
+            queue.resolve(
+                esc.id, resolution='handled', resolved_by='escalation-watcher-auto',
+                resolution_class='benign',
+            )
+
+
+@dataclass
+class _DrainedScene:
+    """Drive _watcher_supervisor_loop through scripted rotations over a real queue.
+
+    The monotonic clock advances only by each rotation's duration, so every
+    rotation falls inside one guard window.  The wall clock is fixed an hour
+    ahead, so every L1 the scene submits predates each rotation's launch.  The
+    recording sleep submits a fresh L1 whenever none is actionable, so the
+    loop-top precheck relaunches after a drained exit.  One rotation more than
+    scripted raises CancelledError.
+    """
+
+    h: Harness
+    queue: EscalationQueue
+    wall_now: datetime = field(default_factory=lambda: datetime.now(UTC) + timedelta(hours=1))
+    sleeps: list[float] = field(default_factory=list)
+    rotations_run: int = 0
+
+    async def run(self, rotations: list[_Rotation], *, expect_return: bool = False) -> None:
+        from shared.cli_result import AgentResult
+
+        now = 1000.0
+
+        def clock() -> float:
+            return now
+
+        async def fake_rotation() -> AgentResult:
+            nonlocal now
+            self.rotations_run += 1
+            if self.rotations_run > len(rotations):
+                raise asyncio.CancelledError()
+            rotation = rotations[self.rotations_run - 1]
+            if rotation.resolves_l1s:
+                _resolve_pending_l1s(self.queue)
+            if rotation.before_exit is not None:
+                rotation.before_exit()
+            now += rotation.duration
+            return AgentResult(
+                success=True, output='', timed_out=False,
+                structured_output=rotation.structured_output,
+                session_id=f'sess-rotation-{self.rotations_run}',
+            )
+
+        async def recording_sleep(duration: float) -> None:
+            self.sleeps.append(duration)
+            if not actionable_l1s(self.queue.get_pending(), now=self.wall_now):
+                _submit_sample_l1(self.queue, task_id=f'task-sample-{len(self.sleeps)}')
+
+        with (
+            patch.object(self.h, '_run_watcher_rotation', fake_rotation),
+            patch('orchestrator.harness.asyncio.sleep', recording_sleep),
+        ):
+            if expect_return:
+                await self.h._watcher_supervisor_loop(
+                    clock=clock, wall_clock=lambda: self.wall_now,
+                )
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await self.h._watcher_supervisor_loop(
+                        clock=clock, wall_clock=lambda: self.wall_now,
+                    )
+
+    def pending_l2s(self, root_cause: str) -> list[Escalation]:
+        return [
+            e for e in self.queue.get_pending()
+            if e.level == 2 and e.root_cause == root_cause
+        ]
+
+
+def _drained_scene(tmp_path: Path, **config: object) -> _DrainedScene:
+    h, queue = _make_loop_harness_with_queue(tmp_path)
+    h.config = h.config.model_copy(update={
+        'watcher_max_misconfigured_clean_exits': 5,
+        'watcher_crashloop_window_secs': 600,
+        'watcher_misconfigured_min_rotation_secs': 120.0,
+        'watcher_subprocess_restart_backoff_secs': 1.0,
+        'watcher_empty_queue_poll_secs': 7.0,
+        **config,
+    })
+    _submit_sample_l1(queue)
+    return _DrainedScene(h, queue)
+
+
+class TestWatcherDrainedExit:
+    """A rotation that claims exit_reason=drained, and whose claim the supervisor's
+    own queue read corroborates, is neither degenerate nor healthy: it resets the
+    floors, feeds no guard and hands the relaunch to the loop-top precheck."""
+
+    @pytest.mark.asyncio
+    async def test_drained_exit_does_not_trip_misconfigured_guard(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path)
+
+        await scene.run([_drained() for _ in range(6)])
+
+        assert scene.rotations_run == 7, 'the supervisor must still be running after six drained exits'
+        _assert_no_trip(scene.h, scene.queue)
+        assert list(scene.h._watcher_degenerate_clean_exits) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'structured_output',
+        [
+            None,
+            {'exit_reason': 'time_limit', 'digest': ''},
+            {'exit_reason': 'Drained', 'digest': ''},
+        ],
+        ids=['no-payload', 'time-limit', 'wrong-case-drained'],
+    )
+    async def test_unmarked_fast_exit_still_trips_guard(
+        self, tmp_path: Path, structured_output: object,
+    ) -> None:
+        scene = _drained_scene(tmp_path)
+
+        await scene.run(
+            [_unmarked(structured_output=structured_output) for _ in range(5)],
+            expect_return=True,
+        )
+
+        assert scene.rotations_run == 5
+        _assert_only_the_supervisor_stopped(
+            scene.h, scene.queue, 'watcher_misconfigured: 5 exits in 600s',
+        )
+
+    @pytest.mark.asyncio
+    async def test_drained_exit_resets_degenerate_floor(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path)
+
+        await scene.run([_unmarked(), _unmarked(), _drained(), _unmarked()])
+
+        assert scene.sleeps == [1.0, 2.0, 7.0, 1.0], (
+            'a drained exit sleeps no floor of its own (the 7.0 is the precheck poll) '
+            'and the next degenerate floor restarts from base'
+        )
+
+    @pytest.mark.asyncio
+    async def test_drained_exit_resolves_outage_l2_with_drained_rotation_evidence(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(tmp_path)
+        scene.h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
+        [outage] = scene.pending_l2s('watcher_supervisor_down')
+
+        await scene.run([_drained()])
+
+        assert scene.pending_l2s('watcher_supervisor_down') == []
+        resolved = scene.queue.get(outage.id)
+        assert resolved is not None
+        assert resolved.resolution == WatcherRecoveryEvidence.DRAINED_ROTATION
+
+    @pytest.mark.asyncio
+    async def test_slow_drained_exit_is_drained_not_healthy(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path, watcher_subprocess_restart_backoff_secs=30.0)
+        scene.h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
+        [outage] = scene.pending_l2s('watcher_supervisor_down')
+
+        await scene.run([_drained(duration=200.0)])
+
+        assert scene.sleeps == [7.0], 'a drained exit sleeps no base backoff, only the precheck poll'
+        resolved = scene.queue.get(outage.id)
+        assert resolved is not None
+        assert resolved.resolution == WatcherRecoveryEvidence.DRAINED_ROTATION
+
+    # -- INV-3: the supervisor corroborates a drained claim; the watcher cannot disarm its guard
+
+    @staticmethod
+    def _claims_drained_but_leaves_l1s() -> _Rotation:
+        return _Rotation(1.0, _DRAINED_PAYLOAD, resolves_l1s=False)
+
+    @pytest.mark.asyncio
+    async def test_disputed_drained_claim_is_not_honoured_and_escalates(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(tmp_path)
+        [survivor] = [e for e in scene.queue.get_pending() if e.level == 1]
+
+        await scene.run([self._claims_drained_but_leaves_l1s()])
+
+        assert scene.sleeps == [1.0], (
+            'a disputed drained claim is treated as an unmarked degenerate exit '
+            '(it sleeps the base floor, not the precheck poll)'
+        )
+        [dispute] = scene.pending_l2s('watcher_drained_claim_disputed')
+        assert dispute.level == 2
+        assert dispute.agent_role.startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
+        assert survivor.id in dispute.summary + dispute.detail
+        assert 'sess-rotation-1' in dispute.detail, 'the alarm names the session to read'
+
+    @pytest.mark.asyncio
+    async def test_second_disputed_claim_files_no_second_alarm(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path)
+
+        await scene.run([self._claims_drained_but_leaves_l1s() for _ in range(2)])
+
+        assert scene.sleeps == [1.0, 2.0], 'both disputed exits take the degenerate floor'
+        assert len(scene.pending_l2s('watcher_drained_claim_disputed')) == 1
+
+    @pytest.mark.asyncio
+    async def test_always_drained_marker_cannot_disarm_the_guard(self, tmp_path: Path) -> None:
+        scene = _drained_scene(tmp_path)
+
+        await scene.run(
+            [self._claims_drained_but_leaves_l1s() for _ in range(5)], expect_return=True,
+        )
+
+        assert scene.rotations_run == 5
+        assert scene.h.scheduler.is_paused is False
+        assert scene.h.scheduler.active_holds.classes() == ()
+        outage_id = scene.queue.find_pending_l2_by_root_cause('watcher_supervisor_down')
+        assert outage_id is not None
+        outage = scene.queue.get(outage_id)
+        assert outage is not None
+        assert 'watcher_misconfigured: 5 exits in 600s' in outage.summary
+        assert 'still dispatching' in outage.summary
+        assert len(scene.pending_l2s('watcher_drained_claim_disputed')) == 1
+
+    @pytest.mark.asyncio
+    async def test_late_arrival_relaunches_at_once_without_escalating(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(tmp_path)
+        scene.h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
+
+        def submit_post_launch_l1() -> None:
+            _submit_sample_l1(scene.queue, task_id='task-late')
+
+        await scene.run([
+            _Rotation(1.0, _DRAINED_PAYLOAD, resolves_l1s=True, before_exit=submit_post_launch_l1),
+        ])
+
+        assert scene.rotations_run == 2
+        assert scene.sleeps == [], 'the relaunch for the late L1 waits on no floor or poll'
+        assert scene.pending_l2s('watcher_drained_claim_disputed') == []
+        assert len(scene.pending_l2s('watcher_supervisor_down')) == 1, (
+            'a late arrival leaves the outage L2 for the next rotation to resolve'
+        )
+
+    @pytest.mark.asyncio
+    async def test_pre_launch_l1_whose_ack_goes_stale_mid_rotation_is_a_late_arrival(
+        self, tmp_path: Path,
+    ) -> None:
+        # Filed and acked before launch, so the launch read skipped it; the ack
+        # crossing TRIAGE_ACK_STALENESS during the rotation makes it actionable
+        # at the corroboration read.  The rotation could not have seen it.
+        scene = _drained_scene(tmp_path)
+        [launch_l1] = [e for e in scene.queue.get_pending() if e.level == 1]
+        acked_id = _submit_sample_l1(scene.queue, task_id='task-acked')
+        scene.queue.stamp_triage(acked_id, triaged_by='escalation-watcher-auto')
+
+        def handle_the_launch_l1_while_the_ack_goes_stale() -> None:
+            scene.queue.resolve(
+                launch_l1.id, resolution='handled', resolved_by='escalation-watcher-auto',
+                resolution_class='benign',
+            )
+            scene.wall_now += TRIAGE_ACK_STALENESS
+
+        await scene.run([
+            _Rotation(
+                1.0, _DRAINED_PAYLOAD,
+                before_exit=handle_the_launch_l1_while_the_ack_goes_stale,
+            ),
+        ])
+
+        assert scene.sleeps == []
+        assert scene.pending_l2s('watcher_drained_claim_disputed') == []
+
+    @pytest.mark.asyncio
+    async def test_unreadable_queue_refuses_bypass_without_escalating(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(tmp_path)
+        unreadable = MagicMock(spec=EscalationQueue)
+        unreadable.get_pending.side_effect = RuntimeError('queue read failed')
+        # No pending L2 to dedupe against, so any born-at-L2 filing would reach submit.
+        unreadable.find_pending_l2_by_root_cause.return_value = None
+
+        def break_the_queue() -> None:
+            scene.h._escalation_queue = unreadable
+
+        await scene.run([
+            _Rotation(1.0, _DRAINED_PAYLOAD, resolves_l1s=True, before_exit=break_the_queue),
+        ])
+
+        assert scene.sleeps == [1.0], 'an unverifiable claim takes the degenerate floor'
+        unreadable.submit.assert_not_called()
+
+    # -- INV-4: drained exits bypass the guard, so their rate has an alarm of its own
+
+    @pytest.mark.asyncio
+    async def test_drained_exit_storm_files_one_alarm_and_keeps_supervising(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(
+            tmp_path,
+            watcher_drained_exit_alarm_threshold=3,
+            watcher_drained_exit_alarm_window_secs=3600,
+        )
+
+        await scene.run([_drained() for _ in range(4)])
+
+        assert scene.rotations_run == 5, 'the storm alarm never stops the supervisor'
+        [storm] = scene.pending_l2s('watcher_drained_exit_storm')
+        assert storm.summary.startswith('3 drained watcher exits in 3600s'), storm.summary
+        assert storm.agent_role.startswith(HARNESS_SENTINEL_ROLE_PREFIXES)
+        assert scene.pending_l2s('watcher_supervisor_down') == []
+
+    @pytest.mark.asyncio
+    async def test_drained_exits_below_threshold_file_no_storm_alarm(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _drained_scene(
+            tmp_path,
+            watcher_drained_exit_alarm_threshold=5,
+            watcher_drained_exit_alarm_window_secs=3600,
+        )
+
+        await scene.run([_drained() for _ in range(4)])
+
+        assert scene.pending_l2s('watcher_drained_exit_storm') == []

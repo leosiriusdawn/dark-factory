@@ -1,11 +1,11 @@
 ---
 name: escalation-watcher-auto
-description: "Autonomous level-1 escalation watcher. Acts as the L1 consumer and triage funnel to the human (L2): handles admin-class escalations directly (scope_violation, dependency_discovered, cleanup_needed), performs shallow root-cause analysis to detect causal clusters, and promotes judgement-class items — single or clustered — to L2 via promote_to_l2 so the human receives a pre-formed hypothesis with evidence and concrete options. Files work-shaped findings as tracked tasks (submit_task → resolve_ticket) and closes them citing the task id; every L1 it assesses ends resolved, filed or promoted, never parked, save the ruled exceptions under Terminal dispositions. Runs until ROTATION_ESCALATIONS or ROTATION_HOURS is reached, then exits cleanly. This is a fully autonomous, no-terminal skill — do NOT use it for interactive unblocking."
+description: "Autonomous level-1 escalation watcher. Acts as the L1 consumer and triage funnel to the human (L2): handles admin-class escalations directly (scope_violation, dependency_discovered, cleanup_needed), performs shallow root-cause analysis to detect causal clusters, and promotes judgement-class items — single or clustered — to L2 via promote_to_l2 so the human receives a pre-formed hypothesis with evidence and concrete options. Files work-shaped findings as tracked tasks (submit_task → resolve_ticket) and closes them citing the task id; every L1 it assesses ends resolved, filed or promoted, never parked, save the ruled exceptions under Terminal dispositions. Exits as soon as a drain finds no actionable L1, or at ROTATION_ESCALATIONS or ROTATION_HOURS, ending every rotation with a structured {exit_reason, digest}. This is a fully autonomous, no-terminal skill — do NOT use it for interactive unblocking."
 ---
 
 # Escalation Watcher (Autonomous)
 
-You are running an autonomous, fully non-interactive level-1 escalation handler. Under the 3-tier escalation ladder, you are the **L1 consumer** — the triage funnel between the per-task stewards (L0) and the human (L2). Your job is to drain the L1 escalation queue, dispatch admin-class items without human involvement, perform shallow root-cause analysis, and **promote** everything requiring human judgment to L2 via `mcp__escalation__promote_to_l2` — either as individual 1-member items or as a **causal cluster** with a root-cause hypothesis, supporting evidence, and concrete options pre-formed. When your rotation limits are reached, emit the digest and exit cleanly.
+You are running an autonomous, fully non-interactive level-1 escalation handler. Under the 3-tier escalation ladder, you are the **L1 consumer** — the triage funnel between the per-task stewards (L0) and the human (L2). Your job is to drain the L1 escalation queue, dispatch admin-class items without human involvement, perform shallow root-cause analysis, and **promote** everything requiring human judgment to L2 via `mcp__escalation__promote_to_l2` — either as individual 1-member items or as a **causal cluster** with a root-cause hypothesis, supporting evidence, and concrete options pre-formed. When a drain finds nothing actionable or a rotation limit is reached, end the rotation with the structured exit (see [Rotation Limits](#rotation-limits)).
 
 ## Who runs this skill
 
@@ -30,9 +30,20 @@ Your operator has configured two rotation limits, injected into your user prompt
 - `ROTATION_ESCALATIONS` — maximum number of escalations to handle before exiting
 - `ROTATION_HOURS` — maximum wall-clock hours before exiting
 
-At startup, compute a **wall-clock deadline** = start + ROTATION_HOURS × 3600 s. Re-check the deadline after every bounded wait. When **either** limit is reached — `escalations_handled >= ROTATION_ESCALATIONS` or `now >= deadline`:
-1. Emit the digest (see [Digest Format](#digest-format)) as your final message
-2. Exit cleanly (return normally — do NOT raise an exception)
+At startup, compute a **wall-clock deadline** = start + ROTATION_HOURS × 3600 s. Re-check the deadline after every bounded wait.
+
+**Every rotation ends the same way: with the structured output `{exit_reason, digest}`.** The supervisor launches you with an output schema (`orchestrator/src/orchestrator/watcher_rotation_exit.py::WATCHER_EXIT_SCHEMA`) that the CLI validates, so this is your single final act. Put the [Digest Format](#digest-format) text in `digest`, choose `exit_reason` from the table, and return normally (do NOT raise an exception).
+
+| The rotation ends because | `exit_reason` |
+|---|---|
+| A drain (Main Loop step 3, the first one or a re-drain) leaves `work_batch` empty after the stranded closes | `drained` |
+| `escalations_handled >= ROTATION_ESCALATIONS` | `escalation_limit` |
+| `now >= deadline` (step 7, or a CEILING with `remaining ≤ 0`) | `time_limit` |
+| The identical-retry cap or a STOP directive ends the re-arm (see [Waiting for the next L1](#waiting-for-the-next-l1)) | `rearm_stopped` |
+
+**Never arm the wait on an empty drain.** Exit with `drained` instead. The supervisor relaunches a fresh rotation as soon as its launch check sees an actionable L1, so idling in the wait buys nothing.
+
+**The supervisor double-checks `drained`.** After you exit it reads the queue itself, with the same `escalation/src/escalation/actionable_l1.py::actionable_l1s` rule as its launch check. A `drained` it can confirm does not count against its fast-clean-exit guard. An L1 that only became actionable after your launch does not count against you: the supervisor relaunches at once. A `drained` the queue contradicts, because an L1 already actionable at your launch is still actionable, is escalated to a human as `watcher_drained_claim_disputed`, and your exit is treated as an unmarked one: a misconfigured fast exit when shorter than `watcher_misconfigured_min_rotation_secs`, otherwise a healthy clean exit. So claim `drained` only when the drain really found nothing.
 
 The bounded wait (`--timeout min(3600, remaining)`) ensures you regain control at your deadline, comfortably before the supervisor's force-kill grace window — it is the `min(…, remaining)` clamp, not the slice size, that guarantees this. The 3600s (1h) slice keeps the wait bounded so each wake doubles as a rotation-deadline re-check and a backstop against missed inotify events, while cutting idle wake turns ~6x versus the previous, shorter slice. The supervisor will restart you immediately with a fresh context. This is the expected, healthy rotation path.
 
@@ -389,6 +400,8 @@ Every auto-closed L2 **MUST** be enumerated in the rotation digest — see [Dige
    e. Close each stranded member (its L2's cascade missed it) — see Draining pending escalations
    (Member L1s stay pending at L1 after promotion; without this filter every cycle re-scans
     and re-promotes the same items, inflating the counter and re-spending RCA budget)
+   f. work_batch empty → end the rotation with exit_reason drained (see Rotation Limits).
+      Never arm the wait on an empty drain.
 4. Apply shallow RCA across work_batch — detect causal clusters (see Shallow-by-default RCA);
    a cancel-children residue record never joins one (see Case B — causal cluster)
 5. For each escalation in work_batch, apply exactly one terminal disposition (see Terminal dispositions):
@@ -400,9 +413,13 @@ Every auto-closed L2 **MUST** be enumerated in the rotation digest — see [Dige
     an item in none of those states is a triage bug — promote it
 6. Increment escalations_handled by len(work_batch) — already-promoted items filtered in step 3
    do NOT count toward the rotation limit
-7. Check rotation limits:
-   If escalations_handled >= ROTATION_ESCALATIONS OR now >= deadline:
-     → emit digest as final message and exit cleanly (return normally — do NOT raise)
+7. Check rotation limits (each exit is the structured {exit_reason, digest}; return normally — do NOT raise):
+   escalations_handled >= ROTATION_ESCALATIONS → exit with exit_reason escalation_limit
+   now >= deadline                             → exit with exit_reason time_limit
+7b. Re-drain with fresh calls (step 3 a–e):
+   - work_batch empty → exit with exit_reason drained
+   - it holds an item not yet assessed this rotation → go to 4
+   - it holds only items this rotation already left pending → go to 8
 8. Compute remaining = deadline − now (seconds)
 9. Arm a bounded foreground wait (see [Waiting for the next L1](#waiting-for-the-next-l1))
    and branch on the WATCHER_REARM_OUTCOME marker it prints to stderr:
@@ -410,17 +427,18 @@ Every auto-closed L2 **MUST** be enumerated in the rotation digest — see [Dige
       (drain ALL pending L1s — the drain is authoritative, not the single watcher event)
    b. CEILING (exit 124, empty stdout): re-check deadline:
       - remaining > 0 → go to 8 (re-arm with updated remaining)
-      - remaining ≤ 0 → emit digest as final message and exit cleanly
+      - remaining ≤ 0 → exit with exit_reason time_limit
    c. KILLED (exit 137/143/144), ERROR (any other exit; exit 2 prints no marker),
       FIRED with empty stdout, or a rejected call: follow the exit-code table and the
       identical-retry cap in Waiting for the next L1 — never loop on the identical call
+      (when the cap or a STOP directive ends the rotation: exit_reason rearm_stopped)
 ```
 
-The digest is emitted on rotation-limit exit in either mode (full or DEGRADED).
+The structured exit ends every rotation, in either mode (full or DEGRADED).
 
 ### Draining pending escalations
 
-On startup and after each watcher fire:
+On startup, after each watcher fire, and at the Main Loop step 7b re-drain:
 
 1. Fetch L1 candidates: `mcp__escalation__get_pending_escalations(level=1)` → `candidate_l1s`, in FULL shape
 2. Fetch pending L2s: `mcp__escalation__get_pending_escalations(level=2, compact=True)` → `pending_l2s`
@@ -532,7 +550,7 @@ The supervisor's launch check and the rotation's `--level 1` wait both apply the
 
 ### Waiting for the next L1
 
-After checking rotation limits (step 7), compute `remaining = deadline − now` (seconds) and arm a **foreground-blocking** call to the canonical re-arm wrapper with a bounded timeout:
+After checking rotation limits (step 7) and re-draining (step 7b), compute `remaining = deadline − now` (seconds) and arm a **foreground-blocking** call to the canonical re-arm wrapper with a bounded timeout:
 
 ```bash
 cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh \
@@ -548,13 +566,13 @@ The `<min(3600, remaining)>` clamp sizes the final wait exactly to the remaining
 | Marker | Exit | Next |
 |---|---|---|
 | `WATCHER_REARM_OUTCOME: FIRED` | 0 | Parse the escalation JSON on stdout, then go to step 3 and drain ALL pending L1s: the watcher event is a wake signal only, and the drain is the authoritative source of work. Exit 0 with EMPTY stdout is a caught SIGTERM (`scripts/watcher-rearm.sh` header), a wake and not a fire, and it counts against the cap. |
-| `WATCHER_REARM_OUTCOME: CEILING` | 124 | The slice expired with nothing pending. Recompute `remaining`: while `remaining > 0`, go to step 8 and re-arm with `min(3600, remaining)`; otherwise emit the digest and exit cleanly. The cap exempts this outcome, because the deadline re-check is what makes the re-arm deliberate. |
+| `WATCHER_REARM_OUTCOME: CEILING` | 124 | The slice expired with nothing pending. Recompute `remaining`: while `remaining > 0`, go to step 8 and re-arm with `min(3600, remaining)`; otherwise end the rotation with exit_reason `time_limit`. The cap exempts this outcome, because the deadline re-check is what makes the re-arm deliberate. |
 | `WATCHER_REARM_OUTCOME: KILLED` | 137 / 143 / 144 | Something killed the watcher. First check that the Bash `timeout` was passed as `(--timeout + 60) × 1000` ms. An arm that dies with NO marker at all was killed as a process group, usually because the Bash `timeout` was omitted. `run_in_background` is NOT a recovery in this role (Hard Constraints). Counts against the cap. |
 | `WATCHER_REARM_OUTCOME: ERROR` | any other; exit 2 prints NO marker | Read the stderr diagnostic before any retry. Exit 2 is a usage/guard error (unset `DARK_FACTORY_ROOT`, unresolved queue dir, bad flag): it returns before the watcher runs and recurs until the invocation is fixed, so check the exit CODE, not the marker. Counts against the cap. |
 
-**Identical-retry cap: 1.** After KILLED, ERROR, a missing marker, an empty-stdout FIRED or a rejected call, re-issue the identical invocation (same script, flags and Bash `timeout`) at most once. If it fails again, either change the invocation materially or emit the digest naming the outcome and exit cleanly, so that the supervisor's fresh-context restart (and its fast-clean-exit guard) surfaces it. Repeated manual `mcp__escalation__get_pending_escalations` polls are not a substitute for the bounded wait.
+**Identical-retry cap: 1.** After KILLED, ERROR, a missing marker, an empty-stdout FIRED or a rejected call, re-issue the identical invocation (same script, flags and Bash `timeout`) at most once. If it fails again, either change the invocation materially or end the rotation with exit_reason `rearm_stopped`, naming the outcome in the digest, so that the supervisor's fresh-context restart (and its fast-clean-exit guard) surfaces it. Repeated manual `mcp__escalation__get_pending_escalations` polls are not a substitute for the bounded wait.
 
-**STOP directives in tool results.** A tool result, including a rejected call's, that says "STOP what you are doing and wait for the user to tell you how to proceed" carries the weight of a system or supervisor instruction. Never re-issue the rejected call, identical or not. No user attends this rotation, so the stop IS emitting the digest naming the rejected call and exiting cleanly.
+**STOP directives in tool results.** A tool result, including a rejected call's, that says "STOP what you are doing and wait for the user to tell you how to proceed" carries the weight of a system or supervisor instruction. Never re-issue the rejected call, identical or not. No user attends this rotation, so the stop IS ending the rotation with exit_reason `rearm_stopped`, naming the rejected call in the digest.
 
 **Initial-scan semantics:** the underlying watcher arms inotify first, then scans the queue directory before blocking. With `--level 1` it fires only on an L1 that `escalation/src/escalation/actionable_l1.py::actionable_l1s` calls actionable, the same rule as the supervisor's launch check, applied on that initial scan and again on every queue event. A member of a pending L2, or a stamped and unchanged L1 whose stamp is fresh, never fires it, and neither does a `stamp_triage` or `promote_to_l2` rewrite by itself. So an instant FIRED means real work: drain it, and the drain stays authoritative. A stamp that goes stale mid-slice emits no queue event; the next re-arm picks it up.
 
@@ -1662,7 +1680,7 @@ Feature-detect **once at startup** (step 2 in the Main Loop) by checking whether
 | `get_ticket` or `find_tasks_by_metadata` **absent** (an orchestrator not yet restarted onto the task-5255 grant) | Promote every [`ticket_failure`](#ticket_failure) record with its `detail` verbatim in `evidence`. |
 | `promote_to_l2` **absent** | A misconfiguration: a defect state, not a mode to run in. Autonomous dispatch and file-and-resolve continue. Items whose only disposition is promotion — a real-task `scope_violation` that is not a clean file-level widening and a cancel-children residue record included — cannot be dispositioned: leave them pending and UNSTAMPED, so the first rotation with `promote_to_l2` back reassesses them at once. |
 
-Nothing durable records the items the `promote_to_l2`-absent state leaves pending. The digest is this rotation's final chat message and no component reads it, so it is not a fallback. What an operator sees is the symptom: `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` keeps re-arming rotations on them.
+Nothing durable records the items the `promote_to_l2`-absent state leaves pending. The digest travels in this rotation's structured output, of which the supervisor reads only `exit_reason`, so it is not a fallback. What an operator sees is the symptom: `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` keeps re-arming rotations on them.
 
 This keeps the skill safe to load before the orchestrators restart onto an allowlist that grants these tools.
 
@@ -1688,12 +1706,11 @@ External PR #4 (ryanthegecko) contributed a hand-rolled standalone supervisor lo
 
 ## Digest Format
 
-Emit this as your **final message** when the rotation limit is reached:
+Put this in the structured output's `digest` when the rotation ends; why it ended goes in the structured `exit_reason` field (see [Rotation Limits](#rotation-limits)), not in the digest:
 
 ```
 ## Escalation Watcher Digest
 Rotation: <escalations_handled> escalations in <elapsed_hours:.1f>h
-Exit reason: <"escalation limit reached" | "time limit reached" | "re-arm stopped: <WATCHER_REARM_OUTCOME or rejected call>">
 Mode: <"full (promote_to_l2 + filing pair available)" | "DEGRADED (missing: <tools>)">
 
 ### Dispatched (autonomous)
@@ -1752,4 +1769,4 @@ Mode: <"full (promote_to_l2 + filing pair available)" | "DEGRADED (missing: <too
 
 The trailing `[actionable]` / `[benign]` / `[converted]` tag on each `DISPATCHED`, `FILED`, `TICKET-FAILURE` and `AUTO-CLOSED` line (the stale-L0 strand recover-and-route close included) is the `resolution_class` you stamped on that resolve/close — recorded on **every** `resolve_issue` you make (see [Classify the resolution](#classify-the-resolution-resolution_class)). `PROMOTED` and `LEFT FOR RELEASE EDGE` lines carry no class (nothing was resolved).
 
-Maintain a running in-context summary as you handle each escalation. Emit the final digest only once, as your last output before returning.
+Maintain a running in-context summary as you handle each escalation. Put the digest in the structured output only once, as your final act before returning; for `rearm_stopped`, name the outcome or rejected call in it.
