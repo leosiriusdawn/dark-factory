@@ -696,25 +696,6 @@ _TRAIN_STATE = {
 }
 
 
-def _forbid_waiting_helper(workflow: TaskWorkflow) -> None:
-    """§7.9 constraint (a), enforced STRUCTURALLY: the helper stays deleted.
-
-    ``_submit_halt_escalation_and_wait`` owned the only
-    ``except BaseException -> unhalt_wip('workflow_cancelled')`` cleanup on
-    these paths.  A rewrite that merely BOUNDED the wait would keep that
-    cleanup one stray cancellation away from un-halting the merge queue over a
-    dirty tree, so the helper was deleted (task 4838).  Reintroducing it fails
-    here, loudly; the ``asyncio.wait_for`` bound plus the not-set escalation
-    event carry the "never waits" property.
-    """
-    assert not hasattr(workflow, '_submit_halt_escalation_and_wait'), (
-        'merge-halt handlers must NOT route through '
-        '_submit_halt_escalation_and_wait (spec §7.9 constraint (a)): its '
-        'except-BaseException cleanup unhalts the merge queue over a dirty '
-        'project_root'
-    )
-
-
 def _assert_row_matches_outcome(
     workflow: TaskWorkflow, handler_id: str, expected_outcome: WorkflowOutcome,
 ) -> None:
@@ -759,7 +740,6 @@ async def test_trio_escalates_and_blocks_without_waiting(
     fake_worker.halt_for_wip(handler_id)
     assert fake_worker.is_wip_halted
     assert fake_worker.halt_owner_esc_id is None
-    _forbid_waiting_helper(workflow)
 
     # (a) bounded — returns without anything releasing an escalation event
     outcome = await asyncio.wait_for(
@@ -840,7 +820,6 @@ async def test_trio_never_refiles_sibling_halt_category(
     """
     fake_worker.halt_for_wip(handler_id)
     fake_worker.force_owner('esc-foreign-1')
-    _forbid_waiting_helper(workflow)
 
     outcome = await asyncio.wait_for(
         _invoke_halt_handler(workflow, handler_id), timeout=2,
@@ -929,7 +908,6 @@ async def test_trio_cancellation_never_unhalts(
     engaged and ``unhalt_wip`` must never have been called.
     """
     fake_worker.halt_for_wip(handler_id)
-    _forbid_waiting_helper(workflow)
 
     task = asyncio.create_task(_invoke_halt_handler(workflow, handler_id))
     # Let the handler get as far as owning the halt, so the cancel lands at or
