@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 import staleness from '../../src/dashboard/static/redux/endpoint_staleness.js';
+import { chainLink, chainOf, verifyRow, verifyingNowValue } from './wire_fixtures.mjs';
 
 const REDUX = '../../src/dashboard/static/redux/';
 const LOAD_CHAIN = ['datum.js', 'window_chip.js', 'merge_queue.js'].map(name => REDUX + name);
@@ -194,34 +195,23 @@ function noRunsDbEntry() {
 }
 
 // ── verifying_now fixtures ───────────────────────────────────────────────────
-// Shaped exactly as data/merge_chains.py::VerifyingNow.to_wire serves them.
+// Built by wire_fixtures.mjs's chainLink / chainOf / verifyRow /
+// verifyingNowValue, the builders boundary_wire_fixtures.test.mjs checks
+// against the served data/merge_chains.py::VerifyingNow.to_wire, so a server
+// rename fails there rather than leaving these readers green on a stale shape.
 
 const VERIFY_STARTED = '2026-10-01T11:55:28+00:00';   // 5 min before PROBED_AT
 const VERIFY_DEADLINE = '2026-10-01T13:55:28+00:00';
 const BASE_SHA = '3264e904528b5c728fbe8f23ddf0e5f2eaae8e66';
 const TIP_SHA = 'd8e580472bbd2639b29fe07238bb24c4624e348e';
 
-function link(taskId, flag) {
-  return { task_id: taskId, flag };
-}
-
-function chainOf({ owner = '14669', tip = TIP_SHA, secondsLeft = 6948.03, links = [] } = {}) {
-  return { owner_task_id: owner, tip, seconds_left: secondsLeft, links };
-}
-
-function verify({
-  taskId = '14669', kind = 'verify', host = 'verify-trial',
-  startedAt = VERIFY_STARTED, deadlineAt = VERIFY_DEADLINE, base = BASE_SHA, chain = null,
-} = {}) {
-  return {
-    task_id: taskId, kind, host, started_at: startedAt, deadline_at: deadlineAt,
-    base_main_sha: base, chain,
-  };
-}
-
-function verifyingNow(verifies = [], held = []) {
-  return { verifies, held_without_verify: held };
-}
+// The committed fixture's verify and chain (shared/tests/fixtures/
+// merge_queue_snapshot_chain.json), as verifyRow's and chainOf's options.
+const FIXTURE_VERIFY = Object.freeze({
+  taskId: '14669', host: 'verify-trial', startedAt: VERIFY_STARTED, deadlineAt: VERIFY_DEADLINE,
+  baseMainSha: BASE_SHA,
+});
+const FIXTURE_CHAIN = Object.freeze({ ownerTaskId: '14669', tip: TIP_SHA, secondsLeft: 6948.03 });
 
 // A served verifying_now Datum, as the probe stamps it at PROBED_AT.
 function verifyingDatum(value) {
@@ -529,7 +519,9 @@ for (const [field, reader, value] of [
   ['landing_rate', projectLandingRate, landingRate([T1, T2], [2, 1.5])],
   ['attempts', projectAttempts, attemptsValue({ done: 3, conflict: 1 }, timedLatency(900, 4))],
   ['chains', projectChains, DF_CHAINS],
-  ['verifying_now', projectVerifyingNow, verifyingNow([verify({ chain: chainOf({ links: [link('2', 'live')] }) })])],
+  ['verifying_now', projectVerifyingNow, verifyingNowValue({
+    verifies: [verifyRow({ ...FIXTURE_VERIFY, chain: chainOf({ ...FIXTURE_CHAIN, links: [chainLink('2', 'live')] }) })],
+  })],
 ]) {
   test(`${field}: the served Datum, stamped with the /merge-queue receipt as a copy`, () => {
     const data = mqData({ a: { ...entryWith(inQueue('fresh', 0)), [field]: runsDbRead('fresh', value) } });
@@ -962,21 +954,24 @@ test('projectVerifyingNow: an unknown reading keeps the probe\'s reason', () => 
 });
 
 test('verifyingNowReading: an idle lane reads nothing verifying', () => {
-  assert.equal(verifyingNowReading(verifyingNow()), 'nothing verifying');
+  assert.equal(verifyingNowReading(verifyingNowValue()), 'nothing verifying');
 });
 
 test('verifyingNowReading: counts the verifies in flight', () => {
-  assert.equal(verifyingNowReading(verifyingNow([verify(), verify({ taskId: '2' })])), '2 verifying');
+  const verifies = [verifyRow(FIXTURE_VERIFY), verifyRow({ ...FIXTURE_VERIFY, taskId: '2' })];
+
+  assert.equal(verifyingNowReading(verifyingNowValue({ verifies })), '2 verifying');
 });
 
 test('verifyingNowReading: names a reservation held without a verify', () => {
-  const held = chainOf({ owner: '9', links: [link('10', 'live')] });
+  const held = chainOf({ ...FIXTURE_CHAIN, ownerTaskId: '9', links: [chainLink('10', 'live')] });
+  const value = verifyingNowValue({ verifies: [verifyRow(FIXTURE_VERIFY)], held: [held] });
 
-  assert.equal(verifyingNowReading(verifyingNow([verify()], [held])), '1 verifying · 1 held without a verify');
+  assert.equal(verifyingNowReading(value), '1 verifying · 1 held without a verify');
 });
 
 test('verifyingNowReading: a held reservation alone is not "nothing verifying"', () => {
-  const reading = verifyingNowReading(verifyingNow([], [chainOf({ owner: '9' })]));
+  const reading = verifyingNowReading(verifyingNowValue({ held: [chainOf({ ...FIXTURE_CHAIN, ownerTaskId: '9' })] }));
 
   assert.notEqual(reading, 'nothing verifying');
   assert.equal(reading, '0 verifying · 1 held without a verify');
@@ -987,10 +982,13 @@ test('verifyRows: an unknown Datum has no rows', () => {
 });
 
 test('verifyRows: one row per verify in served order, each fact as the panel shows it', () => {
-  const datum = verifyingDatum(verifyingNow([
-    verify({ chain: chainOf({ links: [link('10621', 'live'), link('30003', 'no_live_request')] }) }),
-    verify({ taskId: '777', kind: 'dispatching', host: null, base: null }),
-  ]));
+  const datum = verifyingDatum(verifyingNowValue({ verifies: [
+    verifyRow({
+      ...FIXTURE_VERIFY,
+      chain: chainOf({ ...FIXTURE_CHAIN, links: [chainLink('10621', 'live'), chainLink('30003', 'no_live_request')] }),
+    }),
+    verifyRow({ ...FIXTURE_VERIFY, taskId: '777', kind: 'dispatching', host: null, baseMainSha: null }),
+  ] }));
 
   const rows = verifyRows(datum);
 
@@ -1012,11 +1010,11 @@ test('verifyRows: one row per verify in served order, each fact as the panel sho
 });
 
 test('verifyRows: a chain with no tip yet is building; a tip with no hold names only the tip', () => {
-  const datum = verifyingDatum(verifyingNow([
-    verify({ chain: chainOf({ tip: null, secondsLeft: null }) }),
-    verify({ taskId: '2', chain: chainOf({ owner: '2', secondsLeft: null }) }),
-    verify({ taskId: '3', chain: chainOf({ owner: '3', secondsLeft: 42 }) }),
-  ]));
+  const datum = verifyingDatum(verifyingNowValue({ verifies: [
+    verifyRow({ ...FIXTURE_VERIFY, chain: chainOf({ ...FIXTURE_CHAIN, tip: null, secondsLeft: null }) }),
+    verifyRow({ ...FIXTURE_VERIFY, taskId: '2', chain: chainOf({ ...FIXTURE_CHAIN, ownerTaskId: '2', secondsLeft: null }) }),
+    verifyRow({ ...FIXTURE_VERIFY, taskId: '3', chain: chainOf({ ...FIXTURE_CHAIN, ownerTaskId: '3', secondsLeft: 42 }) }),
+  ] }));
 
   assert.deepEqual(verifyRows(datum).map(row => row.chainText), [
     'building', 'tip d8e5804', 'tip d8e5804 · hold 42s left',
@@ -1028,20 +1026,26 @@ test('verifyRows: the age is measured against the reading\'s own instant, not th
     [PROBED_AT, '0s'],
     ['2026-10-01T12:00:00+00:00', '28s'],
     ['2026-10-01T09:00:28+00:00', '3.0h'],
-  ].map(([startedAt]) => verifyRows(verifyingDatum(verifyingNow([verify({ startedAt })])))[0].ageText);
+  ].map(([startedAt]) => verifyRows(verifyingDatum(verifyingNowValue({
+    verifies: [verifyRow({ ...FIXTURE_VERIFY, startedAt })],
+  })))[0].ageText);
 
   assert.deepEqual(ages, ['0s', '28s', '3.0h']);
 });
 
 test('verifyRows: an unreadable start, or one after the reading, has no age', () => {
   for (const startedAt of ['not a time', '2026-10-01T12:00:29+00:00']) {
-    assert.equal(verifyRows(verifyingDatum(verifyingNow([verify({ startedAt })])))[0].ageText, EM_DASH, startedAt);
+    const datum = verifyingDatum(verifyingNowValue({ verifies: [verifyRow({ ...FIXTURE_VERIFY, startedAt })] }));
+    assert.equal(verifyRows(datum)[0].ageText, EM_DASH, startedAt);
   }
 });
 
 test('heldRows: one row per reservation held without a verify; none for an unknown Datum', () => {
-  const held = chainOf({ owner: '9', tip: null, links: [link('10', 'no_live_request'), link('11', 'live')] });
-  const datum = verifyingDatum(verifyingNow([], [held]));
+  const held = chainOf({
+    ...FIXTURE_CHAIN, ownerTaskId: '9', tip: null,
+    links: [chainLink('10', 'no_live_request'), chainLink('11', 'live')],
+  });
+  const datum = verifyingDatum(verifyingNowValue({ held: [held] }));
 
   const rows = heldRows(datum);
 
@@ -1055,9 +1059,9 @@ test('heldRows: one row per reservation held without a verify; none for an unkno
 });
 
 test('linkView: a live link has no flag; the two flagged links say why and state the limit', () => {
-  const live = linkView(link('1', 'live'));
-  const cancelled = linkView(link('2', 'no_live_request'));
-  const landing = linkView(link('3', 'landing'));
+  const live = linkView(chainLink('1', 'live'));
+  const cancelled = linkView(chainLink('2', 'no_live_request'));
+  const landing = linkView(chainLink('3', 'landing'));
 
   assert.deepEqual([live.taskId, live.text], ['1', '']);
   assert.equal(cancelled.text, '⚠ no live request (cancelled while chained)');
@@ -1070,23 +1074,23 @@ test('linkView: a live link has no flag; the two flagged links say why and state
 });
 
 test('linkView: an unrecognised flag renders verbatim, never blank', () => {
-  assert.equal(linkView(link('4', 'decided')).text, 'decided');
+  assert.equal(linkView(chainLink('4', 'decided')).text, 'decided');
 });
 
 test('inFlightText: marks a queued task that a verify names, and no other', () => {
-  const value = verifyingNow([verify({ taskId: '14669' })]);
+  const value = verifyingNowValue({ verifies: [verifyRow({ ...FIXTURE_VERIFY, taskId: '14669' })] });
 
   assert.equal(inFlightText(value, '14669'), 'in flight ↑');
   assert.equal(inFlightText(value, 14669), 'in flight ↑', 'a numeric id compares as its string');
   assert.equal(inFlightText(value, '10621'), '');
-  assert.equal(inFlightText(verifyingNow(), '14669'), '');
+  assert.equal(inFlightText(verifyingNowValue(), '14669'), '');
 });
 
 test('the verifying_now readers read their input and alter none of it', () => {
-  const value = verifyingNow(
-    [verify({ chain: chainOf({ links: [link('1', 'live')] }) })],
-    [chainOf({ owner: '9', links: [link('10', 'landing')] })],
-  );
+  const value = verifyingNowValue({
+    verifies: [verifyRow({ ...FIXTURE_VERIFY, chain: chainOf({ ...FIXTURE_CHAIN, links: [chainLink('1', 'live')] }) })],
+    held: [chainOf({ ...FIXTURE_CHAIN, ownerTaskId: '9', links: [chainLink('10', 'landing')] })],
+  });
   const datum = verifyingDatum(value);
   const pristine = structuredClone(datum);
 
