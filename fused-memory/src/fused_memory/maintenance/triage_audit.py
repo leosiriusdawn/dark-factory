@@ -1039,7 +1039,16 @@ class AuditDeps:
 
 @dataclass(frozen=True)
 class RunReport:
-    """One run's outcome, its counts and the snapshot it left; text-free."""
+    """One run's outcome, its counts and the snapshot it left; text-free.
+
+    ``epoch_id`` names the epoch the run audited; it is ``None`` when the run
+    reached no audited epoch (DISABLED, IDLE, an unreadable rollout store, or
+    a cut before the epoch was read). A run its wall bound cut (DEADLINE)
+    took no closing snapshot: it still names its epoch, but its ``snapshot``
+    is ``None`` and so its record's ``decisive`` is ``None``. A DEADLINE run
+    that stopped before a call it could not finish in time took its closing
+    snapshot, as a finished run does.
+    """
 
     run_id: str
     outcome: RunOutcome
@@ -1057,6 +1066,18 @@ class RunReport:
             'epoch_id': self.epoch_id,
             'decisive': None if self.snapshot is None else self.snapshot.decisive,
         }
+
+
+@dataclass
+class _Progress:
+    """What a run has learnt so far, held outside its wall bound so a run the bound cuts still reports it."""
+
+    counts: Counter[str] = field(default_factory=lambda: Counter(dict.fromkeys(_COUNT_KEYS, 0)))
+    #: The epoch under audit, once the run has read it and found it in an audited phase.
+    epoch_id: str | None = None
+
+    def report(self, run_id: str, outcome: RunOutcome, **fields: Any) -> RunReport:
+        return RunReport(run_id=run_id, outcome=outcome, counts=dict(self.counts), epoch_id=self.epoch_id, **fields)
 
 
 @dataclass(frozen=True)
@@ -1083,12 +1104,12 @@ async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> Ru
     ledger = deps.audit_ledger
     run_id = f'audit-{uuid.uuid4().hex}'
     await asyncio.to_thread(ledger.begin_run, run_id, at=now)
-    counts: Counter[str] = Counter(dict.fromkeys(_COUNT_KEYS, 0))
+    progress = _Progress()
     try:
-        report = await _bounded_run(deps, run_id, counts, now=now, deadline=deadline)
+        report = await _bounded_run(deps, run_id, progress, now=now, deadline=deadline)
     except BaseException:
         try:
-            ledger.finish_run(run_id, RunOutcome.FAILED, dict(counts), at=deps.clock())
+            ledger.finish_run(run_id, RunOutcome.FAILED, dict(progress.counts), at=deps.clock())
         except Exception:  # the original failure is the one to raise
             logger.exception('triage audit run %s: could not record its failure', run_id)
         raise
@@ -1098,27 +1119,29 @@ async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> Ru
 
 
 async def _bounded_run(
-    deps: AuditDeps, run_id: str, counts: Counter[str], *, now: datetime, deadline: datetime,
+    deps: AuditDeps, run_id: str, progress: _Progress, *, now: datetime, deadline: datetime,
 ) -> RunReport:
-    """:func:`_run`, cut after ``deadline - now`` of wall time; a cut run is DEADLINE with its counts so far.
+    """:func:`_run`, cut after ``deadline - now`` of wall time; a cut run is DEADLINE with its progress so far.
 
     Only this bound's own expiry is DEADLINE: any other TimeoutError raises.
     """
     bound = asyncio.timeout((deadline - now).total_seconds())
     try:
         async with bound:
-            return await _run(deps, run_id, counts, now=now, deadline=deadline)
+            return await _run(deps, run_id, progress, now=now, deadline=deadline)
     except TimeoutError:
         if not bound.expired():
             raise
-        return RunReport(run_id=run_id, outcome=RunOutcome.DEADLINE, counts=dict(counts))
+        return progress.report(run_id, RunOutcome.DEADLINE)
 
 
 async def _run(
-    deps: AuditDeps, run_id: str, counts: Counter[str], *, now: datetime, deadline: datetime,
+    deps: AuditDeps, run_id: str, progress: _Progress, *, now: datetime, deadline: datetime,
 ) -> RunReport:
+    counts = progress.counts
+
     def report(outcome: RunOutcome, **fields: Any) -> RunReport:
-        return RunReport(run_id=run_id, outcome=outcome, counts=dict(counts), **fields)
+        return progress.report(run_id, outcome, **fields)
 
     if not deps.config.enabled:
         return report(RunOutcome.DISABLED)
@@ -1129,11 +1152,12 @@ async def _run(
         return report(RunOutcome.REFUSED, refusals=frozenset({AuditRefusal.STORE_UNAVAILABLE}))
     if epoch is None or epoch.phase not in AUDITED_PHASES:
         return report(RunOutcome.IDLE)
+    progress.epoch_id = epoch.epoch_id
 
     surveyed = await survey_epoch(deps, epoch, now=now)
     membership, renders, snapshot = surveyed.membership, surveyed.renders, surveyed.snapshot
     if membership is None or snapshot.refusals & _CALL_BLOCKING:
-        return report(RunOutcome.REFUSED, refusals=snapshot.refusals, epoch_id=epoch.epoch_id, snapshot=snapshot)
+        return report(RunOutcome.REFUSED, refusals=snapshot.refusals, snapshot=snapshot)
 
     askable = [item for item in membership.items() if item.trial.pair is not None]
     keys = [AuditKey(item.item_id, reader, item.question) for item in askable for reader in ReaderId]
@@ -1144,18 +1168,17 @@ async def _run(
     counts['enrolled'] += enrolled.enrolled
     counts['shed'] += enrolled.shed
     if not deps.routes:
-        return report(RunOutcome.REFUSED, refusals=snapshot.refusals, epoch_id=epoch.epoch_id, snapshot=snapshot)
+        return report(RunOutcome.REFUSED, refusals=snapshot.refusals, snapshot=snapshot)
 
     readings = await asyncio.to_thread(deps.audit_ledger.readings, epoch.epoch_id)
     work = _work(askable, readings, renders, held=enrolled.askable)
     outcome = await _drain(deps, epoch, work, counts, deadline=deadline) if work else RunOutcome.IDLE
-    # The run's own membership and renderings: a trial settled since the survey waits for the next
-    # run. The sweep evidence and the ledger view (which the drain wrote) are read again.
+    # Taken again for the drain's readings; membership and renderings stay the survey's (see survey_epoch).
     after = await audit_snapshot(
         deps.link_heal_path, deps.audit_ledger, epoch=epoch, membership=membership,
         expected=deps.expected, now=deps.clock(), renders=renders, read_timeout=deps.read_timeout,
     )
-    return report(outcome, refusals=after.refusals, epoch_id=epoch.epoch_id, snapshot=after)
+    return report(outcome, refusals=after.refusals, snapshot=after)
 
 
 @dataclass(frozen=True)

@@ -1186,6 +1186,8 @@ class TestBounds:
             report = await rig.run(deadline=rig.clock() + timedelta(milliseconds=200))
 
         assert report.outcome is RunOutcome.DEADLINE
+        assert report.epoch_id == rig.epoch.epoch_id, 'a cut run still names the epoch it was auditing'
+        assert report.snapshot is None and report.as_record()['decisive'] is None, 'it took no closing snapshot'
         assert rig.opus.requests == [] and rig.astra.requests == []
         [heartbeat] = rig.audit.last_runs(limit=1)
         assert heartbeat.run_id == report.run_id
