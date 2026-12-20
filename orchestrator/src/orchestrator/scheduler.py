@@ -2247,6 +2247,10 @@ class Scheduler:
         # The cap report the queue last reflected; the cap L1 is re-synced
         # only when the report changes (a failed sync retries next tick).
         self._last_cap_report: CapReport | None = None
+        # Whether the halted-lane merge-waiter lookup raised and has not
+        # succeeded since: its traceback is logged once per failing spell,
+        # not on every tick (task 12013).
+        self._heal_lookup_failing = False
         # --- Warm-base hard-down watchdog state (task 2061) ---
         # SINGLETON latch — one host-scoped warm-lane CoW seed base, so exactly
         # one signal/window/L2 (unlike the starvation watchdog's per-task dict/
@@ -4446,8 +4450,10 @@ class Scheduler:
         """The holders a main-health fix's park waits on whose merge request waits in a halted lane.
 
         Empty unless the merge-lane lookup is wired and *task* is a main-health
-        fix.  A raising lookup is logged and yields (), so the ``park_blocked``
-        gate stays the backstop and the tick never aborts (PROPERTY 1).
+        fix.  A raising lookup yields (), so the ``park_blocked`` gate stays the
+        backstop and the tick never aborts (PROPERTY 1).  Its first failure is
+        logged at ERROR with the traceback; repeats log at DEBUG until a lookup
+        succeeds, so a broken lookup is reported without flooding every tick.
         """
         lookup = self._callbacks.halted_lane_merge_waiter
         if lookup is None or not is_main_health_fix(task):
@@ -4456,11 +4462,24 @@ class Scheduler:
         try:
             waiters = [lookup(owner) for owner in owners]
         except Exception:
-            logger.warning(
-                'Starvation watchdog: the halted-lane merge-waiter lookup for %s raised',
-                task_id, exc_info=True,
-            )
+            if self._heal_lookup_failing:
+                logger.debug(
+                    'Starvation watchdog: the halted-lane merge-waiter lookup for %s '
+                    'still raises', task_id, exc_info=True,
+                )
+            else:
+                self._heal_lookup_failing = True
+                logger.error(
+                    'Starvation watchdog: the halted-lane merge-waiter lookup for %s '
+                    'raised; heal_blocked_by_merge_waiter cannot fire, and a parked '
+                    'main-health fix waits for park_blocked_age_secs instead.  '
+                    'Repeats are logged at DEBUG until a lookup succeeds',
+                    task_id, exc_info=True,
+                )
             return ()
+        if self._heal_lookup_failing:
+            self._heal_lookup_failing = False
+            logger.info('Starvation watchdog: the halted-lane merge-waiter lookup recovered')
         return tuple(w for w in waiters if w is not None)
 
     async def _deliver_starvation_finding(self, finding: Finding, outcome: PinOutcome) -> None:

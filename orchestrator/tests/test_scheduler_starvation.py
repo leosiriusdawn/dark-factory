@@ -9,6 +9,7 @@ clock drives cooldowns.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -506,6 +507,39 @@ async def test_otherwise_the_park_waits_for_the_park_blocked_floor(
 
 
 @pytest.mark.asyncio
+async def test_a_failing_lookup_is_logged_once_per_failing_spell(
+    schedulers: Schedulers, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    failing = [True]
+
+    def lookup(task_id: str) -> HaltedLaneWaiter | None:
+        if failing[0]:
+            raise RuntimeError(f'merge lane unreadable for {task_id}')
+        return None
+
+    rig = _rig(schedulers, tmp_path, halted_lane_merge_waiter=lookup)
+    await _heal_parked(rig)
+
+    def lookup_errors() -> int:
+        return sum(
+            1 for r in caplog.records
+            if r.levelno == logging.ERROR and 'merge-waiter lookup' in r.getMessage()
+        )
+
+    with caplog.at_level(logging.DEBUG, logger='orchestrator.scheduler'):
+        for _ in range(3):
+            assert await rig.tick() is None
+        assert lookup_errors() == 1
+
+        failing[0] = False
+        assert await rig.tick() is None
+        failing[0] = True
+        for _ in range(2):
+            assert await rig.tick() is None
+        assert lookup_errors() == 2
+
+
+@pytest.mark.asyncio
 async def test_the_heal_gate_honours_its_age_floor(schedulers: Schedulers, tmp_path: Path) -> None:
     rig = _rig(
         schedulers, tmp_path, halted_lane_merge_waiter=_halted_waiter_for('H'),
@@ -662,6 +696,43 @@ async def test_a_refused_watchdog_pin_reports_the_row_that_stands(
     assert event['disposition'] == 'main_health_fix_pin'
     assert event['source'] == 'main_health_fix'
     assert event['auto_pinned'] is False
+
+
+class _RefusesOnceOnAVanishedRow(OverrideStore):
+    """create_watchdog_pin refuses once, and no row stands for the re-read to find."""
+
+    refused = False
+
+    def create_watchdog_pin(
+        self, project_root: str, task_id: str, *, ttl_until: datetime,
+    ) -> int | None:
+        if not self.refused:
+            self.refused = True
+            return None
+        return super().create_watchdog_pin(project_root, task_id, ttl_until=ttl_until)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_watchdog_pin_on_a_vanished_row_retries_next_tick(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    store = _RefusesOnceOnAVanishedRow(tmp_path / 'scheduler_overrides.db')
+    rig = _rig(schedulers, tmp_path, overrides=store)
+    await _refused_while_lows_dispatch(rig)
+
+    await rig.tick_with_low_winner()
+
+    assert store.refused
+    assert rig.detected('2') == []
+    rig.warn.assert_not_called()
+
+    await rig.tick_with_low_winner()
+
+    [event] = rig.detected('2')
+    assert event['disposition'] == 'auto_pinned'
+    assert event['source'] == 'starvation_watchdog'
+    assert rig.watchdog_pins() == ['2']
+    assert rig.warned_ids() == ['2']
 
 
 _COHORT_SCANS = 4
