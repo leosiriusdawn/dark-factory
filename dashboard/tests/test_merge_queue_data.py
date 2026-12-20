@@ -21,6 +21,7 @@ from _dashboard_helpers import (
     mcp_tool_response,
 )
 from _runs_db_fixture import runs_db_path, write_runs_db
+from shared.chain_telemetry import ChainBucket, ChainTelemetry
 from shared.testing_virtual_clock import virtual_clock_test
 
 from dashboard.api.window import _WINDOW_DAYS
@@ -147,6 +148,7 @@ from dashboard.data.merge_queue import (  # noqa: E402
     _bucket_minutes_for_window,
     _cutoff_iso,
     _ts_sort_key,
+    chains_in_window,
     enrich_merges_with_titles,
     landing_rate,
     merge_attempts,
@@ -1366,6 +1368,93 @@ class TestSpeculativeStats:
 
 
 # ---------------------------------------------------------------------------
+# TestChainsInWindow — the Deep chains card's window read (task 10621)
+# ---------------------------------------------------------------------------
+
+CHAINS_NOW = datetime(2026, 11, 17, 16, 37, tzinfo=UTC)
+
+
+def _chain_event(event_type, data, *, hours_ago=1.0):
+    return {'event_type': event_type, 'timestamp': CHAINS_NOW - timedelta(hours=hours_ago), 'data': data}
+
+
+def _verify(data, *, hours_ago=1.0):
+    return _chain_event('merge_verify', data, hours_ago=hours_ago)
+
+
+def _finalized(landed_via_chain, *, hours_ago=1.0):
+    return _chain_event('merge_finalized', {'state': 'done', 'landed_via_chain': landed_via_chain}, hours_ago=hours_ago)
+
+
+CHAIN_EVENTS = [
+    _verify({'chain_items': 1, 'passed': True}),
+    _verify({'chain_items': 1, 'passed': True}),
+    _verify({'chain_items': 1, 'passed': False}),
+    _verify({'chain_items': 2, 'passed': False}),
+    _verify({'chain_items': 3, 'passed': True}),
+    _verify({'depth': 2, 'passed': True}),
+    _verify(['not', 'an', 'object']),
+    _finalized(1),
+    _finalized(1),
+    _finalized(1),
+    _finalized(None),
+    _chain_event('merge_attempt', {'outcome': 'done', 'chain_items': 5, 'landed_via_chain': 7}),
+    _verify({'chain_items': 4, 'passed': False}, hours_ago=30),
+    _finalized(1, hours_ago=30),
+]
+"""One window of chain events: inside 24h, a legacy label, a non-object
+payload, a merge_attempt as noise, and two rows 30 hours old."""
+
+
+async def _chains_over(tmp_path, events, *, hours):
+    db_path = _make_db(tmp_path, 'chains.db', events)
+    async with aiosqlite.connect(str(db_path)) as conn:
+        conn.row_factory = aiosqlite.Row
+        return await chains_in_window(conn, hours=hours, now=CHAINS_NOW)
+
+
+class TestChainsInWindow:
+    """``chains_in_window`` hands the window's payloads to the shared arithmetic."""
+
+    async def test_a_day_window_summarises_the_rows_inside_it(self, tmp_path):
+        telemetry = fresh_read(await _chains_over(tmp_path, CHAIN_EVENTS, hours=24), CHAINS_NOW)
+
+        assert telemetry == ChainTelemetry(
+            chain_items_histogram={1: ChainBucket(2, 3), 2: ChainBucket(0, 1), 3: ChainBucket(1, 1)},
+            deep_verifies=2,
+            deep_failures=1,
+            deep_fail_rate=0.5,
+            items_landed_via_chain=3,
+            items_landed_per_deep_verify=1.5,
+            excluded_legacy_depth=1,
+        )
+
+    async def test_the_read_follows_the_window(self, tmp_path):
+        telemetry = fresh_read(await _chains_over(tmp_path, CHAIN_EVENTS, hours=48), CHAINS_NOW)
+
+        assert telemetry.chain_items_histogram[4] == ChainBucket(0, 1)
+        assert (telemetry.deep_verifies, telemetry.deep_failures) == (3, 2)
+        assert telemetry.items_landed_via_chain == 4
+
+    async def test_a_window_with_no_deep_verifies_is_measured_not_zeros(self, tmp_path):
+        events = [_verify({'chain_items': 1, 'passed': True}), _verify({'chain_items': 1, 'passed': False})]
+        telemetry = fresh_read(await _chains_over(tmp_path, events, hours=24), CHAINS_NOW)
+
+        assert telemetry.chain_items_histogram == {1: ChainBucket(1, 2)}
+        assert telemetry.deep_verifies == 0
+        assert telemetry.deep_fail_rate is None
+        assert telemetry.items_landed_per_deep_verify is None
+
+    async def test_no_runs_db_is_unknown(self):
+        assert_unread(await chains_in_window(None, hours=24, now=CHAINS_NOW), CHAINS_NOW, 'no runs.db is open')
+
+    async def test_a_failed_read_is_unknown_not_zeros(self, tableless_runs_conn):
+        datum = await chains_in_window(tableless_runs_conn, hours=24, now=CHAINS_NOW)
+
+        assert_unread(datum, CHAINS_NOW, 'merge_verify and merge_finalized events could not be read')
+
+
+# ---------------------------------------------------------------------------
 # TestCutoffIso (step-1)
 # ---------------------------------------------------------------------------
 
@@ -1401,7 +1490,7 @@ class TestCutoffIso:
 
 @pytest.mark.parametrize(
     'fn_under_test',
-    [merge_attempts, speculative_stats],
+    [merge_attempts, speculative_stats, chains_in_window],
     ids=lambda fn: fn.__name__,
 )
 class TestNowThreadingToCutoffIso:
