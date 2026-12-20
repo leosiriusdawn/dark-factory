@@ -725,6 +725,7 @@ def test_unresolved_full_evidence_stops_only_after_seventy_two_hours() -> None:
     assert {GateReason.EVIDENCE_EXPIRED, GateReason.UNRESOLVED_EVIDENCE} <= old.reasons
 
 
+@pytest.mark.defect('review:14600:cabf77c52b40')
 def test_full_evidence_reopened_long_after_settling_waits_its_own_grace_then_stops() -> None:
     # An old preview change whose RENDERED answer just went stale (a later
     # sibling changed its worst rendering) owes evidence from that moment on.

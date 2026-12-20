@@ -374,6 +374,7 @@ def test_an_unhashed_link_counts_in_l_but_never_in_m() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.defect('review:14600:cabf77c52b40')
 def test_a_purged_op_keeps_the_answers_it_had_resolved_instead_of_owing_them_forever() -> None:
     # What ε reports once a preview change's pair text is purged: its RENDERED
     # answer is stale for good, and UNRESOLVED is raised on it.
@@ -397,6 +398,7 @@ def test_a_purged_op_keeps_the_answers_it_had_resolved_instead_of_owing_them_for
     assert op.flags == {OpFlag.CORRECTS}
 
 
+@pytest.mark.defect('review:14600:cabf77c52b40')
 def test_owed_evidence_is_owed_from_settling_unless_it_was_reopened_later() -> None:
     settled = _op('o1').settled_at
     assert _op('o1').owed_from == settled
