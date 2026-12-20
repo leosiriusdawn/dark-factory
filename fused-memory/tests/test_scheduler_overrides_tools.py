@@ -34,6 +34,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
 from shared.task_priorities import PRIORITY_TIERS
 
 from fused_memory.server.tools import create_mcp_server
@@ -230,6 +231,43 @@ async def test_set_task_priority_override_accepts_every_shared_priority_tier(
 # ===========================================================================
 # set_task_priority_override — validation errors
 # ===========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tool_name,tool_kwargs', [
+    pytest.param(
+        'set_task_priority_override', {'task_id': 'A', 'boost_tier': 'urgent'},
+        id='bad-boost-tier',
+    ),
+    pytest.param(
+        'set_task_priority_override', {'task_id': 'A', 'pin_order': 3},
+        id='pin-order-without-pinned',
+    ),
+    pytest.param(
+        'clear_task_priority_override', {'task_id': 'A', 'field': 'bogus'},
+        id='unknown-clear-field',
+    ),
+    pytest.param(
+        'reorder_pin_queue', {'ordered_task_ids': ['P', 'P']},
+        id='reorder-duplicates',
+    ),
+])
+async def test_rejected_input_creates_no_override_db(
+    tmp_path, mcp_server, tool_name, tool_kwargs,
+):
+    """An argument the tool refuses leaves no scheduler_overrides.db behind.
+
+    Constructing the shared store creates the file, so the tool must run the
+    store's argument check before it builds one; otherwise a typo would create
+    a DB for a project that never had an override.
+    """
+    result = await mcp_server._tool_manager.call_tool(
+        tool_name, {'project_root': str(tmp_path), **tool_kwargs},
+    )
+
+    assert result.get('error_type') == 'ValidationError'
+    assert not _db_path(tmp_path).exists()
+    assert not _db_path(tmp_path).parent.exists()
 
 
 @pytest.mark.asyncio
@@ -1013,11 +1051,8 @@ async def test_operator_override_takes_ownership_of_watchdog_pin(
 # ===========================================================================
 
 
-def _shared_store(project_root: Path):
-    from shared.project_layout import scheduler_overrides_db
-    from shared.scheduler_overrides import OverrideStore
-
-    return OverrideStore(scheduler_overrides_db(project_root))
+def _shared_store(project_root: Path) -> OverrideStore:
+    return OverrideStore(_db_path(project_root))
 
 
 async def _tool(mcp_server, name: str, **kwargs) -> dict:

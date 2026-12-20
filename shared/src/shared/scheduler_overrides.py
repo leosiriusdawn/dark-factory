@@ -25,8 +25,11 @@ a 30 s busy wait, and the full durability pragmas.  Every writer runs inside
 one ``BEGIN IMMEDIATE`` / ``COMMIT`` transaction, rolled back on any
 exception, so a read-then-write (pin-order allocation, the reorder
 set-equality check) is serialised against concurrent writers from either
-process.  Argument errors raise :class:`OverrideValidationError` before any
-connection is opened.
+process.  Each store method raises :class:`OverrideValidationError` for a bad
+argument before it opens a connection.  Constructing a store, though, creates
+the file and its schema, so a caller that must touch nothing on rejected input
+(the fused-memory tools) runs the public ``validate_*`` checks first; the store
+methods call the same checks, so there is one definition of each rule.
 """
 
 from __future__ import annotations
@@ -52,10 +55,16 @@ __all__ = [
     'OverrideValidationError',
     'ParkEvictionRequestStore',
     'PinOrderCollision',
+    'normalize_reorder_ids',
+    'validate_clear_field',
+    'validate_set_override_args',
 ]
 
+# One lock-wait policy, spelled once: the driver-level connect timeout and the
+# busy_timeout pragma must agree, or the wait differs before and after the
+# pragma is applied.
 _CONNECT_TIMEOUT_S = 30
-_BUSY_TIMEOUT_MS = 30000
+_BUSY_TIMEOUT_MS = _CONNECT_TIMEOUT_S * 1000
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -185,8 +194,49 @@ def _require_aware_ttl(ttl_until: datetime | None) -> None:
         )
 
 
-def _ordered_ids(ordered_task_ids: list[str] | str) -> list[str]:
-    """Normalise reorder input and refuse duplicates.
+def validate_set_override_args(
+    *,
+    boost_tier: str | None = None,
+    pinned: bool | None = None,
+    pin_order: int | None = None,
+    ttl_until: datetime | None = None,
+) -> None:
+    """Refuse the arguments :meth:`OverrideStore.set_override` refuses, touching nothing.
+
+    Raises :class:`OverrideValidationError`.  ``set_override`` calls this
+    itself; a caller runs it first only to avoid constructing a store (which
+    creates the file) for input that will be rejected.
+    """
+    if boost_tier is not None and boost_tier not in PRIORITY_TIERS:
+        raise OverrideValidationError(
+            f'boost_tier must be one of {list(PRIORITY_TIERS)}; '
+            f'got {boost_tier!r}'
+        )
+
+    # pin_order without pinned=True is an invariant violation.  The
+    # collision check and auto-assignment only consider pinned=1 rows, so
+    # a pin_order on a pinned=0 row is a dangling value the collision
+    # check would later ignore, allowing duplicate pin_order values.
+    if pin_order is not None and pinned is not True:
+        raise OverrideValidationError(
+            'pin_order may only be supplied together with pinned=True; '
+            f'got pin_order={pin_order!r} with pinned={pinned!r}'
+        )
+
+    _require_aware_ttl(ttl_until)
+
+
+def validate_clear_field(field: str | None) -> None:
+    """Refuse a ``field`` :meth:`OverrideStore.clear_override` refuses, touching nothing."""
+    if field is not None and field not in VALID_CLEAR_FIELDS:
+        raise OverrideValidationError(
+            f'field must be one of {sorted(VALID_CLEAR_FIELDS)} or None; '
+            f'got {field!r}'
+        )
+
+
+def normalize_reorder_ids(ordered_task_ids: list[str] | str) -> list[str]:
+    """Normalise reorder input and refuse duplicates, touching nothing.
 
     A comma-separated string is split, stripped, and its blank entries are
     dropped.  The duplicate check runs before the set-equality check, since
@@ -355,9 +405,10 @@ class OverrideStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        # Debug hook: called between the MAX(pin_order) SELECT and the UPSERT
-        # inside set_override.  Set to a callable in tests to inject an
-        # artificial pause and make the auto-assign race condition observable.
+        # Test hook: called inside set_override's write transaction, between
+        # the MAX(pin_order) SELECT and the UPSERT, so a test can probe that
+        # the write lock is held across the read-then-write.  It must not
+        # wait: a sleep here would trip the timing-dependence gate.
         self._after_max_select: Callable[[], None] | None = None
         self._ensure_schema()
 
@@ -431,23 +482,12 @@ class OverrideStore:
         :class:`PinOrderCollision` when the resolved ``pin_order`` is held by
         another pinned task; neither writes anything.
         """
-        if boost_tier is not None and boost_tier not in PRIORITY_TIERS:
-            raise OverrideValidationError(
-                f'boost_tier must be one of {list(PRIORITY_TIERS)}; '
-                f'got {boost_tier!r}'
-            )
-
-        # pin_order without pinned=True is an invariant violation.  The
-        # collision check and auto-assignment only consider pinned=1 rows, so
-        # a pin_order on a pinned=0 row is a dangling value the collision
-        # check would later ignore, allowing duplicate pin_order values.
-        if pin_order is not None and pinned is not True:
-            raise OverrideValidationError(
-                'pin_order may only be supplied together with pinned=True; '
-                f'got pin_order={pin_order!r} with pinned={pinned!r}'
-            )
-
-        _require_aware_ttl(ttl_until)
+        validate_set_override_args(
+            boost_tier=boost_tier,
+            pinned=pinned,
+            pin_order=pin_order,
+            ttl_until=ttl_until,
+        )
 
         now_iso = datetime.now(UTC).isoformat()
         with closing(self._connect()) as conn, _write_transaction(conn):
@@ -537,11 +577,7 @@ class OverrideStore:
 
         Returns True iff a row existed (and was modified).
         """
-        if field is not None and field not in VALID_CLEAR_FIELDS:
-            raise OverrideValidationError(
-                f'field must be one of {sorted(VALID_CLEAR_FIELDS)} or None; '
-                f'got {field!r}'
-            )
+        validate_clear_field(field)
         now_iso = datetime.now(UTC).isoformat()
         with closing(self._connect()) as conn, _write_transaction(conn):
             if field is None:
@@ -569,7 +605,7 @@ class OverrideStore:
         or missing ids raise :class:`OverrideValidationError` and write
         nothing.
         """
-        ordered = _ordered_ids(ordered_task_ids)
+        ordered = normalize_reorder_ids(ordered_task_ids)
         now_iso = datetime.now(UTC).isoformat()
         with closing(self._connect()) as conn, _write_transaction(conn):
             current_ids = {

@@ -28,6 +28,9 @@ from shared.scheduler_overrides import (
     OverrideValidationError,
     ParkEvictionRequestStore,
     PinOrderCollision,
+    normalize_reorder_ids,
+    validate_clear_field,
+    validate_set_override_args,
 )
 from shared.task_metadata import TASK_METADATA_CAPABILITIES
 from shared.task_statuses import ACTIVE
@@ -432,7 +435,11 @@ class _CascadePreflightOutcome(NamedTuple):
 # shared.scheduler_overrides owns both SQLite files: their schemas, the
 # connection setup, the transactions and the argument validation.  The tools
 # below call it through asyncio.to_thread and issue no SQL of their own; these
-# helpers are the synchronous bodies of those hops.
+# helpers are the synchronous bodies of those hops.  Constructing a store
+# creates its file, so each write helper runs the store's own argument check
+# first: input the tool rejects leaves no database behind.  The one exception is
+# reorder_pin_queue's set-equality check, which needs the current pin set and
+# so runs inside the store's write transaction.
 # ---------------------------------------------------------------------------
 
 
@@ -450,6 +457,9 @@ def _set_override_sync(
     reserve_now: bool | None,
     ttl_until: datetime | None,
 ) -> None:
+    validate_set_override_args(
+        boost_tier=boost_tier, pinned=pinned, pin_order=pin_order, ttl_until=ttl_until,
+    )
     _override_store(project_root).set_override(
         project_root,
         task_id,
@@ -462,10 +472,12 @@ def _set_override_sync(
 
 
 def _clear_override_sync(project_root: str, task_id: str, field: str | None) -> None:
+    validate_clear_field(field)
     _override_store(project_root).clear_override(project_root, task_id, field)
 
 
 def _reorder_pin_queue_sync(project_root: str, ordered_task_ids: list[str] | str) -> None:
+    normalize_reorder_ids(ordered_task_ids)
     _override_store(project_root).reorder_pin_queue(project_root, ordered_task_ids)
 
 

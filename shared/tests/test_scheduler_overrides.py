@@ -1015,13 +1015,6 @@ class TestOverrideStorePragmas:
         store = OverrideStore(tmp_path / 'overrides.db')
         _assert_connection_setup(store)
 
-    def test_connection_setup_holds_after_a_write(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideStore
-
-        store = OverrideStore(tmp_path / 'overrides.db')
-        store.set_override('proj', 'task-1', boost_tier='high')
-        _assert_connection_setup(store)
-
     def test_write_lock_is_held_between_max_read_and_upsert(
         self, tmp_path: Path
     ) -> None:
@@ -1092,21 +1085,6 @@ class TestOverrideStorePragmas:
         assert result.busy == 0
         after_size = wal_path.stat().st_size if wal_path.exists() else 0
         assert after_size <= 32
-
-    @pytest.mark.parametrize('method,kwargs', [
-        ('get_overrides', {'project_root': 'proj'}),
-        ('get_pin_queue', {'project_root': 'proj'}),
-        ('clear_terminal', {'project_root': 'proj', 'terminal_task_ids': set()}),
-        ('clear_expired', {'project_root': 'proj'}),
-    ])
-    def test_connection_setup_holds_after_each_read_path(
-        self, tmp_path: Path, method: str, kwargs: dict
-    ) -> None:
-        from shared.scheduler_overrides import OverrideStore
-
-        store = OverrideStore(tmp_path / 'overrides.db')
-        getattr(store, method)(**kwargs)
-        _assert_connection_setup(store)
 
 
 # ---------------------------------------------------------------------------

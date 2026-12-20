@@ -56,7 +56,10 @@ audit trail survives and a false selection is reversible via
 
 Usage
 -----
-  # Dry run (default): print the JSON audit report, touch nothing.
+  # Dry run (default): print the JSON audit report and invalidate no edge.
+  # The live-row read goes through shared.scheduler_overrides.OverrideStore,
+  # which opens the DB read-write: it creates nothing when the file is absent,
+  # but it re-runs the idempotent schema DDL and migrates a pre-ownership DB.
   python scripts/cleanup_pin_queue_edges.py
 
   # Commit the invalidations.
@@ -131,6 +134,10 @@ def read_live_overrides(project_root: str) -> dict[str, dict]:
     Reads the FULL table, not ``get_pin_queue``'s ``pinned=1`` projection —
     a non-pinned boost_tier override must not read as "absent" (the
     over-invalidation trap ``stale_priority_override_edge_sweep`` documents).
+
+    Not a read-only open: an existing DB is opened through the shared store,
+    which applies its schema DDL (a no-op on a current DB) and, on a
+    pre-ownership DB, adds the ``source`` column.  An absent DB is not created.
     """
     store = OverrideStore.if_exists(scheduler_overrides_db(project_root))
     if store is None:
