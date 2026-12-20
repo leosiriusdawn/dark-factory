@@ -989,6 +989,7 @@ class TaskSteward:
             mcp_config=mcp_config,
             strict_mcp_config=scope.strict_mcp_config,
             claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
+            codex_auth=scope.codex_auth,
             effort=decision.effort,
         )
         if self._session_id is not None:

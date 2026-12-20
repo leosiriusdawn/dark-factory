@@ -56,6 +56,7 @@ from shared.task_priorities import DEFAULT_TIER, PRIORITY_RANK, tier_table
 from shared.watchdog_bounds import require_startup_extension_covers_grace
 from shared.yaml_memo import load_yaml_file
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.build_canon_config import BuildCanonConfig
 
@@ -5520,6 +5521,17 @@ class OrchestratorConfig(BaseSettings):
             'ignoring the ambient project .mcp.json. Code default False; a project opts in '
             'in its own yaml. EVAL_PROFILE sets it True so an eval agent cannot reach live '
             'escalation / task DB / fused-memory (task 4757).'
+        ),
+    )
+    codex_auth: CodexAuth = Field(
+        default=CodexAuth.ANY,
+        description=(
+            'What a codex child may authenticate with. '
+            "'any' (code default) keeps codex's own precedence over its API-key variables "
+            '(agents/codex_login.py::CODEX_CREDENTIAL_VARS) and the ~/.codex login. '
+            "'chatgpt_login' removes those variables from the child and refuses to spawn "
+            "without the ChatGPT login in codex's home. EVAL_PROFILE sets it so no eval or "
+            'shadow cell can bill OPENAI_API_KEY (task 14423).'
         ),
     )
     claude_md_in_system_prompt: list[str] = Field(

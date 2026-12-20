@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
+from _codex_login_fixture import write_chatgpt_login
 from _named_project_root import named_project_root
 from _shadow_all_in_seed import write_sheet_file
 from _shadow_budget_seed import write_roles_result
@@ -299,6 +300,29 @@ class TestBuild:
         await built.join()
 
         assert _skip_reasons(event_store) == [ShadowSkipReason.SAMPLED_OUT.value]
+
+    @pytest.mark.parametrize('logged_in', [True, False], ids=['chatgpt-login', 'no-login'])
+    async def test_the_codex_login_gate_reads_codex_home_from_the_env(
+        self, tmp_path, project_root, run_store, event_store, costs, monkeypatch, logged_in,
+    ):
+        codex_home = tmp_path / 'codex-home'
+        codex_home.mkdir()
+        if logged_in:
+            write_chatgpt_login(codex_home)
+        monkeypatch.setenv('CODEX_HOME', str(codex_home))
+        bound: list[ShadowCoordinatorDeps] = []
+
+        def capture(**fields: Any) -> ShadowCoordinatorDeps:
+            deps = ShadowCoordinatorDeps(**fields)
+            bound.append(deps)
+            return deps
+
+        monkeypatch.setattr(shadow_wiring, 'ShadowCoordinatorDeps', capture)
+        built = _build(_config(project_root), run_store=run_store, event_store=event_store, cost_store=costs)
+
+        assert built is not None
+        [deps] = bound
+        assert deps.chatgpt_login() is logged_in
 
     @pytest.mark.parametrize('with_sheet', [True, False], ids=['sheet', 'conftest-absent-sheet'])
     async def test_the_budget_window_is_priced_from_the_sheet_the_env_names(

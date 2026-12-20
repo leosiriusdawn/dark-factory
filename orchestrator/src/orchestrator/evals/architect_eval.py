@@ -129,6 +129,7 @@ def architect_eval_isolation(orch_config: OrchestratorConfig, worktree: Path) ->
     scope = invocation_scope(orch_config, ARCHITECT)
     return {
         'sandbox_modules': scope.sandbox_modules,
+        'codex_auth': scope.codex_auth,
         **architect_eval_mcp_scope(worktree, markup_outbox=scope.sandboxed),
     }
 

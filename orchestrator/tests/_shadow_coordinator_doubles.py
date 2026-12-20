@@ -417,6 +417,7 @@ def build_coordinator(
     plan_reader: FakePlanReader | None = None,
     steward: StewardShapeDeps | None = None,
     budget_spend: BudgetPricer | None = None,
+    chatgpt_login: Callable[[], bool] | None = None,
 ) -> CoordinatorRig:
     db_path = tmp_path / 'runs.db'
     config = config or shadow_config()
@@ -445,6 +446,7 @@ def build_coordinator(
         read_production_plan=plan_reader,
         budget_spend=budget_spend or _rig_at_list,
         steward=steward,
+        chatgpt_login=chatgpt_login or (lambda: True),
     )
     coordinator = ShadowCoordinator(
         config, deps, project_id=PROJECT_ID, run_id=run_id, incumbents=INCUMBENTS,

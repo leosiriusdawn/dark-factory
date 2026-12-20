@@ -310,7 +310,6 @@ IMPORT_ALLOWLIST: dict[str, Owner] = {
     'orchestrator/src/orchestrator/agents/invoke.py': OMICRON2,
     'orchestrator/src/orchestrator/dry_run_unblock.py': OMICRON2,
     'orchestrator/src/orchestrator/evals/architect_eval.py': OMICRON2,
-    'orchestrator/src/orchestrator/evals/chatgpt_login.py': OMICRON2,
     'orchestrator/src/orchestrator/evals/compare.py': OMICRON2,
     'orchestrator/src/orchestrator/evals/judge.py': OMICRON2,
     'orchestrator/src/orchestrator/evals/landed_test_llm.py': OMICRON2,

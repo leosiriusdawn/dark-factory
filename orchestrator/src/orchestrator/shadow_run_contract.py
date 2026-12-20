@@ -43,6 +43,7 @@ class RunEnd(StrEnum):
     CREDITS_EXHAUSTED = 'credits_exhausted'
     PROVIDER_LIMIT = 'provider_limit'
     STUCK = 'stuck'
+    CHATGPT_LOGIN_ABSENT = 'chatgpt_login_absent'
 
 
 class CellEndReason(StrEnum):
@@ -55,6 +56,7 @@ class CellEndReason(StrEnum):
     RUNNER_RAISED = 'runner_raised'
     STUCK = 'stuck'
     LOST_TO_RESTARTS = LOST_TO_RESTARTS_REASON
+    CHATGPT_LOGIN_ABSENT = 'chatgpt_login_absent'
 
 
 def runner_raised_reason(exc: BaseException) -> str:
@@ -142,6 +144,7 @@ _CAP_REASONS: Mapping[RunEnd, CellEndReason] = MappingProxyType({
     RunEnd.CREDITS_EXHAUSTED: CellEndReason.CREDITS_EXHAUSTED,
     RunEnd.PROVIDER_LIMIT: CellEndReason.PROVIDER_LIMIT,
     RunEnd.STUCK: CellEndReason.STUCK,
+    RunEnd.CHATGPT_LOGIN_ABSENT: CellEndReason.CHATGPT_LOGIN_ABSENT,
 })
 
 

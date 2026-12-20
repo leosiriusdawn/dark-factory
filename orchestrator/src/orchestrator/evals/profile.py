@@ -71,6 +71,14 @@ inventory this closes):
     ``project_root/data/orchestrator/agent-transcripts``. An eval cell's go
     under ``eval_worktree_root(project_root)/agent-transcripts`` instead, so
     the production archive never gains a fixture-id directory.
+  - ``codex_auth`` (task 14423): production defaults ``CodexAuth.ANY``, so a
+    codex child keeps codex's API-key variables. Leo's rulings (2026-09-11:
+    codex evals run on the ChatGPT login only, never ``OPENAI_API_KEY``;
+    2026-11-19 in task 9944: a plan cap never moves traffic onto it) mean no
+    eval traffic may reach that key. ``CHATGPT_LOGIN`` here makes every
+    invocation_scope consumer dispatch codex with none of those variables, and
+    without the ChatGPT login in codex's home nothing is spawned
+    (``agents/invoke.py::_invoke_codex``).
 """
 
 from __future__ import annotations
@@ -79,6 +87,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.config import OrchestratorConfig, _iter_leaves
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
 
@@ -108,6 +117,7 @@ EVAL_PROFILE: dict[str, bool | str | UnderEvalRoot] = {
     'fused_memory.url': FM_NULL_SENTINEL_URL,  # D8 — non-routable null sentinel; single-sourced from fm_retry so the McpSession transport fails fast on it
     'strict_mcp_config': True,         # task 4757 — eval agents never ambient-merge the live .mcp.json
     'transcript_archive.root': UnderEvalRoot('agent-transcripts'),  # S1 λ1 / C11 — the archive leaves project_root
+    'codex_auth': CodexAuth.CHATGPT_LOGIN,  # task 14423 — eval codex runs on the ChatGPT login, never an API key
 }
 
 

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invocation_scope import InvocationScope, invocation_scope
 from orchestrator.agents.roles import (
     ARCHITECT,
@@ -70,7 +71,7 @@ def test_architect_gets_the_empty_list_gate_with_sandbox_enabled(tmp_path: Path)
 
 def test_sandbox_modules_is_a_fresh_list_per_access() -> None:
     scope = InvocationScope(
-        strict_mcp_config=False, sandboxed=True, claude_md_in_system_prompt=False,
+        strict_mcp_config=False, sandboxed=True, claude_md_in_system_prompt=False, codex_auth=CodexAuth.ANY,
     )
 
     first = scope.sandbox_modules
@@ -82,7 +83,7 @@ def test_sandbox_modules_is_a_fresh_list_per_access() -> None:
 
 def test_invocation_scope_is_frozen() -> None:
     scope = InvocationScope(
-        strict_mcp_config=True, sandboxed=False, claude_md_in_system_prompt=False,
+        strict_mcp_config=True, sandboxed=False, claude_md_in_system_prompt=False, codex_auth=CodexAuth.ANY,
     )
 
     pytest.raises(dataclasses.FrozenInstanceError, setattr, scope, 'sandboxed', True)
@@ -107,3 +108,24 @@ def test_exactly_the_listed_roles_carry_claude_md(tmp_path: Path, role, expected
     )
 
     assert invocation_scope(config, role).claude_md_in_system_prompt is expected
+
+
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.parametrize('role', list(ROLES.values()), ids=list(ROLES))
+def test_every_role_lets_codex_use_any_credential_under_the_default_config(tmp_path: Path, role) -> None:
+    config = OrchestratorConfig(project_root=tmp_path)
+
+    assert invocation_scope(config, role).codex_auth is CodexAuth.ANY
+
+
+@pytest.mark.parametrize('role', list(ROLES.values()), ids=list(ROLES))
+def test_eval_profile_holds_every_roles_codex_to_the_chatgpt_login(tmp_path: Path, role) -> None:
+    config = apply_eval_profile(OrchestratorConfig(project_root=tmp_path))
+
+    assert invocation_scope(config, role).codex_auth is CodexAuth.CHATGPT_LOGIN
+
+
+def test_an_explicit_chatgpt_login_config_scopes_codex_to_it(tmp_path: Path) -> None:
+    config = OrchestratorConfig(project_root=tmp_path, codex_auth=CodexAuth.CHATGPT_LOGIN)
+
+    assert invocation_scope(config, IMPLEMENTER).codex_auth is CodexAuth.CHATGPT_LOGIN
