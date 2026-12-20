@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from escalation.models import Escalation
 from shared.cost_store import CostStore
@@ -33,7 +33,12 @@ from shared.psi import PsiSample
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import (
+    EvalConfig,
+    IncumbentImplementerUnresolved,
+    get_config_by_name,
+    resolve_incumbent_implementer,
+)
 from orchestrator.evals.live_fixture import live_stratum
 from orchestrator.evals.task_sampler import repo_of_project
 from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
@@ -110,6 +115,8 @@ from orchestrator.workflow_types import (
 )
 
 logger = logging.getLogger(__name__)
+
+_WriteT = TypeVar('_WriteT')
 
 __all__ = [
     'CREDIT_WINDOW',
@@ -269,6 +276,11 @@ class _BlockSpec:
     parent_cell_id: str | None = None
     plan: dict | None = None
     steward: StewardL0 | None = None
+    # The config its cells run when it is not the arm's own: consequence leg 2's incumbent implementer.
+    # Only the row's cost basis reads it (_sampled_cell). The arm gates (_arm_inputs: credentials,
+    # credit history) and the row's candidate and configured_model keep the arm's own config, as a
+    # skip and a credits-exhausted record are keyed by the arm's name.
+    runs: EvalConfig | None = None
 
 
 @dataclass
@@ -552,7 +564,9 @@ class ShadowCoordinator:
         if candidate is None:
             return
         if not shape_admits(shape, candidate.role):
-            self._log_unadmitted(shape, candidate)
+            await self._emit_skip(
+                l0.task_id, shape, arm, ShadowSkipReason.ROLE_NOT_ADMITTED, role=candidate.role.value,
+            )
             return
         await self._open_block(_BlockSpec(
             task=dict(l0.task),
@@ -680,6 +694,7 @@ class ShadowCoordinator:
         *,
         parent_cell_id: str | None = None,
         plan: dict | None = None,
+        runs: EvalConfig | None = None,
     ) -> _BlockSpec:
         """A phase block: based where production's branch was, against the shape's static incumbent."""
         if shape.subject is not ShadowSubject.PHASE:
@@ -692,6 +707,7 @@ class ShadowCoordinator:
             incumbent=self._incumbents[shape],
             parent_cell_id=parent_cell_id,
             plan=plan,
+            runs=runs,
         )
 
     async def on_phase(
@@ -745,8 +761,9 @@ class ShadowCoordinator:
         """The arms of a phase *shape* block, in config.candidates order.
 
         An end-to-end name not in end_to_end_candidates is a ``shape_disabled``
-        skip, an unresolvable name an ``unknown_candidate`` skip, and a role
-        the shape does not admit is logged; none of them is an arm.
+        skip, an unresolvable name an ``unknown_candidate`` skip, and a name
+        whose role the shape does not admit a ``role_not_admitted`` skip; none
+        of them is an arm.
         """
         arms: list[EvalConfig] = []
         for name in self._config.candidates:
@@ -757,24 +774,12 @@ class ShadowCoordinator:
             if candidate is None:
                 continue
             if not shape_admits(shape, candidate.role):
-                self._log_unadmitted(shape, candidate)
+                await self._emit_skip(
+                    task_id, shape, name, ShadowSkipReason.ROLE_NOT_ADMITTED, role=candidate.role.value,
+                )
                 continue
             arms.append(candidate)
         return tuple(arms)
-
-    def _log_unadmitted(self, shape: ShadowShape, candidate: EvalConfig) -> None:
-        """A role mismatch is expected of the shared list, but not of a name listed for the shape itself."""
-        if shape is ShadowShape.END_TO_END and candidate.name in self._config.end_to_end_candidates:
-            logger.warning(
-                'shadow coordinator: %s is listed in end_to_end_candidates but is a %s candidate, '
-                'which no %s cell admits, so it opens none',
-                candidate.name, candidate.role.value, shape.value,
-            )
-            return
-        logger.debug(
-            'shadow coordinator: %s is a %s candidate, so it opens no %s cell',
-            candidate.name, candidate.role.value, shape.value,
-        )
 
     async def _resolve(
         self,
@@ -1007,7 +1012,7 @@ class ShadowCoordinator:
             base_sha=block.base_sha,
             plan_source=_PLAN_SOURCE_BY_SHAPE.get(block.shape),
             state=ShadowCellState.SAMPLED,
-            cost_basis=cost_basis_of(candidate),
+            cost_basis=cost_basis_of(spec.runs or candidate),
             configured_model=candidate.model,
             run_id=self.run_id,
             opened_at=now,
@@ -1091,27 +1096,58 @@ class ShadowCoordinator:
             await self._maybe_open_leg_two(request, outcome)
 
     async def _maybe_open_leg_two(self, leg_one: CellRequest, outcome: CellRunOutcome) -> None:
-        """Open consequence leg 2 on the candidate's plan when leg 1 produced one to run."""
+        """Open consequence leg 2 on the candidate's plan when leg 1 produced one to run.
+
+        Leg 2 is opened for every architect whatever its cost basis: its row
+        carries the basis of the incumbent implementer it runs
+        (``shadow_eval.consequence_implementer``), and an incumbent that cannot
+        run it opens no leg 2 (``_leg_two_incumbent``).
+        """
         if ShadowShape.ARCHITECT_CONSEQUENCE not in self._config.shapes:
             return
         if outcome.metrics is None or not consequence_leg_warranted(outcome.metrics):
             return
-        if leg_one.cell.cost_basis.imputes_dollars:
-            logger.warning(
-                'shadow cell %s: no consequence leg 2 for a %s-basis architect (%s): leg 2 spends '
-                "the incumbent's metered dollars, which that line's cost basis would tag imputed",
-                leg_one.cell.cell_id, leg_one.cell.cost_basis.value, leg_one.candidate.name,
-            )
-            return
         try:
+            incumbent = await self._leg_two_incumbent(leg_one)
+            if incumbent is None:
+                return
             await self._open_block(self._phase_spec(
                 leg_one.task,
                 ShadowShape.ARCHITECT_CONSEQUENCE,
                 parent_cell_id=leg_one.cell.cell_id,
                 plan=outcome.plan,
+                runs=incumbent,
             ), (leg_one.candidate,))
         except Exception:
             logger.exception('shadow cell %s: opening consequence leg 2 failed', leg_one.cell.cell_id)
+
+    async def _leg_two_incumbent(self, leg_one: CellRequest) -> EvalConfig | None:
+        """The incumbent implementer leg 2 runs, or ``None`` after a skip naming the architect's arm.
+
+        Each skip carries detail ``incumbent``. A name no config answers is
+        ``unknown_candidate``, with ``resolver_error`` when the resolver
+        raised, as in ``_resolve``; a name that resolves to another role is
+        ``role_not_admitted``, with ``incumbent_role``.
+        """
+        name = self._config.consequence_implementer
+
+        async def skip(reason: ShadowSkipReason, **detail: str) -> None:
+            await self._emit_skip(
+                leg_one.cell.task_id, ShadowShape.ARCHITECT_CONSEQUENCE, leg_one.candidate.name,
+                reason, incumbent=name, **detail,
+            )
+
+        try:
+            return resolve_incumbent_implementer(name, self._deps.resolve_candidate)
+        except IncumbentImplementerUnresolved as exc:
+            if exc.found is None:
+                await skip(ShadowSkipReason.UNKNOWN_CANDIDATE)
+            else:
+                await skip(ShadowSkipReason.ROLE_NOT_ADMITTED, incumbent_role=exc.found.role.value)
+        except Exception as exc:
+            logger.exception('shadow coordinator: resolving the incumbent implementer %r raised', name)
+            await skip(ShadowSkipReason.UNKNOWN_CANDIDATE, resolver_error=type(exc).__name__)
+        return None
 
     async def _advance(
         self, cell_id: str, expected: ShadowCellState, change: CellChange,
@@ -1479,15 +1515,45 @@ class ShadowCoordinator:
         """The latest pause this coordinator observed or wrote; advisory, never the open gate."""
         return self._storm
 
-    async def resume(self) -> bool:
-        """Lift the pause, restarting every storm window now; False when none stood."""
+    async def resume(self, *, lifted_by: str, escalation_id: str) -> ShadowStormRecord | None:
+        """Lift the standing pause, restarting every storm window now; the pause it cleared, or None when none stood.
+
+        A cancelled resume still holds the storm lock until its lift lands, and
+        its in-memory reset applies once it has.
+        """
         async with self._storm_lock:
-            resumed = await asyncio.to_thread(
-                self._deps.store.resume_shadow_storm, self.project_id, self._deps.clock(),
+            return await _landed(
+                self._lift_standing, self._deps.clock(), lifted_by, escalation_id,
+                then=self._after_lift,
             )
-            self._storm = _UNPAUSED
+
+    def _after_lift(self, cleared: ShadowStormRecord | None) -> None:
+        """Re-sync the advisory state; a lift that cleared a pause also restarts the unreadable count."""
+        self._storm = _UNPAUSED
+        if cleared is not None:
             self._cost_unreadable_streak = 0
-        return resumed
+
+    def _lift_standing(
+        self, now: datetime, lifted_by: str, escalation_id: str,
+    ) -> ShadowStormRecord | None:
+        """Read the row, lift it and record the lift, all in one thread hop under the storm lock."""
+        store = self._deps.store
+        standing = store.get_shadow_storm(self.project_id)
+        if not standing.paused or not store.resume_shadow_storm(self.project_id, now):
+            return None
+        resumed_at = store.get_shadow_storm(self.project_id).resumed_at
+        self._deps.events.emit(
+            EventType.shadow_storm_resumed,
+            data={
+                'lifted_by': lifted_by,
+                'escalation_id': escalation_id,
+                'cause': standing.cause.value if standing.cause is not None else None,
+                'detail': standing.detail,
+                'paused_at': standing.paused_at.isoformat() if standing.paused_at else None,
+                'resumed_at': resumed_at.isoformat() if resumed_at else None,
+            },
+        )
+        return standing
 
     async def _evaluate_storm(self) -> None:
         """Pause on a tripped storm guard; run after every cell end, expire and start. Never raises.
@@ -1594,19 +1660,26 @@ class ShadowCoordinator:
         return {candidate: cost_ratio_verdict(found, ceiling) for candidate, found in pairs.items()}
 
     async def _pause(self, trip: StormTrip) -> bool:
-        """Write the durable pause and the advisory state; True only for the call that created it."""
+        """Write the durable pause and the advisory state; True only for the call that created it.
+
+        A cancelled pause still holds the storm lock until its write lands, and
+        sets the advisory state once it has.
+        """
         store = self._deps.store
-        created = await asyncio.to_thread(
+        created = await _landed(
             store.pause_shadow_storm, self.project_id, trip.cause, trip.detail, self._deps.clock(),
+            then=lambda created: self._after_pause(trip, created),
         )
         if not created:
             self._storm = StormState.of(
                 await asyncio.to_thread(store.get_shadow_storm, self.project_id),
             )
-            return False
-        self._storm = StormState(paused=True, cause=trip.cause, detail=trip.detail)
-        logger.warning('shadow coordinator: paused on %s: %s', trip.cause.value, trip.detail)
-        return True
+        return created
+
+    def _after_pause(self, trip: StormTrip, created: bool) -> None:
+        if created:
+            self._storm = StormState(paused=True, cause=trip.cause, detail=trip.detail)
+            logger.warning('shadow coordinator: paused on %s: %s', trip.cause.value, trip.detail)
 
     async def _escalate(self, trip: StormTrip) -> None:
         try:
@@ -1675,6 +1748,31 @@ class ShadowCoordinator:
             task_id=task_id,
             data={'reason': reason.value, 'shape': shape.value, 'candidate': candidate, **detail},
         )
+
+
+async def _landed(
+    write: Callable[..., _WriteT], *args: Any, then: Callable[[_WriteT], None],
+) -> _WriteT:
+    """Run the store *write* in a thread and wait for it to land, even when cancelled, then apply *then*.
+
+    A cancel, or any number of them, is held until the write has landed and
+    *then* has run on its result, and is then re-raised once, so a caller's
+    lock is never released while its write is still in flight (task 8535).
+    """
+    landing = asyncio.ensure_future(asyncio.to_thread(write, *args))
+    try:
+        result = await asyncio.shield(landing)
+    except asyncio.CancelledError:
+        while not landing.done():
+            try:
+                await asyncio.wait({landing})
+            except asyncio.CancelledError:
+                continue
+        if landing.exception() is None:
+            then(landing.result())
+        raise
+    then(result)
+    return result
 
 
 async def _cancel_and_gather(tasks: Collection[asyncio.Task[None]]) -> None:

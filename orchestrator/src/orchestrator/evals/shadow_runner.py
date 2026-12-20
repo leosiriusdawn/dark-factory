@@ -37,13 +37,12 @@ from shared.usage_gate import UsageGate
 from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import OrchestratorConfig
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import EvalConfig, resolve_incumbent_implementer
 from orchestrator.evals.credit_exhaustion import exhausting_refusal
 from orchestrator.evals.live_fixture import build_live_fixture, live_verify_commands
 from orchestrator.evals.metrics import (
     EvalMetrics,
     ProviderRefusalRecord,
-    RoleUnderTest,
     reached_done,
 )
 from orchestrator.evals.outcome import EvalOutcome
@@ -65,7 +64,6 @@ __all__ = [
     'ConsequenceShadowRunner',
     'EndToEndShadowRunner',
     'ImplementerShadowRunner',
-    'IncumbentImplementerUnresolved',
     'ProductionPlanMissing',
     'fresh_plan',
     'incumbent_implementer',
@@ -276,25 +274,9 @@ class ImplementerShadowRunner:
         await release_cell(self._base_config.project_root, worktree)
 
 
-class IncumbentImplementerUnresolved(ValueError):
-    """``shadow_eval.consequence_implementer`` names no implementer-role ``EvalConfig``."""
-
-    def __init__(self, name: str, found: EvalConfig | None) -> None:
-        what = 'no EvalConfig' if found is None else f'a {found.role.value}-role EvalConfig'
-        super().__init__(
-            f'shadow_eval.consequence_implementer={name!r} names {what} '
-            f'(evals/configs.py::get_config_by_name); consequence leg 2 needs an implementer-role incumbent'
-        )
-        self.name = name
-
-
 def incumbent_implementer(base_config: OrchestratorConfig) -> EvalConfig:
     """The implementer-role ``EvalConfig`` that ``shadow_eval.consequence_implementer`` names; raises otherwise."""
-    name = base_config.shadow_eval.consequence_implementer
-    found = get_config_by_name(name)
-    if found is None or found.role is not RoleUnderTest.IMPLEMENTER:
-        raise IncumbentImplementerUnresolved(name, found)
-    return found
+    return resolve_incumbent_implementer(base_config.shadow_eval.consequence_implementer)
 
 
 class ConsequenceShadowRunner:

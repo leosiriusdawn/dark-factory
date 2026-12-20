@@ -531,6 +531,91 @@ def decode_mem0_intent_write_method(intent: Mapping[str, Any]) -> Mem0WriteMetho
     return Mem0WriteMethod(intent.get('write_method'))
 
 
+#: The journaled-metadata key naming an attach's parent; the same spelling as
+#: ``server/grouped_read.py::PARENT_ID_KEY``, which a services module cannot import.
+_INTENT_PARENT_ID_KEY = 'parent_id'
+
+
+@dataclass(frozen=True, slots=True)
+class JournaledIntent:
+    """One ``mem0_intents`` row as a receipt reads it: ids, never text.
+
+    ``memory_ids`` is ``None`` when the row named none: not yet landed, or a
+    COMPLETED stamp that could not say what it stored (a backend_op-confirmed
+    reconcile, or a row from before the column existed).
+    """
+
+    status: Mem0IntentStatus
+    memory_ids: tuple[str, ...] | None
+    parent_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Mem0WriteReceipt:
+    """What the journal holds for one write_op_id: every Mem0 intent and its write_ops row."""
+
+    write_op_id: str
+    intents: tuple[JournaledIntent, ...]
+    write_op_logged: bool
+    #: ``None`` when no write_ops row exists.
+    write_op_success: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class JournaledAdd:
+    """One add intent, as :meth:`WriteJournal.scan_mcp_and_interrupted_adds` reads it.
+
+    The scan returns MCP explicit-category ``add_memory`` adds plus
+    interrupted adds of any source: intents whose write_ops row never landed.
+    """
+
+    rowid: int
+    write_op_id: str
+    project_id: str | None
+    category: str | None
+    created_at: datetime
+    #: Whether the write's write_ops row exists; False marks an interrupted add.
+    write_op_logged: bool
+
+
+#: The receipt read is bounded: a write_op_id carries one intent, or two on
+#: an attach's fallback; more than this is itself a finding the caller sees.
+_RECEIPT_INTENT_CAP = 16
+
+
+class UndecodableJournalRow(ValueError):
+    """A ``mem0_intents`` row a receipt read cannot decode: that row's own fault, not an outage.
+
+    Raised by :meth:`WriteJournal.mem0_receipt` for one row whose status,
+    ``memory_ids`` or metadata does not decode, so a caller can skip that
+    write rather than stop as it would on an unreadable journal. Carries the
+    write_op_id and the decoder's error class name, never the row's text.
+    """
+
+    def __init__(self, write_op_id: str, cause: str) -> None:
+        super().__init__(f'mem0 intent of write_op_id={write_op_id} does not decode ({cause})')
+        self.write_op_id = write_op_id
+        self.cause = cause
+
+
+def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledIntent:
+    try:
+        raw_ids = row['memory_ids']
+        parent = decode_mem0_intent_metadata(row).get(_INTENT_PARENT_ID_KEY)
+        ids = None if raw_ids is None else json.loads(raw_ids)
+        if ids is not None and (
+            not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)
+        ):
+            raise TypeError('memory_ids is not a list of str')
+        return JournaledIntent(
+            status=Mem0IntentStatus(row['status']),
+            memory_ids=None if ids is None else tuple(ids),
+            parent_id=parent if isinstance(parent, str) else None,
+        )
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise UndecodableJournalRow(write_op_id, type(exc).__name__) from exc
+
+
 @dataclass(frozen=True)
 class Mem0RetryBacklog:
     """One project's ``retrying`` Mem0 intents, as ``WriteJournal.get_mem0_retry_backlog`` reads them."""
@@ -677,6 +762,12 @@ class WriteJournal:
                 db, 'mem0_intents', 'write_method', "TEXT NOT NULL DEFAULT 'add'"
             ):
                 logger.info('Migration: added write_method column to mem0_intents')
+
+            # The ids a COMPLETED stamp landed (task 14596), as a JSON list.
+            # Same O(1), no-backfill stance as terminal_*: an older row's ids
+            # are unknown and stay NULL.
+            if await add_column_if_missing(db, 'mem0_intents', 'memory_ids', 'TEXT'):
+                logger.info('Migration: added memory_ids column to mem0_intents')
 
             # Indexes on new columns (safe after migration ensures columns exist)
             await db.execute(
@@ -1227,20 +1318,27 @@ class WriteJournal:
         reason: str | None = None,
         *,
         expected_status: str | None = None,
+        memory_ids: Sequence[str] | None = None,
     ) -> bool:
         """Stamp a mem0_intent terminal (``completed``|``failed``|``dead``).
 
         With ``expected_status`` the stamp is a compare-and-set: it applies only
         to a row currently in that status. Returns whether a row was updated.
+        ``memory_ids`` records the ids a landing stored (task 14596); ``None``
+        leaves the column NULL, meaning "not named".
 
         Fire-and-forget — logs loudly on failure and returns ``False``, never
         raises.
         """
-        sql = 'UPDATE mem0_intents SET status = ?, reason = ?, resolved_at = ? WHERE id = ?'
+        sql = (
+            'UPDATE mem0_intents SET status = ?, reason = ?, resolved_at = ?, memory_ids = ? '
+            'WHERE id = ?'
+        )
         params: tuple[str | None, ...] = (
             status,
             reason,
             datetime.now(UTC).isoformat(),
+            None if memory_ids is None else json.dumps(list(memory_ids)),
             intent_id,
         )
         if expected_status is not None:
@@ -1465,6 +1563,76 @@ class WriteJournal:
         else:
             rows = await access.read_all('SELECT * FROM mem0_intents ORDER BY created_at')
         return [dict(row) for row in rows]
+
+    async def mem0_receipt(self, write_op_id: str) -> Mem0WriteReceipt:
+        """Every Mem0 intent journaled under *write_op_id*, and its write_ops row.
+
+        Two bounded reads. Unlike the fire-and-forget writers this RAISES on a
+        read error, so a caller can tell "unknown" from "absent", and raises
+        :class:`UndecodableJournalRow` when one of the rows does not decode.
+        """
+        access = self._require_access()
+        rows = await access.read_all(
+            'SELECT status, memory_ids, metadata FROM mem0_intents '
+            'WHERE write_op_id = ? ORDER BY rowid LIMIT ?',
+            (write_op_id, _RECEIPT_INTENT_CAP),
+        )
+        write_op = await access.read_one(
+            'SELECT success FROM write_ops WHERE id = ?', (write_op_id,),
+        )
+        return Mem0WriteReceipt(
+            write_op_id=write_op_id,
+            intents=tuple(_journaled_intent(write_op_id, dict(row)) for row in rows),
+            write_op_logged=write_op is not None,
+            write_op_success=None if write_op is None else bool(write_op[0]),
+        )
+
+    async def scan_mcp_and_interrupted_adds(
+        self, *, after_rowid: int, created_before: datetime, limit: int,
+    ) -> list[JournaledAdd]:
+        """Up to *limit* MCP explicit-category adds and interrupted adds after *after_rowid*, in rowid order.
+
+        Only ``add``-method intents created before *created_before* whose
+        write_ops row is ``add_memory`` from ``mcp_tool`` with
+        ``category_source`` explicit, or whose write_ops row is absent while
+        the intent names its own project and category. ``journaled_op`` logs
+        the write_ops row only on exit, and neither startup recovery nor the
+        Mem0 retry worker logs one, so a write a process death interrupted
+        has its intent and nothing else; read by its own scope it stays
+        visible to the journal audit as an interrupted write (PRD
+        ``plans/write-triage-shadow-prd.md`` §1: process death is a visible
+        gap). Such an intent cannot show it came from the MCP tool, so a
+        non-MCP add interrupted the same way is read too; its row carries
+        ``write_op_logged`` False. One bounded left join on write_ops by id.
+        Raises on a read error.
+        """
+        rows = await self._require_access().read_all(
+            'SELECT mi.rowid AS rowid, mi.write_op_id, mi.project_id, mi.category, '
+            'mi.created_at, wo.id IS NOT NULL AS write_op_logged '
+            'FROM mem0_intents mi LEFT JOIN write_ops wo ON wo.id = mi.write_op_id '
+            'WHERE mi.rowid > ? AND mi.created_at < ? AND mi.write_method = ? '
+            "AND ((wo.id IS NULL AND mi.project_id IS NOT NULL AND mi.category IS NOT NULL) "
+            "OR (wo.operation = 'add_memory' AND wo.source = 'mcp_tool' "
+            "AND json_extract(wo.params, '$.category_source') = 'explicit')) "
+            'ORDER BY mi.rowid LIMIT ?',
+            (
+                after_rowid,
+                created_before.astimezone(UTC).isoformat(),
+                Mem0WriteMethod.ADD.value,
+                limit,
+            ),
+        )
+        return [
+            JournaledAdd(
+                rowid=row['rowid'],
+                write_op_id=row['write_op_id'],
+                project_id=row['project_id'],
+                category=row['category'],
+                created_at=datetime.fromisoformat(row['created_at']),
+                write_op_logged=bool(row['write_op_logged']),
+            )
+            for row in rows
+        ]
 
     async def prune_mem0_intents(
         self,

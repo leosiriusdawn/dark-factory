@@ -147,6 +147,7 @@ class EscalationCategory(StrEnum):
     WORKFLOW_EXIT_CONTRACT = 'workflow_exit_contract'
     WORKFLOW_PROGRESS_STALLED = 'workflow_progress_stalled'
     WORKFLOW_SLOT_WEDGED = 'workflow_slot_wedged'
+    WORKTREE_REBASE_CONFLICT = 'worktree_rebase_conflict'
     WRITE_CLASSIFIER_FALLBACK_STORM = 'write_classifier_fallback_storm'
     WRITE_TRIAGE_FAIL_OPEN_STORM = 'write_triage_fail_open_storm'
 

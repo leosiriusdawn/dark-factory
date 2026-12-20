@@ -1,11 +1,13 @@
-"""The description each heavy fused-memory tool is listed with, as an agent reads it.
+"""Agent-facing call-contract text: each heavy fused-memory tool's description, and shared parameter descriptions.
 
 A tool registered with ``@mcp.tool(description=...)`` serves this text instead
 of its docstring. The docstring stays the maintainer's account (rationale,
 history, consumers); the text here is the call contract only: when to use the
-tool, its arguments, its refusals and their fix, and what to do next. Its
-served size is held by
+tool, its arguments, its refusals and their fix, and what to do next. Tool
+descriptions' served size is held by
 ``fused-memory/tests/test_fused_memory_tool_description_budget.py::FUSED_MEMORY_BUDGET``.
+Parameter descriptions (``PROJECT_ROOT_PARAM_DESCRIPTION``) are published in
+each tool's inputSchema and are not budgeted.
 
 Each constant is written at column 0, so its served size does not depend on
 docstring dedenting. A figure the text cites (a cap, a bound, a safe page
@@ -16,10 +18,19 @@ literal, so the contract cannot drift from the check. Nothing here imports
 
 from __future__ import annotations
 
+from shared.mcp_unknown_arguments import UNKNOWN_ARGUMENT_CODE
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE
 from shared.task_deferral import GRACE_BOUNDS
 
 from fused_memory.topic_slug import TOPIC_SLUG_MAX_LEN
+
+PROJECT_ROOT_PARAM_DESCRIPTION = (
+    'Absolute path of the project root. It alone identifies the project: this tool declares '
+    'no project_id (memory tools such as add_memory take that) and refuses one with code '
+    f'{UNKNOWN_ARGUMENT_CODE}.'
+)
+"""The ``project_root`` parameter description every task tool publishes in its inputSchema,
+through ``fused_memory.server.tools::ProjectRoot``."""
 
 GET_STATUSES_DESCRIPTION = f"""\
 Return a compact status map of a project's tasks, wrapped as {{'statuses': {{id: status}}}}. Use it instead of get_tasks when you only need statuses; get_task or get_tasks give full task data. For per-status counts (a census) call get_status_counts instead: one call, no paging.
@@ -103,7 +114,7 @@ planning_mode=True skips the ticket: the task is created at once in deferred, an
 
 Args:
 - project_root: absolute path of the project the task belongs to.
-- title, description, details: the task text. Give title and description, or prompt: legacy free text whose first line becomes the title and whose whole text becomes the description.
+- title, description, details: the task text. Send title and description: a ticket without a title is created without curation, never combined or dropped. prompt (legacy) is read only when title is omitted: its first non-blank line, shortened if long, becomes the title, and the whole text the description unless description is given.
 - dependencies: comma-separated task ids, e.g. "12,15".
 - priority: critical, high, medium (default), low or polish.
 - metadata: an object or a JSON string. docs/task-authoring.md is the full reference for its keys.
@@ -122,7 +133,7 @@ Refusals. Each comes back before anything is written, with its fix:
 
 Human gates. metadata.execution_class 'operational' (a one-time act no agent can carry out) or 'decision' (it needs a human ruling) turns the task into a gate that escalates to a human; the reply then carries routing_notice. A normal task whose declared files are all gitignored can be delivered by no commit: it is flagged (gitignored_deliverable_warning), and an agent's filing is converted into such a gate. Docs, comment and code edits are agent work: file them normally.
 
-Path scope. A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply's suggested_project, or follow the reply's hint, which says when to correct metadata.files instead and when the audited TOP-LEVEL routing_override_reason applies.
+Path scope. A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation. The reply's remedies list gives each recovery with its when condition and exact action: apply the one entry whose when holds. routing_override_reason, the audited bypass, is a TOP-LEVEL argument, not a metadata key.
 """
 
 UPDATE_TASK_DESCRIPTION = """\

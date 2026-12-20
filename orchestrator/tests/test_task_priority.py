@@ -22,8 +22,9 @@ from _scheduler_owner import schedulers as schedulers
 from df_pytest_child_env import workspace_child_env
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import SchedulerStateSnapshot
+from shared.task_priorities import PRIORITY_TIERS
 
-from orchestrator.config import PRIORITY_TIERS, OrchestratorConfig
+from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.overrides import OverrideRow, OverrideStore

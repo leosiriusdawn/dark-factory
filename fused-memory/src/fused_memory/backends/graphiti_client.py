@@ -52,10 +52,12 @@ from fused_memory.backends.falkor_indices import (
     IndexProvisionResult,
     IndexRecordShapeError,
     IndexSpec,
+    StopwordGraphNameError,
     expected_index_set,
     normalize_index_records,
     plan_index_statements,
     read_index_records,
+    reject_stopword_graph_name,
 )
 from fused_memory.backends.falkor_server_identity import (
     FalkorServerIdentity,
@@ -1318,6 +1320,24 @@ def _derive_registered_graph_ids(config: FusedMemoryConfig) -> frozenset[str]:
     return frozenset(configured_known_projects_map(config.taskmaster))
 
 
+def _provisionable_graph_ids(graph_ids: Iterable[str]) -> frozenset[str]:
+    """*graph_ids* minus every FalkorDB stopword id, each refusal logged at ERROR.
+
+    Dropped rather than raised: one misnamed project must not stop the server
+    that serves every project.  A graph left out is never indexed, so its
+    reads cannot reach FalkorDB#3348 (falkor_indices.py::StopwordGraphNameError).
+    """
+    kept: set[str] = set()
+    for gid in graph_ids:
+        try:
+            reject_stopword_graph_name(gid)
+        except StopwordGraphNameError as exc:
+            logger.error('Refusing to provision registered graph %r: %s', gid, exc)
+            continue
+        kept.add(gid)
+    return frozenset(kept)
+
+
 class GraphitiBackend:
     """Owns the Graphiti client lifecycle.
 
@@ -1347,7 +1367,7 @@ class GraphitiBackend:
         self.config = config
         self._hold_namespace = default_namespace() if hold_namespace is None else hold_namespace
         self._width_guard = EmbedderWidthGuard.for_config(config) if width_guard is None else width_guard
-        self._registered_graph_ids: frozenset[str] = (
+        self._registered_graph_ids: frozenset[str] = _provisionable_graph_ids(
             _derive_registered_graph_ids(config)
             if registered_graph_ids is None
             else frozenset(canonicalize_project_id(g) for g in registered_graph_ids)
@@ -1447,7 +1467,11 @@ class GraphitiBackend:
 
     @property
     def registered_graph_ids(self) -> frozenset[str]:
-        """The graphs this backend provisions — PRD D5, docs/prds/falkordb-index-provisioning.md."""
+        """The graphs this backend provisions — PRD D5, docs/prds/falkordb-index-provisioning.md.
+
+        That is the project registry minus any FalkorDB stopword id
+        (falkor_indices.py::reject_stopword_graph_name).
+        """
         return self._registered_graph_ids
 
     def token_probe(self) -> contextlib.AbstractAsyncContextManager[TokenMeasurement]:
@@ -5422,8 +5446,9 @@ class GraphitiBackend:
           form — measured: the composite is rejected wholesale with
           ``Attribute 'uuid' is already indexed`` when any listed property already
           exists, losing all 4 (``Entity``) or all 7 (``RELATES_TO``) silently.
-          FULLTEXT is issued byte-verbatim, a form measured to succeed against
-          that same trap state.  See ``falkor_indices.plan_index_statements``.
+          FULLTEXT is one ``CREATE FULLTEXT INDEX`` per label over its missing
+          properties, carrying graphiti's stopwords when a node label has none
+          yet.  See ``falkor_indices.plan_index_statements``.
 
         LOAD-BEARING (INV-6): a spec in ``created`` means its ``CREATE`` was
         ACCEPTED, **not** that the index is serving.  ``CREATE`` returns in
@@ -5442,7 +5467,7 @@ class GraphitiBackend:
         ``tests/test_ensure_indices_integration.py``):
 
         * Trap state (an ``Entity(uuid)`` + ``RELATES_TO(uuid)`` range index) →
-          24 per-property RANGE + 4 verbatim FULLTEXT = 28 statements, 0 failures,
+          24 per-property RANGE + 4 FULLTEXT = 28 statements, 0 failures,
           all 11 previously-lost range fields restored.
         * Virgin graph → 26 + 4 = 30 statements, ``len(created) == 38 ==
           expected_total``.  Statement and spec counts differ because the 4
@@ -5464,6 +5489,7 @@ class GraphitiBackend:
         Raises:
             PathShapedProjectIdError: *group_id* is path-shaped — raised by
                 ``@_canonicalize_group_args`` before any DB call.
+            StopwordGraphNameError: *group_id* is a FalkorDB stopword (FalkorDB#3348) — raised before any DB call.
             IndexHeaderShapeError: ``CALL db.indexes()`` came back with columns α
                 cannot resolve by name (FalkorDB changed its result shape).  α
                 fails closed on purpose and β must NOT re-read that as "absent":
@@ -5480,7 +5506,7 @@ class GraphitiBackend:
             Exception: whatever the driver raises when it is unreachable, from
                 either the diff read or the ``list_graphs()`` existence probe.
 
-            All five are DELIBERATE fail-closed raises, distinct from the
+            All seven are DELIBERATE fail-closed raises, distinct from the
             per-statement failures absorbed into ``failed``.  A caller wiring this
             into a write path (task γ) must guard for them; a caller that treats
             "it returned" as "indices exist" is reading the contract wrong either
@@ -5499,6 +5525,9 @@ class GraphitiBackend:
         without the lock held.  *group_id* is already canonical — the caller is
         decorated, this is not.
         """
+        # The one place CREATE statements are issued, so the one guard every
+        # caller passes, registry-gated or not (FalkorDB#3348).
+        reject_stopword_graph_name(group_id)
         try:
             records = await self.list_indices(group_id=group_id)
         except (IndexHeaderShapeError, IndexRecordShapeError):
@@ -5556,10 +5585,10 @@ class GraphitiBackend:
             except Exception as exc:  # absorbed by contract, see docstring
                 failed.extend((spec, str(exc)) for spec in specs)
                 # Emitted HERE rather than reconstructed from `failed` afterwards
-                # because `failed` is keyed by IndexSpec, and a fulltext spec's
-                # statement is upstream's verbatim string, which cannot be derived
-                # back from the spec.  Both facts are in scope only inside the
-                # loop (D7: the absorb must never be silent).
+                # because `failed` is keyed by IndexSpec, and a fulltext
+                # statement covers several specs, so it cannot be derived back
+                # from one.  Both facts are in scope only inside the loop (D7:
+                # the absorb must never be silent).
                 logger.warning(
                     'Index provisioning statement failed on graph %r: %s | statement: %s',
                     group_id, exc, statement,

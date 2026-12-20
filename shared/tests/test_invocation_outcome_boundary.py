@@ -2,15 +2,15 @@
 
 This is task kappa, the SOLE leaf / terminal integration gate for wave W4.
 Every producer artifact it exercises (classify_invocation, UsageGate's
-AccountPhase state machine, InvokeSlot.report, invoke_with_cap_retry, the
+AccountPhase state machine, InvokeSlot.observe, invoke_with_cap_retry, the
 per-(account,pid) probe config dirs, and the _shutting_down guard) already
 exists and is green — this module owns NO production code, only the test
 file itself.
 
 Each B-scenario below drives a REAL UsageGate (never a MagicMock) through
 invoke_with_cap_retry with a scripted fake CLI (invoke_fn=), so the full
-production path — account selection -> lease -> classify_invocation ->
-InvokeSlot.report -> UsageGate._transition -> cost-store attribution -- runs
+production path — account selection -> lease -> InvokeSlot.observe
+(classify_invocation) -> UsageGate._transition -> cost-store attribution -- runs
 end to end. Every scenario asserts BOTH sides of the seam: the producer-side
 gate/account state AND the consumer-side observable (retry-loop outcome,
 cost-store record, or steward-inherited loop behaviour).
@@ -35,11 +35,16 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _usage_gate_test_helpers import cap_banner
 
-from shared.cli_invoke import (
-    AgentResult,
-    invoke_with_cap_retry,
+from shared.account_state import (
+    _LEGAL_TRANSITIONS,
+    AccountPhase,
+    AccountState,
+    IllegalTransitionError,
 )
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.cost_store import CostStore
 from shared.invocation_outcome import (
@@ -55,13 +60,7 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 from shared.testing_retry_clock import fake_retry_clock
-from shared.usage_gate import (
-    _LEGAL_TRANSITIONS,
-    AccountPhase,
-    AccountState,
-    IllegalTransitionError,
-    UsageGate,
-)
+from shared.usage_gate import AccountVerdict, UsageGate
 
 # ---------------------------------------------------------------------------
 # Harness primitives shared by every B-scenario below (pre-1). Pure
@@ -733,10 +732,10 @@ class TestB5AttributionUnderProbeInFlightSkew:
 
 
 # ---------------------------------------------------------------------------
-# B6 -- InvokeSlot.report() applies its matching gate transition AND settles
+# B6 -- InvokeSlot.observe() applies its matching gate transition AND settles
 # the slot atomically (producer side), so invoke_slot()'s __aexit__ safety
-# net never double-releases/re-transitions once report() has already run.
-# When the invoked fn raises BEFORE report() ever gets a chance to run at
+# net never double-releases/re-transitions once observe() has already run.
+# When the invoked fn raises BEFORE observe() ever gets a chance to run at
 # all, that SAME __aexit__ safety net still releases the claimed probe slot
 # on the exception exit path (consumer side).
 # ---------------------------------------------------------------------------
@@ -744,7 +743,7 @@ class TestB5AttributionUnderProbeInFlightSkew:
 
 async def _assert_probe_released_after_exception(gate: UsageGate, acct: AccountState) -> None:
     """B6 support: after an exception aborts an invocation mid-flight --
-    before ``report()`` ever gets a chance to run -- the claimed probe slot
+    before ``observe()`` ever gets a chance to run -- the claimed probe slot
     must still be released: the account is back to AVAILABLE (not stuck in
     PROBE_IN_FLIGHT), and the gate's DD-5 ``_open`` invariant holds."""
     assert acct.phase == AccountPhase.AVAILABLE
@@ -752,14 +751,14 @@ async def _assert_probe_released_after_exception(gate: UsageGate, acct: AccountS
 
 
 @pytest.mark.asyncio
-class TestB6ReportAtomicity:
-    """InvokeSlot.report() applies its matching gate transition and settles
+class TestB6ObserveAtomicity:
+    """InvokeSlot.observe() applies its matching gate transition and settles
     the slot atomically -- so invoke_slot()'s __aexit__ safety net never
-    double-releases/re-transitions once report() has run, and still
+    double-releases/re-transitions once observe() has run, and still
     releases the claimed probe slot when the invoked fn raises before
-    report() ever gets a chance to run at all."""
+    observe() ever gets a chance to run at all."""
 
-    async def test_report_settles_and_transitions_atomically(self):
+    async def test_observe_settles_and_transitions_atomically(self):
         gate = make_boundary_gate(['acct-a'])
         acct = gate._accounts[0]
         gate._transition(acct, AccountPhase.CAPPED)
@@ -767,16 +766,17 @@ class TestB6ReportAtomicity:
 
         async with gate.invoke_slot() as slot:
             assert acct.phase == AccountPhase.PROBE_IN_FLIGHT  # claimed on entry
-            slot.report(CapHit(resets_at=None, reason='x'))
-            assert slot._settled is True
+            decision = slot.observe(AgentResult(success=False, output='', stderr=cap_banner()))
+            assert decision.verdict is AccountVerdict.CAPPED
+            assert slot.verdict is AccountVerdict.CAPPED
             assert acct.phase == AccountPhase.CAPPED
 
         # Producer side: __aexit__ found the slot already settled and did
         # NOT double-release/re-transition -- the CAPPED verdict from
-        # report() stands untouched.
+        # observe() stands untouched.
         assert acct.phase == AccountPhase.CAPPED
 
-    async def test_exception_before_report_still_releases_probe_slot(self):
+    async def test_exception_before_observe_still_releases_probe_slot(self):
         gate = make_boundary_gate(['acct-0', 'acct-1'])
         probing_acct = gate._accounts[0]
         gate._transition(probing_acct, AccountPhase.CAPPED)
@@ -800,7 +800,7 @@ class TestB6ReportAtomicity:
 # ---------------------------------------------------------------------------
 # B7 -- the shared invoke_with_cap_retry loop's zero-output-wedge fresh-
 # fallback guard -- the exact mechanism the steward inherits via its
-# rebuild_prompt + max_cap_retries wiring (task W4-eta), tested at THIS
+# build_prompt + max_cap_retries wiring (task W4-eta), tested at THIS
 # shared seam rather than by importing orchestrator.steward (shared/ must
 # not import orchestrator/ -- see this task's plan design_decisions). A
 # cap-hit resume that then wedges (zero-output timeout on the resumed
@@ -843,7 +843,7 @@ class TestB7StewardWedgeGuardInherited:
         cli = scripted_cli(cap_result, wedge_result, ok_result)
         builds = 0
 
-        async def rebuild_prompt() -> str:
+        async def build_prompt() -> str:
             nonlocal builds
             builds += 1
             return 'rebuilt fresh prompt'
@@ -852,7 +852,7 @@ class TestB7StewardWedgeGuardInherited:
         result = await invoke_with_cap_retry(
             gate, 'B7[wedge-guard]',
             invoke_fn=cli,
-            rebuild_prompt=rebuild_prompt,
+            build_prompt=build_prompt,
             max_cap_retries=16,
             backend='claude',
             prompt='original task prompt',

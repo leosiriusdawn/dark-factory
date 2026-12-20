@@ -20,7 +20,8 @@ import pytest
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.claude_runner import invoke_claude_agent
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
 from shared.testing_fake_claude import FakeClaudeCli, install_fake_claude_cli

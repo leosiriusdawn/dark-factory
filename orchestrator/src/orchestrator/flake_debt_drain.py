@@ -423,7 +423,7 @@ def _escalate_regressed_after_resolution(
         )
         return
 
-    from escalation.models import Escalation  # local, escalation optional dep
+    from escalation.models import Escalation
 
     sentinel = _regression_sentinel(row)
     if escalation_queue.get_by_task(sentinel, status='pending', level=2):

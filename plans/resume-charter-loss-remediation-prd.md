@@ -154,6 +154,10 @@ survives any revert/reland of 3983.
   and machine-readable, and the guard change lands in the same task as
   exit-on-drain (δ), never separately**. The guard's storm-escape
   purpose is retained for exits *without* the drained marker (INV-4).
+  *(2026-12-19: task 6473 removed the scheduler pause from the guard, so
+  the landmine is now a supervisor stop plus a `watcher_supervisor_down`
+  L2, not a fleet halt. Task 4000 still owns the drained-marker guard
+  change.)*
 - **D7** — Recon Landlock fix shape (η): grant the **per-run** recon
   config dir to the sandbox writable set as a **computed writable extra**
   appended per invocation, with containment machine-checked at
@@ -517,6 +521,17 @@ does not exist today (corrected under η's Amendment finding 1).
    > through `shared/src/shared/cli_invoke.py:1142`. Verified this
    > session. This also settles δ's own §12 INV-1 line in the strong
    > direction rather than the "structured sentinel" one.
+
+   **DECIDED in δ (task 4000): output_schema with a required exit_reason
+   enum** (`drained` / `escalation_limit` / `time_limit` /
+   `rearm_stopped`), defined once at
+   `orchestrator/src/orchestrator/watcher_rotation_exit.py::WATCHER_EXIT_SCHEMA`.
+   The supervisor honours `drained` only when its own actionable-L1 read
+   corroborates it (INV-3). A claim contradicted by an L1 actionable both
+   at launch and after the exit files the `watcher_drained_claim_disputed`
+   born-at-L2; one that only became actionable after launch is a late
+   arrival, relaunched at once. Honoured drained exits, late arrivals
+   included, carry their own `watcher_drained_exit_storm` rate alarm (INV-4).
 4. **ε mechanism split** — how much of the quiet-project saving δ
    already captures; ε's description directs re-measuring after δ lands
    before adding config. Decide in ε.

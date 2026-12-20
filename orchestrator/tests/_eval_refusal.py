@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 REFUSAL_COST_USD = 0.31
 REFUSAL_TEXT = "You've hit your session limit · resets 8pm"

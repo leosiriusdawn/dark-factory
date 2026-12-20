@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from shared.cli_invoke import AgentResult, SubprocessResult
+from shared.cli_result import AgentResult, CliSubtype, SubprocessResult
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.agent_run_home import (
@@ -205,7 +205,7 @@ def parse_zcode_output(result: SubprocessResult, *, cost_of: CostOf) -> AgentRes
     if result.returncode != 0 or result.timed_out:
         return _failure(result, '\n'.join(filter(None, [_exit_line(result), result.stderr.strip()])))
     if not result.stdout.strip():
-        return _failure(result, 'Agent produced no output', subtype='error_empty_output')
+        return _failure(result, 'Agent produced no output', subtype=CliSubtype.ERROR_EMPTY_OUTPUT)
     payload = _json_object(result.stdout)
     if payload is None:
         return _failure(result, f'{_exit_line(result)} without a JSON result object')
@@ -224,7 +224,9 @@ def _json_object(stdout: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _failure(result: SubprocessResult, output: str, subtype: str = 'error') -> AgentResult:
+def _failure(
+    result: SubprocessResult, output: str, subtype: CliSubtype = CliSubtype.ERROR,
+) -> AgentResult:
     return AgentResult(
         success=False,
         output=output,
@@ -266,7 +268,7 @@ def _success(result: SubprocessResult, payload: dict[str, Any], cost_of: CostOf)
         duration_ms=result.duration_ms,
         turns=int(usage.get('modelRequestCount') or 0),
         session_id=str(payload.get('sessionId') or ''),
-        subtype='success',
+        subtype=CliSubtype.SUCCESS,
         stderr=result.stderr,
         timed_out=result.timed_out,
         input_tokens=uncached,

@@ -12,7 +12,7 @@ import json
 import pytest
 from _measured_cli_results import MEASURED_ORG_DISABLED_403, ORG_DISABLED_TEXT
 
-from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE, parse_claude_cli_output
+from shared.cli_result import CliSubtype, parse_claude_cli_output
 
 
 def test_served_result_is_success() -> None:
@@ -43,9 +43,9 @@ def test_is_error_overrides_success_subtype_and_carries_status(returncode: int) 
 
 
 def test_budget_cap_subtype_is_not_success() -> None:
-    stdout = json.dumps({'subtype': BUDGET_EXHAUSTED_SUBTYPE, 'total_cost_usd': 0.053})
+    stdout = json.dumps({'subtype': CliSubtype.ERROR_MAX_BUDGET_USD, 'total_cost_usd': 0.053})
     result = parse_claude_cli_output(stdout=stdout, stderr='', returncode=1)
-    assert result.subtype == BUDGET_EXHAUSTED_SUBTYPE
+    assert result.subtype == CliSubtype.ERROR_MAX_BUDGET_USD
     assert result.success is False
 
 

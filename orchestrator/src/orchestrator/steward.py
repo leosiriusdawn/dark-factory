@@ -58,6 +58,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from escalation.classify import closed_by_non_sweep_resolver
+from escalation.models import Escalation
 from shared.account_reserve import WorkClass, WorkKind
 from shared.claude_argv import InvocationBudgetBelowFloor, require_budget_at_floor
 from shared.cli_invoke import (
@@ -78,6 +79,7 @@ from orchestrator.agents.steward_digest import (
     choose_steward_briefing,
 )
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
+from orchestrator.git_ops import WorktreeMissing
 from orchestrator.guard_state import PersistentMap, PersistentSet, guard_path
 from orchestrator.invocation_provenance import cap_hit_resume_data, invocation_provenance_data
 from orchestrator.routing_dispatch import resolve_and_record_route
@@ -95,7 +97,6 @@ from orchestrator.workflow_types import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from escalation.models import Escalation
     from escalation.queue import EscalationQueue
     from shared.config_dir import TaskConfigDir
     from shared.cost_store import CostStore
@@ -397,8 +398,6 @@ class TaskSteward:
           ``_log_capped_idle_once`` — the flag is cleared below whenever a
           live escalation is handled.
         """
-        from orchestrator.git_ops import WorktreeMissing
-
         loop_error_count = 0
         while not self._stopped:
             escalation: Escalation | None = None
@@ -514,8 +513,6 @@ class TaskSteward:
 
     async def _watch_for_escalation(self) -> Escalation | None:
         """Block on the inotify watcher subprocess until an escalation arrives."""
-        from escalation.models import Escalation as EscModel
-
         queue_dir = self.escalation_queue.queue_dir
         cmd = [
             'python', '-m', 'escalation.watcher',
@@ -567,7 +564,7 @@ class TaskSteward:
 
         try:
             data = json.loads(stdout.decode())
-            return EscModel.from_dict(data)
+            return Escalation.from_dict(data)
         except (json.JSONDecodeError, KeyError) as e:
             logger.warning(f'Steward watcher parse error: {e}')
             return None
@@ -933,14 +930,14 @@ class TaskSteward:
         delivers that real prompt to the agent on resume, instead of its
         crash-recovery placeholder ('continue').
 
-        Before every re-dispatch the shared loop awaits ``rebuild_prompt``
+        Before every re-dispatch the shared loop awaits ``build_prompt``
         below.  It re-reads *escalation* from the queue and declines (None)
         once that record is no longer pending, so a retry never re-runs
         finished work.  Otherwise it rebuilds the full initial prompt from
         the LIVE record and freshly-gathered pending escalations; a fresh
         retry sends it, a resumed one keeps its own continuation.
         """
-        async def rebuild_prompt() -> str | None:
+        async def build_prompt() -> str | None:
             live = self.escalation_queue.get(escalation.id)
             if live is None or live.status != 'pending':
                 return None
@@ -1014,7 +1011,7 @@ class TaskSteward:
             config_dir=self._config_dir,
             backend=self.config.backends.steward,
             max_cap_retries=_MAX_CAP_RETRIES,
-            rebuild_prompt=rebuild_prompt,
+            build_prompt=build_prompt,
             resume_delivers_prompt=True,
             # NOTE: cost_store/run_id/task_id/project_id/role below are
             # consumed by invoke_with_cap_retry's OWN internal guarded
@@ -1318,9 +1315,7 @@ class TaskSteward:
         worktree-missing preflight, the generic run-loop give-up paths) omits
         it and gets the default ``StewardReescalatedL1(esc_id=reesc.id)``.
         """
-        from escalation.models import Escalation as EscModel
-
-        reesc = EscModel(
+        reesc = Escalation(
             id=self.escalation_queue.make_id(self.task_id),
             task_id=self.task_id,
             agent_role=STEWARD.name,

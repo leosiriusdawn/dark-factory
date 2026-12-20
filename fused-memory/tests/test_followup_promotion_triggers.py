@@ -290,7 +290,7 @@ async def test_a_guard_deferral_refuses_the_human_removal(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('status', 'extra'), [
-    ('cancelled', {}),
+    ('cancelled', {'cancel_reason': {'kind': 'moot'}}),
     ('deferred', {'deferral': _DEFERRAL}),
 ], ids=['cancelled', 'deferred'])
 async def test_releasing_the_holder_promotes_every_active_held_task_by_human(
@@ -303,7 +303,7 @@ async def test_releasing_the_holder_promotes_every_active_held_task_by_human(
     ]
     _ok(await stack.call('add_dependency', id=held[2], depends_on=held[1]))
     dropped = await _file_held(stack, 'The retry budget is unnamed')
-    _ok(await stack.call('set_task_status', id=dropped, status='cancelled'))
+    _ok(await stack.call('set_task_status', id=dropped, status='cancelled', cancel_reason={'kind': 'moot'}))
     holder = await _holder(stack)
 
     _ok(await stack.call('set_task_status', id=holder, status=status, release_holder=True, **extra))
@@ -554,7 +554,7 @@ def _deferring(task_id: str) -> Any:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('status', 'first', 'again'), [
-    ('cancelled', {}, {}),
+    ('cancelled', {'cancel_reason': {'kind': 'moot'}}, {}),
     ('deferred', {'deferral': _DEFERRAL}, {}),
     ('deferred', {'deferral': _DEFERRAL}, {'deferral': _DEFERRAL}),
 ], ids=['cancelled', 'deferred', 'deferred-restamped'])
@@ -599,7 +599,7 @@ async def test_a_release_that_fails_after_the_status_write_warns_and_can_be_fini
 
     with monkeypatch.context() as patch:
         patch.setattr(stack.backend, 'get_dependency_edges', unreadable_once_cancelled)
-        answer = await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True)
+        answer = await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True)
 
     _ok(answer)
     assert answer['post_write_warnings'] == [{'stage': 'promote_on_transition', 'error': 'dependency table locked'}]
@@ -803,7 +803,7 @@ async def test_a_release_journals_its_promotions_outside_the_queue_and_the_backl
         backlog_before, depth_before = await policy.current_backlog(project_id), _queue_depth(stack)
         enqueued = _record_enqueued(stack, monkeypatch)
 
-        _ok(await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True))
+        _ok(await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True))
 
         for task_id in held:
             await _assert_promoted(stack, task_id, by='human', ref='release_holder')
@@ -837,7 +837,7 @@ async def test_a_release_whose_buffer_write_fails_journals_each_event_through_th
         caplog.set_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor')
         depth_before = _queue_depth(stack)
 
-        _ok(await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True))
+        _ok(await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True))
 
         for task_id in held:
             await _assert_promoted(stack, task_id, by='human', ref='release_holder')
@@ -855,7 +855,7 @@ async def _held_behind_a_released_holder(stack: Stack) -> tuple[str, str]:
     guard = _deferring(upstream)
     register_promotion_guard(guard)
     try:
-        _ok(await stack.call('set_task_status', id=first_holder, status='cancelled', release_holder=True))
+        _ok(await stack.call('set_task_status', id=first_holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True))
     finally:
         unregister_promotion_guard(guard)
     await _assert_held(stack, upstream)
@@ -883,7 +883,7 @@ async def test_a_release_whose_second_level_fails_still_journals_the_first_level
         return await drop(project_root, drops, tag=tag)
 
     monkeypatch.setattr(stack.backend, 'drop_edges_with_metadata', refusing_upstream)
-    answer = await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True)
+    answer = await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True)
 
     _ok(answer)
     assert answer['post_write_warnings'] == [{'stage': 'promote_on_transition', 'error': 'task table locked'}]

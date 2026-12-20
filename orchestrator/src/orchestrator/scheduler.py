@@ -29,6 +29,7 @@ from typing import (
 )
 
 from escalation.abandon_children import ViewUnavailable, refusal_rows
+from escalation.models import Escalation, ParkStopTripFacts, RetryCapTripFacts
 from pydantic import ValidationError
 from shared import safe_io
 from shared.account_reserve import WorkClass
@@ -77,6 +78,7 @@ from shared.task_claimant import has_live_claimant, is_stranded_blocked
 from shared.task_fields import train_id as train_id_of
 from shared.task_metadata import Milestone
 from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_priorities import DEFAULT_TIER, PRIORITY_RANK, PRIORITY_TIERS
 from shared.task_read import (
     TaskAbsent,
     TaskFound,
@@ -112,9 +114,6 @@ from orchestrator.attempt_register import (
 from orchestrator.auto_eval_pair import AutoEvalPair
 from orchestrator.blocker_liveness import LockWorld
 from orchestrator.config import (
-    DEFAULT_TIER,
-    PRIORITY_RANK,
-    PRIORITY_TIERS,
     TIER_BASE,
     TIER_WIDTH,
     OrchestratorConfig,
@@ -257,9 +256,7 @@ from orchestrator.work_product import (
 if TYPE_CHECKING:
     # Task 2408 mechanism 2: the scheduler only ever calls read-only methods
     # (get_by_task) on an injected EscalationQueue instance (harness.py wires
-    # the real one at startup) — no runtime import needed, avoiding a
-    # scheduler<->escalation module-load coupling.
-    from escalation.models import Escalation, ParkStopTripFacts
+    # the real one at startup), so it needs only the type.
     from escalation.queue import EscalationQueue
 
 # Geometric emission schedule for per-task diagnostics that can repeat every
@@ -6029,7 +6026,6 @@ class Scheduler:
         try:
             if self.escalation_queue.has_open_l1(self._FM_READ_STORM_SENTINEL):
                 return                          # dedup: one open L1 at a time
-            from escalation.models import Escalation
             esc = Escalation(
                 id=self.escalation_queue.make_id(self._FM_READ_STORM_SENTINEL),
                 task_id=self._FM_READ_STORM_SENTINEL,
@@ -9429,7 +9425,7 @@ class Scheduler:
         self, task_id: str, modules: list[str], *, reason: str, kind: RestoredHoldKind,
         attempt_origin: AttemptOrigin, waiting_since: datetime | None = None,
     ) -> UncontestedAcquisition:
-        """Re-take, for a task no workflow runs, every free key of *modules*; name the rest.
+        """Take, for a task no workflow runs, every free key of *modules*; name the rest.
 
         Unlike :meth:`acquire_uncontested` it writes no module cache (a partial
         set cached there would under-lock a later dispatch), status or park.
@@ -9438,7 +9434,8 @@ class Scheduler:
         task or a confirmed dispatch of it ends that (:meth:`restored_hold`); a
         put-back of that dispatch (:meth:`put_back`) restores it. The dispatch's acquire is a union with it, and
         a claim refused before its dispatch leaves it as it was. The caller is
-        ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``.
+        ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``,
+        at start-up and when a merge is submitted for the task (task 10214).
         A *kind* that waits for a start needs *waiting_since*, any other kind
         refuses one; an invalid pair raises before any key is taken.
 
@@ -9497,6 +9494,10 @@ class Scheduler:
         if self.lock_table.is_held(task_id):
             return RequestHolder.HAND_CARRY
         return RequestHolder.NONE
+
+    def held_lock_keys(self, tid: str) -> frozenset[str]:
+        """The lock keys *tid* holds now. A READ."""
+        return self.lock_table.held_modules(tid)
 
     def restored_hold(self, tid: str) -> RestoredHold | None:
         """*tid*'s hold :meth:`restore_hold` took, while no release or confirmed dispatch has ended it; a put-back of that dispatch restores it."""
@@ -10060,6 +10061,22 @@ class Scheduler:
             or self.workflow_cancel_recent(tid)
         )
 
+    def is_workflow_held(self, tid: str) -> bool:
+        """True if a workflow holds *tid*: it is dispatched, was recently
+        cancelled, or holds module locks that are not a restored hold.
+
+        Narrower than :meth:`is_actively_held`: a restored hold no claim is on,
+        such as the hold of a merge no workflow awaits (task 10214), keeps its
+        task's files but is not a workflow. It answers who owns a task's
+        outcome, not whether the task is live; a reconcile sweep keeps asking
+        :meth:`is_actively_held`.
+        """
+        return (
+            tid in self._dispatched
+            or self.workflow_cancel_recent(tid)
+            or (self.lock_table.is_held(tid) and tid not in self._restored_holds)
+        )
+
     # --- Startup gate (task 2235, W10-α) ---
 
     @property
@@ -10491,8 +10508,6 @@ class Scheduler:
         try:
             if self.escalation_queue.has_open_l1(_BACKFILL_OVERSTAY_SENTINEL):
                 return  # dedup: one open L1 per episode
-            from escalation.models import Escalation
-
             factor = self.config.backfill_safety_factor
             esc = Escalation(
                 id=self.escalation_queue.make_id(_BACKFILL_OVERSTAY_SENTINEL),
@@ -10935,7 +10950,6 @@ class Scheduler:
 
         if escalation_queue is not None:
             try:
-                from escalation.models import Escalation, RetryCapTripFacts
                 outage_clause = (
                     f'provider outage: {outage.distribution()}; '
                     if outage is not None else ''

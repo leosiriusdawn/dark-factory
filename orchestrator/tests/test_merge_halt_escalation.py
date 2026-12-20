@@ -12,8 +12,8 @@ import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-from orchestrator.agents.roles import MERGE_HALT_ESCALATION_CATEGORIES
 from orchestrator.merge_halt_escalation import (
+    MERGE_HALT_CATEGORIES,
     MERGE_HALT_CATEGORY_BY_STATUS,
     MERGE_HALT_STATUSES,
     build_merge_halt_escalation_text,
@@ -97,10 +97,17 @@ class TestHaltStatusesMapToTheirCategory:
     def test_the_halt_statuses_are_exactly_the_five(self) -> None:
         assert frozenset(_EXPECTED_CATEGORY) == MERGE_HALT_STATUSES
 
-    def test_every_category_is_one_a_restart_re_owns(self) -> None:
-        # test_roles_merge_halt_safety.py pins this tuple to the set
-        # orchestrator/src/orchestrator/harness.py::Harness._rehydrate_merge_halt re-owns.
-        assert set(MERGE_HALT_CATEGORY_BY_STATUS.values()) <= set(MERGE_HALT_ESCALATION_CATEGORIES)
+    def test_halt_categories_are_a_duplicate_free_tuple_of_the_mapped_categories(
+        self,
+    ) -> None:
+        # A tuple, not a set: test_roles_merge_halt_safety.py parametrizes a
+        # restart once per member, and xdist needs the same test ids in every
+        # worker, so the order must not depend on string hashing. The restart
+        # re-own property itself is pinned behaviourally there
+        # (TestHaltCategoriesAreBehaviourallyLoadBearing).
+        assert isinstance(MERGE_HALT_CATEGORIES, tuple)
+        assert len(MERGE_HALT_CATEGORIES) == len(set(MERGE_HALT_CATEGORIES))
+        assert set(MERGE_HALT_CATEGORIES) == set(MERGE_HALT_CATEGORY_BY_STATUS.values())
 
 
 class TestTextCarriesTheOutcomesFacts:

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _flake_ledger_seed import seed_debt, seed_occurrence
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_debt, seed_occurrence
 from click.testing import CliRunner
 from shared.testing_mcp_stub import StubMcpServer
 
@@ -268,6 +268,30 @@ class TestGateBlindCounter:
         assert counter.sufficient is True
         assert counter.rate == pytest.approx(0.5)
         assert counter.exceeds_threshold is True
+
+    def test_a_not_applicable_call_site_keeps_its_rate_but_raises_no_alarm(self):
+        # Task 13157: where the isolated rerun cannot run any of the project's tests,
+        # every verdict is unconfirmable by construction.  The rate stays a true count;
+        # only the alarm predicate changes.
+        rows = [
+            _occ(verdict=FlakeVerdict.unconfirmable, test_id=UNKNOWN_TEST_ID, row_id=i)
+            for i in range(8)
+        ]
+        counter = compute_gate_blind(rows, not_applicable_reason='no pytest rerun')
+        assert counter.sufficient is True
+        assert counter.rate == pytest.approx(1.0)
+        assert counter.exceeds_threshold is True
+        assert counter.not_applicable_reason == 'no pytest rerun'
+        assert counter.raises_alarm is False
+
+        applicable = compute_gate_blind(rows)
+        assert applicable.not_applicable_reason is None
+        assert applicable.raises_alarm is True
+
+    def test_an_empty_not_applicable_window_raises_no_alarm(self):
+        counter = compute_gate_blind([], not_applicable_reason='no pytest rerun')
+        assert counter.rate is None
+        assert counter.raises_alarm is False
 
 
 class TestNonConvergenceCounter:
@@ -949,6 +973,19 @@ class TestConfiguredReport:
         )
         assert report.gate_blind_by_call_site['merge_gate'].total == 2
         assert report.gate_blind_by_call_site['merge_gate'].window_hours == 48
+
+    def test_a_not_applicable_reason_reaches_only_its_call_site(self, tmp_path):
+        report = build_configured_report(
+            self._seeded(tmp_path), self._CFG, now=_NOW,
+            rerun_unreachable_by_call_site={'merge_gate': 'why'},
+        )
+        reasons = {key: gb.not_applicable_reason for key, gb in report.gate_blind_by_call_site.items()}
+        assert 'merge_gate' in reasons, reasons
+        assert reasons == {key: 'why' if key == 'merge_gate' else None for key in reasons}
+
+    def test_without_a_mapping_no_call_site_is_not_applicable(self, tmp_path):
+        report = build_configured_report(self._seeded(tmp_path), self._CFG, now=_NOW)
+        assert all(gb.not_applicable_reason is None for gb in report.gate_blind_by_call_site.values())
 
 
 class TestIsOverAge:
@@ -1693,6 +1730,33 @@ class TestRenderReport:
         absent = render_report(_report(db_present=False)).lower()
         assert 'no ledger' in absent or 'not present' in absent, absent
 
+    def test_a_not_applicable_call_site_shows_its_rate_and_its_reason(self, tmp_path):
+        db_path = _ledger(tmp_path, 'na', _seed_eight_merge_gate_unconfirmables)
+        report = build_report(db_path, now=_NOW, rerun_unreachable_by_call_site={'merge_gate': 'why'})
+
+        block = _blocks(render_report(report))['merge_gate']
+
+        assert any('unconfirmable rate: 1.00' in ln for ln in block), block
+        assert 'status: not applicable (why)' in block, block
+        assert not any('OVER THRESHOLD' in ln for ln in block), block
+
+    def test_an_unmeasured_report_says_not_measured_even_where_not_applicable(self, tmp_path):
+        report = build_report(
+            tmp_path / 'absent' / 'runs.db', now=_NOW, rerun_unreachable_by_call_site={'merge_gate': 'why'},
+        )
+
+        block = _blocks(render_report(report))['merge_gate']
+
+        assert any(ln.startswith('status: not measured') for ln in block), block
+        assert not any('not applicable' in ln for ln in block), block
+
+
+def _seed_eight_merge_gate_unconfirmables(db_path: Path) -> None:
+    for i in range(8):
+        seed_occurrence(db_path, test_id=UNKNOWN_TEST_ID,
+                         observed_at=f'2026-08-09T0{i}:00:00+00:00',
+                         verdict=FlakeVerdict.unconfirmable)
+
 
 class TestFlakeLedgerCommand:
     """`orchestrator flake-ledger` end to end.  All sync — the command runs its own event
@@ -1709,8 +1773,13 @@ class TestFlakeLedgerCommand:
         # once with no retry window (mcp_lifecycle.fm_session).
         monkeypatch.setenv('ORCH_FUSED_MEMORY__URL', FM_NULL_SENTINEL_URL)
 
-    def _project(self, tmp_path: Path, *, seed: bool = True) -> tuple[Path, Path]:
+    def _project(
+        self, tmp_path: Path, *, seed: bool = True, test_command: str | None = None,
+    ) -> tuple[Path, Path]:
         """Write a config YAML pointing at a tmp project; optionally seed its ledger.
+
+        *test_command*, when given, is the project's root test_command in the YAML;
+        unset, the project keeps the config default.
 
         The project root IS ``tmp_path``, not a ``tmp_path/project`` subdir.  conftest's
         autouse ``_isolate_orch_config`` pins ``ORCH_PROJECT_ROOT`` to ``tmp_path``, and
@@ -1728,7 +1797,10 @@ class TestFlakeLedgerCommand:
         # Config at the project root — CLAUDE.md's canonical
         # <project_root>/dark-factory-orchestrator.yaml layout.
         cfg = project / 'dark-factory-orchestrator.yaml'
-        cfg.write_text(yaml.dump({'project_root': str(project)}))
+        doc: dict[str, str] = {'project_root': str(project)}
+        if test_command is not None:
+            doc['test_command'] = test_command
+        cfg.write_text(yaml.dump(doc))
         if seed:
             db_path = project / 'data' / 'orchestrator' / 'runs.db'
             db_path.parent.mkdir(parents=True)
@@ -1838,6 +1910,42 @@ class TestFlakeLedgerCommand:
         (row,) = [ln for ln in lines if 'tests/test_a.py::test_one' in ln and 'owner=' in ln]
         assert 'owner=4242' in row, row
         assert 'invariant breach' not in row, row
+
+    @staticmethod
+    def _seed_merge_gate_unconfirmables(project: Path) -> None:
+        """Eight merge_gate unconfirmables in the last hours, and no open debt, so the
+        command has no owner to read.  Relative to the wall clock, which the command uses."""
+        db_path = project / 'data' / 'orchestrator' / 'runs.db'
+        db_path.parent.mkdir(parents=True)
+        ensure_schema(db_path)
+        now = datetime.now(UTC)
+        for i in range(8):
+            seed_occurrence(db_path, test_id=UNKNOWN_TEST_ID,
+                            observed_at=(now - timedelta(hours=i + 1)).isoformat(),
+                            verdict=FlakeVerdict.unconfirmable)
+
+    def test_a_project_the_rerun_cannot_reach_reads_not_applicable(self, tmp_path):
+        cfg, project = self._project(
+            tmp_path, seed=False, test_command=REIFY_ROOT_TEST_COMMAND,
+        )
+        self._seed_merge_gate_unconfirmables(project)
+
+        result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
+
+        assert result.exit_code == 0, result.output
+        block = _blocks(result.output)['merge_gate']
+        assert any(ln.startswith('status: not applicable (') for ln in block), block
+        assert not any('OVER THRESHOLD' in ln for ln in block), block
+
+    def test_a_root_pytest_project_reads_no_not_applicable(self, tmp_path):
+        cfg, project = self._project(tmp_path, seed=False)
+        self._seed_merge_gate_unconfirmables(project)
+
+        result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
+
+        assert result.exit_code == 0, result.output
+        assert 'not applicable' not in result.output, result.output
+        assert 'status: OVER THRESHOLD' in _blocks(result.output)['merge_gate'], result.output
 
 
 def _seed_due(

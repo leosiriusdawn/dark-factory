@@ -34,7 +34,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _escalation_server_capture import create_server_kwargs
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
-from _flake_ledger_seed import seed_occurrence
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_occurrence
 from _l0_sweep_harness import pending_l0
 from _recording_event_store import _RecordingEventStore
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
@@ -834,8 +834,14 @@ class TestFlakeLedgerHealthPass:
 
     @staticmethod
     def _config(tmp_path: Path) -> OrchestratorConfig:
-        """Operational config, with every flake_ledger knob this test relies on pinned."""
-        config = OrchestratorConfig(project_root=tmp_path)
+        """Operational config, with every flake_ledger knob this test relies on pinned.
+
+        The root test_command is pinned to a pytest run the isolated rerun can scope.
+        A bare config inherits the operational YAML's chained command, and with no
+        module configs discovered, merge_gate's class 1 would read not applicable
+        (isolated_rerun_reach.py, task 13157).
+        """
+        config = OrchestratorConfig(project_root=tmp_path, test_command='pytest')
         config.flake_ledger.enabled = True
         config.flake_ledger.gate_blind_rate_threshold = 0.25
         config.flake_ledger.gate_blind_min_observations = 8
@@ -914,6 +920,34 @@ class TestFlakeLedgerHealthPass:
         await self._health_service(h).pass_fn()
 
         assert self._gate_blind_records(h) == []
+
+    @pytest.mark.asyncio
+    async def test_a_project_the_rerun_cannot_reach_files_no_gate_blind_record(
+        self, tmp_path: Path,
+    ) -> None:
+        # reify's shape: no module registered, a root test_command that is not one
+        # pytest run.  The pass reads that from the config the harness holds.
+        h = self._blind_harness(tmp_path)
+        h.config.test_command = REIFY_ROOT_TEST_COMMAND
+        h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
+        # offline_lane has its own confirm, so the config does not silence it.  Its
+        # record witnesses that the pass ran: run_tick swallows a failed pass, and an
+        # empty queue alone would not tell a silenced merge_gate from that.
+        now = datetime.now(UTC)
+        for i in range(8):
+            seed_occurrence(
+                ledger_db_path(tmp_path),
+                test_id=UNKNOWN_TEST_ID,
+                observed_at=(now - timedelta(hours=1, minutes=i)).isoformat(),
+                verdict=FlakeVerdict.unconfirmable,
+                call_site=FlakeCallSite.offline_lane,
+            )
+
+        await self._health_service(h).pass_fn()
+
+        [record] = self._gate_blind_records(h)
+        assert 'offline_lane' in record.summary, record.summary
+        assert 'merge_gate' not in record.summary, record.summary
 
 
 # ---------------------------------------------------------------------------

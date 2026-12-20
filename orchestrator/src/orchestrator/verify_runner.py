@@ -61,6 +61,7 @@ from typing import (
     runtime_checkable,
 )
 
+from escalation.models import Escalation
 from shared.git_async import run_git
 
 from orchestrator import flake_ledger, verify, verify_outcome_store
@@ -758,13 +759,10 @@ async def run_merge_verify_on_worktree(
         run_scoped:   Injected callable for scoped verification (default: real global).
         run_unscoped: Injected callable for unscoped typecheck gate (default: real global).
     """
-    # Deferred imports break the merge_queue↔verify_runner module-level cycle
-    # (merge_queue imports verify_runner at module level; a module-level import of
-    # merge_queue here would re-introduce the cycle). Defaults are wired in step-6.
     if run_scoped is None:
-        from orchestrator.verify import run_scoped_verification  # type: ignore[attr-defined]
-        run_scoped = run_scoped_verification
+        run_scoped = verify.run_scoped_verification
     if run_unscoped is None:
+        # Local: orchestrator.merge_lane.worker imports this module at module level.
         from orchestrator.merge_lane.worker import _run_unscoped_typechecks
         run_unscoped = _run_unscoped_typechecks
 
@@ -4613,7 +4611,6 @@ class DriftDetector:
 
         if parity.is_faithful:
             if self._event_store is not None:
-                from orchestrator.event_store import EventType
                 self._event_store.emit(
                     EventType.verify_env_parity_ok,
                     task_id=self._task_id,
@@ -4644,7 +4641,6 @@ class DriftDetector:
         }
 
         if self._event_store is not None:
-            from orchestrator.event_store import EventType
             self._event_store.emit(
                 EventType.verify_env_divergence,
                 task_id=self._task_id,
@@ -4660,7 +4656,6 @@ class DriftDetector:
         if self._escalation_queue is not None and not self._escalation_queue.has_open_l1(
             _ENV_DRIFT_SENTINEL, category=_ENV_DIVERGENCE_CATEGORY
         ):
-            from escalation.models import Escalation
             # diverging_probes is empty whenever a caller scopes `dimensions`
             # at something with no per-probe detail (toolchain, verify_env,
             # sccache_reachable).  The production path never does, but this is

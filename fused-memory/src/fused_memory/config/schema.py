@@ -986,6 +986,26 @@ class FollowupHoldConfig(BaseModel):
     )
 
 
+class ManifestResyncConfig(BaseModel):
+    """The periodic capability-manifest re-sync sweep (fused_memory/server/manifest_resync.py)."""
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            'RESTART-ONLY: when True, fused-memory re-syncs, in every known project, each '
+            'capability-manifest sidecar edit that has landed on main into its non-terminal '
+            'producers\' metadata.delivered_checks, at startup and then every interval_seconds '
+            '(server/background_loops.py::start_manifest_resync_sweep). A pass skips every '
+            'sidecar whose blob at main is unchanged since its last clean pass.'
+        ),
+    )
+    interval_seconds: float = Field(
+        default=3600.0,
+        gt=0,
+        description='RESTART-ONLY: seconds between two passes of the manifest re-sync sweep.',
+    )
+
+
 # --- Mem0 metadata write-boundary validation (task 3195, leaf β) ---
 
 _RETIRED_MEMORY_METADATA_KEYS: frozenset[str] = frozenset({'enforce_kind_registry'})
@@ -1100,8 +1120,8 @@ class CancelReasonConfig(BaseModel):
             'Off: a cancel with no cancel_reason is allowed, while a supplied one is still '
             'validated and stamped. On: a cancel with no cancel_reason is refused as '
             'cancel_reason_required. Green-tier: read per call off the interceptor\'s '
-            'shared config. A follow-up turns it on once the fleet runs task 8264\'s '
-            'callers; task 13129 removes it.'
+            'shared config. The schema default stays off for code-default configs, '
+            'while the tracked config.yaml ships it on (task 14073); task 13129 removes it.'
         ),
     )
 
@@ -4608,6 +4628,7 @@ class FusedMemoryConfig(BaseSettings):
     taskmaster: TaskmasterConfig | None = Field(default=None)
     task_metadata: TaskMetadataConfig = Field(default_factory=TaskMetadataConfig)
     followup_hold: FollowupHoldConfig = Field(default_factory=FollowupHoldConfig)
+    manifest_resync: ManifestResyncConfig = Field(default_factory=ManifestResyncConfig)
     # Restart-only: not in config/reload.py RELOADABLE_FIELDS, though the interceptor
     # reads it per call (docs/task-authoring.md §3.4).
     holders: HoldersConfig = Field(default_factory=HoldersConfig)

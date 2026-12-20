@@ -117,9 +117,9 @@ class TestComputePreexistingMainBreakFingerprint:
 
     def test_returns_empty_on_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """When compute_content_fingerprint raises, helper returns '' (fail-safe)."""
-        import escalation.dedupe as dedupe_mod
+        import orchestrator.workflow as workflow_mod
         monkeypatch.setattr(
-            dedupe_mod, 'compute_content_fingerprint',
+            workflow_mod, 'compute_content_fingerprint',
             lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('injected')),
         )
         from orchestrator.workflow import compute_preexisting_main_break_fingerprint

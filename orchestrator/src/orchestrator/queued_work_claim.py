@@ -426,6 +426,7 @@ def storm_escape_l1(task_id: str, streak: int) -> SentinelL1:
     """The escalation filed when *streak* uncounted requeues in a row escape *task_id* (PRD 5.4)."""
     return SentinelL1(
         sentinel=storm_escape_sentinel(task_id),
+        target_task_id=task_id,
         category='risk_identified',
         summary=f'Task {task_id} went back to pending without a count {streak} times in a row',
         detail=(

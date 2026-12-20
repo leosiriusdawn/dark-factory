@@ -52,6 +52,7 @@ from shared.task_claimant import (
     claimant_liveness_violation,
 )
 from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
+from shared.task_priorities import DEFAULT_TIER, PRIORITY_RANK, tier_table
 from shared.watchdog_bounds import require_startup_extension_covers_grace
 from shared.yaml_memo import load_yaml_file
 
@@ -87,7 +88,6 @@ from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
-from orchestrator.task_priority import PRIORITY_TIERS
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_budget import derive_registry_lane_timing
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
@@ -129,7 +129,8 @@ WarmLaneWrapperScript = Literal[
 
 # --- Priority-tier constants (value/h scheduler) ---
 #
-# The canonical 5-tier order is orchestrator/task_priority.py::PRIORITY_TIERS.
+# The tier vocabulary (PriorityTier), PRIORITY_RANK and DEFAULT_TIER live in
+# shared/src/shared/task_priorities.py.
 # Lower rank = higher priority.  An unset (None) priority silently coerces
 # to DEFAULT_TIER — that is a normal,
 # expected state (e.g. subtasks in this repo's tasks.json routinely carry no
@@ -137,19 +138,20 @@ WarmLaneWrapperScript = Literal[
 # stale tier string) also coerces to DEFAULT_TIER so it never crashes the
 # scheduler, but that path is logged loudly instead, since it means some
 # upstream caller passed something the config layer doesn't understand.
-PRIORITY_RANK: dict[str, int] = {tier: i for i, tier in enumerate(PRIORITY_TIERS)}
-DEFAULT_TIER: str = 'medium'
 
 # Scoring base per tier, with uniform TIER_WIDTH between adjacent tiers so
 # age / CPM bonuses can never bump a task across a tier boundary (Fix 1).
 TIER_WIDTH: int = 1000
-TIER_BASE: dict[str, int] = {
-    'critical': 16000,
-    'high': 8000,
-    'medium': 4000,
-    'low': 2000,
-    'polish': 1000,
-}
+TIER_BASE: Mapping[str, int] = tier_table(
+    'TIER_BASE',
+    {
+        'critical': 16000,
+        'high': 8000,
+        'medium': 4000,
+        'low': 2000,
+        'polish': 1000,
+    },
+)
 
 # Defaults of ScoringConfig's sub-budgets (plans/scheduler-dispatch-scoring-and-
 # lock-layer-prd.md C2).  Each bonus term is bounded by its own budget, and the
@@ -496,7 +498,10 @@ class TimeoutsConfig(BaseModel):
 
 
 class BackendsConfig(BaseModel):
-    """Backend CLI selection per agent role. Values: 'claude', 'codex', 'gemini', 'pi', 'zcode', 'mimo'."""
+    """Backend CLI selection per agent role. Values: 'claude', 'codex', 'gemini', 'pi', 'zcode', 'mimo'.
+
+    'gemini' is Google's Gemini models through the Antigravity CLI (agy).
+    """
 
     architect: str = Field(default='claude')
     implementer: str = Field(default='claude')
@@ -4258,7 +4263,7 @@ def _never_cache_if_unknown(prefix: str, kwargs: dict[str, Any]) -> dict[str, An
 
 _DEFAULT_PRICES: dict[str, dict[str, float]] = {
     # Per-model USD cost per 1M tokens, for backends without native cost
-    # reporting (codex, gemini). Migrated from the former invoke.py
+    # reporting (codex, and agy on backend 'gemini'). Migrated from the former invoke.py
     # `_MODEL_COSTS` constant (task 2459). defaults.yaml's `prices:` block is
     # the operator-editable seed source; this constant is the safety-net
     # default for OrchestratorConfig.prices and backs default_price_table(),
@@ -4275,10 +4280,13 @@ _DEFAULT_PRICES: dict[str, dict[str, float]] = {
         'input_per_1m': 2.00, 'output_per_1m': 10.00,
         'cached_input_per_1m': 0.10, 'cache_write_per_1m': 2.50,
     },
-    'gpt-6.1-terra': {'input_per_1m': 1.00, 'output_per_1m': 5.00, 'cached_input_per_1m': 0.05},
+    # Rates at up to 272K input; the long-context tier is recorded in
+    # plans/live-shadow-eval-prd.md decision 12 and not modelled.
+    'gpt-6.3-astra': {
+        'input_per_1m': 8.00, 'output_per_1m': 40.00,
+        'cached_input_per_1m': 0.40, 'cache_write_per_1m': 10.00,
+    },
     'o4-mini': {'input_per_1m': 1.10, 'output_per_1m': 4.40},
-    'gemini-3.1-pro-preview': {'input_per_1m': 1.25, 'output_per_1m': 5.00},
-    'gemini-3-flash': {'input_per_1m': 0.075, 'output_per_1m': 0.30},
 }
 
 
@@ -4286,7 +4294,7 @@ class PriceEntry(BaseModel):
     """Per-model USD price, in dollars per 1M tokens.
 
     Used by cost estimation for backends without native cost reporting
-    (codex, gemini) — see orchestrator.agents.invoke._estimate_cost.
+    (codex, and agy on backend 'gemini') — see orchestrator.agents.invoke._estimate_cost.
     """
 
     input_per_1m: float = Field(ge=0, description='USD per 1M input tokens.')
@@ -5180,7 +5188,7 @@ class OrchestratorConfig(BaseSettings):
     verify_cold_preprovision_command: str = Field(default='')
 
     # Per-model USD/1M-token prices for backends without native cost
-    # reporting (codex, gemini). Seeded from defaults.yaml's `prices:` block
+    # reporting (codex, and agy on backend 'gemini'). Seeded from defaults.yaml's `prices:` block
     # (task 2459; migrated off invoke.py's former hardcoded _MODEL_COSTS).
     # Green-tier hot-reloadable (see RELOADABLE_FIELDS): a `prices` edit is
     # picked up by reload_config like any other green-tier field.
@@ -5192,7 +5200,7 @@ class OrchestratorConfig(BaseSettings):
     # same **invoke_kwargs forwarding path as backend= (task 2457) through
     # to invoke_agent(prices=...), so orchestrator.agents.invoke.
     # _estimate_cost() resolves this LIVE, operator-tunable table for
-    # codex/gemini/pi (claude ignores it — reports native cost) instead of
+    # codex/agy/pi (claude ignores it — reports native cost) instead of
     # always falling back to the packaged default_price_table(). steward.py
     # and cli.py's eval-flow invoke_agent() call sites do NOT yet pass
     # prices=config.prices — still a noted future follow-up.
@@ -5296,24 +5304,23 @@ class OrchestratorConfig(BaseSettings):
     # leg, so that rebase skips.
     merge_gate_history_test_command: str | None = Field(default=None)
     # Fix (b), task 2822 — per-land cross-check of a REMOTE merge-verify green.
-    # When True (default), after a remote two-host verify returns a real-suite
+    # When True, after a remote two-host verify returns a real-suite
     # PASS that would DECIDE a land, the merge worker re-runs the LOCAL
     # trust-anchor on the intact merge worktree as an independent second
     # opinion BEFORE the land: agree -> proceed (verdict_parity_ok); local
     # FAIL vs remote PASS -> fail-closed (withhold the land, quarantine the
     # remote runner, file a blocking verify_cross_check_mismatch escalation);
     # local RunnerUnavailable -> fail-safe (trust the remote green, emit
-    # verify_cross_check_inconclusive).  Default True is safety-first per the
-    # loud-over-silent norm AND provably INERT on main today: reify's
-    # verify_runners is not yet enabled, so merge_lane/post_merge_verify.py::run_post_merge_verify always gets
-    # runner=None (local dispatch path) and the ``runner is not None``
-    # cross-check branch never executes — zero behaviour change until Lever C
-    # is turned on.  UNLIKE its restart-only merge_verify_workspace /
+    # verify_cross_check_inconclusive).  OPT-IN (default False since task
+    # 5291): a soak-period second opinion, on only where a project names it
+    # true.  The 2026-08-25 ruling keeps this mechanism and leaves the drift
+    # check as the standing guarantee; see task 5291 for it.  UNLIKE its
+    # restart-only merge_verify_workspace /
     # merge_verify_breadth neighbours, this knob IS green-tier hot-reloadable
     # (see RELOADABLE_FIELDS, beside verify_env): flipping the cross-check gate
     # mid-process is safe — it only ever ADDS a second-opinion verify, never
     # splits an in-flight merge's breadth.
-    verify_cross_check_remote_green: bool = Field(default=True)
+    verify_cross_check_remote_green: bool = Field(default=False)
     # Train-former opt-in knob (β).  OFF by default so β can land before γ/δ
     # complete the full stack; an always-on former would assign metadata.train
     # and route members to merge-deferred with no stacking (γ) in place, which
@@ -6359,13 +6366,13 @@ class OrchestratorConfig(BaseSettings):
 
     # Escalation-watcher subprocess supervisor (AFK hardening, task 1326).
     # Keeps a fresh escalation-watcher-auto agent alive across multi-day AFK
-    # windows with rotation, exponential backoff, and a crashloop→pause_scheduler
-    # guard.  The supervisor restarts the agent after each clean rotation exit
+    # windows with rotation, exponential backoff, and a crashloop guard that
+    # stops only the supervisor.  The supervisor restarts the agent after each clean rotation exit
     # (agent self-exits after ROTATION_ESCALATIONS or ROTATION_HOURS) with no
     # backoff.  Unclean exits (crash, timeout-kill) incur exponential backoff.
     # When ≥watcher_max_crashloop_restarts unclean exits occur within
-    # watcher_crashloop_window_secs, pause_scheduler('watcher_crashloop') is
-    # called and the supervisor stops.
+    # watcher_crashloop_window_secs ('watcher_crashloop'), the supervisor stops
+    # and files the watcher_supervisor_down L2; dispatch continues (task 6473).
     #
     # Sibling tasks: 1321 (L1 persistence), 1322 (park-and-stop),
     # 1323 (cost-ceiling), 1325 (unblock-auto), 1327 (EWA digest).
@@ -6377,13 +6384,21 @@ class OrchestratorConfig(BaseSettings):
     watcher_crashloop_window_secs: int = Field(default=600)
     # Cost-runaway guard for degenerate-clean exits (task 1388).
     # A clean rotation shorter than watcher_misconfigured_min_rotation_secs seconds
-    # is classified as degenerate (empty queue, SKILL.md drift, misconfigured env).
+    # is classified as degenerate (empty queue, SKILL.md drift, misconfigured env),
+    # unless the supervisor honours its exit_reason=drained (task 4000).
     # After watcher_max_misconfigured_clean_exits such exits within
-    # watcher_crashloop_window_secs, pause_scheduler('watcher_misconfigured') is
-    # called and the supervisor stops.  Reuses watcher_crashloop_window_secs as the
-    # burst-detection window — semantically identical for both failure modes.
+    # watcher_crashloop_window_secs ('watcher_misconfigured'), the supervisor stops
+    # and files the watcher_supervisor_down L2; dispatch continues.  Reuses
+    # watcher_crashloop_window_secs as the burst-detection window — semantically
+    # identical for both failure modes.
     watcher_misconfigured_min_rotation_secs: float = Field(default=120.0)
     watcher_max_misconfigured_clean_exits: int = Field(default=5)
+    # Drained exits bypass the misconfigured guard above, so their rate gets its
+    # own INV-4 visibility alarm (task 4000): at this many honoured drained
+    # exits (late arrivals included) within the window, the supervisor files a watcher_drained_exit_storm
+    # born-at-L2.  An alarm only, never a trip.
+    watcher_drained_exit_alarm_threshold: int = Field(default=20, ge=1)
+    watcher_drained_exit_alarm_window_secs: int = Field(default=3600, gt=0)
 
     # Empty-queue rotation skip (task 2629): idle re-check cadence when
     # _watcher_has_actionable_l1() finds no actionable L1 work. Polling is a
@@ -6415,20 +6430,26 @@ class OrchestratorConfig(BaseSettings):
 
     # Daily cost ceilings (AFK hardening, task 1323).
     # Both measure the trailing-24h SUM(cost_usd) from the invocations table.
-    # The watcher ceiling is the early-warning trip (runaway dispatch is the
-    # most likely cost source); the orch-wide ceiling is the final safety net.
-    # On breach, Harness.pause_scheduler() is called with reason
-    # 'cost_ceiling_watcher_exceeded' or 'cost_ceiling_orch_exceeded'.
-    # Watcher check runs first; when both would trip, the watcher reason wins.
+    # The watcher ceiling caps a runaway escalation watcher: on breach the
+    # watcher supervisor launches no rotation until the spend falls under it,
+    # and dispatch is never paused (task 14413).  The orch-wide ceiling is the
+    # final safety net: on breach Harness.pause_scheduler() is called with
+    # reason 'cost_ceiling_orch_exceeded'.
     # Disable either ceiling by setting to a very high value (no enable-flag
     # needed — mirrors auto_eval_redo_budget_usd pattern).
     watcher_daily_cost_ceiling_usd: float = Field(
-        default=150.0,
+        default=500.0,
         description=(
             'Daily USD ceiling for escalation-watcher invocations (trailing 24h '
-            'sum of cost_usd WHERE role LIKE \'%watcher%\'). On breach, '
-            'pause_scheduler is called with reason cost_ceiling_watcher_exceeded. '
-            'Task 1323.'
+            'sum of cost_usd WHERE role LIKE \'%watcher%\'). On breach the '
+            'watcher supervisor launches no rotation until the spend falls '
+            'under the ceiling, and dispatch is never paused (task 14413, Leo '
+            'ruling on gate 14412, 2026-12-17). Sized to cap a runaway without '
+            'binding normal operation: the worst trailing-24h watcher spend '
+            'over the 60 days to 2026-12-19 across the ten hosted projects was '
+            '$14.74 (dark-factory) and the all-time worst $57.63 (reify, '
+            '2026-06-21), so 500 is ~34x and ~8.7x those, about 12 full-budget '
+            '$40 rotations a day. Task 1323.'
         ),
     )
     orch_daily_cost_ceiling_usd: float = Field(
@@ -8444,6 +8465,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Empty-queue rotation-skip poll cadence (task 2629) — read live per
         # loop iteration, same reload tier as the crashloop-window params above.
         'watcher_empty_queue_poll_secs',
+        # Drained-exit rate alarm (task 4000) — passed per call to StormCounter.record.
+        'watcher_drained_exit_alarm_threshold',
+        'watcher_drained_exit_alarm_window_secs',
+        # Read live by the supervisor loop's cost gate each iteration and by the
+        # digest's cost_spike flag; raising it resumes rotations (task 14413).
+        'watcher_daily_cost_ceiling_usd',
         # Review knobs
         'review.enabled',
         'review.interval',

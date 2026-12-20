@@ -512,7 +512,7 @@ class TestAddMemory:
         assert SourceStore.mem0 not in result.stores_written
         assert 'empty_result' not in result.message
         mock_journal.resolve_mem0_intent.assert_awaited_once_with(
-            ANY, Mem0IntentStatus.COMPLETED
+            ANY, Mem0IntentStatus.COMPLETED, memory_ids=()
         )
 
         warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]

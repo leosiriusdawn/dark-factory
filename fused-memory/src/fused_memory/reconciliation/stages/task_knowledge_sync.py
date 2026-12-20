@@ -86,6 +86,7 @@ from fused_memory.reconciliation.task_filter import (
     render_active_section,
     render_retained_done_tasks,
     select_done_since_boundary,
+    status_rank,
     tree_unavailable_notice,
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
@@ -3887,13 +3888,8 @@ def _select_proactive_sample(tasks: Iterable[dict], n: int) -> list[dict]:
     FilteredTaskTree.active_tasks/done_tasks/cancelled_tasks fields, which
     filter_task_tree already pre-validates to be dict-only.
     """
-    # Import from task_filter — the single source of truth for status priority
-    from fused_memory.reconciliation.task_filter import _STATUS_PRIORITY
-
     def sort_key(t: dict) -> tuple[int, int]:
-        status = t.get('status', 'pending')
-        priority = _STATUS_PRIORITY.get(status, len(_STATUS_PRIORITY))
-        return (priority, -id_key(t))
+        return (status_rank(t.get('status', 'pending')), -id_key(t))
 
     return heapq.nsmallest(n, tasks, key=sort_key)
 

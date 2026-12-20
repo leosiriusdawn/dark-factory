@@ -32,7 +32,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from _git_fixtures import RepoSeed, seed_repo
 from _merged_in_branch import git
 from _workflow_helpers import FakeBriefing, FakeMcp, _config, _make_git_ops
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.project_layout import verify_outcomes_db
 
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
@@ -350,6 +350,7 @@ class TaskVerifyRedScene:
                 'status': 'done', 'commit': self.task_commit,
             }],
         })
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.artifacts = artifacts
 

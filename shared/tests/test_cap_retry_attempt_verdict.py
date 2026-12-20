@@ -9,145 +9,24 @@ with ``capped_reason='account'`` (D4).
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from _usage_gate_test_helpers import make_gate, make_mock_cost_store, scripted_invoke
 
 from shared.account_state import AccountLease, AccountPhase
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.invocation_attempts import returned_attempt_sql_sync
-from shared.invocation_outcome import CapHit, classify_invocation
-from shared.testing import make_gate_mock
+from shared.invocation_outcome import classify_invocation
 from shared.testing_resume_rejection import measured_resume_rejection
-from shared.usage_gate import AccountVerdict
 
-_CAP_STDERR = "You've hit your usage limit resets in 3h"
 _CAP_TEXT = REAL_CLI_CAP_HIT_MESSAGES[0]
 _SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
-
-
-def _report_cap_then_confirm(slot) -> None:
-    slot.report(CapHit(resets_at=None, reason='cap'))
-    slot.confirm(1.0)
-
-
-def _detect_cap_then_confirm(slot) -> None:
-    assert slot.detect_cap_hit(_CAP_STDERR, '')
-    slot.confirm(1.0)
-
-
-_SETTLE_THEN_CONFIRM = pytest.mark.parametrize(
-    'drive',
-    [_report_cap_then_confirm, _detect_cap_then_confirm],
-    ids=['report', 'detect_cap_hit'],
-)
-
-
-async def test_confirm_after_report_adds_no_cost_and_keeps_the_cap():
-    gate = make_gate(['a'])
-    try:
-        async with gate.invoke_slot() as slot:
-            _report_cap_then_confirm(slot)
-        assert gate.cumulative_cost == 0.0
-        assert gate.active_account_name is None
-    finally:
-        await gate.shutdown()
-
-
-async def test_confirm_on_settled_slot_logs_the_dropped_cost(caplog):
-    gate = make_gate(['a'])
-    try:
-        with caplog.at_level(logging.DEBUG, logger='shared.usage_gate'):
-            async with gate.invoke_slot() as slot:
-                _report_cap_then_confirm(slot)
-        assert any(
-            r.levelno == logging.DEBUG and 'already-settled' in r.getMessage()
-            and '$1.0000' in r.getMessage()
-            for r in caplog.records
-        )
-    finally:
-        await gate.shutdown()
-
-
-async def test_confirm_on_unsettled_slot_accumulates_cost():
-    gate = make_gate(['a'])
-    try:
-        async with gate.invoke_slot() as slot:
-            slot.confirm(0.75)
-        assert gate.cumulative_cost == pytest.approx(0.75)
-    finally:
-        await gate.shutdown()
-
-
-async def _production_verdict_calls(drive) -> tuple[int, int]:
-    gate = make_gate(['a'])
-    try:
-        with (
-            patch.object(
-                gate, 'on_agent_complete', wraps=gate.on_agent_complete,
-            ) as on_agent_complete,
-            patch.object(
-                gate, 'confirm_account_ok', wraps=gate.confirm_account_ok,
-            ) as confirm_account_ok,
-        ):
-            async with gate.invoke_slot() as slot:
-                drive(slot)
-        return on_agent_complete.call_count, confirm_account_ok.call_count
-    finally:
-        await gate.shutdown()
-
-
-async def _double_verdict_calls(drive) -> tuple[int, int]:
-    gate = make_gate_mock(detect_cap_hit=MagicMock(return_value=True))
-    async with gate.invoke_slot() as slot:
-        drive(slot)
-    return gate.on_agent_complete.call_count, gate.confirm_account_ok.call_count
-
-
-@_SETTLE_THEN_CONFIRM
-async def test_gate_double_matches_production_on_confirm_after_settling(drive):
-    """(on_agent_complete calls, confirm_account_ok calls) per party."""
-    parties = {
-        'production': await _production_verdict_calls(drive),
-        'make_gate_mock': await _double_verdict_calls(drive),
-    }
-    assert parties == dict.fromkeys(parties, (0, 0))
-
-
-async def _production_observe_verdict(result: AgentResult):
-    gate = make_gate(['a'])
-    try:
-        async with gate.invoke_slot() as slot:
-            return slot.observe(result).verdict
-    finally:
-        await gate.shutdown()
-
-
-async def _double_observe_verdict(result: AgentResult):
-    gate = make_gate_mock(detect_cap_hit=MagicMock(return_value=True))
-    async with gate.invoke_slot() as slot:
-        return slot.observe(result).verdict
-
-
-async def test_gate_double_matches_production_on_an_observed_cap():
-    """On a cap the double's observe bridge and the real gate agree on the verdict.
-
-    They may differ on cost: the bridge mirrors the pre-eta cap arm, which
-    added none, while the real gate's every-verdict cost is pinned in
-    test_slot_observe.py.
-    """
-    result = AgentResult(success=False, output=_CAP_STDERR, cost_usd=0.5, turns=1)
-    parties = {
-        'production': await _production_observe_verdict(result),
-        'make_gate_mock': await _double_observe_verdict(result),
-    }
-    assert parties == dict.fromkeys(parties, AccountVerdict.CAPPED)
 
 
 def _forged_lease() -> AccountLease:
@@ -171,7 +50,7 @@ async def test_unattributed_resumed_attempt_is_returned_with_its_own_verdict():
         AgentResult(success=False, output=_CAP_TEXT, session_id='sess-2', cost_usd=0.25, turns=1),
         AgentResult(success=True, output='done', cost_usd=1.23),
     )
-    rebuild_prompt = AsyncMock(return_value='rebuilt')
+    build_prompt = AsyncMock(return_value='rebuilt')
     try:
         with (
             patch.object(gate, 'before_invoke', AsyncMock(return_value=_forged_lease())),
@@ -184,12 +63,12 @@ async def test_unattributed_resumed_attempt_is_returned_with_its_own_verdict():
                 cost_store=cost_store,
                 prompt='real task',
                 resume_session_id='sess-crashed',
-                rebuild_prompt=rebuild_prompt,
+                build_prompt=build_prompt,
             )
         assert len(cli.calls) == 1
         assert cli.calls[0]['resume_session_id'] == 'sess-crashed'
         assert (result.success, result.resume_fallbacks, result.retry_aborted) == (False, 0, False)
-        rebuild_prompt.assert_not_awaited()
+        build_prompt.assert_not_awaited()
         sleep.assert_not_awaited()
 
         assert gate.cumulative_cost == pytest.approx(0.25)

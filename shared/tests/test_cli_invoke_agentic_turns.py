@@ -19,12 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from shared.cli_invoke import (
-    SubprocessResult,
-    TranscriptWatch,
-    parse_claude_output,
-    run_cli_subprocess,
-)
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_result import SubprocessResult, parse_claude_output
 
 pytestmark = pytest.mark.medium
 

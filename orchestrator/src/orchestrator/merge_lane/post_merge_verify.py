@@ -187,7 +187,7 @@ async def run_post_merge_verify(
     on_result: Callable[[VerifyResult], None] | None = None,
     verdict_sink: VerdictSink | None = None,
     shadow_baseline_sink: dict[str, str] | None = None,
-    quarantine_divergent: Callable[[str], None] | None = None,
+    quarantine_divergent: Callable[[str, str], None] | None = None,
     keep_worktrees: Collection[Path] | None = None,
     runner: VerifyRunner | None = None,
     escalation_queue: Any = None,
@@ -251,7 +251,8 @@ async def run_post_merge_verify(
             warm shadow baseline (no phantom ``only_cold`` divergence).
         quarantine_divergent: The divergence-quarantine sink for the land-time
             cross-check (task 2822): on a remote PASS / local trust-anchor FAIL
-            split it is handed the remote's name — the lane passes
+            split it is handed the remote's name and the bench reason
+            (task 7267) — the lane passes
             ``host_quarantine.py::HostQuarantine.quarantine_divergent``.
             ``None`` records no host name; the cross-check still fails closed.
         keep_worktrees: Additional worktrees to protect during any disk-pressure
@@ -390,7 +391,7 @@ class _PostMergeVerify:
     on_result: Callable[[VerifyResult], None] | None
     verdict_sink: VerdictSink | None
     shadow_baseline_sink: dict[str, str] | None
-    quarantine_divergent: Callable[[str], None] | None
+    quarantine_divergent: Callable[[str, str], None] | None
     keep_worktrees: Collection[Path] | None
     runner: VerifyRunner | None
     escalation_queue: Any

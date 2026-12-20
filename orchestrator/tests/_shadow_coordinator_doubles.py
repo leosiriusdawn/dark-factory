@@ -29,6 +29,7 @@ from orchestrator.evals.configs import (
     GLM_MODEL,
     MINIMAX_BASE_URL,
     MINIMAX_MODEL,
+    NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS,
     EvalConfig,
 )
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
@@ -37,10 +38,19 @@ from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.shadow_budget import BudgetPricer, BudgetSpend
 from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps
 from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd, ShadowRunner
+from orchestrator.shadow_storm_escalation import storm_escalator
 from orchestrator.shadow_storm_policy import StormTrip
-from orchestrator.shadow_types import ShadowShape
+from orchestrator.shadow_types import (
+    CostBasis,
+    PlanSource,
+    ReferenceKind,
+    ShadowCellState,
+    ShadowShape,
+)
 
 if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
+
     from orchestrator.shadow_eval import StewardShapeDeps
 
 PROJECT_ID = 'dark_factory'
@@ -253,6 +263,65 @@ class RecordingEscalator:
             raise self.raises
 
 
+class FilingEscalator(RecordingEscalator):
+    """A recording escalator that also files each trip through the real storm_escalator into *queue*."""
+
+    def __init__(self, queue: EscalationQueue) -> None:
+        super().__init__()
+        self._file = storm_escalator(queue, PROJECT_ID)
+
+    async def __call__(self, trip: StormTrip) -> None:
+        await super().__call__(trip)
+        await self._file(trip)
+
+
+METERED_CANDIDATE = 'claude-sonnet-max'
+"""The metered candidate ``shadow_config`` samples by default."""
+
+SEEDED_REASONS: dict[ShadowCellState, str] = {
+    ShadowCellState.FAILED: 'runner_raised:RuntimeError',
+    ShadowCellState.EXPIRED: 'settle_deadline',
+}
+"""The reason a seeded cell in a terminal failure state carries unless a test names one."""
+
+
+def seed_cell(
+    rig: CoordinatorRig,
+    state: ShadowCellState,
+    *,
+    task_id: str,
+    cost_usd: float = 0.0,
+    candidate: str = METERED_CANDIDATE,
+    reason: str | None = None,
+) -> ShadowCell:
+    """Store a metered implementer cell already in *state*, opened at the rig's clock; the clock then moves a minute."""
+    now = rig.clock.now()
+    cell = ShadowCell(
+        cell_id=f'seed-{task_id}',
+        project_id=PROJECT_ID,
+        task_id=task_id,
+        shape=ShadowShape.IMPLEMENTER,
+        candidate=candidate,
+        incumbent=INCUMBENTS[ShadowShape.IMPLEMENTER],
+        stratum=('df', 'feature', 'full'),
+        base_sha='a' * 40,
+        state=state,
+        cost_basis=CostBasis.METERED,
+        configured_model='sonnet',
+        plan_source=PlanSource.PRODUCTION,
+        reason=reason or SEEDED_REASONS.get(state),
+        reference_kind=ReferenceKind.NONE if state is ShadowCellState.SETTLED else None,
+        cost_usd=cost_usd,
+        run_id=RUN_ID,
+        opened_at=now,
+        settle_deadline=now + timedelta(hours=168),
+        settled_at=now if state.stamps_settled_at else None,
+    )
+    rig.store.insert_shadow_cell(cell)
+    rig.clock.advance(timedelta(minutes=1))
+    return cell
+
+
 def make_task(
     task_id: str,
     *,
@@ -302,6 +371,15 @@ class CoordinatorRig:
         return self.events.fetch_events_by_type_all_runs(event_type)
 
 
+INCUMBENT_IMPLEMENTER = 'implementer-opus-xhigh-control'
+"""The default ``shadow_eval.consequence_implementer``, which ``default_candidates`` resolves."""
+
+
+def incumbent_implementer_config() -> EvalConfig:
+    [incumbent] = [c for c in NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS if c.name == INCUMBENT_IMPLEMENTER]
+    return incumbent
+
+
 def default_candidates() -> dict[str, EvalConfig]:
     return {
         config.name: config
@@ -310,6 +388,7 @@ def default_candidates() -> dict[str, EvalConfig]:
             glm_subscription_config(),
             minimax_metered_config(),
             architect_role_config(),
+            incumbent_implementer_config(),
         )
     }
 

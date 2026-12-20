@@ -40,7 +40,7 @@ from _workflow_helpers import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentFailureKind, classify_agent_failure
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.cli_result import AgentResult
 from shared.mcp_connect_status import FailedMcpServer
 
@@ -279,7 +279,7 @@ class TestMcpLossResumeRecovery:
         self, git_repo, git_ops, task_assignment,
     ):
         result, mock_invoke, _dispatch, store = await self._run(
-            git_repo, git_ops, task_assignment, [_LOST, _REGISTERED], _prompts('p', None),
+            git_repo, git_ops, task_assignment, [_LOST, _REGISTERED], _prompts(None),
         )
 
         assert mock_invoke.await_count == 1
@@ -356,14 +356,6 @@ class TestMcpLossResumeRecovery:
             dispatch.session_ids[0]
         ]
 
-    async def test_first_dispatch_declined_still_raises(
-        self, git_repo, git_ops, task_assignment,
-    ):
-        with pytest.raises(ValueError, match='declined the first dispatch'):
-            await self._run(
-                git_repo, git_ops, task_assignment, [_REGISTERED], _prompts(None),
-            )
-
     async def test_a_loss_on_a_backend_that_cannot_resume_fails_at_once(
         self, git_repo, git_ops, task_assignment,
     ):
@@ -412,16 +404,14 @@ class TestMcpLossResumeRecovery:
         other = dispatch.transcript(other_sid)
         other.parent.mkdir(parents=True, exist_ok=True)
         other.write_text(to_jsonl([USER]))
-        prompts = ['p']
 
         async def build_prompt() -> str | None:
-            if prompts:
-                return prompts.pop(0)
-            # The retry prompt is built between the loss check and the resume:
-            # another role's resumed session runs there, as a concurrent
-            # reviewer's would.
+            # _ScriptedDispatch never awaits the builder, so its one call is the
+            # recovery loop's decision consult, which runs between the loss
+            # check and the resume: another role's resumed session runs there,
+            # as a concurrent reviewer's would.
             await workflow._invoke_session(
-                IMPLEMENTER, 'q', fixed_prompt('q'), cwd,
+                IMPLEMENTER, fixed_prompt('q'), cwd,
                 resume=SessionResume(session_id=other_sid, prompt='go on', prior_resume_count=4),
             )
             assert workflow._last_invoke_resume_count == 5

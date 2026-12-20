@@ -50,11 +50,10 @@ async def test_iteration_stamp_keeps_the_authored_fingerprint(
     artifacts = wf.artifacts
     assert artifacts is not None
     artifacts.write_plan(_plan('2759'))
-    artifacts.stamp_plan_provenance(wf.session_id, task_text_fp=_AUTHORED_FP)
+    # Stamped by an earlier session, so the iteration's own stamp shows on disk.
+    artifacts.stamp_plan_provenance('earlier-session', task_text_fp=_AUTHORED_FP)
     wf.task['description'] = 'd, amended mid-execute'
-    stamp = MagicMock(wraps=artifacts.stamp_plan_provenance)
     for target, name, value in (
-        (artifacts, 'stamp_plan_provenance', stamp),
         (artifacts, 'get_pending_steps', MagicMock(return_value=[{'id': 'step-1'}])),
         (artifacts, 'validate_plan_owner', MagicMock(return_value=True)),
         (wf, '_invoke', AsyncMock(return_value=AgentResult(
@@ -69,8 +68,10 @@ async def test_iteration_stamp_keeps_the_authored_fingerprint(
 
     await wf._execute_iterations()
 
-    stamp.assert_called()
-    assert artifacts.read_plan()[PLAN_TASK_TEXT_FP_KEY] == _AUTHORED_FP
+    stamped = artifacts.read_plan_model()
+    assert stamped is not None
+    assert stamped.lifecycle.session_id == wf.session_id
+    assert stamped.lifecycle.task_text_fp == _AUTHORED_FP
 
 
 def _wiping_replan(wf: TaskWorkflow) -> AsyncMock:

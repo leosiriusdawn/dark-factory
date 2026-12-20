@@ -50,6 +50,7 @@ from fused_memory.models.scope import (
 from fused_memory.recon_state.backlog_policy import BacklogPolicy
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.journal import ReconciliationJournal
+from fused_memory.reconciliation import context_assembler
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.reconciliation.cli_stage_runner import (
     announce_recon_archive_root,
@@ -6271,8 +6272,6 @@ class BacklogIterator:
         come back unless it completed, and TimeoutError propagates to the
         caller's log (tasks 6453, 6695).
         """
-        from fused_memory.reconciliation.context_assembler import ContextAssembler
-
         opus_tier = TierConfig(
             model=self.config.opus_model,
             episode_limit=self.config.opus_episode_limit,
@@ -6285,7 +6284,7 @@ class BacklogIterator:
         # task 1143: hard-bind project_root from registry — event payloads are informational only.
         scope = self.harness._known_project_scope_for(project_id)
 
-        assembler = ContextAssembler(
+        assembler = context_assembler.ContextAssembler(
             memory_service=self.harness.memory,
             taskmaster=self.harness.taskmaster,
             config=self.config,

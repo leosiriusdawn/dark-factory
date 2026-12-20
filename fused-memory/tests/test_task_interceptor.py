@@ -8553,7 +8553,8 @@ class TestSubmitTaskGuardrailMultiProject:
         dark_factory file), which is NOT all-foreign and stays a hard reject.
         The offending foreign path is still the only entry in matched_paths.
         """
-        interceptor_with_store._prefix_registry = _two_project_registry(tmp_path)
+        registry = _two_project_registry(tmp_path)
+        interceptor_with_store._prefix_registry = registry
 
         try:
             result = await interceptor_with_store.submit_task(
@@ -8573,6 +8574,10 @@ class TestSubmitTaskGuardrailMultiProject:
             f'Expected the offending file in matched_paths: {result}'
         )
         assert result.get('suggested_project') == 'dark_factory'
+        owner_root = registry.root_for_project('dark_factory')
+        assert owner_root is not None
+        remedies = {r['remedy']: r for r in result.get('remedies', [])}
+        assert remedies['resubmit_to_suggested_project']['project_root'] == owner_root
 
         db = ticket_store._require_access().connection
         cursor = await db.execute('SELECT COUNT(*) FROM tickets')
@@ -12059,6 +12064,44 @@ async def test_index_committed_tasks_per_task_failure_does_not_abort_batch(
     assert attempted == ['1', '2']
 
 
+@pytest.mark.asyncio
+async def test_index_committed_tasks_has_every_record_task_in_flight_together(
+    make_curator_interceptor,
+):
+    """commit_planning blocks on this call, so a batch's corpus round-trips
+    must overlap rather than queue (task 4141).
+
+    Each record_task waits, for a bounded number of event-loop turns, until
+    every sibling has arrived; the bound lets a serial loop finish with a
+    peak of one instead of hanging.
+    """
+    curator_mock = curator_double()
+    curator_interceptor = make_curator_interceptor(curator_mock)
+    tasks = [{'id': i, 'title': f'Task {i}', 'metadata': {}} for i in range(1, 4)]
+
+    arrived = 0
+    in_flight = 0
+    peak = 0
+
+    async def rendezvous_record_task(task_id, candidate, project_id):
+        nonlocal arrived, in_flight, peak
+        arrived += 1
+        in_flight += 1
+        peak = max(peak, in_flight)
+        for _ in range(50):
+            if arrived == len(tasks):
+                break
+            await asyncio.sleep(0)
+        in_flight -= 1
+
+    curator_mock.record_task = AsyncMock(side_effect=rendezvous_record_task)
+
+    await curator_interceptor.index_committed_tasks(tasks, '/project')
+
+    assert peak == len(tasks)
+    assert curator_mock.record_task.await_count == len(tasks)
+
+
 # ─────────────────────────────────────────────────────────────────────
 # commit_planning -> search_tasks acceptance (task 2562 item 1, step-3)
 #
@@ -12214,7 +12257,10 @@ async def test_commit_planning_cancelled_does_not_index(
 
     commit_result = await server._tool_manager.call_tool(
         'commit_planning',
-        {'project_root': '/project', 'task_ids': '201', 'target_status': 'cancelled'},
+        {
+            'project_root': '/project', 'task_ids': '201', 'target_status': 'cancelled',
+            'cancel_reason': {'kind': 'moot'},
+        },
     )
     assert 'error' not in commit_result
     assert commit_result['success'] is True

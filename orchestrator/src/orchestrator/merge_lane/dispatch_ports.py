@@ -227,7 +227,7 @@ class LaneVerifyContext:
     retry_budgets: Callable[[], VerifyRetryBudgets]
     event_store: Callable[[], EventStore | None]
     escalation_queue: Callable[[], Any]
-    quarantine_divergent: Callable[[str], None]
+    quarantine_divergent: Callable[[str, str], None]
     halt_hook: Callable[[str], None]
     """The synchronous all-lane halt a concluded cross-check divergence fires,
     so the queue stops before any further adoption (task 2886)."""

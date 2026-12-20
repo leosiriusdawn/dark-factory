@@ -17,7 +17,8 @@ import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
 from _workflow_helpers import PLAN, AgentStub
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 
 from orchestrator.config import load_config
 from orchestrator.evals import runner

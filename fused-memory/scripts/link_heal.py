@@ -65,10 +65,15 @@ Usage:
         adjudications.jsonl and items_all.json), record the result for its
         model and prompt, and write a report. A failed calibration is escalated.
 
+The adjudicator's calls (plan --from-adjudicator, sweep, calibrate) run on the
+fleet account pool that ``usage_cap`` names, never on the host login (task
+10768); the pool's tokens come from the checkout's .env.
+
 Exit codes: 0 when the run is complete, or partial only by the write or
 adjudication cap or stale skips; 1 when a heal, read or adjudication failed, the
 run stopped, a calibration failed, or a sweep could not write its report or
-metrics; 2 when the command was refused before any run started.
+metrics; 2 when the command was refused before any run started, including when
+an adjudicating command finds no resolvable pool account.
 """
 
 from __future__ import annotations
@@ -88,14 +93,20 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from shared.cli_invoke import invoke_with_cap_retry
 from shared.cost_store import CostStore
 from shared.safe_io import atomic_write_text
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.maintenance._utils import override_config_path
+from fused_memory.maintenance.adjudicator_pool import (
+    NoPoolAccount,
+    load_checkout_env,
+    maintenance_pool,
+)
 from fused_memory.maintenance.link_adjudicator import LinkAdjudicator, configured_adjudicator
 from fused_memory.maintenance.link_heal import (
     CorpusFormatError,
@@ -160,6 +171,11 @@ from fused_memory.models.invocation_ledger import (
 )
 from fused_memory.models.scope import resolve_project_id
 
+if TYPE_CHECKING:
+    from shared.usage_gate import UsageGate
+
+    from fused_memory.maintenance.link_adjudicator import Invoke
+
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 2
@@ -214,8 +230,21 @@ async def qdrant_census(config: FusedMemoryConfig) -> AsyncIterator[LinkCensus]:
         await backend.close()
 
 
-def config_adjudicator(config: FusedMemoryConfig, ledger: InvocationLedger) -> LinkAdjudicator:
-    return configured_adjudicator(config.link_heal, ledger=ledger)
+def config_adjudicator(
+    config: FusedMemoryConfig,
+    ledger: InvocationLedger,
+    gate: UsageGate,
+    *,
+    invoke: Invoke = invoke_with_cap_retry,
+) -> LinkAdjudicator:
+    """The production adjudicator, its CLI calls on the pool *gate* through *invoke*.
+
+    A test passes an *invoke* whose subprocess is replaced, so it drives this
+    very seam and sees the account each call ran on.
+    """
+    return configured_adjudicator(
+        config.link_heal, ledger=ledger, usage_gate=gate, invoke=invoke,
+    )
 
 
 @dataclass(frozen=True)
@@ -238,9 +267,9 @@ class LinkHealEnv:
     )
     ledger_dir_for: Callable[[FusedMemoryConfig], Path] = config_ledger_dir
     home_root_for: Callable[[FusedMemoryConfig], str] = home_project_root
-    adjudicator_for: Callable[[FusedMemoryConfig, InvocationLedger], LinkAdjudicator] = (
-        config_adjudicator
-    )
+    adjudicator_for: Callable[
+        [FusedMemoryConfig, InvocationLedger, UsageGate], LinkAdjudicator
+    ] = config_adjudicator
     reports_dir_for: Callable[[FusedMemoryConfig], Path] = config_reports_dir
     metrics_root: Path = METRICS_ROOT
     now: Callable[[], datetime] = utc_now
@@ -252,7 +281,7 @@ class Refused(Exception):
 
 REFUSALS = (
     Refused, RunLockHeld, ApprovalMismatch, UnknownRun, AmbiguousRun, NothingToUndo,
-    CorpusFormatError, CensusFailed, CalibrationInputError,
+    CorpusFormatError, CensusFailed, CalibrationInputError, NoPoolAccount,
 )
 
 
@@ -610,17 +639,21 @@ class _Session:
 
     @contextlib.asynccontextmanager
     async def adjudicator(self) -> AsyncIterator[LinkAdjudicator]:
-        """The run's adjudicator, each call it makes landing a row in the invocations ledger.
+        """The run's adjudicator on the account pool, each call it makes landing a row in
+        the invocations ledger.
 
-        Only the commands that adjudicate open that ledger.
+        Only the commands that adjudicate open that ledger and the pool. The pool's gate
+        shuts down before the ledger's store closes.
         """
         async with CostStore(invocations_ledger_path(self.ledger_dir)) as cost_store:
-            yield self.env.adjudicator_for(self.config, InvocationLedger(
+            ledger = InvocationLedger(
                 cost_store,
                 LedgerRole.LINK_ADJUDICATOR,
                 run_id=self.invocation_run_id,
                 project_id=resolve_project_id(self.home_root),
-            ))
+            )
+            async with maintenance_pool(self.config.usage_cap, ledger) as gate:
+                yield self.env.adjudicator_for(self.config, ledger, gate)
 
     async def probe(self, first_project: str | None) -> None:
         """Refuse unless the server reads the run's first project, else its own."""
@@ -913,6 +946,7 @@ async def run(argv: Sequence[str], env: LinkHealEnv) -> int:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    load_checkout_env()
     return asyncio.run(run(sys.argv[1:], LinkHealEnv()))
 
 

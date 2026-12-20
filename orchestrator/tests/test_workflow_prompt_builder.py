@@ -1,9 +1,11 @@
-"""TaskWorkflow hands every agent a prompt BUILDER, re-gathered before each retry (task 5730).
+"""TaskWorkflow hands every agent a prompt BUILDER, re-gathered before each dispatch (tasks 5730, 6657).
 
-``TaskWorkflow._invoke`` awaits its builder for the first dispatch and passes
-the same object down as ``invoke_with_cap_retry``'s ``rebuild_prompt``, so a
-retry after a cap wait is briefed from the plan as it is THEN, not as it was
-when the first attempt started.  The execute-loop implementer builder declines
+``TaskWorkflow._invoke`` never awaits its builder for the first dispatch: it
+hands the builder down as ``invoke_with_cap_retry``'s ``build_prompt``, the
+call's only prompt source, and the loop builds the first dispatch inside its
+acquired slot and rebuilds before every retry.  So the first dispatch after a
+slot park, and a retry after a cap wait, are briefed from the plan as it is
+THEN, not as it was when the call started.  The execute-loop implementer builder declines
 (``None``) once no step is pending, which cancels a retry of finished work.
 
 The end-to-end tests drive the REAL ``_invoke`` and the REAL
@@ -14,6 +16,7 @@ subprocess (``invoke_agent``) and the usage gate are doubles.
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +27,7 @@ import pytest
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
@@ -38,6 +42,8 @@ pytestmark = pytest.mark.medium
 
 _TASK_ID = '5730'
 _WIP_SHA = 'abc123def4567890abc123def4567890abc12345'
+_CAPPED_ONLY = (AccountVerdict.CAPPED,)
+_CAPPED_THEN_SERVED = (AccountVerdict.CAPPED, AccountVerdict.SERVED)
 
 
 def _make_workflow(tmp_path: Path, *, event_store: _RecordingEventStore | None = None) -> TaskWorkflow:
@@ -119,8 +125,11 @@ def _write_two_step_plan(wf: TaskWorkflow, *, base_commit: str | None = None) ->
     wf.plan = wf.artifacts.read_plan()
 
 
-def _stub_loop_collaborators(wf: TaskWorkflow) -> None:
-    """Stub what lies outside the prompt seam; plan reads and _invoke stay real."""
+def _stub_loop_collaborators(wf: TaskWorkflow, *, verdicts: tuple[AccountVerdict, ...] = ()) -> None:
+    """Stub what lies outside the prompt seam; plan reads and _invoke stay real.
+
+    The gate answers one observe per verdict.
+    """
     assert wf.artifacts is not None
     wf.artifacts.validate_plan_owner = MagicMock(return_value=True)  # type: ignore[method-assign]
     wf.artifacts.stamp_plan_provenance = MagicMock()  # type: ignore[method-assign]
@@ -130,7 +139,7 @@ def _stub_loop_collaborators(wf: TaskWorkflow) -> None:
     wf._reconcile_done_step_commits = AsyncMock()  # type: ignore[method-assign]
     wf.usage_gate = make_gate_mock(
         account_count=2,
-        detect_cap_hit=MagicMock(side_effect=[True, False]),
+        verdicts=verdicts,
         scope_capacity_snapshot=MagicMock(return_value={}),
     )
 
@@ -166,7 +175,7 @@ class TestRetryIsBriefedFromTheLivePlan:
     async def test_fresh_retry_renders_the_plan_as_it_is_at_retry_time(self, tmp_path):
         wf = _make_workflow(tmp_path)
         _write_two_step_plan(wf)
-        _stub_loop_collaborators(wf)
+        _stub_loop_collaborators(wf, verdicts=_CAPPED_THEN_SERVED)
         artifacts = wf.artifacts
         assert artifacts is not None
         prompts: list[str] = []
@@ -192,7 +201,7 @@ class TestRetryIsBriefedFromTheLivePlan:
     async def test_wip_notice_is_deduped_against_the_on_disk_plan(self, tmp_path):
         wf = _make_workflow(tmp_path)
         _write_two_step_plan(wf, base_commit='base0000')
-        _stub_loop_collaborators(wf)
+        _stub_loop_collaborators(wf, verdicts=_CAPPED_THEN_SERVED)
         wf.git_ops.get_commit_subjects = AsyncMock(  # type: ignore[method-assign]
             return_value=[(_WIP_SHA, 'chore: save WIP before rebase')],
         )
@@ -219,7 +228,7 @@ class TestRetryOfFinishedWorkIsCancelled:
         rec = _RecordingEventStore()
         wf = _make_workflow(tmp_path, event_store=rec)
         _write_two_step_plan(wf)
-        _stub_loop_collaborators(wf)
+        _stub_loop_collaborators(wf, verdicts=_CAPPED_ONLY)
 
         async def agent(**_kwargs):
             _mark_done(wf, 'step-1', 'step-2')
@@ -239,7 +248,7 @@ class TestRetryOfFinishedWorkIsCancelled:
 
 @pytest.mark.asyncio
 class TestInvokeTakesABuilder:
-    async def test_builder_supplies_the_prompt_and_is_handed_down_for_retries(self, tmp_path):
+    async def test_builder_is_handed_down_unawaited_as_the_only_prompt_source(self, tmp_path):
         wf = _make_workflow(tmp_path)
         builder = AsyncMock(return_value='BUILT')
         with (
@@ -251,26 +260,63 @@ class TestInvokeTakesABuilder:
         ):
             await wf._invoke(IMPLEMENTER, builder, tmp_path)
 
-        builder.assert_awaited_once_with()
         kwargs = iwcr.call_args.kwargs
-        assert kwargs['prompt'] == 'BUILT'
-        assert kwargs['rebuild_prompt'] is builder
+        assert kwargs['build_prompt'] is builder
+        assert 'prompt' not in kwargs
+        builder.assert_not_awaited()
+
+    async def test_the_first_dispatch_is_briefed_from_the_plan_as_it_is_after_the_park(
+        self, tmp_path,
+    ):
+        wf = _make_workflow(tmp_path)
+        _write_two_step_plan(wf)
+        _stub_loop_collaborators(wf)
+        artifacts = wf.artifacts
+        assert artifacts is not None
+        acquisitions = 0
+
+        async def acquire(**_kw):
+            nonlocal acquisitions
+            acquisitions += 1
+            if acquisitions == 1:
+                plan = artifacts.read_plan()
+                plan['analysis'] = 'MUTATED-ANALYSIS'
+                artifacts.write_plan(plan)
+            return f'tok-{acquisitions}'
+
+        wf.usage_gate = make_gate_mock(
+            before_invoke=AsyncMock(side_effect=acquire),
+            scope_capacity_snapshot=MagicMock(return_value={}),
+        )
+        prompts: list[str] = []
+
+        async def agent(**kwargs):
+            prompts.append(kwargs['prompt'])
+            _mark_done(wf, 'step-1', 'step-2')
+            return _success()
+
+        outcome, _inv = await _run_execute_loop(wf, agent)
+
+        assert outcome == WorkflowOutcome.DONE
+        assert 'MUTATED-ANALYSIS' in prompts[0]
+        assert 'ORIGINAL-ANALYSIS' not in prompts[0]
 
     async def test_builder_declining_the_first_dispatch_is_a_loud_error(self, tmp_path):
         wf = _make_workflow(tmp_path)
-        wf.artifacts = MagicMock()
+        _write_two_step_plan(wf)
+        _stub_loop_collaborators(wf)
+        wf.usage_gate = make_gate_mock(scope_capacity_snapshot=MagicMock(return_value={}))
         builder = AsyncMock(return_value=None)
         with (
-            patch(
-                'orchestrator.workflow.invoke_with_cap_retry', new=AsyncMock(),
-            ) as iwcr,
-            patch.object(wf, '_build_agent_env', return_value=None),
-            pytest.raises(ValueError, match=IMPLEMENTER.name),
+            patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock) as inv,
+            pytest.raises(
+                ValueError,
+                match=rf'\[{re.escape(IMPLEMENTER.name)}\].*declined the first dispatch',
+            ),
         ):
             await wf._invoke(IMPLEMENTER, builder, tmp_path)
 
-        iwcr.assert_not_awaited()
-        wf.artifacts.write_agent_session.assert_not_called()
+        inv.assert_not_awaited()
 
 
 class _BuiltTwice(Exception):
@@ -304,6 +350,8 @@ def _remove_plan(artifacts: TaskArtifacts) -> None:
 def _stamp_prior_session(wf: TaskWorkflow) -> None:
     assert wf.artifacts is not None
     plan = wf.artifacts.read_plan()
+    # Only a STAMPED plan is revalidated: confirmed, then stamped by its session.
+    plan.setdefault('_finalized_at', '2026-01-01T00:00:00+00:00')
     plan['_session_id'] = 'prior-session'
     wf.artifacts.write_plan(plan)
     wf._old_plan_base = 'base0000'
@@ -459,7 +507,7 @@ class TestHintQueriesAreRelayedToPlanScopedBuilders:
     ):
         wf = _make_workflow(tmp_path)
         _write_two_step_plan(wf)
-        _stub_loop_collaborators(wf)
+        _stub_loop_collaborators(wf, verdicts=(AccountVerdict.SERVED,))
         _attach_hints(wf, queries)
 
         async def agent(**_kwargs):

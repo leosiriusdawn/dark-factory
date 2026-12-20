@@ -6738,7 +6738,7 @@ class TestEnqueueMergeRequest:
     async def test_enqueue_helper_threads_source_into_merge_queued(
         self, tmp_path: Path, config: OrchestratorConfig,
     ):
-        """source='stranded-reaper' surfaces as data['source'] on merge_queued.
+        """A request routed by the stranded reaper surfaces as data['source'] on merge_queued.
 
         PRD leaf α §6α acceptance signal: reaper-submitted merges carry a
         source marker distinguishing them from workflow/MCP submissions.
@@ -6746,6 +6746,7 @@ class TestEnqueueMergeRequest:
         import json
 
         from orchestrator.merge_lane.intake import enqueue_merge_request
+        from orchestrator.merge_lane.types import MergeRoute
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         db_path = tmp_path / 'runs.db'
@@ -6754,10 +6755,9 @@ class TestEnqueueMergeRequest:
         wt = tmp_path / 'wt'
         wt.mkdir()
         req = _make_request('42', 'task/42', wt, config)
+        req.route = MergeRoute.STRANDED_REAPER
 
-        await enqueue_merge_request(
-            queue, req, event_store, source='stranded-reaper',
-        )
+        await enqueue_merge_request(queue, req, event_store)
 
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute(
@@ -6774,7 +6774,7 @@ class TestEnqueueMergeRequest:
     async def test_enqueue_helper_omits_source_key_when_unset(
         self, tmp_path: Path, config: OrchestratorConfig,
     ):
-        """Existing callers (no source=) emit NO 'source' key — byte-identical."""
+        """A request with no route emits NO 'source' key — byte-identical."""
         import json
 
         from orchestrator.merge_lane.intake import enqueue_merge_request
@@ -19464,120 +19464,6 @@ class TestCheckMergeLivenessMarginInvariant:
         # Warning must surface worst_case_secs numerically
         assert str(int(result.worst_case_secs)) in msg or f'{result.worst_case_secs:.0f}' in msg, (
             f'WARNING must mention worst_case_secs ({result.worst_case_secs}); got: {msg!r}'
-        )
-
-
-# ---------------------------------------------------------------------------
-# TestSpeculativeWorkerDequeueDepth — task-1675 step-5
-# ---------------------------------------------------------------------------
-
-
-class TestSpeculativeWorkerDequeueDepth:
-    """SpeculativeMergeWorker emits merge_dequeued with queue_depth in payload."""
-
-    @pytest.mark.asyncio
-    async def test_speculative_worker_merge_dequeued_carries_queue_depth(
-        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
-    ):
-        """merge_dequeued emitted by SpeculativeMergeWorker must carry queue_depth.
-
-        Uses the immediate-conflict path (no real merge work) so the test is
-        fast.  queue_depth at dequeue time == remaining main-queue size (0
-        since only one request was enqueued).  We only assert it is not NULL.
-
-        Fails today because _merger_loop emit payload is only {branch}.
-        """
-        from orchestrator.git_ops import MergeResult
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-
-        db_path = tmp_path / 'events.db'
-        event_store = EventStore(db_path=db_path, run_id='spec-depth-test')
-
-        wt = await _make_branch_with_file(
-            git_ops, 'spec-depth', 'spec_depth.py', 'x = 1\n',
-        )
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
-        worker._shutdown_timeout = 2.0
-
-        conflict_result = MergeResult(
-            success=False, conflicts=True, details='conflict',
-            merge_worktree=None, merge_commit=None, pre_merge_sha=None,
-        )
-
-        worker_task = asyncio.create_task(worker.run())
-        with patch.object(git_ops, 'merge_to_main', return_value=conflict_result):
-            req = _make_request('spec-depth', 'spec-depth', wt, config)
-            await enqueue_merge_request(queue, req, event_store)
-            outcome = await wait_responsive(req.result, label='spec-depth: MergeOutcome')
-
-        assert outcome.status == 'conflict'
-
-        conn = sqlite3.connect(str(db_path))
-        row = conn.execute(
-            "SELECT json_extract(data, '$.queue_depth') AS depth "
-            "FROM events WHERE event_type = 'merge_dequeued'"
-        ).fetchone()
-        conn.close()
-
-        assert row is not None, 'No merge_dequeued row found'
-        assert row[0] is not None, (
-            'queue_depth must not be NULL on merge_dequeued from SpeculativeMergeWorker'
-        )
-
-        await worker.stop()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
-
-
-# ---------------------------------------------------------------------------
-# TestEnqueueMergeQueuedDepth — task-1675 step-1
-# ---------------------------------------------------------------------------
-
-
-class TestEnqueueMergeQueuedDepth:
-    """enqueue_merge_request emits merge_queued with queue_depth in payload."""
-
-    @pytest.mark.asyncio
-    async def test_enqueue_emits_merge_queued_with_queue_depth(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ):
-        """merge_queued payload carries queue_depth == qsize after put.
-
-        Enqueue 3 requests without a consumer running; each merge_queued row
-        must report queue_depth equal to the queue size at that enqueue point
-        (1, 2, 3 respectively).  The last row's queue_depth must be 3.
-
-        Fails today because _emit_merge_queued payload is only {branch}.
-        """
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        db_path = tmp_path / 'runs.db'
-        event_store = EventStore(db_path, 'run-depth-1')
-
-        wt = tmp_path / 'wt'
-        wt.mkdir()
-        reqs = [
-            _make_request(str(i), f'task/{i}', wt, config)
-            for i in range(1, 4)
-        ]
-
-        for req in reqs:
-            await enqueue_merge_request(queue, req, event_store)
-
-        conn = sqlite3.connect(str(db_path))
-        rows = conn.execute(
-            "SELECT task_id, json_extract(data, '$.queue_depth') AS depth "
-            "FROM events WHERE event_type = 'merge_queued' ORDER BY id"
-        ).fetchall()
-        conn.close()
-
-        assert len(rows) == 3, f'Expected 3 merge_queued rows, got: {rows}'
-        depths = [r[1] for r in rows]
-        assert depths == [1, 2, 3], (
-            f'Expected queue_depth sequence [1, 2, 3], got: {depths}'
         )
 
 

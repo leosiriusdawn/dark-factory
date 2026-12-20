@@ -338,7 +338,7 @@ class TestJudgePlanQuality:
     async def test_unparseable_but_successful_judge_output_is_not_a_refusal(self):
         # The CONTRAST: a judge that really answered and simply produced
         # garbage is unparseable, never a transport refusal.
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         from orchestrator.evals.judge import judge_plan_quality
 
@@ -628,7 +628,7 @@ class TestPlanJudgeOutcomeCarriesItsSpend:
 
     @pytest.mark.asyncio
     async def test_transport_refusal_path_carries_the_invocations_own_spend(self):
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         from orchestrator.evals.judge import judge_plan_quality
 

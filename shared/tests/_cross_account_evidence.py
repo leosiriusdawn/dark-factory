@@ -43,7 +43,7 @@ from typing import IO
 from _capacity_skip import result_looks_like_capacity_failure
 from _oauth_accounts import FLEET_TOKEN_LETTERS, available_tokens, token_var_names
 
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 #: Env var naming the pair to measure, e.g. ``'F,C'`` or
 #: ``'CLAUDE_OAUTH_TOKEN_F,CLAUDE_OAUTH_TOKEN_C'``.  First entry is account A

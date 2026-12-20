@@ -139,11 +139,12 @@ checked against GIT rather than against its own arithmetic.
 
 RESIDUAL GAP — the remote-green cross-check is OFF on every deep round here
 ----------------------------------------------------------------------------
-``config.verify_cross_check_remote_green`` (default True) is pinned False on
-every ``remote=True`` scene in this file — rows 1, 4 and 7 and the capstone,
-which between them are every deep round the gate drives (the capstone re-pins
-it after ``reload_cap``, whose comparison config carries stock defaults and
-turns it back on).  The reason is determinism, not scope: the cross-check runs
+``config.verify_cross_check_remote_green`` (opt-in, default False since task
+5291) is pinned False on every ``remote=True`` scene in this file — rows 1, 4
+and 7 and the capstone, which between them are every deep round the gate
+drives (the capstone re-pins it after ``reload_cap``, whose comparison config
+carries stock defaults; those now leave it off, so the explicit False pins stay
+as deliberate determinism pins).  The reason is determinism, not scope: the cross-check runs
 a full LOCAL trust-anchor suite over the merge worktree and, MEASURED, emits
 ``verdict_parity_ok`` on one run of the same fixture scene and nothing on the
 next, so leaving it on would make every golden and every event-stream
@@ -3646,8 +3647,8 @@ def _gate_sequence_transcript(scene: _GateScene) -> list[dict]:
 # is what proves the cap=0 transcript is a kill switch and not a broken fixture.
 #
 # One deliberate scene choice, and it is NOT about the deep path: the remote
-# cross-check of a remote green (``verify_cross_check_remote_green``, default
-# True) runs a full LOCAL trust-anchor suite on the merge worktree, and whether
+# cross-check of a remote green (``verify_cross_check_remote_green``, opt-in
+# since task 5291) runs a full LOCAL trust-anchor suite on the merge worktree, and whether
 # that produces ``verdict_parity_ok``, ``verify_cross_check_inconclusive`` or
 # nothing at all varies run to run in a fixture repo.  Measured: the same
 # scene emitted ``verdict_parity_ok`` on one run and not on the next.  That
@@ -4974,7 +4975,8 @@ class TestDeepGateCapstone:
         )
         # Off for the reason Row 1 documents (run-to-run nondeterminism in a
         # fixture repo).  Re-pinned after the reload below, which rebuilds the
-        # comparison config from defaults and therefore turns it back on.
+        # comparison config from defaults; those leave it off since task 5291,
+        # so the pin is a deliberate determinism pin.
         scene.config.verify_cross_check_remote_green = False
         worker = scene.worker
         permits_before = _permit_census(worker)

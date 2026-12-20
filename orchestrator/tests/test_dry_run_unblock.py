@@ -27,13 +27,10 @@ from _orch_helpers import (
 )
 from _packaged_defaults import load_packaged_defaults
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
-from shared.cli_invoke import (
-    AgentFailureKind,
-    AgentResult,
-    AllAccountsCappedException,
-    SubprocessResult,
-    classify_agent_failure,
-)
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CapHit
 from shared.process_cost import ProcessCostBasis
@@ -1935,7 +1932,7 @@ class TestDryRunConfigDirPreserve:
 # ---------------------------------------------------------------------------
 
 class _ForcedCapSlot:
-    """Fake ``invoke_slot()`` context manager that reports a cap hit every time."""
+    """Fake ``invoke_slot()`` context manager whose observe gives every attempt a CAPPED verdict."""
 
     account_name = 'forced-cap-account'
     token = 'tok'
@@ -1945,15 +1942,6 @@ class _ForcedCapSlot:
 
     async def __aexit__(self, exc_type, exc, tb):
         return False
-
-    def detect_cap_hit(self, stderr, output, backend=None):
-        return True
-
-    def settle(self):
-        pass
-
-    def confirm(self, cost_usd):
-        pass
 
     def observe(self, result):
         return Decision(
@@ -1981,7 +1969,7 @@ class _ForcedCapUsageGate:
     def __init__(self) -> None:
         self.work_classes: list = []
 
-    def invoke_slot(self, *, work_class=None, **_kw):
+    def invoke_slot(self, *, model, backend, leases_account, park, max_wait_secs, work_class=None):
         self.work_classes.append(work_class)
         return _ForcedCapSlot()
 
@@ -2129,21 +2117,21 @@ class TestFrozenPoolInvestigationIsBounded:
         from datetime import UTC, datetime, timedelta
 
         from _orch_helpers import build_usage_gate
+        from shared.account_state import AccountPhase
         from shared.config_models import AccountConfig
-        from shared.invocation_outcome import AuthFailed, CapHit
+        from shared.testing import drive_to
 
         from orchestrator import dry_run_unblock
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
-        outcome = {
-            'cap': CapHit(resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap'),
-            'auth': AuthFailed(status=401),
-        }[freezing_outcome]
         gate = build_usage_gate(
             [AccountConfig(name='only', oauth_token_env='TEST_TOKEN_ONLY')], ['tok-only'],
         )
-        async with gate.invoke_slot() as slot:
-            slot.report(outcome)
+        if freezing_outcome == 'cap':
+            resets_at = (datetime.now(UTC) + timedelta(hours=5)).replace(second=0, microsecond=0)
+            drive_to(gate, 'only', AccountPhase.CAPPED, resets_at=resets_at)
+        else:
+            drive_to(gate, 'only', AccountPhase.AUTH_FAILED)
         assert gate.is_paused, 'fixture must freeze the pool before the investigation starts'
         monkeypatch.setattr(dry_run_unblock, '_DRY_RUN_CAP_WAIT_SANITY_SECS', 0.2)
         scheduler = MagicMock()
@@ -2188,7 +2176,7 @@ class TestCapHitRetriesFresh:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
         scheduler = MagicMock(
@@ -2212,7 +2200,7 @@ class TestCapHitRetriesFresh:
                     '\n'.join(_json.dumps(r) for r in records) + '\n',
                 )
                 return AgentResult(
-                    success=False, output='usage limit', cost_usd=0.5,
+                    success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.5,
                     session_id=kwargs['session_id'],
                 )
             return AgentResult(

@@ -36,6 +36,8 @@ from _usage_gate_seam import (
     break_probe_cli,
     cap_result,
     capture_sighup,
+    failed_attempt,
+    held_lease,
     install_env_recording_probe_cli,
     install_probe_cli,
     isolate_dotenv,
@@ -45,6 +47,7 @@ from _usage_gate_seam import (
     spawn_fault_log,
     token_for,
 )
+from _usage_gate_test_helpers import cap_banner
 from _usage_gate_test_helpers import spawn_fault as _spawn_fault
 
 from shared.account_probe import ProbeFinding, ProbeVerdict, probe_argv, probe_verdict, run_probe
@@ -54,7 +57,7 @@ from shared.account_state import (
     ProbeSpawnError,
     is_legal_edge,
 )
-from shared.cli_invoke import AgentResult, parse_claude_cli_output
+from shared.cli_result import AgentResult, parse_claude_cli_output
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import (
     CAP_HIT_PREFIXES,
@@ -65,8 +68,8 @@ from shared.invocation_outcome import (
     NearCap,
     classify_invocation,
 )
-from shared.testing import drive_to
-from shared.usage_gate import _SPAWN_FAULT_THRESHOLD, UsageGate
+from shared.testing import drive_to, observe_alone
+from shared.usage_gate import _SPAWN_FAULT_THRESHOLD, AccountVerdict, InvokeSlot, UsageGate
 
 pytestmark = pytest.mark.medium
 
@@ -106,9 +109,8 @@ def make_gate(
 
 def cap_until_now(gate: UsageGate, name: str = 'a') -> None:
     """Cap account *name* with a reset already reached: its resume loop probes without a wait."""
-    assert gate.detect_cap_hit(
-        '', "You've hit your usage limit · resets in 0m", oauth_token=token_for(name),
-    )
+    decision = observe_alone(gate, name, failed_attempt(cap_banner(timedelta(0))))
+    assert decision.verdict is AccountVerdict.CAPPED
 
 
 @pytest.fixture(autouse=True)
@@ -243,9 +245,7 @@ class TestProbeLoopLifecycle:
             assert recorder.slept == [300, 600, 1200]
             assert len(fake.recorded_argv()) == 3
 
-            gate.detect_cap_hit(
-                '', "You've hit your usage limit · resets in 5h", oauth_token=token_for('a'),
-            )
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=5)))
             await recorder.wait_parked()
             assert recorder.slept[-1] == 300
         finally:
@@ -487,8 +487,9 @@ class TestRunProbe:
     def test_probe_prefix_only_without_confirm_keyword_still_returns_false(self):
         """The probe reads a bare CAP_HIT prefix with no CAP_CONFIRM_KEYWORDS keyword as capped.
 
-        Deliberate asymmetry with detect_cap_hit:
-        - detect_cap_hit requires BOTH a prefix AND a confirm keyword ('resets', 'usage
+        Deliberate asymmetry with the slot's classification (InvokeSlot.observe,
+        classify_invocation with strict_confirm=True):
+        - the slot requires BOTH a prefix AND a confirm keyword ('resets', 'usage
           limit', 'upgrade your plan') to avoid false positives on generic phrases.
         - the probe's verdict (shared.account_probe.probe_verdict) intentionally does
           NOT apply the confirm-keyword guard. The probe runs only while an account is
@@ -506,7 +507,8 @@ class TestRunProbe:
 
         assert verdict.served is False, (
             'the probe must not read a bare cap prefix as served, even without a confirm '
-            'keyword; see docstring for the deliberate asymmetry with detect_cap_hit'
+            'keyword; see docstring for the deliberate asymmetry with the slot\'s '
+            'classification (InvokeSlot.observe, strict_confirm=True)'
         )
         assert verdict.finding is ProbeFinding.CAPPED
 
@@ -603,8 +605,8 @@ class TestRunProbe:
 # ---------------------------------------------------------------------------
 # task 2129 (W4-beta) step-3: the probe's cap detection must route through
 # classify_invocation(strict_confirm=False) — the DD-2 probe regime — so
-# CliLocalError precedence (reify-3604) applies here too, not just at
-# detect_cap_hit/cli_invoke.
+# CliLocalError precedence (reify-3604) applies here too, not just at the
+# slot's classification (InvokeSlot.observe, strict_confirm=True).
 # ---------------------------------------------------------------------------
 
 
@@ -1074,9 +1076,7 @@ class TestStaleSpawnFailureCounter:
             with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
                 drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=resets_at)
                 await watch.settle()  # the recovery ended the first loop
-                gate.detect_cap_hit(
-                    '', "You've hit your usage limit", oauth_token=token_for('a'),
-                )
+                drive_to(gate, 'a', AccountPhase.CAPPED)
                 await script.recorder.wait_parked()
 
             assert spawn_fault_log(caplog, 'a') == [*range(1, _T), 1]
@@ -1097,12 +1097,14 @@ class TestStaleSpawnFailureCounter:
         blocked SET", not "left CAPPED": an account moving between the two
         blocked phases keeps producing probe evidence, so the run of
         consecutive failures keeps accumulating across that edge. Here the
-        auth re-probe faults T-1 times, a cap detection moves the account to
-        CAPPED, and the resume loop's first fault is number T and latches.
+        auth re-probe faults T-1 times, a cap observed on a lease an in-flight
+        call took before the auth failure moves the account to CAPPED, and the
+        resume loop's first fault is number T and latches.
         """
         isolate_dotenv(monkeypatch)
         gate, _ = _spawn_fault_gate(tmp_path, monkeypatch, auth_reprobe_secs=1)
         script = _LoopScript(gate, monkeypatch, returns=_T - 1)
+        held = held_lease(gate, 'a')
         try:
             with caplog.at_level(logging.ERROR, logger='shared.usage_gate'):
                 drive_to(gate, 'a', AccountPhase.AUTH_FAILED)
@@ -1110,9 +1112,10 @@ class TestStaleSpawnFailureCounter:
                 assert gate.probe_infra_fault is None
                 # The auth loop parked on sleep T-1; the resume loop's first is number T.
                 script.recorder.returns = _T + 1
-                gate.detect_cap_hit(
-                    '', "You've hit your usage limit", oauth_token=token_for('a'),
+                decision = InvokeSlot(gate, held).observe(
+                    failed_attempt("You've hit your usage limit"),
                 )
+                assert decision.verdict is AccountVerdict.CAPPED
                 await script.recorder.wait_parked(2)
 
             assert account(gate, 'a').phase is AccountPhase.CAPPED
@@ -1195,7 +1198,7 @@ class TestStaleSpawnFailureCounter:
 
             # a's first loop parked on sleep T; the fresh loop's first is T+1.
             script.recorder.returns = 2 * _T + 1
-            gate.detect_cap_hit('', "You've hit your usage limit", oauth_token=token_for('a'))
+            drive_to(gate, 'a', AccountPhase.CAPPED)
             await script.recorder.wait_parked(2)
 
             assert script.latch[2 * _T] is None, (
@@ -1662,15 +1665,15 @@ class TestProbeEdgeCases:
         self, monkeypatch, probe_cli,
     ):
         """A repeat cap during the first wait brings the reset to 2 minutes out:
-        the second wait (backoff 1200 s) is cut to the time left."""
+        the second wait (backoff 1200 s) is cut to the time left. The repeat
+        arrives on a lease an in-flight call took before the first cap."""
         gate = make_gate(
             ['a'], wait_for_reset=True, probe_interval_secs=600, max_probe_interval_secs=7200,
         )
+        held = held_lease(gate, 'a')
 
         def move_the_reset(_index: int) -> None:
-            gate.detect_cap_hit(
-                '', "You've hit your usage limit · resets in 2m", oauth_token=token_for('a'),
-            )
+            InvokeSlot(gate, held).observe(failed_attempt(cap_banner(timedelta(minutes=2))))
 
         recorder = SleepRecorder(returns=1, on_sleep=move_the_reset).install(monkeypatch)
         try:

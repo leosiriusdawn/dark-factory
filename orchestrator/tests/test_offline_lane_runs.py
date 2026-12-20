@@ -16,12 +16,15 @@ from pathlib import Path
 import pytest
 from _canon_stub import canon_calls, canon_niceness, write_canon_stub
 from _lane_episode_fakes import PYTEST_TIMEOUT_LINE
+from _nextest_detect_output import DETECT_TEXT, STARVED_CLEARED_IDS
+from _reify_confirm_contract import REIFY_REFUSED_LINE
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 from shared.verify_admission import nice_prefix
 
 from orchestrator.build_canon import PRIMITIVE, UNPREFIXED, LegLauncher
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_names import LEGACY_INFRA_COMMAND, LEGACY_NUMERIC_COMMAND
+from orchestrator.offline_lane_nextest import nextest_failures
 from orchestrator.offline_lane_records import (
     FailureRecord,
     Leg,
@@ -30,6 +33,7 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
     WindowPressure,
 )
+from orchestrator.offline_lane_reify_confirm import NUMERIC_CONFIRM_IDS_EXIT, UNREPORTED_KIND_LINE
 from orchestrator.offline_lane_runs import (
     INFRA_SCOPE,
     RUN_ALL_INFRA_SCRIPT,
@@ -48,6 +52,7 @@ from orchestrator.offline_lane_starvation import (
     PressureMeter,
     explained_by_starvation,
     host_pressure_totals,
+    is_harness_timeout,
 )
 
 pytestmark = pytest.mark.medium
@@ -213,7 +218,7 @@ async def _launch_exit_0(store: RunRecordStore, worktree: Path, meter: PressureM
         store=store,
         lane_pass=lane_pass,
         phase=Phase.DETECT,
-        output_format=OutputFormat.OPAQUE,
+        output_format=OutputFormat.PYTEST,
         timeout_secs=_UNREACHED_BOUND_SECS,
         launcher=UNPREFIXED,
         nice=(),
@@ -333,7 +338,7 @@ async def test_a_confirm_sub_run_records_its_own_window(tmp_path: Path):
     assert lane_pass is not None
     confirm = confirm_runner(store, lane_pass, lambda: _UNREACHED_BOUND_SECS, meter=_ScriptedMeter())
 
-    launched = await confirm(['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None, nice=())
+    launched = await confirm(['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.PYTEST, junit_path=None, nice=())
 
     assert launched.record.phase == Phase.CONFIRM.value
     assert _stored(store, 'q', Phase.CONFIRM).pressure == _STARVED_WINDOW
@@ -389,7 +394,7 @@ async def _launch_through(
         store=store,
         lane_pass=lane_pass,
         phase=Phase.DETECT,
-        output_format=OutputFormat.OPAQUE,
+        output_format=OutputFormat.PYTEST,
         timeout_secs=_UNREACHED_BOUND_SECS,
         launcher=launcher,
         nice=nice,
@@ -452,7 +457,7 @@ async def test_a_confirm_sub_run_goes_through_its_launcher(tmp_path: Path):
     )
 
     launched = await confirm(
-        ['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None,
+        ['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.PYTEST, junit_path=None,
         nice=nice_prefix('background'),
     )
 
@@ -489,3 +494,110 @@ async def test_the_legacy_detect_seams_go_through_the_resolved_launcher(
     assert returncode == 0
     assert canon_calls(worktree) == [['exec', '--', script, *args]]
     assert canon_niceness(worktree) == [niceness]
+
+
+# Task 14617: the numeric detect records nextest's failing tests, spelled as reify's confirm spells them.
+
+
+@pytest.mark.asyncio
+async def test_the_numeric_detect_records_nextests_failing_tests(tmp_path: Path):
+    store, worktree = _store_with_canon_pass(tmp_path, LEGACY_NUMERIC_COMMAND, Leg.NUMERIC)
+    printed = tmp_path / 'detect.out'
+    printed.write_text(DETECT_TEXT + '\n')
+    script = worktree / RUN_OFFLINE_DEEP_SCRIPT
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(f"#!/bin/sh\ncat '{printed}'\nexit 100\n")
+    script.chmod(0o755)
+    run = suite_runner(store, lambda: _UNREACHED_BOUND_SECS)
+
+    returncode, _tail = await run(worktree, _HEAD, 2)
+
+    record = store.last_record(LEGACY_NUMERIC_COMMAND, Phase.DETECT)
+    assert record is not None
+    assert returncode == 100
+    assert record.returncode == 100
+    assert record.failures == nextest_failures(DETECT_TEXT)
+    assert record.ids_available is True
+
+
+# Task 14617: the numeric confirm's record names each id it printed, whose kind reify does not report.
+
+_DEBUG_ID, _RELEASE_ID = STARVED_CLEARED_IDS[0], STARVED_CLEARED_IDS[2]
+
+
+async def _launch_in(
+    store: RunRecordStore, worktree: Path, argv: list[str], phase: Phase, output_format: OutputFormat,
+) -> RunRecord:
+    lane_pass = store.current_pass('q')
+    assert lane_pass is not None
+    launched = await launch(
+        argv,
+        cwd=worktree,
+        env={'PATH': os.environ['PATH']},
+        store=store,
+        lane_pass=lane_pass,
+        phase=phase,
+        output_format=output_format,
+        timeout_secs=_UNREACHED_BOUND_SECS,
+        launcher=UNPREFIXED,
+        nice=(),
+        meter=_ScriptedMeter(),
+    )
+    return launched.record
+
+
+def _printing(*lines: str, exit_status: int) -> list[str]:
+    printed = ''.join(f'{line}\n' for line in lines)
+    return ['sh', '-c', f'printf %s "$1"; exit {exit_status}', 'sh', printed]
+
+
+@pytest.mark.asyncio
+async def test_a_numeric_confirm_on_its_ids_exit_records_each_printed_id_with_its_kind_unreported(tmp_path: Path):
+    store, worktree = _store_with_pass(tmp_path)
+
+    record = await _launch_in(
+        store, worktree, _printing(_DEBUG_ID, '', f'  {_RELEASE_ID}  ', exit_status=NUMERIC_CONFIRM_IDS_EXIT),
+        Phase.CONFIRM, OutputFormat.PRINTED_IDS,
+    )
+
+    assert record.failures == (
+        FailureRecord(_DEBUG_ID, 'failed', UNREPORTED_KIND_LINE),
+        FailureRecord(_RELEASE_ID, 'failed', UNREPORTED_KIND_LINE),
+    )
+    assert not is_harness_timeout(UNREPORTED_KIND_LINE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('lines', 'exit_status'),
+    [((_DEBUG_ID, _RELEASE_ID), 0), ((REIFY_REFUSED_LINE,), 64)],
+    ids=['exit-0', 'refused'],
+)
+async def test_a_numeric_confirm_on_any_other_exit_records_no_failures(
+    tmp_path: Path, lines: tuple[str, ...], exit_status: int,
+):
+    store, worktree = _store_with_pass(tmp_path)
+
+    record = await _launch_in(
+        store, worktree, _printing(*lines, exit_status=exit_status), Phase.CONFIRM, OutputFormat.PRINTED_IDS,
+    )
+
+    assert record.failures == ()
+
+
+@pytest.mark.asyncio
+async def test_a_starved_nextest_timeout_the_numeric_confirm_reproduced_is_not_explained_by_starvation(
+    tmp_path: Path,
+):
+    store, worktree = _store_with_pass(tmp_path)
+    log = tmp_path / 'detect.log'
+    log.write_text(DETECT_TEXT)
+    detect = await _launch_in(store, worktree, ['cat', str(log)], Phase.DETECT, OutputFormat.NEXTEST)
+    confirm = await _launch_in(
+        store, worktree, _printing(_DEBUG_ID, exit_status=NUMERIC_CONFIRM_IDS_EXIT),
+        Phase.CONFIRM, OutputFormat.PRINTED_IDS,
+    )
+
+    assert detect.pressure == confirm.pressure == _STARVED_WINDOW
+    assert explained_by_starvation(_DEBUG_ID, [detect])
+    assert not explained_by_starvation(_DEBUG_ID, [detect, confirm])

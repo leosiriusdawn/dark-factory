@@ -68,6 +68,7 @@ PURE_STDLIB_LEAVES = (
     'branch_names',
     'cgroup_slice',
     'cgroup_stats',
+    'chain_telemetry',
     'claude_executable',
     'cli_boundary',
     'config_dir',

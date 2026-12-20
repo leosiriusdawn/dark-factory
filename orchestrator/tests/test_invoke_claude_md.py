@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD
-from shared.cli_invoke import SubprocessResult
+from shared.cli_result import SubprocessResult
 from shared.sysprompt_digest import sysprompt_sha
 
 from orchestrator.agents.invoke import invoke_agent

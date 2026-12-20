@@ -2,10 +2,9 @@
 
 Pins that the ``invoke_slot()`` double forwards the ``scope`` it derives from
 ``invoke_slot(model=...)`` (against the mock's ``scoped_cap_models``, as the
-real gate derives it against its config) into every gate call production
-``UsageGate.invoke_slot`` / ``InvokeSlot`` forward it into —
-``before_invoke``, ``report()``'s CapHit/NearCap dispatch arms (task 4234),
-and ``detect_cap_hit`` (task 4969).
+real gate derives it against its config) into ``before_invoke``, as production
+``UsageGate.invoke_slot`` does, and pins the double's ``observe`` bridge (the
+section below).
 
 Without this pin, a scope-forwarding regression could silently pass through
 the double: every other ``make_gate_mock``-based suite either asserts only
@@ -22,7 +21,6 @@ when it happens to be falsy.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,9 +29,7 @@ from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_result import AgentResult
 from shared.invocation_outcome import (
     AuthFailed,
-    CapHit,
     ModelNotFound,
-    NearCap,
     auth_failure_reason,
     classify_invocation,
 )
@@ -43,59 +39,23 @@ from shared.usage_gate import AccountVerdict, SlotAlreadySettled
 SCOPE = 'claude-fable-5'
 
 
-async def test_report_cap_hit_forwards_scope_to_handle_cap_detected():
-    gate = make_gate_mock(scoped_cap_models=[SCOPE])
-    resets_at = datetime(2026, 7, 8, 12, 0, tzinfo=UTC)
-
-    async with gate.invoke_slot(model=SCOPE) as slot:
-        slot.report(CapHit(resets_at=resets_at, reason='cap'))
-
-    assert gate._handle_cap_detected.call_args.kwargs['scope'] == SCOPE
-
-
-async def test_report_cap_hit_forwards_none_scope_when_unscoped():
-    gate = make_gate_mock()
-
-    async with gate.invoke_slot() as slot:
-        slot.report(CapHit(resets_at=None, reason='cap'))
-
-    assert gate._handle_cap_detected.call_args.kwargs['scope'] is None
-
-
-async def test_report_near_cap_forwards_scope_to_handle_near_cap_warning():
-    gate = make_gate_mock(scoped_cap_models=[SCOPE])
-
-    async with gate.invoke_slot(model=SCOPE) as slot:
-        slot.report(NearCap(reason='close to limit'))
-
-    assert gate._handle_near_cap_warning.call_args.kwargs['scope'] == SCOPE
-
-
 async def test_invoke_slot_forwards_scope_to_before_invoke():
     gate = make_gate_mock(scoped_cap_models=[SCOPE])
 
-    async with gate.invoke_slot(model=SCOPE) as slot:
-        slot.confirm()
+    async with gate.invoke_slot(model=SCOPE):
+        pass
 
     assert gate.before_invoke.call_args.kwargs['scope'] == SCOPE
 
 
-async def test_detect_cap_hit_forwards_scope_to_gate():
-    gate = make_gate_mock(scoped_cap_models=[SCOPE])
-
-    async with gate.invoke_slot(model=SCOPE) as slot:
-        slot.detect_cap_hit('err', 'out')
-
-    assert gate.detect_cap_hit.call_args.kwargs['scope'] == SCOPE
-
-
-async def test_detect_cap_hit_forwards_none_scope_when_unscoped():
+async def test_invoke_slot_forwards_none_scope_to_before_invoke_when_unscoped():
     gate = make_gate_mock()
 
-    async with gate.invoke_slot() as slot:
-        slot.detect_cap_hit('err', 'out')
+    async with gate.invoke_slot():
+        pass
 
-    assert gate.detect_cap_hit.call_args.kwargs['scope'] is None
+    assert 'scope' in gate.before_invoke.call_args.kwargs
+    assert gate.before_invoke.call_args.kwargs['scope'] is None
 
 
 # ── The observe bridge (S20 η, D13) ─────────────────────────────────────────

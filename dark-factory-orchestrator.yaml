@@ -408,7 +408,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # The doc mirrors the ruff leg ONLY, never the check_bare_magicmock_config.py
 # tail: disjoint target list, and gate-internal rather than something a
 # contributor runs.
-lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py df_pytest_scratch_temp.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
+lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py df_pytest_scratch_temp.py df_pytest_stable_ids.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
 #
 # DECIDED — skills/orchestrator.yaml (task 3554, deciding what task 3485
 # deferred). Supersedes 3485's "WHY NOT" block, which stood here as a
@@ -1503,14 +1503,8 @@ routing:
 # Trailing-24h spend ceiling. Default $200 was a backstop from before the
 # multi-account failover landed — with Anthropic's per-account caps as the
 # real spend governor, the orch-level dollar guard just trips during normal
-# operation. Raised to effectively-disabled. The watcher ceiling
-# (watcher_daily_cost_ceiling_usd, default $50) was tripping on the L1
-# auto-watcher's normal ~$50/24h Opus burn (esc-__scheduler__-4, 2026-07-14 —
-# 28 opus invocations = $50.34), pausing dispatch. Raised to $150 to give
-# ~3 days of headroom while keeping an early-warning guard well below the
-# orch-wide net.
+# operation. Raised to effectively-disabled.
 orch_daily_cost_ceiling_usd: 10000.0
-watcher_daily_cost_ceiling_usd: 150.0
 
 # Usage cap / multi-account failover
 usage_cap:
@@ -1534,7 +1528,8 @@ usage_cap:
 # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke) and do not
 # set CLAUDE_CODE_PROMPT_CACHE_TTL, which would shorten the role prefix too.
 # Leo 2026-12-15: MCP_TIMEOUT is the Claude CLI's MCP connect limit (ms) for the
-# roles that start a per-session plan-tools or verdict-tools server. The built-in
+# roles that start a per-session plan-tools or verdict-tools server (reviewer_comprehensive,
+# architect, debugger, simple_task, implementer, leaf_owner). The built-in
 # 30 s was missed under CPU load. Keep it well below timeouts.startup_grace_secs.
 # Restart tier. `judge` and `merger` are left on the built-in 30 s for now: six
 # tests in orchestrator/tests/test_workflow_e2e.py (TestBuildAgentEnv*) read this
@@ -1554,6 +1549,10 @@ role_env_overrides:
     CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
     MCP_TIMEOUT: "90000"
   implementer:
+    MCP_TIMEOUT: "90000"
+  # No CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL here: gate 10453's ruling names its
+  # roles, and leaf_owner is not one of them.
+  leaf_owner:
     MCP_TIMEOUT: "90000"
 
 # Project root (absolute path)
@@ -1792,8 +1791,8 @@ verify_cache:
 # esc-5416-2 to shorten the parity window to one day and pre-approved the OFF step. The
 # window ran 2026-10-01T05:01Z to 2026-10-02T05:01Z on the code default TRUE (a blocking
 # local re-verify of every non-trivial remote green): dark_factory verdict_parity_ok x13,
-# zero mismatch or inconclusive. reload_config re-reads this file and takes no arguments,
-# so OFF needs this key; deleting it restores TRUE on the next reload.
+# zero mismatch or inconclusive. Since task 5291 the code default is False, so deleting
+# this key keeps the cross-check off; only `true` here turns it on.
 # ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config).
 # To drop the host for this project only, remove this project's entry under the host's
 # `projects:` in the roster. `enabled: false` on the host's roster entry, or dropping the
@@ -2149,3 +2148,25 @@ narrow_merge_gate:
     - "README*"
     - "plans/*.capability-manifest.yaml"
     - "skills/**/*.md"
+
+# First live shadow-eval campaign (Leo's ruling at dark_factory gate 5393, esc-5393-1,
+# 2026-12-18; dark-factory plans/live-shadow-eval-prd.md). Step 1: the implementer shape
+# on a 5% sample of tasks, five arms, Opus as the control. daily_budget_usd is set high
+# by hand while the budget still counts list dollars on this host (no private price
+# sheet yet, dark_factory task 14285). A tripped guard pauses the campaign and files one
+# shadow_eval_storm L1; resolving that escalation with action='resume' lifts the pause
+# on the running orchestrator (the act's text is
+# orchestrator/src/orchestrator/shadow_storm_escalation.py::STORM_LIFT_ACT). To stop the
+# campaign set enabled: false and apply it with reload_config. Green tier: no restart.
+shadow_eval:
+  enabled: true
+  sample_rate: 0.05
+  shapes: [implementer]
+  candidates:
+    - implementer-opus-xhigh-control
+    - implementer-fable52-high
+    - mimo-v2.6-flash-endpoint
+    - mimo-v2.6-pro-endpoint
+    - glm-5.3-flash-endpoint
+  control: implementer-opus-xhigh-control
+  daily_budget_usd: 300.0

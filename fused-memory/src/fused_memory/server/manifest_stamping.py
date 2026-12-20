@@ -62,6 +62,12 @@ task store, the polarity lint and corpus indexing stay on ``project_root``.
 Which worktrees are accepted is :mod:`fused_memory.server.manifest_root`'s
 contract.
 
+Each delivered_checks write also carries ``delivered_checks_stamp``
+(:class:`shared.capability_manifest.DeliveredChecksStamp`), in the same
+``update_task`` call, whenever ``main`` resolves: it is the base the manifest
+re-sync merges from, and that rule's home is
+:mod:`fused_memory.server.manifest_resync`.
+
 I/O contract: every filesystem and YAML step runs in an ``asyncio.to_thread``
 hop — one to locate the batch's sidecars, then one per sidecar — and a
 process-wide lock serializes each sidecar read-modify-write.
@@ -70,7 +76,8 @@ DELIVERED-CHECK POLARITY REFUSAL (task 3500). Every mechanical check is
 linted by :func:`shared.delivered_check_polarity.lint_delivered_checks`
 against the authoring tree before it is copied, and a check the lint
 REJECTS is dropped from the copy and named in its sidecar report's
-``errors``.
+``errors``. The screening itself is
+:func:`fused_memory.server.manifest_check_screen.screen_label_checks`.
 
 One reject is repaired instead (task 6035): a grep naming a file the task
 declares carries a structured ``path_remedy``, the ``kind='path'``,
@@ -118,18 +125,20 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 from shared.capability_manifest import (
-    MECHANICAL_CHECK_KINDS,
     CapabilityManifestDoc,
-    DeliveredCheckMeta,
+    DeliveredChecksStamp,
     ManifestTask,
-    metadata_check_entry,
+    checks_digest,
+    mechanical_check_entries,
     parse_capability_manifest,
     sidecar_path,
 )
-from shared.delivered_check_polarity import GATE_REF, CheckFinding, lint_delivered_checks
+from shared.delivered_check_polarity import GATE_REF, CheckFinding
+from shared.delivered_check_scope import resolve_commit
 from shared.safe_io import atomic_write_text
 
 from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
+from fused_memory.server.manifest_check_screen import screen_label_checks
 from fused_memory.server.manifest_sidecar_text import SidecarStampRefused, stamp_task_ids
 
 logger = logging.getLogger(__name__)
@@ -189,14 +198,17 @@ class _SidecarPartition:
 class _BatchContext:
     """What every sidecar's delivered_checks copy needs from the batch.
 
-    ``project_root`` is the task-store and polarity-lint root, and
-    ``files_by_task_id`` each batch task's declared ``metadata.files``.
+    ``project_root`` is the task-store and polarity-lint root,
+    ``files_by_task_id`` each batch task's declared ``metadata.files``, and
+    ``main_at_stamp`` the commit ``main`` resolved to for this batch, or
+    ``None`` when it could not be resolved (then no stamp is written).
     """
 
     project_root: str
     files_by_task_id: Mapping[str, list[str]]
     task_interceptor: Any
     agent_id: str | None
+    main_at_stamp: str | None = None
 
 
 @dataclass(frozen=True)
@@ -337,6 +349,7 @@ async def _stamp_capability_manifests_impl(
         files_by_task_id=_declared_files_by_task_id(ids, tasks_data),
         task_interceptor=task_interceptor,
         agent_id=agent_id,
+        main_at_stamp=await asyncio.to_thread(_resolve_main, project_root),
     )
     sidecar_reports = [
         await _stamp_sidecar_isolated(
@@ -350,6 +363,23 @@ async def _stamp_capability_manifests_impl(
     report = _batch_report(partition, sidecar_reports)
     _warn_if_action_required(report)
     return report
+
+
+def _resolve_main(project_root: str) -> str | None:
+    """The commit ``main`` names in *project_root*, or ``None`` when it does not resolve.
+
+    Run via ``asyncio.to_thread``. ``None`` costs only the stamp: such a
+    block falls back to the re-sync's unstamped rules, and the flip and the
+    copy go ahead.
+    """
+    commit = resolve_commit(project_root, GATE_REF)
+    if commit is None:
+        logger.info(
+            'stamp_capability_manifests: %s does not resolve in %s, so no '
+            'delivered_checks_stamp is written',
+            GATE_REF, project_root,
+        )
+    return commit
 
 
 def _batch_report(
@@ -447,10 +477,12 @@ async def _copy_delivered_checks(
 
     Mechanical is not an enumeration kept here — it is every
     DeliveredCheckMeta kind, since a metadata entry IS a copied check; only
-    'manual' is dropped. The rule is imported as MECHANICAL_CHECK_KINDS
-    rather than restated, so a new kind cannot be added to the schema and
-    silently missed here (a dropped check is one the δ gate never sees, which
-    reads as ungated rather than as failing). A manual-only (or checkless)
+    'manual' is dropped. The rule is
+    shared.capability_manifest.mechanical_check_entries, the list the re-sync
+    also compares against, rather than restated, so a new kind cannot be
+    added to the schema and silently missed here (a dropped check is one the
+    δ gate never sees, which reads as ungated rather than as failing). A
+    manual-only (or checkless)
     label collects an empty list and is skipped, leaving the δ gate a
     status-only no-op for it.
 
@@ -480,12 +512,7 @@ async def _copy_delivered_checks(
         # sidecar stamp already committed to disk, nor blocking sibling
         # labels.
         try:
-            mechanical: list[dict[str, Any]] = []
-            for cap in task.capabilities:
-                check = cap.delivered_check
-                if check is None or check.kind not in MECHANICAL_CHECK_KINDS:
-                    continue
-                mechanical.append(metadata_check_entry(cap.name, check))
+            mechanical = mechanical_check_entries(task)
             if not mechanical:
                 continue
             tid = bound[task.label]
@@ -494,7 +521,7 @@ async def _copy_delivered_checks(
             # rejected check is never persisted. Git-shelling, hence one
             # asyncio.to_thread hop; never raises.
             screened = await asyncio.to_thread(
-                _screen_label_checks,
+                screen_label_checks,
                 mechanical,
                 files=batch.files_by_task_id.get(tid, []),
                 sidecar_rel=sidecar_rel,
@@ -530,15 +557,27 @@ async def _copy_delivered_checks(
                 {'task_id': tid, 'label': task.label, **substitution}
                 for substitution in screened.substitutions
             ]
+            sidecar_entries = mechanical
             mechanical = list(screened.copied)
             # An all-refused label writes nothing at all — the same arm a
             # checkless label takes.
             if not mechanical:
                 continue
+            payload: dict[str, Any] = {'delivered_checks': mechanical}
+            if batch.main_at_stamp is not None:
+                # One call, so the copy and its re-sync base are never
+                # written apart.
+                payload['delivered_checks_stamp'] = DeliveredChecksStamp(
+                    sidecar=sidecar_rel,
+                    label=task.label,
+                    sidecar_digest=checks_digest(sidecar_entries),
+                    copied_digest=checks_digest(mechanical),
+                    main_at_stamp=batch.main_at_stamp,
+                ).model_dump()
             resp = await batch.task_interceptor.update_task(
                 tid,
                 batch.project_root,
-                metadata=json.dumps({'delivered_checks': mechanical}),
+                metadata=json.dumps(payload),
                 agent_id=batch.agent_id,
             )
         except Exception as exc:
@@ -641,125 +680,6 @@ def _sidecar_action_lines(report: Mapping[str, Any]) -> list[str]:
     ]
     lines += [f'{sidecar}: stamping error — {error}' for error in report.get('errors', [])]
     return lines
-
-
-@dataclass(frozen=True)
-class _Refusal:
-    """A check the lint rejected, with the substitute's own reject when its
-    prescribed ``kind='path'`` replacement was rejected too."""
-
-    finding: CheckFinding
-    substitute_reject: CheckFinding | None = None
-
-    @property
-    def reason(self) -> str:
-        reason = f'[{self.finding.code}] {self.finding.message}'
-        if self.substitute_reject is None:
-            return reason
-        return (
-            f"{reason} Its prescribed kind='path' substitute was rejected too — "
-            f'[{self.substitute_reject.code}] {self.substitute_reject.message}'
-        )
-
-
-@dataclass(frozen=True)
-class _ScreenedChecks:
-    """One label's mechanical checks after the polarity lint: what to copy,
-    and what to report."""
-
-    copied: tuple[dict[str, Any], ...]
-    refused: tuple[_Refusal, ...]
-    substitutions: tuple[dict[str, Any], ...]
-    warnings: tuple[CheckFinding, ...]
-    errored: tuple[CheckFinding, ...]
-
-
-def _lint(
-    entries: Sequence[dict[str, Any]],
-    *,
-    files: Sequence[str],
-    sidecar_rel: str | None,
-    project_root: str,
-) -> list[CheckFinding]:
-    """``manifest_path`` rides along only for the lint's self-reference
-    classifier; it is not a ``DeliveredCheckMeta`` field and never reaches
-    metadata."""
-    return lint_delivered_checks(
-        [{**entry, 'manifest_path': sidecar_rel} for entry in entries],
-        files=files,
-        repo_root=project_root,
-        ref=GATE_REF,
-    )
-
-
-def _screen_label_checks(
-    mechanical: Sequence[dict[str, Any]],
-    *,
-    files: Sequence[str],
-    sidecar_rel: str | None,
-    project_root: str,
-) -> _ScreenedChecks:
-    """Lint one label's copies; substitute a declared-filename reject's
-    prescribed path check when it lints clean, and refuse every other reject.
-
-    Refusal is per CHECK, not per label: dropping a whole label would strip a
-    sound gate along with the unsound one.
-    """
-    findings = _lint(mechanical, files=files, sidecar_rel=sidecar_rel, project_root=project_root)
-    rejects: dict[str, list[CheckFinding]] = {}
-    for finding in findings:
-        if finding.severity == 'reject':
-            rejects.setdefault(finding.check_name, []).append(finding)
-    copied: list[dict[str, Any]] = []
-    refused: list[_Refusal] = []
-    substitutions: list[dict[str, Any]] = []
-    for entry in mechanical:
-        entry_rejects = rejects.get(str(entry.get('name')))
-        if not entry_rejects:
-            copied.append(entry)
-            continue
-        prescribing = next((f for f in entry_rejects if f.path_remedy), None)
-        substitute = _path_substitute(entry, prescribing) if prescribing else None
-        sub_findings = (
-            _lint([substitute], files=files, sidecar_rel=sidecar_rel, project_root=project_root)
-            if substitute is not None
-            else []
-        )
-        sub_reject = next((f for f in sub_findings if f.severity == 'reject'), None)
-        if substitute is None or prescribing is None or sub_reject is not None:
-            refused.append(_Refusal(prescribing or entry_rejects[-1], sub_reject))
-            continue
-        copied.append(substitute)
-        substitutions.append(
-            {'name': prescribing.check_name, 'code': prescribing.code,
-             'replaced': entry, 'substitute': substitute}
-        )
-        findings.extend(sub_findings)
-    return _ScreenedChecks(
-        copied=tuple(copied),
-        refused=tuple(refused),
-        substitutions=tuple(substitutions),
-        warnings=tuple(f for f in findings if f.severity == 'warn'),
-        errored=tuple(f for f in findings if f.severity == 'errored'),
-    )
-
-
-def _path_substitute(entry: Mapping[str, Any], finding: CheckFinding) -> dict[str, Any] | None:
-    """The ``kind='path'``, ``expect='present'`` entry *finding* prescribes
-    for *entry*, as the stamper persists every copied check; ``None`` when it
-    does not validate."""
-    try:
-        return DeliveredCheckMeta.model_validate(
-            {**entry, 'kind': 'path', 'pattern': None, 'expect': 'present',
-             'paths': list(finding.path_remedy)}
-        ).model_dump()
-    except ValidationError:
-        logger.warning(
-            'stamp_capability_manifests: the path substitute for delivered_check %r '
-            'does not validate; refusing the original instead',
-            finding.check_name, exc_info=True,
-        )
-        return None
 
 
 def _polarity_warning_entry(task_id: str, label: str, finding: CheckFinding) -> dict[str, Any]:

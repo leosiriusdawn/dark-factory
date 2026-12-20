@@ -425,7 +425,7 @@ class _Scene:
                 ),
                 event_store=lambda: event_store,
                 escalation_queue=lambda: self.escalations,
-                quarantine_divergent=lambda name: ports.record('quarantine_divergent', name),
+                quarantine_divergent=lambda name, _reason: ports.record('quarantine_divergent', name),
                 halt_hook=self.halts.append,
                 dry_run_handles=lambda: DryRunInvestigationHandles(
                     scheduler=None, background_tasks=background,

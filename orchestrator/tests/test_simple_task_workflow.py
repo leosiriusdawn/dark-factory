@@ -9,14 +9,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _plan_model_helpers import read_model
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
-from shared.cli_invoke import AgentResult
-from shared.cli_result import CliSubtype
+from shared.cli_result import AgentResult, CliSubtype
 from shared.execution_path import ExecutionPath
 from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.roles import ROLES, SIMPLE_TASK, AgentRole
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import PlanConfirmation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.defect_tests import PlanCheckSite
 from orchestrator.event_store import EventType
@@ -231,6 +231,7 @@ async def test_simple_task_success_returns_planned(tmp_path: Path):
     plan = f.artifacts.read_plan()
     assert plan['_session_id'] == f.wf.session_id
     assert plan['_task_text_fp'] == task_text_fingerprint('Add a docstring to foo.', None)
+    assert read_model(f.artifacts).lifecycle.confirmation is PlanConfirmation.INJECTED
 
     skip_calls = [
         c for c in f.event_emit.call_args_list
@@ -660,6 +661,7 @@ def test_a_redispatch_over_a_finished_plan_resumes_it_instead_of_rerunning_the_s
     plan = _good_plan()
     plan['steps'].append({'id': 'step-2', 'type': 'impl', 'description': 'more', 'status': last_step_status})
     f.artifacts.write_plan(plan)
+    f.artifacts.confirm_injected_plan()
     f.artifacts.stamp_plan_provenance('earlier-session')
 
     selection = f.wf._select_execution_path()
@@ -851,6 +853,7 @@ async def test_leaf_owner_success_returns_planned(tmp_path: Path):
         if c.args and c.args[0] == EventType.phase_skipped
     ]
     assert skip_reasons == ['architect_skipped_leaf_owner']
+    assert read_model(f.artifacts).lifecycle.confirmation is PlanConfirmation.INJECTED
 
 
 @pytest.mark.asyncio

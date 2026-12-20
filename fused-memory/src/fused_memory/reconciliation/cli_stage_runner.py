@@ -203,6 +203,8 @@ DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES = [
     'mcp__fused-memory__request_park_eviction',
     # The operator's legacy-restamp migration seam, never a reconciliation write.
     'mcp__fused-memory__stamp_legacy_cancel_reason',
+    # The operator and decompose re-sync seam, never a reconciliation write.
+    'mcp__fused-memory__resync_capability_manifests',
 ]
 
 # Consolidation PROPOSALS (disallowed in Stage 2 and Stage 3 — task 5239, PRD

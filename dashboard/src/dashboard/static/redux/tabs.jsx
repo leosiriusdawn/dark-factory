@@ -31,9 +31,11 @@ const { projectCensus, censusOver, projectRows, viewRows, terminalSelectingProje
 const { windowEcho, windowLabel, recentMergesCaption } = window.DF_WINDOW_CHIP;
 const {
   projectInQueue, inQueueOver, inQueueHistory, latencyCaption,
-  queuedSince, projectSpeculative, speculativeOver, hitRateText, recentTotal,
+  queuedSince, recentTotal,
   attemptCount, attemptsOver, attemptsHistory, worstP95Over, projectAttempts, totalHint,
   projectLandingRate, landingRateCaption, landingRateReading,
+  projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
+  singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
 } = window.DF_MERGE_QUEUE;
 const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
 // The one health -> tone mapping the Overview's rows read too — system_health.js.
@@ -160,15 +162,17 @@ function NumberCell({ label, hint, datum, format, color }) {
 }
 
 // The count of numbers sets both the card's columns and its flex weight in a .number-cards row.
+// An optional `children` block (a chart under the numbers) adds no weight.
 const NUMBER_BASIS_PX = 88;
 
-function NumberCard({ title, meta, numbers }) {
+function NumberCard({ title, meta, numbers, children }) {
   return (
     <div className="panel" style={{ flexGrow: numbers.length, flexBasis: numbers.length * NUMBER_BASIS_PX }}>
       <div className="panel-head"><span className="title">{title}</span>{meta && <span className="meta">{meta}</span>}</div>
       <div className="panel-body" style={{ display: 'grid', gridTemplateColumns: `repeat(${numbers.length}, 1fr)`, gap: 12 }}>
         {numbers.map(n => <NumberCell key={n.label} {...n} />)}
       </div>
+      {children && <div className="panel-body">{children}</div>}
     </div>
   );
 }
@@ -897,18 +901,13 @@ function MergeTab({ projectFilter }) {
       {(() => {
         const merges = attemptsOver(DF, projIds);
         const inQueue = inQueueOver(DF, projIds);
-        const speculative = speculativeOver(DF, projIds);
         const worst = worstP95Over(DF, projIds);
         return (
-          <div className="col-span-12 grid cols-4">
+          <div className="col-span-12 grid cols-3">
             <ST label="Merges (window)" datum={merges} hint={totalHint(merges)}
                 history={attemptsHistory(DF, projIds)} sparkColor={CP.accent} />
             <ST label="In queue now" datum={inQueue} hint={totalHint(inQueue)}
                 history={inQueueHistory(DF, projIds).slice(-30)} sparkColor={CP.warn} />
-            <ST label="Speculative hit rate"
-                datum={speculative} format={hitRateText}
-                hint={datumView(speculative).isHole ? undefined : `${speculative.value.hit_count}/${speculative.value.total} attempts`}
-                history={[]} sparkColor={CP.ok} />
             <ST label="p95 latency · worst project"
                 datum={worst} format={w => fmtMs(w.p95_ms)}
                 hint={totalHint(worst, datumView(worst).isHole ? undefined : `${worst.value.timed_projects} projects`)}
@@ -920,7 +919,8 @@ function MergeTab({ projectFilter }) {
       <div className="col-span-12"><GroupAllToggle allOpen={allOpen} onSetAll={setAll} /></div>
 
       {projects.map(([pid, d]) => {
-        const speculative = projectSpeculative(DF, pid);
+        const chains = projectChains(DF, pid);
+        const chained = chains.value;
         const windowTotal = recentTotal(DF, pid);
         const attempts = projectAttempts(DF, pid);
         const landingRate = projectLandingRate(DF, pid);
@@ -932,7 +932,7 @@ function MergeTab({ projectFilter }) {
             <Pip datum={attempts} color={CP.accent} format={attemptCount} label="attempts" />
             <Pip datum={projectInQueue(DF, pid)} color={CP.warn} label="queued" />
             <Pip datum={attempts} color={CP.ok} format={a => fmtMs(a.latency.p50)} label="p50" />
-            <span style={{ color: 'var(--fg-3)' }}>· <DatumReading datum={speculative} format={hitRateText} /> spec hit</span>
+            <span style={{ color: 'var(--fg-3)' }}>· deep-fail <DatumReading datum={chains} format={deepFailRateText} /></span>
           </>
         );
         return (
@@ -965,11 +965,25 @@ function MergeTab({ projectFilter }) {
                 <div className="col-span-12 number-cards">
                   <NumberCard title="Latency centiles" meta={tried ? latencyCaption(tried.latency) : ''}
                       numbers={[['p50', 'p50'], ['p95', 'p95'], ['p99', 'p99'], ['mean', 'mean_ms']].map(([label, key]) => ({ label, datum: attempts, format: a => fmtMs(a.latency[key]) }))} />
-                  <NumberCard title="Speculative merge" numbers={[
-                    { label: 'hits', datum: speculative, format: c => c.hit_count, color: CP.ok },
-                    { label: 'discards', datum: speculative, format: c => c.discard_count, color: CP.warn },
-                    { label: 'hit rate', datum: speculative, format: hitRateText },
-                  ]} />
+                  <NumberCard title="Deep chains" meta={chained ? deepChainsCaption(chained) : ''} numbers={[
+                    { label: 'deep verifies', datum: chains, format: c => c.deep_verifies },
+                    { label: 'deep-fail rate', datum: chains, format: deepFailRateText },
+                    {
+                      label: 'items landed / deep verify', datum: chains, format: itemsPerDeepVerifyText,
+                      hint: chained ? itemsPerDeepVerifyHint(chained) : undefined,
+                    },
+                    {
+                      label: 'single-verify pass rate (an upper bound on landings per single verify)', datum: chains, format: singleVerifyPassText,
+                      hint: chained ? singleVerifyPassHint(chained) : undefined,
+                    },
+                  ]}>
+                    {chained && chained.histogram.length > 0 && (
+                      <HBC rows={chainLengthRows(chained)} valueKey="total" segments={[
+                        { key: 'passed', color: CP.ok, label: 'passed' },
+                        { key: 'failed', color: CP.bad, label: 'failed' },
+                      ]} />
+                    )}
+                  </NumberCard>
                   <NumberCard title="Live merge metrics" numbers={liveMergeNumbers(d.metrics)} />
                 </div>
 

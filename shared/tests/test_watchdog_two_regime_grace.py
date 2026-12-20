@@ -20,15 +20,10 @@ import pytest
 import startup_completion_fixtures as scf
 from _watchdog_fakes import ELAPSED_ROUNDING_SECS, make_watchdog_proc, parse_kill_stderr
 
-from shared.cli_invoke import (
-    AgentFailureKind,
-    SubprocessResult,
-    TranscriptWatch,
-    classify_agent_failure,
-    parse_claude_output,
-    run_cli_subprocess,
-    startup_complete_for_session,
-)
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_result import SubprocessResult, parse_claude_output
+from shared.transcript import startup_complete_for_session
 from shared.watchdog_bounds import KillRegime
 
 _CORPUS = scf.load_startup_completion_corpus()

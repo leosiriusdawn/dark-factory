@@ -270,20 +270,27 @@ def _step(status: str) -> dict[str, Any]:
     return {'id': f'step-{status}', 'type': 'impl', 'status': status}
 
 
+_STAMPED = {'_finalized_at': '2026-12-01T00:00:00+00:00', '_session_id': 's1'}
+
+
 @pytest.mark.parametrize(('plan', 'finished'), [
-    ({'_session_id': 's1', 'steps': [_step('done'), _step('done')]}, True),
-    ({'_session_id': 's1', 'prerequisites': [_step('done')], 'steps': [_step('done')]}, True),
-    ({'_session_id': 's1', 'steps': [_step('done'), 'not-a-step']}, True),
-    ({'_session_id': 's1', 'steps': [_step('done'), _step('pending')]}, False),
-    ({'_session_id': 's1', 'prerequisites': [_step('pending')], 'steps': [_step('done')]}, False),
-    ({'_session_id': 's1', 'steps': []}, False),
+    ({**_STAMPED, 'steps': [_step('done'), _step('done')]}, True),
+    ({**_STAMPED, 'prerequisites': [_step('done')], 'steps': [_step('done')]}, True),
+    ({**_STAMPED, 'steps': [_step('done'), 'not-a-step']}, False),
+    ({**_STAMPED, 'steps': [_step('done'), _step('pending')]}, False),
+    ({**_STAMPED, 'prerequisites': [_step('pending')], 'steps': [_step('done')]}, False),
+    ({**_STAMPED, 'steps': []}, False),
+    ({'_session_id': 's1', 'steps': [_step('done')]}, False),
+    ({'_finalized_at': '2026-12-01T00:00:00+00:00', 'steps': [_step('done')]}, False),
     ({'steps': [_step('done')]}, False),
     ({}, False),
 ], ids=[
-    'stamped-all-done', 'prerequisites-count', 'non-step-entries-ignored', 'a-pending-step',
-    'a-pending-prerequisite', 'no-steps', 'unstamped', 'no-plan',
+    'stamped-all-done', 'prerequisites-count', 'a-non-step-entry-is-no-step-list', 'a-pending-step',
+    'a-pending-prerequisite', 'no-steps', 'owned-but-unconfirmed', 'confirmed-but-unowned',
+    'unstamped', 'no-plan',
 ])
 def test_a_finished_session_plan_is_stamped_with_every_step_done(plan, finished):
+    """Only a STAMPED plan is one a re-dispatch resumes; PARTIAL gets the completion pass, CONFIRMED a fresh plan."""
     assert is_finished_session_plan(plan) is finished
 
 

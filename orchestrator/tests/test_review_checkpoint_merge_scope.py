@@ -20,7 +20,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _review_merge_repo import git_out, land_task_merge, scratch_review_repo
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome

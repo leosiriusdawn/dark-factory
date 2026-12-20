@@ -31,7 +31,7 @@ from _workflow_helpers import PLAN, AgentStub, FakeBriefing, _make_git_ops, agen
 from _workflow_run import WorkflowRun
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
@@ -319,6 +319,7 @@ async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False, branch_co
             *census,
         ],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     artifacts.update_step_status('step-1', 'done', step_shas[0])
     if step_2_done:

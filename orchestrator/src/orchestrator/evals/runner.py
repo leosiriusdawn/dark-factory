@@ -55,6 +55,7 @@ from .architect_eval import (
 from .cell_run_limit import CellRunLimit, WallClockLimit
 from .cell_sandbox import CellSandbox, bind_cell_sandbox_backend
 from .configs import (
+    CANDIDATE_ENDPOINT_PRICES,
     EVAL_CONFIGS,
     JUDGE_OFAT_IMPLEMENTER_PIN,
     EvalConfig,
@@ -213,6 +214,25 @@ def _cell_routing(
         'rules': _without_rule_models(routing.rules),
         'per_model_daily_ceiling_usd': {},
     })
+
+
+def _seeds_candidate_prices(config: EvalConfig, architect_config: EvalConfig | None) -> bool:
+    """Whether the cell's ``config.prices`` gets ``claude_endpoint_price_table()``.
+
+    Two reasons, one per clause. A PROXIED endpoint is seeded because its CLI
+    cost figure is untrusted: ``is_proxied_endpoint`` is also the
+    ``cli_cost_untrusted`` flag every ``resolve_cost_usd`` caller passes, so
+    seed and flag cannot disagree. A PRICED candidate is seeded even unproxied
+    (a vendor harness on its own plan, e.g. Gemini 4 Neon through agy, whose
+    CLI reports no dollars): ``resolve_cost_usd`` prefers a listed price
+    whatever the flag says, so the seed alone decides its cost source and the
+    flag stays the proxy signal alone.
+    """
+    legs = [leg for leg in (config, architect_config) if leg is not None]
+    return any(
+        is_proxied_endpoint(leg.env_overrides) or leg.model in CANDIDATE_ENDPOINT_PRICES
+        for leg in legs
+    )
 
 
 def build_eval_orch_config(
@@ -412,12 +432,16 @@ def build_eval_orch_config(
     # figure must never disagree. Without this, an operator who forgets to seed
     # prices manually silently gets cost_source='unpriced_proxy' (there's
     # already a loud WARNING on that fallback, so this is convenience
-    # hardening, not a silent-fail fix). Merge, not replace: profiled.prices
-    # (the base/manually-seeded table) wins on conflict, mirroring
-    # claude_endpoint_price_table()'s own default-table-then-candidate-table
-    # override order. An architect candidate's env reaches its architect
-    # through role_env_overrides, so a proxied architect seeds the table too.
-    if is_proxied_endpoint(config.env_overrides) or is_proxied_endpoint(architect_env):
+    # hardening, not a silent-fail fix). Task 14533: a candidate whose model
+    # has a CANDIDATE_ENDPOINT_PRICES row seeds too, proxied or not, or an
+    # unproxied vendor harness (agy) would price at FALLBACK_PRICE; see
+    # _seeds_candidate_prices for why the trust flag is unaffected. Merge, not
+    # replace: profiled.prices (the base/manually-seeded table) wins on
+    # conflict, mirroring claude_endpoint_price_table()'s own
+    # default-table-then-candidate-table override order. An architect
+    # candidate's env reaches its architect through role_env_overrides, so a
+    # proxied or priced architect seeds the table too.
+    if _seeds_candidate_prices(config, architect_config):
         seeded_prices = {
             model: PriceEntry(**rates)
             for model, rates in claude_endpoint_price_table().items()
@@ -813,6 +837,7 @@ def _cell_workflow(
         briefing=briefing,
         mcp=eval_mcp_lifecycle(orch_config),
         initial_plan=initial_plan,
+        initial_plan_origin='injected',
         usage_gate=usage_gate,
         escalation_queue=writers.escalation_queue,
         steward_factory=writers.steward_factory,

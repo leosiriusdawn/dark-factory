@@ -1,0 +1,24 @@
+{
+  "task_id": "7267",
+  "reason": "task 7267: store each divergence bench's reason and time in HostQuarantine._divergence_benched, show it in the hosts block and the clear result, and thread the reason through the cross-check sink; net-additive state and wire, not a failed refactor",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 109,
+      "current": 110
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::quarantine_divergent",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6507,
+      "current": 6508
+    }
+  ]
+}

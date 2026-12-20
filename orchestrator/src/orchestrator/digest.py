@@ -52,11 +52,11 @@ if TYPE_CHECKING:
 from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
 from escalation.scan import iter_all_escalation_paths
 from shared.billing_mode import BillingMode
+from shared.chain_telemetry import ChainTelemetry, summarize_chain_telemetry
 from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.quality_series.landings import landings, parse_utc
 from shared.task_statuses import TaskStatus
 
-from orchestrator.chain_telemetry import ChainTelemetry, summarize_chain_telemetry
 from orchestrator.event_store import EventType
 from orchestrator.lane_record_divergence import LANE_RECORD_DIVERGENCE, LaneDivergence
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_ROLE
@@ -586,7 +586,7 @@ def merge_disposition_counts(
 # ---------------------------------------------------------------------------
 # Deep merge-ahead chain telemetry (task 3188, PRD ε of
 # plans/deep-merge-ahead-prd.md).  This module owns the window;
-# orchestrator/src/orchestrator/chain_telemetry.py owns the arithmetic.
+# shared/src/shared/chain_telemetry.py owns the arithmetic.
 # ---------------------------------------------------------------------------
 
 

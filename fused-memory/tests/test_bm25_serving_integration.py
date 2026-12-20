@@ -34,7 +34,6 @@ from _fm_polling import retry_until_observed
 from graphiti_core.driver.driver import GraphDriver, GraphProvider
 from graphiti_core.graph_queries import (
     NEO4J_TO_FALKORDB_MAPPING,
-    get_fulltext_indices,
     get_nodes_query,
     get_relationships_query,
 )
@@ -43,7 +42,7 @@ from graphiti_core.search.search_utils import RELEVANT_SCHEMA_LIMIT, fulltext_qu
 from fused_memory.backends.falkor_indices import (
     IndexSpec,
     expected_index_set,
-    parse_index_statement,
+    plan_index_statements,
     unsettled_index_statuses,
 )
 from fused_memory.backends.graphiti_client import GraphitiBackend
@@ -161,15 +160,15 @@ _FILLER_TEXT = 'filler'
 
 
 def _production_fulltext_statement(target: FulltextTarget) -> str:
-    """The one statement graphiti emits to create *target*'s fulltext index."""
-    statements = [
-        statement
-        for statement in get_fulltext_indices(GraphProvider.FALKORDB)
-        if parse_index_statement(statement)[0][:2] == (target.label, target.entity_type)
-    ]
-    if len(statements) != 1:
-        raise ValueError(f'expected one fulltext statement for {target}, got {statements!r}')
-    return statements[0]
+    """The one statement production provisioning plans to create *target*'s whole fulltext index."""
+    specs = {
+        spec for spec in expected_index_set()
+        if spec[:2] == (target.label, target.entity_type) and spec[3] == 'FULLTEXT'
+    }
+    plan = plan_index_statements(specs)
+    if len(plan) != 1:
+        raise ValueError(f'expected one fulltext statement for {target}, got {plan!r}')
+    return plan[0][0]
 
 
 async def _seed_filler(graph, target: FulltextTarget, *, group_id: str, count: int) -> None:
@@ -332,8 +331,8 @@ class TestProductionExpectedSet:
     ):
         """The negative control: the check FAILS on a graph missing ANY expected index.
 
-        A fresh graph per spec, because a partially dropped fulltext index
-        cannot be re-created, so one graph cannot be repaired between cases.
+        A fresh graph per spec, so every case starts from a fully provisioned
+        graph.
         """
         name, graph = scratch('drop_one')
         await graph.query('CREATE (:Probe {seed: 1})')

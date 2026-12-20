@@ -16,7 +16,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _usage_gate_test_helpers import make_gate, scripted_invoke
 
-from shared.cli_invoke import TranscriptWatch, invoke_claude_agent, invoke_with_cap_retry
+from shared.claude_runner import TranscriptWatch
+from shared.cli_invoke import invoke_claude_agent, invoke_with_cap_retry
 from shared.cli_result import AgentResult
 from shared.mcp_connect_status import FailedMcpServer
 from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary

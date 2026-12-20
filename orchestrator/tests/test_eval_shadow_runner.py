@@ -27,13 +27,17 @@ from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
 from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN, AgentStub
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.evals import runner
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import (
+    EvalConfig,
+    IncumbentImplementerUnresolved,
+    get_config_by_name,
+)
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.outcome import EXCLUDED_OUTCOMES, EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
@@ -47,7 +51,6 @@ from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     EndToEndShadowRunner,
     ImplementerShadowRunner,
-    IncumbentImplementerUnresolved,
     ProductionPlanMissing,
     fresh_plan,
 )
@@ -62,7 +65,7 @@ _GATES = {'test': 'true', 'lint': 'true', 'typecheck': 'true'}
 _CANDIDATE = EvalConfig('probe', 'claude', 'sonnet', 'high')
 _OTHER_CANDIDATE = EvalConfig('other-probe', 'claude', 'haiku', 'high')
 _MIMO = EvalConfig('mimo-arm', 'claude', 'mimo-v2.6-pro', 'high')
-_GLM = EvalConfig('glm-arm', 'claude', 'glm-5.3', 'high')
+_GLM = EvalConfig('glm-arm', 'claude', 'glm-5.4', 'high')
 _TASK = {'id': '4242', 'title': PLAN['title'], 'description': PLAN['analysis'], 'metadata': {}}
 _OPENED_AT = datetime(2026, 12, 8, tzinfo=UTC)
 
@@ -674,8 +677,8 @@ _GLM_USAGE = TokenUsage(input_tokens=1_000, cache_create_tokens=200, cache_read_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('started_at', 'ended_at', 'credits', 'coefficient'), [
-    (datetime(2026, 12, 7, 12, 0, tzinfo=UTC), datetime(2026, 12, 7, 12, 30, tzinfo=UTC), 1.199, '0.5'),
-    (datetime(2026, 12, 7, 7, 0, tzinfo=UTC), datetime(2026, 12, 7, 7, 30, tzinfo=UTC), 2.398, '1.0'),
+    (datetime(2026, 12, 7, 12, 0, tzinfo=UTC), datetime(2026, 12, 7, 12, 30, tzinfo=UTC), 0.791, '0.5'),
+    (datetime(2026, 12, 7, 7, 0, tzinfo=UTC), datetime(2026, 12, 7, 7, 30, tzinfo=UTC), 1.582, '1.0'),
 ])
 async def test_the_runner_charges_at_its_own_clock(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
@@ -946,7 +949,7 @@ async def test_a_subscription_end_to_end_cell_is_charged_for_its_candidate_usage
 
     run = await _run(rig.end_to_end_runner(clock=off_peak), request)
 
-    assert run.cost_credits == pytest.approx(1.199)
+    assert run.cost_credits == pytest.approx(0.791)
 
 
 @pytest.mark.asyncio

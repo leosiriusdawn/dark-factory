@@ -38,6 +38,7 @@ from fused_memory.maintenance.link_heal_report import (
     WritesWithheld,
     render_run_report,
     report_paths,
+    run_headline,
 )
 from fused_memory.maintenance.link_heal_store import CreatedWindow
 
@@ -466,3 +467,63 @@ class TestActionsThisRunTook:
 
     def test_the_same_view_renders_the_same_bytes(self):
         assert render_run_report(_acting_view()) == render_run_report(_acting_view())
+
+
+REVISITED = (
+    _action_row(11, project=DF, action=HealAction.DETACH, state=ActionState.FAILED, run=PLAN_RUN),
+    _action_row(
+        12, project=DF, action=HealAction.RELABEL, state=ActionState.WITHHELD_UNCALIBRATED,
+        run=PLAN_RUN,
+    ),
+    _action_row(13, project=REIFY, action=HealAction.DETACH, state=ActionState.SKIPPED_STALE),
+    _action_row(14, project=DF, action=HealAction.DETACH, state=ActionState.FAILED),
+)
+REVISITED_BLOCK = {
+    'count': 4,
+    'rows': [
+        {'project': DF, 'state': 'failed', 'count': 2},
+        {'project': DF, 'state': 'withheld_uncalibrated', 'count': 1},
+        {'project': REIFY, 'state': 'skipped_stale', 'count': 1},
+    ],
+}
+
+
+def _revisiting_view(revisited: tuple[ActionRow, ...] = REVISITED) -> SweepRunView:
+    return SweepRunView(
+        plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
+        apply=APPLIED,
+        records=RECORDS,
+        window=WINDOW,
+        calibration=CALIBRATED,
+        withheld=None,
+        ledger_path=LEDGER,
+        revisited=revisited,
+    )
+
+
+class TestRevisited:
+    """The heals whose link the run re-read because they ended withheld, stale or
+    failed (task 9602), counted by project and state."""
+
+    def test_the_json_counts_them_by_project_and_state(self):
+        assert _document(_revisiting_view())['revisited'] == REVISITED_BLOCK
+
+    def test_the_headline_carries_them_so_the_run_report_escalation_does(self):
+        assert run_headline(_revisiting_view())['revisited'] == REVISITED_BLOCK
+
+    def test_the_markdown_names_each_project_and_state_on_one_line(self):
+        (line,) = [
+            line for line in _markdown(_revisiting_view()).splitlines()
+            if line.startswith('- revisited:')
+        ]
+
+        assert '4 earlier heal(s) whose link this run set out to re-read' in line
+        assert f'{DF} failed 2' in line
+        assert f'{DF} withheld_uncalibrated 1' in line
+        assert f'{REIFY} skipped_stale 1' in line
+
+    def test_a_run_that_revisited_nothing_says_so_in_the_json_only(self):
+        view = _revisiting_view(())
+
+        assert _document(view)['revisited'] == {'count': 0, 'rows': []}
+        assert '- revisited:' not in _markdown(view)

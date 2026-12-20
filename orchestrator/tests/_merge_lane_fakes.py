@@ -42,6 +42,8 @@ its unscoped type gate passed on only when a test opts in: ``FakeRemoteRunner``
 through *gate_tree_repo*, and the local host through ``TreeReportingVerifier``.
 ``GatedAdvanceGitOps`` is the real ``GitOps`` with ``advance_main`` held on an
 Event, which keeps a finalize head at FINALIZING with its verify done.
+``HeldMainReadGitOps`` is the real ``GitOps`` with its next ``get_main_sha``,
+once armed, held on an Event, which holds the merger inside an acquire pass.
 ``TreeScanRunner`` is the lane's ``ScanRunner`` (task 11052): it answers each
 tree of a culprit scan through an injected ``ScanAnswer`` by the tree's name
 and, given a repo, by the ``*.txt`` names in it, runs member trees only on
@@ -304,6 +306,12 @@ def raises(error: BaseException) -> VerifyScript:
 
 def delegates_to(delegate: ScopedVerify) -> VerifyScript:
     return VerifyScript(result=passes().result, delegate=delegate)
+
+
+def raises_after(
+    release: asyncio.Event, error: BaseException, *, entered: asyncio.Event | None = None,
+) -> VerifyScript:
+    return VerifyScript(result=passes().result, error=error, release=release, entered=entered)
 
 
 def hangs_until(
@@ -715,6 +723,41 @@ class GatedAdvanceGitOps(GitOps):
             merge_sha, merge_worktree=merge_worktree, branch=branch, max_attempts=max_attempts,
             expected_main=expected_main, reverify_on_rebase=reverify_on_rebase,
         )
+
+
+class HeldMainReadGitOps(GitOps):
+    """The real GitOps whose next ``get_main_sha`` can be held on *release*.
+
+    ``hold_next_main_read()`` arms a one-shot hold: the next ``get_main_sha``
+    disarms it, sets *entered*, and waits for *release* before it reads main.
+    Every other read passes straight through. ``main_reads`` counts the reads
+    that have returned. suffix_graph.py::SuffixConflictTracker.recompute
+    reads main on every pass of the merger's acquire loop, so a hold armed
+    while the merger is idle holds it inside the pass that next wakes it.
+    """
+
+    def __init__(
+        self, config: GitConfig, project_root: Path, *,
+        release: asyncio.Event, entered: asyncio.Event,
+    ) -> None:
+        super().__init__(config, project_root)
+        self.release = release
+        self.entered = entered
+        self.main_reads = 0
+        self._hold_armed = False
+
+    def hold_next_main_read(self) -> None:
+        """Hold the next ``get_main_sha`` until *release* is set."""
+        self._hold_armed = True
+
+    async def get_main_sha(self) -> str:
+        if self._hold_armed:
+            self._hold_armed = False
+            self.entered.set()
+            await self.release.wait()
+        sha = await super().get_main_sha()
+        self.main_reads += 1
+        return sha
 
 
 class FakeClock:

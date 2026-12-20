@@ -227,7 +227,7 @@ async def test_a_refusal_is_journalled_as_a_failed_status_write(stack: Stack) ->
     assert 'unknown_kind' in rows[1]['error']
 
 
-# --- the shipped value: enforcement off ------------------------------------------
+# --- the kill switch: enforcement off --------------------------------------------
 
 
 @pytest.mark.asyncio

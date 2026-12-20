@@ -1347,7 +1347,7 @@ switches on and off. Three behavioural shifts:
      gate procedure and applicability rule). If the gate does not launch (abort / over-cap /
      already-attempted) OR the launched sub-agent aborts, leave the escalation pending and add
      it to the digest — do NOT spawn an interactive `/unblock`.
-   - **`wip_conflict` / `unmerged_state` / `stash_failed` / `dependency_discovered`-with-no-task / `design_concern` /
+   - **`wip_conflict` / `unmerged_state` / `stash_failed` / `worktree_rebase_conflict` / `dependency_discovered`-with-no-task / `design_concern` /
      `risk_identified` / `infra_issue` / `recon_*`:** leave pending + digest. These need a human;
      a session nobody attends just clutters. Append `<esc-id>` to the wrapper-owned exclude-file
      (see "Starting the watcher" above) for each item left pending so the initial scan does not
@@ -2146,9 +2146,9 @@ If the low-risk auto-unblock gate applies — see [Low-risk auto-unblock gate (B
 These escalations mean the **merge queue is globally halted** — no other task can merge until exactly one of them (the "halt owner") is resolved. The orchestrator records which escalation owns the halt on the merge worker (`_halt_owner_esc_id`); resolving that specific escalation via MCP un-halts the queue. Resolving any other escalation — even another `wip_conflict` — will NOT release the halt.
 
 Three flavours:
-- **`wip_conflict`** — the merge queue tripped on uncommitted work in `project_root`. Three sub-variants distinguishable from the `detail`:
-  - WIP overlaps the merge diff (merge did not land; workflow will retry after resolution).
-  - Stash pop conflicted after the merge landed (merge IS on main; WIP preserved on `wip/recovery-<task>-<ts>`).
+- **`wip_conflict`** — the merge queue tripped on uncommitted work in `project_root`. It is ALWAYS a `project_root` halt owner: a conflict inside one task's worktree files `worktree_rebase_conflict` instead (see its section below). Three sub-variants distinguishable from the `detail`:
+  - WIP overlaps the merge diff (merge did not land; the task is parked blocked and resumes straight to the merge once this record is resolved).
+  - Stash pop conflicted after the merge landed (merge on main; task done; the record still owns the halt; WIP preserved on `wip/recovery-<task>-<ts>`).
   - Stash pop conflicted on CAS-failure path (merge did NOT land; WIP on recovery branch; task blocks).
 - **`unmerged_state`** — `project_root` already had UU/AA/DD markers before the merge attempted to advance (pre-existing corruption, not caused by this merge).
 - **`stash_failed`** — the merge queue could not park `project_root`'s dirty tracked WIP before advancing (task 2758). Like the other two this is a shared main-checkout-hygiene fault rather than a fault of the merging task, so the queue halts once instead of failing task after task.
@@ -2162,13 +2162,28 @@ resolution, and is never a flake.
 **Never auto-resolve** — `manual_intervention` is authoritative. The human has to inspect `project_root`:
 - For `wip_conflict`: recovery branch named in the detail preserves the user's WIP; they may need to cherry-pick or reapply before resolving.
 - For `unmerged_state`: run `git status` in `project_root`; UU/AA/DD files need `git mergetool`, manual edit, or `git reset` depending on intent.
-- For a record carrying `halt_released_at` (any of the three; on the full record from `mcp__escalation__get_escalation`, not in a compact row): it was re-tested clean at a restart and no longer halts the queue, so it is not `get_merge_halt_status`'s `owner_esc_id`. Read its `halt_release_note`, then give it the disposition its category calls for here — still never auto-resolved. See `OPERATIONS.md` §"Merge-halt semantics" → "Across a restart".
+- For a record carrying `halt_released_at` (any of the three; on the full record from `mcp__escalation__get_escalation`, not in a compact row): it was re-tested clean at a restart and no longer halts the queue, so it is not `get_merge_halt_status`'s `owner_esc_id`. Read its `halt_release_note`, then give it the disposition its category calls for here — still never auto-resolved. Legacy `wip_conflict` records filed before task 4838 by the old task-worktree branch are the usual carriers. See `OPERATIONS.md` §"Merge-halt semantics" → "Across a restart".
 - For `stash_failed`: inspect the main checkout's uncommitted work and commit it — or get its owner to. **Do not reach for `git stash`**: CLAUDE.md forbids it in *any* dark-factory checkout, `project_root` or task worktree, because `refs/stash` is a single ref shared by every worktree in the checkout (it is not per-worktree) and the merge worker's advance path consumes the same stack — so a stash you push can be popped out from under you, and a pop on a clean tree can apply an unrelated task's WIP into it (incident 13674d3c68). Park WIP as commits on a branch.
   - **Sub-variant:** if the detail/log instead shows `CRITICAL: stale refs/dark-factory/merge-park present`, that's a stale `MERGE_PARK_REF` left over from a prior crash — it holds real, unrecovered WIP that the code deliberately refuses to overwrite. Committing `project_root`'s current dirty files is not enough here: the stale ref itself is what's blocking the next park attempt, so the halt recurs immediately on the next advance. Recovery means inspecting and draining that ref first — e.g. `git branch <recovery-name> refs/dark-factory/merge-park` to make its WIP reachable, then `git update-ref -d refs/dark-factory/merge-park` to free it — before cleaning up `project_root`.
 
 **Spawn an interactive `/unblock` session** via `/spawn` (`prompt="/unblock <task_id> (esc <escalation_id>, <wip_conflict|unmerged_state|stash_failed>, <severity>: <summary>)"`, `terminal_title="unblock:<project>#<task_id> <short-slug>"` — e.g. `unblock:df#2085 routing-mechanism`; abbreviate the project token per the emergent convention — `cwd=<project_root>`, `skip_permissions=true`) so the human can see the recovery branch, inspect `project_root`, and resolve the escalation when finished. The trailing `(esc ...)` context is additive only (see the additive-context convention note above).
 
 **Phantom-halt check:** if the orchestrator log shows "Merge queue un-halted: halt owner &lt;esc.id&gt; resolved" but the escalation file still has `status: pending`, that is a bug — report to the human; do **not** silently dismiss.
+
+**Reading the halt itself.** `mcp__escalation__get_merge_halt_status` reports `lane_halt_kind` and `operator_halt`:
+- `escalation` — `owner_esc_id` is registered as the halt's owner; resolving that record lifts it. The kind reads the owner pointer only: if that record is no longer `pending`, or is missing, the halt is an orphan too (compare the Phantom-halt check above), and `unhalt_merge_queue` lifts it.
+- `operator` — the sanctioned operator halt, read with `operator_halt {reason, holder, since_ts}`. Holder `halt_merge_queue` is a deliberate operator action: leave it unless its reason's UNHALT condition holds. Holder null is the post-merge cross-check divergence hook, whose own escalation explains it. Not an orphan.
+- `unowned` — the genuine orphan: a lane halt with neither. It and a stale-owner `escalation` halt (above) are the orphans `unhalt_merge_queue` lifts; that tool also lifts an `operator` halt, but only once the operator's UNHALT condition holds.
+
+### `worktree_rebase_conflict` (blocking, NOT halt-owning)
+
+A requeue or inter-iteration `git merge main` stopped on conflicts inside `.worktrees/<id>`, and the WIP-save correctly refused to commit the conflict markers. The record owns **no** merge-queue halt (`get_merge_halt_status` never names it), and there is nothing in `project_root` to inspect: it blocks one task, not the fleet.
+
+It is often a mechanical per-file resolution, so read the task's `dry_run_proposals[-1]` when present and pass it into the spawn prompt.
+- **Attended:** spawn an interactive `/unblock` via `/spawn` (same arguments as above, category `worktree_rebase_conflict`, `cwd=<project_root>`).
+- **AFK:** leave it pending and put it in the digest.
+
+It is **not** B3-eligible: `skills/unblock-low-risk/SKILL.md` hard-ABORTs on any rebase conflict, so a launch would abort by construction.
 
 ### `scope_violation` (info or blocking)
 
@@ -2686,6 +2701,17 @@ The L1 rotation investigates first. A record reaching you is one it could not di
 2. Offer: (A) link or own the cause in an existing task; (B) file a fix task; (C) file a design-discussion gate (`execution_class="decision"`).
 3. Leave the escalation pending until the human picks one, and append `<esc-id>` to the wrapper-owned exclude-file (see "Starting the watcher" above) while it is pending.
 
+### `shadow_eval_storm` (blocking, L1/L2)
+
+The shadow coordinator files one L1 under the sentinel `task_id` `shadow-eval-storm-<project_id>`, role `orchestrator-scheduler`, when a storm guard trips (daily budget, failure streak, cost ratio or unreadable production cost) and pauses shadow eval for the project. The pause is durable and survives restarts.
+
+The act that lifts it is resolving that record with action `resume` through `resolve_issue`. `resolve_issue` without an `action` counts as `resume`, so ending the campaign takes an explicit `action='close_only'`. Any action other than `resume` leaves shadow eval paused, as does an in-process close that recorded no action. The harness appends the outcome to the record's resolution: the cleared cause and detail, or why nothing was lifted. If the condition still holds after a resume, shadow eval pauses again and files a new record. `OPERATIONS.md` §"Storm escape" has the full behaviour.
+
+**Handling:**
+1. Tell the human about the trip, with its cause and the record's detail.
+2. Never resume on your own. Leave the record pending, and append `<esc-id>` to the wrapper-owned exclude-file (see "Starting the watcher" above) while it is pending.
+3. The human's ruling decides: `resolve_issue(action='resume')` lifts the pause, and `resolve_issue(action='close_only')` ends the campaign with shadow eval left paused. Always pass the action: leaving it out means `resume`.
+
 ### `recon_*` categories
 
 `recon_failure`, `recon_backlog_overflow`, `recon_stale_run`, `recon_integrity_issue` — these are all fused-memory reconciliation problems.
@@ -2909,7 +2935,7 @@ its values may be passed to `resolve_issue`.
 - Terminal task statuses (`done`, `cancelled`) are never overwritten by any action.
 - The removed `terminate` parameter now raises a hard error naming the five actions above.
 - **L2 cluster cascade**: the action applies uniformly to the L2 and every member task. `queue.resolve()` cascades members via `resolved_by='l2-cascade:<L2-id>'`; the harness member callback reads the parent action from the queue read API. For `action='park'`: `queue.park()` keeps the L2 and all member L1s open (status=`pending`); each member task ends `blocked`, covered by its still-open member L1 escalation — the stranded-blocked sweep skips each because Fix #1b finds the open L1. That cover holds only where the member L1 pins. An `info` member never pins by itself, so treat its task as unheld (see the `park` row).
-- **Records under a sentinel** (`task_id` starting `__`, such as `__progress_stall__<id>`, task 14098): `restart` and `abandon` act on the record's `target_task_id`. Two refusals change nothing (`escalation/src/escalation/ruling_target.py::sentinel_ruling_refusal`). `park_on_sentinel_subject` refuses any `park`, because a sentinel record never holds its task: defer the task its `records` name instead. `ruling_names_no_task` refuses a `restart` or `abandon` when a record it acts on has no `target_task_id`: close it with `close_only`, then rule on the task's own record or use `release_workflow`. Judged over the L2's pending members when it has any, else over the record itself.
+- **Records under a sentinel** (`task_id` starting `__`). The families whose filer sets `target_task_id` are `__progress_stall__<id>` (task 14098), `__zero_progress_requeue__<id>`, `__recovery_veto_streak__<id>` and `__queued_work_requeue_storm__:<id>` (task 14496). `restart` and `abandon` on these act on the record's `target_task_id`. A record of the last three families filed before task 14496 has no `target_task_id`, so it meets the `ruling_names_no_task` refusal below, and its `close_only` guidance applies. Two refusals change nothing (`escalation/src/escalation/ruling_target.py::sentinel_ruling_refusal`). `park_on_sentinel_subject` refuses any `park`, because a sentinel record never holds its task: defer the task its `records` name instead. `ruling_names_no_task` refuses a `restart` or `abandon` when a record it acts on has no `target_task_id`: close it with `close_only`, then rule on the task's own record or use `release_workflow`. Judged over the L2's pending members when it has any, else over the record itself.
 - Legacy in-process callers with `resolution_action=None`: `dismiss=True` maps to `close_only`; `dismiss=False` maps to `resume`.
 - **`recut=True` (restart only, task 5516)**: the next dispatch parks the branch as `task/<id>-<stamp>`, quarantines the worktree and `.task-meta` (nothing is deleted), cuts fresh from current main and plans with the architect. The archived record carries `recut: true`, and the task's `metadata.recut_executed` names where everything went. With any other action, `resolve_issue` refuses `recut=True` with code `recut_requires_restart`. A `RESTART_RECUT_UNRECORDED` `infra_issue` L1 means the ruling did not persist. Its detail says which case applies: either the task is held `blocked`, or the ruling was dropped after the re-pend and the next dispatch may reuse the stale plan. In both cases, once the task store is healthy, resolve that L1 with `action='restart', recut=True`. Mechanics: `escalation/src/escalation/server.py::resolve_issue` and `orchestrator/src/orchestrator/recut_ruling.py`.
 

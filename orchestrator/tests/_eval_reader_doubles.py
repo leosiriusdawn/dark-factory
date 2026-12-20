@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from shared.cli_invoke import SubprocessResult
+from shared.cli_result import SubprocessResult
 
 __all__ = ['A_HEADING', 'B_HEADING', 'RecordingRunner', 'pairwise_sections']
 

@@ -16,7 +16,7 @@ import pytest
 import pytest_asyncio
 from _git_fixtures import seed_repo
 from _workflow_helpers import FakeBriefing, FakeScheduler, _make_git_ops, fixed_prompt
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
 
 from orchestrator.agents import sandbox_dispatch

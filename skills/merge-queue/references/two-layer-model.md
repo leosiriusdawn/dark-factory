@@ -125,7 +125,9 @@ RU-tracked, independent of quarantine, so a host accumulating failures below the
 quarantine threshold is visible too — `unavailable_since` is an absolute epoch
 (for log correlation), `unavailable_secs` the derived downtime relative to the
 snapshot's own clock (the "how long has this host been down" form, matching every
-other age field). `hosts == []` means the allocator has not been built yet (no
+other age field). For a divergence bench, `reason` and `unavailable_since` /
+`unavailable_secs` come from its stored record (task 7267), not from an RU
+episode. `hosts == []` means the allocator has not been built yet (no
 verify dispatched) — deliberately not a fabricated `local` entry.
 
 An RU-tracked host with **no allocator slot** (an orphan — e.g. a remote dropped
@@ -500,7 +502,7 @@ API as one-statement delegators.
 | `MergeIntake.request_redispatch()` / `next_redispatch()` | merge_lane/intake_buffers.py | Park an item for re-dispatch (back, or front with `front=True`) and pop the next one |
 | `MERGE_WORKER_SHUTDOWN_REASON` | merge_lane/queue_store.py | Shutdown reason whose `blocked` outcome keeps a request in the durable journal |
 | `JournaledMergeQueue` / `MergeQueueStore.admit()` | merge_lane/queue_store.py | The harness's merge queue journals each request it accepts, at its put (task 4839); `admit` removes the record at a terminal that does not survive a restart |
-| `survives_restart()` | merge_lane/queue_store.py | Whether a settled request comes back on the next start: a shutdown outcome or a non-operator cancel does; every other terminal drops its journal record |
+| `survives_restart()` | merge_lane/queue_store.py | Whether a settled request comes back on the next start: a shutdown outcome does; every other terminal, any cancel included, drops its journal record |
 | `HaltState` | merge_lane/halt.py | Lane halts, their owners and the operator halt |
 | `TipRelation` / `classify_tip_relation()` / `resolve_divergent()` | merge_lane/tip_relation.py | Topological relation of two branch tips (SAME / SUPERSET / SUBSET / DIVERGENT); a DIVERGENT pair is resolved by patch-id content comparison |
 | `AttachAction` / `decide_attach_action()` / `resolve_attach_action()` | merge_lane/tip_relation.py | What a new submission for an already in-flight branch does (COALESCE / RESNAPSHOT / ATTACH_AND_CHAIN / ATTACH_CONTAINMENT) |

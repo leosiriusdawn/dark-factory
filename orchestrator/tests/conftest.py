@@ -55,6 +55,7 @@ from df_pytest_isolation import (
     reject_unsafe_basetemp,
 )
 from df_pytest_scratch_temp import arm_scratch_temp_root
+from df_pytest_stable_ids import arm_stable_node_id_guard
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
@@ -688,6 +689,7 @@ def pytest_configure(config: pytest.Config) -> None:
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_fleet_dir_isolation(config)

@@ -22,6 +22,7 @@ from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.metrics import CANDIDATE_ROLES, RoleUnderTest
 from orchestrator.event_store import ShadowSkipReason
 from orchestrator.shadow_open_policy import (
+    ARM_SKIP_REASONS,
     ArmInputs,
     BlockInputs,
     HostVerdict,
@@ -240,6 +241,10 @@ class TestArmGatePrecedence:
 
         assert decision is _R.NO_CREDENTIALS
 
+    def test_a_role_the_shape_does_not_admit_is_no_arm_gate_reason(self):
+        """A mis-roled name is no arm of the block, so the report never counts it as a missed block."""
+        assert ShadowSkipReason.ROLE_NOT_ADMITTED not in ARM_SKIP_REASONS
+
 
 def _consequence_inputs(**overrides) -> BlockInputs:
     return _block_inputs(**{
@@ -356,13 +361,13 @@ _MIMO_BASE_URL = 'https://token-plan-sgp.xiaomimimo.com/anthropic'
 class TestCandidateFacts:
     def test_a_blank_endpoint_token_is_no_credentials(self, monkeypatch):
         monkeypatch.setenv('ZAI_API_KEY', '')
-        config = get_config_by_name('glm-5.3-endpoint')
+        config = get_config_by_name('glm-5.4-endpoint')
         assert config is not None
         assert candidate_has_credentials(config) is False
 
     def test_a_populated_endpoint_token_is_credentials(self, monkeypatch):
         monkeypatch.setenv('ZAI_API_KEY', 'zai-test-key')
-        config = get_config_by_name('glm-5.3-endpoint')
+        config = get_config_by_name('glm-5.4-endpoint')
         assert config is not None
         assert candidate_has_credentials(config) is True
 
@@ -376,7 +381,7 @@ class TestCandidateFacts:
         assert config is not None
         assert candidate_has_credentials(config) is True
 
-    @pytest.mark.parametrize('name', ['glm-5.3-endpoint', 'glm-5.3-flash-endpoint'])
+    @pytest.mark.parametrize('name', ['glm-5.4-endpoint', 'glm-5.3-flash-endpoint'])
     def test_glm_endpoint_candidates_are_subscription(self, name):
         config = get_config_by_name(name)
         assert config is not None

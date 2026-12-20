@@ -14,7 +14,8 @@ from typing import Any
 import pytest
 from _eval_reader_doubles import RecordingRunner, pairwise_sections
 from _eval_refusal import answered, refused_agent_result
-from shared.cli_invoke import AgentResult, no_mcp_servers_config
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_result import AgentResult
 
 from orchestrator.evals import judge
 from orchestrator.evals.configs import CODEX_SOL_MODEL

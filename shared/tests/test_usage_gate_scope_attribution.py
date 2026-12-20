@@ -22,16 +22,14 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _usage_gate_seam import RecordingCostStore, pin_inert_probe_cli, token_for
 
+from shared.account_state import AccountPhase
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import (
-    AgentResult,
-    AllAccountsCappedException,
-    invoke_with_cap_retry,
-)
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import CapHit
 from shared.testing import claim_probe, drive_to, observe_alone, snapshot_of
-from shared.usage_gate import AccountPhase, AccountVerdict, Decision, InvokeSlot, UsageGate
+from shared.usage_gate import AccountVerdict, Decision, InvokeSlot, UsageGate
 
 SCOPE = 'claude-fable-5'
 
