@@ -74,6 +74,7 @@ from shared.mcp_missing_arguments import MissingArgumentMiddleware
 from shared.plan_deviation import DeviationRecord, UnknownDeviationKind
 
 from orchestrator import (
+    branch_growth,
     defect_tests,
     grant_edits,
     plan_decisions,
@@ -514,7 +515,9 @@ def _create_plan(
     # descope record (`plan_descope.DESCOPE_PLAN_KEYS`), whose prose already
     # passed the inbound guard on `record_descoped_step`, and the quarantine
     # back-pointer (`quarantine_provenance.QUARANTINED_FROM_KEY`), which the
-    # orchestrator writes and which carries no agent prose, and the
+    # orchestrator writes and which carries no agent prose, the growth
+    # record (`branch_growth.BRANCH_GROWTH_KEY`), orchestrator-written
+    # integers with no agent prose, and the
     # `dropped_files` records the new files list does not re-declare (task
     # 13175), whose reasons already passed the inbound guard on
     # `drop_plan_file` / `close_grant_step_unchanged` and which the next
@@ -565,6 +568,7 @@ def _create_plan(
         if isinstance(existing, dict):
             carried.update(plan_descope.descope_record_of(existing))
             carried.update(quarantine_provenance.quarantined_from_of(existing))
+            carried.update(branch_growth.branch_growth_of(existing))
             if drops := drops_not_redeclared(existing.get('dropped_files'), set(files)):
                 carried['dropped_files'] = drops
             replaced = Plan.from_json(existing)
@@ -1129,24 +1133,35 @@ def _update_plan_metadata(
     artifacts: TaskArtifacts,
     files: list[str] | str | None = None,
     analysis: str | None = None,
+    request_growth_revalidation: bool = False,
 ) -> dict[str, Any]:
     plan, markup_facts = _read_plan_repaired(artifacts)
     if not plan:
         return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
 
+    growth: branch_growth.BranchGrowth | None = None
+    if request_growth_revalidation:
+        try:
+            growth = branch_growth.BranchGrowth.from_plan(plan).regranted()
+        except ValueError as exc:
+            return _with_markup_repairs(
+                {'status': 'error', 'message': f'The stored growth record cannot be updated: {exc}'},
+                markup_facts,
+            )
+        plan[branch_growth.BRANCH_GROWTH_KEY] = growth.to_mapping()
     if files is not None:
         plan['files'] = _coerce_files(files)
         _forget_redeclared_drops(plan)
     if analysis is not None:
         plan['analysis'] = analysis
     artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
-    return _with_markup_repairs(
-        {
-            'status': 'ok',
-            'files': len(plan.get('files', [])),
-        },
-        markup_facts,
-    )
+    response: dict[str, Any] = {
+        'status': 'ok',
+        'files': len(plan.get('files', [])),
+    }
+    if growth is not None:
+        response['growth_revalidations_remaining'] = growth.remaining
+    return _with_markup_repairs(response, markup_facts)
 
 
 def _forget_redeclared_drops(plan: dict) -> None:
@@ -2277,6 +2292,7 @@ def _server_with_every_tool(
     def update_plan_metadata(
         files: list[str] | str | None = None,
         analysis: str | None = None,
+        request_growth_revalidation: bool = False,
     ) -> dict[str, Any]:
         """Update the plan's top-level metadata without touching steps or prerequisites.
 
@@ -2291,8 +2307,11 @@ def _server_with_every_tool(
                 comma/newline-delimited string) and recovers it into a clean
                 list; leave unset/None to keep the existing files unchanged.
             analysis: Updated analysis text.
+            request_growth_revalidation: True asks for one more growth-triggered
+                revalidation once the branch has grown plan_growth_revalidation_commits
+                more commits past this review.
         """
-        return _update_plan_metadata(artifacts, files, analysis)
+        return _update_plan_metadata(artifacts, files, analysis, request_growth_revalidation)
 
     @tool
     @accepts_markup_override

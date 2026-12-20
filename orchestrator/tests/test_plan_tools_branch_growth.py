@@ -14,7 +14,12 @@ import pytest
 
 from orchestrator.artifacts import PlanState, TaskArtifacts
 from orchestrator.branch_growth import BRANCH_GROWTH_KEY, BranchGrowth, stamp_branch_growth
-from orchestrator.mcp.plan_tools import _add_plan_step, _confirm_plan, _create_plan, _update_plan_metadata
+from orchestrator.mcp.plan_tools import (
+    _add_plan_step,
+    _confirm_plan,
+    _create_plan,
+    _update_plan_metadata,
+)
 
 
 @pytest.fixture()
