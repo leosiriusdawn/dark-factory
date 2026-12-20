@@ -14,7 +14,7 @@ import logging
 import math
 from collections.abc import Awaitable, Callable
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from _eval_refusal import (
@@ -38,6 +38,7 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 from shared.testing import make_gate_mock
+from shared.testing_retry_clock import fake_retry_clock
 
 from orchestrator.agents.zcode_backend import parse_zcode_output
 from orchestrator.evals.measurement import (
@@ -572,7 +573,9 @@ class TestMeasuredCall:
         assert calls[0]['backend'] == 'claude'
 
     async def test_transport_refusal_is_unmeasured_and_never_parsed(self):
-        invoke, _ = _recording_invoke(_cap_agent_result(cost_usd=0.3))
+        # A cap is no longer a refusal (it is waited out); a 5xx still is.
+        refused = dataclasses.replace(_server_error_result(529), cost_usd=0.3)
+        invoke, calls = _recording_invoke(refused)
 
         outcome = await measured_call(
             invoke, _never_parse, stage=MeasurementStage.JUDGE, backend='claude',
@@ -581,8 +584,46 @@ class TestMeasuredCall:
 
         assert isinstance(outcome, Unmeasured)
         assert outcome.stage is MeasurementStage.JUDGE
-        assert outcome.cause is UnmeasuredCause.CAP_HIT
+        assert outcome.cause is UnmeasuredCause.SERVER_ERROR
         assert outcome.cost_usd == 0.3
+        assert len(calls) == 1
+
+    async def test_an_ungated_cap_is_waited_out_then_scored(self):
+        """Leo's rule (2026-12-20): with no gate there is no failover, but a cap still waits."""
+        # The capped attempt carries a session, so the retry loop COULD resume it.
+        capped = dataclasses.replace(_cap_agent_result(cost_usd=0.2), session_id='sess-judge')
+        invoke, calls = _recording_invoke(capped, _answer('{"x": 2}', cost_usd=0.5))
+
+        fake, clock = fake_retry_clock()
+        outcome = await measured_call(
+            invoke, json_answer, stage=MeasurementStage.JUDGE, backend='claude',
+            prompt='P', clock=clock,
+        )
+
+        assert isinstance(outcome, Scored)
+        assert outcome.value == {'x': 2}
+        assert outcome.cost_usd == pytest.approx(0.7)
+        assert len(calls) == 2
+        # The capped attempt had a session to resume, yet measured_call still
+        # retries fresh with the real prompt: a stateless judge is never resumed.
+        assert calls[1]['prompt'] == 'P'
+        assert 'resume_session_id' not in calls[1]
+        assert len(fake.sleeps) == 1
+
+    async def test_an_ungated_cap_whose_patience_is_spent_is_cap_exhausted(self):
+        invoke, calls = _recording_invoke(_cap_agent_result(cost_usd=0.3))
+
+        fake, clock = fake_retry_clock()
+        outcome = await measured_call(
+            invoke, _never_parse, stage=MeasurementStage.JUDGE, backend='claude',
+            prompt='P', max_cap_retries=1, clock=clock,
+        )
+
+        assert isinstance(outcome, Unmeasured)
+        assert outcome.cause is UnmeasuredCause.CAP_EXHAUSTED
+        assert outcome.cost_usd == pytest.approx(0.3)
+        assert len(calls) == 1
+        assert fake.sleeps == ()
 
     async def test_a_judge_child_that_died_at_init_is_a_launch_failure_not_parsed(self):
         invoke, _ = _recording_invoke(claude_launch_failure())
@@ -674,22 +715,24 @@ class TestMeasuredCall:
             ],
             ['tok-a', 'tok-b'],
         )
-        invoke, calls = _recording_invoke(
-            _cap_agent_result(cost_usd=0.2), _answer('{"x": 2}', cost_usd=0.5),
-        )
+        # The capped attempt carries a session, so failover COULD resume it.
+        capped = dataclasses.replace(_cap_agent_result(cost_usd=0.2), session_id='sess-judge')
+        invoke, calls = _recording_invoke(capped, _answer('{"x": 2}', cost_usd=0.5))
 
-        with patch('shared.cli_invoke.asyncio.sleep', AsyncMock()):
-            outcome = await measured_call(
-                invoke, json_answer, stage=MeasurementStage.JUDGE,
-                backend='claude', usage_gate=gate, prompt='P',
-            )
+        _, clock = fake_retry_clock()
+        outcome = await measured_call(
+            invoke, json_answer, stage=MeasurementStage.JUDGE,
+            backend='claude', usage_gate=gate, prompt='P', clock=clock,
+        )
 
         assert isinstance(outcome, Scored)
         assert outcome.value == {'x': 2}
         assert outcome.cost_usd == pytest.approx(0.7)
         assert len(calls) == 2
         assert calls[1]['oauth_token'] == 'tok-b'
+        # Failover retries fresh with the real prompt: a stateless judge is never resumed.
         assert calls[1]['prompt'] == 'P'
+        assert 'resume_session_id' not in calls[1]
 
     async def test_a_gated_call_declares_background_work_named_for_its_stage(self):
         gate = make_gate_mock()

@@ -24,7 +24,7 @@ from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _eval_refusal import answered, refused_agent_result
+from _eval_refusal import answered, server_refused_agent_result
 from _orch_helpers import build_usage_gate
 from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_result import AgentResult, CliSubtype
@@ -1667,7 +1667,7 @@ class TestRunAndScore:
             refused = 'REFUSED_MARKER' in str(kwargs['prompt'])
             matched.append('REFUSED_MARKER' if refused else 'OK_MARKER')
             if refused:
-                return refused_agent_result()
+                return server_refused_agent_result()
             return answered({'matches': [{
                 'reviewer_issue_index': 0, 'ground_truth_id': 'd_ok_gt',
                 'confidence': 0.9, 'reasoning': 'same bug',

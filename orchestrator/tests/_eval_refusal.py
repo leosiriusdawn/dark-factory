@@ -1,9 +1,20 @@
-"""AgentResult doubles of a cell's never-answered invocations, and a parseable answer beside it."""
+"""Doubles for a cell's never-answered invocations: the AgentResults, and the retry loop that ends them.
+
+The AgentResults (a cap refusal, a launch failure, a parseable answer beside
+them) are what an eval invoke returns. Since Leo's rule (2026-12-20) the retry
+loop waits out every cap, so a cap refusal ends a cell only under a loop whose
+patience is spent: ``cap_retry_without_patience`` is that loop, kept here
+beside the refusal it pairs with.
+"""
 
 from __future__ import annotations
 
+import functools
 import json
+from collections.abc import Awaitable, Callable
+from unittest.mock import AsyncMock
 
+from shared.cli_invoke import RetryClock, invoke_with_cap_retry
 from shared.cli_result import AgentResult, SubprocessResult, parse_claude_output
 
 REFUSAL_COST_USD = 0.31
@@ -33,6 +44,42 @@ def refused_agent_result(cost_usd: float = REFUSAL_COST_USD) -> AgentResult:
         duration_ms=1200,
         turns=0,
     )
+
+
+# classify_unmeasured's reason for a body-less 5xx: the status, nothing else.
+SERVER_REFUSAL_REASON = 'HTTP 529'
+
+
+def server_refused_agent_result(cost_usd: float = REFUSAL_COST_USD) -> AgentResult:
+    """A transport refusal that is not a cap: an HTTP 529 the retry loop returns.
+
+    Since Leo's rule (2026-12-20) ``invoke_with_cap_retry`` waits out a cap
+    instead of returning it, gate or no gate, so a call site's "a refused call
+    is unmeasured, never parsed" test answers with this rather than
+    :func:`refused_agent_result`, which the loop would sleep on and re-dispatch.
+    """
+    return AgentResult(
+        success=False,
+        subtype='error',
+        api_error_status=529,
+        output='',
+        cost_usd=cost_usd,
+        duration_ms=1200,
+        turns=0,
+    )
+
+
+def cap_retry_without_patience() -> Callable[..., Awaitable[AgentResult]]:
+    """The real ``invoke_with_cap_retry`` with a patience of one cap and a frozen clock.
+
+    Since Leo's rule (2026-12-20) the loop waits out every cap, gated or not,
+    so a double that answers :func:`refused_agent_result` forever would loop
+    without end. A test about a capped cell passes this as its ``cap_retry``:
+    the first cap spends the patience and raises ``AllAccountsCappedException``,
+    whose message reads ``(0.0s elapsed)`` because the clock never moves.
+    """
+    clock = RetryClock(monotonic=lambda: 0.0, sleep=AsyncMock())
+    return functools.partial(invoke_with_cap_retry, max_cap_retries=1, clock=clock)
 
 
 def answered(payload: dict, cost_usd: float = 0.0) -> AgentResult:

@@ -301,9 +301,16 @@ async def measured_call(
     ``Scored`` iff *parse* returned; otherwise ``Unmeasured`` naming why — a
     transport refusal, cap patience exhausted, or an answer *parse* rejected
     with ``ValueError``/``TypeError``/``KeyError``. Never fabricates a value.
-    ``cost_usd`` is the spend summed over every attempt. With *usage_gate* the
-    call runs through ``invoke_with_cap_retry``, which injects each account's
-    credentials into *invoke_kwargs*. Any other exception propagates. Every
+    ``cost_usd`` is the spend summed over every attempt. With or without a
+    *usage_gate* the call runs through ``invoke_with_cap_retry``, which waits
+    out a cap (``shared/src/shared/cli_invoke.py``'s module docstring); a gate
+    adds account failover, injecting each account's credentials into
+    *invoke_kwargs*. A capped attempt is retried fresh, never resumed: every
+    measured call is a stateless one-shot with no config dir, so a resume
+    could send the cap-hit continuation to a session whose real prompt never
+    ran. ``CAP_EXHAUSTED`` means the loop's patience bound was spent; a
+    caller narrows it through *invoke_kwargs* (``max_cap_retries``,
+    ``cap_wait_sanity_secs``). Any other exception propagates. Every
     call declares the fleet identity ``_eval_spawn_env`` builds for *stage*
     as ``spawn_env``, because the ``/tmp`` cwd the judges run in names no
     project; a caller passing its own ``spawn_env`` gets a ``TypeError``.
@@ -324,20 +331,16 @@ async def measured_call(
         return attempt
 
     try:
-        if usage_gate is None:
-            result = await _attempt(
-                backend=backend, spawn_env=spawn_env, **invoke_kwargs,
-            )
-        else:
-            result = await invoke_with_cap_retry(
-                usage_gate, name, invoke_fn=_attempt, backend=backend,
-                spawn_env=spawn_env,
-                work_class=WorkClass(
-                    kind=WorkKind.BACKGROUND, project_id=_EVAL_HARNESS_PROJECT,
-                    role=_eval_role(stage),
-                ),
-                **invoke_kwargs,
-            )
+        result = await invoke_with_cap_retry(
+            usage_gate, name, invoke_fn=_attempt, backend=backend,
+            spawn_env=spawn_env,
+            work_class=WorkClass(
+                kind=WorkKind.BACKGROUND, project_id=_EVAL_HARNESS_PROJECT,
+                role=_eval_role(stage),
+            ),
+            resume_on_cap_hit=False,
+            **invoke_kwargs,
+        )
     except AllAccountsCappedException as e:
         logger.warning(f'{name}: unmeasured, cap patience exhausted: {e}')
         return Unmeasured(

@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _campaign_gate_helpers import eval_base_config
+from _eval_refusal import cap_retry_without_patience
 from _orch_helpers import build_usage_gate
 from shared.backends import AGENT_CLI_BACKENDS, Backend
 from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
@@ -519,6 +520,11 @@ def _capped(**over) -> AgentResult:
     return AgentResult(**(fields | over))
 
 
+def _server_refused(**over) -> AgentResult:
+    """A transport refusal that is not a cap: the loop returns it rather than waiting."""
+    return _capped(**({'output': 'API Error: 529 Overloaded', 'api_error_status': 529} | over))
+
+
 def _one_account_gate():
     return build_usage_gate(
         [AccountConfig(name='max-only', oauth_token_env='CLAUDE_OAUTH_ONLY')],
@@ -736,19 +742,26 @@ class TestInvokeArchitectExits:
         assert attempt.outcome is EvalOutcome.BLOCKED
         assert attempt.plan == _scorable_plan()
 
-    async def test_a_refusal_is_marked_with_the_banked_spend(self, tmp_path: Path):
-        cell = _cell(tmp_path, invoke=AsyncMock(return_value=_capped(cost_usd=0.9)))
+    async def test_a_cap_whose_patience_is_spent_is_marked_with_the_banked_spend(
+        self, tmp_path: Path,
+    ):
+        # A cap is waited out, never returned (Leo's rule 2026-12-20), so a
+        # capped cell ends only when the loop's patience is spent.
+        cell = _cell(
+            tmp_path, invoke=AsyncMock(return_value=_capped(cost_usd=0.9)),
+            cap_retry=cap_retry_without_patience(),
+        )
 
         attempt = await _invoke(cell)
 
         assert attempt.outcome is EvalOutcome.BLOCKED
         marker = _marker(attempt)
-        assert marker.cause is UnmeasuredCause.CAP_HIT
+        assert marker.cause is UnmeasuredCause.CAP_EXHAUSTED
         assert marker.cost_usd == pytest.approx(0.9)
         assert attempt.cost_usd == pytest.approx(0.9)
 
     @pytest.mark.parametrize(('result', 'cause'), [
-        (_capped(), UnmeasuredCause.CAP_HIT),
+        (_server_refused(), UnmeasuredCause.SERVER_ERROR),
         (_answered(), UnmeasuredCause.HARNESS_ERROR),
     ], ids=['after-a-refusal', 'after-an-answer'])
     async def test_an_unreadable_plan_keeps_the_result_and_the_more_specific_marker(
@@ -865,7 +878,7 @@ class TestInvokeArchitectExits:
 _EXIT_ROWS: dict[str, Callable[[Path], _Cell]] = {
     'answered': lambda tmp_path: _cell(tmp_path, plan=_scorable_plan()),
     'refused': lambda tmp_path: _cell(
-        tmp_path, invoke=AsyncMock(return_value=_capped()),
+        tmp_path, invoke=AsyncMock(return_value=_server_refused()),
     ),
     'plan-unreadable': lambda tmp_path: _cell(tmp_path, plan_error=OSError('x')),
     'timeout': lambda tmp_path: _cell(

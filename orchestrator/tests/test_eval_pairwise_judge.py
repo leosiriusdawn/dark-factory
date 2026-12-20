@@ -1,7 +1,7 @@
 """The one blinded pairwise judge (evals/judge.py): its case, prompt, seats and answer.
 
 Each seat is built with a recording ``invoke`` that answers with
-``_eval_refusal.answered`` or ``refused_agent_result``; no real CLI runs.
+``_eval_refusal.answered`` or ``server_refused_agent_result``; no real CLI runs.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from _eval_reader_doubles import RecordingRunner, pairwise_sections
-from _eval_refusal import answered, refused_agent_result
+from _eval_refusal import answered, server_refused_agent_result
 from shared.claude_argv import no_mcp_servers_config
 from shared.cli_result import AgentResult
 
@@ -173,7 +173,7 @@ def _codex_seat(invoke: Callable[..., Awaitable[AgentResult]]) -> CodexJudge:
 @pytest.mark.parametrize('seat', [_claude_seat, _codex_seat], ids=['claude', 'codex'])
 @pytest.mark.parametrize(
     'result',
-    [refused_agent_result(), answered({'winner': 'C', 'confidence': 0.5, 'reasoning': 'r'})],
+    [server_refused_agent_result(), answered({'winner': 'C', 'confidence': 0.5, 'reasoning': 'r'})],
     ids=['refused', 'off-vocabulary-winner'],
 )
 async def test_a_refused_or_unparseable_judge_answer_is_unmeasured_at_the_pairwise_stage(seat, result):

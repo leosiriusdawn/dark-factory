@@ -2308,13 +2308,15 @@ class TestCancelledErrorReleaseProbeSlot:
 
 @pytest.mark.asyncio
 class TestCapRetryUnattributedCapHit:
-    """D4: an exact cap whose token resolves to no account is returned, not retried.
+    """An exact cap whose token resolves to no account is waited out, then re-dispatched.
 
-    Rewritten for S20 η.  These tests drove the deleted heuristic net with
-    ``lease_is_current`` forced False.  The slot now classifies the attempt
-    once; an exact cap it cannot attribute is UNATTRIBUTED_CAP, decide's row
-    10 returns it after one dispatch with no sleep, and its row still records
-    the account cap.  Its cost joins the session tally like every verdict's.
+    The slot classifies the attempt once; an exact cap it cannot attribute is
+    UNATTRIBUTED_CAP. Leo's rule (2026-12-20: an invocation never ends on a
+    cap) supersedes S20 D4, which returned it: decide's row 6 cools down a
+    pool cycle (the next lease can fail over) and the loop re-dispatches.
+    The capped attempt's row still
+    records the account cap, and its cost joins the session tally like every
+    verdict's.
     """
 
     @staticmethod
@@ -2323,7 +2325,7 @@ class TestCapRetryUnattributedCapHit:
         lease = AccountLease(name='gone', token='fake-token-gone', generation=0)
         return gate, AsyncMock(return_value=lease)
 
-    async def test_an_unattributed_cap_is_returned_after_one_dispatch(self):
+    async def test_an_unattributed_cap_is_waited_out_then_redispatched(self):
         gate, forged = self._gate_with_unresolvable_lease()
         cost_store = MagicMock()
         cost_store.save_invocation = AsyncMock()
@@ -2337,16 +2339,15 @@ class TestCapRetryUnattributedCapHit:
         finally:
             await gate.shutdown()
 
-        assert got.success is False
-        assert len(cli.calls) == 1
-        assert fake.sleeps == ()
-        assert gate.cumulative_cost == pytest.approx(0.25)
+        assert got.success is True
+        assert len(cli.calls) == 2
+        assert len(fake.sleeps) == 1
         assert {a.name: a.phase for a in gate._accounts} == {
             'a': AccountPhase.AVAILABLE, 'b': AccountPhase.AVAILABLE,
         }
-        cost_store.save_invocation.assert_awaited_once()
-        kw = cost_store.save_invocation.call_args.kwargs
-        assert (kw['capped'], kw['capped_reason'], kw['returned']) == (True, 'account', True)
+        capped, served = (c.kwargs for c in cost_store.save_invocation.await_args_list)
+        assert (capped['capped'], capped['capped_reason'], capped['returned']) == (True, 'account', False)
+        assert (served['capped'], served['returned']) == (False, True)
 
     async def test_account_reason_outranks_a_ceiling_reason(self):
         """An unattributed usage cap ends the run before any ceiling could be
@@ -2355,7 +2356,9 @@ class TestCapRetryUnattributedCapHit:
         gate, forged = self._gate_with_unresolvable_lease()
         cost_store = MagicMock()
         cost_store.save_invocation = AsyncMock()
-        cli = scripted_invoke(make_cap_result(cost_usd=0.25, agentic_turns=1))
+        cli = scripted_invoke(
+            make_cap_result(cost_usd=0.25, agentic_turns=1), make_result(output='complete'),
+        )
         try:
             fake, clock = fake_retry_clock()
             with patch.object(gate, 'before_invoke', forged):
@@ -2366,7 +2369,7 @@ class TestCapRetryUnattributedCapHit:
         finally:
             await gate.shutdown()
 
-        kw = cost_store.save_invocation.call_args.kwargs
+        kw = cost_store.save_invocation.await_args_list[0].kwargs
         assert kw['capped'] is True
         assert kw['capped_reason'] == 'account'
 

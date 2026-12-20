@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 from _eval_reader_doubles import pairwise_sections
-from _eval_refusal import answered, refused_agent_result
+from _eval_refusal import answered, server_refused_agent_result
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 from _shadow_judge_seed import (
     CANDIDATE,
@@ -337,7 +337,7 @@ async def test_records_are_saved_beside_the_candidate_result_with_both_cells_ver
 
 
 def _sol_refuses(call: dict[str, Any]) -> AgentResult:
-    return refused_agent_result() if call['backend'] == 'codex' else _a_wins(call)
+    return server_refused_agent_result() if call['backend'] == 'codex' else _a_wins(call)
 
 
 @pytest.mark.asyncio
