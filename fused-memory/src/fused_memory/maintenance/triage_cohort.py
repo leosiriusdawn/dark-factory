@@ -166,6 +166,10 @@ class ResolvedEvidence:
         object.__setattr__(self, 'readers', MappingProxyType(dict(self.readers)))
         object.__setattr__(self, 'flags', frozenset(self.flags))
 
+    def standing_flags(self, current: frozenset[OpFlag]) -> frozenset[OpFlag]:
+        """These facts plus every *current* one that owes no evidence, so a stand-in never hides harm found since."""
+        return self.flags | (current - PENDING_FLAGS)
+
     def as_record(self) -> dict[str, Any]:
         return {
             'readers': {reader.value: answers.as_record() for reader, answers in sorted(self.readers.items())},
@@ -226,6 +230,9 @@ class CohortOp:
     #: that found it owing nothing, carried through every owing evaluation since;
     #: :func:`cohort_ops` derives it and falls back on it once the pair text is
     #: gone. ``None`` when the op owes nothing or has never owed nothing.
+    #: An op carries ``owed_since`` exactly when it carries ``last_resolved``: only
+    #: evidence it once resolved can be re-owed from a later time, so evidence it
+    #: never resolved is always owed from *settled_at*, on a clock nothing resets.
     last_resolved: ResolvedEvidence | None = None
 
     def __post_init__(self) -> None:
@@ -250,6 +257,11 @@ class CohortOp:
         object.__setattr__(self, 'flags', frozenset(self.flags))
         if self.last_resolved is not None and not self.owes_evidence:
             raise ValueError(f'op {self.op_id!r} owes nothing, so it carries no earlier resolved evidence')
+        if (self.owed_since is None) != (self.last_resolved is None):
+            raise ValueError(
+                f'op {self.op_id!r} carries owed_since={self.owed_since!r} with last_resolved={self.last_resolved!r}; '
+                f'only evidence it once resolved is re-owed from a later time, so it needs both or neither'
+            )
 
     @property
     def linked(self) -> bool:
@@ -299,6 +311,16 @@ class CohortOp:
 
     def answers(self, reader: ReaderId) -> ReaderAnswers:
         return self.readers.get(reader, ReaderAnswers())
+
+    def on_last_resolved(self) -> CohortOp:
+        """This op with the answers it last resolved standing in for the evidence it re-owes,
+        or the op itself when it never resolved any."""
+        kept = self.last_resolved
+        if kept is None:
+            return self
+        return dataclasses.replace(
+            self, readers=kept.readers, flags=kept.standing_flags(self.flags), owed_since=None, last_resolved=None,
+        )
 
     def as_record(self) -> dict[str, Any]:
         return {
@@ -579,7 +601,7 @@ def cohort_ops(
         before = prior.get(_op_id(record))
         kept = _last_resolved(before)
         if trial.pair is None and kept is not None:
-            readers, flags = kept.readers, kept.flags | (flags - PENDING_FLAGS)
+            readers, flags = kept.readers, kept.standing_flags(flags)
         op = CohortOp(
             op_id=_op_id(record),
             project_id=record.project_id,

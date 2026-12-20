@@ -25,7 +25,9 @@ pass.
 * FULL stops at once on harm or lost instrumentation, and on evidence or an
   unreadable audit still owed after 72 h. Look j covers exactly the first 1000·2^(j−1)
   treated writes, and stops on a one-sided whole-parent bound at tail
-  0.01/(j(j+1)) once it holds 30 changes and 10 previews.
+  0.01/(j(j+1)) once it holds 30 changes and 10 previews. A look scores
+  re-owed evidence on the op's last resolved answers; only evidence never
+  resolved defers it.
 """
 
 from __future__ import annotations
@@ -87,7 +89,7 @@ __all__ = [
 ]
 
 #: Bump whenever a threshold, a definition or the evaluation's order changes.
-GATE_POLICY_VERSION: Final = 3
+GATE_POLICY_VERSION: Final = 4
 
 _DAY: Final = timedelta(days=1)
 _P95: Final = Fraction(19, 20)
@@ -230,6 +232,10 @@ class GateReason(StrEnum):
     SPARSE_DATA = 'sparse_data'
     #: A notice: the full phase is still sparse after the alert horizon.
     SPARSE_ALERT = 'sparse_alert'
+    #: A notice: the look stood these ops on the answers they last resolved,
+    #: whether or not it went on to compute bounds; their re-opened evidence is
+    #: still within its grace.
+    REOPENED_EVIDENCE = 'reopened_evidence'
 
 
 #: Refusals that mean the evidence was produced under other rules: a fresh shadow is required (PRD §5).
@@ -1202,10 +1208,15 @@ def _full(ctx: _Context) -> RolloutDecision:
         return ctx.decide(GateOutcome.STOP, [GateFinding(
             GateReason.MONITORING_CAP, look_draws(look), MAX_DRAWS, 'look',
         )], metrics, notices=notices)
-    cohort = treated[:policy.first_look_writes * 2 ** (look - 1)]
+    look_ops = treated[:policy.first_look_writes * 2 ** (look - 1)]
+    # Every op past its own grace already stopped the epoch above, so an op
+    # standing on its last resolved answers here is always young.
+    cohort = [op.on_last_resolved() for op in look_ops]
     look_changed = [op for op in cohort if op.changed]
     metrics |= _arm_counts('look.', cohort)
     metrics |= _readers(ctx, cohort, look_changed)[0] | _projects(ctx, cohort)[0]
+    if reopened := tuple(op.op_id for op in look_ops if op.last_resolved is not None):
+        notices.append(GateFinding(GateReason.REOPENED_EVIDENCE, len(reopened), op_ids=reopened))
     if owed := [*_owed(cohort), *unreadable.young]:
         notices.append(GateFinding(GateReason.AWAITING_EVIDENCE, len(owed)))
         return ctx.decide(GateOutcome.CONTINUE, (), metrics, notices=notices)
