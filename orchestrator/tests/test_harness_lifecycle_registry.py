@@ -214,6 +214,56 @@ class TestLifecycleRegistrationOrder:
         assert isinstance(sweep, BackgroundService)
         assert sweep.interval_secs == config.ptodo_liveness_sweep_interval_secs
 
+    def test_the_landing_test_probe_is_absent_by_default(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        assert 'landing-test-probe' not in [s.name for s in harness._lifecycle.services]
+
+    def test_an_enabled_landing_test_probe_registers_after_warm_lane_gc(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.landing_test_probe.enabled = True
+        config.landing_test_probe.interval_secs = 1234.0
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        after_gc = _CANONICAL_ORDER.index('warm-lane-gc') + 1
+        assert [s.name for s in harness._lifecycle.services] == [
+            *_CANONICAL_ORDER[:after_gc], 'landing-test-probe', *_CANONICAL_ORDER[after_gc:],
+        ]
+        [probe] = [s for s in harness._lifecycle.services if s.name == 'landing-test-probe']
+        assert isinstance(probe, BackgroundService)
+        assert probe.interval_secs == 1234.0
+
+    def test_the_landing_test_probe_follows_an_enabled_ptodo_liveness_sweep(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.ptodo_liveness_sweep_enabled = True
+        config.landing_test_probe.enabled = True
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        names = [s.name for s in harness._lifecycle.services]
+        assert names.index('landing-test-probe') == names.index('ptodo-liveness-sweep') + 1
+        assert names.index('deferred-suggestion-recovery') == names.index('landing-test-probe') + 1
+
+    @pytest.mark.asyncio
+    async def test_a_landing_test_probe_pass_without_a_runs_db_returns(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.landing_test_probe.enabled = True
+        harness = Harness(config)
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [probe] = [s for s in harness._lifecycle.services if s.name == 'landing-test-probe']
+        assert isinstance(probe, BackgroundService)
+
+        await probe.pass_fn()
+
     @pytest.mark.asyncio
     async def test_a_ptodo_liveness_sweep_pass_without_a_binary_warns(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
