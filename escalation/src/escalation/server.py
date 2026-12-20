@@ -6365,10 +6365,7 @@ def create_server(
         when it next dequeues it
         (orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._request_abandoned),
         but orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.snapshot
-        stops listing a decided request at once.  Because retirement yields the
-        loop (the C1 removal is awaited), the merge_request _waiters.pop
-        done-callback fires during the first cancel, so an immediate double-cancel
-        finds rec=None, misses the live tier and answers from the current-run tier.
+        stops listing a decided request at once.
 
         The tool is async so that future mutation runs on the event loop (not a FastMCP
         threadpool worker — PRD Open Q4 off-loop lesson).  The lookup → cancel sequence
