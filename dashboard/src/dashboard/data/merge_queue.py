@@ -1188,6 +1188,15 @@ class ActiveQueue:
     probe_configured: bool
 
 
+def _no_probe_reason(label: str) -> str:
+    """Why *label* has no live reading: no probe is configured for it.
+
+    The one wording :func:`resolve_active` and :func:`resolve_verifying_now`
+    both serve, since both read the same absent probe.
+    """
+    return f'no live get_merge_queue probe is configured for {label}'
+
+
 def resolve_active(
     label: str,
     live_map: Mapping[str, Mapping[str, Any]],
@@ -1209,10 +1218,7 @@ def resolve_active(
     live = live_map.get(label)
     if live is None:
         return ActiveQueue(
-            unknown_datum(
-                f'no live get_merge_queue probe is configured for {label}',
-                LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
-            ),
+            unknown_datum(_no_probe_reason(label), LIVE_QUEUE_FRESHNESS_BOUND_SECONDS),
             [],
             probe_configured=False,
         )
@@ -1239,10 +1245,7 @@ def resolve_verifying_now(
     """
     live = live_map.get(label)
     if live is None:
-        return unknown_datum(
-            f'no live get_merge_queue probe is configured for {label}',
-            LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
-        )
+        return unknown_datum(_no_probe_reason(label), LIVE_QUEUE_FRESHNESS_BOUND_SECONDS)
     return live['verifying_now']
 
 

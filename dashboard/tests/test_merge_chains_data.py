@@ -34,6 +34,7 @@ from dashboard.data.merge_chains import (
 from dashboard.data.merge_queue import (
     LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
     fetch_live_merge_queues,
+    resolve_active,
     resolve_verifying_now,
 )
 
@@ -447,6 +448,14 @@ class TestResolveVerifyingNow:
         assert datum.state is DatumState.UNKNOWN
         assert 'nolabel' in (datum.reason or '')
         assert datum.freshness_bound_seconds == LIVE_QUEUE_FRESHNESS_BOUND_SECONDS
+
+    async def test_no_probe_reads_as_the_in_queue_count_reads_it(self):
+        # One absent probe, one wording: both readings of it say the same.
+        live_map = await _probe(_PerPortHandler({8618: _reply()}), 8618)
+
+        in_queue = resolve_active('nolabel', live_map, {}, now=NOW).in_queue
+
+        assert resolve_verifying_now('nolabel', live_map).reason == in_queue.reason
 
     async def test_a_probed_label_reads_its_probe(self):
         live_map = await _probe(_PerPortHandler({8619: _reply()}), 8619)
