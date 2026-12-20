@@ -29,7 +29,7 @@ from _queued_work_settle_rig import (
 )
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
-from _stacked_repo import commit_files, git, ledger_of
+from _stacked_repo import commit_files, git, ledger_of, merge_main_resolving
 from _startup_harness import merge_lane_harness_factory
 from _workflow_helpers import submit_blocking_l0
 from escalation.models import Escalation
@@ -146,6 +146,111 @@ class TestRows17And39AWaitThenAReplayOntoMain:
             for task_id in ('S', 'N'):
                 finalized = min(_row_ids(scene, EventType.merge_finalized, task_id))
                 assert all(released > finalized for released in _row_ids(scene, EventType.lock_released, task_id))
+
+
+async def _commit_on_main(scene: BoundaryScene, writes: dict[str, str], message: str) -> str:
+    """Commit *writes* on main from a scratch worktree: the lane's landings leave
+    the main checkout's working tree behind, so a commit there would undo them."""
+    root = scene.git_ops.project_root
+    old_main = await scene.main()
+    scratch = root.parent / f'main-commit-{old_main[:12]}'
+    await git(root, 'worktree', 'add', '--detach', str(scratch), old_main)
+    await git(scratch, 'config', 'user.email', 'test@test.com')
+    await git(scratch, 'config', 'user.name', 'Test')
+    new_main = await commit_files(scratch, writes, message)
+    await git(root, 'update-ref', 'refs/heads/main', new_main, old_main)
+    await git(root, 'worktree', 'remove', '--force', str(scratch))
+    return new_main
+
+
+def _reviewer_calls(scene: BoundaryScene, task_id: str) -> int:
+    return len([call for call in scene.agents.calls if call.task_id == task_id and call.role.startswith('reviewer')])
+
+
+class TestABranchThatMergedMainCarriesItsResolvedTree:
+    """Task 14699: N merges main over a conflict after S lands; the settle carries N's resolved tree onto that main."""
+
+    async def _n_merged_main(
+        self, scene: BoundaryScene, *, then: Callable[[], Any] | None = None,
+    ) -> tuple[Any, asyncio.Task[TaskReport | None], dict[str, str]]:
+        """S queued holding f.py; N's work, then main writes g.py, S lands, and N merges main resolving g.py."""
+        root = scene.git_ops.project_root
+        s_request = await scene.queue_in_lane('S', {'f.py': 's\n'}, files=('f.py',))
+        scene.agents.work['N'] = {'f.py': 's\nn\n', 'g.py': 'n\n'}
+        seen: dict[str, str] = {}
+
+        async def merge_main(worktree: Path) -> None:
+            # S lands first: on a main that moved, the lane would land S's
+            # commit re-applied, and N would no longer be built on a tip that is on main.
+            s_outcome = await scene.land(s_request)
+            assert s_outcome.status == 'done', s_outcome
+            await _commit_on_main(scene, {'g.py': 'x\n'}, 'main writes g.py')
+            seen['merged_main'] = await merge_main_resolving(worktree, {'g.py': 'x\nn\n'})
+            if then is not None:
+                await then()
+
+        scene.agents.after_work['N'] = merge_main
+        n_slot = scene.start(pending('N', 'f.py', 'g.py'))
+        return s_request, n_slot, seen
+
+    async def test_n_lands_its_resolved_tree_without_its_base_and_without_a_merger(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            root = scene.git_ops.project_root
+            _, n_slot, seen = await self._n_merged_main(scene)
+            await scene.until(lambda: 'merged_main' in seen, label='N merges main', slot=n_slot)
+            n_base = (await ledger_of(scene.git_ops).read('task/N')).base
+            assert n_base is not None
+            await scene.until(lambda: _at_merge_entry(scene, 'N'), label='N reaches merge entry', slot=n_slot)
+            verifies, reviews = scene.verify.count('N'), _reviewer_calls(scene, 'N')
+
+            report = await wait_responsive(n_slot, label="N's slot ends")
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert await _on_main(scene, 'g.py') == 'x\nn\n'
+            assert await _on_main(scene, 'f.py') == 's\nn\n'
+            assert not is_ancestor(root, n_base, await scene.main()), 'the base landed with N'
+            assert _merger_calls(scene, 'N') == []
+            assert scene.verify.count('N') == verifies, 'the carried tree is the verified tree'
+            assert _reviewer_calls(scene, 'N') == reviews
+            [n_request] = _requests_of(scene, 'N')
+            assert n_request.submitted_by_settle is True
+            assert _first_enqueue_stamped(scene, 'N')
+            [settled_id] = _row_ids(scene, EventType.early_start_settled, 'N')
+            assert settled_id < min(_row_ids(scene, EventType.merge_queued, 'N'))
+            [settled] = [row['data'] for row in scene.events(EventType.early_start_settled) if row['task_id'] == 'N']
+            assert settled['own_work'] == 'carried'
+            finalized = min(_row_ids(scene, EventType.merge_finalized, 'N'))
+            assert all(released > finalized for released in _row_ids(scene, EventType.lock_released, 'N'))
+
+    async def test_n_still_lands_after_main_advanced_past_the_main_it_merged(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            root = scene.git_ops.project_root
+            landed_a: list[str] = []
+
+            async def land_a() -> None:
+                a_request = await scene.queue_in_lane('A', {'a.py': 'a\n'}, files=('a.py',))
+                a_outcome = await scene.land(a_request)
+                assert a_outcome.status == 'done', a_outcome
+                landed_a.append(await scene.main())
+
+            _, n_slot, seen = await self._n_merged_main(scene, then=land_a)
+            await scene.until(lambda: 'merged_main' in seen, label='N merges main', slot=n_slot)
+            n_base = (await ledger_of(scene.git_ops).read('task/N')).base
+            assert n_base is not None
+
+            report = await wait_responsive(n_slot, label="N's slot ends")
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert landed_a and landed_a[0] != seen['merged_main']
+            assert await _on_main(scene, 'a.py') == 'a\n'
+            assert await _on_main(scene, 'g.py') == 'x\nn\n'
+            assert not is_ancestor(root, n_base, await scene.main()), 'the base landed with N'
+            [settled] = [row['data'] for row in scene.events(EventType.early_start_settled) if row['task_id'] == 'N']
+            assert settled['own_work'] == 'carried'
 
 
 class TestRow29AGatingEscalationAtMergeEntry:

@@ -279,15 +279,17 @@ class MergedMainScene:
         return ledger_of(self.git_ops)
 
 
-async def _n_merges_main(n_wt: Path) -> str:
-    """N merges main over the add/add conflict on g.txt and resolves it; returns the main it merged."""
-    merged_main = await rev_parse(n_wt, 'main')
-    rc, _, _ = await _run(['git', 'merge', '--no-edit', 'main'], cwd=n_wt)
+async def merge_main_resolving(worktree: Path, resolutions: dict[str, str]) -> str:
+    """Merge main into *worktree*'s branch, which must conflict, write each of
+    *resolutions* over its path, stage and commit; returns the main merged."""
+    merged_main = await rev_parse(worktree, 'main')
+    rc, _, _ = await _run(['git', 'merge', '--no-edit', 'main'], cwd=worktree)
     if rc == 0:
-        raise SceneGitError('N merging main was expected to conflict on g.txt')
-    (n_wt / G_FILE).write_text(G_RESOLVED)
-    await git(n_wt, 'add', '--', G_FILE)
-    await git(n_wt, 'commit', '--no-edit')
+        raise SceneGitError(f'merging main into {worktree} was expected to conflict')
+    for name, content in resolutions.items():
+        (worktree / name).write_text(content)
+    await git(worktree, 'add', '--', *resolutions)
+    await git(worktree, 'commit', '--no-edit')
     return merged_main
 
 
@@ -314,7 +316,7 @@ async def build_merged_main_scene(
     if not merge_main_before_landing:
         await land_s()
     await commit_files(root, {G_FILE: 'x\n'}, 'main writes g.txt')
-    merged_main = await _n_merges_main(n_wt)
+    merged_main = await merge_main_resolving(n_wt, {G_FILE: G_RESOLVED})
     if merge_main_before_landing:
         await land_s()
     n_tip = await commit_files(n_wt, {H_FILE: 'h\n'}, 'n2: write h.txt')
