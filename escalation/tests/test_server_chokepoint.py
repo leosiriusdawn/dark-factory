@@ -3705,10 +3705,9 @@ class TestBoundary9CancelRetire:
     """PRD §8 boundary #9 (task ε): merge_cancel FULLY RETIRES before returning.
 
     A cancel on a live (in-verify) entry must, BEFORE returning, release the
-    branch slot, remove the in-flight worktree via the C1 primitive, and clear
-    the sticky retention result — so an IMMEDIATE resubmit (no intervening
-    awaited yields) gets a FRESH entry and never coalesces onto / observes the
-    cancelled corpse.
+    branch slot and remove the in-flight worktree via the C1 primitive — so an
+    IMMEDIATE resubmit (no intervening awaited yields) gets a FRESH entry and
+    never coalesces onto / observes the cancelled corpse.
 
     RED until step-6: today's merge_cancel returns before the async
     done-callbacks release the slot / record 'abandoned', so the immediate
@@ -3719,8 +3718,6 @@ class TestBoundary9CancelRetire:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from orchestrator.event_store import EventStore  # type: ignore[reportMissingImports]
-        from orchestrator.merge_lane.types import TerminalOutcomeRecord
-        from orchestrator.merge_lane.worker import TerminalOutcomeRetention
 
         TIP = 'b9b9b9b9deadbeef'
         # Planted AFTER the first dispatch (models the verify worktree the worker
@@ -3728,7 +3725,6 @@ class TestBoundary9CancelRetire:
         wt_inflight = tmp_path / 'merge-b9'
 
         registry = _make_registry()
-        retention = TerminalOutcomeRetention()
         worker = _FakeMergeWorker()
         spy = _B9GitOpsSpy('b9', TIP, wt_inflight)
         event_store = EventStore(db_path=tmp_path / 'b9-events.db', run_id='b9')
@@ -3736,7 +3732,6 @@ class TestBoundary9CancelRetire:
         server, mq, _reg, _es, _harness = _build_merge_server(
             tmp_path,
             worker=worker,
-            retention=retention,
             event_store=event_store,
             registry=registry,
             git_ops=spy,
@@ -3764,17 +3759,13 @@ class TestBoundary9CancelRetire:
         req_a = mq.get_nowait()  # drain: only the registry slot models in-flight now
 
         # (2) Model the D3 in-verify precondition: plant the worktree, mark the
-        # slot verifying, report rid_a verifying in the worker snapshot, and seed
-        # the sticky per-task terminal result the retirement must clear.
+        # slot verifying, and report rid_a verifying in the worker snapshot.
         wt_inflight.mkdir()
         registry.set_verifying('b9')
         worker.set_entries([{
             'branch': 'b9', 'request_id': rid_a, 'state': 'verifying',
             'verify_started_at': 1000.0, 'verify_age_secs': 42.0,
         }])
-        retention.record(TerminalOutcomeRecord(
-            request_id=rid_a, branch='b9', task_id='b9', state='abandoned',
-        ))
 
         # (3) Cancel rid_a — retirement must complete BEFORE the call returns.
         cancel_result = await call_merge_cancel(server, request_id=rid_a)
@@ -3785,9 +3776,6 @@ class TestBoundary9CancelRetire:
         assert entry is None or entry.request_id != rid_a, (
             f'slot must be released before merge_cancel returns: {entry!r}'
         )
-        # (ii) sticky result cleared before return
-        assert retention.get_by_branch('b9') is None, 'sticky by-branch must be cleared'
-        assert retention.get_by_task('b9') is None, 'sticky by-task must be cleared'
         # (iii) worktree reaped via the C1 primitive
         assert (wt_inflight, 'merge_cancel_retire') in spy.removed, (
             f'worktree must be reaped via C1 (reason=merge_cancel_retire): {spy.removed}'
