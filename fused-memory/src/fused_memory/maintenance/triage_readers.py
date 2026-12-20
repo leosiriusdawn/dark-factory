@@ -69,9 +69,11 @@ if TYPE_CHECKING:
     from fused_memory.config.triage_audit import TriageAuditConfig
 
 __all__ = [
+    'ANSWER_FAULTS',
     'ASTRA_MODEL',
     'OPUS_MODEL',
     'QUESTIONS_DIGEST',
+    'ROUTE_FAULTS',
     'Binary',
     'Clutter',
     'HarmReading',
@@ -186,6 +188,15 @@ class ReaderFault(StrEnum):
     LATE = 'late'
     #: Any other SDK failure.
     TRANSPORT = 'transport'
+
+
+#: Faults of the route rather than of the answer: they say nothing about the question asked.
+ROUTE_FAULTS: Final[frozenset[ReaderFault]] = frozenset({
+    ReaderFault.THROTTLED, ReaderFault.QUOTA_EXHAUSTED, ReaderFault.AUTHENTICATION,
+    ReaderFault.LATE, ReaderFault.TRANSPORT, ReaderFault.MODEL_DRIFT, ReaderFault.MISSING_USAGE,
+})
+#: Faults of the answer itself (malformed, cut off, or quoting what is not there).
+ANSWER_FAULTS: Final[frozenset[ReaderFault]] = frozenset(ReaderFault) - ROUTE_FAULTS
 
 
 # ---------------------------------------------------------------------------

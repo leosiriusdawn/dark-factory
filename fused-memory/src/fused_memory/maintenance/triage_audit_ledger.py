@@ -11,7 +11,10 @@ needs to survive a restart and nothing else:
   freeing its place, and is reopened if the member returns;
 * readings (``audit_readings``): every outcome's text-free record
   (``triage_readers.ReaderOutcome.as_record``) with the rendering digest it
-  answered; only a fault-free outcome answers an item;
+  answered; only a fault-free outcome answers an item, and at
+  ``answer_fault_limit`` answer faults (``triage_readers.ANSWER_FAULTS``) a
+  receipt is EXHAUSTED: never asked again, its earlier answer kept. A
+  route fault never exhausts a receipt;
 * the daily call budget (``audit_calls``), per UTC day across both readers;
 * reader route health (``reader_routes``): back-off and the failure latch;
 * run heartbeats (``audit_runs``), so a scheduler can tell a dead audit lane
@@ -42,7 +45,13 @@ from typing import Any, Final
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from fused_memory.config.triage_audit import TriageAuditConfig
-from fused_memory.maintenance.triage_readers import Question, ReaderFault, ReaderId, ReaderOutcome
+from fused_memory.maintenance.triage_readers import (
+    ANSWER_FAULTS,
+    Question,
+    ReaderFault,
+    ReaderId,
+    ReaderOutcome,
+)
 from fused_memory.utils.private_file import (
     PrivateFileFault,
     PrivateFileRefused,
@@ -547,6 +556,17 @@ class AuditLedger:
                     conn.execute(
                         'UPDATE audit_items SET state = ? WHERE id = ?', (ItemState.ANSWERED.value, row['id']),
                     )
+                elif outcome.fault in ANSWER_FAULTS:
+                    answer_faults = sorted(f.value for f in ANSWER_FAULTS)
+                    marks = ', '.join('?' * len(answer_faults))
+                    count = conn.execute(
+                        f'SELECT COUNT(*) FROM audit_readings WHERE item_row = ? AND fault IN ({marks})',
+                        (row['id'], *answer_faults),
+                    ).fetchone()[0]
+                    if count >= self._config.answer_fault_limit:
+                        conn.execute(
+                            'UPDATE audit_items SET state = ? WHERE id = ?', (ItemState.EXHAUSTED.value, row['id']),
+                        )
             except sqlite3.Error as exc:
                 raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
 

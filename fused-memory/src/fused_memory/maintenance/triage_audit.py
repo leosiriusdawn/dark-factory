@@ -41,7 +41,10 @@ questions that left the membership (a member whose pair is gone), enrolls
 every askable member's questions as receipts, renders each earlier record
 once, then asks the due questions one request at a time, MEMBERSHIP before
 HARM before RENDERED, in item-id order. Only a key the ledger holds is asked:
-one shed at ``pending_capacity`` waits for a later run. A
+one shed at ``pending_capacity`` waits for a later run. An answer fault
+(malformed, incomplete, invalid evidence) is retried in later runs up to
+``answer_fault_limit``, then the key is exhausted and its answer left
+unresolved. A
 RENDERED answer is due again when its earlier record's worst rendering changed.
 A route fault (a 429, a timeout, a refused key, a drifted model) is recorded
 on the route and sheds that reader's remaining work for the run, so a route
@@ -90,11 +93,11 @@ from fused_memory.maintenance.triage_audit_render import (
     worst_rendering,
 )
 from fused_memory.maintenance.triage_readers import (
+    ROUTE_FAULTS,
     ModelFamily,
     Question,
     QuoteField,
     ReaderCall,
-    ReaderFault,
     ReaderId,
     ReaderItem,
     ReaderRoute,
@@ -964,11 +967,6 @@ def _rendering_facts(
 
 #: The phases whose separations are audited (PRD §4: "in shadow and canary", and on).
 _AUDITED_PHASES: Final = frozenset({Phase.SHADOW, Phase.CANARY, Phase.FULL})
-#: Faults of the route rather than of the answer: recorded on the route, and they shed the reader.
-_ROUTE_FAULTS: Final = frozenset({
-    ReaderFault.THROTTLED, ReaderFault.QUOTA_EXHAUSTED, ReaderFault.AUTHENTICATION,
-    ReaderFault.LATE, ReaderFault.TRANSPORT, ReaderFault.MODEL_DRIFT, ReaderFault.MISSING_USAGE,
-})
 #: A refusal that makes any reader call pointless or unsafe. An incomplete membership is not one:
 #: in a live epoch some verdict is nearly always pending, and the members already known can be asked.
 _CALL_BLOCKING: Final = frozenset(AuditRefusal) - {AuditRefusal.MEMBERSHIP_INCOMPLETE}
@@ -1182,7 +1180,8 @@ async def _drain(
             at=done,
         )
         counts['readings' if outcome.fault is None else 'faults'] += 1
-        if outcome.fault in _ROUTE_FAULTS:
+        # A route fault is recorded on the route and sheds the reader.
+        if outcome.fault in ROUTE_FAULTS:
             assert outcome.fault is not None
             await asyncio.to_thread(
                 ledger.record_fault, reader, outcome.fault, retry_after=outcome.retry_after, at=done,

@@ -151,6 +151,10 @@ class TriageAuditConfig(BaseModel):
         default=1, gt=0, description='The related-notes renderer version the witness must name.',
     )
     renderer_timeout_seconds: float = Field(default=30.0, gt=0, description='One renderer subprocess.')
+    answer_fault_limit: int = Field(
+        default=3, gt=0,
+        description='Answer faults (malformed, incomplete or invalid evidence) after which a question is no longer asked.',
+    )
     control_seed: int = Field(
         default=1580701, description='Seed of the deterministic retained-control sampler.',
     )
