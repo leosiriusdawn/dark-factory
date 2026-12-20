@@ -186,9 +186,27 @@ function numberCell(card, label) {
   return cells[0];
 }
 
-test('tabs.jsx::MergeTab sets Latency centiles, Speculative merge and Live merge metrics in one row, each card weighted by its count of numbers', t => {
-  const { container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60 }));
-  const titles = ['Latency centiles', 'Speculative merge', 'Live merge metrics'];
+// df's week to 2026-11-17T16:37Z, as redux_api.py::_shape_chains serves it:
+// 86 of 138 deep verifies failed, and 153 items landed over them.
+const DF_CHAINS = Object.freeze({
+  histogram: [
+    { chain_items: 1, passed: 237, total: 304 },
+    { chain_items: 2, passed: 30, total: 80 },
+    { chain_items: 3, passed: 22, total: 58 },
+  ],
+  deep_verifies: 138,
+  deep_failures: 86,
+  deep_fail_rate: 86 / 138,
+  items_landed_via_chain: 153,
+  items_landed_per_deep_verify: 153 / 138,
+  excluded_legacy_depth: 0,
+});
+
+test('tabs.jsx::MergeTab sets Latency centiles, Deep chains and Live merge metrics in one row, each card weighted by its count of numbers', t => {
+  // df's histogram gives the Deep chains card three bar rows: the weight
+  // still counts its numbers, never its histogram rows.
+  const { container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, chains: DF_CHAINS }));
+  const titles = ['Latency centiles', 'Deep chains', 'Live merge metrics'];
   const cards = titles.map(title => panelTitled(container, title));
 
   const row = cards[0].parentElement;
@@ -198,11 +216,135 @@ test('tabs.jsx::MergeTab sets Latency centiles, Speculative merge and Live merge
   assert.ok(row.parentElement.classList.contains('cols-12'), "the number-card row must sit in the project's 12-column grid");
   assert.deepEqual([...row.children].map(panelTitleOf), titles, 'the row must hold exactly the three number cards, in order');
   const counts = cards.map(card => card.querySelector('.panel-body').children.length);
-  assert.deepEqual(counts, [4, 3, 2]);
+  assert.deepEqual(counts, [4, 4, 2]);
   assert.deepEqual(cards.map(card => Number(card.style.flexGrow)), counts, 'each card must be weighted by its count of numbers');
   const basisPerNumber = cards.map((card, i) => parseFloat(card.style.flexBasis) / counts[i]);
   assert.ok(basisPerNumber[0] > 0, `each card must carry a positive flex basis: ${cards.map(card => card.style.flexBasis)}`);
   assert.ok(basisPerNumber.every(basis => basis === basisPerNumber[0]), `each card's flex basis must be proportional to its count of numbers: ${cards.map(card => card.style.flexBasis)}`);
+});
+
+// ── The Deep chains card (merge_queue.js::projectChains and its readers) ──
+// Every figure is the served shared/src/shared/chain_telemetry.py summary, read
+// through merge_queue.js; a window with no deep chain says so, never 0%.
+
+const SINGLE_VERIFY_LABEL = 'single-verify pass rate (an upper bound on landings per single verify)';
+const DEEP_CHAIN_LABELS = ['deep verifies', 'deep-fail rate', 'items landed / deep verify', SINGLE_VERIFY_LABEL];
+
+// A number cell's reading span, and its hint line (undefined when it has none).
+function cellReading(card, label) {
+  return numberCell(card, label).querySelector('.mono > span');
+}
+
+function cellHint(card, label) {
+  return numberCell(card, label).children[2]?.textContent;
+}
+
+// The bar rows NumberCard's children block draws below its numbers.
+function histogramRows(card) {
+  const body = card.querySelectorAll('.panel-body')[1];
+  return body ? [...body.firstElementChild.children] : [];
+}
+
+// The project head's deep-fail reading, as the text of its own span.
+function deepFailPips(container) {
+  return [...container.querySelectorAll('span')]
+    .filter(span => span.firstChild?.textContent?.startsWith('· deep-fail'))
+    .map(span => span.textContent);
+}
+
+test('tabs.jsx::MergeTab reads the Deep chains card off the served chains summary', t => {
+  const { harness, container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, chains: DF_CHAINS }));
+  const {
+    deepFailRateText, itemsPerDeepVerifyText, singleVerifyPassText, chainLengthRows, deepChainsCaption,
+  } = harness.window.DF_MERGE_QUEUE;
+  const card = panelTitled(container, 'Deep chains');
+
+  assert.equal(card.querySelector('.panel-body').children.length, 4, 'the card must hold exactly four numbers');
+  const texts = [
+    String(DF_CHAINS.deep_verifies),
+    deepFailRateText(DF_CHAINS),
+    itemsPerDeepVerifyText(DF_CHAINS),
+    singleVerifyPassText(DF_CHAINS),
+  ];
+  assert.deepEqual(texts, ['138', '62%', '1.11', '0.78']);
+  DEEP_CHAIN_LABELS.forEach((label, i) => {
+    assert.equal(cellReading(card, label).firstChild.textContent, texts[i], `"${label}" reading`);
+  });
+  assert.equal(cellHint(card, 'items landed / deep verify'), '153/138');
+  assert.equal(cellHint(card, SINGLE_VERIFY_LABEL), '237/304');
+
+  assert.equal(panelMeta(container, 'Deep chains'), deepChainsCaption(DF_CHAINS));
+  const rows = histogramRows(card);
+  const expected = chainLengthRows(DF_CHAINS);
+  assert.equal(rows.length, expected.length, 'one bar row per served chain length');
+  expected.forEach(({ label }, i) => assert.ok(rows[i].textContent.includes(label), `row ${i}: ${rows[i].textContent}`));
+  assert.doesNotMatch(card.textContent, /threshold|≥\s*2|>=\s*2/, 'the card must state no deep threshold of its own');
+});
+
+test('tabs.jsx::MergeTab renders an unread chains Datum as unknown in every Deep chains cell, and draws no histogram', t => {
+  const { harness, container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, unread: true }));
+  const DF = harness.window.DF_DATA;
+  const { datumView, EM_DASH } = harness.window.DF_DATUM;
+  const chains = harness.window.DF_MERGE_QUEUE.projectChains(DF, PROJECT);
+  const view = datumView(chains);
+  assert.equal(view.text, EM_DASH);
+  assert.ok(view.title.includes(chains.reason), `the title must carry the chains reason: ${view.title}`);
+  const card = panelTitled(container, 'Deep chains');
+
+  for (const label of DEEP_CHAIN_LABELS) {
+    const reading = cellReading(card, label);
+    assert.equal(reading.firstChild.textContent, EM_DASH, `"${label}" reading`);
+    assert.equal(reading.title, view.title, `"${label}" reading's title`);
+  }
+  assert.deepEqual(histogramRows(card), []);
+});
+
+test('tabs.jsx::MergeTab reads a measured window with no deep chain as one, never as 0%', t => {
+  const { harness, container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60 }));
+  const { projectChains, deepFailRateText, itemsPerDeepVerifyText, deepChainsCaption } = harness.window.DF_MERGE_QUEUE;
+  const value = projectChains(harness.window.DF_DATA, PROJECT).value;
+  assert.equal(value.deep_verifies, 0);
+  const card = panelTitled(container, 'Deep chains');
+
+  assert.equal(panelMeta(container, 'Deep chains'), deepChainsCaption(value));
+  assert.equal(panelMeta(container, 'Deep chains'), 'no deep chains in this window');
+  const rate = cellReading(card, 'deep-fail rate').firstChild.textContent;
+  const perVerify = cellReading(card, 'items landed / deep verify').firstChild.textContent;
+  assert.equal(rate, deepFailRateText(value));
+  assert.equal(perVerify, itemsPerDeepVerifyText(value));
+  for (const text of [rate, perVerify]) {
+    assert.equal(text, 'no deep chains');
+    assert.notEqual(text, '0%');
+  }
+  assert.equal(cellHint(card, 'items landed / deep verify'), undefined, 'no ratio, so no hint');
+});
+
+for (const [arm, block, expected] of [
+  ['measured', { chains: DF_CHAINS }, mq => mq.deepFailRateText(DF_CHAINS)],
+  ['unread', { unread: true }, (mq, datum) => datum.EM_DASH],
+]) {
+  test(`tabs.jsx::MergeTab's project head reads the deep-fail rate, ${arm}`, t => {
+    const { harness, container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, ...block }));
+    const text = expected(harness.window.DF_MERGE_QUEUE, harness.window.DF_DATUM);
+
+    assert.deepEqual(deepFailPips(container), [`· deep-fail ${text}`]);
+  });
+}
+
+test('tabs.jsx::MergeTab shows no speculative figure, and no all-project chain figure in its headline row', t => {
+  const { container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, chains: DF_CHAINS }));
+
+  const tiles = [...container.querySelectorAll('.kpi')];
+  assert.deepEqual(
+    tiles.map(tile => tile.querySelector('.lbl')?.firstChild?.textContent),
+    ['Merges (window)', 'In queue now', 'p95 latency · worst project'],
+  );
+  const headline = tiles[0].parentElement;
+  assert.ok(tiles.every(tile => tile.parentElement === headline), 'the StatTiles must share the headline row');
+  assert.ok(headline.classList.contains('grid') && headline.classList.contains('cols-3'), `the headline row must be a cols-3 grid: ${headline.className}`);
+  const titles = [...container.querySelectorAll('.panel-head > .title')].map(title => title.textContent);
+  assert.ok(!titles.some(title => title.startsWith('Speculative')), JSON.stringify(titles));
+  assert.doesNotMatch(container.textContent, /speculative|spec hit/i);
 });
 
 const LIVE_METRIC_ARMS = [
