@@ -30,6 +30,7 @@ from _operator_home_fixture import (
     write_operator_home,
 )
 from _zcode_fixture import BASE_URL, measured_output
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.claude_runner import run_cli_subprocess
 from shared.cli_result import SubprocessResult
 from shared.process_cost import ProcessCostBasis
@@ -442,17 +443,26 @@ class TestInvokeZCode:
 
         def record_wrap(inner_cmd, cwd, writable_modules, writable_extras=None, canon_root=''):
             wrapped.append({
-                'cwd': cwd, 'modules': writable_modules, 'extras': list(writable_extras or []),
+                'inner_cmd': list(inner_cmd), 'cwd': cwd, 'modules': writable_modules,
+                'extras': list(writable_extras or []),
             })
             return inner_cmd
 
         monkeypatch.setattr(sandbox_dispatch, 'wrap_command', record_wrap)
-        await _invoke(fake_zcode, worktree, sandbox_modules=['orchestrator'], sandbox_extras=['/x'])
-        [call] = wrapped
-        assert call['cwd'] == worktree
-        assert call['modules'] == ['orchestrator']
-        assert '/x' in call['extras']
-        assert fake_zcode.capture()['home'] in call['extras']
+        mcp_config = fake_zcode.plan_tools()
+        await _invoke(
+            fake_zcode, worktree, mcp_config=mcp_config, sandbox_modules=['orchestrator'],
+            sandbox_extras=['/x'],
+        )
+        entry = mcp_config['mcpServers']['plan-tools']
+        [server_call] = [call for call in wrapped if call['inner_cmd'][0] != 'zcode']
+        [zcode_call] = [call for call in wrapped if call['inner_cmd'][0] == 'zcode']
+        assert server_call['inner_cmd'] == [entry['command'], *entry['args']]
+        for call in (server_call, zcode_call):
+            assert call['cwd'] == worktree
+            assert call['modules'] == ['orchestrator']
+            assert '/x' in call['extras']
+            assert fake_zcode.capture()['home'] in call['extras']
 
     async def test_the_agent_commands_commit_with_the_operator_git_and_tool_homes(
         self, fake_zcode, worktree, operator_home, monkeypatch,
@@ -479,6 +489,58 @@ class TestInvokeZCode:
         assert 'plan-tools' in capture['ready_at_launch']
         assert capture['mcp_tools']['plan-tools'] == ['mark_step_done']
         assert result.success is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.spawns_agent_cli
+class TestZCodeMcpFailsLoudly:
+    """A run whose per-invocation server never reached the model is a failure that names it."""
+
+    @pytest.mark.parametrize('mcp_log', ['late', 'none'])
+    async def test_a_server_missing_from_the_startup_snapshot_fails_the_run(
+        self, fake_zcode, worktree, monkeypatch, mcp_log,
+    ):
+        monkeypatch.setenv('ZCODE_FAKE_MCP_LOG', mcp_log)
+        result = await _invoke(fake_zcode, worktree)
+        assert result.success is False
+        assert result.unregistered_mcp_servers == frozenset({'plan-tools'})
+        assert classify_agent_failure(result).kind is AgentFailureKind.MCP_SERVER_UNREGISTERED
+        assert result.cost_usd > 0
+        assert result.turns == 2
+
+    async def test_a_server_that_dies_at_start_fails_before_zcode_is_spawned(
+        self, fake_zcode, worktree,
+    ):
+        mcp_config = {'mcpServers': {'plan-tools': {
+            'command': sys.executable,
+            'args': ['-c', 'import sys; sys.stderr.write("boom\\n"); sys.exit(3)'],
+        }}}
+        result = await _invoke(fake_zcode, worktree, mcp_config=mcp_config)
+        assert result.success is False
+        assert result.unregistered_mcp_servers == frozenset({'plan-tools'})
+        assert result.cost_usd == 0.0
+        assert 'boom' in result.output
+        assert not fake_zcode.capture_path.exists()
+
+    async def test_the_prestart_wait_counts_against_the_wall_clock(self, fake_zcode, worktree):
+        timeouts: list[float] = []
+
+        async def recording_runner(
+            cmd: list[str], cwd: Path, env: dict[str, str], **kwargs: Any,
+        ) -> SubprocessResult:
+            timeouts.append(kwargs['timeout_seconds'])
+            return await run_cli_subprocess(cmd, cwd, env, **kwargs)
+
+        await _invoke(fake_zcode, worktree, timeout_seconds=30, runner=recording_runner)
+        [timeout] = timeouts
+        assert timeout <= 30
+
+    async def test_no_server_process_outlives_a_successful_dispatch(self, fake_zcode, worktree):
+        result = await _invoke(fake_zcode, worktree)
+        assert result.success is True
+        pid = int((fake_zcode.ready_dir / 'plan-tools').read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 def _architect_mcp_config(worktree: Path) -> dict[str, Any]:
