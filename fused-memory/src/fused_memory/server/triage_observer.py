@@ -54,6 +54,7 @@ from fused_memory.server.write_triage_judge import (
 )
 from fused_memory.services.triage_evidence import (
     TRIAL_PHASES,
+    EpochState,
     GapReason,
     JournalAudit,
     OfferOutcome,
@@ -85,6 +86,7 @@ from fused_memory.services.triage_observation import (
 )
 from fused_memory.services.triage_store import MAX_PAGE, TriageStore, TriageStoreUnavailable
 from fused_memory.services.write_journal import (
+    JournaledAdd,
     Mem0IntentStatus,
     Mem0WriteReceipt,
     UndecodableJournalRow,
@@ -610,11 +612,13 @@ class TriageObserver:
         return MappingProxyType(dict(counts))
 
     async def audit_journal(self, limit: int) -> AuditSummary:
-        """Reconcile up to *limit* journaled MCP adds past the JOURNAL watermark against the trials.
+        """Reconcile up to *limit* journaled adds past the JOURNAL watermark against the trials.
 
-        A known write is settled from its receipt. An add of a triaged
-        category made at or after the epoch was armed, with no trial, is a
-        MISSING_OFFER gap, counted once per write_op_id: an attach and its
+        A known write is settled from its receipt. An add owed an offer (a
+        triaged category made at or after the epoch was armed) with no trial
+        is a MISSING_OFFER gap when its write_ops row landed, and an
+        INTERRUPTED gap when it did not, since a process death or a recovery
+        path left only its intent. Each is counted once per write_op_id: an attach and its
         fallback share one id, and the store records each counted id so a
         later intent of the same write settles UNENROLLED. The watermark
         then advances to the last row read, so a reopen never recounts.
@@ -642,14 +646,14 @@ class TriageObserver:
         after = (await self._store.watermarks(epoch.epoch_id)).get(WatermarkSource.JOURNAL, 0)
         now = self._clock()
         try:
-            rows = await self._journal.scan_mcp_adds(
+            rows = await self._journal.scan_mcp_and_interrupted_adds(
                 after_rowid=after, created_before=now - self._settle_grace, limit=limit,
             )
         except Exception:
             self._journal_faults += 1
             raise
         settled: collections.Counter[SettleOutcome] = collections.Counter()
-        missing: dict[str, None] = {}
+        gap_ids: dict[GapReason, dict[str, None]] = {}
         read = 0
         for row in rows:
             if row.write_op_id in self._held:
@@ -661,15 +665,16 @@ class TriageObserver:
                 continue
             outcome = (await self._store.settle(receipt)).outcome
             if outcome is SettleOutcome.UNKNOWN_WRITE_OP:
-                if row.category in _TRIAGED_CATEGORIES and row.created_at >= epoch.armed_at:
-                    missing[row.write_op_id] = None
+                if _owed_offer(row, epoch):
+                    reason = GapReason.MISSING_OFFER if row.write_op_logged else GapReason.INTERRUPTED
+                    gap_ids.setdefault(reason, {})[row.write_op_id] = None
             else:
                 settled[outcome] += 1
         gaps: Mapping[GapReason, int] = MappingProxyType({})
         if read:
             result = await self._store.record_journal_audit(JournalAudit(
                 epoch_id=epoch.epoch_id, after=after, position=rows[read - 1].rowid,
-                gaps={GapReason.MISSING_OFFER: tuple(missing)}, at=now,
+                gaps={reason: tuple(ids) for reason, ids in gap_ids.items()}, at=now,
             ))
             gaps = result.recorded
         return AuditSummary(read, MappingProxyType(dict(settled)), gaps)
@@ -759,6 +764,14 @@ class TriageObserver:
         if record.parent_id is not None:
             return TargetState.REPARENTED, None
         return TargetState.READ, record
+
+
+def _owed_offer(row: JournaledAdd, epoch: EpochState) -> bool:
+    """Whether the journaled add *row* was owed an offer under *epoch*: the one home of audit eligibility.
+
+    A triaged category, created at or after the epoch was armed.
+    """
+    return row.category in _TRIAGED_CATEGORIES and row.created_at >= epoch.armed_at
 
 
 def _measures(capture: TriageCapture, target_state: TargetState, child_sha256: str) -> TrialMeasures:

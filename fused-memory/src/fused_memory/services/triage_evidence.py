@@ -65,6 +65,9 @@ class GapReason(StrEnum):
     OBSERVER_CLOSED = 'observer_closed'
     #: A fresh write of a key whose replay lifetime already holds a trial; this write is not observed.
     LIFETIME_TAKEN = 'lifetime_taken'
+    #: The journal shows an owed write with no trial and no write_ops row: a process death or a
+    #: recovery path interrupted it, so it is not evidence that a producer skipped the hook.
+    INTERRUPTED = 'interrupted'
 
 
 #: Offers the observer or the store saw that never became trials, each recorded once by its write_op_id.
@@ -74,7 +77,7 @@ UNENROLLED_GAPS: frozenset[GapReason] = frozenset({
 
 #: The writes the journal audit finds with no trial, recorded per write_op_id in the same unit as
 #: the watermark covering them.
-JOURNAL_AUDIT_GAPS: frozenset[GapReason] = frozenset({GapReason.MISSING_OFFER})
+JOURNAL_AUDIT_GAPS: frozenset[GapReason] = frozenset({GapReason.MISSING_OFFER, GapReason.INTERRUPTED})
 
 #: Every gap counted once per write_op_id, never as a bare count.
 PER_WRITE_GAPS: frozenset[GapReason] = UNENROLLED_GAPS | JOURNAL_AUDIT_GAPS

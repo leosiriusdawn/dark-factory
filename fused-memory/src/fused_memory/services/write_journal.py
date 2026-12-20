@@ -563,13 +563,19 @@ class Mem0WriteReceipt:
 
 @dataclass(frozen=True, slots=True)
 class JournaledAdd:
-    """One MCP explicit-category ``add_memory`` intent, as :meth:`WriteJournal.scan_mcp_adds` reads it."""
+    """One add intent, as :meth:`WriteJournal.scan_mcp_and_interrupted_adds` reads it.
+
+    The scan returns MCP explicit-category ``add_memory`` adds plus
+    interrupted adds of any source: intents whose write_ops row never landed.
+    """
 
     rowid: int
     write_op_id: str
     project_id: str | None
     category: str | None
     created_at: datetime
+    #: Whether the write's write_ops row exists; False marks an interrupted add.
+    write_op_logged: bool
 
 
 #: The receipt read is bounded: a write_op_id carries one intent, or two on
@@ -1581,10 +1587,10 @@ class WriteJournal:
             write_op_success=None if write_op is None else bool(write_op[0]),
         )
 
-    async def scan_mcp_adds(
+    async def scan_mcp_and_interrupted_adds(
         self, *, after_rowid: int, created_before: datetime, limit: int,
     ) -> list[JournaledAdd]:
-        """Up to *limit* MCP explicit-category ``add_memory`` intents after *after_rowid*, in rowid order.
+        """Up to *limit* MCP explicit-category adds and interrupted adds after *after_rowid*, in rowid order.
 
         Only ``add``-method intents created before *created_before* whose
         write_ops row is ``add_memory`` from ``mcp_tool`` with
@@ -1593,15 +1599,17 @@ class WriteJournal:
         the write_ops row only on exit, and neither startup recovery nor the
         Mem0 retry worker logs one, so a write a process death interrupted
         has its intent and nothing else; read by its own scope it stays
-        visible to the missing-producer audit (PRD
+        visible to the journal audit as an interrupted write (PRD
         ``plans/write-triage-shadow-prd.md`` §1: process death is a visible
         gap). Such an intent cannot show it came from the MCP tool, so a
-        non-MCP add interrupted the same way is read too. One bounded left
-        join on write_ops by id. Raises on a read error.
+        non-MCP add interrupted the same way is read too; its row carries
+        ``write_op_logged`` False. One bounded left join on write_ops by id.
+        Raises on a read error.
         """
         rows = await self._require_access().read_all(
             'SELECT mi.rowid AS rowid, mi.write_op_id, mi.project_id, mi.category, '
-            'mi.created_at FROM mem0_intents mi LEFT JOIN write_ops wo ON wo.id = mi.write_op_id '
+            'mi.created_at, wo.id IS NOT NULL AS write_op_logged '
+            'FROM mem0_intents mi LEFT JOIN write_ops wo ON wo.id = mi.write_op_id '
             'WHERE mi.rowid > ? AND mi.created_at < ? AND mi.write_method = ? '
             "AND ((wo.id IS NULL AND mi.project_id IS NOT NULL AND mi.category IS NOT NULL) "
             "OR (wo.operation = 'add_memory' AND wo.source = 'mcp_tool' "
@@ -1621,6 +1629,7 @@ class WriteJournal:
                 project_id=row['project_id'],
                 category=row['category'],
                 created_at=datetime.fromisoformat(row['created_at']),
+                write_op_logged=bool(row['write_op_logged']),
             )
             for row in rows
         ]
