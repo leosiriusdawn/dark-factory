@@ -61,6 +61,18 @@ def write_chatgpt_login(codex_home: Path, *, refresh_token: object = FAKE_REFRES
     })
 
 
+def write_symlinked_chatgpt_login(codex_home: Path) -> Path:
+    """A ChatGPT login in the symlinked layout: auth.json is a relative link to auth/auth.json.
+
+    That is the layout a sandboxed codex can commit a refresh in
+    (plans/os-sandbox-codex-home-writer-audit.md §Auth layout). Returns the symlink.
+    """
+    write_chatgpt_login(codex_home / 'auth')
+    link = codex_home / 'auth.json'
+    link.symlink_to(Path('auth') / 'auth.json')
+    return link
+
+
 def write_api_key_login(codex_home: Path, key: str) -> Path:
     """An API-key-mode login (what `codex login --with-api-key` writes) in *codex_home*."""
     return _write_auth(codex_home, {'auth_mode': 'apikey', 'OPENAI_API_KEY': key})
