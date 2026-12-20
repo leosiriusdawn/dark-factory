@@ -831,7 +831,6 @@ async def boundary_scene(
         escalation_queue=launch.escalations, event_store=launch.store,
     )
     if lane_as_merge_worker:
-        # The string form: an attribute read of _merge_worker would count toward the merge-lane ratchet's private_reads.
         monkeypatch.setattr(launch.harness, '_merge_worker', lane)
     async with running_lane(lane) as run:
         yield BoundaryScene(
