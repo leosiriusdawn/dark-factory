@@ -9,7 +9,8 @@ import dataclasses
 import json
 import logging
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+import time
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +24,14 @@ from orchestrator.agents.agent_run_home import (
     redirected_home_env,
     write_owner_only_json,
 )
-from orchestrator.agents.mcp_prestart import McpServersNotReady, StdioRelay, stdio_relays
+from orchestrator.agents.mcp_prestart import (
+    McpServersNotReady,
+    StdioRelay,
+    Wrap,
+    prestarted_stdio_servers,
+    stdio_relays,
+)
+from orchestrator.mcp_connect_limit import DEFAULT_MCP_CONNECT_LIMIT_MS
 from orchestrator.session_mcp_registration import PER_INVOCATION_MCP_SERVERS
 
 logger = logging.getLogger(__name__)
@@ -46,6 +54,8 @@ LOG_SERVER_NAME = 'mcpServerName'
 MCP_STARTUP_WINDOW_DOC = 'plans/zcode-harness-probe-2026-11.md §"MCP startup window"'
 
 CostOf = Callable[[int, int, int], float]
+#: (cmd, env, timeout_seconds) -> the finished zcode process.
+RunZCode = Callable[[list[str], dict[str, str], float], Awaitable[SubprocessResult]]
 
 
 class ZCodeEndpointMissing(ValueError):
@@ -378,3 +388,37 @@ def mcp_not_ready_result(error: McpServersNotReady, duration_ms: int) -> AgentRe
         stderr=detail,
         unregistered_mcp_servers=error.servers,
     )
+
+
+async def run_zcode_with_mcp(
+    home: ZCodeRunHome,
+    argv: list[str],
+    spawn_env: Mapping[str, str],
+    *,
+    mcp_config: Mapping[str, Any] | None,
+    wrap: Wrap,
+    run: RunZCode,
+    cost_of: CostOf,
+    timeout_seconds: float,
+) -> AgentResult:
+    """Prestart *home*'s relayed servers, run zcode under *wrap*, and fail a run whose servers never registered.
+
+    The prestart wait counts against *timeout_seconds*; the log is read while
+    *home* still exists. See MCP_STARTUP_WINDOW_DOC.
+    """
+    started = time.monotonic()
+    try:
+        async with prestarted_stdio_servers(
+            home.relays, wrap=wrap, cwd=home.workspace, env=spawn_env,
+            ready_timeout_secs=min(DEFAULT_MCP_CONNECT_LIMIT_MS / 1000, timeout_seconds),
+        ):
+            cmd, env = wrap(argv, spawn_env)
+            remaining = max(timeout_seconds - (time.monotonic() - started), 0.0)
+            parsed = parse_zcode_output(await run(cmd, env, remaining), cost_of=cost_of)
+            unregistered = unregistered_mcp_servers(
+                home.log_dir, required_mcp_servers(mcp_config), run_succeeded=parsed.success,
+            )
+    except McpServersNotReady as exc:
+        logger.warning('zcode backend: not launching zcode: %s', exc)
+        return mcp_not_ready_result(exc, duration_ms=int((time.monotonic() - started) * 1000))
+    return with_unregistered_mcp_servers(parsed, unregistered)
