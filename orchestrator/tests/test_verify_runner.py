@@ -1080,6 +1080,27 @@ class TestGoldenRoundTrip:
         vr = self._make_result()
         assert result_to_json(vr) == result_to_json(vr)
 
+    def test_result_round_trips_ran_on_host(self):
+        """Task 10240: the host a result's commands ran on is a WIRE field, so a
+        dispatcher holding a remote result sees the remote's host."""
+        import dataclasses
+
+        vr = dataclasses.replace(self._make_result(), ran_on_host='leo-laptop')
+        s = result_to_json(vr)
+        assert json.loads(s)['ran_on_host'] == 'leo-laptop'
+        assert result_from_json(s).ran_on_host == 'leo-laptop'
+        assert result_to_json(result_from_json(s)) == s
+
+    def test_ran_on_host_does_not_take_part_in_equality(self):
+        """compare=False, like duration_secs: equality-based runner tests are
+        unaffected by which machine stamped a result."""
+        import dataclasses
+
+        vr = self._make_result()
+        assert dataclasses.replace(vr, ran_on_host='host-a') == dataclasses.replace(
+            vr, ran_on_host='host-b',
+        )
+
     def test_spec_byte_identical_with_int_cold_timeout(self):
         """A spec constructed with an integer cold_timeout_secs round-trips byte-identically.
 
@@ -1435,7 +1456,8 @@ class TestLocalRunnerHandsTheUnscopedGateWhatRan:
         await runner.run_merge_verify('abc123', _make_spec())
 
         (options,) = calls
-        assert options['executed'] is scoped
+        # The runner hands on its own stamped copy (task 10240); ran_on_host is compare=False.
+        assert options['executed'] == scoped
         assert options['block_on_timeout'] is True
 
     async def test_the_gate_sees_the_flake_suppressed_result_not_the_raw_red(self):
@@ -1445,7 +1467,7 @@ class TestLocalRunnerHandsTheUnscopedGateWhatRan:
         suppressed = _make_pass_result(summary='suppressed')
 
         async def suppress(result: VerifyResult, **_kwargs: Any) -> VerifyResult:
-            assert result is red
+            assert result == red
             return suppressed
 
         calls, gate = self._recording_gate()
@@ -1538,7 +1560,7 @@ class TestLocalRunnerNarrowGate:
 
         assert run_scoped.await_args is not None
         assert run_scoped.await_args.kwargs['narrow_gate'] is _DOCS_DECISION
-        assert result is narrow
+        assert result == narrow
         run_unscoped.assert_not_awaited()
 
     async def test_without_a_decision_run_scoped_gets_no_narrow_keyword(self):
@@ -1574,13 +1596,18 @@ class TestLocalRunnerNarrowGate:
         run_unscoped.assert_not_awaited()
 
     async def test_a_full_stamped_verdict_still_meets_the_unscoped_gate(self):
+        from orchestrator import verify as verify_module
+
         full_stamped = _make_pass_result()
+        # A state VerifyResult's constructor refuses, set past it; the host stamp
+        # re-validates through dataclasses.replace, so it is passed through here.
         full_stamped.narrow_gate = MergeGateResolution.FULL
         run_scoped = AsyncMock(return_value=full_stamped)
         run_unscoped = AsyncMock(return_value=MagicMock(broken=False, timed_out=False))
         runner = _narrow_local_runner(run_scoped, run_unscoped, narrow_gate=_DOCS_DECISION)
 
-        await runner.run_merge_verify('abc123', _make_spec())
+        with patch.object(verify_module, 'on_this_host', lambda result: result):
+            await runner.run_merge_verify('abc123', _make_spec())
 
         run_unscoped.assert_awaited_once()
 
@@ -1641,7 +1668,7 @@ class TestLocalRunnerReportsTheTypeGateTree:
 
         result = await runner.run_merge_verify('c0ffee', _make_spec())
 
-        assert result is scoped
+        assert result == scoped
         assert result.typecheck_gate_passed_tree is None
 
     async def test_a_red_scoped_verify_reports_no_tree(self):

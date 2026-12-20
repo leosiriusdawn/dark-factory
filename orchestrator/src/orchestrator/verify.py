@@ -17,6 +17,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -149,6 +150,7 @@ from orchestrator.narrow_gate_class import (
 )
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.open_file_limit import current_open_file_limit
+from orchestrator.pytest_markers import marker_provably_unregistered
 from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
@@ -233,6 +235,7 @@ from orchestrator.verify_cmd import (
     with_collect_only,
     with_defect_plugin,
     with_junitxml,
+    with_marker_expression,
     with_pytest_timeout,
 )
 from orchestrator.verify_command_resources import (
@@ -6046,6 +6049,14 @@ class VerifyResult:
     # compare=False a failing CLI verify that produced an `unconfirmable` observation
     # would break test_cli test_verify_merge_cli_wrapper_transparency.
     flake_suppression: FlakeSuppression | None = field(default=None, compare=False)
+    # Task 10240: the machine whose processes ran this result's commands
+    # (`this_verify_host()`), stamped by the runner that ran them
+    # (verify_runner.py::LocalRunner.run_merge_verify via `on_this_host`); None when
+    # unstamped.  A WIRE field (JSON str), so a dispatcher holding a remote result
+    # sees the remote's host, and the merge gate's discriminator can refuse a
+    # re-run on any other machine.  compare=False, as for `duration_secs`: which
+    # machine ran a verify is not part of its logical outcome.
+    ran_on_host: str | None = field(default=None, compare=False)
     # Task 5628: one record per gated test-leg admission, retries and the
     # env-recovery rerun included: each test CheckRun's ``admission``. None =
     # no gated leg ran. compare=False because the stamps are wall clock, as for
@@ -14028,19 +14039,36 @@ async def node_id_collections(
     return held
 
 
-def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Path) -> str | None:
-    """The module's test command scoped to *target*, serial, collect-only; None when it cannot be."""
+def _collect_only_probe(
+    module_config: ModuleConfig, targets: Sequence[str], *, tree: Path, marker: str | None = None,
+) -> tuple[str, VerifyCmd] | None:
+    """The module's test command scoped to *targets*, serial, collect-only, and
+    selecting by *marker* when given: the command to run, with its structured core
+    (uv sync flags peeled); None when it cannot be formed."""
     if module_config.test_command is None:
         return None
     peeled = peel_uv_run_sync_flags(module_config.test_command)
     serial = _serial_confirm_pytest_str(
-        _isolation_scope_str(peeled.core, [target]), invocation_dir=tree,
+        _isolation_scope_str(peeled.core, list(targets)), invocation_dir=tree,
     )
     if serial is None:
         return None
     parsed = parse_config_command(serial)
     probe = with_collect_only(parsed)
-    return None if probe is parsed else peeled.restore(render(probe))
+    if probe is parsed:
+        return None
+    if marker is not None:
+        marked = with_marker_expression(probe, marker)
+        if marked is probe:
+            return None
+        probe = marked
+    return peeled.restore(render(probe)), probe
+
+
+def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Path) -> str | None:
+    """The module's test command scoped to *target*, serial, collect-only; None when it cannot be."""
+    formed = _collect_only_probe(module_config, [target], tree=tree)
+    return None if formed is None else formed[0]
 
 
 async def _collect_only_rc(
@@ -14054,17 +14082,104 @@ async def _collect_only_rc(
             module_config.prefix, module_config.test_command, target,
         )
         return None
+    return await _collect_only_exit(tree, config, module_config, cmd, label='node_id_collections')
+
+
+async def _collect_only_exit(
+    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, cmd: str, *, label: str,
+) -> int | None:
+    """The exit code of the collect-only *cmd* in *tree*; None when it was not run to an exit."""
     try:
         outcome = await _run_cmd(
             cmd, tree, _NODE_ID_RUN_TIMEOUT_SECS,
             env=_resolve_verify_env(config, module_config, role='merge'),
         )
     except Exception:
-        logger.warning('node_id_collections: collecting %s in %s raised', target, tree, exc_info=True)
+        logger.warning('%s: collecting %r in %s raised', label, cmd, tree, exc_info=True)
         return None
     if isinstance(outcome, LaunchRefused) or outcome[2]:
         return None
     return outcome[0]
+
+
+class MarkerSelection(StrEnum):
+    """Whether a pytest marker selects any of a set of node ids (:func:`marker_selects_any`)."""
+
+    SOME = 'some'
+    NONE = 'none'
+    UNKNOWN = 'unknown'
+
+
+#: The marker whose tests the merge gate never suppresses a red of (task 10240).
+SECURITY_INVARIANT_MARKER = 'security_invariant'
+
+
+async def marker_selects_any(
+    tree: Path,
+    config: OrchestratorConfig,
+    module_config: ModuleConfig,
+    qualified_ids: Iterable[str],
+    *,
+    marker: str,
+) -> MarkerSelection:
+    """Whether *marker* selects any of *qualified_ids* in *tree*, from one pytest
+    ``--collect-only -m <marker>`` exit code (task 10240).
+
+    The probe is the module's test command in ``_node_id_test_config``'s serial
+    form, minus the per-test timeout, as :func:`node_id_collections` builds its
+    own, and is read by exit code alone for the same reason: exit 0 is ``SOME``,
+    5 (nothing selected) is ``NONE``, anything else, or a probe that cannot be
+    formed, is refused, times out or raises, is ``UNKNOWN``. A collection pass is
+    authoritative for every way a mark arrives (decorators, ``pytestmark``,
+    inherited classes, parametrize marks, conftest hooks).
+
+    The subprocess runs only when the governing config might register *marker*:
+    positive proof that it does not is ``NONE`` with no subprocess, so a project
+    that never opted in pays nothing. Which config lookup outcomes are proof is
+    ``pytest_markers.py::marker_provably_unregistered``'s to say.
+
+    RESIDUAL, chosen fail-closed: the registration gate reads the governing
+    config from the FORMED probe, so a module whose test command cannot be
+    formed into one (``make test``, ``timeout 600 pytest tests/``,
+    ``python -m pytest tests/``: the shapes ``parse_config_command`` keeps
+    OPAQUE) is ``UNKNOWN`` whatever its config registers. Gating first would
+    not help: the config lookup refuses exactly those raw-retained commands
+    (``verify_plan.py::pytest_config_lookup_for_command``, rule 2), so no proof
+    is available for them either. ``_node_id_test_config`` hands such a
+    command back whole, so its re-run can still pass; the merge gate then
+    records ``unconfirmable('security_invariant_undetermined')``, and that
+    module's reds are never suppressed, opted in or not. No hosted project's
+    module command had that shape when this was written (task 10240 review).
+    Never raises.
+    """
+    try:
+        ids = list(qualified_ids)
+        if not ids:
+            return MarkerSelection.NONE
+        formed = _collect_only_probe(module_config, ids, tree=tree, marker=marker)
+        if formed is None:
+            logger.info(
+                'marker_selects_any: module %r test command %r cannot be made a -m %s '
+                'collect-only probe for %s',
+                module_config.prefix, module_config.test_command, marker, ids[:10],
+            )
+            return MarkerSelection.UNKNOWN
+        cmd, probe = formed
+        if marker_provably_unregistered(
+            verify_plan.pytest_config_lookup_for_command(probe, _worktree_reader(tree, cache={})), marker,
+        ):
+            return MarkerSelection.NONE
+        rc = await _collect_only_exit(tree, config, module_config, cmd, label='marker_selects_any')
+    except Exception:
+        logger.warning(
+            'marker_selects_any: probing %s for -m %s raised', tree, marker, exc_info=True,
+        )
+        return MarkerSelection.UNKNOWN
+    if rc == _PYTEST_RC_OK:
+        return MarkerSelection.SOME
+    if rc == _PYTEST_RC_NO_TESTS:
+        return MarkerSelection.NONE
+    return MarkerSelection.UNKNOWN
 
 
 def _node_ids_by_module(
@@ -14681,6 +14796,16 @@ class _RerunPolicy:
     #: The one role this site may be asked at, or None for a site that re-runs
     #: at whichever role its caller asks.
     fixed_role: CallerVerifyRole | None = None
+    #: Whether the re-run must run on the machine the failing result ran on
+    #: (``VerifyResult.ran_on_host``, task 10240); a missing or foreign host is
+    #: ``unconfirmable`` before any re-run. merge_gate only: the main probe
+    #: re-runs on a probe worktree pinned at main, by design another tree, and
+    #: its failing result is not runner-stamped.
+    requires_same_host_rerun: bool = False
+    #: Whether a red whose every group passed alone is still refused when any of
+    #: its tests carries ``SECURITY_INVARIANT_MARKER`` (task 10240), read by
+    #: :func:`marker_selects_any`. merge_gate only: there a pass lands the tree.
+    refuses_security_invariant_reds: bool = False
 
 
 def _load_sample(
@@ -14951,15 +15076,102 @@ def _failure_evidence(
         return None
 
 
+async def _security_invariant_refusal(
+    worktree: Path,
+    config: 'OrchestratorConfig',
+    mc_by_prefix: Mapping[str, ModuleConfig],
+    groups: Mapping[str, list[str]],
+    node_ids: Sequence[str],
+    *,
+    policy: _RerunPolicy,
+) -> str | None:
+    """Why a red whose every group passed alone must still not be suppressed, else None.
+
+    Task 10240: each group is probed for ``SECURITY_INVARIANT_MARKER``. Any
+    group that selects one is ``'security_invariant'`` at once; any that cannot
+    be read is ``'security_invariant_undetermined'``. The tests passed alone, so
+    the refusal is policy, and ``unconfirmable`` is the honest observation.
+    """
+    undetermined = False
+    for prefix, group_node_ids in groups.items():
+        selection = await marker_selects_any(
+            worktree, config, mc_by_prefix[prefix], group_node_ids,
+            marker=SECURITY_INVARIANT_MARKER,
+        )
+        if selection is MarkerSelection.SOME:
+            logger.info(
+                '%s: a %s test is among %s — unconfirmable, never suppressing it',
+                policy.log_label, SECURITY_INVARIANT_MARKER, list(node_ids[:10]),
+            )
+            return 'security_invariant'
+        if selection is not MarkerSelection.NONE:
+            undetermined = True
+    if undetermined:
+        logger.info(
+            '%s: could not tell whether %s includes a %s test — unconfirmable, '
+            'not suppressing',
+            policy.log_label, list(node_ids[:10]), SECURITY_INVARIANT_MARKER,
+        )
+        return 'security_invariant_undetermined'
+    return None
+
+
+@dataclass(frozen=True)
+class _ObservationStamp:
+    """The per-call facts every observation of one discriminator call carries,
+    bound once at the top of :func:`confirm_isolated_rerun_verdict`."""
+
+    call_site: FlakeCallSite | str
+    #: The dispatcher's runner name, as the caller supplied it.
+    runner: str
+    #: Observation timestamp for deterministic tests; None means now.
+    now: datetime | None
+    #: The machine the failing result says it ran on (``VerifyResult.ran_on_host``).
+    failing_host: str | None
+    #: This machine: where the discriminator observes and any re-run runs.
+    rerun_host: str | None
+
+
+def _same_host_refusal(stamp: _ObservationStamp) -> str | None:
+    """Why a re-run on this machine is no evidence about the red *stamp* describes,
+    or None when the red ran here."""
+    if stamp.failing_host is None:
+        return 'failing_host_unknown'
+    if stamp.failing_host != stamp.rerun_host:
+        return 'rerun_host_differs_from_failing_host'
+    return None
+
+
+def _observation_stamp(
+    failing_result: VerifyResult,
+    *,
+    call_site: FlakeCallSite | str,
+    runner: str,
+    now: datetime | None,
+) -> _ObservationStamp:
+    """Bind one call's :class:`_ObservationStamp`.  Never raises: an unreadable host
+    is recorded as None, which the merge gate's same-host rule refuses."""
+    failing_host = failing_result.ran_on_host
+    try:
+        rerun_host: str | None = this_verify_host()
+    except Exception:
+        rerun_host = None
+    return _ObservationStamp(
+        call_site=call_site,
+        runner=runner,
+        now=now,
+        failing_host=failing_host if isinstance(failing_host, str) else None,
+        rerun_host=rerun_host,
+    )
+
+
 def _observe(
     verdict: FlakeVerdict,
     test_ids: Iterable[str],
     *,
     failing: _FailingOutput,
-    call_site: FlakeCallSite | str,
-    runner: str,
+    stamp: _ObservationStamp,
     reason: str | None = None,
-    now: datetime | None = None,
 ) -> FlakeSuppression:
     """The ONLY construction site for a ``FlakeSuppression`` in this module.
 
@@ -14975,15 +15187,18 @@ def _observe(
     idempotency key: a replayed merge-path write must land one row, not two.
     """
     ids = tuple(test_ids)
+    call_site = stamp.call_site
     return FlakeSuppression(
         verdict=verdict,
         test_ids=ids,
-        observed_at=(now or datetime.now(UTC)).isoformat(),
+        observed_at=(stamp.now or datetime.now(UTC)).isoformat(),
         call_site=call_site,  # type: ignore[arg-type]  # see coercion in the caller
-        runner=runner,
+        runner=stamp.runner,
         psi_cpu_some10=_psi_cpu_some10_or_none(),
         unconfirmable_reason=reason,
         evidence=_failure_evidence(ids, failing),
+        failing_host=stamp.failing_host,
+        rerun_host=stamp.rerun_host,
     )
 
 
@@ -15053,6 +15268,18 @@ async def confirm_isolated_rerun_verdict(
     xdist worker death is ``unconfirmable('session_truncated')`` (task 5492),
     because no re-run of the named tests can vouch for the ones never judged.
 
+    Also at the merge gate (``policy.requires_same_host_rerun``, task 10240) the
+    re-run must run on the machine the red ran on: a *failing_result* whose
+    ``ran_on_host`` is None is ``unconfirmable('failing_host_unknown')`` and one
+    naming another machine is
+    ``unconfirmable('rerun_host_differs_from_failing_host')``, both before any
+    re-run. Every observation, at every site, records ``failing_host`` and
+    ``rerun_host``. And where every group passed alone, the merge gate
+    (``policy.refuses_security_invariant_reds``) probes each group with
+    :func:`marker_selects_any`: a ``security_invariant`` test among them is
+    ``unconfirmable('security_invariant')``, an unreadable probe
+    ``unconfirmable('security_invariant_undetermined')``; neither suppresses.
+
     That command is one WE BUILD, which is why pytest REJECTING it
     (``FailureCategory.PYTEST_USAGE_ERROR``) is ``unconfirmable`` rather than
     a red: no test ran, so nothing in the result is evidence about the code,
@@ -15093,9 +15320,10 @@ async def confirm_isolated_rerun_verdict(
         role: The verify role every isolated re-run is admitted under: the
             role of the caller asking. Must be the site's ``fixed_role`` when
             its policy has one.
-        runner: WHERE the re-run ran. ``'local'`` is correct for both of this
-            task's in-process call sites; it exists so the dispatcher can
-            supply the true origin at the remote boundary (task ε).
+        runner: The dispatcher's runner name. ``'local'`` is correct for both
+            in-process call sites; it exists so the dispatcher can supply the
+            true origin at the remote boundary (task ε). The machine itself is
+            recorded separately, as ``rerun_host``.
         now: Observation timestamp, for deterministic tests. Defaults to
             ``datetime.now(UTC)``.
     """
@@ -15112,6 +15340,8 @@ async def confirm_isolated_rerun_verdict(
         # coerces + degrades loudly through B12 rather than persisting a
         # guess. Fall through to the catch-all so this fails CLOSED.
         coerced_site = call_site
+    # Task 10240: every observation of this call names both machines.
+    stamp = _observation_stamp(failing_result, call_site=coerced_site, runner=runner, now=now)
 
     try:
         policy = _CALL_SITE_POLICY[coerced_site]  # type: ignore[index]
@@ -15126,8 +15356,8 @@ async def confirm_isolated_rerun_verdict(
             )
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
-                call_site=coerced_site, runner=runner,
-                reason=f'unsupported_call_site:{coerced_site}', now=now,
+                stamp=stamp,
+                reason=f'unsupported_call_site:{coerced_site}',
             )
         logger.warning(
             'confirm_isolated_rerun_verdict: uncoercible call_site %r — '
@@ -15135,7 +15365,7 @@ async def confirm_isolated_rerun_verdict(
         )
         return _observe(
             FlakeVerdict.fails_in_isolation, (), failing=_NO_FAILING_OUTPUT,
-            call_site=coerced_site, runner=runner, now=now,
+            stamp=stamp,
         )
     if policy.fixed_role is not None and role != policy.fixed_role:
         raise ValueError(
@@ -15150,8 +15380,8 @@ async def confirm_isolated_rerun_verdict(
         if failing_result.category == _MERGE_NO_EVIDENCE_CATEGORY:
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
-                call_site=coerced_site, runner=runner,
-                reason=_MERGE_NO_EVIDENCE_CATEGORY, now=now,
+                stamp=stamp,
+                reason=_MERGE_NO_EVIDENCE_CATEGORY,
             )
 
         # PRECONDITION, both gates: bail before ANY work when another leg is
@@ -15171,8 +15401,8 @@ async def confirm_isolated_rerun_verdict(
         if failing_result.lint_output or failing_result.type_output:
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
-                call_site=coerced_site, runner=runner,
-                reason='other_leg_failed', now=now,
+                stamp=stamp,
+                reason='other_leg_failed',
             )
 
         node_ids = _extract_failing_test_ids(failing_result.test_output)
@@ -15199,16 +15429,33 @@ async def confirm_isolated_rerun_verdict(
             )
             return _observe(
                 FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
-                call_site=coerced_site, runner=runner,
-                reason=unmeasured_reason, now=now,
+                stamp=stamp,
+                reason=unmeasured_reason,
             )
+        # PRECONDITION, merge_gate only (task 10240): a re-run is evidence about a
+        # red only on the machine the red ran on, so the re-run must run THERE.
+        # A failing result that names no host, or another one, is refused before
+        # any re-run, naming the ids so the ledger counts them.
+        if policy.requires_same_host_rerun:
+            host_reason = _same_host_refusal(stamp)
+            if host_reason is not None:
+                logger.info(
+                    '%s: failing result ran on %r, this host is %r (%s) — '
+                    'unconfirmable, not re-running %s',
+                    policy.log_label, stamp.failing_host, stamp.rerun_host,
+                    host_reason, node_ids[:10],
+                )
+                return _observe(
+                    FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
+                    stamp=stamp, reason=host_reason,
+                )
         if not node_ids:
             # We examined NOTHING — an opaque/lint/type-only failure names no
             # test. test_ids is empty, which §8 permits only on `unconfirmable`.
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=failing_output,
-                call_site=coerced_site, runner=runner,
-                reason='no_recoverable_node_ids', now=now,
+                stamp=stamp,
+                reason='no_recoverable_node_ids',
             )
 
         mc_by_prefix, groups = _rerun_groups(
@@ -15242,8 +15489,8 @@ async def confirm_isolated_rerun_verdict(
             # — unlike the "nothing to examine" branch above.
             return _observe(
                 FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
-                call_site=coerced_site, runner=runner,
-                reason='node_ids_unmapped_to_subproject', now=now,
+                stamp=stamp,
+                reason='node_ids_unmapped_to_subproject',
             )
 
         # Each subproject group gets its own scoped + forced-serial +
@@ -15286,7 +15533,7 @@ async def confirm_isolated_rerun_verdict(
                 # preserving today's early `return None`.
                 return _observe(
                     FlakeVerdict.fails_in_isolation, node_ids, failing=failing_output,
-                    call_site=coerced_site, runner=runner, now=now,
+                    stamp=stamp,
                 )
             # We could not RE-RUN this group, which is not evidence the test is
             # red. Reporting it as `fails_in_isolation` would launder an
@@ -15301,15 +15548,24 @@ async def confirm_isolated_rerun_verdict(
         if unconfirmable_observation is not None:
             return _observe(
                 FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
-                call_site=coerced_site, runner=runner,
+                stamp=stamp,
                 reason=_unconfirmable_rerun_reason(unconfirmable_observation),
-                now=now,
             )
+
+        if policy.refuses_security_invariant_reds:
+            security_reason = await _security_invariant_refusal(
+                worktree, config, mc_by_prefix, groups, node_ids, policy=policy,
+            )
+            if security_reason is not None:
+                return _observe(
+                    FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
+                    stamp=stamp, reason=security_reason,
+                )
 
         policy.log_success(node_ids, worktree)
         return _observe(
             FlakeVerdict.passes_in_isolation, node_ids, failing=failing_output,
-            call_site=coerced_site, runner=runner, now=now,
+            stamp=stamp,
         )
 
     except Exception:
@@ -15319,7 +15575,7 @@ async def confirm_isolated_rerun_verdict(
         )
         return _observe(
             FlakeVerdict.fails_in_isolation, tuple(node_ids), failing=failing_output,
-            call_site=coerced_site, runner=runner, now=now,
+            stamp=stamp,
         )
 
 
@@ -15339,6 +15595,8 @@ _CALL_SITE_POLICY: dict[FlakeCallSite, _RerunPolicy] = {
         log_success=_log_merge_gate_success,
         log_group_not_confirmed=_log_merge_gate_group_not_confirmed,
         fixed_role='merge',
+        requires_same_host_rerun=True,
+        refuses_security_invariant_reds=True,
     ),
     FlakeCallSite.main_probe: _RerunPolicy(
         log_label='verify_failure_is_preexisting_on_main confirm gate',
@@ -15404,7 +15662,12 @@ async def confirm_merge_verify_flake_suppressible(
     death truncated, ``session_truncated``; a session with a failing leg that
     reached no test verdict, ``leg_without_verdict:<category>``; a
     failing result whose per-leg categories were never recorded,
-    ``leg_categories_unrecorded``) are different facts, and
+    ``leg_categories_unrecorded``; a failing result naming no host,
+    ``failing_host_unknown``, or another host than this one,
+    ``rerun_host_differs_from_failing_host``; a red whose tests passed alone
+    but which includes a ``security_invariant`` test, ``security_invariant``,
+    or for which that could not be determined, ``security_invariant_undetermined``
+    (task 10240)) are different facts, and
     θ's class-1 health check is an unconfirmable RATE that cannot be computed
     from a ``None``. The caller — ``apply_merge_flake_suppression`` — still
     suppresses on ``passes_in_isolation`` alone, so the GATE's behaviour is
@@ -15678,3 +15941,20 @@ def _is_attachable(result: object) -> bool:
     verdict it describes.
     """
     return is_dataclass(result) and not isinstance(result, type)
+
+
+def this_verify_host() -> str:
+    """The name of this machine in verify records (task 10240): its hostname, the
+    host vocabulary of verify_command_resources.py and shared/process_identity.py."""
+    return socket.gethostname()
+
+
+def on_this_host(result: VerifyResult) -> VerifyResult:
+    """*result*, with ``ran_on_host`` set to :func:`this_verify_host`.
+
+    For a runner that ran *result*'s commands in this process.  A test fake that is
+    not a dataclass instance passes through unchanged, per :func:`_is_attachable`.
+    """
+    if not _is_attachable(result):
+        return result
+    return replace(result, ran_on_host=this_verify_host())

@@ -1057,7 +1057,8 @@ class LocalRunner:
         (preserving today's short-circuit). An unscoped-gate-broken outcome is
         encoded into a VerifyResult via a sentinel category so callers can branch
         byte-identically. A passed gate's checked tree rides the result as
-        ``typecheck_gate_passed_tree`` (task 10998).
+        ``typecheck_gate_passed_tree`` (task 10998). The scoped result is stamped
+        with this machine (``ran_on_host``, task 10240) before the flake hook reads it.
 
         NOTE: ``spec`` is accepted for VerifyRunner protocol conformance.
         LocalRunner drives execution from its injected callables + live config,
@@ -1094,6 +1095,9 @@ class LocalRunner:
             verify_cache=self._verify_cache,
             **options_when_set,
         )
+        # Task 10240: `_run_scoped` ran in this process, so this machine ran it.  The
+        # merge gate's discriminator refuses a re-run on any other host.
+        scoped = verify.on_this_host(scoped)
         if not scoped.passed:
             # PRD task α: single flake-retry gate. Re-run the named failing tests
             # isolated + serial in THIS merge worktree; if they all pass, the red
@@ -1166,6 +1170,7 @@ class LocalRunner:
                 build_cache=scoped.build_cache,
                 # The scoped commands did run, so their C4 records stand (task 10459).
                 command_resources=scoped.command_resources,
+                ran_on_host=scoped.ran_on_host,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):

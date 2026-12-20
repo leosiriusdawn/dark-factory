@@ -24,7 +24,7 @@ from shared.claude_argv import INVOCATION_COST_FLOOR_USD, resolve_claude_binary
 
 from orchestrator.agents.invoke import invoke_agent
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.security_invariant]
 
 _SUCCESS_JSON = json.dumps({
     'result': 'ok',
