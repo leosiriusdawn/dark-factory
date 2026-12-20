@@ -185,7 +185,7 @@ _PYTEST_VALUE_FLAGS = frozenset({
 # `-p no:xdist -o addopts=` (serial_pytest), `-n <count>`
 # (apply_pytest_numprocesses), `-n 0` (serial_confirm_pytest),
 # `--timeout <secs>` (with_pytest_timeout),
-# `--junitxml <path>` (with_junitxml). A subset rather than a second
+# `--junitxml <path>` (with_junitxml), `-m <expr>` (with_marker_expression). A subset rather than a second
 # declaration folded into the set above, because the two answer orthogonal
 # questions: the parse side answers "does pytest take a separate value token
 # for this flag", a fact about pytest; this answers "do WE write it", a fact
@@ -212,7 +212,7 @@ _PYTEST_VALUE_FLAGS = frozenset({
 # Measured cost: every merge_gate observation in the flake ledger — 350
 # `fails_in_isolation`, ZERO `passes_in_isolation`, 2026-08-30 to 2026-09-17 —
 # recorded a rejected command as a real red (task 5580).
-_EMITTED_VALUE_FLAGS = frozenset({'-p', '-o', '-n', '--timeout', '--junitxml'})
+_EMITTED_VALUE_FLAGS = frozenset({'-p', '-o', '-n', '-m', '--timeout', '--junitxml'})
 
 assert _EMITTED_VALUE_FLAGS <= _PYTEST_VALUE_FLAGS, (
     f'{sorted(_EMITTED_VALUE_FLAGS - _PYTEST_VALUE_FLAGS)} are emitted as '
@@ -2478,6 +2478,34 @@ def with_collect_only(cmd: VerifyCmd) -> VerifyCmd:
     if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None or '--collect-only' in cmd.base_flags:
         return cmd
     return replace(cmd, base_flags=(*cmd.base_flags, '--collect-only'))
+
+
+def with_marker_expression(cmd: VerifyCmd, expr: str) -> VerifyCmd:
+    """Return *cmd* selecting by the one marker expression *expr* (``-m <expr>``).
+
+    Shaped as ``with_pytest_timeout``: a no-op (returns *cmd* itself) unless
+    ``cmd.tool is ToolKind.PYTEST and cmd.raw is None``. Any ``-m X`` pair or
+    attached ``-mX`` token already in ``base_flags`` is dropped first, so the
+    result carries exactly one ``-m``, *expr*. Appended through
+    ``_append_value_flag``, so a re-parse keeps *expr* bound to ``-m`` and never
+    admits it as a target (task 10240's security_invariant probe).
+    """
+    if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None:
+        return cmd
+    kept: list[str] = []
+    flags = cmd.base_flags
+    index = 0
+    while index < len(flags):
+        flag = flags[index]
+        if flag == '-m':
+            index += 2
+            continue
+        if flag.startswith('-m') and not flag.startswith('--'):
+            index += 1
+            continue
+        kept.append(flag)
+        index += 1
+    return _append_value_flag(replace(cmd, base_flags=tuple(kept)), '-m', expr)
 
 def govern_cpu(cmd: VerifyCmd, exec_path: str | None) -> VerifyCmd:
     """Return *cmd* with a cpu-governed-exec wrapper appended to ``wrappers``.

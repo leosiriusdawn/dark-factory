@@ -110,6 +110,30 @@ def addopts_tokens(pyproject_text: str | None) -> list[str] | None:
     return None
 
 
+def registered_marker_names(config_name: str, text: str | None) -> frozenset[str] | None:
+    """The marker names a pyproject's ``[tool.pytest.ini_options].markers`` registers.
+
+    Each ``str`` entry's name is its text before the first ``:`` or ``(``, stripped;
+    other entries are skipped. A pyproject with no ``markers`` registers nothing
+    (``frozenset()``). None means unknown: *config_name* is not a
+    ``pyproject.toml`` (an ini-style config is not read here), or its text is
+    absent, malformed, or not ini-options TOML. Never raises.
+    """
+    if posixpath.basename(config_name) != 'pyproject.toml':
+        return None
+    try:
+        options = ini_options(text)
+    except Exception:
+        return None
+    if options is None:
+        return None
+    entries = options.get('markers', [])
+    if not isinstance(entries, list):
+        return None
+    names = (re.split(r'[:(]', entry, maxsplit=1)[0].strip() for entry in entries if isinstance(entry, str))
+    return frozenset(name for name in names if name)
+
+
 #: pytest's config file names, in its lookup order within one directory
 #: (``_pytest/config/findpaths.py::locate_config``, pytest 9.0.3).
 _PYTEST_CONFIG_NAMES = (
