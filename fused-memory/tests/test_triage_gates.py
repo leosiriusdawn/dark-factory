@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 
 import pytest
@@ -297,12 +298,12 @@ def test_a_late_rating_inside_the_grace_is_scored_and_writes_after_the_cut_are_n
                                      AuditRefusal.DRIFT_ADJUDICATOR, AuditRefusal.DRIFT_QUESTIONS])
 def test_drift_stops_at_once(refusal: AuditRefusal) -> None:
     for now in (START + 3 * DAY, READY_14):
-        decision = evaluate_rollout(inputs(live_ops(SYNTHETIC), now=now, audit_refusals=frozenset({refusal})))
+        decision = evaluate_rollout(inputs(live_ops(SYNTHETIC), now=now, audit_refusals={refusal: now}))
         assert decision.outcome is GateOutcome.STOP and decision.reasons == {GateReason.DRIFT}
 
 
 def test_an_unreadable_audit_waits_then_blocks() -> None:
-    refused = frozenset({AuditRefusal.STORE_UNAVAILABLE})
+    refused = {AuditRefusal.STORE_UNAVAILABLE: READY_14 - timedelta(hours=1)}
     waiting = evaluate_rollout(inputs(live_ops(SYNTHETIC), audit_refusals=refused))
     assert waiting.outcome is GateOutcome.WAIT and waiting.reasons == {GateReason.AWAITING_EVIDENCE}
     expired = evaluate_rollout(inputs(live_ops(SYNTHETIC), audit_refusals=refused, now=EXPIRED_14))
@@ -582,9 +583,13 @@ FULL_NOW = START + 15 * DAY
 def _full(
     spec: CohortSpec = FULL_HEALTHY, *, ops: list[CohortOp] | None = None, now: datetime = FULL_NOW,
     liveness: frozenset[Component] = LIVE, policy: GatePolicy = GATE_POLICY,
+    audit_refusals: Mapping[AuditRefusal, datetime] | None = None,
 ) -> RolloutDecision:
     full_ops = live_ops(spec) if ops is None else ops
-    return evaluate_rollout(inputs(full_ops, phase=Phase.FULL, now=now, liveness=liveness), policy=policy)
+    return evaluate_rollout(
+        inputs(full_ops, phase=Phase.FULL, now=now, liveness=liveness, audit_refusals=audit_refusals),
+        policy=policy,
+    )
 
 
 def test_healthy_full_monitoring_continues_with_its_first_look() -> None:
@@ -685,6 +690,91 @@ def test_trailing_health_is_enforced_only_on_a_hundred_recent_writes() -> None:
     assert _full(ops=recent(99)).outcome is GateOutcome.CONTINUE
     slow = _full(ops=recent(100))
     assert slow.outcome is GateOutcome.STOP and slow.reasons == {GateReason.JUDGE_P95}
+
+
+# ---------------------------------------------------------------------------
+# Refusals age by their first-seen time; membership is checked on the cohort's own ops.
+# ---------------------------------------------------------------------------
+
+REFUSAL_DEFECT = 'review:14600:2b877d1bbba5'
+DETERIORATED = dataclasses.replace(FULL_HEALTHY, avoided=(10, 9))
+
+
+def _pending_verdict(op: CohortOp) -> CohortOp:
+    """*op* as a linked write whose candidate verdict is still being computed."""
+    return dataclasses.replace(op, action=None, verdict_pending=True)
+
+
+def _first_kept_link(ops: list[CohortOp]) -> CohortOp:
+    return next(op for op in ops if op.linked and not op.changed)
+
+
+@pytest.mark.defect(REFUSAL_DEFECT)
+def test_an_epoch_wide_membership_refusal_never_blinds_full_monitoring() -> None:
+    decision = _full(
+        DETERIORATED, audit_refusals={AuditRefusal.MEMBERSHIP_INCOMPLETE: FULL_NOW - 400 * DAY},
+    )
+    assert decision.outcome is GateOutcome.STOP
+    assert GateReason.AVOIDANCE_DETERIORATED in decision.reasons
+    assert GateReason.AUDIT_UNAVAILABLE not in decision.reasons
+
+
+@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.parametrize('refusal', [AuditRefusal.STORE_UNAVAILABLE, AuditRefusal.LEDGER_UNAVAILABLE])
+def test_an_unreadable_full_audit_stops_once_refused_past_the_grace(refusal: AuditRefusal) -> None:
+    grace = GATE_POLICY.evidence_grace
+    old = _full(DETERIORATED, audit_refusals={refusal: FULL_NOW - grace - timedelta(hours=1)})
+    assert old.outcome is GateOutcome.STOP
+    assert old.reasons == {GateReason.AUDIT_UNAVAILABLE, GateReason.EVIDENCE_EXPIRED}
+    (unavailable,) = [f for f in old.findings if f.reason is GateReason.AUDIT_UNAVAILABLE]
+    assert unavailable.refusal is refusal
+    young = _full(DETERIORATED, audit_refusals={refusal: FULL_NOW - grace + timedelta(hours=1)})
+    assert young.outcome is GateOutcome.CONTINUE and young.reasons == frozenset()
+    assert GateReason.AWAITING_EVIDENCE in {n.reason for n in young.notices}
+    assert young.bounds == {}
+
+
+@pytest.mark.defect(REFUSAL_DEFECT)
+def test_pending_verdicts_after_the_shadow_cut_do_not_hold_its_decision() -> None:
+    after = build_ops(
+        dataclasses.replace(SYNTHETIC, writes=200, linked=100, matched_wrong=50, matched_useful=50,
+                            vetoed_wrong=0, vetoed_useful=0, preview_wrong=0, preview_useful=0,
+                            avoided=(0, 0), lost=(0, 0), distracting=(0, 0)),
+        start=CUT_14, span=DAY, prefix='after',
+    )
+    after = [_pending_verdict(op) if op.linked else op for op in after]
+    assert sum(op.verdict_pending for op in after) == 100
+    refused = {AuditRefusal.MEMBERSHIP_INCOMPLETE: CUT_14 - timedelta(hours=1)}
+    decision = evaluate_rollout(inputs([*live_ops(SYNTHETIC), *after], now=EXPIRED_14, audit_refusals=refused))
+    _promoted(decision)
+    assert decision.target is Phase.CANARY and decision.cut == CUT_14
+
+
+@pytest.mark.defect(REFUSAL_DEFECT)
+def test_a_pending_verdict_inside_the_shadow_cut_waits_then_expires() -> None:
+    ops = live_ops(SYNTHETIC)
+    kept = _first_kept_link(ops)
+    ops = [_pending_verdict(op) if op is kept else op for op in ops]
+    waiting = evaluate_rollout(inputs(ops, now=READY_14))
+    assert waiting.outcome is GateOutcome.WAIT and waiting.reasons == {GateReason.AWAITING_EVIDENCE}
+    assert waiting.findings[0].op_ids == (kept.op_id,)
+    expired = evaluate_rollout(inputs(ops, now=EXPIRED_14, frozen_cut=CUT_14))
+    assert expired.outcome is GateOutcome.STOP
+    assert GateReason.EVIDENCE_EXPIRED in expired.reasons
+    (pending,) = [f for f in expired.findings if f.reason is GateReason.PENDING_VERDICT]
+    assert pending.op_ids == (kept.op_id,)
+
+
+@pytest.mark.defect(REFUSAL_DEFECT)
+def test_a_full_pending_verdict_older_than_the_grace_stops() -> None:
+    ops = live_ops(FULL_HEALTHY)
+    kept = _first_kept_link(ops)
+    assert kept.settled_at <= FULL_NOW - GATE_POLICY.evidence_grace
+    decision = _full(ops=[_pending_verdict(op) if op is kept else op for op in ops])
+    assert decision.outcome is GateOutcome.STOP
+    assert {GateReason.EVIDENCE_EXPIRED, GateReason.PENDING_VERDICT} <= decision.reasons
+    (pending,) = [f for f in decision.findings if f.reason is GateReason.PENDING_VERDICT]
+    assert pending.op_ids == (kept.op_id,)
 
 
 # ---------------------------------------------------------------------------

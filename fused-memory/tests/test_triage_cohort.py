@@ -17,6 +17,7 @@ import pytest
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.triage_audit import (
     AuditExpectations,
+    AuditRefusal,
     AuditSnapshot,
     ControlSampler,
     MemberRole,
@@ -124,6 +125,8 @@ def _trial(
     linked: bool = True,
     action: ObservedAction | None = ObservedAction.KEEP,
     measures: TrialMeasures | None = None,
+    work: WorkState = WorkState.DONE,
+    linked_parent_id: str | None = None,
 ) -> EvaluatedTrial:
     settled = T0 + timedelta(minutes=minute)
     record = TrialRecord(
@@ -135,14 +138,14 @@ def _trial(
         bucket=17,
         priority=WorkPriority.LIVE,
         state=TrialState.SETTLED,
-        work=WorkState.DONE,
+        work=work,
         offered_at=settled - timedelta(seconds=1),
         settled_at=settled,
         stored_id=f'mem-{write_key}',
         parent_id=f'parent-{write_key}',
         parent_sha256=_sha(f'parent text {write_key}'),
         child_sha256=_sha(f'child text {write_key}'),
-        linked_parent_id=f'parent-{write_key}' if linked else None,
+        linked_parent_id=linked_parent_id or (f'parent-{write_key}' if linked else None),
     )
     return EvaluatedTrial(
         evidence=TrialEvidence(
@@ -321,6 +324,35 @@ def test_cohort_ops_count_every_comparable_write_and_attach_link_sweep_and_audit
     assert all(op.arm is Arm.SHADOW and op.settled_at.tzinfo is not None for op in ops)
 
 
+REFUSAL_DEFECT = 'review:14600:2b877d1bbba5'
+
+
+@pytest.mark.defect(REFUSAL_DEFECT)
+def test_a_linked_write_whose_verdict_is_still_being_computed_is_pending() -> None:
+    pending = _trial('pending', minute=1, action=None, work=WorkState.PENDING)
+    done = _trial('done', minute=2, action=None)
+    unlinked = _trial('unlinked', minute=3, linked=False, action=None, work=WorkState.PENDING)
+    snapshot = _snapshot((), (SweepMatch(_link(pending), SweepRating.WRONG, examination_id=1),))
+    by_id = {op.op_id: op for op in cohort_ops(snapshot, [pending, done, unlinked], arm_of=lambda _: Arm.SHADOW)}
+    assert by_id['pending/1'].verdict_pending and by_id['pending/1'].linked
+    assert not by_id['done/1'].verdict_pending
+    assert not by_id['unlinked/1'].verdict_pending
+    assert by_id['pending/1'].as_record()['verdict_pending'] is True
+
+
+@pytest.mark.defect(REFUSAL_DEFECT)
+def test_an_unhashed_link_counts_in_l_but_never_in_m() -> None:
+    trial = _trial('unhashed', action=None, linked_parent_id='parent-elsewhere')
+    record = trial.evidence.record
+    assert record.linked_parent_id != record.parent_id
+    snapshot = _snapshot((), (SweepMatch(_link(_trial('unhashed')), SweepRating.WRONG, examination_id=1),))
+    (op,) = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.SHADOW)
+    assert op.linked and not op.matched and not op.changed
+    assert op.parent_id == 'parent-elsewhere'
+    assert op.sweep is SweepRating.MISSING
+    assert op.cost is not None and op.cost.extra_seconds == 0.0
+
+
 # ---------------------------------------------------------------------------
 # CohortOp and RolloutInputs
 # ---------------------------------------------------------------------------
@@ -337,6 +369,15 @@ def test_a_change_without_the_parent_it_separates_from_is_refused() -> None:
         _op('x', sweep=SweepRating.WRONG)
     with pytest.raises(ValueError, match='timezone'):
         CohortOp(op_id='x', project_id=PROJECT, settled_at=datetime(2026, 12, 1), arm=Arm.SHADOW)
+
+
+@pytest.mark.defect(REFUSAL_DEFECT)
+def test_a_pending_verdict_needs_a_parent_and_no_action() -> None:
+    with pytest.raises(ValueError, match='pending'):
+        _op('x', parent_id='p1', action=ObservedAction.KEEP, verdict_pending=True)
+    with pytest.raises(ValueError, match='pending'):
+        _op('x', verdict_pending=True)
+    assert _op('x', parent_id='p1', verdict_pending=True).verdict_pending
 
 
 def _inputs(ops: tuple[CohortOp, ...], **fields: Any) -> RolloutInputs:
@@ -375,3 +416,26 @@ def test_inputs_refuse_duplicate_ops_and_naive_times() -> None:
         RolloutInputs(epoch_id='e', phase=Phase.SHADOW, phase_started_at=T0, now=datetime(2026, 12, 20))
     with pytest.raises(ValueError, match='fail_opens'):
         FailOpenCounts(attempts=1, fail_opens=2)
+
+
+@pytest.mark.defect(REFUSAL_DEFECT)
+def test_refusal_first_seen_times_are_aware_and_not_in_the_future() -> None:
+    now = T0 + timedelta(days=20)
+    with pytest.raises(ValueError, match='timezone'):
+        _inputs((), audit_refusals={AuditRefusal.STORE_UNAVAILABLE: datetime(2026, 12, 10)})
+    with pytest.raises(ValueError, match='after now'):
+        _inputs((), audit_refusals={AuditRefusal.STORE_UNAVAILABLE: now + timedelta(seconds=1)})
+    refused = _inputs((), audit_refusals={AuditRefusal.STORE_UNAVAILABLE: now})
+    assert refused.as_record()['audit_refusals'] == {'store_unavailable': now.isoformat()}
+
+
+@pytest.mark.defect(REFUSAL_DEFECT)
+def test_the_digest_moves_with_a_first_seen_time_and_a_pending_verdict() -> None:
+    seen = T0 + timedelta(days=10)
+    op = _op('a', parent_id='p1')
+    base = _inputs((op,), audit_refusals={AuditRefusal.STORE_UNAVAILABLE: seen})
+    later = _inputs((op,), audit_refusals={AuditRefusal.STORE_UNAVAILABLE: seen + timedelta(hours=1)})
+    pending = _inputs(
+        (dataclasses.replace(op, verdict_pending=True),), audit_refusals={AuditRefusal.STORE_UNAVAILABLE: seen},
+    )
+    assert len({base.digest(), later.digest(), pending.digest()}) == 3
