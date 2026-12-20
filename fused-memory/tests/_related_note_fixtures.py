@@ -10,6 +10,7 @@ fixture factory.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -55,8 +56,44 @@ async def open_journal(tmp_path: Path, name: str = 'related_notes_wj') -> WriteJ
     return journal
 
 
-def new_notes() -> NotesStore:
-    return NotesStore()
+class RelatedNotesStore(NotesStore):
+    """``NotesStore`` plus the two backend calls these suites also drive.
+
+    ``add_system_record`` stores like ``add`` (the dedup exemption is the
+    backend's, not this double's concern); ``count_by_metadata`` counts what
+    the MatchValue scroll answers.
+    """
+
+    async def add_system_record(self, content: str, scope: Any, metadata: dict | None = None) -> dict:
+        return await self.add(content, scope, metadata)
+
+    async def count_by_metadata(self, scope: Any, filters: dict[str, Any]) -> int:
+        return len(await self.scroll_by_metadata(scope, filters))
+
+
+def new_notes() -> RelatedNotesStore:
+    return RelatedNotesStore()
+
+
+def seed(
+    notes: NotesStore,
+    text: str,
+    *,
+    project: str = PROJECT,
+    created_at: str | None = None,
+    memory_id: str | None = None,
+    **metadata: Any,
+) -> str:
+    """Put one record straight into *notes*, bypassing every write seam; returns its id."""
+    memory_id = memory_id or new_id()
+    notes.put(memory_id, {
+        'category': 'observations_and_summaries',
+        **metadata,
+        'project_id': project,
+        'data': text,
+        'created_at': created_at or datetime.now(UTC).isoformat(),
+    })
+    return memory_id
 
 
 def build_service(build_memory_service: Any, config: Any, *, notes: Any, journal: Any) -> Any:
