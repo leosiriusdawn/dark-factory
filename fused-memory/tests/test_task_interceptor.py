@@ -8553,7 +8553,8 @@ class TestSubmitTaskGuardrailMultiProject:
         dark_factory file), which is NOT all-foreign and stays a hard reject.
         The offending foreign path is still the only entry in matched_paths.
         """
-        interceptor_with_store._prefix_registry = _two_project_registry(tmp_path)
+        registry = _two_project_registry(tmp_path)
+        interceptor_with_store._prefix_registry = registry
 
         try:
             result = await interceptor_with_store.submit_task(
@@ -8573,6 +8574,10 @@ class TestSubmitTaskGuardrailMultiProject:
             f'Expected the offending file in matched_paths: {result}'
         )
         assert result.get('suggested_project') == 'dark_factory'
+        owner_root = registry.root_for_project('dark_factory')
+        assert owner_root is not None
+        remedies = {r['remedy']: r for r in result.get('remedies', [])}
+        assert remedies['resubmit_to_suggested_project']['project_root'] == owner_root
 
         db = ticket_store._require_access().connection
         cursor = await db.execute('SELECT COUNT(*) FROM tickets')
