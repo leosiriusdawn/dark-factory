@@ -4326,22 +4326,26 @@ class Scheduler:
     ) -> PinOutcome:
         """Pin a pin-gate finding's task unless it has a row or the cap is full.
 
-        An existing row is never written: an operator's row wins, and a row the
-        watchdog already owns is reported as it stands.
+        An existing row is never written: it is reported as its owner's
+        (:meth:`PinOutcome.of_standing_row`).  A row that appears between this
+        tick's override read and the watchdog insert is re-read and reported
+        the same way; if it has vanished again, LookupError leaves the finding
+        undelivered, to retry next tick.
         """
         if row is not None:
-            owned = row.source is OverrideSource.STARVATION_WATCHDOG
-            return PinOutcome.of_row(
-                StarvationDisposition.AUTO_PINNED if owned
-                else StarvationDisposition.OPERATOR_OVERRIDE,
-                row,
-            )
+            return PinOutcome.of_standing_row(row)
         if not slot_free:
             return PinOutcome(StarvationDisposition.CAP_REACHED)
         ttl_until = now + timedelta(seconds=self.config.starvation_watchdog.auto_pin_ttl_secs)
         pin_order = store.create_watchdog_pin(self._project_root, task_id, ttl_until=ttl_until)
         if pin_order is None:
-            return PinOutcome(StarvationDisposition.OPERATOR_OVERRIDE)
+            standing = store.get_overrides(self._project_root).get(task_id)
+            if standing is None:
+                raise LookupError(
+                    f'create_watchdog_pin refused {task_id} on an override row '
+                    'it can no longer read',
+                )
+            return PinOutcome.of_standing_row(standing)
         self._watchdog_state.note_pinned(task_id, now)
         return PinOutcome(
             StarvationDisposition.AUTO_PINNED,

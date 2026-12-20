@@ -29,6 +29,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import assert_never
 
 from orchestrator.config import StarvationWatchdogConfig
 from orchestrator.overrides import OverrideRow, OverrideSource
@@ -63,6 +64,7 @@ class StarvationDisposition(StrEnum):
     OPERATOR_OVERRIDE = 'operator_override'
     CAP_REACHED = 'cap_reached'
     ESCALATED_L1 = 'escalated_l1'
+    MAIN_HEALTH_FIX_PIN = 'main_health_fix_pin'
 
 
 @dataclass(frozen=True)
@@ -119,6 +121,20 @@ class PinOutcome:
         if row is None:
             return cls(disposition)
         return cls(disposition, pin_order=row.pin_order, source=row.source)
+
+    @classmethod
+    def of_standing_row(cls, row: OverrideRow) -> PinOutcome:
+        """The outcome for a pin-gate finding whose task already has *row*: its owner's, never written."""
+        match row.source:
+            case OverrideSource.STARVATION_WATCHDOG:
+                disposition = StarvationDisposition.AUTO_PINNED
+            case OverrideSource.OPERATOR:
+                disposition = StarvationDisposition.OPERATOR_OVERRIDE
+            case OverrideSource.MAIN_HEALTH_FIX:
+                disposition = StarvationDisposition.MAIN_HEALTH_FIX_PIN
+            case _:
+                assert_never(row.source)
+        return cls.of_row(disposition, row)
 
     @property
     def auto_pinned(self) -> bool:
