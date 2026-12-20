@@ -13,6 +13,8 @@ run lock under a temporary data dir.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import json
 import sqlite3
 import sys
@@ -36,7 +38,7 @@ from _triage_audit_fixtures import (
     TrialBuilder,
     tagged,
 )
-from _triage_observer_fixtures import store_at
+from _triage_observer_fixtures import REPLAY_WINDOW, store_at
 from df_pytest_child_env import workspace_child_env
 
 from fused_memory.config.triage_audit import TriageAuditConfig
@@ -54,11 +56,14 @@ from fused_memory.maintenance.triage_readers import ReaderFault, ReaderId
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.triage_evidence import (
     ArmRequest,
+    EvaluatedCursor,
+    EvaluatedTrial,
     Phase,
     TransitionCause,
     TransitionRequest,
 )
 from fused_memory.services.triage_observation import ObservedAction
+from fused_memory.services.triage_store import TriageStore, TriageStoreUnavailable, UnavailableReason
 from fused_memory.services.write_journal import WriteJournal
 
 # Medium: real sqlite stores, and the preflight test runs the δ2 renderer subprocess.
@@ -436,6 +441,39 @@ class TestSnapshot:
 
         assert code != 0
         assert report['refusal'] == 'no_live_epoch'
+
+    def test_a_store_that_fails_mid_read_gives_a_refused_snapshot_not_a_traceback(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        populate(ws)
+        open_deps = ws.factory()
+
+        @contextlib.asynccontextmanager
+        async def busy_deps(config_path):
+            async with open_deps(config_path) as deps:
+                busy = BusyTrials.in_data_dir(deps.data_dir, replay_window=REPLAY_WINDOW)
+                await busy.open()
+                try:
+                    yield dataclasses.replace(deps, store=busy)
+                finally:
+                    await busy.close()
+
+        code = cli.main(['snapshot', '--config', str(ws.config_path)], deps_factory=busy_deps)
+        report = json.loads(capsys.readouterr().out)
+
+        assert code == cli.EXIT_OK
+        assert 'store_unavailable' in report['refusals']
+        assert report['decisive'] is False
+        assert report['membership'] is None
+        assert report['ops'] == []
+
+
+class BusyTrials(TriageStore):
+    """The rollout store, busy whenever its settled trials are read; the live epoch is still found."""
+
+    async def evaluated_trials(
+        self, epoch_id: str, *, after: EvaluatedCursor | None = None, limit: int,
+    ) -> tuple[EvaluatedTrial, ...]:
+        raise TriageStoreUnavailable(UnavailableReason.BUSY, 'evaluated_trials')
 
 
 def test_the_script_obtains_its_service_only_through_maintenance_stores():

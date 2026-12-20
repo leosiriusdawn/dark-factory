@@ -37,7 +37,7 @@ from _triage_audit_fixtures import (
     shadow_verdict,
     tagged,
 )
-from _triage_observer_fixtures import POLICY, store_at
+from _triage_observer_fixtures import POLICY, REPLAY_WINDOW, store_at
 from df_pytest_child_env import workspace_child_env
 
 from fused_memory.config.triage_audit import TriageAuditConfig
@@ -79,7 +79,13 @@ from fused_memory.maintenance.triage_readers import (
     normalized,
 )
 from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint, SweepRating
-from fused_memory.services.triage_evidence import ArmRequest, EpochState, TrialKey
+from fused_memory.services.triage_evidence import (
+    ArmRequest,
+    EpochState,
+    EvaluatedCursor,
+    EvaluatedTrial,
+    TrialKey,
+)
 from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.triage_store import TriageStore
 
@@ -876,6 +882,65 @@ class TestBlindPreviewAudit:
 
 def rig_world(rig: Rig):
     return rig.store, rig.epoch, rig.trials, rig.ledger, rig.audit
+
+
+class CountingStore(TriageStore):
+    """The rollout store, counting the membership reads it is asked for (a read starts with no cursor)."""
+
+    membership_reads = 0
+
+    async def evaluated_trials(
+        self, epoch_id: str, *, after: EvaluatedCursor | None = None, limit: int,
+    ) -> tuple[EvaluatedTrial, ...]:
+        if after is None:
+            self.membership_reads += 1
+        return await super().evaluated_trials(epoch_id, after=after, limit=limit)
+
+
+class TestOneSurveyPerRun:
+    @pytest.mark.asyncio
+    async def test_a_run_reads_the_epochs_membership_once(self, rig, tmp_path: Path):
+        await two_changed(rig)
+        counting = CountingStore.in_data_dir(tmp_path / 'store', replay_window=REPLAY_WINDOW)
+        await counting.open()
+        try:
+            report = await rig.run(store=counting)
+        finally:
+            await counting.close()
+
+        assert report.outcome is RunOutcome.COMPLETED, report
+        assert counting.membership_reads == 1
+
+    @pytest.mark.asyncio
+    async def test_a_trial_settling_mid_run_waits_for_the_next_run(self, rig):
+        await two_changed(rig)
+        settled_mid_run = False
+
+        async def settling_opus(**kwargs):
+            nonlocal settled_mid_run
+            if not settled_mid_run:
+                settled_mid_run = True
+                await rig.trials.trial('w-e', minute=4, action=STANDALONE)
+            return await rig.opus(**kwargs)
+
+        report = await rig.run(calls={ReaderId.OPUS: settling_opus, ReaderId.ASTRA: rig.astra})
+
+        assert settled_mid_run
+        assert report.outcome is RunOutcome.COMPLETED, report
+        assert set(ops_of(report)) == {'w-a', 'w-b', 'w-c', 'w-d'}, 'the run reports what it asked'
+        assert report.snapshot is not None and report.snapshot.membership is not None
+        assert report.snapshot.membership['changed'] == 2
+        ids = await item_ids(rig)
+        late = {ids[('w-e', question)] for question in (Question.MEMBERSHIP, Question.HARM)}
+        for reader in ('opus', 'astra'):
+            assert not late & {item for _q, item in rig.asked(reader)}, reader
+        asked_before = {reader: len(rig.asked(reader)) for reader in ('opus', 'astra')}
+
+        await rig.run()
+
+        for reader in ('opus', 'astra'):
+            now_asked = {item for _q, item in rig.asked(reader)[asked_before[reader]:]}
+            assert late <= now_asked, reader
 
 
 class TestOpFlags:
