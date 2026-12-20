@@ -398,15 +398,18 @@ class ControlChoice:
 
 def select_controls(
     changed: Sequence[EvaluatedTrial], retained: Sequence[EvaluatedTrial], *,
-    epoch_id: str, sampler: ControlSampler, frontier: tuple[datetime, str, int] | None = None,
+    epoch_id: str, sampler: ControlSampler, frontier_at: datetime | None = None,
 ) -> ControlChoice:
     """The controls of *changed*, in its settle order.
 
     Each changed op takes the unchosen retained link settled at or before it
-    with the lowest :meth:`ControlSampler.rank`. *frontier* is the settle order
-    of the earliest baseline link still awaiting a verdict: a changed op
+    with the lowest :meth:`ControlSampler.rank`. *frontier_at* is the settle
+    TIME of the earliest baseline link still awaiting a verdict: a changed op
     settled at or after it takes no control yet, since that link may still
-    become a lower-ranked retained link (or a changed op) before it.
+    become a lower-ranked retained link (or a changed op) before it. Only the
+    time is compared, never the full settle order: a pending link settled at
+    the same instant as a changed op but ordered after it by write key is
+    still eligible as its control (eligibility is ``settled_at <=``).
     """
     pool = sorted(retained, key=lambda trial: _settle_order(trial.cursor))
     heap: list[tuple[str, int]] = []
@@ -415,7 +418,7 @@ def select_controls(
     short = deferred = 0
     for trial in sorted(changed, key=lambda trial: _settle_order(trial.cursor)):
         settled = trial.cursor.settled_at
-        if frontier is not None and settled >= frontier[0]:
+        if frontier_at is not None and settled >= frontier_at:
             deferred += 1
             continue
         while next_index < len(pool) and pool[next_index].cursor.settled_at <= settled:
@@ -460,9 +463,11 @@ async def collect_membership(
             changed.append(trial)
         elif action is ObservedAction.KEEP:
             retained.append(trial)
-    frontier = min((_settle_order(trial.cursor) for trial in linked if _awaiting_verdict(trial)), default=None)
+    frontier_at = min(
+        (trial.cursor.settled_at for trial in linked if _awaiting_verdict(trial)), default=None,
+    )
     choice = select_controls(
-        changed, retained, epoch_id=epoch.epoch_id, sampler=sampler, frontier=frontier,
+        changed, retained, epoch_id=epoch.epoch_id, sampler=sampler, frontier_at=frontier_at,
     )
     return Membership(
         epoch=epoch,

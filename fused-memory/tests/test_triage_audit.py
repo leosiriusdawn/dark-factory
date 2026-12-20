@@ -305,6 +305,31 @@ class TestDeterministicControls:
         assert settled.controls_deferred == 0
         assert settled.as_record()['controls_deferred'] == 0
 
+    @pytest.mark.asyncio
+    async def test_a_pending_link_settled_with_the_change_defers_it_whatever_its_write_key(self, world):
+        """The deferral compares settle TIMES only: a pending link settled at the same
+        instant as a changed op, but ordered after it by write key, is still an
+        eligible control for it, so the op must wait for that link's verdict."""
+        store, epoch, trials, _, _ = world
+        r_0 = await trials.trial('r-0', minute=0.5, action=KEEP)
+        await trials.trial('w-a0', minute=1, action=STANDALONE)
+        tied = outranking(epoch, r_0)
+        assert tied > 'w-a0', "the pending link sorts after the changed op at the same instant"
+        pending = await trials.trial(tied, minute=1, action=None)
+        assert pending.key.lifetime == r_0.key.lifetime
+
+        waiting = await collect_membership(store, epoch, sampler=SAMPLER)
+
+        assert keys(waiting.controls) == []
+        assert waiting.controls_deferred == 1
+        assert waiting.controls_short == 0
+
+        await store.finish_work(TrialKey(tied, pending.key.lifetime), verdict=shadow_verdict(KEEP))
+        settled = await collect_membership(store, epoch, sampler=SAMPLER)
+
+        assert keys(settled.controls) == [tied], "the tied link, ranked below r-0, competes once it is KEEP"
+        assert settled.controls_deferred == 0
+
 
 def outranking(epoch: EpochState, w_a) -> str:
     """The first ``w-late-<n>`` the sampler ranks below *w_a*: under a first-come rule it would displace w-a."""

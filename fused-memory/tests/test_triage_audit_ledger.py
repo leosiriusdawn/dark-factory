@@ -26,6 +26,7 @@ from fused_memory.maintenance.triage_audit_ledger import (
     AuditLedgerFault,
     AuditLedgerUnavailable,
     GapKind,
+    QueueSummary,
     RouteState,
     RunOutcome,
     ledger_path,
@@ -251,6 +252,15 @@ class TestReceipts:
         assert ledger.queue_summary('epoch-none', at=T0).as_record() == {
             'due': 0, 'overdue': 0, 'gaps': {}, 'faults': {}, 'exhausted': 0, 'withdrawn': 0,
         }
+
+    def test_the_empty_summary_is_what_an_epoch_without_receipts_reads(self, ledger: AuditLedger):
+        """``status`` reports QueueSummary.empty() when no epoch is live: it must match a real read."""
+        ledger.enroll(EPOCH, [key('i0')], at=T0)
+
+        read = ledger.queue_summary('epoch-none', at=T0)
+
+        assert QueueSummary.empty() == read
+        assert QueueSummary.empty().as_record() == read.as_record()
 
 
 class TestReadings:

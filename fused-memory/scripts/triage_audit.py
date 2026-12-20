@@ -68,7 +68,12 @@ from fused_memory.maintenance.triage_audit import (
     render_separations,
     run_audit,
 )
-from fused_memory.maintenance.triage_audit_ledger import AuditLedger, RunOutcome, ledger_path
+from fused_memory.maintenance.triage_audit_ledger import (
+    AuditLedger,
+    QueueSummary,
+    RunOutcome,
+    ledger_path,
+)
 from fused_memory.maintenance.triage_audit_render import (
     RECORDED_RECALL_MODULE,
     EarlierRecord,
@@ -382,16 +387,14 @@ def _status_record(deps: CommandDeps, epoch: EpochState | None, now: datetime) -
         }
         for record in ledger.last_runs(limit=STATUS_RUNS)
     ]
-    queue: dict[str, Any] = {'due': 0, 'overdue': 0, 'gaps': {}, 'faults': {}, 'exhausted': 0, 'withdrawn': 0}
-    if epoch is not None:
-        queue = ledger.queue_summary(epoch.epoch_id, at=now).as_record()
+    queue = QueueSummary.empty() if epoch is None else ledger.queue_summary(epoch.epoch_id, at=now)
     return {
         'epoch_id': None if epoch is None else epoch.epoch_id,
         'enabled': deps.config.triage_audit.enabled,
         'runs': runs,
         'routes': {reader.value: ledger.route_health(reader, at=now).state.value for reader in ReaderId},
         'calls_used_today': deps.config.triage_audit.daily_call_cap - ledger.calls_left(now),
-        'queue': queue,
+        'queue': queue.as_record(),
     }
 
 

@@ -340,6 +340,9 @@ class TestStatus:
 
         assert code == 0
         assert report['runs'] == [] and report['epoch_id'] is None
+        assert report['queue'] == {
+            'due': 0, 'overdue': 0, 'gaps': {}, 'faults': {}, 'exhausted': 0, 'withdrawn': 0,
+        }
 
 
 class TestSnapshot:

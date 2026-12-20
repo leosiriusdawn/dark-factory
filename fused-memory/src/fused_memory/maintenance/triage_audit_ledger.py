@@ -236,6 +236,11 @@ class QueueSummary:
     exhausted: int
     withdrawn: int
 
+    @classmethod
+    def empty(cls) -> QueueSummary:
+        """The queue of an epoch with no receipts: what ``status`` reports when no epoch is live."""
+        return cls(due=0, overdue=0, overdue_items=frozenset(), gaps={}, faults={}, exhausted=0, withdrawn=0)
+
     def as_record(self) -> dict[str, Any]:
         """JSON-ready; the overdue item ids are left out."""
         return {
