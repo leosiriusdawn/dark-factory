@@ -94,6 +94,21 @@ class _EntryBase:
 
 
 @dataclass(frozen=True, kw_only=True)
+class CommitProvenance:
+    """What an agent round's writer measured about HEAD across the round (task 2759).
+
+    ``committed`` is True when HEAD advanced, ``commit`` then being the new
+    HEAD; otherwise ``commit`` is None and ``dirty`` says whether the round
+    left uncommitted changes. The writer passes these three fields to its
+    ``_AgentRound`` kind.
+    """
+
+    commit: str | None
+    committed: bool
+    dirty: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
 class _AgentRound(_EntryBase):
     """An agent writer round, with the commit provenance its writer measured.
 

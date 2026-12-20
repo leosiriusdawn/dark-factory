@@ -43,7 +43,12 @@ from orchestrator import session_records
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, JUDGE, MERGER
 from orchestrator.architect_phase_verdict import read_exit_reports
-from orchestrator.artifacts import JudgeEarlyExit, TaskArtifacts
+from orchestrator.artifacts import (
+    ImplementerIteration,
+    IterationEntry,
+    JudgeEarlyExit,
+    TaskArtifacts,
+)
 from orchestrator.config import (
     CpuGovernConfig,
     CpuPriorityConfig,
@@ -250,7 +255,7 @@ class _HappyPathFacts:
     session_id: str
     plan: dict
     plan_at_cleanup: dict
-    iteration_log_at_cleanup: list
+    iteration_log_at_cleanup: list[IterationEntry]
     plan_locked_at_cleanup: tuple[bool, ...]
 
 
@@ -278,7 +283,7 @@ async def _happy_path_facts(config, git_ops, task_assignment, monkeypatch) -> _H
         )
 
         plan_at_cleanup: dict = {}
-        iteration_log_at_cleanup: list = []
+        iteration_log_at_cleanup: list[IterationEntry] = []
         plan_locked_at_cleanup: list[bool] = []
         original_cleanup = git_ops.cleanup_worktree
 
@@ -286,7 +291,7 @@ async def _happy_path_facts(config, git_ops, task_assignment, monkeypatch) -> _H
             nonlocal plan_at_cleanup, iteration_log_at_cleanup
             artifacts = TaskArtifacts(worktree)
             plan_at_cleanup = artifacts.read_plan()
-            iteration_log_at_cleanup, _ = artifacts.read_iteration_log()
+            iteration_log_at_cleanup, _ = artifacts.read_iteration_entries()
             plan_locked_at_cleanup.append(artifacts.is_plan_locked())
             await original_cleanup(worktree, branch)
 
@@ -1262,9 +1267,11 @@ class TestArtifactsIntegrity:
         iteration_log = facts.iteration_log_at_cleanup
 
         assert len(iteration_log) >= 1
-        assert iteration_log[0]['agent'] == 'implementer'
-        assert iteration_log[0]['source'] == 'orchestrator'
-        assert len(iteration_log[0]['steps_completed']) > 0
+        first = iteration_log[0]
+        assert isinstance(first, ImplementerIteration)
+        assert first.source == 'orchestrator'
+        assert len(first.steps_completed) > 0
+        assert first.is_work is True
 
 
 # ---------------------------------------------------------------------------
