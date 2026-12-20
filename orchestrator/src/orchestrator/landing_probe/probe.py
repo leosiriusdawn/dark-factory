@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import hashlib
 import logging
 import os
 import sqlite3
@@ -124,9 +125,14 @@ class _Unit:
     landed_at: datetime
 
 
-def default_scratch_parent() -> Path:
-    """Where a pass makes its scratch checkout when the caller names no parent."""
-    return Path(tempfile.gettempdir()) / f'df-landing-probe-{os.getuid()}'
+def default_scratch_parent(project_root: Path) -> Path:
+    """Where a pass over *project_root* makes its scratch checkout when the caller names no parent.
+
+    One directory per project: a pass clears the leftovers of its default parent
+    under its own project's lock, which says nothing about another project's pass.
+    """
+    key = hashlib.sha256(str(project_root.resolve()).encode()).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f'df-landing-probe-{os.getuid()}' / key
 
 
 def probe_lock_path(project_root: Path) -> Path:
@@ -200,7 +206,7 @@ async def _locked_pass(
     cap = limit if limit is not None else settings.max_landings_per_pass
     chosen = eligible[:cap]
     counts: dict[LandingProbeStatus, int] = defaultdict(int)
-    parent = scratch_parent or default_scratch_parent()
+    parent = scratch_parent or default_scratch_parent(project_root)
     async with _LazyScratch(project_root, settings, parent, clear_leftovers=scratch_parent is None) as scratch:
         for unit in chosen:
             status = await _probe_unit(project_root, settings, store, scratch, unit)

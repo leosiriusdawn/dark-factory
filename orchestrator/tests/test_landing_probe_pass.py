@@ -23,6 +23,7 @@ from shared.project_layout import landing_test_probe_db, runs_db
 from orchestrator.landing_probe.outcomes import ProbeOutcome
 from orchestrator.landing_probe.probe import (
     ProbePassReport,
+    default_scratch_parent,
     probe_lock_path,
     run_landing_probe_pass,
 )
@@ -351,3 +352,18 @@ class TestAPassThatDoesNotRun:
         assert report.skipped_reason is not None
         assert 'runs.db' in report.skipped_reason
         assert (report.probed, report.errors) == (0, 0)
+
+
+class TestTheDefaultScratchParent:
+    """A pass with no scratch parent clears leftovers in its default one, so no two projects may share it."""
+
+    async def test_two_projects_get_distinct_default_parents(self, tmp_path):
+        first = default_scratch_parent(tmp_path / 'one')
+        second = default_scratch_parent(tmp_path / 'two')
+
+        assert first != second
+        assert first not in second.parents
+        assert second not in first.parents
+
+    async def test_one_project_always_gets_the_same_default_parent(self, tmp_path):
+        assert default_scratch_parent(tmp_path / 'one') == default_scratch_parent(tmp_path / 'one')
