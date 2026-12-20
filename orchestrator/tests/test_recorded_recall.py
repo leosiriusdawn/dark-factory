@@ -28,6 +28,7 @@ from _briefing_helpers import (
     related_warning,
     warning_spans,
 )
+from df_pytest_child_env import workspace_child_env
 
 from orchestrator.agents import recorded_recall, related_notes
 
@@ -134,6 +135,7 @@ class TestTheRecordedRecallCommand:
         completed = subprocess.run(
             [sys.executable, '-m', 'orchestrator.agents.recorded_recall'],
             input=json.dumps(document), capture_output=True, text=True, check=False,
+            env=workspace_child_env(),
         )
 
         assert completed.returncode == 0, completed.stderr
