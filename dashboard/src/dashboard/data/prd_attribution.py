@@ -23,6 +23,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Any
 
+from shared.task_refile import CROSS_REPO_REFILE_OF_KEY
 from shared.timestamps import parse_timestamp_or_warn
 
 
@@ -45,7 +46,7 @@ class LinkField(enum.StrEnum):
 
     SPAWNED_FROM = 'spawned_from'
     X_RECOVERED_FROM_TASK = 'x_recovered_from_task'
-    CROSS_REPO_REFILE_OF = 'cross_repo_refile_of'
+    CROSS_REPO_REFILE_OF = CROSS_REPO_REFILE_OF_KEY
 
 
 PRD_FIELDS = ('prd_path', 'prd', 'prd_ref')

@@ -3379,6 +3379,9 @@ The kinds:
 - `folded_into` and `duplicate_of`: name the absorbing or original task as
   `target` (a live task, not one of the ids being cancelled).
 - `wont_fix`, `false_positive`, `moot`: no `target`.
+- `refiled`: moved into another project by fused-memory's `refile_task`
+  (run through `/refile`, never by hand). No `target`: the destination's
+  `"<pid>:<id>"` is in the source's `metadata.refiled_as`.
 - Every kind takes an optional `note` (at most 500 characters).
 - `legacy` is written only through the `stamp_legacy_cancel_reason` seam
   that `scripts/migrate_cancel_reasons.py` drives, on an already-cancelled

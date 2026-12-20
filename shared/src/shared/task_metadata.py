@@ -56,6 +56,7 @@ from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPendin
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
+from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
 
 __all__ = [
     'GATE_EPISODE_STAMP_KEYS',
@@ -1790,6 +1791,9 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         CANCEL_REASON_KEY,
         # shared/src/shared/filing_origin.py: the follow-up parent edge reads it.
         FILED_FROM_PROJECT_KEY,
+        # The cross-project refile link (task 3124): fused-memory's refile_task writes both.
+        REFILED_AS_KEY,
+        CROSS_REPO_REFILE_OF_KEY,
         # TaskWorkflow._note_unfiled_suggestions writes it additively (task 8031); shape: orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion.
         'review_suggestions_not_filed',
         # A hand-parked carrier's hold (task 13019): an operator or skill parking a
