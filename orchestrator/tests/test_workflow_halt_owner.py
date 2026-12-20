@@ -40,6 +40,10 @@ from orchestrator.merge_lane.worker import MergeOutcome
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import _ORPHAN_HALT_NO_QUEUE_TOKENS, TaskWorkflow, WorkflowOutcome
 
+# medium: ``_handle_wip_conflict`` stamps ``merge_retry_pending``, which reads
+# the worktree HEAD with one ``git rev-parse`` (docs/test-cost-classes.md).
+pytestmark = pytest.mark.medium
+
 
 class _FakeMergeWorker:
     """Minimal halt-owner state machine — same contract as MergeWorker.

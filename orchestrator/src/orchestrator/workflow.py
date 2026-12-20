@@ -3971,8 +3971,8 @@ class TaskWorkflow:
                 # targeted per-task BLOCKED + human L1 — the steward corrective
                 # loop cannot resolve a conflicted worktree, so skip it entirely
                 # (mirrors the VerifyInfraError/infra_issue handling above, not
-                # _submit_halt_escalation_and_wait, which is merge-queue-halt
-                # ownership and irrelevant to a task-worktree rebase).
+                # _file_halt_owning_l1, which is merge-queue-halt ownership and
+                # irrelevant to a task-worktree rebase).
                 logger.warning(
                     'Task %s: WorktreeConflictError escaped run() — %s',
                     self.task_id, e,
@@ -6421,14 +6421,12 @@ class TaskWorkflow:
         so the slot ``finally`` nulls the claimant next?".  The other REQUEUED
         returns in this file were each checked and are NOT members:
 
-        * ``_handle_wip_conflict`` — its REQUEUED returns into
-          ``_submit_to_merge_queue`` → the merge-retry loop in
-          ``_merge_and_finalise``, whose REQUEUED arm retries the merge
-          IN-PLACE (see MERGE_PHASE_RATIONALE there): the coroutine keeps the
-          slot and stays a LIVE claimant, so no unclaimed ``in-progress`` row
-          exists, and loop exhaustion exits through ``_mark_blocked``, which
-          writes the row itself.  Same for the other in-loop merge handlers
-          and ``_resolve_and_resubmit``, which re-enters the same call.
+        * ``_resolve_and_resubmit`` — its REQUEUED returns into the
+          merge-retry loop in ``_merge_and_finalise``, whose REQUEUED arm
+          retries the merge IN-PLACE (see MERGE_PHASE_RATIONALE there): the
+          coroutine keeps the slot and stays a LIVE claimant, so no unclaimed
+          ``in-progress`` row exists, and loop exhaustion exits through
+          ``_mark_blocked``, which writes the row itself.
         * ``_requeue_on_lock_conflict`` — the row is already re-pended one
           layer down, by ``Scheduler.handle_blast_radius_expansion``'s
           acquire-failure branch.  A failed write there comes back as
@@ -15360,49 +15358,6 @@ class TaskWorkflow:
         )
         submit_halt_owning_escalation(self.escalation_queue, self.merge_worker, esc)
 
-    async def _submit_halt_escalation_and_wait(self, esc: Escalation) -> None:
-        """Submit a halt-owning escalation, register ownership, and wait for resolution.
-
-        Delegates the load-bearing submit → set_halt_owner ordering to
-        ``_submit_halt_owning_escalation``, then awaits ``_escalation_event``.
-
-        On cancellation or any other BaseException raised after set_halt_owner
-        (including event_store.emit failures or task cancellation during the
-        await), releases the halt via unhalt_wip(reason='workflow_cancelled')
-        iff this workflow still owns it, then re-raises so the cancellation
-        propagates to the caller's Task.
-        """
-        assert self.escalation_queue is not None, (
-            '_submit_halt_escalation_and_wait requires escalation_queue; '
-            'callers must guard with `if self.escalation_queue:`'
-        )
-        self._submit_halt_owning_escalation(esc)  # submit + set_halt_owner (load-bearing order)
-        # try/except starts here so emit, event setup, AND the await are all
-        # protected — any BaseException after set_halt_owner triggers cleanup.
-        try:
-            if self.event_store:
-                self.event_store.emit(
-                    EventType.escalation_created,
-                    task_id=self.task_id, phase=self.state.value,
-                    data={
-                        'escalation_id': esc.id,
-                        'category': esc.category,
-                        'severity': esc.severity,
-                        'summary': clip_summary(esc.summary),
-                    },
-                )
-            if self._escalation_event is None:
-                self._escalation_event = asyncio.Event()
-            self._escalation_event.clear()
-            await self._escalation_event.wait()
-        except BaseException:
-            if (
-                self.merge_worker is not None
-                and self.merge_worker.is_halt_owner(esc.id)
-            ):
-                self.merge_worker.unhalt_wip(reason='workflow_cancelled')
-            raise
-
     def _build_wip_halt_escalation_text(
         self,
         status: str,
@@ -15425,7 +15380,8 @@ class TaskWorkflow:
     ) -> None:
         """Log the orphan-halt diagnostic when ``escalation_queue`` is ``None``.
 
-        Called by the five WIP-halt handlers when the merger has already engaged a
+        Called by the five single-task merge-halt handlers and
+        :meth:`_escalate_train_halt` when the merger has already engaged a
         per-lane halt but ``escalation_queue`` is ``None`` — the halt is left
         ownerless with no escalation filed and no human notified.
 
@@ -15869,10 +15825,10 @@ class TaskWorkflow:
           - ``unmerged_state``         → category='unmerged_state' (pre-existing UU/AA/DD)
           - ``stash_failed``           → category='stash_failed'  (project_root park failed; dirty tracked tree)
 
-        Unlike the single-task ``_handle_wip_conflict`` etc., this helper does NOT
+        Like the five single-task merge-halt handlers, this helper does NOT
         await escalation resolution — the train tip stays BLOCKED and re-dispatches
-        once the halt is cleared.  This avoids reintroducing the cancellation-orphan
-        surface that task 1448 hardened for inline-waiting coroutines.
+        once the halt is cleared.  See :meth:`_file_halt_owning_l1` for why no
+        merge-halt exit may wait (spec §7.9).
 
         When ``escalation_queue is None`` (config-absent deployment), logs a warning
         and falls back to plain BLOCKED with no owner registered.
@@ -15925,10 +15881,13 @@ class TaskWorkflow:
         """File the halt-owning L1 for a merge-halt handler.  Non-waiting.
 
         The ONE implementation of the ``if self.escalation_queue:`` filing
-        block, shared by :meth:`_handle_stash_failed`,
-        :meth:`_handle_unmerged_state`, :meth:`_handle_wip_recovery_no_advance`
-        and — via *train_state* — :meth:`_escalate_train_halt`, whose inline
-        copy this replaced (task 3537, spec §7.9 / §8-E3).  Callers must guard
+        block, shared by the five single-task merge-halt handlers
+        (:meth:`_handle_wip_conflict`, :meth:`_handle_wip_recovery`,
+        :meth:`_handle_stash_failed`, :meth:`_handle_unmerged_state`,
+        :meth:`_handle_wip_recovery_no_advance`) and — via *train_state* —
+        :meth:`_escalate_train_halt`, whose inline copy this replaced (task
+        3537, spec §7.9 / §8-E3; task 4838 converted the last two waiting
+        handlers).  Callers must guard
         with ``if self.escalation_queue:`` — the ``escalation_queue is None``
         deployment keeps its :meth:`_warn_orphan_halt_no_queue` fallback.
 
@@ -15943,7 +15902,7 @@ class TaskWorkflow:
         qualifying record as the owner after a restart, so a duplicate would
         make the restart re-own the wrong escalation, and ``set_halt_owner``'s
         owner-collision assertion would hard-crash the handler here.  The
-        trio's callers reach this after ``_map_advance_failure`` engaged an
+        handlers reach this after ``_map_advance_failure`` engaged an
         OWNERLESS halt, so in the current serial merge-worker design an owner
         is not expected — this is the same defensive re-check
         ``_escalate_train_halt`` used to carry inline.
@@ -15964,11 +15923,14 @@ class TaskWorkflow:
         per-task record that resolves this task and nothing else.
 
         Delegates to :meth:`_submit_halt_owning_escalation` (submit →
-        set_halt_owner, no wait), NEVER to
-        :meth:`_submit_halt_escalation_and_wait`: the latter's
-        ``except BaseException`` cleanup is the only edge that could unhalt the
-        merge queue on exit, and §7.9 constraint (a) requires these handlers to
-        exit without ever running it.
+        set_halt_owner) and never waits.  §7.9 constraint (a) requires these
+        handlers to exit without ever unhalting: the waiting helper this
+        replaced (``_submit_halt_escalation_and_wait``, deleted by task 4838)
+        carried an ``except BaseException`` → ``unhalt_wip('workflow_cancelled')``
+        cleanup, so merely BOUNDING a wait would leave the merge queue one
+        stray cancellation away from un-halting over a dirty project_root.
+        The sole unhalt edge is the record's resolution (harness
+        ``_on_escalation_resolved`` → ``is_halt_owner`` → ``unhalt_wip``).
         """
         assert self.escalation_queue is not None, (
             '_file_halt_owning_l1 requires escalation_queue; callers must '
@@ -16082,10 +16044,20 @@ class TaskWorkflow:
     async def _handle_wip_conflict(
         self, result, branch_name: str,
     ) -> WorkflowOutcome:
-        """Handle a wip_halted merge outcome: create level-1 escalation and wait.
+        """Handle a wip_halted merge outcome: file the halt-owning L1 and block.
 
         The merge did NOT land — WIP in project_root overlaps the merge diff.
-        After the human resolves (commits/stashes WIP), the task retries the merge.
+        ESCALATE-AND-BLOCK, the same shape as :meth:`_handle_stash_failed`
+        (spec §7.9 / §8-E3, INV-6 + INV-7; task 4838): the handler does not
+        await resolution, so the slot, the locks, the lane and the merge queue
+        are freed at once and the row is parked ``blocked``.
+
+        The retry is DURABLE rather than an in-slot wait: the handler stamps
+        ``metadata.merge_retry_pending`` (:meth:`_stamp_merge_retry_pending`),
+        so the re-dispatch after a human clears the WIP and resolves the record
+        goes straight back to the merge through
+        :meth:`_resume_merge_retry_if_pending`, and the obligation survives a
+        restart.  The SOLE unhalt edge is the record's resolution (spec §7.9).
         """
         category, summary, detail = self._build_wip_halt_escalation_text(
             result.status, result, branch_name=branch_name,
@@ -16093,33 +16065,31 @@ class TaskWorkflow:
         logger.warning(f'Task {self.task_id}: WIP overlap — creating level-1 escalation')
 
         if self.escalation_queue:
-            esc = Escalation(
-                id=self.escalation_queue.make_id(self.task_id),
-                task_id=self.task_id,
-                agent_role='orchestrator',
-                severity='blocking',
-                category=category,
-                summary=summary,
-                detail=detail,
-                suggested_action='manual_intervention',
-                level=1,
-                worktree=str(self.worktree) if self.worktree else None,
-                workflow_state=self.state.value,
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-            await self._submit_halt_escalation_and_wait(esc)
-            logger.info(f'Task {self.task_id}: WIP conflict resolved — retrying merge')
+            self._file_halt_owning_l1(category, summary, detail)
         else:
             self._warn_orphan_halt_no_queue(result.status)
 
-        return WorkflowOutcome.REQUEUED
+        await self._stamp_merge_retry_pending()
+        return await self._mark_blocked(
+            f'Merge halted ({result.status}): WIP in project_root overlaps the '
+            f'merge diff for task {self.task_id}',
+            detail=detail,
+            skip_escalation=True,
+        )
 
     async def _handle_wip_recovery(self, result) -> WorkflowOutcome:
         """Handle a done_wip_recovery merge outcome: merge landed but WIP conflicted.
 
         The merge IS on main, but the user's stashed WIP conflicted during pop.
-        WIP has been preserved on a recovery branch. Create a level-1 escalation
-        to inform the human, then return DONE (the task's merge succeeded).
+        WIP has been preserved on a recovery branch.  The handler files the
+        halt-owning level-1 escalation to inform a human and returns DONE at
+        once: the merge has already landed, so there is nothing to wait for
+        (task 4838).
+
+        The halt-owning L1 stays open after DONE, and that is safe:
+        ``_cascade_unblock_member`` DEBUG-skips done rows, and
+        ``_revalidate_open_l2``'s allowlist excludes ``wip_conflict``, so the
+        record's resolution only unhalts the merge queue.
         """
         # Capture the on-main SHA so the success-path set_task_status('done', ...)
         # in run() can build a valid done_provenance. Without this, _merge_sha
@@ -16136,22 +16106,7 @@ class TaskWorkflow:
         )
 
         if self.escalation_queue:
-            esc = Escalation(
-                id=self.escalation_queue.make_id(self.task_id),
-                task_id=self.task_id,
-                agent_role='orchestrator',
-                severity='blocking',
-                category=category,
-                summary=summary,
-                detail=detail,
-                suggested_action='manual_intervention',
-                level=1,
-                worktree=str(self.worktree) if self.worktree else None,
-                workflow_state=self.state.value,
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-            await self._submit_halt_escalation_and_wait(esc)
-            logger.info(f'Task {self.task_id}: WIP recovery escalation resolved')
+            self._file_halt_owning_l1(category, summary, detail)
         else:
             self._warn_orphan_halt_no_queue(result.status, recovery_branch=recovery_branch)
 
@@ -16174,10 +16129,8 @@ class TaskWorkflow:
         are freed immediately and the task row is parked ``blocked`` instead of
         being left ``in-progress`` with no claimant.  The SOLE unhalt edge is
         the durable record's resolution (harness ``_on_escalation_resolved`` →
-        ``is_halt_owner`` → ``unhalt_wip``), which is why
-        :meth:`_submit_halt_escalation_and_wait` — and its
-        ``except BaseException`` → ``unhalt_wip('workflow_cancelled')`` cleanup
-        — is deliberately not on this path.
+        ``is_halt_owner`` → ``unhalt_wip``); :meth:`_file_halt_owning_l1`
+        records why no exit here may wait.
 
         Note the escalation CATEGORY is ``'wip_conflict'``, not the status
         string: ``_build_wip_halt_escalation_text`` shares one category across
@@ -16223,10 +16176,8 @@ class TaskWorkflow:
         are freed immediately and the task row is parked ``blocked`` instead of
         being left ``in-progress`` with no claimant.  The SOLE unhalt edge is
         the durable record's resolution (harness ``_on_escalation_resolved`` →
-        ``is_halt_owner`` → ``unhalt_wip``), which is why
-        :meth:`_submit_halt_escalation_and_wait` — and its
-        ``except BaseException`` → ``unhalt_wip('workflow_cancelled')`` cleanup
-        — is deliberately not on this path.
+        ``is_halt_owner`` → ``unhalt_wip``); :meth:`_file_halt_owning_l1`
+        records why no exit here may wait.
         """
         category, summary, detail = self._build_wip_halt_escalation_text(
             result.status, result, branch_name=branch_name,
@@ -16275,13 +16226,9 @@ class TaskWorkflow:
           did.
         * The SOLE unhalt edge is the durable record's resolution — harness
           ``_on_escalation_resolved`` → ``is_halt_owner`` → ``unhalt_wip``, plus
-          ``_rehydrate_merge_halt`` re-owning it across a restart.  Deliberately
-          NOT :meth:`_submit_halt_escalation_and_wait`: that helper's
-          ``except BaseException`` cleanup calls
-          ``unhalt_wip('workflow_cancelled')``, so merely BOUNDING the wait
-          would leave the merge queue one stray cancellation away from
-          un-halting over a dirty project_root.  Not calling it makes the
-          no-unhalt property structural.
+          ``_rehydrate_merge_halt`` re-owning it across a restart.  Nothing on
+          this path waits or unhalts, which makes the no-unhalt property
+          structural (see :meth:`_file_halt_owning_l1`).
         * ``skip_escalation=True`` keeps this handler's own L1 the sole
           human-facing record (it short-circuits the steward-facing L0, the
           steward, and ``_ensure_l1_escalation_for_blocked``).
