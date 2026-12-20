@@ -14,9 +14,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from dashboard.config import discover_root_escalation_url
 from escalation.store_identity import QueueKind
 from orchestrator.decision_registry import normalize_escalations_dir
+from shared.escalation_endpoint import escalation_url_for_root
 from shared.mcp_post import mcp_server_base
 from shared.project_layout import ESCALATION_QUEUE_RELPATH
 from sitting.inventory import QUEUE_TAGS, RECON_QUEUE_TAG, queue_project_root, queue_tag
@@ -54,7 +54,7 @@ def queue_port(queue_dir: str | Path) -> QueuePort | PortUnknown:
     root = queue_project_root(normalized)
     if tag != _PROJECT_TAG or root is None:
         return PortUnknown(normalized, 'not a project or reconciliation escalation queue')
-    url = discover_root_escalation_url(root)
+    url = escalation_url_for_root(root)
     if url is None:
         return PortUnknown(
             normalized,
