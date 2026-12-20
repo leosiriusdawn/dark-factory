@@ -651,6 +651,18 @@ class TestEpochAuthority:
             await store.record_journal_audit(live.epoch_id, 'op-m', 5, _at(4))
 
     @pytest.mark.asyncio
+    async def test_a_journal_audit_is_page_bounded(self, store: TriageStore):
+        live = await _armed(store)
+
+        with pytest.raises(ValueError, match=str(MAX_PAGE + 1)):
+            await store.record_journal_audit(
+                live.epoch_id, [f'op-{n}' for n in range(MAX_PAGE + 1)], 1, _at(1),
+            )
+
+        assert (await store.gap_counts(live.epoch_id))[GapReason.MISSING_OFFER] == 0
+        assert WatermarkSource.JOURNAL not in await store.watermarks(live.epoch_id)
+
+    @pytest.mark.asyncio
     async def test_a_held_write_lock_is_busy_then_clears(self, tmp_path: Path):
         store = _store(tmp_path, busy_timeout_ms=50)
         await store.open()
@@ -1620,16 +1632,21 @@ class TestObservationEvidence:
         assert await store.pending_work(10) == ()
 
     @pytest.mark.asyncio
-    async def test_missing_offer_gaps_are_counted(self, store: TriageStore):
-        """A bare count is only for writes no producer saw; offers that never became trials go per id."""
+    @pytest.mark.parametrize('reason', [
+        GapReason.MISSING_OFFER,
+        GapReason.QUEUE_FULL,
+        GapReason.HANDOFF_FULL,
+        GapReason.OBSERVER_CLOSED,
+        GapReason.LIFETIME_TAKEN,
+    ])
+    async def test_record_gaps_refuses_a_gap_counted_per_write(self, store: TriageStore, reason: GapReason):
+        """A gap counted once per write_op_id never enters as a bare count, so one write cannot count twice."""
         epoch = await _shadow(store)
 
-        await store.record_gaps(epoch.epoch_id, GapReason.MISSING_OFFER, 3)
-        await store.record_gaps(epoch.epoch_id, GapReason.MISSING_OFFER, 2)
+        with pytest.raises(ValueError, match=reason.value):
+            await store.record_gaps(epoch.epoch_id, reason, 1)
 
-        counts = await store.gap_counts(epoch.epoch_id)
-        assert counts[GapReason.MISSING_OFFER] == 5
-        assert counts[GapReason.HANDOFF_FULL] == 0
+        assert set((await store.gap_counts(epoch.epoch_id)).values()) == {0}
 
     @pytest.mark.asyncio
     async def test_redirects_count_only_settled_linked_trials_of_the_epoch(
