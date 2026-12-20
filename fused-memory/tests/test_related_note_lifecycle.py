@@ -504,6 +504,52 @@ class TestIndexGuards:
         assert intent_id in record.getMessage()
         assert source_id in record.getMessage()
 
+    @pytest.mark.parametrize('fault', ['clock', 'insert'])
+    @pytest.mark.asyncio
+    async def test_an_index_fault_never_unresolves_a_landed_intent(self, journal, tmp_path, caplog, fault):
+        if fault == 'clock':
+            faulty = WriteJournal(tmp_path / 'faulty', index_clock=_index_clock_down)
+            await faulty.initialize()
+        else:
+            faulty = journal
+            with sqlite3.connect(journal.db_path) as raw:
+                raw.execute(
+                    'CREATE TRIGGER related_note_refs_fault BEFORE INSERT ON related_note_refs '
+                    "BEGIN SELECT RAISE(ABORT, 'index fault'); END"
+                )
+            raw.close()
+        try:
+            earlier_id, source_id, intent_id = new_id(), new_id(), new_id()
+            await faulty.log_mem0_intent(
+                intent_id=intent_id, write_op_id=new_id(), project_id=PROJECT,
+                category=SOURCE_CATEGORY, content=SOURCE_TEXT,
+                metadata={RELATED_NOTE: _ref(earlier_id).to_payload()},
+                payload_digest=None, write_method=Mem0WriteMethod.ADD,
+            )
+
+            with caplog.at_level(logging.WARNING, logger='fused_memory.services.write_journal'):
+                resolved = await faulty.resolve_mem0_intent(
+                    intent_id, Mem0IntentStatus.COMPLETED, memory_ids=[source_id],
+                )
+
+            assert resolved is True
+            [intent] = await faulty.get_mem0_intents()
+            assert intent['status'] == Mem0IntentStatus.COMPLETED
+            store = faulty.related_note_index_store()
+            assert await store.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+            assert faulty.journal_drop_stats()['by_operation'] == {'related_note_index': 1}
+            naming_both = [
+                r for r in caplog.records if intent_id in r.getMessage() and source_id in r.getMessage()
+            ]
+            assert len(naming_both) == 1
+        finally:
+            if faulty is not journal:
+                await faulty.close()
+
+
+def _index_clock_down() -> datetime:
+    raise RuntimeError('index clock down')
+
 
 class _IncidentBeforeErase(IndexSpy):
     """Records the order of incident opening and erasure."""
