@@ -243,6 +243,61 @@ function worstTimedP95(parts) {
   return { p95_ms: timed.length > 0 ? Math.max(...timed) : null, timed_projects: timed.length };
 }
 
+// *project*'s deep merge-ahead chains over the window: the per-length
+// histogram and the deep figures shared/src/shared/chain_telemetry.py
+// summarised. Per project only: it joins no cross-project total.
+function projectChains(data, project) {
+  return projectServed(data, project, 'chains');
+}
+
+// The Deep chains readers format the served summary. The deep threshold, and
+// every deep count and rate, are the shared summary's: no reader here applies
+// a threshold of its own, so a chain length is never re-classified client-side.
+function hasDeepVerifies(chains) {
+  return chains.deep_verifies > 0;
+}
+
+function deepFailRateText(chains) {
+  if (!hasDeepVerifies(chains) || !Number.isFinite(chains.deep_fail_rate)) return NO_DEEP_CHAINS;
+  return Math.round(chains.deep_fail_rate * 100) + '%';
+}
+
+function itemsPerDeepVerifyText(chains) {
+  const perVerify = chains.items_landed_per_deep_verify;
+  if (!hasDeepVerifies(chains) || !Number.isFinite(perVerify)) return NO_DEEP_CHAINS;
+  return perVerify.toFixed(2);
+}
+
+// The single-verify pass rate: the bucket the server labelled chain length 1.
+// It is the reference a deep chain's landings are read against.
+function singleVerifyBucket(chains) {
+  return chains.histogram.find(row => row.chain_items === 1) || null;
+}
+
+function singleVerifyPassText(chains) {
+  const single = singleVerifyBucket(chains);
+  if (!single || !(single.total > 0)) return NO_SINGLE_VERIFIES;
+  return (single.passed / single.total).toFixed(2);
+}
+
+// One bar row per served bucket, in the server's ascending order.
+function chainLengthRows(chains) {
+  return chains.histogram.map(row => ({
+    label: `${row.chain_items} ${row.chain_items === 1 ? 'item' : 'items'} · ${row.passed} of ${row.total} passed`,
+    passed: row.passed,
+    failed: row.total - row.passed,
+    total: row.total,
+  }));
+}
+
+// The card's caption states the counting rule behind items landed per deep
+// verify: landed_via_chain is stamped on a chain's head and on each of its
+// links, and the denominator is every deep verify, the failed ones included.
+function deepChainsCaption(chains) {
+  if (!hasDeepVerifies(chains)) return NO_DEEP_CHAINS_CAPTION;
+  return 'items landed count heads and links · over every deep verify, failed ones included';
+}
+
 // The latency centiles are computed over attempts with a recorded duration
 // only; this says over how many, and how many the outcomes total holds beside
 // them. A block without the split states nothing rather than inventing a zero.
