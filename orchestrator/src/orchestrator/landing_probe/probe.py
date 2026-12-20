@@ -15,7 +15,14 @@ members that share a merge sha into one unit, keeps the units landed within
   their landed paths, the modified functions run in one nested pytest per
   pytest root, and each function's outcome is a result row under a PROBED row.
 
-Every blocking call (sqlite, files, git) runs in ``asyncio.to_thread`` (INV-8).
+A failure of one landing (git, the provision command, a pytest run that leaves
+no outcome file, a file error) is an ERROR row with a detail line, retried by
+later passes until it has ``max_attempts`` attempts; the pass goes on with the
+next landing. A pass holds a non-blocking ``flock`` on ``probe_lock_path`` for
+its whole run and is skipped (``in_flight``) when another holds it; a pass whose
+landings cannot be read is skipped with the reason, logged at WARNING.
+
+Every blocking call (sqlite, files, git, the lock) runs in ``asyncio.to_thread`` (INV-8).
 What a row means, and what it does not, is docs/landing-test-probe.md.
 """
 
@@ -23,8 +30,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import logging
 import os
+import sqlite3
 import tempfile
 import time
 from collections import defaultdict
@@ -33,13 +42,20 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from shared.project_layout import landing_test_probe_db, runs_db
-from shared.quality_series.landings import Landing, landings
+from shared.quality_series.git_lines import GitObjectMissing, GitTimeout, GitUnavailable
+from shared.quality_series.landings import Landing, UnrecognisedTrainEvent, landings
 from shared.runs_read.query import open_runs_db
+from shared.tasks_db_readonly import TaskDbUnreadable
 
 from orchestrator.landing_probe.landing_diff import LandingTestDiff, landing_test_diff
-from orchestrator.landing_probe.outcomes import function_result
+from orchestrator.landing_probe.outcomes import MalformedPluginOutcomes, function_result
 from orchestrator.landing_probe.pytest_run import nodeid_for, run_root_for, run_test_functions
-from orchestrator.landing_probe.scratch import ScratchCheckout, scratch_checkout
+from orchestrator.landing_probe.scratch import (
+    ProvisionFailed,
+    ScratchCheckout,
+    ScratchGitFailed,
+    scratch_checkout,
+)
 from orchestrator.landing_probe.settings import LandingTestProbeConfig
 from orchestrator.landing_probe.store import (
     FunctionRecord,
@@ -47,16 +63,43 @@ from orchestrator.landing_probe.store import (
     LandingProbeStore,
     LandingRecord,
 )
+from orchestrator.tree_removal import remove_tree
 
-__all__ = ['ProbePassReport', 'ProbeRunFailed', 'default_scratch_parent', 'run_landing_probe_pass']
+__all__ = [
+    'ProbePassReport',
+    'ProbeRunFailed',
+    'default_scratch_parent',
+    'probe_lock_path',
+    'run_landing_probe_pass',
+]
 
 logger = logging.getLogger(__name__)
 
 _GIT_TIMEOUT_S = 120.0
 
+IN_FLIGHT = 'in_flight'
+
+#: The read of a project's landings fails with these; the pass is then skipped.
+_LANDINGS_UNREADABLE = (
+    TaskDbUnreadable, sqlite3.Error, UnrecognisedTrainEvent, GitTimeout, GitUnavailable, GitObjectMissing,
+)
+
 
 class ProbeRunFailed(Exception):
     """A nested pytest run left no usable outcome file."""
+
+
+#: One landing's probe fails with these; it is then an ERROR row and the pass goes on.
+_UNIT_FAILURES = (
+    GitTimeout,
+    GitUnavailable,
+    GitObjectMissing,
+    ScratchGitFailed,
+    ProvisionFailed,
+    ProbeRunFailed,
+    MalformedPluginOutcomes,
+    OSError,
+)
 
 
 @dataclass(frozen=True)
@@ -86,6 +129,33 @@ def default_scratch_parent() -> Path:
     return Path(tempfile.gettempdir()) / f'df-landing-probe-{os.getuid()}'
 
 
+def probe_lock_path(project_root: Path) -> Path:
+    """The single-flight lock file of *project_root*'s probe passes, beside its store."""
+    return landing_test_probe_db(project_root).with_name('landing_test_probe.lock')
+
+
+def _try_lock(path: Path) -> int | None:
+    """An fd holding an exclusive flock on *path*, or None when another descriptor holds it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _unlock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 async def run_landing_probe_pass(
     project_root: Path,
     settings: LandingTestProbeConfig,
@@ -96,8 +166,31 @@ async def run_landing_probe_pass(
     limit: int | None = None,
 ) -> ProbePassReport:
     """Probe the oldest eligible landings of *project_root* landed after ``now - lookback_days``."""
+    lock = await asyncio.to_thread(_try_lock, probe_lock_path(project_root))
+    if lock is None:
+        logger.info('landing-test-probe: another pass holds %s; skipping', probe_lock_path(project_root))
+        return ProbePassReport(skipped_reason=IN_FLIGHT)
+    try:
+        return await _locked_pass(project_root, settings, main_branch, now, scratch_parent, limit)
+    finally:
+        await asyncio.to_thread(_unlock, lock)
+
+
+async def _locked_pass(
+    project_root: Path,
+    settings: LandingTestProbeConfig,
+    main_branch: str,
+    now: datetime,
+    scratch_parent: Path | None,
+    limit: int | None,
+) -> ProbePassReport:
+    try:
+        units = await asyncio.to_thread(_read_units, project_root, main_branch)
+    except _LANDINGS_UNREADABLE as exc:
+        reason = f'landings unreadable from {runs_db(project_root)}: {type(exc).__name__}: {exc}'
+        logger.warning('landing-test-probe: skipping the pass: %s', reason)
+        return ProbePassReport(skipped_reason=reason)
     store = await asyncio.to_thread(LandingProbeStore, landing_test_probe_db(project_root))
-    units = await asyncio.to_thread(_read_units, project_root, main_branch)
     settled = await asyncio.to_thread(store.settled_shas, settings.max_attempts)
     cutoff = now - timedelta(days=settings.lookback_days)
     eligible = sorted(
@@ -107,7 +200,8 @@ async def run_landing_probe_pass(
     cap = limit if limit is not None else settings.max_landings_per_pass
     chosen = eligible[:cap]
     counts: dict[LandingProbeStatus, int] = defaultdict(int)
-    async with _LazyScratch(project_root, settings, scratch_parent or default_scratch_parent()) as scratch:
+    parent = scratch_parent or default_scratch_parent()
+    async with _LazyScratch(project_root, settings, parent, clear_leftovers=scratch_parent is None) as scratch:
         for unit in chosen:
             status = await _probe_unit(project_root, settings, store, scratch, unit)
             counts[status] += 1
@@ -147,10 +241,13 @@ def _units(rows: tuple[Landing, ...]) -> list[_Unit]:
 class _LazyScratch:
     """The pass's one scratch checkout, opened by the first landing that needs it and closed with the pass."""
 
-    def __init__(self, project_root: Path, settings: LandingTestProbeConfig, parent: Path) -> None:
+    def __init__(
+        self, project_root: Path, settings: LandingTestProbeConfig, parent: Path, *, clear_leftovers: bool,
+    ) -> None:
         self._project_root = project_root
         self._settings = settings
         self._parent = parent
+        self._clear_leftovers = clear_leftovers
         self._stack = contextlib.AsyncExitStack()
         self._checkout: ScratchCheckout | None = None
 
@@ -163,6 +260,8 @@ class _LazyScratch:
 
     async def get(self) -> ScratchCheckout:
         if self._checkout is None:
+            if self._clear_leftovers:
+                await self._remove_leftovers()
             self._checkout = await self._stack.enter_async_context(
                 scratch_checkout(
                     self._project_root,
@@ -173,6 +272,20 @@ class _LazyScratch:
                 )
             )
         return self._checkout
+
+    async def _remove_leftovers(self) -> None:
+        """Remove what a killed pass left in the default parent; safe because the pass lock is held."""
+        leftovers = await asyncio.to_thread(_entries, self._parent)
+        for path in leftovers:
+            logger.info('landing-test-probe: removing a leftover scratch checkout %s', path)
+            await remove_tree(path, ignore_errors=True)
+
+
+def _entries(directory: Path) -> list[Path]:
+    try:
+        return sorted(directory.iterdir())
+    except FileNotFoundError:
+        return []
 
 
 async def _probe_unit(
@@ -211,16 +324,25 @@ async def _probe_unit(
     if unit.base_sha is None:
         return await record(LandingProbeStatus.UNMEASURABLE, "no base: a late claim or a sha off main's first-parent line")
     base_sha = unit.base_sha
-    diff = await asyncio.to_thread(
-        landing_test_diff, project_root, base_sha, unit.merge_sha, timeout_s=_GIT_TIMEOUT_S,
-    )
-    detail = f'unparsable test files: {", ".join(diff.unparsable_files)}' if diff.unparsable_files else None
-    if diff.modified_function_count == 0:
-        return await record(LandingProbeStatus.NO_MODIFIED_TESTS, detail, diff)
-    checkout = await scratch.get()
-    await checkout.check_out(unit.merge_sha)
-    await checkout.restore_base_versions(base_sha, diff.modified_files)
-    results = await _run_functions(checkout, settings, diff)
+    diff: LandingTestDiff | None = None
+    try:
+        diff = await asyncio.to_thread(
+            landing_test_diff, project_root, base_sha, unit.merge_sha, timeout_s=_GIT_TIMEOUT_S,
+        )
+        detail = f'unparsable test files: {", ".join(diff.unparsable_files)}' if diff.unparsable_files else None
+        if diff.modified_function_count == 0:
+            return await record(LandingProbeStatus.NO_MODIFIED_TESTS, detail, diff)
+        checkout = await scratch.get()
+        await checkout.check_out(unit.merge_sha)
+        await checkout.restore_base_versions(base_sha, diff.modified_files)
+        results = await _run_functions(checkout, settings, diff)
+    except _UNIT_FAILURES as exc:
+        failure = f'{type(exc).__name__}: {exc}'
+        logger.warning(
+            'landing-test-probe: landing %s (tasks %s) failed on attempt %d: %s',
+            unit.merge_sha, ', '.join(unit.task_ids), attempts, failure,
+        )
+        return await record(LandingProbeStatus.ERROR, failure, diff)
     return await record(LandingProbeStatus.PROBED, detail, diff, results)
 
 
