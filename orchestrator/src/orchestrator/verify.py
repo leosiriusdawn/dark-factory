@@ -17,6 +17,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -6046,6 +6047,14 @@ class VerifyResult:
     # compare=False a failing CLI verify that produced an `unconfirmable` observation
     # would break test_cli test_verify_merge_cli_wrapper_transparency.
     flake_suppression: FlakeSuppression | None = field(default=None, compare=False)
+    # Task 10240: the machine whose processes ran this result's commands
+    # (`this_verify_host()`), stamped by the runner that ran them
+    # (verify_runner.py::LocalRunner.run_merge_verify via `on_this_host`); None when
+    # unstamped.  A WIRE field (JSON str), so a dispatcher holding a remote result
+    # sees the remote's host, and the merge gate's discriminator can refuse a
+    # re-run on any other machine.  compare=False, as for `duration_secs`: which
+    # machine ran a verify is not part of its logical outcome.
+    ran_on_host: str | None = field(default=None, compare=False)
     # Task 5628: one record per gated test-leg admission, retries and the
     # env-recovery rerun included: each test CheckRun's ``admission``. None =
     # no gated leg ran. compare=False because the stamps are wall clock, as for
@@ -15678,3 +15687,37 @@ def _is_attachable(result: object) -> bool:
     verdict it describes.
     """
     return is_dataclass(result) and not isinstance(result, type)
+
+
+def this_verify_host() -> str:
+    """The name of this machine in verify records (task 10240): its hostname, the
+    host vocabulary of verify_command_resources.py and shared/process_identity.py."""
+    return socket.gethostname()
+
+
+_Stamped = TypeVar('_Stamped')
+
+
+def on_this_host(result: _Stamped) -> _Stamped:
+    """*result*, with ``ran_on_host`` set to :func:`this_verify_host`.
+
+    For a runner that ran *result*'s commands in this process.  The stamp is set IN
+    PLACE on the result the runner just received, not through ``dataclasses.replace``:
+    ``replace`` re-runs ``VerifyResult.__post_init__``, which re-validates and can
+    raise (a FULL ``narrow_gate``) or re-log its attribution warning, and it would
+    cost every caller that holds the object its identity.  Anything that is not a
+    dataclass instance (a test fake), or refuses the attribute, passes through
+    unchanged, per :func:`_is_attachable`: the stamp is evidence about a verdict and
+    must never cost the verdict.
+    """
+    if not _is_attachable(result):
+        return result
+    try:
+        setattr(result, 'ran_on_host', this_verify_host())  # noqa: B010 - `_Stamped` names no attribute
+    except Exception:
+        logger.warning('on_this_host: could not stamp %s', type(result).__name__, exc_info=True)
+    return result
+    try:
+        return replace(result, ran_on_host=this_verify_host())  # type: ignore[type-var]  # guarded by _is_attachable
+    except TypeError:
+        return result
