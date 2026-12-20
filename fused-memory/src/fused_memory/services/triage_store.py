@@ -17,11 +17,9 @@ import contextlib
 import dataclasses
 import json
 import operator
-import os
 import re
 import secrets
 import sqlite3
-import stat
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -45,6 +43,8 @@ from fused_memory.services.triage_evidence import (
     ArmRequest,
     EpochChange,
     EpochState,
+    EvaluatedCursor,
+    EvaluatedTrial,
     FrozenReport,
     GapReason,
     JournalAudit,
@@ -78,6 +78,11 @@ from fused_memory.services.triage_evidence import (
     require_gap_in,
 )
 from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
+from fused_memory.utils.private_file import (
+    PrivateFileFault,
+    PrivateFileRefused,
+    prepare_private_file,
+)
 
 STORE_FILENAME = 'write_triage.db'
 SCHEMA_VERSION = 2
@@ -365,6 +370,17 @@ def _pending_trial(row: aiosqlite.Row) -> PendingTrial:
             child_text=row['child_text'],
         ),
     )
+
+
+def _evaluated_trial(row: aiosqlite.Row) -> EvaluatedTrial:
+    """A trial row left-joined to its measures, verdict and pair."""
+    measures, verdict = row['measures_json'], row['verdict_json']
+    evidence = TrialEvidence(
+        record=_trial_record(row),
+        measures=None if measures is None else TrialMeasures.from_json(measures),
+        verdict=None if verdict is None else ShadowVerdict.from_json(verdict),
+    )
+    return EvaluatedTrial(evidence=evidence, pair=_pending_trial(row).pair if row['has_pair'] else None)
 
 
 def require_page(limit: int) -> int:
@@ -699,44 +715,17 @@ async def _apply_transition(
     return dataclasses.replace(current, phase=target, version=version + 1, phase_started_at=_instant(stamp))
 
 
-#: The files SQLite keeps beside the database; each can hold the same note text.
-_SIBLING_SUFFIXES = ('-wal', '-shm', '-journal')
-
-
-def _owner_only(info: os.stat_result) -> bool:
-    """Whether *info* is a regular file of ours that no group or other user can read or write."""
-    return stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077 and info.st_uid == os.geteuid()
-
-
 def _prepare_private_file(path: Path) -> None:
-    """Create *path* owner-only, or refuse an existing one that is not, or a sibling beside it that is not.
-
-    Blocking filesystem work: callers reach it through ``asyncio.to_thread``.
-    An existing file is never re-permissioned, so a copied or tampered file is
-    surfaced rather than adopted. SQLite reuses an existing ``-wal``, ``-shm``
-    or ``-journal`` as it finds it, so each one present is held to the same
-    rule as the database.
-    """
+    """:func:`fused_memory.utils.private_file.prepare_private_file`, refusing as the store does."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        except FileExistsError:
-            if not _owner_only(os.lstat(path)):
-                raise TriageStoreUnavailable(UnavailableReason.PERMISSIONS, 'open') from None
-        else:
-            os.close(fd)
-        for suffix in _SIBLING_SUFFIXES:
-            try:
-                sibling = os.lstat(path.with_name(path.name + suffix))
-            except FileNotFoundError:
-                continue
-            if not _owner_only(sibling):
-                raise TriageStoreUnavailable(UnavailableReason.PERMISSIONS, 'open')
-    except PermissionError as exc:
-        raise TriageStoreUnavailable(UnavailableReason.PERMISSIONS, 'open', exc) from exc
-    except OSError as exc:
-        raise TriageStoreUnavailable(UnavailableReason.STORAGE, 'open', exc) from exc
+        prepare_private_file(path)
+    except PrivateFileRefused as refused:
+        reason = (
+            UnavailableReason.PERMISSIONS
+            if refused.kind is PrivateFileFault.PERMISSIONS
+            else UnavailableReason.STORAGE
+        )
+        raise TriageStoreUnavailable(reason, 'open', refused.__cause__) from refused
 
 
 async def _ensure_schema(unit: aiosqlite.Connection) -> None:
@@ -1222,6 +1211,34 @@ class TriageStore:
             measures=None if measures is None else TrialMeasures.from_json(measures),
             verdict=None if verdict is None else ShadowVerdict.from_json(verdict),
         )
+
+    async def evaluated_trials(
+        self, epoch_id: str, *, after: EvaluatedCursor | None = None, limit: int,
+    ) -> tuple[EvaluatedTrial, ...]:
+        """*epoch_id*'s SETTLED trials after *after*, in (settled_at, write_key, lifetime) order.
+
+        Each comes with its measures, its verdict (``None`` while its evaluation
+        is pending) and its frozen pair (``None`` once purged or erased), so an
+        audit sees every member and never drops one silently. Pass the last
+        row's :attr:`EvaluatedTrial.cursor` as *after* to read the next page.
+        """
+        page = require_page(limit)
+        resume, resume_params = '', ()
+        if after is not None:
+            resume = ' AND (t.settled_at, t.write_key, t.lifetime) > (?, ?, ?)'
+            resume_params = (_stamp(after.settled_at), after.write_key, after.lifetime)
+        async with self._read('evaluated_trials') as access:
+            rows = await access.read_all(
+                f'SELECT {_TRIAL_JOIN_COLUMNS}, m.measures_json, v.verdict_json,'
+                ' p.parent_text, p.child_text, p.write_key IS NOT NULL AS has_pair FROM trials t'
+                ' LEFT JOIN trial_measures m ON m.write_key = t.write_key AND m.lifetime = t.lifetime'
+                ' LEFT JOIN trial_verdicts v ON v.write_key = t.write_key AND v.lifetime = t.lifetime'
+                ' LEFT JOIN trial_pairs p ON p.write_key = t.write_key AND p.lifetime = t.lifetime'
+                f' WHERE t.epoch_id = ? AND t.state = ?{resume}'
+                ' ORDER BY t.settled_at, t.write_key, t.lifetime LIMIT ?',
+                (epoch_id, TrialState.SETTLED.value, *resume_params, page),
+            )
+        return tuple(_evaluated_trial(row) for row in rows)
 
     async def record_gaps(self, epoch_id: str, reason: GapReason, count: int) -> None:
         """Count *count* *reason* gaps for *epoch_id*, for events the store itself never saw.
