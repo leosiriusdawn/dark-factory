@@ -9,6 +9,7 @@ reasons and published values.
 from __future__ import annotations
 
 import dataclasses
+import math
 from datetime import datetime, timedelta
 
 import pytest
@@ -691,16 +692,18 @@ def test_trailing_health_is_enforced_only_on_a_hundred_recent_writes() -> None:
 # ---------------------------------------------------------------------------
 
 
-#: Far above the evaluation's own cost (well under a second here), so a loaded host never expires it;
-#: no deadline is under test.
-OFF_LOOP_BOUND_SECONDS = 600.0
-
-
 @pytest.mark.asyncio
 async def test_the_off_loop_evaluation_returns_the_same_decision() -> None:
     rollout_inputs = inputs(live_ops(SYNTHETIC))
-    off_loop = await evaluate_rollout_off_loop(rollout_inputs, timeout=OFF_LOOP_BOUND_SECONDS)
+    off_loop = await evaluate_rollout_off_loop(rollout_inputs, timeout=math.inf)
     assert off_loop == evaluate_rollout(rollout_inputs)
+
+
+@pytest.mark.timing(reason='the off-loop deadline expiring is the behaviour under test')
+@pytest.mark.asyncio
+async def test_an_expired_off_loop_deadline_raises_instead_of_deciding() -> None:
+    with pytest.raises(TimeoutError):
+        await evaluate_rollout_off_loop(inputs(live_ops(SYNTHETIC)), timeout=0)
 
 
 def test_cancellation_reaches_the_resampler() -> None:
