@@ -123,6 +123,7 @@ def test_a_rejection_on_a_decision_that_resolved_elsewhere_is_still_reported(run
     [
         'config:model-not-in-allowlist',
         'policy_rule:model-ceiling-exhausted',
+        'config:model-ceiling-unevaluated',
         'metadata_override:model-capacity-exhausted',
     ],
 )
@@ -806,6 +807,152 @@ def test_an_expected_role_with_no_runs_is_a_visible_zero_not_a_missing_line(runs
     )
 
     assert [(r.role, r.count) for r in containment.by_role] == [('merger', 0), ('steward', 1)]
+
+
+# --- one invocations row per attempt (S20 ζ) ---
+
+
+def test_the_attempts_of_one_merger_invocation_are_one_run_costing_every_attempt(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """Spend adds the discarded attempts; every count and the run list keep the returned one.
+
+    The run's cost is every attempt's, so section 2's records add up to
+    section 5's spend; its duration is the returned attempt's own.
+    """
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id='inv-4377', attempts=(
+            (0.5, _at(hours=2), _at(hours=2, minutes=5)),
+            (0.25, _at(hours=2, minutes=10), _at(hours=2, minutes=15)),
+            (1.25, _at(hours=2, minutes=20), _at(hours=2, minutes=30)),
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=2, minutes=30), 'invocation_end', task_id='4377', role='merger',
+        data=_invocation_end_payload(turns=45, model=FABLE),
+    )
+    runs_db.seed_event(
+        _at(hours=2, minutes=40), 'merge_finalized', task_id='4377',
+        data=_merge_finalized_payload(branch='4377', state='done', merge_sha='d411f107'),
+    )
+
+    spend = _spend(runs_db)
+    containment = audit_model_admission.roles_on_model(
+        runs_db, model=FABLE, since=APPLY, expected_roles=('merger',),
+    )
+    rows = audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY)
+
+    assert spend.invocation_count == 1
+    assert spend.total_usd == pytest.approx(2.0)
+    assert {r.role: (r.count, r.total_usd) for r in containment.by_role} == {
+        'merger': (1, pytest.approx(2.0)),
+    }
+    assert len(rows) == 1
+    run = rows[0]
+    assert run.started_at == _at(hours=2, minutes=20)
+    assert run.cost_usd == pytest.approx(2.0)
+    assert sum(r.cost_usd for r in rows) == pytest.approx(spend.total_usd)
+    assert run.duration_ms == 600_000
+    assert run.turns == 45
+    assert run.merge_outcome is not None
+    assert run.merge_outcome.state == 'done'
+    assert run.merge_outcome.merge_sha == 'd411f107'
+
+
+def test_a_later_merger_runs_discarded_attempt_still_ends_this_runs_window(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """A later merger run took the task over when its FIRST attempt started.
+
+    Its discarded attempt may have done the work behind a merge finalized before
+    its returned attempt began, so that merge must not be lent to the audited
+    run: the error this audit must never make (see the test above on a later
+    merger on another model).
+    """
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id=None, attempts=(
+            (6.08, _at(hours=2), _at(hours=2, minutes=30)),
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=2, minutes=40), 'merge_finalized', task_id='4377',
+        data=_merge_finalized_payload(
+            branch='4377', state='blocked', reason='merge conflict', generation=1,
+        ),
+    )
+    save_invocation_attempts(
+        runs_db_path, model='opus', task_id='4377', invocation_id='inv-opus', attempts=(
+            (0.4, _at(hours=3), _at(hours=3, minutes=25)),
+            (2.0, _at(hours=4), _at(hours=4, minutes=30)),
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=3, minutes=30), 'merge_finalized', task_id='4377',
+        data=_merge_finalized_payload(
+            branch='4377', state='done', merge_sha='d411f107', generation=2,
+        ),
+    )
+
+    rows = audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY)
+
+    assert len(rows) == 1
+    outcome = rows[0].merge_outcome
+    assert outcome is not None
+    assert outcome.state == 'blocked'
+
+
+def test_a_merge_finalized_before_this_runs_returned_attempt_is_still_its_own(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """The mirror of the test above: this run's window opens at its FIRST attempt.
+
+    That start already closes the earlier merger run's window, so a merge
+    finalized between this run's first and returned attempts belongs to this
+    run, never to no run at all.
+    """
+    save_invocation_attempts(
+        runs_db_path, model='opus', task_id='4377', invocation_id=None, attempts=(
+            (1.0, _at(hours=1), _at(hours=1, minutes=30)),
+        ),
+    )
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id='inv-fable', attempts=(
+            (0.5, _at(hours=2), _at(hours=2, minutes=25)),
+            (1.5, _at(hours=3), _at(hours=3, minutes=30)),
+        ),
+    )
+    runs_db.seed_event(
+        _at(hours=2, minutes=40), 'merge_finalized', task_id='4377',
+        data=_merge_finalized_payload(branch='4377', state='done', merge_sha='d411f107'),
+    )
+
+    [earlier] = audit_model_admission.scan_invocations(runs_db, model='opus', since=APPLY)
+    [run] = audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY)
+
+    assert earlier.merge_outcome is None
+    assert run.started_at == _at(hours=3)
+    assert run.merge_outcome is not None
+    assert run.merge_outcome.merge_sha == 'd411f107'
+
+
+def test_single_shot_runs_without_an_invocation_id_keep_their_own_cost(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """Rows with no invocation_id are each their own invocation, never pooled into one."""
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id=None, attempts=(
+            (0.75, _at(hours=2), _at(hours=2, minutes=5)),
+        ),
+    )
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id=None, attempts=(
+            (1.5, _at(hours=3), _at(hours=3, minutes=5)),
+        ),
+    )
+
+    rows = audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY)
+
+    assert [r.cost_usd for r in rows] == [pytest.approx(0.75), pytest.approx(1.5)]
 
 
 # --- audit / render_markdown / render_json / main (report assembly and CLI) ---

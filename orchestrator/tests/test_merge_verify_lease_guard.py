@@ -390,15 +390,13 @@ class TestMergeVerifyLeaseHoldsLaneLock:
             )
 
     async def test_lease_excludes_concurrent_seed_warm_lane(
-        self, real_git_ops: GitOps, monkeypatch: pytest.MonkeyPatch,
+        self, real_git_ops: GitOps,
     ):
         """(b) END-TO-END MUTUAL EXCLUSION: a live merge_verify_lease() must
         block a concurrent _seed_warm_lane (the reseed side, real subprocess
         flock) on the SAME <lane_dir>.lock, rather than letting it proceed
         and clobber the tree underneath the verify.
         """
-        from orchestrator import git_ops as git_ops_mod
-
         merge_commit = await _get_merge_commit(real_git_ops, 'lease-lock-1', 'll1.py')
         warm_path = await real_git_ops.reset_persistent_merge_worktree(merge_commit)
 
@@ -411,13 +409,10 @@ class TestMergeVerifyLeaseHoldsLaneLock:
         )
         script.chmod(0o755)
 
-        # Shrink the outer <lane_dir>.lock bound so the test doesn't have to
-        # wait the real 30s for _seed_warm_lane's lock-wait timeout.
-        monkeypatch.setattr(git_ops_mod, '_SEED_WARM_LANE_LOCK_WAIT_SECS', 2)
-
         async with real_git_ops.merge_verify_lease():
             rc = await asyncio.wait_for(
-                real_git_ops._seed_warm_lane(warm_path, '--fresh-checkout'), 10,
+                real_git_ops._seed_warm_lane(warm_path, '--fresh-checkout', lock_wait_secs=2),
+                10,
             )
 
         assert rc == 124, (

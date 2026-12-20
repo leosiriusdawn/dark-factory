@@ -47,4 +47,24 @@ CREATE TABLE IF NOT EXISTS id_counters (
     max_id INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tag)
 );
+
+-- The landed-files index (PRD plans/fused-recall-relations-and-routes-prd.md C5):
+-- one row per path a task's merge landed on ``main``.
+CREATE TABLE IF NOT EXISTS task_landed_files (
+    task_id    INTEGER NOT NULL,
+    path       TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    landed_at  TEXT NOT NULL,
+    PRIMARY KEY (task_id, commit_sha, path)
+);
+
+CREATE INDEX IF NOT EXISTS ix_task_landed_files_path ON task_landed_files (path, landed_at);
+
+-- One row per indexed landing, including a merge that changed no file (PRD C5).
+CREATE TABLE IF NOT EXISTS task_landings (
+    task_id    INTEGER NOT NULL,
+    commit_sha TEXT NOT NULL,
+    landed_at  TEXT NOT NULL,
+    PRIMARY KEY (task_id, commit_sha)
+);
 """

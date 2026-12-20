@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from orchestrator.agents.triage import has_simple_task_blocker, is_declared_simple_task
+from orchestrator.simple_task_gate import has_simple_task_blocker, is_declared_simple_task
 
 
 def _task(

@@ -19,6 +19,7 @@ from shared.defects import (
     parse_outcome_event,
 )
 from shared.governed_exceptions import Debt, TaskRef
+from shared.task_priorities import PriorityTier
 
 from client_feed.contract import DefectReported, QuarantineReason
 from client_feed.filer_tasks import (
@@ -34,7 +35,6 @@ from client_feed.filer_tasks import (
     withdrawal_event,
 )
 from client_feed.filer_tools import FILER_IDENTITY, RefusalKind
-from client_feed.policy import TaskPriority
 
 PROJECT = 'acme-widgets'
 REF = 'portal:acme-widgets:2:3'
@@ -55,7 +55,7 @@ def _quarantined_line() -> DefectReported:
 
 
 def test_a_restated_fix_carries_the_restatement_under_its_provenance() -> None:
-    fix = fix_submission(_restated_line(), ref=REF, priority=TaskPriority.MEDIUM, fallback=None)
+    fix = fix_submission(_restated_line(), ref=REF, priority=PriorityTier.MEDIUM, fallback=None)
 
     assert fix.title == 'Client defect portal:acme-widgets:2:3 against criterion c-1'
     assert fix.task_kind == 'normal'
@@ -81,7 +81,7 @@ def test_a_restated_fix_carries_the_restatement_under_its_provenance() -> None:
 
 
 def test_a_quarantined_fix_names_its_reasons_and_carries_no_restatement() -> None:
-    fix = fix_submission(_quarantined_line(), ref=REF, priority=TaskPriority.HIGH, fallback=None)
+    fix = fix_submission(_quarantined_line(), ref=REF, priority=PriorityTier.HIGH, fallback=None)
 
     assert all(reason.value in fix.description for reason in REASONS)
     assert 'Leo writes this description at the gate' in fix.description
@@ -91,7 +91,7 @@ def test_a_quarantined_fix_names_its_reasons_and_carries_no_restatement() -> Non
 
 @pytest.mark.parametrize('line', [_restated_line(), _quarantined_line()], ids=['restated', 'quarantined'])
 def test_a_fallback_fix_names_the_fallback_and_carries_no_client_text(line: DefectReported) -> None:
-    fix = fix_submission(line, ref=REF, priority=TaskPriority.HIGH, fallback=FALLBACK)
+    fix = fix_submission(line, ref=REF, priority=PriorityTier.HIGH, fallback=FALLBACK)
 
     assert 'TOOL_ERROR' in fix.description and 'is_error' in fix.description
     assert 'Leo writes this description at the gate' in fix.description
@@ -110,7 +110,7 @@ def test_the_gate_is_a_deterministic_human_gate_naming_the_fix(
     facts = facts_of(line, fallback)
 
     gate = gate_submission(
-        line, ref=REF, fix_task_id='41', facts=facts, priority=TaskPriority.HIGH, project_id=PROJECT
+        line, ref=REF, fix_task_id='41', facts=facts, priority=PriorityTier.HIGH, project_id=PROJECT
     )
 
     assert gate.title == 'Human gate: client defect portal:acme-widgets:2:3'
@@ -132,7 +132,7 @@ def test_the_gate_names_quarantine_reasons_and_the_fallback() -> None:
         ref=REF,
         fix_task_id='41',
         facts=facts_of(_quarantined_line(), None),
-        priority=TaskPriority.HIGH,
+        priority=PriorityTier.HIGH,
         project_id=PROJECT,
     )
     fallback_gate = gate_submission(
@@ -140,7 +140,7 @@ def test_the_gate_names_quarantine_reasons_and_the_fallback() -> None:
         ref=REF,
         fix_task_id='41',
         facts=facts_of(_restated_line(), FALLBACK),
-        priority=TaskPriority.HIGH,
+        priority=PriorityTier.HIGH,
         project_id=PROJECT,
     )
 
@@ -166,7 +166,7 @@ def test_only_an_auto_dispatched_clean_restatement_goes_ungated(
 
 @pytest.mark.parametrize('fallback', [None, FALLBACK], ids=['clean', 'fallback'])
 def test_the_facts_read_back_from_a_fix_are_the_facts_it_was_built_from(fallback: FilerFallback | None) -> None:
-    fix = fix_submission(_restated_line(), ref=REF, priority=TaskPriority.HIGH, fallback=fallback)
+    fix = fix_submission(_restated_line(), ref=REF, priority=PriorityTier.HIGH, fallback=fallback)
 
     assert ClientDefectFacts.model_validate(fix.metadata['x_client_defect']) == facts_of(_restated_line(), fallback)
 

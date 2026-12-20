@@ -204,7 +204,7 @@ tasks:
     binding: '`grep:orchestrator/src/orchestrator/harness.py::Harness.run` `grep:orchestrator/src/orchestrator/harness.py::Harness._launch_slot` `grep:orchestrator/src/orchestrator/harness.py::Harness._run_slot` wired: the slot is held before the pass, then the task is launched'
     verdict: PASS
   - name: event-vocabulary
-    binding: '`grep:orchestrator/src/orchestrator/event_store.py::EventType` new members join this enum'
+    binding: '`grep:shared/src/shared/run_events.py::EventType` new members join this enum'
     verdict: PASS
   - name: base-and-claim
     binding: 'producer:T3 producer:T4 upstream: the base builder with its edges, and the claim'
@@ -480,7 +480,7 @@ tasks:
   note: Signal leaf. Pure gate, delayed two days after T11.
   capabilities:
   - name: events-to-read
-    binding: '`grep:orchestrator/src/orchestrator/event_store.py::EventType` producer:T2 producer:T5 producer:T6 upstream: lock_acquired with built_on, early_start_dispatched, early_start_waiting, early_start_settled, and the existing merge_queued and merge_finalized'
+    binding: '`grep:shared/src/shared/run_events.py::EventType` producer:T2 producer:T5 producer:T6 upstream: lock_acquired with built_on, early_start_dispatched, early_start_waiting, early_start_settled, and the existing merge_queued and merge_finalized'
     verdict: PASS
   - name: end-to-end-sequence
     binding: built here; the ordered sequence of section 9, gate 1, read from the event store for one real task

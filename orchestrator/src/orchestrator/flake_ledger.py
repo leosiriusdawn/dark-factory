@@ -20,7 +20,9 @@ Three tables in the project's existing ``data/orchestrator/runs.db``:
 Living in the shared ``orchestrator`` package, on a DB every client project already
 has, is what hands this facility to all 8 projects with ZERO provisioning: the tables
 appear on first write via ``CREATE TABLE IF NOT EXISTS``, with no migration to sequence
-(§5.2).
+(§5.2).  The schema changes past the original §5.3 schema are guarded additive
+columns, which :func:`_open` adds to an older ledger: ``flake_debt.owner_assigned_at``
+(task 13188), and ``flake_occurrence.failing_host`` / ``.rerun_host`` (task 10240).
 
 TWO BINDING CONTRACTS, both machine-checked:
 
@@ -56,6 +58,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
@@ -64,7 +67,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from shared.elision import elide_middle_at_word, elision_marker
 from shared.project_layout import runs_db
+from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 from shared.task_metadata import DoneProvenance, parse_metadata
 from shared.task_statuses import TERMINAL, owner_liveness
@@ -92,11 +97,13 @@ CREATE TABLE IF NOT EXISTS flake_occurrence (   -- append-only; many rows per te
     project_id      TEXT    NOT NULL,   -- denormalised: the dashboard aggregates across runs.db files
     verdict         TEXT    NOT NULL,   -- passes_in_isolation | fails_in_isolation | unconfirmable
     call_site       TEXT    NOT NULL,   -- merge_gate | main_probe | chronic_marker | offline_lane
-    runner          TEXT,               -- 'local' | remote host name — WHERE the discriminator ran
+    runner          TEXT,               -- the dispatcher's runner name ('local' | remote runner name); the machine is rerun_host
     merge_sha       TEXT,
     task_id         TEXT,
     psi_cpu_some10  REAL,               -- host pressure AT observation (shared.psi), NULL if read_ok=False
-    detail          TEXT    DEFAULT '{}'
+    detail          TEXT    DEFAULT '{}',
+    failing_host    TEXT,               -- machine the failing leg ran on, as its result reported; NULL if unknown or recorded before this column existed
+    rerun_host      TEXT                -- machine the discriminator observed on (and ran any re-run on); NULL as above
 );
 
 CREATE TABLE IF NOT EXISTS flake_debt (         -- ONE row per test; the set the invariant governs
@@ -108,7 +115,8 @@ CREATE TABLE IF NOT EXISTS flake_debt (         -- ONE row per test; the set the
     open_count              INTEGER NOT NULL DEFAULT 1,
     prior_resolved_at       TEXT,               -- previous cycle — feeds the recurrence trigger
     prior_resolving_commit  TEXT,               -- cited verbatim in the regressed_after_resolution L2
-    last_occurrence_at      TEXT NOT NULL
+    last_occurrence_at      TEXT NOT NULL,
+    owner_assigned_at       TEXT                -- LEDGER-OWNED: when the current owner was claimed; NULL if unowned or claimed before this column existed
 );
 
 CREATE TABLE IF NOT EXISTS flake_debt_due (     -- the drain's work list: one row per (test, observation) owed an open_debt call
@@ -189,14 +197,61 @@ class EvidenceKind(StrEnum):
     error = 'error'
 
 
+#: The most characters of a failing run's pytest report one evidence entry keeps.
+FAILURE_REPORT_MAX_CHARS: Final = 4000
+
+
+_CAPTURED_OUTPUT_HEADER_RE: Final = re.compile(r'^-+ Captured .+ -+$', re.MULTILINE)
+
+
+def bounded_failure_report(text: object) -> str | None:
+    """*text* within ``FAILURE_REPORT_MAX_CHARS`` (see :func:`_traceback_first`);
+    ``None`` stays ``None``, and anything but text is dropped to ``None`` with a
+    warning, so a malformed report costs only itself."""
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        logger.warning(
+            'flake_ledger: dropping a failure report that is a %s, not text', type(text).__name__,
+        )
+        return None
+    return _traceback_first(text)
+
+
+def _traceback_first(report: str) -> str:
+    """*report*, elided at word boundaries to ``FAILURE_REPORT_MAX_CHARS`` with its
+    traceback kept before its captured output: the captured output is middle-elided
+    into the room the traceback leaves, and a traceback over the bound on its own is
+    middle-elided, its captured output reduced to the counted marker."""
+    if len(report) <= FAILURE_REPORT_MAX_CHARS:
+        return report
+    header = _CAPTURED_OUTPUT_HEADER_RE.search(report)
+    if header is None:
+        return elide_middle_at_word(report, FAILURE_REPORT_MAX_CHARS)
+    traceback, captured = report[: header.start()], report[header.start() :]
+    captured_marker = elision_marker(len(captured))
+    room = FAILURE_REPORT_MAX_CHARS - len(traceback)
+    if room > len(captured_marker):
+        return traceback + elide_middle_at_word(captured, room)
+    return (
+        elide_middle_at_word(traceback, FAILURE_REPORT_MAX_CHARS - len(captured_marker))
+        + captured_marker
+    )
+
+
 @dataclass(frozen=True)
 class FailureEvidence:
     """One test's failure, as the observer saw it: the kind, the first line of the
-    report, and where the full record lives when one was kept."""
+    report, where the full record lives when one was kept, and the failing run's own
+    pytest section for the test, bounded by :func:`bounded_failure_report`."""
 
     kind: EvidenceKind
     first_line: str
     record_dir: str | None = None
+    report: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'report', bounded_failure_report(self.report))
 
 
 @dataclass(frozen=True)
@@ -211,10 +266,16 @@ class FlakeSuppression:
     test_ids: tuple[str, ...]  # node-ids examined — EMPTY is legal only for `unconfirmable`
     observed_at: str  # ISO-8601 UTC, stamped by the DISCRIMINATOR at observation
     call_site: FlakeCallSite  # WHICH gate observed this
-    runner: str  # 'local' | remote host name — WHERE the re-run ran
+    runner: str  # the DISPATCHER's runner name ('local' | remote runner name), stamped after the fact
     psi_cpu_some10: float | None  # shared.psi at observation; None when read_ok is False
     unconfirmable_reason: str | None  # populated iff verdict is unconfirmable
     evidence: Mapping[str, FailureEvidence] | None = None  # per test id, for those it covers
+    # Machine hostnames (task 10240).  ``failing_host``: the machine the failing leg ran
+    # on, as its result reported (``VerifyResult.ran_on_host``); ``rerun_host``: the
+    # machine where the discriminator observed and ran any re-run.  None when unknown,
+    # including on a wire payload from an older producer.
+    failing_host: str | None = None
+    rerun_host: str | None = None
 
 
 def _coerce_test_ids(value: object, *, context: str, warn: bool = True) -> tuple[str, ...]:
@@ -387,6 +448,8 @@ class FlakeOccurrenceRow:
     task_id: str | None
     psi_cpu_some10: float | None
     detail: str
+    failing_host: str | None = None
+    rerun_host: str | None = None
 
 
 @dataclass(frozen=True)
@@ -403,6 +466,7 @@ class DebtRow:
     prior_resolved_at: str | None
     prior_resolving_commit: str | None
     last_occurrence_at: str
+    owner_assigned_at: str | None = None
 
 
 def ledger_db_path(project_root: Path) -> Path:
@@ -468,6 +532,19 @@ def _open(db_path: Path) -> sqlite3.Connection:
     conn = _connect(db_path)
     try:
         conn.executescript(_SCHEMA)
+        if add_column_if_missing_sync(conn, 'flake_debt', 'owner_assigned_at', 'TEXT'):
+            conn.commit()
+            logger.info('flake_ledger: added flake_debt.owner_assigned_at to %s', db_path)
+        added_hosts = [
+            column
+            for column in ('failing_host', 'rerun_host')
+            if add_column_if_missing_sync(conn, 'flake_occurrence', column, 'TEXT')
+        ]
+        if added_hosts:
+            conn.commit()
+            logger.info(
+                'flake_ledger: added flake_occurrence.%s to %s', '/'.join(added_hosts), db_path,
+            )
     except BaseException:
         conn.close()
         raise
@@ -638,6 +715,8 @@ def _occurrence_rows(
             task_id,
             s.psi_cpu_some10,  # bound directly, so None becomes SQL NULL, never 0.0
             _row_detail(s.unconfirmable_reason, evidence.get(test_id)),
+            s.failing_host,
+            s.rerun_host,
         )
         for test_id in test_ids
     ]
@@ -676,6 +755,8 @@ def _row_detail(reason: str | None, evidence: FailureEvidence | None) -> str:
             'first_line': evidence.first_line,
             'record_dir': evidence.record_dir,
         }
+        if evidence.report is not None:
+            detail['evidence']['report'] = evidence.report
     return json.dumps(detail) if detail else '{}'
 
 
@@ -697,8 +778,8 @@ def _write_observation(conn: sqlite3.Connection, rows: Sequence[tuple]) -> set[_
         cursor = conn.execute(
             'INSERT OR IGNORE INTO flake_occurrence '
             '(observed_at, test_id, project_id, verdict, call_site, runner, '
-            ' merge_sha, task_id, psi_cpu_some10, detail) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ' merge_sha, task_id, psi_cpu_some10, detail, failing_host, rerun_host) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             row,
         )
         if cursor.rowcount == 1:
@@ -749,6 +830,8 @@ def _to_occurrence_row(row: sqlite3.Row) -> FlakeOccurrenceRow:
         task_id=row['task_id'],
         psi_cpu_some10=row['psi_cpu_some10'],
         detail=row['detail'],
+        failing_host=row['failing_host'],
+        rerun_host=row['rerun_host'],
     )
 
 
@@ -1245,22 +1328,30 @@ RESPONSIBILITY_KEEP_NODE_ID_STABLE = (
 
 class DebtTrigger(StrEnum):
     """What made a test debt-eligible: an offline-lane clear or recovery (offline-lane
-    PRD D6), or reify reporting the test chronic (§5.10).  The merge gate's value is a
-    follow-up's to add."""
+    PRD D6), reify reporting the test chronic (§5.10), or a merge-gate
+    ``passes_in_isolation`` observation that suppressed a red (offline-lane PRD §9
+    follow-up 1)."""
 
     cleared = 'cleared'
     recovered = 'recovered'
     reported_chronic = 'reported_chronic'
+    suppressed = 'suppressed'
 
 
 @dataclass(frozen=True)
 class RecentOccurrence:
-    """One recent red of the test, as its de-flake task lists it."""
+    """One recent red of the test, as its de-flake task lists it, with the failing run's
+    pytest report for the test when one was kept, bounded by
+    :func:`bounded_failure_report`."""
 
     pass_id: str | None
     head: str | None
     kind: EvidenceKind
     first_line: str
+    report: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'report', bounded_failure_report(self.report))
 
 
 DEBT_CONTEXT_EVIDENCE_LIMIT: Final = 5
@@ -1288,6 +1379,31 @@ class DebtContext:
                 f'a DebtContext carries at most {DEBT_CONTEXT_EVIDENCE_LIMIT} evidence '
                 f'entries; got {len(self.evidence)}'
             )
+
+
+def single_occurrence_context(
+    call_site: FlakeCallSite,
+    trigger: DebtTrigger,
+    *,
+    head: str,
+    kind: EvidenceKind,
+    first_line: str,
+    report: str | None = None,
+) -> DebtContext:
+    """The context of ONE observed red at *head*: that head, and that red, with its
+    *report* when one was kept, as the only evidence.  An empty *head* is stated as none
+    in both places; an unknown *kind* raises ``ValueError``."""
+    return DebtContext(
+        call_site=call_site,
+        trigger=trigger,
+        heads=(head,) if head else (),
+        evidence=(
+            RecentOccurrence(
+                pass_id=None, head=head or None, kind=EvidenceKind(kind), first_line=first_line,
+                report=report,
+            ),
+        ),
+    )
 
 
 def debt_context_to_json(ctx: DebtContext) -> str:
@@ -1397,16 +1513,28 @@ def _deflake_title(row: DebtRow, observation: str) -> str:
 
 
 def _evidence_block(evidence: Sequence[RecentOccurrence]) -> str:
-    """The recent occurrences, in the order given (most recent last); ``''`` for none."""
+    """The recent occurrences, in the order given (most recent last), each followed by
+    its report when one was kept; ``''`` for none."""
     if not evidence:
         return ''
     lines = [f'Recent occurrences (at most {DEBT_CONTEXT_EVIDENCE_LIMIT}, most recent last):\n']
-    lines += [
-        f'  pass {e.pass_id or NOT_RECORDED}  head {(e.head or NOT_RECORDED)[:12]}  '
-        f'{EvidenceKind(e.kind).value}: {e.first_line}\n'
-        for e in evidence
-    ]
+    for e in evidence:
+        lines.append(
+            f'  pass {e.pass_id or NOT_RECORDED}  head {(e.head or NOT_RECORDED)[:12]}  '
+            f'{EvidenceKind(e.kind).value}: {e.first_line}\n'
+        )
+        if e.report is not None:
+            lines.append(_report_block(e.report))
     return ''.join(lines)
+
+
+def _report_block(report: str) -> str:
+    """An occurrence's *report* beneath its line: a label, then every line indented."""
+    label = (
+        f"    The failing run's pytest report for this test "
+        f'(at most {FAILURE_REPORT_MAX_CHARS} characters):\n'
+    )
+    return label + ''.join(f'      {line}\n' for line in report.splitlines())
 
 
 def _field_lines(fields_: Sequence[tuple[str, object]]) -> str:
@@ -1528,7 +1656,9 @@ _DEFLAKE_TASK_TEXT: Final[
 }
 
 
-#: The de-flake owner's origin keys, read back by flake_health.py.
+#: The de-flake owner's origin keys, read back by flake_health.py, and the debt's test
+#: key, read back by :func:`debt_test_of`.
+DEBT_TEST_KEY: Final = 'flake_debt_test'
 DEBT_CALL_SITE_KEY: Final = 'flake_debt_call_site'
 DEBT_TRIGGER_KEY: Final = 'flake_debt_trigger'
 DEBT_COMMAND_KEY: Final = 'flake_debt_command'
@@ -1537,7 +1667,7 @@ DEBT_COMMAND_KEY: Final = 'flake_debt_command'
 def _deflake_metadata(row: DebtRow, ctx: DebtContext | None) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         'spawn_context': 'flake_ledger_debt',
-        'flake_debt_test': row.test_id,
+        DEBT_TEST_KEY: row.test_id,
         'flake_debt_open_count': row.open_count,
         'flake_debt_opened_at': row.opened_at,
     }
@@ -1547,6 +1677,12 @@ def _deflake_metadata(row: DebtRow, ctx: DebtContext | None) -> dict[str, Any]:
         if ctx.command is not None:
             metadata[DEBT_COMMAND_KEY] = ctx.command
     return metadata
+
+
+def debt_test_of(metadata: Mapping[str, Any]) -> str | None:
+    """The pytest node id of the debt a ledger-filed task owns, or None for any other task."""
+    test_id = metadata.get(DEBT_TEST_KEY)
+    return test_id if isinstance(test_id, str) and test_id else None
 
 
 def build_deflake_task_arguments(row: DebtRow, context: DebtContext | None = None) -> dict:
@@ -1614,6 +1750,7 @@ def _to_debt_row(row: sqlite3.Row) -> DebtRow:
         prior_resolved_at=row['prior_resolved_at'],
         prior_resolving_commit=row['prior_resolving_commit'],
         last_occurrence_at=row['last_occurrence_at'],
+        owner_assigned_at=row['owner_assigned_at'],
     )
 
 
@@ -1736,10 +1873,18 @@ class _OwnerClaimLost(RuntimeError):
 
 
 def _write_owner_task_id(
-    db_path: Path, test_id: str, owner_task_id: str, *, expected_owner: str | None,
+    db_path: Path,
+    test_id: str,
+    owner_task_id: str,
+    *,
+    expected_owner: str | None,
+    assigned_at: str,
 ) -> None:
-    """CLAIM *test_id*'s debt row for *owner_task_id*, conditionally on
+    """CLAIM *test_id*'s debt row for *owner_task_id* at *assigned_at*, conditionally on
     *expected_owner* still being what is on disk.
+
+    The claim instant lands in ``owner_assigned_at`` in the same statement as the owner,
+    so the two can never disagree: the age backstop measures the owner's tenure from it.
 
     Exists so :func:`_ensure_owner_task` never hand-rolls an UPDATE at a call site —
     contract 1 of the module docstring ("writes go only through this API") applies
@@ -1774,15 +1919,15 @@ def _write_owner_task_id(
     try:
         if expected_owner is None:
             cursor = conn.execute(
-                'UPDATE flake_debt SET owner_task_id = ? '
+                'UPDATE flake_debt SET owner_task_id = ?, owner_assigned_at = ? '
                 'WHERE test_id = ? AND owner_task_id IS NULL',
-                (owner_task_id, test_id),
+                (owner_task_id, assigned_at, test_id),
             )
         else:
             cursor = conn.execute(
-                'UPDATE flake_debt SET owner_task_id = ? '
+                'UPDATE flake_debt SET owner_task_id = ?, owner_assigned_at = ? '
                 'WHERE test_id = ? AND owner_task_id = ?',
-                (owner_task_id, test_id, expected_owner),
+                (owner_task_id, assigned_at, test_id, expected_owner),
             )
         conn.commit()
         if cursor.rowcount == 0:
@@ -1878,10 +2023,14 @@ async def _ensure_owner_task(
     row: DebtRow,
     *,
     task_client: FlakeLedgerTaskClient | None,
+    stamp: str,
     owner_read: OwnerRead | None = None,
     context: DebtContext | None = None,
 ) -> DebtRow:
     """Enforce §5.9's invariant for *row*, returning the row as it stands afterwards.
+
+    *stamp* is the :func:`open_debt` call's canonical instant, recorded as the claim time
+    of an owner filed here; a kept owner keeps its own.
 
     > Any test in the flaky ledger has a non-terminal de-flake task explicitly
     > responsible both for fixing the root defect and for removing the test from the
@@ -2072,7 +2221,9 @@ async def _ensure_owner_task(
     # claimed the row in between.  See `_write_owner_task_id`.
     prior_owner = row.owner_task_id or None
     try:
-        _write_owner_task_id(db_path, row.test_id, new_id, expected_owner=prior_owner)
+        _write_owner_task_id(
+            db_path, row.test_id, new_id, expected_owner=prior_owner, assigned_at=stamp,
+        )
     except _OwnerClaimLost:
         # The task exists server-side and nothing will ever reference it, so the warning
         # NAMES it: that string is the only trace a human can search for.  Deliberately
@@ -2129,9 +2280,9 @@ async def _ensure_owner_task(
             row.test_id,
             project_id,
         )
-    # No re-read.  After a ROWCOUNT-CHECKED conditional UPDATE, `new_id` is exactly what
-    # is in that column on disk — so patching the one column this function owns is not a
-    # "local copy" of the row, it is the row.
+    # No re-read.  After a ROWCOUNT-CHECKED conditional UPDATE, `new_id` and `stamp` are
+    # exactly what is in those columns on disk — so patching the two columns this function
+    # owns is not a "local copy" of the row, it is the row.
     #
     # This used to `read_debt` and fall back to `replace(...)` only on a `None` return,
     # which was wrong in both directions: `read_debt` returns `None` for a DEGRADED READ
@@ -2142,7 +2293,7 @@ async def _ensure_owner_task(
     # eliminate one function away.  It also cost a THIRD connection on the owned path
     # (upsert, UPDATE, re-read), each paying the full five-pragma durability triad on
     # the merge path — the cost `TestOneConnectionPerCall` exists to bound.
-    return replace(row, owner_task_id=new_id)
+    return replace(row, owner_task_id=new_id, owner_assigned_at=stamp)
 # Stay well under SQLite's SQLITE_MAX_VARIABLE_NUMBER (999 on older builds, 32766 on
 # modern ones -- measured 32766 on SQLite 3.50.4 here) -- the test universe a report
 # covers is unbounded, so a single `IN (...)` over it is not safely bounded.  500 and the
@@ -2429,7 +2580,7 @@ async def open_debt(
         conn = _open(db_path)
         try:
             # ONE statement, deliberately.  SQL evaluates every SET right-hand side against
-            # the PRE-UPDATE row, so all four CASE guards observe the OLD `resolved_at`
+            # the PRE-UPDATE row, so every CASE guard observes the OLD `resolved_at`
             # even though the same clause sets it to NULL — which is what lets a re-entry
             # (was resolved) and an ordinary repeat (still open) be distinguished without a
             # prior SELECT.  Verified empirically on SQLite 3.50.4: open_count=2,
@@ -2443,8 +2594,8 @@ async def open_debt(
             # wrote it, and it must survive the re-open verbatim for η's
             # regressed_after_resolution citation.
             #
-            # A re-entry DISCHARGES the resolved cycle's owner (`owner_task_id` -> NULL);
-            # a repeat keeps it.  Left on the re-opened row, the done owner would let a
+            # A re-entry DISCHARGES the resolved cycle's owner (`owner_task_id` and its
+            # claim instant `owner_assigned_at` -> NULL); a repeat keeps both.  Left on the re-opened row, the done owner would let a
             # concurrent lane's `resolve_debt` — a compare-and-set on exactly that owner —
             # close the new cycle it never worked on: a phantom cycle, open_count +2, and a
             # duplicate L2.  With the column NULL, ζ's fresh claim (`owner_task_id IS
@@ -2463,6 +2614,8 @@ async def open_debt(
                 '                        THEN resolved_at ELSE prior_resolved_at END, '
                 '    owner_task_id     = CASE WHEN resolved_at IS NOT NULL '
                 '                        THEN NULL ELSE owner_task_id END, '
+                '    owner_assigned_at = CASE WHEN resolved_at IS NOT NULL '
+                '                        THEN NULL ELSE owner_assigned_at END, '
                 '    resolved_at       = NULL',
                 (test_id, project_id, stamp, stamp),
             )
@@ -2503,7 +2656,7 @@ async def open_debt(
     try:
         return await _ensure_owner_task(
             db_path, project_id, debt_row,
-            task_client=task_client, owner_read=owner_read, context=context,
+            task_client=task_client, stamp=stamp, owner_read=owner_read, context=context,
         )
     except Exception:
         logger.warning(

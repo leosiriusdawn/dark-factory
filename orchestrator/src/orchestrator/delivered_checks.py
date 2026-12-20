@@ -146,10 +146,14 @@ async def run_delivered_check(
     both read the committed tree (the ``script`` kind always runs against
     the working checkout — see the module docstring). *runner* is the injected subprocess seam
     (``(argv, **kwargs) -> (returncode, stdout, stderr)``), defaulting to
-    :func:`orchestrator.git_ops._run`.
+    :func:`orchestrator.git_ops._run`. A check's ``premise`` is ignored for
+    the verdict, even when malformed (``docs/task-authoring.md`` §3.3).
     """
+    if not isinstance(check, Mapping):
+        logger.warning('run_delivered_check: malformed check descriptor %r', check)
+        return DeliveredCheckResult.ERRORED
     try:
-        meta = DeliveredCheckMeta(**check)
+        meta = DeliveredCheckMeta.predicate_of(check)
     except (ValidationError, TypeError):
         logger.warning(
             'run_delivered_check: malformed check descriptor %r', check, exc_info=True

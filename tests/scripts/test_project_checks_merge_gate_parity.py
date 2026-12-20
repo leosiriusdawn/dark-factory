@@ -70,6 +70,7 @@ CAPABILITY_TEST_COPIES = {
     rel: REPO_ROOT / rel
     for rel in (
         'df_pytest_cost_class.py',
+        'df_pytest_interception.py',
         'tests/repo_guards/test_checked_in_capability_manifests.py',
         'tests/repo_guards/conftest.py',
         'tests/repo_guards/session_prebuild.py',

@@ -19,7 +19,8 @@ from typing import Any, Protocol
 import _checkout as _checkout
 import httpx
 from escalation.models import Escalation
-from escalation.queue import EscalationQueue, iter_all_escalation_paths, read_escalation_for_scan
+from escalation.queue import EscalationQueue
+from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 from migrate_metadata_modules_to_files import FusedMemoryClient, write_failure_reason
 from orchestrator.flake_debt_drain import REGRESSED_AFTER_RESOLUTION, call_site_evidence
 from orchestrator.flake_ledger import (

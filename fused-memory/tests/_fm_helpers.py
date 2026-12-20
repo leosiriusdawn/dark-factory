@@ -41,6 +41,7 @@ from openai import RateLimitError
 from pydantic import BaseModel
 from shared.project_layout import tasks_db
 
+from fused_memory.backends import identity_holds, identity_lock
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_KINDS,
     GraphitiBackend,
@@ -48,6 +49,7 @@ from fused_memory.backends.graphiti_client import (
     ReadCompleteness,
 )
 from fused_memory.backends.llm_token_usage import measure_llm_tokens
+from fused_memory.config.schema import FusedMemoryConfig, IdentityLockConfig
 from fused_memory.services.durable_queue import WORKER_TASK_NAME_PREFIX, DurableWriteQueue
 
 if TYPE_CHECKING:
@@ -202,45 +204,61 @@ class MockAddEpisodeResult:
             self.edges = list(self.entity_edges)
 
 
-def install_identity_mocks(mock_graphiti: MagicMock) -> None:
+def install_identity_mocks(
+    mock_graphiti: MagicMock, config: FusedMemoryConfig | None = None,
+) -> None:
     """Stub GraphitiBackend's write-time-identity primitives (task 2198/α) onto a mock.
 
-    MemoryService's identity mutators hold ``self.graphiti.identity_lock(...)``.
+    MemoryService's identity mutators hold its graphiti backend's ``identity_lock(...)``.
     On a bare ``MagicMock`` that hold is a mock that serializes nothing, so a
     test of the lock would pass vacuously. Call this immediately after
     constructing such a mock (before returning it from a fixture) to install:
 
-      - ``_identity_lock_for``: a real lazy per-group_id ``asyncio.Lock``
-        registry (same group_id -> same Lock instance across calls), mirroring
-        ``GraphitiBackend._identity_lock_for``, so a test can probe
+      - ``_identity_lock_for``: the real in-process lock of each group in the
+        current test's hold namespace (``identity_lock.in_process_lock``), as
+        ``GraphitiBackend._identity_lock_for`` returns it, so a test can probe
         ``mock_graphiti._identity_lock_for(gid).locked()``.
-      - ``identity_lock``, ``identity_lock_held`` and ``identity_locks``: the
-        REAL GraphitiBackend methods bound over that registry, so the mock
-        serializes, refuses re-entry and times out exactly as production does.
+      - ``identity_lock``, ``identity_lock_held``, ``identity_locks``,
+        ``bounded_identity_locks``, ``foreign_hold`` and ``identity_holder``: the
+        REAL GraphitiBackend methods bound over that registry and the current
+        test's hold namespace, so the mock serializes, refuses re-entry and
+        times out exactly as production does.
+      - ``config``: *config* when given, so the double shares its service's
+        config as production does (pass ``svc.config`` when a test tunes
+        ``identity_lock.*``); otherwise the schema-default identity-lock bounds.
       - ``_resolve_or_create_entity``: an ``AsyncMock(return_value=None)`` —
         the no-op default (0 exact-name matches), since most callers only
         need the awaited call to not raise. Tests that care about
         resolve/collapse behavior override this per-test.
 
+    It is for MagicMock doubles only: a real GraphitiBackend needs none of it,
+    because it owns these methods and takes ``hold_namespace=`` and config at
+    construction.
+
     Args:
-        mock_graphiti: The ``MagicMock()`` standing in for ``svc.graphiti``.
+        mock_graphiti: The ``MagicMock()`` a test injects as the service's ``graphiti=``.
             Mutated in place; nothing is returned.
+        config: The config the double's bounded accessor reads, or None.
     """
-    locks: dict[str, asyncio.Lock] = {}
-
-    def _lock_for(group_id: str) -> asyncio.Lock:
-        lock = locks.get(group_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            locks[group_id] = lock
-        return lock
-
-    mock_graphiti._identity_lock_for = MagicMock(side_effect=_lock_for)
+    namespace = identity_holds.default_namespace()
+    mock_graphiti._identity_lock_for = MagicMock(
+        side_effect=functools.partial(identity_lock.in_process_lock, namespace),
+    )
+    mock_graphiti._hold_namespace = namespace
     mock_graphiti.identity_lock = functools.partial(GraphitiBackend.identity_lock, mock_graphiti)
     mock_graphiti.identity_lock_held = functools.partial(
         GraphitiBackend.identity_lock_held, mock_graphiti,
     )
     mock_graphiti.identity_locks = functools.partial(GraphitiBackend.identity_locks, mock_graphiti)
+    mock_graphiti.foreign_hold = functools.partial(GraphitiBackend.foreign_hold, mock_graphiti)
+    mock_graphiti.identity_holder = functools.partial(GraphitiBackend.identity_holder, mock_graphiti)
+    mock_graphiti.bounded_identity_locks = functools.partial(
+        GraphitiBackend.bounded_identity_locks, mock_graphiti,
+    )
+    if config is not None:
+        mock_graphiti.config = config
+    else:
+        mock_graphiti.config.identity_lock = IdentityLockConfig()
     mock_graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
 
 
@@ -338,6 +356,30 @@ def extract_params(call_args: Any) -> dict:
     if len(call_args.args) > 1:
         return call_args.args[1]
     return call_args.kwargs.get('params', {})
+
+
+def detach_deleted_uuids(graph: Any) -> list[str]:
+    """The uuid of every DETACH DELETE write a raw graph double received, in order."""
+    return [
+        str(extract_params(call)['uuid'])
+        for call in graph.query.await_args_list
+        if 'DETACH DELETE' in extract_cypher(call)
+    ]
+
+
+def log_detach_deletes(graph: Any, call_order: list[str], label: str = 'delete') -> None:
+    """Append ``label`` to ``call_order`` each time ``graph`` receives a DETACH DELETE write.
+
+    ``graph`` is a ``make_graph_mock`` double; its existing answers are kept.
+    """
+    respond = graph.query.side_effect
+
+    def _logging(cypher: Any = '', params: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cypher, str) and 'DETACH DELETE' in cypher:
+            call_order.append(label)
+        return respond(cypher, params, *args, **kwargs)
+
+    graph.query.side_effect = _logging
 
 
 # ---------------------------------------------------------------------------
@@ -1059,9 +1101,10 @@ def mock_memory_backends() -> dict[str, MagicMock]:
     real DurableWriteQueue against it: a backend that grows a new method is
     taught about here once. Pass the result to the constructor
     (``build_memory_service(cfg, **mock_memory_backends())``) so every
-    collaborator built at construction sees the same doubles; callers
-    override individual stubs (for example ``svc.mem0.add.side_effect``) on
-    the injected doubles afterwards.
+    collaborator built at construction sees the same doubles.  The service's
+    backends are private, so callers override individual stubs afterwards on
+    the doubles themselves: the dict they kept, or
+    ``_injected_backends.injected_backends(svc)``.
     """
     graphiti = MagicMock()
     graphiti.initialize = AsyncMock()
@@ -1088,8 +1131,8 @@ def mock_search_backends() -> dict[str, MagicMock]:
     Returned as ``graphiti=``/``mem0=`` constructor keywords: the shared
     definition of a MemoryService driven through its public ``search`` seam,
     so a read the search path grows is taught about here once. Callers seed
-    the hits under test (for example ``svc.mem0.search``) on the injected
-    doubles afterwards.
+    the hits under test on the doubles themselves: the dict they kept, or
+    ``_injected_backends.injected_backends(svc)``.
     """
     graphiti = MagicMock()
     graphiti.search = AsyncMock(return_value=[])
@@ -1484,7 +1527,7 @@ async def build_journal_with_closed_run(
         StageId,
         StageReport,
     )
-    from fused_memory.reconciliation.journal import ReconciliationJournal
+    from fused_memory.recon_state.journal import ReconciliationJournal
 
     journal = ReconciliationJournal(pathlib.Path(tmp_path))
     await journal.initialize()

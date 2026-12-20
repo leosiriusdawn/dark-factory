@@ -296,7 +296,6 @@ class TestFleetScaleKnownAnswer:
             project_root=tmp_path,
             starvation_watchdog=StarvationWatchdogConfig(skip_threshold=3),
         )
-        config.fairness.skip_threshold = 9999
 
         def task(tid: str, priority: str, path: str) -> dict:
             return {

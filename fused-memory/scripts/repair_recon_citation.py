@@ -372,7 +372,7 @@ def main() -> int:
         nonlocal outcome
         from fused_memory.config.schema import FusedMemoryConfig
         from fused_memory.maintenance._utils import maintenance_service
-        from fused_memory.reconciliation.journal import (
+        from fused_memory.recon_state.journal import (
             ReconciliationJournal,
         )
 

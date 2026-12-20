@@ -42,8 +42,6 @@ build_update_payload = _mod.build_update_payload
 build_parser = _mod.build_parser
 DEFAULT_KEYS = _mod.DEFAULT_KEYS
 BACKEND_STRIPPED_KEYS = _mod.BACKEND_STRIPPED_KEYS
-BACKEND_STRIPPED_CONTROL_KEYS = _mod.BACKEND_STRIPPED_CONTROL_KEYS
-BACKEND_STRIPPED_WAIT_ANCHOR_KEYS = _mod.BACKEND_STRIPPED_WAIT_ANCHOR_KEYS
 MigrationCollisionError = _mod.MigrationCollisionError
 assert_write_accepted = _mod.assert_write_accepted
 WriteRejectedError = _mod.WriteRejectedError
@@ -510,63 +508,57 @@ def test_verify_read_back_reports_backend_stripped_control_keys_as_info():
     assert notes[0].startswith('(i)')
 
 
-def test_read_back_treats_a_stripped_wait_anchor_as_a_note_not_drift():
-    """A stored wait anchor dropped by the backend must not read as corruption.
+def test_read_back_verifies_a_carried_wait_anchor_like_any_sibling():
+    """A replace carries the stored wait anchor across (task 13268), so the
+    anchor comes back exactly as stored and needs no note.
 
-    `SqliteTaskBackend.update_task` strips caller-supplied `pending_since` /
-    `pending_since_backfilled` in every mode (task 3816), so a replace write
-    drops the stored anchor by design. Every done task that was pending at the
-    v4->v5 back-fill carries both keys, so this is the common case for a
-    corpus sweep, not an edge.
+    Every done task that was pending at the v4->v5 back-fill carries both
+    keys, so this is the common case for a corpus sweep, not an edge.
     """
     problems, notes = _run_verify(
         extra_before={
             'pending_since': '2026-09-04T14:42:35.252Z',
             'pending_since_backfilled': True,
         },
-        mutate=lambda m: (m.pop('pending_since'), m.pop('pending_since_backfilled')),
+    )
+
+    assert problems == []
+    assert notes == []
+
+
+def test_read_back_reports_a_changed_anchor_as_value_drift():
+    problems, _ = _run_verify(
+        extra_before={'pending_since': '2026-09-04T14:42:35.252Z'},
+        mutate=lambda m: m.__setitem__('pending_since', '2000-01-01T00:00:00.000Z'),
+    )
+
+    assert '(c) value drift on pending_since' in problems
+
+
+def test_backend_stripped_keys_match_the_backend_source_of_truth():
+    """The literal in the script must not drift from the backend's frozenset.
+
+    The script hard-codes the set to keep the heavy backend package off its
+    import path; this is the anti-drift guard that buys that back.
+    """
+    from fused_memory.backends.sqlite_task_backend import _RESERVED_METADATA_CONTROL_KEYS
+
+    assert BACKEND_STRIPPED_KEYS == _RESERVED_METADATA_CONTROL_KEYS
+
+
+def test_read_back_notes_a_stripped_control_key_and_verifies_the_carried_anchor():
+    """A blob carrying a leaked control key and a wait anchor gets exactly one
+    note, for the control key; the anchor verifies like any sibling."""
+    problems, notes = _run_verify(
+        extra_before={'append': True, 'pending_since': '2026-09-04T14:42:35.252Z'},
+        mutate=lambda m: m.pop('append'),
     )
 
     assert problems == [], problems
     assert len(notes) == 1
     assert notes[0].startswith('(i)')
-    assert 'pending_since' in notes[0]
-    assert 'pending_since_backfilled' in notes[0]
-
-
-def test_backend_stripped_keys_match_the_backend_source_of_truth():
-    """The literal in the script must not drift from the backend's frozensets.
-
-    The script hard-codes the set to keep the heavy backend package off its
-    import path; this is the anti-drift guard that buys that back. It covers
-    both strip families: leaked call-flags (task 2682) and machine-authored
-    wait anchors (task 3816).
-    """
-    from fused_memory.backends.sqlite_task_backend import (
-        _MACHINE_AUTHORED_METADATA_KEYS,
-        _RESERVED_METADATA_CONTROL_KEYS,
-    )
-    assert BACKEND_STRIPPED_KEYS == (
-        _RESERVED_METADATA_CONTROL_KEYS | _MACHINE_AUTHORED_METADATA_KEYS
-    )
-    assert BACKEND_STRIPPED_CONTROL_KEYS == _RESERVED_METADATA_CONTROL_KEYS
-    assert BACKEND_STRIPPED_WAIT_ANCHOR_KEYS == _MACHINE_AUTHORED_METADATA_KEYS
-
-
-def test_read_back_reports_each_strip_family_in_its_own_note():
-    """A blob carrying both a leaked control key and a wait anchor gets one
-    note per family, so an operator can tell them apart without parsing."""
-    problems, notes = _run_verify(
-        extra_before={'append': True, 'pending_since': '2026-09-04T14:42:35.252Z'},
-        mutate=lambda m: (m.pop('append'), m.pop('pending_since')),
-    )
-
-    assert problems == [], problems
-    assert len(notes) == 2
-    assert all(note.startswith('(i)') for note in notes)
-    control_note, anchor_note = notes
-    assert 'append' in control_note and 'pending_since' not in control_note
-    assert 'pending_since' in anchor_note and 'append' not in anchor_note
+    assert 'append' in notes[0]
+    assert 'pending_since' not in notes[0]
 
 
 # --- case 10: --keys safety validation --------------------------------------

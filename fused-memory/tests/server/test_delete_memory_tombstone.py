@@ -19,10 +19,10 @@ import pytest
 import pytest_asyncio
 
 from fused_memory.memory_metadata import ParentHasChildrenError
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.server.delete_tombstone import MCP_DELETE_MEMORY_DELETER
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import DescendantScan, memory_not_found
+from fused_memory.services.memory_mutations import DescendantScan, memory_not_found
 
 PROJECT = 'dark_factory'
 AGENT = 'recon-stage-task_knowledge_sync'

@@ -23,7 +23,7 @@ from fused_memory.middleware.pack_ledger import SweepStop, default_ledger_path
 from fused_memory.middleware.pack_sweep import PackSweep
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.main import _build_pack_sweep, _pack_sweep_start_line, _start_pack_sweep
 from fused_memory.utils.data_dir import DATA_DIR_ENV
 

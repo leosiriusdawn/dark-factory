@@ -313,6 +313,7 @@ _DRIVER_FILES = (
     'scripts/source_measures.py',
     'scripts/_checkout.py',
     'shared/src/shared/__init__.py',
+    'shared/src/shared/durability.py',
     'shared/src/shared/safe_io.py',
 )
 

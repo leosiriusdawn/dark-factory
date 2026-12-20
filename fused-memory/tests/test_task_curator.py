@@ -84,7 +84,6 @@ from fused_memory.middleware.task_curator import (
     _parse_decision,
     _parse_decision_dict,
     _scale_budget,
-    _task_files,
     _to_pool_entry,
     _trim_pool,
     flatten_task_tree,
@@ -142,31 +141,6 @@ def _answering_with(
 # ----------------------------------------------------------------------
 # Pure helper tests
 # ----------------------------------------------------------------------
-
-
-class TestTaskFiles:
-    def test_direct_files_to_modify(self):
-        task = {'id': '1', 'files_to_modify': ['src/a.py', 'src/b.py']}
-        assert _task_files(task) == ['src/a.py', 'src/b.py']
-
-    def test_fallback_to_metadata_files(self):
-        task = {'id': '1', 'metadata': {'files': ['crates/reify-compiler/src']}}
-        assert _task_files(task) == ['crates/reify-compiler/src']
-
-    def test_metadata_files_to_modify_fallback(self):
-        task = {'id': '1', 'metadata': {'files_to_modify': ['src/a.py']}}
-        assert _task_files(task) == ['src/a.py']
-
-    def test_string_coerced_to_single_item_list(self):
-        task = {'id': '1', 'files_to_modify': 'src/only.py'}
-        assert _task_files(task) == ['src/only.py']
-
-    def test_empty(self):
-        assert _task_files({'id': '1'}) == []
-
-    def test_filters_empty_strings(self):
-        task = {'id': '1', 'files_to_modify': ['', 'src/a.py', None, '']}
-        assert _task_files(task) == ['src/a.py']
 
 
 class TestToPoolEntry:
@@ -702,13 +676,13 @@ class TestHashShapeContract16:
     ``candidate_key.py::compute_candidate_key``.
 
     The canonical 16-char sha256-hex shape is owned by
-    ``orchestrator.agents.triage.sha256_16`` — see the docstring there for the full
-    enumeration of mirror sites.  Anyone adding a new mirror site should add a
+    ``orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16`` — see the
+    docstring there for the full enumeration of mirror sites.  Anyone adding a new mirror site should add a
     corresponding assertion to this class.
 
     These tests do NOT introspect docstrings — they verify actual hash output length,
     mirroring the ``TestSha256_16.test_length_is_16`` pattern in
-    ``orchestrator/tests/test_triage_module.py``.
+    ``orchestrator/tests/test_review_suggestions_dedup.py``.
     """
 
     def test_payload_hash_is_16_chars(self):
@@ -3498,6 +3472,7 @@ class TestBuildCorpus:
         }
         taskmaster.get_task = AsyncMock(return_value=anchor_task)
         taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
+        taskmaster.get_dependency_edges = AsyncMock(return_value={})
 
         curator = TaskCurator(config=config, taskmaster=taskmaster)
 
@@ -6130,7 +6105,7 @@ class TestCuratorCapWaitSanityBound:
         """(a) _CURATOR_CAP_WAIT_SANITY_SECS is importable, >0, <14d, <=600s."""
         from fused_memory.middleware.task_curator import _CURATOR_CAP_WAIT_SANITY_SECS
 
-        _FOURTEEN_DAYS_SECS = 14 * 86400  # shared._DEFAULT_CAP_WAIT_SANITY_SECS value
+        _FOURTEEN_DAYS_SECS = 14 * 86400  # shared.DEFAULT_CAP_WAIT_SANITY_SECS value
         assert _CURATOR_CAP_WAIT_SANITY_SECS > 0
         assert _CURATOR_CAP_WAIT_SANITY_SECS < _FOURTEEN_DAYS_SECS  # < 14 days
         assert _CURATOR_CAP_WAIT_SANITY_SECS <= 600.0  # minutes, not days

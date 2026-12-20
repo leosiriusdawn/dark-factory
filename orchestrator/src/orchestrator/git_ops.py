@@ -67,7 +67,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Concatenate, Literal, NamedTuple, ParamSpec, TypedDict, TypeGuard
 
-from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
+from shared.branch_names import (
+    bare_queued_branch_id,
+    canonical_queued_branch_name,
+    resolve_queued_ref,
+)
 from shared.git_async import run_git
 from shared.merge_subject import (
     MergeSubject,
@@ -76,6 +80,7 @@ from shared.merge_subject import (
     parse_merge_subject,
 )
 from shared.proc_group import (
+    process_display_cmdline,
     reap_process_groups,
     scan_process_groups_under_path,
     snapshot_process_group,
@@ -83,7 +88,7 @@ from shared.proc_group import (
 from shared.process_identity import PROC_ROOT
 from shared.transcript_archive import archive_before_delete
 
-from orchestrator import branch_stack, rebase_recovery
+from orchestrator import branch_stack, rebase_recovery, skip_worktree
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.branch_stack import (
     PreStackTip,
@@ -155,6 +160,10 @@ from orchestrator.quarantine_provenance import (
 from orchestrator.rebase_drops import RebaseDropLedger, run_rebase_reporting_drops
 from orchestrator.recut_ruling import ParkedIncarnation, RecutRuling, RecutRulingViolation
 from orchestrator.script_warnings import log_warnings_despite_success
+from orchestrator.spec_lane_seed_lock_wait import (
+    DEFAULT_SPEC_LANE_SEED_LOCK_WAIT,
+    SpecLaneSeedLockWait,
+)
 from orchestrator.staged_gitlinks import unstage_new_gitlinks
 from orchestrator.teardown import complete_despite_cancellation, path_confirmed_absent
 from orchestrator.tree_removal import remove_tree
@@ -176,9 +185,16 @@ from orchestrator.warm_base_promote import (
 )
 from orchestrator.warm_lane_gc_summary import log_reclaim_outcome
 from orchestrator.warm_lane_pool import WarmLanePool, WarmLanePoolCensus, WarmLanePoolShrink
-from orchestrator.worktree_admin_entries import unlock_dangling_locked_entries
+from orchestrator.worktree_admin_entries import (
+    deregister_vanished_worktree,
+    unlock_dangling_locked_entries,
+)
 from orchestrator.worktree_hooks_arm import arm_worktree_hooks
-from orchestrator.worktree_identity import identities_match, read_worktree_title
+from orchestrator.worktree_identity import (
+    identities_match,
+    read_worktree_title,
+    worktree_records_another_task,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -644,29 +660,29 @@ _MERGE_VERIFY_LEASE_WAIT_SECS: float = 300.0
 # _MERGE_VERIFY_LEASE_WAIT_SECS above.
 _TASK_VERIFY_LEASE_WAIT_SECS: float = 300.0
 
-# Bounded-wait timeout (seconds) for GitOps._seed_warm_lane()'s outer
-# <lane_dir>.lock flock -x (task 2599 amendment). Seeding runs on the
-# latency-sensitive warm-lane acquisition hot path; a plain unbounded
-# blocking flock -x would stall it indefinitely against a live-but-wedged
-# holder (thin's rm -rf, GC reclaim, or another seed's cp --reflink) since
-# flock only auto-releases a lock on holder *death*, never on a
-# stuck-but-live process. All legitimate holders are bounded operations, so
-# 30s gives generous headroom over normal (even slow-disk) durations while
-# still turning a wedged holder into a diagnosable, bounded failure instead
-# of a silent, unbounded one. A plain module constant, no config knob and no
-# env override — mirrors _MERGE_VERIFY_LEASE_WAIT_SECS's own
-# independently-defaulted, non-overridable copy above, and keeps this fix
-# inside git_ops.py rather than reaching into config.py's green/red
-# reload-tier surface for what is a narrow, self-contained safety margin.
+# Default bound (seconds) on GitOps._seed_warm_lane()'s outer <lane_dir>.lock
+# flock -x (task 2599 amendment), the default of its lock_wait_secs keyword.
+# Only the non-speculative TAKE seeds use it: prewarm_pool and
+# create_interactive_worktree. flock releases a lock only on its holder's
+# death, never on a stuck-but-live process, so an unbounded wait would stall
+# these callers forever against a wedged holder.
 #
-# Declared `int` (task 2599 amendment), not `float`: the value is passed to
-# the `flock(1)` CLI as `str(_SEED_WARM_LANE_LOCK_WAIT_SECS)` for `-w`, and
-# an int stringifies to an unambiguous whole-second literal ("30") rather
-# than a fractional one ("30.0"). Fractional `-w` parses fine on current
-# util-linux, but this is the only place in git_ops.py that hands a
-# CLI-parsed wait value to `flock` itself (`_MERGE_VERIFY_LEASE_WAIT_SECS`
-# is only ever passed to an in-process helper, never a CLI arg) — no reason
-# to lean on fractional-timeout CLI parsing for what is a whole-second value.
+# 30s does NOT outlast every legitimate holder: a warm-lane GC re-seed holds a
+# FREE lane's lock far longer (measured durations: the module docstring of
+# spec_lane_seed_lock_wait.py). For these callers a timeout fails closed and
+# that is accepted: prewarm tears the lane down, and an interactive worktree
+# proceeds unseeded. A plain module constant, no config knob and no env
+# override — keeps this fix inside git_ops.py rather than reaching into
+# config.py's green/red reload-tier surface for what is a narrow,
+# self-contained safety margin.
+#
+# acquire_spec_lane does not use this constant. Its waits share one injected
+# per-acquire budget across every `_spec-` lane it tries; see
+# spec_lane_seed_lock_wait.py::SpecLaneSeedLockWait.
+#
+# Declared `int` so the default renders as the whole-second literal "30" in
+# `flock -w`. Passed waits may be fractional (the speculative path's are),
+# which util-linux 2.39 parses; 0 is a try-lock.
 _SEED_WARM_LANE_LOCK_WAIT_SECS: int = 30
 
 # Bounded-wait timeout (seconds) for GitOps.reset_persistent_merge_worktree()'s
@@ -972,6 +988,7 @@ class WorktreeKind(Enum):
     MAIN_SWEEP = '_mainsweep-'
     DRIFT_CHECK = '_driftcheck-'
     MERGE_SCREEN = '_mergescreen-'
+    CULPRIT_SCAN = '_culpritscan-'
 
 
 #: The kinds :meth:`GitOps.ephemeral_worktree` may warm-seed, and the site each
@@ -1049,6 +1066,7 @@ PROTECTED_PREFIXES: dict[str, str] = {
     ScreenLane.MERGER.value: 'merge-screen-lane',
     ScreenLane.CHAIN.value: 'merge-screen-lane',
     WorktreeKind.MERGE_SCREEN.value: 'merge-screen-fallback',
+    WorktreeKind.CULPRIT_SCAN.value: 'merge-culprit-scan',
 }
 
 
@@ -2721,10 +2739,13 @@ async def _settled_lane_lock_holder_pids(
 ) -> list[int]:
     """Read *lock_path*'s kernel FLOCK holders, re-reading past a LOSSY empty.
 
-    For the two acquire-TIMEOUT sites only (:meth:`GitOps.merge_verify_lease`
-    and :meth:`GitOps.reset_persistent_merge_worktree`).  Both used to read the
-    kernel lock table exactly ONCE there and feed that snapshot to a predicate
-    and a message; this adds a read POLICY on top of the reader, the way
+    For the three lock-TIMEOUT sites only: the two acquire timeouts in
+    :meth:`GitOps.merge_verify_lease` and
+    :meth:`GitOps.reset_persistent_merge_worktree`, and a ``_spec-`` lane's
+    seed timing out on its lane lock (:func:`_spec_lane_lock_timeout`, task
+    13115).  The first two used to read the kernel lock table exactly ONCE
+    there and feed that snapshot to a predicate and a message; this adds a
+    read POLICY on top of the reader, the way
     :func:`~orchestrator.verify_cancel.lane_lock_holder_pids` is itself a thin
     policy wrapper over ``lane_lock_holder_pids_strict``.
 
@@ -2851,8 +2872,8 @@ async def _settled_lane_lock_holder_pids(
     how ``test_a_permanently_empty_read_degrades_and_never_raises`` bounds the
     poll without a wall clock at all (``interval=0``), where narrowing the
     global instead would leave its read count riding on two ``asyncio.sleep``
-    calls landing inside a 50ms budget.  BOTH production sites deliberately
-    pass neither, so the two raise sites cannot drift apart on the bound — a
+    calls landing inside a 50ms budget.  ALL THREE production sites
+    deliberately pass neither, so they cannot drift apart on the bound — a
     per-site override is exactly the divergence the shared constant prevents.
     """
     pids = lane_lock_holder_pids(lock_path)
@@ -2877,29 +2898,33 @@ def _lane_lock_holder_facts(
 ) -> str:
     """Render the kernel's view of who holds *lock_path*, for a failure message.
 
-    Names each holder pid and its pgid, flagging any that shares ours — the two
-    facts the incident's manual ``/proc/locks`` + ``stat -c %i`` forensics had to
-    reconstruct by hand.  Fail-safe throughout: an unreadable procfs or a holder
+    Names each holder pid, its pgid (flagging any that shares ours) and its
+    display cmdline — the facts the incidents' manual ``/proc/locks`` +
+    ``stat -c %i`` + ``ps`` forensics had to reconstruct by hand (the cmdline
+    since task 13115).  Fail-safe throughout: an unreadable procfs or a holder
     that exits mid-render degrades the clause, never the raise it decorates.
 
     *holder_pids* lets a caller that has ALREADY read the kernel lock table pass
-    that snapshot in (both acquire-timeout sites do, task 3081).  Besides
+    that snapshot in (all three settled lock-timeout sites do, task 3081).  Besides
     halving the procfs I/O on the ordinary-contention path, it guarantees the
     rendered clause describes the very holder set the leak predicate evaluated;
     a second independent read could observe a different one and quietly
     misdescribe the decision during exactly the forensics this exists for.
 
     ``None`` READS HERE, and that read is now CHUNK-TOLERANT (task 4227) — but
-    note WHO takes it.  Both production callers pass *holder_pids* positionally
-    for the reason above (task 3081), so this branch is reached only from
-    TESTS; what the reader fix buys in production is that the snapshot handed
+    note WHO takes it.  The three settled lock-timeout callers pass
+    *holder_pids* positionally for the reason above (task 3081); the
+    ``None`` branch is otherwise reached by the two callers with no snapshot
+    of their own (:meth:`GitOps._refuse_contended_lane` and
+    :meth:`GitOps.remove_merge_worktree_guarded`) and by TESTS.  What the reader fix buys at the
+    settled sites is that the snapshot handed
     in was itself read tolerantly, by :func:`_settled_lane_lock_holder_pids`.
     The tolerance here is the same property arriving by a different route: a
     chunked skip would otherwise degrade this clause to "the kernel reports no
     FLOCK holder" precisely when the lane WAS contended, dropping the holder
     pid+pgid — the one datum DF 3003/3081 had to reconstruct by hand.  Nothing
     was rewired to get it; the tolerance lives in the reader every site here
-    binds, so all four consume it BY CONSTRUCTION and per-site divergence is
+    binds, so every site consumes it BY CONSTRUCTION and per-site divergence is
     impossible.  That binding is itself pinned by
     ``test_git_ops_binds_the_fail_safe_wrapper_not_the_strict_core``.
     """
@@ -2916,10 +2941,44 @@ def _lane_lock_holder_facts(
             pgid = os.getpgid(pid)
         except OSError:
             # Exited between the /proc/locks read and here, or not ours to see.
-            rendered.append(f'pid {pid} (pgid unknown)')
+            rendered.append(f'pid {pid} (pgid unknown, cmdline {process_display_cmdline(pid)!r})')
             continue
-        rendered.append(f'pid {pid} (pgid {pgid}{", ours" if pgid == ours else ""})')
+        rendered.append(
+            f'pid {pid} (pgid {pgid}{", ours" if pgid == ours else ""}, '
+            f'cmdline {process_display_cmdline(pid)!r})'
+        )
     return 'kernel FLOCK holders: ' + ', '.join(rendered)
+
+
+async def _give_back_contended_spec_lane(
+    pool: WarmLanePool, lane: Path, shortfall: WarmShortfall,
+) -> None:
+    """Release a ``_spec-`` lane whose seed timed out on its lane lock, logging its holders.
+
+    The holders are logged first, so a cancellation landing in the release
+    cannot keep them out of the journal.
+    """
+    logger.warning(
+        'acquire_spec_lane: %s — releasing it; trying another FREE %s lane',
+        shortfall.detail, SPEC_LANE_PREFIX,
+    )
+    await complete_despite_cancellation(pool.release(lane))
+
+
+async def _spec_lane_lock_timeout(lane: Path, lock_wait_secs: float) -> WarmShortfall:
+    """The shortfall for a seed that waited *lock_wait_secs* for *lane*'s lock, naming its holders.
+
+    ONE settled snapshot of the kernel lock table feeds the detail, so every
+    log line and record built from it names the same holders (task 3081).
+    """
+    lock_path = lane_lock_path(lane)
+    holders = await _settled_lane_lock_holder_pids(lock_path)
+    return WarmShortfall(
+        ShortfallReason.SEED_LANE_LOCK_TIMEOUT,
+        f'{lane.name}: seed waited {lock_wait_secs:.1f}s for {lock_path} '
+        f'(rc={_SEED_WARM_LANE_LOCK_TIMEOUT_RC}); '
+        f'{_lane_lock_holder_facts(lock_path, holders)}',
+    )
 
 
 def _utc_stamp() -> str:
@@ -3252,9 +3311,12 @@ class GitOps:
         proc_root: Path = PROC_ROOT,
         holder_scanner: IndexLockHolderScanner = scan_index_lock_holders,
         cold_fallbacks: ColdFallbackReporter | None = None,
+        spec_lane_seed_lock_wait: SpecLaneSeedLockWait = DEFAULT_SPEC_LANE_SEED_LOCK_WAIT,
     ):
         self.config = config
         self.project_root = project_root
+        # How long acquire_spec_lane waits on held _spec- lane locks, in all.
+        self._spec_lane_seed_lock_wait = spec_lane_seed_lock_wait
         # Reports a warm lane wanted and not obtained (cold_fallback.py).  The
         # cli/recover/evals sites pass none and get a log-only reporter.
         self._cold_fallbacks = reporter_or_log_only(cold_fallbacks, project_root=project_root)
@@ -3601,12 +3663,14 @@ class GitOps:
         to completion via teardown.py::complete_despite_cancellation, which
         re-raises the cancellation afterwards: scoped ``git worktree remove
         --force <path>`` (a failure is a WARNING), then ``remove_tree(path,
-        ignore_errors=True)``.  This method NEVER issues ``git worktree prune``
-        (DD5 — the comment-only invariant that failed in the 2026-07-04
-        warm-lane broad-prune registration-wipe incident, df 2097-2100): a
-        broad prune would deregister ANY concurrently-active sibling
-        probe/merge worktree, not just this one.  Scoped ``remove --force``
-        deregisters ONLY the path minted here.
+        ignore_errors=True)``, then *path*'s own admin entry if git's remove
+        left it (worktree_admin_entries.py::deregister_vanished_worktree).
+        This method NEVER issues ``git worktree prune`` (DD5 — the
+        comment-only invariant that failed in the 2026-07-04 warm-lane
+        broad-prune registration-wipe incident, df 2097-2100): a broad prune
+        would deregister ANY concurrently-active sibling probe/merge
+        worktree, not just this one.  Scoped ``remove --force``, and the
+        admin-entry drop after it, deregister ONLY the path minted here.
 
         Args:
             kind: Selects the minted directory's prefix band (also its
@@ -3840,7 +3904,7 @@ class GitOps:
             yield path
 
     async def _remove_ephemeral_worktree(self, path: Path, kind: WorktreeKind) -> None:
-        """Scoped ``git worktree remove --force``, never a prune (DD5), then ``remove_tree``; failures are WARNINGs."""
+        """Scoped ``git worktree remove --force``, never a prune (DD5), then ``remove_tree``, then drop *path*'s own admin entry if git's remove left it; failures are WARNINGs."""
         try:
             rc, _out, err = await _run(
                 ['git', 'worktree', 'remove', '--force', str(path)],
@@ -3859,6 +3923,93 @@ class GitOps:
                 )
         finally:
             await remove_tree(path, ignore_errors=True)
+            deregister_vanished_worktree(
+                self.project_root / '.git', path, f'ephemeral_worktree({kind.name})',
+            )
+
+    async def reclaim_leaked(self, kind: WorktreeKind) -> tuple[Path, ...]:
+        """Remove every *kind* worktree under worktree_base that no live process owns.
+
+        Liveness is the ``<name>.lock`` flock :meth:`ephemeral_worktree` holds
+        for its whole lifetime and takes before its ``git worktree add`` (the
+        same lock warm-lane-gc.sh tests), so an entry whose lock this call wins
+        has no owner. Such an entry gets :meth:`_remove_ephemeral_worktree`'s
+        scoped remove (never a prune, DD5), and its lock file is unlinked while
+        still held once the tree is confirmed absent. An orphan ``.lock`` with
+        no tree counts as an entry. Returns the entries reclaimed; one entry's
+        failure is a WARNING and never raised.
+        """
+        reclaimed: list[Path] = []
+        for path in self._entries_of_kind(kind):
+            try:
+                if await self._reclaim_if_unowned(path, kind):
+                    reclaimed.append(path)
+            except Exception:
+                logger.warning(
+                    'reclaim_leaked(%s): could not reclaim %s', kind.name, path, exc_info=True,
+                )
+        return tuple(reclaimed)
+
+    def _entries_of_kind(self, kind: WorktreeKind) -> list[Path]:
+        """The worktree paths of *kind* under worktree_base, named by a tree or by its lone lock."""
+        base = self.worktree_base
+        if not base.is_dir():
+            return []
+        names = {
+            entry.name.removesuffix('.lock')
+            for entry in base.iterdir()
+            if entry.name.startswith(kind.value)
+        }
+        return [base / name for name in sorted(names)]
+
+    async def _reclaim_if_unowned(self, path: Path, kind: WorktreeKind) -> bool:
+        lock_path = lane_lock_path(path)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False
+            if path.exists() or path.is_symlink():
+                await self._remove_ephemeral_worktree(path, kind)
+            if not path_confirmed_absent(path):
+                logger.warning(
+                    'reclaim_leaked(%s): %s survived its removal; keeping %s',
+                    kind.name, path, lock_path,
+                )
+                return False
+            os.unlink(lock_path)
+            logger.info('reclaim_leaked(%s): removed %s, which no live process owned', kind.name, path)
+            return True
+        finally:
+            os.close(lock_fd)
+
+    async def merge_commit_into_worktree(self, worktree: Path, commit: str) -> bool:
+        """``git merge --no-ff`` *commit* by sha into *worktree*'s HEAD; True when it completed.
+
+        Unlike :meth:`merge_branch_into_worktree`, nothing is resolved by
+        branch name. A commit HEAD already contains completes with HEAD
+        unchanged. Any failure aborts the merge, logs rc and stderr at INFO,
+        and returns False; a git failure never raises.
+        """
+        try:
+            _rc, head, _err = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+            message = f'culprit scan: {commit[:12]} alone on {head.strip()[:12]}'
+            rc, _out, err = await _run(
+                ['git', 'merge', '--no-ff', '-m', message, commit], cwd=worktree,
+            )
+        except Exception:
+            logger.info('merge_commit_into_worktree: merging %s in %s raised', commit, worktree, exc_info=True)
+            rc, err = -1, ''
+        if rc == 0:
+            return True
+        logger.info(
+            'merge_commit_into_worktree: %s did not merge in %s (rc=%d): %s',
+            commit, worktree, rc, err.strip(),
+        )
+        with contextlib.suppress(Exception):
+            await self.abort_merge(worktree)
+        return False
 
     def pool_in_use(self) -> bool:
         """True iff a warm or spec lane pool is configured on this host (task 2099).
@@ -4744,7 +4895,7 @@ class GitOps:
         Returns:
             True when the lane is a registered worktree afterwards (safe to
             proceed with the normal reuse path); False when the caller must
-            drop the assignment and fall through to the create-once
+            fall through, keeping the assignment, to the create-once
             self-heal/reattach path.
 
         NOTE: cannot reconstruct a fully-deleted ``.git/worktrees/<name>``
@@ -4767,7 +4918,7 @@ class GitOps:
             return True
         logger.warning(
             'acquire_warm_lane: git worktree repair could not restore lane %s '
-            'for branch %s (rc=%d: %s) — dropping assignment, routing to '
+            'for branch %s (rc=%d: %s) — keeping assignment, routing to '
             'create-once reattach',
             lane, branch_name, rc, err.strip(),
         )
@@ -5332,11 +5483,8 @@ class GitOps:
                     _log_reused_on_old_base(worktree_path, train, actual_base)
 
                 await arm_worktree_hooks(worktree_path)
-                # Re-run on reuse so the requeued agent re-acquires a free
-                # port and re-patches its .mcp.json.  The script must be
-                # idempotent (return the same port for the same worktree dir)
-                # to avoid leaking ports across requeues — see the docstring
-                # of _provision_reify_debug_port for the full contract.
+                # Re-run on reuse so the requeued task gets this
+                # provisioning's port; see _provision_reify_debug_port.
                 port = await self._provision_reify_debug_port(worktree_path)
                 reused = WorktreeInfo(
                     path=worktree_path,
@@ -5947,6 +6095,7 @@ class GitOps:
     async def _seed_warm_lane(
         self, lane_dir: Path, mode: str, *,
         lane_lock: SeedLaneLock = SeedLaneLock.TAKE,
+        lock_wait_secs: float = _SEED_WARM_LANE_LOCK_WAIT_SECS,
     ) -> int:
         """Run seed-warm-lane.sh to CoW-seed the lane's target/ from the warm base.
 
@@ -5987,11 +6136,12 @@ class GitOps:
         ``create_interactive_worktree``, ``prewarm_pool``,
         ``_ready_spec_lane``) builds the OUTER wrapper above; the INNER per-gen-dir
         ``flock -s <gen>.lock`` (symlink branch only; a different path) is
-        taken in every mode.
+        taken in every mode.  *lock_wait_secs* bounds that OUTER wait, so it
+        means nothing under ``HELD_BY_CALLER`` or ``LEFT_TO_SCRIPT``.
 
         **Bounded wait, not unbounded (task 2599 amendment)**: seeding runs
         on the latency-sensitive warm-lane acquisition hot path, so the
-        outer lock is acquired with ``-w _SEED_WARM_LANE_LOCK_WAIT_SECS``
+        outer lock is acquired with ``-w lock_wait_secs``
         and ``-E _SEED_WARM_LANE_LOCK_TIMEOUT_RC`` rather than a plain
         unbounded ``flock -x`` — ``flock`` only auto-releases a lock on
         holder *death*, never on a stuck-but-live process, so an unbounded
@@ -6007,12 +6157,15 @@ class GitOps:
         so proceeding without it is safe), ``<lane_dir>.lock`` IS the
         primary mutual-exclusion mechanism this task establishes —
         proceeding without it on timeout would silently reopen the exact
-        race this task closes. No retry is added either: every existing
-        caller already treats any non-zero rc as a fault (cold fallback /
-        release-and-retry / escalate — see the callsites below), so a
-        timeout is handled identically to any other seed fault, and
-        stacking an in-method retry on top of the bounded wait would only
-        extend the hot-path stall this timeout exists to bound.
+        race this task closes. No retry is added in this method: stacking
+        an in-method retry of the SAME lane on top of the bounded wait would
+        only extend the hot-path stall this timeout exists to bound.  Every
+        caller treats a non-zero rc as a fault (cold fallback /
+        release-and-retry / escalate — see the callsites below); only
+        :meth:`acquire_spec_lane` tells the timeout apart, giving the
+        contended lane back and trying each OTHER FREE ``_spec-`` lane once
+        (task 13115); its waits across those lanes share one budget
+        (task 7826, :class:`SpecLaneSeedLockWait`).
 
         Returns:
             0   — script ran and exited 0 (seed succeeded, lane is warm).
@@ -6024,7 +6177,7 @@ class GitOps:
                   _SEED_DISTINCT_LOCK_REFUSAL_RC_FLAG was passed (decided per
                   lane, fails CLOSED).
             124 — outer <lane_dir>.lock wait timed out after
-                  _SEED_WARM_LANE_LOCK_WAIT_SECS — a live-but-wedged lock
+                  lock_wait_secs — a live-but-wedged lock
                   holder; the script itself never ran (task 2599 amendment).
             1..N — script exited with any other non-zero code (generic fault).
             127 — script absent (command-not-found sentinel).
@@ -6058,7 +6211,7 @@ class GitOps:
             lane_lock_flock = (
                 [
                     'flock', '-x',
-                    '-w', str(_SEED_WARM_LANE_LOCK_WAIT_SECS),
+                    '-w', str(lock_wait_secs),
                     '-E', str(_SEED_WARM_LANE_LOCK_TIMEOUT_RC),
                     str(lane_lock_file),
                 ]
@@ -6144,11 +6297,11 @@ class GitOps:
             rc, _, err = await _run(cmd, cwd=lane_dir)
             if rc == _SEED_WARM_LANE_LOCK_TIMEOUT_RC:
                 logger.warning(
-                    '_seed_warm_lane: timed out after %.0fs waiting for '
+                    '_seed_warm_lane: timed out after %.1fs waiting for '
                     '%s — a concurrent holder (thin rm -rf / GC reclaim / '
                     'another seed) is still live; failing closed rather '
                     'than risk a torn target/ (rc=%d)',
-                    _SEED_WARM_LANE_LOCK_WAIT_SECS, lane_lock_file, rc,
+                    lock_wait_secs, lane_lock_file, rc,
                 )
             elif rc == 77:
                 # Its own branch, beside the 124 outer-lock-timeout branch
@@ -7139,6 +7292,21 @@ class GitOps:
             that was meant to be warm, so both report a ``spec_lane`` cold
             fallback (``cold_fallback.py``, Leo's ruling 2026-11-23).
 
+        **Lane-lock timeout** (task 13115): a seed that times out waiting for
+            its lane's ``<lane>.lock`` releases that lane at once, logs the
+            kernel holders (pid, pgid, cmdline), and tries each other FREE
+            lane once.  Only when no FREE lane is left does the verify build
+            cold, reporting ``seed_lane_lock_timeout`` with every tried lane's
+            holders.  Any other fault on a lane falls back cold at once.
+
+        **Lock-wait budget** (task 7826): the seed lock waits of one acquire
+            share ONE budget, the injected :class:`SpecLaneSeedLockWait`.  A
+            lane drawn while another FREE lane remains waits only the short
+            wait; the last candidate waits whatever budget is left; once the
+            budget is spent, a lane still gets a try-lock.  Worst case is
+            about budget + FREE lanes x (reset/clean + 0.5 s holder settle).
+            The rationale lives in ``spec_lane_seed_lock_wait.py``.
+
         **Vanished lane directory**: a lane still registered whose directory
         is gone has its registration removed and takes the create-once path,
         so a pool that hands out its first FREE lane does not re-draw a
@@ -7155,9 +7323,10 @@ class GitOps:
             merge_commit: The merge commit SHA to check out in the spec lane.
 
         Returns:
-            ``(lane_path, True)`` when the warm spec lane is ready;
-            ``(cold_path, False)`` on knob-off, pool exhaustion or a detected
-            fault (inv.6).  Exceptions propagate after the lane is released
+            ``(lane_path, True)`` when a warm spec lane is ready, possibly one
+            other than the first drawn after a lane-lock timeout;
+            ``(cold_path, False)`` on knob-off, pool exhaustion, a lane-lock
+            timeout on every FREE lane, or another detected fault (inv.6).  Exceptions propagate after the lane is released
             (see Cancellation and errors).
         """
         pool = self.spec_warm_lane_pool
@@ -7170,35 +7339,75 @@ class GitOps:
             wt = await self.create_ephemeral_verify_worktree(merge_commit)
             return wt, False
 
-        lane = await pool.try_acquire()
-        if lane is None:
-            # Pool exhausted — inv.6: cold ephemeral fallback, never block.
-            self._cold_fallbacks.report(
-                ColdFallbackSite.SPEC_LANE,
-                WarmShortfall(ShortfallReason.POOL_EXHAUSTED, f'pool exhausted: no FREE {SPEC_LANE_PREFIX} lane'),
-                commit=merge_commit, wanted_lane=SPEC_LANE_PREFIX,
-                pool_census=pool.census(None),
+        timed_out: dict[Path, WarmShortfall] = {}
+        started = time.monotonic()
+        while (lane := await pool.try_acquire(exclude=timed_out)) is not None:
+            lock_wait = self._spec_lane_seed_lock_wait.lane_wait(
+                time.monotonic() - started,
+                another_lane_free=pool.has_free_lane(exclude=timed_out),
             )
-            wt = await self.create_ephemeral_verify_worktree(merge_commit)
-            return wt, False
+            shortfall = await self._ready_or_release_spec_lane(pool, lane, merge_commit, lock_wait)
+            if shortfall is None:
+                return lane, True
+            if shortfall.reason is not ShortfallReason.SEED_LANE_LOCK_TIMEOUT:
+                return await self._spec_lane_cold_fallback(pool, lane, merge_commit, shortfall)
+            await _give_back_contended_spec_lane(pool, lane, shortfall)
+            timed_out[lane] = shortfall
+        return await self._spec_pool_cold_fallback(pool, merge_commit, timed_out)
 
+    async def _ready_or_release_spec_lane(
+        self, pool: WarmLanePool, lane: Path, merge_commit: str, lock_wait_secs: float,
+    ) -> WarmShortfall | None:
+        """:meth:`_ready_spec_lane`, giving *lane* back to *pool* if it raises or is cancelled."""
         try:
-            shortfall = await self._ready_spec_lane(lane, merge_commit)
+            return await self._ready_spec_lane(lane, merge_commit, lock_wait_secs)
         except BaseException:
             await complete_despite_cancellation(pool.release(lane))
             raise
-        if shortfall is not None:
-            return await self._spec_lane_cold_fallback(pool, lane, merge_commit, shortfall)
-        return lane, True
 
-    async def _ready_spec_lane(self, lane: Path, merge_commit: str) -> WarmShortfall | None:
+    async def _spec_pool_cold_fallback(
+        self,
+        pool: WarmLanePool,
+        merge_commit: str,
+        timed_out: Mapping[Path, WarmShortfall],
+    ) -> tuple[Path, bool]:
+        """Report that no ``_spec-`` lane could be readied, and verify cold instead (inv.6).
+
+        With nothing *timed_out* the pool had no FREE lane at all; otherwise
+        every FREE lane was tried and timed out on its lane lock, and each
+        one's holders travel in the record.  The census is taken after those
+        lanes were given back, so they count as free in it.
+        """
+        if timed_out:
+            shortfall = WarmShortfall(
+                ShortfallReason.SEED_LANE_LOCK_TIMEOUT,
+                '; '.join(timeout.detail for timeout in timed_out.values()),
+            )
+            wanted_lane = ','.join(lane.name for lane in timed_out)
+        else:
+            shortfall = WarmShortfall(
+                ShortfallReason.POOL_EXHAUSTED, f'pool exhausted: no FREE {SPEC_LANE_PREFIX} lane',
+            )
+            wanted_lane = SPEC_LANE_PREFIX
+        self._cold_fallbacks.report(
+            ColdFallbackSite.SPEC_LANE, shortfall,
+            commit=merge_commit, wanted_lane=wanted_lane, pool_census=pool.census(None),
+        )
+        return await self.create_ephemeral_verify_worktree(merge_commit), False
+
+    async def _ready_spec_lane(
+        self, lane: Path, merge_commit: str, lock_wait_secs: float,
+    ) -> WarmShortfall | None:
         """Check the acquired *lane* out at *merge_commit* and re-seed it.
 
         The create-once or reset-in-place and the inv.8 re-seed that
-        :meth:`acquire_spec_lane` describes.  Returns None when the lane is
-        warm and ready, else the shortfall for
-        :meth:`_spec_lane_cold_fallback`.  The lane stays ASSIGNED either way;
-        giving it back is the caller's.
+        :meth:`acquire_spec_lane` describes; the seed waits at most
+        *lock_wait_secs* for the lane lock.  Returns None when the lane is
+        warm and ready, else its shortfall: ``seed_lane_lock_timeout`` when
+        the seed timed out on the lane lock, which :meth:`acquire_spec_lane`
+        answers by giving the lane back and trying another FREE lane, and any
+        other reason for :meth:`_spec_lane_cold_fallback`.  The lane stays
+        ASSIGNED either way; giving it back is the caller's.
         """
         # ── Create-once or reset-in-place ────────────────────────────────────
         if not await self._spec_lane_registered(lane):
@@ -7226,7 +7435,9 @@ class GitOps:
             )
 
         # ── inv.8: ALWAYS re-seed target/ from the current warm base ─────────
-        rc = await self._seed_warm_lane(lane, '--fresh-checkout')
+        rc = await self._seed_warm_lane(lane, '--fresh-checkout', lock_wait_secs=lock_wait_secs)
+        if rc == _SEED_WARM_LANE_LOCK_TIMEOUT_RC:
+            return await _spec_lane_lock_timeout(lane, lock_wait_secs)
         if rc != 0:
             return WarmShortfall(ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})')
         return None
@@ -8057,14 +8268,13 @@ class GitOps:
             reset_lane primitive; the re-seed layers on top to deliver at-head
             warmth for the NEW task.
 
-        **Identity guard** (``expected_title``, step-26):
-            When *expected_title* is supplied, any reuse candidate (in-memory
-            map hit *or* on-disk metadata.json match) has its stored title checked
-            via :func:`identities_match`.  On mismatch the stale assignment is
-            dropped from the pool and the lane is reset in-place (fresh path) —
-            so a recycled-id task never inherits the prior task's ``.task/``
-            state.  ``expected_title=None`` (default) disables the guard and
-            all existing callers/tests are unaffected.
+        **Identity guard**:
+            An in-memory map hit is judged by task id
+            (:func:`worktree_records_another_task`), never by title, so a
+            retitled task resumes its own lane.  A lane whose metadata
+            records ANOTHER task is routed as a registered-lane acquisition,
+            which keeps this task's commits.  The disk backstop's
+            *expected_title* check is task 5493's to migrate.
 
         **Prior occupant's interrupted operation** (task 10991):
             Before routing, every acquire moves any rebase, merge, cherry-pick
@@ -8233,62 +8443,14 @@ class GitOps:
         # in-memory slot, so GitOps must supply the branch (and title) up front.
         full_branch = f'{self.config.branch_prefix}{branch_name}'
 
+        # Task 4930: a fresh allocation never re-draws a lane this acquire
+        # already stole-and-failed on (_abort_lane_acquisition released it back
+        # to FREE), and still sees past it to any other FREE lane, so a lane a
+        # concurrent task freed mid-attempt beats evicting a live victim.
         acq = await self.warm_lane_pool.acquire_for(
-            branch_name, title=expected_title, branch=full_branch,
+            branch_name, exclude=steal_excluded,
+            title=expected_title, branch=full_branch,
         )
-        # Task 4930: veto a lane this acquire already stole-and-failed on.
-        # Counterpart to _try_reclaim_lane_for(exclude=...) and the half that
-        # makes the steal-path retry non-trivial: the failed attempt unwound
-        # through _abort_lane_acquisition, whose final pool.release(lane)
-        # returned the hostile lane to FREE — where it is the LOWEST-INDEX FREE
-        # lane and therefore exactly what acquire_for just handed back. Only a
-        # FRESH allocation is vetoed: a `reused` hit means the branch is already
-        # mapped to that lane, which is a live-requeue, not this retry loop
-        # re-picking it.
-        #
-        # The veto PROBES rather than giving up on free capacity. acquire_for
-        # only ever returns the lowest-index FREE lane, so a healthy lane that a
-        # concurrent task released during the previous (multi-second)
-        # provisioning attempt is invisible behind the excluded one. Vetoing
-        # straight to the steal path would then evict a live non-dispatched
-        # victim — or, with no eligible victim left, return STEAL_FAILED and
-        # burn the task's requeue cap — while a usable FREE lane sat idle.
-        # So each declined lane is HELD (kept ASSIGNED, with only its branch key
-        # dropped, so the next acquire_for is a fresh allocation that must look
-        # PAST it rather than taking the reuse fast path) until acquire_for
-        # either yields a non-excluded lane or reports exhaustion; the held
-        # lanes are then handed straight back. Bounded by |steal_excluded| + 1
-        # iterations (< _WARM_LANE_STEAL_MAX_ATTEMPTS), each consuming one FREE
-        # lane, so it always terminates. The pool itself stays a pure FREE/
-        # ASSIGNED state machine with no notion of per-acquire retry history —
-        # exclusion remains entirely in git_ops (design decision 3); an
-        # `exclude=` parameter on acquire_for would do this atomically and is
-        # the cleaner long-term shape, but lives in warm_lane_pool.py.
-        if acq is not None and not acq[1] and acq[0] in steal_excluded:
-            held: list[Path] = []
-            try:
-                while acq is not None and not acq[1] and acq[0] in steal_excluded:
-                    logger.info(
-                        'acquire_warm_lane: steal-retry — declining re-handed '
-                        'lane %s for %r (already failed this acquire); probing '
-                        'for another FREE lane',
-                        acq[0], branch_name,
-                    )
-                    held.append(acq[0])
-                    self.warm_lane_pool.drop_assignment(branch_name)
-                    acq = await self.warm_lane_pool.acquire_for(
-                        branch_name, title=expected_title, branch=full_branch,
-                    )
-            finally:
-                # Always give the held lanes back — they were only ever held to
-                # see past them, never used. Released AFTER the probe so the
-                # loop cannot be re-handed one it just declined. release() also
-                # drops every _assignments entry pointing at the lane, and the
-                # lane finally chosen is never among the held ones (a held lane
-                # is ASSIGNED and acquire_for only allocates a FREE one), so the
-                # winning branch → lane mapping survives intact.
-                for held_lane in held:
-                    await self.warm_lane_pool.release(held_lane)
         if acq is None:
             # Pool exhausted — try to reclaim a non-dispatched non-terminal lane
             # before falling back to EXHAUSTED (task 1933 safety valve).
@@ -8437,12 +8599,16 @@ class GitOps:
         # routing decision below and consumed by _note_assigned_via_route at
         # every success return (never on a path that faults).
         route: AcquireRoute | None = None
+        if reused:
+            # A map hit keeps this task's lane on every route below, so it is
+            # a re-dispatch: the GC record gate's activity stamp (see
+            # WarmLanePool.refresh_assignment).
+            self.warm_lane_pool.refresh_assignment(branch_name, lane)
 
         try:
             # ── Orphaned-lane reuse guard (task 2097) ───────────────────────
-            # The reuse path (_reuse_warm_lane -> commit()) and the identity-
-            # MISMATCH _reset_warm_lane call both assume a mapped lane is a
-            # valid registered worktree. A lane whose dir + .git pointer
+            # The reuse path (_reuse_warm_lane -> commit()) assumes a mapped
+            # lane is a valid registered worktree. A lane whose dir + .git pointer
             # survive but whose .git/worktrees/<name> admin dir was pruned
             # (mount-down startup window) or corrupted (stale gitdir pointer)
             # is NOT registered and hard-faults ('not a git repository').
@@ -8489,7 +8655,6 @@ class GitOps:
                 if await self._repair_orphaned_reuse_lane(lane, branch_name):
                     route = AcquireRoute.REUSE_REPAIR
                 else:
-                    self.warm_lane_pool.drop_assignment(branch_name)
                     reused = False
                     _orphan_confirmed_unregistered = True
             # else: not reused, already registered, or repair restored the
@@ -8501,69 +8666,24 @@ class GitOps:
             # Moved aside on every route, before any of them touches the lane.
             await asyncio.to_thread(rebase_recovery.quarantine_interrupted_operation, lane)
 
+            if reused and worktree_records_another_task(lane, branch_name):
+                logger.warning(
+                    'acquire_warm_lane: lane %s records another task than %s; '
+                    'routing it as a registered-lane acquisition',
+                    lane, branch_name,
+                )
+                reused = False
+
             if reused:
                 # ── Reuse path: live requeue of same task on same lane ────
-                # Identity guard: if expected_title is set, verify the stored
-                # title matches before reusing .task/plan.json + WIP.
-                # Fail-open: identities_match returns True when either side is
-                # empty, so a title-less lane always reuses as before.
-                _ident_ok = (
-                    expected_title is None
-                    or identities_match(read_worktree_title(lane), expected_title)
+                # .task/plan.json is preserved; WIP is committed + rebased.
+                if route is None:
+                    route = AcquireRoute.REUSE
+                info = await self._reuse_warm_lane(lane, full_branch, stack_on=stack_on)
+                self._note_assigned_via_route(
+                    info.path, route, branch_name, expected_title, full_branch,
                 )
-                if _ident_ok:
-                    # .task/plan.json is preserved; WIP is committed + rebased.
-                    if route is None:
-                        route = AcquireRoute.REUSE
-                    # Dispatch-activity stamp for the GC record gate; see WarmLanePool.refresh_assignment.
-                    self.warm_lane_pool.refresh_assignment(branch_name, lane)
-                    info = await self._reuse_warm_lane(lane, full_branch, stack_on=stack_on)
-                    self._note_assigned_via_route(
-                        info.path, route, branch_name, expected_title, full_branch,
-                    )
-                    return info
-                # Mismatch: stale assignment from a recycled id — drop it and
-                # reset in-place so the new task starts clean.
-                logger.warning(
-                    'acquire_warm_lane: in-memory reuse identity MISMATCH for '
-                    '%s — expected %r; running fresh reset',
-                    lane, expected_title,
-                )
-                route = AcquireRoute.RECYCLE
-                self.warm_lane_pool.drop_assignment(branch_name)
-                await self._reset_warm_lane(lane, full_branch, start_ref)
-                # β: THIN re-seed — rm target/ before seeding so the re-seed is a
-                # fresh CoW copy rather than an in-place overlay on stale blobs.
-                # Defensive rmtree is robust even if reify α's replace-capable seed
-                # is not yet landed (an emptied target/ seeds cleanly either way).
-                await remove_tree(lane / 'target', ignore_errors=True)
-                rc = await self._seed_warm_lane(
-                    lane, '--fresh-checkout', lane_lock=SeedLaneLock.HELD_BY_CALLER,
-                )
-                if rc != 0:
-                    if rc == 127:
-                        logger.warning(
-                            'acquire_warm_lane: recycle re-seed — seed script absent '
-                            'for lane %s (rc=127) — check seed-warm-lane.sh '
-                            'deployment; EVERY task on this host will fault while '
-                            'pool is enabled and the script is missing',
-                            lane,
-                        )
-                    else:
-                        logger.warning(
-                            'acquire_warm_lane: recycle re-seed failed (rc=%d) for '
-                            '%s; releasing lane',
-                            rc, lane,
-                        )
-                    # _abort_lane_acquisition (task 2199) — detaches HEAD
-                    # first so the branch _reset_warm_lane just checked out
-                    # here doesn't leak a "already used by worktree"
-                    # collision for the next acquire (task 2062 mid-run leak).
-                    await self._abort_lane_acquisition(
-                        lane, branch_name, remove_worktree=False,
-                    )
-                    return _seed_rc_to_unavailable(rc)
-                # Falls through to shared tail
+                return info
 
             # `_orphan_confirmed_unregistered` (set above) short-circuits this
             # probe when the guard already confirmed the lane unregistered
@@ -8649,21 +8769,20 @@ class GitOps:
                 await self._clear_foreign_meta_root(lane)
 
                 # ── γ reattach guard (create-once site) ──────────────────────
-                # If the leftover task/<id> branch still carries commits beyond
-                # main, attach the worktree to it (no -b) rather than letting
-                # the -b create collide ('branch already exists').  Route through
-                # _reuse_warm_lane after seeding — the REUSE tail (commit-WIP →
-                # rebase_onto_main → re-provision), NOT the shared create tail
-                # (gitignore/scrub/merge-base below).  Matches the disk-backstop
-                # reuse path so orphan commits are rebased onto current main.
-                #
-                # _orphan_has_commits wraps the rev-parse --verify existence gate
-                # + _branch_has_commits_beyond_main (fail-safe True on git error).
-                if await self._orphan_has_commits(full_branch):
+                # When task/<id> is to be resumed, attach the worktree to it
+                # (no -b) rather than letting the -b create collide ('branch
+                # already exists').  Route through _reuse_warm_lane after
+                # seeding — the REUSE tail (commit-WIP → rebase_onto_main →
+                # re-provision), NOT the shared create tail
+                # (gitignore/scrub/merge-base below).
+                if await self._create_once_resumes_branch(
+                    full_branch, own_demoted=_orphan_confirmed_unregistered,
+                ):
                     logger.info(
-                        'acquire_warm_lane: reattach (create-once site) — '
-                        'orphan %s has commits; attaching lane %s without -b',
-                        full_branch, lane,
+                        'acquire_warm_lane: reattach (create-once site) — %s '
+                        'survives (demoted from this task\'s own reuse: %s); '
+                        'attaching lane %s without -b',
+                        full_branch, _orphan_confirmed_unregistered, lane,
                     )
                     route = AcquireRoute.CREATE_ONCE_REATTACH
                     _co_add_rc, _, _co_err = await _run(
@@ -8680,8 +8799,8 @@ class GitOps:
                         # escalates blocked+L1) while leaving full_branch intact.
                         raise RuntimeError(
                             f'acquire_warm_lane: refusing to reset {full_branch!r} '
-                            f'— it carries commits beyond {self.config.main_branch} '
-                            f'and cannot be safely re-attached to lane {lane} '
+                            f'— it survives with this task\'s work and cannot be '
+                            f'safely re-attached to lane {lane} '
                             f'(git worktree add failed: {_co_err.strip()!r}). '
                             f'This would destroy work. Inspect the branch and, '
                             f'once any wanted work is preserved, remove the other '
@@ -8874,6 +8993,8 @@ class GitOps:
                         lane, full_branch,
                     )
                     route = AcquireRoute.RESET_IN_PLACE_REATTACH
+                    # See orchestrator/src/orchestrator/skip_worktree.py (task 14286).
+                    await skip_worktree.clear_skip_worktree(_run, lane)
                     _co_rc, _, _co_err = await _run(
                         ['git', 'checkout', '-f', full_branch], cwd=lane,
                     )
@@ -8981,10 +9102,14 @@ class GitOps:
             )
             return WorktreeInfo(path=lane, base_commit=base_commit, reify_debug_port=port)
 
-        except (BranchResetError, branch_stack.RestackFailed):
+        except (
+            BranchResetError, branch_stack.RestackFailed,
+            rebase_recovery.WedgedWorktreeError,
+        ):
             # A RestackFailed keeps its type the same way, so a re-stack
             # conflict requeues and a stopped re-stack blocks, on the
-            # retained lane (task 10473).
+            # retained lane (task 10473).  So does a WedgedWorktreeError, so
+            # a resume rebase left in progress blocks to a human (task 5697).
             #
             # task 2403 (reviewer_comprehensive error_handling finding): a
             # BranchResetError raised by _reuse_warm_lane's guarded rebase
@@ -9007,7 +9132,7 @@ class GitOps:
             # restored) work on the ASSIGNED lane for human recovery,
             # mirroring the raise-not-destroy contract of the
             # orphan-checkout RuntimeError guards above (~4013). Scoped to
-            # BranchResetError only — every other exception (seed/
+            # the types in this tuple — every other exception (seed/
             # worktree-add failure, absent seed script, a WorktreeConflict-
             # Error from commit(), etc.) still flows through the broad
             # handler below unchanged.
@@ -9069,6 +9194,8 @@ class GitOps:
         :meth:`acquire_warm_lane`'s reuse and reattach routes and
         :meth:`_reattach_cold_worktree`.  Mirrors :meth:`create_worktree`'s
         cold-requeue reuse block:
+        0. Lift skip-worktree flags (orchestrator/src/orchestrator/skip_worktree.py);
+           step 6 re-runs the debug-port script.
         1. Attach the lane onto *full_branch* without moving the branch
            backward or sideways — :meth:`_attach_lane_to_branch` — then
            restore the entry tip and raise :class:`BranchResetError` if the
@@ -9099,6 +9226,9 @@ class GitOps:
             WorktreeInfo for the reused lane.  Never raises — exceptions
             propagate to the caller's try/except-release wrapper.
         """
+        # 0. Lift skip-worktree flags so no tree move below is refused (task 14286).
+        await skip_worktree.clear_skip_worktree(_run, lane_dir)
+
         # 1. Attach the lane, which release_warm_lane may have detached or a
         #    foreign checkout may have left elsewhere, BEFORE the WIP commit
         #    (so a foreign branch never receives it, task 10991) and before
@@ -9494,6 +9624,8 @@ class GitOps:
         orchestrator/src/orchestrator/harness.py::Harness._sweep_orphaned_transcripts
         rather than deleted unarchived.
         """
+        # See orchestrator/src/orchestrator/skip_worktree.py (task 14286).
+        await skip_worktree.clear_skip_worktree(_run, lane_dir)
         # -f (force) discards local modifications to tracked files before the
         # branch switch — required when the lane is being reused from a prior
         # task that left uncommitted work.  -B creates or resets the branch.
@@ -10014,20 +10146,23 @@ class GitOps:
     async def _provision_reify_debug_port(self, worktree_path: Path) -> int | None:
         """Run setup-worktree-debug-port.sh in the worktree and return the allocated port.
 
+        The port is the last non-blank line the script prints on stdout.
         Best-effort and fail-open: returns None on any miss or failure so
         worktree creation is never blocked by a debug-port hiccup.
 
-        **Idempotency contract**: This helper is invoked on *both* the
-        fresh-create and reuse/requeue return paths of ``create_worktree``.
-        On reuse the script is re-run to re-acquire a free port and re-patch
-        ``<worktree>/.mcp.json``.  The script (``scripts/setup-worktree-
-        debug-port.sh`` in the provisioned worktree) is therefore expected to
-        be idempotent with respect to the worktree directory — successive calls
-        for the same worktree must return the same port rather than allocating
-        a new one each time.  If the script is not idempotent it may churn
-        (leak) ports across requeues; the existence guard and ``try/except``
-        wrapper below ensure this function itself is always safe to call, but
-        port stability is the script's responsibility.
+        The script's contract is its own header in reify. It picks a free
+        port on each run unless REIFY_DEBUG_PORT is already set, so every
+        provisioning path that runs it (fresh create, cold reuse, warm
+        acquire or reuse) may yield a new port. A task's sessions agree
+        because the workflow reads the port once from
+        ``WorktreeInfo.reify_debug_port`` and exports it as REIFY_DEBUG_PORT
+        (orchestrator/src/orchestrator/workflow.py::TaskWorkflow._build_agent_env).
+
+        A script that predates reify task 12230 also writes the port into the
+        lane's .mcp.json and flags it skip-worktree
+        (orchestrator/src/orchestrator/skip_worktree.py). From 12230 on,
+        .mcp.json templates the URL on REIFY_DEBUG_PORT and the script only
+        prints the port and lifts a flag an older run left.
         """
         try:
             script = worktree_path / 'scripts' / 'setup-worktree-debug-port.sh'
@@ -10166,10 +10301,32 @@ class GitOps:
         tip = await self.resolve_branch_sha(full_branch)
         return tip if tip and await self.is_ancestor(tip, base_ref) else None
 
+    async def _branch_exists(self, full_branch: str) -> bool:
+        """Whether *full_branch* resolves (``git rev-parse --verify``)."""
+        rc, _, _ = await _run(
+            ['git', 'rev-parse', '--verify', '--quiet', full_branch],
+            cwd=self.project_root,
+        )
+        return rc == 0
+
+    async def _create_once_resumes_branch(
+        self, full_branch: str, *, own_demoted: bool,
+    ) -> bool:
+        """Whether create-once's γ guard reattaches *full_branch* instead of ``-b``.
+
+        A lane demoted from this task's own REUSE (*own_demoted*) resumes its
+        own branch whenever it exists, never re-creating it.  Any other
+        create-once acquisition resumes a leftover branch only when it carries
+        commits beyond main (:meth:`_orphan_has_commits`).
+        """
+        if own_demoted:
+            return await self._branch_exists(full_branch)
+        return await self._orphan_has_commits(full_branch)
+
     async def _orphan_has_commits(self, full_branch: str) -> bool:
         """Whether *full_branch* exists AND carries commits beyond main.
 
-        Combines an explicit ``git rev-parse --verify`` existence gate with
+        Combines the :meth:`_branch_exists` gate with
         :meth:`_branch_has_commits_beyond_main`.  The existence gate is required
         because ``_branch_has_commits_beyond_main`` fail-safe-returns ``True``
         for a nonexistent branch (its ``rev-list`` errors, rc != 0 → True);
@@ -10185,11 +10342,7 @@ class GitOps:
         path and both sites in :meth:`acquire_warm_lane` — to avoid
         duplicating the two-step existence-then-probe gate.
         """
-        rp_rc, _, _ = await _run(
-            ['git', 'rev-parse', '--verify', '--quiet', full_branch],
-            cwd=self.project_root,
-        )
-        if rp_rc != 0:
+        if not await self._branch_exists(full_branch):
             return False  # branch does not exist — take the fresh path
         return await self._branch_has_commits_beyond_main(full_branch)
 
@@ -10514,22 +10667,30 @@ class GitOps:
         subprocess error (e.g. a vanished/non-git worktree), logs a warning
         and returns ``None``.
         """
+        return await self._rev_parse_tree('HEAD', worktree)
+
+    async def get_commit_tree_hash(self, commit: str) -> str | None:
+        """The committed tree of *commit*, resolved in project_root, which shares the object
+        store with every lane; ``None`` on any failure, like :meth:`get_head_tree_hash`."""
+        return await self._rev_parse_tree(commit, self.project_root)
+
+    async def _rev_parse_tree(self, rev: str, cwd: Path) -> str | None:
         try:
             rc, stdout, stderr = await _run(
-                ['git', 'rev-parse', 'HEAD^{tree}'],
-                cwd=worktree,
+                ['git', 'rev-parse', f'{rev}^{{tree}}'],
+                cwd=cwd,
             )
         except Exception as exc:
             logger.warning(
-                'get_head_tree_hash: git failed in %s: %s', worktree, exc
+                'rev-parse %s^{tree}: git failed in %s: %s', rev, cwd, exc
             )
             return None
         tree_hash = stdout.strip()
         if rc == 0 and tree_hash:
             return tree_hash
         logger.warning(
-            'get_head_tree_hash: unexpected rc=%s in %s: %s',
-            rc, worktree, stderr.strip(),
+            'rev-parse %s^{tree}: unexpected rc=%s in %s: %s',
+            rev, rc, cwd, stderr.strip(),
         )
         return None
 
@@ -10576,40 +10737,23 @@ class GitOps:
         )
 
     async def resolve_queued_branch_ref(self, branch: str) -> str | None:
-        """Resolve a caller-submitted *branch* to its canonical full ref, or None.
+        """Resolve a caller-submitted *branch* to its real full ref, or None.
 
-        Accepts three input shapes and resolves them deterministically:
-
-        1. **Bare task id** (e.g. ``'4778'``) — the common case.  The prefixed
-           form ``{branch_prefix}{branch}`` (``'task/4778'``) is tried first;
-           if it resolves, it is returned.  This preserves the bare-id contract
-           and wins the tie-break when both forms happen to exist.
-
-        2. **Already-prefixed** (e.g. ``'task/4778'``) — submitted by automated
-           callers (auto-unblock, steward) that supply the full branch name.
-           Rule 1 tries ``'task/task/4778'`` (absent), then rule 2 tries
-           ``'task/4778'`` directly and returns it.
-
-        3. **Full non-task name** (e.g. ``'cost-min-prd'``, ``'feature/x'``) —
-           rule 1 tries ``'task/cost-min-prd'`` (absent), rule 2 tries
-           ``'cost-min-prd'`` and returns it.
-
-        4. **Neither form resolves** → returns ``None`` (genuine misroute;
-           caller emits ``unknown_branch``).
-
-        **Tie-break**: when both ``{branch_prefix}{branch}`` and ``branch`` exist
-        as live refs, rule 1 wins and the prefixed form is returned.  The
-        orchestrator-owned ``task/*`` namespace is authoritative.
+        Probes the candidates of
+        ``shared/src/shared/branch_names.py::queued_branch_ref_candidates`` in
+        order — the canonical prefixed name (``'4778'`` and ``'task/4778'``
+        both probe ``'task/4778'``), then the name as-is when it differs (a
+        full non-task name such as ``'cost-min-prd'`` or ``'docs/x'``) — and
+        returns the first that resolves.  The prefixed form wins a tie: the
+        orchestrator-owned ``task/*`` namespace is authoritative.  ``None``
+        means no candidate resolved (a genuine misroute; the caller emits
+        ``unknown_branch``).
 
         Built on :meth:`resolve_branch_sha` which constrains resolution to
         ``refs/heads/*``, preventing ambiguity against tags or remote refs.
         """
-        prefixed = f'{self.config.branch_prefix}{branch}'
-        if await self.resolve_branch_sha(prefixed) is not None:
-            return prefixed
-        if await self.resolve_branch_sha(branch) is not None:
-            return branch
-        return None
+        found = await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        return found.ref if found.sha is not None else None
 
     async def find_merge_marker(
         self, branch: str, *, gate_on_existing_ref: bool = True,
@@ -10882,8 +11026,10 @@ class GitOps:
         rebases the branch in *worktree* onto that ref instead.  This is used
         by ``stack_train_branches`` to chain members into a linear stack.
 
-        Returns True on success.  On failure, ATTEMPTS a guarded abort and
-        returns False — which does NOT imply a clean worktree: aborts fail.
+        Returns True on success; False when the rebase failed and its abort
+        left nothing in progress, or when a rebase already in progress refused
+        it (see below).  Raises ``WedgedWorktreeError`` when the abort failed
+        and left the rebase in progress: do not verify or build on the tree.
 
         It never aborts a rebase it did not start (task 10991).  Rebase state
         already in *worktree* is classified first by
@@ -10907,8 +11053,10 @@ class GitOps:
         target = onto if onto is not None else self.config.main_branch
         rebased = await run_rebase_reporting_drops(_run, worktree, onto=target)
         if not rebased.ok:
-            await rebase_recovery.guarded_abort('rebase', worktree, _run)
+            aborted = await rebase_recovery.guarded_abort('rebase', worktree, _run)
             logger.info(f'Pre-merge rebase failed in {worktree}: {rebased.stderr}')
+            if aborted.wedged:
+                raise rebase_recovery.WedgedWorktreeError(aborted)
             return False
         return True
 
@@ -11257,7 +11405,8 @@ class GitOps:
         Returns its restore point, or None when the member must be ejected:
         it could not be un-stacked from an earlier unlanded base, its tip
         could not be read before or after the rebase, or the rebase
-        conflicted.  A member ejected after its rebase keeps its stack-base
+        conflicted or its abort left it mid-rebase.  A member ejected after
+        its rebase keeps its stack-base
         record, so its solo merge un-stacks it.
         """
         member_branch = f'{self.config.branch_prefix}{member_id}'
@@ -11271,7 +11420,11 @@ class GitOps:
                 member_branch,
             )
             return None
-        if not await self.rebase_onto_main(wt_path, onto=onto_branch):
+        try:
+            if not await self.rebase_onto_main(wt_path, onto=onto_branch):
+                return None
+        except rebase_recovery.WedgedWorktreeError as wedged:
+            logger.warning('stack_train_branches: ejecting %s — %s', member_branch, wedged)
             return None
         await self._record_stack_base(member_branch, onto_branch)
         stacked_sha = await self.resolve_branch_sha(member_branch)
@@ -11685,9 +11838,8 @@ class GitOps:
             return None
 
         # Rebase the temporary branch's commits (predecessor_ref..HEAD) onto main.
-        rc, _, err = await _run(
-            ['git', 'rebase', '--onto', self.config.main_branch, predecessor_ref],
-            cwd=solo_wt,
+        rc, _, err = await rebase_recovery.guarded_rebase(
+            _run, solo_wt, '--onto', self.config.main_branch, predecessor_ref,
         )
         if rc != 0:
             await rebase_recovery.guarded_abort('rebase', solo_wt, _run)
@@ -11781,6 +11933,22 @@ class GitOps:
     async def is_ancestor(self, ancestor: str, descendant: str) -> bool:
         """Return True if *ancestor* is an ancestor of *descendant*."""
         return (await self.is_ancestor_checked(ancestor, descendant)) is True
+
+    async def head_carries_changes_of(self, worktree: Path, tip: str) -> bool | None:
+        """True iff *worktree*'s HEAD holds a patch-equal commit for every commit of *tip* it lacks, None when git cannot answer.
+
+        Patch-id equality includes context lines, so an edit on main within a
+        hunk's context reads as missing: the safe direction. An unknown *tip*
+        and a missing *worktree* are both unanswerable, not missing.
+        """
+        rc, out, err = await _run(['git', '-C', str(worktree), 'cherry', 'HEAD', tip], cwd=self.project_root)
+        if rc != 0:
+            logger.warning(
+                'git cherry HEAD %s in %s failed (rc=%s): %s; whether HEAD carries the tip is unread',
+                tip, worktree, rc, err.strip(),
+            )
+            return None
+        return not any(line.startswith('+') for line in out.splitlines())
 
     async def merge_base_with_main(self, ref: str) -> str | None:
         """Return *ref*'s FORK POINT from ``config.main_branch``, or None.
@@ -13560,8 +13728,8 @@ class GitOps:
         ``merge_branch_into_worktree`` does not — see divergence 4 there), so
         that decision stays in the callers rather than being folded in here.
         """
-        resolved = await self.resolve_queued_branch_ref(branch)
-        return resolved, resolved or f'{self.config.branch_prefix}{branch}'
+        found = await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        return (found.ref if found.sha is not None else None), found.ref
 
     async def _run_no_ff_merge(
         self,
@@ -13618,11 +13786,12 @@ class GitOps:
         Never touches ``project_root``'s working tree or index.
         Called by the MergeWorker (serialized via the merge queue).
 
-        **Absent-ref fallback**: when ``resolve_queued_branch_ref(branch)``
-        returns None (the named ``task/<id>`` ref was deleted while the work
+        **Absent-ref fallback**: when no candidate ref of *branch* resolves
+        (the named ``task/<id>`` ref was deleted while the work
         still sat in the worktree), the merge SOURCE is derived from the
         worktree HEAD via :meth:`worktree_head_beyond_main`.  The merge-commit
-        subject remains the canonical ``Merge task/<id> into main`` form so
+        subject remains the canonical ``Merge task/<id> into main`` form
+        (``task/<id>`` and ``<id>`` alike, never ``task/task/<id>``) so
         that ``find_merge_marker`` keeps already_merged idempotency on
         re-dispatch.  If the worktree HEAD cannot be resolved or is already an
         ancestor of main, the prior ``full_branch`` fallback is preserved so a
@@ -14171,7 +14340,7 @@ class GitOps:
             # lane_lock_holder_pids returns [] on an unreadable /proc, so
             # _lane_lock_holder_facts degrades its clause rather than raising
             # inside a method that backs cleanup_merge_worktree's never-raises
-            # contract. Unlike the two acquire-timeout sites, no settled
+            # contract. Unlike the settled lock-timeout sites, no settled
             # snapshot is threaded in here: nothing downstream branches on the
             # holder set, so a rare empty read costs a clause, not a decision.
             holder = read_lock_holder_pgid(self.worktree_base)
@@ -15141,7 +15310,8 @@ class GitOps:
         For each candidate, reads its HEAD commit subject with
         ``git log -1 --format=%s`` and compares it by **literal equality** to
         ``shared/src/shared/merge_subject.py::format_merge_subject``
-        over ``f'{branch_prefix}{branch}'`` and ``main_branch``.
+        over *branch*'s resolved ref (the canonical name when none resolves,
+        the same name :meth:`merge_to_main` writes) and ``main_branch``.
 
         Returns the first matching :class:`~pathlib.Path`, or ``None`` if no
         match is found.
@@ -15158,9 +15328,8 @@ class GitOps:
         correctly detected here.
         """
         full_branch = (
-            await self.resolve_queued_branch_ref(branch)
-            or f'{self.config.branch_prefix}{branch}'
-        )
+            await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        ).ref
         target_subject = format_merge_subject(full_branch, self.config.main_branch)
 
         async for wt_path, _ in self._iter_merge_worktrees():
@@ -15641,7 +15810,7 @@ class GitOps:
         main respectively).
         """
         full_branch = (
-            (await self.resolve_queued_branch_ref(branch) or f'{self.config.branch_prefix}{branch}')
+            (await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)).ref
             if branch else None
         )
         rebased = False  # Track whether any rebase/re-merge occurred this call
@@ -15691,9 +15860,8 @@ class GitOps:
             )
 
             # Try rebasing the merge commit onto current main
-            rebase_rc, _, rebase_err = await _run(
-                ['git', 'rebase', self.config.main_branch],
-                cwd=merge_worktree,
+            rebase_rc, _, rebase_err = await rebase_recovery.guarded_rebase(
+                _run, merge_worktree, self.config.main_branch,
             )
             if rebase_rc == 0:
                 _, new_sha, _ = await _run(
@@ -16955,6 +17123,12 @@ class GitOps:
             if 'U' in xy or xy in ('AA', 'DD'):
                 unmerged.append(path.strip())
         return sorted(unmerged)
+
+    def skip_worktree_cleared(
+        self, worktree: Path,
+    ) -> contextlib.AbstractAsyncContextManager[skip_worktree.ClearedSkipWorktree]:
+        """orchestrator/src/orchestrator/skip_worktree.py::skip_worktree_cleared over this module's runner."""
+        return skip_worktree.skip_worktree_cleared(_run, worktree)
 
     async def unmerged_paths(self, cwd: Path) -> tuple[str, ...]:
         """The paths left unmerged in *cwd*'s index by a conflicted merge.

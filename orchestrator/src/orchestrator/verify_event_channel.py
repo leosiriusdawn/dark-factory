@@ -2,7 +2,9 @@
 
 The channel is newline-delimited C2 v1 JSON records. This module writes DF's own
 ``channel_open`` header and applies C3 rules 1 (presence) and 3 (the failed
-run_all members). The contract's home is reify
+run_all members), and reads the ``build_cache`` events of the canonical build
+primitive (plans/canonical-build-path-shared-cache-prd.md C6) through
+``build_cache_facts.py``. The contract's home is reify
 ``docs/prds/v0_6/run-all-runner-infra-harness.md`` §4 C2/C3, as amended by reify
 retro-critic ruling R1; reify's reference reader is
 ``tests/infra/verify_events.py``.
@@ -10,7 +12,9 @@ retro-critic ruling R1; reify's reference reader is
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -18,10 +22,13 @@ import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from shared.asyncio_tasks import await_all_through_cancels
+
+from orchestrator.build_cache_facts import BuildCacheFacts, from_event
 from orchestrator.verify_categories import IncompleteRunCause
 
 logger = logging.getLogger(__name__)
@@ -29,6 +36,7 @@ logger = logging.getLogger(__name__)
 VERIFY_EVENT_LOG_ENV = 'REIFY_VERIFY_EVENT_LOG'
 SCHEMA_VERSION = 1
 CHANNEL_OPEN_EVENT = 'channel_open'
+BUILD_CACHE_EVENT = 'build_cache'
 
 # A run_all member whose last attempt exited with one of these did not finish:
 # timeout's TERM (124) or KILL (137), per reify
@@ -73,6 +81,7 @@ class VerifyEventChannel:
     fatal_slot_timeouts: int = 0
     soft_slot_timeouts: int = 0
     skipped_lines: int = 0
+    build_cache: tuple[BuildCacheFacts, ...] = ()
 
     def _ran_run_all(self) -> bool:
         return self.present and bool(self.run_starts or self.run_finishes)
@@ -160,6 +169,9 @@ def _channel_from(
         fatal_slot_timeouts=dispositions.count('fatal'),
         soft_slot_timeouts=dispositions.count('soft'),
         skipped_lines=skipped_lines,
+        build_cache=tuple(
+            facts for r in of_event(BUILD_CACHE_EVENT) if (facts := from_event(r)) is not None
+        ),
     )
 
 
@@ -212,6 +224,9 @@ class VerifyEventLog:
             )
         return channel
 
+    async def read_off_loop(self) -> VerifyEventChannel:
+        return await asyncio.to_thread(self.read)
+
 
 _CHANNEL_FILE_PREFIX = 'df-verify-events-'
 
@@ -261,6 +276,14 @@ def _create_with_header(*, role: str, verify_id: str, directory: Path | None) ->
     return Path(name)
 
 
+def _create_or_warn(*, role: str, verify_id: str, directory: Path | None) -> Path | None:
+    try:
+        return _create_with_header(role=role, verify_id=verify_id, directory=directory)
+    except OSError as exc:
+        logger.warning('could not allocate a verify event channel; running without one: %s', exc)
+        return None
+
+
 def _remove(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
@@ -281,14 +304,38 @@ def allocate_verify_event_log(
     with no channel (C3 rule 2) rather than failing.
     """
     verify_id = uuid.uuid4().hex
-    path: Path | None
-    try:
-        path = _create_with_header(role=role, verify_id=verify_id, directory=directory)
-    except OSError as exc:
-        logger.warning('could not allocate a verify event channel; running without one: %s', exc)
-        path = None
+    path = _create_or_warn(role=role, verify_id=verify_id, directory=directory)
     try:
         yield VerifyEventLog(path, verify_id)
     finally:
         if path is not None:
             _remove(path)
+
+
+async def _remove_through_cancels(loop: asyncio.AbstractEventLoop, path: Path) -> None:
+    removal = loop.run_in_executor(None, _remove, path)
+    try:
+        await await_all_through_cancels([removal])
+    finally:
+        removal.result()
+
+
+@contextlib.asynccontextmanager
+async def allocate_verify_event_log_off_loop(
+    *, role: str, directory: Path | None = None,
+) -> AsyncIterator[VerifyEventLog]:
+    """:func:`allocate_verify_event_log` with its create, read and remove off the event loop (INV-8).
+
+    A cancel, however often repeated, cuts short neither the create nor the removal.
+    """
+    loop = asyncio.get_running_loop()
+    verify_id = uuid.uuid4().hex
+    creation = loop.run_in_executor(
+        None, functools.partial(_create_or_warn, role=role, verify_id=verify_id, directory=directory),
+    )
+    try:
+        await await_all_through_cancels([creation])
+        yield VerifyEventLog(creation.result(), verify_id)
+    finally:
+        if creation.done() and (path := creation.result()) is not None:
+            await _remove_through_cancels(loop, path)

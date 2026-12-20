@@ -15,7 +15,10 @@ from _lane_episode_fakes import (
     HEAD0,
     HEAD1,
     HEAD2,
+    PYTEST_TIMEOUT_LINE,
+    QUIET_WINDOW,
     SPACED,
+    STARVED_WINDOW,
     T0,
     A,
     B,
@@ -76,6 +79,7 @@ from orchestrator.offline_lane_records import (
     ProbeKind,
     ProbeResult,
     RunRecord,
+    WindowPressure,
 )
 
 RECORD_DIR = '/records/integration/p1'
@@ -219,10 +223,39 @@ class TestNumericLeg:
 
         assert [(s.verdict, s.test_ids) for s in suppressions] == [(FlakeVerdict.fails_in_isolation, (A,))]
 
+    def test_a_clear_reifys_record_names_passes_in_isolation_and_adds_no_unnamed_clear(self) -> None:
+        suppressions = _suppressions(_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (), (B,), ())))
+
+        assert [(s.verdict, s.test_ids) for s in suppressions] == [(FlakeVerdict.passes_in_isolation, (B,))]
+
+    def test_an_inconclusive_test_reifys_record_names_is_unconfirmable_by_name(self) -> None:
+        suppressions = _suppressions(_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (), (), (C,))))
+
+        assert [(s.verdict, s.test_ids, s.unconfirmable_reason) for s in suppressions] == [
+            (FlakeVerdict.unconfirmable, (C,), INCONCLUSIVE_UNEXPLAINED),
+        ]
+
+    def test_a_reproduction_and_a_named_clear_are_one_suppression_each(self) -> None:
+        suppressions = _suppressions(_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (A,), (B,), ())))
+
+        assert [(s.verdict, s.test_ids) for s in suppressions] == [
+            (FlakeVerdict.fails_in_isolation, (A,)),
+            (FlakeVerdict.passes_in_isolation, (B,)),
+        ]
+
     def test_a_numeric_exit_is_one_id_less_suppression(self) -> None:
         (suppression,) = _suppressions(_numeric(Unconfirmable(UnconfirmableReason.NUMERIC_EXIT, '64')))
 
         assert (suppression.test_ids, suppression.unconfirmable_reason) == ((), 'numeric_exit')
+
+    def test_a_refused_confirm_is_one_id_less_suppression_under_its_own_reason(self) -> None:
+        refused = Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, 'unnamed red — step 5 (gui_node) exited 1')
+
+        (suppression,) = _suppressions(_numeric(refused))
+
+        assert (suppression.verdict, suppression.test_ids, suppression.unconfirmable_reason) == (
+            FlakeVerdict.unconfirmable, (), 'confirm_refused',
+        )
 
 
 class TestNothingToRecord:
@@ -329,40 +362,96 @@ class TestRecoveries:
         assert recovery.evidence_head == HEAD2
 
 
+def _failing(
+    phase: str, pressure: WindowPressure | None, *, first_line: str = PYTEST_TIMEOUT_LINE, node: str = A,
+) -> RunRecord:
+    """A *phase* run at HEAD1 failing *node* with *first_line*, in a window of *pressure*."""
+    return _run(phase, HEAD1, T0, failing=(node,), first_line=first_line, pressure=pressure)
+
+
 class TestDebtDecision:
     UNREADABLE = CoveringStatuses({}, 'task store unreachable')
 
     @pytest.mark.parametrize('episode', [None, _held()], ids=['no_episode', 'unbound_episode'])
     def test_an_unbound_test_is_eligible_without_reading_the_covering_status(self, episode) -> None:
-        assert debt_decision(A, COMMAND, episode, self.UNREADABLE) is DebtDecision.ELIGIBLE
+        assert debt_decision(A, COMMAND, episode, self.UNREADABLE, evidence=()) is DebtDecision.ELIGIBLE
 
     @pytest.mark.parametrize('status', ['pending', 'in-progress', 'blocked', 'deferred'])
     def test_an_open_or_deferred_fix_task_covers_the_test(self, status: str) -> None:
         covering = CoveringStatuses({'9001': status})
 
-        assert debt_decision(A, COMMAND, _covered(A, '9001'), covering) is DebtDecision.COVERED
+        assert debt_decision(A, COMMAND, _covered(A, '9001'), covering, evidence=()) is DebtDecision.COVERED
 
     @pytest.mark.parametrize('statuses', [{'9001': 'done'}, {'9001': 'cancelled'}, {}], ids=['done', 'cancelled', 'absent'])
     def test_a_finished_or_absent_fix_task_leaves_the_test_eligible(self, statuses: dict[str, str]) -> None:
         covering = CoveringStatuses(statuses)
 
-        assert debt_decision(A, COMMAND, _covered(A, '9001'), covering) is DebtDecision.ELIGIBLE
+        assert debt_decision(A, COMMAND, _covered(A, '9001'), covering, evidence=()) is DebtDecision.ELIGIBLE
 
     @pytest.mark.parametrize('status', ['pending', 'deferred', 'done'])
     def test_a_swallowed_binding_leaves_the_test_eligible_whatever_the_status(self, status: str) -> None:
         episode = _covered(A, '9001', binding_swallowed=True)
 
-        assert debt_decision(A, COMMAND, episode, CoveringStatuses({'9001': status})) is DebtDecision.ELIGIBLE
+        assert debt_decision(A, COMMAND, episode, CoveringStatuses({'9001': status}), evidence=()) is DebtDecision.ELIGIBLE
 
     def test_an_unreadable_status_leaves_a_bound_test_undecided(self) -> None:
-        assert debt_decision(A, COMMAND, _covered(A, '9001'), self.UNREADABLE) is DebtDecision.UNDECIDED
+        assert debt_decision(A, COMMAND, _covered(A, '9001'), self.UNREADABLE, evidence=()) is DebtDecision.UNDECIDED
 
     @pytest.mark.parametrize('node', [unconfirmable_node(COMMAND), UNKNOWN_TEST_ID])
     @pytest.mark.parametrize('bound', [False, True])
     def test_the_pseudo_test_and_the_sentinel_are_never_offered(self, node: str, bound: bool) -> None:
         episode = _covered(node, '9001') if bound else None
 
-        assert debt_decision(node, COMMAND, episode, CoveringStatuses({'9001': 'done'})) is DebtDecision.NEVER
+        assert debt_decision(node, COMMAND, episode, CoveringStatuses({'9001': 'done'}), evidence=()) is DebtDecision.NEVER
+
+    @pytest.mark.parametrize(
+        'evidence',
+        [
+            (_failing('detect', STARVED_WINDOW),),
+            (_failing('detect', STARVED_WINDOW), _run('confirm', HEAD1, T0)),
+            (_failing('detect', STARVED_WINDOW), None),
+        ],
+        ids=['detect-only', 'confirm-cleared', 'no-confirm'],
+    )
+    def test_a_harness_timeout_in_a_starved_detect_is_starved(self, evidence: tuple[RunRecord | None, ...]) -> None:
+        assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.STARVED
+
+    def test_a_harness_timeout_in_an_unstarved_detect_is_eligible(self) -> None:
+        evidence = (_failing('detect', QUIET_WINDOW),)
+
+        assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
+
+    def test_a_non_harness_failure_in_a_starved_detect_is_eligible(self) -> None:
+        evidence = (_failing('detect', STARVED_WINDOW, first_line='AssertionError: a'),)
+
+        assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
+
+    def test_a_reproduction_in_an_unstarved_confirm_is_real_evidence(self) -> None:
+        evidence = (_failing('detect', STARVED_WINDOW), _failing('confirm', QUIET_WINDOW))
+
+        assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
+
+    def test_a_run_with_no_reading_is_eligible(self) -> None:
+        evidence = (_failing('detect', None),)
+
+        assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
+
+    @pytest.mark.parametrize('node', [unconfirmable_node(COMMAND), UNKNOWN_TEST_ID])
+    def test_the_pseudo_test_and_the_sentinel_stay_never_when_starved(self, node: str) -> None:
+        evidence = (_failing('detect', STARVED_WINDOW, node=node),)
+
+        assert debt_decision(node, COMMAND, None, self.UNREADABLE, evidence=evidence) is DebtDecision.NEVER
+
+    def test_a_starved_test_owes_nothing_whatever_an_unreadable_covering_task_reads(self) -> None:
+        evidence = (_failing('detect', STARVED_WINDOW),)
+
+        assert debt_decision(A, COMMAND, _covered(A, '9001'), self.UNREADABLE, evidence=evidence) is DebtDecision.STARVED
+
+    def test_a_starved_test_under_an_open_fix_task_is_starved(self) -> None:
+        evidence = (_failing('detect', STARVED_WINDOW),)
+        covering = CoveringStatuses({'9001': 'pending'})
+
+        assert debt_decision(A, COMMAND, _covered(A, '9001'), covering, evidence=evidence) is DebtDecision.STARVED
 
 
 def _occurrence(index: int, node: str = A, head: str = HEAD1) -> RecentOccurrence:

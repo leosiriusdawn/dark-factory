@@ -614,7 +614,7 @@ class TestConflictsWithMain:
 
 @pytest.mark.asyncio
 class TestRecomputeDebounce:
-    """Recompute is a no-op when signature (suffix request_ids, main_sha) unchanged.
+    """Recompute is a no-op when signature (waiting ids, main_sha, order) unchanged.
 
     RED until step-12 GREEN adds the signature short-circuit.
     """

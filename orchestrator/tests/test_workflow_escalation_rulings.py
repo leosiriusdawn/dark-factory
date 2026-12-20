@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -21,12 +21,13 @@ import pytest
 from _info_l0_router_fixtures import TASK_ID
 from _info_l0_router_fixtures import assignment as _assignment
 from _replanning_review_stub import ReplanningReviewStub
+from _shared_baseline import SharedOutcome
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing
 from _workflow_run import WorkflowRun as _WorkflowRun
 from escalation.models import Escalation
 from escalation.note_to_file import file_note_to_file
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from test_plan_revalidation_skip import (
     _A,
     _beta_fixture,
@@ -92,6 +93,7 @@ class _RulingRecordingBriefing(FakeBriefing):
         wip_notice: list[dict] | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         self._record('build_implementer_prompt', rulings)
         return await super().build_implementer_prompt(plan, context)
@@ -213,35 +215,75 @@ class _FullRun(_WorkflowRun[_RulingRecordingBriefing]):
         return reads
 
 
+@dataclass(frozen=True)
+class _DefaultFullRunFacts:
+    """What one default (DIFF_ONLY) full run with one resolved ruling briefed, as plain data.
+
+    ``briefed`` holds each prompt build as (builder, ruling ids); ``briefed_events``
+    holds each escalation_rulings_briefed event as (role, escalation ids).
+    """
+
+    outcome: WorkflowOutcome
+    ruling: str
+    briefed: tuple[tuple[str, tuple[str, ...]], ...]
+    briefed_events: tuple[tuple[str, tuple[str, ...]], ...]
+
+
+_DEFAULT_FULL_RUN: SharedOutcome[_DefaultFullRunFacts] = SharedOutcome()
+_DEFAULT_FULL_RUN_GROUP = 'escalation-rulings-default-full-run'
+
+
+async def _default_full_run_facts(tmp_path: Path, monkeypatch) -> _DefaultFullRunFacts:
+    """The facts of the one default full run its sharers assert on, run by the first test to ask under its own fixtures."""
+
+    async def run_scene() -> _DefaultFullRunFacts:
+        run = _FullRun(tmp_path, monkeypatch)
+        ruling = _resolve_ruling(run.queue, TASK_ID)
+        outcome = await run.run()
+        return _DefaultFullRunFacts(
+            outcome=outcome,
+            ruling=ruling,
+            briefed=tuple((builder, tuple(ids)) for builder, ids in run.briefing.briefed),
+            briefed_events=tuple(
+                (row['role'], tuple(row['data']['escalation_ids'])) for row in run.briefed_rows()
+            ),
+        )
+
+    return await _DEFAULT_FULL_RUN.get(run_scene)
+
+
 @pytest.mark.asyncio
 class TestAFullRunBriefsTheRulings:
+    @pytest.mark.xdist_group(_DEFAULT_FULL_RUN_GROUP)
     async def test_a_plan_authored_before_the_ruling_briefs_the_implementer_with_it(
         self, tmp_path, monkeypatch,
     ):
-        run = _FullRun(tmp_path, monkeypatch)
-        ruling = _resolve_ruling(run.queue, TASK_ID)
+        facts = await _default_full_run_facts(tmp_path, monkeypatch)
+        ruling = facts.ruling
 
-        assert await run.run() == WorkflowOutcome.DONE
+        assert facts.outcome == WorkflowOutcome.DONE
 
-        assert run.briefing.rulings_for('build_architect_prompt') == [[ruling]]
-        implementer = run.briefing.rulings_for('build_implementer_prompt')
+        architect = [ids for builder, ids in facts.briefed if builder == 'build_architect_prompt']
+        assert architect == [(ruling,)]
+        implementer = [ids for builder, ids in facts.briefed if builder == 'build_implementer_prompt']
         assert implementer
-        assert all(ids == [ruling] for ids in implementer)
-        rows = [row for row in run.briefed_rows() if row['role'] == 'implementer']
-        assert rows
-        assert all(row['data']['escalation_ids'] == [ruling] for row in rows)
+        assert all(ids == (ruling,) for ids in implementer)
+        implementer_events = [ids for role, ids in facts.briefed_events if role == 'implementer']
+        assert implementer_events
+        assert all(ids == (ruling,) for ids in implementer_events)
 
+    @pytest.mark.xdist_group(_DEFAULT_FULL_RUN_GROUP)
     async def test_the_diff_only_reviewer_is_briefed_with_every_ruling(
         self, tmp_path, monkeypatch,
     ):
-        run = _FullRun(tmp_path, monkeypatch)
-        ruling = _resolve_ruling(run.queue, TASK_ID)
+        facts = await _default_full_run_facts(tmp_path, monkeypatch)
+        ruling = facts.ruling
 
-        assert await run.run() == WorkflowOutcome.DONE
+        assert facts.outcome == WorkflowOutcome.DONE
 
-        reviewer = run.briefing.rulings_for('build_reviewer_prompt')
+        reviewer = [ids for builder, ids in facts.briefed if builder == 'build_reviewer_prompt']
         assert reviewer
-        assert all(ids == [ruling] for ids in reviewer)
+        assert all(ids == (ruling,) for ids in reviewer)
 
     async def test_the_context_complete_reviewer_is_briefed_with_every_ruling(
         self, tmp_path, monkeypatch,
@@ -399,7 +441,8 @@ async def _briefed_rulings(
 
 @pytest.mark.asyncio
 class TestEachDispatchSiteBriefsTheRulings:
-    @pytest.mark.parametrize('site', ['completion', 'revalidation', 'debugger', 'amender'])
+    # Revalidation takes only a STAMPED plan, so an unconfirmed one reaches the completion pass instead.
+    @pytest.mark.parametrize('site', ['completion', 'debugger', 'amender'])
     async def test_an_unconfirmed_plan_briefs_every_ruling(self, tmp_path, site):
         ruling, briefed = await _briefed_rulings(tmp_path, site, finalized_at=None)
 

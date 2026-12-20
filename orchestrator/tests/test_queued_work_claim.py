@@ -284,7 +284,7 @@ class TestDependencyStartRefusal:
             'dependency_not_sealed', 'dependency_script_check', 'dependency_check_failed',
             'dependency_check_unread', 'not_code_task', 'has_milestone', 'train_member',
             'built_on_requester', 'holds_keys', 'own_attempt_sealed', 'storm_escape',
-            'remembered_refusal', 'early_start_off',
+            'remembered_refusal', 'early_start_off', 'early_start_paused',
         }
 
 

@@ -231,7 +231,9 @@ class CodebaseVerifier:
 
         ``ledger`` is where the agent's CLI call lands its invocations row; None writes none.
         """
-        codebase_root, root_defect = _resolve_codebase_root(codebase_root)
+        codebase_root, root_defect = await asyncio.to_thread(
+            _resolve_codebase_root, codebase_root
+        )
 
         # ── Fail-closed root pre-flight (PRD D4) ───────────────────────────
         # Refuse BEFORE building any tools or constructing the agent.  The

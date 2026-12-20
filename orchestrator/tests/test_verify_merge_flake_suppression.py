@@ -33,7 +33,7 @@ from _xdist_crash_fixtures import (
 )
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.verify import VerifyResult
+from orchestrator.verify import VerifyResult, this_verify_host
 from orchestrator.verify_cmd import (
     ToolKind,
     parse_config_command,
@@ -125,15 +125,22 @@ def _result(passed: bool, *, category: str = '') -> VerifyResult:
     )
 
 
+#: This machine, as ``verify.this_verify_host`` names it.  A hand-built red
+#: handed straight to the merge-gate discriminator carries it, as
+#: ``LocalRunner.run_merge_verify`` stamps a real one (task 10240).
+_THIS_HOST = this_verify_host()
+
+
 def _failing(test_output: str, **overrides) -> VerifyResult:
     """A failing scoped result handed to the REAL merge-gate discriminator,
     recording one category per failing leg as production run_verification
-    always does."""
+    always does, and stamped with this host as LocalRunner stamps it."""
     return dataclasses.replace(
         VerifyResult(
             passed=False, test_output=test_output, lint_output='',
             type_output='', summary='fail', category='test_failure',
             failing_leg_categories=['test_failure'],
+            ran_on_host=_THIS_HOST,
         ),
         **overrides,
     )
@@ -186,6 +193,7 @@ def _failing_with_logs() -> VerifyResult:
         category='test_failure',
         worktree_log_paths=['/wt/verify.log'],
         archive_log_paths=['/archive/verify.log'],
+        ran_on_host=_THIS_HOST,
     )
 
 
@@ -1106,6 +1114,7 @@ def _sibling_without_verdict_red(sibling_category: str = 'infra_kill') -> Verify
         summary=f'1 failed; sibling module leg reached no verdict ({sibling_category})',
         category=sibling_category,
         failing_leg_categories=legs,
+        ran_on_host=_THIS_HOST,
     )
 
 
@@ -1516,7 +1525,7 @@ class TestLocalRunnerMergeFlakeSuppressionHook:
             result = asyncio.run(runner.run_merge_verify(_MERGE_VERIFY_SHA, _merge_spec()))
 
         apply.assert_awaited_once()
-        assert result is failing
+        assert result == failing
         assert result.passed is False
         run_unscoped.assert_not_awaited()
 
@@ -1537,6 +1546,49 @@ class TestLocalRunnerMergeFlakeSuppressionHook:
         apply.assert_not_awaited()
         run_unscoped.assert_awaited_once()
         assert result.passed is True
+
+    # -- task 10240: the scoped result names the machine it ran on --------
+
+    def test_the_failing_result_the_hook_sees_names_this_host(self, tmp_path: Path) -> None:
+        """LocalRunner ran `_run_scoped` in-process, so it stamps the scoped red
+        with this machine BEFORE the discriminator reads it."""
+        from orchestrator import verify as verify_module
+
+        failing = _result(False)
+        assert failing.ran_on_host is None
+        runner, _run_scoped, _run_unscoped = _make_hook_runner(
+            tmp_path, scoped_result=failing,
+        )
+        apply = AsyncMock(side_effect=lambda fr, **kw: fr)
+
+        with patch.object(verify_module, 'apply_merge_flake_suppression', apply):
+            asyncio.run(runner.run_merge_verify(_MERGE_VERIFY_SHA, _merge_spec()))
+
+        apply.assert_awaited_once()
+        assert apply.call_args.args[0].ran_on_host == this_verify_host()
+
+    def test_a_passing_scoped_result_names_this_host(self, tmp_path: Path) -> None:
+        runner, _run_scoped, _run_unscoped = _make_hook_runner(
+            tmp_path, scoped_result=_result(True),
+        )
+
+        result = asyncio.run(runner.run_merge_verify(_MERGE_VERIFY_SHA, _merge_spec()))
+
+        assert result.passed is True
+        assert result.ran_on_host == this_verify_host()
+
+    def test_a_non_dataclass_scoped_result_survives_the_stamp(self, tmp_path: Path) -> None:
+        """A fake `_run_scoped` returning a MagicMock passes through unchanged."""
+        scoped = MagicMock()
+        scoped.passed = True
+        scoped.ran_narrow_gate = True
+        runner, _run_scoped, _run_unscoped = _make_hook_runner(
+            tmp_path, scoped_result=scoped,
+        )
+
+        result = asyncio.run(runner.run_merge_verify(_MERGE_VERIFY_SHA, _merge_spec()))
+
+        assert result is scoped
 
     # -- (c) the hook call is NARROWED to the four producer arguments -------
 
@@ -1564,7 +1616,7 @@ class TestLocalRunnerMergeFlakeSuppressionHook:
 
         apply.assert_awaited_once()
         # The failing scoped result is passed positionally as the first arg.
-        assert apply.call_args.args[0] is failing
+        assert apply.call_args.args[0] == failing
         kwargs = apply.call_args.kwargs
         assert kwargs['worktree'] == tmp_path
         assert kwargs['module_configs'] == [_orch_module_config()]

@@ -45,7 +45,7 @@ from fused_memory.server.write_triage_judge import (
     judge_write,
     select_judge_candidates,
 )
-from fused_memory.services.memory_service import RRF_K, SearchResults
+from fused_memory.services.memory_reads import RRF_K, SearchResults
 from server.write_triage_harness import configure_triage_config, search_candidate
 
 _T_HIGH = 0.90

@@ -25,6 +25,7 @@ from shared.followup_items import (
     read_items,
 )
 from shared.task_complexity import SIMPLE_COMPLEXITY
+from shared.task_priorities import DEFAULT_TIER
 from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.curation_deferral import (
@@ -126,8 +127,6 @@ Action = Literal['drop', 'combine', 'create', 'route_deterministic', 'refuse', '
 _MODEL_VERDICT_ACTIONS: tuple[Action, ...] = ('create', 'drop', 'combine')
 
 
-DEFAULT_PRIORITY = 'medium'  # canonical fallback used by both record_task and backfill_corpus
-
 # Every status but cancelled: what a dedupe lookup treats as existing work.
 NON_CANCELLED_STATUSES: Final[tuple[str, ...]] = tuple(
     sorted(status.value for status in TaskStatus if status is not TaskStatus.CANCELLED),
@@ -155,7 +154,7 @@ class CandidateTask:
     description: str = ''
     details: str = ''
     files_to_modify: list[str] = field(default_factory=list)
-    priority: str = DEFAULT_PRIORITY
+    priority: str = DEFAULT_TIER
     spawned_from: str | None = None  # the review-chain anchor's id, canonical per spawned_from_id
     spawn_context: str = 'manual'  # review | steward-triage | planning | agent_followup | manual
     # metadata.execution_class ('code_tdd' | 'operational' | 'decision' | None) —
@@ -217,7 +216,8 @@ class CandidateTask:
         h.update('\n'.join(sorted(item.key for item in self.items)).encode())
         h.update(b'\x00')
         h.update('\n'.join(sorted(defect.ref for defect in self.defects)).encode())
-        # 16-char sha256-hex shape — canonical owner: orchestrator.agents.triage.sha256_16.
+        # 16-char sha256-hex shape — canonical owner:
+        # orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16.
         # Any change to length or algorithm must be mirrored there and at the
         # other mirror site, candidate_key.py::compute_candidate_key.
         return h.hexdigest()[:16]
@@ -751,6 +751,43 @@ def embedding_text(
     if files_to_modify:
         parts.append('\n'.join(files_to_modify))
     return clip_for_embedding('\n\n'.join(parts), subject=subject)
+
+
+def stored_task_title(task: Mapping[str, Any]) -> str:
+    """The stripped title of a stored task dict; '' when it has none."""
+    return str(task.get('title', '') or '').strip()
+
+
+def stored_task_files(task: Mapping[str, Any]) -> list[str]:
+    """The files a stored task dict declares.
+
+    Priority: top-level ``files_to_modify`` (curator wire shape) →
+    ``metadata.files`` (canonical orchestrator field) →
+    ``metadata.files_to_modify`` (legacy curator-internal name).
+    """
+    files = task.get('files_to_modify')
+    if files is None:
+        meta = task.get('metadata') or {}
+        if isinstance(meta, dict):
+            files = meta.get('files') or meta.get('files_to_modify')
+    if not files:
+        return []
+    if isinstance(files, str):
+        return [files]
+    return [str(f) for f in files if f]
+
+
+def stored_task_embedding_text(task: Mapping[str, Any]) -> str | None:
+    """The corpus embedding text of a stored task dict; None for an untitled task."""
+    title = stored_task_title(task)
+    if not title:
+        return None
+    return embedding_text(
+        title,
+        str(task.get('description', '') or ''),
+        stored_task_files(task),
+        subject=str(task.get('id', '') or ''),
+    )
 
 
 def clip_for_prompt(text: str, cap: int) -> str:

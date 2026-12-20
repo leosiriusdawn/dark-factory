@@ -56,14 +56,15 @@ from _workflow_helpers import (
     FakeBriefing,
     FakeMcp,
     FakeScheduler,
+    built_prompt,
     fixed_prompt,
     parking_usage_gate,
     start_session,
 )
 from shared.account_reserve import resolve_work_class
-from shared.cli_invoke import transcript_exists
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.project_id import project_id_for_root
+from shared.transcript import transcript_exists
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
@@ -1828,6 +1829,45 @@ async def test_delta_archive_backed_crash_shape_adopts_and_injects(harness: Harn
 
 
 @pytest.mark.asyncio
+async def test_delta_d10_sibling_session_archive_does_not_redeem_a_transcriptless_session(
+    harness: Harness,
+):
+    """δ D10 — control twin of the δ headline: byte-identical setup, except the
+    archived transcript belongs to a DIFFERENT session of the same task (its
+    previous, ended same-role invocation; the archive layout records no role).
+
+    Pins decision D10 of plans/session-resume-eligibility-seam-prd.md:
+    corroboration keys on the exact session, and a task's other archived
+    transcripts never redeem a sidecar whose own session has none.
+    """
+    task_id, session_id = '3180a', 'uuid-d10-sidecar-session'
+    _setup_warm_lane_session(
+        harness, task_id, session_id, role='implementer', with_transcript=False,
+    )
+    harness.config.session_resume = SessionResumeConfig()
+    harness.config.transcript_archive = TranscriptArchiveConfig()
+    _seed_archived_transcript(
+        harness.config.project_root, task_id, 'uuid-d10-ended-sibling-session',
+    )
+
+    rec = await _recover(harness, task_id)
+
+    assert rec.session is not None
+    assert rec.session['session_id'] == session_id
+    assert rec.plan is not None
+    assert rec.config_dir is None
+
+    cap = await _dispatch_capture(harness, task_id)
+    assert cap.resume_session_id is None
+    assert cap.initial_plan is rec.plan
+    assert len(cap.emits) == 1
+    et, kwargs = cap.emits[0]
+    assert et == EventType.session_resume_fallback
+    assert kwargs['data']['reasons'] == ['no_transcript']
+    assert kwargs['data']['archive_available'] is False
+
+
+@pytest.mark.asyncio
 async def test_delta_b8_aged_past_freshness_with_archive_still_resumes(
     harness: Harness,
 ):
@@ -2513,17 +2553,19 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
     harness.config.session_resume = SessionResumeConfig()
     rec = await _recover(harness, task_id)
 
-    def _stable(cap, repo: Path) -> dict:
+    def _stable(cap, repo: Path, prompt: str) -> dict:
         """The iwcr kwargs with the per-drive values neutralised.
 
         Each drive builds its OWN tmp repo and mints its OWN fresh session
         id, so a handful of values differ by construction: the two paths, the
         project id the config derives from the repo's basename, the
-        config-dir handle, the prompt builder, the session-start callback and
-        the reserve's work-class function (objects with no value equality) and
-        everything derived from the session id, the spawn parent slug included.
+        config-dir handle, the session-start callback and the reserve's
+        work-class function (objects with no value equality) and everything
+        derived from the session id, the spawn parent slug included.
         Neutralised rather than dropped, so every key stays in the comparison
-        and a real drift in any of them still shows up.
+        and a real drift in any of them still shows up. The prompt builder is
+        the call's only prompt source, so it is compared by the *prompt* it
+        builds, with the per-drive repo path neutralised as in ``mcp_config``.
         """
         out = dict(cap.kwargs)
         out['cwd'] = Path(out['cwd']).relative_to(repo)
@@ -2541,7 +2583,7 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         spawn['CLAUDE_SPAWN_PARENT_ID'] = f'{parent.rsplit("-", 1)[0]}-<slug>'
         out['spawn_env'] = spawn
         out['session_id'] = '<sid>'
-        out['rebuild_prompt'] = callable(out['rebuild_prompt'])
+        out['build_prompt'] = prompt.replace(str(repo), '<repo>')
         out['on_session_start'] = callable(out['on_session_start'])
         out['work_class'] = dataclasses.replace(
             resolve_work_class(out['work_class']), project_id='<project>',
@@ -2557,7 +2599,9 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
             resume_outcome_sink=sink, slug=f'nosink-{label}',
             restore_fault=OSError(errno.ENOSPC, 'No space left on device'),
         )
-        stable.append(_stable(cap, tmp_path / f'resume-repo-nosink-{label}'))
+        stable.append(_stable(
+            cap, tmp_path / f'resume-repo-nosink-{label}', await built_prompt(cap.kwargs),
+        ))
         emits.append(store.emits)
 
     assert stable[0] == stable[1]

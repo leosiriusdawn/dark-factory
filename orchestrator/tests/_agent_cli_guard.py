@@ -3,19 +3,25 @@
 A stale monkeypatch target degrades to calling the real CLI instead of
 erroring (the task-882 incident), so the guard sits at
 ``subprocess.Popen.__init__``: the one spawn chokepoint no name binding can
-bypass.
+bypass. Its wrapper is declared an entry-point wrapper, so the test observer
+names the spawn's caller as the site, not the guard (task 12738).
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from types import MappingProxyType
 from typing import Any
 
 import pytest
 
-AGENT_CLI_BINARIES: frozenset[str] = frozenset({'claude', 'codex', 'gemini', 'pi', 'zcode', 'mimo'})
+# The executable each agent-CLI backend spawns; backend 'gemini' drives Google's Antigravity CLI, `agy`.
+BACKEND_BINARIES: Mapping[str, str] = MappingProxyType({
+    'claude': 'claude', 'codex': 'codex', 'gemini': 'agy', 'pi': 'pi', 'zcode': 'zcode', 'mimo': 'mimo',
+})
+AGENT_CLI_BINARIES: frozenset[str] = frozenset(BACKEND_BINARIES.values())
 SPAWNS_AGENT_CLI_MARKER = 'spawns_agent_cli'
 
 
@@ -62,6 +68,10 @@ class AgentCliSpawnGuard:
         self._attempts: list[tuple[str, ...]] = []
 
     def guarded(self, real_init: Callable[..., None]) -> Callable[..., None]:
+        # Imported here: conftest.py imports this module before it puts the repo root on sys.path.
+        import df_pytest_interception
+
+        @df_pytest_interception.entry_point_wrapper
         def init(popen_self: Any, args: Any, *a: Any, **kw: Any) -> None:
             if isinstance(args, Iterator):
                 args = list(args)

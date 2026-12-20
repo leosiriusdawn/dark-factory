@@ -74,7 +74,7 @@ def search_archive(archive_root: Path, session_id: str) -> RootSearch:
 
 def search_cli_projects(projects_dir: Path, session_id: str) -> RootSearch:
     # The Claude CLI's own <config>/projects/<enc>/<sid>.jsonl layout; its other
-    # home is shared/src/shared/cli_invoke.py::_resolve_transcript_path.
+    # home is shared/src/shared/transcript.py::transcript_path.
     def locate(encoded_dir: Path) -> Path | None:
         transcript = encoded_dir / f'{session_id}.jsonl'
         return transcript if transcript.is_file() else None

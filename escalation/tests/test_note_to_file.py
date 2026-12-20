@@ -17,7 +17,8 @@ from fastmcp import FastMCP
 from escalation.action_effects import WORKFLOW_NONE, TaskEffect, effect_for
 from escalation.archive import archive_dir_for_date
 from escalation.models import KNOWN_SEVERITIES, NOTE_TO_FILE_CLASS, Escalation
-from escalation.queue import EscalationQueue, ResolveOutcome, iter_all_escalation_paths
+from escalation.queue import EscalationQueue, ResolveOutcome
+from escalation.scan import iter_all_escalation_paths
 from escalation.server import create_server
 
 CLAIMANT = 'run-1/sess-1/pid=7'

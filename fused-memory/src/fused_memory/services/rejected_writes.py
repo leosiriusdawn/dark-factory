@@ -22,12 +22,8 @@ class RejectingGate(StrEnum):
     """Which gate refused an add_memory write: the ``rejected_writes.gate`` vocabulary."""
 
     MCP_MARKUP = 'mcp_markup'
-    RECON_COUNT_SNAPSHOT = 'recon_count_snapshot'
     RECON_MIXED_TEMPORAL_FRAMING = 'recon_mixed_temporal_framing'
-    RECON_CONFLICTING_TASK_STATUS = 'recon_conflicting_task_status'
     FLAG_MARKER = 'flag_marker'
-    RECON_LIVE_TASK_STATUS = 'recon_live_task_status'
-    RECON_PREMATURE_COMPLETION = 'recon_premature_completion'
     TOPIC_CLUSTER = 'topic_cluster'
     NEAR_DUPLICATE = 'near_duplicate'
 

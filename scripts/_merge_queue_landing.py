@@ -35,8 +35,10 @@ queue landed it as. Any other outcome raises `LandingNotConfirmed`: `.failure`
 is a wire tag a caller may print, `.state` the last merge state seen, and
 `.reason` the queue's own stated reason for a terminal refusal.
 
-Every landing takes the normal lane, unverified, so it pays the target's full
-merge gate; nothing is special-cased for docs.
+A caller never names a lane. A docs-only landing is placed in the docs lane by
+the queue itself (orchestrator/src/orchestrator/merge_lane/lane_assignment.py::LaneAssignment.lane),
+and pays the narrow docs gate when every path is on the target's
+`narrow_merge_gate.docs_paths`, else the full gate.
 
 The change is committed on a short-lived `task/deploy-<label>-<UTC stamp>`
 branch, in a worktree outside the target checkout, submitted through
@@ -93,6 +95,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from _config_reload_gate import load_transport, transport_not_importable_remedy
+from git_env import scrubbed_git_env
 
 try:
     from shared.merge_state import (
@@ -152,6 +155,12 @@ class LandingNotConfirmed(Exception):
         self.detail = detail
         self.state = state
         self.reason = reason
+
+    @property
+    def may_still_land(self) -> bool:
+        """Whether the request may still land after this refusal: exactly
+        when land_files kept its deploy branch and worktree for it."""
+        return _may_still_land(self.state)
 
 
 class _GitFailed(LandingNotConfirmed):
@@ -542,7 +551,12 @@ def _sleep_before_poll(delay: float, deadline: _Deadline, stop: _StopSignals) ->
 # ---------------------------------------------------------------------------
 
 def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True)
+    """The module's one git spawn site. ``-C`` only changes directory, so an
+    inherited GIT_DIR (or a sibling) would redirect every call into another
+    repository: each runs under ``scripts/git_env.py::scrubbed_git_env``."""
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], capture_output=True, env=scrubbed_git_env(os.environ),
+    )
 
 
 def _git(cwd: Path, *args: str) -> str:

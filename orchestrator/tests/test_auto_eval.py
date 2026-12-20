@@ -12,6 +12,7 @@ import copy
 import json as _json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -26,8 +27,9 @@ from shared.task_submit import SubmitOutcome, parse_submit_task_result
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
 from orchestrator.module_charter import derive_modules
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler, SetTaskStatusRejected, TaskAssignment
 from orchestrator.task_status import ACTIVE_TASK_STATUSES
 from orchestrator.workflow import WorkflowOutcome
@@ -177,9 +179,9 @@ def _make(
     # The pending flip (and the cancel of a redo whose flip failed) goes
     # through Scheduler.set_task_status; the supersede cancels of prior redos
     # still go through dispatch_tool. Both land in ``submit_calls`` as
-    # ('set_task_status', {'id', 'status'}) so tests read one ordered list.
-    async def _set_task_status(task_id: str, status: str) -> None:
-        submit_calls.append(('set_task_status', {'id': task_id, 'status': status}))
+    # ('set_task_status', {'id', 'status', **kwargs}) so tests read one ordered list.
+    async def _set_task_status(task_id: str, status: str, **kwargs: Any) -> None:
+        submit_calls.append(('set_task_status', {'id': task_id, 'status': status, **kwargs}))
 
     scheduler.submit_task = _submit_task
     scheduler.dispatch_tool = _dispatch_recording
@@ -215,6 +217,13 @@ def _auto_eval_events(f: _Fixture) -> list:
     return [
         c for c in f.event_emit.call_args_list
         if c.args and c.args[0] == EventType.auto_eval_dispatched
+    ]
+
+
+def _auto_eval_skipped_events(f: _Fixture) -> list:
+    return [
+        c for c in f.event_emit.call_args_list
+        if c.args and c.args[0] == EventType.auto_eval_skipped
     ]
 
 
@@ -456,7 +465,10 @@ async def test_skipped_for_excluded_phase(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('block_category', ['wip_conflict', 'infra_issue', 'branch_reset'])
+@pytest.mark.parametrize(
+    'block_category',
+    ['worktree_rebase_conflict', 'wip_conflict', 'infra_issue', 'branch_reset'],
+)
 async def test_skipped_for_excluded_block_category(tmp_path: Path, block_category: str):
     """A worktree conflict at setup blocks from ``plan`` — an auto-eval phase —
     yet a full-path redo would meet the same worktree."""
@@ -528,8 +540,8 @@ async def test_back_link_lands_before_the_original_is_renamed(tmp_path: Path):
 
 def _rejecting_flip(f: _Fixture, *, cancel_raises: Exception | None = None) -> None:
     """Make the redo's pending flip raise; optionally make its cancel raise too."""
-    async def _set_task_status(task_id: str, status: str) -> None:
-        f.submit_calls.append(('set_task_status', {'id': task_id, 'status': status}))
+    async def _set_task_status(task_id: str, status: str, **kwargs: Any) -> None:
+        f.submit_calls.append(('set_task_status', {'id': task_id, 'status': status, **kwargs}))
         if status == 'pending':
             raise SetTaskStatusRejected(task_id, 'TimeoutError', 'taskmaster restarting')
         if cancel_raises is not None:
@@ -564,6 +576,9 @@ async def test_pending_flip_failure_leaves_the_original_untouched(
         ('set_task_status', 'redo-1', 'pending'),
         ('set_task_status', 'redo-1', 'cancelled'),
     ]
+    cancel_reason = f.submit_calls[-1][1]['cancel_reason']
+    assert cancel_reason['kind'] == 'moot'
+    assert cancel_reason['note']
     f.git_ops_rename.assert_not_awaited()
     f.update_task.assert_not_awaited()
     assert f.harness._auto_eval_redo_task_ids == set()
@@ -669,6 +684,24 @@ async def test_rename_failure_does_not_block_redo(tmp_path: Path):
     ]
     assert emit_calls
     assert emit_calls[0].kwargs['data']['rename_succeeded'] is False
+
+
+@pytest.mark.asyncio
+async def test_a_worktree_probe_failure_after_release_still_records_the_redo(tmp_path: Path):
+    f = _make(project_root=tmp_path / 'proj')
+    unreadable_base = MagicMock()
+    unreadable_base.__truediv__.return_value.exists.side_effect = PermissionError(
+        'worktree base unreadable',
+    )
+    f.harness.git_ops.worktree_base = unreadable_base
+
+    await f.harness._maybe_auto_eval(f.assignment, _make_report())
+
+    [dispatched] = _auto_eval_events(f)
+    assert dispatched.kwargs['task_id'] == 'redo-1'
+    assert dispatched.kwargs['data']['rename_succeeded'] is False
+    assert _auto_eval_skipped_events(f) == []
+    assert f.harness._auto_eval_redo_task_ids == {'redo-1'}
 
 
 @pytest.mark.asyncio
@@ -936,6 +969,26 @@ async def test_supersedes_prior_redo_siblings(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_supersede_cancels_name_the_new_redo_as_their_superseder(tmp_path: Path):
+    """Each prior redo's cancel says why (task 8264): the new redo supersedes it."""
+    f = _make(
+        project_root=tmp_path / 'proj',
+        submit_payload={'task_id': '77', 'status': 'deferred', 'planning_mode': True},
+    )
+    _seed_prior_redo(f)
+
+    await f.harness._maybe_auto_eval(f.assignment, _make_report())
+
+    [cancel] = [
+        args for name, args in f.submit_calls
+        if name == 'set_task_status' and args.get('status') == 'cancelled'
+    ]
+    assert cancel['id'] == 'redo-old-1'
+    assert cancel['cancel_reason'] == {'kind': 'superseded_by'}
+    assert cancel['superseded_by'] == [77]
+
+
+@pytest.mark.asyncio
 async def test_no_supersede_when_no_prior_redos(tmp_path: Path):
     """Regression guard: happy path unchanged when there are no prior redos."""
     f = _make(project_root=tmp_path / 'proj')
@@ -1113,3 +1166,155 @@ async def test_supersede_cancel_failure_is_isolated(tmp_path: Path):
     assert set(emit_calls[0].kwargs['data']['superseded_redo_ids']) == {
         'redo-old-1', 'redo-old-2',
     }
+
+
+# ---------------------------------------------------------------------------
+# Total accounting: with auto-eval enabled, every optimistic-path block emits
+# exactly one of auto_eval_dispatched / auto_eval_skipped.
+# ---------------------------------------------------------------------------
+
+
+def _exhaust_budget(f: _Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _high_used() -> float:
+        return 100.0
+
+    monkeypatch.setattr(f.harness, '_auto_eval_budget_used_24h', _high_used)
+
+
+def _reject_the_pending_flip(f: _Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    _rejecting_flip(f)
+
+
+def _decline_cases() -> list:
+    return [
+        pytest.param(
+            {}, {'block_phase': 'merge'}, None,
+            'block_phase_not_eligible', None, id='phase-not-eligible',
+        ),
+        pytest.param(
+            {}, {'block_phase': 'plan', 'block_category': 'infra_issue'}, None,
+            'block_category_excluded', None, id='category-excluded',
+        ),
+        pytest.param(
+            {'auto_eval_redo': True}, {}, None,
+            'original_is_redo', None, id='original-is-redo',
+        ),
+        pytest.param(
+            {'redo_budget_usd': 10.0}, {}, _exhaust_budget,
+            'budget_exhausted', None, id='budget-exhausted',
+        ),
+        pytest.param(
+            {'submit_payload': {'error': 'curator full'}}, {}, None,
+            'submit_produced_no_redo', None, id='submit-failed',
+        ),
+        pytest.param(
+            {'submit_payload': {
+                'task_id': 'other-redo', 'status': 'pending',
+                'combined': True, 'planning_mode': True,
+            }}, {}, None,
+            'submit_produced_no_redo', None, id='submit-combined',
+        ),
+        pytest.param(
+            {'submit_payload': {'ticket': 'tkt_x'}}, {}, None,
+            'submit_produced_no_redo', None, id='submit-ticket',
+        ),
+        pytest.param(
+            {}, {}, _reject_the_pending_flip,
+            'pending_flip_failed', 'redo-1', id='pending-flip-failed',
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('make_kwargs', 'report_kwargs', 'arrange', 'reason', 'redo_task_id'),
+    _decline_cases(),
+)
+async def test_every_declined_optimistic_block_emits_one_skipped_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_kwargs: dict,
+    report_kwargs: dict,
+    arrange,
+    reason: str,
+    redo_task_id: str | None,
+):
+    f = _make(project_root=tmp_path / 'proj', **make_kwargs)
+    if arrange is not None:
+        arrange(f, monkeypatch)
+    report = _make_report(**report_kwargs)
+
+    await f.harness._maybe_auto_eval(f.assignment, report)
+
+    assert _auto_eval_events(f) == []
+    [skipped] = _auto_eval_skipped_events(f)
+    assert skipped.kwargs['task_id'] == 'orig-task'
+    data = skipped.kwargs['data']
+    assert data['reason'] == reason
+    assert data['optimistic_path'] == 'simple_task'
+    assert data['block_phase'] == report.block_phase
+    assert data['block_category'] == report.block_category
+    assert data['redo_task_id'] == redo_task_id
+
+
+@pytest.mark.asyncio
+async def test_a_dispatched_redo_emits_no_skipped_event(tmp_path: Path):
+    f = _make(project_root=tmp_path / 'proj')
+
+    await f.harness._maybe_auto_eval(f.assignment, _make_report())
+
+    assert len(_auto_eval_events(f)) == 1
+    assert _auto_eval_skipped_events(f) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('make_kwargs', 'report_kwargs'),
+    [
+        pytest.param({}, {'outcome': WorkflowOutcome.DONE}, id='not-blocked'),
+        pytest.param({'optimistic_path': None}, {}, id='full-path-dispatch'),
+        pytest.param({'auto_eval_enabled': False}, {}, id='auto-eval-disabled'),
+    ],
+)
+async def test_a_non_trigger_emits_neither_event(
+    tmp_path: Path, make_kwargs: dict, report_kwargs: dict,
+):
+    f = _make(project_root=tmp_path / 'proj', **make_kwargs)
+
+    await f.harness._maybe_auto_eval(f.assignment, _make_report(**report_kwargs))
+
+    assert _auto_eval_events(f) == []
+    assert _auto_eval_skipped_events(f) == []
+
+
+def _corrupt_files_metadata(f: _Fixture) -> None:
+    """A non-iterable ``metadata.files`` makes building the redo's metadata raise TypeError."""
+    f.assignment.task['metadata']['files'] = 7
+
+
+@pytest.mark.asyncio
+async def test_a_hook_raise_after_the_trigger_is_recorded_then_re_raised(tmp_path: Path):
+    f = _make(project_root=tmp_path / 'proj')
+    _corrupt_files_metadata(f)
+
+    with pytest.raises(TypeError):
+        await f.harness._maybe_auto_eval(f.assignment, _make_report())
+
+    [skipped] = _auto_eval_skipped_events(f)
+    assert skipped.kwargs['task_id'] == 'orig-task'
+    assert skipped.kwargs['data']['reason'] == 'hook_raised'
+    assert skipped.kwargs['data']['error'] == 'TypeError'
+    assert _auto_eval_events(f) == []
+    assert [c for c in f.submit_calls if c[0] == 'submit_task'] == []
+
+
+@pytest.mark.asyncio
+async def test_a_non_trigger_never_reaches_the_dispatch_body(tmp_path: Path):
+    f = _make(project_root=tmp_path / 'proj')
+    _corrupt_files_metadata(f)
+
+    await f.harness._maybe_auto_eval(
+        f.assignment, _make_report(outcome=WorkflowOutcome.DONE),
+    )
+
+    assert f.event_emit.call_args_list == []

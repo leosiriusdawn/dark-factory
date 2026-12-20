@@ -27,6 +27,7 @@ from fused_memory.models.reconciliation import (
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import run_stage, set_stage_inputs
 
 pytestmark = pytest.mark.medium
 
@@ -116,7 +117,8 @@ async def _run(
             new=dedup_mock,
         ),
     ):
-        return await stage.run(
+        return await run_stage(
+            stage,
             events=events,
             watermark=Watermark(project_id='test_project'),
             prior_reports=[],
@@ -174,7 +176,7 @@ async def test_filter_chain_fires_when_the_llm_flagged_nothing(merged_repo: tupl
 async def test_remediation_pass_publishes_zero_stats_and_reads_nothing(merged_repo: tuple[Path, str]) -> None:
     repo, merge = merged_repo
     stage, list_memories = _stage(repo)
-    stage.remediation_findings = []
+    set_stage_inputs(stage, remediation_findings=[])
 
     report = await _run(stage, [_done_event(merge)], _base_report([]), _identity_dedup())
 

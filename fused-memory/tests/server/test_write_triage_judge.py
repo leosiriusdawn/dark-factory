@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import math
@@ -35,7 +36,7 @@ import uuid
 from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -45,9 +46,11 @@ from _mock_openai_server import mock_openai_server, responses_body
 from _real_openai_sdk import connect_error, connect_timeout, read_timeout, real_sdk_over
 from _sdk_client_stubs import sdk_client_double
 from _unreached_provider import FailOpenCauses, skip_if_provider_unreached
+from pydantic import ValidationError
 
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import (
+    JUDGE_MAX_ATTEMPTS_CEILING,
     FusedMemoryConfig,
     LLMConfig,
     LLMProvidersConfig,
@@ -68,6 +71,7 @@ from fused_memory.server.write_triage import (
     OUTCOME_STORED,
     TRIAGE_OUTCOMES,
     BandDecision,
+    FailOpenStage,
     JudgeUsage,
     TriageFailOpenCounter,
     TriageJudgeVerdict,
@@ -88,6 +92,7 @@ from fused_memory.server.write_triage_judge import (
     JUDGE_SYSTEM_PROMPT,
     JUDGE_VERDICTS,
     VERDICT_KEY,
+    JudgeMeter,
     JudgeOutputError,
     JudgePromptElisions,
     _call_llm,
@@ -101,13 +106,15 @@ from fused_memory.server.write_triage_judge import (
     resolve_judge_candidate_count,
     resolve_judge_enabled,
     resolve_judge_field_chars,
+    resolve_judge_max_attempts,
     resolve_judge_model,
     resolve_judge_provider,
     resolve_judge_reasoning_effort,
+    resolve_judge_retry_base_delay,
     resolve_judge_timeout,
     select_judge_candidates,
 )
-from fused_memory.services.memory_service import RRF_K, SearchResults
+from fused_memory.services.memory_reads import RRF_K, SearchResults
 from fused_memory.utils.clip_disclosure import TruncationFact, elision_marker
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -901,16 +908,6 @@ class TestBuildJudgePrompt:
         assert 'e' * 10 + elision_marker(2) in lines
         assert '  text: ' + 'c' * 10 + elision_marker(1_827) in lines
 
-    def test_a_non_string_field_is_rendered_as_its_text_then_cut(self) -> None:
-        """A field that is not a string is coerced to its text before the cut."""
-        prompt = build_judge_prompt(
-            cast(Any, None),
-            [cast(Any, types.SimpleNamespace(id='m1', content=10**15))],
-            field_chars=10,
-        )
-        assert 'NEW ENTRY:\n\n' in prompt
-        assert '  text: ' + str(10**15)[:10] + elision_marker(6) in prompt.splitlines()
-
     def test_no_repo_or_task_context_reaches_the_model(self) -> None:
         """PRD C1: the judge sees CONTENT, and nothing about who wrote it.
 
@@ -1314,6 +1311,73 @@ class TestResolveJudgeTimeout:
         assert resolve_judge_timeout(service) == _DEFAULT_JUDGE_TIMEOUT_SECONDS
 
 
+class TestResolveJudgeMaxAttempts:
+    """How many provider calls one judged write may make, the first included."""
+
+    _DEFAULT = WriteTriageConfig.model_fields['judge_max_attempts'].default
+
+    def test_the_schema_default_is_the_fallback(self) -> None:
+        assert resolve_judge_max_attempts(object()) == self._DEFAULT
+
+    @pytest.mark.parametrize('value', [1, 2, 7])
+    def test_a_configured_positive_int_is_used(self, value: int) -> None:
+        assert resolve_judge_max_attempts(_svc(judge_max_attempts=value)) == value
+
+    @pytest.mark.parametrize(
+        ('label', 'service'), _MISSING_HOPS,
+        ids=[label for label, _ in _MISSING_HOPS],
+    )
+    def test_a_missing_hop_falls_back_to_the_default(
+        self, label: str, service: object,
+    ) -> None:
+        assert resolve_judge_max_attempts(service) == self._DEFAULT, label
+
+    @pytest.mark.parametrize('value', [0, -1, True, 2.5, '3', None])
+    def test_a_non_positive_or_non_int_count_falls_back(self, value: object) -> None:
+        service = _svc(judge_max_attempts=value)
+        assert resolve_judge_max_attempts(service) == self._DEFAULT
+
+    def test_the_ceiling_is_honoured_and_a_count_past_it_falls_back(self) -> None:
+        ceiling = JUDGE_MAX_ATTEMPTS_CEILING
+        assert resolve_judge_max_attempts(_svc(judge_max_attempts=ceiling)) == ceiling
+        over = _svc(judge_max_attempts=ceiling + 1)
+        assert resolve_judge_max_attempts(over) == self._DEFAULT
+
+    def test_the_schema_refuses_a_count_past_the_ceiling(self) -> None:
+        with pytest.raises(ValidationError):
+            WriteTriageConfig(judge_max_attempts=JUDGE_MAX_ATTEMPTS_CEILING + 1)
+
+
+class TestResolveJudgeRetryBaseDelay:
+    """The first retry's wait when the upstream names none; it doubles per retry."""
+
+    _DEFAULT = WriteTriageConfig.model_fields['judge_retry_base_delay_seconds'].default
+
+    def test_the_schema_default_is_the_fallback(self) -> None:
+        assert resolve_judge_retry_base_delay(object()) == self._DEFAULT
+
+    @pytest.mark.parametrize('value', [0, 0.25])
+    def test_a_configured_non_negative_number_is_used(self, value: float) -> None:
+        service = _svc(judge_retry_base_delay_seconds=value)
+        assert resolve_judge_retry_base_delay(service) == value
+
+    @pytest.mark.parametrize(
+        ('label', 'service'), _MISSING_HOPS,
+        ids=[label for label, _ in _MISSING_HOPS],
+    )
+    def test_a_missing_hop_falls_back_to_the_default(
+        self, label: str, service: object,
+    ) -> None:
+        assert resolve_judge_retry_base_delay(service) == self._DEFAULT, label
+
+    @pytest.mark.parametrize('value', [-1, True, math.nan, math.inf, '0.5', None])
+    def test_a_negative_non_finite_or_non_numeric_delay_falls_back(
+        self, value: object,
+    ) -> None:
+        service = _svc(judge_retry_base_delay_seconds=value)
+        assert resolve_judge_retry_base_delay(service) == self._DEFAULT
+
+
 class TestResolveJudgeCandidateCount:
     """How many candidates reach the prompt — PRD C1's "top 3-5"."""
 
@@ -1496,10 +1560,16 @@ class TestEveryResolverReadsLive:
                 'http://a.example/v1', 'http://b.example/v1',
             ),
             (resolve_judge_api_key, 'judge_api_key', 'sk-a', 'sk-b'),
+            (resolve_judge_max_attempts, 'judge_max_attempts', 2, 4),
+            (
+                resolve_judge_retry_base_delay, 'judge_retry_base_delay_seconds',
+                0.0, 0.25,
+            ),
         ],
         ids=[
             'enabled', 'provider', 'model', 'timeout', 'candidate_count',
             'reasoning_effort', 'field_chars', 'api_url', 'api_key',
+            'max_attempts', 'retry_base_delay',
         ],
     )
     def test_a_mutation_is_observed_on_the_very_next_call(
@@ -2129,6 +2199,60 @@ class TestTheJudgeEndpointOnOneRealConfig:
         assert after.call_args.kwargs['api_key'] == 'sk-plan-proxy'
 
 
+class TestTheJudgeRouteProbe:
+    """`probe_judge_route`: one judge-shaped call on the judge's own route, real socket."""
+
+    @staticmethod
+    def _service(server: Any, key: str) -> types.SimpleNamespace:
+        return _judge_svc(
+            judge_api_url=server.base_url, judge_api_key=key,
+            judge_reasoning_effort='low',
+            judge_timeout_seconds=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_answering_route_takes_one_judge_shaped_call(self) -> None:
+        key = f'sk-probe-{uuid.uuid4().hex}'
+        with mock_openai_server() as server:
+            server.set_response('/responses', responses_body('{}'))
+            service = self._service(server, key)
+
+            assert await judge_module.probe_judge_route(
+                service.config, timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
+            ) is None
+
+            requests = server.requests
+            assert [r['path'] for r in requests] == ['/v1/responses']
+            headers = {k.lower(): v for k, v in requests[0]['headers'].items()}
+            assert headers['authorization'] == f'Bearer {key}'
+            body = requests[0]['json_body']
+            assert body['model'] == service.config.write_triage.judge_model
+            assert body['reasoning'] == {'effort': 'low'}
+
+    @pytest.mark.asyncio
+    async def test_a_route_answering_503_raises_the_providers_error(self) -> None:
+        with mock_openai_server() as server:
+            server.set_response_sequence(
+                '/responses', [(503, {'error': {'message': 'server_is_overloaded'}})],
+            )
+            with pytest.raises(openai.InternalServerError):
+                await judge_module.probe_judge_route(
+                    self._service(server, 'sk-probe').config, timeout=_UNEXPIRING_JUDGE_BUDGET_SECONDS,
+                )
+            assert len(server.requests_to('/responses')) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.timing(reason="the caller's probe deadline expiring is the behaviour under test")
+    async def test_the_callers_timeout_bounds_the_call_not_the_judge_budget(self) -> None:
+        with mock_openai_server() as server:
+            server.stall('/responses')
+            with pytest.raises(TimeoutError):
+                await judge_module.probe_judge_route(
+                    self._service(server, 'sk-probe').config, timeout=0.05,
+                )
+            server.release_event.set()
+
+
 class TestTheVerdictCarriesTheCallsUsage:
     """The provider's per-call usage rides on the verdict, so a write can be priced.
 
@@ -2185,7 +2309,7 @@ class TestTheVerdictCarriesTheCallsUsage:
                 content='c', project_id='p',
                 decision=_decision('m1'), candidates=[_result('m1', 0.80)],
             )
-        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm1')
+        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm1', attempts=1)
         assert verdict.usage is None
 
     @pytest.mark.asyncio
@@ -2208,6 +2332,7 @@ class TestTheVerdictCarriesTheCallsUsage:
             decision=decision, candidates=candidates,
         )
         assert verdict.usage is None
+        assert verdict.attempts is None
 
 
 class TestJudgeWriteDisclosesTheSlateTrim:
@@ -2425,7 +2550,7 @@ class TestJudgeWriteOpenAIArm:
                 decision=_decision('m1'),
                 candidates=[_result('m1', 0.80)],
             )
-        assert verdict == expected
+        assert verdict == expected._replace(attempts=1)
 
     @pytest.mark.asyncio
     async def test_the_verdict_names_the_candidate_the_model_chose(self) -> None:
@@ -2439,7 +2564,7 @@ class TestJudgeWriteOpenAIArm:
                 decision=_decision('m0'),
                 candidates=[_result('m0', 0.90), _result('m1', 0.89), _result('m2', 0.88)],
             )
-        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm2')
+        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm2', attempts=1)
 
     @pytest.mark.asyncio
     async def test_an_id_trimmed_off_the_rendered_slate_is_refused(self) -> None:
@@ -2605,7 +2730,7 @@ class TestTheChatArmServesCompatEndpoints:
                 content='c', project_id='p',
                 decision=_decision('m1'), candidates=candidates,
             )
-        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm1')
+        assert verdict == TriageJudgeVerdict(OUTCOME_AMENDED, 'm1', attempts=1)
         client.chat.completions.create.assert_awaited_once()
         client.responses.create.assert_not_awaited()
         assert client.chat.completions.create.call_args.kwargs == {
@@ -2720,7 +2845,7 @@ class TestJudgeWriteAnthropicArm:
                 decision=_decision('m1'),
                 candidates=[_result('m1', 0.80)],
             )
-        assert verdict == TriageJudgeVerdict(OUTCOME_CONTESTED, 'm1')
+        assert verdict == TriageJudgeVerdict(OUTCOME_CONTESTED, 'm1', attempts=1)
 
     @pytest.mark.asyncio
     async def test_the_system_prompt_goes_via_the_system_parameter(self) -> None:
@@ -2780,7 +2905,7 @@ class TestJudgeWriteAnthropicArm:
                 decision=_decision('m1'),
                 candidates=[_result('m1', 0.80)],
             )
-        assert verdict == TriageJudgeVerdict(OUTCOME_RESTATED, 'm1')
+        assert verdict == TriageJudgeVerdict(OUTCOME_RESTATED, 'm1', attempts=1)
 
 
 class TestTheClientIsReleased:
@@ -3582,3 +3707,170 @@ class TestTheShippedWordingLive:
 
         assert verdict.outcome == expected
         assert verdict.candidate_id == candidate_id
+
+
+# ---------------------------------------------------------------------------
+# the baseline meter (task 14596, write-triage shadow PRD leaf gamma)
+# ---------------------------------------------------------------------------
+
+
+def _server_error() -> openai.InternalServerError:
+    """A provider 5xx the retry loop treats as transient."""
+    return openai.InternalServerError(
+        'boom', response=httpx.Response(500, request=_RESPONSES_REQUEST), body=None,
+    )
+
+
+def _answered(content: str, usage: object) -> types.SimpleNamespace:
+    """One completed Responses answer carrying *usage*."""
+    return types.SimpleNamespace(
+        output_text=content, usage=usage, status='completed', incomplete_details=None,
+    )
+
+
+_METERED_USAGE = types.SimpleNamespace(
+    input_tokens=812, output_tokens=41,
+    output_tokens_details=types.SimpleNamespace(reasoning_tokens=17),
+)
+
+
+class TestTheJudgeMeterRecordsEveryAttempt:
+    """`judge_write(meter=...)` keeps every attempt, failures included (PRD §§1,6).
+
+    Only the answering attempt's usage reaches the verdict, and a give-up raise
+    loses every attempt, so the baseline cost of a write is measured where the
+    attempts happen.
+    """
+
+    @staticmethod
+    def _service(**write_triage: Any) -> types.SimpleNamespace:
+        return _judge_svc(judge_retry_base_delay_seconds=0.0, **write_triage)
+
+    @pytest.mark.asyncio
+    async def test_a_5xx_then_an_answer_gives_two_attempts_in_order(self) -> None:
+        meter = JudgeMeter()
+        service = self._service(judge_max_attempts=3)
+        client = sdk_client_double()
+        client.responses.create = AsyncMock(side_effect=[
+            _server_error(), _answered(_payload('amends', 'm1'), _METERED_USAGE),
+        ])
+        with patch('openai.AsyncOpenAI', return_value=client):
+            verdict = await judge_write(
+                memory_service=service, content='c', project_id='p',
+                decision=_decision('m1'), candidates=[_result('m1', 0.80)],
+                meter=meter,
+            )
+
+        assert verdict.outcome == OUTCOME_AMENDED
+        measured = meter.measurement()
+        assert measured.judge_called is True
+        assert measured.budget_seconds == resolve_judge_timeout(service)
+        assert measured.elapsed_seconds >= 0.0
+        first, second = measured.attempts
+        assert first.failure == 'InternalServerError'
+        assert (first.input_tokens, first.output_tokens, first.reasoning_tokens) == (
+            None, None, None,
+        )
+        assert second.failure is None
+        assert (second.input_tokens, second.output_tokens, second.reasoning_tokens) == (
+            812, 41, 17,
+        )
+        assert first.latency_seconds >= 0.0
+        assert second.latency_seconds >= 0.0
+
+    @pytest.mark.asyncio
+    async def test_a_give_up_still_leaves_every_attempt_in_the_meter(self) -> None:
+        meter = JudgeMeter()
+        client = sdk_client_double()
+        client.responses.create = AsyncMock(side_effect=[_server_error(), _server_error()])
+        with patch('openai.AsyncOpenAI', return_value=client), \
+                pytest.raises(openai.InternalServerError):
+            await judge_write(
+                memory_service=self._service(judge_max_attempts=2),
+                content='c', project_id='p',
+                decision=_decision('m1'), candidates=[_result('m1', 0.80)],
+                meter=meter,
+            )
+
+        measured = meter.measurement()
+        assert measured.judge_called is True
+        assert [a.failure for a in measured.attempts] == [
+            'InternalServerError', 'InternalServerError',
+        ]
+        assert all(a.input_tokens is None for a in measured.attempts)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('write_triage', 'decision', 'candidates'),
+        [
+            pytest.param(
+                {'judge_enabled': False}, _decision('m1'), [_result('m1', 0.80)],
+                id='disabled',
+            ),
+            pytest.param({}, _decision(None), [], id='empty slate'),
+        ],
+    )
+    async def test_a_decision_without_a_call_measures_no_attempt(
+        self, write_triage: dict, decision: BandDecision, candidates: list,
+    ) -> None:
+        meter = JudgeMeter()
+        client = _openai_client(_payload('restates', 'm1'))
+        with patch('openai.AsyncOpenAI', return_value=client):
+            verdict = await judge_write(
+                memory_service=self._service(**write_triage),
+                content='c', project_id='p',
+                decision=decision, candidates=candidates, meter=meter,
+            )
+
+        assert verdict == TriageJudgeVerdict(OUTCOME_STORED)
+        measured = meter.measurement()
+        assert measured.judge_called is False
+        assert measured.attempts == ()
+        client.responses.create.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_incomplete_reply_is_one_failed_attempt_without_usage(self) -> None:
+        meter = JudgeMeter()
+        client = _incomplete_openai_client(_payload('restates', 'm1'), 'max_output_tokens')
+        client.responses.create.return_value.usage = _METERED_USAGE
+        with patch('openai.AsyncOpenAI', return_value=client), \
+                pytest.raises(JudgeOutputError):
+            await judge_write(
+                memory_service=self._service(),
+                content='c', project_id='p',
+                decision=_decision('m1'), candidates=[_result('m1', 0.80)],
+                meter=meter,
+            )
+
+        (attempt,) = meter.measurement().attempts
+        assert attempt.failure == 'JudgeOutputError'
+        assert attempt.input_tokens is None
+
+    @pytest.mark.asyncio
+    async def test_a_metered_judge_still_fails_open_through_triage(self) -> None:
+        """Binding the meter changes nothing `triage_write` sees (INV-4 stays beta's)."""
+        meter = JudgeMeter()
+        service = _mid_band_service()
+        client = _openai_client(None)
+        client.responses.create = AsyncMock(side_effect=RuntimeError('transport down'))
+        unmetered_client = _openai_client(None)
+        unmetered_client.responses.create = AsyncMock(
+            side_effect=RuntimeError('transport down'),
+        )
+
+        with patch('openai.AsyncOpenAI', return_value=unmetered_client):
+            baseline = await triage_write(
+                _mid_band_service(), content='c', project_id='p',
+                counter=TriageFailOpenCounter(), judge=judge_write,
+            )
+        with patch('openai.AsyncOpenAI', return_value=client):
+            metered = await triage_write(
+                service, content='c', project_id='p',
+                counter=TriageFailOpenCounter(),
+                judge=functools.partial(judge_write, meter=meter),
+            )
+
+        assert metered == baseline
+        assert metered.fail_open_stage is FailOpenStage.JUDGE
+        (attempt,) = meter.measurement().attempts
+        assert attempt.failure == 'RuntimeError'

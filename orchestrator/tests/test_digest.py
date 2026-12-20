@@ -20,7 +20,7 @@ import pytest_asyncio
 from escalation.models import Escalation
 from shared.billing_mode import BillingMode
 from shared.cost_store import _SCHEMA as _COST_SCHEMA
-from shared.cost_store import CostStore
+from shared.cost_store import CapReason, CostStore
 
 import orchestrator.digest as digest
 from orchestrator.event_store import EventStore
@@ -1563,6 +1563,70 @@ class TestModelRoleRollupCore:
         )
 
         assert rollup == digest.ModelRoleRollup()
+
+
+# (attempt, cost_usd, returned, capped_reason): one invocation written as
+# three attempts, two discarded (the first ended by an account cap), then the
+# returned one.
+_ATTEMPTS_OF_ONE_INVOCATION = (
+    (1, 0.5, False, CapReason.ACCOUNT),
+    (2, 0.25, False, None),
+    (3, 1.25, True, None),
+)
+
+
+class TestModelRoleRollupReturnedAttempt:
+    """One invocations row per attempt (S20 ζ): a cell counts, caps and credits the
+    attempt an invocation returned, and its cost covers every attempt."""
+
+    @pytest.mark.asyncio
+    async def test_cell_counts_the_returned_attempt_and_costs_every_attempt(
+        self, tmp_path: Path,
+    ) -> None:
+        db_path = tmp_path / 'runs.db'
+        event_store = EventStore(db_path, 'run-b9')
+        del event_store  # schema created in __init__
+        run_store = RunStore(db_path)
+        del run_store  # schema created in __init__
+        _insert_task_result(db_path, run_id='run-b9', task_id='tb9', outcome='done')
+        window_start = '2026-05-10T00:00:00+00:00'
+        window_end = '2026-05-10T23:59:59+00:00'
+
+        store = CostStore(db_path)
+        await store.open()  # creates invocations at the production shape
+        try:
+            for attempt, cost_usd, returned, capped_reason in _ATTEMPTS_OF_ONE_INVOCATION:
+                completed_at = f'2026-05-10T08:0{attempt}:00+00:00'
+                await store.save_invocation(
+                    run_id='run-b9', task_id='tb9', project_id='p', account_name='a',
+                    model='sonnet', role='implementer', cost_usd=cost_usd,
+                    input_tokens=None, output_tokens=None, cache_read_tokens=None,
+                    cache_create_tokens=None, duration_ms=100,
+                    capped=capped_reason is not None, capped_reason=capped_reason,
+                    started_at=completed_at, completed_at=completed_at,
+                    invocation_id='inv-b9', attempt=attempt, returned=returned,
+                )
+            stats = await digest.cost_in_window(store, window_start, window_end)
+        finally:
+            await store.close()
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            queried = digest.query_model_role_rollup(conn, window_start, window_end)
+        finally:
+            conn.close()
+        fail_open = digest.model_role_rollup(db_path, window_start, window_end)
+
+        assert stats.total_cost_in_window == pytest.approx(2.0)
+        for rollup in (queried, fail_open):
+            [cell] = rollup.rows
+            assert (cell.model, cell.role) == ('sonnet', 'implementer')
+            assert cell.invocation_count == 1
+            assert cell.capped_count == 0
+            assert cell.cap_hit_rate == 0.0
+            assert cell.done_count == 1
+            assert cell.total_cost_usd == pytest.approx(2.0)
+            assert cell.cost_per_done == pytest.approx(2.0)
 
 
 class TestModelRoleRollupTurnCapSaturation:

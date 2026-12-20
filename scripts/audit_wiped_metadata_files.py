@@ -5,7 +5,7 @@ READ-ONLY / REPORT-ONLY: this module and its CLI never mutate a task record,
 an event record, or a plan artifact. Every database connection it opens is
 read-only: the task store goes through
 ``shared/src/shared/tasks_db_readonly.py::connect_ro``, and the runs.db event
-log through ``shared/src/shared/sqlite_readonly.py::connect_readonly``, so the
+log through ``shared/src/shared/tasks_db_readonly.py::connect_readonly``, so the
 sweep is structurally incapable of writing to the live 128MB WAL databases the
 running orchestrator holds open. Plan files on disk are only ever read.
 REMEDIATION IS A SEPARATE, REVIEWED FOLLOW-UP — backfilling ``metadata.files``
@@ -56,8 +56,7 @@ from _task_db_scan import (
     runs_db_path,
     tasks_db_path,
 )
-from shared.sqlite_readonly import connect_readonly
-from shared.tasks_db_readonly import connect_ro
+from shared.tasks_db_readonly import connect_readonly, connect_ro
 
 # The canonical meta-root directory name, per config.py:1343 TASK_META_DIRNAME
 # and artifacts.py:287 meta_root_for. It is a SIBLING of the worktrees inside

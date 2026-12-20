@@ -9,10 +9,9 @@ claims ("re-filed ... as ticket ``tkt_...``") naming a ticket that does not
 exist, and it occurs ACROSS projects (a reify-authored claim about a
 dark_factory ticket).
 
-This module is the code-level enforcement of the "Terminal-State Pre-Check
-Discipline" that until now existed only as prompt text for reconciliation
-agents (:mod:`fused_memory.reconciliation.prompts.stage1`) — prose an agent
-can simply not follow. It is PRD leaf pi / contract C4 of
+This module checks such claims in code, at write time, for every writer,
+rather than relying on prompt text an agent can simply not follow. It is PRD
+leaf pi / contract C4 of
 ``docs/prds/memory-write-path-convergence.md``.
 
 Shape
@@ -143,14 +142,13 @@ UNRESOLVABLE: _Unresolvable = _Unresolvable()
 # Phrasing vocabularies
 # --------------------------------------------------------------------------- #
 #
-# APPLIED_WORK_RE is written in the same COPULA-GUARDED shape as
-# recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE, and for the same reason (task 2824
-# review): a transitive-capable verb placed in the bare arm false-fires on an
+# APPLIED_WORK_RE is written in a COPULA-GUARDED shape (task 2824 review):
+# a transitive-capable verb placed in the bare arm false-fires on an
 # ordinary object-taking sentence. "task N applied the patch to the wrong
 # branch" and "task N patched over the symptom" are NOT completion claims about
 # task N's own work, so `applied`/`patched` match only after a copula
 # ("has been applied"). `landed`/`merged`/`shipped` are intransitive in this
-# register and are safe bare, exactly as recon_prose_grammar has them.
+# register and are safe bare.
 #
 # Every BARE marker in the three families carries a (?<!-) guard: a hyphenated
 # compound ('merge-landed', 'auto-filed', 'never-filed') is an adjective, not a
@@ -938,14 +936,13 @@ def verify_claims(
       (the claimed project's included), ``None`` unresolvable. See
       :func:`make_registry_commit_probe`.
 
-    THE FAIL DIRECTION IS DELIBERATELY INVERTED relative to this module's two
-    closest siblings, and copying theirs would silently reproduce the hole this
-    gate exists to close:
+    THE FAIL DIRECTION IS DELIBERATELY INVERTED relative to this module's
+    closest sibling, and copying its posture would silently reproduce the hole
+    this gate exists to close:
 
-    * ``tools._premature_completion_block`` REJECTS a write, and
-      ``recon_claim_verification_guard.make_source_and_history_probe`` DROPS a
-      candidate. Both must fail OPEN, because an infra hiccup bouncing a
-      legitimate write is worse than the stale claim it would have caught.
+    * ``recon_claim_verification_guard.make_source_and_history_probe`` DROPS a
+      candidate. It must fail OPEN, because an infra hiccup bouncing a
+      legitimate candidate is worse than the stale claim it would have caught.
     * This gate only LABELS. Its worst case on a false positive is an extra
       source_description prefix and one metadata key on a kept episode; its
       worst case on a false NEGATIVE is another batch of false Graphiti edges

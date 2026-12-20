@@ -378,7 +378,12 @@ def _fused_memory(
         _write(installed_path.parent / "fused-memory.service.d" / "override.conf", DROPIN_TEXT)
     if project_hook:
         _write(installed_path.parent / "fused-memory.service.d" / "predone-hook-golden.conf", FM_PROJECT_HOOK)
-    argv = ("--installed", str(installed_path), "--template", str(template_path))
+    argv = (
+        "--installed", str(installed_path),
+        "--template", str(template_path),
+        "--repo-root", "/srv/golden",
+        "--uv-path", "/srv/golden/uv",
+    )
     return Invocation("check_fused_memory_unit_parity", argv)
 
 
@@ -489,6 +494,17 @@ GOLDENS: dict[str, tuple[int, str, str]] = {
             '[fused_memory_unit_parity]   - TimeoutStopSec=90\n'
             '[fused_memory_unit_parity]   - KillMode=mixed\n'
             '[fused_memory_unit_parity]   - ExecStopPost=\n'
+            '[fused_memory_unit_parity] [render-missing] <TMP>/installed/fused-memory.service: 8 directive(s) a fresh render of <TMP>/repo/fused-memory.service.template declares that the unit file does not:\n'
+            '[fused_memory_unit_parity]   [Service] Environment=MEM0_TELEMETRY=false\n'
+            '[fused_memory_unit_parity]   [Service] Environment=PATH=%h/.local/bin:%h/bin:%h/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
+            '[fused_memory_unit_parity]   [Service] WatchdogSec=120\n'
+            '[fused_memory_unit_parity]   [Service] RestartSteps=4\n'
+            '[fused_memory_unit_parity]   [Service] TimeoutStartSec=300\n'
+            '[fused_memory_unit_parity]   [Service] TimeoutStopSec=90\n'
+            '[fused_memory_unit_parity]   [Service] KillMode=mixed\n'
+            '[fused_memory_unit_parity]   [Service] ExecStopPost=/bin/true\n'
+            "[fused_memory_unit_parity] [render-missing] The render is what scripts/setup-host.sh section 4 installs: the template with --repo-root /srv/golden and --uv-path /srv/golden/uv substituted, plus this host's ENV_POLICY host-local values kept from the installed unit.\n"
+            "[fused_memory_unit_parity] [render-missing] --fix never applies a render difference. Re-render with scripts/setup-host.sh, or move a host-only setting into a drop-in.\n"
         ),
         (
             '[fused_memory_unit_parity] Run with --fix to append missing directives without clobbering host-specific lines.\n'
@@ -527,6 +543,17 @@ GOLDENS: dict[str, tuple[int, str, str]] = {
             '[fused_memory_unit_parity]   - TimeoutStopSec=90\n'
             '[fused_memory_unit_parity]   - KillMode=mixed\n'
             '[fused_memory_unit_parity]   - ExecStopPost=\n'
+            '[fused_memory_unit_parity] [render-missing] <TMP>/installed/fused-memory.service: 8 directive(s) a fresh render of <TMP>/repo/fused-memory.service.template declares that the unit file does not:\n'
+            '[fused_memory_unit_parity]   [Service] Environment=MEM0_TELEMETRY=false\n'
+            '[fused_memory_unit_parity]   [Service] Environment=PATH=%h/.local/bin:%h/bin:%h/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
+            '[fused_memory_unit_parity]   [Service] WatchdogSec=120\n'
+            '[fused_memory_unit_parity]   [Service] RestartSteps=4\n'
+            '[fused_memory_unit_parity]   [Service] TimeoutStartSec=300\n'
+            '[fused_memory_unit_parity]   [Service] TimeoutStopSec=90\n'
+            '[fused_memory_unit_parity]   [Service] KillMode=mixed\n'
+            '[fused_memory_unit_parity]   [Service] ExecStopPost=/bin/true\n'
+            "[fused_memory_unit_parity] [render-missing] The render is what scripts/setup-host.sh section 4 installs: the template with --repo-root /srv/golden and --uv-path /srv/golden/uv substituted, plus this host's ENV_POLICY host-local values kept from the installed unit.\n"
+            "[fused_memory_unit_parity] [render-missing] --fix never applies a render difference. Re-render with scripts/setup-host.sh, or move a host-only setting into a drop-in.\n"
         ),
         (
             '[fused_memory_unit_parity] Run with --fix to append missing directives without clobbering host-specific lines.\n'
@@ -535,7 +562,7 @@ GOLDENS: dict[str, tuple[int, str, str]] = {
     'fused-memory/parity': (
         0,
         (
-            '[fused_memory_unit_parity] [ok] <TMP>/installed/fused-memory.service: parity — all required directives present.\n'
+            '[fused_memory_unit_parity] [ok] <TMP>/installed/fused-memory.service: parity — all required directives present, and the unit file matches a fresh render of its template.\n'
         ),
         "",
     ),
@@ -543,23 +570,26 @@ GOLDENS: dict[str, tuple[int, str, str]] = {
         0,
         (
             '[fused_memory_unit_parity] [known-dropin] <TMP>/installed/fused-memory.service.d/predone-hook-golden.conf: project-owned pre-done hook, sets only FUSED_MEMORY_PREDONE_HOOK_GOLDEN\n'
-            '[fused_memory_unit_parity] [ok] <TMP>/installed/fused-memory.service: parity — all required directives present.\n'
+            '[fused_memory_unit_parity] [ok] <TMP>/installed/fused-memory.service: parity — all required directives present, and the unit file matches a fresh render of its template.\n'
         ),
         "",
     ),
     'fused-memory/template-drift': (
-        0,
+        1,
         (
-            '[fused_memory_unit_parity] [ok] <TMP>/installed/fused-memory.service: parity — all required directives present.\n'
+            '[fused_memory_unit_parity] [render-extra] <TMP>/installed/fused-memory.service: 1 directive(s) a fresh render of <TMP>/repo/fused-memory.service.template does not declare, but the unit file does:\n'
+            '[fused_memory_unit_parity]   [Service] WatchdogSec=120\n'
+            "[fused_memory_unit_parity] [render-extra] The render is what scripts/setup-host.sh section 4 installs: the template with --repo-root /srv/golden and --uv-path /srv/golden/uv substituted, plus this host's ENV_POLICY host-local values kept from the installed unit.\n"
+            "[fused_memory_unit_parity] [render-extra] --fix never applies a render difference. Re-render with scripts/setup-host.sh, or move a host-only setting into a drop-in.\n"
         ),
         (
             "[fused_memory_unit_parity] [warn] Template <TMP>/repo/fused-memory.service.template is itself missing: ['WatchdogSec=120']\n"
         ),
     ),
     'fused-memory/template-missing': (
-        0,
+        1,
         (
-            '[fused_memory_unit_parity] [ok] <TMP>/installed/fused-memory.service: parity — all required directives present.\n'
+            '[fused_memory_unit_parity] [render-unverified] <TMP>/installed/fused-memory.service was not compared with a fresh render of its template: the template <TMP>/repo/fused-memory.service.template is absent or unreadable\n'
         ),
         "",
     ),

@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _review_checkpoint_root import review_scratch_root
 from _review_landings import record_landing
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore

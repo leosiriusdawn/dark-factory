@@ -29,7 +29,8 @@ from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_v
 from _orch_helpers import wait_responsive
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
-from orchestrator.harness import Harness, HarnessReport, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import HarnessReport, TaskReport
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.service_restart import StaleServiceRestartCoordinator

@@ -19,6 +19,7 @@ from typing import Any, Final, NamedTuple, TypeGuard
 
 import _checkout as _checkout
 import deferral_store
+import mcp_servers
 import orchestrator_projects
 import project_report
 from deferral_store import (
@@ -405,7 +406,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     orchestrator_projects.add_arguments(parser)
-    deferral_store.add_store_argument(parser)
+    mcp_servers.add_fused_memory_url_argument(parser)
     parser.add_argument('--apply', action='store_true', help='write the re-stamps (default: a dry-run that writes nothing)')
     return parser
 

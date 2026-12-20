@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _fm_helpers import FakeMemoryLookup, build_journal_with_closed_run
+from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record, raw_record
 
 from fused_memory.models.reconciliation import RunStatus, StageReport
@@ -1899,7 +1900,7 @@ class TestFingerprintExtractionConvergence:
         from unittest.mock import MagicMock
 
         service = build_memory_service(mock_config, mem0=MagicMock())
-        service.mem0.get = AsyncMock(return_value=self._mem0_record())
+        injected_backends(service).mem0.get = AsyncMock(return_value=self._mem0_record())
 
         from_get_memory = await service.get_memory(self._UUID, 'mem0', 'dark_factory')
         from_raw = citation_repair._fingerprint_from_record(self._raw_record())

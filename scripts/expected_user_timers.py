@@ -71,6 +71,7 @@ EXPECTED_TIMERS: tuple[ExpectedTimer, ...] = (
     ExpectedTimer('scripts/shared-repo-git-maintenance.timer', 'scripts/install-shared-repo-git-maintenance-timer.sh'),
     ExpectedTimer('scripts/fused-memory-link-heal.timer', 'scripts/install-link-heal-timer.sh'),
     ExpectedTimer('scripts/transcript-secret-sweep.timer', 'scripts/install-transcript-secret-sweep-timer.sh'),
+    ExpectedTimer('scripts/fused-memory-overtaken-claims.timer', 'scripts/install-overtaken-claims-timer.sh'),
     ExpectedTimer(
         'scripts/legibility-trickle@.timer', 'scripts/legibility/install-trickle-timer.sh', InstallerArg.PROJECT_ID,
     ),

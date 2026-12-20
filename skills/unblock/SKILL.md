@@ -328,7 +328,7 @@ submit_result = submit_task(
 ticket = submit_result["ticket"]
 
 # Phase 2: block until the curator decides
-resolve = resolve_ticket(ticket=ticket, project_root="<PROJECT_ROOT>", timeout_seconds=<see _shared/ticket-failure-handling.md>)
+resolve = resolve_ticket(ticket=ticket, project_root="<PROJECT_ROOT>")
 
 if resolve["status"] == "created":
     task_id = resolve["task_id"]           # new task queued successfully
@@ -382,6 +382,15 @@ In a pytest project, when the defect is declared, mark that test
 Never weaken a failing test (loosen or delete an assertion, skip it, mark it
 xfail, or delete the test) without stating in the commit message why the test,
 not the code, was wrong.
+
+When you plan a declared defect's fix, the test step that reproduces it lists
+the defect's ref in `reproduces` and comes before the first impl step. Close a
+declared defect on the plan instead when it cannot be proven by a test
+(`declare_not_reproducible`) or is not a defect to prove (`declare_withdrawn`).
+A change that removes a proven defect's test records `retire_defect_test`.
+Off the planning path, declare a defect you find, or such a closure or
+retirement, with `declare_defect`. The reviewer rules on every
+closure and retirement.
 ```
 <!-- defect-test-rule-mirror:end -->
 

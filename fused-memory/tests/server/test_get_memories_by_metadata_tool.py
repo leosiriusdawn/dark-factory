@@ -12,6 +12,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _injected_backends import injected_backends
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.server.tools import create_mcp_server
@@ -177,7 +178,7 @@ class TestGetMemoriesByMetadataTool:
         mock_client.scroll = AsyncMock(side_effect=TimeoutError('qdrant scroll timed out'))
         server = create_mcp_server(svc)
 
-        with patch.object(svc.mem0, '_get_async_qdrant', AsyncMock(return_value=mock_client)):
+        with patch.object(injected_backends(svc).mem0, '_get_async_qdrant', AsyncMock(return_value=mock_client)):
             result = await server._tool_manager.call_tool(
                 'get_memories_by_metadata',
                 {'project_id': _PROJECT_ID, 'filters': _FILTERS},

@@ -101,12 +101,12 @@ tasks:
     title: "Merge-halt events and the 7-day halt-hours datum"
     capabilities:
       - name: "halt-event-types"
-        binding: "capability→producer — orchestrator/src/orchestrator/event_store.py::EventType gains merge_halted / merge_unhalted (name == value, test_all_event_types_valid)"
+        binding: "capability→producer — shared/src/shared/run_events.py::EventType gains merge_halted / merge_unhalted (name == value, test_all_event_types_valid)"
         verdict: PASS
         delivered_check:
           kind: grep
           pattern: "merge_halted"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "edge-detected-transition-callback"
         binding: "capability→producer (wired) — merge_lane/halt.py::HaltState.on_transition (new, beside on_resume) fired only on a lane state change; wired to the event store where merge_lane/worker.py constructs HaltState"

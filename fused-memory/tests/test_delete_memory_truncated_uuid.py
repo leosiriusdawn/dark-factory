@@ -47,6 +47,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _injected_backends import injected_backends
 
 from fused_memory.models.reconciliation import EventType
 from fused_memory.server.tools import create_mcp_server
@@ -105,13 +106,13 @@ def service(mock_config, build_memory_service):
     the real method makes service-layer enforcement observable.
     """
     svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-    svc.graphiti.remove_edge = AsyncMock()
-    svc.graphiti.get_edge_text = AsyncMock(return_value=('name', 'fact'))
-    svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
+    injected_backends(svc).graphiti.remove_edge = AsyncMock()
+    injected_backends(svc).graphiti.get_edge_text = AsyncMock(return_value=('name', 'fact'))
+    injected_backends(svc).mem0.delete = AsyncMock(return_value={'message': 'deleted'})
     # An "id exists" world by default: delete_memory reads the record before
     # deleting it, and a mem0 delete also asks the child gate for a count.
-    svc.mem0.get_point_by_id = AsyncMock(return_value=dict(_EXISTING_POINT_PAYLOAD))
-    svc.mem0.count_by_metadata = AsyncMock(return_value=0)
+    injected_backends(svc).mem0.get_point_by_id = AsyncMock(return_value=dict(_EXISTING_POINT_PAYLOAD))
+    injected_backends(svc).mem0.count_by_metadata = AsyncMock(return_value=0)
     return svc
 
 
@@ -227,7 +228,7 @@ class TestMemoryServiceDeleteMemoryRejectsTruncatedUuid:
             await service.delete_memory(
                 memory_id=TRUNCATED_PREFIX, store='graphiti', project_id='test'
             )
-        service.graphiti.remove_edge.assert_not_called()
+        injected_backends(service).graphiti.remove_edge.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_mem0_backend_not_reached(self, service):
@@ -235,7 +236,7 @@ class TestMemoryServiceDeleteMemoryRejectsTruncatedUuid:
             await service.delete_memory(
                 memory_id=TRUNCATED_PREFIX, store='mem0', project_id='test'
             )
-        service.mem0.delete.assert_not_called()
+        injected_backends(service).mem0.delete.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_no_write_journal_entry_on_rejection(self, service):
@@ -270,7 +271,7 @@ class TestMemoryServiceDeleteMemoryRejectsTruncatedUuid:
             memory_id=CANONICAL_UUID, store='graphiti', project_id='test'
         )
         assert result['status'] == 'deleted'
-        service.graphiti.remove_edge.assert_called_once_with(
+        injected_backends(service).graphiti.remove_edge.assert_called_once_with(
             CANONICAL_UUID, group_id='test'
         )
 
@@ -323,14 +324,14 @@ class TestMemoryServiceDeleteMemoryRefusesNonexistentId:
     async def test_mem0_miss_returns_not_found_and_leaves_no_trace(self, service):
         journal = service.write_journal
         buffer = _install_event_buffer(service)
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
 
         result = await service.delete_memory(
             memory_id=CANONICAL_UUID, store='mem0', project_id='test'
         )
 
         self._assert_not_found(result, store='mem0')
-        service.mem0.delete.assert_not_awaited()
+        injected_backends(service).mem0.delete.assert_not_awaited()
         journal.log_write_op.assert_not_awaited()
         journal.log_backend_op.assert_not_awaited()
         buffer.push.assert_not_awaited()
@@ -341,7 +342,7 @@ class TestMemoryServiceDeleteMemoryRefusesNonexistentId:
 
         journal = service.write_journal
         buffer = _install_event_buffer(service)
-        service.graphiti.get_edge_text = AsyncMock(
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(
             side_effect=EdgeNotFoundError(CANONICAL_UUID)
         )
 
@@ -350,7 +351,7 @@ class TestMemoryServiceDeleteMemoryRefusesNonexistentId:
         )
 
         self._assert_not_found(result, store='graphiti')
-        service.graphiti.remove_edge.assert_not_awaited()
+        injected_backends(service).graphiti.remove_edge.assert_not_awaited()
         journal.log_write_op.assert_not_awaited()
         journal.log_backend_op.assert_not_awaited()
         buffer.push.assert_not_awaited()
@@ -369,35 +370,35 @@ class TestMemoryServiceDeleteMemoryRefusesNonexistentId:
         )
         assert first['status'] == 'deleted'
 
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
         second = await service.delete_memory(
             memory_id=CANONICAL_UUID, store='mem0', project_id='test'
         )
 
         self._assert_not_found(second, store='mem0')
-        service.mem0.delete.assert_awaited_once()
+        injected_backends(service).mem0.delete.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_an_unreadable_mem0_record_is_not_a_miss(self, service):
-        service.mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant'))
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant'))
 
         with pytest.raises(TimeoutError):
             await service.delete_memory(
                 memory_id=CANONICAL_UUID, store='mem0', project_id='test'
             )
 
-        service.mem0.delete.assert_not_awaited()
+        injected_backends(service).mem0.delete.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_an_unreadable_graphiti_edge_is_not_a_miss(self, service):
-        service.graphiti.get_edge_text = AsyncMock(side_effect=TimeoutError('falkordb'))
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(side_effect=TimeoutError('falkordb'))
 
         with pytest.raises(TimeoutError):
             await service.delete_memory(
                 memory_id=CANONICAL_UUID, store='graphiti', project_id='test'
             )
 
-        service.graphiti.remove_edge.assert_not_awaited()
+        injected_backends(service).graphiti.remove_edge.assert_not_awaited()
 
 
 # ── MCP tool boundary ────────────────────────────────────────────────────────

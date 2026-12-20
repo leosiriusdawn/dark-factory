@@ -17,6 +17,14 @@ provenance of the studies they cite, not live counts.
 
 > **Amended 2026-12-06** (task 9027, Leo ruling 2026-12-06): module keys do not cover every path a member module's tests read, and the audit cannot charge per-test replays; see § Pre-conditions for activating.
 
+> **Amended 2026-12-07** (task 13049): the audit now charges per-test replays, and § Per-test tier (DF)'s claim that keys "self-heal on every miss" is corrected there.
+
+> **Amended 2026-12-08** (A7, Leo): the per-test level is being redesigned in two stages. Stage 1, `plans/verify-result-cache-prd-a7-per-test.md`, observes tests inside the audit pass and reports on them; observing changes nothing at a verify. It also changes two things about every test run: the working directory and the home directory. The enforcement mode of § "Per-test tier (DF)", boundary row 17 and open question 4 are superseded there; the recording lane command of A3 stays switched off. Everything else in this plan stands until stage 2, whose starting point is `plans/verify-result-cache-prd-a7-stage2-design-record.md`.
+
+> **Amended 2026-12-14** (task 13936, Leo ruling 2026-12-13 on reify esc-7700-1): § Reify seam contract restates Reify's side against reify main as landed.
+
+> **Amended 2026-12-14** (task 11446): the tree tier of a project whose test leg is not pytest needs a test-count attestation from that leg; see § Admission and § Reify seam contract.
+
 ## Goal
 
 A verify replays a recorded green verdict for every **unit** whose inputs are
@@ -211,6 +219,10 @@ G4: the multihost PRD's scope guard is answered by R-cache-1 and R-cache-2 toget
 points are a projection (above). G7 `corroborate-before-acting`: the runner keys its own tree,
 and the dispatcher re-reads the registry before it uses a hit.
 
+## Amendment — 2026-12-08: the per-test level, stage 1 (A7)
+
+The amendment is `plans/verify-result-cache-prd-a7-per-test.md`. It continues this plan's numbering: invariants I11 to I21, boundary rows 26 to 51, open questions 9 to 16. Its decisions are in its section A7.11 and take numbers in the plan's list only with stage 2.
+
 ## Background
 
 - The 09-10 verify-speed study (`plans/verify-speed-study-df-2026-09-10.md` §B8,
@@ -297,9 +309,11 @@ shared.
 ### Admission — when a green may be recorded
 
 Only a unit whose run finished `rc=0`, not timed out, not TRIVIAL, not produced under
-`flake_suppression`, whose junit `tests=` equals its collected count (the truncation
+`flake_suppression`, whose reported test count equals its selected count (the truncation
 hole 5492 closes at the gate; the recorder checks the same property), under mode
-`log` or `on`. Units of a module flagged `verify_cache: never` (the repo-wide guard
+`log` or `on`. A pytest leg's counts are its junit `tests=` and pytest's collected
+tally; a test leg that is not pytest has counts only when it attests them
+(`orchestrator/src/orchestrator/verify_cache/attested_counts.py`, task 11446). Units of a module flagged `verify_cache: never` (the repo-wide guard
 module, § δ) are never recorded and never hit. Tests marked `repo_state` are never
 recorded (§ per-test).
 
@@ -340,10 +354,30 @@ result at verdict time, not at landing, so nothing in 5036's Appendix A is touch
   produced by an audit run simply runs; recordings follow landings by one lane cycle.
 - **Unkeyable inputs must be declared**: a test that reads outside the repo tree
   (home, `~/.config/systemd`, `data/`, the network) or runs a subprocess in the
-  repo carries `@pytest.mark.repo_state`; the observer fails the test under
-  `role='task'` when it observes such a read without the marker. Keyable inputs
-  are observed, so keys self-heal on every miss; unkeyable ones are enforced, so
-  they cannot leak (INV-10: the guard runs the behaviour).
+  repo carries `@pytest.mark.repo_state`; the observer is meant to fail the test
+  under `role='task'` when it observes such a read without the marker, once task
+  11957 enables that enforcement (see below).
+  *Corrected 2026-12-07 (task 13049).* This bullet said keyable inputs "are observed,
+  so keys self-heal on every miss" and unkeyable ones "are enforced, so they cannot
+  leak". As built, neither holds:
+  - *Keyable inputs* are observed only where recording runs, on the record lane. A
+    verify keys each test from its module's last recording
+    (`verify_cache/per_test.py::key_module_tests`; `verify_cache/keys.py::test_unit_key`
+    hashes the recorded read list at the current tree), and a green that verify earns
+    is stored under that same key (`verify_cache/per_test.py::_settled_by_verdict`). So
+    a read a landing adds is in no key until the record lane re-records the module: at
+    the next record pass, or, while the module's recorded session keeps ending red
+    (`verify_cache/record_run.py::_record_module` records nothing then), not until the
+    recording dies at `verify_cache/recording.py::RECORDING_MAX_AGE` (30 days). A
+    change to a read already recorded misses at once, and a changed test file or
+    conftest voids the recording (A4). A replay that goes stale in that window is the
+    audit's to catch (§ Audit).
+  - *Unkeyable accesses* seen at recording refuse the recording
+    (`verify_cache/recording.py::_refusal`, `RefusalKind.UNKEYABLE`), so that test is
+    never keyed. The task-role enforcement that fails such a test at verify time is
+    built (`df_verify_cache_plugin.py::ENFORCE_ENV`), but no `verify_env` sets it until
+    task 11957 marks the flagged tests. An unkeyable access a landing adds after
+    recording therefore has the same window as a new keyable read.
 - **Replay**: at collection, the plugin computes each item's key from the recorded
   input set, deselects hits, and writes a per-test verdict file that the verify
   layer merges with the fresh junit into the module verdict. A test with no
@@ -413,6 +447,14 @@ result at verdict time, not at landing, so nothing in 5036's Appendix A is touch
   as coverage, and 117 of 183 replayable units in merge verifies from 2026-12-03 to
   2026-12-06 were lint or type units (measured while planning task 9094), so an
   unaudited leg leak would go unseen.
+- *Amendment — 2026-12-07 (task 13049).* A per-test leak is charged to the test's
+  `test:<repo nodeid>` unit and, like any leak, evicts by key. A per-test key hashes
+  no input that names the test (`verify_cache/keys.py::test_unit_key`), so tests of
+  one file whose recordings read the same paths share a key, and the eviction removes
+  their greens too. That is sound: a shared key means a shared recorded read set, so
+  a read missing from one test's key is missing from the others' too. Only the
+  charged entry counts as a leak. Each charged per-test unit counts as its own leak
+  toward decision 7's streak; whether it should is open question 8.
 
 ### Modes and rollout
 
@@ -571,13 +613,24 @@ key-input gap recorded in § Pre-conditions for activating.
   - **Audit attribution holes (Leo ruling 2026-12-06).**
     - An audit head that is a direct-to-main commit (19 of 104 heads, 2026-11-24 to 12-06) has
       no consumed rows, so nothing is charged or evicted.
-    - `verify_cache/audit.py::attribute` maps every failure to a module unit
-      (`verify_cache/audit.py::_unit_of`), so per-test replays consumed as `test:<nodeid>` are
-      never charged, evicted or counted toward the kill switch. That contradicts decision 3's
-      tier-agnostic audit.
-    - Owner: follow-up ticket `tkt_0RXV3HPME3662GT17167Z4CPTY` (filed by task 9027). It also
-      owns § Per-test tier's claim that keys "self-heal on every miss", which the 2026-12-06
-      per-test investigation reported false.
+    - *Closed 2026-12-07 by task 13049.* `verify_cache/audit.py::attribute` mapped every
+      failure to a module unit, so per-test replays consumed as `test:<nodeid>` were never
+      charged, evicted or counted toward the kill switch, contradicting decision 3's
+      tier-agnostic audit. It now charges a pytest node to its module test unit and to its
+      per-test unit under either rooting of its id
+      (`verify_cache/audit_nodes.py::PytestNode.unit_ids`). Each per-test unit counts as its
+      own leak toward the kill switch, so two per-test units failing in one pass trip it, as
+      two module units already do. Whether decision 7 should count leaks that way is open
+      question 8.
+    - Task-role replays write no consumed row
+      (`verify_runner.py::RemoteRunner.run_task_verify` settles with `landing_sha=None`; a
+      local task verify consumes nothing). This is by design, not a hole: a task verify lands
+      nothing, and the merge verify before landing decides every unit again (A3, decision
+      15), consuming its own replays for its landing (decision 10).
+    - Owner: follow-up ticket `tkt_0RXVB0NAC6DS7H3K8Q6MSEW1W3` (filed by task 13049) owns the
+      direct-to-main head hole, and the hypothesis that coalesced landings which are not pass
+      heads are never read either. § Per-test tier's self-heal claim is corrected there
+      (task 13049).
 
 ## Cross-PRD relationship (G4)
 
@@ -594,7 +647,7 @@ key-input gap recorded in § Pre-conditions for activating.
 | `plans/merge-throughput-multihost-verify-prd.md` | constrained by | scope guard; a remote runner replays only through a shipped view (A5) | R-cache-1; R-cache-2 across hosts | both ruled (R-cache-2: yes, 2026-11-14) |
 | `plans/remote-task-leg-verify-prd.md` (remote task legs; gate 6673 parity window) | constrained by | remote modes default `off`; in `log` a runner still runs every unit, so the window's population is unchanged | this PRD (γ2); the flip to `on` is an operator action after the window | queued |
 | `plans/merge-lane-policy-prd.md` δ (task 8526) | parallel | same file, `verify_runner.py`; γ2 depends on 8526 by a real edge, so the policy chain is never the one waiting | this PRD (γ2) | wired at decompose |
-| Reify per-step tier (`scripts/verify.sh` steps, reify 7424 stamps) | produces seam | § Reify seam contract: skip-set env + per-step verdict sidecar | **reify PRD**, triggered by milestone ι; this PRD owns the contract only | queued (ι) |
+| Reify per-step tier (`scripts/verify.py` plan steps; reify 7424's `scripts/verify-ledger.py` sidecar, schema `reify.verify-run/1`, landed without `skipped` or a stable step id) | produces seam | § Reify seam contract: skip-set env + per-step verdict sidecar | **reify PRD**, triggered by milestone ι; this PRD owns the contract only | queued (ι) |
 
 ## Contract section (B+H)
 
@@ -736,23 +789,71 @@ Invariants:
 
 ### Reify seam contract (owned here; implemented by the reify PRD that ι triggers)
 
-The tree tier needs nothing from Reify: the orchestrator keys the whole verify on
-the merge tree OID, the rendered spec and the toolchain fingerprint, and replays
-or runs. The per-step tier is Reify code and is out of scope here; what this PRD
-fixes is the seam, so neither side can drift (Leo, 2026-09-19, option 2):
+The tree tier needs one thing from Reify: its test leg writing the test-count
+attestation (`orchestrator/src/orchestrator/verify_cache/attested_counts.py`), filed
+as reify task 11975 (from dark-factory task 11446). Without it the test leg is never admitted, so no tree
+green is recorded. Otherwise the orchestrator keys the whole verify on the merge tree
+OID, the rendered spec and the toolchain fingerprint, and replays or runs. The per-step tier is Reify code and is out of scope here; what this PRD
+fixes is the seam, so neither side can drift (Leo, 2026-09-19, option 2).
 
-- **Step verdict sidecar.** `scripts/verify.sh` reports, per plan step, `{step,
-  started_at, ended_at, rc, skipped: bool}` in the per-run sidecar that reify task
-  7424 introduces and that is archived on pass as well as fail. Step names are the
-  eight plan steps 7424 stamps (preflight, gui vitest, clippy, release pre-builds,
-  infra pool, debug nextest, release nextest, gui-feature nextest); the orchestrator
-  treats the name string as the unit id and stores nothing it did not see reported.
+**Reify's side as landed** (measured against reify main `5e6222540b`, 2026-12-14):
+
+- **Entry point.** `scripts/verify.sh` is a two-line `exec` shim over
+  `scripts/verify.py` (reify 9112). The plan is built in
+  `scripts/reify_verify/build.py`; `--print-plan=json` projects it
+  (`scripts/reify_verify/render.py::_step_data`).
+- **Ledger.** Reify 7424's sidecar is `scripts/verify-ledger.py`, schema
+  `reify.verify-run/1` (reify `docs/notes/verify-instrumentation-ledger.md`). It
+  writes one record per top-level executed run, pass or fail, to
+  `<main checkout>/data/verify-logs/verify-runs.jsonl`. Each record's `steps[]`
+  holds `{index, cmd, phase, began_at, ended_at, wall_secs, rc}`. The start
+  timestamp is `began_at`. There is no `step` field and no
+  `skipped` field. The timing fields and `rc` are null for a step that never ran.
+- **Steps have no stable id.** There is no fixed-size, fixed-name set of plan steps. Each
+  step carries a `phase` from reify's `Phase` enum (`scripts/reify_verify/phase.py`,
+  21 values), and a phase is not unique within a plan: the 2026-12-14 local merge
+  record had 23 steps, with `preflight` x5, `gui_node` x3, `bookkeeping` x3 and
+  `release_prebuild` x2. `index` shifts with plan shape, and the `--print-plan=json`
+  projection carries no stable id either. Neither `phase` nor `index` is a unit
+  id, so the orchestrator cannot key a step by a name string today.
+- **Ledger is per host.** The workstation ledger's 773 merge-role records
+  (2026-11-09..12-14) all name local warm-lane lanes, while reify merges mostly
+  verify remotely (`verify_host_policy: prefer_remote`). A remote verify leaves no
+  record in the workstation's ledger.
+- **Nothing on either side consumes the skip set.** dark-factory has no
+  `DF_VERIFY_SKIP_STEPS` in `orchestrator/src` or `shared/src` and no reader of the
+  reify per-step sidecar. Reify's `verify.py` does not read `DF_VERIFY_SKIP_STEPS`.
+
+**What a per-step tier still needs** (each item is a precondition for the rules
+below; none exists today):
+
+1. Reify: a unique, stable step id in the plan and in its `--print-plan=json`
+   projection, stable across plan-shape changes (unlike `index`, and unlike
+   `phase`, which repeats).
+2. Reify: a `skipped` flag in the `steps[]` record of `reify.verify-run/1`.
+3. Reify: `verify.py` honouring `DF_VERIFY_SKIP_STEPS` under `DF_VERIFY_ROLE=merge`.
+4. Reify: one machine-readable step-to-inputs table.
+5. DF: env injection of the skip set, and a sidecar reader that also works for
+   remote runs (the ledger a remote verify writes is on the remote host, not the
+   workstation's `verify-runs.jsonl`).
+
+Items 1-4 are the reify PRD's; item 5 is γ's generic side. γ (task 5653) has
+landed without item 5, so no task owns it yet: a DF task must be filed for it, for
+example when the reify PRD decomposes.
+
+**The contract** (target state; it holds once the items above exist):
+
+- **Step verdict sidecar.** Reify reports, per plan step, `{step_id, began_at,
+  ended_at, rc, skipped: bool}` in the `reify.verify-run/1` `steps[]` record
+  (existing fields `index`, `cmd`, `phase`, `wall_secs` stay), archived on pass as
+  well as fail. `step_id` is the stable id of need 1; the orchestrator treats it as
+  the unit id and stores nothing it did not see reported.
 - **Step inputs declaration.** One machine-readable table in Reify (the reify PRD
-  decides its file) mapping each step to the repo paths it reads; the orchestrator
-  derives each step's key from those subtree OIDs plus the tree-tier inputs. A step
-  absent from the table is unkeyable and never cached.
+  decides its file) mapping each step id to the repo paths it reads; the
+  orchestrator derives each step's key from those subtree OIDs plus the tree-tier
+  inputs. A step absent from the table is unkeyable and never cached.
 - **Skip set.** The orchestrator passes `DF_VERIFY_SKIP_STEPS=<comma-separated step
-  names>` in the verify environment; `verify.sh` honours it only when
+  ids>` in the verify environment; `verify.py` honours it only when
   `DF_VERIFY_ROLE=merge` and marks each honoured step `skipped: true` in the
   sidecar with the entry id it was given. Any step not honoured runs, and the
   orchestrator records the run's verdict, not its own expectation.
@@ -760,9 +861,25 @@ fixes is the seam, so neither side can drift (Leo, 2026-09-19, option 2):
   sidecar did not report on the recording run, and never records a green for a
   step reported `skipped`. Log mode on Reify = the skip set is computed and
   recorded on the event but not passed.
-- **Ownership.** This PRD's γ implements the generic side (env injection, sidecar
-  read, per-step units for any project that reports steps); the reify PRD owns
-  the table, the `verify.sh` change, and the infra tests that execute both.
+- **Ownership.** This PRD's γ implements the generic side (env injection; sidecar
+  read for local and remote runs, the remote transport being open question 1 below;
+  per-step units for any project that reports steps); the reify PRD owns the step
+  id, the `skipped` flag, the table, the `verify.py` change, and the infra tests
+  that execute both.
+
+**Open questions for Leo (not decided here; left for the reify PRD authoring
+session).**
+
+1. **Remote transport.** The ledger is per host and a remote verify writes no
+   workstation record, so the sidecar read cannot be a plain read of the
+   workstation's `verify-runs.jsonl`. Whether remote runs return their per-step
+   record through the verify result channel, or the reader fetches the remote
+   ledger, is a transport choice that touches the ownership split (γ's reader vs
+   reify's emission).
+2. **Entry id on a skipped step.** The skip set rule has `verify.py` record the
+   entry id it was given for each honoured step, but `DF_VERIFY_SKIP_STEPS` carries
+   step ids only and the sidecar's `steps[]` shape has no entry-id field. How an
+   entry id reaches `verify.py`, and which `steps[]` field records it, is open.
 
 ## Boundary-test sketch (B+H — task η's signal)
 
@@ -773,7 +890,7 @@ points with an injected registry path.
 | # | Scenario | Preconditions | Postconditions |
 |---|---|---|---|
 | 1 | first gate records | empty registry, mode `on`, green tree | all units `ran_green`; registry holds one entry per unit; event lists units |
-| 2 | disjoint change replays | entry for `alpha`; change only `beta/` | `alpha` legs `cache_hit` with evidence id; `beta` `ran_green`; wall < run 1 |
+| 2 | disjoint change replays | entry for `alpha`; change only `beta/` | `alpha` legs `cache_hit` with evidence id; `beta` `ran_green`; run 2's leg executions are a strict sub-multiset of run 1's: no `alpha` leg runs and none re-runs (amended task 13396: measured as leg executions, not time) |
 | 3 | dep change misses | change `alpha/src` | `beta` misses (closure), `alpha` misses |
 | 4 | root input change misses all | edit `uv.lock` | every unit misses |
 | 5 | toolchain change misses all | pyright version bump in lockfile | every unit misses |
@@ -856,3 +973,13 @@ Phase 1 = α, β. Phase 2 (vertical slice, user-observable) = γ, γ2, δ, ε, �
    ship the view as a file. Decide in γ2.
 7. **Per-test tier on remote runners** (A5.3). Revisit once ζ2 has landed and its recordings'
    size is known.
+8. **What one leak is, for the kill switch's streak** (decision 7; raised 2026-12-07 in task
+   13049's review). Decision 7 was ruled when every leak was a whole module. Since task 13049,
+   each charged per-test unit counts as its own leak (`verify_cache/audit.py::_next_state`
+   counts leak identities). So one cause that fails two replayed tests of a module at one
+   landing, such as a read neither recording captured, trips the 14-day disable in a single
+   pass, where the same cause on a module-tier replay only starts the streak. That errs
+   toward disabling, which costs throughput and an L2 blocker but never a false green. The
+   alternative is one leak per (landing, module), or per root cause. Needs Leo's ruling
+   before the per-test tier replays in merge mode: ticket `tkt_0RXVH85F5FCJCH4FHGFMJG33VG`
+   (filed by task 13049).

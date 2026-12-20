@@ -23,6 +23,8 @@ from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from shared.project_layout import verify_logs_dir
+
 from orchestrator import chronic_flake
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_recorder import record_merge_flake_suppression
@@ -44,7 +46,7 @@ from orchestrator.merge_lane.verify_failure_outcome import (
     red_verify_outcome,
     verify_hit_enospc,
 )
-from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
+from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
 from orchestrator.verify import (
@@ -120,9 +122,10 @@ def merge_boundary_module_configs(
     ``WorkflowRunner._resolve_module_configs`` returns ``[]`` whenever
     ``self.modules`` is empty, i.e. docs-only and root-file tasks — is
     verified today, even at breadth='full', through the GLOBAL fallback on
-    BOTH legs: ``build_merge_verify_spec`` sources ``global_verify_command``
-    precisely because the projected set is empty (INV-1, task 2883), and
-    ``run_scoped_verification``'s own widening sits INSIDE its ``if
+    BOTH legs: the empty projected set routes both to
+    ``run_scoped_verification``'s no-module global fallback, which runs the
+    dispatcher's globals because the spec always carries them (INV-1, task
+    2883; task 7467), and ``run_scoped_verification``'s own widening sits INSIDE its ``if
     module_configs:`` guard, so an empty set falls through to
     ``_derive_fallback_runs``. Widening ``[]`` to the whole registry here
     would silently re-point both of those legs at a per-module full-suite
@@ -184,7 +187,7 @@ async def run_post_merge_verify(
     on_result: Callable[[VerifyResult], None] | None = None,
     verdict_sink: VerdictSink | None = None,
     shadow_baseline_sink: dict[str, str] | None = None,
-    quarantine_divergent: Callable[[str], None] | None = None,
+    quarantine_divergent: Callable[[str, str], None] | None = None,
     keep_worktrees: Collection[Path] | None = None,
     runner: VerifyRunner | None = None,
     escalation_queue: Any = None,
@@ -248,7 +251,8 @@ async def run_post_merge_verify(
             warm shadow baseline (no phantom ``only_cold`` divergence).
         quarantine_divergent: The divergence-quarantine sink for the land-time
             cross-check (task 2822): on a remote PASS / local trust-anchor FAIL
-            split it is handed the remote's name — the lane passes
+            split it is handed the remote's name and the bench reason
+            (task 7267) — the lane passes
             ``host_quarantine.py::HostQuarantine.quarantine_divergent``.
             ``None`` records no host name; the cross-check still fails closed.
         keep_worktrees: Additional worktrees to protect during any disk-pressure
@@ -387,7 +391,7 @@ class _PostMergeVerify:
     on_result: Callable[[VerifyResult], None] | None
     verdict_sink: VerdictSink | None
     shadow_baseline_sink: dict[str, str] | None
-    quarantine_divergent: Callable[[str], None] | None
+    quarantine_divergent: Callable[[str, str], None] | None
     keep_worktrees: Collection[Path] | None
     runner: VerifyRunner | None
     escalation_queue: Any
@@ -426,7 +430,7 @@ class _PostMergeVerify:
 
     @property
     def archive_root(self) -> Path:
-        return self.req.config.project_root / 'data' / 'verify-logs'
+        return verify_logs_dir(self.req.config.project_root)
 
     async def run(self) -> MergeOutcome | None:
         # Pre-verify disk guard: if free space is low, prune stale merge
@@ -474,9 +478,8 @@ class _PostMergeVerify:
         task_files = await self._task_files()
         # Projected from the SAME effective set the LocalRunner receives
         # (INV-5), so the remote's reconstruction of it yields the identical
-        # module set.  build_merge_verify_spec sources global_verify_command
-        # ONLY when the projected set is empty, and the boundary never widens
-        # an empty set, so a zero-module task keeps its global fallback
+        # module set.  The boundary never widens an empty set, so a
+        # zero-module task keeps its global fallback
         # (test_merge_boundary_effective_module_configs.py::
         # TestMergeBoundaryLeavesTheZeroModuleTaskAlone).
         spec = build_merge_verify_spec(self.req.config, self.effective_module_configs, task_files)
@@ -503,18 +506,15 @@ class _PostMergeVerify:
         return await self._pass_outcome(verify)
 
     async def _task_files(self) -> tuple[str, ...] | None:
-        """The verify's task files: the request's own, else derived on THIS host.
+        """The verify's scope, decided once, here on the dispatching host.
 
-        Mechanism 5b: when Lever C is on and task_files was not supplied, the
-        scope is derived on the DISPATCHING host (which has a fresh main), so
-        the spec ships a faithful non-None task_files and the remote never
-        derives it against its own possibly-stale main.  Lever C off keeps the
-        local-only path byte-identical.
+        The scope is the request's own files, else ``_derive_task_files_from_git``
+        against this host's fresh main.  None (no diff, or git failed) is the
+        full gate, which every leg then runs (verify_runner.py::LocalRunner).
+        No leg derives a scope of its own.
         """
         if self.req.task_files is not None:
             return tuple(self.req.task_files)
-        if not self.req.config.enabled_verify_runners:
-            return None
         derived = await _derive_task_files_from_git(self.merge_wt, self.req.config)
         return tuple(derived) if derived else None
 
@@ -569,9 +569,13 @@ class _PostMergeVerify:
         *,
         verify_cache: CacheAccess | None = None,
         narrow_gate: NarrowGateDecision | None = None,
+        dispatch_reason: RunnerReason | None = None,
     ) -> LocalRunner:
         """The local scoped + unscoped bundle; outside the cache unless given *verify_cache*,
-        so the cross-check's trust anchor always runs, and on the full gate unless given *narrow_gate*."""
+        so the cross-check's trust anchor always runs, and on the full gate unless given *narrow_gate*.
+        It carries the dispatch's chain task ids when known, and *dispatch_reason* when given: the
+        primary gate gets none, as its merge_verify row carries runner_reason under its run_key."""
+        members = None if self.dispatch_facts is None else self.dispatch_facts.members
         return LocalRunner(
             self.merge_wt, self.req.config, self.effective_module_configs, task_files,
             run_scoped=self.verifier.run_scoped,
@@ -581,6 +585,8 @@ class _PostMergeVerify:
             event_store=self.event_store,
             verify_cache=verify_cache,
             narrow_gate=narrow_gate,
+            chain_task_ids=None if members is None else members.task_ids,
+            dispatch_reason=dispatch_reason,
         )
 
     def _holds_merge_lane_lease(self) -> bool:
@@ -797,7 +803,7 @@ class _PostMergeVerify:
         return CrossCheck(
             git_ops=self.git_ops, req=self.req, merge_wt=self.merge_wt,
             merge_sha=self.merge_sha, spec=spec, remote=remote,
-            trust_anchor=self._local_runner(task_files),
+            trust_anchor=self._local_runner(task_files, dispatch_reason=RunnerReason.CROSS_CHECK),
             event_store=self.event_store, escalation_queue=self.escalation_queue,
             halt_hook=self.halt_hook, quarantine_divergent=self.quarantine_divergent,
             record_observation=self._record_observation,
@@ -856,6 +862,7 @@ class _PostMergeVerify:
             main_health_probe_handles=self.main_health_probe_handles,
             merge_base_sha=self.merge_base_sha, main_sha=self.main_sha,
             origin_is_local=self.runner is None or getattr(self.runner, 'is_local', True),
+            own_members=self.chain_items,
         )
 
     async def _pass_outcome(self, verify: VerifyResult) -> MergeOutcome | None:

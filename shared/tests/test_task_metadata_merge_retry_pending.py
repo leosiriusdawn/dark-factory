@@ -18,36 +18,14 @@ from __future__ import annotations
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from shared.task_metadata import (
-    MergeRetryPending,
-    TaskMetadata,
-    parse_metadata,
-)
+from shared.merge_retry_pending import MergeRetryPending
+from shared.task_metadata import TaskMetadata, parse_metadata
 
 _WELL_FORMED_SLICE = {
     'branch_head': 'a' * 40,
     'base_sha': 'b' * 40,
     'resolved_at': '2026-07-20T05:00:00+00:00',
 }
-
-
-class TestMergeRetryPendingModel:
-    """The MergeRetryPending sub-model in isolation."""
-
-    def test_constructs_with_required_fields(self):
-        m = MergeRetryPending(**_WELL_FORMED_SLICE)
-        assert m.branch_head == 'a' * 40
-        assert m.base_sha == 'b' * 40
-        assert m.resolved_at == '2026-07-20T05:00:00+00:00'
-
-    def test_missing_branch_head_raises(self):
-        with pytest.raises(ValidationError):
-            MergeRetryPending(base_sha='b' * 40, resolved_at='2026-07-20T05:00:00+00:00')  # type: ignore[call-arg]
-
-    def test_extra_fields_allowed_and_round_trip(self):
-        # extra='allow' so a newer writer's field survives round-trip.
-        m = MergeRetryPending(x_note='keep', **_WELL_FORMED_SLICE)  # type: ignore[call-arg]
-        assert m.model_dump()['x_note'] == 'keep'
 
 
 class TestMergeRetryPendingParse:

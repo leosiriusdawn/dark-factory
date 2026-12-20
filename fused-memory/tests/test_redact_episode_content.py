@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _fm_helpers import extract_cypher, extract_params
 from _graph_access_fake import FakeGraphAccess
+from _injected_backends import injected_backends
 
 from fused_memory.backends.graphiti_client import GraphitiBackend, NodeNotFoundError
 
@@ -284,7 +285,7 @@ class TestMemoryServiceRedactEpisodeContent:
     @pytest.fixture
     def service(self, mock_config, build_memory_service):
         svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        svc.graphiti.redact_episode_content = AsyncMock(return_value={
+        injected_backends(svc).graphiti.redact_episode_content = AsyncMock(return_value={
             'uuid': _EPISODE_UUID,
             'group_id': _GROUP_ID,
             'old_content': _DIRTY_CONTENT,
@@ -300,7 +301,7 @@ class TestMemoryServiceRedactEpisodeContent:
             project_id=_GROUP_ID,
         )
 
-        service.graphiti.redact_episode_content.assert_awaited_once_with(
+        injected_backends(service).graphiti.redact_episode_content.assert_awaited_once_with(
             _EPISODE_UUID, group_id=_GROUP_ID, new_content=_CLEAN_CONTENT,
         )
         assert result['status'] == 'redacted'
@@ -311,13 +312,13 @@ class TestMemoryServiceRedactEpisodeContent:
     @pytest.mark.asyncio
     async def test_does_not_delete_the_episode(self, service):
         """The service layer must not reach for delete_episode either."""
-        service.graphiti.remove_episode = AsyncMock()
+        injected_backends(service).graphiti.remove_episode = AsyncMock()
         await service.redact_episode_content(
             episode_uuid=_EPISODE_UUID,
             new_content=_CLEAN_CONTENT,
             project_id=_GROUP_ID,
         )
-        service.graphiti.remove_episode.assert_not_awaited()
+        injected_backends(service).graphiti.remove_episode.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_logs_via_write_journal(self, service):
@@ -337,7 +338,7 @@ class TestMemoryServiceRedactEpisodeContent:
 
     @pytest.mark.asyncio
     async def test_backend_failure_propagates(self, service):
-        service.graphiti.redact_episode_content = AsyncMock(
+        injected_backends(service).graphiti.redact_episode_content = AsyncMock(
             side_effect=NodeNotFoundError('Episodic node not found: nope')
         )
         with pytest.raises(NodeNotFoundError):

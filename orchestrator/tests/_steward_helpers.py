@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from escalation.models import Escalation
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.event_store import EventType
 

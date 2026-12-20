@@ -18,6 +18,7 @@ from typing import Protocol
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.task_statuses import TaskStatus
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,7 @@ SLOT_EXCEPTION_BACKSTOP_ROLE = 'orchestrator-slot-backstop'
 
 
 class _StatusWriter(Protocol):
-    async def set_task_status(self, task_id: str, status: str) -> None: ...
+    async def set_task_status(self, task_id: str, status: TaskStatus) -> None: ...
 
 
 class SlotExceptionStreaks:
@@ -131,7 +132,7 @@ async def block_repeated_slot_failure(
             escalation_queue, task_id, exc=exc, filing_claimant_run_id=filing_claimant_run_id,
         )
     try:
-        await scheduler.set_task_status(task_id, 'blocked')
+        await scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
     except Exception as write_exc:
         logger.warning(
             'Task %s: blocked write after %d consecutive slot exceptions failed: %s: %s',

@@ -22,7 +22,8 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from shared.cli_invoke import SubprocessResult, invoke_claude_agent
+from shared.cli_invoke import invoke_claude_agent
+from shared.cli_result import SubprocessResult
 
 from orchestrator.agents.invoke import _invoke_claude_with_sandbox
 
@@ -168,6 +169,8 @@ async def _drive_sandbox(inputs: dict[str, Any], cwd: Path) -> list[str]:
         cwd: Path,
         sandbox_modules: list[str],
         writable_extras: list[str] | None = None,
+        *,
+        canon_root: str = '',
     ) -> list[str]:
         return _SANDBOX_SENTINEL_PREFIX + cmd
 

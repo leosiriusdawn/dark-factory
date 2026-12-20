@@ -66,7 +66,7 @@ def test_event_data_uses_lower_case_enum_values() -> None:
         'duration_secs': 3.0,
         'host': 'local',
     }
-    red = _red(ScanBlocker.LEG_RED, complete=False).to_event_data()
+    red = _red(ScanBlocker.UNSCOPED_GATE, complete=False).to_event_data()
     assert red['evidence'] == 'red'
     assert red['failing'] == {
         'checks': [
@@ -75,7 +75,7 @@ def test_event_data_uses_lower_case_enum_values() -> None:
             {'kind': 'type', 'module': 'shared', 'test_id': None},
         ],
         'complete': False,
-        'blocker': 'leg_red',
+        'blocker': 'unscoped_gate',
     }
     assert [type(v) for v in red['failing']['checks'][0].values()] == [str, type(None), str]
 
@@ -99,25 +99,26 @@ def _set(data: dict, path: tuple[str | int, ...], value: object) -> dict:
 
 
 @pytest.mark.parametrize(
-    ('data', 'path', 'field'),
+    ('data', 'path', 'field', 'value'),
     [
-        (_pass().to_event_data(), ('evidence',), 'evidence'),
-        (_none(NoEvidence.INFRA).to_event_data(), ('no_evidence',), 'no_evidence'),
-        (_red_data(), ('failing', 'blocker'), 'failing.blocker'),
-        (_red_data(), ('failing', 'checks', 0, 'kind'), 'failing.checks[0].kind'),
-        (_red_data(), ('failing', 'checks', 2, 'kind'), 'failing.checks[2].kind'),
+        (_pass().to_event_data(), ('evidence',), 'evidence', 'MAYBE'),
+        (_none(NoEvidence.INFRA).to_event_data(), ('no_evidence',), 'no_evidence', 'MAYBE'),
+        (_red_data(), ('failing', 'blocker'), 'failing.blocker', 'MAYBE'),
+        pytest.param(_red_data(), ('failing', 'blocker'), 'failing.blocker', 'leg_red', id='retired_leg_red'),
+        (_red_data(), ('failing', 'checks', 0, 'kind'), 'failing.checks[0].kind', 'MAYBE'),
+        (_red_data(), ('failing', 'checks', 2, 'kind'), 'failing.checks[2].kind', 'MAYBE'),
     ],
 )
 def test_unknown_enum_value_names_its_field_and_value(
-    data: dict, path: tuple[str | int, ...], field: str
+    data: dict, path: tuple[str | int, ...], field: str, value: str
 ) -> None:
     with pytest.raises(MergeEvidenceDecodeError) as raised:
-        VerdictFacts.from_event_data(_set(data, path, 'MAYBE'))
+        VerdictFacts.from_event_data(_set(data, path, value))
 
     assert raised.value.field == field
-    assert raised.value.value == 'MAYBE'
+    assert raised.value.value == value
     assert field in str(raised.value)
-    assert 'MAYBE' in str(raised.value)
+    assert value in str(raised.value)
 
 
 @pytest.mark.parametrize(

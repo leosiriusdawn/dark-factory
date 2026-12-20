@@ -24,12 +24,14 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import seed_repo
 from _orch_helpers import git_env_with_ceiling, pydantic_spec
+from shared.execution_path import ExecutionPath
 from shared.task_transitions import outcome_allows_status
 
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -253,6 +255,26 @@ class TestReadyToMergeHappyPath:
         )
         assert len(rows) == 1
         assert (rows[0].get('data') or {}).get('source') == 'architect-desync'
+
+    async def test_the_merge_queued_row_records_the_worker_s_depth(self, tmp_path: Path):
+        """The architect-desync submit hands the merge worker's pipeline depth
+        to merge_queued (task 5622)."""
+        f = _make(tmp_path=tmp_path)
+        f.wf.merge_worker = SimpleNamespace(pipeline_depth=lambda: 6)
+        await _report(f, _TIP)
+
+        [row] = f.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TASK_ID,
+        )
+        assert (row.get('data') or {}).get('queue_depth') == 6
+
+    async def test_without_a_worker_the_row_omits_the_depth(self, tmp_path: Path):
+        f = await self._run(tmp_path)
+
+        [row] = f.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TASK_ID,
+        )
+        assert 'queue_depth' not in (row.get('data') or {})
 
     async def test_stamps_the_idempotency_marker(self, tmp_path: Path):
         f = await self._run(tmp_path)
@@ -1167,7 +1189,7 @@ class TestReadyToMergeDispatch:
         of the live exit chain fired — not either handler's behaviour (covered
         exhaustively above).
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         f = _make(tmp_path=tmp_path)
         worktree = f.wf.worktree
@@ -1196,7 +1218,7 @@ class TestReadyToMergeDispatch:
             outcome = await f.wf._plan()
         else:
             f.wf.briefing.build_simple_task_prompt = AsyncMock(return_value='P')
-            outcome = await f.wf._run_simple_task()
+            outcome = await f.wf._run_single_session(ExecutionPath.SIMPLE_TASK)
         return already_done, ready_to_merge, outcome
 
     @pytest.mark.parametrize('site', ['architect', 'simple'])

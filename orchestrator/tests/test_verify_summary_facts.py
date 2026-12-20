@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Literal
 
 import pytest
 from _command_capture_files import write_capture_directory
+from _verify_virtual_clock import virtual_clock_leg_io
 from shared.testing_virtual_clock import virtual_clock_test
 
 if TYPE_CHECKING:
@@ -710,15 +711,7 @@ class TestASegmentedLegCarriesOneRecordPerSegment:
             _assert_iso_ordered(record)
 
     @virtual_clock_test
-    async def test_a_segment_that_never_ran_has_no_record(self, tmp_path, monkeypatch):
-        from orchestrator.pytest_temp_root import PytestTempRoot
-
-        @contextlib.asynccontextmanager
-        async def default_temp_root():
-            yield PytestTempRoot(None)
-
-        # The real root is allocated and removed on a thread, which the virtual clock refuses.
-        monkeypatch.setattr('orchestrator.verify.private_pytest_temp_root', default_temp_root)
+    async def test_a_segment_that_never_ran_has_no_record(self, tmp_path):
         capturing = _capturing()
 
         async def first_segment_spends_the_budget(cmd, cwd, timeout, *args, **kwargs):
@@ -727,7 +720,8 @@ class TestASegmentedLegCarriesOneRecordPerSegment:
                 await asyncio.sleep(1.5)
             return outcome
 
-        test = await self._run(tmp_path, first_segment_spends_the_budget, timeout_secs=1)
+        with virtual_clock_leg_io():
+            test = await self._run(tmp_path, first_segment_spends_the_budget, timeout_secs=1)
 
         first, second = test['segments']
         assert first['resources']['capture'] == 'exit'

@@ -40,15 +40,25 @@ from fused_memory.reconciliation.flag_dedup import (
     EntityStandingSuppressionResult,
     acknowledge_resolved_flags,
     dedup_flags,
-    filter_accounted_cluster_growth_flags,
-    filter_already_recorded_caveat_flags,
-    filter_already_tracked_systemic_patterns,
     filter_entity_standing_decisions,
+)
+from fused_memory.reconciliation.flag_filters.authorship import (
+    filter_style_only_authorship_flags,
+)
+from fused_memory.reconciliation.flag_filters.count_snapshot import (
+    filter_stale_count_snapshot_corrections,
+)
+from fused_memory.reconciliation.flag_filters.systemic_pattern import (
+    filter_already_tracked_systemic_patterns,
+)
+from fused_memory.reconciliation.flag_filters.task_state_refutations import (
     filter_false_absence_flags,
     filter_stale_bulk_get_statuses_flags,
-    filter_stale_count_snapshot_corrections,
-    filter_style_only_authorship_flags,
     filter_terminal_metadata_flags,
+)
+from fused_memory.reconciliation.flag_filters.task_text_accounting import (
+    filter_accounted_cluster_growth_flags,
+    filter_already_recorded_caveat_flags,
 )
 from fused_memory.reconciliation.flag_identity import compute_marker_signature
 from fused_memory.reconciliation.gate_owned_finding_phrasing import (
@@ -234,6 +244,8 @@ async def _dedup(flags: list[Flag], ctx: FlagChainContext) -> tuple[list[Flag], 
     The cross-project gate needs both taskmaster and known_projects, or it
     degrades to a silent no-op. Its count is published apart from the
     suppression gate's, because the signature diff merges the two causes.
+    The suppression gate's partial drops are counted apart too, because the
+    signature diff cannot tell a partial drop from a full one.
     """
     dedup_counters: dict[str, Any] = {}
     deduped = await dedup_flags(
@@ -251,6 +263,9 @@ async def _dedup(flags: list[Flag], ctx: FlagChainContext) -> tuple[list[Flag], 
         ),
         'stage1_flag_cross_project_fix_task_suppression_exhausted': int(
             dedup_counters.get('cross_project_fix_task_suppression_exhausted', 0)
+        ),
+        'stage1_flag_suppression_partial_drops': int(
+            dedup_counters.get('suppression_partial_drops', 0)
         ),
         'stage1_completion_markers_self_deleted': sum(
             1 for f in deduped if f.get('completion_marker_self_deleted') is True

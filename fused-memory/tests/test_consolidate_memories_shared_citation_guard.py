@@ -37,7 +37,7 @@ from test_consolidate_memories_tool import (
     make_service,
 )
 
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.server.tools import create_mcp_server
 
 

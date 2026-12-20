@@ -167,11 +167,11 @@ IN_SCOPE_CATEGORIES: frozenset[str] = frozenset({
 })
 """The two categories this task scopes the sweep to.
 
-Both are GRAPHITI-primary (models/enums.py:36-40), which is exactly WHY the
+Both are GRAPHITI-primary (``models/enums.py::GRAPHITI_PRIMARY``), which is exactly WHY the
 label has to be recovered from ``source_description`` above rather than read
 off a field: Graphiti persists no ``category`` property on Episodic nodes,
-Entity nodes, or RELATES_TO edges, and ``MemoryService._search_graphiti``
-hardcodes ``category=None`` (:3521) when it reads them back.
+Entity nodes, or RELATES_TO edges, and ``services/memory_reads.py::_graph_search_result``,
+which ``MemoryReads._search_graphiti`` reads them back through, hardcodes ``category=None``.
 """
 
 

@@ -9,6 +9,7 @@ member is unrecoverable, so ``_member`` rebuilds its shape.
 from __future__ import annotations
 
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from _filing_tools import call_promote
@@ -106,6 +107,7 @@ class TestRow10SilentAllInfoPromoteIsRefused:
             'members': [m.id for m in members],
             'unusable': [],
             'derived_severity': 'info',
+            'next_action': mock.ANY,
         }
         assert _level_two_records(queue) == []
 

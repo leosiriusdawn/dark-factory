@@ -308,6 +308,36 @@ def test_the_peak_window_is_closed_at_both_ends_like_the_resolver_s(runs_db):
     assert peak.at_or_over_ceiling is None
 
 
+@pytest.mark.defect("review:9812:d1754c8a293a")
+def test_a_run_retried_across_attempts_costs_every_attempt_in_the_review_total(
+    runs_db, runs_db_path, save_invocation_attempts,
+):
+    """A discarded attempt was still spent, so the run's cost and the arm's total include it.
+
+    The review's cost total then agrees with the audit's spend over the same window.
+    """
+    save_invocation_attempts(
+        runs_db_path, model=FABLE, task_id='4377', invocation_id='inv-4377', attempts=(
+            (0.5, _at(hours=2), _at(hours=2, minutes=5)),
+            (0.25, _at(hours=2, minutes=10), _at(hours=2, minutes=15)),
+            (1.25, _at(hours=2, minutes=20), _at(hours=2, minutes=30)),
+        ),
+    )
+
+    summary = review_model_admission.summarize_outcomes(
+        audit_model_admission.scan_invocations(runs_db, model=FABLE, since=APPLY),
+    )
+    spend = audit_model_admission.spend_in_window(
+        runs_db, model=FABLE, window_start=APPLY, window_end=APPLY + timedelta(hours=24),
+        ceiling_usd=None,
+    )
+
+    assert summary.runs == 1
+    assert summary.cost_total_usd == pytest.approx(2.0)
+    assert summary.cost_usd_p50 == pytest.approx(2.0)
+    assert summary.cost_total_usd == pytest.approx(spend.total_usd)
+
+
 def test_the_peak_is_none_when_nothing_ran(runs_db):
     _spend(runs_db, 100.0, hours=-1)  # before since
 

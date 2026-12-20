@@ -205,7 +205,7 @@ class TestCanonicalModuleIsALeaf:
         ImportError far from the edit that caused it.
 
         The technique is the house pattern already used for
-        ``fused_memory/reconciliation/recon_pool_map.py``, which exists to break
+        ``fused_memory/recon_state/recon_pool_map.py``, which exists to break
         an analogous cycle.
         """
         probe = (

@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 from _config_overlay_files import calibration, write_overlay
+from _injected_backends import injected_backends
 from pydantic import ValidationError
 
 from fused_memory.config.overlay import OVERLAY_ENV_VAR
@@ -770,6 +771,8 @@ class TestWriteTriageJudgeLeavesAreGreenTier:
             ('judge_field_chars', 1_200),
             ('judge_api_url', 'http://localhost:8080/v1'),
             ('judge_api_key', 'sk-judge-test'),
+            ('judge_max_attempts', 1),
+            ('judge_retry_base_delay_seconds', 0.0),
         ],
     )
     def test_a_changed_judge_leaf_lands_in_applied_candidates(self, field, new_value):
@@ -798,6 +801,8 @@ class TestWriteTriageJudgeLeavesAreGreenTier:
             ('judge_field_chars', 'resolve_judge_field_chars', 1_200),
             ('judge_api_url', 'resolve_judge_api_url', 'http://localhost:8080/v1'),
             ('judge_api_key', 'resolve_judge_api_key', 'sk-judge-test'),
+            ('judge_max_attempts', 'resolve_judge_max_attempts', 1),
+            ('judge_retry_base_delay_seconds', 'resolve_judge_retry_base_delay', 0.0),
         ],
     )
     def test_an_applied_reload_is_observed_by_the_live_resolver(
@@ -952,6 +957,65 @@ class TestIdentityLockLeafIsGreenTier:
         assert d.applied_candidates[path] == {'old': old, 'new': 1.5}
         assert path not in d.restart_required
 
+    @pytest.mark.parametrize(
+        'leaf', ['maintenance_acquire_timeout_seconds', 'maintenance_max_hold_seconds'],
+    )
+    def test_the_maintenance_leaf_is_allowlisted(self, leaf):
+        assert f'identity_lock.{leaf}' in RELOADABLE_FIELDS
+
+    @pytest.mark.parametrize(
+        'leaf', ['maintenance_acquire_timeout_seconds', 'maintenance_max_hold_seconds'],
+    )
+    def test_a_changed_maintenance_value_lands_in_applied_candidates(self, leaf):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        path = f'identity_lock.{leaf}'
+        old = getattr(live.identity_lock, leaf)
+        assert old != 1.5
+        object.__setattr__(fresh.identity_lock, leaf, 1.5)
+
+        d = diff_config(live, fresh)
+
+        assert d.applied_candidates[path] == {'old': old, 'new': 1.5}
+        assert path not in d.restart_required
+
+
+class TestCancelReasonEnforceLeafIsGreenTier:
+    """cancel_reason.enforce (task 8264) is green tier: cancel_reason_gate.enforce_reader
+    reads it per call off the interceptor's config, so a reload binds the next cancel.
+
+    This module pins CONFIG_PATH away from the tracked YAML, so it reads the schema default;
+    tests/test_shipped_cancel_reason_config.py pins the shipped value (on since task 14073)."""
+
+    PATH = 'cancel_reason.enforce'
+
+    def test_the_leaf_is_allowlisted(self):
+        assert self.PATH in RELOADABLE_FIELDS
+
+    def test_the_code_default_leaves_it_off(self):
+        assert FusedMemoryConfig().cancel_reason.enforce is False
+
+    def test_a_flip_on_lands_in_applied_candidates(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.cancel_reason, 'enforce', True)
+
+        d = diff_config(live, fresh)
+
+        assert d.applied_candidates[self.PATH] == {'old': False, 'new': True}
+        assert self.PATH not in d.restart_required
+
+    def test_apply_reload_flips_the_live_leaf_in_place(self):
+        live = FusedMemoryConfig()
+        leaf_owner = live.cancel_reason
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.cancel_reason, 'enforce', True)
+
+        apply_reload(live, fresh)
+
+        assert live.cancel_reason is leaf_owner
+        assert live.cancel_reason.enforce is True
+
 
 class TestWriteTriagePerCategoryLeafIsGreenTierAndAtomic:
     """The per-category cutoff map (task 3357), reloaded as ONE leaf.
@@ -1084,16 +1148,16 @@ class TestTopicAnchoredRecallReloadTier:
         from _fm_helpers import install_identity_mocks
 
         service = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        service.graphiti.search = AsyncMock(return_value=[])
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        install_identity_mocks(service.graphiti)
-        service.mem0.search = AsyncMock(return_value={'results': [{
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        install_identity_mocks(injected_backends(service).graphiti)
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': [{
             'id': 'sibling-1',
             'memory': 'a narrow sibling',
             'score': 0.85,
             'metadata': {'category': 'procedural_knowledge', 'topic': 'topic-a'},
         }]})
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
         async def _search() -> None:
             # Spelled out rather than splatted from a dict: a heterogeneous
@@ -1108,7 +1172,7 @@ class TestTopicAnchoredRecallReloadTier:
             )
 
         await _search()
-        assert service.mem0.scroll_by_metadata.await_count == 1
+        assert injected_backends(service).mem0.scroll_by_metadata.await_count == 1
 
         fresh = FusedMemoryConfig()
         object.__setattr__(fresh.reconciliation, 'topic_anchored_recall_enabled', False)
@@ -1116,7 +1180,7 @@ class TestTopicAnchoredRecallReloadTier:
 
         # Same service object, no reconstruction — the next search skips the I/O.
         await _search()
-        assert service.mem0.scroll_by_metadata.await_count == 1
+        assert injected_backends(service).mem0.scroll_by_metadata.await_count == 1
 
 
 class TestLiveWorkflowWorktreeAgeLeafIsGreenTier:
@@ -1570,31 +1634,3 @@ class TestOverlayReloadNeverHalfApplies:
         assert result['applied'] == {}
         assert svc.config == before
 
-
-class TestCancelChildrenEnforceLeaf:
-    """The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md §4.14).
-
-    ζ flips it on a running server, so it must be green-tier: a restart-only flip would wait
-    for the next redeploy.
-    """
-
-    def test_tracked_yaml_ships_observe_mode(self):
-        assert FusedMemoryConfig().cancel_children.enforce is False
-
-    @pytest.mark.usefixtures('code_default_config')
-    def test_schema_default_is_observe_mode(self):
-        assert FusedMemoryConfig().cancel_children.enforce is False
-
-    def test_flip_is_applied_in_place_on_the_held_submodel(self):
-        live = FusedMemoryConfig()
-        held = live.cancel_children
-        fresh = FusedMemoryConfig()
-        object.__setattr__(fresh.cancel_children, 'enforce', True)
-
-        report = apply_reload(live, fresh)
-
-        assert report['reloaded'] is True, report['error']
-        assert report['applied'] == {'cancel_children.enforce': {'old': False, 'new': True}}
-        assert 'cancel_children.enforce' not in report['restart_required']
-        assert live.cancel_children is held
-        assert held.enforce is True

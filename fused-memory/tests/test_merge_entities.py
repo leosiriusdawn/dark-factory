@@ -2,7 +2,7 @@
 
 Covers:
 - GraphitiBackend.redirect_node_edges()
-- GraphitiBackend.delete_entity_node()
+- the deprecated node's DETACH DELETE inside merge_entities
 - GraphitiBackend.merge_entities()
 - MemoryService.merge_entities()
 - MCP tool merge_entities in tools.py
@@ -21,19 +21,31 @@ import pytest_asyncio
 from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif, unique_graph_name
 from _fm_helpers import (
     assert_ro_query_only,
+    detach_deleted_uuids,
     extract_cypher,
     extract_params,
+    log_detach_deletes,
     make_rebuild_detail,
 )
 from _graph_access_fake import FakeGraphAccess
+from _injected_backends import injected_backends
 from falkordb.asyncio import FalkorDB
 
 from fused_memory.backends.graphiti_client import (
     GraphitiBackend,
     NodeNotFoundError,
 )
+from fused_memory.backends.relates_to_schema import relocation_set_clause, reminted_uuid_overrides
 
 pytestmark = [pytest.mark.whole_tree_guard]
+
+_REDIRECT_SET_CLAUSE = relocation_set_clause(
+    new='new', old='old',
+    overrides={
+        **reminted_uuid_overrides(old='old', new_uuid='$new_uuid'),
+        'reassigned_from_node_uuid': '$dep_uuid',
+    },
+)
 
 # ---------------------------------------------------------------------------
 # step-1: GraphitiBackend.redirect_node_edges
@@ -106,8 +118,8 @@ class TestRedirectNodeEdges:
         """Phase 2 (outgoing) enumerates the redirect set by stable internal
         element ID(old) — NOT old.uuid, which may already be duplicated by a
         prior buggy merge — then redirects one edge per query, minting a
-        FRESH uuid4 for each and recording the original uuid as
-        new.superseded_edge_uuid for audit (task 2207 W6-δ / S4)."""
+        FRESH uuid4 for each under the schema's relocation rule, whose remint
+        overrides keep the original merge stamp (task 2207 W6-δ / S4)."""
 
         async def router(cypher, params=None):
             result = MagicMock()
@@ -126,7 +138,7 @@ class TestRedirectNodeEdges:
 
         outgoing_calls = [
             call for call in graph.query.call_args_list
-            if 'CREATE (sur)' in extract_cypher(call) and 'source_node_uuid' in extract_cypher(call)
+            if 'CREATE (sur)-[new:RELATES_TO]->(target)' in extract_cypher(call)
         ]
         assert len(outgoing_calls) == 2, (
             f'expected one per-edge outgoing redirect call per enumerated id, got '
@@ -144,26 +156,8 @@ class TestRedirectNodeEdges:
             assert new_uuid not in ('dep-uuid', 'sur-uuid')
             seen_new_uuids.add(new_uuid)
 
-            assert 'new.superseded_edge_uuid = old.uuid' in cypher
             assert 'ID(old) = $eid' in cypher
-            assert 'new.uuid = old.uuid' not in cypher
-
-            assert 'new.fact_embedding = old.fact_embedding' in cypher
-            assert 'new.name = old.name' in cypher
-            assert 'new.fact = old.fact' in cypher
-            assert 'new.valid_at = old.valid_at' in cypher
-            assert 'new.invalid_at = old.invalid_at' in cypher
-            # task 4986 loss mode 3: `expired_at` SET + `invalid_at` NULL is the
-            # restore hooks' deliberately-restored signature, so dropping it here
-            # re-exposes restored edges to false supersession. Kept adjacent to
-            # `invalid_at`, matching reassign_edge's SET list.
-            assert 'new.expired_at = old.expired_at' in cypher
-            assert 'new.created_at = old.created_at' in cypher
-            assert 'new.group_id = old.group_id' in cypher
-            assert 'new.episodes = old.episodes' in cypher
-            # task 4986 loss mode 4a: which node this endpoint left.
-            assert 'new.reassigned_from_node_uuid = $dep_uuid' in cypher
-            assert 'new.source_node_uuid = $sur_uuid' in cypher
+            assert _REDIRECT_SET_CLAUSE in cypher
 
         assert len(seen_new_uuids) == 2, 'each redirected edge must get a DISTINCT fresh uuid'
 
@@ -174,8 +168,8 @@ class TestRedirectNodeEdges:
         """Phase 3 (incoming) enumerates the redirect set by stable internal
         element ID(old) — NOT old.uuid, which may already be duplicated by a
         prior buggy merge — then redirects one edge per query, minting a
-        FRESH uuid4 for each and recording the original uuid as
-        new.superseded_edge_uuid for audit (task 2207 W6-δ / S4)."""
+        FRESH uuid4 for each under the schema's relocation rule, whose remint
+        overrides keep the original merge stamp (task 2207 W6-δ / S4)."""
 
         async def router(cypher, params=None):
             result = MagicMock()
@@ -194,7 +188,7 @@ class TestRedirectNodeEdges:
 
         incoming_calls = [
             call for call in graph.query.call_args_list
-            if 'CREATE (source)' in extract_cypher(call) and 'target_node_uuid' in extract_cypher(call)
+            if 'CREATE (source)-[new:RELATES_TO]->(sur)' in extract_cypher(call)
         ]
         assert len(incoming_calls) == 2, (
             f'expected one per-edge incoming redirect call per enumerated id, got '
@@ -212,83 +206,10 @@ class TestRedirectNodeEdges:
             assert new_uuid not in ('dep-uuid', 'sur-uuid')
             seen_new_uuids.add(new_uuid)
 
-            assert 'new.superseded_edge_uuid = old.uuid' in cypher
             assert 'ID(old) = $eid' in cypher
-            assert 'new.uuid = old.uuid' not in cypher
-
-            assert 'new.fact_embedding = old.fact_embedding' in cypher
-            assert 'new.name = old.name' in cypher
-            assert 'new.fact = old.fact' in cypher
-            assert 'new.valid_at = old.valid_at' in cypher
-            assert 'new.invalid_at = old.invalid_at' in cypher
-            # task 4986 loss mode 3: `expired_at` SET + `invalid_at` NULL is the
-            # restore hooks' deliberately-restored signature, so dropping it here
-            # re-exposes restored edges to false supersession. Kept adjacent to
-            # `invalid_at`, matching reassign_edge's SET list.
-            assert 'new.expired_at = old.expired_at' in cypher
-            assert 'new.created_at = old.created_at' in cypher
-            assert 'new.group_id = old.group_id' in cypher
-            assert 'new.episodes = old.episodes' in cypher
-            # task 4986 loss mode 4a: which node this endpoint left.
-            assert 'new.reassigned_from_node_uuid = $dep_uuid' in cypher
-            assert 'new.target_node_uuid = $sur_uuid' in cypher
+            assert _REDIRECT_SET_CLAUSE in cypher
 
         assert len(seen_new_uuids) == 2, 'each redirected edge must get a DISTINCT fresh uuid'
-
-
-# ---------------------------------------------------------------------------
-# step-3: GraphitiBackend.delete_entity_node
-# ---------------------------------------------------------------------------
-
-class TestDeleteEntityNode:
-    """GraphitiBackend.delete_entity_node(uuid) removes an entity node."""
-
-    @pytest.mark.asyncio
-    async def test_executes_detach_delete(self, mock_config, make_backend, make_graph_mock):
-        """Issues DETACH DELETE Cypher for the given UUID."""
-        # Pre-check uses ro_query; DETACH DELETE uses query
-        graph = make_graph_mock(ro_rows=[['NodeName', 'some summary']], q_rows=[])
-        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        await backend.delete_entity_node('node-uuid-1', group_id='test')
-        assert graph.ro_query.await_count == 1
-        assert graph.query.await_count == 1
-        # The single query call should contain DETACH DELETE
-        cypher = extract_cypher(graph.query.call_args)
-        assert 'DETACH DELETE' in cypher
-
-    @pytest.mark.asyncio
-    async def test_passes_uuid_as_param(self, mock_config, make_backend, make_graph_mock):
-        """Passes node UUID as parameter to both the pre-check and delete Cypher calls."""
-        node_uuid = 'my-node-uuid'
-        graph = make_graph_mock(ro_rows=[['Name', '']], q_rows=[])
-        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        await backend.delete_entity_node(node_uuid, group_id='test')
-        # Pre-check (ro_query) should pass uuid param
-        ro_params = extract_params(graph.ro_query.call_args)
-        assert ro_params.get('uuid') == node_uuid
-        # Delete (query) should also pass uuid param
-        q_params = extract_params(graph.query.call_args)
-        assert q_params.get('uuid') == node_uuid
-        # Exactly-once routing contract: each slot called exactly once
-        graph.ro_query.assert_awaited_once()
-        graph.query.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_raises_node_not_found_when_missing(self, mock_config, make_backend, make_graph_mock):
-        """Raises NodeNotFoundError when pre-check returns no rows."""
-        graph = make_graph_mock([])
-        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        with pytest.raises(NodeNotFoundError):
-            await backend.delete_entity_node('missing-uuid', group_id='test')
-        graph.ro_query.assert_awaited_once()  # pre-check ran exactly once
-        graph.query.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_raises_when_not_initialized(self, mock_config):
-        """Raises RuntimeError when client is not initialized."""
-        backend = GraphitiBackend(mock_config)  # client is None
-        with pytest.raises(RuntimeError, match='not initialized'):
-            await backend.delete_entity_node('node-uuid-1', group_id='test')
 
 
 # ---------------------------------------------------------------------------
@@ -296,15 +217,26 @@ class TestDeleteEntityNode:
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def backend_with_mocks(mock_config, make_backend):
+def merge_graph(make_graph_mock):
+    """The raw graph double behind ``backend_with_mocks``.
+
+    Its ro_query answers the deprecated node's pre-delete existence check as
+    present; the DETACH DELETE lands on its ``query``.
+    """
+    return make_graph_mock(ro_rows=[['DeprecatedName', 'old dep summary']], q_rows=[])
+
+
+@pytest.fixture
+def backend_with_mocks(mock_config, make_backend, merge_graph):
     """GraphitiBackend with sub-methods mocked for orchestration testing.
 
     Module-scoped rather than class-scoped because two classes consume it:
     TestMergeEntities drives the orchestration, TestMergeEntitiesStructuredLog
     drives the record that orchestration emits. One fixture, not a parallel
-    copy per class.
+    copy per class. The node delete itself is not stubbed: it is observed as
+    the DETACH DELETE write on ``merge_graph``.
     """
-    backend = make_backend(mock_config)
+    backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': merge_graph}))
     backend.get_node_text = AsyncMock(side_effect=[
         ('DeprecatedName', 'old dep summary'),   # first call: deprecated node
         ('SurvivingName', 'old sur summary'),     # second call: surviving node
@@ -319,7 +251,6 @@ def backend_with_mocks(mock_config, make_backend):
         'already_linked': 1,
     })
     backend.count_foreign_relationships = AsyncMock(return_value=1)
-    backend.delete_entity_node = AsyncMock()
     backend.dedup_valid_edges_for_node = AsyncMock(return_value=0)
     backend.refresh_entity_summary = AsyncMock(return_value=make_rebuild_detail(
         'sur-uuid', 'SurvivingName',
@@ -328,6 +259,42 @@ def backend_with_mocks(mock_config, make_backend):
         edge_count=3,
     ))
     return backend
+
+
+class TestMergeDetachDelete:
+    """merge_entities removes the deprecated node with one DETACH DELETE write."""
+
+    def test_delete_entity_node_is_not_public(self):
+        assert not hasattr(GraphitiBackend, 'delete_entity_node')
+
+    @pytest.mark.asyncio
+    async def test_executes_detach_delete_of_the_deprecated_node(
+        self, backend_with_mocks, merge_graph,
+    ):
+        """The deprecated uuid is the param of both the pre-check and the DETACH DELETE."""
+        await backend_with_mocks.merge_entities('dep-uuid', 'sur-uuid', group_id='test')
+        assert detach_deleted_uuids(merge_graph) == ['dep-uuid']
+        merge_graph.query.assert_awaited_once()
+        merge_graph.ro_query.assert_awaited_once()
+        assert extract_params(merge_graph.ro_query.call_args).get('uuid') == 'dep-uuid'
+
+    @pytest.mark.asyncio
+    async def test_node_gone_at_the_delete_raises_node_not_found(
+        self, backend_with_mocks, merge_graph,
+    ):
+        """An empty pre-check raises NodeNotFoundError and issues no write."""
+        merge_graph.ro_query.side_effect = None
+        merge_graph.ro_query.return_value = MagicMock(result_set=[])
+        with pytest.raises(NodeNotFoundError):
+            await backend_with_mocks.merge_entities('dep-uuid', 'sur-uuid', group_id='test')
+        merge_graph.query.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_raises_when_not_initialized(self, mock_config):
+        """Raises RuntimeError when client is not initialized."""
+        backend = GraphitiBackend(mock_config)  # client is None
+        with pytest.raises(RuntimeError, match='not initialized'):
+            await backend.merge_entities('dep-uuid', 'sur-uuid', group_id='test')
 
 
 class TestMergeEntities:
@@ -363,8 +330,8 @@ class TestMergeEntities:
             await backend.merge_entities('dep-uuid', 'missing-sur', group_id='test')
 
     @pytest.mark.asyncio
-    async def test_calls_in_correct_order(self, backend_with_mocks):
-        """Calls redirect_node_edges, then delete_entity_node, then
+    async def test_calls_in_correct_order(self, backend_with_mocks, merge_graph):
+        """Calls redirect_node_edges, then issues the DETACH DELETE, then
         dedup_valid_edges_for_node, then refresh_entity_summary."""
         backend = backend_with_mocks
         call_order = []
@@ -381,9 +348,7 @@ class TestMergeEntities:
         backend.count_foreign_relationships = AsyncMock(
             side_effect=lambda *a, **kw: call_order.append('residual') or 0
         )
-        backend.delete_entity_node = AsyncMock(
-            side_effect=lambda *a, **kw: call_order.append('delete')
-        )
+        log_detach_deletes(merge_graph, call_order)
         backend.dedup_valid_edges_for_node = AsyncMock(
             side_effect=lambda *a, **kw: call_order.append('dedup') or 0
         )
@@ -392,7 +357,7 @@ class TestMergeEntities:
         )
         await backend.merge_entities('dep-uuid', 'sur-uuid', group_id='test')
         # The MENTIONS relocation MUST precede the delete. This is the whole
-        # point of loss mode 1: delete_entity_node's DETACH DELETE destroys
+        # point of loss mode 1: the node delete's DETACH DELETE destroys
         # every remaining link, so a relocation ordered after it has nothing
         # left to move. The residual census is likewise taken before the
         # delete -- afterwards there is nothing left to count.
@@ -471,7 +436,9 @@ class TestMergeEntities:
         assert result['residual_relationships_destroyed'] == 1
 
     @pytest.mark.asyncio
-    async def test_residual_probe_failure_never_aborts_the_merge(self, backend_with_mocks):
+    async def test_residual_probe_failure_never_aborts_the_merge(
+        self, backend_with_mocks, merge_graph,
+    ):
         """The probe is an audit datum, never a gate. By the time it is taken the
         edge and mention relocations are already committed and irreversible, so a
         raise must not propagate -- that would abort a half-applied merge on the
@@ -485,7 +452,7 @@ class TestMergeEntities:
         result = await backend.merge_entities('dep-uuid', 'sur-uuid', group_id='test')
         assert result['residual_relationships_destroyed'] is None
         # The merge still COMPLETED: the delete and everything after it ran.
-        backend.delete_entity_node.assert_awaited_once_with('dep-uuid', group_id='test')
+        assert detach_deleted_uuids(merge_graph) == ['dep-uuid']
         backend.refresh_entity_summary.assert_awaited_once_with('sur-uuid', group_id='test')
 
     @pytest.mark.asyncio
@@ -509,9 +476,9 @@ class TestMergeEntities:
         }
 
     @pytest.mark.asyncio
-    async def test_merge_with_zero_edges_succeeds(self, mock_config, make_backend):
+    async def test_merge_with_zero_edges_succeeds(self, mock_config, make_backend, merge_graph):
         """When deprecated node has zero edges, merge still succeeds."""
-        backend = make_backend(mock_config)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': merge_graph}))
         backend.get_node_text = AsyncMock(side_effect=[
             ('DepName', ''),
             ('SurName', 'existing summary'),
@@ -525,14 +492,13 @@ class TestMergeEntities:
             'redirected': 0, 'already_linked': 0,
         })
         backend.count_foreign_relationships = AsyncMock(return_value=0)
-        backend.delete_entity_node = AsyncMock()
         backend.dedup_valid_edges_for_node = AsyncMock(return_value=0)
         backend.refresh_entity_summary = AsyncMock(return_value=make_rebuild_detail(
             'sur-uuid', 'SurName',
             old_summary='existing summary', new_summary='existing summary', edge_count=1,
         ))
         result = await backend.merge_entities('dep-uuid', 'sur-uuid', group_id='test')
-        backend.delete_entity_node.assert_awaited_once_with('dep-uuid', group_id='test')
+        assert detach_deleted_uuids(merge_graph) == ['dep-uuid']
         backend.refresh_entity_summary.assert_awaited_once_with('sur-uuid', group_id='test')
         assert result['surviving_uuid'] == 'sur-uuid'
 
@@ -612,12 +578,12 @@ class TestMergeEntitiesStructuredLog:
 
     @pytest.mark.asyncio
     async def test_awkward_summary_text_round_trips(
-        self, mock_config, make_backend, caplog,
+        self, mock_config, make_backend, merge_graph, caplog,
     ):
         """Quotes, newlines and non-ASCII survive intact -- the case an ad-hoc
         key=value line would mangle, and the reason the payload is JSON."""
         awkward = 'She said "hi"\nline two\ttab; naïve — 日本語 {braces} \\backslash'
-        backend = make_backend(mock_config)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': merge_graph}))
         backend.get_node_text = AsyncMock(side_effect=[
             ('DepName', awkward),
             ('SurName', 'sur summary'),
@@ -629,7 +595,6 @@ class TestMergeEntitiesStructuredLog:
             'redirected': 0, 'already_linked': 0,
         })
         backend.count_foreign_relationships = AsyncMock(return_value=0)
-        backend.delete_entity_node = AsyncMock()
         backend.dedup_valid_edges_for_node = AsyncMock(return_value=0)
         backend.refresh_entity_summary = AsyncMock(
             return_value=make_rebuild_detail('sur-uuid', 'SurName'),
@@ -959,7 +924,7 @@ class TestMemoryServiceMergeEntities:
     def service(self, mock_config, build_memory_service):
         """MemoryService with mocked graphiti backend."""
         svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        svc.graphiti.merge_entities = AsyncMock(return_value={
+        injected_backends(svc).graphiti.merge_entities = AsyncMock(return_value={
             'surviving_uuid': 'sur-uuid',
             'surviving_name': 'SurvivingName',
             'deprecated_uuid': 'dep-uuid',
@@ -979,7 +944,7 @@ class TestMemoryServiceMergeEntities:
             surviving_uuid='sur-uuid',
             project_id='dark_factory',
         )
-        service.graphiti.merge_entities.assert_awaited_once_with('dep-uuid', 'sur-uuid', group_id='dark_factory')
+        injected_backends(service).graphiti.merge_entities.assert_awaited_once_with('dep-uuid', 'sur-uuid', group_id='dark_factory')
         assert result['surviving_uuid'] == 'sur-uuid'
 
     @pytest.mark.asyncio
@@ -1014,7 +979,7 @@ class TestMemoryServiceMergeEntities:
     @pytest.mark.asyncio
     async def test_backend_failure_is_journaled(self, service):
         """When backend raises, journal is still called with success=False."""
-        service.graphiti.merge_entities = AsyncMock(
+        injected_backends(service).graphiti.merge_entities = AsyncMock(
             side_effect=ValueError('node not found')
         )
         mock_journal = service.write_journal
@@ -1475,7 +1440,7 @@ class TestRedirectNodeMentionsLiveFalkorDB:
     `redirect_node_edges` (task 4986 loss mode 1).
 
     `redirect_node_edges` is RELATES_TO-typed in all three phases, and
-    `delete_entity_node` then issues a bare DETACH DELETE that destroys every
+    `_detach_delete_entity_node` then issues a bare DETACH DELETE that destroys every
     `(ep:Episodic)-[:MENTIONS]->(loser)` link. Nothing on the merge path
     relocated them, so a merge silently destroyed the loser's episode
     provenance. This primitive is what moves it.

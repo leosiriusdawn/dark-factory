@@ -13,7 +13,7 @@ see `OPERATIONS.md` once you're up and running.
 | Python 3.13 (pinned in `.python-version`) | The workspace targets `>=3.11,<4`; 3.13 is the pin every subproject is developed/tested against. |
 | [`uv`](https://astral.sh/uv/) | Manages the `uv` workspace (`cockpit`, `dashboard`, `escalation`, `fused-memory`, `orchestrator`, `sampler`, `shared`) and per-project virtualenvs. Install: `curl -LsSf https://astral.sh/uv/install.sh \| sh`. |
 | Docker + Compose v2 | Runs FalkorDB and Qdrant, the two backing stores. |
-| Node 22+ | Needed for the Playwright MCP server and for `npx pyright` (the type-check command dark-factory itself uses). That pyright is version-pinned by the repo-root `package.json` / `package-lock.json`; run `npm ci` once at the repo root so the bare `npx pyright` resolves the pin instead of fetching whatever is current. Every cold verify worktree does that itself, via `verify_cold_preprovision_command`. |
+| Node 22+ | Needed for `npx pyright` (the type-check command dark-factory itself uses). That pyright is version-pinned by the repo-root `package.json` / `package-lock.json`; run `npm ci` once at the repo root so the bare `npx pyright` resolves the pin instead of fetching whatever is current. Every cold verify worktree does that itself, via `verify_cold_preprovision_command`. |
 | [Claude Code CLI](https://www.npmjs.com/package/@anthropic-ai/claude-code) | `npm install -g @anthropic-ai/claude-code`, then `claude` once interactively to complete OAuth login. |
 | `bubblewrap` | Optional per-agent sandboxing primitive. Degrades gracefully if absent — see "Status & known limitations" in `README.md`. |
 | [rustup](https://rustup.rs) (`cargo`) and [`tokei`](https://github.com/XAMPPRocky/tokei) | Needed only for the nightly quality snapshot of a Cargo project (`OPERATIONS.md` §"Nightly quality snapshot (03:45)"): the Rust instrument runs `cargo metadata` and tokei from `~/.cargo/bin`. Install rustup, then `cargo install --locked tokei`. Its lizard comes from `uv sync --all-packages`. |
@@ -136,8 +136,8 @@ cp fused-memory/.env.example fused-memory/.env
 
 | File | Loaded by | Key vars |
 |---|---|---|
-| `.env` (repo root) | The orchestrator process (`load_dotenv()` at its `WorkingDirectory`, the repo root — every `orchestrator run` and every `orchestrator-*.service` unit) | `OPENAI_API_KEY`; `CLAUDE_OAUTH_TOKEN_*` (optional pool — see below); `DARK_FACTORY_ROOT` if you did not clone to `/home/leo/src/dark-factory` |
-| `fused-memory/.env` | The fused-memory systemd unit (`dotenv` from its own `WorkingDirectory`) | `OPENAI_API_KEY` (**required**); `FALKORDB_URI` / `QDRANT_URL` (optional — sensible defaults below); `DARK_FACTORY_ROOT` if applicable |
+| `.env` (repo root) | The orchestrator process (`load_dotenv()` at its `WorkingDirectory`, the repo root — every `orchestrator run` and every `orchestrator-*.service` unit) | `OPENAI_API_KEY`; `CLAUDE_OAUTH_TOKEN_*` (optional pool — see below) |
+| `fused-memory/.env` | The fused-memory systemd unit (`dotenv` from its own `WorkingDirectory`) | `OPENAI_API_KEY` (**required**); `FALKORDB_URI` / `QDRANT_URL` (optional — sensible defaults below) |
 
 The two files mirror each other (`.env.example` and
 `fused-memory/.env.example` both carry the same core keys, since
@@ -154,14 +154,11 @@ them in sync, or symlink one to the other.
 - **`RECON_ESCALATION_PORT`** — defaults to `8103`; fused-memory's own
   reconciliation-integrity escalation queue port. Leave it alone unless it
   collides with something else on your host.
-- **`DARK_FACTORY_ROOT`** — **set this if you cloned dark-factory to
-  anywhere other than `/home/leo/src/dark-factory`.** Both
-  `fused-memory/config/config.yaml`'s `usage_cap.accounts_file` and
-  `orchestrator/src/orchestrator/defaults.yaml`'s equivalent hardcode
-  `${DARK_FACTORY_ROOT:/home/leo/src/dark-factory}/config/usage-accounts.yaml`
-  as their fallback — without the env var on a different path, they'll try
-  to read a file that isn't there, which leaves the pool empty (see "Optional:
-  multi-account OAuth pool" below for the single-user routes).
+- **`USAGE_ACCOUNTS_FILE`** — optional. The shipped configs read the account
+  roster from `config/usage-accounts.yaml` in the checkout the code runs from,
+  wherever you cloned it. Set this only to use a different roster (see
+  "Optional: multi-account OAuth pool" below for the single-user routes). A
+  value that names no file stops the process at config load.
 - **Side-tooling keys** (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
   `PERPLEXITY_API_KEY`, `HF_DOWNLOAD_TOKEN`, `RUNPOD_API_KEY`) appear
   commented out in `.env.example` for optional eval harnesses and auxiliary
@@ -185,8 +182,11 @@ accounts:
 
 For each account, generate a long-lived OAuth token (`claude setup-token`)
 and put it in `.env` as `CLAUDE_OAUTH_TOKEN_A=...`, `CLAUDE_OAUTH_TOKEN_B=...`,
-etc. Absent this file (or an absent env var for every listed account), the
-pool is empty and every invocation raises. For a single-user setup, use one of
+etc. An `accounts_file` (or `USAGE_ACCOUNTS_FILE`) that names no file is
+refused when the config loads, so the orchestrator and fused-memory do not
+start (`shared/src/shared/config_models.py::UsageCapConfig`). A roster whose
+listed env vars are all absent gives an empty pool, and every invocation
+raises. For a single-user setup, use one of
 the two supported routes described in `OPERATIONS.md` ("Multi-account failover
 (`usage_cap.*`)"); see it too for the failover/capacity model.
 
@@ -303,24 +303,33 @@ start it explicitly the first time. Once running:
 
 ## 8. Skill wiring
 
-Dark Factory's operator workflows are Claude Code **skills**, and there are
-two independent wiring mechanisms — know both, because `setup-host.sh` only
-completes one of them fully:
+Dark Factory's operator workflows are wired by `setup-host.sh` §8 as
+whole-directory symlinks under **`~/.claude/skills/<name>`** (a `SKILL.md`
+plus its `references/` and `scripts/` living together in one folder). Using
+directory symlinks everywhere lets other tools discover every operator skill
+from a single source: Codex through a `~/.agents/skills` symlink, and
+Antigravity through `~/.gemini/config/skills.json`, a manifest §8 writes
+(when absent) declaring `~/.claude/skills`.
 
-1. **`~/.claude/commands/*.md` symlinks** — the classic slash-command
-   mechanism, one symlink per `SKILL.md` (plus a `*-references` directory
-   symlink for skills that have one). `setup-host.sh` §9 wires: `orchestrate`,
-   `reflect`, `unblock`, `unblock-low-risk`, `review`, `review-briefing`,
-   `escalation-watcher`, `recon-escalation-watcher`, `merge-queue`, `spawn`,
-   `study`, `do`, `census`, `warm`. This step is idempotent — safe to re-run
-   after pulling skill changes.
-2. **`~/.claude/skills/<name>/` symlinks** — the newer, self-contained Skill
-   directory mechanism (a `SKILL.md` plus `references/`/`scripts/` living
-   together in one folder, matched as a directory rather than a single
-   file). `setup-host.sh` §8 wires these this way: `factory-init`,
-   `prd`, `hotspot-survey`, `review-all`, `cancel-with-children`.
+Antigravity must not reach the skills through a `~/.gemini/config/skills`
+symlink: it refuses `read_file` on anything inside its config dir, following
+symlinks, so every skill would be listed yet unreadable ("Matches hardcoded
+system protection boundary rule", naming the resolved path). §8 removes such a
+link when it points at `~/.claude/skills`. T3 Code runs Antigravity with a
+private config dir per profile
+(`~/.t3/userdata/providers/antigravity/<id>/config/`); link that dir's
+`skills.json` to `~/.gemini/config/skills.json`, as `mcp_config.json` is.
 
-Both are idempotent `ln -sfn` symlinks back into this repo's `skills/`
+`setup-host.sh` §8 wires: `cancel-with-children`, `census`,
+`curate-fused-memories`, `do`, `escalation-watcher`, `factory-init`,
+`hotspot-survey`, `merge-queue`, `orchestrate`, `prd`,
+`recon-escalation-watcher`, `reflect`, `review`, `review-all`,
+`review-briefing`, `spawn`, `study`, `team`, `unblock`,
+`unblock-low-risk`, `warm`. It also removes any legacy `~/.claude/commands/`
+symlinks that pointed into `skills/` so Claude Code does not surface
+duplicate slash commands, while leaving non-dark-factory files untouched.
+
+Each symlink is an idempotent `ln -sfn` back into this repo's `skills/`
 directory, so a `git pull` here is picked up immediately — no re-run needed
 unless a *new* skill is added (then re-run `setup-host.sh`, or symlink it
 yourself: `ln -sfn <dark-factory>/skills/<name> ~/.claude/skills/<name>`).
@@ -329,11 +338,9 @@ all — `escalation-watcher-auto` and `unblock-auto` are sub-agent-only,
 launched internally by the orchestrator and by `/escalation-watcher`
 respectively.
 
-Confirm the wiring landed, from the checkout root. The second line lists
-every skill directory linked into this checkout:
+Confirm the wiring landed, from the checkout root:
 
 ```bash
-ls -la ~/.claude/commands/ | grep -E 'orchestrate|review|unblock|reflect|merge-queue'
 ls -la ~/.claude/skills/ | grep -F -- "-> $PWD/skills/"
 ```
 
@@ -628,7 +635,17 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   `wrapper_env` defaults, logs a START and an EXIT line (to
   `~/.local/state/orchestrator/wrapper.log`, rolled to `wrapper.log.1` once it
   passes 4 MiB, so it stays bounded), and runs the
-  Dark-Factory checkout's venv entry point.
+  Dark-Factory checkout's venv entry point. Both log lines name
+  `watchdog_heartbeat_timeout_secs=<v>`, the window that call ran with: the
+  dispatched value, else the `wrapper_env` default, else the code's derived
+  default (`orchestrator/src/orchestrator/verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS`,
+  rendered in). A value that is not a positive number is logged as given,
+  though that call ran with the derived default
+  (`orchestrator/src/orchestrator/cli.py::_env_float`). The EXIT line also
+  carries `rc=<rc>`. A host's log gains the
+  field at its next `provision_verify_host.sh <host>` run; until then
+  `check_verify_host.py`'s wrapper row reports the installed wrapper as
+  differing from a fresh render.
   **The shim contract (task 6565).** The run line is
   `"${ORCH_GATE_BIN:-<df_checkout_path>/.venv/bin/orchestrator}" "$@"`.
   The dispatcher prefixes every remote `orchestrator` call with
@@ -636,7 +653,15 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   verify runs in the dispatcher's own immutable gate checkout rather than in
   whatever the shared tree holds; with `ORCH_GATE_BIN` unset the wrapper runs
   the shared tree exactly as before. A wrapper that ignores the variable is
-  caught by the handshake (below) and benches the host. The provisioning
+  caught by the handshake (below) and benches the host. A verify
+  (`verify-merge` / `verify-task`) also carries
+  `ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS=<v>` in that `env` prefix when the
+  runner's entry (the host's roster entry, or an inline `verify_runners`
+  entry) sets `watchdog_heartbeat_timeout_secs`. Because
+  `wrapper_env` entries render as `:-` defaults, the dispatched value wins;
+  with the key unset the wrapper's default applies, else the code's derived
+  value (`orchestrator/src/orchestrator/verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS`).
+  The provisioning
   script's `wrapper` step installs the render atomically and probes it with
   `ORCH_GATE_BIN=/bin/echo`; a hand-written wrapper from before the template
   is brought onto the contract in place by
@@ -713,8 +738,27 @@ ssh options, and prints one row per contract requirement: `requirement`,
 `verdict` (`ok`, `fail`, `warn` or `waived`), `observed` and `needed`. A
 `waived` row failed a requirement the host's roster entry waives, and does not
 fail the check. It exits 0 iff no row fails, 1 when one does, and 2 on a usage
-or roster error. Its
-`network` row is `RemoteRunner.health()`'s `ssh <host> true` under the same
+or roster error.
+
+The reference is observed under the orchestrator daemon's environment, not
+your shell's: the environ of the live main process of
+`orchestrator-dark-factory.service`, with Python env selection scrubbed as
+verify scrubs every local verify spawn
+(`scripts/deploy/verify_host_reference.py::read_daemon_environment`). So a
+`node` or `uv` that only your shell's PATH reaches does not become the
+version a host is held to. To have another process stand for the daemon (an
+orchestrator run outside systemd, or another project's unit), set
+`VERIFY_HOST_DAEMON_PID` to its pid, e.g.
+`systemctl --user show -p MainPID --value <unit>`. Where your shell sees a
+fact differently, the table names both values in lines after the rows, and
+`--json` always carries both as its top-level `reference` object. A daemon
+environment that cannot be read (unit not loaded, not running, environ
+unreadable, a `VERIFY_HOST_DAEMON_PID` naming no process) exits 2; the check
+never falls back to your shell's facts. `verify_host_contract.py render`, and
+so `provision_verify_host.sh`, takes `host.env`'s `REF_*` values the same way
+and, rather than fall back, exits 1 with nothing written.
+
+The checker's `network` row is `RemoteRunner.health()`'s `ssh <host> true` under the same
 options, so it fails fast on an unreachable host where a hand-run ssh
 without `ConnectTimeout`/`ServerAlive*` would hang. Its `wrapper` row runs
 the shim probe: with `ORCH_GATE_BIN=/bin/echo` the wrapper must print its
@@ -765,18 +809,20 @@ there.
 file by `orchestrator/src/orchestrator/verify_spec_shared.py::apply_spec_to_host_config`,
 the one apply path since task 6667. It sets only
 `merge_verify_workspace`, `merge_verify_breadth`, the three verify
-commands (when the spec carries a `global_verify_command` — see below),
-the module set (the task-4536 `_module_configs` overwrite), and
+commands (see below), the module set (the task-4536 `_module_configs`
+overwrite), the task-7465 keys `scope_cargo` and
+`git.merge_config_only_full_gate_globs`, the merge-role `verify_cache`
+mode (set only when the spec ships a cache view), and
 `verify_cold_preprovision_command`: a non-empty dispatcher value replaces
 this file's, an empty one leaves this file's in force. It also merges
 `verify_env` (see below). Every other verify-behaviour key comes from
-**this file** and is genuinely load-bearing: `project_root`, the `git.*`
-block, `verify_env`, and the full timeout/concurrency/admission/cgroup
+**this file** and is genuinely load-bearing: `project_root`, the rest of
+the `git.*` block, `verify_env`, and the full timeout/concurrency/admission/cgroup
 surface — `verify_command_timeout_secs`, `verify_cold_command_timeout_secs`,
 `merge_verify_cold_command_timeout_secs`, `verify_timeout_retries`,
 `concurrent_verify`, `max_concurrent_module_verifies`, the
-`verify_admission_*` and `verify_clock_stop_*` families, `cpu_governance`,
-and `scope_cargo`. A `verify_cold_preprovision_command` here is a fallback
+`verify_admission_*` and `verify_clock_stop_*` families, and
+`cpu_governance`. A `verify_cold_preprovision_command` here is a fallback
 only, honoured when the dispatcher ships `''` (an unconfigured or
 pre-6127 dispatcher). Scheduler, routing, budget, and escalation sections are the
 genuinely inert ones for this subcommand and can be left at whatever
@@ -791,9 +837,9 @@ here.**
   commands travel inside the `MergeVerifySpec` the workstation sends with
   every dispatch, reconstructed remotely by `run_merge_verify_on_worktree`.
 - A project with **zero** registered module configs is *not* a fallback
-  case: whenever the dispatcher has a global `test_command`/
-  `lint_command`/`type_check_command` set, `build_merge_verify_spec`
-  ships it as the spec's `global_verify_command` — the fix for the
+  case: `build_merge_verify_spec` ships the dispatcher's global
+  `test_command`/`lint_command`/`type_check_command` as the spec's
+  `global_verify_command` on every spec (task 7467) — the fix for the
   fidelity hole behind incident 966f23a6 (INV-1, task 2883) — and
   `run_merge_verify_on_worktree` applies it *over* the reconstructed
   remote config.
@@ -804,13 +850,10 @@ even drift loudly, it just silently does nothing: an operator who edits
 this file to change the remote gate observes no change, because the
 dispatch always wins.
 
-The one honest edge case: `global_verify_command` is sourced only when
-the dispatcher *has* a global command set. A project with neither module
-configs nor globals ships no commands in the spec at all — but such a
-project has no gate of its own on the workstation either, so commands set
-here would make the remote run a gate the workstation itself never runs.
-That's divergence from the workstation, not a legitimate fallback;
-"don't restate" holds regardless.
+A dispatcher with no global commands ships an empty set, which clears
+this file's, so the remote fails loud (`merge_no_evidence`) exactly where
+the workstation does. This file's commands apply only to a spec from a
+pre-7467 dispatcher during a rolling deploy, so "don't restate" holds.
 
 **`verify_env` behaves differently from the three commands above: the
 spec merges into it rather than replacing it, on either branch.** Since
@@ -945,16 +988,20 @@ The runner list the orchestrator dispatches to lives on the **dispatching**
 workstation, never on the remote host. The remote's per-host yaml (above) has
 no knowledge of the pool it belongs to; the workstation is what decides which
 hosts participate. That list is the project's entries in the roster file
-(above). A project with no roster entry can declare it inline instead: either
-the `verify_runners:` block in the dispatching project's own
-`dark-factory-orchestrator.yaml`, or `ORCH_VERIFY_RUNNERS` in the
-orchestrator's environment (the same entries as JSON). It cannot use both a
-roster entry and an inline list. The environment ranks above the yaml
-(`config.py::OrchestratorConfig.settings_customise_sources`), and keeps a
-private host name out of a tracked file. Each inline entry carries the values
-of one host's project entry in the roster.
+(above). A project with no roster entry can declare it inline instead, with
+`ORCH_VERIFY_RUNNERS` in the orchestrator's environment (the same entries as
+JSON). Keep hosts out of the project's tracked `dark-factory-orchestrator.yaml`:
+a host name there is public, and the roster or `ORCH_VERIFY_RUNNERS` keeps it
+private. On precedence, `ORCH_VERIFY_RUNNERS` ranks above the yaml
+(`config.py::OrchestratorConfig.settings_customise_sources`). How a roster
+entry and an inline list combine is in "The roster file" above.
+Each inline entry carries what the roster splits between one host's entry and
+that host's project entry.
 
-Entry shape (`VerifyRunnerConfig`):
+Entry shape (`VerifyRunnerConfig`; the `verify_runners` list below is the shape
+the loaded config carries, one entry per roster host that names the project.
+Its fields come partly from the host entry and partly from that host's project
+entry; `config/verify-hosts.example.yaml` shows which field goes where):
 
 ```yaml
 verify_runners:
@@ -973,12 +1020,16 @@ verify_runners:
                                       # Default: the sibling `dark-factory-gate` of
                                       # df_checkout_path. Restart-tier.
     enabled: true
+    watchdog_heartbeat_timeout_secs: <seconds>  # optional; sent with every verify as
+                                      # ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS, winning over
+                                      # the host wrapper's default. At least two heartbeat
+                                      # periods. Unset sends nothing.
 verify_drift_check_every_n_lands: 20   # companion setting: periodic remote/local
                                         # verdict cross-check cadence
 ```
 
-Worked example, the `dark_factory` project of the example roster's
-`example-verify-host`:
+Worked example, the loaded `verify_runners` for the `dark_factory` project of
+the example roster's `example-verify-host`:
 
 ```yaml
 verify_runners:
@@ -989,16 +1040,18 @@ verify_runners:
     df_checkout_path: /home/<user>/src/dark-factory
     gate_checkouts_path: /home/<user>/src/dark-factory-gate
     enabled: true
+    # watchdog_heartbeat_timeout_secs: 90
 verify_drift_check_every_n_lands: 20
 ```
 
 Four operator-facing facts:
 
-- **`enabled: false` is the kill switch — no need to delete the block.**
+- **`enabled: false` is the kill switch — no need to delete the entry.**
   Every consumer reads runners through the `enabled_verify_runners`
   property (never `verify_runners` directly), which already filters to
-  `enabled=True`. Disabling a runner is a one-line edit, and the config
-  keeps its history of what's been tried.
+  `enabled=True`. In the roster `enabled` sits on the host's entry, so it
+  takes that host out of every project's pool on this workstation; to drop
+  it for one project only, remove that project's entry under the host.
 - **`verify_runners` is restart-only, not hot-reloadable.** A config
   reload accepts the edit into the file but reports it under
   `restart_required` — see `OPERATIONS.md`'s config-reload tiers. Don't
@@ -1015,7 +1068,9 @@ Four operator-facing facts:
   their own binary answers the handshake for their commit, are never written
   after that, and are reaped when idle for 7 days (leftover trash after 1 day)
   by a detached sweep launched at most hourly per orchestrator process (never against a benched host: unreachable, skew or divergence) that touches only a root carrying the
-  `.dark-factory-gate-root` marker. The dispatcher emits `runner_stale` then
+  `.dark-factory-gate-root` marker. The same hourly launch also reclaims the
+  `_merge-*` worktrees that remote verifies left when they died (OPERATIONS.md,
+  "Verify-host disk hygiene"). The dispatcher emits `runner_stale` then
   `runner_synced` (kind `gate_checkout`) when it had to build one.
 
 For the environment-parity checklist between a workstation and a laptop

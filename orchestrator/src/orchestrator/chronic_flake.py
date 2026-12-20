@@ -412,6 +412,8 @@ def _extract_metadata_matches(result: object) -> tuple[list[dict], bool, Excepti
 
 
 _SUBMIT_TASK_TIMEOUT_SECS = 30
+
+CHRONIC_FLAKE_CALLER_AGENT_ID = 'orchestrator-chronic-flake'
 # The server's cap on one lookup page (fused-memory server/tools.py::find_tasks_by_metadata).
 _METADATA_LOOKUP_PAGE = 100
 
@@ -630,12 +632,20 @@ class SchedulerChronicFlakeTaskClient:
                 '(response=%r) — they may still be deferred', list(task_ids), result,
             )
 
-    async def search_tasks(self, query: str) -> list[dict]:
+    async def search_tasks(self, query: str, *, caller_task_id: str | None = None) -> list[dict]:
         """Semantic search over already-filed tasks via
         ``dispatch_tool('search_tasks', ...)``; returns the parsed
         ``results`` list (each entry carrying at least ``title``/``status``),
-        or ``[]`` for a malformed/unrecognised response envelope."""
-        result = await self._scheduler.dispatch_tool(
-            'search_tasks', {'project_root': self._project_root, 'query': query},
-        )
+        or ``[]`` for a malformed/unrecognised response envelope.
+
+        The call is attributed in fused-memory's journal as
+        CHRONIC_FLAKE_CALLER_AGENT_ID, plus *caller_task_id* when given
+        (plans/fused-recall-relations-and-routes-prd.md C4)."""
+        arguments = {
+            'project_root': self._project_root, 'query': query,
+            'caller_agent_id': CHRONIC_FLAKE_CALLER_AGENT_ID,
+        }
+        if caller_task_id is not None:
+            arguments['caller_task_id'] = caller_task_id
+        result = await self._scheduler.dispatch_tool('search_tasks', arguments)
         return _extract_results_list(result)

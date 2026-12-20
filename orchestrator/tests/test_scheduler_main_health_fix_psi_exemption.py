@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _park_test_helpers import ParkWorld, event_data_for, event_payloads, make_task, park_world
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from shared.psi import PsiSample
 
 from orchestrator.config import PsiAdmissionConfig
@@ -42,8 +44,8 @@ def saturated_host(monkeypatch):
     )
 
 
-def _world(tmp_path: Path) -> ParkWorld:
-    return park_world(tmp_path, psi_admission=PsiAdmissionConfig())
+def _world(schedulers: Schedulers, tmp_path: Path) -> ParkWorld:
+    return park_world(schedulers, tmp_path, psi_admission=PsiAdmissionConfig())
 
 
 def _board(w: ParkWorld, tasks: list[dict]) -> None:
@@ -65,8 +67,8 @@ def _ticks(w: ParkWorld) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_a_held_restricted_tick_still_returns_the_fix(tmp_path, saturated_host):
-    w = _world(tmp_path)
+async def test_a_held_restricted_tick_still_returns_the_fix(schedulers: Schedulers, tmp_path, saturated_host):
+    w = _world(schedulers, tmp_path)
     await _one_in_flight(w)
     _board(w, [FILLER, PLAIN])
     assert await w.scheduler.acquire_next() is None, 'premise: the hold is engaged'
@@ -81,9 +83,10 @@ async def test_a_held_restricted_tick_still_returns_the_fix(tmp_path, saturated_
 
 @pytest.mark.asyncio
 async def test_a_held_default_tick_defers_plain_work_and_dispatches_the_fix(
+    schedulers: Schedulers,
     tmp_path, saturated_host
 ):
-    w = _world(tmp_path)
+    w = _world(schedulers, tmp_path)
     await _one_in_flight(w)
     _board(w, [FILLER, PLAIN, FIX])
 
@@ -95,8 +98,8 @@ async def test_a_held_default_tick_defers_plain_work_and_dispatches_the_fix(
 
 
 @pytest.mark.asyncio
-async def test_a_pinned_fix_dispatches_from_the_pin_loop_on_a_held_tick(tmp_path, saturated_host):
-    w = _world(tmp_path)
+async def test_a_pinned_fix_dispatches_from_the_pin_loop_on_a_held_tick(schedulers: Schedulers, tmp_path, saturated_host):
+    w = _world(schedulers, tmp_path)
     await _one_in_flight(w)
     w.overrides.set_override(w.root, 'P', pinned=True)
     w.overrides.set_override(w.root, 'F', pinned=True)
@@ -111,9 +114,10 @@ async def test_a_pinned_fix_dispatches_from_the_pin_loop_on_a_held_tick(tmp_path
 
 @pytest.mark.asyncio
 async def test_a_blocked_pinned_fix_behind_a_reserving_deferred_pin_reserves_nothing(
+    schedulers: Schedulers,
     tmp_path, saturated_host
 ):
-    w = _world(tmp_path)
+    w = _world(schedulers, tmp_path)
     assert w.scheduler.lock_table.try_acquire('H', ['x.py', 'f.py'])
     w.overrides.set_override(w.root, 'X', pinned=True)
     _board(w, [FILLER, make_task('X', 'high', ['x.py'])])

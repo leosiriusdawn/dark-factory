@@ -1,16 +1,15 @@
 """Integration tests for the completion-claim verification gate on episode
 ingestion (task 3142, PRD leaf pi / contract C4).
 
-The gate is the code-level enforcement of the "Terminal-State Pre-Check
-Discipline" that until now existed only as Stage-1 prompt prose. Reify
+The gate checks completion claims in code at write time, rather than
+relying on prompt prose an agent can simply not follow. Reify
 escalation ``esc-5603-1`` is the motivating incident: an episode asserting a
 fix "has been applied" for a still-in-progress task was fanned out by
 Graphiti's extraction pipeline into FIVE false edges. ``esc-3085-1`` extended
 the scope to filing/dispatch claims naming a ticket that does not exist, and
 across projects.
 
-CONTRACT, and the two ways it differs from its closest sibling
-(``_premature_completion_block``, task 2824):
+CONTRACT:
 
 * It TAGS, never rejects. The episode is always ingested; a non-verified claim
   only adds ``unverified_claim=True`` to the service call (which rides through
@@ -20,7 +19,7 @@ CONTRACT, and the two ways it differs from its closest sibling
 
 The plumbing tests carry a claim about a commit absent from a real repository,
 or about a ticket the registry stub says does not exist: neither names a task,
-so the 2824 gate cannot fire on them and these tests observe THIS gate in
+so the reply carries no ``task_facts`` and these tests observe THIS gate in
 isolation even for a recon-stage agent id. A claim about a task is not judged at
 all (task 12460); ``TestTaskClaimsAreNotJudged`` pins that.
 """
@@ -177,7 +176,7 @@ class TestAddEpisodeUnverifiedClaimTagging:
         ],
     )
     async def test_gate_is_not_recon_stage_scoped(self, agent_id, git_repo):
-        """Unlike the 2824 premature-completion gate, this one is NOT wrapped in
+        """This gate is NOT wrapped in
         an `agent_id.startswith('recon-stage-')` guard: a false completion claim
         does the same corpus damage whoever writes it. Every writer — recon
         stage, task implementer, interactive, or an unset agent_id — gets the
@@ -472,11 +471,11 @@ def _assert_tagged(result, mock_service, *, ref):
 
 
 class TestUnresolvableAuthoritiesTag:
-    """FAIL-SAFE CONTRACT, and the deliberate INVERSION of
-    _premature_completion_block's fail-open.
+    """FAIL-SAFE CONTRACT: an unresolvable authority tags, deliberately.
 
-    That gate rejects a write, so an infra hiccup must not bounce a legitimate
-    one. This gate only labels, so its costs are asymmetric the other way: a
+    A gate that rejects a write must fail open, so an infra hiccup does not
+    bounce a legitimate one. This gate only labels, so its costs are
+    asymmetric the other way: a
     spurious tag is one extra source_description prefix, while a missed tag is
     another batch of false Graphiti edges like esc-5603-1's five. Every
     unresolvable authority therefore lands on 'unverifiable' and is TAGGED.
@@ -485,7 +484,7 @@ class TestUnresolvableAuthoritiesTag:
     @pytest.mark.asyncio
     async def test_task_interceptor_unconfigured_tags(self):
         """No task_interceptor at all → the ticket registry cannot be consulted.
-        The 2824 gate fails OPEN on a missing authority; this one tags.
+        A rejecting gate would fail OPEN on a missing authority; this one tags.
         """
         mock_service = _episode_service()
         server = create_mcp_server(mock_service, known_projects=_KNOWN_PROJECTS)

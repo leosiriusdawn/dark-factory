@@ -7,6 +7,9 @@ const { rtCell, rtAge } = window.DF_RUNTIME_FMT;
 // tab_memory_evals.jsx BEFORE this file (guarded by test_tab_memory_evals.py),
 // which is the contract — the tab_scheduler.jsx:15 / DF_SCHED_HEATMAP idiom.
 const { MemoryEvalsSection } = window.DF_MEMORY_EVALS;
+// Unguarded, as DF_MEMORY_EVALS is: index.html loads merge_chains.jsx BEFORE
+// this file (pinned by test_index_html.py::_MODULE_EDGES).
+const { VerifyingNowPanel } = window.DF_MERGE_CHAINS;
 // Guarded, unlike the DF_* destructures above: those globals gate real
 // rendering, but orchEmptyLabel only supplies one cosmetic empty-state label.
 // A 404'd / mis-ordered orch_filter.js must not throw here and blank every tab
@@ -19,7 +22,7 @@ const { orchEmptyLabel } = window.DF_ORCH_FILTER || { orchEmptyLabel: () => 'No 
 // a chart with no bands rather than fail. index.html's load order is the
 // enforced contract, pinned per-module by test_index_html.py: both scripts are
 // asserted served-200 and asserted to load before this file.
-const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum } = window.DF_TASK_ROW_CELLS;
+const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum, titledDeps } = window.DF_TASK_ROW_CELLS;
 // The Datum readers. Module scope, no fallback, bound under datum.js's own
 // names — see the CANONICAL note in datum.js's header.
 const { plainDatum, derivedDatum, servedDatum, datumView } = window.DF_DATUM;
@@ -31,11 +34,14 @@ const { projectCensus, censusOver, projectRows, viewRows, terminalSelectingProje
 const { windowEcho, windowLabel, recentMergesCaption } = window.DF_WINDOW_CHIP;
 const {
   projectInQueue, inQueueOver, inQueueHistory, latencyCaption,
-  queuedSince, projectSpeculative, speculativeOver, hitRateText, recentTotal,
+  queuedSince, recentTotal,
   attemptCount, attemptsOver, attemptsHistory, worstP95Over, projectAttempts, totalHint,
   projectLandingRate, landingRateCaption, landingRateReading,
+  projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
+  singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
+  projectVerifyingNow, inFlightText, durationText,
 } = window.DF_MERGE_QUEUE;
-const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth } = window.DF_MEMORY_READINGS;
+const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
 // The one health -> tone mapping the Overview's rows read too — system_health.js.
 const { healthTone } = window.DF_SYSTEM_HEALTH;
 // PerfTab reads the served cards, and why a tile over them is empty — performance_cards.js.
@@ -89,13 +95,9 @@ const fmtMs = ms => {
   return `${(m/60).toFixed(1)}h`;
 };
 
-const fmtAgeSecs = secs => {
-  if (secs == null || secs <= 0) return '—';
-  if (secs < 60) return `${Math.round(secs)}s`;
-  const m = secs / 60;
-  if (m < 60) return `${m.toFixed(0)}m`;
-  return `${(m/60).toFixed(1)}h`;
-};
+// MergeTab's age style has one home, merge_queue.js::durationText, which the
+// Verifying now panel reads too; only the no-age guard is this column's own.
+const fmtAgeSecs = secs => (secs == null || secs <= 0 ? '—' : durationText(secs));
 
 // ── Cross-project aggregation helpers (no synthetic fallbacks) ──
 // PERFORMANCE is keyed by project: a served `cards` Datum (paths/escalation/hist/ttc)
@@ -160,15 +162,17 @@ function NumberCell({ label, hint, datum, format, color }) {
 }
 
 // The count of numbers sets both the card's columns and its flex weight in a .number-cards row.
+// An optional `children` block (a chart under the numbers) adds no weight.
 const NUMBER_BASIS_PX = 88;
 
-function NumberCard({ title, meta, numbers }) {
+function NumberCard({ title, meta, numbers, children }) {
   return (
     <div className="panel" style={{ flexGrow: numbers.length, flexBasis: numbers.length * NUMBER_BASIS_PX }}>
       <div className="panel-head"><span className="title">{title}</span>{meta && <span className="meta">{meta}</span>}</div>
       <div className="panel-body" style={{ display: 'grid', gridTemplateColumns: `repeat(${numbers.length}, 1fr)`, gap: 12 }}>
         {numbers.map(n => <NumberCell key={n.label} {...n} />)}
       </div>
+      {children && <div className="panel-body">{children}</div>}
     </div>
   );
 }
@@ -222,8 +226,8 @@ function ChipList({ items, renderChip, maxInline = 2, persistKey, expandLayout =
   );
 }
 
-function DepsCell({ task }) {
-  const sorted = [...(task.deps || [])].sort((a, b) => Number(a.done) - Number(b.done)); // incomplete first
+function DepsCell({ task, rowById }) {
+  const sorted = titledDeps(task, rowById).sort((a, b) => Number(a.done) - Number(b.done)); // incomplete first
   return <ChipList items={sorted} renderChip={(d) => <DepChip key={d.id} dep={d} />} maxInline={2} persistKey={`df.deps.${task.id}`} />;
 }
 
@@ -293,6 +297,7 @@ function OrchTab({ projectFilter, search }) {
       {matches.map(o => {
         const census = projectCensus(DF, o.project);
         const filter = getFilter(o.pid);
+        const rowById = new Map((projectRows(DF, o.project).value || []).map(row => [row.id, row]));
         const { rows, placeholder, notes } = viewRows(projectRows(DF, o.project), terminalWindowOf(o.project), filter);
         const filtered = rows.filter(matchesSearch);
 
@@ -381,7 +386,7 @@ function OrchTab({ projectFilter, search }) {
                             <td className="mono" style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.lane)}</td>
                             <td style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.phase)}</td>
                             <td style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.lane_state)}</td>
-                            <td><DepsCell task={t} /></td>
+                            <td><DepsCell task={t} rowById={rowById} /></td>
                             <td><LocksCell task={t} datum={schedulerLocksDatum(DF.SCHEDULER, o.project, DF.__receipt)} /></td>
                             <td>
                               <span className={`badge ${
@@ -586,6 +591,7 @@ function PerfTab({ projectFilter }) {
 function MemoryTab({ projectFilter, onNavigate }) {
   const queue = writeQueue(DF);
   const route = planRoute(DF);
+  const referentCounts = referentSourceCounts(DF);
   const projects = Object.entries(DF.MEMORY_STATUS.projects).filter(([pid]) => projectFilter.length === 0 || projectFilter.includes(pid));
   return (
     <div className="grid cols-12" style={{ gap: 12 }}>
@@ -683,6 +689,27 @@ function MemoryTab({ projectFilter, onNavigate }) {
                   </tr>
                 );
               })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="col-span-12 panel">
+        <DatumPanelHead title="Referent declarations · last 7d" datum={referentCounts}
+            reading={sourceWindow => referentWritesText(sourceWindow, projectFilter)} />
+        <div className="panel-body flush">
+          <table className="tbl">
+            <thead><tr><th>Project</th>{referentSourceNames(referentCounts).map(source => <th key={source} className="num">{source}</th>)}<th className="num">unrecorded</th><th className="num">undeclared</th><th className="num">none %</th></tr></thead>
+            <tbody>
+              {referentSourceRows(referentCounts, projectFilter).map(r => (
+                <tr key={r.project_id}>
+                  <td className="mono" style={{ color: 'var(--fg-1)' }}>{r.project_id}</td>
+                  {r.buckets.map(([source, count]) => <td key={source} className="num">{fmtCount(count)}</td>)}
+                  <td className="num">{fmtCount(r.unrecorded)}</td>
+                  <td className="num mono">{r.undeclared_text}</td>
+                  <td className="num mono">{r.none_text}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
@@ -874,18 +901,13 @@ function MergeTab({ projectFilter }) {
       {(() => {
         const merges = attemptsOver(DF, projIds);
         const inQueue = inQueueOver(DF, projIds);
-        const speculative = speculativeOver(DF, projIds);
         const worst = worstP95Over(DF, projIds);
         return (
-          <div className="col-span-12 grid cols-4">
+          <div className="col-span-12 grid cols-3">
             <ST label="Merges (window)" datum={merges} hint={totalHint(merges)}
                 history={attemptsHistory(DF, projIds)} sparkColor={CP.accent} />
             <ST label="In queue now" datum={inQueue} hint={totalHint(inQueue)}
                 history={inQueueHistory(DF, projIds).slice(-30)} sparkColor={CP.warn} />
-            <ST label="Speculative hit rate"
-                datum={speculative} format={hitRateText}
-                hint={datumView(speculative).isHole ? undefined : `${speculative.value.hit_count}/${speculative.value.total} attempts`}
-                history={[]} sparkColor={CP.ok} />
             <ST label="p95 latency · worst project"
                 datum={worst} format={w => fmtMs(w.p95_ms)}
                 hint={totalHint(worst, datumView(worst).isHole ? undefined : `${worst.value.timed_projects} projects`)}
@@ -897,19 +919,22 @@ function MergeTab({ projectFilter }) {
       <div className="col-span-12"><GroupAllToggle allOpen={allOpen} onSetAll={setAll} /></div>
 
       {projects.map(([pid, d]) => {
-        const speculative = projectSpeculative(DF, pid);
+        const chains = projectChains(DF, pid);
+        const chained = chains.value;
         const windowTotal = recentTotal(DF, pid);
         const attempts = projectAttempts(DF, pid);
         const landingRate = projectLandingRate(DF, pid);
         const rates = landingRate.value;
         const tried = attempts.value;
+        // Read once: the panel and Currently queued's "in flight ↑" share it (PRD D21).
+        const verifying = projectVerifyingNow(DF, pid);
         const summary = (
           <>
             <HaltPill halt={d.halt} />
             <Pip datum={attempts} color={CP.accent} format={attemptCount} label="attempts" />
             <Pip datum={projectInQueue(DF, pid)} color={CP.warn} label="queued" />
             <Pip datum={attempts} color={CP.ok} format={a => fmtMs(a.latency.p50)} label="p50" />
-            <span style={{ color: 'var(--fg-3)' }}>· <DatumReading datum={speculative} format={hitRateText} /> spec hit</span>
+            <span style={{ color: 'var(--fg-3)' }}>· deep-fail <DatumReading datum={chains} format={deepFailRateText} /></span>
           </>
         );
         return (
@@ -942,19 +967,35 @@ function MergeTab({ projectFilter }) {
                 <div className="col-span-12 number-cards">
                   <NumberCard title="Latency centiles" meta={tried ? latencyCaption(tried.latency) : ''}
                       numbers={[['p50', 'p50'], ['p95', 'p95'], ['p99', 'p99'], ['mean', 'mean_ms']].map(([label, key]) => ({ label, datum: attempts, format: a => fmtMs(a.latency[key]) }))} />
-                  <NumberCard title="Speculative merge" numbers={[
-                    { label: 'hits', datum: speculative, format: c => c.hit_count, color: CP.ok },
-                    { label: 'discards', datum: speculative, format: c => c.discard_count, color: CP.warn },
-                    { label: 'hit rate', datum: speculative, format: hitRateText },
-                  ]} />
+                  <NumberCard title="Deep chains" meta={chained ? deepChainsCaption(chained) : ''} numbers={[
+                    { label: 'deep verifies', datum: chains, format: c => c.deep_verifies },
+                    { label: 'deep-fail rate', datum: chains, format: deepFailRateText },
+                    {
+                      label: 'items landed / deep verify', datum: chains, format: itemsPerDeepVerifyText,
+                      hint: chained ? itemsPerDeepVerifyHint(chained) : undefined,
+                    },
+                    {
+                      label: 'single-verify pass rate (an upper bound on landings per single verify)', datum: chains, format: singleVerifyPassText,
+                      hint: chained ? singleVerifyPassHint(chained) : undefined,
+                    },
+                  ]}>
+                    {chained && chained.histogram.length > 0 && (
+                      <HBC rows={chainLengthRows(chained)} valueKey="total" segments={[
+                        { key: 'passed', color: CP.ok, label: 'passed' },
+                        { key: 'failed', color: CP.bad, label: 'failed' },
+                      ]} />
+                    )}
+                  </NumberCard>
                   <NumberCard title="Live merge metrics" numbers={liveMergeNumbers(d.metrics)} />
                 </div>
+
+                <VerifyingNowPanel verifying_now={verifying} />
 
                 {d.active.length > 0 && (
                   <div className="col-span-12 panel">
                     <div className="panel-head"><span className="title">Currently queued</span></div>
                     <div className="panel-body flush">
-                      <table className="tbl"><thead><tr><th>Task</th><th>Title</th><th>State</th><th>Branch</th><th className="num">Age</th><th className="num">Pos</th><th>Waiter</th><th className="num">When</th></tr></thead>
+                      <table className="tbl"><thead><tr><th>Task</th><th>Title</th><th>State</th><th>In flight</th><th>Branch</th><th className="num">Age</th><th className="num">Pos</th><th>Waiter</th><th className="num">When</th></tr></thead>
                         <tbody>
                           {d.active.map((row, i) => {
                             const since = queuedSince(d, row);
@@ -963,6 +1004,7 @@ function MergeTab({ projectFilter }) {
                                 <td className="mono">{row.task_id}</td>
                                 <td><DatumReading datum={servedDatum(row.title, EP.mergeQueue, 'this merge row carries no title Datum')} /></td>
                                 <td><span className={`badge ${row.state === 'in_flight' ? 'warn' : 'info'}`}>{row.state}</span></td>
+                                <td><DatumReading datum={verifying} format={v => inFlightText(v, row.task_id)} /></td>
                                 <td className="mono" style={{ color: 'var(--fg-3)', fontSize: 11 }}>{row.branch}</td>
                                 <td className="num" style={{ color: 'var(--fg-3)' }}>{row.age_secs != null ? fmtAgeSecs(row.age_secs) : '—'}</td>
                                 <td className="num">{row.position != null ? row.position : '—'}</td>

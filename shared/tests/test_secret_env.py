@@ -16,6 +16,8 @@ from shared.secret_env import (
     without_account_pool,
 )
 
+pytestmark = pytest.mark.security_invariant
+
 SECRET_NAMES = (
     'CLAUDE_OAUTH_TOKEN_A',
     'CLAUDE_OAUTH_TOKEN_H',

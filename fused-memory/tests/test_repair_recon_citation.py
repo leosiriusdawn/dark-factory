@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _cli_boundary_assertions import closed_pipe_error_line
 from _fm_helpers import load_script_module
+from _served_queue import served_queue
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'repair_recon_citation.py'
 
@@ -256,7 +257,7 @@ class TestExitCode:
 
 
 @pytest.fixture
-def wiring(monkeypatch, tmp_path):
+def wiring(monkeypatch, tmp_path, stub_maintenance_backends):
     """Stand in for the three live constructions ``main()`` makes.
 
     ``_run_live`` imports each one INSIDE the function, so patching the
@@ -283,6 +284,8 @@ def wiring(monkeypatch, tmp_path):
     class FakeMemory:
         def __init__(self, config, **_collaborators):
             seen['memory_config'] = config
+            # A FULL opening requires a folder a server has served (PRD ζ).
+            self.durable_queue = served_queue()
 
         async def initialize(self):
             seen['memory_initialized'] = True
@@ -296,7 +299,7 @@ def wiring(monkeypatch, tmp_path):
 
     monkeypatch.setattr('fused_memory.config.schema.FusedMemoryConfig', FakeConfig)
     monkeypatch.setattr(
-        'fused_memory.reconciliation.journal.ReconciliationJournal', FakeJournal
+        'fused_memory.recon_state.journal.ReconciliationJournal', FakeJournal
     )
     monkeypatch.setattr(
         'fused_memory.services.memory_service.MemoryService', FakeMemory
@@ -438,7 +441,7 @@ class TestMainStartupFailures:
                 wiring['closed'].append('journal')
 
         monkeypatch.setattr(
-            'fused_memory.reconciliation.journal.ReconciliationJournal',
+            'fused_memory.recon_state.journal.ReconciliationJournal',
             ExplodingJournal,
         )
         monkeypatch.setattr(sys, 'argv', ['repair_recon_citation', *_REQUIRED])
@@ -474,7 +477,7 @@ class TestMainStartupFailures:
                 raise RuntimeError('close failed too')
 
         monkeypatch.setattr(
-            'fused_memory.reconciliation.journal.ReconciliationJournal',
+            'fused_memory.recon_state.journal.ReconciliationJournal',
             ExplodingJournal,
         )
         monkeypatch.setattr(sys, 'argv', ['repair_recon_citation', *_REQUIRED])

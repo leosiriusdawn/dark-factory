@@ -18,6 +18,7 @@ Organised by pipeline layer / test focus:
   TestGroupIdsFilterAgreement           — step-5/6 (search, search_nodes,
                                            build_communities)
   TestCompletenessSweep                 — step-7/8 (every remaining method)
+  TestIdentityLocksSkipsPathShapedIds   — task 13035 (identity_locks)
   TestIdentityLockKeyAgreement          — step-9/10 (_identity_lock_for)
 """
 
@@ -29,8 +30,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _fm_helpers import extract_params
 from _graph_access_fake import FakeGraphAccess
+from _width_guards import empty_registry_guard
+from shared.testing_virtual_clock import virtual_clock_test
 
-from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.graphiti_client import GraphitiBackend, IdentityCaller
 from fused_memory.utils.validation import PathShapedProjectIdError
 
 _PATH_SHAPED = '-home-leo-src-x'
@@ -130,7 +133,7 @@ class TestAddEpisodePropertyAgreement:
 
     @pytest.fixture
     def backend(self, mock_config):
-        b = GraphitiBackend(mock_config)
+        b = GraphitiBackend(mock_config, width_guard=empty_registry_guard(mock_config))
         mock_client = MagicMock()
         mock_client.add_episode = AsyncMock(return_value=None)
         b.client = mock_client
@@ -261,6 +264,8 @@ _POSITIVE_PATH_COVERED = frozenset({
     'search',
     'search_nodes',
     'build_communities',
+    'identity_locks',
+    'bounded_identity_locks',
 })
 
 
@@ -306,6 +311,8 @@ def _public_group_arg_methods() -> set[str]:
 # `get_edges_by_uuids` (task 6137) joined because it resolves a graph key via
 # _graph_for, as its single-edge sibling get_edge_text does.
 #
+# `get_edge_detail` (task 5451) joined for the same reason as get_edge_text.
+#
 # `get_node_names_by_uuids` (task 10080) joined for the same reason as its
 # single-node sibling get_node_text.
 #
@@ -322,8 +329,15 @@ def _public_group_arg_methods() -> set[str]:
 # `scan_episode_toolcall_leaks` (task 3233) joined because it resolves its
 # group's graph and filters episodes on $group_id, as redact_episode_content does.
 #
-# `identity_lock`, `identity_lock_held` and `identity_locks` (task 9194) joined
-# because they key the identity lock registry, as _identity_lock_for does.
+# `identity_lock` and `identity_lock_held` (task 9194) joined because they key
+# the identity lock registry, as _identity_lock_for does. `identity_locks` left
+# for _POSITIVE_PATH_COVERED (task 13035): it SKIPS a path-shaped id, since no
+# writer can lock one, and TestIdentityLocksSkipsPathShapedIds pins that.
+#
+# `foreign_hold` (task 13035) joined because it names the group's host-wide
+# hold; its row pins the refusal before any bind.
+#
+# `identity_holder` (task 13036) joined because it names the holder of that hold.
 _ALL_GROUP_ARG_SWEEP_CASES = [
     ('get_episode_by_uuid', ('ep1',), {'group_id': _PATH_SHAPED}),
     ('remove_episode', ('ep1',), {'group_id': _PATH_SHAPED}),
@@ -336,8 +350,6 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
         ('e1', 'n2'),
         {'which_end': 'source', 'group_id': _PATH_SHAPED},
     ),
-    ('query_stale_node_embeddings', (10,), {'group_id': _PATH_SHAPED}),
-    ('query_stale_edge_embeddings', (10,), {'group_id': _PATH_SHAPED}),
     ('entity_uuids_with_prefix', ('ab',), {'group_id': _PATH_SHAPED}),
     ('edge_uuids_with_prefix', ('ab',), {'group_id': _PATH_SHAPED}),
     ('query_edges_by_time_range', ('2020-01-01', '2020-01-02'), {'group_id': _PATH_SHAPED}),
@@ -353,7 +365,7 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
     ('redirect_node_mentions', ('d1', 's1'), {'group_id': _PATH_SHAPED}),
     ('merge_entities', ('d1', 's1'), {'group_id': _PATH_SHAPED}),
     ('delete_entity', ('n1',), {'group_id': _PATH_SHAPED}),
-    ('delete_entity_node', ('n1',), {'group_id': _PATH_SHAPED}),
+    ('_detach_delete_entity_node', ('n1',), {'group_id': _PATH_SHAPED}),
     ('get_node_text', ('n1',), {'group_id': _PATH_SHAPED}),
     ('get_node_names_by_uuids', (['n1'],), {'group_id': _PATH_SHAPED}),
     ('resolve_entity_by_name', ('Foo',), {'group_id': _PATH_SHAPED}),
@@ -372,23 +384,18 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
     ('update_node_summary', ('n1', 's'), {'group_id': _PATH_SHAPED}),
     ('update_node_name', ('n1', 'Name'), {'group_id': _PATH_SHAPED}),
     ('get_edge_text', ('e1',), {'group_id': _PATH_SHAPED}),
+    ('get_edge_detail', ('e1',), {'group_id': _PATH_SHAPED}),
     ('get_edge_invalid_at', ('e1',), {'group_id': _PATH_SHAPED}),
     ('get_edges_by_uuids', (['e1'],), {'group_id': _PATH_SHAPED}),
     ('update_node_embedding', ('n1', [0.1]), {'group_id': _PATH_SHAPED}),
-    ('update_edge_embedding', ('e1', [0.1]), {'group_id': _PATH_SHAPED}),
     ('list_indices', (), {'group_id': _PATH_SHAPED}),
     ('ensure_indices', (), {'group_id': _PATH_SHAPED}),
     ('drop_index', ('Entity', 'name'), {'group_id': _PATH_SHAPED}),
-    (
-        'drop_vector_index',
-        ('Entity', 'name_embedding'),
-        {'entity_type': 'NODE', 'group_id': _PATH_SHAPED},
-    ),
-    ('drop_vector_indices', (), {'group_id': _PATH_SHAPED}),
     ('retrieve_episodes', (), {'group_ids': [_PATH_SHAPED]}),
     ('identity_lock', (), {'group_id': _PATH_SHAPED, 'timeout': None}),
     ('identity_lock_held', (), {'group_id': _PATH_SHAPED}),
-    ('identity_locks', (), {'group_ids': [_PATH_SHAPED], 'timeout': None}),
+    ('foreign_hold', (), {'group_id': _PATH_SHAPED}),
+    ('identity_holder', (), {'group_id': _PATH_SHAPED}),  # task 13036
 ]
 
 
@@ -403,7 +410,7 @@ class TestCompletenessSweep:
     """
 
     def test_sweep_and_positive_path_tests_cover_every_public_group_arg_method(self):
-        swept = {case[0] for case in _ALL_GROUP_ARG_SWEEP_CASES}
+        swept = {case[0] for case in _ALL_GROUP_ARG_SWEEP_CASES if not case[0].startswith('_')}
 
         assert swept | _POSITIVE_PATH_COVERED == _public_group_arg_methods()
 
@@ -434,6 +441,27 @@ class TestCompletenessSweep:
             f'{method_name}: expected no client calls before rejection, '
             f'got: {backend.client.method_calls!r}'
         )
+
+
+class TestIdentityLocksSkipsPathShapedIds:
+    """identity_locks and bounded_identity_locks drop a path-shaped id and hold its
+    canonical siblings (task 13035)."""
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('hold', [
+        lambda backend, ids: backend.identity_locks(ids, timeout=None),
+        lambda backend, ids: backend.bounded_identity_locks(ids, caller=IdentityCaller.INTERACTIVE),
+    ], ids=['identity_locks', 'bounded_identity_locks'])
+    async def test_a_path_shaped_id_is_skipped_while_its_sibling_is_held(
+        self, mock_config, make_backend, hold,
+    ):
+        backend = make_backend(mock_config)
+
+        async with hold(backend, [_PATH_SHAPED, 'know-live']):
+            assert backend.identity_lock_held('know_live') is True
+
+        async with backend.identity_lock('know_live', timeout=0.01):
+            pass
 
 
 class TestIdentityLockKeyAgreement:

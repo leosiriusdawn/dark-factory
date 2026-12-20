@@ -83,15 +83,6 @@ RECON_CODE_FIX_PREMISE_REGISTRY = governed_exceptions(
     default_covers=5,
 )
 
-FLAG_DEDUP_SNAPSHOT_CATEGORIES = governed_exceptions(
-    'fused_memory.reconciliation.flag_dedup._SUPPRESSED_SNAPSHOT_CATEGORIES',
-    'A Stage 3 finding category in which a flag matching the blocked task-count-snapshot '
-    'signature is dropped.',
-    sorted(flag_dedup._SUPPRESSED_SNAPSHOT_CATEGORIES),
-    default=Policy('inv12-flag-dedup-snapshot-categories'),
-    default_covers=2,
-)
-
 FLAG_DEDUP_CEILING_CATEGORIES = governed_exceptions(
     'fused_memory.reconciliation.flag_dedup._SUPPRESSED_CEILING_CATEGORIES',
     'A Stage 3 finding category in which a flag matching the retired contamination-ceiling '

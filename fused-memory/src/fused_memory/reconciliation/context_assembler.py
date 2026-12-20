@@ -16,6 +16,8 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from shared.memory_hints import executed_hint_queries
+
 from fused_memory.middleware.recall_annotation import bind_tasks, render_task_facts
 from fused_memory.middleware.task_facts import read_task_facts
 from fused_memory.models.reconciliation import (
@@ -48,10 +50,6 @@ logger = logging.getLogger(__name__)
 #: that disagrees with the real one would misreport what the search could have
 #: returned (SPOT).
 _HINT_SEARCH_LIMIT = 3
-
-#: How many leading memory_hints queries a reconciliation run executes.
-#: audit_trail_rotation.py never sheds this prefix.
-HINT_QUERIES_EXECUTED = 3
 
 #: `write_ops.source` for a memory_hints execution. A distinct value from the
 #: MCP boundary's 'mcp_tool' so a consumer can tell a reconciliation-originated
@@ -317,15 +315,12 @@ class ContextAssembler:
                 formatted=_format_task(task, display_id=str(task_id)),
             ),
         ]
-        # If task has memory hints with queries, search for each
-        hints = (task.get('metadata') or {}).get('memory_hints', {})
-        queries = hints.get('queries', []) if isinstance(hints, dict) else []
         # Resolved once, not per query.
         journal = self.memory.write_journal
         _hint_exc_logged = False
         _hint_journal_exc_logged = False
         hint_results: list[MemoryResult] = []
-        for query in queries[:HINT_QUERIES_EXECUTED]:
+        for query in executed_hint_queries(task.get('metadata')):
             try:
                 results = await self.memory.search(
                     query=query,

@@ -18,7 +18,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _review_landings import record_landing
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore

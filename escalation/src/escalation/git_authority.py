@@ -31,7 +31,8 @@ and unconstrained.
 **Which producer decides.**  All three arms are decided by non-decaying
 producers: both live-ref arms (:attr:`GitAuthorityArm.ancestor` and
 :attr:`GitAuthorityArm.patch_id`) by ``branch_work_landed`` (task 4648), the
-deleted-ref :attr:`GitAuthorityArm.marker` arm by
+:attr:`GitAuthorityArm.marker` arm (a deleted ref, or a live ref outside the
+task namespace whose marker brought its tip onto main; task 7657) by
 ``validate_attributed_landing`` (task 12742), and one rendering maps every
 verdict onto an outcome.
 ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7
@@ -52,7 +53,11 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
+from shared.branch_names import (
+    bare_queued_branch_id,
+    queued_branch_ref_candidates,
+    resolve_queued_ref,
+)
 from shared.merge_state import MergeState
 from shared.task_read import TaskAbsent, TaskFound
 
@@ -106,7 +111,8 @@ class GitAuthorityArm(enum.StrEnum):
       (``GitOps.advance_main``'s rebased path retains the ref at its
       pre-rebase tip);
     - ``marker`` — the ref is gone and a merge marker for it was found on
-      main.
+      main, or the ref is live, outside the task namespace, and its merge
+      marker brought its current tip onto main (task 7657).
 
     Both live-ref shapes are decided by
     ``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::branch_work_landed``
@@ -114,7 +120,8 @@ class GitAuthorityArm(enum.StrEnum):
     empty-net-diff guards; task 4648).  ``marker`` is decided by
     ``validate_attributed_landing``, which judges the marker commit itself
     (a non-empty change, in main's history; task 12742), because a deleted
-    ref has no tip to judge.  All three are non-decaying, but they carry
+    ref has no tip to judge, and because no commit can cite a branch outside
+    the task namespace, so its own marker is its only attribution.  All three are non-decaying, but they carry
     different evidence and different guards, which is why the verdict names
     the one it came from.
     """
@@ -134,7 +141,9 @@ def found_on_main_response(request_id: str | None, merge_sha: str) -> dict[str, 
       ``evidence_sha``, the most recent commit on main whose subject cites
       the task by the project's ``git.commit_citation_pattern``.
     - **Deleted-branch path** (``find_merge_marker`` hit): the
-      merge-commit SHA found on main via ``git log``.
+      merge-commit SHA found on main via ``git log``.  A live ref outside
+      the task namespace whose marker brought its tip onto main takes this
+      path too, ``merge_sha`` the merge commit (task 7657).
     - **Patch-id path** (a live branch that is NOT an ancestor of main,
       every commit patch-equivalent on main — the worker-rebased landing):
       ``branch_work_landed``'s ``evidence_sha``, the most recent commit on
@@ -287,6 +296,63 @@ async def task_metadata(harness: Any, tid: str, *, site: str) -> TaskMetadataRes
 
 
 @dataclass(frozen=True)
+class _RefIdentity:
+    """What a resolved ref says about its task: the one place both facts are derived.
+
+    ``tid`` is the ref's ``bare_queued_branch_id`` and ``in_task_namespace``
+    whether the ref lies under the branch prefix.  A ref outside it
+    (``prd/foo``, ``docs/x``) is named by no task.
+    """
+
+    tid: str
+    in_task_namespace: bool
+
+    @classmethod
+    def of(cls, ref: str, branch_prefix: str) -> _RefIdentity:
+        return cls(
+            tid=bare_queued_branch_id(ref, branch_prefix),
+            in_task_namespace=ref.startswith(branch_prefix),
+        )
+
+
+def _no_naming_task() -> TaskMetadataResult:
+    """The metadata of a ref no task names: empty, and a fact rather than a fault (as for :class:`TaskAbsent`)."""
+    return TaskMetadataResult(metadata={})
+
+
+async def _ref_task_metadata(
+    harness: Any, ref: _RefIdentity, *, site: str,
+) -> TaskMetadataResult:
+    """Task metadata for the task *ref* names, or :func:`_no_naming_task` for a ref outside the task namespace.
+
+    Reading the store with a branch name would be meaningless, and a bare
+    foreign ref colliding with a task id would borrow that task's
+    ``branch_base_sha``.
+    """
+    if not ref.in_task_namespace:
+        return _no_naming_task()
+    return await task_metadata(harness, ref.tid, site=site)
+
+
+async def _marker_over_candidates(
+    git_ops: Any, key: str, branch_prefix: str,
+) -> tuple[str, str] | None:
+    """Return ``(ref, marker)`` for the first candidate ref of *key* with a merge marker on main.
+
+    Tries ``shared/src/shared/branch_names.py::queued_branch_ref_candidates``
+    in order, the same order
+    ``orchestrator/src/orchestrator/merge_lane/worker.py::_classify_branch_presence``
+    uses, because a deleted ``prd/foo`` left ``Merge prd/foo into main``, not
+    the canonical name's marker.
+    """
+    for candidate in queued_branch_ref_candidates(key, branch_prefix):
+        marker = await git_ops.find_merge_marker(candidate)
+        if marker is not None:
+            return candidate, marker
+    return None
+
+
+@dataclass(frozen=True)
 class GitAuthorityVerdict:
     """What git authority established about one branch, and on what evidence.
 
@@ -417,6 +483,35 @@ async def _marker_arm(
             outcome=GitAuthorityOutcome.no_signal, metadata_unavailable=fetch.unavailable,
         )
     return await _marker_verdict(git_ops, tid, full_branch, fetch, marker=marker, site=site)
+
+
+async def _foreign_marker_arm(
+    git_ops: Any,
+    tid: str,
+    ref: str,
+    *,
+    tip: str,
+    site: str,
+) -> GitAuthorityVerdict | None:
+    """Judge a live ref outside the task namespace by the merge marker that landed its tip.
+
+    No commit can cite such a ref (the citation pattern's merge-subject slot
+    renders the ``task/`` name), so ``branch_work_landed`` would find an
+    ancestor tip unattributed.  Its own ``Merge <ref> into main`` marker
+    attributes it instead, accepted only when
+    ``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::branch_tip_landed``
+    says that marker brought THIS tip onto main: the incarnation tie that
+    stands in for the ``branch_base_sha`` veto a foreign ref cannot have.
+    ``None`` means the marker does not decide, and the caller falls through
+    to the live-ref arms (a rebased landing, or a tip moved past its marker).
+    """
+    from orchestrator.merge_lane.landing_evidence import branch_tip_landed
+    marker = await git_ops.find_merge_marker(ref, gate_on_existing_ref=False)
+    if marker is None or not await branch_tip_landed(git_ops, ref, tip, landing_sha=marker):
+        return None
+    return await _marker_verdict(
+        git_ops, tid, ref, _no_naming_task(), marker=marker, site=site,
+    )
 
 
 async def _ancestor_arm(
@@ -551,9 +646,14 @@ async def probe_landing(
 ) -> GitAuthorityVerdict:
     """Ask git whether *key*'s branch landed on main, and how confidently.
 
-    *key* is a branch name or a bare task id; the ref is derived through
-    ``canonical_queued_branch_name`` and the task id through
-    ``bare_queued_branch_id``.  Returns a VERDICT, not an MCP
+    *key* is a branch name or a bare task id, resolved against the live refs
+    through ``shared/src/shared/branch_names.py::resolve_queued_ref`` (the
+    prefixed name first, then the name as-is), the probe order the merge lane
+    uses.  When no candidate ref exists, the merge marker is searched under
+    each candidate in that order.  The task id and whether the resolved ref
+    lies in the branch-prefix namespace are both derived by
+    :class:`_RefIdentity`; a ref outside that namespace reads no task
+    metadata (:func:`_ref_task_metadata`).  Returns a VERDICT, not an MCP
     response — which is what lets a periodic writer (PRD leaf η, task 4651)
     reuse the fully-guarded decision ``merge_status`` computes and throws
     away.  It is also why ``request_id`` is not a parameter: it was only
@@ -561,7 +661,9 @@ async def probe_landing(
     :func:`found_on_main_response` removed it from this body entirely.
 
     Three arms, one per :class:`GitAuthorityArm`: a gone ref goes to the
-    marker search (:func:`_marker_arm`); a live ref not at main's tip goes to
+    marker search (:func:`_marker_arm`); a live ref not at main's tip that
+    lies outside the task namespace is first offered to
+    :func:`_foreign_marker_arm`; otherwise a live ref goes to
     :func:`_ancestor_arm` when its tip is an ancestor of main, and otherwise
     straight to :func:`_branch_work_landed_arm`.  Both live-ref arms are
     decided by
@@ -599,27 +701,37 @@ async def probe_landing(
 
     try:
         git_config = orch_config.git
-        full_branch = canonical_queued_branch_name(key, git_config.branch_prefix)
-        tip = await git_ops.resolve_branch_sha(full_branch)
+        prefix = git_config.branch_prefix
+        found = await resolve_queued_ref(key, prefix, git_ops.resolve_branch_sha)
+        full_branch, tip = found.ref, found.sha
         main_tip = await git_ops.resolve_branch_sha(git_config.main_branch)
-        tid = bare_queued_branch_id(key, git_config.branch_prefix)
         if tip is None:
             # Branch ref gone — the canonical 4352 deleted-branch shape.
             # find_merge_marker gates on branch existence internally.
-            marker = await git_ops.find_merge_marker(full_branch)
-            if marker is None:
+            hit = await _marker_over_candidates(git_ops, key, prefix)
+            if hit is None:
                 return _verdict(GitAuthorityOutcome.no_signal)
-            fetch = await task_metadata(harness, tid, site=site)
+            full_branch, marker = hit
+            ident = _RefIdentity.of(full_branch, prefix)
+            fetch = await _ref_task_metadata(harness, ident, site=site)
             metadata_unavailable = fetch.unavailable
             return await _marker_arm(
-                git_ops, tid, full_branch, fetch, marker=marker, site=site,
+                git_ops, ident.tid, full_branch, fetch, marker=marker, site=site,
             )
         if tip == main_tip:
             # A commit is its own ancestor, so a branch at exactly main's HEAD
             # passes is_ancestor while nothing has been merged.
             return _verdict(GitAuthorityOutcome.no_signal)
+        ident = _RefIdentity.of(full_branch, prefix)
+        tid = ident.tid
+        if not ident.in_task_namespace:
+            by_marker = await _foreign_marker_arm(
+                git_ops, tid, full_branch, tip=tip, site=site,
+            )
+            if by_marker is not None:
+                return by_marker
         tip_is_ancestor = await git_ops.is_ancestor(tip, git_config.main_branch)
-        fetch = await task_metadata(harness, tid, site=site)
+        fetch = await _ref_task_metadata(harness, ident, site=site)
         metadata_unavailable = fetch.unavailable
         if tip_is_ancestor:
             return await _ancestor_arm(

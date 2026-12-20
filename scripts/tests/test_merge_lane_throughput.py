@@ -18,6 +18,7 @@ from typing import Any
 
 import merge_lane_throughput as mlt
 import pytest
+from shared.merge_outcomes import OutcomeKind
 from shared.project_layout import default_project_root, runs_db
 
 # ---------------------------------------------------------------------------
@@ -1834,6 +1835,18 @@ def test_mixes_split_non_terminal_outcomes_from_terminal_ones():
     assert outcomes['n_non_terminal'] == 3
     assert outcomes['n_terminal'] == 6
     assert 'superseded' in outcomes['terminal']
+
+
+def test_mixes_split_follows_outcome_kind_is_terminal_for_every_member():
+    # One attempt per member: the script's split must agree with the enum's own
+    # classification, so a member that changes side moves in both at once.
+    attempts = [
+        {'timestamp': _ts(11, 2, i), 'task_id': f'm{i}', 'data': {'outcome': m.value}}
+        for i, m in enumerate(OutcomeKind)
+    ]
+    outcomes = mlt.compute_mixes(attempts, [])['attempt_outcomes']
+    assert set(outcomes['non_terminal']) == {m.value for m in OutcomeKind if not m.is_terminal}
+    assert set(outcomes['terminal']) == {m.value for m in OutcomeKind if m.is_terminal}
 
 
 def test_mixes_tally_finalize_states_including_unknown_ones():

@@ -130,6 +130,7 @@ def _write_plan(
         'steps': steps,
     }
     artifacts.write_plan(plan)
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     return artifacts.read_plan()
 

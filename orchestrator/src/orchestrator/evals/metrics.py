@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from shared.vllm_bridge_route import BridgeSettings
 
@@ -15,22 +15,22 @@ from shared.vllm_bridge_route import BridgeSettings
 # agents.token_pricing, a leaf module that invoke._estimate_cost prices through
 # too, so runtime and eval figures cannot drift apart.
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
+from orchestrator.artifacts import Plan
 from orchestrator.config import ENV_OVERRIDE_ROLES
 from orchestrator.routing import configured_model
 from orchestrator.shadow_types import ReferenceKind
-from orchestrator.workflow_types import WorkflowOutcome
 
 from .cell_sandbox import CellSandbox
 from .measurement import UnmeasuredRecord, workflow_invocation_errors
+from .outcome import EvalOutcome
 from .plan_predicates import is_scorable_plan
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
-    # TYPE_CHECKING only, deliberately: this module must not gain a RUNTIME
-    # import of orchestrator.artifacts. read_decline_artifacts below reaches
-    # the readers by getattr, so it needs the NAME for the signature and
-    # nothing at import time.
+    # TaskArtifacts is a TYPE_CHECKING name only: read_decline_artifacts
+    # reaches its readers by getattr, so it needs the name for the signature.
+    # (Plan, which resolve_terminal_kind reads, is a runtime import above.)
     from orchestrator.artifacts import TaskArtifacts
     from orchestrator.config import ModelsConfig
     from orchestrator.review_outcome import ReviewRoundCounts
@@ -78,6 +78,7 @@ class RoleUnderTest(StrEnum):
     ARCHITECT = 'architect'
     JUDGE = 'judge'
     END_TO_END = 'end_to_end'
+    STEWARD = 'steward'
 
 
 class EndpointKind(StrEnum):
@@ -94,9 +95,10 @@ class EndpointKind(StrEnum):
     """A third-party model vendor's hosted API, metered or subscription, whichever harness drives it."""
 
 
-# The roles an OFAT candidate can vary; END_TO_END is a methodology stage.
+# The roles a candidate can vary; END_TO_END is a methodology stage.
 CANDIDATE_ROLES: frozenset[RoleUnderTest] = frozenset({
     RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT, RoleUnderTest.JUDGE,
+    RoleUnderTest.STEWARD,
 })
 
 # Per role under test, the workflow roles whose spend is the candidate's.
@@ -105,6 +107,7 @@ CANDIDATE_WORKFLOW_ROLES: Mapping[RoleUnderTest, frozenset[str]] = MappingProxyT
     RoleUnderTest.ARCHITECT: frozenset({'architect'}),
     RoleUnderTest.JUDGE: frozenset({'judge'}),
     RoleUnderTest.END_TO_END: frozenset({'architect', 'implementer', 'debugger'}),
+    RoleUnderTest.STEWARD: frozenset({'steward'}),
 })
 
 
@@ -127,6 +130,22 @@ class ReviewRoundRecord(TypedDict):
 
     blocking: int
     suggestions: int
+    # The tree the round reviewed; None when its lookup failed. A record
+    # written before task 11768 has no key, which reads as None.
+    tree: NotRequired[str | None]
+
+
+class ProviderRefusalRecord(TypedDict):
+    """The persisted, JSON-safe form of one candidate-role invocation the provider refused."""
+
+    role: str
+    status: int
+    message: str
+    # Candidate-role invocations returned after this one; 0 means it was the run's last.
+    later_candidate_invocations: int
+
+
+REFUSAL_MESSAGE_CHARS = 2000
 
 
 class RoleUsage(TypedDict):
@@ -229,6 +248,10 @@ class EvalMetrics:
     # above stay final-round.
     review_rounds: list[ReviewRoundRecord] | None = None
     amendment_rounds: int | None = None
+    # The tree of the cell's final tip, which a passing review must have seen
+    # for the cell to be usable (shadow_scoring.implementer_verdict). None means
+    # not recorded: a cell before task 11768, or a git failure.
+    final_tree: str | None = None
     lines_changed: int = 0
     files_changed: int = 0
 
@@ -377,11 +400,12 @@ class EvalMetrics:
     # The key is written unconditionally; see docs/eval-replay-frame.md.
     replay_frame: str | None = None
 
-    # What this cell's sandboxed agents ran under (evals/cell_sandbox.py::CellSandbox).
-    # None means an architect cell, whose agents are all unsandboxed roles, or a
-    # cell recorded before task 9849. Since that task an architect cell of a
-    # fixture from another project does run with that project's agent env
-    # (evals/fixture_agent_env.py).
+    # What this cell's sandboxed agents ran under (evals/cell_sandbox.py::CellSandbox),
+    # for an architect cell its architect (task 3262). None means a cell
+    # recorded before task 9849, an architect cell recorded before task 3262,
+    # or one whose config could not be built. Since task 9849 an architect
+    # cell of a fixture from another project runs with that project's agent
+    # env (evals/fixture_agent_env.py).
     sandbox_backend: CellSandbox | None = None
 
     # Per role, the distinct routes its invocations ran on. None means not
@@ -397,6 +421,17 @@ class EvalMetrics:
     # The sum of role_usage over the roles whose spend is the candidate's
     # (candidate_usage); None exactly when role_usage is.
     candidate_usage: RoleUsage | None = None
+    # The candidate roles' refusals that carried an HTTP status (candidate_refusals);
+    # None means not recorded (a cell before task 7994, or an unreadable failure record).
+    candidate_refusals: list[ProviderRefusalRecord] | None = None
+
+    # How the cell's run divided its wall time (shared/wait_ledger.py::TimeLedger):
+    # waited_secs in verify-slot and limit waits, active_secs the rest, and
+    # verify_wall_secs inside its task gate. None means not recorded: a cell
+    # before task 11768.
+    active_secs: float | None = None
+    waited_secs: float | None = None
+    verify_wall_secs: float | None = None
 
     # Live shadow eval (plans/live-shadow-eval-prd.md C1/C4): the shadow_cells row
     # is the record's home and this is its pointer. None on every non-shadow cell
@@ -470,7 +505,8 @@ def dispatched_models(
 def review_round_records(rounds: Iterable[ReviewRoundCounts]) -> list[ReviewRoundRecord]:
     """The persisted form of each decided review round's counts, in order."""
     return [
-        ReviewRoundRecord(blocking=r.blocking, suggestions=r.suggestions) for r in rounds
+        ReviewRoundRecord(blocking=r.blocking, suggestions=r.suggestions, tree=r.tree)
+        for r in rounds
     ]
 
 
@@ -559,6 +595,49 @@ def workflow_taint_stamps(failures: tuple[FailedInvocation, ...]) -> TaintStamps
     return TaintStamps(invocation_errors=records or None, cap_tainted=bool(records))
 
 
+def candidate_refusals(
+    usages: tuple[InvocationUsage, ...], failures: tuple[FailedInvocation, ...], role: RoleUnderTest,
+) -> list[ProviderRefusalRecord]:
+    """In dispatch order, each of *failures* that a provider refused with an HTTP status
+    while running one of *role*'s candidate workflow roles, counting the candidate-role
+    *usages* that returned after it.
+
+    Raises TypeError for an argument that is not a tuple, and ValueError for a failure
+    whose ``invocation_index`` does not name a usage of its own role.
+    """
+    for name, value in (('invocation usages', usages), ('failed invocations', failures)):
+        if not isinstance(value, tuple):
+            raise TypeError(f'not a tuple of {name}: {value!r}')
+    candidate_roles = CANDIDATE_WORKFLOW_ROLES[role]
+    return [
+        ProviderRefusalRecord(
+            role=f.role, status=f.result.api_error_status,
+            message=(f.result.output or '')[:REFUSAL_MESSAGE_CHARS],
+            later_candidate_invocations=_later_candidate_invocations(usages, f, candidate_roles),
+        )
+        for f in failures
+        if f.role in candidate_roles and f.result.api_error_status is not None
+    ]
+
+
+def _later_candidate_invocations(
+    usages: tuple[InvocationUsage, ...], failure: FailedInvocation, candidate_roles: frozenset[str],
+) -> int:
+    index = failure.invocation_index
+    usage_role = usages[index].route.role_name if 0 <= index < len(usages) else None
+    if usage_role != failure.role:
+        raise ValueError(
+            f'failed invocation {index} ran {failure.role!r}, '
+            f'but its usage is {usage_role or "no usage"!r}',
+        )
+    return sum(1 for usage in usages[index + 1:] if usage.route.role_name in candidate_roles)
+
+
+def terminal_refusal(refusals: Sequence[ProviderRefusalRecord]) -> ProviderRefusalRecord | None:
+    """The refusal of the run's last candidate invocation, or None when that invocation was not refused."""
+    return next((r for r in refusals if r['later_candidate_invocations'] == 0), None)
+
+
 def _parse_terminal_stamp(value: object) -> datetime | None:
     """Parse one ISO-8601 terminal-call stamp, or ``None`` if it cannot order.
 
@@ -607,17 +686,17 @@ def resolve_terminal_kind(
     ``report_task_already_done``. Scoring that as a planning success reports
     the OPPOSITE of what the model itself concluded, so the LAST of the two
     statements is the one this function returns. It is decided from timestamps
-    both producers already write (``reported_at`` vs ``_finalized_at``, same
-    format — see :func:`_parse_terminal_stamp`), so it is an exact comparison
-    rather than an inference, and it needs no new plumbing.
+    both producers already write (``reported_at`` vs the plan's confirmation
+    stamp, same format — see :func:`_parse_terminal_stamp`), so it is an exact
+    comparison rather than an inference, and it needs no new plumbing.
 
     **AMBIGUITY RESOLVES TOWARD THE DECLINE.** A decline artifact exists only
     because the architect made an explicit, server-accepted terminal tool call
-    that the prompt tells it to make INSTEAD of planning; a plan without
-    ``_finalized_at`` is, by ``workflow._plan``'s own rule, not a terminal
+    that the prompt tells it to make INSTEAD of planning; a plan without a
+    confirmation stamp is, by ``workflow._plan``'s own rule, not a terminal
     statement at all. So the plan wins ONLY when it is confirmed AND provably
     later. Concretely, the decline side wins whenever: the plan is not scorable,
-    the plan carries no parseable ``_finalized_at``, the winning decline carries
+    the plan carries no parseable confirmation stamp, the winning decline carries
     no parseable ``reported_at``, or the two stamps are equal.
 
     Winner selection among SEVERAL declines: the one with the greatest
@@ -650,7 +729,7 @@ def resolve_terminal_kind(
 
     if not is_scorable_plan(plan) or winner_at is None:
         return winner
-    finalized_at = _stamp_of(plan, '_finalized_at')
+    finalized_at = _parse_terminal_stamp(Plan.from_json(plan).lifecycle.confirmed_at)
     return 'planned' if finalized_at is not None and finalized_at > winner_at else winner
 
 
@@ -756,7 +835,7 @@ def is_null_work(m: EvalMetrics) -> bool:
 def reached_done(outcome: str) -> bool:
     """Did the cell's workflow reach DONE? The one predicate the persisted composite
     and the report's hard gate both read."""
-    return outcome == WorkflowOutcome.DONE.value
+    return outcome == EvalOutcome.DONE
 
 
 def compute_composite(m: EvalMetrics) -> float:

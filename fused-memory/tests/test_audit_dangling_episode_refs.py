@@ -444,7 +444,7 @@ class TestReadOnlyByConstruction:
     #: on a dangling reference: removing the episode or the edges citing it.
     FORBIDDEN_CALLS = frozenset({
         'query', 'update_edge', 'remove_edge', 'bulk_remove_edges', 'reassign_edge', 'merge_entities',
-        'delete_entity', 'delete_entity_node', 'remove_episode', 'delete_episode', 'add_episode', 'add_memory',
+        'delete_entity', '_detach_delete_entity_node', 'remove_episode', 'delete_episode', 'add_episode', 'add_memory',
     })
 
     def test_parser_exposes_no_mutation_option(self):

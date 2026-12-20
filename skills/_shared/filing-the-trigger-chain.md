@@ -121,7 +121,9 @@ An earlier chain for this skill is still open (§1). This run supersedes it, in 
      run (the normal case: it is a `review_due` escalation and this run is
      its answer), else `"superseded by <run_id>"`. `resume` drives the old
      gate to `done`; nothing resolves it a second time.
-   - `pending` or `deferred` → `set_task_status("cancelled")`.
+   - `pending` or `deferred` → `set_task_status("cancelled",
+     cancel_reason={"kind": "moot", "note": "superseded gate of <run_id>"})`
+     (docs/task-authoring.md §9).
 3. The old **completion gate** (final form only):
    - `pending` → cancel it.
    - `blocked` → `resolve_issue(<pending esc>, action="abandon", resolution="superseded by <run_id>")`.

@@ -7,16 +7,15 @@ from datetime import UTC, datetime
 
 import pytest
 from _fm_helpers import assert_id_title_pairing, make_8df8_scenario
+from shared.task_statuses import TaskStatus
 
 from fused_memory.reconciliation.task_filter import (
-    _STATUS_PRIORITY,
     ACTIVE_TASK_TREE_HEADER,
     MAX_ACTIVE_TASKS_RENDERED,
     MAX_CANCELLED_TASKS_RETAINED,
     MAX_DONE_TASKS_RETAINED,
     FilteredTaskTree,
     TaskTreeUnavailableReason,
-    _render_task_line,
     available_tree,
     cross_verify_task_counts,
     detect_census_inconsistency,
@@ -27,8 +26,10 @@ from fused_memory.reconciliation.task_filter import (
     id_key,
     render_active_section,
     render_retained_done_tasks,
+    render_task_line,
     select_done_since_boundary,
     select_visible_active,
+    status_rank,
     summarize_statuses,
     tree_unavailable_notice,
 )
@@ -233,7 +234,7 @@ class TestFilterTaskTree:
         # Must not raise — just verify it ran without error
 
     def test_sorts_active_by_priority_and_id_desc(self):
-        """filter_task_tree sorts active tasks by _STATUS_PRIORITY then ID descending."""
+        """filter_task_tree sorts active tasks by status_rank then ID descending."""
         tasks_data = {
             'tasks': [
                 _make_task(10, 'deferred'),
@@ -427,7 +428,7 @@ class TestFormatFilteredTaskTree:
         match = re.search(r'\.\.\. and (\d+) more active \(truncated for budget\)', output)
         assert match is not None, f'Expected truncation notice in output: {output!r}'
         trimmed_count = int(match.group(1))
-        # Count surviving task lines dynamically: each line rendered by _render_task_line
+        # Count surviving task lines dynamically: each line rendered by render_task_line
         # starts with '- [N]' at the beginning of a line.
         kept_count = len(re.findall(r'^- \[\d+\]', output, re.MULTILINE))
         # Sanity bound: made explicit here (also implied by the task-1 regex below) so
@@ -435,7 +436,7 @@ class TestFormatFilteredTaskTree:
         # anchored-line check.
         assert kept_count >= 1, (
             f'kept_count={kept_count}: no task lines survived — the lazy pop loop may have '
-            f'over-truncated or _render_task_line format changed'
+            f'over-truncated or render_task_line format changed'
         )
 
         # Lower bound: at least one task was dropped by the char-budget clamp, confirming
@@ -449,7 +450,7 @@ class TestFormatFilteredTaskTree:
 
         # At least one task line must survive the lazy pop loop — guards against the
         # regression where the notice fires but kept_lines ends up empty.
-        # Anchored on the full task-line prefix format from _render_task_line
+        # Anchored on the full task-line prefix format from render_task_line
         # (f'- [{tid}] ({status}) {title}') to avoid false-positive matches from
         # bracketed numbers that may appear in the header or from higher task IDs
         # whose string representation contains '1' as a substring.
@@ -642,7 +643,7 @@ class TestFormatFilteredTaskTree:
             f'the lazy verification loop must pop task lines until the output fits'
         )
 
-    def test_budget_lazy_loop_handles_7_digit_trimmed_count(self, monkeypatch):
+    def test_budget_lazy_loop_handles_7_digit_trimmed_count(self):
         """Regression: format_filtered_task_tree must enforce len(output) <= max_chars even
         when trimmed_count reaches 7+ digits, where a fixed-width reserve approach would
         have under-allocated space for the truncation notice.
@@ -651,7 +652,7 @@ class TestFormatFilteredTaskTree:
         notice length after each pop iteration. This test exercises the 7+ digit path
         where a fixed-width reserve keyed on 4-digit trimmed counts would overflow.
 
-        Performance: _render_task_line is monkeypatched to return 'X' (1 char) instead of
+        Performance: render_line=lambda task: 'X' (1 char) replaces
         the real ~25-char line. This collapses per-line cost from ~25 chars to 1 char,
         reducing peak memory from ~100 MB to ~20 MB and wall time from seconds to
         sub-second, while preserving lazy-loop + 7-digit-trimmed_count coverage.
@@ -667,14 +668,6 @@ class TestFormatFilteredTaskTree:
         trimmed_count would produce a notice 3 chars longer, causing output to exceed
         max_chars. This test fails loudly in that case.
         """
-        # Monkeypatch _render_task_line to return 'X' (1 char) for all tasks.
-        # format_filtered_task_tree calls the function via the module-local reference,
-        # so we patch at the module level to ensure the stub is used during the call.
-        monkeypatch.setattr(
-            'fused_memory.reconciliation.task_filter._render_task_line',
-            lambda task: 'X',
-        )
-
         # Pre-clamp (budget arithmetic, unchanged):
         # Stub lines are 1 char each. Pre-clamp header:
         #   "### Active Task Tree\n(1100000 active shown, 0 done, 0 cancelled, 0 other, 1100000 total)\n"
@@ -708,7 +701,9 @@ class TestFormatFilteredTaskTree:
         )
 
         max_chars = 500  # Wide enough to avoid header-format sensitivity; lazy loop still fires
-        output = format_filtered_task_tree(tree_large, max_tasks=n, max_chars=max_chars)
+        output = format_filtered_task_tree(
+            tree_large, max_tasks=n, max_chars=max_chars, render_line=lambda task: 'X',
+        )
 
         assert len(output) <= max_chars, (
             f'Output length {len(output)} exceeds max_chars={max_chars}; '
@@ -876,20 +871,9 @@ class TestFormatFilteredTaskTree:
             f'deps display is not being truncated'
         )
 
-    def test_format_filtered_task_tree_renders_onlyselect_visible_active_return(
-        self, monkeypatch
-    ):
-        """format_filtered_task_tree must delegate visible-window selection to
-        select_visible_active_with_body (single source of truth requirement).
-
-        A monkeypatched stub makes select_visible_active_with_body return only
-        the first 3 tasks (and their pre-rendered body) regardless of input.
-        format_filtered_task_tree calls the worker for its visible window and
-        reuses the returned body, so only tasks 1-3 are rendered.
-
-        Uses the same module-level monkeypatch pattern as
-        test_budget_lazy_loop_handles_7_digit_trimmed_count (line ~643).
-        """
+    def test_format_filtered_task_tree_renders_only_select_visible_active_return(self):
+        """Under a clamp, format_filtered_task_tree renders exactly the tasks
+        select_visible_active returns for the same budget, a strict prefix."""
         tasks = [_make_task(i, 'pending', f'Task {i}') for i in range(1, 11)]
         tree = FilteredTaskTree(
             active_tasks=tasks,
@@ -898,53 +882,28 @@ class TestFormatFilteredTaskTree:
             other_count=0,
             total_count=10,
         )
+        max_chars = len(format_filtered_task_tree(tree)) - 1
 
-        # Stub: return only the first 3 task dicts and their pre-rendered body,
-        # ignoring budget args.  The four extra fields (header, cancelled_section,
-        # summary_line) are empty strings — the test only checks task-line presence,
-        # not the surrounding strings.
-        def _stub_with_body(t, max_tasks=50, max_chars=50_000):
-            first_three = t.active_tasks[:3]
-            body = '\n'.join(_render_task_line(task) for task in first_three) + '\n'
-            return first_three, body, '', '', ''
+        output = format_filtered_task_tree(tree, max_chars=max_chars)
+        visible = select_visible_active(tree, max_chars=max_chars)
 
-        monkeypatch.setattr(
-            'fused_memory.reconciliation.task_filter._select_visible_active_with_body',
-            _stub_with_body,
-        )
+        rendered_ids = re.findall(r'^- \[(\d+)\] ', output, re.MULTILINE)
+        assert rendered_ids == [str(task['id']) for task in visible]
+        assert 0 < len(visible) < len(tasks)
 
-        output = format_filtered_task_tree(tree)
-
-        # Tasks 1-3 must be present.
-        for tid in (1, 2, 3):
-            assert f'- [{tid}] ' in output, (
-                f'Task {tid} must appear in output when stub returns first 3 tasks.\n'
-                f'Output: {output!r}'
-            )
-
-        # Tasks 4-10 must be absent.
-        for tid in range(4, 11):
-            assert f'- [{tid}] ' not in output, (
-                f'Task {tid} must NOT appear when stub limits visible window to 3.\n'
-                f'Output: {output!r}'
-            )
-
-    def test_render_task_line_invoked_once_per_task_in_format_call(self, monkeypatch):
+    def test_render_task_line_invoked_once_per_task_in_format_call(self):
         """format_filtered_task_tree must render each task line at most once.
 
-        Counts _render_task_line calls and asserts the total equals
+        Counts render_line calls and asserts the total equals
         len(visible) + len(cancelled_tasks) — the behavioural invariant that
         guards against double-rendering.  The pre-refactor code triggered
         2 * (active + cancelled) renders; post-refactor it is 1 * (active +
         cancelled).
 
-        Using _render_task_line as the counter rather than _build_surrounding
-        pins *behaviour* (output lines rendered) rather than internal structure
-        (call count of a private helper), so this test won't falsely fail if the
-        implementation is reorganised while the render-once invariant is maintained.
-
-        Uses the same module-level monkeypatch pattern as
-        test_budget_lazy_loop_handles_7_digit_trimmed_count (line ~643).
+        Counting through the public render_line seam pins *behaviour* (output
+        lines rendered) rather than internal structure, so this test won't falsely
+        fail if the implementation is reorganised while the render-once invariant
+        is maintained.
         """
         tasks = [_make_task(i, 'pending', f'Task {i}') for i in range(1, 4)]
         cancelled = [_make_task(10 + i, 'cancelled', f'Cancelled {i}') for i in range(1, 3)]
@@ -957,7 +916,6 @@ class TestFormatFilteredTaskTree:
             total_count=10,
         )
 
-        # Compute expected count before patching so this call is unaffected.
         visible = select_visible_active(tree)
         expected_count = len(visible) + len(tree.cancelled_tasks)
 
@@ -965,17 +923,12 @@ class TestFormatFilteredTaskTree:
 
         def _counting_render_task_line(task):
             call_count[0] += 1
-            return _render_task_line(task)
+            return render_task_line(task)
 
-        monkeypatch.setattr(
-            'fused_memory.reconciliation.task_filter._render_task_line',
-            _counting_render_task_line,
-        )
-
-        format_filtered_task_tree(tree)
+        format_filtered_task_tree(tree, render_line=_counting_render_task_line)
 
         assert call_count[0] == expected_count, (
-            f'_render_task_line was called {call_count[0]} time(s); '
+            f'render_line was called {call_count[0]} time(s); '
             f'expected {expected_count} '
             f'({len(visible)} visible active + {len(tree.cancelled_tasks)} cancelled). '
             f'Each task line must be rendered at most once per format_filtered_task_tree call '
@@ -1242,13 +1195,13 @@ class TestRenderActiveSection:
             f'Expected: {expected_str!r}'
         )
 
-    def test_render_active_section_renders_each_visible_task_once(self, monkeypatch):
+    def test_render_active_section_renders_each_visible_task_once(self):
         """render_active_section must render each candidate task line at most once.
 
         Simulates the assemble_payload payload-assembly pattern: call
         render_active_section once and consume BOTH return values (visible list
         for the hint section, assembled string for the prompt slot).  The
-        _render_task_line counter must equal len(candidate_active) +
+        render_line counter must equal len(candidate_active) +
         len(tree.cancelled_tasks) — at most one render per candidate active task
         (tasks iterated by the worker before budget trimming) plus one per
         cancelled task in the cancelled section.
@@ -1267,12 +1220,7 @@ class TestRenderActiveSection:
 
         def _counting_render_task_line(task):
             call_count[0] += 1
-            return _render_task_line(task)
-
-        monkeypatch.setattr(
-            'fused_memory.reconciliation.task_filter._render_task_line',
-            _counting_render_task_line,
-        )
+            return render_task_line(task)
 
         tasks = [_make_task(i, 'pending', f'Task {i}') for i in range(1, 11)]
         cancelled = [_make_task(100 + i, 'cancelled', f'Cancelled {i}') for i in range(1, 4)]
@@ -1286,7 +1234,9 @@ class TestRenderActiveSection:
         )
 
         # Single call — simulates assemble_payload using both outputs.
-        visible_list, _assembled_str = render_active_section(tree)
+        visible_list, _assembled_str = render_active_section(
+            tree, render_line=_counting_render_task_line,
+        )
 
         # The worker iterates all candidates (active_tasks[:max_tasks]) before
         # trimming to kept_lines, so the correct upper bound is the full candidate
@@ -1296,11 +1246,59 @@ class TestRenderActiveSection:
         candidate_active = tree.active_tasks[:50]  # same cap as MAX_ACTIVE_TASKS_RENDERED
         expected_count = len(candidate_active) + len(tree.cancelled_tasks)
         assert call_count[0] == expected_count, (
-            f'_render_task_line was called {call_count[0]} time(s); '
+            f'render_line was called {call_count[0]} time(s); '
             f'expected {expected_count} '
             f'({len(candidate_active)} candidate active + {len(tree.cancelled_tasks)} cancelled). '
             f'Each candidate task must be rendered at most once per render_active_section call.'
         )
+
+
+class TestRenderLineSeam:
+    """render_line replaces the line renderer for active AND cancelled lines."""
+
+    @staticmethod
+    def _marker(task: dict) -> str:
+        return f'<<{task["id"]}>>'
+
+    @staticmethod
+    def _tree() -> FilteredTaskTree:
+        tasks = [_make_task(i, 'pending', f'Task {i}') for i in range(1, 11)]
+        cancelled = [_make_task(100 + i, 'cancelled', f'Cancelled {i}') for i in range(1, 4)]
+        return FilteredTaskTree(
+            active_tasks=tasks,
+            done_count=2,
+            cancelled_count=3,
+            cancelled_tasks=cancelled,
+            other_count=0,
+            total_count=15,
+        )
+
+    def test_marker_renderer_reaches_every_visible_and_cancelled_line(self):
+        tree = self._tree()
+
+        visible = select_visible_active(tree, render_line=self._marker)
+        section_visible, section = render_active_section(tree, render_line=self._marker)
+        formatted = format_filtered_task_tree(tree, render_line=self._marker)
+
+        assert section == formatted
+        assert section_visible == visible
+        for task in [*visible, *tree.cancelled_tasks]:
+            assert self._marker(task) in formatted
+        assert '- [' not in formatted
+
+    def test_cheap_renderer_selection_matches_its_own_section_under_a_clamp(self):
+        tree = self._tree()
+        max_chars = len(format_filtered_task_tree(tree, render_line=self._marker)) - 1
+
+        visible = select_visible_active(tree, max_chars=max_chars, render_line=self._marker)
+        section_visible, section = render_active_section(
+            tree, max_chars=max_chars, render_line=self._marker,
+        )
+
+        assert visible == section_visible
+        assert 0 < len(visible) < len(tree.active_tasks)
+        rendered = re.findall(r'^<<(\d+)>>$', section, re.MULTILINE)
+        assert rendered == [str(task['id']) for task in [*visible, *tree.cancelled_tasks]]
 
 
 class TestUnavailableTaskTree:
@@ -1528,49 +1526,49 @@ class TestFilterTaskTreeDoneAndCancelledLists:
         )
 
 
-class TestStatusPriorityIncludesDone:
-    """Tests that _STATUS_PRIORITY includes 'done' and all expected keys."""
+class TestStatusRank:
+    """status_rank orders every TaskStatus member and is total over any value."""
 
-    def test_status_priority_includes_done(self):
-        """_STATUS_PRIORITY must contain 'done': 4."""
-        assert 'done' in _STATUS_PRIORITY, (
-            "_STATUS_PRIORITY is missing 'done' key; task_filter is the source of truth"
-        )
-        assert _STATUS_PRIORITY['done'] == 4, (
-            f"Expected _STATUS_PRIORITY['done'] == 4, got {_STATUS_PRIORITY['done']}"
-        )
-
-    def test_status_priority_has_all_expected_keys(self):
-        """_STATUS_PRIORITY must contain all six status keys with correct priority values."""
+    def test_every_task_status_member_has_its_rank(self):
         expected = {
-            'in-progress': 0,
-            'blocked': 1,
-            'review': 2,
-            'pending': 3,
-            'done': 4,
-            'deferred': 5,
+            TaskStatus.IN_PROGRESS: 0,
+            TaskStatus.BLOCKED: 1,
+            TaskStatus.REVIEW: 2,
+            TaskStatus.PENDING: 3,
+            TaskStatus.INFRA_HOLD: 3,
+            TaskStatus.DONE: 4,
+            TaskStatus.DEFERRED: 5,
+            TaskStatus.MERGE_DEFERRED: 6,
+            TaskStatus.CANCELLED: 7,
         }
-        for status, priority in expected.items():
-            assert status in _STATUS_PRIORITY, (
-                f"_STATUS_PRIORITY missing key '{status}'"
-            )
-            assert _STATUS_PRIORITY[status] == priority, (
-                f"_STATUS_PRIORITY['{status}'] = {_STATUS_PRIORITY[status]}, expected {priority}"
-            )
 
-    def test_status_priority_includes_merge_deferred(self):
-        """_STATUS_PRIORITY must contain 'merge-deferred': 6.
+        assert {s: status_rank(s) for s in TaskStatus} == expected
 
-        merge-deferred is a non-terminal holding state for atomic-train members
-        (PRD orchestrator-atomic-train-merge §9.2, task 1519). Priority 6 places
-        it at the bottom of the active task list (below deferred=5).
-        """
-        assert 'merge-deferred' in _STATUS_PRIORITY, (
-            "_STATUS_PRIORITY is missing 'merge-deferred' key; task_filter is the source of truth"
-        )
-        assert _STATUS_PRIORITY['merge-deferred'] == 6, (
-            f"Expected _STATUS_PRIORITY['merge-deferred'] == 6, got {_STATUS_PRIORITY['merge-deferred']}"
-        )
+    def test_plain_string_spellings_rank_like_their_members(self):
+        assert status_rank('pending') == 3
+        for status in TaskStatus:
+            assert status_rank(str(status.value)) == status_rank(status)
+
+    @pytest.mark.parametrize('value', ['stalled', None, 42, ['x']], ids=repr)
+    def test_unknown_values_rank_after_every_member(self, value):
+        unknown_rank = status_rank('stalled')
+
+        assert status_rank(value) == unknown_rank
+        assert all(unknown_rank > status_rank(s) for s in TaskStatus)
+
+    def test_filter_task_tree_sorts_infra_hold_beside_pending(self):
+        tasks_data = {
+            'tasks': [
+                _make_task(5, 'pending'),
+                _make_task(9, 'infra-hold'),
+                _make_task(20, 'deferred'),
+                _make_task(2, 'in-progress'),
+            ]
+        }
+
+        result = filter_task_tree(tasks_data)
+
+        assert [t['id'] for t in result.active_tasks] == [2, 9, 5, 20]
 
 
 class TestFilterTaskTreeClassifiesMergeDeferred:
@@ -1611,30 +1609,30 @@ class TestFilterTaskTreeClassifiesMergeDeferred:
 
 
 class TestRenderTaskLineAndFormatTaskList:
-    """Tests for _render_task_line and format_task_list helpers."""
+    """Tests for render_task_line and format_task_list helpers."""
 
     def test_render_task_line_basic(self):
-        """_render_task_line produces '- [id] (status) title deps=[]' format."""
+        """render_task_line produces '- [id] (status) title deps=[]' format."""
         task = {'id': 1, 'status': 'pending', 'title': 'X', 'dependencies': []}
-        result = _render_task_line(task)
+        result = render_task_line(task)
         assert result == '- [1] (pending) X deps=[]'
 
     def test_render_task_line_truncates_deps_over_5(self):
-        """_render_task_line truncates deps to first 5 items with '...' suffix."""
+        """render_task_line truncates deps to first 5 items with '...' suffix."""
         task = {'id': 2, 'status': 'in-progress', 'title': 'Y', 'dependencies': list(range(1, 9))}
-        result = _render_task_line(task)
+        result = render_task_line(task)
         assert result.endswith('deps=[1, 2, 3, 4, 5]...')
 
     def test_render_task_line_deps_none_normalized(self):
-        """_render_task_line treats deps=None as empty list."""
+        """render_task_line treats deps=None as empty list."""
         task = {'id': 3, 'status': 'review', 'title': 'Z', 'dependencies': None}
-        result = _render_task_line(task)
+        result = render_task_line(task)
         assert 'deps=[]' in result
         assert 'deps=None' not in result
 
     def test_render_task_line_missing_fields(self):
-        """_render_task_line uses '?' defaults for missing id/status/title."""
-        result = _render_task_line({})
+        """render_task_line uses '?' defaults for missing id/status/title."""
+        result = render_task_line({})
         assert result == '- [?] (?) ? deps=[]'
 
     def test_format_task_list_empty_returns_no_tasks(self):
@@ -1646,11 +1644,11 @@ class TestRenderTaskLineAndFormatTaskList:
         t1 = {'id': 1, 'status': 'pending', 'title': 'Alpha', 'dependencies': []}
         t2 = {'id': 2, 'status': 'done', 'title': 'Beta', 'dependencies': []}
         result = format_task_list([t1, t2])
-        expected = _render_task_line(t1) + '\n' + _render_task_line(t2)
+        expected = render_task_line(t1) + '\n' + render_task_line(t2)
         assert result == expected
 
     def test_render_task_line_deps_truthy_non_list(self):
-        """_render_task_line treats any truthy non-list deps value as empty list.
+        """render_task_line treats any truthy non-list deps value as empty list.
 
         When a task has 'dependencies' set to a truthy non-list value (int like 42,
         dict like {'a': 1}, string like 'bad'), the formatter must treat it as [].
@@ -1664,7 +1662,7 @@ class TestRenderTaskLineAndFormatTaskList:
         ]
         for deps_value, label in cases:
             task = {'id': 1, 'status': 'pending', 'title': 'X', 'dependencies': deps_value}
-            result = _render_task_line(task)
+            result = render_task_line(task)
             assert 'deps=[]' in result, (
                 f'Expected deps=[] for {label} ({deps_value!r}), got: {result!r}'
             )
@@ -1677,7 +1675,7 @@ class TestRenderTaskLineAndFormatTaskList:
         (b) all-non-dict [42, None, 'bad'] returns 'No tasks.';
         (c) empty [] still returns 'No tasks.' (regression guard).
 
-        Bug: current code calls _render_task_line(t) unconditionally, which calls t.get()
+        Bug: current code calls render_task_line(t) unconditionally, which calls t.get()
         and crashes with AttributeError when t is not a dict.
         """
         t1 = {'id': 1, 'status': 'pending', 'title': 'Alpha', 'dependencies': []}
@@ -1685,7 +1683,7 @@ class TestRenderTaskLineAndFormatTaskList:
 
         # (a) mixed list — only valid dicts rendered
         result_a = format_task_list([t1, 42, None, 'bad', t2])
-        expected_a = _render_task_line(t1) + '\n' + _render_task_line(t2)
+        expected_a = render_task_line(t1) + '\n' + render_task_line(t2)
         assert result_a == expected_a, (
             f'Expected only valid dicts rendered, got: {result_a!r}'
         )

@@ -52,7 +52,7 @@ from shared.scheduler_state import RequeueCooldown
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import WarmLaneReseedContaminated
-from orchestrator.harness import TaskReport
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import RequeueRecord, TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow import build_workflow as real_build_workflow
@@ -233,9 +233,10 @@ class _WorkflowFactory:
     def __call__(self, **kwargs) -> TaskWorkflow:
         assignment: TaskAssignment = kwargs['assignment']
         task_id = assignment.task_id
-        wf = real_build_workflow(
-            **{**kwargs, 'steward_factory': None, 'initial_plan': one_step_plan(task_id)},
-        )
+        wf = real_build_workflow(**{
+            **kwargs, 'steward_factory': None,
+            'initial_plan': one_step_plan(task_id), 'initial_plan_origin': 'injected',
+        })
         lane = self._dispatch_root / f'{next(self._sequence):03d}-{task_id}' / 'lane'
         self._dispatches[task_id] += 1
         contaminated = task_id in self._contaminated_first_lane and self._dispatches[task_id] == 1

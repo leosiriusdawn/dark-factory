@@ -31,7 +31,7 @@ from fused_memory.middleware.live_task_write_guard import (
     has_live_claimant,
 )
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 LIVE_CLAIMANT = 'run-1/session-1/pid=123'
 

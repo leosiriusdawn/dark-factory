@@ -103,7 +103,7 @@ _SEED_OUTCOMES = {
 
 
 def _seed(tmp_path, monkeypatch, *, outcomes, project_id="dark_factory",
-          recorded_at=None, escalated_on=()):
+          recorded_at=None, escalated_on=(), deferral_clears_at=None):
     """Build a real state file by driving record_run for each entry in
     *outcomes* (a key of :data:`_SEED_OUTCOMES`). The LAST entry's
     recorded_at is *recorded_at* (default: now), so freshness is exercised
@@ -111,6 +111,8 @@ def _seed(tmp_path, monkeypatch, *, outcomes, project_id="dark_factory",
     recorded on, as the scheduled pass does, so an owed date ages as it does
     live. The entries whose positions are in
     *escalated_on* record ``barren_escalated=True``; every other one False.
+    Every deferred entry carries *deferral_clears_at*, the release the pool
+    promised its refusal.
 
     The state root stays SET for the remainder of the test. It is the same
     root ``_run_probe`` pins into the child env, so nothing needs it
@@ -148,6 +150,7 @@ def _seed(tmp_path, monkeypatch, *, outcomes, project_id="dark_factory",
                 counters=trickle_state.RunCounters(**full),
                 census=None,
                 capped=capped,
+                deferral_clears_at=deferral_clears_at if capped else None,
             ),
             barren_escalated=i in escalated_on,
         )
@@ -861,6 +864,45 @@ def test_a_barren_streak_carried_under_a_deferred_night_names_the_deferral(
 
 
 # ---------------------------------------------------------------------------
+# The recorded deferral release (task 14287): the nightly does not escalate a
+# deferral the pool promised to lift, so the 04:30 journal shows when it clears
+# ---------------------------------------------------------------------------
+
+_RELEASE = datetime(2026, 12, 20, 9, 0, tzinfo=UTC)
+
+
+def test_the_ok_line_prints_the_deferrals_promised_release(tmp_path, monkeypatch):
+    state = _seed(
+        tmp_path, monkeypatch, outcomes=["deferred"], deferral_clears_at=_RELEASE,
+    )
+    assert state is not None
+    assert state.consecutive_deferred_runs == 1
+    assert state.deferral_release_at == _RELEASE
+
+    result, git_marker = _run_probe(tmp_path, "dark_factory", 3)
+
+    assert result.returncode == 0, (
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "last run was deferred" in result.stdout
+    assert f"deferral_release_at={_RELEASE.isoformat()}" in result.stdout
+    _assert_no_git(git_marker)
+
+
+def test_a_document_without_the_release_prints_none(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, outcomes=["productive"])
+    _rewrite_state("dark_factory", lambda doc: doc.pop("deferral_release_at"))
+
+    result, git_marker = _run_probe(tmp_path, "dark_factory", 3)
+
+    assert result.returncode == 0, (
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "deferral_release_at=None" in result.stdout
+    _assert_no_git(git_marker)
+
+
+# ---------------------------------------------------------------------------
 # An owed date past recovery (task 6998)
 # ---------------------------------------------------------------------------
 
@@ -913,6 +955,24 @@ def test_an_owed_date_past_recovery_is_its_own_verdict(tmp_path, monkeypatch):
     )
     assert "barren_escalated=False" in stderr
     _assert_no_barren_door_or_crash(stderr)
+    _assert_no_git(git_marker)
+
+
+def test_the_past_recovery_verdict_prints_the_deferrals_promised_release(
+    tmp_path, monkeypatch
+):
+    _seed(
+        tmp_path, monkeypatch, outcomes=["productive"] + ["deferred"] * _WINDOW,
+        deferral_clears_at=_RELEASE,
+    )
+
+    result, git_marker = _run_probe(tmp_path, "dark_factory", 3)
+
+    assert result.returncode == 1, (
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "can no longer recover owed date" in result.stderr
+    assert f"deferral_release_at={_RELEASE.isoformat()}" in result.stderr
     _assert_no_git(git_marker)
 
 

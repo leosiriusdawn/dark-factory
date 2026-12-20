@@ -21,12 +21,12 @@ from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor, interceptor_write_succeeded
 from fused_memory.middleware.task_text_write_guard import text_fp_of
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.audit_trail_rotation import (
+from fused_memory.recon_state.audit_trail_rotation import (
     ROLLUP_KEY,
     ROTATE_THRESHOLD_BYTES,
     task_payload_bytes,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 RECON_AGENT = 'recon-stage-task_knowledge_sync'
 GATE_MARKERS = {

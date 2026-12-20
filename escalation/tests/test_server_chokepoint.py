@@ -637,7 +637,7 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
     The server reads it through the façade, whose home for it is
     ``orchestrator.merge_lane.landing_evidence``; the C3 gate of
-    ``coalesce_or_enqueue_merge_request`` reads it through
+    ``dedupe_merge_request`` reads it through
     ``orchestrator.merge_lane.tip_relation.resolve_divergent``.
     """
     import orchestrator.merge_lane.landing_evidence as landing_evidence
@@ -1053,9 +1053,10 @@ class TestMergeRequestFastPathFallThrough:
             assert mq.qsize() == 1, (
                 f"Expected one item enqueued (tip=None falls through), qsize={mq.qsize()}"
             )
-            # resolve_branch_sha still called with prefixed ref
-            assert resolve_calls == ['task/591'], (
-                f"Expected resolve_branch_sha('task/591'), got: {resolve_calls}"
+            # The prefixed ref is probed first, then the name as-is (a branch
+            # outside the task namespace); neither resolves here.
+            assert resolve_calls == ['task/591', '591'], (
+                f"Expected resolve_branch_sha('task/591') then ('591'), got: {resolve_calls}"
             )
             # is_ancestor must NOT be called when tip is None (short-circuit)
             assert ancestor_calls == [], (
@@ -2776,15 +2777,15 @@ class TestBoundaryTableMcpSurface:
 
         First submit for branch B → 'queued', R1 in registry.
         Second submit for B at same tip → 'attached', request_id==R1.
-        merge_coalesced event emitted on second submit.
+        merge_deduplicated event emitted on second submit.
         Extends test_wait_secs_zero_inflight_returns_attached /
         test_default_call_inflight_branch_returns_attached with the
-        request_id-equality + merge_coalesced-event assertions.
+        request_id-equality + merge_deduplicated-event assertions.
         """
-        coalesced_spy: list[int] = []
+        deduplicated_spy: list[int] = []
         monkeypatch.setattr(
-            'orchestrator.merge_lane.intake.emit_merge_coalesced',
-            lambda *a, **kw: coalesced_spy.append(1),
+            'orchestrator.merge_lane.intake.emit_merge_deduplicated',
+            lambda *a, **kw: deduplicated_spy.append(1),
         )
 
         server, mq, _, _, _ = _build_merge_server(tmp_path)
@@ -2821,8 +2822,8 @@ class TestBoundaryTableMcpSurface:
         assert result2.get('request_id') == r1, (
             f"Expected request_id={r1!r} (existing entry's id, D8), got: {result2.get('request_id')!r}"
         )
-        assert len(coalesced_spy) == 1, (
-            f"Expected exactly 1 merge_coalesced event, got: {len(coalesced_spy)}"
+        assert len(deduplicated_spy) == 1, (
+            f"Expected exactly 1 merge_deduplicated event, got: {len(deduplicated_spy)}"
         )
 
         # Cleanup
@@ -3134,7 +3135,7 @@ class TestMergeRequestSnapshotReconcile:
     """1756 step-5 RED: server.merge_request reconciles stale slot with live snapshot.
 
     RED on (a): server.merge_request does not yet pass live_snapshot to
-    coalesce_or_enqueue_merge_request, so the gate trusts the stale registry
+    dedupe_merge_request, so the gate trusts the stale registry
     slot and returns status='attached' with the dead request_id instead of
     dispatching fresh.  GREEN after step-6 wires live_snapshot from the
     worker.
@@ -3277,7 +3278,7 @@ class TestMergeRequestSnapshotReconcile:
 @pytest.mark.asyncio
 class TestMergeRequestTipRecency:
     """RED: merge_request dispatches (not coalesces) a SUPERSET re-submission
-    when the server passes classifier_git_ops to coalesce_or_enqueue.
+    when the server passes classifier_git_ops to dedupe_merge_request.
 
     Step-5 tests fail until step-6 wires classifier_git_ops in server.py.
     Without the wiring, the MCP path always coalesces (returns 'attached').
@@ -3517,7 +3518,7 @@ class TestMergeRequestDuplicateInVerify:
 
 # ---------------------------------------------------------------------------
 # TestMergeRequestRetentionParity — task 3021: thread retention= into
-# coalesce_or_enqueue_merge_request (Tier-2 TerminalOutcomeRetention parity)
+# dedupe_merge_request (Tier-2 TerminalOutcomeRetention parity)
 # ---------------------------------------------------------------------------
 
 
@@ -3525,7 +3526,7 @@ class TestMergeRequestDuplicateInVerify:
 class TestMergeRequestRetentionParity:
     """The merge_request MCP path must populate the TerminalOutcomeRetention ring.
 
-    merge_request's coalesce_or_enqueue_merge_request call threads the
+    merge_request's dedupe_merge_request call threads the
     harness-mounted TerminalOutcomeRetention ring (harness._terminal_retention,
     read via _get_terminal_retention) through to the dispatch and coalesce
     arms, so:
@@ -3536,7 +3537,7 @@ class TestMergeRequestRetentionParity:
 
     Both tests below pin one invariant: there is no partial implementation
     that satisfies one without the other, since a single retention=... kwarg
-    at the coalesce_or_enqueue_merge_request call site is what makes both
+    at the dedupe_merge_request call site is what makes both
     true simultaneously.  merge_status does not read this ring.
     """
 
@@ -3574,7 +3575,7 @@ class TestMergeRequestRetentionParity:
         assert rec is not None, (
             f'Expected the retention ring to hold a terminal record for '
             f'{rid!r} — the merge_request tool must thread retention=... '
-            'through to coalesce_or_enqueue_merge_request so the '
+            'through to dedupe_merge_request so the '
             'enqueue_merge_request done-callback records it.'
         )
         assert rec.state == 'done', f'Expected state=done, got: {rec.state}'
@@ -3644,9 +3645,9 @@ class TestMergeRequestRetentionParity:
 
         assert len(ring.alias_calls) == 1, (
             f'Expected exactly one record_alias call, got: {ring.alias_calls} — '
-            'the coalesce arm in coalesce_or_enqueue_merge_request only calls '
+            'the coalesce arm in dedupe_merge_request only calls '
             'retention.record_alias when retention is not None, which '
-            "requires merge_request's coalesce_or_enqueue_merge_request call "
+            "requires merge_request's dedupe_merge_request call "
             'to pass retention=...'
         )
         _, alias_primary = ring.alias_calls[0]
@@ -4092,10 +4093,10 @@ class TestMergeRequestDegenerateBranchFastPath:
 
         # The guard controls SUBMIT-time behaviour only: the request is
         # enqueued and audited instead of short-circuiting, and the parked
-        # foreign SHA never reaches the caller.  It does NOT control the final
-        # status — the worker still answers already_merged for this shape (its
-        # own ancestry short-circuit); see
-        # test_degenerate_branch_worker_path_answers_already_merged_with_no_commit.
+        # foreign SHA never reaches the caller.  The final status is the
+        # worker's: it answers blocked for a degenerate branch whose metadata
+        # records its base (task 4324); see
+        # test_degenerate_branch_worker_path_answers_blocked.
         assert not mq.empty(), 'Expected the request to be enqueued instead'
         assert EventType.merge_queued in events, (
             f'Expected a merge_queued event on the fall-through path, got: {events}'
@@ -4125,7 +4126,8 @@ class TestMergeRequestDegenerateBranchFastPath:
 
         # Submit-time facts only — the backstop was not consulted, so the
         # request was enqueued and audited.  As above, the final status is the
-        # worker's to decide and remains a known residual.
+        # worker's, which answers blocked for a degenerate branch whose
+        # metadata records its base (task 4324).
         assert not mq.empty(), 'Expected the request to be enqueued instead'
         assert EventType.merge_queued in events, (
             f'Expected a merge_queued event on the fall-through path, got: {events}'
@@ -4134,46 +4136,37 @@ class TestMergeRequestDegenerateBranchFastPath:
             f'The parked foreign SHA must not be returned as a commit: {result}'
         )
 
-    async def test_degenerate_branch_worker_path_answers_already_merged_with_no_commit(
+    async def test_degenerate_branch_worker_path_answers_blocked(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """The honest end-to-end pin: the worker STILL answers already_merged.
+        """The server maps the worker's degenerate-branch answer to a blocked response.
 
-        This is the REMAINING gap, not a guarantee this task closes.  Declining
-        the submit-time fast path only redirects a degenerate branch to the
-        worker, which reaches the same verdict by its own route:
-        ``_already_merged_is_genuine`` (merge_queue.py:5455) resolves
-        ``candidate_tip`` to the same parked base and returns True at its FIRST
-        ancestry check (merge_queue.py:5515 — the single fix point), so the
-        worker emits a terminal ``MergeOutcome('already_merged')``.  Follow-up:
-        tkt_0RSHM98C6F78MW4J0SK3S29YZG.
-
-        What this task's guard DOES buy, and what this test therefore pins:
-        the response no longer fabricates a ``commit`` (the parked foreign SHA
-        that skills/unblock/SKILL.md stamps verbatim into ``done_provenance``)
-        — it is None — and the submission leaves an auditable queue record (a
-        ``request_id`` plus a ``merge_queued`` event) instead of vanishing into
-        a silent submit-time short-circuit.
+        A scripted worker returns ``degenerate_branch_outcome``, the worker's
+        real answer for this shape (task 4324).  What is pinned is the
+        server's mapping of it: blocked with that reason, no ``commit`` (so
+        nothing can be stamped into ``done_provenance``), and an auditable
+        queue record, a ``request_id`` plus a ``merge_queued`` event.  The
+        worker's own decision is pinned by
+        ``orchestrator/tests/test_merge_guard_pipeline.py::TestClassifyAndMergeDegenerateBranch``.
         """
         from orchestrator.event_store import EventType  # type: ignore[reportMissingImports]
-        from orchestrator.merge_lane.worker import (
-            MergeOutcome,
-        )
+        from orchestrator.merge_lane.worker import degenerate_branch_outcome
 
+        worker_outcome = degenerate_branch_outcome('task/591', _DEGENERATE_TIP)
         result, _, events = await _run_fast_path_probe(
             tmp_path, monkeypatch, is_ancestor_result=True,
             metadata={'branch_base_sha': _DEGENERATE_TIP},
-            # Models merge_queue.py:5650 — the worker's terminal outcome for
-            # exactly this wiring (no merge_sha, hence commit=None).
-            worker_outcome=MergeOutcome('already_merged'),
+            worker_outcome=worker_outcome,
         )
 
-        assert result['status'] == 'already_merged', (
-            f'The worker-side residual is already_merged, got: {result}'
+        assert result['status'] == 'blocked', (
+            f'A degenerate branch must be answered blocked: {result}'
         )
+        assert result['status'] not in ('done', 'already_merged')
         assert result['commit'] is None, (
             f'The worker path must not carry a fabricated commit SHA: {result}'
         )
+        assert result['reason'] == worker_outcome.reason
         assert result['request_id'] is not None, (
             f'The redirected submission must be an auditable queue record: {result}'
         )

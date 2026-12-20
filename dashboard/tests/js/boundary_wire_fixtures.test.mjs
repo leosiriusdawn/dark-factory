@@ -11,6 +11,8 @@ import { loadClient, payload } from './_boundary_client.mjs';
 import {
   burndownBlock,
   burndownProjectBlock,
+  chainLink,
+  chainOf,
   escalationAnalytics,
   escalationRow,
   escalationsPayload,
@@ -33,8 +35,13 @@ import {
   taskCensus,
   taskRow,
   tasksSnapshotEntry,
+  verifyRow,
+  verifyingNowValue,
   wireDatum,
 } from './wire_fixtures.mjs';
+import schedulerWire from '../../src/dashboard/static/redux/scheduler_wire.js';
+
+const { expandSchedulerWire } = schedulerWire;
 
 function isRecord(x) {
   return typeof x === 'object' && x !== null;
@@ -111,6 +118,24 @@ test('a MERGE_QUEUE block is built only with keys /merge-queue serves', () => {
   assertBuiltKeysServed(mergeQueueBlock({ bucketMinutes: 60 }), served, 'MERGE_QUEUE[project]');
 });
 
+test('a verifying_now Datum is built only with keys /merge-queue serves', () => {
+  const served = payload('merge_live_chain').MERGE_QUEUE['dark-factory'];
+  assert.equal(served.verifying_now.state, 'fresh', 'the merge_live_chain body serves no live reading to check against');
+  const [servedVerify] = served.verifying_now.value.verifies;
+  assert.ok(servedVerify && servedVerify.chain && servedVerify.chain.links.length > 0,
+    'the merge_live_chain body serves no verify with a chained link to check the builders against');
+  const builtVerify = verifyRow({ chain: chainOf({ links: [chainLink('2', 'live')] }) });
+  const built = mergeQueueBlock({
+    bucketMinutes: 60, verifyingNow: wireDatum(verifyingNowValue({ verifies: [builtVerify] })),
+  });
+
+  assertBuiltKeysServed(built, served, 'MERGE_QUEUE[project]');
+  assertSameKeys(verifyingNowValue(), served.verifying_now.value, 'the verifying_now value');
+  assertSameKeys(builtVerify, servedVerify, 'a verify row');
+  assertSameKeys(builtVerify.chain, servedVerify.chain, 'a chain');
+  assertSameKeys(builtVerify.chain.links[0], servedVerify.chain.links[0], 'a chain link');
+});
+
 test('a MERGE_QUEUE recent row is built only with keys /merge-queue serves on one', () => {
   const served = payload('merge_7d').MERGE_QUEUE['dark-factory'].recent;
   assert.ok(served.length > 0, 'the merge_7d body serves no recent rows to check the builder against');
@@ -132,8 +157,8 @@ test('a PERFORMANCE entry is built with exactly the keys /performance serves for
   }
 });
 
-test('a SCHEDULER snapshot, a lock row and a module included, is built only with keys /scheduler serves', () => {
-  const served = payload('scheduler_offline').SCHEDULER;
+test('a SCHEDULER snapshot, a lock row and a module included, is built only with keys DF_DATA holds once /scheduler is expanded', () => {
+  const served = expandSchedulerWire(payload('scheduler_offline').SCHEDULER);
   const built = schedulerSnapshot({
     offlineProjects: ['P'],
     rows: [schedulerLockRow({ project: 'H', taskId: '1', lockSet: ['src/m'] })],
@@ -199,6 +224,11 @@ test('a QUALITY series, a measured and a no-producer metric included, is built o
   assertBuiltKeysServed(built, served.value, 'QUALITY.value');
   assertSameKeys(built, served.value, 'QUALITY.value');
   assertSameKeys(built.axis[0], served.value.axis[0], 'QUALITY.value.axis[0]');
+  const servedOffLine = served.value.axis.find(point => point.git_first_parent === false);
+  const servedLate = served.value.axis.find(point => point.late_claim === true);
+  assert.ok(servedOffLine && servedLate, 'this check expects quality_fresh to serve an off-first-parent landing and a late claim');
+  assertSameKeys(built.axis[1], servedOffLine, 'an off-first-parent axis point');
+  assertSameKeys(built.axis[2], servedLate, 'a late-claim axis point');
   for (const [id, metric] of Object.entries(built.metrics)) {
     assertSameKeys(metric, servedMetrics[id], `QUALITY.value.metrics.${id}`);
     assertSameKeys(metric.rule, servedMetrics[id].rule, `QUALITY.value.metrics.${id}.rule`);

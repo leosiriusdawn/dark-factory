@@ -25,7 +25,8 @@ from _operator_home_fixture import (
 )
 from _plan_tools_mcp_fixture import plan_tools_mcp
 from _zcode_fixture import BASE_URL, measured_output
-from shared.cli_invoke import SubprocessResult, run_cli_subprocess
+from shared.claude_runner import run_cli_subprocess
+from shared.cli_result import SubprocessResult
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents import sandbox_dispatch
@@ -314,7 +315,7 @@ class TestInvokeZCode:
     ):
         wrapped: list[dict[str, Any]] = []
 
-        def record_wrap(inner_cmd, cwd, writable_modules, writable_extras=None):
+        def record_wrap(inner_cmd, cwd, writable_modules, writable_extras=None, canon_root=''):
             wrapped.append({
                 'cwd': cwd, 'modules': writable_modules, 'extras': list(writable_extras or []),
             })

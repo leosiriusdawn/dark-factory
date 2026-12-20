@@ -46,6 +46,7 @@ from _orch_helpers import (
     wire_clear_claim_then_set_status,
     wire_scheduler_liveness_mock,
 )
+from escalation.abandon_children import ABANDON_REASON_NOTE
 from escalation.action_effects import ACTION_EFFECTS, ANY, effect_for
 from escalation.models import Escalation
 
@@ -124,11 +125,8 @@ def harness(tmp_path: Path, mock_orch_config) -> Harness:
 def _liveness_row(task_id: str, status: str, *, live: bool) -> dict:
     """A task row carrying the claimant columns the task-3540 resume fork reads.
 
-    ``harness.py::Harness._resume_repend_liveness`` folds
-    ``scheduler.is_actively_held`` (wired real by
-    ``wire_scheduler_liveness_mock`` above, so False unless a test dispatches
-    or locks the id) with ``shared.task_claimant.has_live_claimant`` over these
-    columns.
+    ``harness.py::Harness._resume_repend_liveness`` reads only
+    ``shared.task_claimant.has_live_claimant`` over these columns.
 
     A thin ``live``-flavoured adapter over ``_orch_helpers.claimant_row`` — the
     SHARED builder this suite, ``test_cascade_unblock.py`` and
@@ -312,7 +310,7 @@ class TestB4AbandonCancelledCloseOnlyNoOp:
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
-            task_id, 'cancelled',
+            task_id, 'cancelled', cancel_reason={'kind': 'moot', 'note': ABANDON_REASON_NOTE},
         )
 
     async def test_close_only_no_set_task_status_call(self, harness: Harness) -> None:

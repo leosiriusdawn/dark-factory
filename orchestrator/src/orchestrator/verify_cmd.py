@@ -40,10 +40,11 @@ thing to the record as it did to the decision the record reports on.
 from __future__ import annotations
 
 import bisect
+import itertools
 import posixpath
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
@@ -184,7 +185,7 @@ _PYTEST_VALUE_FLAGS = frozenset({
 # `-p no:xdist -o addopts=` (serial_pytest), `-n <count>`
 # (apply_pytest_numprocesses), `-n 0` (serial_confirm_pytest),
 # `--timeout <secs>` (with_pytest_timeout),
-# `--junitxml <path>` (with_junitxml). A subset rather than a second
+# `--junitxml <path>` (with_junitxml), `-m <expr>` (with_marker_expression). A subset rather than a second
 # declaration folded into the set above, because the two answer orthogonal
 # questions: the parse side answers "does pytest take a separate value token
 # for this flag", a fact about pytest; this answers "do WE write it", a fact
@@ -211,7 +212,7 @@ _PYTEST_VALUE_FLAGS = frozenset({
 # Measured cost: every merge_gate observation in the flake ledger — 350
 # `fails_in_isolation`, ZERO `passes_in_isolation`, 2026-08-30 to 2026-09-17 —
 # recorded a rejected command as a real red (task 5580).
-_EMITTED_VALUE_FLAGS = frozenset({'-p', '-o', '-n', '--timeout', '--junitxml'})
+_EMITTED_VALUE_FLAGS = frozenset({'-p', '-o', '-n', '-m', '--timeout', '--junitxml'})
 
 assert _EMITTED_VALUE_FLAGS <= _PYTEST_VALUE_FLAGS, (
     f'{sorted(_EMITTED_VALUE_FLAGS - _PYTEST_VALUE_FLAGS)} are emitted as '
@@ -219,6 +220,30 @@ assert _EMITTED_VALUE_FLAGS <= _PYTEST_VALUE_FLAGS, (
     f'rendered command would strand them and admit their values as test '
     f'targets'
 )
+
+# Besides the config file (names_a_config_file), the pytest options whose value
+# is resolved against the INVOCATION directory: pytest core's, then pytest-cov's
+# and pytest-html's. A module config that adds another plugin's path option must
+# add it here. Scoping strips a command's cwd shift and re-roots only its
+# targets, so a cwd-shifted command keeping one of these would point it
+# elsewhere.
+_PYTEST_CWD_RELATIVE_PATH_FLAGS = frozenset({
+    '--rootdir', '--confcutdir', '--basetemp',
+    '--ignore', '--ignore-glob', '--junitxml', '--junit-xml', '--log-file',
+    '--cov', '--cov-config', '--cov-report', '--html',
+})
+
+
+def names_a_config_file(flag: str) -> bool:
+    """True for an explicit ``-c``/``--config-file`` in any spelling, which overrides pytest's walk."""
+    if flag == '--config-file' or flag.startswith('--config-file='):
+        return True
+    return flag.startswith('-c') and not flag.startswith('--')
+
+
+def _names_a_cwd_relative_path_flag(token: str) -> bool:
+    """True for a config file in any spelling, or a ``_PYTEST_CWD_RELATIVE_PATH_FLAGS`` member bare or ``=``-attached."""
+    return names_a_config_file(token) or token.split('=', 1)[0] in _PYTEST_CWD_RELATIVE_PATH_FLAGS
 
 
 def _append_value_flag(cmd: VerifyCmd, flag: str, value: str) -> VerifyCmd:
@@ -273,21 +298,32 @@ def _split_pytest_args(rest: list[str]) -> tuple[tuple[str, ...], tuple[str, ...
     """
     base_flags: list[str] = []
     targets: list[str] = []
+    for unit in _pytest_argv_units(rest):
+        (base_flags if unit[0].startswith('-') else targets).extend(unit)
+    return tuple(base_flags), tuple(targets)
+
+
+def _pytest_argv_units(rest: Sequence[str]) -> Iterator[tuple[str, ...]]:
+    """*rest* in argv order as ``_split_pytest_args`` binds it: a ``(flag, value)`` pair or a single token."""
     i = 0
     n = len(rest)
     while i < n:
         tok = rest[i]
         if tok in _PYTEST_VALUE_FLAGS and i + 1 < n:
-            base_flags.append(tok)
-            base_flags.append(rest[i + 1])
+            yield (tok, rest[i + 1])
             i += 2
-        elif tok.startswith('-'):
-            base_flags.append(tok)
-            i += 1
         else:
-            targets.append(tok)
+            yield (tok,)
             i += 1
-    return tuple(base_flags), tuple(targets)
+
+
+def _a_target_may_be_an_unbound_flags_value(rest: Sequence[str]) -> bool:
+    """True when a target in *rest* directly follows a bare flag that is neither bound to a value nor ``=``-attached."""
+    return any(
+        len(prev) == 1 and prev[0].startswith('-') and '=' not in prev[0]
+        and len(unit) == 1 and not unit[0].startswith('-')
+        for prev, unit in itertools.pairwise(_pytest_argv_units(rest))
+    )
 
 
 # Unquoted tokens that mean *raw* is doing shell control flow beyond a plain
@@ -642,8 +678,10 @@ def keyword_truncation_end(head: str, end: int) -> int:
     Task 3931 / esc-3805-1. The scoper —
     ``verify_plan.py::scope_prefix_to_keyword``, which
     ``verify._scope_to_keyword`` renders — truncates its matched segment
-    to everything up to and including the first occurrence of the keyword,
-    historically with the BYTE-OFFSET slice ``head[: idx + len(keyword)]``.
+    to everything up to and including the first occurrence of the keyword
+    whenever it does not scope the whole command (it scopes whole only a
+    pytest command ``retargetable_pytest_parse`` accepts), historically with
+    the BYTE-OFFSET slice ``head[: idx + len(keyword)]``.
     That slice cuts mid-token at the ``@`` of a pinned npx package spec, so
     ``npx pyright@1.1.408`` was truncated to ``npx pyright`` BEFORE being
     re-parsed: the pin was destroyed by the truncation, independently of
@@ -1014,9 +1052,25 @@ def split_and_chain_segments(raw: str) -> list[ChainSegment] | None:
     root; and any chain yielding fewer than 2 runnable clauses — there is no
     short-circuit to fix in a single command.
     """
-    segments: list[ChainSegment] = []
+    folded = _fold_chain_clauses(raw)
+    if folded is None:
+        return None
+    return [segment for _, segment in folded if segment is not None]
+
+
+def _fold_chain_clauses(raw: str) -> list[tuple[str, ChainSegment | None]] | None:
+    """Every clause of *raw*'s strict `&&` scan, VERBATIM, with its segment.
+
+    A folded literal ``cd`` clause pairs with ``None``. ``'&&'.join`` of the
+    clauses is *raw*. The refusals are ``split_and_chain_segments``'.
+    """
+    clauses = _scan_and_chain(raw, strict=True)
+    if clauses is None:
+        return None
+    folded: list[tuple[str, ChainSegment | None]] = []
+    segment_count = 0
     cwd_rel = '.'
-    for clause in _scan_and_chain(raw, strict=True) or []:
+    for clause in clauses:
         stripped = clause.strip()
         if not stripped:
             return None
@@ -1039,15 +1093,17 @@ def split_and_chain_segments(raw: str) -> list[ChainSegment] | None:
                 # A chain whose accumulated cwd escapes the worktree root is
                 # not something this helper can run safely under `worktree / X`.
                 return None
+            folded.append((clause, None))
             continue
-        segments.append(
-            ChainSegment(cwd_rel=cwd_rel, command=stripped, label=_label_for(cwd_rel, len(segments) + 1)),
+        segment_count += 1
+        folded.append(
+            (clause, ChainSegment(cwd_rel=cwd_rel, command=stripped, label=_label_for(cwd_rel, segment_count))),
         )
-    if len(segments) < 2:
+    if segment_count < 2:
         # Nothing is gained by "segmenting" a single command, and the whole
         # point is running LATER clauses that a red earlier one would skip.
         return None
-    return segments
+    return folded
 
 
 # Leading words that mutate SHELL STATE for every clause AFTER them —
@@ -1169,6 +1225,27 @@ def parse_config_command(raw: str) -> VerifyCmd:
     return _parse_single_segment(raw, tokens)
 
 
+def retargetable_pytest_parse(raw: str) -> VerifyCmd | None:
+    """*raw*'s parse when it is one structured pytest invocation whose targets can be replaced with every flag kept, else None.
+
+    A target directly after a bare flag the parse does not bind
+    (``_PYTEST_VALUE_FLAGS``) and that carries no ``=`` is refused, because
+    it may be that flag's value. A cwd-shifted command carrying a config
+    file or a ``_PYTEST_CWD_RELATIVE_PATH_FLAGS`` member is refused too, because
+    scoping strips the cwd but re-roots only the targets.
+    """
+    parsed = parse_config_command(raw)
+    if parsed.tool is not ToolKind.PYTEST or parsed.raw is not None:
+        return None
+    if parsed.cwd_rel is not None and any(map(_names_a_cwd_relative_path_flag, parsed.base_flags)):
+        return None
+    tokens = shlex.split(raw)
+    after_pytest = tokens[_peel_wrappers(tokens).head + 1:]
+    if _a_target_may_be_an_unbound_flags_value(after_pytest):
+        return None
+    return parsed
+
+
 _CHAIN_IDENTIFIABLE_TOOLS: tuple[tuple[str, ToolKind], ...] = (
     ('ruff check', ToolKind.RUFF),
     ('pyright', ToolKind.PYRIGHT),
@@ -1227,8 +1304,17 @@ def _parse_chain(raw: str, tokens: list[str]) -> VerifyCmd:
     return VerifyCmd(tool=ToolKind.OPAQUE, raw=raw)
 
 
-def _parse_single_segment(raw: str, tokens: list[str]) -> VerifyCmd:
-    """Decompose a single-segment (non-chained) command into a VerifyCmd."""
+@dataclass(frozen=True)
+class _PeeledWrappers:
+    """What a segment's leading ``cd <dir> &&`` and ``uv run`` wrapper say, and where its tool head starts."""
+
+    cwd_rel: str | None
+    uv_project: str | None
+    head: int
+
+
+def _peel_wrappers(tokens: list[str]) -> _PeeledWrappers:
+    """Peel *tokens*' leading ``cd <dir> &&`` and ``uv run [--project X] [--directory X]`` wrapper."""
     idx = 0
     cwd_rel: str | None = None
 
@@ -1262,13 +1348,18 @@ def _parse_single_segment(raw: str, tokens: list[str]) -> VerifyCmd:
                 idx += 2
             else:
                 break
+    return _PeeledWrappers(cwd_rel=cwd_rel, uv_project=uv_project, head=idx)
 
-    rest = tokens[idx:]
+
+def _parse_single_segment(raw: str, tokens: list[str]) -> VerifyCmd:
+    """Decompose a single-segment (non-chained) command into a VerifyCmd."""
+    peeled = _peel_wrappers(tokens)
+    rest = tokens[peeled.head:]
 
     # A chain operator anywhere in what's left (beyond the single leading
     # cd/uv-run peeled above) means *raw* is a multi-segment command, not one
     # tool invocation — classify by scanning the ORIGINAL, unpeeled tokens.
-    # The speculative cwd_rel/uv_project computed above are discarded: a
+    # The speculative cwd_rel/uv_project peeled above are discarded: a
     # raw-retained chain carries no structured fields, only `tool` + `raw`.
     if any(tok in _CHAIN_OPERATOR_TOKENS for tok in rest):
         return _parse_chain(raw, tokens)
@@ -1342,8 +1433,8 @@ def _parse_single_segment(raw: str, tokens: list[str]) -> VerifyCmd:
 
     return VerifyCmd(
         tool=tool,
-        uv_project=uv_project,
-        cwd_rel=cwd_rel,
+        uv_project=peeled.uv_project,
+        cwd_rel=peeled.cwd_rel,
         base_flags=base_flags,
         targets=targets,
         wrappers=wrappers,
@@ -1864,10 +1955,10 @@ def _split_xdist_option(token: str) -> tuple[str, str | None] | None:
     """The xdist option *token* names and the value attached in it, or ``None``.
 
     THE one grammar of an xdist token's spellings, read by the structured
-    strip and the raw refusal screen (through ``_is_xdist_option``) and by the
-    worker-count decoder ``worker_count_values`` that ``verify.py``'s load
-    stamp reads through, so none of them can disagree about what a worker flag
-    looks like. The spellings:
+    strip and the raw refusal screen (through ``_is_xdist_option``) and by
+    ``xdist_option_values``, the walk under the worker-count decoder
+    ``worker_count_values`` and ``xdist_mode.py``, so none of them can disagree
+    about what a worker flag looks like. The spellings:
 
     - the bare form (``-n``/``-d``/``--dist``) -> ``(token, None)``: a value,
       if the option takes one, is the FOLLOWING token, which the parse has
@@ -2061,42 +2152,55 @@ def _xdist_in_play(cmd: VerifyCmd, ini_addopts: Sequence[str]) -> bool:
     else:
         on_argv = any(_is_xdist_option(token) for token in cmd.base_flags)
     in_config = any(_is_xdist_option(token) for token in ini_addopts)
-    disabled = _disables_xdist_plugin(cmd) or 'no:xdist' in ini_addopts
+    disabled = disables_xdist_plugin(cmd) or 'no:xdist' in ini_addopts
     return (on_argv or in_config) and not disabled
 
 
-def _disables_xdist_plugin(cmd: VerifyCmd) -> bool:
+def disables_xdist_plugin(cmd: VerifyCmd) -> bool:
     """True when *cmd* carries ``no:xdist`` (see ``_is_serial_forced``)."""
     if cmd.raw is not None:
         return 'no:xdist' in cmd.raw
     return 'no:xdist' in cmd.base_flags or 'no:xdist' in cmd.targets
 
 
-def worker_count_values(tokens: Sequence[str]) -> list[str]:
-    """Every xdist worker count argv *tokens* names, in argv order.
+def xdist_option_values(tokens: Sequence[str]) -> list[tuple[str, str | None]]:
+    """Every xdist option argv *tokens* names, with the value it takes, in argv order.
 
-    THE one decoder of the worker-count spellings: ``-n V``, ``-nV``,
-    ``-n=V``, ``--numprocesses V`` and ``--numprocesses=V`` (``_XDIST_N_FLAGS``).
-    argparse applies the LAST; read it through ``applied_worker_count``. The
-    walk pairs every ``_PYTEST_VALUE_FLAGS`` member with its value, as
-    ``_strip_xdist_options`` does, so the ``-n0`` in ``-k -n0`` is never read
-    as a count. An empty attached value (``--numprocesses=``) is a pytest usage
-    error, not a count.
+    The value is the adjacent token a bare value-taking option is bound to, or
+    the one an attached spelling carries (``_split_xdist_option``). It is
+    ``''`` for a value-taking option left without one, a trailing ``-n`` or an
+    empty ``--numprocesses=``, both of which pytest refuses as usage errors.
+    It is None for a boolean option such as ``-d``. The walk pairs every
+    ``_PYTEST_VALUE_FLAGS`` member with its value, as ``_strip_xdist_options``
+    does, so the ``-n0`` in ``-k -n0`` is never read as an option.
     """
-    values: list[str] = []
+    found: list[tuple[str, str | None]] = []
     i = 0
     while i < len(tokens):
         token = tokens[i]
         if token in _PYTEST_VALUE_FLAGS and i + 1 < len(tokens):
-            if token in _XDIST_N_FLAGS:
-                values.append(tokens[i + 1])
+            if token in _XDIST_OPTIONS:
+                found.append((token, tokens[i + 1]))
             i += 2
             continue
-        attached = _attached_worker_count(token)
-        if attached:
-            values.append(attached)
+        split = _split_xdist_option(token)
+        if split is not None:
+            option, value = split
+            found.append((option, '' if value is None and option in _XDIST_VALUE_OPTIONS else value))
         i += 1
-    return values
+    return found
+
+
+def worker_count_values(tokens: Sequence[str]) -> list[str]:
+    """Every xdist worker count argv *tokens* names, in argv order.
+
+    THE one decoder of the worker-count spellings: ``-n V``, ``-nV``,
+    ``-n=V``, ``--numprocesses V`` and ``--numprocesses=V`` (``_XDIST_N_FLAGS``),
+    read off ``xdist_option_values``. argparse applies the LAST; read it
+    through ``applied_worker_count``. An empty value (``--numprocesses=``, a
+    trailing ``-n``) is a pytest usage error, not a count.
+    """
+    return [value for option, value in xdist_option_values(tokens) if option in _XDIST_N_FLAGS and value]
 
 
 def applied_worker_count(tokens: Sequence[str]) -> str | None:
@@ -2105,12 +2209,11 @@ def applied_worker_count(tokens: Sequence[str]) -> str | None:
     return values[-1] if values else None
 
 
-def _attached_worker_count(token: str) -> str:
-    """The count a one-token spelling (``-nV``, ``-n=V``, ``--numprocesses=V``) attaches, else ``''``."""
-    match _split_xdist_option(token):
-        case (option, str(value)) if option in _XDIST_N_FLAGS:
-            return value
-    return ''
+def positive_worker_count(value: str | None) -> str | None:
+    """*value* when it is a positive literal worker count, else None (``auto``, ``0`` and junk included)."""
+    if value is None or not value.isdecimal() or int(value) <= 0:
+        return None
+    return value
 
 
 def _pins_zero_workers(tokens: Sequence[str]) -> bool:
@@ -2165,7 +2268,7 @@ def _is_serial_forced(cmd: VerifyCmd) -> bool:
     too — the ``targets`` check is now defensive-only (guards a
     hand-constructed or pre-fix-shaped ``VerifyCmd``) but harmless to keep.
     """
-    if _disables_xdist_plugin(cmd):
+    if disables_xdist_plugin(cmd):
         return True
     if cmd.raw is not None:
         return _raw_pytest_pins_zero_workers(cmd.raw)
@@ -2207,6 +2310,64 @@ def apply_pytest_numprocesses(cmd: VerifyCmd, n: str) -> VerifyCmd:
             return cmd
         return replace(cmd, raw=rewritten)
     return _append_value_flag(cmd, '-n', n)
+
+
+def ini_literal_governs_worker_count(cmd: VerifyCmd, ini_addopts: Sequence[str]) -> bool:
+    """True when the worker count pytest applies to *cmd* is a positive literal from *ini_addopts*.
+
+    *cmd* must be one structured pytest invocation whose argv names no worker
+    count and is not forced serial.
+    """
+    return (
+        cmd.tool is ToolKind.PYTEST
+        and cmd.raw is None
+        and applied_worker_count(cmd.base_flags) is None
+        and not _is_serial_forced(cmd)
+        and positive_worker_count(applied_worker_count(ini_addopts)) is not None
+    )
+
+
+def override_ini_literal_worker_count(
+    cmd: VerifyCmd, ini_addopts: Sequence[str], n: str
+) -> VerifyCmd:
+    """Pin ``-n <n>`` on argv where ``ini_literal_governs_worker_count`` holds.
+
+    An ini literal beats ``PYTEST_XDIST_AUTO_NUM_WORKERS``, which only feeds
+    ``-n auto``, so only a CLI ``-n`` can override it. The role policy lives
+    with ``verify.py::_with_ini_worker_override_str``'s callers. Anything else
+    comes back as *cmd* ITSELF, for the caller's ``is`` guard; *n*'s own
+    no-ops are ``apply_pytest_numprocesses``'s.
+    """
+    if not ini_literal_governs_worker_count(cmd, ini_addopts):
+        return cmd
+    return apply_pytest_numprocesses(cmd, n)
+
+
+def apply_pytest_numprocesses_to_segments(
+    raw: str, n: str, selects: Callable[[ChainSegment], bool]
+) -> str:
+    """*raw* with ``-n <n>`` appended to each `&&` segment *selects* picks.
+
+    *raw* comes back unchanged when *n* is ``''`` or ``'auto'``, or when
+    ``split_and_chain_segments`` would refuse it; *selects* is then never
+    called, and it is never offered a folded ``cd`` clause.
+
+    The flag is appended in place and every other byte is kept, so no clause's
+    effect on the clauses after it changes. ``render`` would canonicalise
+    ``uv run --directory X pytest`` to ``cd X && uv run pytest``, which inside
+    a chain moves every later clause's cwd.
+    """
+    if n in {'', 'auto'}:
+        return raw
+    folded = _fold_chain_clauses(raw)
+    if folded is None:
+        return raw
+    return '&&'.join(
+        _append_to_raw_pytest_invocations(clause, f' -n {n}')
+        if segment is not None and selects(segment)
+        else clause
+        for clause, segment in folded
+    )
 
 
 def with_junitxml(cmd: VerifyCmd, junit_path: str) -> VerifyCmd:
@@ -2305,6 +2466,46 @@ def with_pytest_timeout(cmd: VerifyCmd, secs: int) -> VerifyCmd:
         return cmd
     return _append_value_flag(cmd, '--timeout', str(secs))
 
+
+
+def with_collect_only(cmd: VerifyCmd) -> VerifyCmd:
+    """Return *cmd* with ``--collect-only`` appended to ``base_flags``: a collection probe.
+
+    Shaped as ``with_pytest_timeout``: a no-op (returns *cmd* itself) unless
+    ``cmd.tool is ToolKind.PYTEST and cmd.raw is None``, and when the flag is
+    already there. A boolean flag, so not through ``_append_value_flag``.
+    """
+    if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None or '--collect-only' in cmd.base_flags:
+        return cmd
+    return replace(cmd, base_flags=(*cmd.base_flags, '--collect-only'))
+
+
+def with_marker_expression(cmd: VerifyCmd, expr: str) -> VerifyCmd:
+    """Return *cmd* selecting by the one marker expression *expr* (``-m <expr>``).
+
+    Shaped as ``with_pytest_timeout``: a no-op (returns *cmd* itself) unless
+    ``cmd.tool is ToolKind.PYTEST and cmd.raw is None``. Any ``-m X`` pair or
+    attached ``-mX`` token already in ``base_flags`` is dropped first, so the
+    result carries exactly one ``-m``, *expr*. Appended through
+    ``_append_value_flag``, so a re-parse keeps *expr* bound to ``-m`` and never
+    admits it as a target (task 10240's security_invariant probe).
+    """
+    if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None:
+        return cmd
+    kept: list[str] = []
+    flags = cmd.base_flags
+    index = 0
+    while index < len(flags):
+        flag = flags[index]
+        if flag == '-m':
+            index += 2
+            continue
+        if flag.startswith('-m') and not flag.startswith('--'):
+            index += 1
+            continue
+        kept.append(flag)
+        index += 1
+    return _append_value_flag(replace(cmd, base_flags=tuple(kept)), '-m', expr)
 
 def govern_cpu(cmd: VerifyCmd, exec_path: str | None) -> VerifyCmd:
     """Return *cmd* with a cpu-governed-exec wrapper appended to ``wrappers``.

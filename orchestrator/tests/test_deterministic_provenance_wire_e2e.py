@@ -26,13 +26,14 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from shared.task_statuses import TaskStatus
 
 pytest.importorskip('fused_memory')
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.services.write_journal import WriteJournal
 from shared.task_metadata import DoneProvenance
 
@@ -148,7 +149,7 @@ class TestDeterministicProvenanceOverTheWire:
     ) -> None:
         task_id = await rig.add_task()
 
-        await rig.scheduler.set_task_status(task_id, 'done', done_provenance=_gate_provenance())
+        await rig.scheduler.set_task_status(task_id, TaskStatus.DONE, done_provenance=_gate_provenance())
 
         persisted = await rig.read_fresh(task_id)
         assert persisted['status'] == 'done'
@@ -190,7 +191,7 @@ class TestDeterministicProvenanceOverTheWire:
         )
         task_id = str(added['id'])
 
-        await rig.scheduler.set_task_status(task_id, 'done', done_provenance=_gate_provenance())
+        await rig.scheduler.set_task_status(task_id, TaskStatus.DONE, done_provenance=_gate_provenance())
 
         persisted = await rig.read_fresh(task_id)
         assert persisted['status'] == 'done'

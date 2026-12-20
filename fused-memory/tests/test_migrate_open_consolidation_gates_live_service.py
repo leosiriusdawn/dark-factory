@@ -22,10 +22,11 @@ from typing import Any
 
 import pytest
 from _fm_helpers import load_script_module
+from _served_queue import served_queue
 
 from fused_memory.config.schema import ConsolidationAutoConfig
 
-pytestmark = [pytest.mark.whole_tree_guard]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.usefixtures('stub_maintenance_backends')]
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS = _ROOT / 'scripts'
@@ -79,6 +80,8 @@ class _LiveService:
             def __init__(self, given: Any, **_collaborators: Any) -> None:
                 live.configs.append(given)
                 self.config = given
+                # A FULL opening requires a folder a server has served (PRD ζ).
+                self.durable_queue = served_queue()
 
             async def initialize(self) -> None:
                 live.calls.append('initialize')

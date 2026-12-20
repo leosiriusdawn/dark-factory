@@ -36,11 +36,10 @@ class RoleName(StrEnum):
     REVIEWER = 'reviewer'
     MERGER = 'merger'
     STEWARD = 'steward'
-    TRIAGE = 'triage'
-    MODULE_TAGGER = 'module_tagger'
     DEEP_REVIEWER = 'deep_reviewer'
     JUDGE = 'judge'
     SIMPLE_TASK = 'simple_task'
+    LEAF_OWNER = 'leaf_owner'
     RESETTLED_ADJUDICATOR = 'resettled_adjudicator'
     UNBLOCK_AUTO = 'unblock_auto'
     WATCHER = 'watcher'
@@ -63,11 +62,10 @@ ORCHESTRATOR_ROLES: Final[frozenset[RoleName]] = frozenset(
         RoleName.REVIEWER,
         RoleName.MERGER,
         RoleName.STEWARD,
-        RoleName.TRIAGE,
-        RoleName.MODULE_TAGGER,
         RoleName.DEEP_REVIEWER,
         RoleName.JUDGE,
         RoleName.SIMPLE_TASK,
+        RoleName.LEAF_OWNER,
         RoleName.RESETTLED_ADJUDICATOR,
         RoleName.UNBLOCK_AUTO,
         RoleName.WATCHER,

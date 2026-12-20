@@ -16,6 +16,14 @@ pytestmark = pytest.mark.medium
 class TestFalkorHelpers:
     """Unit tests for FALKOR_HOST/FALKOR_PORT, _falkor_available(), falkor_skipif()."""
 
+    @pytest.fixture
+    def refused_falkor(self, monkeypatch):
+        """The probe's client refuses, so a test building the marker never dials the live FalkorDB."""
+        def _refused(*args, **kwargs):
+            raise ConnectionRefusedError('no live FalkorDB in this suite')
+
+        monkeypatch.setattr('falkordb.FalkorDB', _refused)
+
     def test_falkor_constants_are_the_scratch_endpoint_the_environment_names(self):
         """The constants come from the one scratch resolver, never a local copy of it."""
         from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT
@@ -108,6 +116,7 @@ class TestFalkorHelpers:
         fake_client.select_graph.assert_called_once_with('_probe')
         fake_graph.query.assert_called_once_with('RETURN 1')
 
+    @pytest.mark.usefixtures('refused_falkor')
     def test_falkor_skipif_default_reason(self):
         """falkor_skipif() returns a pytest.mark.skipif marker with a non-empty default reason.
 
@@ -122,6 +131,7 @@ class TestFalkorHelpers:
         assert m.name == 'skipif'
         assert isinstance(m.kwargs['reason'], str) and m.kwargs['reason']
 
+    @pytest.mark.usefixtures('refused_falkor')
     def test_falkor_skipif_custom_reason(self):
         """falkor_skipif(reason=...) propagates a caller-supplied reason string."""
         from _fm_falkor_live import falkor_skipif

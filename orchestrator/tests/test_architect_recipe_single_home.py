@@ -16,6 +16,7 @@ import copy
 import inspect
 import re
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
@@ -23,6 +24,7 @@ from typing import NamedTuple
 import pytest
 from _role_splice_contract import SpliceContract, assert_nonempty, assert_opens_own_section
 from _workflow_architect_dispatch import architect_briefing_builders
+from shared.defects import PlanCheck, PlanCheckOutcome, mint_human_ref
 from shared.task_text_fingerprint import TaskTextDrift
 
 from orchestrator.agents.briefing import BriefingAssembler
@@ -142,6 +144,8 @@ def _dispatch(builder: str, *args: object, **options: object) -> _ArchitectDispa
     return _ArchitectDispatch(builder, args, MappingProxyType(options))
 
 
+_SPOT_DEFECT_REF = mint_human_ref(datetime(2026, 12, 1, 11, 0, tzinfo=UTC), 'farewell crashes')
+
 _ARCHITECT_DISPATCHES: Mapping[str, _ArchitectDispatch] = MappingProxyType({
     'fresh': _dispatch('build_architect_prompt', _SPOT_TASK),
     'fresh_with_optional_sections': _dispatch(
@@ -169,6 +173,11 @@ _ARCHITECT_DISPATCHES: Mapping[str, _ArchitectDispatch] = MappingProxyType({
     ),
     'tightening': _dispatch('build_plan_tightening_prompt', _SPOT_TASK, _SPOT_PLAN, ['a.py']),
     'schema_repair': _dispatch('build_plan_schema_repair_prompt', _SPOT_TASK),
+    'defect_plan_repair': _dispatch(
+        'build_defect_plan_repair_prompt',
+        _SPOT_TASK,
+        PlanCheck(outcome=PlanCheckOutcome.MISSING, defect_refs=(_SPOT_DEFECT_REF,)),
+    ),
     'replan': _dispatch('build_replan_prompt', _SPOT_TASK, 'REVIEW-FEEDBACK'),
     'replan_with_optional_sections': _dispatch(
         'build_replan_prompt', _SPOT_TASK, 'REVIEW-FEEDBACK', rulings=_SPOT_RULINGS,

@@ -34,17 +34,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _escalation_server_capture import create_server_kwargs
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
-from _flake_ledger_seed import seed_occurrence
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_occurrence
+from _l0_sweep_harness import pending_l0
+from _recording_event_store import _RecordingEventStore
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 from shared.task_submit import SubmitOutcome, SubmittedTask
+from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator import flake_debt_drain
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, TaskRootArtifacts
 from orchestrator.background_service import BackgroundService, ManagedService
 from orchestrator.config import OrchestratorConfig
+from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_debt_drain import STALE_DUE_ESCALATION_SENTINEL
 from orchestrator.flake_health import HEALTH_TICK_SECS
@@ -62,6 +66,7 @@ from orchestrator.flake_ledger import (
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
+from orchestrator.review_suggestions.deferral import DeferredSuggestion
 from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
 
@@ -72,25 +77,39 @@ pytestmark = pytest.mark.medium
 # service's whole life and stops last (task 7366); then escalation-server and
 # merge-worker (the recovery block needs the escalation server live and the
 # merge worker constructed, not running; task 8268); the remaining bespoke adapter (offline-lane)
-# and the eight BackgroundService sweeps follow, then the always-on services
+# and the nine BackgroundService sweeps follow, then the always-on services
 # that keep their cadence whatever the dispatch loop does (task 5344; the
 # verify-admission watch, task 5628; the flake-debt drain, task 6934; the
 # flake-debt resolution sweep, task 8409; the flake-ledger health sweep, task
-# 3792). task-meta-gc follows warm-lane-gc on its own timer (task 3159).
+# 3792). deferred-suggestion-recovery, always on, follows warm-lane-gc (task
+# 12181); task-meta-gc follows it on its own timer (task 3159), and
+# progress-age, whose kill switch is read per pass, follows (task 3171), and
+# idle-workflow-reaper, registered unconditionally with its kill switch also
+# read per pass, follows it (task 5153).
+# shadow-eval precedes merge-worker, which is built with its coordinator as
+# the finalized sink, and shadow-settle comes last (task 5388). rejoin-wait,
+# always on, follows stranded-reconcile on its interval (task 10216).
+# claimant-lease follows merge-worker, so it stops before it and freezes the
+# claims of the merge requests still queued at shutdown (task 10941).
 _CANONICAL_ORDER = [
     'loop-stall-monitor',
     'escalation-server',
+    'shadow-eval',
     'merge-worker',
+    'claimant-lease',
     'offline-lane',
     'orphan-l0-reaper',
+    'stale-l0-surface',
     'terminal-status-watcher',
     'watcher-supervisor',
     'stranded-reconcile',
+    'rejoin-wait',
     'main-tip-sweep',
     'no-landings-breaker',
     'deterministic-recon-sweep',
     'scheduled-deploy-settle',
     'warm-lane-gc',
+    'deferred-suggestion-recovery',
     'task-meta-gc',
     'stale-service-restart',
     'merge-heartbeat',
@@ -98,6 +117,9 @@ _CANONICAL_ORDER = [
     'flake-debt-drain',
     'flake-debt-resolution',
     'flake-ledger-health',
+    'progress-age',
+    'idle-workflow-reaper',
+    'shadow-settle',
 ]
 
 
@@ -137,6 +159,56 @@ class TestLifecycleRegistrationOrder:
         names = [s.name for s in harness._lifecycle.services]
         assert 'warm-lane-gc' not in names
         assert names == [n for n in _CANONICAL_ORDER if n != 'warm-lane-gc']
+
+    def test_disabled_stale_l0_surface_is_absent(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path, stale_l0_surface_enabled=False))
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        names = [s.name for s in harness._lifecycle.services]
+        assert names == [n for n in _CANONICAL_ORDER if n != 'stale-l0-surface']
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_stale_l0_surface_runs_at_its_configured_interval(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        [surface] = [s for s in harness._lifecycle.services if s.name == 'stale-l0-surface']
+        assert isinstance(surface, BackgroundService)
+        assert surface.interval_secs == config.stale_l0_surface_interval_secs == 900.0
+
+    @pytest.mark.asyncio
+    async def test_the_registered_stale_l0_surface_pass_surfaces_a_strand_once_across_ticks(
+        self, tmp_path: Path,
+    ) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, stale_l0_surface_enabled=True)
+        harness = Harness(config)
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [surface] = [s for s in harness._lifecycle.services if s.name == 'stale-l0-surface']
+        assert isinstance(surface, BackgroundService)
+        queue = EscalationQueue(tmp_path / 'escalations')
+        harness._escalation_queue = queue
+        event_store = _RecordingEventStore()
+        harness.event_store = event_store
+        esc = pending_l0(
+            queue.make_id('5189'), task_id='5189',
+            pending_secs=2 * config.stale_l0_surface_threshold_secs, now=datetime.now(UTC),
+        )
+        queue.submit(esc)
+
+        await surface.pass_fn()
+        await surface.pass_fn()
+
+        surfaced = [
+            payload['data']['escalation_id']
+            for name, payload in event_store.events if name == 'stale_l0_strand_surfaced'
+        ]
+        assert surfaced == [esc.id]
 
     def test_scheduled_deploy_settle_follows_the_recon_sweep_gate(self, tmp_path: Path) -> None:
         config = OrchestratorConfig(project_root=tmp_path)
@@ -274,7 +346,6 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
     h.git_ops.worktree_base = tmp_path / '.worktrees'
 
     h._dismiss_stale_escalations = AsyncMock()
-    h._tag_task_modules = AsyncMock()
     h._recover_crashed_tasks = AsyncMock()
     h._reconcile_lane_checkouts = AsyncMock()
     h._reconcile_stranded_in_progress = AsyncMock()
@@ -498,6 +569,83 @@ class TestFlakeDebtDrainPass:
         assert record.category == 'infra_issue'
 
 
+class TestDeferredSuggestionRecoveryPass:
+    """The registered ``deferred-suggestion-recovery`` pass files a done task's queue (task 12181).
+
+    Every MCP call, the scheduler's included, reaches a local stub: the
+    config's default fused-memory URL is a live server on this host.
+    """
+
+    _SUGGESTION = {
+        'reviewer': 'reviewer-alpha', 'category': 'category-alpha',
+        'description': 'description-alpha', 'location': 'src/a.py:5',
+    }
+
+    @staticmethod
+    def _curator(name: str, arguments: object) -> dict:
+        return {'ticket': 'tkt-1'} if name == 'submit_task' else {'success': True}
+
+    def _harness(self, tmp_path: Path, server: StubMcpServer) -> Harness:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.fused_memory.url = server.url
+        h = Harness(config)
+        h._build_lifecycle_registry()
+        h.scheduler.get_statuses = AsyncMock(return_value=({'77': 'done'}, None))
+        h.scheduler.get_task = AsyncMock(
+            return_value={'id': '77', 'title': 'T', 'description': 'd', 'metadata': {}},
+        )
+        h.scheduler.update_task = AsyncMock(return_value=True)
+        return h
+
+    def _queue(self, h: Harness) -> TaskArtifacts:
+        TaskArtifacts.task_root_for(h.git_ops.worktree_base, '77').mkdir(parents=True)
+        artifacts = TaskRootArtifacts.of(h.git_ops.worktree_base, '77')
+        artifacts.append_deferred_suggestions(
+            [DeferredSuggestion(dict(self._SUGGESTION), 'abc123').to_record()],
+        )
+        return artifacts
+
+    @staticmethod
+    def _service(h: Harness) -> BackgroundService:
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'deferred-suggestion-recovery'
+        ]
+        return service
+
+    @pytest.mark.defect('explore:20261204T055413:1')
+    @pytest.mark.asyncio
+    async def test_pass_files_a_done_tasks_queue_once_and_empties_it(
+        self, tmp_path: Path,
+    ) -> None:
+        with StubMcpServer(stateful=False, tools=self._curator) as server:
+            h = self._harness(tmp_path, server)
+            artifacts = self._queue(h)
+            service = self._service(h)
+
+            assert service.interval_secs == RECOVERY_INTERVAL_SECS
+            await service.pass_fn()
+
+            [filed] = server.tool_call_arguments('submit_task')
+        assert self._SUGGESTION['description'] in str(filed)
+        assert artifacts.read_deferred_suggestions() == []
+
+    @pytest.mark.defect('explore:20261204T055413:1')
+    @pytest.mark.asyncio
+    async def test_pass_leaves_a_held_tasks_queue(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        with StubMcpServer(stateful=False, tools=self._curator) as server:
+            h = self._harness(tmp_path, server)
+            artifacts = self._queue(h)
+            monkeypatch.setattr(h.scheduler, 'is_actively_held', lambda task_id: True)
+
+            await self._service(h).pass_fn()
+
+            assert server.tool_call_arguments('submit_task') == ()
+        assert len(artifacts.read_deferred_suggestions()) == 1
+
 class TestTaskMetaGcPass:
     """The registered ``task-meta-gc`` pass reads the scheduler and the queue when it runs.
 
@@ -686,8 +834,14 @@ class TestFlakeLedgerHealthPass:
 
     @staticmethod
     def _config(tmp_path: Path) -> OrchestratorConfig:
-        """Operational config, with every flake_ledger knob this test relies on pinned."""
-        config = OrchestratorConfig(project_root=tmp_path)
+        """Operational config, with every flake_ledger knob this test relies on pinned.
+
+        The root test_command is pinned to a pytest run the isolated rerun can scope.
+        A bare config inherits the operational YAML's chained command, and with no
+        module configs discovered, merge_gate's class 1 would read not applicable
+        (isolated_rerun_reach.py, task 13157).
+        """
+        config = OrchestratorConfig(project_root=tmp_path, test_command='pytest')
         config.flake_ledger.enabled = True
         config.flake_ledger.gate_blind_rate_threshold = 0.25
         config.flake_ledger.gate_blind_min_observations = 8
@@ -766,6 +920,34 @@ class TestFlakeLedgerHealthPass:
         await self._health_service(h).pass_fn()
 
         assert self._gate_blind_records(h) == []
+
+    @pytest.mark.asyncio
+    async def test_a_project_the_rerun_cannot_reach_files_no_gate_blind_record(
+        self, tmp_path: Path,
+    ) -> None:
+        # reify's shape: no module registered, a root test_command that is not one
+        # pytest run.  The pass reads that from the config the harness holds.
+        h = self._blind_harness(tmp_path)
+        h.config.test_command = REIFY_ROOT_TEST_COMMAND
+        h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
+        # offline_lane has its own confirm, so the config does not silence it.  Its
+        # record witnesses that the pass ran: run_tick swallows a failed pass, and an
+        # empty queue alone would not tell a silenced merge_gate from that.
+        now = datetime.now(UTC)
+        for i in range(8):
+            seed_occurrence(
+                ledger_db_path(tmp_path),
+                test_id=UNKNOWN_TEST_ID,
+                observed_at=(now - timedelta(hours=1, minutes=i)).isoformat(),
+                verdict=FlakeVerdict.unconfirmable,
+                call_site=FlakeCallSite.offline_lane,
+            )
+
+        await self._health_service(h).pass_fn()
+
+        [record] = self._gate_blind_records(h)
+        assert 'offline_lane' in record.summary, record.summary
+        assert 'merge_gate' not in record.summary, record.summary
 
 
 # ---------------------------------------------------------------------------

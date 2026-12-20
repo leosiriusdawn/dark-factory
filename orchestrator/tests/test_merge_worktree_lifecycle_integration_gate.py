@@ -18,7 +18,7 @@ this batch:
       entries enqueues exactly ONE winner (descendant-most snapshot tip);
       every loser attaches as a peer waiter whose future mirrors the
       winner's terminal outcome.
-  delta (2927) -- coalesce_or_enqueue_merge_request's duplicate_in_verify
+  delta (2927) -- dedupe_merge_request's duplicate_in_verify
       reject (merge_lane/intake.py, reject code _C3_DUPLICATE_IN_VERIFY_CODE): a
       newer SHA submitted while the earlier SHA is IN VERIFY is structurally
       REJECTed, not coalesced or replaced.
@@ -123,7 +123,7 @@ the evidence that is actually load-bearing for that leg:
       removal branch regressed -- the exact branch the leased decoy's
       refusal is contrasted against.
     Both merge-band decoys are BACK-DATED past
-    RESOURCE_AUDIT_WORKTREE_GRACE_SECS first; without that the reap loop
+    LaneTimingBudgets.worktree_grace_secs first; without that the reap loop
     `continue`s past them and the whole leg is vacuous.
 
   CRASH-RECOVERY-SWEEP leg (`_recover_crashed_tasks`), evidence = the SET
@@ -260,7 +260,7 @@ now. Measured by a full assertion-level diff, not estimated:
              |   TestC3SubmitGateInVerify::test_in_verify_newer_sha_rejects.
              |   NOTE: the gate passes event_store=None where upstream
              |   passes a real EventStore; this is DELIBERATE and INERT
-             |   -- coalesce_or_enqueue_merge_request's duplicate_in_verify
+             |   -- dedupe_merge_request's duplicate_in_verify
              |   reject returns BEFORE any of the function's
              |   event_store emit sites (all of which sit on the
              |   coalesce/registry branches), so a real EventStore is
@@ -269,9 +269,9 @@ now. Measured by a full assertion-level diff, not estimated:
   9          | vs upstream: PARTIAL, and the ONE port with genuinely NEW
              |   detection -- the retirement -> IMMEDIATE-resubmit
              |   composition driven through the production entry point
-             |   coalesce_or_enqueue_merge_request WITH the retention
+             |   dedupe_merge_request WITH the retention
              |   ring is absent upstream, which never composes
-             |   retirement with coalesce_or_enqueue_merge_request (it
+             |   retirement with dedupe_merge_request (it
              |   exercises retention only via enqueue_merge_request +
              |   retire_cancelled_merge_request separately, in
              |   test_merge_cancel_retire.py). Segments A (full
@@ -318,7 +318,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.harness import Harness
 from orchestrator.merge_lane import (
-    coalesce_or_enqueue_merge_request,
+    dedupe_merge_request,
     retire_cancelled_merge_request,
 )
 from orchestrator.merge_lane.intake import enqueue_merge_request
@@ -524,8 +524,8 @@ def _age_tree(path: Path, age_secs: float) -> None:
     ``_merge-*`` candidate to ``GitOps.cleanup_merge_worktree`` (and thus
     to the C1 guarded-removal primitive) once
     ``now - entry.stat().st_mtime`` exceeds
-    :attr:`SpeculativeMergeWorker.RESOURCE_AUDIT_WORKTREE_GRACE_SECS`
-    (9000.0) -- the register-after-create race guard. A freshly-planted
+    :attr:`LaneTimingBudgets.worktree_grace_secs`
+    (9000.0 by default) -- the register-after-create race guard. A freshly-planted
     decoy is therefore ``continue``d past before any removal machinery
     runs, which would make a "survives the reaper" assertion VACUOUS.
     Pushing the mtime past that window makes the reap loop actually reach
@@ -1102,7 +1102,7 @@ class TestFiveThreeTwoSixReplayGate:
         # SpeculativeMergeWorker.reap_orphaned_merge_worktrees only reaches
         # GitOps.cleanup_merge_worktree (and thus the C1 guarded primitive)
         # for entries whose mtime age EXCEEDS
-        # RESOURCE_AUDIT_WORKTREE_GRACE_SECS (9000.0); a freshly-planted
+        # LaneTimingBudgets.worktree_grace_secs (9000.0); a freshly-planted
         # decoy is `continue`d past, which would make the reaper leg below
         # VACUOUS (survival by never-being-looked-at, not by the lease
         # guard). Back-date both merge-band decoys well past the window --
@@ -1157,7 +1157,7 @@ class TestFiveThreeTwoSixReplayGate:
             #
             # The clock is the PRODUCTION one, deliberately and explicitly:
             # this gate's subject IS real concurrent timing (the reaper's
-            # RESOURCE_AUDIT_WORKTREE_GRACE_SECS window against real mtimes,
+            # worktree_grace_secs window against real mtimes,
             # the heartbeat loop's own periodic reap, and the inflight-verify
             # progress watchdog that runs while the verify below is held).  A
             # hand-advanced clock would race its own background reap against
@@ -1432,7 +1432,7 @@ def _verify_snapshot(request_id: str, branch: str, *, verify_age_secs: float = 4
 
 @pytest.mark.asyncio
 class TestIdentityFaceInVerifyReject:
-    """PRD Sec.9 row 8: coalesce_or_enqueue_merge_request's duplicate_in_verify
+    """PRD Sec.9 row 8: dedupe_merge_request's duplicate_in_verify
     reject (delta, task 2927). Ported from
     test_merge_queue_c3_submit_identity.py::TestC3SubmitGateInVerify::
     test_in_verify_newer_sha_rejects.
@@ -1465,7 +1465,7 @@ class TestIdentityFaceInVerifyReject:
             'task-new', '5326', tmp_path, config, request_id='mr-new', snapshot_tip=sha2,
         )
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req_new, event_store, registry,
             git_ops=None,
             live_snapshot=_verify_snapshot('mr-old', '5326', verify_age_secs=42.0),
@@ -1578,7 +1578,7 @@ class TestIdentityFaceCancelResubmit:
         # IMMEDIATE resubmit through the PRODUCTION entry point -- a genuinely
         # FRESH DISPATCH, not a coalesce onto / mirror of the retired corpse.
         #
-        # Driven via coalesce_or_enqueue_merge_request (NOT a bare
+        # Driven via dedupe_merge_request (NOT a bare
         # registry.acquire) precisely because that is the only call that
         # consults BOTH sources the failure mode lives in: the registry slot
         # AND the TerminalOutcomeRetention ring the retirement just cleared. A
@@ -1590,7 +1590,7 @@ class TestIdentityFaceCancelResubmit:
             'T2', '5326', tmp_path, config,
             request_id='mr-new', snapshot_tip='sha-new',
         )
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req_new, None, registry, git_ops=None, retention=retention,
         )
 

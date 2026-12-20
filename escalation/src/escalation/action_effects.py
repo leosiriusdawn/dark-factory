@@ -105,6 +105,9 @@ WORKFLOW_DISPOSITIONS: frozenset[str] = frozenset(
     }
 )
 
+# The dispositions that tear down a task's workflow and write its status.
+TEARDOWN_DISPOSITIONS: frozenset[str] = frozenset({WORKFLOW_RESTART, WORKFLOW_PARK, WORKFLOW_ABANDON})
+
 
 @dataclass(frozen=True)
 class TaskEffect:

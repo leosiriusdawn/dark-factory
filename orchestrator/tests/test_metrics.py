@@ -8,7 +8,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
 from orchestrator.config import ModelsConfig
@@ -847,12 +847,13 @@ def _refused_debugger() -> FailedInvocation:
     return FailedInvocation(
         'debugger', 'claude',
         AgentResult(success=False, output='API Error: Request rejected (429)', api_error_status=429),
+        invocation_index=0,
     )
 
 
 def _content_failure() -> FailedInvocation:
     return FailedInvocation(
-        'debugger', 'claude', AgentResult(success=False, output='tests still failing'),
+        'debugger', 'claude', AgentResult(success=False, output='tests still failing'), invocation_index=0,
     )
 
 

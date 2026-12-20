@@ -337,6 +337,26 @@ def test_verify_merge_request_id_pgid_lifecycle(tmp_path, monkeypatch):
     assert not pgf.exists(), f'pgid file must be removed on normal exit; still present at {pgf}'
 
 
+def test_verify_merge_preflight_failure_exits_one_and_removes_the_pgid_file(tmp_path, monkeypatch):
+    """A lane lock that cannot be opened fails the preflight through the error contract (task 13535).
+
+    The lane lock path is a directory, so the preflight's acquire_merge_verify_flock
+    raises IsADirectoryError from its os.open after the pgid file is written.
+    """
+    from orchestrator.verify_cancel import lane_lock_path, pgid_file
+
+    invoke = _patched_verify_merge(tmp_path, monkeypatch, persistent=True).invoke
+    lane_lock_path(tmp_path / '.worktrees' / '_merge-verify').mkdir()
+
+    r = invoke('--request-id', 'req-preflight')
+
+    assert r.exit_code == 1, f'expected exit_code 1, got {r.exit_code}; output={r.output!r}'
+    assert isinstance(r.exception, SystemExit), repr(r.exception)
+    assert any(line.startswith('Error:') for line in r.stderr.splitlines()), r.stderr
+    assert not pgid_file(tmp_path / '.worktrees', 'req-preflight').exists()
+    assert _VERIFY_MERGE_RESULT_JSON not in r.stdout, r.stdout
+
+
 def test_verify_merge_no_request_id_back_compat(tmp_path, monkeypatch):
     """Without --request-id, start_own_process_group is NOT called and no pgid file created.
 
@@ -1117,7 +1137,7 @@ def test_verify_merge_watchdog_fire_callback_forwards_trigger(tmp_path, monkeypa
     fire_watchdog_kill reports the branch identity on stderr, so it has to
     carry that identity through. It must also keep setting watchdog_fired
     strictly before anything else: that happens-before is load-bearing (see
-    the comment above the callback in cli.py) and threading a new argument
+    cli.py::_start_dispatch_watchdog) and threading a new argument
     through must not reorder it. Both are asserted from one ordered log.
     """
     from orchestrator.verify_cancel import WatchdogTrigger
@@ -1220,3 +1240,49 @@ def test_verify_merge_hands_exit_to_a_fired_watchdog_on_every_path(
     assert _VERIFY_MERGE_RESULT_JSON not in r.stdout, (
         f'never print a VerifyResult for a build the watchdog killed; stdout={r.stdout!r}'
     )
+
+
+@pytest.mark.parametrize('setup_raises', [True, False], ids=['setup_raises', 'returns'])
+def test_verify_merge_hands_exit_to_a_fired_watchdog_when_its_cleanup_raises(
+    tmp_path, monkeypatch, setup_raises,
+):
+    """A cleanup that raises still hands the exit to a fired watchdog (task 13535).
+
+    Once written, the pgid file is replaced by a directory, so removing it raises
+    IsADirectoryError while the run unwinds.
+    """
+    from orchestrator.verify_cancel import WatchdogTrigger, pgid_file
+
+    acquire = (
+        AsyncMock(side_effect=RuntimeError('git worktree add failed rc=-15'))
+        if setup_raises else None
+    )
+    invoke = _patched_verify_merge(tmp_path, monkeypatch, acquire=acquire).invoke
+    pgf = pgid_file(tmp_path / '.worktrees', 'req-unremovable')
+
+    log = []
+    monkeypatch.setattr(
+        cli_module, 'fire_watchdog_kill', lambda pgid, **kwargs: log.append('escalation_started'),
+    )
+
+    class _FakeWatchdogThread:
+        def join(self, timeout=None):
+            log.append('watchdog_joined')
+
+    def fake_start_stdin_watchdog(pgid, *, fire, **kwargs):
+        pgf.unlink()
+        pgf.mkdir()
+        fire(WatchdogTrigger.EOF)
+        return _FakeWatchdogThread()
+
+    monkeypatch.setattr(cli_module, 'start_stdin_watchdog', fake_start_stdin_watchdog)
+
+    r = invoke('--request-id', 'req-unremovable')
+
+    assert log == ['escalation_started', 'watchdog_joined'], (
+        f'a fired watchdog must own the exit even when cleanup raises; got log={log!r}, '
+        f'exit_code={r.exit_code}, exception={r.exception!r}, output={r.output!r}'
+    )
+    assert r.exit_code == 1, f'expected exit_code 1, got {r.exit_code}; output={r.output!r}'
+    assert isinstance(r.exception, SystemExit), repr(r.exception)
+    assert _VERIFY_MERGE_RESULT_JSON not in r.stdout, r.stdout

@@ -557,9 +557,10 @@ _TASK_ROW_KEYS = frozenset({
     'loops', 'attempts', 'lane', 'phase', 'lane_state', 'runtime_offline',
     'runtime_status', 'claimant_run_id', 'heartbeat_at', 'stranded',
     'created_at', 'created_at_source',
-    'meta_files', 'train', 'external_deps', 'prd', 'started', 'deps',
+    'train', 'external_deps', 'prd', 'started', 'deps', 'queued_work',
 })
-"""One active ``TaskRow``'s keys: ``_build_task_row``'s plus ``started`` and ``deps``.
+"""One active wire ``TaskRow``'s keys: ``_build_task_row``'s, less the in-process-only
+``meta_files``, plus ``started`` and ``deps``.
 
 A literal rather than a derivation, so that adding a field to the wire is a
 deliberate edit here.
@@ -595,7 +596,7 @@ def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
     planning = record_to_json(PlanningDeferral(deferred_at=stamped, stamped_at=stamped))
     canned = CannedMCP(
         rows=[
-            _raw_row(task_id, status, metadata={
+            _raw_row(task_id, status, dependencies=['2'] if task_id == 1 else [], metadata={
                 'files': ['a.py'], 'prd': 'plans/x.md', 'deferral': planning,
             })
             for task_id, status in pairs
@@ -614,6 +615,10 @@ def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
         keys = _DEFERRED_TASK_ROW_KEYS if row['status'] == 'deferred' else _TASK_ROW_KEYS
         assert set(row) == keys, sorted(set(row) ^ keys)
         assert not set(row) & _RAW_ONLY_KEYS
+    wire_deps = [dep for row in wire_rows for dep in row['deps']]
+    assert wire_deps, 'no canned row carried a dependency, so the dep shape went unchecked'
+    for dep in wire_deps:
+        assert set(dep) == {'id', 'done'}, dep
 
 
 def test_tasks_surfaces_offline_marker_when_mcp_unreachable(client):
@@ -1779,6 +1784,8 @@ def _proj_raw(*roots: str) -> dict:
     """
     from datetime import UTC
 
+    from shared.chain_telemetry import ChainTelemetry
+
     from dashboard.data.datum import Datum, DatumState
     from dashboard.data.merge_queue import MergeAttempts
 
@@ -1797,15 +1804,36 @@ def _proj_raw(*roots: str) -> dict:
             ),
             'recent': [],
             'recent_total': Datum(0, read_at, DatumState.FRESH, None, 30),
-            'speculative': Datum(
-                {'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': None},
-                read_at, DatumState.FRESH, None, 30,
-            ),
+            'chains': Datum(ChainTelemetry(), read_at, DatumState.FRESH, None, 30),
             'train_events': [],
             'runs_db_present': True,
         }
         for root in roots or (_PROJ_ROOT,)
     }
+
+
+def _idle_verifying_now(now: datetime):
+    """The live reading a reachable probe of an idle lane carries, stamped at *now*.
+
+    A live_map passes the function itself, unstamped: _merge_queue_body stamps
+    it at the instant the route hands its probe, as the real probe does, so the
+    reading's freshness never depends on how long the request took.
+    """
+    from dashboard.data.datum import Datum, DatumState
+    from dashboard.data.merge_chains import VerifyingNow
+
+    return Datum(VerifyingNow((), ()), now, DatumState.FRESH, None, 30)
+
+
+def _probe_stand_in(live_map: dict):
+    """fetch_live_merge_queues' stand-in: a callable verifying_now is stamped at the route's ``now=``."""
+    async def fetch(*_args, now: datetime, **_kwargs) -> dict:
+        return {
+            label: {**live, 'verifying_now': live['verifying_now'](now)}
+            if callable(live.get('verifying_now')) else live
+            for label, live in live_map.items()
+        }
+    return fetch
 
 
 def _merge_queue_body(client, live_map: dict, raw: dict | None = None) -> dict:
@@ -1814,7 +1842,7 @@ def _merge_queue_body(client, live_map: dict, raw: dict | None = None) -> dict:
               new=AsyncMock(return_value=raw or _proj_raw())),
         patch('dashboard.api.merge_queue.get_merge_halt_status', new=AsyncMock(return_value={})),
         patch('dashboard.api.merge_queue.fetch_live_merge_queues',
-              new=AsyncMock(return_value=live_map)),
+              new=AsyncMock(side_effect=_probe_stand_in(live_map))),
         patch('dashboard.api.merge_queue.lookup_tasks', new=AsyncMock(return_value={})),
     ):
         resp = client.get('/api/v2/dashboard/merge-queue')
@@ -1861,6 +1889,7 @@ def test_merge_queue_live_path_uses_live_entries(client):
         _PROJ_LABEL: {
             'reachable': True,
             'entries': [_LIVE_ENTRY_4H, _LIVE_ENTRY_RETRY],
+            'verifying_now': _idle_verifying_now,
         },
     }
 
@@ -1884,7 +1913,14 @@ def test_merge_queue_failed_probe_serves_the_last_sample_stale(client, sampled_q
     saying why — never an approximation from another source, and never an
     entry list the probe did not return.
     """
-    live_map = {_PROJ_LABEL: {'reachable': False, 'entries': [], 'error': 'connect refused'}}
+    from dashboard.data.datum import unknown_datum
+
+    live_map = {_PROJ_LABEL: {
+        'reachable': False, 'entries': [], 'error': 'connect refused',
+        'verifying_now': unknown_datum(
+            'the live get_merge_queue probe failed: connect refused', 30,
+        ),
+    }}
 
     body = _merge_queue_body(client, live_map)
 
@@ -1911,7 +1947,9 @@ def test_merge_queue_marks_a_project_with_no_configured_probe(client):
     half). The probed project beside it reads exactly as it would alone.
     """
     raw = _proj_raw(_PROJ_ROOT, '/home/test/proj-b')
-    live_map = {_PROJ_LABEL: {'reachable': True, 'entries': [_LIVE_ENTRY_4H]}}
+    live_map = {_PROJ_LABEL: {
+        'reachable': True, 'entries': [_LIVE_ENTRY_4H], 'verifying_now': _idle_verifying_now,
+    }}
 
     body = _merge_queue_body(client, live_map, raw)
 
@@ -1922,6 +1960,10 @@ def test_merge_queue_marks_a_project_with_no_configured_probe(client):
     assert unprobed['in_queue']['state'] == 'unknown'
     assert 'proj-b' in unprobed['in_queue']['reason']
     assert unprobed['active'] == []
+    assert probed['verifying_now']['state'] == 'fresh'
+    assert probed['verifying_now']['as_of'] == probed['in_queue']['as_of']
+    assert unprobed['verifying_now']['state'] == 'unknown'
+    assert 'proj-b' in unprobed['verifying_now']['reason']
 
 
 def test_merge_queue_tells_a_root_with_no_runs_db_from_one_it_cannot_read(client, tmp_path):

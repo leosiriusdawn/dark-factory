@@ -53,7 +53,7 @@ from escalation.authority import (
 )
 from escalation.classify import HUMAN_RULED, resolver_tier
 from escalation.models import Escalation
-from escalation.queue import iter_all_escalation_paths, read_escalation_for_scan
+from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 
 logger = logging.getLogger(__name__)
 
@@ -544,9 +544,9 @@ def _resolved_at(record: Escalation) -> datetime | None:
 
 
 #: The CONTENT faults the sweep treats as "skip this record", passed to
-#: ``escalation/src/escalation/queue.py::read_escalation_for_scan`` rather than
+#: ``escalation/src/escalation/scan.py::read_escalation_for_scan`` rather than
 #: hard-coded there — queue.py and sweep.py deliberately catch different tuples.
-#: ``ValueError`` is a deliberate member and wider than queue.py's own tuple:
+#: ``ValueError`` is a deliberate member and wider than scan.py's default tuple:
 #: ``UnicodeDecodeError`` on a truncated or binary file subclasses it, and this
 #: sweep must survive one, since a single escaping exception anywhere in a
 #: 5000-record queue costs the entire weekly measurement.
@@ -561,13 +561,13 @@ def agreement_report(
     """Count how often the shadow proposals matched what actually happened.
 
     Sweeps the queue root and its archive through
-    ``escalation/src/escalation/queue.py::iter_all_escalation_paths``, which
+    ``escalation/src/escalation/scan.py::iter_all_escalation_paths``, which
     already handles root-wins-on-collision, archive-only multi-date duplicates
     and a missing directory (yields nothing rather than raising). Records with
     no parsable shadow ruling are skipped — the overwhelming majority carry
     none.
 
-    Each file is read through ``queue.py::read_escalation_for_scan``, the
+    Each file is read through ``scan.py::read_escalation_for_scan``, the
     audited helper every unlocked glob-then-read scan in this package uses, NOT
     an inline ``read_text``. This is a snapshot-then-read over a LIVE tree: the
     skill points the operator at ``<project_root>/data/escalations``, and a

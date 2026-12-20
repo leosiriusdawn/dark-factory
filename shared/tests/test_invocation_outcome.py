@@ -11,10 +11,13 @@ from pathlib import Path
 import pytest
 
 from shared import cli_invoke as cli_invoke_module
+from shared import cli_result as cli_result_module
 from shared import invocation_outcome as invocation_outcome_module
 from shared import usage_gate as usage_gate_module
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult, parse_claude_output
 from shared.invocation_outcome import (
+    CAP_HIT_PREFIXES,
+    NEAR_CAP_PREFIXES,
     OK,
     AuthFailed,
     CapHit,
@@ -29,6 +32,7 @@ from shared.invocation_outcome import (
     auth_failure_reason,
     classify_invocation,
 )
+from shared.testing_cli_runner import canned_claude_result
 
 
 class TestInvocationOutcomeSumType:
@@ -495,6 +499,33 @@ class TestSingleSourceOwnership:
     ])
     def test_invocation_outcome_still_defines_the_table(self, name):
         assert hasattr(invocation_outcome_module, name)
+
+    _MARKER_TABLES = ('CLI_INPUT_REQUIRED_MARKERS', 'RESUME_REJECTED_MARKERS')
+
+    @pytest.mark.parametrize('name', _MARKER_TABLES)
+    def test_cli_result_defines_the_marker_table(self, name):
+        """The two pre-turn rejection tables live in the result leaf (S20 β)."""
+        assert isinstance(getattr(cli_result_module, name), list)
+
+    @pytest.mark.parametrize('name', _MARKER_TABLES)
+    @pytest.mark.parametrize('module', [invocation_outcome_module, cli_invoke_module])
+    def test_other_modules_bind_only_cli_results_table(self, module, name):
+        """A module either does not bind the table or binds cli_result's object.
+
+        Identity, not equality: an equal copy is exactly the drift the
+        single-source collapse removed.
+        """
+        sentinel = object()
+        bound = getattr(module, name, sentinel)
+        assert bound is sentinel or bound is getattr(cli_result_module, name), (
+            f'{module.__name__}.{name} is a copy, not shared.cli_result.{name}'
+        )
+
+    @pytest.mark.parametrize('name', _MARKER_TABLES)
+    def test_marker_table_is_spliced_into_non_cap_markers(self, name):
+        non_cap = invocation_outcome_module.NON_CAP_CLI_ERROR_MARKERS
+        for marker in getattr(cli_result_module, name):
+            assert marker in non_cap
 
 
 class TestClassifyInvocationAuthFailedPrecedence:
@@ -972,6 +1003,178 @@ class TestClassifyInvocationClaudeCap:
         outcome = classify_invocation(result, strict_confirm=True)
         assert isinstance(outcome, Failure)
 
+    @pytest.mark.parametrize('prefix', CAP_HIT_PREFIXES)
+    def test_every_cap_hit_prefix_with_a_confirm_keyword_is_a_cap(self, prefix):
+        result = AgentResult(success=False, output=f'{prefix} usage limit. Your plan resets in 5h.')
+        outcome = classify_invocation(result, strict_confirm=True)
+        assert isinstance(outcome, CapHit)
+
+    @pytest.mark.parametrize('prefix', NEAR_CAP_PREFIXES)
+    def test_every_near_cap_prefix_with_a_confirm_keyword_is_a_near_cap(self, prefix):
+        result = AgentResult(
+            success=False, output=f'{prefix} your usage limit. Your plan resets in 2h.',
+        )
+        outcome = classify_invocation(result, strict_confirm=True)
+        assert isinstance(outcome, NearCap)
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            "YOU'VE HIT YOUR usage limit resets in 3h",
+            "you've hit your usage limit resets in 3h",
+            "You'Ve HiT yOuR usage limit resets in 3h",
+        ],
+        ids=['upper', 'lower', 'mixed'],
+    )
+    def test_a_claude_prefix_matches_in_any_case(self, text):
+        outcome = classify_invocation(AgentResult(success=False, output=text), strict_confirm=True)
+        assert isinstance(outcome, CapHit)
+
+    def test_a_banner_in_stderr_only_is_a_cap(self):
+        result = AgentResult(
+            success=False, output='', stderr="You've hit your usage limit. resets in 3h",
+        )
+        outcome = classify_invocation(result, strict_confirm=True)
+        assert isinstance(outcome, CapHit)
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            "You've hit your quota. resets in 3h.",
+            "You've hit your usage limit",
+            "You've used all credits. Upgrade your subscription for more.",
+        ],
+        ids=['resets', 'usage limit', 'upgrade your subscription'],
+    )
+    def test_each_confirm_keyword_alone_confirms_a_prefix(self, text):
+        outcome = classify_invocation(AgentResult(success=False, output=text), strict_confirm=True)
+        assert isinstance(outcome, CapHit)
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            "You've used the --verbose flag incorrectly",
+            "You've used the CLI. Upgrade to v2 for more features.",
+            'Your test run resets the state and the upgrade worked',
+        ],
+        ids=['prefix-in-ordinary-prose', 'prefix-and-bare-upgrade', 'keyword-without-prefix'],
+    )
+    def test_a_prefix_or_a_keyword_alone_is_a_failure(self, text):
+        outcome = classify_invocation(AgentResult(success=False, output=text), strict_confirm=True)
+        assert isinstance(outcome, Failure)
+
+
+class TestClassifyInvocationStructuredUsageLimit:
+    """B20: the CLI's structured ``api_error: usage_limit_reached`` names a cap by itself.
+
+    The banner text still supplies the reset time and, when a CAP_HIT_PREFIXES
+    prefix matches, the reason; the field alone is the confirmation.
+    """
+
+    @staticmethod
+    def _parsed(**payload) -> AgentResult:
+        return parse_claude_output(
+            canned_claude_result(is_error=True, api_error_status=429, **payload)
+        )
+
+    # --- end to end: CLI result JSON -> parse_claude_output -> classify ---
+
+    @pytest.mark.parametrize('strict_confirm', [True, False])
+    def test_field_with_unrecognised_banner_is_cap_hit(self, strict_confirm):
+        result = self._parsed(
+            api_error='usage_limit_reached',
+            result='API Error: Claude usage limit reached for this account.',
+        )
+        assert result.api_error == 'usage_limit_reached'
+
+        outcome = classify_invocation(result, strict_confirm=strict_confirm)
+
+        assert isinstance(outcome, CapHit)
+        assert outcome.resets_at is None
+
+    def test_field_takes_the_reset_from_the_banner(self):
+        result = self._parsed(
+            api_error='usage_limit_reached',
+            result='API Error: Claude usage limit reached. Your limit resets in 3h.',
+        )
+
+        before = datetime.now(UTC)
+        outcome = classify_invocation(result, strict_confirm=True)
+        after = datetime.now(UTC)
+
+        assert isinstance(outcome, CapHit)
+        assert outcome.resets_at is not None
+        assert before + timedelta(hours=3) <= outcome.resets_at <= after + timedelta(hours=3)
+
+    @pytest.mark.parametrize(
+        'payload',
+        [
+            pytest.param({}, id='no-field'),
+            pytest.param({'api_error': 'invalid_request_error'}, id='other-api-error'),
+        ],
+    )
+    def test_without_the_usage_limit_value_unrelated_text_stays_failure(self, payload):
+        result = self._parsed(result='some unrelated text', **payload)
+        assert classify_invocation(result, strict_confirm=True) == Failure(kind='unclassified')
+
+    # --- classifier detail ---
+
+    def test_matching_banner_still_supplies_the_reason(self):
+        banner = "You're out of extra usage for this billing period."
+        result = AgentResult(success=False, output=banner, api_error='usage_limit_reached')
+
+        outcome = classify_invocation(result, strict_confirm=True)
+
+        assert outcome == CapHit(resets_at=None, reason=banner)
+
+    @pytest.mark.parametrize('strict_confirm', [True, False])
+    def test_near_cap_banner_with_the_field_is_cap_hit(self, strict_confirm):
+        result = AgentResult(
+            success=False,
+            output="You're close to reaching your plan limit.",
+            api_error='usage_limit_reached',
+        )
+
+        outcome = classify_invocation(result, strict_confirm=strict_confirm)
+
+        assert isinstance(outcome, CapHit)
+        assert not isinstance(outcome, NearCap)
+
+    def test_field_without_a_banner_names_the_field_in_the_reason(self):
+        result = AgentResult(
+            success=False, output='API Error: request rejected.', api_error='usage_limit_reached',
+        )
+
+        outcome = classify_invocation(result, strict_confirm=True)
+
+        assert isinstance(outcome, CapHit)
+        assert 'usage_limit_reached' in outcome.reason
+
+    @pytest.mark.parametrize(
+        ('overrides', 'expected'),
+        [
+            pytest.param({'success': True}, OK(), id='success-is-ok'),
+            pytest.param(
+                {'api_error_status': 401}, AuthFailed(status=401, body='API Error'), id='auth-401',
+            ),
+            pytest.param(
+                {'stderr': 'permission denied: /tmp/x'},
+                CliLocalError(marker='permission denied'),
+                id='cli-local-error',
+            ),
+        ],
+    )
+    def test_tiers_above_the_cap_arm_keep_their_place(self, overrides, expected):
+        fields = {
+            'success': False,
+            'output': 'API Error',
+            'api_error': 'usage_limit_reached',
+            **overrides,
+        }
+        result = AgentResult(**fields)
+
+        assert classify_invocation(result, strict_confirm=True) == expected
+
 
 class TestClassifyInvocationBackends:
     """Codex/Gemini backend cap-pattern switch; claude's default path is unaffected."""
@@ -1016,6 +1219,22 @@ class TestClassifyInvocationBackends:
     def test_backend_patterns_checked_against_stderr_too(self):
         result = AgentResult(success=False, output='', stderr='Error: insufficient_quota')
         outcome = classify_invocation(result, strict_confirm=True, backend='codex')
+        assert isinstance(outcome, CapHit)
+
+    @pytest.mark.parametrize(
+        ('backend', 'text'),
+        [('gemini', 'insufficient_quota'), ('codex', 'RESOURCE_EXHAUSTED')],
+    )
+    def test_one_backends_pattern_is_not_a_cap_for_the_other(self, backend, text):
+        """Neither a cap nor a near-cap: a plain failure, which touches no account."""
+        result = AgentResult(success=False, output='', stderr=text)
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert isinstance(outcome, Failure)
+
+    @pytest.mark.parametrize('backend', ['codex', 'gemini'])
+    def test_a_claude_cap_banner_is_a_cap_for_every_backend(self, backend):
+        result = AgentResult(success=False, output="You've hit your usage limit. resets in 3h")
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
         assert isinstance(outcome, CapHit)
 
     @pytest.mark.parametrize('backend', ['codex', 'gemini'])

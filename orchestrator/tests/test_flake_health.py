@@ -10,27 +10,33 @@ without it (pytest-asyncio STRICT; see test_flake_report.py's module docstring).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
-from _flake_ledger_seed import seed_debt, seed_occurrence
+from _flake_ledger_fakes import FakeLedgerTaskClient
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_debt, seed_occurrence
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_submit import SubmitOutcome
 
 from orchestrator import flake_report
-from orchestrator.config import FlakeLedgerConfig
+from orchestrator.config import FlakeLedgerConfig, OrchestratorConfig
+from orchestrator.flake_debt_acceptance import DebtAcceptance, accept_debt
 from orchestrator.flake_health import (
     HEALTH_ESCALATION_ROLE,
     NON_CONVERGENCE_ROWS_PER_PASS,
     FlakeHealthSweep,
+    HealthPassReport,
 )
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
@@ -42,8 +48,10 @@ from orchestrator.flake_ledger import (
     build_deflake_task_arguments,
     enqueue_debt,
     ensure_schema,
+    open_debt,
     read_debt,
 )
+from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 
 NOW = datetime(2026, 10, 18, 12, 0, tzinfo=UTC)
 PROJECT = 'dark_factory'
@@ -197,6 +205,7 @@ class _SweepFixture:
         *,
         db_path: Path | None = None,
         without_queue: bool = False,
+        rerun_unreachable_by_call_site: Mapping[str, str] = MappingProxyType({}),
     ):
         return await self.sweep.run_tick(
             self.db_path if db_path is None else db_path,
@@ -205,6 +214,7 @@ class _SweepFixture:
             task_client=self.tasks,
             escalation_queue=None if without_queue else self.queue,
             filing_claimant_run_id=None,
+            rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
         )
 
 
@@ -285,6 +295,88 @@ class TestGateBlind:
         (record,) = _pending(fx.queue)
         assert 'offline_lane' in record.summary
         assert 'merge_gate' not in record.summary
+
+
+# reify's 2026-08-30..12-07 merge_gate unconfirmable mix, scaled down to twelve rows.
+_REIFY_UNCONFIRMABLE_REASONS = (
+    ('no_recoverable_node_ids',) * 8
+    + ('other_leg_failed',) * 2
+    + ('leg_without_verdict:lint_error',) * 2
+)
+
+
+def _seed_reify_shaped_history(db_path: Path, *, before: datetime = NOW) -> None:
+    """Twelve merge_gate unconfirmables naming no test, one minute apart, in the window."""
+    for i, reason in enumerate(_REIFY_UNCONFIRMABLE_REASONS):
+        seed_occurrence(
+            db_path,
+            test_id=UNKNOWN_TEST_ID,
+            observed_at=(before - timedelta(hours=1, minutes=i)).isoformat(),
+            verdict=FlakeVerdict.unconfirmable,
+            detail=json.dumps({'unconfirmable_reason': reason}),
+        )
+
+
+def _reify(tmp_path: Path) -> Mapping[str, str]:
+    """The production mapping for a reify-shaped config: no module, an opaque root command."""
+    return rerun_unreachable_by_call_site(
+        OrchestratorConfig(project_root=tmp_path, test_command=REIFY_ROOT_TEST_COMMAND),
+    )
+
+
+@pytest.mark.asyncio
+class TestGateBlindNotApplicable:
+    """Task 13157: a call site whose isolated rerun cannot run any of the project's tests
+    is reported as not applicable, not escalated as blind."""
+
+    async def test_a_reify_shaped_history_files_nothing(self, fx, tmp_path):
+        _seed_reify_shaped_history(fx.db_path)
+
+        report = await fx.tick(_cfg(), rerun_unreachable_by_call_site=_reify(tmp_path))
+
+        assert report == HealthPassReport(filed=(), deduped=0)
+        assert _pending(fx.queue) == []
+
+    async def test_the_same_history_at_a_pytest_project_still_files(self, fx):
+        _seed_reify_shaped_history(fx.db_path)
+
+        report = await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue)
+        assert record.category == GATE_BLIND
+        assert record.level == 2
+        assert record.severity == 'critical'
+        assert 'merge_gate' in record.summary
+        assert report is not None
+        assert len(report.filed) == 1, report
+
+    async def test_a_not_applicable_merge_gate_does_not_silence_another_call_site(
+        self, fx, tmp_path,
+    ):
+        _seed_reify_shaped_history(fx.db_path)
+        _seed_unconfirmable(fx.db_path, 8, call_site=FlakeCallSite.offline_lane)
+
+        await fx.tick(_cfg(), rerun_unreachable_by_call_site=_reify(tmp_path))
+
+        (record,) = _pending(fx.queue)
+        assert 'offline_lane' in record.summary
+        assert 'merge_gate' not in record.summary
+
+    async def test_the_merge_gate_detail_says_it_fails_closed(self, fx):
+        _seed_reify_shaped_history(fx.db_path)
+        _seed_unconfirmable(fx.db_path, 8, call_site=FlakeCallSite.offline_lane)
+
+        await fx.tick(_cfg())
+
+        by_site = {
+            site: record for record in _pending(fx.queue, GATE_BLIND)
+            for site in ('merge_gate', 'offline_lane') if site in record.summary
+        }
+        assert set(by_site) == {'merge_gate', 'offline_lane'}, by_site
+        assert 'fails closed' in by_site['merge_gate'].detail, by_site['merge_gate'].detail
+        for record in by_site.values():
+            assert 'suppressing failures it cannot see' not in record.detail, record.detail
+        assert 'fails closed' not in by_site['offline_lane'].detail
 
 
 @pytest.mark.asyncio
@@ -469,6 +561,18 @@ def _stamp_resolved(db_path: Path, test_id: str) -> None:
         conn.close()
 
 
+def _reassign_at(db_path: Path, test_id: str, owner_assigned_at: str) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            'UPDATE flake_debt SET owner_assigned_at = ? WHERE test_id = ?',
+            (owner_assigned_at, test_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _reopen_as_cycle(db_path: Path, test_id: str, open_count: int) -> None:
     conn = sqlite3.connect(str(db_path))
     try:
@@ -478,6 +582,36 @@ def _reopen_as_cycle(db_path: Path, test_id: str, open_count: int) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+async def _recur(fx, cancelled_owner: str = '9001') -> None:
+    """*A* is suppressed again at the sweep clock's instant: open_debt replaces the
+    cancelled *cancelled_owner* with a pending deflake-1 in the same cycle, claimed at
+    that instant, and the next pass is due."""
+    await open_debt(
+        fx.db_path, PROJECT, A,
+        task_client=FakeLedgerTaskClient(statuses={cancelled_owner: 'cancelled'}),
+        now=fx.clock.now,
+    )
+    fx.tasks.tasks['deflake-1'] = {'status': 'pending'}
+    fx.clock.advance(seconds=901)
+
+
+async def _quiet_until_the_replacement_stalls(fx) -> None:
+    """The pass after a recurrence files nothing for deflake-1 and never reads it: the
+    owner has held the row for one sweep interval, not the backstop age.  Then the clock
+    passes the backstop measured from the recurrence."""
+    assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=0)
+    assert not any('deflake-1' in e.detail for e in _pending(fx.queue, NON_CONVERGENCE))
+    assert 'deflake-1' not in fx.tasks.task_calls
+    fx.clock.advance(days=3, minutes=1)
+
+
+def _dismiss(queue: EscalationQueue, record: Escalation) -> None:
+    queue.resolve(
+        record.id, "won't fix", dismiss=True, resolved_by='interactive',
+        resolution_class='benign',
+    )
 
 
 @pytest.mark.asyncio
@@ -500,6 +634,9 @@ class TestNonConvergence:
         assert '4d' in record.summary
         for fact in ('3 days', '9001', 'open_count 1', 'offline_lane', 'cleared', 'verify-x'):
             assert fact in record.detail, fact
+        assert f'since its cycle opened at {_days_ago(4)}' in record.detail
+        assert 'age from opened_at' in record.evidence[0]['measured_at']
+        assert 'owner_assigned_at=not recorded' in record.evidence[0]['measured_at']
         assert fx.tasks.task_calls == ['9001']
         assert pending_at_reread == [0]
 
@@ -566,6 +703,22 @@ class TestNonConvergence:
         fx.tasks.tasks['9001'] = {'status': 'pending'}
         fx.tasks.on_call = lambda method: (
             _stamp_resolved(fx.db_path, A) if method == 'get_statuses' else None
+        )
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue) == []
+
+    async def test_a_row_whose_owner_was_reassigned_after_the_report_read_is_not_escalated(
+        self, fx,
+    ):
+        seed_debt(
+            fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001',
+            owner_assigned_at=_days_ago(4),
+        )
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        fx.tasks.on_call = lambda method: (
+            _reassign_at(fx.db_path, A, NOW.isoformat()) if method == 'get_statuses' else None
         )
 
         await fx.tick(_cfg())
@@ -664,3 +817,260 @@ class TestNonConvergence:
         (second,) = _pending(fx.queue, NON_CONVERGENCE)
         assert second.task_id != first.task_id
         assert 'open_count 2' in second.detail
+
+    async def test_a_replacement_owner_in_an_alarmed_cycle_files_once_it_stalls_then_dedupes(
+        self, fx,
+    ):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'cancelled'}
+        await fx.tick(_cfg())
+        (first,) = _pending(fx.queue, NON_CONVERGENCE)
+        _dismiss(fx.queue, first)
+
+        await _recur(fx)
+        await _quiet_until_the_replacement_stalls(fx)
+        report = await fx.tick(_cfg())
+
+        (second,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert report == HealthPassReport(filed=(second.task_id,), deduped=0)
+        assert second.task_id != first.task_id
+        assert 'deflake-1' in second.detail
+        row = read_debt(fx.db_path, A)
+        assert row is not None and row.owner_assigned_at is not None
+        assert (
+            f'since the ledger assigned owner task deflake-1 at {row.owner_assigned_at}'
+            in second.detail
+        )
+        assert f'cycle opened at {_days_ago(4)}' in second.detail
+        assert 'stalled 3d 0h' in second.summary
+        assert 'age from owner_assigned_at' in second.evidence[0]['measured_at']
+        assert f'owner_assigned_at={row.owner_assigned_at}' in second.evidence[0]['measured_at']
+        assert f'opened_at={_days_ago(4)}' in second.evidence[0]['measured_at']
+
+        fx.clock.advance(seconds=901)
+        assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=1)
+        assert len(_pending(fx.queue, NON_CONVERGENCE)) == 1
+
+    async def test_a_young_owner_in_an_old_cycle_files_nothing(self, fx):
+        seed_debt(
+            fx.db_path, test_id=A, opened_at=_days_ago(10), owner_task_id='9001',
+            owner_assigned_at=_days_ago(1),
+        )
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+
+        report = await fx.tick(_cfg())
+
+        assert report == HealthPassReport(filed=(), deduped=0)
+        assert _pending(fx.queue, NON_CONVERGENCE) == []
+        assert fx.tasks.task_calls == []
+
+    async def test_a_dismissed_record_still_covers_its_unchanged_owner(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        await fx.tick(_cfg())
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        _dismiss(fx.queue, record)
+
+        fx.clock.advance(seconds=901)
+        report = await fx.tick(_cfg())
+
+        assert report == HealthPassReport(filed=(), deduped=1)
+        assert _pending(fx.queue, NON_CONVERGENCE) == []
+        assert fx.tasks.task_calls == ['9001']
+
+
+async def _accept_as_wont_fix(db_path: Path, test_id: str, owner: str) -> None:
+    """Record a won't-fix acceptance the way the operator verb does, over a cancelled
+    *owner*."""
+    accepted = await accept_debt(
+        db_path, test_id, ruling='Leo 2026-11-28, item 731',
+        task_client=FakeLedgerTaskClient(statuses={owner: 'cancelled'}), now=NOW,
+        owner_read_budget_secs=flake_report.DEFAULT_OWNER_READ_BUDGET_SECS,
+    )
+    assert isinstance(accepted, DebtAcceptance), accepted
+
+
+@pytest.mark.asyncio
+class TestWontFixAcceptance:
+    """Task 13113: a won't-fix acceptance retires a cancelled owner's row from the age
+    backstop, and only that row, only while it is that cycle with that cancelled owner."""
+
+    async def _accepted_cancelled_row(self, fx, test_id: str = A, owner: str = '9001',
+                                      *, days: float = 4) -> None:
+        seed_debt(fx.db_path, test_id=test_id, opened_at=_days_ago(days), owner_task_id=owner)
+        fx.tasks.tasks[owner] = {'status': 'cancelled'}
+        await _accept_as_wont_fix(fx.db_path, test_id, owner)
+
+    async def test_an_accepted_row_is_neither_re_read_nor_filed(self, fx):
+        await self._accepted_cancelled_row(fx)
+
+        report = await fx.tick(_cfg())
+
+        assert report == HealthPassReport(filed=(), deduped=0)
+        assert _pending(fx.queue, NON_CONVERGENCE) == []
+        assert fx.tasks.task_calls == []
+
+    async def test_a_recurrence_in_a_cycle_that_never_alarmed_files_for_the_fresh_owner_once_it_stalls(
+        self, fx,
+    ):
+        await self._accepted_cancelled_row(fx)
+        assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=0)
+
+        await _recur(fx)
+        await _quiet_until_the_replacement_stalls(fx)
+        report = await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert report == HealthPassReport(filed=(record.task_id,), deduped=0)
+        assert A in record.summary
+        assert 'deflake-1' in record.detail
+
+    async def test_a_recurrence_in_a_cycle_whose_alarm_was_dismissed_files_for_the_fresh_owner_once_it_stalls(
+        self, fx,
+    ):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'cancelled'}
+        await fx.tick(_cfg())
+        (alarm,) = _pending(fx.queue, NON_CONVERGENCE)
+        _dismiss(fx.queue, alarm)
+        await _accept_as_wont_fix(fx.db_path, A, '9001')
+
+        await _recur(fx)
+        await _quiet_until_the_replacement_stalls(fx)
+        report = await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert report == HealthPassReport(filed=(record.task_id,), deduped=0)
+        assert record.task_id != alarm.task_id
+        assert 'deflake-1' in record.detail
+        assert 'open_count 1' in record.detail
+
+    async def test_an_acceptance_of_an_earlier_cycle_does_not_cover_the_next(self, fx):
+        await self._accepted_cancelled_row(fx)
+        _reopen_as_cycle(fx.db_path, A, 2)
+
+        report = await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert report == HealthPassReport(filed=(record.task_id,), deduped=0)
+        assert 'open_count 2' in record.detail
+        assert 'task 9001, cancelled or gone' in record.detail
+
+    async def test_an_un_cancelled_owner_is_not_covered_by_its_acceptance(self, fx):
+        await self._accepted_cancelled_row(fx)
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+
+        report = await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert report == HealthPassReport(filed=(record.task_id,), deduped=0)
+        assert 'task 9001, open' in record.detail
+
+    async def test_accepted_rows_take_no_slot_in_the_per_pass_cap(self, fx):
+        cap = NON_CONVERGENCE_ROWS_PER_PASS
+        for i in range(cap):
+            await self._accepted_cancelled_row(
+                fx, f'orchestrator/tests/test_cap.py::test_{i:03d}', str(8000 + i), days=5,
+            )
+        seed_debt(fx.db_path, test_id=B, opened_at=_days_ago(4), owner_task_id='9002')
+        fx.tasks.tasks['9002'] = {'status': 'pending'}
+
+        report = await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert report == HealthPassReport(filed=(record.task_id,), deduped=0)
+        assert B in record.summary
+        assert fx.tasks.task_calls == ['9002']
+
+
+def _pre_owner_record(
+    queue: EscalationQueue, test_id: str, open_count: int, owner: str, *, dismissed: bool,
+) -> Escalation:
+    """A class-2 record in the production shape the sweep wrote before task 13174 keyed
+    the identity on the owner: the (test, cycle) task id, as files such as
+    esc-flake-ledger-non-convergence-a34a7658183d8ecc-cycle-1-1.json carry it, naming its
+    owner only in the evidence ref.  The task id is spelled here, not derived from
+    flake_health, so the test pins compatibility with records already on disk."""
+    token = hashlib.sha256(test_id.encode()).hexdigest()[:16]
+    task_id = f'flake-ledger-non-convergence-{token}-cycle-{open_count}'
+    record = Escalation(
+        id=queue.make_id(task_id),
+        task_id=task_id,
+        agent_role=HEALTH_ESCALATION_ROLE,
+        severity='critical',
+        level=2,
+        category=NON_CONVERGENCE,
+        summary=f'Flake debt not converging: {test_id} open 4d (cycle {open_count}, backstop 3d)',
+        detail=f'{test_id} has held open flake debt past the backstop. Owner: task {owner}.',
+        evidence=[{
+            'observation': f'{test_id} open 4d > 3d, open_count {open_count}',
+            'measured_at': f'read at {NOW.isoformat()}',
+            'ref': f'owner_task_id={owner}',
+        }],
+    )
+    queue.submit(record)
+    if dismissed:
+        _dismiss(queue, record)
+    return record
+
+
+@pytest.mark.asyncio
+class TestRecordsFiledBeforeOwnerKeying:
+    """A class-2 record filed under the pre-13174 (test, cycle) task id keeps covering
+    the owner its evidence names, and only that owner."""
+
+    async def test_a_dismissed_pre_owner_record_covers_the_owner_it_names(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        _pre_owner_record(fx.queue, A, 1, '9001', dismissed=True)
+
+        report = await fx.tick(_cfg())
+
+        assert report == HealthPassReport(filed=(), deduped=1)
+        assert _pending(fx.queue, NON_CONVERGENCE) == []
+        assert fx.tasks.task_calls == []
+
+    async def test_a_pending_pre_owner_record_covers_the_owner_it_names(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        old = _pre_owner_record(fx.queue, A, 1, '9001', dismissed=False)
+
+        report = await fx.tick(_cfg())
+
+        assert report == HealthPassReport(filed=(), deduped=1)
+        assert [e.task_id for e in _pending(fx.queue, NON_CONVERGENCE)] == [old.task_id]
+
+    async def test_a_pre_owner_record_for_a_replaced_owner_does_not_cover_the_replacement(
+        self, fx,
+    ):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'cancelled'}
+        _pre_owner_record(fx.queue, A, 1, '9001', dismissed=True)
+        await _accept_as_wont_fix(fx.db_path, A, '9001')
+        assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=0)
+
+        await _recur(fx)
+        await _quiet_until_the_replacement_stalls(fx)
+        report = await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert report == HealthPassReport(filed=(record.task_id,), deduped=0)
+        assert 'deflake-1' in record.detail
+
+    async def test_a_pending_pre_owner_record_for_a_replaced_owner_does_not_cover_the_replacement(
+        self, fx,
+    ):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'cancelled'}
+        old = _pre_owner_record(fx.queue, A, 1, '9001', dismissed=False)
+        await _accept_as_wont_fix(fx.db_path, A, '9001')
+
+        await _recur(fx)
+        await _quiet_until_the_replacement_stalls(fx)
+        report = await fx.tick(_cfg())
+
+        pending = {e.task_id: e for e in _pending(fx.queue, NON_CONVERGENCE)}
+        (new_id,) = set(pending) - {old.task_id}
+        assert report == HealthPassReport(filed=(new_id,), deduped=0)
+        assert old.task_id in pending
+        assert 'deflake-1' in pending[new_id].detail

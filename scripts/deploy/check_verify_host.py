@@ -4,11 +4,16 @@
 Observes the workstation and, over the dispatcher's own ssh options, the host,
 then prints one row per verify_host_contract.REQUIREMENTS entry: requirement,
 verdict (ok | fail | warn | waived), observed, needed.
+The workstation reference the rows judge against is observed under the
+orchestrator daemon's environment (verify_host_reference.py; VERIFY_HOST_DAEMON_PID
+names another process to stand for the daemon). Where this shell's facts differ,
+the table names both after the rows; --json always carries them as `reference`.
 A waived row is a failing row the roster records as a ruled exception for this
 host (its `waived` map); it prints its reason and does not fail the check.
 
 Usage: check_verify_host.py HOST [--roster FILE] [--json]
-Exit 0 iff no row fails; 1 when one does; 2 on a usage or roster error.
+Exit 0 iff no row fails; 1 when one does; 2 on a usage or roster error, or when
+the daemon's environment cannot be read.
 """
 
 import argparse
@@ -26,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _checkout as _checkout
 import verify_host_contract as contract
-import verify_host_observe
+import verify_host_reference
 from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
 from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
 from verify_host_observe import EnvironmentFacts, HostFacts
@@ -91,9 +96,9 @@ def evaluate(spec: contract.HostSpec, observation: contract.Observation, referen
     return [(row.id, row.evaluate(observation, reference, spec)) for row in contract.REQUIREMENTS]
 
 
-def _json(host_name: str, rows: list[Row]) -> str:
+def _json(host_name: str, rows: list[Row], reference: verify_host_reference.Reference) -> str:
     report_rows = [{'requirement': requirement, **asdict(verdict)} for requirement, verdict in rows]
-    return json.dumps({'host': host_name, 'rows': report_rows}, indent=2)
+    return json.dumps({'host': host_name, 'rows': report_rows, 'reference': asdict(reference)}, indent=2)
 
 
 def _table_line(requirement: str, verdict: contract.Verdict, width: int) -> str:
@@ -101,10 +106,11 @@ def _table_line(requirement: str, verdict: contract.Verdict, width: int) -> str:
     return line if verdict.waiver_reason is None else f'{line}  (waived: {verdict.waiver_reason})'
 
 
-def _table(rows: list[Row]) -> str:
+def _table(rows: list[Row], reference: verify_host_reference.Reference) -> str:
     width = max(len(requirement) for requirement, _ in rows)
     lines = [f'{"requirement":<{width}}  verdict  observed  [needed]']
     lines += [_table_line(requirement, verdict, width) for requirement, verdict in rows]
+    lines += verify_host_reference.difference_lines(reference)
     return '\n'.join(lines)
 
 
@@ -123,12 +129,14 @@ def main(argv: list[str] | None = None) -> int:
             load_roster(args.roster or roster_file_path(os.environ)), args.host,
             os.environ.get(contract.WRAPPER_PATH_ENV, contract.DEFAULT_WRAPPER_PATH),
         )
-    except (contract.ContractError, RosterFileError) as exc:
+        daemon = verify_host_reference.read_daemon_environment(os.environ)
+    except (contract.ContractError, RosterFileError, verify_host_reference.DaemonEnvironmentUnread) as exc:
         print(f'check_verify_host: {exc}', file=sys.stderr)
         return 2
+    reference = verify_host_reference.observe_reference(daemon, os.environ)
     ssh_bin = os.environ.get(contract.SSH_BIN_ENV, contract.DEFAULT_SSH_BIN)
-    rows = evaluate(spec, observe(spec, ssh_bin), verify_host_observe.observe_environment())
-    print(_json(spec.name, rows) if args.json else _table(rows))
+    rows = evaluate(spec, observe(spec, ssh_bin), reference.daemon)
+    print(_json(spec.name, rows, reference) if args.json else _table(rows, reference))
     return 1 if any(verdict.verdict == 'fail' for _, verdict in rows) else 0
 
 

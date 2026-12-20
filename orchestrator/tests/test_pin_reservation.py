@@ -9,8 +9,8 @@ cannot, so a breach of the band invariant is reported instead of relabelled.
 from __future__ import annotations
 
 import pytest
+from shared.task_priorities import PRIORITY_TIERS
 
-from orchestrator.config import PRIORITY_TIERS
 from orchestrator.pin_reservation import PinOrder, park_rank, rank_payload
 
 

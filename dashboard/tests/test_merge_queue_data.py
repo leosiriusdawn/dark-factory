@@ -21,7 +21,10 @@ from _dashboard_helpers import (
     mcp_tool_response,
 )
 from _runs_db_fixture import runs_db_path, write_runs_db
+from shared.chain_telemetry import ChainBucket, ChainTelemetry
 from shared.testing_virtual_clock import virtual_clock_test
+
+from dashboard.api.window import _WINDOW_DAYS
 
 pytestmark = pytest.mark.medium
 
@@ -55,15 +58,20 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(timestamp);
 # ---------------------------------------------------------------------------
 
 def _insert_event(conn, *, event_type, timestamp, run_id='run-1', task_id=None,
-                  phase='merge', data=None, duration_ms=None):
-    """Insert a single event row into the events table."""
+                  phase='merge', data=None, duration_ms=None, raw_data=None):
+    """Insert a single event row into the events table.
+
+    *data* is stored as JSON. *raw_data*, when given, is stored verbatim in its
+    place, for a row whose ``data`` column is not JSON at all.
+    """
     if data is None:
         data = {}
     ts = timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
+    stored = raw_data if raw_data is not None else json.dumps(data)
     conn.execute(
         'INSERT INTO events (timestamp, run_id, task_id, event_type, phase, data, duration_ms) '
         'VALUES (?, ?, ?, ?, ?, ?, ?)',
-        (ts, run_id, task_id, event_type, phase, json.dumps(data), duration_ms),
+        (ts, run_id, task_id, event_type, phase, stored, duration_ms),
     )
 
 
@@ -145,6 +153,7 @@ from dashboard.data.merge_queue import (  # noqa: E402
     _bucket_minutes_for_window,
     _cutoff_iso,
     _ts_sort_key,
+    chains_in_window,
     enrich_merges_with_titles,
     landing_rate,
     merge_attempts,
@@ -152,7 +161,6 @@ from dashboard.data.merge_queue import (  # noqa: E402
     queue_depth_timeseries,
     recent_merges,
     resolve_active,
-    speculative_stats,
     trailing_landing_rates,
 )
 from dashboard.data.stats_utils import percentile  # noqa: E402
@@ -659,9 +667,24 @@ def _rate_at(series: LandingRateSeries, instant: datetime) -> float:
     return series['values'][series['labels'].index(instant.isoformat())]
 
 
+def _trailing_span(hours: int) -> timedelta:
+    """How far back each landing-rate point of an *hours* window counts, as the producer serves it.
+
+    The counting tests place landings relative to this span and leave the span's value to
+    ``TestTrailingLandingRates::test_trailing_window_ladder_tiers``.
+    """
+    return timedelta(minutes=trailing_landing_rates((), now=RATE_NOW, hours=hours)['trailing_minutes'])
+
+
+def _per_day(landings: int, series: LandingRateSeries) -> float:
+    """*landings* in one point's trailing window, as the landings/day *series* serves for that point."""
+    return round(landings * 1440 / series['trailing_minutes'], 2)
+
+
 class TestTrailingLandingRates:
     @pytest.mark.parametrize('hours,expected', [
-        (24, 1440),
+        (24, 360),
+        (25, 1440),
         (168, 1440),
         (336, 1440),
         (337, 10080),
@@ -673,6 +696,26 @@ class TestTrailingLandingRates:
 
     def test_the_trailing_ladder_ends_in_a_catch_all(self):
         assert TRAILING_WINDOW_LADDER[-1][0] is None
+
+    @pytest.mark.parametrize(
+        'days', [pytest.param(days, id=label) for label, days in sorted(_WINDOW_DAYS.items())],
+    )
+    def test_every_offered_window_is_longer_than_its_trailing_window(self, days):
+        """A trailing span as long as the window makes its newest point the window mean."""
+        hours = days * 24
+
+        trailing = trailing_landing_rates((), now=RATE_NOW, hours=hours)['trailing_minutes']
+
+        assert trailing < hours * 60
+
+    def test_a_24h_windows_newest_point_is_not_its_window_mean(self):
+        landed = [RATE_NOW - timedelta(hours=20), RATE_NOW - timedelta(hours=2)]
+
+        series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
+
+        assert series['values'][-1] == _per_day(1, series)
+        assert series['window_mean_per_day'] == 2.0
+        assert series['values'][-1] != series['window_mean_per_day']
 
     @pytest.mark.parametrize('hours', [24, 168, 720, 87600])
     def test_points_are_one_bucket_apart_from_the_window_start_to_now(self, hours):
@@ -689,12 +732,17 @@ class TestTrailingLandingRates:
         assert series['values'] == [0] * len(series['labels'])
 
     def test_the_rate_does_not_drop_to_zero_between_landings(self):
-        landed = [RATE_NOW - timedelta(hours=10), RATE_NOW - timedelta(hours=3)]
+        trailing = _trailing_span(24)
+        landed = [RATE_NOW - trailing * 5 / 6, RATE_NOW - trailing / 3]
 
         series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
 
-        assert series['values'][-1] == 2.0
-        assert _rate_at(series, RATE_NOW - timedelta(hours=5)) == 1.0
+        assert series['values'][-1] == _per_day(2, series)
+        between = {
+            value for label, value in zip(series['labels'], series['values'], strict=True)
+            if landed[0] <= datetime.fromisoformat(label) < landed[1]
+        }
+        assert between == {_per_day(1, series)}
         since_first = [
             value for label, value in zip(series['labels'], series['values'], strict=True)
             if datetime.fromisoformat(label) >= landed[0]
@@ -703,11 +751,11 @@ class TestTrailingLandingRates:
         assert 0 not in since_first
 
     def test_the_first_point_counts_its_whole_trailing_window(self):
-        landed = [RATE_NOW - timedelta(hours=24 + 12)]
+        landed = [RATE_NOW - timedelta(hours=24) - _trailing_span(24) / 2]
 
         series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
 
-        assert series['values'][0] == 1.0
+        assert series['values'][0] == _per_day(1, series)
 
     def test_a_seven_day_trailing_window_divides_by_seven(self):
         week = [RATE_NOW - timedelta(days=day, hours=1) for day in range(6, -1, -1)]
@@ -716,13 +764,13 @@ class TestTrailingLandingRates:
         assert trailing_landing_rates(week[-1:], now=RATE_NOW, hours=720)['values'][-1] == 0.14
 
     def test_each_point_counts_the_half_open_trailing_window_ending_there(self):
-        trailing = timedelta(days=1)
+        trailing = _trailing_span(24)
         landed = [RATE_NOW - trailing, RATE_NOW]
 
         series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
 
-        assert series['values'][-1] == 1.0
-        assert _rate_at(series, RATE_NOW - trailing) == 1.0
+        assert series['values'][-1] == _per_day(1, series)
+        assert _rate_at(series, RATE_NOW - trailing) == _per_day(1, series)
 
     def test_the_window_mean_is_per_day_of_the_window_not_an_average_of_points(self):
         landed = [RATE_NOW - timedelta(hours=49), RATE_NOW - timedelta(hours=1)]
@@ -733,11 +781,11 @@ class TestTrailingLandingRates:
         assert series['values'][0] == 0
 
     def test_a_landing_in_the_trailing_lead_in_is_outside_the_window_mean(self):
-        landed = [RATE_NOW - timedelta(hours=24 + 12)]
+        landed = [RATE_NOW - timedelta(hours=24) - _trailing_span(24) / 2]
 
         series = trailing_landing_rates(landed, now=RATE_NOW, hours=24)
 
-        assert series['values'][0] == 1.0
+        assert series['values'][0] == _per_day(1, series)
         assert series['window_mean_per_day'] == 0
 
     def test_the_window_mean_counts_the_half_open_window_ending_now(self):
@@ -789,9 +837,9 @@ class TestLandingRate:
 
         series = fresh_read(await landing_rate(store, hours=24, now=RATE_NOW), RATE_NOW)
 
-        assert series['values'][-1] == 4.0
+        assert series['values'][-1] == _per_day(4, series)
         assert series['window_mean_per_day'] == 4.0
-        assert series['trailing_minutes'] == 1440
+        assert series['trailing_minutes'] == _trailing_span(24) // timedelta(minutes=1)
 
     async def test_no_open_runs_db_is_unknown(self):
         assert_unread(await landing_rate(None, hours=24, now=RATE_NOW), RATE_NOW, 'no runs.db is open')
@@ -1225,102 +1273,105 @@ def test_recent_merges_cap_is_two_hundred():
 
 
 # ---------------------------------------------------------------------------
-# TestSpeculativeStats
+# TestChainsInWindow — the Deep chains card's window read (task 10621)
 # ---------------------------------------------------------------------------
 
-async def _speculative_over(db_path, events, *, now):
-    conn_sync = sqlite3.connect(str(db_path))
-    for evt in events:
-        _insert_event(conn_sync, **evt)
-    conn_sync.commit()
-    conn_sync.close()
-    async with aiosqlite.connect(str(db_path)) as db:
-        db.row_factory = aiosqlite.Row
-        return await speculative_stats(db, hours=24, now=now)
+CHAINS_NOW = datetime(2026, 11, 17, 16, 37, tzinfo=UTC)
 
 
-def _speculative_events(event_type, count, *, now, first_minutes_ago=1):
-    return [
-        {'event_type': event_type, 'timestamp': now - timedelta(minutes=i + first_minutes_ago)}
-        for i in range(count)
-    ]
+def _chain_event(event_type, data, *, hours_ago=1.0):
+    return {'event_type': event_type, 'timestamp': CHAINS_NOW - timedelta(hours=hours_ago), 'data': data}
 
 
-class TestSpeculativeStats:
-    @pytest.mark.asyncio
-    async def test_populated(self, merge_events_db):
-        """A readable window is one FRESH Datum carrying the counts and their rate."""
-        now = datetime.now(UTC)
-        datum = await _speculative_over(
-            merge_events_db,
-            _speculative_events('speculative_merge', 5, now=now)
-            + _speculative_events('speculative_discard', 3, now=now, first_minutes_ago=10),
-            now=now,
+def _verify(data, *, hours_ago=1.0):
+    return _chain_event('merge_verify', data, hours_ago=hours_ago)
+
+
+def _finalized(landed_via_chain, *, hours_ago=1.0):
+    return _chain_event('merge_finalized', {'state': 'done', 'landed_via_chain': landed_via_chain}, hours_ago=hours_ago)
+
+
+CHAIN_EVENTS = [
+    _verify({'chain_items': 1, 'passed': True}),
+    _verify({'chain_items': 1, 'passed': True}),
+    _verify({'chain_items': 1, 'passed': False}),
+    _verify({'chain_items': 2, 'passed': False}),
+    _verify({'chain_items': 3, 'passed': True}),
+    _verify({'depth': 2, 'passed': True}),
+    _verify(['not', 'an', 'object']),
+    {'event_type': 'merge_verify', 'timestamp': CHAINS_NOW - timedelta(hours=1), 'raw_data': '{not json'},
+    {'event_type': 'merge_finalized', 'timestamp': CHAINS_NOW - timedelta(hours=1), 'raw_data': '{not json'},
+    _finalized(1),
+    _finalized(1),
+    _finalized(1),
+    _finalized(None),
+    _chain_event('merge_attempt', {'outcome': 'done', 'chain_items': 5, 'landed_via_chain': 7}),
+    _verify({'chain_items': 4, 'passed': False}, hours_ago=30),
+    _finalized(1, hours_ago=30),
+]
+"""One window of chain events: inside 24h, a legacy label, a non-object
+payload, two payloads that are not JSON at all, a merge_attempt as noise, and
+two rows 30 hours old. Neither the non-object nor the non-JSON payloads count,
+and neither fails the read."""
+
+
+async def _chains_over(tmp_path, events, *, hours):
+    db_path = _make_db(tmp_path, 'chains.db', events)
+    async with aiosqlite.connect(str(db_path)) as conn:
+        conn.row_factory = aiosqlite.Row
+        return await chains_in_window(conn, hours=hours, now=CHAINS_NOW)
+
+
+class TestChainsInWindow:
+    """``chains_in_window`` hands the window's payloads to the shared arithmetic."""
+
+    async def test_a_day_window_summarises_the_rows_inside_it(self, tmp_path):
+        telemetry = fresh_read(await _chains_over(tmp_path, CHAIN_EVENTS, hours=24), CHAINS_NOW)
+
+        assert telemetry == ChainTelemetry(
+            chain_items_histogram={1: ChainBucket(2, 3), 2: ChainBucket(0, 1), 3: ChainBucket(1, 1)},
+            deep_verifies=2,
+            deep_failures=1,
+            deep_fail_rate=0.5,
+            items_landed_via_chain=3,
+            items_landed_per_deep_verify=1.5,
+            excluded_legacy_depth=1,
         )
 
-        assert isinstance(datum, Datum)
-        assert datum.state is DatumState.FRESH
-        assert datum.reason is None
-        assert datum.as_of == now
-        assert datum.freshness_bound_seconds == merge_queue.RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
-        assert datum.value == {'hit_count': 5, 'discard_count': 3, 'total': 8, 'hit_rate': 5 / 8}
-        validate_datum(datum, now)
+    async def test_the_read_follows_the_window(self, tmp_path):
+        telemetry = fresh_read(await _chains_over(tmp_path, CHAIN_EVENTS, hours=48), CHAINS_NOW)
 
-    @pytest.mark.asyncio
-    async def test_empty_db(self, empty_merge_events_conn):
-        """A readable empty window is measured zeros, and a zero-attempt window has no rate."""
-        now = datetime.now(UTC)
-        datum = await speculative_stats(empty_merge_events_conn, hours=24, now=now)
+        assert telemetry.chain_items_histogram[4] == ChainBucket(0, 1)
+        assert (telemetry.deep_verifies, telemetry.deep_failures) == (3, 2)
+        assert telemetry.items_landed_via_chain == 4
 
-        assert datum.state is DatumState.FRESH
-        assert datum.as_of == now
-        assert datum.value == {'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': None}
-        validate_datum(datum, now)
+    async def test_the_window_is_anchored_at_the_given_now(self, tmp_path):
+        # CHAINS_NOW is weeks from the wall clock, so a read that ignored *now*
+        # would count neither row; one that took it counts only the inner one.
+        events = [
+            _verify({'chain_items': 2, 'passed': True}, hours_ago=23.9),
+            _verify({'chain_items': 3, 'passed': False}, hours_ago=24.1),
+        ]
+        telemetry = fresh_read(await _chains_over(tmp_path, events, hours=24), CHAINS_NOW)
 
-    @pytest.mark.asyncio
-    async def test_none_db(self):
-        """A project with no runs.db open has no counts, not zero counts."""
-        now = datetime.now(UTC)
-        datum = await speculative_stats(None, hours=24, now=now)
+        assert telemetry.chain_items_histogram == {2: ChainBucket(1, 1)}
 
-        assert datum.state is DatumState.UNKNOWN
-        assert datum.value is None
-        assert datum.as_of is None
-        assert 'no runs.db is open' in (datum.reason or '')
-        validate_datum(datum, now)
+    async def test_a_window_with_no_deep_verifies_is_measured_not_zeros(self, tmp_path):
+        events = [_verify({'chain_items': 1, 'passed': True}), _verify({'chain_items': 1, 'passed': False})]
+        telemetry = fresh_read(await _chains_over(tmp_path, events, hours=24), CHAINS_NOW)
 
-    @pytest.mark.asyncio
+        assert telemetry.chain_items_histogram == {1: ChainBucket(1, 2)}
+        assert telemetry.deep_verifies == 0
+        assert telemetry.deep_fail_rate is None
+        assert telemetry.items_landed_per_deep_verify is None
+
+    async def test_no_runs_db_is_unknown(self):
+        assert_unread(await chains_in_window(None, hours=24, now=CHAINS_NOW), CHAINS_NOW, 'no runs.db is open')
+
     async def test_a_failed_read_is_unknown_not_zeros(self, tableless_runs_conn):
-        """with_db swallows the OperationalError; its default must still say the read failed."""
-        now = datetime.now(UTC)
-        datum = await speculative_stats(tableless_runs_conn, hours=24, now=now)
+        datum = await chains_in_window(tableless_runs_conn, hours=24, now=CHAINS_NOW)
 
-        assert datum.state is DatumState.UNKNOWN
-        assert datum.value is None
-        assert 'speculative-merge events could not be read' in (datum.reason or '')
-        validate_datum(datum, now)
-
-    @pytest.mark.asyncio
-    async def test_all_hits(self, merge_events_db):
-        now = datetime.now(UTC)
-        datum = await _speculative_over(
-            merge_events_db, _speculative_events('speculative_merge', 3, now=now), now=now,
-        )
-
-        assert datum.value is not None
-        assert datum.value['hit_rate'] == pytest.approx(1.0)
-        assert datum.value['discard_count'] == 0
-
-    @pytest.mark.asyncio
-    async def test_all_discards(self, merge_events_db):
-        now = datetime.now(UTC)
-        datum = await _speculative_over(
-            merge_events_db, _speculative_events('speculative_discard', 3, now=now), now=now,
-        )
-
-        assert datum.value is not None
-        assert datum.value['hit_rate'] == pytest.approx(0.0)
-        assert datum.value['hit_count'] == 0
+        assert_unread(datum, CHAINS_NOW, 'merge_verify and merge_finalized events could not be read')
 
 
 # ---------------------------------------------------------------------------
@@ -1359,7 +1410,7 @@ class TestCutoffIso:
 
 @pytest.mark.parametrize(
     'fn_under_test',
-    [merge_attempts, speculative_stats],
+    [merge_attempts],
     ids=lambda fn: fn.__name__,
 )
 class TestNowThreadingToCutoffIso:
@@ -1605,7 +1656,7 @@ class TestBuildPerProjectMergeQueue:
 
         # (b) each value has the expected keys; one attempts Datum, no split outcomes/latency
         for pid_data in result.values():
-            assert set(pid_data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'speculative'}
+            assert set(pid_data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'chains'}
             assert not {'outcomes', 'latency'} & set(pid_data.keys())
 
     async def test_per_project_isolation(self, tmp_path):
@@ -1683,12 +1734,13 @@ class TestBuildPerProjectMergeQueue:
 
         assert '/tmp/nofile' in result
         data = result['/tmp/nofile']
-        assert set(data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'speculative'}
+        assert set(data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'chains'}
         assert not {'outcomes', 'latency'} & set(data.keys())
         assert_unread(data['depth_timeseries'], now, 'no runs.db is open')
         assert_unread(data['attempts'], now, 'no runs.db is open')
         assert data['recent'] == []
-        for field in ('speculative', 'recent_total'):
+        assert 'speculative' not in data, 'the speculative hit rate is retired (task 10621)'
+        for field in ('chains', 'recent_total'):
             assert data[field].state is DatumState.UNKNOWN, field
             validate_datum(data[field], now)
         assert 'active' not in data, (
@@ -1723,20 +1775,21 @@ class TestBuildPerProjectMergeQueue:
         none_data = result['/tmp/none']
         assert_unread(none_data['attempts'], now)
         assert none_data['recent'] == []
-        for field in ('speculative', 'recent_total'):
+        for field in ('chains', 'recent_total'):
             assert none_data[field].state is DatumState.UNKNOWN, field
 
         # Real-but-empty entry: its zeros were measured
         real_data = result['/tmp/real']
-        assert set(real_data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'speculative'}
+        assert set(real_data.keys()) >= {'depth_timeseries', 'attempts', 'recent', 'chains'}
         assert not {'outcomes', 'latency'} & set(real_data.keys())
         assert fresh_read(real_data['attempts'], now).outcome_chart() == {'labels': [], 'values': []}
-        assert real_data['speculative'].state is DatumState.FRESH
-        assert real_data['speculative'].value['total'] == 0
+        assert real_data['chains'].state is DatumState.FRESH
+        assert real_data['chains'].value.deep_verifies == 0
         assert real_data['recent_total'].state is DatumState.FRESH
         assert real_data['recent_total'].value == 0
         for data in result.values():
-            for field in ('speculative', 'recent_total'):
+            assert 'speculative' not in data, 'the speculative hit rate is retired (task 10621)'
+            for field in ('chains', 'recent_total'):
                 validate_datum(data[field], now)
 
     async def test_a_read_depth_is_spaced_at_the_windows_width_an_unread_one_is_unknown(self, tmp_path):
@@ -1774,7 +1827,8 @@ class TestBuildPerProjectMergeQueue:
                 [ProjectRunsDb('not/a/root', conn, store)], hours=24, now=RATE_NOW,
             )
 
-        assert fresh_read(result['not/a/root']['landing_rate'], RATE_NOW)['values'][-1] == 3.0
+        series = fresh_read(result['not/a/root']['landing_rate'], RATE_NOW)
+        assert series['values'][-1] == _per_day(3, series)
 
     async def test_the_outcome_total_is_the_latency_attempt_total(self, tmp_path):
         """Sketch #9, second half: one row set behind the donut and the latency."""
@@ -1798,6 +1852,28 @@ class TestBuildPerProjectMergeQueue:
         assert sum(attempts.outcome_chart()['values']) == (
             latency['with_duration'] + latency['without_duration']
         )
+
+    async def test_the_project_serves_its_windows_deep_chains(self, tmp_path):
+        """The chains leg reads the project's own runs.db over the route's window."""
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        db_path = _make_db(tmp_path, 'chains.db', [
+            _verify({'chain_items': 2, 'passed': True}),
+            _verify({'chain_items': 1, 'passed': True}),
+            _verify({'chain_items': 1, 'passed': False}),
+            _finalized(1),
+            _finalized(1),
+        ])
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            result = await build_per_project_merge_queue(
+                [ProjectRunsDb('/tmp/A', conn, db_path)], hours=24, now=CHAINS_NOW,
+            )
+
+        telemetry = fresh_read(result['/tmp/A']['chains'], CHAINS_NOW)
+        assert telemetry.deep_verifies == 1
+        assert telemetry.items_landed_via_chain == 2
 
     async def test_per_project_queries_run_concurrently(self, tmp_path):
         """All N per-project gathers must run concurrently (peak-in-flight == N).
@@ -1939,12 +2015,12 @@ class TestBuildPerProjectMergeQueue:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('leg, field, sibling', [
-        ('speculative_stats', 'speculative', 'recent_total'),
-        ('recent_merges', 'recent_total', 'speculative'),
-        ('queue_depth_timeseries', 'depth_timeseries', 'speculative'),
-        ('merge_attempts', 'attempts', 'speculative'),
-        ('train_throughput_stats', 'train_throughput', 'speculative'),
-        ('landing_rate', 'landing_rate', 'speculative'),
+        ('recent_merges', 'recent_total', 'chains'),
+        ('queue_depth_timeseries', 'depth_timeseries', 'chains'),
+        ('merge_attempts', 'attempts', 'chains'),
+        ('train_throughput_stats', 'train_throughput', 'recent_total'),
+        ('landing_rate', 'landing_rate', 'recent_total'),
+        ('chains_in_window', 'chains', 'recent_total'),
     ])
     async def test_a_raising_leg_serves_unknown_not_zeros(self, tmp_path, leg, field, sibling):
         """A leg that raises is a hole in its own field; its siblings stay measured."""
@@ -1988,9 +2064,10 @@ class TestBuildPerProjectMergeQueue:
         project = result['/tmp/P']
         assert project['recent'] == []
         assert project['runs_db_present'] is True, 'a project whose build raised had a db'
+        assert 'speculative' not in project, 'the speculative hit rate is retired (task 10621)'
         for field in (
-            'speculative', 'recent_total', 'depth_timeseries', 'attempts', 'train_throughput',
-            'landing_rate',
+            'recent_total', 'depth_timeseries', 'attempts', 'train_throughput',
+            'landing_rate', 'chains',
         ):
             assert project[field].state is DatumState.UNKNOWN, field
             assert '/tmp/P' in (project[field].reason or ''), field
@@ -2018,9 +2095,10 @@ class TestBuildPerProjectMergeQueue:
         presence = {pid: project['runs_db_present'] for pid, project in result.items()}
         assert presence == {'/tmp/real': True, '/tmp/nofile': False, '/tmp/unopenable': True}
         absent = result['/tmp/nofile']
+        assert 'speculative' not in absent, 'the speculative hit rate is retired (task 10621)'
         for field in (
-            'depth_timeseries', 'attempts', 'recent_total', 'speculative', 'train_throughput',
-            'landing_rate',
+            'depth_timeseries', 'attempts', 'recent_total', 'train_throughput',
+            'landing_rate', 'chains',
         ):
             assert_unread(absent[field], now, 'no runs.db file')
         assert (absent['recent'], absent['train_events']) == ([], [])

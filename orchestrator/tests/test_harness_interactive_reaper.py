@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _git_fixtures import seed_repo
+from _orch_helpers import HermeticMcpSession
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -226,15 +227,16 @@ def _neutralise_heavy_startup(harness: Harness) -> None:
     assert harness._lifecycle is not None
     harness._lifecycle.start_all = AsyncMock()
     harness._lifecycle.stop_all = AsyncMock()
+    # Startup step 1c0a reads rejoin stamps through the Scheduler.
+    harness.scheduler._mcp_session = HermeticMcpSession()
 
     harness._dismiss_stale_escalations = AsyncMock()
     harness._rehydrate_merge_halt = AsyncMock()
     harness._file_restored_pause_escalation = MagicMock()
-    harness._tag_task_modules = AsyncMock()
     harness.scheduler.seed_first_eligible = AsyncMock()
     harness._recover_crashed_tasks = AsyncMock()
     harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
-    harness._enforce_cost_ceilings = AsyncMock()
+    harness._enforce_orch_cost_ceiling = AsyncMock()
 
 
 @pytest.mark.usefixtures('no_leftover_verify_scopes')

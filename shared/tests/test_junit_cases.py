@@ -16,6 +16,7 @@ from shared.junit_cases import (
     CaseOutcome,
     CaseTimingTable,
     JunitCase,
+    is_pytest_timeout_message,
     iter_junit_cases,
     retained,
 )
@@ -79,6 +80,31 @@ def test_a_rows_outcome_is_classified_by_its_children(child: str, outcome: CaseO
     (case,) = iter_junit_cases(_report(_testcase('tests.test_a', 'test_x', 3.0, child)))
 
     assert case.outcome is outcome
+
+
+_TEARDOWN_TIMEOUT_MESSAGE = f'failed on teardown with "Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}"'
+
+
+@pytest.mark.parametrize(
+    'message',
+    [f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 300.0}', _SETUP_TIMEOUT_MESSAGE, _TEARDOWN_TIMEOUT_MESSAGE],
+    ids=['call', 'setup', 'teardown'],
+)
+def test_pytest_timeouts_own_wording_is_a_timeout_message(message: str) -> None:
+    assert is_pytest_timeout_message(message)
+
+
+@pytest.mark.parametrize(
+    'message',
+    [
+        _QUOTES_A_TIMEOUT,
+        f'AssertionError: child said Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 1.0}',
+        'assert 1 == 2',
+    ],
+    ids=['quoted-by-a-failure', 'quoted-by-an-assertion', 'unrelated'],
+)
+def test_text_that_only_quotes_the_wording_is_not_a_timeout_message(message: str) -> None:
+    assert not is_pytest_timeout_message(message)
 
 
 def test_only_timed_out_and_censored_rows_carry_no_duration_of_their_own() -> None:

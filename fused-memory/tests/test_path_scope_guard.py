@@ -30,6 +30,7 @@ from fused_memory.middleware.path_scope_guard import (
     local_attesting_signals,
 )
 from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
+from fused_memory.models.scope import resolve_project_id_for_root
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -1433,6 +1434,20 @@ class TestVerdictErrorDict:
         assert d['suggested_project'] == 'dark_factory'
         assert 'dark_factory' in d['error']
 
+    def test_rejection_without_a_root_offers_no_resubmit_action(self):
+        # A verdict built directly, with an owner but no root, has no
+        # project_root to fill a resubmission with, so it offers none.
+        v = PathGuardVerdict(
+            outcome='rejection',
+            project_id='reify',
+            matched_paths=('fused-memory/',),
+            suggested_project='dark_factory',
+        )
+        assert [r['remedy'] for r in v.to_error_dict()['remedies']] == [
+            'correct_metadata_files',
+            'resubmit_with_routing_override_reason',
+        ]
+
     def test_rejection_without_suggested_project(self):
         v = PathGuardVerdict(
             outcome='rejection',
@@ -1444,6 +1459,76 @@ class TestVerdictErrorDict:
         assert d['suggested_project'] is None
         # Error message should hint at manual routing.
         assert 'manually' in d['error'] or 'manual' in d['error']
+
+    _MIXED_FILES = ['crates/local_widget.rs', 'fused-memory/src/x.py']
+
+    def test_mixed_single_owner_rejection_carries_condition_keyed_remedies(
+        self, tmp_path,
+    ):
+        registry = _two_project_registry(tmp_path)
+        owner_root = registry.root_for_project('dark_factory')
+        assert owner_root is not None
+
+        d = check_files_for_scope(self._MIXED_FILES, 'reify', registry).to_error_dict()
+
+        assert 'hint' not in d
+        remedies = d['remedies']
+        assert isinstance(remedies, list) and remedies
+        assert [r['remedy'] for r in remedies] == [
+            'resubmit_to_suggested_project',
+            'correct_metadata_files',
+            'resubmit_with_routing_override_reason',
+        ]
+        for r in remedies:
+            assert isinstance(r['when'], str) and r['when'].strip()
+            assert isinstance(r['action'], str) and r['action'].strip()
+        by_id = {r['remedy']: r for r in remedies}
+        assert by_id['resubmit_to_suggested_project']['project_root'] == owner_root
+        assert d['suggested_project_root'] == owner_root
+        assert (
+            by_id['correct_metadata_files']['remove_from_metadata_files']
+            == d['matched_paths']
+        )
+        assert (
+            by_id['resubmit_with_routing_override_reason']['parameter']
+            == 'routing_override_reason'
+        )
+
+    def test_applying_each_non_bypass_remedy_clears_the_guard(self, tmp_path):
+        registry = _two_project_registry(tmp_path)
+        d = check_files_for_scope(self._MIXED_FILES, 'reify', registry).to_error_dict()
+        by_id = {r['remedy']: r for r in d['remedies']}
+
+        removed = set(by_id['correct_metadata_files']['remove_from_metadata_files'])
+        corrected = [f for f in self._MIXED_FILES if f not in removed]
+        assert not check_files_for_scope(corrected, 'reify', registry).is_rejection
+
+        target = resolve_project_id_for_root(
+            by_id['resubmit_to_suggested_project']['project_root'],
+        )
+        assert target == d['suggested_project']
+        assert not check_files_for_scope(
+            d['matched_paths'], target, registry,
+        ).is_rejection
+        # Resubmitting the ORIGINAL mixed set to the owner bounces: the
+        # filer's own files become the foreign ones there.
+        assert check_files_for_scope(self._MIXED_FILES, target, registry).is_rejection
+
+    def test_multi_owner_rejection_offers_no_resubmit_target(self, tmp_path):
+        registry = _two_project_registry(tmp_path)
+
+        v = check_files_for_scope(
+            ['crates/a.rs', 'fused-memory/src/x.py'], 'elsewhere', registry,
+        )
+        d = v.to_error_dict()
+
+        assert v.is_rejection
+        assert v.suggested_project is None
+        assert v.suggested_project_root is None
+        assert [r['remedy'] for r in d['remedies']] == [
+            'correct_metadata_files',
+            'resubmit_with_routing_override_reason',
+        ]
 
 
 # ---------------------------------------------------------------------------

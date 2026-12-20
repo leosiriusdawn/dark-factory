@@ -25,7 +25,8 @@ from shared.quality_series.rows import (
     rows_for,
 )
 from shared.quality_series.summary import week_bounds, week_summary
-from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
+from shared.runs_read.query import open_runs_db
+from shared.tasks_db_readonly import TaskDbUnreadable
 
 __all__ = ['main']
 
@@ -127,7 +128,7 @@ def _measure_all(
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        conn = connect_ro(runs_db(args.root))
+        conn = open_runs_db(runs_db(args.root))
     except (TaskDbUnreadable, sqlite3.Error) as exc:
         print(f'quality_series: runs.db is unreadable: {exc}', file=sys.stderr)
         return 2

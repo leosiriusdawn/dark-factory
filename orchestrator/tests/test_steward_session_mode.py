@@ -9,18 +9,23 @@ comparison arm. The within-L0 cap-hit resume is shared by both.
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import get_args
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from _steward_helpers import _make_escalation, _make_result
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from pydantic import ValidationError
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.cli_result import AgentResult
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.steward_digest import EarlierAttempts, HandledL0
 from orchestrator.config import OrchestratorConfig
+from orchestrator.steward_session_mode import STEWARD_SESSION_MODES, StewardSessionMode
 from orchestrator.workflow_types import StewardInterrupted, StewardResolved
 
 _SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
@@ -194,11 +199,12 @@ class TestFreshPerL0:
         await driver.handle(steward, first)
 
         steward.usage_gate = make_gate_mock(
-            account_count=2, detect_cap_hit=MagicMock(side_effect=[True, False]),
+            account_count=2, verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         driver.scripted = [
             AgentResult(
-                success=False, output='usage limit', cost_usd=0.4, session_id='sess-cap',
+                success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.4,
+                session_id='sess-cap',
             ),
         ]
         with patch(_SLEEP_PATCH, new_callable=AsyncMock):
@@ -217,10 +223,12 @@ class TestFreshPerL0:
         await driver.handle(steward, second)
 
         steward.usage_gate = make_gate_mock(
-            account_count=2, detect_cap_hit=MagicMock(side_effect=[True, False]),
+            account_count=2, verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
         driver.scripted = [
-            AgentResult(success=False, output='usage limit', cost_usd=0.4, session_id=''),
+            AgentResult(
+                success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.4, session_id='',
+            ),
         ]
         with patch(_SLEEP_PATCH, new_callable=AsyncMock):
             await driver.handle(steward, second)
@@ -330,3 +338,21 @@ class TestModeIsReadAtUseTime:
 
         assert driver.dispatches[1]['resume_session_id'] == 'sess-1'
         assert driver.dispatches[1]['prompt'] == 'continuation prompt'
+
+
+@pytest.mark.usefixtures('code_default_config')
+class TestConfigVocabularyIsTheAlias:
+    """OrchestratorConfig takes steward_session_mode's vocabulary from STEWARD_SESSION_MODES."""
+
+    @pytest.mark.parametrize('mode', STEWARD_SESSION_MODES)
+    def test_every_mode_is_accepted(self, mode):
+        assert OrchestratorConfig(steward_session_mode=mode).steward_session_mode == mode
+
+    def test_the_field_admits_exactly_the_modes(self):
+        annotation = OrchestratorConfig.model_fields['steward_session_mode'].annotation
+        assert annotation is StewardSessionMode
+        assert get_args(annotation) == STEWARD_SESSION_MODES
+
+    def test_a_mode_outside_the_vocabulary_is_rejected(self):
+        with pytest.raises(ValidationError, match='steward_session_mode'):
+            OrchestratorConfig.model_validate({'steward_session_mode': 'carry'})

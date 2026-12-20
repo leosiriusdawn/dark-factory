@@ -65,7 +65,7 @@ def _queue_for(harness: Harness, tmp_path: Path) -> EscalationQueue:
     return EscalationQueue(escalation_queue_dir(harness.config.project_root))
 
 
-PAUSE_REASON = 'watcher_crashloop: 5 exits in 600s'
+PAUSE_REASON = 'cost_ceiling_orch_exceeded: $5.00 spent'
 
 
 class _ResolutionRig(NamedTuple):
@@ -256,7 +256,7 @@ async def _pause_with_overdue_l1_and_repend(rig: _DigestRig) -> tuple[str, str]:
         rig.queue, Harness._SCHEDULER_PAUSE_SENTINEL,
         category='scheduler_paused', level=1, timestamp=_hours_ago(3),
     )
-    await rig.harness.pause_scheduler(PAUSE_REASON, PauseClass.WATCHER_GUARD)
+    await rig.harness.pause_scheduler(PAUSE_REASON, PauseClass.COST_CEILING)
     assert len(rig.queue.get_pending()) == 1
     repend_esc_id = await _resolve_stranded(rig.harness, rig.queue)
     return pause_esc_id, repend_esc_id
@@ -299,7 +299,7 @@ class TestPausedWaitingDigest:
         pause_esc_id, _ = await _pause_with_overdue_l1_and_repend(digest_rig)
         await _write_digest(digest_rig)
 
-        await digest_rig.harness.resume_scheduler()
+        await digest_rig.harness.resume_scheduler(PauseClass.COST_CEILING)
         section = _paused_waiting(await _write_digest(digest_rig))
 
         assert '- Not paused' in section.splitlines()
@@ -372,8 +372,8 @@ async def _pause_and_repend_in_first_process(
 def _relabel_as_a_legacy_ewa_rate_hold(rig: _DigestRig) -> None:
     run_store = RunStore(_runs_db(rig.tmp_path))
     project_id = rig.harness.config.fused_memory.project_id
-    row = run_store.load_scheduler_pause(project_id)
-    assert row is not None
+    [row] = run_store.load_scheduler_pauses(project_id)
+    run_store.clear_scheduler_pause(project_id, row['pause_class'])
     run_store.save_scheduler_pause(
         project_id,
         reason=row['reason'],
@@ -405,14 +405,14 @@ class TestPauseEndedByRestart:
         self, digest_rig: _DigestRig, cost_store: CostStore,
     ) -> None:
         await _pause_and_repend_in_first_process(
-            digest_rig, PAUSE_REASON, PauseClass.WATCHER_GUARD,
+            digest_rig, PAUSE_REASON, PauseClass.COST_CEILING,
         )
         _relabel_as_a_legacy_ewa_rate_hold(digest_rig)
 
         restarted = await _restart_second_process(digest_rig, cost_store)
         assert restarted.harness.scheduler.is_paused is False
         await restarted.harness.pause_scheduler(
-            'watcher_crashloop: later', PauseClass.WATCHER_GUARD, file_escalation=False,
+            'cost_ceiling_orch_exceeded: later', PauseClass.COST_CEILING, file_escalation=False,
         )
         section = _paused_waiting(await _write_digest(restarted))
 
@@ -423,7 +423,7 @@ class TestPauseEndedByRestart:
         self, digest_rig: _DigestRig, cost_store: CostStore,
     ) -> None:
         await _pause_and_repend_in_first_process(
-            digest_rig, 'watcher_crashloop: test', PauseClass.WATCHER_GUARD,
+            digest_rig, 'cost_ceiling_orch_exceeded: test', PauseClass.COST_CEILING,
         )
 
         restarted = await _restart_second_process(digest_rig, cost_store)

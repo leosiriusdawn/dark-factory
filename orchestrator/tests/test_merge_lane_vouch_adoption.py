@@ -1,10 +1,11 @@
 """A green stacked verify lands every in-flight entry its tree contains (task 10995).
 
 Any passing verify, chained or not, adopts the undelivered entries ahead of it
-whose successor bases its tested tree holds, while main is still the stack's
-root or a landed stack member: their verifies are cancelled (cause
-``tip_adopted``) and they land on its verdict, in deque order.  An earlier
-build, a moved main, or a delivered outcome in the run adopts nothing.
+whose successor bases its tested tree holds, while that run rests on main (no
+stack member below it left the lane unlanded, task 12922): their verifies are
+cancelled (cause ``tip_adopted``) and they land on its verdict, in deque
+order.  An earlier build, a moved main, or a delivered outcome in the run
+adopts nothing.
 
 Each scene puts real merge commits on a lane's deque through
 ``_merge_deep_scene.StackedFrontier`` and runs the tip's real verify through
@@ -15,7 +16,7 @@ rows, the ``advance_main`` spy and the verify tasks.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from _merge_deep_scene import (
     _create_branch_editing,
     _ephemeral_merge_wt,
     _event_rows,
+    _events_for_task,
     _external_main_bump,
     _land_outside_the_stack,
     _local_lease,
@@ -42,18 +44,20 @@ from _merge_deep_scene import (
     place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
-from _merge_lane_fakes import FakeVerifier, VerifyScript, hangs_until, passes
-from _orch_helpers import DEEP_LANDING_SCENE_TEST_TIMEOUT
+from _merge_lane_fakes import FakeVerifier, VerifyScript, VerifyTasks, fails, hangs_until, passes
+from _merge_lane_fakes import verifies as verifies
+from _orch_helpers import DEEP_LANDING_SCENE_TEST_TIMEOUT, wait_responsive
 from _poll_responsive import poll_responsive
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.types import (
     ChainResult,
     InflightEntry,
     InflightEntrySlot,
+    InflightStatus,
     InflightVerifyResult,
     MergeOutcome,
     RealMergeItem,
@@ -122,24 +126,6 @@ def _commit(item: RealMergeItem) -> str:
     return commit
 
 
-async def _verdict_after(release: asyncio.Event, result: InflightVerifyResult) -> InflightVerifyResult:
-    await release.wait()
-    return result
-
-
-def _held_verify(release: asyncio.Event, result: InflightVerifyResult) -> asyncio.Task[InflightVerifyResult]:
-    """An entry's own verify, still running until *release* hands back *result*."""
-    return asyncio.ensure_future(_verdict_after(release, result))
-
-
-async def _done_verify(result: InflightVerifyResult) -> asyncio.Task[InflightVerifyResult]:
-    released = asyncio.Event()
-    released.set()
-    task = _held_verify(released, result)
-    await asyncio.wait([task])
-    return task
-
-
 def _green(item: RealMergeItem) -> InflightVerifyResult:
     return InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
 
@@ -147,6 +133,13 @@ def _green(item: RealMergeItem) -> InflightVerifyResult:
 def _red() -> InflightVerifyResult:
     return InflightVerifyResult(
         outcome=MergeOutcome('blocked', reason='own verify red'), merge_wt=None,
+    )
+
+
+def _runner_unavailable(item: RealMergeItem) -> InflightVerifyResult:
+    return InflightVerifyResult(
+        outcome=None, merge_wt=item.merge_wt,
+        status=InflightStatus.RUNNER_UNAVAILABLE, reason='ssh a-host exited 255',
     )
 
 
@@ -167,17 +160,22 @@ async def _run_green_tip(s: _Scene, slot: InflightEntrySlot) -> InflightVerifyRe
     return result
 
 
+def _remote_lease_aborting_with(name: str, cancel_verify: Callable[[], Awaitable[int]]) -> HostLease:
+    """A REMOTE lease whose abort RPC, ``cancel_verify``, is *cancel_verify*."""
+    runner = MagicMock()
+    runner.name = name
+    runner.is_local = False
+    runner.cancel_verify = AsyncMock(side_effect=cancel_verify)
+    return HostLease(name=name, runner=runner, is_local=False)
+
+
 def _remote_lease(name: str, abort_open: asyncio.Event) -> HostLease:
-    """A REMOTE lease whose abort RPC, ``cancel_verify``, returns once *abort_open* is set."""
+    """A REMOTE lease whose abort RPC returns once *abort_open* is set."""
     async def _cancel_verify() -> int:
         await abort_open.wait()
         return 0
 
-    runner = MagicMock()
-    runner.name = name
-    runner.is_local = False
-    runner.cancel_verify = AsyncMock(side_effect=_cancel_verify)
-    return HostLease(name=name, runner=runner, is_local=False)
+    return _remote_lease_aborting_with(name, _cancel_verify)
 
 
 def _abort_sent(lease: HostLease) -> bool:
@@ -228,6 +226,40 @@ async def _add_worktree(s: _Scene, path: Path, commit: str) -> None:
     assert rc == 0, err
 
 
+async def _registered_worktrees(s: _Scene) -> set[str]:
+    rc, out, err = await _run(['git', 'worktree', 'list', '--porcelain'], cwd=s.repo)
+    assert rc == 0, err
+    return {line.removeprefix('worktree ') for line in out.splitlines() if line.startswith('worktree ')}
+
+
+async def _adopted_after_its_own_red(s: _Scene, tmp_path: Path) -> RealMergeItem:
+    """H (401), whose own real verify came back red and disposed of its
+    worktree, adopted by its stacked follower T's (402) green."""
+    h_release = asyncio.Event()
+    s.verifier.then(VerifyScript(
+        result=fails(category='test_failure', summary='own verify red').result,
+        release=h_release,
+    ))
+    h = await _merged(s, '401')
+    h.merge_wt = tmp_path / '_merge-401-verify'
+    await _add_worktree(s, h.merge_wt, _commit(h))
+    t = await _merged(s, '402', onto=_commit(h))
+    lease = _local_lease()
+    h_slot = s.frontier.append(h, lease=lease)
+    h_entry = h_slot.entry
+    assert h_entry is not None
+    h_verify = asyncio.ensure_future(s.worker.verify_dispatch.run_inflight_verify(
+        h, lease, entry_slot=h_slot, verify_wt=h_entry.verify_wt,
+    ))
+    h_entry.verify_task = h_verify
+    h_release.set()
+    assert (await h_verify).outcome is not None
+    assert not h.merge_wt.exists(), 'premise: the red verify disposed of its worktree'
+    await _run_green_tip(s, s.frontier.append(t))
+    assert h_entry.lands_on_vouch
+    return h
+
+
 async def _remerged_commit(s: _Scene, item: RealMergeItem, onto: str) -> str:
     """A new merge commit of *item*'s tree onto *onto*: a re-merge mints a new commit."""
     tree = await _rev_parse(s.repo, f'{_commit(item)}^{{tree}}')
@@ -243,12 +275,12 @@ async def _remerged_commit(s: _Scene, item: RealMergeItem, onto: str) -> str:
 @pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
 class TestAStackedGreenAdoptsWhatItContains:
     async def test_the_head_is_cancelled_and_lands_first_on_the_followers_verdict(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
     ) -> None:
         s = await _scene(git_repo, tmp_path, monkeypatch)
         a = await _merged(s, '301')
         t = await _merged(s, '302', onto=_commit(a))
-        a_verify = _held_verify(asyncio.Event(), _green(a))
+        a_verify = verifies.held(asyncio.Event(), _green(a))
         s.frontier.append(a, verify_task=a_verify, lease=_local_lease())
         t_slot = s.frontier.append(t)
 
@@ -270,16 +302,16 @@ class TestAStackedGreenAdoptsWhatItContains:
 
     @pytest.mark.parametrize('b_state', ['verifying', 'red_undelivered'])
     async def test_every_contained_entry_ahead_is_adopted_and_lands_in_order(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, b_state: str,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, b_state: str, verifies: VerifyTasks,
     ) -> None:
         s = await _scene(git_repo, tmp_path, monkeypatch)
         a = await _merged(s, '311')
         b = await _merged(s, '312', onto=_commit(a))
         c = await _merged(s, '313', onto=_commit(b))
-        a_verify = _held_verify(asyncio.Event(), _green(a))
+        a_verify = verifies.held(asyncio.Event(), _green(a))
         b_verify = (
-            _held_verify(asyncio.Event(), _green(b)) if b_state == 'verifying'
-            else await _done_verify(_red())
+            verifies.held(asyncio.Event(), _green(b)) if b_state == 'verifying'
+            else await verifies.finished(_red())
         )
         s.frontier.append(a, verify_task=a_verify, lease=_local_lease())
         s.frontier.append(b, verify_task=b_verify, lease=_local_lease())
@@ -301,7 +333,7 @@ class TestAStackedGreenAdoptsWhatItContains:
         assert _verified_task_ids(s) == ['313']
 
     async def test_only_the_contained_run_is_adopted_and_an_older_entry_keeps_its_verify(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
     ) -> None:
         """Y's green adopts X, not A.  A then lands on its own verdict, which moves
         main outside Y's tree, so X's rebased tree is re-verified before it lands."""
@@ -312,8 +344,8 @@ class TestAStackedGreenAdoptsWhatItContains:
         x.merge_wt = tmp_path / '_merge-322-verify'
         await _add_worktree(s, x.merge_wt, _commit(x))
         a_release = asyncio.Event()
-        a_verify = _held_verify(a_release, _green(a))
-        x_verify = _held_verify(asyncio.Event(), _green(x))
+        a_verify = verifies.held(a_release, _green(a))
+        x_verify = verifies.held(asyncio.Event(), _green(x))
         s.frontier.append(a, verify_task=a_verify, lease=_local_lease())
         s.frontier.append(x, verify_task=x_verify, lease=_local_lease())
         y_slot = s.frontier.append(y)
@@ -335,7 +367,7 @@ class TestAStackedGreenAdoptsWhatItContains:
         assert _verified_task_ids(s) == ['323', '322']
 
     async def test_a_failed_older_head_cascades_and_releases_the_adopted_worktree(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
     ) -> None:
         s = await _scene(git_repo, tmp_path, monkeypatch)
         a = await _merged(s, '331')
@@ -345,8 +377,8 @@ class TestAStackedGreenAdoptsWhatItContains:
         await _add_worktree(s, x_worktree, _commit(x))
         x.merge_wt = x_worktree
         a_release = asyncio.Event()
-        s.frontier.append(a, verify_task=_held_verify(a_release, _red()), lease=_local_lease())
-        s.frontier.append(x, verify_task=_held_verify(asyncio.Event(), _green(x)))
+        s.frontier.append(a, verify_task=verifies.held(a_release, _red()), lease=_local_lease())
+        s.frontier.append(x, verify_task=verifies.held(asyncio.Event(), _green(x)))
         y_slot = s.frontier.append(y)
 
         await _run_green_tip(s, y_slot)
@@ -358,6 +390,39 @@ class TestAStackedGreenAdoptsWhatItContains:
         assert _outcome(a).status == 'blocked'
         assert not x_worktree.exists(), "the cascade releases the adopted entry's worktree"
         assert s.adv == []
+
+    @pytest.mark.defect('followup:11000:deeptip-worktree-missing-1')
+    async def test_a_head_whose_own_red_is_declined_lands_after_main_moves(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An adopted head's own declined red verdict already disposed of the
+        worktree it verified in; once main moves before the CAS, its rebase
+        needs a worktree that exists (task 13017)."""
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        h = await _adopted_after_its_own_red(s, tmp_path)
+        registered = await _registered_worktrees(s)
+        await _land_outside_the_stack(s.repo)
+        assert await s.frontier.finalize_in_order(heads=1) == [True]
+        assert _outcome(h).status == 'done', _outcome(h)
+        verified_sha, _, landing_wt = s.adv[0]
+        assert verified_sha == _commit(h)
+        assert landing_wt not in (None, h.merge_wt), 'H lands from a worktree its red did not dispose of'
+        assert await _registered_worktrees(s) <= registered, 'the landing leaks no worktree it made'
+
+    async def test_the_worktree_made_for_a_declined_red_is_released_when_its_landing_raises(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        await _adopted_after_its_own_red(s, tmp_path)
+        registered = await _registered_worktrees(s)
+
+        async def _advance_faults(_ordinal: int) -> None:
+            raise RuntimeError('advance_main faulted')
+
+        _spy_advance_main(s.git_ops, monkeypatch, hook=_advance_faults)
+        with pytest.raises(RuntimeError, match='advance_main faulted'):
+            await s.frontier.finalize_in_order(heads=1)
+        assert await _registered_worktrees(s) <= registered, 'the faulted landing leaks no worktree it made'
 
 
 @dataclass(frozen=True)
@@ -466,15 +531,15 @@ class TestAnAdoptedChainOwnerKeepsWhatItLandsFrom:
 @pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
 class TestAGreenAdoptsNothingItCannotProve:
     async def test_an_earlier_build_of_the_entry_ahead_adopts_nothing(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
     ) -> None:
         s = await _scene(git_repo, tmp_path, monkeypatch)
         a = await _merged(s, '341')
         b = await _merged(s, '342', onto=_commit(a))
         c = await _merged(s, '343', onto=_commit(b))
         a_release = asyncio.Event()
-        a_verify = _held_verify(a_release, _green(a))
-        b_verify = _held_verify(asyncio.Event(), _green(b))
+        a_verify = verifies.held(a_release, _green(a))
+        b_verify = verifies.held(asyncio.Event(), _green(b))
         s.frontier.append(a, verify_task=a_verify, lease=_local_lease())
         b_slot = s.frontier.append(b, verify_task=b_verify, lease=_local_lease())
         c_slot = s.frontier.append(c)
@@ -494,14 +559,14 @@ class TestAGreenAdoptsNothingItCannotProve:
         assert _vouching(await _finalized(s, '341')) == (None, None, None)
 
     async def test_a_moved_main_adopts_nothing(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
     ) -> None:
         s = await _scene(git_repo, tmp_path, monkeypatch)
         a = await _merged(s, '351')
         b = await _merged(s, '352', onto=_commit(a))
         c = await _merged(s, '353', onto=_commit(b))
-        a_verify = _held_verify(asyncio.Event(), _green(a))
-        b_verify = _held_verify(asyncio.Event(), _green(b))
+        a_verify = verifies.held(asyncio.Event(), _green(a))
+        b_verify = verifies.held(asyncio.Event(), _green(b))
         s.frontier.append(a, verify_task=a_verify, lease=_local_lease())
         s.frontier.append(b, verify_task=b_verify, lease=_local_lease())
         c_slot = s.frontier.append(c)
@@ -514,7 +579,7 @@ class TestAGreenAdoptsNothingItCannotProve:
 
     @pytest.mark.parametrize('evidence', ['narrow_gate', 'scoped_breadth'])
     async def test_a_pass_short_of_the_full_whole_tree_gate_adopts_nothing(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence: str,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence: str, verifies: VerifyTasks,
     ) -> None:
         narrow = VerifyScript(result=VerifyResult(
             passed=True, test_output='', lint_output='', type_output='',
@@ -528,7 +593,7 @@ class TestAGreenAdoptsNothingItCannotProve:
             s.config = s.config.model_copy(update={'merge_verify_breadth': 'scoped'})
         a = await _merged(s, '361')
         t = await _merged(s, '362', onto=_commit(a))
-        a_verify = _held_verify(asyncio.Event(), _green(a))
+        a_verify = verifies.held(asyncio.Event(), _green(a))
         s.frontier.append(a, verify_task=a_verify, lease=_local_lease())
         t_slot = s.frontier.append(t)
 
@@ -538,14 +603,14 @@ class TestAGreenAdoptsNothingItCannotProve:
         assert _cancel_causes(s) == []
 
     async def test_a_popped_head_that_passed_on_its_own_keeps_its_verdict(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
     ) -> None:
         s = await _scene(git_repo, tmp_path, monkeypatch)
         a = await _merged(s, '361')
         b = await _merged(s, '362', onto=_commit(a))
         c = await _merged(s, '363', onto=_commit(b))
-        a_slot = s.frontier.append(a, verify_task=await _done_verify(_green(a)))
-        b_verify = _held_verify(asyncio.Event(), _green(b))
+        a_slot = s.frontier.append(a, verify_task=await verifies.finished(_green(a)))
+        b_verify = verifies.held(asyncio.Event(), _green(b))
         s.frontier.append(b, verify_task=b_verify, lease=_local_lease())
         c_slot = s.frontier.append(c)
         popped = s.frontier.pop_head()
@@ -562,7 +627,7 @@ class TestAGreenAdoptsNothingItCannotProve:
         assert [call[0] for call in s.adv] == [_commit(a), _commit(b), _commit(c)]
 
     async def test_a_delivered_outcome_in_the_run_adopts_nothing(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
     ) -> None:
         s = await _scene(git_repo, tmp_path, monkeypatch)
         a = await _merged(s, '371')
@@ -570,8 +635,8 @@ class TestAGreenAdoptsNothingItCannotProve:
         c = await _merged(s, '373', onto=_commit(b))
         delivered = MergeOutcome('blocked', reason='already handed to the workflow')
         a.request.result.set_result(delivered)
-        s.frontier.append(a, verify_task=await _done_verify(_red()), lease=_local_lease())
-        b_verify = _held_verify(asyncio.Event(), _green(b))
+        s.frontier.append(a, verify_task=await verifies.finished(_red()), lease=_local_lease())
+        b_verify = verifies.held(asyncio.Event(), _green(b))
         s.frontier.append(b, verify_task=b_verify, lease=_local_lease())
         c_slot = s.frontier.append(c)
 
@@ -581,19 +646,65 @@ class TestAGreenAdoptsNothingItCannotProve:
         assert _cancel_causes(s) == []
         assert _outcome(a) is delivered
 
+    async def test_a_green_arriving_while_a_red_head_finalizes_adopts_nothing(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
+    ) -> None:
+        """Task 12922: H's red is decided in finalize's FAIL arm, which then
+        releases H's warm lane; that release is held.  T's green, arriving in
+        the hold, adopts neither H, whose red is final, nor X, which sits on
+        H's unlanded commit.  The head-failure cascade then tears X and T down."""
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        h = await _merged(s, '421')
+        x = await _merged(s, '422', onto=_commit(h))
+        t = await _merged(s, '423', onto=_commit(x))
+        h_lane = tmp_path / '_spec-421'
+        h_verify = await verifies.finished(InflightVerifyResult(
+            outcome=MergeOutcome('blocked', reason='own verify red'),
+            merge_wt=h_lane, spec_warm=True,
+        ))
+        entered, release_open = asyncio.Event(), asyncio.Event()
+        release_spec_lane = s.git_ops.release_spec_lane
+
+        async def _held_release(lane: Path, *, warm: bool) -> None:
+            if lane != h_lane:
+                await release_spec_lane(lane, warm=warm)
+                return
+            entered.set()
+            await release_open.wait()
+
+        monkeypatch.setattr(s.git_ops, 'release_spec_lane', _held_release)
+        h_entry = s.frontier.append(h, verify_task=h_verify, lease=_local_lease()).entry
+        assert h_entry is not None
+        x_verify = verifies.held(asyncio.Event(), _green(x))
+        s.frontier.append(x, verify_task=x_verify, lease=_local_lease())
+        t_slot = s.frontier.append(t)
+        in_order = asyncio.ensure_future(s.frontier.finalize_in_order())
+        await wait_responsive(entered.wait(), label="H's red finalize releasing its lane")
+
+        await _run_green_tip(s, t_slot)
+
+        assert not x_verify.done(), "X sits on H's unlanded commit, so its verify runs on"
+        assert _cancel_causes(s) == []
+        assert not h_entry.lands_on_vouch, "H's red is final once finalize decides it"
+        release_open.set()
+        assert await in_order == [False]
+        assert _outcome(h).status == 'blocked'
+        assert s.adv == []
+        assert 'tip_adopted' not in {cause for _, cause in _cancel_causes(s)}
+
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
 class TestAdoptionOwnsTheVerifiesItClaims:
     async def test_the_adoptees_lease_leaves_its_entry_before_the_abort_is_sent(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
     ) -> None:
         s = await _scene(git_repo, tmp_path, monkeypatch)
         a = await _merged(s, '381')
         t = await _merged(s, '382', onto=_commit(a))
         abort_open = asyncio.Event()
         lease = _remote_lease('a-host', abort_open)
-        a_verify = _held_verify(asyncio.Event(), _green(a))
+        a_verify = verifies.held(asyncio.Event(), _green(a))
         a_entry = s.frontier.append(a, verify_task=a_verify, lease=lease).entry
         assert a_entry is not None
         tip = _start_tip(s, s.frontier.append(t))
@@ -609,14 +720,14 @@ class TestAdoptionOwnsTheVerifiesItClaims:
         assert await s.frontier.finalize_in_order() == [True, True]
 
     async def test_an_adopter_cancelled_mid_adoption_still_tears_its_claims_down(
-        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
     ) -> None:
         s = await _scene(git_repo, tmp_path, monkeypatch)
         a = await _merged(s, '391')
         t = await _merged(s, '392', onto=_commit(a))
         abort_open = asyncio.Event()
         lease = _remote_lease('a-host', abort_open)
-        a_verify = _held_verify(asyncio.Event(), _green(a))
+        a_verify = verifies.held(asyncio.Event(), _green(a))
         a_entry = s.frontier.append(a, verify_task=a_verify, lease=lease).entry
         assert a_entry is not None
         tip = _start_tip(s, s.frontier.append(t))
@@ -630,3 +741,44 @@ class TestAdoptionOwnsTheVerifiesItClaims:
         assert a_verify.cancelled(), 'a claimed verify must not outlive an adopter cancelled mid-teardown'
         assert a_entry.verify_task is None
         assert a_entry.lease is None
+
+    async def test_an_adopted_head_whose_verify_returns_runner_unavailable_lands_on_the_followers_verdict(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
+    ) -> None:
+        """The head's finalize already waits on its own verify, which the
+        adoption's abort ends as RUNNER_UNAVAILABLE, as a transport death
+        racing the adoption does (task 13291).  The abort's reply is held until
+        that finalize is over, as the cancel RPC outlives the killed ssh."""
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        a = await _merged(s, '395')
+        t = await _merged(s, '396', onto=_commit(a))
+        verify_ends = asyncio.Event()
+        abort_reply: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+        async def _abort_ending_the_verify() -> int:
+            verify_ends.set()
+            return await abort_reply
+
+        a_verify = verifies.held(verify_ends, _runner_unavailable(a))
+        a_slot = s.frontier.append(
+            a, verify_task=a_verify, lease=_remote_lease_aborting_with('a-host', _abort_ending_the_verify),
+        )
+        t_slot = s.frontier.append(t)
+        popped = s.frontier.pop_head()
+        assert popped is a_slot.entry
+        a_finalize = asyncio.ensure_future(s.frontier.finalize(popped))
+        a_finalize.add_done_callback(lambda _: abort_reply.set_result(0))
+
+        await _run_green_tip(s, t_slot)
+
+        assert a_verify.result().status is InflightStatus.RUNNER_UNAVAILABLE
+        assert await a_finalize is True, "the head lands on the follower's verdict, not re-merged"
+        assert await s.frontier.finalize_in_order() == [True]
+        assert [call[0] for call in s.adv] == [_commit(a), _commit(t)]
+        assert _outcome(a).status == 'done'
+        assert _outcome(a).vouched_by == _tip_verdict(t_slot)
+        assert _cancel_causes(s) == [('395', 'tip_adopted')]
+        assert _verified_task_ids(s) == ['396']
+        assert not {EventType.verdict_voided, EventType.speculative_discard} & set(
+            _events_for_task(s.db_path, '395')
+        )

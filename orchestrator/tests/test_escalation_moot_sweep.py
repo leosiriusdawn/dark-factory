@@ -6,11 +6,13 @@ small in-file fake that records which lookups the sweep asked for.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _deterministic_task_rows import PURE_GATE_METADATA
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
@@ -112,6 +114,16 @@ async def _run(
 
 def _resolved_events(event_store: EventStore) -> list[dict]:
     return event_store.fetch_events_by_type(EventType.escalation_resolved)
+
+
+_SWEEP_LOGGER = 'orchestrator.escalation_moot_sweep'
+
+
+def _sweep_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        rec.getMessage() for rec in caplog.records
+        if rec.name == _SWEEP_LOGGER and rec.levelno == logging.WARNING
+    ]
 
 
 async def test_an_allowlisted_l1_on_a_done_subject_is_closed(queue, event_store):
@@ -288,15 +300,60 @@ class TestFlagIdempotency:
 
 
 class TestLandedEvidence:
-    async def test_a_landed_branch_with_no_live_workflow_closes(self, queue, event_store):
+    async def test_a_landed_branch_with_no_live_workflow_closes(
+        self, queue, event_store, caplog,
+    ):
         _submit(queue, 'esc-100-1', '100')
-        ports = FakePorts({'100': 'in-progress'}, markers={'100': 'abc123'})
+        ports = FakePorts(
+            {'100': 'in-progress'}, markers={'100': 'abc123'},
+            rows={'100': {'id': '100', 'status': 'in-progress', 'metadata': {}}},
+        )
 
-        result = await _run(queue, ports, event_store)
+        with caplog.at_level(logging.WARNING, logger=_SWEEP_LOGGER):
+            result = await _run(queue, ports, event_store)
 
         assert result.closed == frozenset({'esc-100-1'})
         (event,) = _resolved_events(event_store)
         assert event['data']['subject_status'] == 'landed'
+        assert _sweep_warnings(caplog) == []
+
+    async def test_a_deterministic_gate_with_a_landed_branch_keeps_its_escalation(
+        self, queue, event_store, caplog,
+    ):
+        _submit(queue, 'esc-11739-1', '11739', level=2, category='milestone_gate')
+        _submit(queue, 'esc-11739-2', '11739', category='task_failure')
+        gate_row = {'id': '11739', 'status': 'blocked', 'metadata': dict(PURE_GATE_METADATA)}
+        ports = FakePorts(
+            {'11739': 'blocked'}, markers={'11739': 'a4cb9edaea'},
+            rows={'11739': gate_row},
+        )
+
+        with caplog.at_level(logging.WARNING, logger=_SWEEP_LOGGER):
+            result = await _run(queue, ports, event_store)
+
+        assert result.closed == frozenset()
+        pending = {r.id: r for r in queue.get_pending()}
+        assert set(pending) == {'esc-11739-1', 'esc-11739-2'}
+        assert all(r.status == 'pending' and r.amendments == [] for r in pending.values())
+        assert _resolved_events(event_store) == []
+        (warning,) = _sweep_warnings(caplog)
+        assert '11739' in warning and 'deterministic=True' in warning
+
+    async def test_a_landed_subject_whose_row_cannot_be_read_is_held(
+        self, queue, event_store, caplog,
+    ):
+        _submit(queue, 'esc-100-1', '100')
+        ports = FakePorts({'100': 'in-progress'}, markers={'100': 'abc123'})
+
+        with caplog.at_level(logging.WARNING, logger=_SWEEP_LOGGER):
+            result = await _run(queue, ports, event_store)
+
+        assert result.closed == frozenset()
+        (held,) = queue.get_pending()
+        assert (held.id, held.status) == ('esc-100-1', 'pending')
+        assert ports.calls['get_task'] == ['100']
+        (warning,) = _sweep_warnings(caplog)
+        assert '100' in warning and 'task row unreadable' in warning
 
     async def test_a_live_workflow_keeps_its_landed_record(self, queue, event_store):
         _submit(queue, 'esc-100-1', '100')

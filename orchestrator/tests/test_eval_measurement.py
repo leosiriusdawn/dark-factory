@@ -20,7 +20,8 @@ import pytest
 from _orch_helpers import build_usage_gate
 from _zcode_fixture import refused_stderr
 from shared.account_reserve import WorkKind, resolve_work_class
-from shared.cli_invoke import AgentResult, AllAccountsCappedException, SubprocessResult
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_models import AccountConfig
 from shared.invocation_outcome import (
     NON_CAP_CLI_ERROR_MARKERS,
@@ -118,7 +119,7 @@ class TestVocabulary:
     def test_measurement_stage_values(self):
         assert {s.value for s in MeasurementStage} == {
             'architect', 'judge', 'pairwise_judge', 'matcher', 'assessor',
-            'synthesizer', 'label_proposer', 'workflow',
+            'synthesizer', 'label_proposer', 'workflow', 'landed_test_adapter', 'landed_test_auditor',
         }
 
 
@@ -214,14 +215,14 @@ class TestWorkflowInvocationErrors:
         assert MeasurementStage.WORKFLOW.value == 'workflow'
 
     def test_a_refused_claude_debugger_is_an_api_error_named_by_role(self):
-        failures = (FailedInvocation('debugger', 'claude', _refused_429()),)
+        failures = (FailedInvocation('debugger', 'claude', _refused_429(), invocation_index=0),)
 
         assert workflow_invocation_errors(failures) == [
             {'stage': 'workflow', 'cause': 'api_error', 'reason': 'debugger: HTTP 429'},
         ]
 
     def test_a_refused_zcode_debugger_is_an_api_error(self):
-        failures = (FailedInvocation('debugger', 'zcode', _refused_zcode_run()),)
+        failures = (FailedInvocation('debugger', 'zcode', _refused_zcode_run(), invocation_index=0),)
 
         records = workflow_invocation_errors(failures)
 
@@ -229,15 +230,15 @@ class TestWorkflowInvocationErrors:
 
     def test_an_ordinary_content_failure_is_no_record(self):
         content_failure = AgentResult(success=False, output='tests still failing')
-        failures = (FailedInvocation('debugger', 'claude', content_failure),)
+        failures = (FailedInvocation('debugger', 'claude', content_failure, invocation_index=0),)
 
         assert workflow_invocation_errors(failures) == []
 
     def test_records_keep_dispatch_order_and_drop_content_failures(self):
         failures = (
-            FailedInvocation('implementer', 'claude', _refused_429()),
-            FailedInvocation('debugger', 'claude', AgentResult(success=False, output='no')),
-            FailedInvocation('debugger', 'zcode', _refused_zcode_run()),
+            FailedInvocation('implementer', 'claude', _refused_429(), invocation_index=0),
+            FailedInvocation('debugger', 'claude', AgentResult(success=False, output='no'), invocation_index=1),
+            FailedInvocation('debugger', 'zcode', _refused_zcode_run(), invocation_index=2),
         )
 
         records = workflow_invocation_errors(failures)

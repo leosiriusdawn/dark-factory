@@ -165,7 +165,7 @@ def escalation_text(
             f'task {park.blocking_holder}'
         )
         detail = (
-            f'Task {tid} owns a live fairness park, and its module '
+            f'Task {tid} owns a live park, and its module '
             f'{park.blocking_module} is held by task {park.blocking_holder}.  The '
             f'park is {park.park_age_secs:.0f}s old (park_blocked_age_secs='
             f'{cfg.park_blocked_age_secs}).  An auto-pin cannot help: the task '
@@ -182,7 +182,7 @@ def escalation_text(
             f'Task {tid} has been dispatch-eligible for {age:.0f}s (idle_secs='
             f'{cfg.idle_secs}) and was skipped {facts.skip_count} times as the '
             f'top-scored candidate because it could not take its module locks.  '
-            f'The fairness parks have not resolved the contention.\n\n'
+            f'No reservation has resolved the contention.\n\n'
             f'{counts}\nBlockers:\n{_blocker_lines(blockers)}'
         )
     else:

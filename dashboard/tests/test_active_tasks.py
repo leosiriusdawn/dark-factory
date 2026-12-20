@@ -36,9 +36,15 @@ from _deferral_fixture import (
 )
 from _deferral_fixture import NOW as DEFERRAL_NOW
 from _task_units import measured_unit, rows_in_root_order
+from shared.built_on_edge import EdgeKind
 from shared.process_identity import capture
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
-from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
+from shared.task_runtime_state import (
+    BuiltOnAttempt,
+    QueuedWorkEntry,
+    TaskRuntimeEntry,
+    TaskRuntimeSnapshot,
+)
 from shared.task_statuses import ACTIVE, TaskStatus
 
 from dashboard.config import DashboardConfig
@@ -427,7 +433,7 @@ async def test_collect_tasks_with_counts_resolves_deps_with_done_flags(two_proje
     }
     t23 = by_id['dark-factory/T-23']
     # T-21 is in-progress, not done
-    assert t23['deps'] == [{'id': 'dark-factory/T-21', 'title': 'dedup index', 'done': False}]
+    assert t23['deps'] == [{'id': 'dark-factory/T-21', 'done': False}]
 
 
 @pytest.mark.asyncio
@@ -589,6 +595,8 @@ async def test_collect_tasks_with_counts_handles_missing_worktree_metadata(tmp_p
         'claimant_run_id': None, 'heartbeat_at': None, 'stranded': False,
         # Filing-time pair, carried on every row; this fixture's shaped task has none.
         'created_at': None, 'created_at_source': None,
+        # Start-on-queued-work facet (task 12593): none for a task absent from the snapshot.
+        'queued_work': None,
     }]
 
 
@@ -1428,7 +1436,7 @@ async def test_collect_tasks_with_counts_includes_deferred_via_active_path(
     A deferred task (id 30, deps=[31]) plus a done dep (id 31).
     Expected:
     (a) 'proj/T-30' appears in the returned rows — deferred survives the active filter.
-    (b) The deferred row's deps == [{'id': 'proj/T-31', 'title': ..., 'done': True}] —
+    (b) The deferred row's deps == [{'id': 'proj/T-31', 'done': True}] —
         proves it flows through the active path with resolved deps, NOT the stripped
         bounded-bucket path.
     (c) The row has a 'started' key and does NOT have a 'completed' key.
@@ -1477,11 +1485,9 @@ async def test_collect_tasks_with_counts_includes_deferred_via_active_path(
     #
     # Task 3857: this is the scheduler path (both terminal caps 0), which by
     # design now fetches NO terminal rows at all, so the done dep's full row
-    # is not available and its title degrades to ''. The done flag — the
-    # load-bearing half of the chip — still resolves, via the compact status
-    # map. Resolving the title would cost an extra whole-tree read, which is
-    # the unbounded fetch this design removed.
-    assert row['deps'] == [{'id': 'proj/T-31', 'title': '', 'done': True}], (
+    # is not available. The done flag — the load-bearing half of the chip —
+    # still resolves, via the compact status map.
+    assert row['deps'] == [{'id': 'proj/T-31', 'done': True}], (
         f"expected deferred row deps with done=True, got: {row.get('deps')}"
     )
 
@@ -1965,18 +1971,21 @@ class TestDepsOutsideTheFetchedRows:
             f'chip — got only {sorted(deps)}'
         )
         assert deps[10]['done'] is True, 'the done flag comes from the status map'
-        assert deps[10]['title'] == '', (
-            'the title is unresolvable without an extra whole-tree read, so it '
-            'degrades to the empty string the shape already allows'
+        assert set(deps[10]) == {'id', 'done'}, (
+            'a dep ships as {id, done}: the client titles it from its own row'
         )
 
-    async def test_dep_present_in_the_rows_keeps_its_real_title(
+    async def test_dep_present_in_the_rows_ships_without_a_title(
         self, monkeypatch, tmp_path, dummy_client
     ):
-        """(b) No regression for deps whose full row was actually fetched."""
+        """(b) A dep whose full row was fetched is titled client-side from that row."""
         deps = await self._shape(monkeypatch, tmp_path, dummy_client)
 
-        assert deps[5]['title'] == 'an active dep'
+        assert deps[5]['done'] is False
+        assert set(deps[5]) == {'id', 'done'}, (
+            'the in-row dep\'s title is its own row\'s, already in the payload; '
+            'shipping it again on the dep is the duplicate this shape removed'
+        )
 
     async def test_dep_absent_from_rows_and_map_is_still_dropped(
         self, monkeypatch, tmp_path, dummy_client
@@ -2018,7 +2027,8 @@ class TestDepsOutsideTheFetchedRows:
 
         [referenced] = canned.calls_to('get_statuses')
         assert sorted(int(task_id) for task_id in referenced['args']['ids']) == [10, 999]
-        assert (deps[10]['done'], deps[10]['title']) == (True, '')
+        assert deps[10]['done'] is True
+        assert set(deps[10]) == {'id', 'done'}
         assert 999 not in deps
 
     async def test_active_dep_outside_the_rows_yields_done_false(
@@ -2057,7 +2067,7 @@ class TestDepsOutsideTheFetchedRows:
         deps = {int(d['id'].rsplit('T-', 1)[-1]): d for d in row['deps']}
 
         assert deps[7]['done'] is False, 'a blocked dep must never render as done'
-        assert deps[7]['title'] == ''
+        assert set(deps[7]) == {'id', 'done'}
 
 
 # ---------------------------------------------------------------------------
@@ -3503,3 +3513,35 @@ class TestDeferredRowsCarryTheirHold:
             assert hold['label'].endswith(' (carrier status unknown)'), hold
             assert hold['state'] == 'unknown'
             assert hold['needs_human'] is None
+
+
+# ---------------------------------------------------------------------------
+# The start-on-queued-work facet (task 12593)
+# ---------------------------------------------------------------------------
+
+
+_EDGE = BuiltOnAttempt(task_id='41', attempt=3, kind=EdgeKind.LOCK, state='sealed')
+_FACET = QueuedWorkEntry(built_on=(_EDGE,), sealed_holders={'f.py': ('41',)}, merge_entry_wait=(_EDGE,))
+
+
+@pytest.mark.asyncio
+async def test_row_carries_the_queued_work_facet_as_json(tmp_path, monkeypatch, dummy_client):
+    row = await _one_task_row_with_snapshot(
+        tmp_path, monkeypatch, dummy_client,
+        TaskRuntimeSnapshot(tasks=[_runtime_entry(3, queued_work=_FACET)]),
+    )
+    assert row['queued_work'] == _FACET.model_dump(mode='json')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('snapshot', [
+    pytest.param(TaskRuntimeSnapshot(tasks=[_runtime_entry(3)]), id='entry-without-facet'),
+    pytest.param(TaskRuntimeSnapshot(tasks=[]), id='absent-from-online-snapshot'),
+    pytest.param(TaskRuntimeSnapshot(offline=True, offline_reason='unreachable'), id='offline'),
+    pytest.param(None, id='not-configured'),
+])
+async def test_row_without_a_facet_carries_queued_work_none(
+    tmp_path, monkeypatch, dummy_client, snapshot,
+):
+    row = await _one_task_row_with_snapshot(tmp_path, monkeypatch, dummy_client, snapshot)
+    assert row['queued_work'] is None

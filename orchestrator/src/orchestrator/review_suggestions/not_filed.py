@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from orchestrator.agents.triage import suggestion_hash
+from orchestrator.review_suggestions.dedup import suggestion_hash
 
 NOT_FILED_METADATA_KEY = 'review_suggestions_not_filed'
 

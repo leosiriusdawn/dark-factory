@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
+from _injected_backends import injected_backends
 from _mock_openai_server import mock_openai_server, responses_body
 from _recording_llm_client import (
     DECISIONS_PROMPTS,
@@ -148,10 +149,10 @@ async def _queued_service(
         config, known_projects={'main': str(tmp_path)}, **mock_memory_backends(),
     )
     queued = _QueuedService(svc, AsyncMock(), AsyncMock(return_value=None))
-    svc.graphiti.initialize = queued.graphiti_initialize
-    svc.graphiti.add_episode = queued.graphiti_add_episode
-    svc.graphiti.list_graphs = AsyncMock(return_value=[])
-    svc.graphiti.read_server_settings = AsyncMock(return_value=FalkorServerSettings(
+    injected_backends(svc).graphiti.initialize = queued.graphiti_initialize
+    injected_backends(svc).graphiti.add_episode = queued.graphiti_add_episode
+    injected_backends(svc).graphiti.list_graphs = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti.read_server_settings = AsyncMock(return_value=FalkorServerSettings(
         expected_graph_timeout_ms=30000, graph_timeout_ms=30000, appendonly='yes',
     ))
     await svc.initialize()

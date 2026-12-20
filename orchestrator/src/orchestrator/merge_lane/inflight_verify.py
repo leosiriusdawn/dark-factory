@@ -26,8 +26,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from shared.merge_evidence import VerdictFacts
+
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended, MergeVerifyLeaseHeld, _run
+from orchestrator.merge_lane.batch_state import MemberTip
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
     DispatchCustody,
@@ -43,8 +46,9 @@ from orchestrator.merge_lane.liveness import (
     release_chain_build_lane,
 )
 from orchestrator.merge_lane.no_progress_abort import NoProgressAbort, emit_no_progress_abort
-from orchestrator.merge_lane.observation import VerdictCapture, write_merge_observation
+from orchestrator.merge_lane.observation import ChainBuild, VerdictCapture, write_merge_observation
 from orchestrator.merge_lane.ports import ClockPort
+from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
     build_warm_shadow_results,
@@ -56,6 +60,7 @@ from orchestrator.merge_lane.types import (
     InflightEntrySlot,
     InflightStatus,
     InflightVerifyResult,
+    LaneTimingBudgets,
     MergeOutcome,
     RealMergeItem,
     VerifyBaseFacts,
@@ -130,8 +135,6 @@ class InflightVerifyTuning(Protocol):
     """The verify tuning an in-flight verify reads, live, from its dispatcher."""
 
     VERIFY_ABANDON_POLL_SECS: float
-    INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS: float
-    INFLIGHT_VERIFY_PROGRESS_PROBE_SECS: float
     MAX_INFLIGHT_DEAD_VERIFY_ABORTS: int
     CONTENDED_LEASE_REQUEUE_WARN_STREAK: int
     CONTENDED_LEASE_DEFER_MIN_PERIOD_SECS: float
@@ -181,6 +184,7 @@ class InflightVerifyLane:
     clock: ClockPort
     halt: HaltState
     tuning: InflightVerifyTuning
+    timing: LaneTimingBudgets
     counters: InflightVerifyCounters
     custody: DispatchCustody
     chain_planning: ChainPlanning
@@ -344,7 +348,7 @@ class InflightVerifyRun:
             await complete_despite_cancellation(self._release_on_exit())
         self._close_per_task_streaks()
         if self._chain is not None:
-            return await self._settle_chain(verdict.out)
+            return await self._settle_chain()
         return await self._settle_single(verdict.out)
 
     # ── the verify ──────────────────────────────────────────────────────
@@ -358,8 +362,14 @@ class InflightVerifyRun:
             f'worktree={self._merge_wt.name})'
         )
         verify_base = await self._publish_verify_base()
+        clock = self._lane.clock
+        started_at = clock.monotonic()
         self._verify_task = asyncio.ensure_future(self._launch(verify_base))
-        return await self._await_verdict(self._verify_task)
+        watch = VerifyProgressWatch.start(
+            started_at, cpu_ticks=await clock.verify_cpu_ticks(self._merge_wt),
+            content_mtime=await clock.newest_content_mtime(self._merge_wt),
+        )
+        return await self._await_verdict(self._verify_task, watch)
 
     async def _build_planned_chain(self) -> None:
         """Build the chain the dispatch planned, publish it, and retarget onto its tip.
@@ -489,39 +499,43 @@ class InflightVerifyRun:
         before a single probe ran, false-aborting every verify on either lease
         kind; the clamp is local and never mutates the tuning.
         """
-        tuning = self._lane.tuning
-        probe_secs = tuning.INFLIGHT_VERIFY_PROGRESS_PROBE_SECS
-        if probe_secs >= tuning.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS:
+        timing = self._lane.timing
+        probe_secs = timing.no_progress_probe_secs
+        if probe_secs >= timing.no_progress_budget_secs:
             logger.warning(
-                'Task %s: INFLIGHT_VERIFY_PROGRESS_PROBE_SECS (%.3fs) >= '
-                'INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS (%.3fs) -- would '
+                'Task %s: LaneTimingBudgets.no_progress_probe_secs (%.3fs) >= '
+                'LaneTimingBudgets.no_progress_budget_secs (%.3fs) -- would '
                 'false-abort every verify before a single progress '
                 'probe could run; clamping the effective probe interval '
                 'to budget/2 for this verify',
-                self._req.task_id, probe_secs,
-                tuning.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS,
+                self._req.task_id, probe_secs, timing.no_progress_budget_secs,
             )
-            probe_secs = tuning.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS / 2
+            probe_secs = timing.no_progress_budget_secs / 2
         return probe_secs
 
     async def _await_verdict(
-        self, verify_task: asyncio.Task[MergeOutcome | None],
+        self, verify_task: asyncio.Task[MergeOutcome | None], watch: VerifyProgressWatch,
     ) -> _Verdict | InflightVerifyResult:
         """Poll the verify every VERIFY_ABANDON_POLL_SECS for its verdict or an
         abort trigger: abandon before halt before no progress, so a waiter
         that gave up wins over a simultaneous halt.
 
-        The progress watch is seeded before the first await on both lease
-        kinds, so a coasting remote lease gets no free budget window; what
-        counts as progress lives once, at
+        The caller seeds *watch* after launching the verify and before the
+        first poll, on both lease kinds, so a coasting remote lease gets no
+        free budget window; what counts as progress lives once, at
         orchestrator/src/orchestrator/merge_lane/liveness.py::VerifyProgressWatch.
+
+        The probes' wall-clock bound (docs/legibility/design-invariants.md
+        INV-8): each probe is a walk run off the loop thread
+        (orchestrator/src/orchestrator/merge_lane/ports.py::ClockPort), and at
+        most one is in flight per verify, because the seed is answered before
+        the first poll and each poll awaits observe's probes before its next
+        wait. A walk takes O(entries below merge_wt) and nothing cuts it
+        short: while it runs, this loop's verdict, abandon and halt checks
+        wait for it, and a cancelled run leaves that one walk to finish on its
+        worker thread.
         """
         lane, clock = self._lane, self._lane.clock
-        watch = VerifyProgressWatch.start(
-            clock.monotonic(),
-            cpu_ticks=clock.verify_cpu_ticks(self._merge_wt),
-            content_mtime=clock.newest_content_mtime(self._merge_wt),
-        )
         probe_secs = self._progress_probe_secs()
         while True:
             done = await clock.wait_for_any(
@@ -534,7 +548,7 @@ class InflightVerifyRun:
             if lane.halt.is_operator_halted:
                 return await self._abort_operator_halt()
             now = clock.monotonic()
-            watch = watch.observe(
+            watch = await watch.observe(
                 now,
                 dispatch_live=remote_dispatch_live(self._lease),
                 probe_every_secs=probe_secs,
@@ -542,25 +556,33 @@ class InflightVerifyRun:
                 content_mtime=lambda: clock.newest_content_mtime(self._merge_wt),
             )
             no_progress_secs = watch.no_progress_secs(now)
-            if no_progress_secs >= lane.tuning.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS:
+            if no_progress_secs >= lane.timing.no_progress_budget_secs:
                 return await self._abort_no_progress(no_progress_secs, watch)
 
     def _take_verdict(self, verify_task: asyncio.Task[MergeOutcome | None]) -> _Verdict:
         """Record the verdict and decide adoption now, because the ``finally``
         runs before the chain exit and must know whether to keep the item's
         ephemeral worktree. Only a pass adopts: a low-disk skip does not, and
-        an exception never reaches here."""
+        an exception never reaches here.
+
+        Settling the verdict in the batch state is the loop guard (a red batch
+        nobody can be blamed for sends its members alone), so unlike the
+        telemetry steps a failure to settle it raises."""
         out = verify_task.result()
-        self._record_verdict(out)
+        facts, observation_id = self._record_verdict(out)
+        self._lane.chain_planning.note_verdict(self._entry_verdict(out is None, facts, observation_id))
         self._lane.custody.note_verify_completed(out, self._slot, self._lease)
         self._chain_adopting = self._chain is not None and out is None
         self._verify_wt_handed_on = True
         return _Verdict(out)
 
-    def _record_verdict(self, out: MergeOutcome | None) -> None:
+    def _record_verdict(self, out: MergeOutcome | None) -> tuple[VerdictFacts | None, str | None]:
         """Publish the verdict's facts on the entry and write its ``merge_observation``
-        row. No step fails the verify, and a failed publication does not stop the
+        row; return the facts and the row's observation id, either None when not
+        had. No step fails the verify, and a failed publication does not stop the
         row: the row is one per verdict, whatever the entry already holds."""
+        facts: VerdictFacts | None = None
+        observation_id: str | None = None
         with self._recording('verdict facts not read'):
             facts = self._verdicts.verdict_of(out, host=self._lease.name)
             if facts is None:
@@ -568,20 +590,47 @@ class InflightVerifyRun:
                     'Task %s: no verdict facts reached the lane for request %s (merge %s)',
                     self._req.task_id, self._req.request_id, self._merge_commit,
                 )
-                return
+                return None, None
             entry = self._slot.entry if self._slot is not None else None
             if self._slot is not None:
                 with self._recording('verdict facts not published on the entry'):
                     self._slot.publish_verdict_facts(facts)
             with self._recording('merge_observation row not written'):
-                write_merge_observation(
+                observation_id = write_merge_observation(
                     self._lane.event_store(),
                     task_id=self._req.task_id,
                     request_id=self._req.request_id,
                     merge_commit=self._merge_commit,
                     tree=entry.tree if entry is not None else None,
                     facts=facts,
+                    rule_plan=entry.rule_plan if entry is not None else None,
+                    chain_build=ChainBuild.of(entry.chain_plan if entry is not None else None, self._chain),
                 )
+        return facts, observation_id
+
+    def _entry_verdict(
+        self, passed: bool, facts: VerdictFacts | None, observation_id: str | None,
+    ) -> EntryVerdict:
+        """The verdict over this dispatch's own members, as the lane settles it."""
+        delivered = self._verdicts.delivered
+        entry = self._slot.entry if self._slot is not None else None
+        return EntryVerdict(
+            members=self._own_members(), passed=passed, facts=facts, observation_id=observation_id,
+            tree=entry.tree if entry is not None else None,
+            result=delivered[1] if delivered is not None else None,
+            owner=self._req,
+            origin_is_local=self._lease.is_local,
+        )
+
+    def _own_members(self) -> tuple[MemberTip, ...]:
+        """The requests this verify's tree tested on their own account: the
+        owner at its merged branch tip, then each built link at its tip."""
+        owner = MemberTip(self._req.request_id, self._item.merged_branch_tip)
+        chain = self._chain
+        if chain is None:
+            return (owner,)
+        links = (MemberTip(rid, tip) for rid, tip in zip(chain.link_request_ids, chain.link_tips, strict=True))
+        return (owner, *links)
 
     @contextlib.contextmanager
     def _recording(self, failure: str) -> Iterator[None]:
@@ -642,7 +691,7 @@ class InflightVerifyRun:
             runner=self._lease.name,
             is_local=self._lease.is_local,
             no_progress_secs=no_progress_secs,
-            budget_secs=lane.tuning.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS,
+            budget_secs=lane.timing.no_progress_budget_secs,
             strike=lane.counters.strike_dead_verify(req.task_id),
             max_strikes=lane.tuning.MAX_INFLIGHT_DEAD_VERIFY_ABORTS,
             dispatch_seen_in_flight=watch.dispatch_seen_in_flight,
@@ -792,10 +841,13 @@ class InflightVerifyRun:
 
     async def _on_verify_error(self, exc: Exception) -> InflightVerifyResult:
         """Any other error resolves 'blocked', except on the chain arm: an
-        error out of a cumulative tree is not attributable to this item, so it
-        re-queues and its next dispatch verifies its own subset tree
-        un-chained, which ends in 'blocked' if that raises too."""
+        error out of a cumulative tree is not attributable to this item, so the
+        owner goes alone (merge_lane/batch_state.py, before the first await)
+        and re-queues; its next dispatch verifies its own subset tree, which
+        ends in 'blocked' if that raises too."""
         lane, req = self._lane, self._req
+        if self._chain is not None:
+            lane.chain_planning.send_alone(req.request_id)
         logger.info(
             f'Task {req.task_id}: verify end '
             f'(merge={self._merge_commit[:8]}, error)'
@@ -805,7 +857,6 @@ class InflightVerifyRun:
         lane.contention.clear_streak(req.task_id)
         if self._chain is None:
             return self._resolve_blocked(MergeOutcome('blocked', reason=f'Verification error: {exc}'))
-        lane.chain_planning.mark_next_dispatch_unchained([req.task_id])
         logger.warning(
             'Task %s: deep tip verify RAISED against tip=%s '
             '(%s) -- NOT attributed to this task (the tree was '
@@ -952,21 +1003,20 @@ class InflightVerifyRun:
 
     # ── settling a verdict ──────────────────────────────────────────────
 
-    async def _settle_chain(self, out: MergeOutcome | None) -> InflightVerifyResult:
+    async def _settle_chain(self) -> InflightVerifyResult:
         """A tip verdict proves the CUMULATIVE tree, never one member's subset.
 
-        A green tip licenses landing the contiguous prefix in order, which
+        A green tip licenses landing the chain's links in order, which
         finalize's CAS walk does; this exit only says "adopt", tearing the
         now-redundant verifies of the entries its tree contains down here
-        rather than waiting out their verdicts (tasks 3186, 10995). A red tip names no culprit, so it re-queues and
-        every chained item next verifies un-chained; REQUEUED emits no
-        merge_attempt, so deep fails cannot feed consecutive_merge_thrash.
-        The pass estimate is fed the BUILT depth on both arms.
+        rather than waiting out their verdicts (tasks 3186, 10995). A red tip names no culprit, so it re-queues;
+        what the batch state made of its members was settled with the verdict
+        (``_take_verdict``). REQUEUED emits no merge_attempt, so deep fails
+        cannot feed consecutive_merge_thrash.
         """
         lane, req, chain = self._lane, self._req, self._chain
         assert chain is not None
         chain_depth = 1 + len(chain.links)
-        lane.chain_planning.note_tip_result(self._dispatch_facts.chain_depth_reason, chain_depth, out)
         if self._chain_adopting:
             logger.info(
                 'Task %s: deep tip verify end (tip=%s, items=%d, passed=True) '
@@ -982,21 +1032,15 @@ class InflightVerifyRun:
             )
         logger.info(
             'Task %s: deep tip verify end (tip=%s, items=%d, passed=False) '
-            '— re-queuing; a red tip names no culprit, so every chained '
-            'item next verifies un-chained',
+            '— re-queuing; a red tip names no culprit',
             req.task_id, self._merge_commit[:8], chain_depth,
-        )
-        lane.chain_planning.mark_next_dispatch_unchained(
-            [req.task_id, *(task_id for task_id, _ in chain.links)],
         )
         await lane.custody.requeue_from_verify(self._item, self._slot)
         return _requeued()
 
     async def _settle_single(self, out: MergeOutcome | None) -> InflightVerifyResult:
-        """Feed the pass estimate (a round the deep policy sized but did not
-        chain still counts), then pass with the warm shadow baseline, adopting
-        what the tree contains; fail; or report a low-disk skip."""
-        self._lane.chain_planning.note_tip_result(self._dispatch_facts.chain_depth_reason, 1, out)
+        """Pass with the warm shadow baseline, adopting what the tree
+        contains; fail; or report a low-disk skip."""
         task_id, merge = self._req.task_id, self._merge_commit[:8]
         if out is None:
             logger.info(f'Task {task_id}: verify end (merge={merge}, passed=True)')

@@ -28,7 +28,7 @@ from _task_facts_rows import task_facts_rows
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import EntityMintConfig, FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.entity_mint_authz import (
     resolve_entity_mint_authorization,
     validate_mint_name,
@@ -772,7 +772,7 @@ class TestRefusalEnvelopeShape:
     Amendment (review finding: api-consistency). The tool returns refusals from
     two places — the tool-layer guards here in ``server/tools.py`` (authz, the
     canonical-name guard, the unknown-task guard) and the service-layer ones in
-    ``services/memory_service.py::MemoryService.ensure_entity_node``
+    ``services/graph_mutations.py::GraphMutations.ensure_entity_node``
     (the ``EntityMintAmbiguousName`` value, and ``IdentityLockBusy``, raised and
     rendered by ``server/tool_errors.py::mcp_tool_errors``). The service half has
     always carried ``status='refused'``; the tool half did not, so
@@ -851,11 +851,11 @@ class TestRefusalEnvelopeShape:
         mcp_tool_errors, with the same status discriminator (task 9194)."""
         from unittest.mock import AsyncMock
 
-        from fused_memory.backends.graphiti_client import IdentityLockBusy
+        from fused_memory.backends.identity_lock import IdentityLockBusy
 
         mock_service = _mock_service()
         mock_service.ensure_entity_node = AsyncMock(
-            side_effect=IdentityLockBusy('dark_factory', 0.25),
+            side_effect=IdentityLockBusy('dark_factory', 0.25, holder_pid=4242),
         )
         server, _interceptor = TestMintNameTaskVerification._server(
             mock_service, statuses={'3222': 'done'},

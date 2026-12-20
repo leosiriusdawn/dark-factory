@@ -45,9 +45,9 @@ MCP ``resolve_issue`` path. Direct-queue paths also auto-close L2s, gated by
 MEMBERSHIP rather than by class, so the category denylist does not bind them:
 
 - ``orchestrator/src/orchestrator/sentinel_alarm_wrappers.py::discharge_sentinel_wrappers``,
-  called by ``recovery_emission.py::resolve_recovery_veto_streak_escalation``
-  and ``zero_progress_requeue.py::resolve_zero_progress_requeue_alert``,
-  resolves an L2 of ANY category whose every member is an already-resolved
+  called by ``recovery_emission.py::resolve_recovery_veto_streak_escalation``,
+  ``zero_progress_requeue.py::resolve_zero_progress_requeue_alert`` and
+  ``progress_age.py::ProgressAgeDetector``, resolves an L2 of ANY category whose every member is an already-resolved
   alarm of the resolving detector's own class;
 - ``orchestrator/src/orchestrator/offline_lane_escalations.py::release_lane_record``
   resolves an L2 whose only member is the lane's own released record.
@@ -58,7 +58,7 @@ Task 4541 adds ``PROMOTE_SENTINEL_BOUND_ROLES``, keyed on the agent_role of
 the records being PROMOTED rather than on the caller's identity, so unlike
 the tables above it binds header-less callers too. Tasks 6861 and 5880 bind
 the offline lane's records and the zero-progress requeue alarm by the same
-rule.
+rule, and task 3171 the progress-age alarm.
 
 Task 8422 adds ``POLICY_TABLE`` (PRD ``plans/decision-stream-prd.md`` §5.1):
 the ONE enumeration of escalation policy classes. Each :class:`PolicyRow`
@@ -70,6 +70,14 @@ given queue is a per-queue :class:`ClassSwitch` held outside this module.
 Two more identified callers read it: ``EXECUTOR_IDENTITY`` (levels {0,1,2},
 every act gated by :func:`executor_refusal`) and ``COORDINATOR_IDENTITY``
 (full levels, denied only by :func:`coordinator_denied`).
+
+Task 12940 adds ``RESIDUE_CLOSE_FORBIDDEN`` and :func:`residue_close_blockers`: the
+auto-watcher and executor may not archive a pending record carrying ``cancel_children``,
+directly or through an L2's cascade, enforced by
+``escalation/src/escalation/policy_gate.py::RESIDUE_CLOSE_POLICY`` from ``resolve_issue`` and,
+for the executor's claim, ``claim_policy_class``. Task 14655 adds ``MERGE_HALT_CATEGORIES``,
+``HALT_CLOSE_FORBIDDEN`` and :func:`halt_close_blockers`, the same rule for a pending
+merge-halt record, enforced by ``escalation/src/escalation/policy_gate.py::MERGE_HALT_CLOSE_POLICY``.
 """
 
 from __future__ import annotations
@@ -109,9 +117,54 @@ ROLE_LEVEL_ALLOWLIST: dict[str, frozenset[int]] = {
     EXECUTOR_IDENTITY: frozenset({0, 1, 2}),
 }
 
-# Identities refused when they assert ruled_by_human=True: neither seat is a
-# human (plans/instruments-honesty-prd.md decision 9).
-RULED_BY_HUMAN_FORBIDDEN: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+# The identified automated seats. The policies below that refuse them are
+# denylists and fail open, so a new rotation identity must join this set.
+AUTOMATED_SEATS: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+
+# Identities refused when they assert ruled_by_human=True: no automated seat is
+# a human (plans/instruments-honesty-prd.md decision 9).
+RULED_BY_HUMAN_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+# No automated seat can run `/cancel-with-children <parent> --late`, the only disposition
+# of a residue record's children (plans/cancel-with-children-prd.md §4.11, D8).
+RESIDUE_CLOSE_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+
+def residue_close_blockers(identity: str | None, records: Iterable[Escalation]) -> tuple[Escalation, ...]:
+    """The pending cancel-children residue records among *records* that *identity* may not archive.
+
+    The caller passes the resolve or claim target plus its readable cascade members; order is kept.
+    """
+    if identity not in RESIDUE_CLOSE_FORBIDDEN:
+        return ()
+    return tuple(record for record in records if record.status == 'pending' and record.cancel_children)
+
+
+# The categories that own (or, after a restart, rehydrate) the merge-queue halt. Must equal
+# orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES; duplicated per
+# the module docstring's layer rule and pinned in lockstep by tests/test_authority.py.
+MERGE_HALT_CATEGORIES: frozenset[str] = frozenset({
+    EscalationCategory.WIP_CONFLICT,
+    EscalationCategory.UNMERGED_STATE,
+    EscalationCategory.STASH_FAILED,
+})
+
+# Resolving a halt record unhalts the merge queue
+# (orchestrator/src/orchestrator/harness.py::Harness._on_escalation_resolved): a human ruling.
+HALT_CLOSE_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+
+def halt_close_blockers(identity: str | None, records: Iterable[Escalation]) -> tuple[Escalation, ...]:
+    """The pending merge-halt records among *records* that *identity* may not archive.
+
+    The caller passes the resolve or claim target plus its readable cascade members; order is kept.
+    """
+    if identity not in HALT_CLOSE_FORBIDDEN:
+        return ()
+    return tuple(
+        record for record in records
+        if record.status == 'pending' and record.category in MERGE_HALT_CATEGORIES
+    )
 
 # Identities permitted to mint a new L2 via promote_to_l2. Header-less
 # (absent identity) callers are unaffected — this only gates identified
@@ -129,8 +182,9 @@ PROMOTE_ALLOWED: frozenset[str] = frozenset({
 # on that task, so the alarm about a hold becomes part of the hold
 # (esc-5469-11).
 # Must equal orchestrator.recovery_emission.RECOVERY_VETO_STREAK_ROLE,
-# orchestrator.offline_lane_escalations.LANE_ESCALATION_ROLE and
-# orchestrator.zero_progress_requeue.ZERO_PROGRESS_REQUEUE_ROLE; the full WHY is
+# orchestrator.offline_lane_escalations.LANE_ESCALATION_ROLE,
+# orchestrator.zero_progress_requeue.ZERO_PROGRESS_REQUEUE_ROLE and
+# orchestrator.progress_age.PROGRESS_AGE_ROLE; the full WHY is
 # at orchestrator/src/orchestrator/recovery_emission.py::
 # RECOVERY_VETO_STREAK_SENTINEL_PREFIX. Duplicated (not imported) to preserve
 # the escalation -> orchestrator layer direction; each member is pinned in
@@ -139,6 +193,7 @@ PROMOTE_SENTINEL_BOUND_ROLES: frozenset[str] = frozenset({
     'orchestrator-recovery-veto-streak',
     'orchestrator-offline-lane',
     'orchestrator-zero-progress-requeue',
+    'orchestrator-progress-age',
 })
 
 
@@ -204,9 +259,24 @@ HOST_FILER_ROLES: frozenset[str] = frozenset({
     'orchestrator-watchdog', 'harness-dashboard-watchdog',
 })
 
-# The executor's deny roles: the sentinel role above plus the host alarms.
-# Its deny categories ARE L2_AUTO_CLOSE_DENY_CATEGORIES.
-EXECUTOR_DENY_ROLES: frozenset[str] = L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES
+# The roles a rotation supervisor's alarms file under. The watcher role's home is
+# orchestrator/src/orchestrator/watcher_rotation_exit.py::WATCHER_SUPERVISOR_ROLE,
+# which every watcher-supervisor alarm files under, the outage alarm
+# Harness._WATCHER_OUTAGE_ALARM included; the executor role is task 8423's
+# orchestrator/src/orchestrator/executor_rotation.py::executor_outage_alarm.
+# The executor must never claim an alarm saying its own or a sibling rotation's
+# supervisor is down: the host resolves each on recovery. Like
+# 'orchestrator-watchdog', the executor role is reserved until its filer lands;
+# tests/test_authority.py pins the watcher role in lockstep.
+SUPERVISOR_OUTAGE_ROLES: frozenset[str] = frozenset({
+    'orchestrator-watcher-supervisor', 'orchestrator-executor-supervisor',
+})
+
+# The executor's deny roles: the sentinel role above, the host alarms and the
+# supervisor outage alarms. Its deny categories ARE L2_AUTO_CLOSE_DENY_CATEGORIES.
+EXECUTOR_DENY_ROLES: frozenset[str] = (
+    L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES | SUPERVISOR_OUTAGE_ROLES
+)
 
 # How long an executor claim stays fresh: it expires with the triage-ack
 # freshness window (plans/decision-stream-prd.md §3 decision 4).

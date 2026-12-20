@@ -109,7 +109,8 @@ class TestIsProtectedMirrorRecord:
         fails loudly if anyone re-duplicates them (reviewer finding
         duplication, task 3041 amendment pass).
         """
-        from fused_memory.reconciliation import mem0_tombstone, recon_pool_map, summary_pool
+        from fused_memory.recon_state import recon_pool_map
+        from fused_memory.reconciliation import mem0_tombstone, summary_pool
 
         assert recon_pool_map.CYCLE_SUMMARY_KIND == 'cycle_summary'
         assert recon_pool_map.CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP == 'ledger_stamp'
@@ -282,11 +283,11 @@ _LEAF_IMPORT_PROBE = """
 import json
 import sys
 
-import fused_memory.reconciliation
+import fused_memory.recon_state
 
 base = {m for m in sys.modules if m.startswith('fused_memory')}
 
-import fused_memory.reconciliation.recon_pool_map  # noqa: F401
+import fused_memory.recon_state.recon_pool_map  # noqa: F401
 
 after = {m for m in sys.modules if m.startswith('fused_memory')}
 print(json.dumps({'base': sorted(base), 'delta': sorted(after - base)}))
@@ -336,20 +337,20 @@ class TestReconPoolMapIsImportFreeLeaf:
 
         # (b) Importing the leaf pulls in NO other fused_memory module. Catches
         # absolute, relative AND dynamic imports alike.
-        assert observed['delta'] == ['fused_memory.reconciliation.recon_pool_map'], (
+        assert observed['delta'] == ['fused_memory.recon_state.recon_pool_map'], (
             'recon_pool_map is no longer an import-free leaf; importing it now '
-            f'also loads {sorted(set(observed["delta"]) - {"fused_memory.reconciliation.recon_pool_map"})}. '
+            f'also loads {sorted(set(observed["delta"]) - {"fused_memory.recon_state.recon_pool_map"})}. '
             'It is imported by BOTH summary_pool and mem0_tombstone to '
             'single-source the cycle_summary discriminators — see its module '
             'docstring for the circular import this prevents.'
         )
 
         # (c) The two package __init__s the leaf sits under stay import-free
-        # too (1 and 6 lines today). If a future task legitimately makes a
+        # too (one line each today). If a future task legitimately makes a
         # parent non-leaf, THIS is the intended signal.
-        assert observed['base'] == ['fused_memory', 'fused_memory.reconciliation'], (
+        assert observed['base'] == ['fused_memory', 'fused_memory.recon_state'], (
             'a package __init__ above recon_pool_map stopped being '
-            f'import-free; merely importing fused_memory.reconciliation now '
+            f'import-free; merely importing fused_memory.recon_state now '
             f'loads {observed["base"]}.'
         )
 
@@ -957,7 +958,7 @@ class TestSweepDeletionGuardReadsRealTombstones:
     async def test_trim_tombstone_clears_and_unregistered_deleter_keeps(
         self, tmp_path, mock_config, build_memory_service,
     ):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
         from fused_memory.reconciliation.sweep_deletion_guard import (
             filter_benign_sweep_deletion_flags,
         )
@@ -1014,7 +1015,7 @@ class TestSweepDeletionGuardReadsRealTombstones:
     async def test_agent_mcp_delete_of_a_mirror_keeps_the_flag_through_the_real_ledger(
         self, tmp_path, mock_config, build_memory_service,
     ):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
         from fused_memory.reconciliation.sweep_deletion_guard import (
             filter_benign_sweep_deletion_flags,
         )
@@ -1068,7 +1069,7 @@ class TestFindMem0DeletionTombstones:
     async def test_each_match_is_the_exact_id_decode_plus_its_memory_id(
         self, tmp_path, mock_config, build_memory_service, monkeypatch,
     ):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         try:
@@ -1114,7 +1115,7 @@ class TestFindMem0DeletionTombstones:
         ledger.mem0_tombstones_with_prefix = AsyncMock(side_effect=RuntimeError('sqlite locked'))
         service = build_memory_service(mock_config, recon_ledger=ledger)
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             found = await service.find_mem0_deletion_tombstones(self._PROJECT, 'bff81530')
 
         assert found is None

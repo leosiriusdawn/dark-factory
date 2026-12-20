@@ -26,6 +26,7 @@ import pytest
 import report_auto_consolidations as mod
 from escalation.queue import EscalationQueue
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.consolidation_adjudicator import Decision
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import CalibrationRecord
 from fused_memory.reconciliation.consolidation_auto_executor import run_auto_consolidation
@@ -36,7 +37,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
     ProposalOutcome,
     outcome_from_record,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory_test_helpers import load_fused_memory_test_helper
 from shared.project_layout import reconciliation_ledger_db
 

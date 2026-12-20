@@ -91,7 +91,8 @@ THE DECISION:
     earlier reason, "runs no pytest-xdist", was false: verify injects ``-n``
     into every gated pytest leg, and since task 5408 their own addopts carry
     ``-n auto``.
-  * What thread still offers over signal. Each case is UNMEASURED here:
+  * What thread still offers over signal. Each case is UNMEASURED here
+    unless it says otherwise:
 
       - CPython runs a signal handler only when the main thread returns to the
         interpreter, so a main thread blocked in a C call that never returns is
@@ -100,7 +101,11 @@ THE DECISION:
       - A C call that does return (complexipy's Rust analysis, say) only
         defers the failure until it returns.
       - Code under test that catches ``BaseException`` in the frame where the
-        signal lands can swallow pytest-timeout's single alarm.
+        signal lands can swallow pytest-timeout's single alarm. MEASURED
+        (task 13477): asyncio's own ``Task`` and ``Handle`` do so whenever the
+        alarm lands outside the test's own coroutine. The signal-side remedy
+        is ``shared/src/shared/pytest_timeout_delivery.py::arm_timeout_delivery``,
+        armed today by the cockpit root only.
 
     pytest-timeout's README also calls thread "the surest and most portable
     method" and warns that signal "may interfere with the code under test": a

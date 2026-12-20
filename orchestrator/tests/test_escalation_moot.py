@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+from _deterministic_task_rows import PURE_GATE_METADATA
 from escalation.classify import (
     DONE_STEP_COMMIT_SUGGESTED_ACTION,
     SCOPE_DIVERGENCE_SUGGESTED_ACTION,
@@ -58,6 +59,10 @@ def _done_row(kind: str | None) -> dict[str, Any]:
     return {'id': '3587', 'status': 'done', 'metadata': metadata}
 
 
+def _running_row(status: str | None, **metadata: Any) -> dict[str, Any]:
+    return {'id': '3587', 'status': status, 'metadata': dict(metadata)}
+
+
 class TestSubjectState:
     @pytest.mark.parametrize(
         'kind',
@@ -89,8 +94,27 @@ class TestSubjectState:
         assert subject_state('cancelled', None, landed=landed) is SubjectState.CANCELLED
 
     @pytest.mark.parametrize('status', ['in-progress', 'blocked'])
-    def test_a_landed_branch_on_a_running_status_is_landed(self, status):
-        assert subject_state(status, None, landed=True) is SubjectState.LANDED
+    @pytest.mark.parametrize(
+        'metadata', [{}, {'task_kind': 'normal'}], ids=['no-kind', 'normal-kind'],
+    )
+    def test_a_landed_branch_on_a_non_deterministic_row_is_landed(self, status, metadata):
+        task = _running_row(status, **metadata)
+
+        assert subject_state(status, task, landed=True) is SubjectState.LANDED
+
+    @pytest.mark.parametrize('status', ['in-progress', 'blocked'])
+    @pytest.mark.parametrize(
+        'metadata', [PURE_GATE_METADATA, {'task_kind': 'deterministic'}],
+        ids=['pure-gate', 'plain-deterministic'],
+    )
+    def test_a_landed_branch_never_completes_a_deterministic_task(self, status, metadata):
+        task = _running_row(status, **metadata)
+
+        assert subject_state(status, task, landed=True) is SubjectState.LIVE
+
+    @pytest.mark.parametrize('status', ['in-progress', 'blocked'])
+    def test_a_landed_branch_on_an_unread_row_fails_closed_to_live(self, status):
+        assert subject_state(status, None, landed=True) is SubjectState.LIVE
 
     @pytest.mark.parametrize('status', ['pending', 'deferred'])
     def test_a_marker_on_a_reopened_task_stays_live(self, status):
@@ -568,7 +592,7 @@ class TestEvidencePolicy:
     @pytest.mark.parametrize('status', [*TaskStatus, None, 'bogus'])
     def test_the_landing_gate_agrees_with_the_derivation(self, status):
         assert needs_landing_evidence(status) == (
-            subject_state(status, None, landed=True) is SubjectState.LANDED
+            subject_state(status, _running_row(status), landed=True) is SubjectState.LANDED
         )
 
     @pytest.mark.parametrize(

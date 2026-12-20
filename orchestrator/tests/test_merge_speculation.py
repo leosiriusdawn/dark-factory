@@ -53,6 +53,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
+    LaneRun,
     VerifyScript,
     hangs_until,
     lane_scene_config,
@@ -1369,11 +1370,17 @@ def _make_late_arrival_lane(
 ) -> tuple[MergeLane, asyncio.Queue[MergeRequest]]:
     """Build a K=2 MergeLane wired for late-arrival integration tests.
 
-    K=2 (speculation_depth=2) allows A and B to verify concurrently — A on
-    the remote gated runner and B on the local slot once it attaches to
-    A's pending spec-base.  The event_store is wired so speculative_merge /
-    speculative_discard events are captured for DONE-WHEN 1/2/4 assertions,
-    and *verifier* decides every LOCAL verify.
+    K=2 (speculation_depth=2) lets B, attached to A's pending spec-base,
+    verify while A is still in flight.  *verifier* decides every LOCAL
+    verify, and A, dispatched first, takes the local slot.  Under the
+    default prefer_local policy
+    (orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire)
+    the injected remote takes a verify only while local is busy, so B lands
+    on the remote only when it is dispatched while A still holds local.  A
+    test that asserts B's host must order that dispatch by an event (await
+    B's remote entry before releasing A), never by timing.  The event_store
+    is wired so speculative_merge / speculative_discard events are captured
+    for DONE-WHEN 1/2/4 assertions.
 
     Returns ``(lane, queue)`` — the caller OWNS the queue it submits on, and
     must inject a two-host HostAllocator via
@@ -1699,41 +1706,34 @@ class TestLateArrivalCleanCAS:
 
         # ── Run harness ────────────────────────────────────────────────────────
         worker_task = asyncio.create_task(worker.run())
+        lane_run = LaneRun(worker_task)
         try:
             # Enqueue A only; wait for its verify to enter the gate (look-ahead done).
             await queue.put(req_a)
-            await wait_responsive(
-                gate_a_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            await lane_run.reaches(
+                gate_a_entered,
                 label='late3-a: gate_a_entered',
+                unresolved=(req_a,),
             )
 
             # Inject B late — after the one-shot look-ahead peek.
             await queue.put(req_b)
 
             # Wait for B's remote verify to enter (B has been merged + dispatched).
-            await wait_responsive(
-                gate_b_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            await lane_run.reaches(
+                gate_b_entered,
                 label='late3-b: gate_b_entered',
+                unresolved=(req_a, req_b),
             )
 
             # Release A → A's verify completes, A's advance_main fires, A lands.
             gate_a_release.set()
-            outcome_a = await wait_responsive(
-                req_a.result,
-                timeout=MERGE_RESULT_TIMEOUT,
-                label='late3-a: MergeOutcome',
-            )
+            outcome_a = await lane_run.outcome(req_a, timeout=None)
             assert outcome_a.status == 'done', f'A must land cleanly; got {outcome_a!r}'
 
             # A has landed → main == A's merge commit.  Now release B.
             gate_b_release.set()
-            outcome_b = await wait_responsive(
-                req_b.result,
-                timeout=MERGE_RESULT_TIMEOUT,
-                label='late3-b: MergeOutcome',
-            )
+            outcome_b = await lane_run.outcome(req_b, timeout=None)
         finally:
             await stop_merge_worker(worker, worker_task)
 
@@ -2250,14 +2250,12 @@ class TestLateArrivalGuards:
     async def test_attached_late_arrival_skip_verify_false(
         self, spec_git_repo: Path,
     ) -> None:
-        """task-1724 guard: the late-arrival attached item is a RealMergeItem.
+        """task-1724 guard: the attached late arrival is really verified.
 
-        The pending_spec_base ATTACH path creates B's item via the standard
-        speculative merge path in _merger_loop (:7146), which always produces a
-        RealMergeItem (task-1724 invariant: verify is never skipped). This test
-        asserts that directly by capturing B's item from the verifier queue and
-        checking its variant — the old skip_verify=False field was retired by
-        task ο in favor of this structural guarantee.
+        B arrives late and attaches to A's pending spec-base.  A holds the
+        local slot until B's verify has entered the remote.  The commit B
+        landed must be one the remote verified: a DecidedItem passthrough,
+        the only way to skip verify, would never reach a host.
         """
         git_config = _make_late_arrival_git_config()
         git_ops = GitOps(git_config, spec_git_repo)
@@ -2271,7 +2269,10 @@ class TestLateArrivalGuards:
 
         gate_b_prerelease = asyncio.Event()
         gate_b_prerelease.set()
-        fake_remote = _gated_runner(gate_b_prerelease, passed=True, name='sv7-laptop')
+        gate_b_entered = asyncio.Event()
+        fake_remote = _gated_runner(
+            gate_b_prerelease, gate_b_entered, passed=True, name='sv7-laptop',
+        )
 
         config = lane_scene_config(spec_git_repo, git_config)
         wt_a = await _make_branch_with_file(
@@ -2300,13 +2301,22 @@ class TestLateArrivalGuards:
 
             await queue.put(req_b)
 
-            gate_a_release.set()
+            # A is the _inflight head, hung in its verify, so it still holds
+            # the local slot: prefer_local must place B on the remote
+            # (orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire).
             await wait_responsive(
+                gate_b_entered.wait(),
+                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                label='sv7-b: gate_b_entered (B verifying on the remote while A holds local)',
+            )
+
+            gate_a_release.set()
+            outcome_a = await wait_responsive(
                 req_a.result,
                 timeout=MERGE_RESULT_TIMEOUT,
                 label='sv7-a: MergeOutcome',
             )
-            await wait_responsive(
+            outcome_b = await wait_responsive(
                 req_b.result,
                 timeout=MERGE_RESULT_TIMEOUT,
                 label='sv7-b: MergeOutcome',
@@ -2314,18 +2324,18 @@ class TestLateArrivalGuards:
         finally:
             await stop_merge_worker(worker, worker_task)
 
-        # B's verify actually RAN — the task-1724 guarantee, observed where it
-        # is observable: the injected verify port was asked about B.  The
-        # pending_spec_base ATTACH path builds B's item through the standard
-        # speculative merge path, which always produces a RealMergeItem; only a
-        # DecidedItem passthrough (never constructed here) would skip the verify,
-        # and it would show up as B never reaching the port at all.  The old
-        # capture spy on the private verifier queue asserted the item's VARIANT;
-        # this asserts the behaviour that variant exists to guarantee.
-        assert 'sv7-b' in verifier.verified, (
-            'B never reached the verify port, so the standard speculative merge '
-            'path did not run a real verify for it (task-1724: verify is never '
-            f'skipped); port saw {verifier.verified!r}'
+        assert outcome_a.status == 'done', f'A must land cleanly; got {outcome_a!r}'
+        assert outcome_b.status == 'done', f'B must land cleanly; got {outcome_b!r}'
+
+        # The task-1724 guarantee, observed where B's verify ran: on the remote.
+        remote_verified = [
+            call.args[0] for call in fake_remote.run_merge_verify.await_args_list
+        ]
+        assert outcome_b.merge_sha in remote_verified, (
+            'B landed a commit no host verified, so the standard speculative '
+            'merge path did not run a real verify for it (task-1724: verify is '
+            f'never skipped); remote verified {remote_verified!r}, B landed '
+            f'{outcome_b.merge_sha!r}, local port saw {verifier.verified!r}'
         )
 
     async def test_k1_sanity_late_arrival_attaches(self, spec_git_repo: Path) -> None:

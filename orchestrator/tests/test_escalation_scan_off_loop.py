@@ -153,9 +153,9 @@ class TestWorkflowScansRunOffLoop:
         f = _infra._make()
         f.wf.escalation_queue = probe
 
-        granted = await f.wf._collect_granted_files()
+        grants = await f.wf._collect_granted_files(answering=frozenset())
 
-        assert granted == ['a.py', 'b.py']
+        assert grants.granted == ('a.py', 'b.py')
         _assert_archive_scans_ran_off_loop(probe)
 
     async def test_wait_for_resolution_reads_resolutions_off_loop(

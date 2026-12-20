@@ -21,8 +21,8 @@ def test_background_loops_imports_nothing_from_the_composition_root():
     imported main, so an in-process ``sys.modules`` check would pass vacuously.
     The ``collect_checkpoint_targets`` round trip keeps the probe from passing
     if the import ever stops resolving. Prepending this tree's ``src`` to
-    PYTHONPATH pins the probe to it, as in
-    ``tests/reconciliation/test_status_snapshot_extraction.py::test_extraction_module_imports_nothing_from_the_sweep``.
+    PYTHONPATH pins the probe to this tree rather than to whichever checkout
+    the interpreter's editable install points at.
     """
     tree_under_test_src = Path(__file__).resolve().parents[1] / 'src'
     probe = (

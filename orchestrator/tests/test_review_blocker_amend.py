@@ -4,6 +4,9 @@ With no queue nobody can resolve a ``review_issues`` escalation, so the resume t
 never carries the blocker. The loop instead hands the blocking issues to the implementer as an
 amendment pass that counts against the amendment allowance, and blocks once that is spent. A
 workflow with a queue still escalates.
+
+An amendment that overwrote the plan, of the blockers or of in-scope suggestions, blocks when
+there is no queue to resolve it, and escalates when there is one (task 11768).
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ pytestmark = pytest.mark.asyncio
 
 _B1, _S1 = review_issue('b1', 'blocking'), review_issue('s1')
 _B2, _S2 = review_issue('b2', 'blocking'), review_issue('s2')
+_LOCKED_S = {**review_issue('s3'), 'location': 'src/foo/s3.py:2'}
 
 
 @pytest.fixture
@@ -62,7 +66,7 @@ async def test_a_capped_blocker_is_amended_with_the_blockers_alone(
     outcome = await wf._execute_verify_review_loop()
 
     assert outcome == WorkflowOutcome.DONE
-    assert wf.metrics.review_rounds[0] == ReviewRoundCounts(1, 1)
+    assert wf.metrics.review_rounds[0] == ReviewRoundCounts(1, 1, tree='TREE1')
     assert len(wf.metrics.review_rounds) == 2
     assert wf.metrics.amendment_rounds == 1
     assert wf.artifacts is not None
@@ -101,14 +105,18 @@ async def test_a_capped_blocker_after_the_allowance_is_spent_blocks(tmp_path: Pa
     assert wf.artifacts.get_amendment_rounds_total() == 1
 
 
-async def test_a_blocker_amendment_that_overwrote_the_plan_escalates_uncounted(tmp_path: Path):
+async def test_a_blocker_amendment_that_overwrote_the_plan_blocks_uncounted(tmp_path: Path):
     wf = review_loop_workflow(tmp_path, max_review_cycles=1)
     wf._amend = AsyncMock(return_value=False)
     wf._review = AsyncMock(return_value=review_aggregation([_B1], [_S1]))
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._mark_blocked = mark_blocked
 
     outcome = await wf._execute_verify_review_loop()
 
-    assert outcome == WorkflowOutcome.ESCALATED
+    assert outcome == WorkflowOutcome.BLOCKED
+    assert mark_blocked.await_args is not None
+    assert _B1['description'] in mark_blocked.await_args.kwargs['detail']
     cast(AsyncMock, wf._review).assert_awaited_once()
     assert wf.metrics.amendment_rounds == 0
 
@@ -124,3 +132,34 @@ async def test_a_capped_blocker_with_a_queue_still_escalates(tmp_path: Path):
     assert outcome == WorkflowOutcome.ESCALATED
     cast(AsyncMock, wf._amend).assert_not_awaited()
     assert [e.category for e in queue.get_by_task(wf.task_id)] == ['review_issues']
+
+
+async def test_a_suggestion_amendment_that_overwrote_the_plan_blocks_with_no_queue(tmp_path: Path):
+    wf = review_loop_workflow(tmp_path, modules=['src/foo'])
+    wf._amend = AsyncMock(return_value=False)
+    wf._review = AsyncMock(return_value=review_aggregation([], [_LOCKED_S]))
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._mark_blocked = mark_blocked
+
+    outcome = await wf._execute_verify_review_loop()
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    cast(AsyncMock, wf._amend).assert_awaited_once_with([_LOCKED_S], 1)
+    assert mark_blocked.await_args is not None
+    assert _LOCKED_S['description'] in mark_blocked.await_args.kwargs['detail']
+    assert wf.metrics.amendment_rounds == 0
+
+
+async def test_a_suggestion_amendment_that_overwrote_the_plan_escalates_with_a_queue(tmp_path: Path):
+    wf = review_loop_workflow(tmp_path, modules=['src/foo'])
+    wf.escalation_queue = EscalationQueue(tmp_path / 'esc')
+    wf._amend = AsyncMock(return_value=False)
+    wf._review = AsyncMock(return_value=review_aggregation([], [_LOCKED_S]))
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._mark_blocked = mark_blocked
+
+    outcome = await wf._execute_verify_review_loop()
+
+    assert outcome == WorkflowOutcome.ESCALATED
+    cast(AsyncMock, wf._amend).assert_awaited_once_with([_LOCKED_S], 1)
+    mark_blocked.assert_not_awaited()

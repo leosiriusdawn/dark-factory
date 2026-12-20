@@ -38,6 +38,7 @@ from _store_mutation_preflight_contract import (
     neutralise_fixture,
 )
 from _topic_slug_migration_doubles import (
+    StoresDouble,
     by_reason,
     census_client,
     fail_writes_moving_back_to,
@@ -47,6 +48,7 @@ from _topic_slug_migration_doubles import (
     refuse_writes_to,
     result_row,
     task_listing,
+    without_backends,
     write_boundary_service,
 )
 from df_pytest_child_env import workspace_child_env
@@ -157,22 +159,8 @@ def _backend(
     return backend
 
 
-def _service_with(backend: AsyncMock) -> AsyncMock:
-    """A ``MemoryService`` double exposing the backend as ``.mem0``.
-
-    Reaching the backend through the service (the
-    ``consolidate_namespace_families.py`` pattern) rather than constructing one
-    separately is what lets a single injected object serve both the reads and
-    the writes — so an end-to-end test cannot accidentally scroll one store and
-    write to another.
-    """
-    service = AsyncMock()
-    service.mem0 = backend
-    return service
-
-
 class TestEnumerateTopicBearing:
-    """``enumerate_topic_bearing(service, project_id, *, categories, page_size, max_pages)``.
+    """``enumerate_topic_bearing(mem0, project_id, *, categories, page_size, max_pages)``.
 
     The corpus boundary.  Three measured constraints force its shape:
 
@@ -201,7 +189,7 @@ class TestEnumerateTopicBearing:
         """
         scrolls: list = []
         backend = _backend({}, scroll_calls=scrolls)
-        await _mod.enumerate_topic_bearing(_service_with(backend), 'dark_factory')
+        await _mod.enumerate_topic_bearing(backend, 'dark_factory')
         scrolled = [filters['category'] for _scope, filters, _kw in scrolls]
         assert scrolled == list(_mod.census_categories())
         assert len(scrolled) == len(set(scrolled)), 'one scroll per category'
@@ -209,23 +197,25 @@ class TestEnumerateTopicBearing:
 
     @pytest.mark.asyncio
     async def test_uses_the_paginating_scroll_not_the_capped_list_read(self):
-        """``get_memories_by_metadata`` would cover a prefix and call it whole.
+        """``scroll_by_metadata`` and ``get_all`` would cover a prefix and call it whole.
 
-        It returns a bare list with no ``total``, so a capped read is
+        Each returns one capped page with no ``total``, so a capped read is
         indistinguishable from a complete one at this seam — exactly the
         silent truncation this script must not build its coverage claim on.
         """
-        backend = _backend({})
-        service = _service_with(backend)
-        await _mod.enumerate_topic_bearing(service, 'dark_factory')
-        service.get_memories_by_metadata.assert_not_awaited()
+        scrolls: list = []
+        backend = _backend({}, scroll_calls=scrolls)
+        await _mod.enumerate_topic_bearing(backend, 'dark_factory')
+        assert scrolls, 'positive control: the paginating scroll was read'
+        backend.scroll_by_metadata.assert_not_awaited()
+        backend.get_all.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_forwards_page_size_and_max_pages(self):
         scrolls: list = []
         backend = _backend({}, scroll_calls=scrolls)
         await _mod.enumerate_topic_bearing(
-            _service_with(backend), 'dark_factory', page_size=250, max_pages=7,
+            backend, 'dark_factory', page_size=250, max_pages=7,
         )
         _scope, _filters, kwargs = scrolls[0]
         assert kwargs['page_size'] == 250
@@ -245,7 +235,7 @@ class TestEnumerateTopicBearing:
         records = [rec(f'm{i}', 'conforming-topic') for i in range(10_000)]
         backend = _backend({category: records})
         result = await _mod.enumerate_topic_bearing(
-            _service_with(backend), 'dark_factory', categories=[category],
+            backend, 'dark_factory', categories=[category],
         )
         assert result['records'] == []
 
@@ -259,7 +249,7 @@ class TestEnumerateTopicBearing:
             rec('m3'),
         ]})
         result = await _mod.enumerate_topic_bearing(
-            _service_with(backend), 'dark_factory', categories=[category],
+            backend, 'dark_factory', categories=[category],
         )
         assert [r['id'] for r in result['records']] == ['m1']
         assert result['records'][0]['metadata'] == {
@@ -285,7 +275,7 @@ class TestEnumerateTopicBearing:
         ]})
 
         result = await _mod.enumerate_topic_bearing(
-            _service_with(backend), 'dark_factory', categories=[category],
+            backend, 'dark_factory', categories=[category],
         )
 
         assert [(r['id'], r['metadata']['topic']) for r in result['records']] == [
@@ -308,7 +298,7 @@ class TestEnumerateTopicBearing:
         log: list = []
         backend = _backend({category: [rec('m1', 'a_b')]}, call_log=log)
         await _mod.enumerate_topic_bearing(
-            _service_with(backend), 'dark_factory', categories=[category],
+            backend, 'dark_factory', categories=[category],
         )
         assert log == [('count', category), ('scroll', category), ('count', category)]
 
@@ -317,7 +307,7 @@ class TestEnumerateTopicBearing:
         category = _mod.census_categories()[0]
         backend = _backend({category: [rec('m1', 'a_b')]})
         result = await _mod.enumerate_topic_bearing(
-            _service_with(backend), 'dark_factory', categories=[category],
+            backend, 'dark_factory', categories=[category],
         )
         cell = result['coverage'][category]
         assert cell == {
@@ -338,7 +328,7 @@ class TestEnumerateTopicBearing:
             {category: [rec('m1', 'a_b')]}, counts_by_category={category: 5},
         )
         result = await _mod.enumerate_topic_bearing(
-            _service_with(backend), 'dark_factory', categories=[category],
+            backend, 'dark_factory', categories=[category],
         )
         cell = result['coverage'][category]
         assert cell['expected'] == 5
@@ -363,7 +353,7 @@ class TestEnumerateTopicBearing:
             recounts_by_category={category: 1},
         )
         result = await _mod.enumerate_topic_bearing(
-            _service_with(backend), 'dark_factory', categories=[category],
+            backend, 'dark_factory', categories=[category],
         )
         cell = result['coverage'][category]
         assert (cell['expected'], cell['scrolled'], cell['recount']) == (2, 1, 1)
@@ -387,7 +377,7 @@ class TestEnumerateTopicBearing:
             scroll_raises={first: _mod.ScrollPageBudgetExhausted('budget')},
         )
         result = await _mod.enumerate_topic_bearing(
-            _service_with(backend), 'dark_factory', categories=categories,
+            backend, 'dark_factory', categories=categories,
         )
         assert result['complete'] is False
         entries = by_reason(result['skips'], 'scroll_budget_exhausted')
@@ -411,7 +401,7 @@ class TestEnumerateTopicBearing:
             scroll_raises={first: _mod.ScrollPageBudgetExhausted('budget')},
         )
         result = await _mod.enumerate_topic_bearing(
-            _service_with(backend), 'dark_factory', categories=categories,
+            backend, 'dark_factory', categories=categories,
         )
         assert {r['id'] for r in result['records']} == {'m1', 'm2'}
         assert result['coverage'][second]['complete'] is True
@@ -429,7 +419,7 @@ class TestEnumerateTopicBearing:
         """Each scroll is scoped to the project being enumerated."""
         scrolls: list = []
         backend = _backend({}, scroll_calls=scrolls)
-        await _mod.enumerate_topic_bearing(_service_with(backend), 'reify')
+        await _mod.enumerate_topic_bearing(backend, 'reify')
         scope, _filters, _kw = scrolls[0]
         assert scope.project_id == 'reify'
 
@@ -713,14 +703,14 @@ def _census(*, covered=('dark_factory',), tasks=(), failures=(), roots=('/repo',
         covered_projects=frozenset(covered), failures=tuple(failures))
 
 
-async def run_sweep(service, **kwargs) -> dict:
+async def run_sweep(stores, **kwargs) -> dict:
     """``_mod.run`` under a name that reads as a sweep at the call site.
 
     These fixture corpora carry no gates, so the census defaults to a
     complete, gate-free one over the swept projects.
     """
     kwargs.setdefault('gates', _census(covered=kwargs.get('projects', _mod.DEFAULT_PROJECTS)))
-    return await _mod.run(service, **kwargs)
+    return await _mod.run(stores, **kwargs)
 
 
 def resolve_exit(report: dict) -> int:
@@ -762,9 +752,12 @@ class _FakeCorpus:
     def topic_of(self, project_id: str, memory_id: str) -> object:
         return self.by_project[project_id][memory_id]['metadata'].get('topic')
 
-    def service(self) -> MagicMock:
+    def stores(self) -> StoresDouble:
+        """One run's matched pair over this corpus, as ``maintenance_stores`` yields it."""
+        return StoresDouble(service=self._service(), mem0=self._backend())
+
+    def _backend(self) -> MagicMock:
         corpus = self
-        service = MagicMock()
         backend = MagicMock()
 
         async def _scroll_all_by_metadata(scope, filters, **_kwargs):
@@ -780,7 +773,11 @@ class _FakeCorpus:
 
         backend.scroll_all_by_metadata = _scroll_all_by_metadata
         backend.count_by_metadata = AsyncMock(side_effect=_count_by_metadata)
-        service.mem0 = backend
+        return backend
+
+    def _service(self) -> MagicMock:
+        corpus = self
+        service = without_backends(MagicMock())
 
         async def _get_memory_by_id(*, project_id, memory_id):
             record = corpus.by_project.get(project_id, {}).get(memory_id)
@@ -814,24 +811,24 @@ def _crec(memory_id: str, topic: object, *,
     return {'id': memory_id, 'created_at': '2026-01-01T00:00:00Z', 'metadata': metadata}
 
 
-def _run_service(records: dict[str, list[dict]] | None = None) -> tuple[MagicMock, _FakeCorpus]:
+def _run_stores(records: dict[str, list[dict]] | None = None) -> tuple[StoresDouble, _FakeCorpus]:
     corpus = _FakeCorpus(records if records is not None else {})
-    return corpus.service(), corpus
+    return corpus.stores(), corpus
 
 
 class TestRun:
-    """``run(memory_service, *, projects, apply, client, gate_tasks)``.
+    """``run(stores, *, gates, projects, apply, client, topics)``.
 
     The whole sweep: enumerate, plan, pair, write, verify, report.
     """
 
     @pytest.mark.asyncio
     async def test_a_dry_run_plans_the_work_and_writes_nothing(self):
-        service, corpus = _run_service({
+        stores, corpus = _run_stores({
             'dark_factory': [_crec('m1', 'legacy_topic'), _crec('m2', 'good-topic')],
         })
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=False)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=False)
 
         assert report['apply'] is False
         assert report['outcomes'].get('would_rename') == 1
@@ -840,25 +837,43 @@ class TestRun:
 
     @pytest.mark.asyncio
     async def test_an_apply_run_moves_the_slug(self):
-        service, corpus = _run_service({
+        stores, corpus = _run_stores({
             'dark_factory': [_crec('m1', 'legacy_topic')],
         })
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert report['outcomes'].get('renamed') == 1
         assert corpus.topic_of('dark_factory', 'm1') == 'legacy-topic'
 
     @pytest.mark.asyncio
+    async def test_the_sweep_scrolls_the_stores_mem0_and_writes_through_its_service(self):
+        """One value carries the matched pair, so a run reads and writes one store.
+
+        The service double has no backend handle, as a real MemoryService
+        exposes none, so the scroll can only come from ``stores.mem0``.
+        """
+        stores, corpus = _run_stores({'dark_factory': [_crec('m1', 'legacy_topic')]})
+
+        await run_sweep(stores, projects=('dark_factory',), apply=True)
+
+        assert not hasattr(stores.service, 'mem0')
+        assert corpus.scrolls
+        stores.mem0.count_by_metadata.assert_awaited()
+        assert [awaited.kwargs['memory_id']
+                for awaited in stores.service.update_memory.await_args_list] == ['m1']
+        stores.service.count_memories_by_metadata.assert_awaited()
+
+    @pytest.mark.asyncio
     async def test_a_second_run_over_the_mutated_store_plans_zero_writes(self):
         """Idempotence — only a stateful double can state this at all."""
-        service, corpus = _run_service({
+        stores, corpus = _run_stores({
             'dark_factory': [_crec('m1', 'legacy_topic'), _crec('m2', 'legacy_topic')],
         })
 
-        await run_sweep(service, projects=('dark_factory',), apply=True)
+        await run_sweep(stores, projects=('dark_factory',), apply=True)
         writes_after_first = len(corpus.writes)
-        second = await run_sweep(service, projects=('dark_factory',), apply=True)
+        second = await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert writes_after_first == 2
         assert len(corpus.writes) == 2
@@ -868,9 +883,9 @@ class TestRun:
 
     @pytest.mark.asyncio
     async def test_the_report_carries_every_skip_bucket_pre_seeded(self):
-        service, _corpus = _run_service({'dark_factory': []})
+        stores, _corpus = _run_stores({'dark_factory': []})
 
-        report = await run_sweep(service, projects=('dark_factory',))
+        report = await run_sweep(stores, projects=('dark_factory',))
 
         for bucket in _mod.SKIP_BUCKETS:
             assert bucket in report['skips'], bucket
@@ -878,12 +893,12 @@ class TestRun:
 
     @pytest.mark.asyncio
     async def test_it_sweeps_every_requested_project(self):
-        service, _corpus = _run_service({
+        stores, _corpus = _run_stores({
             'dark_factory': [_crec('m1', 'a_topic')],
             'reify': [_crec('m2', 'b_topic')],
         })
 
-        report = await run_sweep(service, projects=('dark_factory', 'reify'))
+        report = await run_sweep(stores, projects=('dark_factory', 'reify'))
 
         assert report['projects'] == ['dark_factory', 'reify']
         assert {r['project_id'] for r in report['results']} == {'dark_factory', 'reify'}
@@ -891,20 +906,20 @@ class TestRun:
     @pytest.mark.asyncio
     async def test_the_report_states_it_is_NOT_bounded(self):
         """The sibling reports ``bounded: True``; this one must not."""
-        service, _corpus = _run_service({'dark_factory': []})
+        stores, _corpus = _run_stores({'dark_factory': []})
 
-        report = await run_sweep(service, projects=('dark_factory',))
+        report = await run_sweep(stores, projects=('dark_factory',))
 
         assert report['bounded'] is False
         assert 'corpus' in report['scope']
 
     @pytest.mark.asyncio
     async def test_a_collision_is_refused_and_recorded_end_to_end(self):
-        service, corpus = _run_service({
+        stores, corpus = _run_stores({
             'dark_factory': [_crec('m1', 'dup_topic'), _crec('m2', 'dup-topic')],
         })
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert report['skips']['slug_collision']
         assert corpus.topic_of('dark_factory', 'm1') == 'dup_topic'
@@ -912,19 +927,19 @@ class TestRun:
 
     @pytest.mark.asyncio
     async def test_the_residue_probe_runs_and_files_nothing_when_drained(self):
-        service, _corpus = _run_service({
+        stores, _corpus = _run_stores({
             'dark_factory': [_crec('m1', 'legacy_topic')],
         })
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert report['skips']['legacy_slug_residue'] == []
 
     @pytest.mark.asyncio
     async def test_coverage_is_reported_per_project_and_category(self):
-        service, _corpus = _run_service({'dark_factory': [_crec('m1', 'a_topic')]})
+        stores, _corpus = _run_stores({'dark_factory': [_crec('m1', 'a_topic')]})
 
-        report = await run_sweep(service, projects=('dark_factory',))
+        report = await run_sweep(stores, projects=('dark_factory',))
 
         assert set(report['coverage']['dark_factory']) == set(_mod.census_categories())
         assert report['coverage_complete'] is True
@@ -948,11 +963,11 @@ class TestRunApplyStoreMutationPreflight:
         calls: list[dict] = []
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw))
-        service, _corpus = _run_service({
+        stores, _corpus = _run_stores({
             'dark_factory': [_crec('m1', 'a_topic'), _crec('m2', 'b_topic')],
         })
 
-        await run_sweep(service, projects=('dark_factory',), apply=True)
+        await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert [call['operation'] for call in calls] == ['normalize_topic_slugs --apply']
 
@@ -961,19 +976,19 @@ class TestRunApplyStoreMutationPreflight:
         calls: list[dict] = []
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw))
-        service, _corpus = _run_service({'dark_factory': [_crec('m1', 'a_topic')]})
+        stores, _corpus = _run_stores({'dark_factory': [_crec('m1', 'a_topic')]})
 
-        await run_sweep(service, projects=('dark_factory',), apply=False)
+        await run_sweep(stores, projects=('dark_factory',), apply=False)
 
         assert calls == []
 
     @pytest.mark.asyncio
     async def test_a_refusal_scrolls_nothing_and_re_raises(self, monkeypatch):
         deny(_mod, monkeypatch)
-        service, corpus = _run_service({'dark_factory': [_crec('m1', 'a_topic')]})
+        stores, corpus = _run_stores({'dark_factory': [_crec('m1', 'a_topic')]})
 
         with pytest.raises(StoreMutationUnavailable, match=SENTINEL):
-            await run_sweep(service, projects=('dark_factory',), apply=True)
+            await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert corpus.scrolls == []
         assert corpus.writes == []
@@ -984,13 +999,13 @@ class TestRunApplyStoreMutationPreflight:
     ):
         """stdout carries the machine-read artifact; a diagnosis must not."""
         deny(_mod, monkeypatch)
-        service, _corpus = _run_service({'dark_factory': []})
+        stores, _corpus = _run_stores({'dark_factory': []})
 
         with (
             caplog.at_level('ERROR', logger='normalize_topic_slugs'),
             pytest.raises(StoreMutationUnavailable),
         ):
-            await run_sweep(service, projects=('dark_factory',), apply=True)
+            await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert capsys.readouterr().out == ''
         message = '\n'.join(r.message for r in caplog.records)
@@ -1004,13 +1019,13 @@ class TestRunApplyStoreMutationPreflight:
         self, monkeypatch, caplog,
     ):
         deny(_mod, monkeypatch)
-        service, _corpus = _run_service({'dark_factory': []})
+        stores, _corpus = _run_stores({'dark_factory': []})
 
         with (
             caplog.at_level('ERROR', logger='normalize_topic_slugs'),
             pytest.raises(StoreMutationUnavailable),
         ):
-            await run_sweep(service, projects=('dark_factory',), apply=True)
+            await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         (record,) = fail_closed_records(caplog, 'normalize_topic_slugs')
         assert SENTINEL in record.getMessage()
@@ -1039,10 +1054,10 @@ class TestRunRequiresACompleteGateCensus:
 
     @pytest.mark.asyncio
     async def test_a_run_without_a_census_fails_at_the_call(self):
-        service, corpus = _run_service({'dark_factory': [_crec('m1', 'legacy_topic')]})
+        stores, corpus = _run_stores({'dark_factory': [_crec('m1', 'legacy_topic')]})
 
         with pytest.raises(TypeError):
-            await _mod.run(service, projects=('dark_factory',))
+            await _mod.run(stores, projects=('dark_factory',))
 
         assert corpus.scrolls == []
 
@@ -1050,14 +1065,14 @@ class TestRunRequiresACompleteGateCensus:
     async def test_apply_over_an_uncovered_project_refuses_before_any_scroll(
         self, caplog, capsys,
     ):
-        service, corpus = _run_service({'dark_factory': [_crec('m1', 'legacy_topic')]})
+        stores, corpus = _run_stores({'dark_factory': [_crec('m1', 'legacy_topic')]})
         client = mcp_client()
 
         with (
             caplog.at_level('ERROR', logger='normalize_topic_slugs'),
             pytest.raises(_mod.GateCensusIncomplete) as refused,
         ):
-            await run_sweep(service, projects=('dark_factory',), apply=True,
+            await run_sweep(stores, projects=('dark_factory',), apply=True,
                             client=client, gates=_census(covered=('reify',)))
 
         assert corpus.scrolls == []
@@ -1071,7 +1086,7 @@ class TestRunRequiresACompleteGateCensus:
 
     @pytest.mark.asyncio
     async def test_apply_with_any_census_failure_refuses_the_same_way(self, caplog):
-        service, corpus = _run_service({'dark_factory': [_crec('m1', 'legacy_topic')]})
+        stores, corpus = _run_stores({'dark_factory': [_crec('m1', 'legacy_topic')]})
         client = mcp_client()
         census = _census(covered=('dark_factory',), failures=[_census_failure('/rf')])
 
@@ -1079,7 +1094,7 @@ class TestRunRequiresACompleteGateCensus:
             caplog.at_level('ERROR', logger='normalize_topic_slugs'),
             pytest.raises(_mod.GateCensusIncomplete),
         ):
-            await run_sweep(service, projects=('dark_factory',), apply=True,
+            await run_sweep(stores, projects=('dark_factory',), apply=True,
                             client=client, gates=census)
 
         assert corpus.scrolls == []
@@ -1090,14 +1105,14 @@ class TestRunRequiresACompleteGateCensus:
     @pytest.mark.asyncio
     async def test_a_dry_run_over_a_gap_completes_and_reports_it(self):
         """The dry run shows what --apply would do, and "refuse" is part of that."""
-        service, corpus = _run_service({
+        stores, corpus = _run_stores({
             'dark_factory': [_crec('m1', 'legacy_topic'), _crec('m2', '!!!')],
             'reify': [],
         })
         failure = _census_failure('/df')
         census = _census(covered=('reify',), failures=[failure])
 
-        report = await run_sweep(service, projects=('dark_factory', 'reify'),
+        report = await run_sweep(stores, projects=('dark_factory', 'reify'),
                                  apply=False, gates=census)
 
         bucket = report['skips']['gate_census_incomplete']
@@ -1113,9 +1128,9 @@ class TestRunRequiresACompleteGateCensus:
     @pytest.mark.asyncio
     async def test_the_gap_alone_is_what_fails_that_dry_run(self):
         records = {'dark_factory': [_crec('m1', 'legacy_topic')]}
-        complete = await run_sweep(_run_service(records)[0], projects=('dark_factory',),
+        complete = await run_sweep(_run_stores(records)[0], projects=('dark_factory',),
                                    gates=_census(covered=('dark_factory',)))
-        gapped = await run_sweep(_run_service(records)[0], projects=('dark_factory',),
+        gapped = await run_sweep(_run_stores(records)[0], projects=('dark_factory',),
                                  gates=_census(covered=()))
 
         assert complete['skips']['gate_census_incomplete'] == []
@@ -1124,13 +1139,13 @@ class TestRunRequiresACompleteGateCensus:
 
     @pytest.mark.asyncio
     async def test_a_gate_of_an_unswept_project_is_neither_paired_nor_an_orphan(self):
-        service, _corpus = _run_service({'dark_factory': [_crec('m1', 'legacy_topic')]})
+        stores, _corpus = _run_stores({'dark_factory': [_crec('m1', 'legacy_topic')]})
         census = _census(
             covered=('dark_factory', 'reify'),
             tasks=[gate_task('6852', 'legacy_topic', project_id='reify'),
                    gate_task('6853', 'ghost_topic', project_id='reify')])
 
-        report = await run_sweep(service, projects=('dark_factory',), gates=census)
+        report = await run_sweep(stores, projects=('dark_factory',), gates=census)
 
         assert report['gate_results'] == []
         assert report['skips']['orphan_gate_topic'] == []
@@ -1138,11 +1153,11 @@ class TestRunRequiresACompleteGateCensus:
     @pytest.mark.asyncio
     async def test_the_report_carries_the_census_as_sorted_lists(self):
         """A frozenset through ``default=str`` renders in hash order, not a diffable one."""
-        service, _corpus = _run_service({'dark_factory': [], 'reify': []})
+        stores, _corpus = _run_stores({'dark_factory': [], 'reify': []})
         census = _census(roots=('/rf', '/df'), covered=('reify', 'dark_factory'),
                          tasks=[gate_task('4220', 'good-topic')])
 
-        report = await run_sweep(service, projects=('dark_factory', 'reify'), gates=census)
+        report = await run_sweep(stores, projects=('dark_factory', 'reify'), gates=census)
 
         assert report['gate_census'] == {
             'roots': ['/df', '/rf'],
@@ -1153,17 +1168,17 @@ class TestRunRequiresACompleteGateCensus:
 
     @pytest.mark.asyncio
     async def test_an_incomplete_census_is_complete_false_in_the_report(self):
-        service, _corpus = _run_service({'dark_factory': []})
+        stores, _corpus = _run_stores({'dark_factory': []})
 
-        report = await run_sweep(service, projects=('dark_factory',), gates=_census(covered=()))
+        report = await run_sweep(stores, projects=('dark_factory',), gates=_census(covered=()))
 
         assert report['gate_census']['complete'] is False
 
     @pytest.mark.asyncio
     async def test_the_markdown_says_an_incomplete_census_is_incomplete(self):
-        service, _corpus = _run_service({'dark_factory': [_crec('m1', 'legacy_topic')]})
+        stores, _corpus = _run_stores({'dark_factory': [_crec('m1', 'legacy_topic')]})
 
-        report = await run_sweep(service, projects=('dark_factory',), gates=_census(covered=()))
+        report = await run_sweep(stores, projects=('dark_factory',), gates=_census(covered=()))
         section = _gates_section(report)
 
         assert '_no gate-backed topic in this sweep_' not in section
@@ -1171,9 +1186,9 @@ class TestRunRequiresACompleteGateCensus:
 
     @pytest.mark.asyncio
     async def test_the_markdown_still_says_no_gate_over_a_complete_census(self):
-        service, _corpus = _run_service({'dark_factory': [_crec('m1', 'legacy_topic')]})
+        stores, _corpus = _run_stores({'dark_factory': [_crec('m1', 'legacy_topic')]})
 
-        report = await run_sweep(service, projects=('dark_factory',),
+        report = await run_sweep(stores, projects=('dark_factory',),
                                  gates=_census(covered=('dark_factory',)))
 
         assert '_no gate-backed topic in this sweep_' in _gates_section(report)
@@ -1272,14 +1287,14 @@ class TestNonSlugTopicsReachTheReport:
 
     @pytest.mark.asyncio
     async def test_a_non_slug_topic_is_listed_counted_and_fails_the_run(self):
-        service, _corpus = _run_service({'dark_factory': [
+        stores, _corpus = _run_stores({'dark_factory': [
             _crec('n1', ['a', 'b']),
             _crec('n2', 42),
             _crec('n3', ''),
             _crec('m1', 'legacy_topic'),
         ]})
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=False)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=False)
 
         unfoldable = report['skips']['topic_unfoldable']
         assert [(e['memory_id'], e['topic_type']) for e in unfoldable] == [
@@ -1313,10 +1328,10 @@ class TestFailedRowsAreListedInTheirBuckets:
 
     @pytest.mark.asyncio
     async def test_a_refused_write_is_listed_under_update_failed(self):
-        service, _corpus = _run_service({'dark_factory': [_crec('m1', 'legacy_topic')]})
-        refuse_writes_to(service, 'm1')
+        stores, _corpus = _run_stores({'dark_factory': [_crec('m1', 'legacy_topic')]})
+        refuse_writes_to(stores.service, 'm1')
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert [(r['memory_id'], r['error_type']) for r in report['skips']['update_failed']] == [
             ('m1', 'write_refused'),
@@ -1330,13 +1345,13 @@ class TestFailedRowsAreListedInTheirBuckets:
 
     @pytest.mark.asyncio
     async def test_a_held_gate_pair_is_listed_under_gate_lockstep_failed(self):
-        service, _corpus = _run_service({'dark_factory': [
+        stores, _corpus = _run_stores({'dark_factory': [
             _crec('df1', 'gate_slug'), _crec('df2', 'gate_slug'),
         ]})
-        refuse_writes_to(service, 'df2')
+        refuse_writes_to(stores.service, 'df2')
 
         report = await run_sweep(
-            service, projects=('dark_factory',), apply=True, client=mcp_client(),
+            stores, projects=('dark_factory',), apply=True, client=mcp_client(),
             gates=_census(covered=('dark_factory',), tasks=[gate_task('4220', 'gate_slug')]))
 
         assert [r['memory_id'] for r in report['skips']['update_failed']] == ['df2']
@@ -1364,10 +1379,10 @@ class TestPartialUngatedGroup:
 
     @pytest.mark.asyncio
     async def test_a_straggler_that_moved_elsewhere_is_reported_only_in_its_own_bucket(self):
-        service, corpus = _run_service({'dark_factory': [
+        stores, corpus = _run_stores({'dark_factory': [
             _crec('m1', 'legacy_topic'), _crec('m2', 'legacy_topic'),
         ]})
-        forward = service.get_memory_by_id.side_effect
+        forward = stores.service.get_memory_by_id.side_effect
 
         async def _read(**kwargs):
             record = await forward(**kwargs)
@@ -1375,9 +1390,9 @@ class TestPartialUngatedGroup:
                 record['metadata']['topic'] = 'someone-else-set-this'
             return record
 
-        service.get_memory_by_id = AsyncMock(side_effect=_read)
+        stores.service.get_memory_by_id = AsyncMock(side_effect=_read)
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert report['skips']['ungated_partial_rename'] == []
         assert 'ungated_partial_rename' not in report['outcomes']
@@ -1387,12 +1402,12 @@ class TestPartialUngatedGroup:
         assert "'m2'" not in section
 
     @staticmethod
-    def _split_corpus() -> tuple[MagicMock, _FakeCorpus]:
-        service, corpus = _run_service({'dark_factory': [
+    def _split_corpus() -> tuple[StoresDouble, _FakeCorpus]:
+        stores, corpus = _run_stores({'dark_factory': [
             _crec('m1', 'legacy_topic'), _crec('m2', 'legacy_topic'),
         ]})
-        refuse_writes_to(service, 'm2')
-        return service, corpus
+        refuse_writes_to(stores.service, 'm2')
+        return stores, corpus
 
     @staticmethod
     def _held_group_entry(report: dict) -> dict:
@@ -1402,9 +1417,9 @@ class TestPartialUngatedGroup:
 
     @pytest.mark.asyncio
     async def test_a_partial_apply_rolls_back_and_a_second_apply_finishes_the_move(self):
-        service, corpus = self._split_corpus()
+        stores, corpus = self._split_corpus()
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert corpus.topic_of('dark_factory', 'm1') == 'legacy_topic'
         assert corpus.topic_of('dark_factory', 'm2') == 'legacy_topic'
@@ -1425,7 +1440,7 @@ class TestPartialUngatedGroup:
         assert "moved_memory_ids=['m1']" in section
         assert 'on_new_slug_memory_ids=[]' in section
 
-        second = await run_sweep(corpus.service(), projects=('dark_factory',), apply=True)
+        second = await run_sweep(corpus.stores(), projects=('dark_factory',), apply=True)
 
         assert corpus.topic_of('dark_factory', 'm1') == 'legacy-topic'
         assert corpus.topic_of('dark_factory', 'm2') == 'legacy-topic'
@@ -1436,10 +1451,10 @@ class TestPartialUngatedGroup:
     @pytest.mark.asyncio
     async def test_a_failed_rollback_leaves_the_split_named_and_a_re_run_refuses_the_straggler(self):
         """The documented residual: a double failure is reported, then finished by hand."""
-        service, corpus = self._split_corpus()
-        fail_writes_moving_back_to(service, 'm1', 'legacy_topic')
+        stores, corpus = self._split_corpus()
+        fail_writes_moving_back_to(stores.service, 'm1', 'legacy_topic')
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert corpus.topic_of('dark_factory', 'm1') == 'legacy-topic'
         assert corpus.topic_of('dark_factory', 'm2') == 'legacy_topic'
@@ -1447,17 +1462,17 @@ class TestPartialUngatedGroup:
         assert [failure['memory_id'] for failure in entry['undo_failures']] == ['m1']
         assert entry['on_new_slug_memory_ids'] == ['m1']
 
-        second = await run_sweep(corpus.service(), projects=('dark_factory',), apply=True)
+        second = await run_sweep(corpus.stores(), projects=('dark_factory',), apply=True)
 
         assert [e['memory_ids'] for e in second['skips']['slug_collision']] == [['m2']]
 
     @pytest.mark.asyncio
     async def test_a_slug_that_fully_moved_leaves_the_bucket_present_and_empty(self):
-        service, _corpus = _run_service({'dark_factory': [
+        stores, _corpus = _run_stores({'dark_factory': [
             _crec('m1', 'legacy_topic'), _crec('m2', 'legacy_topic'),
         ]})
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert report['skips']['ungated_partial_rename'] == []
         assert 'ungated_partial_rename' not in report['outcomes']
@@ -1578,9 +1593,9 @@ class TestBaselineDelta:
 
     @pytest.mark.asyncio
     async def test_the_report_carries_the_baseline_and_its_provenance(self):
-        service, _corpus = _run_service({'dark_factory': []})
+        stores, _corpus = _run_stores({'dark_factory': []})
 
-        block = (await run_sweep(service, projects=('dark_factory',)))['baseline_delta']
+        block = (await run_sweep(stores, projects=('dark_factory',)))['baseline_delta']
 
         assert block['baseline_distinct_non_conforming'] == 103
         assert 'ad707e72' in block['baseline_source']
@@ -1589,9 +1604,9 @@ class TestBaselineDelta:
     @pytest.mark.asyncio
     async def test_the_history_records_the_direction_of_travel(self):
         """98 -> 103 is the fact that makes a pinned live count indefensible."""
-        service, _corpus = _run_service({'dark_factory': []})
+        stores, _corpus = _run_stores({'dark_factory': []})
 
-        block = (await run_sweep(service, projects=('dark_factory',)))['baseline_delta']
+        block = (await run_sweep(stores, projects=('dark_factory',)))['baseline_delta']
 
         assert '98' in str(block['baseline_history'])
         assert '103' in str(block['baseline_history'])
@@ -1605,43 +1620,43 @@ class TestBaselineDelta:
         all: counting records instead would report 8 against a baseline of
         distinct values and manufacture a growth that never happened.
         """
-        service, _corpus = _run_service({
+        stores, _corpus = _run_stores({
             'dark_factory': [_crec(f'm{i}', 'legacy_topic') for i in range(8)],
         })
 
-        block = (await run_sweep(service, projects=('dark_factory',)))['baseline_delta']
+        block = (await run_sweep(stores, projects=('dark_factory',)))['baseline_delta']
 
         assert block['measured_distinct_non_conforming'] == 1
 
     @pytest.mark.asyncio
     async def test_the_measurement_spans_every_swept_project(self):
-        service, _corpus = _run_service({
+        stores, _corpus = _run_stores({
             'dark_factory': [_crec('m1', 'a_topic'), _crec('m2', 'b_topic')],
             'reify': [_crec('m3', 'c_topic')],
         })
 
         block = (await run_sweep(
-            service, projects=('dark_factory', 'reify')))['baseline_delta']
+            stores, projects=('dark_factory', 'reify')))['baseline_delta']
 
         assert block['measured_distinct_non_conforming'] == 3
 
     @pytest.mark.asyncio
     async def test_a_conforming_corpus_measures_zero(self):
-        service, _corpus = _run_service({
+        stores, _corpus = _run_stores({
             'dark_factory': [_crec('m1', 'fine-topic'), _crec('m2', None)],
         })
 
-        block = (await run_sweep(service, projects=('dark_factory',)))['baseline_delta']
+        block = (await run_sweep(stores, projects=('dark_factory',)))['baseline_delta']
 
         assert block['measured_distinct_non_conforming'] == 0
 
     @pytest.mark.asyncio
     async def test_the_delta_is_measured_minus_baseline(self):
-        service, _corpus = _run_service({
+        stores, _corpus = _run_stores({
             'dark_factory': [_crec('m1', 'a_topic')],
         })
 
-        block = (await run_sweep(service, projects=('dark_factory',)))['baseline_delta']
+        block = (await run_sweep(stores, projects=('dark_factory',)))['baseline_delta']
 
         assert block['delta'] == (
             block['measured_distinct_non_conforming']
@@ -1652,9 +1667,9 @@ class TestBaselineDelta:
     @pytest.mark.asyncio
     async def test_it_names_the_standing_re_measurement_instrument(self):
         """The live number stays the census's to define — not this script's."""
-        service, _corpus = _run_service({'dark_factory': []})
+        stores, _corpus = _run_stores({'dark_factory': []})
 
-        block = (await run_sweep(service, projects=('dark_factory',)))['baseline_delta']
+        block = (await run_sweep(stores, projects=('dark_factory',)))['baseline_delta']
 
         assert 'census_memory_metadata.py' in block['remeasure_command']
         assert 'slug_non_conforming' in block['remeasure_command']
@@ -1663,8 +1678,8 @@ class TestBaselineDelta:
     @pytest.mark.asyncio
     async def test_an_incomplete_sweep_says_its_measurement_is_a_lower_bound(self):
         """A cell this run never finished cannot be counted as zero residue."""
-        service, _corpus = _run_service({'dark_factory': [_crec('m1', 'a_topic')]})
-        report = await run_sweep(service, projects=('dark_factory',))
+        stores, _corpus = _run_stores({'dark_factory': [_crec('m1', 'a_topic')]})
+        report = await run_sweep(stores, projects=('dark_factory',))
         report['coverage_complete'] = False
 
         rendered = _mod.render_markdown(report)
@@ -1705,13 +1720,13 @@ class TestBaselineDelta:
 
     @pytest.mark.asyncio
     async def test_the_measured_count_is_broken_out_per_project(self):
-        service, _corpus = _run_service({
+        stores, _corpus = _run_stores({
             'dark_factory': [_crec('m1', 'a_topic')],
             'reify': [_crec('m2', 'b_topic'), _crec('m3', 'c_topic')],
         })
 
         block = (await run_sweep(
-            service, projects=('dark_factory', 'reify')))['baseline_delta']
+            stores, projects=('dark_factory', 'reify')))['baseline_delta']
 
         assert block['measured_by_project'] == {'dark_factory': 1, 'reify': 2}
 
@@ -1884,11 +1899,11 @@ class TestEndToEnd:
     @pytest.mark.asyncio
     async def test_a_dry_run_reports_every_bucket_and_writes_nothing(self):
         records, gates = _e2e_corpus()
-        service, corpus = _run_service(records)
+        stores, corpus = _run_stores(records)
         client = _stateful_gate_client(gates)
 
         report = await run_sweep(
-            service, projects=('dark_factory', 'reify'),
+            stores, projects=('dark_factory', 'reify'),
             apply=False, client=client, gates=_e2e_census(gates))
 
         assert report['outcomes'].get('would_rename') == len(_E2E_RENAMED)
@@ -1903,10 +1918,10 @@ class TestEndToEnd:
     @pytest.mark.asyncio
     async def test_an_apply_run_moves_exactly_the_renameable_records(self):
         records, gates = _e2e_corpus()
-        service, corpus = _run_service(records)
+        stores, corpus = _run_stores(records)
 
         report = await run_sweep(
-            service, projects=('dark_factory', 'reify'), apply=True,
+            stores, projects=('dark_factory', 'reify'), apply=True,
             client=_stateful_gate_client(gates), gates=_e2e_census(gates))
 
         assert report['outcomes'].get('renamed') == len(_E2E_RENAMED)
@@ -1919,10 +1934,10 @@ class TestEndToEnd:
     @pytest.mark.asyncio
     async def test_the_refusals_leave_their_records_exactly_as_found(self):
         records, gates = _e2e_corpus()
-        service, corpus = _run_service(records)
+        stores, corpus = _run_stores(records)
 
         await run_sweep(
-            service, projects=('dark_factory', 'reify'), apply=True,
+            stores, projects=('dark_factory', 'reify'), apply=True,
             client=_stateful_gate_client(gates), gates=_e2e_census(gates))
 
         for memory_id, topic in _E2E_UNTOUCHED.items():
@@ -1932,10 +1947,10 @@ class TestEndToEnd:
     @pytest.mark.asyncio
     async def test_the_gate_block_moves_in_lockstep(self):
         records, gates = _e2e_corpus()
-        service, _corpus = _run_service(records)
+        stores, _corpus = _run_stores(records)
 
         report = await run_sweep(
-            service, projects=('dark_factory', 'reify'), apply=True,
+            stores, projects=('dark_factory', 'reify'), apply=True,
             client=_stateful_gate_client(gates), gates=_e2e_census(gates))
 
         assert gates[0]['metadata'][GATE_METADATA_KEY]['topic'] == 'gate-slug'
@@ -1944,10 +1959,10 @@ class TestEndToEnd:
     @pytest.mark.asyncio
     async def test_the_renamed_old_slugs_drain_to_zero(self):
         records, gates = _e2e_corpus()
-        service, _corpus = _run_service(records)
+        stores, _corpus = _run_stores(records)
 
         report = await run_sweep(
-            service, projects=('dark_factory', 'reify'), apply=True,
+            stores, projects=('dark_factory', 'reify'), apply=True,
             client=_stateful_gate_client(gates), gates=_e2e_census(gates))
 
         assert report['skips']['legacy_slug_residue'] == []
@@ -1955,10 +1970,10 @@ class TestEndToEnd:
     @pytest.mark.asyncio
     async def test_the_run_exits_one_because_refusals_remain(self):
         records, gates = _e2e_corpus()
-        service, _corpus = _run_service(records)
+        stores, _corpus = _run_stores(records)
 
         report = await run_sweep(
-            service, projects=('dark_factory', 'reify'), apply=True,
+            stores, projects=('dark_factory', 'reify'), apply=True,
             client=_stateful_gate_client(gates), gates=_e2e_census(gates))
 
         assert resolve_exit(report) == 1
@@ -1968,15 +1983,15 @@ class TestEndToEnd:
     async def test_a_second_apply_run_plans_nothing_and_fails_for_the_same_reason(self):
         """Idempotence, and the refusal to 'resolve' a refusal by re-running."""
         records, gates = _e2e_corpus()
-        service, corpus = _run_service(records)
+        stores, corpus = _run_stores(records)
         client = _stateful_gate_client(gates)
 
         first = await run_sweep(
-            service, projects=('dark_factory', 'reify'), apply=True,
+            stores, projects=('dark_factory', 'reify'), apply=True,
             client=client, gates=_e2e_census(gates))
         writes_after_first = len(corpus.writes)
         second = await run_sweep(
-            service, projects=('dark_factory', 'reify'), apply=True,
+            stores, projects=('dark_factory', 'reify'), apply=True,
             client=client, gates=_e2e_census(gates))
 
         assert writes_after_first == len(_E2E_RENAMED)
@@ -1992,10 +2007,10 @@ class TestEndToEnd:
     @pytest.mark.asyncio
     async def test_the_baseline_delta_measures_distinct_values_across_both(self):
         records, gates = _e2e_corpus()
-        service, _corpus = _run_service(records)
+        stores, _corpus = _run_stores(records)
 
         report = await run_sweep(
-            service, projects=('dark_factory', 'reify'),
+            stores, projects=('dark_factory', 'reify'),
             client=_stateful_gate_client(gates), gates=_e2e_census(gates))
 
         # clean_slug, dup_topic, '!!!', gate_slug in dark_factory; other_slug
@@ -2009,10 +2024,10 @@ class TestEndToEnd:
     async def test_both_artifacts_render_over_a_real_report(self):
         """A report shape no renderer has seen is where a renderer breaks."""
         records, gates = _e2e_corpus()
-        service, _corpus = _run_service(records)
+        stores, _corpus = _run_stores(records)
 
         report = await run_sweep(
-            service, projects=('dark_factory', 'reify'), apply=True,
+            stores, projects=('dark_factory', 'reify'), apply=True,
             client=_stateful_gate_client(gates), gates=_e2e_census(gates))
 
         rendered = _mod.render_markdown(report)
@@ -2036,18 +2051,18 @@ def _main_fixture() -> tuple[_FakeCorpus, list[dict], MagicMock]:
 def _openers(corpus: _FakeCorpus, client: MagicMock) -> tuple[object, object, list]:
     """The two I/O openers ``main`` is handed, recording every URL it passes."""
     urls: list = []
-    service = corpus.service()
+    stores = corpus.stores()
 
     @contextlib.asynccontextmanager
-    async def open_memory_service():
-        yield service
+    async def open_stores():
+        yield stores
 
     @contextlib.asynccontextmanager
     async def open_client(server_url):
         urls.append(server_url)
         yield client
 
-    return open_memory_service, open_client, urls
+    return open_stores, open_client, urls
 
 
 def _argv(tmp_path: Path, *extra: str, project: str = 'dark_factory',
@@ -2075,10 +2090,10 @@ class TestMainWiresTheGateLockstep:
 
     def test_a_dry_run_pairs_the_gate_and_writes_nothing(self, tmp_path):
         corpus, _gates, client = _main_fixture()
-        open_memory, open_client, _urls = _openers(corpus, client)
+        open_stores, open_client, _urls = _openers(corpus, client)
 
         code = _mod.main(_argv(tmp_path),
-                         open_memory_service=open_memory, open_client=open_client)
+                         open_stores=open_stores, open_client=open_client)
 
         report = _written_report(tmp_path)
         assert [(row['gate_task_id'], row['outcome']) for row in report['gate_results']] == [
@@ -2094,10 +2109,10 @@ class TestMainWiresTheGateLockstep:
 
     def test_apply_moves_the_record_and_its_gate_together(self, tmp_path):
         corpus, gates, client = _main_fixture()
-        open_memory, open_client, _urls = _openers(corpus, client)
+        open_stores, open_client, _urls = _openers(corpus, client)
 
         code = _mod.main(_argv(tmp_path, '--apply'),
-                         open_memory_service=open_memory, open_client=open_client)
+                         open_stores=open_stores, open_client=open_client)
 
         report = _written_report(tmp_path)
         assert [row['outcome'] for row in report['gate_results']] == ['gate_patched']
@@ -2107,11 +2122,11 @@ class TestMainWiresTheGateLockstep:
 
     def test_apply_refuses_when_the_task_store_cannot_be_read(self, tmp_path):
         corpus, gates, client = _main_fixture()
-        open_memory, open_client, _urls = _openers(corpus, client)
+        open_stores, open_client, _urls = _openers(corpus, client)
 
         with pytest.raises(_mod.GateCensusIncomplete):
             _mod.main(_argv(tmp_path, '--apply', root='/nowhere'),
-                      open_memory_service=open_memory, open_client=open_client)
+                      open_stores=open_stores, open_client=open_client)
 
         assert corpus.scrolls == []
         assert corpus.writes == []
@@ -2122,11 +2137,11 @@ class TestMainWiresTheGateLockstep:
 
     def test_apply_refuses_a_swept_project_no_root_answered_for(self, tmp_path):
         corpus, _gates, client = _main_fixture()
-        open_memory, open_client, _urls = _openers(corpus, client)
+        open_stores, open_client, _urls = _openers(corpus, client)
 
         with pytest.raises(_mod.GateCensusIncomplete) as refused:
             _mod.main(_argv(tmp_path, '--apply', project='reify'),
-                      open_memory_service=open_memory, open_client=open_client)
+                      open_stores=open_stores, open_client=open_client)
 
         assert [gap.get('project_id') for gap in refused.value.gaps] == ['reify']
         assert corpus.scrolls == []
@@ -2134,12 +2149,30 @@ class TestMainWiresTheGateLockstep:
 
     def test_the_server_url_reaches_the_client_factory_verbatim(self, tmp_path):
         corpus, _gates, client = _main_fixture()
-        open_memory, open_client, urls = _openers(corpus, client)
+        open_stores, open_client, urls = _openers(corpus, client)
 
         _mod.main(_argv(tmp_path, '--server-url', 'http://x:1'),
-                  open_memory_service=open_memory, open_client=open_client)
+                  open_stores=open_stores, open_client=open_client)
 
         assert urls == ['http://x:1']
+
+    def test_the_sweep_reads_and_writes_the_stores_the_opener_yielded(self, tmp_path):
+        corpus, _gates, client = _main_fixture()
+        opened = corpus.stores()
+
+        @contextlib.asynccontextmanager
+        async def open_stores():
+            yield opened
+
+        _other_stores, open_client, _urls = _openers(corpus, client)
+
+        code = _mod.main(_argv(tmp_path, '--apply'),
+                         open_stores=open_stores, open_client=open_client)
+
+        opened.mem0.count_by_metadata.assert_awaited()
+        assert [awaited.kwargs['memory_id']
+                for awaited in opened.service.update_memory.await_args_list] == ['df7']
+        assert code == 0
 
     def test_no_project_root_means_this_checkout(self):
         """The server normalizes this checkout's root to its main checkout."""
@@ -2170,16 +2203,16 @@ class TestTopicSelection:
     """
 
     @staticmethod
-    def _two_legacy_values(*extra: dict) -> tuple[MagicMock, _FakeCorpus]:
-        return _run_service({
+    def _two_legacy_values(*extra: dict) -> tuple[StoresDouble, _FakeCorpus]:
+        return _run_stores({
             'dark_factory': [_crec('m1', 'legacy_a'), _crec('m2', 'legacy_b'), *extra],
         })
 
     @pytest.mark.asyncio
     async def test_the_selection_narrows_the_renames(self):
-        service, corpus = self._two_legacy_values()
+        stores, corpus = self._two_legacy_values()
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True,
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True,
                                  topics=frozenset({'legacy_a'}))
 
         assert corpus.topic_of('dark_factory', 'm1') == 'legacy-a'
@@ -2190,10 +2223,10 @@ class TestTopicSelection:
 
     @pytest.mark.asyncio
     async def test_an_unselected_values_refusal_is_not_this_runs(self):
-        service, corpus = self._two_legacy_values(
+        stores, corpus = self._two_legacy_values(
             _crec('m3', 'dup_topic'), _crec('m4', 'dup-topic'))
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True,
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True,
                                  topics=frozenset({'legacy_a'}))
 
         assert report['skips']['slug_collision'] == []
@@ -2202,11 +2235,11 @@ class TestTopicSelection:
 
     @pytest.mark.asyncio
     async def test_a_selected_values_refusal_is_still_filed(self):
-        service, corpus = _run_service({
+        stores, corpus = _run_stores({
             'dark_factory': [_crec('m1', 'dup_topic'), _crec('m2', 'dup-topic')],
         })
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True,
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True,
                                  topics=frozenset({'dup_topic'}))
 
         assert [entry['old_topic'] for entry in report['skips']['slug_collision']] == [
@@ -2222,13 +2255,13 @@ class TestTopicSelection:
         The selected value's id-less record cannot be written, so it is both
         refused and left behind as residue; the unselected one is not this run's.
         """
-        service, corpus = _run_service({'dark_factory': [
+        stores, corpus = _run_stores({'dark_factory': [
             _crec('m1', 'legacy_a'),
             _crec('', 'legacy_a'),
             _crec('m2', 'legacy_b') | {'id': None},
         ]})
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True,
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True,
                                  topics=frozenset({'legacy_a'}))
 
         assert [(entry['memory_id'], entry['topic'])
@@ -2242,11 +2275,11 @@ class TestTopicSelection:
     @pytest.mark.asyncio
     async def test_an_unselected_spelling_still_contests_a_selected_one(self):
         """The collision index is corpus-wide: the selection filters the plan, not its input."""
-        service, corpus = _run_service({
+        stores, corpus = _run_stores({
             'dark_factory': [_crec('m1', 'foo_bar'), _crec('m2', 'Foo_Bar')],
         })
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True,
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True,
                                  topics=frozenset({'foo_bar'}))
 
         assert [entry['old_topic'] for entry in report['skips']['slug_collision']] == [
@@ -2257,27 +2290,27 @@ class TestTopicSelection:
 
     @pytest.mark.asyncio
     async def test_no_selection_renames_every_legacy_value(self):
-        service, corpus = self._two_legacy_values()
+        stores, corpus = self._two_legacy_values()
 
-        report = await run_sweep(service, projects=('dark_factory',), apply=True)
+        report = await run_sweep(stores, projects=('dark_factory',), apply=True)
 
         assert corpus.topic_of('dark_factory', 'm1') == 'legacy-a'
         assert corpus.topic_of('dark_factory', 'm2') == 'legacy-b'
         assert report['rename_count'] == 2
 
     @staticmethod
-    def _gated_legacy_a() -> tuple[MagicMock, _FakeCorpus, object]:
+    def _gated_legacy_a() -> tuple[StoresDouble, _FakeCorpus, object]:
         """``legacy_a`` carries a record and a gate; ``other_slug`` only a gate."""
-        service, corpus = _run_service({'dark_factory': [_crec('m1', 'legacy_a')]})
+        stores, corpus = _run_stores({'dark_factory': [_crec('m1', 'legacy_a')]})
         census = _census(tasks=[gate_task('4220', 'legacy_a'),
                                 gate_task('4221', 'other_slug')])
-        return service, corpus, census
+        return stores, corpus, census
 
     @pytest.mark.asyncio
     async def test_an_unselected_gate_is_neither_paired_nor_an_orphan(self):
-        service, _corpus, census = self._gated_legacy_a()
+        stores, _corpus, census = self._gated_legacy_a()
 
-        report = await run_sweep(service, projects=('dark_factory',), gates=census,
+        report = await run_sweep(stores, projects=('dark_factory',), gates=census,
                                  client=mcp_client(), topics=frozenset({'legacy_a'}))
 
         assert [(row['gate_task_id'], row['outcome']) for row in report['gate_results']] == [
@@ -2287,9 +2320,9 @@ class TestTopicSelection:
 
     @pytest.mark.asyncio
     async def test_without_a_selection_the_same_gate_is_an_orphan(self):
-        service, _corpus, census = self._gated_legacy_a()
+        stores, _corpus, census = self._gated_legacy_a()
 
-        report = await run_sweep(service, projects=('dark_factory',), gates=census,
+        report = await run_sweep(stores, projects=('dark_factory',), gates=census,
                                  client=mcp_client())
 
         assert [entry['gate_topic'] for entry in report['skips']['orphan_gate_topic']] == [
@@ -2313,10 +2346,10 @@ class TestTopicSelection:
         preflight before validating would raise ``StoreMutationUnavailable``.
         """
         deny(_mod, monkeypatch)
-        service, corpus = self._two_legacy_values()
+        stores, corpus = self._two_legacy_values()
 
         with pytest.raises(ValueError) as refused:
-            await run_sweep(service, projects=('dark_factory',), apply=apply,
+            await run_sweep(stores, projects=('dark_factory',), apply=apply,
                             topics=topics)
 
         assert named in str(refused.value)
@@ -2331,22 +2364,22 @@ class TestTopicSelection:
 
     @pytest.mark.asyncio
     async def test_the_report_states_its_selection(self):
-        service, _corpus = self._two_legacy_values()
+        stores, _corpus = self._two_legacy_values()
 
-        narrowed = await run_sweep(service, projects=('dark_factory',),
+        narrowed = await run_sweep(stores, projects=('dark_factory',),
                                    topics=frozenset({'legacy_b', 'legacy_a'}))
-        default = await run_sweep(service, projects=('dark_factory',))
+        default = await run_sweep(stores, projects=('dark_factory',))
 
         assert narrowed['topic_selection'] == ['legacy_a', 'legacy_b']
         assert default['topic_selection'] is None
 
     @pytest.mark.asyncio
     async def test_the_markdown_names_the_selection(self):
-        service, _corpus = self._two_legacy_values()
+        stores, _corpus = self._two_legacy_values()
 
-        narrowed = await run_sweep(service, projects=('dark_factory',),
+        narrowed = await run_sweep(stores, projects=('dark_factory',),
                                    topics=frozenset({'legacy_a', 'legacy_b'}))
-        default = await run_sweep(service, projects=('dark_factory',))
+        default = await run_sweep(stores, projects=('dark_factory',))
 
         narrowed_line = self._selection_line(_mod.render_markdown(narrowed))
         assert 'legacy_a' in narrowed_line
@@ -2364,11 +2397,11 @@ class TestTopicSelection:
             _crec('df1', 'legacy_a'), _crec('df2', 'legacy_b'), _crec('df3', 'legacy_c'),
         ]})
         client = census_client({'/repo': task_listing('dark_factory', '/repo')})
-        open_memory, open_client, _urls = _openers(corpus, client)
+        open_stores, open_client, _urls = _openers(corpus, client)
 
         code = _mod.main(
             _argv(tmp_path, '--apply', '--topic', 'legacy_a', '--topic', 'legacy_b'),
-            open_memory_service=open_memory, open_client=open_client)
+            open_stores=open_stores, open_client=open_client)
 
         assert corpus.topic_of('dark_factory', 'df1') == 'legacy-a'
         assert corpus.topic_of('dark_factory', 'df2') == 'legacy-b'

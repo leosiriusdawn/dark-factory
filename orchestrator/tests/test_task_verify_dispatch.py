@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _build_cache_fakes import SHARED_OK, observation_rows
 from _cold_fallback_fixtures import ReportedStores, bound_reporter
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import RepoSeed, seed_repo
@@ -42,8 +43,10 @@ from _verify_artifact_fixtures import (
 )
 from _verify_cache_fixtures import TEST_CODE
 from _verify_cache_units import record_entry, unit_key
+from shared.project_layout import verify_outcomes_db
 
 from orchestrator import task_verify_dispatch
+from orchestrator.build_cache_observer import BuildCacheObserver, bound_process_observer
 from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
 from orchestrator.config import (
     GitConfig,
@@ -55,6 +58,7 @@ from orchestrator.config import (
 )
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.task_priority import UNKNOWN_PRIORITY, TaskPriority
 from orchestrator.task_verify_dispatch import (
     CrossCheck,
@@ -80,6 +84,7 @@ from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_hosts import HostPool
+from orchestrator.verify_outcome_store import NodeExecution, Outcome, run_identity
 from orchestrator.verify_plan import (
     ScopeKind,
     derive_verify_plan,
@@ -92,6 +97,7 @@ from orchestrator.verify_runner import (
     RemoteRunner,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
+    VerifyCancelledByDispatcher,
     result_to_json,
 )
 from orchestrator.verify_spec_shared import VerifyCommand
@@ -455,11 +461,15 @@ class _Hooks:
         return [(name, exc.kind) for name, exc in self.unavailable]
 
 
+_NOT_HANDED = object()
+"""What ``_LocalRun.reasons`` holds for a call handed no ``dispatch_reason``."""
+
+
 class _LocalRun:
     """A recording stand-in for run_scoped_verification; *body*, when set, is
     awaited with the call's admission plan before the verdict. Each call's
-    ``verify_cache`` and ``admission_plan`` are kept apart in *caches* and
-    *plans*, so *calls* compares as before."""
+    ``verify_cache``, ``admission_plan`` and ``dispatch_reason`` are kept apart
+    in *caches*, *plans* and *reasons*, so *calls* compares as before."""
 
     def __init__(self, observe: Callable[[], object]) -> None:
         self.result = _result(True, summary='local verdict')
@@ -469,10 +479,12 @@ class _LocalRun:
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.caches: list[CacheAccess | None] = []
         self.plans: list[AdmissionPlan | None] = []
+        self.reasons: list[object] = []
         self.observed: list[object] = []
 
     async def __call__(self, *args: Any, **kwargs: Any) -> VerifyResult:
         self.caches.append(kwargs.pop('verify_cache', None))
+        self.reasons.append(kwargs.pop('dispatch_reason', _NOT_HANDED))
         plan = kwargs.pop('admission_plan', None)
         self.plans.append(plan)
         self.calls.append((args, kwargs))
@@ -663,6 +675,7 @@ class TestLocalArmsJoinTheTaskCache:
         await h.call()
 
         assert h.only_sidecar()['reason'] == reason
+        assert h.local.reasons == [reason]
         [cache] = h.local.caches
         assert cache is access
 
@@ -684,6 +697,7 @@ class TestLocalArmsJoinTheTaskCache:
         await h.call()
 
         assert h.only_sidecar()['reason'] == reason
+        assert h.local.reasons == [reason]
         assert h.local.caches == [None]
 
     async def test_a_dispatcher_given_no_access_verifies_outside_the_cache(self, tmp_path: Path) -> None:
@@ -973,6 +987,21 @@ class TestRemoteLeg:
         assert spec.attempt_id == 1
         assert spec.tip_sha == h.tip
 
+    async def test_a_remote_run_records_the_scopes_base_and_the_remote_reason(self, tmp_path: Path) -> None:
+        db = verify_outcomes_db(tmp_path)
+        passing = NodeExecution('orchestrator/tests/test_a.py::test_passes', Outcome.PASS, 0.25)
+        verdict = dataclasses.replace(_result(True), leg_outcomes=(LegOutcomes.of('orchestrator', None, [passing]),))
+        h = _harness(
+            tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(verdict)), runner_kwargs={'outcomes_db': db},
+        )
+
+        result = await h.call()
+
+        assert result.run_key is not None
+        run = run_identity(db, result.run_key)
+        assert run is not None
+        assert (run.runner, run.sha, run.base_sha, run.dispatch_reason) == ('laptop', h.tip, h.base, 'remote')
+
     async def test_each_turn_runs_on_a_fresh_runner(self, tmp_path: Path) -> None:
         h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))))
 
@@ -1045,6 +1074,7 @@ class TestRemoteLeg:
         assert result is h.local.result
         h.only_local_call_with_a_plan()
         assert h.only_sidecar()['reason'] == 'runner_unavailable'
+        assert h.local.reasons == ['runner_unavailable']
         assert h.hooks.unavailable_kinds() == [('laptop', 'transport')]
         assert h.transport.log.count('verify_task') == 1
         _assert_turn_left(h)
@@ -1372,7 +1402,7 @@ class TestHostSymmetry:
 
         assert await merge_runner.cancel_verify() == 0
         merge_release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await merging
         await allocator.release(lease)
         assert not call.done()
@@ -2062,6 +2092,7 @@ class TestStaleDecisionAfterRollback:
 
         assert result is h.local.result
         assert h.local.calls == [h.expected_call(), h.expected_call()]
+        assert h.local.reasons == ['no_host', _NOT_HANDED]
         assert len(h.sidecars()) == 1
         assert h.dispatcher.decision_for('7', 1) is None
 
@@ -2100,3 +2131,59 @@ class TestRemotePriorityPick:
         assert result.passed is True
         assert h.only_sidecar()['reason'] == 'remote'
         assert h.picks == []
+
+
+# ---------------------------------------------------------------------------
+# Task 10786 (PRD canonical-build-path C10): every task verify that returns
+# reports its build_cache facts to the process observer
+# ---------------------------------------------------------------------------
+
+
+def _with_build_cache(result: VerifyResult) -> VerifyResult:
+    return dataclasses.replace(result, build_cache=SHARED_OK)
+
+
+@pytest.mark.asyncio
+class TestBuildCacheObservations:
+    async def test_a_local_verdict_is_observed_on_this_host(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, TaskVerifyPolicy())
+        h.local.result = _with_build_cache(_result(True))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        [row] = observation_rows(tmp_path / 'obs')
+        assert (row['host'], row['role'], row['task_id']) == ('ws', 'task', '7')
+        assert row['build_cache'] == SHARED_OK.to_wire()
+
+    async def test_a_remote_verdict_is_observed_on_its_runner(self, tmp_path: Path) -> None:
+        transport = _Transport(verify=_answers(_with_build_cache(_result(True))))
+        h = _harness(tmp_path, _ORCH_ONLY, transport=transport)
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            result = await h.call()
+
+        assert h.local.calls == []
+        assert result.build_cache == SHARED_OK
+        [row] = observation_rows(tmp_path / 'obs')
+        assert (row['host'], row['role'], row['task_id']) == ('laptop', 'task', '7')
+
+    async def test_a_cross_check_observes_the_remote_then_the_local_run(self, tmp_path: Path) -> None:
+        policy = dataclasses.replace(_ORCH_ONLY, cross_check_every_n=1)
+        transport = _Transport(verify=_answers(_with_build_cache(_result(True))))
+        h = _harness(tmp_path, policy, transport=transport)
+        h.local.result = _with_build_cache(_result(True))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        assert h.only_sidecar()['reason'] == 'cross_check'
+        assert [row['host'] for row in observation_rows(tmp_path / 'obs')] == ['laptop', 'ws']
+
+    async def test_a_verdict_without_facts_writes_no_row(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        assert observation_rows(tmp_path / 'obs') == []

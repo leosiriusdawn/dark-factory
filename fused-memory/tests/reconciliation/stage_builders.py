@@ -1,0 +1,169 @@
+"""The one place tests construct, configure and run a reconciliation stage.
+
+Why one place: plans/review-all-s12-reconciliation-run-lifecycle-and-stage-interface-prd.md γ0.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, TypeVar
+from unittest.mock import AsyncMock
+
+from fused_memory.config.schema import ReconciliationConfig
+from fused_memory.models.reconciliation import ReconciliationEvent, StageId, StageReport, Watermark
+from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation.stages.base import BaseStage
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
+
+__all__ = [
+    'PIPELINE_STAGES',
+    'PipelineStage',
+    'assemble',
+    'binds_run_id',
+    'build_stage',
+    'mock_stage_deps',
+    'run_stage',
+    'set_stage_inputs',
+]
+
+S = TypeVar('S', bound=BaseStage)
+
+
+@dataclass(frozen=True)
+class PipelineStage:
+    stage_id: StageId
+    harness_set_inputs: frozenset[str]
+
+
+PIPELINE_STAGES: Mapping[type[BaseStage], PipelineStage] = MappingProxyType({
+    MemoryConsolidator: PipelineStage(
+        StageId.memory_consolidator,
+        frozenset({
+            'episode_limit',
+            'memory_limit',
+            'remediation_findings',
+            'prior_s3_findings',
+            'cycle_fence_time',
+            'assembled_payload',
+            'filtered_task_tree',
+            'filtered_task_tree_fetched_at',
+            'task_count_verification',
+            'graphiti_queue_health',
+            'index_health',
+            'overreach_flags',
+            'status_correction_reconciliation',
+        }),
+    ),
+    TaskKnowledgeSync: PipelineStage(
+        StageId.task_knowledge_sync,
+        frozenset({'filtered_task_tree', 'filtered_task_tree_fetched_at', 'remediation_mode'}),
+    ),
+    IntegrityCheck: PipelineStage(StageId.integrity_check, frozenset({'filtered_task_tree'})),
+})
+
+_ENDPOINT_INPUTS = MappingProxyType({'escalation_url': '_escalation_url', 'escalation_queue': '_escalation_queue'})
+_ALWAYS_ACCEPTED = frozenset({'known_projects', *_ENDPOINT_INPUTS})
+_ANY_STAGE_INPUT = _ALWAYS_ACCEPTED.union(*(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()))
+_RUN_ID_ATTRIBUTE = '_current_run_id'
+
+
+def _pipeline_entry(stage_cls: type[BaseStage]) -> PipelineStage | None:
+    return next((PIPELINE_STAGES[cls] for cls in stage_cls.__mro__ if cls in PIPELINE_STAGES), None)
+
+
+def _harness_set_inputs(stage_cls: type[BaseStage]) -> frozenset[str]:
+    entry = _pipeline_entry(stage_cls)
+    return entry.harness_set_inputs if entry is not None else frozenset()
+
+
+def _check_inputs(stage_cls: type[BaseStage], keys: Iterable[str]) -> None:
+    accepted = _harness_set_inputs(stage_cls) | _ALWAYS_ACCEPTED
+    for key in keys:
+        if key not in accepted:
+            raise TypeError(f'{stage_cls.__name__} takes no stage input {key!r}; it takes {sorted(accepted)}')
+
+
+def mock_stage_deps() -> dict:
+    """Keyword deps for constructing any stage subclass in a unit test.
+
+    The plain default case: bare mocks, no ``tmp_path`` root, and the
+    ``test_project`` / ``/tmp/test`` scope, so a change to BaseStage's
+    constructor lands in one place. A suite that needs stubbed
+    ``memory_service`` returns, a ``tmp_path`` ``explore_codebase_root`` or a
+    non-default scope builds its own dict rather than bending this one.
+    """
+    return {
+        'memory_service': AsyncMock(),
+        'taskmaster': AsyncMock(),
+        'journal': AsyncMock(),
+        'config': ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test'),
+        'scope': ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test')),
+    }
+
+
+def build_stage(stage_cls: type[S], deps: Mapping[str, Any] = MappingProxyType({}), /, **inputs: Any) -> S:
+    """Construct *stage_cls* from *deps* overlaid with *inputs*, then apply its harness-set inputs.
+
+    ``stage_id`` defaults to the class's PIPELINE_STAGES entry. Nothing else is
+    defaulted, so the constructor's own errors (a missing ``scope``) still surface.
+    """
+    merged = {**deps, **inputs}
+    _check_inputs(stage_cls, merged.keys() & _ANY_STAGE_INPUT)
+    entry = _pipeline_entry(stage_cls)
+    if 'stage_id' in merged:
+        stage_id = merged.pop('stage_id')
+    elif entry is not None:
+        stage_id = entry.stage_id
+    else:
+        raise TypeError(f'{stage_cls.__name__} has no PIPELINE_STAGES entry; pass stage_id=')
+    after_construction = {
+        key: merged.pop(key) for key in [*_harness_set_inputs(stage_cls), *_ENDPOINT_INPUTS] if key in merged
+    }
+    stage = stage_cls(stage_id, **merged)
+    set_stage_inputs(stage, **after_construction)
+    return stage
+
+
+def set_stage_inputs(stage: BaseStage, **inputs: Any) -> None:
+    """Set inputs the harness writes onto a built stage, refusing one its class does not take."""
+    _check_inputs(type(stage), inputs)
+    for key, value in inputs.items():
+        setattr(stage, _ENDPOINT_INPUTS.get(key, key), value)
+
+
+async def run_stage(
+    stage: BaseStage,
+    events: list[ReconciliationEvent],
+    watermark: Watermark,
+    prior_reports: list[StageReport],
+    *,
+    run_id: str,
+    model: str | None = None,
+) -> StageReport:
+    """Run *stage* with the production harness's call shape."""
+    return await stage.run(events, watermark, prior_reports, run_id, model=model)
+
+
+def binds_run_id(stage: BaseStage) -> bool:
+    """Whether *stage*'s class declares a run id that must be bound before assembly."""
+    return hasattr(type(stage), _RUN_ID_ATTRIBUTE)
+
+
+async def assemble(
+    stage: BaseStage,
+    events: list[ReconciliationEvent],
+    watermark: Watermark,
+    prior_reports: list[StageReport],
+    *,
+    run_id: str | None = None,
+) -> str:
+    """Assemble *stage*'s payload, first binding *run_id* when given."""
+    if run_id is not None:
+        if not binds_run_id(stage):
+            raise TypeError(f'{type(stage).__name__} binds no run id; call assemble without run_id')
+        setattr(stage, _RUN_ID_ATTRIBUTE, run_id)
+    return await stage.assemble_payload(events, watermark, prior_reports)

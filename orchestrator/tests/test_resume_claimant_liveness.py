@@ -79,12 +79,11 @@ def harness(tmp_path: Path, mock_orch_config) -> Harness:
     new liveness fork introduces closed explicitly:
 
     - ``scheduler.is_actively_held`` — a bare MagicMock attribute returns a
-      TRUTHY child mock, which would make EVERY row read as having a live
-      claimant and silently skip EVERY flip (a green suite that tests
-      nothing).  ``wire_scheduler_liveness_mock`` installs the REAL accessor
-      over the mock's own ``_dispatched`` / ``lock_table`` / cancel-grace
-      state, so it answers ``False`` until a test holds the task and a test
-      can express "actively held" by mutating that state.
+      TRUTHY child mock.  ``wire_scheduler_liveness_mock`` installs the REAL
+      accessor over the mock's own ``_dispatched`` / ``lock_table`` /
+      cancel-grace state, so it answers ``False`` until a test holds the
+      task.  The liveness fork reads only the row (task 13140); a test holds
+      the task in memory to show that the hold alone does not count.
     - ``scheduler.get_task`` — returns a FULL row (id/status/claimant_run_id/
       heartbeat_at/metadata), not the ``{'id': 'x', 'metadata': {}}`` stub the
       older suite used: the liveness read and the write-time corroborating read
@@ -308,32 +307,23 @@ class TestCascadeMemberLivenessFork:
             for r in caplog.records
         ), "Expected a DEBUG record naming the live claimant as the reason for the skip"
 
-    async def test_is_actively_held_alone_suppresses_the_flip(
-        self, harness: Harness, caplog
+    async def test_an_in_memory_hold_alone_does_not_suppress_the_flip(
+        self, harness: Harness
     ):
-        """The in-memory signal is consulted FIRST and is sufficient on its own.
-
-        Mirrors ``TaskGroundTruth._resolve_live_claimant``'s priority order: a
-        workflow can hold the slot and the module locks before it has stamped
-        a claimant row, which a DB-only oracle reads as stranded.
-        """
+        """This gate reads liveness from the row alone (task 13140), so an
+        in-memory hold with no row claimant does not suppress the flip.  The
+        claimant lease's stamp of a hold onto the row is best effort, and
+        unlike the stranded sweep (``Harness._holds_task``) this gate has no
+        process-local veto.  This pins today's behaviour, not a
+        guarantee; the fresh-heartbeat test above is the live counterpart."""
         esc = _esc(task_id='3438')
         _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
-        # Drive the REAL accessor (wired by wire_scheduler_liveness_mock) via
-        # the state it folds, rather than stubbing its return value: that way
-        # this pins `is_actively_held`'s own dispatched-set semantics, not a
-        # mock's.  The row itself stays claimant-free, so the DB oracle alone
-        # would say "stranded" — only the in-memory signal can withhold this.
         harness.scheduler._dispatched.add('3438')  # type: ignore[attr-defined]
+        assert harness.scheduler.is_actively_held('3438')
 
-        with caplog.at_level(logging.DEBUG):
-            await _drive(harness, esc)
+        await _drive(harness, esc)
 
-        _status_writes(harness).assert_not_awaited()
-        assert any(
-            r.levelno == logging.DEBUG and 'live claimant' in r.getMessage()
-            for r in caplog.records
-        ), 'Expected the live-claimant DEBUG skip, not some other early return'
+        _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
 
     async def test_blocked_with_no_claimant_still_flips(self, harness: Harness):
         """[regression] Today's behaviour for the ordinary blocked orphan is
@@ -874,6 +864,7 @@ def _seed_plan(
     legacy: bool = False,
     session_id: str | None = 'sess-planner',
     revalidated_by: str | None = None,
+    dropped: list[dict] | None = None,
 ) -> Path:
     """Write a REAL plan.json on disk and return its path.
 
@@ -902,6 +893,8 @@ def _seed_plan(
         plan['_session_id'] = session_id
     if revalidated_by is not None:
         plan['_revalidated_by_session'] = revalidated_by
+    if dropped is not None:
+        plan['dropped_files'] = dropped
     path = root / 'plan.json'
     path.write_text(json.dumps(plan, indent=2) + '\n')
     return path
@@ -1010,6 +1003,56 @@ class TestGrantedFilesFoldOnRepend:
         )
         _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
 
+    async def test_a_dropped_grant_is_not_folded_back(self, harness: Harness, tmp_path: Path):
+        """A recorded drop wins over a HISTORICAL grant, one an older resolved record made (task 13175)."""
+        older = _esc(
+            task_id='3438', esc_id='esc-3438-1', category='scope_violation',
+            granted_files=['pkg/b.py'], resolved_by='steward',
+        )
+        esc = _esc(
+            task_id='3438', esc_id='esc-3438-2', category='scope_violation',
+            granted_files=['pkg/c.py'], resolved_by='steward',
+        )
+        _wire_queue(harness, tmp_path, older, esc)
+        drop = {'path': 'pkg/b.py', 'reason': 'needed no change'}
+        plan_path = _seed_plan(harness, files=['pkg/a.py'], dropped=[drop])
+        _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
+        harness._escalation_events.pop('3438', None)
+
+        await _drive(harness, esc)
+
+        plan = json.loads(plan_path.read_text())
+        assert plan['files'] == ['pkg/a.py', 'pkg/c.py']
+        assert plan['dropped_files'] == [drop]
+        writes = _files_updates(harness)
+        assert len(writes) == 1, f'Expected exactly one files write; got {writes}'
+        assert writes[0].args[1] == {'files': ['pkg/a.py', 'pkg/c.py']}
+
+    async def test_a_resolving_regrant_of_a_dropped_file_lands(self, harness: Harness, tmp_path: Path):
+        """The resolving ruling is newer than any drop on disk, so its re-grant of a dropped file lands (task 13175)."""
+        esc = _esc(
+            task_id='3438', category='scope_violation',
+            granted_files=['pkg/b.py'], resolved_by='steward',
+        )
+        queue = _wire_queue(harness, tmp_path, esc)
+        plan_path = _seed_plan(
+            harness, files=['pkg/a.py'], dropped=[{'path': 'pkg/b.py', 'reason': 'needed no change'}],
+        )
+        _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
+        harness._escalation_events.pop('3438', None)
+
+        await _drive(harness, esc)
+
+        plan = json.loads(plan_path.read_text())
+        assert plan['files'] == ['pkg/a.py', 'pkg/b.py']
+        assert plan['dropped_files'] == []
+        writes = _files_updates(harness)
+        assert len(writes) == 1, f'Expected exactly one files write; got {writes}'
+        assert writes[0].args[1] == {'files': ['pkg/a.py', 'pkg/b.py']}
+        stored = queue.get(esc.id)
+        assert stored is not None, f'fixture premise: {esc.id} is still in the queue'
+        assert GRANT_NOT_DELIVERED_MARKER not in (stored.resolution or '')
+
     async def test_a_directory_grant_is_stripped_from_the_metadata_half(
         self, harness: Harness, tmp_path: Path
     ):
@@ -1068,9 +1111,8 @@ class TestGrantedFilesFoldOnRepend:
         """An ALL-directory grant widens plan.json and costs no metadata write.
 
         Sanitizing it leaves exactly what ``metadata.files`` already holds, so
-        there is nothing new to persist — matching ``_tag_task_modules``' rule
-        that "an all-directory prediction sanitizes to [] and is treated
-        exactly like an empty/omitted one (sentinel alone, no clobber)".  The
+        there is nothing new to persist, and an all-directory grant is treated
+        as exactly that rather than as a clobber.  The
         skip is the STRONGEST form of the two properties that actually matter
         here, both of which are asserted independently of it below: the guard
         is never handed a payload it would reject wholesale, and the existing

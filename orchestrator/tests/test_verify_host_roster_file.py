@@ -112,6 +112,7 @@ class TestRunnersForProject:
                 enabled=True,
                 task_slots=2,
                 trust='trusted',
+                project_checkout_path='/srv/a/p',
             ),
             RosterRunner(
                 name='box-b',
@@ -123,6 +124,7 @@ class TestRunnersForProject:
                 enabled=False,
                 task_slots=None,
                 trust='probation',
+                project_checkout_path='/srv/b/p',
             ),
         )
 
@@ -149,6 +151,39 @@ class TestRunnersForProject:
         assert runner.config_path is None
         assert runner.gate_checkouts_path is None
         assert runner.enabled is True
+        assert runner.project_checkout_path is None
+
+
+HOSTS_WITH_AND_WITHOUT_A_WATCHDOG_WINDOW = """\
+hosts:
+  slow-link:
+    ssh_host: verify-slow
+    df_checkout_path: /srv/slow/dark-factory
+    watchdog_heartbeat_timeout_secs: 600
+    projects:
+      p:
+        git_remote: verify-slow-p
+      q:
+        git_remote: verify-slow-q
+  plain:
+    ssh_host: verify-plain
+    df_checkout_path: /srv/plain/dark-factory
+    projects:
+      p:
+        git_remote: verify-plain-p
+"""
+
+
+class TestWatchdogHeartbeatTimeout:
+    def test_a_host_window_reaches_every_project_on_that_host_and_only_that_host(self, tmp_path: Path) -> None:
+        roster = load_roster(_write(tmp_path, HOSTS_WITH_AND_WITHOUT_A_WATCHDOG_WINDOW))
+
+        p_runners = {runner.name: runner for runner in roster.runners_for_project('p')}
+        (q_runner,) = roster.runners_for_project('q')
+
+        assert p_runners['slow-link'].watchdog_heartbeat_timeout_secs == 600.0
+        assert q_runner.watchdog_heartbeat_timeout_secs == 600.0
+        assert p_runners['plain'].watchdog_heartbeat_timeout_secs is None
 
 
 class TestHostSideKeys:
@@ -250,6 +285,7 @@ class TestTheConfigSeam:
             'config_path': '/srv/a/p-host.yaml',
             'df_checkout_path': '/srv/a/dark-factory',
             'gate_checkouts_path': '/srv/a/gates',
+            'project_checkout_path': '/srv/a/p',
         },
         {
             'name': 'box-b',
@@ -258,6 +294,7 @@ class TestTheConfigSeam:
             'config_path': '/srv/b/p-host.yaml',
             'df_checkout_path': '/srv/b/dark-factory',
             'enabled': False,
+            'project_checkout_path': '/srv/b/p',
         },
     )
 

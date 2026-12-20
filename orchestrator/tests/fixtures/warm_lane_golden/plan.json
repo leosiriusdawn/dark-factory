@@ -21,14 +21,18 @@
       "type": "test",
       "description": "RED: pin the example.",
       "status": "done",
-      "commit": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      "commit": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "reproduces": [],
+      "added_at": "2026-12-04T12:00:00+00:00"
     },
     {
       "id": "step-2",
       "type": "impl",
       "description": "GREEN: implement the example.",
       "status": "pending",
-      "commit": null
+      "commit": null,
+      "reproduces": [],
+      "added_at": "2026-12-04T12:00:00+00:00"
     }
   ],
   "design_decisions": [],

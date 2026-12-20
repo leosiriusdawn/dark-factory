@@ -403,6 +403,31 @@ def test_task_prose_route_survives_a_hung_fetch_task_prose(client, monkeypatch):
     )
 
 
+def test_escalation_record_route_answers_while_the_task_reads_hang(client, hung_mcp, tmp_path):
+    """The templated escalation-record route, probed with REAL parameter values.
+
+    The route reads only the escalation corpus, never a task store, so with
+    every task-read binding hung it must still serve the probe root's one
+    record, without reaching any hung seam.
+    """
+    from urllib.parse import quote
+
+    probe_root = tmp_path / 'probe_root'
+    before = len(hung_mcp.reached)
+
+    resp = client.get(
+        f'/api/v2/dashboard/escalation/esc-4788-1/{quote(str(probe_root), safe="")}',
+    )
+
+    assert resp.status_code == 200, (
+        f'the escalation-record route returned {resp.status_code} while every '
+        'task read was hung; it reads no task store, so nothing should degrade it'
+    )
+    # NON-VACUITY: the record served is the probe root's, from its queue.
+    assert resp.json()['ESCALATION_RECORD']['summary'] == 'hung seam probe'
+    assert hung_mcp.reached[before:] == []
+
+
 def test_templated_dashboard_routes_are_not_silently_unswept():
     """A templated route must be noticed, not quietly dropped from the sweep.
 
@@ -416,10 +441,15 @@ def test_templated_dashboard_routes_are_not_silently_unswept():
     """
     templated = list(dashboard_get_paths().templated)
 
-    assert templated == ['/api/v2/dashboard/task/{project:path}/T-{task_id}'], (
+    assert sorted(templated) == [
+        '/api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}',
+        '/api/v2/dashboard/task/{project:path}/T-{task_id}',
+    ], (
         f'templated GET route(s) {templated} exist under /api/v2/dashboard/; '
-        'the only one with a dedicated hung-dependency probe is the task-prose '
-        'route (test_task_prose_route_survives_a_hung_fetch_task_prose). The '
+        'the only ones with a dedicated hung-dependency probe are the task-prose '
+        'route (test_task_prose_route_survives_a_hung_fetch_task_prose) and the '
+        'escalation-record route '
+        '(test_escalation_record_route_answers_while_the_task_reads_hang). The '
         'sweep requests every path verbatim and would fetch the literal brace '
         'string, so a new templated route needs its own probe that binds real '
         'parameter values, listed here together with it.'

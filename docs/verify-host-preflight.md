@@ -26,7 +26,11 @@ It verifies one commit. The default is the tip of `git.main_branch`, and
   `main` to the runner's `git_remote`, force-mirroring it when the host's
   `main` has diverged. The dispatch then mirrors the project's tags to that
   remote, and only then pushes `refs/merge-verify/<id>` and runs
-  `orchestrator verify-merge` over ssh in that gate.
+  `orchestrator verify-merge` over ssh in that gate. The test-environment
+  census dispatches through the same
+  `orchestrator/src/orchestrator/verify_host_preflight.py::GateDispatch`, under
+  its own archive key, `env-census`
+  (`scripts/verify_cache_env_census_remote.py`).
 - **Where it runs on the host.** `verify-merge` makes its own ephemeral
   `_merge-<uuid>` worktree. It runs as its own process, separate from any
   orchestrator, so it holds no host slot. On a busy host it is slower, not

@@ -10,37 +10,47 @@ import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from shared.durability import Durability, use_durability
+
+_HELPER_PRAGMAS = ('journal_mode', 'busy_timeout', 'synchronous', 'wal_autocheckpoint', 'journal_size_limit')
+
+_FULL_READBACK = {
+    'journal_mode': 'wal',
+    'busy_timeout': 12345,
+    'synchronous': 2,  # FULL
+    'wal_autocheckpoint': 100,
+    'journal_size_limit': 67108864,
+}
+
+
+def _configured_readback(db_path: Path) -> dict[str, object]:
+    """Every pragma the helper sets, read back from a connection it configured.
+
+    busy_timeout_ms=12345 tells the configured value from any SQLite default
+    (5000 is a plausible default; 12345 is not).
+    """
+    from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        apply_full_durability_pragmas_sync(conn, busy_timeout_ms=12345)
+        return {name: conn.execute(f'PRAGMA {name}').fetchone()[0] for name in _HELPER_PRAGMAS}
+    finally:
+        conn.close()
+
 
 class TestApplyFullDurabilityPragmasSync:
     """apply_full_durability_pragmas_sync(conn, busy_timeout_ms) sets all five PRAGMAs."""
 
     def test_applies_full_pragma_triad(self, tmp_path: Path) -> None:
-        """A single call sets journal_mode, busy_timeout, synchronous,
-        wal_autocheckpoint, and journal_size_limit — all five PRAGMAs.
+        assert _configured_readback(tmp_path / 'test.db') == _FULL_READBACK
 
-        Uses busy_timeout_ms=12345 so we can distinguish the configured value
-        from any SQLite default (5000 is a plausible default; 12345 is not).
-        """
-        from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
-
+    def test_applies_the_scratch_triad_when_scratch_is_selected(self, tmp_path: Path) -> None:
+        """Under SCRATCH only synchronous changes (0 == OFF), and the selection ends with its block."""
         db_path = tmp_path / 'test.db'
-        conn = sqlite3.connect(str(db_path))
-        try:
-            apply_full_durability_pragmas_sync(conn, busy_timeout_ms=12345)
-
-            journal_row = conn.execute('PRAGMA journal_mode').fetchone()
-            timeout_row = conn.execute('PRAGMA busy_timeout').fetchone()
-            sync_row = conn.execute('PRAGMA synchronous').fetchone()
-            checkpoint_row = conn.execute('PRAGMA wal_autocheckpoint').fetchone()
-            size_row = conn.execute('PRAGMA journal_size_limit').fetchone()
-        finally:
-            conn.close()
-
-        assert journal_row is not None and journal_row[0] == 'wal'
-        assert timeout_row is not None and timeout_row[0] == 12345
-        assert sync_row is not None and sync_row[0] == 2  # 2 == FULL
-        assert checkpoint_row is not None and checkpoint_row[0] == 100
-        assert size_row is not None and size_row[0] == 67108864
+        with use_durability(Durability.SCRATCH):
+            assert _configured_readback(db_path) == {**_FULL_READBACK, 'synchronous': 0}
+        assert _configured_readback(db_path) == _FULL_READBACK
 
     def test_raises_runtime_error_on_non_wal_journal_mode(self) -> None:
         """Raises RuntimeError when PRAGMA journal_mode returns non-WAL result

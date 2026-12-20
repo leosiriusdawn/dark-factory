@@ -257,6 +257,7 @@ class TestFormatDeliveredChecks:
         'args': ['--strict'],
         'timeout_secs': 30,
     }
+    PREMISE = {'stated': 'neither file exists', 'as_of': '2026-08-24'}
 
     def test_grep_entry_renders_its_descriptor(self):
         bullet = '\n'.join(_bullet_lines(_render([self.GREP_CHECK])))
@@ -339,11 +340,22 @@ class TestFormatDeliveredChecks:
         instead of the thing that drifts.
         """
         union = '\n'.join(
-            _bullet_lines(_render([self.GREP_CHECK]))
+            _bullet_lines(_render([{**self.GREP_CHECK, 'premise': self.PREMISE}]))
             + _bullet_lines(_render([self.SCRIPT_CHECK]))
         )
         missing = [f for f in DeliveredCheckMeta.model_fields if f not in union]
         assert not missing, f'renderer omits live DeliveredCheckMeta fields: {missing}'
+
+    @pytest.mark.parametrize('check_attr', ['GREP_CHECK', 'SCRIPT_CHECK'])
+    def test_premise_renders_on_its_bullet(self, check_attr):
+        check = {**getattr(self, check_attr), 'premise': self.PREMISE}
+        bullet = '\n'.join(_bullet_lines(_render([check])))
+        assert 'premise' in bullet
+        assert 'neither file exists' in bullet
+        assert '2026-08-24' in bullet
+
+    def test_check_without_premise_has_no_premise_segment(self):
+        assert 'premise' not in '\n'.join(_bullet_lines(_render([self.GREP_CHECK])))
 
 class TestFormatDeliveredChecksDegradesSafely:
     """``_format_delivered_checks`` runs on the hot path of every dispatch over
@@ -472,6 +484,16 @@ class TestFormatDeliveredChecksDegradesSafely:
         out = _render(checks)
         assert len(_bullet_lines(out)) == DELIVERED_CHECK_BULLET_LIMIT
         assert '…and' not in out
+
+    @pytest.mark.parametrize(
+        'premise',
+        ['last week', ['neither file exists'], {'stated': 'neither file exists'}],
+        ids=['str', 'list', 'dict-missing-as_of'],
+    )
+    def test_malformed_premise_renders_its_raw_value(self, premise):
+        bullet = '\n'.join(_bullet_lines(_render([{**self.VALID, 'premise': premise}])))
+        assert 'premise' in bullet
+        assert str(premise) in bullet
 
 GATE_HEADING = '## Declared Capability Gate'
 
@@ -1430,9 +1452,9 @@ class TestFormatTaskFieldSurface:
     absent one must render nothing, so a rewrite that quietly stopped
     rendering a field an agent is briefed from would not land undetected.
 
-    This does NOT guard ``memory_hints`` delivery: ``briefing.py`` delivers no
-    hints today, and task 3254, which owns that decision, has no protection
-    here.
+    This does NOT guard ``memory_hints`` delivery: hint queries are fired by
+    memory recall and render in the ``# Context`` block, not the ``# Task``
+    block, and ``test_briefing_hints.py`` guards them (task 3254).
 
     Pinned FIELD BY FIELD, not as one byte-for-byte equality: a whole-string
     equality would additionally freeze field ORDER and every label's exact

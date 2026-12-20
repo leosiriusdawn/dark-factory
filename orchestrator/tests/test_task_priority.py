@@ -17,11 +17,14 @@ from typing import Any, Generic, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from df_pytest_child_env import workspace_child_env
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import SchedulerStateSnapshot
+from shared.task_priorities import PRIORITY_TIERS
 
-from orchestrator.config import PRIORITY_TIERS, OrchestratorConfig
+from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.overrides import OverrideRow, OverrideStore
@@ -70,16 +73,17 @@ def _write_snapshot(path: Path, effective_priorities: dict[str, str]) -> None:
 
 
 def _scheduler(
+    schedulers: Schedulers,
     tmp_path: Path, *, with_store: bool, store_type: type[OverrideStore] = OverrideStore,
     time_source: Callable[[], float] | None = None, event_store: EventStore | None = None,
 ) -> tuple[Scheduler, OverrideStore | None]:
     config = OrchestratorConfig(max_per_module=1, project_root=tmp_path)
     store = store_type(tmp_path / 'overrides.db') if with_store else None
-    scheduler = Scheduler(
+    scheduler = schedulers.own(Scheduler(
         config, event_store, override_store=store, time_source=time_source,
         wall_time_source=lambda: _TICK_AT,
         state_snapshot_path=tmp_path / 'scheduler_state.json',
-    )
+    ))
     scheduler.finish_startup()
     return scheduler, store
 
@@ -109,11 +113,12 @@ _S = TypeVar('_S', bound=OverrideStore)
 class _PausedScene(Generic[_S]):
     """A scheduler ticked once over task A (tier high), then paused by the operator."""
 
-    def __init__(self, tmp_path: Path, store_type: type[_S]) -> None:
+    def __init__(self, schedulers: Schedulers, tmp_path: Path, store_type: type[_S]) -> None:
         self.tmp_path = tmp_path
         self.now = [1000.0]
         self.events = EventStore(tmp_path / 'events.db', run_id='run-9933')
         self.scheduler, store = _scheduler(
+            schedulers,
             tmp_path, with_store=True, store_type=store_type,
             time_source=lambda: self.now[0], event_store=self.events,
         )
@@ -136,14 +141,14 @@ class _PausedScene(Generic[_S]):
 class TestSchedulerTaskPriority:
 
     def test_the_lookup_answers_from_the_last_snapshot_and_the_store_before_any_tick(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
         _write_snapshot(tmp_path / 'scheduler_state.json', {'P': 'low', 'A': 'high'})
         OverrideStore(tmp_path / 'overrides.db').set_override(
             str(tmp_path), 'P', pinned=True, pin_order=4,
         )
 
-        scheduler, _ = _scheduler(tmp_path, with_store=True)
+        scheduler, _ = _scheduler(schedulers, tmp_path, with_store=True)
 
         assert scheduler.task_priority('P') == TaskPriority(
             tier=PINNED, pinned=True, base_tier='low', pin_order=4,
@@ -153,26 +158,26 @@ class TestSchedulerTaskPriority:
         )
         assert scheduler.get_state_snapshot().effective_priorities == {'P': 'low', 'A': 'high'}
 
-    def test_no_snapshot_file_leaves_tiers_unknown_but_pins_known(self, tmp_path: Path) -> None:
+    def test_no_snapshot_file_leaves_tiers_unknown_but_pins_known(self, schedulers: Schedulers, tmp_path: Path) -> None:
         OverrideStore(tmp_path / 'overrides.db').set_override(str(tmp_path), 'P', pinned=True)
 
-        scheduler, _ = _scheduler(tmp_path, with_store=True)
+        scheduler, _ = _scheduler(schedulers, tmp_path, with_store=True)
 
         assert scheduler.task_priority('P') == TaskPriority(
             tier=PINNED, pinned=True, base_tier=None, pin_order=1,
         )
         assert scheduler.task_priority('A') == TaskPriority(tier=None, pinned=False)
 
-    def test_the_snapshot_path_follows_the_project_root(self, tmp_path: Path) -> None:
+    def test_the_snapshot_path_follows_the_project_root(self, schedulers: Schedulers, tmp_path: Path) -> None:
         _write_snapshot(scheduler_state_json(tmp_path), {'A': 'high'})
 
-        scheduler = Scheduler(OrchestratorConfig(project_root=tmp_path))
+        scheduler = schedulers.own(Scheduler(OrchestratorConfig(project_root=tmp_path)))
 
         assert scheduler.task_priority('A').base_tier == 'high'
 
     @pytest.mark.asyncio
-    async def test_a_tick_supplies_the_effective_tier_and_the_pin(self, tmp_path: Path) -> None:
-        scheduler, store = _scheduler(tmp_path, with_store=True)
+    async def test_a_tick_supplies_the_effective_tier_and_the_pin(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, store = _scheduler(schedulers, tmp_path, with_store=True)
         assert store is not None
         store.set_override(str(tmp_path), 'P', pinned=True)
         scheduler.get_tasks = AsyncMock(return_value=[
@@ -192,8 +197,8 @@ class TestSchedulerTaskPriority:
         assert (effective['A'], effective['P']) == ('high', 'low')
 
     @pytest.mark.asyncio
-    async def test_a_watchdog_pin_reads_pinned_and_automatic(self, tmp_path: Path) -> None:
-        scheduler, store = _scheduler(tmp_path, with_store=True)
+    async def test_a_watchdog_pin_reads_pinned_and_automatic(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, store = _scheduler(schedulers, tmp_path, with_store=True)
         assert store is not None
         store.create_watchdog_pin(
             str(tmp_path), 'W', ttl_until=datetime.now(UTC) + timedelta(days=1),
@@ -206,8 +211,8 @@ class TestSchedulerTaskPriority:
         assert (found.tier, found.base_tier, found.automatic_pin) == (PINNED, 'low', True)
 
     @pytest.mark.asyncio
-    async def test_pin_order_is_the_rows_order(self, tmp_path: Path) -> None:
-        scheduler, store = _scheduler(tmp_path, with_store=True)
+    async def test_pin_order_is_the_rows_order(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, store = _scheduler(schedulers, tmp_path, with_store=True)
         assert store is not None
         store.set_override(str(tmp_path), 'P', pinned=True, pin_order=2)
         store.set_override(str(tmp_path), 'Q', pinned=True, pin_order=5)
@@ -220,8 +225,8 @@ class TestSchedulerTaskPriority:
         )
 
     @pytest.mark.asyncio
-    async def test_no_override_store_leaves_the_pin_unknown(self, tmp_path: Path) -> None:
-        scheduler, _ = _scheduler(tmp_path, with_store=False)
+    async def test_no_override_store_leaves_the_pin_unknown(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, _ = _scheduler(schedulers, tmp_path, with_store=False)
         scheduler.get_tasks = AsyncMock(return_value=[_pending('A', 'medium')])
 
         await scheduler.acquire_next()
@@ -231,8 +236,8 @@ class TestSchedulerTaskPriority:
         )
 
     @pytest.mark.asyncio
-    async def test_a_pinned_in_progress_task_keeps_its_base_tier(self, tmp_path: Path) -> None:
-        scheduler, store = _scheduler(tmp_path, with_store=True)
+    async def test_a_pinned_in_progress_task_keeps_its_base_tier(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scheduler, store = _scheduler(schedulers, tmp_path, with_store=True)
         assert store is not None
         store.set_override(str(tmp_path), 'R', pinned=True)
         scheduler.get_tasks = AsyncMock(return_value=[
@@ -245,8 +250,8 @@ class TestSchedulerTaskPriority:
         assert (found.tier, found.base_tier) == (PINNED, 'low')
 
     @pytest.mark.asyncio
-    async def test_a_pin_set_while_paused_is_honoured_within_a_minute(self, tmp_path: Path) -> None:
-        scene = _PausedScene(tmp_path, OverrideStore)
+    async def test_a_pin_set_while_paused_is_honoured_within_a_minute(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scene = _PausedScene(schedulers, tmp_path, OverrideStore)
         await scene.tick_then_pause()
         scene.pin_a()
 
@@ -260,22 +265,22 @@ class TestSchedulerTaskPriority:
 
     @pytest.mark.asyncio
     async def test_the_paused_reread_leaves_the_ticks_override_snapshot_alone(
-        self, tmp_path: Path,
+        self, schedulers: Schedulers, tmp_path: Path,
     ) -> None:
-        scene = _PausedScene(tmp_path, OverrideStore)
+        scene = _PausedScene(schedulers, tmp_path, OverrideStore)
         await scene.tick_then_pause()
         scene.pin_a()
         await scene.poll_after(60.0)
 
-        scene.scheduler.resume()
+        scene.scheduler.resume(PauseClass.OPERATOR)
         await scene.scheduler.acquire_next()
 
         pinned = scene.events.fetch_events_by_type(EventType.task_pinned)
         assert [e['task_id'] for e in pinned] == ['A']
 
     @pytest.mark.asyncio
-    async def test_the_paused_reread_runs_off_the_event_loop_thread(self, tmp_path: Path) -> None:
-        scene = _PausedScene(tmp_path, _ThreadRecordingStore)
+    async def test_the_paused_reread_runs_off_the_event_loop_thread(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scene = _PausedScene(schedulers, tmp_path, _ThreadRecordingStore)
         await scene.tick_then_pause()
         scene.store.read_threads.clear()
 
@@ -285,8 +290,8 @@ class TestSchedulerTaskPriority:
         assert threading.current_thread() not in scene.store.read_threads
 
     @pytest.mark.asyncio
-    async def test_a_failing_paused_reread_keeps_the_last_pins(self, tmp_path: Path) -> None:
-        scene = _PausedScene(tmp_path, _BreakableStore)
+    async def test_a_failing_paused_reread_keeps_the_last_pins(self, schedulers: Schedulers, tmp_path: Path) -> None:
+        scene = _PausedScene(schedulers, tmp_path, _BreakableStore)
         scene.pin_a()
         await scene.tick_then_pause()
         before = scene.scheduler.task_priority('A')

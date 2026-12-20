@@ -8,11 +8,17 @@ channel DF hands them.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import shlex
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
+from _audit_stall import stalling_first_audit_event
+from _orch_helpers import MERGE_RESULT_TIMEOUT
+from _poll_responsive import poll_responsive
 from _verify_leg_scripts import (
     FIXTURES,
     POOL,
@@ -25,6 +31,14 @@ from _verify_leg_scripts import (
     write_leg,
 )
 
+from orchestrator.build_cache_facts import (
+    BuildCacheFacts,
+    BuildMode,
+    CacheBackend,
+    CachePolicy,
+    from_event,
+)
+from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_classify import classify_failure
@@ -143,6 +157,25 @@ async def test_each_leg_gets_its_own_channel_removed_after_the_verify(
 
 
 @pytest.mark.asyncio
+async def test_the_leg_channel_is_created_off_the_event_loop(tmp_path: Path) -> None:
+    write_leg(tmp_path, 'test_leg.sh', record_channel('channel.txt') + 'exit 0\n')
+
+    with stalling_first_audit_event(
+        'tempfile.mkstemp', path_fragment='df-verify-events-', loop_thread=threading.get_ident(),
+    ) as stall:
+        task = asyncio.create_task(verify(tmp_path))
+        await poll_responsive(stall.reached, timeout=MERGE_RESULT_TIMEOUT, label='the leg channel create to be reached')
+        assert not stall.blocked_loop, 'run_verification created the leg channel on the event loop thread'
+        stall.release()
+        result = await task
+
+    assert result.passed, result.summary
+    path, header = side_file(tmp_path, 'channel.txt')
+    assert path
+    assert header is not None and header['event'] == 'channel_open'
+
+
+@pytest.mark.asyncio
 async def test_an_operator_supplied_channel_is_overridden(tmp_path: Path) -> None:
     operator = tmp_path / 'operator.jsonl'
     write_leg(tmp_path, 'test_leg.sh', record_channel('channel.txt') + 'exit 0\n')
@@ -227,3 +260,71 @@ async def test_a_multi_module_verify_takes_run_all_members_from_the_module_that_
 
     assert not result.passed
     assert result.run_all_failed_members == expected
+
+
+# build_cache facts on the verify result (canonical-build-path PRD C9, row 22) --
+
+BUILD_CACHE_SAMPLE = FIXTURES / 'build_cache.events.jsonl'
+EMITS_BUILD_CACHE = f'cat {shlex.quote(str(BUILD_CACHE_SAMPLE))} >> "${VERIFY_EVENT_LOG_ENV}"\nexit 0\n'
+
+
+def _sample_facts() -> BuildCacheFacts:
+    parsed = from_event(json.loads(BUILD_CACHE_SAMPLE.read_text()))
+    assert parsed is not None
+    return parsed
+
+
+@pytest.mark.asyncio
+async def test_a_two_leg_run_sums_its_build_cache_events(tmp_path: Path) -> None:
+    write_leg(tmp_path, 'test_leg.sh', EMITS_BUILD_CACHE)
+    write_leg(tmp_path, 'lint_leg.sh', EMITS_BUILD_CACHE)
+
+    result = await verify(tmp_path, lint=True)
+
+    sample = _sample_facts()
+    assert result.passed
+    assert result.build_cache == BuildCacheFacts(
+        mode=BuildMode.CANON,
+        backend=CacheBackend.SHARED,
+        policy=CachePolicy.SHARED,
+        reason=sample.reason,
+        hits=2300,
+        misses=0,
+        write_errors=0,
+        uncached_machine_flags=0,
+        detached_server=0,
+        wall_secs=2 * sample.wall_secs,
+        cpu_secs=2 * sample.cpu_secs,
+        expect_canon=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_executing_hosts_expect_canon_is_stamped_on_the_facts(tmp_path: Path) -> None:
+    write_leg(tmp_path, 'test_leg.sh', EMITS_BUILD_CACHE)
+
+    result = await verify(tmp_path, build_canon=BuildCanonConfig(expect_canon=True))
+
+    assert result.build_cache is not None
+    assert result.build_cache.expect_canon is True
+    assert result.build_cache.hits == 1150
+
+
+@pytest.mark.asyncio
+async def test_legs_writing_no_build_cache_record_give_no_facts(tmp_path: Path) -> None:
+    write_leg(tmp_path, 'test_leg.sh', f'cat {POOL} >> "${VERIFY_EVENT_LOG_ENV}"\nexit 0\n')
+    write_leg(tmp_path, 'lint_leg.sh', 'exit 0\n')
+
+    result = await verify(tmp_path, lint=True)
+
+    assert result.build_cache is None
+
+
+@pytest.mark.asyncio
+async def test_a_multi_module_verify_folds_each_modules_build_cache(tmp_path: Path) -> None:
+    result = await verify_modules(tmp_path, {'a': EMITS_BUILD_CACHE, 'b': EMITS_BUILD_CACHE})
+
+    assert result.passed
+    assert result.build_cache is not None
+    assert result.build_cache.hits == 2300
+    assert result.build_cache.cpu_secs == 2 * _sample_facts().cpu_secs

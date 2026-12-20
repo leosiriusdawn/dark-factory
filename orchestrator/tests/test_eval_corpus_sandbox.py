@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from _terminal_report_doubles import ended
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.config import (
@@ -134,7 +134,7 @@ async def _fake_create_wt(*_a, **_k):
 
 
 async def _fake_collect(
-    _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind, outcome,
+    _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind, outcome, final_gate,
 ):
     return EvalMetrics(
         role_under_test=role, replay_frame=replay_frame,
@@ -143,7 +143,7 @@ async def _fake_collect(
 
 
 async def _raising_collect(
-    _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind, outcome,
+    _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind, outcome, final_gate,
 ):
     raise RuntimeError('metric collection exploded')
 
@@ -161,7 +161,7 @@ async def _run_landlock_cell(
 
     async def run_workflow():
         backends_at_run.append(sandbox_dispatch.get_backend())
-        return SimpleNamespace(outcome=WorkflowOutcome.DONE)
+        return ended(WorkflowOutcome.DONE)
 
     workflow = MagicMock()
     workflow.run = run_workflow
@@ -292,3 +292,71 @@ def test_project_role_env_overrides_warns_on_an_unknown_role(
         project_role_env_overrides(project)
 
     assert "unrecognized role 'implementor'" in caplog.text
+
+
+_ENDPOINT_ENV = {'ANTHROPIC_BASE_URL': 'http://candidate', 'ANTHROPIC_AUTH_TOKEN': 'tok'}
+_ENDPOINT_ARCHITECT = EvalConfig('a', 'claude', 'glm-5.3', 'high', env_overrides=_ENDPOINT_ENV)
+_REIFY_ROLE_ENV = (
+    'role_env_overrides:\n'
+    '  implementer:\n    CARGO_HOME: /tmp/eval-probe-cargo-home\n'
+    '  architect:\n    CARGO_HOME: /tmp/eval-probe-architect-cargo\n'
+)
+
+
+def test_the_architect_candidates_env_reaches_the_cells_architect(tmp_path: Path) -> None:
+    reify = _project(tmp_path / 'reify', _REIFY_ROLE_ENV)
+
+    result = build_eval_orch_config(
+        _IMPL, _corpus_task(reify), _base(tmp_path), architect_config=_ENDPOINT_ARCHITECT,
+    )
+
+    assert result.role_env_overrides == {
+        'implementer': {'CARGO_HOME': '/tmp/eval-probe-cargo-home'},
+        'architect': {'CARGO_HOME': '/tmp/eval-probe-architect-cargo', **_ENDPOINT_ENV},
+    }
+
+
+def test_the_architect_candidates_env_reaches_an_architect_the_project_left_unset(
+    tmp_path: Path,
+) -> None:
+    reify = _project(tmp_path / 'reify', _REIFY_AGENT_ENV)
+
+    result = build_eval_orch_config(
+        _IMPL, _corpus_task(reify), _base(tmp_path), architect_config=_ENDPOINT_ARCHITECT,
+    )
+
+    assert result.role_env_overrides == {
+        'implementer': {'CARGO_HOME': '/tmp/eval-probe-cargo-home'},
+        'architect': _ENDPOINT_ENV,
+    }
+
+
+def test_a_fixture_project_env_that_would_outrank_the_architects_env_is_refused(
+    tmp_path: Path,
+) -> None:
+    reify = _project(
+        tmp_path / 'reify',
+        'role_env_overrides:\n  architect:\n    ANTHROPIC_BASE_URL: http://127.0.0.1:9\n',
+    )
+
+    with pytest.raises(ValueError, match="'architect': \\['ANTHROPIC_BASE_URL'\\]"):
+        build_eval_orch_config(
+            _IMPL, _corpus_task(reify), _base(tmp_path), architect_config=_ENDPOINT_ARCHITECT,
+        )
+
+
+@pytest.mark.parametrize(
+    'architect_config',
+    [None, EvalConfig('a', 'claude', 'opus', 'high')],
+    ids=['no-architect-config', 'env-less-architect-config'],
+)
+def test_an_architect_without_env_leaves_the_projects_role_env_overrides(
+    tmp_path: Path, architect_config: EvalConfig | None,
+) -> None:
+    reify = _project(tmp_path / 'reify', _REIFY_ROLE_ENV)
+
+    result = build_eval_orch_config(
+        _IMPL, _corpus_task(reify), _base(tmp_path), architect_config=architect_config,
+    )
+
+    assert result.role_env_overrides == project_role_env_overrides(reify)

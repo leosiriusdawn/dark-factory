@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from _architect_eval_harness import run_architect_eval_hermetic
 from _campaign_gate_helpers import eval_base_config
 from _eval_workflow_cell import executor_task, stub_workflow_cell
+from _terminal_report_doubles import ended
 from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.evals import runner
 from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.outcome import EvalOutcome
 from orchestrator.evals.results import ResultStore
 from orchestrator.workflow import WorkflowOutcome
+from orchestrator.workflow_types import TerminalReport
 
 _TASK_PATH = Path('/fake/task.json')
 _ARCHITECT = EvalConfig('architect-opus-high', 'claude', 'opus', 'high')
@@ -23,20 +26,21 @@ _IMPLEMENTER = EvalConfig('claude-sonnet-max', 'claude', 'sonnet', 'max')
 
 
 class _CutOffWorkflow:
-    """Runs until cancelled, then returns a CANCELLED report, as TaskWorkflow.run does on a hard cancel."""
+    """Runs until cancelled, then returns *returns*: by default a CANCELLED report, as TaskWorkflow.run does on a hard cancel."""
 
-    def __init__(self) -> None:
+    def __init__(self, returns: TerminalReport | None = None) -> None:
+        self._returns = ended(WorkflowOutcome.CANCELLED) if returns is None else returns
         self.started_at: float | None = None
         self.cut_off_at: float | None = None
 
-    async def run(self) -> SimpleNamespace:
+    async def run(self) -> TerminalReport:
         loop = asyncio.get_running_loop()
         self.started_at = loop.time()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             self.cut_off_at = loop.time()
-        return SimpleNamespace(outcome=WorkflowOutcome.CANCELLED)
+        return self._returns
 
     @property
     def minutes_run(self) -> float:
@@ -155,7 +159,7 @@ async def test_a_fixture_ceiling_overrides_the_architect_default(tmp_path: Path)
 class _PropagatingWorkflow:
     """Runs until cancelled and lets the cancellation propagate."""
 
-    async def run(self) -> SimpleNamespace:
+    async def run(self) -> TerminalReport:
         await asyncio.Event().wait()
         raise AssertionError('the event is never set')
 
@@ -163,14 +167,14 @@ class _PropagatingWorkflow:
 class _EndsCancelledWorkflow:
     """Ends CANCELLED at once, long before any ceiling."""
 
-    async def run(self) -> SimpleNamespace:
-        return SimpleNamespace(outcome=WorkflowOutcome.CANCELLED)
+    async def run(self) -> TerminalReport:
+        return ended(WorkflowOutcome.CANCELLED)
 
 
 class _FailsWhileCancelledWorkflow:
     """Runs until cancelled, then raises while finalising the cancellation."""
 
-    async def run(self) -> SimpleNamespace:
+    async def run(self) -> TerminalReport:
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -223,3 +227,24 @@ async def test_a_workflow_that_fails_after_its_ceiling_fired_reports_timeout(
     result = await _run_executor('run_eval', tmp_path, ResultStore(tmp_path / 'results'))
 
     assert result.outcome == 'timeout'
+
+
+@pytest.mark.parametrize('claimed', [
+    pytest.param(
+        dataclasses.replace(ended(WorkflowOutcome.BLOCKED), cap_patience_spent=True),
+        id='cap-patience-spent',
+    ),
+    pytest.param(
+        dataclasses.replace(ended(WorkflowOutcome.BLOCKED), api_error_status=429),
+        id='provider-limit',
+    ),
+])
+@virtual_clock_test
+async def test_a_fired_ceiling_beats_what_the_report_claims(
+    claimed: TerminalReport, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    stub_workflow_cell(monkeypatch, executor_task(tmp_path), _CutOffWorkflow(returns=claimed))
+
+    result = await _run_executor('run_eval', tmp_path, ResultStore(tmp_path / 'results'))
+
+    assert result.outcome is EvalOutcome.TIMEOUT

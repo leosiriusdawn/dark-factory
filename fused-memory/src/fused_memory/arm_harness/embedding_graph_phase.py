@@ -122,7 +122,7 @@ async def run_graph_phase(
     await copy_reference_graph(client, probe_set.reference.graph, name, sleep=sleep)
     graph = client.select_graph(name)
     await adopt_group_id(graph, name)
-    reembed = await reembed_graph(graph, name, embedder)
+    reembed = await reembed_graph(graph, name, embedder, expected_width=arm.embedding_dim)
     copied = await _require_integrity(arm, graph, reference)
     probes: dict[IndexConfiguration, ProbeTally] = {}
     configuration_checks: list[CheckResult] = []

@@ -1059,7 +1059,7 @@ class TestTheFourthConditionOnTheCleanup:
       it supplies no independent protection here; a same-query recheck cannot
       see what the first query is blind to. It still guards a genuine race on
       VALID edges, which is worth keeping, and nothing more.
-    * `delete_entity_node` issues a bare `MATCH (n:Entity {uuid:$uuid}) DETACH
+    * `_detach_delete_entity_node` issues a bare `MATCH (n:Entity {uuid:$uuid}) DETACH
       DELETE n`, destroying EVERY relationship.
     * `parse_node_name` cannot discriminate: a genuine `Task 3129` node passes
       that guard BY CONSTRUCTION, since it is exactly a canonical task label.

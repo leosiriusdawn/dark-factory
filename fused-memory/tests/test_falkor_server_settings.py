@@ -144,7 +144,7 @@ async def test_initialize_warns_loudly_when_the_live_timeout_is_below_expected(b
     backend = backend_over(_FakeFalkorClient(timeout=1000))
 
     with caplog.at_level(logging.WARNING, logger=_LOGGERS):
-        await backend.initialize(skip_maintenance=True)
+        await backend.initialize()
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any('1000' in message and '30000' in message for message in warnings), warnings
@@ -155,7 +155,7 @@ async def test_initialize_warns_when_appendonly_is_off(backend_over, caplog):
     backend = backend_over(_FakeFalkorClient(appendonly='no'))
 
     with caplog.at_level(logging.WARNING, logger=_LOGGERS):
-        await backend.initialize(skip_maintenance=True)
+        await backend.initialize()
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any('appendonly' in message for message in warnings), warnings
@@ -168,7 +168,7 @@ async def test_initialize_survives_an_unreadable_server(backend_over, caplog):
     )
 
     with caplog.at_level(logging.WARNING, logger=_LOGGERS):
-        await backend.initialize(skip_maintenance=True)
+        await backend.initialize()
 
     assert backend.client is not None
     assert any(r.levelno == logging.WARNING for r in caplog.records)
@@ -179,7 +179,7 @@ async def test_initialize_does_not_warn_when_settings_match(backend_over, caplog
     backend = backend_over(_FakeFalkorClient())
 
     with caplog.at_level(logging.WARNING, logger=_LOGGERS):
-        await backend.initialize(skip_maintenance=True)
+        await backend.initialize()
 
     assert not [r for r in caplog.records if 'FalkorDB server setting' in r.getMessage()]
 
@@ -188,7 +188,7 @@ async def test_initialize_does_not_warn_when_settings_match(backend_over, caplog
 async def test_read_server_settings_reads_live_values_on_every_call(backend_over):
     fake = _FakeFalkorClient()
     backend = backend_over(fake)
-    await backend.initialize(skip_maintenance=True)
+    await backend.initialize()
     fake.timeout = 1000
 
     settings = await backend.read_server_settings()

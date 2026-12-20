@@ -29,6 +29,7 @@ from _curator_helpers import (
     agent_result,
     empty_corpus,
     escalator_double,
+    hold_first_prepare,
     pool_with_ids,
     prepared,
     zot_agent_result,
@@ -54,8 +55,8 @@ from fused_memory.middleware.curator_types import (
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_janitor import TicketJanitor, curation_backlog_anchor
-from fused_memory.middleware.ticket_store import TicketStatus, TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.middleware.ticket_store import ORPHAN_REPLAY_LIMIT, TicketStatus, TicketStore
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.main import _build_ticket_janitor
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -369,21 +370,134 @@ async def test_requeued_in_flight_ticket_is_reparked_on_restart_not_failed(serve
     assert (await _row(second_store, ticket_id))['attempts'] == 1
 
 
+def _replay_answer(ticket_id: str, cause: str) -> dict:
+    return {
+        'status': TicketStatus.AWAITING_CURATION, 'ticket': ticket_id,
+        'reason': f'curation-replay: {cause}',
+    }
+
+
 @pytest.mark.asyncio
-async def test_never_deferred_pending_ticket_still_fails_server_restart(server):
+async def test_never_deferred_pending_ticket_is_replayed_after_restart(server):
+    """The tkt_0RRTCH4X64GM7EB20M1ANXVVP6 / tkt_0RSY04GQ884D1NFRRFXH5BVVE8 shape (task 3264).
+
+    A ticket still in curation when the server stopped is replayed from
+    tickets.db on the next run, instead of failing ``server_restart``.
+    """
     first_curator = _Curator(lambda title: HOLD)
     first, _, _ = await server.boot(_config(), first_curator)
     ticket_id = await _submit(first, 'Slow work')
     await _bounded(first_curator.holding.wait())
     await _bounded(first.close())
 
-    second, second_janitor, second_store = await server.boot(_config(), _Curator(lambda title: CAPPED))
+    curator = _Curator(lambda title: CuratorDecision(action='create', justification='nothing like it'))
+    second, second_janitor, second_store = await server.boot(_config(), curator)
+    assert await _resolve(second, ticket_id) == _replay_answer(ticket_id, 'server_restart')
+
     await _bounded(second_janitor.tick())
 
-    assert await _resolve(second, ticket_id) == {'status': 'failed', 'reason': 'server_restart'}
+    assert await _resolve(second, ticket_id) == {
+        'status': 'created', 'task_id': '101', 'reason': 'create: nothing like it',
+    }
+    [created] = server.taskmaster.add_task_calls
+    assert (created['title'], created['description']) == ('Slow work', 'Slow work description')
     row = await _row(second_store, ticket_id)
-    assert (row['status'], row['attempts']) == ('failed', 0)
+    assert (row['attempts'], row['orphan_replays']) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_ticket_still_in_flight_at_every_restart_fails_once_its_replays_are_exhausted(server):
+    """A candidate that never lets its curation finish stops being replayed (task 3264).
+
+    It is held in flight at the initial boot and at each of its
+    ``ORPHAN_REPLAY_LIMIT`` replays; the restart after that fails it.
+    """
+    held_boots: list[_Curator] = []
+    ticket_id: str | None = None
+    for _boot in range(ORPHAN_REPLAY_LIMIT + 1):
+        curator = _Curator(lambda title: HOLD)
+        interceptor, janitor, _ = await server.boot(_config(), curator)
+        if ticket_id is None:
+            ticket_id = await _submit(interceptor, 'Crashing work')
+        else:
+            assert await _resolve(interceptor, ticket_id) == _replay_answer(ticket_id, 'server_restart')
+            await _bounded(janitor.tick())
+        await _bounded(curator.holding.wait())
+        await _bounded(interceptor.close())
+        held_boots.append(curator)
+    assert ticket_id is not None
+
+    last = _Curator(lambda title: CuratorDecision(action='create', justification='never asked'))
+    interceptor, janitor, store = await server.boot(_config(), last)
+    await _bounded(janitor.tick())
+
+    assert await _resolve(interceptor, ticket_id) == {
+        'status': 'failed', 'reason': 'server_restart_retries_exhausted',
+    }
+    row = await _row(store, ticket_id)
+    assert (row['status'], row['reason'], row['orphan_replays']) == (
+        'failed', 'server_restart_retries_exhausted', ORPHAN_REPLAY_LIMIT,
+    )
+    assert [curator.asked for curator in held_boots] == [['Crashing work']] * (ORPHAN_REPLAY_LIMIT + 1)
+    assert last.asked == []
     assert server.taskmaster.add_task_calls == []
+
+
+class _WorkerKilled(BaseException):
+    """Escapes the curator worker's ``except Exception``, so the worker task dies."""
+
+
+@pytest.mark.asyncio
+async def test_a_dead_workers_ticket_is_replayed_once(server):
+    """A worker that dies mid-curation leaves its queue holding ticket ids (task 3264).
+
+    The reaper re-parks every pending row of its project, the drain replays
+    them through a new worker, and each submission is created exactly once,
+    though two of the ids are queued twice by then.
+    """
+    config = _config()
+    config.curator.batch_max = 1
+    create = CuratorDecision(action='create', justification='new work')
+    script = _in_turn({'First': [_WorkerKilled(), create], 'Second': [create], 'Third': [create]})
+    killing: list[asyncio.Task[Any]] = []
+    killed = asyncio.Event()
+
+    def answer(title: str) -> Verdict:
+        verdict = script(title)
+        if isinstance(verdict, _WorkerKilled):
+            # The task asking for a verdict is the worker this one kills.
+            killing.append(cast('asyncio.Task[Any]', asyncio.current_task()))
+            killed.set()
+        return verdict
+
+    curator = _Curator(answer)
+    release = hold_first_prepare(curator)
+    interceptor, janitor, _ = await server.boot(config, curator)
+    try:
+        tickets = {title: await _submit(interceptor, title) for title in ('First', 'Second', 'Third')}
+    finally:
+        release.set()
+    await _bounded(killed.wait())
+    [worker] = killing
+    # Awaited so its exception is retrieved: an unretrieved one is logged at
+    # garbage collection, into whichever test's caplog is open then.
+    with pytest.raises(_WorkerKilled):
+        await _bounded(worker)
+    assert not interceptor.is_worker_alive(PROJECT_ID)
+    assert curator.asked == ['First']
+
+    await _bounded(janitor.tick())
+    for ticket_id in tickets.values():
+        assert await _resolve(interceptor, ticket_id) == _replay_answer(ticket_id, 'worker_dead')
+
+    await _bounded(janitor.tick())
+    answers = {title: await _resolve(interceptor, ticket_id) for title, ticket_id in tickets.items()}
+
+    assert {title: answer['status'] for title, answer in answers.items()} == {
+        'First': 'created', 'Second': 'created', 'Third': 'created',
+    }
+    assert sorted(call['title'] for call in server.taskmaster.add_task_calls) == ['First', 'Second', 'Third']
+    assert sorted(curator.asked) == ['First', 'First', 'Second', 'Third']
 
 
 async def _frozen_gate() -> UsageGate:

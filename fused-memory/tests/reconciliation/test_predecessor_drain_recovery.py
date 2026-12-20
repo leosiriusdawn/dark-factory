@@ -30,8 +30,8 @@ from fused_memory.models.reconciliation import (
     RunStatus,
     RunType,
 )
-from fused_memory.reconciliation.event_buffer import DrainedRun, EventBuffer
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.recon_state.event_buffer import DrainedRun, EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.predecessor_drain_recovery import (
     RecoveredDrain,
     recover_predecessor_drains,

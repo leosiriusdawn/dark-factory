@@ -16,7 +16,7 @@ option 4).
 | Class | May | May not | Budget | Where it runs |
 |---|---|---|---|---|
 | `small` (no mark) | import its module; use `tmp_path`, fakes, an in-memory store | spawn a process, sleep ≥ 50 ms, open a socket, walk the tree, read git, read outside the worktree | 1 s | every verify: task, merge and the offline lane |
-| `medium` | use one shared parsed tree (a session fixture), localhost sockets, sqlite on tmp, one subprocess of a first-party script, git | spawn a toolchain, touch the deployed host | 10 s | every verify: task, merge and the offline lane |
+| `medium` | use one shared parsed tree (a session fixture), localhost sockets the test serves itself (or that nothing serves), sqlite on tmp, one subprocess of a first-party script, git | spawn a toolchain, touch the deployed host | 10 s | every verify: task, merge and the offline lane |
 | `large` | spawn any hermetic toolchain (`uv run`, pyright, npx/node, a nested pytest, bwrap); use real services on localhost | touch the deployed host | 120 s | its module's `cost-class-off-gate-<leg>` offline-lane entry, never a gate (see "Not built yet") |
 | `host` | touch the deployed machine: `/etc`, systemctl, `~/.config`, cron, a non-loopback address, another checkout on the machine (one an eval fixture names by absolute path, or a ref only the operator's clone carries; a verify host has neither, so the test would skip there and run on the reference, breaking skip parity in `docs/verify-host-preflight.md`) | nothing more | n/a | its module's `cost-class-off-gate-<leg>` offline-lane entry, never a gate |
 
@@ -60,10 +60,24 @@ test:
 
 | Call | Intercepted at | Class it requires |
 |---|---|---|
-| spawn | `subprocess.Popen._execute_child`, `os.system`, `os.posix_spawn[p]`, `os.fork` | `large` for a toolchain (`LARGE_EXECUTABLES`, `python -m pytest`/`pyright`, also inside a `<shell> [options] -c` script unless `-n`/`-o noexec` makes the shell only parse it); `host` for a host tool resolving outside the repo and temp root; `medium` otherwise |
-| connect | `socket.socket.connect`, `connect_ex` | `medium` for AF_UNIX and loopback; `host` for any other address |
-| sleep | `time.sleep`, `asyncio.sleep` | `medium` at 50 ms or more; nothing below |
+| spawn | `subprocess.Popen._execute_child`, `os.system`, `os.posix_spawn[p]`, `os.fork` | `large` for a toolchain (`LARGE_EXECUTABLES`, `python -m pytest`/`pyright`); `host` for a host tool resolving outside the repo and temp root; `medium` otherwise. The classifier looks through exec wrappers (`timeout`, `nice`, `ionice`, `setsid`, `stdbuf`, `env`, `exec`, `command`; `command -v` runs nothing) and into a `<shell> [options] -c` script, unless `-n`/`-o noexec` makes the shell only parse it. In a script it reads shell keywords, grouping and newline-separated commands, and follows nested `<shell> -c` scripts. PATH assignments (a prefix, a standalone one, `export`, `env PATH=…`) steer which program a name resolves to |
+| connect | `socket.socket.connect`, `connect_ex` | `medium` for AF_UNIX, and for a loopback port that nothing, or the test's own process tree, listens on: a port this process bound, otherwise a `/proc/net/tcp{,6}` listener whose socket inode the tree holds; `large` for a loopback port a stranger serves; `host` for any other address |
+| sleep | `time.sleep`, `asyncio.sleep` | `medium` at 50 ms or more; nothing below. An `asyncio.sleep` on a loop that declares a virtual clock (`shared/src/shared/testing_virtual_clock.py`) costs nothing |
 | walk | `os.walk`, `Path.walk`, `Path.rglob`, `Path.glob('**…')`, recursive `glob.glob`/`iglob` | nothing under the temp root or an interpreter prefix; `medium` in the repo; `host` anywhere else |
+
+Every row is an entry point of `df_pytest_interception.py`, the one
+interception layer that this raiser and the verify-result cache's per-test
+observer both listen to. Each entry point is wrapped once per process, the
+first time a listener asks for its kind, and never unwrapped: a test that calls
+`listen` installs the wrappers of its kinds for the rest of that worker's
+session, and a monkeypatch active at that moment is captured as the original.
+Arguments that do not bind to an entry point's signature are left for the
+original to refuse; any other parser failure propagates. A call made on a
+thread while the layer parses a call or runs any listener there (any plugin's
+bookkeeping) is delivered to no one. A call nested inside an entry point of the
+same kind is part of that call: `subprocess.run` is one spawn, not also the
+`os.posix_spawn` inside it. A new entry point is added once, as a row of that
+layer's table (`df_pytest_interception.py::_ENTRY_POINTS`).
 
 A program that cannot run, a path that names no executable file, costs a
 spawn: `medium`. A toolchain or host name that resolves, through the spawn's
@@ -90,15 +104,22 @@ Stated residuals, which the raiser does not see:
 - names bound before arming, such as `from time import sleep` or
   `from asyncio import sleep`;
 - multiprocessing's spawn and forkserver contexts;
+- in a `-c` script, backtick command substitution and heredoc bodies;
+- `env -S` strings, and tilde expansion inside a PATH assignment;
+- a loopback listener the host's `/proc/net` tables do not show (another
+  network namespace, NAT with no host listener), which reads as nothing
+  listening;
+- a server the test started but daemonised out of its process tree, which
+  reads as a stranger's;
 - traversals built on `os.scandir`, such as `shutil.copytree`, `shutil.rmtree`,
   `os.fwalk` and hand-written `iterdir` recursion;
-- `open()` and reads outside the worktree, which the verify-result cache's
-  per-test observer ζ1 (`df_verify_cache_plugin.py`, the `repo_state` mark)
-  owns. That observer installs its own per-item patches over the same entry
-  points rather than sharing this module's layer; merging the two is follow-up
-  work. Meanwhile this module resolves a spawned program's PATH through
-  `os.stat` and `os.access` bound at import, so the observer never charges
-  that lookup to the test.
+- `open()`, existence probes and directory listings, which the verify-result
+  cache's per-test observer ζ1 (`df_verify_cache_plugin.py`, the `repo_state`
+  mark) owns; it listens to the same layer. This module resolves a spawned
+  program's PATH through `os.stat` and `os.access` bound at import, and reads
+  `/proc` for a loopback listener through `io.open`, `os.listdir` and
+  `os.readlink` bound the same way, so a test's fake of any of them does not
+  steer those lookups.
 
 ## Fixtures
 
@@ -121,11 +142,13 @@ requesting `first_party_tree` reads as `medium`: "one shared parsed tree".
 ## Observing what a test is charged
 
 `add_item_observer(config, factory)`, called from `pytest_configure` after
-`arm_cost_class_enforcement`, feeds every costful call charged to a test to the
-observer `factory(item)` made for that test, with the phase or fixture the call
-came through, before enforcement sees it. The census is the first such
-observer, and so far the only one: the verify-result cache's observer ζ1 does
-not use this seam.
+`arm_cost_class_enforcement`, feeds the classified costful calls charged to
+one test on its own thread to the observer `factory(item)` made for that test,
+each with its `via` (the phase or fixture it came through), before enforcement
+sees it. The census uses it. The verify-result cache's observer ζ1 listens to
+`df_pytest_interception.py` directly instead: it keys raw paths, cwd, env and
+addresses, and attributes work a test hands to a thread or the event loop by
+walking frames. A new entry point belongs in that layer's table, not here.
 
 ## Keeping large and host off the gate
 
@@ -200,6 +223,87 @@ a sha taken there names a commit main never contains.
 The baseline is a report: nothing enforces it. How it is measured, the shape a
 future ratchet would freeze and the questions that ratchet needs ruled are in
 the JSON's `_README`.
+
+### The weekly cadence
+
+The offline-lane entry `cost-class-cadence` runs
+`scripts/cost_class_cadence.py --every-days 7` at main's head on every lane
+pass. It measures when the newest weekly baseline is seven days old, or when
+there is none. Otherwise it only offers again any growth not yet settled
+(below). It is a report. Leo's ruling of
+2026-12-13 on gate 8399 refuses no landing for it, and any future refusal
+would count tests per module × class, never seconds (Leo, 2026-12-06).
+
+A due run prices the lane worktree's tests by the main checkout's archive. It
+writes `cost-class-baseline-<date>.json` and `.md` under
+`<main checkout>/data/cost_class_baseline/`. They stay uncommitted, because a
+lane command cannot commit (`docs/quality-findings-contract.md` §13). The
+`.md` is the baseline summary, followed by "Since the previous baseline". The
+committed `orchestrator/tests/cost_class_baseline.json` stays task 8404's
+2026-12-05 snapshot.
+
+The previous baseline is the newest earlier record in that directory. Before
+there is one, it is the committed JSON: the first due run copies it into the
+history under its own date, and that copy is the previous. If the previous
+baseline cannot be read, the week's report says why and nothing is compared.
+A module whose growth has not yet settled is compared from that growth's own
+base instead (below).
+
+A cell, one module × class, is notable when it grew by at least 60 s per pass
+and by at least 10% of its previous case-seconds. Growth from a zero cell
+needs only the 60 s. Both thresholds are judgements, set as `GROWTH_FLOOR_S`
+and `GROWTH_SHARE` in `scripts/cost_class_growth.py`:
+
+- The floor keeps a small cell from firing on a few seconds (sampler `small`
+  is about 18 s).
+- The share keeps host-load noise from firing in a large cell (orchestrator
+  `medium` is about 12,700 s).
+
+A module with no timed test in the previous baseline is not compared, so an
+archive gap never reads as growth.
+
+Notable growth becomes a finding, one per verify module:
+
+- Its primary tag is `kind:cost-class-growth`, and its anchor is the module's
+  directory.
+- Its seconds are the summed notable growth. Its severity is therefore `low`
+  below 30 s, `medium` from 30 s and `high` from 300 s.
+- Its tests are the grown cells' costliest tests now.
+- At most 3 are filed per 144 hours, largest growth first. The window
+  bounds reviewer load. A not-due pass also files carried growth, so a
+  weekly run may find the window shut when carried growth was filed
+  mid-week. Its growth is then carried, and filed when the window reopens.
+  Nothing is lost, but filing can lag by days.
+- A finding whose every carrying task is done is filed again, with
+  `x_supersedes_task` naming the newest of those tasks. The weekly
+  re-measurement is the re-verification that contract §8 step 1c asks for.
+  Any other status still blocks it.
+
+A module's growth is measured from the newest baseline at which its growth
+settled: filed, keyed by a task, or dropped by the curator
+(`FilingState.settled`, contract §13). A dropped finding's key lapses one
+filing window (144 h) after the drop. The drop settles only the growth the
+curator saw. Growth measured later, while the drop still stands, reads "not
+yet filed", so it is carried and filed once the drop lapses rather than
+muted. Growth not yet settled is recorded with its base date in
+`<main checkout>/data/cost_class_baseline/unsettled-growth.json`. That covers
+growth over the cap, a shut window, a standing drop of earlier growth, an
+unanswered lookup, a ticket still open or freed for resubmission, and a
+filing that did not start. Such growth is
+offered again on every lane pass until it settles. At the next due run it is
+compared from its base, and the week's `.md` shows it in a "Growth not yet
+settled, since <date>" section.
+
+A run that offered growth and could not file it exits 3: the filing did not
+start or raised, or the task server did not answer the key lookup. So a
+lasting failure reaches the lane's red path. Exit 2 still means the cadence
+could not run. Exit 4 means the filing was answered but the growth not yet
+settled could not be rewritten to `unsettled-growth.json`.
+
+Since task 8398 moved `large` and `host` off the gate, the gate's junit no
+longer times them. Their weekly cells therefore read zero until the offline
+lane's junit is priced too (the `_README`'s open question (2)). A fall to zero
+is not growth.
 
 ## Not built yet
 
