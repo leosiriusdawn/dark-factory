@@ -7,8 +7,10 @@ each printing JSON and exiting 0 on success, non-zero on a refusal:
 * ``preflight``: asks each configured reader each frozen question about one
   SYNTHETIC pair (never store content), renders one synthetic document through
   the deployed δ2 renderer and checks its witness, and opens ``link_heal.db``
-  read-only. Exits 0 only when every check passes; a reader whose checks all
-  pass has its latched route cleared.
+  read-only. Each reader call is charged to the audit's daily call cap
+  (PRD §4); a reader check the spent cap refuses is not asked and fails as
+  ``budget_exhausted``. Exits 0 only when every check passes; a reader whose
+  checks all pass has its latched route cleared.
 * ``run``: one bounded audit run under the audit run lock
   (``<data_dir>/write_triage_audit.lock``) and the configured wall deadline.
   With the shipped config (``triage_audit.enabled`` false) it records a
@@ -333,6 +335,10 @@ async def preflight(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
             item = _synthetic_item(question, rendering)
             if item is None:
                 checks.append(_check(f'{reader.value}:{question.value}', False, 'no synthetic rendering'))
+                reader_ok = False
+                continue
+            if not await asyncio.to_thread(deps.audit_ledger.charge_call, reader, at=deps.clock()):
+                checks.append(_check(f'{reader.value}:{question.value}', False, RunOutcome.BUDGET_EXHAUSTED.value))
                 reader_ok = False
                 continue
             outcome = await ask_reader(route, question, item, call=deps.calls[reader])
