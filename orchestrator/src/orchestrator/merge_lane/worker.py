@@ -292,6 +292,10 @@ from orchestrator.merge_lane.tip_relation import (
     classify_tip_relation,
     resolve_divergent,
 )
+from orchestrator.merge_lane.train_cancel import (
+    TrainLandingWindow,
+    declared_train_refusal,
+)
 from orchestrator.merge_lane.train_selection import select_train_members
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
@@ -1069,20 +1073,26 @@ moved, and the loop checks the cancel before it CASes again."""
 
 
 def _train_cancel_refusal(
-    req: MergeRequest, coalescing_ids: frozenset[str],
+    req: MergeRequest, state: ItemLifecycleState,
+    coalescing_ids: frozenset[str], landing: TrainLandingWindow,
 ) -> MergeCancelRefusal | None:
-    """TRAIN SEAM: every train is refused, on Leo's 2026-10-21 ruling on task 5248.
+    """Why an operator may not cancel *req* for being, or joining, a merge train; None for a plain single.
 
-    Neither a whole-train cancel nor a member eject is safe yet:
-    ``_do_train_merge`` has no abandonment checkpoint, and a train dropped
-    before its merge never reaches ``SpeculativeMergeWorker._unwind_coalesce_train``,
-    so its members would stay merge-deferred on their stacked tips.  A single
-    the coalescing pass is stacking right now (*coalescing_ids*) is refused too:
-    the pass would absorb it into a train whatever its future says.  Task 7309,
-    which makes both safe, replaces this function and nothing else.
+    A coalesce train, or a single the coalescing pass is stacking right now
+    (*coalescing_ids*), is refused: a coalesce train has no safe unwind on
+    cancel, so its members would stay merge-deferred on their stacked tips, and
+    the pass would absorb a stacking single whatever its future says.
+    Coalescing is being removed by task 13389, which deletes this arm.  A
+    declared train is cancellable until its CAS (task 7309,
+    ``train_cancel.py::declared_train_refusal``).
     """
-    if isinstance(req, GroupMergeRequest) or req.request_id in coalescing_ids:
+    if req.request_id in coalescing_ids or (
+        isinstance(req, GroupMergeRequest)
+        and req.train_id.startswith(_COALESCE_TRAIN_ID_PREFIX)
+    ):
         return MergeCancelRefusal.TRAIN_CANCEL_UNSUPPORTED
+    if isinstance(req, GroupMergeRequest):
+        return declared_train_refusal(req.request_id, state, landing)
     return None
 
 
@@ -5771,8 +5781,11 @@ class SpeculativeMergeWorker:
         # attempts).  Short-circuits when the waiting set is unchanged.
         self._last_coalesce_signature: frozenset[str] | None = None
         # The candidates the coalescing pass is stacking across its awaits;
-        # cancel_request refuses them (see _train_cancel_refusal).
+        # cancel_request refuses them (_train_cancel_refusal's coalesce arm).
         self._coalescing_ids: frozenset[str] = frozenset()
+        # The declared train whose CAS is in progress, from its first CAS until
+        # the merger has handed its outcome on; cancel_request refuses it.
+        self._train_landing = TrainLandingWindow()
         # The chain link _land_chain_prefix is landing across its awaits; still
         # LANE_BUFFERED to the registry, so cancel_request refuses it by id.
         self._landing_link_ids: frozenset[str] = frozenset()
@@ -9261,8 +9274,11 @@ class SpeculativeMergeWorker:
 
         Cancels the request's result future with an :class:`OperatorMergeCancel`
         message; every phase's ``_request_abandoned`` checkpoint then drops the
-        request and reaps what it holds, including a running verify.  Refuses a
-        request in its finalize window or a train (:func:`_train_cancel_refusal`).
+        request and reaps what it holds, including a running verify.  A declared
+        train is checked by ``_do_train_merge``'s abandonment checkpoints, and
+        the lane reaps its merge worktree itself.  Refuses a request in its
+        finalize window, a declared train from its CAS on, and a coalesce train
+        or a single being stacked into one (:func:`_train_cancel_refusal`).
         Synchronous, so the merger and verifier cannot move the request between
         the lookup and the cancel.
         """
@@ -9270,7 +9286,9 @@ class SpeculativeMergeWorker:
         if found is None:
             return MergeCancelVerdict(request_id, MergeCancelRefusal.NOT_LIVE)
         req, state = found
-        refusal = _train_cancel_refusal(req, self._coalescing_ids)
+        refusal = _train_cancel_refusal(
+            req, state, self._coalescing_ids, self._train_landing,
+        )
         if refusal is None and (
             state in _FINALIZE_WINDOW_STATES or request_id in self._landing_link_ids
         ):
@@ -9281,7 +9299,10 @@ class SpeculativeMergeWorker:
             request_id, refusal, task_id=req.task_id, branch=req.branch.bare_id,
             state=_REGISTRY_STATE_TO_WIRE[state],
             awaited_by_workflow=req.awaited_by_workflow,
-            lane_disposes_worktree=state is ItemLifecycleState.GATE_REVERIFY,
+            lane_disposes_worktree=(
+                isinstance(req, GroupMergeRequest)
+                or state is ItemLifecycleState.GATE_REVERIFY
+            ),
         )
 
     def _undecided_request(

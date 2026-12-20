@@ -835,9 +835,11 @@ class MergeCancelRefusal(StrEnum):
     NOT_LIVE = 'not_live'
     """The lane holds no undecided request under that id."""
     FINALIZE_WINDOW = 'finalize_window'
-    """The request is landing; a cancel could abandon a merge that still lands."""
+    """The request is landing, or is a declared merge train whose CAS is in
+    progress or whose outcome is decided; a cancel could abandon a merge that
+    still lands."""
     TRAIN_CANCEL_UNSUPPORTED = 'train_cancel_unsupported'
-    """The request is, or is being stacked into, a merge train; see
+    """The request is a coalesce train, or a single being stacked into one; see
     ``worker.py::_train_cancel_refusal``."""
 
 
@@ -848,9 +850,10 @@ class MergeCancelVerdict:
     *task_id*/*branch* name the request the lane found, so the caller can
     retire it by branch, *state* is the ``snapshot()`` wire state it was in,
     and *awaited_by_workflow* is the request's own flag; all are empty when
-    nothing was found.  *lane_disposes_worktree* is True when the lane is still
-    re-verifying in the request's merge worktree and disposes of it itself once
-    that returns, so the caller must not reap it.
+    nothing was found.  *lane_disposes_worktree* is True when the lane disposes
+    of the request's merge worktree itself, so the caller must not reap it: for
+    every merge train, and for a single the lane is still re-verifying in its
+    merge worktree.
     """
 
     request_id: str
