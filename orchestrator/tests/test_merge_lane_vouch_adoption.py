@@ -46,7 +46,7 @@ from _merge_deep_scene import (
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_fakes import FakeVerifier, VerifyScript, VerifyTasks, fails, hangs_until, passes
 from _merge_lane_fakes import verifies as verifies
-from _orch_helpers import DEEP_LANDING_SCENE_TEST_TIMEOUT
+from _orch_helpers import DEEP_LANDING_SCENE_TEST_TIMEOUT, wait_responsive
 from _poll_responsive import poll_responsive
 
 from orchestrator.config import OrchestratorConfig
@@ -679,7 +679,7 @@ class TestAGreenAdoptsNothingItCannotProve:
         s.frontier.append(x, verify_task=x_verify, lease=_local_lease())
         t_slot = s.frontier.append(t)
         in_order = asyncio.ensure_future(s.frontier.finalize_in_order())
-        await poll_responsive(entered.is_set, label="H's red finalize releasing its lane")
+        await wait_responsive(entered.wait(), label="H's red finalize releasing its lane")
 
         await _run_green_tip(s, t_slot)
 

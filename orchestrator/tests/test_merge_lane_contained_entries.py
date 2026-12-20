@@ -193,6 +193,27 @@ class TestTheRunRestsOnMain:
         assert run_rests_on_main(tree_t, run, 'c-h')
         assert run_rests_on_main(tree_t, run, 'c-l1')
 
+    async def test_a_run_stacked_on_a_chain_tip_needs_main_at_that_tip(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        """The run's oldest entry x was merged onto h's chain tip c-l2: main at
+        the earlier link c-l1 leaves l2 below the run unlanded."""
+        chain = ChainResult(
+            links=[('l1', 'c-l1'), ('l2', 'c-l2')], tip='c-l2',
+            link_request_ids=('r-l1', 'r-l2'), link_tips=('tip-l1', 'tip-l2'),
+        )
+        h = _entry(config, 'h', base=_MAIN, chain=chain)
+        x = _entry(config, 'x', base='c-l2')
+        tree_h = _tree(h)
+        tree_t = _tree(
+            _entry(config, 't', base='c-x'), built_on=[tree_h, _tree(x, built_on=[tree_h])],
+        )
+        run = contained_entries(tree_t, [x])
+        assert _ids(run) == ['x']
+
+        assert not run_rests_on_main(tree_t, run, 'c-l1')
+        assert run_rests_on_main(tree_t, run, 'c-l2')
+
     async def test_a_member_below_the_run_that_left_unlanded_does_not_rest(
         self, config: OrchestratorConfig,
     ) -> None:
