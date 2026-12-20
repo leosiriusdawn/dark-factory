@@ -13,10 +13,20 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _amendment_delivery_scene import PLAN_FILE, AmendmentScene, Step, confirm
+from _amendment_delivery_scene import (
+    PLAN_FILE,
+    Action,
+    AmendmentScene,
+    Step,
+    add_step,
+    confirm,
+    deny_lock_grants,
+    request_growth_revalidation,
+    widen,
+)
 
-from orchestrator.agents.revalidation_briefing import BRANCH_TOUCHED_HEADING
-from orchestrator.branch_growth import BRANCH_GROWTH_KEY
+from orchestrator.agents.revalidation_briefing import BRANCH_TOUCHED_HEADING, revalidation_reason
+from orchestrator.branch_growth import BRANCH_GROWTH_KEY, GrowthFiring
 from orchestrator.event_store import EventType
 from orchestrator.workflow import WorkflowOutcome
 
@@ -113,3 +123,130 @@ class TestRequeueTrigger:
         section = _touched_section(prompt)
         assert 'boom' in section
         assert f'`{UNDECLARED}`' not in section
+
+
+_THRESHOLD = 3
+_IMPLEMENTER_PASS: list[Action] = []
+_WIDENING_PASS = [widen(UNDECLARED), confirm()]
+
+
+def _grow(scene: AmendmentScene, commits: int, *, start: int = 0) -> None:
+    """*commits* own commits; the first of them writes the undeclared file."""
+    for i in range(start, start + commits):
+        path = UNDECLARED if i == 0 else f'greeter/grown_{i}.py'
+        scene.commit({path: f'g = {i}\n'}, f'own commit {i}')
+
+
+async def _grown_scene(tmp_path: Path, **config: object) -> AmendmentScene:
+    """A seeded plan, then three own commits, one outside the plan's files."""
+    scene = AmendmentScene(tmp_path, **{'plan_growth_revalidation_commits': _THRESHOLD, **config})
+    await scene.seed_plan(_TEXT, _STEPS)
+    _grow(scene, _THRESHOLD)
+    return scene
+
+
+class TestGrowthTrigger:
+    async def test_the_growth_pass_fires_once_briefed_as_growth(self, tmp_path: Path) -> None:
+        scene = await _grown_scene(tmp_path)
+
+        execution = await scene.execute_passes(_TEXT, passes=[_WIDENING_PASS, _IMPLEMENTER_PASS])
+
+        assert execution.roles == ['architect', 'implementer']
+        firing = GrowthFiring(branch_commits=3, reviewed_at_commits=0, threshold=_THRESHOLD)
+        assert scene.events(EventType.plan_growth_revalidation) == [firing.event_data()]
+        growth_prompt = execution.prompts[0]
+        assert revalidation_reason(firing) in growth_prompt
+        assert f'`{UNDECLARED}`' in _touched_section(growth_prompt)
+
+    async def test_a_widening_pass_reaches_plan_and_metadata_files(self, tmp_path: Path) -> None:
+        scene = await _grown_scene(tmp_path)
+
+        await scene.execute_passes(_TEXT, passes=[_WIDENING_PASS, _IMPLEMENTER_PASS])
+
+        assert UNDECLARED in scene.plan()['files']
+        assert UNDECLARED in scene.metadata()['files']
+        assert [event['trigger'] for event in scene.events(EventType.plan_revalidated)] == ['growth']
+
+    async def test_the_allowance_is_spent_and_the_baseline_moved(self, tmp_path: Path) -> None:
+        scene = await _grown_scene(tmp_path)
+
+        await scene.execute_passes(_TEXT, passes=[_WIDENING_PASS, _IMPLEMENTER_PASS])
+
+        assert scene.plan()[BRANCH_GROWTH_KEY] == {'reviewed_at_commits': 3, 'remaining': 0}
+
+    async def test_the_bound_holds_across_dispatches(self, tmp_path: Path) -> None:
+        scene = await _grown_scene(tmp_path)
+        await scene.execute_passes(_TEXT, passes=[_WIDENING_PASS, _IMPLEMENTER_PASS])
+        _grow(scene, _THRESHOLD, start=_THRESHOLD)
+
+        again = await scene.execute_passes(_TEXT, passes=[_IMPLEMENTER_PASS])
+
+        assert again.roles == ['implementer']
+        assert len(scene.events(EventType.plan_growth_revalidation)) == 1
+
+    async def test_a_requested_revalidation_fires_once_more(self, tmp_path: Path) -> None:
+        scene = await _grown_scene(tmp_path)
+        await scene.execute_passes(
+            _TEXT, passes=[[request_growth_revalidation(), confirm()], _IMPLEMENTER_PASS],
+        )
+        _grow(scene, _THRESHOLD, start=_THRESHOLD)
+
+        again = await scene.execute_passes(_TEXT, passes=[[confirm()], _IMPLEMENTER_PASS])
+
+        assert again.roles == ['architect', 'implementer']
+        assert len(scene.events(EventType.plan_growth_revalidation)) == 2
+
+    async def test_a_zero_threshold_never_fires(self, tmp_path: Path) -> None:
+        scene = await _grown_scene(tmp_path, plan_growth_revalidation_commits=0)
+
+        execution = await scene.execute_passes(_TEXT, passes=[_IMPLEMENTER_PASS])
+
+        assert execution.roles == ['implementer']
+        assert scene.events(EventType.plan_growth_revalidation) == []
+
+    async def test_a_stacked_predecessor_s_commits_do_not_fire(self, tmp_path: Path) -> None:
+        scene = AmendmentScene(tmp_path, plan_growth_revalidation_commits=_THRESHOLD)
+        await scene.stack_on_predecessor(commits=_THRESHOLD + 1)
+        await scene.seed_plan(_TEXT, _STEPS)
+
+        execution = await scene.execute_passes(_TEXT, passes=[_IMPLEMENTER_PASS])
+
+        assert execution.roles == ['implementer']
+        assert scene.events(EventType.plan_growth_revalidation) == []
+
+    async def test_a_refused_widen_requeues_before_the_implementer(self, tmp_path: Path) -> None:
+        scene = await _grown_scene(tmp_path)
+
+        execution = await scene.execute_passes(
+            _TEXT, passes=[[deny_lock_grants(), *_WIDENING_PASS], _IMPLEMENTER_PASS],
+        )
+
+        assert execution.outcome is WorkflowOutcome.REQUEUED
+        assert execution.terminal_reason == 'plan_blast_radius_lock_conflict'
+        assert execution.roles == ['architect']
+
+    async def test_an_unconfirmed_pass_stalls_restores_the_plan_and_stays_spent(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _grown_scene(tmp_path)
+        pre_growth_steps = scene.plan()['steps']
+
+        execution = await scene.execute_passes(
+            _TEXT, passes=[[add_step('step-3', 'impl')], [add_step('step-4', 'impl')]],
+        )
+
+        assert execution.outcome is WorkflowOutcome.BLOCKED
+        assert execution.block_category == 'planning_stalled'
+        assert execution.roles == ['architect', 'architect']
+        assert scene.plan()['steps'] == pre_growth_steps
+        assert scene.plan()[BRANCH_GROWTH_KEY]['remaining'] == 0
+
+    async def test_an_unreadable_own_commit_count_fails_closed(self, tmp_path: Path) -> None:
+        scene = await _grown_scene(tmp_path)
+        broken = AsyncMock(side_effect=RuntimeError('stack read failed'))
+
+        with patch.object(scene.git_ops, 'own_delta_cut', broken):
+            execution = await scene.execute_passes(_TEXT, passes=[_IMPLEMENTER_PASS])
+
+        assert execution.roles == ['implementer']
+        assert scene.events(EventType.plan_growth_revalidation) == []

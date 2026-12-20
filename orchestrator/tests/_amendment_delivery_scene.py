@@ -64,8 +64,9 @@ from orchestrator.mcp.plan_tools import (
     _create_plan,
     _record_descoped_step,
     _record_premise_correction,
+    _update_plan_metadata,
 )
-from orchestrator.scheduler import TaskAssignment
+from orchestrator.scheduler import BlastRadiusResult, TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 TASK_ID = '4037'
@@ -112,6 +113,23 @@ def add_step(step_id: str, step_type: str, description: str | None = None) -> Ac
 
 def confirm() -> Action:
     return lambda scene: _ok(_confirm_plan(scene.artifacts))
+
+
+def widen(*files: str) -> Action:
+    """``update_plan_metadata(files=...)`` declaring the plan's file plus *files*."""
+    return lambda scene: _ok(_update_plan_metadata(scene.artifacts, files=[PLAN_FILE, *files]))
+
+
+def request_growth_revalidation() -> Action:
+    """``update_plan_metadata(request_growth_revalidation=True)``, as a revalidating architect calls it."""
+    return lambda scene: _ok(_update_plan_metadata(scene.artifacts, request_growth_revalidation=True))
+
+
+def deny_lock_grants() -> Action:
+    """Another task takes the locks a widen needs: from now on the scheduler refuses every widened lock."""
+    def act(scene: AmendmentScene) -> None:
+        scene.lock_grants = False
+    return act
 
 
 def wipe_to(*step_ids: str, files: Sequence[str] = (PLAN_FILE,)) -> Action:
@@ -196,6 +214,7 @@ class Execution:
     roles: list[str] = field(default_factory=list)
     """The role name of each agent invocation, in order, beside *prompts*."""
     terminal_reason: str | None = None
+    block_category: str | None = None
 
 
 @dataclass(frozen=True)
@@ -222,8 +241,7 @@ class AmendmentScene:
                 'max_execute_iterations': 1, **config_overrides,
             },
         )
-        self.lock_grants = True
-        """Whether the scheduler grants a dispatch's widened module locks (``blast_radius_result.applied``)."""
+        self._lock_grants = True
         self.artifacts = TaskArtifacts.for_task(self.worktree, TASK_ID)
         """The plan tools' view of the task's artifacts, outside any one dispatch."""
         self.event_store = EventStore(tmp_path / 'runs.db', run_id='amendment-delivery')
@@ -234,6 +252,16 @@ class AmendmentScene:
         self._refused_recall = AsyncMock(side_effect=ConnectionRefusedError('no memory in tests'))
         with memory_transport(self._refused_recall):
             self.briefing = BriefingAssembler(self.config)
+
+    @property
+    def lock_grants(self) -> bool:
+        """Whether the scheduler grants a widened module lock (``blast_radius_result.applied``); live when set."""
+        return self._lock_grants
+
+    @lock_grants.setter
+    def lock_grants(self, granted: bool) -> None:
+        self._lock_grants = granted
+        self._metadata.blast_radius_result = BlastRadiusResult(applied=granted)
 
     def main_sha(self) -> str:
         return git(self.repo, 'rev-parse', 'main')
@@ -452,6 +480,7 @@ class AmendmentScene:
         return Execution(
             outcome=outcome, session_id=workflow.session_id, prompts=prompts, roles=roles,
             terminal_reason=report.reason if report else None,
+            block_category=report.block_category if report else None,
         )
 
     async def submit(self) -> Submission:
@@ -545,7 +574,7 @@ class AmendmentScene:
         task = self._stored_task()
         scheduler = MagicMock()
         scheduler.set_task_status = AsyncMock()
-        wire_metadata_backend(scheduler, self._metadata, seed=task['metadata'], grants=self.lock_grants)
+        wire_metadata_backend(scheduler, self._metadata, seed=task['metadata'], grants=self._lock_grants)
         scheduler.get_task = AsyncMock(side_effect=lambda _task_id: self._stored_task())
         scheduler.amend_task_text = AsyncMock(side_effect=self._amend_task_text)
         workflow = TaskWorkflow(
