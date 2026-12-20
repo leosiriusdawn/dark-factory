@@ -2291,15 +2291,14 @@ class TaskArtifacts:
                     completed.append(item)
         return completed
 
-    def append_iteration_entry(self, entry: OrchestratorEntry) -> None:
+    def append_iteration_entry(self, entry: IterationEntry) -> None:
         """Append one orchestrator entry to iterations.jsonl as one JSON line.
 
         The line carries ``kind``, ``source``, ``is_work``, a UTC ``timestamp``
         and the kind's fields; any ``timestamp`` on *entry* is replaced.
         ``AgentAuthored`` is refused (INV-2): it is what the parser makes of a
-        line the orchestrator did not write, so writing one would claim
-        orchestrator provenance for it. The parameter type refuses it for the
-        type checker and the runtime check refuses it again.
+        line the orchestrator did not write, and writing one would claim
+        orchestrator provenance for it.
         """
         if isinstance(entry, AgentAuthored):
             raise TypeError(

@@ -17,7 +17,6 @@ import dataclasses
 import json
 import logging
 import re
-from operator import methodcaller
 from pathlib import Path
 
 import pytest
@@ -195,13 +194,9 @@ class TestAppendWritesTaggedLines:
         assert isinstance(entry, ImplementerIteration)
         assert entry.is_work is False
 
-    # The writer's parameter type already refuses AgentAuthored for the type
-    # checker. These call it through operator.methodcaller, which is untyped as
-    # a caller outside the type checker is, to reach the runtime refusal behind it.
     def test_agent_authored_is_refused(self, artifacts):
-        append = methodcaller('append_iteration_entry', AgentAuthored(raw={'agent': 'implementer'}))
         with pytest.raises(TypeError, match='agent_authored|AgentAuthored'):
-            append(artifacts)
+            artifacts.append_iteration_entry(AgentAuthored(raw={'agent': 'implementer'}))
 
         assert not _log_path(artifacts).exists()
         assert artifacts.read_iteration_entries() == ([], [])
@@ -211,7 +206,7 @@ class TestAppendWritesTaggedLines:
         before = _log_path(artifacts).read_text()
 
         with pytest.raises(TypeError):
-            methodcaller('append_iteration_entry', AgentAuthored(raw={}))(artifacts)
+            artifacts.append_iteration_entry(AgentAuthored(raw={}))
 
         assert _log_path(artifacts).read_text() == before
 
