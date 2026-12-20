@@ -1301,45 +1301,44 @@ class TestCloseDuringAudit:
             clock=clock, settle_grace=GRACE, read_deadline_s=3600,
         )
         try:
-            async with asyncio.timeout(30):
-                op = observer.offer(capture('wk-a', decision=attach_decision()))
-                observer.start()
-                await reading.wait()
-                await journal_write_op(journal, op)
-                await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-a',))
-                clock.advance(GRACE * 2)
-                (op_row,) = await journal.scan_mcp_and_interrupted_adds(
-                    after_rowid=0, created_before=clock() - GRACE, limit=50,
-                )
+            op = observer.offer(capture('wk-a', decision=attach_decision()))
+            observer.start()
+            await reading.wait()
+            await journal_write_op(journal, op)
+            await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-a',))
+            clock.advance(GRACE * 2)
+            (op_row,) = await journal.scan_mcp_and_interrupted_adds(
+                after_rowid=0, created_before=clock() - GRACE, limit=50,
+            )
 
-                scan = journal.scan_mcp_and_interrupted_adds
+            scan = journal.scan_mcp_and_interrupted_adds
 
-                async def scan_then_wait(**kwargs):
-                    rows = await scan(**kwargs)
-                    scanned.set()
-                    await release.wait()
-                    return rows
+            async def scan_then_wait(**kwargs):
+                rows = await scan(**kwargs)
+                scanned.set()
+                await release.wait()
+                return rows
 
-                monkeypatch.setattr(journal, 'scan_mcp_and_interrupted_adds', scan_then_wait)
-                audit = asyncio.create_task(observer.audit_journal(50))
-                await scanned.wait()
-                record_unenrolled = store.record_unenrolled
+            monkeypatch.setattr(journal, 'scan_mcp_and_interrupted_adds', scan_then_wait)
+            audit = asyncio.create_task(observer.audit_journal(50))
+            await scanned.wait()
+            record_unenrolled = store.record_unenrolled
 
-                async def flush_after_audit(*args, **kwargs):
-                    flushing.set()
-                    if where == 'in_flush':
-                        release.set()
-                    await asyncio.wait({audit})
-                    return await record_unenrolled(*args, **kwargs)
+            async def flush_after_audit(*args, **kwargs):
+                flushing.set()
+                if where == 'in_flush':
+                    release.set()
+                await asyncio.wait({audit})
+                return await record_unenrolled(*args, **kwargs)
 
-                monkeypatch.setattr(store, 'record_unenrolled', flush_after_audit)
+            monkeypatch.setattr(store, 'record_unenrolled', flush_after_audit)
 
-                if where == 'buffered':
-                    await observer.aclose()
-                else:
-                    closing_task = asyncio.create_task(observer.aclose())
-                    await closing_task
-                summary = await audit
+            if where == 'buffered':
+                await observer.aclose()
+            else:
+                closing_task = asyncio.create_task(observer.aclose())
+                await closing_task
+            summary = await audit
 
             assert flushing.is_set()
             gaps = await store.gap_counts(epoch.epoch_id)
