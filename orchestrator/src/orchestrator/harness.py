@@ -1423,6 +1423,21 @@ def build_train_callback_factory(
         Called BEFORE the pending flip, so any dispatch that reads 'pending'
         also reads the stamp.
 
+        "Unchanged" is measured AFTER the re-dispatch's worktree reuse, which
+        moves the branch before the guard compares HEAD
+        (``git_ops.py::GitOps._move_reused_branch_onto_base``):
+
+        - a member with no train, or a train's order-0 member, is rebased
+          onto current main, so it resumes at the merge phase only if main
+          has not moved since this stamp was written;
+        - a declared-train tip (order > 0) is rebased onto its predecessor's
+          tip, which leaves its SHA unchanged while the predecessors are
+          unchanged and the lane has not already rebased the tip onto main.
+
+        Otherwise the guard clears the stamp and the full pipeline runs, so
+        the stamp pays off mainly for a declared-train tip parked before any
+        lane rebase (TRAIN_INCOMPLETE, for one).
+
         NEVER raises and never blocks the flip, which is the member's only
         recovery edge: a missing stamp only costs a full-pipeline re-run.
         """
@@ -1445,7 +1460,13 @@ def build_train_callback_factory(
                 return
             try:
                 base_sha = await git_ops.get_main_sha()
-            except Exception:
+            except Exception as exc:  # base_sha is advisory context only
+                logger.warning(
+                    'train %s: member %s — could not read main SHA for the '
+                    'merge_retry_pending stamp (stamping base_sha=""; the '
+                    'resume guard reads only branch_head): %s',
+                    train_id, mid, exc,
+                )
                 base_sha = ''
             stamp = merge_retry_pending_stamp(
                 branch_head=branch_head.strip(), base_sha=base_sha,

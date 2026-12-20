@@ -560,7 +560,9 @@ class TestRedriveStampsMergeRetryPending:
         assert sched.update_task_calls == []
         assert sched.statuses['5001'] == ['in-progress']
 
-    @pytest.mark.parametrize('failure', ['tip_unresolved', 'update_raises', 'update_false'])
+    @pytest.mark.parametrize(
+        'failure', ['tip_unresolved', 'main_sha_raises', 'update_raises', 'update_false'],
+    )
     async def test_stamp_failure_never_blocks_the_pending_flip(
         self, failure: str, caplog, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -569,7 +571,11 @@ class TestRedriveStampsMergeRetryPending:
         sched = FakeScheduler()
         await sched.set_task_status('5001', 'merge-deferred')
         git_ops = _StampGitOps(tip=None if failure == 'tip_unresolved' else 'TIP-SHA')
-        if failure == 'update_raises':
+        if failure == 'main_sha_raises':
+            monkeypatch.setattr(
+                git_ops, 'get_main_sha', AsyncMock(side_effect=RuntimeError('git down')),
+            )
+        elif failure == 'update_raises':
             monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=RuntimeError('mcp down')))
         elif failure == 'update_false':
             monkeypatch.setattr(sched, 'update_task', AsyncMock(return_value=False))
@@ -584,6 +590,15 @@ class TestRedriveStampsMergeRetryPending:
         assert any(
             '5001' in r.getMessage() and 'train-xyz' in r.getMessage() for r in warned
         ), [r.getMessage() for r in warned]
+        if failure == 'main_sha_raises':
+            # base_sha is advisory: the stamp still lands, carrying ''.
+            stamps = [
+                md['merge_retry_pending'] for tid, md in sched.update_task_calls
+                if tid == '5001' and isinstance(md, dict) and 'merge_retry_pending' in md
+            ]
+            assert len(stamps) == 1, sched.update_task_calls
+            assert stamps[0]['branch_head'] == 'TIP-SHA'
+            assert stamps[0]['base_sha'] == ''
 
 
 # ---------------------------------------------------------------------------

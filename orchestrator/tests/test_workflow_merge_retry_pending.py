@@ -26,14 +26,14 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from _stacked_repo import add_worktree, commit_files, make_repo, rev_parse
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.git_ops import ConflictProbe
+from orchestrator.git_ops import ConflictProbe, GitOps, TrainMembership
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import StewardResolved
 
@@ -854,58 +854,106 @@ class TestDrivePlacement:
 
 
 class TestRedrivenTrainMemberResumes:
-    """Cross-module contract: harness re-drive stamp -> 2795 resume guard.
+    """Cross-module contract: harness re-drive stamp -> worktree reuse -> 2795 guard.
 
     ``harness.py::build_train_callback_factory``'s ``redrive_member``
-    not-on-main arm re-pends a merge-deferred member. The stamp it persists
-    must make that member's re-dispatch resume straight at the merge phase,
-    which for a declared-train tip re-parks merge-deferred and enqueues the
-    group merge, instead of re-running plan/execute/verify/review.
+    not-on-main arm re-pends a merge-deferred member and stamps its branch tip.
+    Between that stamp and the resume guard's HEAD comparison, the
+    re-dispatch's ``GitOps.create_worktree`` reuse moves the branch
+    (``git_ops.py::GitOps._move_reused_branch_onto_base``). Real temp git
+    repositories throughout, so the HEAD the guard reads is the one a
+    re-dispatch really produces:
+
+    * a declared-train tip (order > 0) is rebased onto its predecessor's tip,
+      a no-op while the predecessor is unchanged, so it resumes at the merge
+      phase even after main moved;
+    * a solo member is rebased onto current main, so once main moved after
+      the re-drive its SHA changes and the guard clears the stamp and runs
+      the full pipeline. This pins the stamp's documented limit.
     """
 
-    @pytest.mark.asyncio
-    async def test_redrive_stamp_makes_the_tip_resume_at_the_merge_phase(
-        self, monkeypatch,
-    ):
+    _TRAIN: TrainMembership = {'id': 'T1', 'order': 1, 'members': ['5000', '5001']}
+
+    @staticmethod
+    async def _redrive(git_ops: GitOps, mid: str) -> dict:
+        """Re-pend *mid* through the real harness re-drive; return what it persisted."""
         from _workflow_helpers import FakeScheduler
 
         from orchestrator.harness import build_train_callback_factory
 
-        class _GitOps:
-            config = SimpleNamespace(branch_prefix='task/', main_branch='main')
-            release_lane_for_terminal_task = AsyncMock()
-
-            async def resolve_branch_sha(self, branch_name: str) -> str | None:
-                return 'TIP-SHA' if branch_name == 'task/5001' else None
-
-            async def get_main_sha(self) -> str:
-                return 'MAIN-SHA'
-
         sched = FakeScheduler()
-        await sched.set_task_status('5001', 'merge-deferred')
-        cbs = build_train_callback_factory(sched, _GitOps())('T1')
+        await sched.set_task_status(mid, 'merge-deferred')
+        cbs = build_train_callback_factory(sched, git_ops)('T1')
         assert cbs.redrive_member is not None
-        await cbs.redrive_member('5001', False, None)
+        await cbs.redrive_member(mid, False, None)
+        assert sched.statuses[mid][-1] == 'pending'
 
         persisted: dict = {}
         for task_id, md in sched.update_task_calls:
-            if task_id == '5001' and isinstance(md, dict):
+            if task_id == mid and isinstance(md, dict):
                 persisted.update(md)
         assert 'merge_retry_pending' in persisted, sched.update_task_calls
+        return persisted
 
-        f = _make(
-            task_id='5001',
-            metadata={'train': {'id': 'T1', 'order': 1}, **persisted},
-            main_sha='MAIN-SHA',
-        )
+    @staticmethod
+    async def _run_guard(
+        git_ops: GitOps, *, task_id: str, metadata: dict, worktree: Path,
+    ) -> tuple[WorkflowOutcome | None, _ResumeGuardSpies]:
+        """Run the 2795 resume guard on the re-dispatched worktree, real git."""
+        f = _make(task_id=task_id, metadata=metadata, worktree=worktree)
+        f.wf.git_ops = git_ops
         f.wf.artifacts = MagicMock(
             read_plan=MagicMock(return_value={'files': ['pkg/src/pkg/mod.py']}),
         )
         spies = _wire_resume_guard_spies(f)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='TIP-SHA'))
+        outcome = await f.wf._resume_merge_retry_if_pending(f'task/{task_id}')
+        return outcome, spies
 
-        outcome = await f.wf._resume_merge_retry_if_pending('task/5001')
+    @pytest.mark.asyncio
+    async def test_a_train_tip_resumes_at_the_merge_phase_after_worktree_reuse(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops = await make_repo(tmp_path / 'repo')
+        pred = await add_worktree(git_ops, '5000', 'main')
+        await commit_files(pred, {'p.txt': 'p\n'}, 'p1: write p.txt')
+        first = await git_ops.create_worktree('5001', train=self._TRAIN)
+        tip = await commit_files(first.path, {'m.txt': 'm\n'}, 'm1: write m.txt')
+
+        persisted = await self._redrive(git_ops, '5001')
+        assert persisted['merge_retry_pending']['branch_head'] == tip
+        # Main moves on while the member waits for re-dispatch.
+        await commit_files(git_ops.project_root, {'main.txt': 'main\n'}, 'main advances')
+
+        again = await git_ops.create_worktree('5001', train=self._TRAIN)
+        assert await rev_parse(again.path, 'HEAD') == tip
+
+        outcome, spies = await self._run_guard(
+            git_ops, task_id='5001', worktree=again.path,
+            metadata={'train': dict(self._TRAIN), **persisted},
+        )
 
         assert outcome == WorkflowOutcome.DONE
         spies.merge_and_finalise.assert_awaited_once_with('task/5001')
-        f.git_ops.merge_tree_conflicts.assert_awaited_once_with('MAIN-SHA', 'TIP-SHA')
+
+    @pytest.mark.asyncio
+    async def test_a_solo_member_runs_the_full_pipeline_once_main_moved(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops = await make_repo(tmp_path / 'repo')
+        first = await git_ops.create_worktree('5002')
+        tip = await commit_files(first.path, {'s.txt': 's\n'}, 's1: write s.txt')
+
+        persisted = await self._redrive(git_ops, '5002')
+        assert persisted['merge_retry_pending']['branch_head'] == tip
+        await commit_files(git_ops.project_root, {'main.txt': 'main\n'}, 'main advances')
+
+        again = await git_ops.create_worktree('5002')
+        assert await rev_parse(again.path, 'HEAD') != tip  # rebased onto the new main
+
+        outcome, spies = await self._run_guard(
+            git_ops, task_id='5002', worktree=again.path, metadata=persisted,
+        )
+
+        assert outcome is None
+        spies.merge_and_finalise.assert_not_awaited()
+        spies.clear_merge_retry_pending.assert_awaited_once()
