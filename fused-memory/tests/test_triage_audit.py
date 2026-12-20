@@ -9,6 +9,7 @@ ledger. No model is called here.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import re
 import sys
@@ -33,6 +34,7 @@ from _triage_audit_fixtures import (
     SweptLink,
     TrialBuilder,
     shadow_store,
+    shadow_verdict,
     tagged,
 )
 from _triage_observer_fixtures import POLICY, store_at
@@ -77,7 +79,7 @@ from fused_memory.maintenance.triage_readers import (
     normalized,
 )
 from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint, SweepRating
-from fused_memory.services.triage_evidence import ArmRequest, EpochState
+from fused_memory.services.triage_evidence import ArmRequest, EpochState, TrialKey
 from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.triage_store import TriageStore
 
@@ -274,6 +276,44 @@ class TestDeterministicControls:
         assert len(large.controls) == len(large.changed) == 4
         other = await collect_membership(store, epoch, sampler=ControlSampler(seed=SEED + 1))
         assert other.sampler.seed == SEED + 1
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14599:74571234a4be')
+    async def test_a_control_is_chosen_only_once_every_earlier_link_has_its_verdict(self, world):
+        store, epoch, trials, _, _ = world
+        w_a = await trials.trial('w-a', minute=1, action=KEEP)
+        late = outranking(epoch, w_a)
+        await trials.trial('r-0', minute=0.5, action=KEEP)
+        await trials.trial('c-0', minute=0.75, action=STANDALONE)
+        pending = await trials.trial(late, minute=1.5, action=None)
+        assert pending.key.lifetime == w_a.key.lifetime
+        await trials.trial('w-c', minute=2, action=STANDALONE)
+
+        waiting = await collect_membership(store, epoch, sampler=SAMPLER)
+
+        assert keys(waiting.controls) == ['r-0'], "c-0 settled before the pending link: its control is final"
+        assert waiting.controls_deferred == 1
+        assert waiting.controls_short == 0
+        assert waiting.complete is False
+        assert waiting.as_record()['controls_deferred'] == 1
+
+        await store.finish_work(TrialKey(late, pending.key.lifetime), verdict=shadow_verdict(KEEP))
+        settled = await collect_membership(store, epoch, sampler=SAMPLER)
+
+        assert keys(settled.controls) == ['r-0', late]
+        assert settled.controls_deferred == 0
+        assert settled.as_record()['controls_deferred'] == 0
+
+
+def outranking(epoch: EpochState, w_a) -> str:
+    """The first ``w-late-<n>`` the sampler ranks below *w_a*: under a first-come rule it would displace w-a."""
+    lifetime = w_a.key.lifetime
+    bar = rank(epoch.epoch_id, w_a.key.write_key, lifetime)
+    return next(
+        name for name in (f'w-late-{n}' for n in itertools.count())
+        if rank(epoch.epoch_id, name, lifetime) < bar
+    )
 
 
 class TestBlindedItems:
@@ -1033,6 +1073,45 @@ class TestBounds:
 
         assert report.outcome is RunOutcome.REFUSED
         assert rig.opus.requests == [] and rig.astra.requests == []
+
+
+class TestControlStability:
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14599:74571234a4be')
+    async def test_a_late_verdict_never_displaces_a_control_already_asked(self, rig):
+        w_a = await rig.trials.trial('w-a', minute=1, action=KEEP)
+        late = outranking(rig.epoch, w_a)
+        pending = await rig.trials.trial(late, minute=1.5, action=None)
+        await rig.trials.trial('w-c', minute=2, action=STANDALONE)
+        rig.ledger.run([swept('w-a', verdict=Verdict.SAME), swept(late, verdict=Verdict.SAME), swept('w-c')])
+        pair_questions = (Question.MEMBERSHIP, Question.HARM)
+
+        first = await rig.run()
+
+        ids = await item_ids(rig)
+        own = {ids[('w-c', question)] for question in pair_questions}
+        for reader in ('opus', 'astra'):
+            assert sorted(item for _q, item in rig.asked(reader)) == sorted(own), reader
+        asked = {reader: len(getattr(rig, reader).requests) for reader in ('opus', 'astra')}
+
+        await rig.store.finish_work(TrialKey(late, pending.key.lifetime), verdict=shadow_verdict(KEEP))
+        second = await rig.run()
+
+        final = await item_ids(rig)
+        late_items = {final[(late, question)] for question in pair_questions}
+        for reader in ('opus', 'astra'):
+            now_asked = {item for _q, item in rig.asked(reader)[asked[reader]:]}
+            assert now_asked == late_items, reader
+        every = {item for reader in ('opus', 'astra') for _q, item in rig.asked(reader)}
+        w_a_items = {item for (key, _q), item in final.items() if key == 'w-a'}
+        assert not w_a_items, 'w-a is never a control'
+        assert all(('w-a', question) not in ids for question in pair_questions)
+        assert first.counts['withdrawn'] == second.counts['withdrawn'] == 0
+        membership = await collect_membership(rig.store, rig.epoch, sampler=SAMPLER)
+        controls = {item.item_id for item in membership.items() if item.role is MemberRole.CONTROL}
+        changed = {item.item_id for item in membership.items() if item.role is MemberRole.CHANGED}
+        assert every - changed <= controls
+        assert keys(membership.controls) == [late]
 
 
 class TestInertAndReadOnly:
