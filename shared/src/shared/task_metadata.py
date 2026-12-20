@@ -52,6 +52,7 @@ from shared.followup_hold_records import (
 )
 from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
+from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPending
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
@@ -71,7 +72,6 @@ __all__ = [
     'DoneProvenance',
     'ExternalDep',
     'MemoryHints',
-    'MergeRetryPending',
     'Milestone',
     'Recurrence',
     'RetryLedger',
@@ -1004,30 +1004,6 @@ class RoutingState(BaseModel):
             return cls()
 
 
-class MergeRetryPending(BaseModel):
-    """``metadata.merge_retry_pending`` — a durable merge-phase resume obligation (task 2795).
-
-    Stamped by the orchestrator when a merge-phase escalation is resolved via
-    ``resume``: the in-place merge retry that ``_requeue`` performs is
-    otherwise IN-RAM ONLY (the task stays ``in-progress`` and its merge-queue
-    entry was already finalised), so a restart mid-retry silently loses the
-    "this task owes a merge resubmission" obligation (Reify 5166). Persisting
-    ``{branch_head, base_sha, resolved_at}`` lets the resume guard in
-    ``_drive`` reconstruct that obligation on re-dispatch and jump straight
-    back to the merge phase when the post-rebase worktree HEAD still equals
-    ``branch_head``.
-
-    ``extra='allow'`` matches the milestone/routing precedent so a newer
-    writer's field survives round-trip untouched (I1).
-    """
-
-    model_config = ConfigDict(extra='allow')
-
-    branch_head: str
-    base_sha: str
-    resolved_at: str
-
-
 class TaskMetadata(BaseModel):
     """The versioned ``metadata`` JSON blob carried on every task (PRD §5).
 
@@ -1247,7 +1223,7 @@ register_metadata_submodel('routing', RoutingState, cardinality='dict')
 # write boundary — while, as a registered sub-model rather than an optional
 # `| None = None` field, staying absent from model_dump() when unset (no
 # None-noise on every task).
-register_metadata_submodel('merge_retry_pending', MergeRetryPending, cardinality='dict')
+register_metadata_submodel(MERGE_RETRY_PENDING_KEY, MergeRetryPending, cardinality='dict')
 
 # merge_rejoin: plans/one-merge-request-per-task-prd.md D18.
 register_metadata_submodel(MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, cardinality='dict')

@@ -69,6 +69,7 @@ from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.memory_hints import executed_hint_queries
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
+from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pending_stamp
 from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.python_env import without_python_env_selection
@@ -2359,11 +2360,15 @@ class TaskWorkflow:
           ``WorkflowCancelled('soft')`` (W9-θ), which propagates straight to
           ``run()``'s single catch — not handled in this method.
         * ``result.status == 'done'`` → ``WorkflowOutcome.DONE``
+        * ``MAIN_HEALTH_RED_REASON_PREFIX`` (the train verify found main itself
+          red) → :meth:`_route_main_health_red`, the solo merge's main-health
+          handling, with ``merge_phase=False`` (task 6658)
         * Any other status → ``_mark_blocked(..., escalate_to_human=True)``
 
         Returns the mapped ``WorkflowOutcome``, or ``None`` to signal the caller
         to park the workflow as ``MERGE_DEFERRED``.
         """
+        from orchestrator.merge_lane import MAIN_HEALTH_RED_REASON_PREFIX
         from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
         from orchestrator.merge_lane.worker import (
             TRAIN_INCOMPLETE_REASON_PREFIX,
@@ -2546,6 +2551,12 @@ class TaskWorkflow:
         # their existing routing unchanged.
         if result.reason and result.reason.startswith(TRAIN_VERIFY_FAILED_REASON_PREFIX):
             return await self._attribute_train_failure(result, train_id, members)
+        # Main-health-red (task 6658): the train verify reproduced its failure on
+        # bare main, so route it exactly as a solo merge does rather than filing
+        # this train's own human L1. merge_phase=False: the tip is not in
+        # _run_merge_phase's in-slot retry loop, as the generic arm below assumes.
+        if result.reason and result.reason.startswith(MAIN_HEALTH_RED_REASON_PREFIX):
+            return await self._route_main_health_red(result, merge_phase=False)
         # Orphan-halt probe: _map_advance_failure halted the merge queue (one of the
         # five halt-inducing statuses: wip_halted, done_wip_recovery,
         # wip_recovery_no_advance, unmerged_state, stash_failed) and halt_owner_esc_id is None,
@@ -4663,7 +4674,7 @@ class TaskWorkflow:
         re-blocks and the steward resolves again, ``_requeue`` re-stamps a fresh
         obligation.
         """
-        stamp = (self.task.get('metadata') or {}).get('merge_retry_pending')
+        stamp = (self.task.get('metadata') or {}).get(MERGE_RETRY_PENDING_KEY)
         if not isinstance(stamp, dict):
             return None
         try:
@@ -8896,11 +8907,10 @@ class TaskWorkflow:
         fresh = await self._merge_fresh_metadata(
             metadata, log_context='merge_retry_pending stamp',
         )
-        fresh['merge_retry_pending'] = {
-            'branch_head': branch_head,
-            'base_sha': base_sha,
-            'resolved_at': datetime.now(UTC).isoformat(),
-        }
+        fresh[MERGE_RETRY_PENDING_KEY] = merge_retry_pending_stamp(
+            branch_head=branch_head, base_sha=base_sha,
+            recorded_at=datetime.now(UTC),
+        )
         self.task['metadata'] = fresh
         try:
             await self.scheduler.update_task(self.task_id, metadata=fresh)
@@ -8978,7 +8988,7 @@ class TaskWorkflow:
         unconditionally on every merge success (the common case never stamped).
         """
         metadata = self.task.get('metadata') or {}
-        if 'merge_retry_pending' not in metadata:
+        if MERGE_RETRY_PENDING_KEY not in metadata:
             return
         try:
             # require_fresh: a 'replace' write deletes every omitted key, so an
@@ -8989,7 +8999,7 @@ class TaskWorkflow:
                 metadata, log_context='merge_retry_pending clear',
                 require_fresh=True,
             )
-            fresh.pop('merge_retry_pending', None)
+            fresh.pop(MERGE_RETRY_PENDING_KEY, None)
             ok = await self.scheduler.update_task(
                 self.task_id, metadata=fresh,
                 # SchedulerFacade's Protocol (scheduler.py:681) predates
@@ -14738,6 +14748,18 @@ class TaskWorkflow:
             )
         return await self._handle_blocked_merge_outcome(result, merge_phase=merge_phase)
 
+    async def _route_main_health_red(
+        self, result: MergeOutcome, *, merge_phase: bool,
+    ) -> WorkflowOutcome:
+        """Handle a main-health-red merge outcome: the solo and declared-train consumers' one routing.
+
+        Records the merge-failure review, then runs :meth:`_auto_heal_main_health`
+        (shared dedup'd ``preexisting_main_break`` L1, lane halt, fix task,
+        block with ``skip_escalation``).
+        """
+        self._write_merge_failure_review('main_health_red', result.reason)
+        return await self._auto_heal_main_health(result, merge_phase=merge_phase)
+
     async def _handle_blocked_merge_outcome(
         self, result: MergeOutcome, *, merge_phase: bool,
     ) -> WorkflowOutcome:
@@ -14850,8 +14872,7 @@ class TaskWorkflow:
         # fix task, and block.  Non-mechanical breaks and attempt-cap exceedances
         # fall back to escalate-to-human directly inside _auto_heal_main_health.
         if result.reason.startswith(MAIN_HEALTH_RED_REASON_PREFIX):
-            self._write_merge_failure_review('main_health_red', result.reason)
-            return await self._auto_heal_main_health(result, merge_phase=merge_phase)
+            return await self._route_main_health_red(result, merge_phase=merge_phase)
         # Merge-skew short-circuit (task 2383 β, M2 of
         # plans/merge-skew-attribution-prd.md): the branch verified green
         # pre-merge, but a landing on main overlapping the failing test's

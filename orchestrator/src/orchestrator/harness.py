@@ -57,6 +57,7 @@ from shared.eval_lane import eval_lane_provenance
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
+from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pending_stamp
 from shared.project_layout import (
     escalation_queue_dir,
     orchestrator_data_dir,
@@ -1411,6 +1412,83 @@ def build_train_callback_factory(
             train_id, mid, site, reason,
         )
 
+    async def _stamp_resume_at_merge(mid: str, *, train_id: str) -> None:
+        """Stamp ``metadata.merge_retry_pending`` with *mid*'s branch tip (task 6658).
+
+        A member re-pended by ``redrive_member`` was merge-deferred, a status
+        entered only after a green verify and review, so its re-dispatch can
+        resume straight at the merge phase
+        (``workflow.py::TaskWorkflow._resume_merge_retry_if_pending``) while
+        its branch tip is unchanged and still merges cleanly onto main.
+        Called BEFORE the pending flip, so any dispatch that reads 'pending'
+        also reads the stamp.
+
+        "Unchanged" is measured AFTER the re-dispatch's worktree reuse, which
+        moves the branch before the guard compares HEAD
+        (``git_ops.py::GitOps._move_reused_branch_onto_base``):
+
+        - a member with no train, or a train's order-0 member, is rebased
+          onto current main, so it resumes at the merge phase only if main
+          has not moved since this stamp was written;
+        - a declared-train tip (order > 0) is rebased onto its predecessor's
+          tip, which leaves its SHA unchanged while the predecessors are
+          unchanged and the lane has not already rebased the tip onto main.
+
+        Otherwise the guard clears the stamp and the full pipeline runs, so
+        the stamp pays off mainly for a declared-train tip parked before any
+        lane rebase (TRAIN_INCOMPLETE, for one).
+
+        NEVER raises and never blocks the flip, which is the member's only
+        recovery edge: a missing stamp only costs a full-pipeline re-run.
+        """
+        if git_ops is None:
+            logger.debug(
+                'train %s: merge_retry_pending stamp skipped for %s — '
+                'factory built without git_ops (missing wiring?)',
+                train_id, mid,
+            )
+            return
+        try:
+            branch = f'{git_ops.config.branch_prefix}{mid}'
+            branch_head = await git_ops.resolve_branch_sha(branch)
+            if not branch_head:
+                logger.warning(
+                    'train %s: member %s — branch %s unresolvable; no '
+                    'merge_retry_pending stamp, the re-dispatch runs the full '
+                    'pipeline', train_id, mid, branch,
+                )
+                return
+            try:
+                base_sha = await git_ops.get_main_sha()
+            except Exception as exc:  # base_sha is advisory context only
+                logger.warning(
+                    'train %s: member %s — could not read main SHA for the '
+                    'merge_retry_pending stamp (stamping base_sha=""; the '
+                    'resume guard reads only branch_head): %s',
+                    train_id, mid, exc,
+                )
+                base_sha = ''
+            stamp = merge_retry_pending_stamp(
+                branch_head=branch_head.strip(), base_sha=base_sha,
+                recorded_at=datetime.now(UTC),
+            )
+            landed = await scheduler.update_task(
+                mid, metadata={MERGE_RETRY_PENDING_KEY: stamp},
+            )
+        except Exception:
+            logger.warning(
+                'train %s: member %s — merge_retry_pending stamp failed; the '
+                're-dispatch runs the full pipeline', train_id, mid,
+                exc_info=True,
+            )
+            return
+        if landed is False:
+            logger.warning(
+                'train %s: member %s — merge_retry_pending stamp not persisted '
+                '(update_task returned False); the re-dispatch runs the full '
+                'pipeline', train_id, mid,
+            )
+
     def factory(train_id: str) -> TrainCallbacks:
         async def status_check(ids: list[str]) -> dict[str, str]:
             statuses, err = await scheduler.get_statuses(ids)
@@ -1589,8 +1667,11 @@ def build_train_callback_factory(
                         train_id, mid, current,
                     )
                     return
-                # Flip to pending so the scheduler re-dispatches a fresh solo
-                # merge workflow that will own the merge-deferred→done transition.
+                # Flip to pending so the scheduler re-dispatches the member,
+                # which owns the merge-deferred→done transition. The stamp
+                # written first lets that dispatch resume straight at the
+                # merge phase while the branch tip is unchanged (task 6658).
+                await _stamp_resume_at_merge(mid, train_id=train_id)
                 await scheduler.set_task_status(mid, 'pending')
                 scheduler.clear_requeue_count(mid)
 
@@ -18968,9 +19049,9 @@ class Harness:
                 )
                 return
             metadata = task.get('metadata')
-            if not isinstance(metadata, dict) or 'merge_retry_pending' not in metadata:
+            if not isinstance(metadata, dict) or MERGE_RETRY_PENDING_KEY not in metadata:
                 return
-            cleaned = {k: v for k, v in metadata.items() if k != 'merge_retry_pending'}
+            cleaned = {k: v for k, v in metadata.items() if k != MERGE_RETRY_PENDING_KEY}
             ok = await self.scheduler.update_task(
                 task_id, metadata=cleaned, metadata_mode='replace',
             )

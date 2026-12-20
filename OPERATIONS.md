@@ -2983,6 +2983,35 @@ outcomes match a train derail:
   If the tip is already on main, the train landed, so the other members are
   re-driven in the same pass, each settled from git by the outcomes above.
 
+**A re-pended member resumes at the merge phase (task 6658).** A member
+re-pended because its branch is not on main (or is on main but unattributed)
+first gets `metadata.merge_retry_pending` stamped with its branch tip. Its
+re-dispatch then goes straight to the merge phase, skipping plan, execute,
+verify and review, as long as that tip is unchanged, still merges cleanly
+onto main, and the task has a plan with files. Otherwise it runs the full
+pipeline.
+
+"Unchanged" is checked after the re-dispatch reuses the worktree, and that
+reuse moves the branch first:
+
+- A member with no train, or a train's order-0 member, is rebased onto
+  current main. It resumes at the merge phase only if main has not moved
+  since the re-drive. Main usually has moved by then, so such a member
+  usually runs the full pipeline.
+- A declared train's tip (order > 0) is rebased onto its predecessor's tip.
+  That leaves its SHA unchanged while the predecessors are unchanged and the
+  merge lane has not already rebased the tip onto main.
+
+When the SHA moved, the stamp is cleared and the full pipeline runs. So the
+stamp pays off mainly for a declared train's tip parked before any lane
+rebase (`TRAIN_INCOMPLETE`, for one): it parks `merge-deferred` again at once
+and enqueues the group merge. A solo member that re-runs plan, verify and
+review after a re-pend is therefore expected, not a fault.
+
+A stamp that cannot be written (the branch does not resolve, or the task
+store rejects the write) is logged at WARNING and the flip to `pending`
+still happens.
+
 **The escalation.** Each target the sweep acted on gets one
 `merge_deferred_abandoned` record from `harness-merge-deferred-recovery`
 (on the tip, for a declared train), deduped only against an open record of
