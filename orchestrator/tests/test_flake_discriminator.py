@@ -908,19 +908,38 @@ class TestSecurityInvariantRedIsNeverSuppressed:
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         probe.assert_not_awaited()
 
-    def test_a_config_that_does_not_register_the_marker_answers_none_unprobed(
-        self, tmp_path: Path,
+    @pytest.mark.parametrize(
+        ('tree_files', 'probed', 'expected'),
+        [
+            pytest.param(
+                {'orchestrator/pyproject.toml': '[tool.pytest.ini_options]\nmarkers = ["slow: slow tests"]\n'},
+                False, 'NONE', id='pyproject-registers-only-slow',
+            ),
+            pytest.param({}, False, 'NONE', id='no-pytest-config-in-tree'),
+            pytest.param(
+                {'orchestrator/pyproject.toml': '[tool.pytest.ini_options\nmarkers = ['},
+                True, 'SOME', id='malformed-pyproject',
+            ),
+            pytest.param({'orchestrator/pytest.ini': '[pytest]\n'}, True, 'SOME', id='pytest-ini-governs'),
+            pytest.param(
+                {'orchestrator/pyproject.toml': _REGISTERS_SECURITY_INVARIANT},
+                True, 'SOME', id='pyproject-registers-the-marker',
+            ),
+        ],
+    )
+    def test_the_registration_gate_skips_the_probe_only_on_proof(
+        self, tmp_path: Path, tree_files: dict[str, str], probed: bool, expected: str,
     ) -> None:
-        """The static registration gate: with the marker unregistered, no collection
-        subprocess runs.  Run for real against a tmp tree, a subprocess could only
-        answer UNKNOWN, so NONE here proves the gate answered."""
+        """The static registration gate, at the seam, for every config lookup
+        outcome: only positive proof that the marker is unregistered skips the
+        collection subprocess (answer NONE); every other outcome runs it, and
+        the patched rc-0 collection answers SOME."""
         from orchestrator import verify as verify_module
 
         _materialize(tmp_path, 'orchestrator/tests/test_x.py')
-        (tmp_path / 'orchestrator' / 'pyproject.toml').write_text(
-            '[tool.pytest.ini_options]\nmarkers = ["slow: slow tests"]\n',
-        )
-        run_cmd = AsyncMock(side_effect=AssertionError('no subprocess expected'))
+        for rel, text in tree_files.items():
+            (tmp_path / rel).write_text(text)
+        run_cmd = AsyncMock(return_value=(0, '', False))
         with patch.object(verify_module, '_run_cmd', run_cmd):
             answer = asyncio.run(
                 verify_module.marker_selects_any(
@@ -929,8 +948,9 @@ class TestSecurityInvariantRedIsNeverSuppressed:
                 )
             )
 
-        assert answer is verify_module.MarkerSelection.NONE
-        run_cmd.assert_not_awaited()
+        assert answer is verify_module.MarkerSelection[expected]
+        assert run_cmd.await_count == (1 if probed else 0)
+
 
 class TestConfirmIsolatedRerunVerdictTotality:
     """The whole point of β: the facts both gates drop today as a bare
