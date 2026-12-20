@@ -1015,6 +1015,7 @@ class TestBounds:
 
     @pytest.mark.asyncio
     @pytest.mark.defect('review:14599:81992db4d7d0')
+    @pytest.mark.defect('followup:14599:esc-14599-1-defects')
     async def test_keys_shed_at_capacity_are_never_asked_and_wait_for_a_later_run(self, rig, tmp_path: Path):
         await two_changed(rig)
         rig.config = TriageAuditConfig(enabled=True, pending_capacity=4)
@@ -1027,10 +1028,15 @@ class TestBounds:
             assert first.counts['calls'] == 4 == len(rig.opus.requests) + len(rig.astra.requests)
             [heartbeat] = rig.audit.last_runs(limit=1)
             assert heartbeat.outcome is RunOutcome.COMPLETED
+            assert first.snapshot is not None
+            assert first.snapshot.queue['gaps'] == {'audit_shed': 18 - 4}, 'one gap per key shed now'
 
             last = first
+            shed_gaps = [first.snapshot.queue['gaps']['audit_shed']]
             for _ in range(6):
                 last = await rig.run()
+                assert last.snapshot is not None
+                shed_gaps.append(last.snapshot.queue['gaps'].get('audit_shed', 0))
                 if last.outcome is RunOutcome.IDLE:
                     break
         finally:
@@ -1042,6 +1048,8 @@ class TestBounds:
         for reader in ('opus', 'astra'):
             assert sorted(rig.asked(reader)) == expected, 'each question asked exactly once per reader'
         assert last.snapshot is not None and last.snapshot.queue['due'] == 0
+        assert shed_gaps == sorted(shed_gaps, reverse=True), f'the shed gap never rises as the backlog drains: {shed_gaps}'
+        assert last.snapshot.queue['gaps'] == {}, 'no key is shed once the backlog has drained'
 
     @pytest.mark.asyncio
     @pytest.mark.defect('review:14599:81992db4d7d0')
