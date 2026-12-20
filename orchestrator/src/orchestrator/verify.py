@@ -14137,6 +14137,19 @@ async def marker_selects_any(
     positive proof that it does not is ``NONE`` with no subprocess, so a project
     that never opted in pays nothing. Which config lookup outcomes are proof is
     ``pytest_markers.py::marker_provably_unregistered``'s to say.
+
+    RESIDUAL, chosen fail-closed: the registration gate reads the governing
+    config from the FORMED probe, so a module whose test command cannot be
+    formed into one (``make test``, ``timeout 600 pytest tests/``,
+    ``python -m pytest tests/``: the shapes ``parse_config_command`` keeps
+    OPAQUE) is ``UNKNOWN`` whatever its config registers. Gating first would
+    not help: the config lookup refuses exactly those raw-retained commands
+    (``verify_plan.py::pytest_config_lookup_for_command``, rule 2), so no proof
+    is available for them either. ``_node_id_test_config`` hands such a
+    command back whole, so its re-run can still pass; the merge gate then
+    records ``unconfirmable('security_invariant_undetermined')``, and that
+    module's reds are never suppressed, opted in or not. No hosted project's
+    module command had that shape when this was written (task 10240 review).
     Never raises.
     """
     try:

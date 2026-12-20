@@ -833,7 +833,6 @@ class TestSecurityInvariantRedIsNeverSuppressed:
 
     def _confirm(self, verify_module, tmp_path, *, probe, rerun_passes=True, call_site='merge_gate'):
         _materialize(tmp_path, 'orchestrator/tests/test_x.py')
-        (tmp_path / 'orchestrator' / 'pyproject.toml').write_text(_REGISTERS_SECURITY_INVARIANT)
         rerun = AsyncMock(
             return_value=_result(True) if rerun_passes else _rerun_result(TEST_OUTPUT),
         )
@@ -906,6 +905,48 @@ class TestSecurityInvariantRedIsNeverSuppressed:
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         probe.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ('selections', 'expected_reason'),
+        [
+            pytest.param(('UNKNOWN', 'SOME'), 'security_invariant', id='some-outranks-earlier-unknown'),
+            pytest.param(('NONE', 'UNKNOWN'), 'security_invariant_undetermined', id='unknown-plus-none-is-undetermined'),
+        ],
+    )
+    def test_cross_group_precedence(
+        self, tmp_path: Path, selections: tuple[str, str], expected_reason: str,
+    ) -> None:
+        """Two module groups: a SOME in any group wins over an UNKNOWN probed
+        before it, and an UNKNOWN beside a NONE is still undetermined."""
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        shared_id = 'shared/tests/test_s.py::test_t'
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py', 'shared/tests/test_s.py')
+        by_prefix = dict(zip(('orchestrator', 'shared'), selections, strict=True))
+        probed: list[str] = []
+
+        async def probe(tree, config, module_config, ids, *, marker):
+            probed.append(module_config.prefix)
+            return verify_module.MarkerSelection[by_prefix[module_config.prefix]]
+
+        rerun = AsyncMock(return_value=_result(True))
+        with (
+            patch.object(verify_module, 'run_verification', rerun),
+            patch.object(verify_module, 'marker_selects_any', probe),
+        ):
+            s = asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path),
+                    [_module_config('orchestrator'), _module_config('shared')],
+                    _failing_result(f'FAILED {FAILED_ID}\nFAILED {shared_id}\n'),
+                    call_site='merge_gate', role=_role_asked_at('merge_gate'),
+                )
+            )
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == expected_reason, s
+        assert probed == ['orchestrator', 'shared'], probed
 
     @pytest.mark.parametrize(
         ('tree_files', 'probed', 'expected'),

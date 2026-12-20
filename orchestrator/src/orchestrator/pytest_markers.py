@@ -1,12 +1,15 @@
 """The pure reader of pytest CONFIGURATION and marker facts from file content.
 
-Shared by two consumers: the marker-deselection probe — static detection of
+Shared by three consumers: the marker-deselection probe — static detection of
 "every file-scoped pytest target is marker-deselected" (task 3494) — and the
 serial-recovery addopts derivation (``verify_plan.py::governing_addopts``,
 task 5079), which both need "which config does pytest read, and what are its
-addopts" answered one way.
+addopts" answered one way; and the merge gate's ``security_invariant``
+registration gate (``verify.py::marker_selects_any``, task 10240), which reads
+:func:`lookup_pytest_config` and :func:`marker_provably_unregistered` to skip
+its real ``--collect-only`` probe on positive proof the marker is unregistered.
 
-WHY STATIC, not a ``--collect-only`` probe.  This module's sole consumer is
+WHY STATIC, not a ``--collect-only`` probe, for the first two.  Their consumer is
 ``verify_plan._derive_module_runs``, and ``derive_verify_plan``'s docstring makes
 purity an explicit invariant of that layer ("never executes that guard itself,
 staying pure"): it is driven in every test through an injected

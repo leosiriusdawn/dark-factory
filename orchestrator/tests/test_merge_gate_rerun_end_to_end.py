@@ -515,6 +515,48 @@ def test_an_unmarked_red_beside_it_is_still_suppressed_and_records_both_hosts(tm
     assert row.test_id == SECURITY_UNMARKED_NODE_ID
     assert (row.failing_host, row.rerun_host) == (verify_module.this_verify_host(), verify_module.this_verify_host())
 
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_a_collection_that_refuses_the_id_reads_unknown_not_none(tmp_path):
+    """Real pytest exits 4 for an id naming no test in a tree that registers the
+    marker. That is no answer about the marker, so the gate fails closed: UNKNOWN,
+    never NONE, which would let a security_invariant red be suppressed."""
+    worktree = _make_security_worktree(tmp_path)
+    with _seen_commands() as seen:
+        answer = asyncio.run(verify_module.marker_selects_any(
+            worktree, _make_config(worktree), _module_config(),
+            [f'{SECURITY_PROBE_REL}::test_does_not_exist'], marker='security_invariant',
+        ))
+
+    assert answer is verify_module.MarkerSelection.UNKNOWN, seen
+    assert len(seen) == 1 and '--collect-only' in seen[0], seen
+
+
+@pytest.mark.parametrize('test_command', ['make test', 'timeout 600 pytest', 'python -m pytest'])
+@pytest.mark.parametrize('registers', [True, False], ids=['registered', 'no-pytest-config'])
+def test_an_unformable_probe_reads_unknown_whatever_the_registration(
+    tmp_path, test_command: str, registers: bool,
+):
+    """A module command the scoper cannot structure forms no probe, and the
+    registration gate cannot rule on it either, so the answer is UNKNOWN with no
+    subprocess, even in a tree whose pytest config never registered the marker:
+    the residual ``verify.marker_selects_any``'s docstring names."""
+    worktree = _make_security_worktree(tmp_path)
+    if not registers:
+        (worktree / 'pyproject.toml').unlink()
+    module = replace(_module_config(), test_command=test_command)
+    with _seen_commands() as seen:
+        answer = asyncio.run(verify_module.marker_selects_any(
+            worktree, _make_config(worktree), module,
+            [SECURITY_MARKED_NODE_ID], marker='security_invariant',
+        ))
+
+    assert answer is verify_module.MarkerSelection.UNKNOWN
+    assert seen == []
+
+
 ROOT_PROBE_REL = 'tests/test_root_probe.py'
 ROOT_PROBE_NODE_ID = f'{ROOT_PROBE_REL}::test_ok'
 
