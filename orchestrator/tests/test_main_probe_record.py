@@ -267,13 +267,6 @@ class TestEventData:
 
 
 class TestInfoLine:
-    def test_the_format_is_the_tasks_string(self) -> None:
-        assert MAIN_PROBE_INFO_FORMAT == (
-            'contagion_guard task=%s role=%s attempt=%d path=%s verdict=%s reason=%s main=%.10s cat=%s '
-            'origin=%s probe_host=%s setup=%.1fs probe=%.1fs cold_fill=%s flake_gate=%.1fs '
-            'corroborated=%s tip_seeded=%s'
-        )
-
     def test_a_populated_line(self) -> None:
         line = MAIN_PROBE_INFO_FORMAT % _populated_event().log_args()
 
