@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
 import openai
 import pytest
+import pytest_asyncio
 from _related_note_fixtures import (
     EARLIER_TEXT,
     OTHER_PROJECT,
@@ -25,6 +28,7 @@ from _related_note_fixtures import (
     IndexSpy,
     RelatedNotesStore,
     new_id,
+    open_journal,
     reference_for,
     seed_earlier,
     write_source,
@@ -503,51 +507,77 @@ class TestIndexGuards:
         assert intent_id in record.getMessage()
         assert source_id in record.getMessage()
 
-    @pytest.mark.parametrize('fault', ['clock', 'insert'])
     @pytest.mark.asyncio
-    async def test_an_index_fault_never_unresolves_a_landed_intent(self, journal, tmp_path, caplog, fault):
-        if fault == 'clock':
-            faulty = WriteJournal(tmp_path / 'faulty', index_clock=_index_clock_down)
-            await faulty.initialize()
-        else:
-            faulty = journal
-            with sqlite3.connect(journal.db_path) as raw:
-                raw.execute(
-                    'CREATE TRIGGER related_note_refs_fault BEFORE INSERT ON related_note_refs '
-                    "BEGIN SELECT RAISE(ABORT, 'index fault'); END"
-                )
-            raw.close()
-        try:
-            earlier_id, source_id, intent_id = new_id(), new_id(), new_id()
-            await faulty.log_mem0_intent(
-                intent_id=intent_id, write_op_id=new_id(), project_id=PROJECT,
-                category=SOURCE_CATEGORY, content=SOURCE_TEXT,
-                metadata={RELATED_NOTE: _ref(earlier_id).to_payload()},
-                payload_digest=None, write_method=Mem0WriteMethod.ADD,
+    async def test_an_index_fault_never_unresolves_a_landed_intent(self, faulty_journal, caplog):
+        earlier_id, source_id, intent_id = new_id(), new_id(), new_id()
+        await faulty_journal.log_mem0_intent(
+            intent_id=intent_id, write_op_id=new_id(), project_id=PROJECT,
+            category=SOURCE_CATEGORY, content=SOURCE_TEXT,
+            metadata={RELATED_NOTE: _ref(earlier_id).to_payload()},
+            payload_digest=None, write_method=Mem0WriteMethod.ADD,
+        )
+
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.write_journal'):
+            resolved = await faulty_journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.COMPLETED, memory_ids=[source_id],
             )
 
-            with caplog.at_level(logging.WARNING, logger='fused_memory.services.write_journal'):
-                resolved = await faulty.resolve_mem0_intent(
-                    intent_id, Mem0IntentStatus.COMPLETED, memory_ids=[source_id],
-                )
-
-            assert resolved is True
-            [intent] = await faulty.get_mem0_intents()
-            assert intent['status'] == Mem0IntentStatus.COMPLETED
-            store = faulty.related_note_index_store()
-            assert await store.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
-            assert faulty.journal_drop_stats()['by_operation'] == {'related_note_index': 1}
-            naming_both = [
-                r for r in caplog.records if intent_id in r.getMessage() and source_id in r.getMessage()
-            ]
-            assert len(naming_both) == 1
-        finally:
-            if faulty is not journal:
-                await faulty.close()
+        assert resolved is True
+        [intent] = await faulty_journal.get_mem0_intents()
+        assert intent['status'] == Mem0IntentStatus.COMPLETED
+        store = faulty_journal.related_note_index_store()
+        assert await store.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+        assert faulty_journal.journal_drop_stats()['by_operation'] == {'related_note_index': 1}
+        naming_both = [
+            r for r in caplog.records if intent_id in r.getMessage() and source_id in r.getMessage()
+        ]
+        assert len(naming_both) == 1
+        # The log names the fault's class only: its message could carry record text.
+        assert _INDEX_FAULT_TEXT not in caplog.text
 
 
-def _index_clock_down() -> datetime:
-    raise RuntimeError('index clock down')
+#: The message every index fault below carries; the journal's log must never repeat it.
+_INDEX_FAULT_TEXT = 'fault text the journal log must not repeat'
+
+
+async def _journal_with_the_index_clock_down(tmp_path: Path) -> WriteJournal:
+    """The index step raises before it runs any statement."""
+
+    def clock_down() -> datetime:
+        raise RuntimeError(_INDEX_FAULT_TEXT)
+
+    journal = WriteJournal(tmp_path / 'faulty', index_clock=clock_down)
+    await journal.initialize()
+    return journal
+
+
+async def _journal_failing_after_the_row_is_written(tmp_path: Path) -> WriteJournal:
+    """The index step raises after its row is written.
+
+    ``RAISE(FAIL)`` keeps the changes its statement already made, so only the
+    rollback to the index savepoint takes the row out again.
+    """
+    journal = await open_journal(tmp_path, 'faulty')
+    with sqlite3.connect(journal.db_path) as raw:
+        raw.execute(
+            'CREATE TRIGGER related_note_refs_fault AFTER INSERT ON related_note_refs '
+            f"BEGIN SELECT RAISE(FAIL, '{_INDEX_FAULT_TEXT}'); END"
+        )
+    raw.close()
+    return journal
+
+
+@pytest_asyncio.fixture(
+    name='faulty_journal',
+    params=[_journal_with_the_index_clock_down, _journal_failing_after_the_row_is_written],
+    ids=['clock', 'after_insert'],
+)
+async def faulty_journal_fixture(
+    request: pytest.FixtureRequest, tmp_path: Path,
+) -> AsyncIterator[WriteJournal]:
+    opened = await request.param(tmp_path)
+    yield opened
+    await opened.close()
 
 
 class _IncidentBeforeErase(IndexSpy):
