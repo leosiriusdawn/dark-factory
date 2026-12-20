@@ -6293,7 +6293,6 @@ def create_server(
             branch=verdict.branch,
             task_id=verdict.task_id,
             registry=_registry,
-            retention=_get_terminal_retention(harness),
             git_ops=getattr(harness, 'git_ops', None),
             event_store=event_store,
             reap_worktree=not verdict.lane_disposes_worktree,
@@ -6379,8 +6378,8 @@ def create_server(
              OperatorMergeCancel message (an attached TaskWorkflow reads it to
              file its merge_cancelled_by_operator L1), then FULLY RETIRE the
              entry (release the branch slot, reap the in-flight worktree via
-             the C1 primitive, clear the sticky per-task result) BEFORE
-             returning {cancelled: True, state: 'abandoned', reason: None}.
+             the C1 primitive) BEFORE returning
+             {cancelled: True, state: 'abandoned', reason: None}.
              Any cancel drops the durable journal record
              (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart).
 
@@ -6388,13 +6387,11 @@ def create_server(
         entry is fully retired BEFORE returning via retire_cancelled_merge_request:
           - InFlightMergeRegistry: the branch slot is released synchronously-before-
             return (identity-guarded — only when it still belongs to this request_id,
-            so a concurrent resubmit that reclaimed the slot is not clobbered).
+            so a concurrent resubmit that reclaimed the slot is not clobbered), so an
+            immediate resubmit gets a FRESH entry and never coalesces onto / observes
+            the cancelled corpse.
           - the in-flight worktree is reaped via the C1 primitive
             remove_merge_worktree_guarded(reason='merge_cancel_retire').
-          - the sticky per-task retention result is cleared (yield-then-forget: the
-            cancel's _on_finalized records terminal 'abandoned' first, then forget
-            removes it), so an immediate resubmit gets a FRESH entry and never
-            coalesces onto / observes the cancelled corpse.
         Only the physical drop stays async: the merger drops the queued work item
         when it next dequeues it
         (orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._request_abandoned),
@@ -6453,9 +6450,9 @@ def create_server(
             }
 
         # Pending waiter — cancel the future, then FULLY RETIRE the entry (task ε)
-        # BEFORE returning: release the branch slot, reap the in-flight worktree
-        # via the C1 primitive, and clear the sticky retention result, so an
-        # immediate resubmit gets a FRESH entry.  lookup→cancel above stays
+        # BEFORE returning: release the branch slot and reap the in-flight
+        # worktree via the C1 primitive, so an immediate resubmit gets a FRESH
+        # entry.  lookup→cancel above stays
         # await-free (I10; an import is not an await); the only awaits are
         # here, after cancel.  Any cancel drops the durable journal record
         # (queue_store.py::survives_restart).  The cancel carries
@@ -6472,7 +6469,6 @@ def create_server(
             branch=rec.branch,
             task_id=rec.task_id,
             registry=_registry,
-            retention=_get_terminal_retention(harness),
             git_ops=getattr(harness, 'git_ops', None),
             event_store=event_store,
         )

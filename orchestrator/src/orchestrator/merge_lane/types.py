@@ -992,8 +992,8 @@ class WaiterRecord:
     registry slot / find the in-flight worktree) from a request_id alone (task
     ε).  Back-compat optional (the ``_waiters`` dict is keyed by request_id)."""
     task_id: str | None = None
-    """Task id of this waiter's merge, the ``_by_task`` retention-index key that
-    retirement clears (task ε).  Back-compat optional."""
+    """Task id of this waiter's merge, which retirement names on its
+    ``worktree_reaped`` event (task ε).  Back-compat optional."""
 
 
 @dataclass(frozen=True)
