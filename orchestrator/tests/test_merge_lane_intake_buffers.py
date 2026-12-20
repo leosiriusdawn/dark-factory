@@ -247,6 +247,52 @@ async def test_the_pick_holds_everything_while_admission_is_halted(scene: Scene)
 
 
 # ---------------------------------------------------------------------------
+# (c1b) The halted-lane waiter read (task 12013)
+# ---------------------------------------------------------------------------
+
+
+async def test_a_request_buffered_in_a_halted_lane_is_its_tasks_halted_lane_waiter(
+    scene: Scene,
+) -> None:
+    req = request(scene, '101')
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(req)
+
+    assert scene.intake.halted_lane_waiter('101') is req
+
+
+async def test_a_request_in_an_unhalted_lane_is_no_halted_lane_waiter(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '102', lane='high'))
+
+    assert scene.intake.halted_lane_waiter('102') is None
+
+
+async def test_an_unknown_task_has_no_halted_lane_waiter(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '101'))
+
+    assert scene.intake.halted_lane_waiter('999') is None
+
+
+async def test_a_decided_request_is_no_halted_lane_waiter(scene: Scene) -> None:
+    req = request(scene, '101')
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(req)
+    req.result.set_result(MergeOutcome('done'))
+
+    assert scene.intake.halted_lane_waiter('101') is None
+
+
+async def test_unhalting_the_lane_ends_the_halted_lane_wait(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '101'))
+    scene.halt.unhalt_lane('normal')
+
+    assert scene.intake.halted_lane_waiter('101') is None
+
+
+# ---------------------------------------------------------------------------
 # (c2) A deep chain's reserved links are invisible to the pick (task 7720)
 # ---------------------------------------------------------------------------
 
