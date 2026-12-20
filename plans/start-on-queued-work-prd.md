@@ -363,8 +363,10 @@ merge", the recovery and unmergeable-branch steps, and the rebase onto main.
    - *a live edge in order:* wait for it to land. With every edge in order the task is **sealed**, and others may
      be built on it. The first time, it emits `early_start_waiting` naming the attempts it waits on.
    The wait holds the slot and the files. Its owners are the live attempts it waits on, named in the runtime state.
-   After `early_start.merge_entry_alert_secs` one escalation names them; it stays open while the wait lasts and is
-   closed when the wait ends. After `early_start.unknown_streak_alert` unknown answers in a row, one escalation.
+   After `early_start.merge_entry_alert_secs` one escalation names them (at once for a main-health fix waiting on
+   a request in a halted merge lane: task 14732, `docs/main-health-fix-run-slot-reserve.md` §6); it stays open
+   while the wait lasts and is closed when the wait ends. After `early_start.unknown_streak_alert` unknown answers
+   in a row, one escalation.
    Neither is a gating escalation.
 3. **When no edge is live or unknown:** commit any uncommitted work; replay the task's own commits onto main
    (always: the base is a commit made for the purpose and is never on main). A conflict leaves the replay paused

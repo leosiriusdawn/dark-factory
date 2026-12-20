@@ -1515,7 +1515,9 @@ class EarlyStartConfig(BaseModel):
         description=(
             'Seconds a task may wait at merge entry on the attempts it is built on before one '
             'non-gating escalation names them; the wait stays (plans/start-on-queued-work-prd.md '
-            'section 5.6; 36 h, as queue-to-land runs near 19 to 34 h at its 90th percentile).'
+            'section 5.6; 36 h, as queue-to-land runs near 19 to 34 h at its 90th percentile). '
+            'A main-health fix waiting on a request in a halted merge lane is named at once '
+            '(docs/main-health-fix-run-slot-reserve.md section 6).'
         ),
     )
     unknown_streak_alert: int = Field(
