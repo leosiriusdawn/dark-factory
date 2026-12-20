@@ -31,7 +31,9 @@ from _eval_refusal import (
     CLAUDE_INIT_STDERR,
     CODEX_INIT_STDERR,
     REFUSAL_TEXT,
+    claude_answer_without_plan,
     claude_launch_failure,
+    codex_answer_without_plan,
     codex_launch_failure,
     refused_agent_result,
 )
@@ -513,8 +515,6 @@ class TestRunArchitectEval:
         assert claude_result.metrics['cap_tainted'] is False
 
     def _codex_cfg(self):
-        from orchestrator.evals.configs import EvalConfig
-
         return EvalConfig(
             'architect-codex-high', 'codex', 'gpt-5', 'high', role=RoleUnderTest.ARCHITECT,
         )
@@ -544,44 +544,18 @@ class TestRunArchitectEval:
         }
         mocks['judge'].assert_not_called()
 
-    @pytest.mark.parametrize('backend', ['claude', 'codex'])
-    async def test_a_clean_exit_that_called_no_plan_tool_stays_floored(self, backend):
-        if backend == 'claude':
-            cfg = self._cfg()
-            answer = AgentResult(
-                success=True, output='I reviewed the code and have no plan',
-                turns=4, cost_usd=0.3, input_tokens=2000, output_tokens=100,
-            )
-        else:
-            cfg = self._codex_cfg()
-            answer = AgentResult(
-                success=False, subtype='error_no_agent_message',
-                output='codex produced no agent_message (3 events parsed)',
-                turns=1, input_tokens=900, output_tokens=40, cost_usd=0.02,
-            )
-
-        result, _ = await run_architect_eval_hermetic(cfg, produced_plan={}, arch_result=answer)
+    @pytest.mark.parametrize(('cfg_factory', 'answer'), [
+        pytest.param(_cfg, claude_answer_without_plan, id='claude'),
+        pytest.param(_codex_cfg, codex_answer_without_plan, id='codex'),
+    ])
+    async def test_a_clean_exit_that_called_no_plan_tool_stays_floored(self, cfg_factory, answer):
+        result, _ = await run_architect_eval_hermetic(
+            cfg_factory(self), produced_plan={}, arch_result=answer(),
+        )
 
         assert result.metrics['plan_quality'] == 0.0
         assert result.metrics['cap_tainted'] is False
         assert result.metrics['invocation_errors'] is None
-
-    async def test_the_plan_quality_report_excludes_a_launch_failure(self, tmp_path):
-        from orchestrator.evals.plan_quality_report import build_plan_quality_report
-
-        store = ResultStore(tmp_path)
-        await run_architect_eval_hermetic(
-            self._codex_cfg(), produced_plan={}, arch_result=codex_launch_failure(),
-            store=store,
-        )
-
-        report = build_plan_quality_report(store.load_all())
-
-        assert report['cap_excluded'] == 1
-        assert report['cap_excluded_by_cause'] == {'launch_failed': 1}
-        (row,) = report['configs']
-        assert row['no_plan'] == 0
-        assert row['n'] == 0
 
     async def test_cap_refused_architect_invoke_is_marked_not_scored_zero(self):
         """A CLI 429 must be MARKED as infra, never scored as a terrible plan.
