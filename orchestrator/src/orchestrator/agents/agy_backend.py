@@ -33,8 +33,8 @@ MCP_CONFIG_RELPATH = '.gemini/config/mcp_config.json'
 INSTRUCTIONS_RELPATH = '.gemini/GEMINI.md'
 WORKSPACE_MCP_RELPATH = '.agents/mcp_config.json'
 AGY_EFFORTS = ('none', 'low', 'medium', 'high', 'xhigh', 'max')
-# D-Bus lets agy copy the token into the desktop keyring, signing in every agy on the host (probe note (a)).
-SCRUBBED_ENV_NAMES = frozenset({'DBUS_SESSION_BUS_ADDRESS'})
+# agy dials only an explicit bus address, and with none falls back to /run/user/<uid>/bus whatever XDG_RUNTIME_DIR says (probe note (a2)).
+UNREACHABLE_SESSION_BUS = 'unix:path=/nonexistent'
 # No API key, project or alternate agy home reaches the child: the arm runs on the plan sign-in only.
 SCRUBBED_ENV_PREFIXES = ('GEMINI_', 'GOOGLE_', 'AGY_')
 USAGE_READ_TIMEOUT_SECS = 60
@@ -151,12 +151,17 @@ def _agy_mcp_server(name: str, server: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def agy_spawn_env(base_env: Mapping[str, str], home: AgyRunHome) -> dict[str, str]:
-    """The child env: HOME at the run home, secrets, D-Bus and every GEMINI_/GOOGLE_/AGY_ variable removed."""
+    """The child env: HOME at the run home, secrets and every GEMINI_/GOOGLE_/AGY_ variable removed, the session bus pinned unreachable.
+
+    An unreachable bus keeps agy off the desktop keyring, into which it would otherwise copy the
+    sign-in and so sign in every agy on the host.
+    """
     redirected = redirected_home_env(base_env, root=home.root, operator_home=home.operator_home)
-    return {
+    scrubbed = {
         name: value for name, value in redirected.items()
-        if name not in SCRUBBED_ENV_NAMES and not name.startswith(SCRUBBED_ENV_PREFIXES)
+        if not name.startswith(SCRUBBED_ENV_PREFIXES)
     }
+    return {**scrubbed, 'DBUS_SESSION_BUS_ADDRESS': UNREACHABLE_SESSION_BUS}
 
 
 def agy_argv(model: str, effort: str | None, timeout_seconds: float) -> list[str]:
