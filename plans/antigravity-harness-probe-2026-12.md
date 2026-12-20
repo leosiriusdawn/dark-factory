@@ -112,8 +112,10 @@ Which bus agy dials (strace, connect injected to fail):
 | unset | an empty dir | none, and no keyring log line |
 | unix:path=/nonexistent | /run/user/1000 | /nonexistent only, logging `composite_token_storage.go:905] Failed to load stored token from keyring, falling back to file: dial unix /nonexistent: connect: no such file or directory` |
 
-So with the address unset agy falls back to `/run/user/<uid>/bus` whatever `XDG_RUNTIME_DIR` says,
-and removing `XDG_RUNTIME_DIR` does not help. An explicit address is the only thing it dials. With
+So with the address unset agy falls back to `/run/user/<uid>/bus` whether `XDG_RUNTIME_DIR` is
+unset or set to `/run/user/<uid>`, and removing `XDG_RUNTIME_DIR` does not help. Only an
+`XDG_RUNTIME_DIR` naming an empty dir stopped the dial, and the conclusion below rejects that as a
+barrier. An explicit address is the only thing it dials. With
 the bus at `/nonexistent`, agy wrote nothing into an empty HOME.
 
 Which token file 1.6.1 reads. These runs used a fake token (future expiry, fake refresh token)

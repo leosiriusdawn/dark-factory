@@ -35,7 +35,8 @@ MCP_CONFIG_RELPATH = '.gemini/config/mcp_config.json'
 INSTRUCTIONS_RELPATH = '.gemini/GEMINI.md'
 WORKSPACE_MCP_RELPATH = '.agents/mcp_config.json'
 AGY_EFFORTS = ('none', 'low', 'medium', 'high', 'xhigh', 'max')
-# agy dials only an explicit bus address, and with none falls back to /run/user/<uid>/bus whatever XDG_RUNTIME_DIR says (probe note (a2)).
+# agy dials only an explicit bus address. With none it falls back to /run/user/<uid>/bus whether XDG_RUNTIME_DIR is set or unset;
+# only an XDG_RUNTIME_DIR naming an empty dir stopped the dial, which probe note (a2) rejects as a barrier.
 UNREACHABLE_SESSION_BUS = 'unix:path=/nonexistent'
 # No API key, project or alternate agy home reaches the child: the arm runs on the plan sign-in only.
 SCRUBBED_ENV_PREFIXES = ('GEMINI_', 'GOOGLE_', 'AGY_')
