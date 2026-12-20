@@ -35,6 +35,8 @@ import pytest
 from _escalation_server_capture import create_server_kwargs
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_occurrence
+from _l0_sweep_harness import pending_l0
+from _recording_event_store import _RecordingEventStore
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
@@ -75,7 +77,7 @@ pytestmark = pytest.mark.medium
 # service's whole life and stops last (task 7366); then escalation-server and
 # merge-worker (the recovery block needs the escalation server live and the
 # merge worker constructed, not running; task 8268); the remaining bespoke adapter (offline-lane)
-# and the eight BackgroundService sweeps follow, then the always-on services
+# and the nine BackgroundService sweeps follow, then the always-on services
 # that keep their cadence whatever the dispatch loop does (task 5344; the
 # verify-admission watch, task 5628; the flake-debt drain, task 6934; the
 # flake-debt resolution sweep, task 8409; the flake-ledger health sweep, task
@@ -97,6 +99,7 @@ _CANONICAL_ORDER = [
     'claimant-lease',
     'offline-lane',
     'orphan-l0-reaper',
+    'stale-l0-surface',
     'terminal-status-watcher',
     'watcher-supervisor',
     'stranded-reconcile',
@@ -156,6 +159,56 @@ class TestLifecycleRegistrationOrder:
         names = [s.name for s in harness._lifecycle.services]
         assert 'warm-lane-gc' not in names
         assert names == [n for n in _CANONICAL_ORDER if n != 'warm-lane-gc']
+
+    def test_disabled_stale_l0_surface_is_absent(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path, stale_l0_surface_enabled=False))
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        names = [s.name for s in harness._lifecycle.services]
+        assert names == [n for n in _CANONICAL_ORDER if n != 'stale-l0-surface']
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_stale_l0_surface_runs_at_its_configured_interval(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        [surface] = [s for s in harness._lifecycle.services if s.name == 'stale-l0-surface']
+        assert isinstance(surface, BackgroundService)
+        assert surface.interval_secs == config.stale_l0_surface_interval_secs == 900.0
+
+    @pytest.mark.asyncio
+    async def test_the_registered_stale_l0_surface_pass_surfaces_a_strand_once_across_ticks(
+        self, tmp_path: Path,
+    ) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, stale_l0_surface_enabled=True)
+        harness = Harness(config)
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [surface] = [s for s in harness._lifecycle.services if s.name == 'stale-l0-surface']
+        assert isinstance(surface, BackgroundService)
+        queue = EscalationQueue(tmp_path / 'escalations')
+        harness._escalation_queue = queue
+        event_store = _RecordingEventStore()
+        harness.event_store = event_store
+        esc = pending_l0(
+            queue.make_id('5189'), task_id='5189',
+            pending_secs=2 * config.stale_l0_surface_threshold_secs, now=datetime.now(UTC),
+        )
+        queue.submit(esc)
+
+        await surface.pass_fn()
+        await surface.pass_fn()
+
+        surfaced = [
+            payload['data']['escalation_id']
+            for name, payload in event_store.events if name == 'stale_l0_strand_surfaced'
+        ]
+        assert surfaced == [esc.id]
 
     def test_scheduled_deploy_settle_follows_the_recon_sweep_gate(self, tmp_path: Path) -> None:
         config = OrchestratorConfig(project_root=tmp_path)

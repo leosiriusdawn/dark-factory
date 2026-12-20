@@ -76,7 +76,6 @@ from shared.task_metadata import RoutingState
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TaskStatus
 from shared.task_submit import SubmittedTask
-from shared.timestamps import parse_timestamp_or_warn
 from shared.transcript_archive import (
     archive_task_transcripts,
     durable_archive_path,
@@ -370,6 +369,7 @@ from orchestrator.stale_l0_strand_identity import (
     STALE_L0_STRAND_ROOT_CAUSE,
     STALE_L0_STRAND_SENTINEL,
 )
+from orchestrator.stale_l0_strands import StaleL0SurfaceSweep, find_stale_l0_strands
 from orchestrator.startup_steps import (
     EntryFailures,
     StartupJournal,
@@ -2655,13 +2655,13 @@ class Harness:
 
         Registration order (also the ``stop_all()`` REVERSE order — LR-2):
         loop-stall-monitor, escalation-server, shadow-eval, merge-worker, claimant-lease, offline-lane,
-        orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
-        stranded-reconcile, rejoin-wait, main-tip-sweep, no-landings-breaker,
-        deterministic-recon-sweep, scheduled-deploy-settle, warm-lane-gc,
-        ptodo-liveness-sweep, deferred-suggestion-recovery, task-meta-gc,
-        stale-service-restart, merge-heartbeat, verify-admission-watch,
-        flake-debt-drain, flake-debt-resolution, flake-ledger-health,
-        progress-age, idle-workflow-reaper, shadow-settle.
+        orphan-l0-reaper, stale-l0-surface, terminal-status-watcher,
+        watcher-supervisor, stranded-reconcile, rejoin-wait, main-tip-sweep,
+        no-landings-breaker, deterministic-recon-sweep, scheduled-deploy-settle,
+        warm-lane-gc, ptodo-liveness-sweep, deferred-suggestion-recovery,
+        task-meta-gc, stale-service-restart, merge-heartbeat,
+        verify-admission-watch, flake-debt-drain, flake-debt-resolution,
+        flake-ledger-health, progress-age, idle-workflow-reaper, shadow-settle.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2726,6 +2726,15 @@ class Harness:
                 name='orphan-l0-reaper',
                 pass_fn=self._run_orphan_l0_reaper_pass,
                 interval_secs=self.config.orphan_l0_check_interval_secs,
+                backoff=sweep_backoff,
+                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            ))
+        if self.config.stale_l0_surface_enabled:
+            registry.register(BackgroundService(
+                name='stale-l0-surface',
+                pass_fn=functools.partial(self._run_stale_l0_surface_pass, StaleL0SurfaceSweep()),
+                interval_secs=self.config.stale_l0_surface_interval_secs,
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -3090,6 +3099,24 @@ class Harness:
         pass_fn (task 2241, W10-η).
         """
         await self._reap_orphan_l0_escalations()
+
+    async def _run_stale_l0_surface_pass(self, sweep: StaleL0SurfaceSweep) -> None:
+        """A mid-run pass that surfaces long-pending L0s and never dismisses them (task 5543;
+        ``_dismiss_stale_escalations`` is safe only at startup).
+
+        The queue is read when the pass runs: the registry is built before the
+        escalation server creates it.
+        """
+        if self._escalation_queue is None:
+            return
+        sweep.run_pass(
+            self._escalation_queue.get_pending(),
+            now=datetime.now(UTC),
+            threshold_secs=self.config.stale_l0_surface_threshold_secs,
+            router_enabled=self.config.info_l0_router_enabled,
+            attended=self._has_live_workflow_signal,
+            event_store=self.event_store,
+        )
 
     async def _run_terminal_status_watcher_pass(self) -> None:
         """Async ``pass_fn`` wrapper discarding the terminal-scan cancelled count.
@@ -14243,38 +14270,19 @@ class Harness:
         if self._escalation_queue is None:
             return []
 
-        strands: list[dict[str, Any]] = []
         try:
-            now = datetime.now(UTC)
-            for esc in self._escalation_queue.get_pending():
-                if esc.level != 0 or self._router_owns(esc):
-                    continue
-                # fallback=datetime.max — same sentinel direction as the queue
-                # side, so an unparseable timestamp is never mistaken for a
-                # maximally stale strand.  A parse failure logs a WARNING.
-                parsed, ok = parse_timestamp_or_warn(
-                    esc.timestamp,
-                    fallback=datetime.max.replace(tzinfo=UTC),
-                    context=f'_dismiss_stale_escalations:{esc.id}',
+            return [
+                {'task_id': s.task_id, **s.event_data(), 'resolution_class': 'stale-strand'}
+                for s in find_stale_l0_strands(
+                    self._escalation_queue.get_pending(),
+                    now=datetime.now(UTC),
+                    threshold_secs=threshold_secs,
+                    router_enabled=self.config.info_l0_router_enabled,
                 )
-                if not ok:
-                    continue
-                age_secs = (now - parsed.astimezone(UTC)).total_seconds()
-                if age_secs < threshold_secs:
-                    continue
-                strands.append({
-                    'escalation_id': esc.id,
-                    'task_id': esc.task_id,
-                    'pending_secs': round(age_secs),
-                    'severity': esc.severity,
-                    'workflow_blocked': esc.severity != 'info',
-                    'category': esc.category,
-                    'agent_role': esc.agent_role,
-                    'resolution_class': 'stale-strand',
-                })
+            ]
         except Exception as e:  # pragma: no cover - defensive
             logger.warning(f'Failed to snapshot stale L0 strands: {e}')
-        return strands
+            return []
 
     def _report_stale_l0_strands(self, strands: list[dict[str, Any]]) -> None:
         """Emit one event per swept strand, log the sweep, and hand it to the record filer."""
@@ -15477,6 +15485,10 @@ class Harness:
         """True when the info-L0 router is *esc*'s consumer under the live config."""
         return router_owns(esc, enabled=self.config.info_l0_router_enabled)
 
+    def _has_live_workflow_signal(self, task_id: str) -> bool:
+        """True when some workflow is dispatched for, or actively holding, *task_id*."""
+        return task_id in self._escalation_events or self.scheduler.is_actively_held(task_id)
+
     #: "not read yet", distinguishable from a genuine ``get_task`` -> ``None``
     #: (no such row).  Scoped to :meth:`_reap_orphan_l0_escalations`'s per-record
     #: memo, whose whole point is that ONE record costs at most ONE task read.
@@ -15599,10 +15611,7 @@ class Harness:
             # promoted L1's summary and the dismissal note may only claim what
             # that arm actually established — see the promotion site below.
             liveness_note = 'no active workflow'
-            if (
-                esc.task_id in self._escalation_events
-                or self.scheduler.is_actively_held(esc.task_id)
-            ):
+            if self._has_live_workflow_signal(esc.task_id):
                 live_row = await _task_row()
                 live_run_id = (live_row or {}).get('claimant_run_id')
                 pins = classify_pins(
