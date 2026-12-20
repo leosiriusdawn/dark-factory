@@ -6,7 +6,8 @@ coordinator must wait for an executor claim. This module reads the queue's
 class switches (``escalation.policy_state``), asks those questions, and shapes
 each answer as the dict ``resolve_issue`` or ``claim_policy_class`` returns,
 the residue verdict of :func:`~escalation.authority.residue_close_blockers` (task
-12940) included.
+12940) and the merge-halt verdict of :func:`~escalation.authority.halt_close_blockers`
+(task 14655) included, both through :func:`automated_seat_close_refusal`.
 :func:`perform_claim` is the one function here that writes: it stamps the
 claim through ``EscalationQueue.claim_policy_class``. The rest read the state
 file at most.
@@ -28,6 +29,7 @@ from escalation.authority import (
     claim_refusal,
     coordinator_denied,
     executor_refusal,
+    halt_close_blockers,
     residue_close_blockers,
 )
 from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, Escalation
@@ -36,6 +38,7 @@ from escalation.queue import EscalationQueue
 from escalation.store_identity import QueueKind, StoreIdentity
 
 RESIDUE_CLOSE_REFUSED_CODE = 'cancel_children_residue_requires_late_disposition'
+MERGE_HALT_CLOSE_REFUSED_CODE = 'merge_halt_record_requires_human'
 
 
 def queue_kind_of(store_identity: StoreIdentity | None) -> QueueKind:
@@ -147,6 +150,42 @@ def residue_close_refusal(identity: str | None, candidates: Sequence[Escalation]
     }
 
 
+def halt_close_refusal(identity: str | None, candidates: Sequence[Escalation]) -> dict[str, Any] | None:
+    """The error ``resolve_issue`` or ``claim_policy_class`` returns when *identity* would archive,
+    or claim to archive, a merge-halt record, or ``None``.
+
+    *candidates* are the :func:`cascade_candidates` of the resolve or claim target.
+    """
+    blockers = halt_close_blockers(identity, candidates)
+    if not blockers:
+        return None
+    named = ', '.join(f'{record.id} ({record.category}, task {record.task_id})' for record in blockers)
+    return {
+        'error': (
+            f'{identity} may not claim or archive the merge-halt record(s) {named}: '
+            'closing one, or an L2 whose cascade reaches one, unhalts the merge queue, '
+            'and only a human rules that; leave it pending.'
+        ),
+        'code': MERGE_HALT_CLOSE_REFUSED_CODE,
+        'merge_halt_records': [
+            {'escalation_id': record.id, 'task_id': record.task_id, 'category': record.category}
+            for record in blockers
+        ],
+    }
+
+
+def automated_seat_close_refusal(
+    identity: str | None, candidates: Sequence[Escalation],
+) -> dict[str, Any] | None:
+    """The first automated-seat close refusal for *candidates*: residue, then merge-halt, or ``None``.
+
+    The one entry both ``resolve_issue`` and :func:`perform_claim` call, so the two refuse alike.
+    """
+    if (residue := residue_close_refusal(identity, candidates)) is not None:
+        return residue
+    return halt_close_refusal(identity, candidates)
+
+
 def _claim_refused(refusal: PolicyRefusal, existing: Escalation) -> dict[str, Any]:
     if refusal.code == RefusalCode.DENIED_RECORD:
         return _level_forbidden(refusal.detail)
@@ -174,9 +213,9 @@ def perform_claim(
     """Stamp the executor's claim on the record, then answer ``claim_policy_class``.
 
     The answer is the claimed record, or why the claim was refused and nothing
-    was written. A record whose close would archive a residue record is refused
-    as ``resolve_issue`` would refuse its close: a claim the executor could never
-    spend would only hold the coordinator off for ``CLAIM_TTL``.
+    was written. A record whose close would archive a residue or merge-halt record
+    is refused as ``resolve_issue`` would refuse its close: a claim the executor
+    could never spend would only hold the coordinator off for ``CLAIM_TTL``.
     """
     if identity != EXECUTOR_IDENTITY:
         return _level_forbidden(f'only {EXECUTOR_IDENTITY} may claim a policy class')
@@ -192,7 +231,7 @@ def perform_claim(
         if refusal is not None:
             return _claim_refused(refusal, record)
         members = [queue.get(member_id) for member_id in record.members]
-        return residue_close_refusal(identity, cascade_candidates(record, members))
+        return automated_seat_close_refusal(identity, cascade_candidates(record, members))
 
     result = queue.claim_policy_class(
         escalation_id, policy_class=policy_class, claimed_by=EXECUTOR_IDENTITY, refuse=refuse,

@@ -84,7 +84,10 @@ async def test_the_watcher_cannot_stale_close_the_l2_holding_a_halt_record(serve
     result = await _resolve(base_url, l2_id, **_WATCHER_HEADERS)
 
     assert result.get('code') == _REFUSED, result
+    # A halt-category L2 is itself a halt record, so it is named ahead of its cascade member.
+    named_l2 = [{'escalation_id': l2_id, 'task_id': _SUBJECT, 'category': l2_category}]
     assert result['merge_halt_records'] == [
+        *(named_l2 if l2_category == 'wip_conflict' else []),
         {'escalation_id': halt.id, 'task_id': _SUBJECT, 'category': 'wip_conflict'},
     ]
     assert _status(queue, l2_id) == (2, 'pending')

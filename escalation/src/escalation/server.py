@@ -131,11 +131,11 @@ from escalation.models import (
 from escalation.note_to_file import file_note_to_file, note_to_file_refusal
 from escalation.pins import classify_pins
 from escalation.policy_gate import (
+    automated_seat_close_refusal,
     cascade_candidates,
     identity_resolve_refusal,
     perform_claim,
     queue_kind_of,
-    residue_close_refusal,
 )
 from escalation.project_root_guard import ProjectRootGuard
 from escalation.queue import (
@@ -2839,7 +2839,8 @@ def create_server(
         info-severity target, because an info record never pins its task,
         pins.py link 1) → park's early return → the declared-pin gate
         (``declared_pin_refused``) → the residue gate
-        (``cancel_children_residue_requires_late_disposition``) → the abandon pre-flight (the
+        (``cancel_children_residue_requires_late_disposition``) → the merge-halt gate
+        (``merge_halt_record_requires_human``) → the abandon pre-flight (the
         ``cancel_children_*`` refusals above; ``abandon`` of a pending record
         only) → the level-2 class refusal
         (``resolution_class_required``), raised inside ``queue.resolve``. A
@@ -2936,6 +2937,13 @@ def create_server(
         the same records, so no claim it could never spend holds the coordinator
         off.  The payload is
         ``escalation/src/escalation/policy_gate.py::residue_close_refusal``'s.
+
+        **Merge-halt gate** (task 14655).  The same seats
+        (``authority.HALT_CLOSE_FORBIDDEN``) are refused the same actions when the
+        target or any pending cascade member is in ``authority.MERGE_HALT_CATEGORIES``:
+        archiving one unhalts the merge queue, a human ruling.  ``park``, header-less
+        callers and the coordinator are unaffected.  The payload is
+        ``escalation/src/escalation/policy_gate.py::halt_close_refusal``'s.
 
         NOTE: resolve_issue itself writes no task status — this call changes
         only the escalation record. The orchestrator harness applies the
@@ -3202,7 +3210,7 @@ def create_server(
 
         # After park's early return and before queue.resolve for the declared-pin gate's
         # reasons; `candidates` carries the pending members the cascade would close.
-        if (refusal := residue_close_refusal(identity, candidates)) is not None:
+        if (refusal := automated_seat_close_refusal(identity, candidates)) is not None:
             return refusal
 
         # ABANDON PRE-FLIGHT (plans/cancel-with-children-prd.md §4.12 step 2): after
@@ -3709,7 +3717,8 @@ def create_server(
         A record that is, or whose L2 cascade reaches, a pending cancel-children
         residue record is refused with
         ``cancel_children_residue_requires_late_disposition``, as
-        ``resolve_issue`` refuses its close (task 12940).
+        ``resolve_issue`` refuses its close (task 12940); one reaching a pending
+        merge-halt record, with ``merge_halt_record_requires_human`` (task 14655).
         """
         identity = get_http_headers().get(_IDENTITY_HEADER)
         return _level_forbidden_audit.observe(
