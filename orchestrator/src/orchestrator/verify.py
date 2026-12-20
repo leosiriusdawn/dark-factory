@@ -14690,6 +14690,12 @@ class _RerunPolicy:
     #: The one role this site may be asked at, or None for a site that re-runs
     #: at whichever role its caller asks.
     fixed_role: CallerVerifyRole | None = None
+    #: Whether the re-run must run on the machine the failing result ran on
+    #: (``VerifyResult.ran_on_host``, task 10240); a missing or foreign host is
+    #: ``unconfirmable`` before any re-run. merge_gate only: the main probe
+    #: re-runs on a probe worktree pinned at main, by design another tree, and
+    #: its failing result is not runner-stamped.
+    requires_same_host_rerun: bool = False
 
 
 def _load_sample(
@@ -14960,15 +14966,55 @@ def _failure_evidence(
         return None
 
 
+@dataclass(frozen=True)
+class _ObservationStamp:
+    """The per-call facts every observation of one discriminator call carries,
+    bound once at the top of :func:`confirm_isolated_rerun_verdict`."""
+
+    call_site: FlakeCallSite | str
+    #: The dispatcher's runner name, as the caller supplied it.
+    runner: str
+    #: Observation timestamp for deterministic tests; None means now.
+    now: datetime | None
+    #: The machine the failing result says it ran on (``VerifyResult.ran_on_host``).
+    failing_host: str | None
+    #: This machine: where the discriminator observes and any re-run runs.
+    rerun_host: str | None
+
+
+def _observation_stamp(
+    failing_result: object,
+    *,
+    call_site: FlakeCallSite | str,
+    runner: str,
+    now: datetime | None,
+) -> _ObservationStamp:
+    """Bind one call's :class:`_ObservationStamp`.  Never raises: an unreadable host
+    is recorded as None, which the merge gate's same-host rule refuses."""
+    try:
+        failing_host = getattr(failing_result, 'ran_on_host', None)
+    except Exception:
+        failing_host = None
+    try:
+        rerun_host: str | None = this_verify_host()
+    except Exception:
+        rerun_host = None
+    return _ObservationStamp(
+        call_site=call_site,
+        runner=runner,
+        now=now,
+        failing_host=failing_host if isinstance(failing_host, str) else None,
+        rerun_host=rerun_host,
+    )
+
+
 def _observe(
     verdict: FlakeVerdict,
     test_ids: Iterable[str],
     *,
     failing: _FailingOutput,
-    call_site: FlakeCallSite | str,
-    runner: str,
+    stamp: _ObservationStamp,
     reason: str | None = None,
-    now: datetime | None = None,
 ) -> FlakeSuppression:
     """The ONLY construction site for a ``FlakeSuppression`` in this module.
 
@@ -14987,12 +15033,14 @@ def _observe(
     return FlakeSuppression(
         verdict=verdict,
         test_ids=ids,
-        observed_at=(now or datetime.now(UTC)).isoformat(),
-        call_site=call_site,  # type: ignore[arg-type]  # see coercion in the caller
-        runner=runner,
+        observed_at=(stamp.now or datetime.now(UTC)).isoformat(),
+        call_site=stamp.call_site,  # type: ignore[arg-type]  # see coercion in the caller
+        runner=stamp.runner,
         psi_cpu_some10=_psi_cpu_some10_or_none(),
         unconfirmable_reason=reason,
         evidence=_failure_evidence(ids, failing),
+        failing_host=stamp.failing_host,
+        rerun_host=stamp.rerun_host,
     )
 
 
@@ -15062,6 +15110,14 @@ async def confirm_isolated_rerun_verdict(
     xdist worker death is ``unconfirmable('session_truncated')`` (task 5492),
     because no re-run of the named tests can vouch for the ones never judged.
 
+    Also at the merge gate (``policy.requires_same_host_rerun``, task 10240) the
+    re-run must run on the machine the red ran on: a *failing_result* whose
+    ``ran_on_host`` is None is ``unconfirmable('failing_host_unknown')`` and one
+    naming another machine is
+    ``unconfirmable('rerun_host_differs_from_failing_host')``, both before any
+    re-run. Every observation, at every site, records ``failing_host`` and
+    ``rerun_host``.
+
     That command is one WE BUILD, which is why pytest REJECTING it
     (``FailureCategory.PYTEST_USAGE_ERROR``) is ``unconfirmable`` rather than
     a red: no test ran, so nothing in the result is evidence about the code,
@@ -15102,9 +15158,10 @@ async def confirm_isolated_rerun_verdict(
         role: The verify role every isolated re-run is admitted under: the
             role of the caller asking. Must be the site's ``fixed_role`` when
             its policy has one.
-        runner: WHERE the re-run ran. ``'local'`` is correct for both of this
-            task's in-process call sites; it exists so the dispatcher can
-            supply the true origin at the remote boundary (task ε).
+        runner: The dispatcher's runner name. ``'local'`` is correct for both
+            in-process call sites; it exists so the dispatcher can supply the
+            true origin at the remote boundary (task ε). The machine itself is
+            recorded separately, as ``rerun_host``.
         now: Observation timestamp, for deterministic tests. Defaults to
             ``datetime.now(UTC)``.
     """
@@ -15121,6 +15178,8 @@ async def confirm_isolated_rerun_verdict(
         # coerces + degrades loudly through B12 rather than persisting a
         # guess. Fall through to the catch-all so this fails CLOSED.
         coerced_site = call_site
+    # Task 10240: every observation of this call names both machines.
+    stamp = _observation_stamp(failing_result, call_site=coerced_site, runner=runner, now=now)
 
     try:
         policy = _CALL_SITE_POLICY[coerced_site]  # type: ignore[index]
@@ -15135,8 +15194,8 @@ async def confirm_isolated_rerun_verdict(
             )
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
-                call_site=coerced_site, runner=runner,
-                reason=f'unsupported_call_site:{coerced_site}', now=now,
+                stamp=stamp,
+                reason=f'unsupported_call_site:{coerced_site}',
             )
         logger.warning(
             'confirm_isolated_rerun_verdict: uncoercible call_site %r — '
@@ -15144,7 +15203,7 @@ async def confirm_isolated_rerun_verdict(
         )
         return _observe(
             FlakeVerdict.fails_in_isolation, (), failing=_NO_FAILING_OUTPUT,
-            call_site=coerced_site, runner=runner, now=now,
+            stamp=stamp,
         )
     if policy.fixed_role is not None and role != policy.fixed_role:
         raise ValueError(
@@ -15159,8 +15218,8 @@ async def confirm_isolated_rerun_verdict(
         if failing_result.category == _MERGE_NO_EVIDENCE_CATEGORY:
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
-                call_site=coerced_site, runner=runner,
-                reason=_MERGE_NO_EVIDENCE_CATEGORY, now=now,
+                stamp=stamp,
+                reason=_MERGE_NO_EVIDENCE_CATEGORY,
             )
 
         # PRECONDITION, both gates: bail before ANY work when another leg is
@@ -15180,8 +15239,8 @@ async def confirm_isolated_rerun_verdict(
         if failing_result.lint_output or failing_result.type_output:
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
-                call_site=coerced_site, runner=runner,
-                reason='other_leg_failed', now=now,
+                stamp=stamp,
+                reason='other_leg_failed',
             )
 
         node_ids = _extract_failing_test_ids(failing_result.test_output)
@@ -15208,16 +15267,38 @@ async def confirm_isolated_rerun_verdict(
             )
             return _observe(
                 FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
-                call_site=coerced_site, runner=runner,
-                reason=unmeasured_reason, now=now,
+                stamp=stamp,
+                reason=unmeasured_reason,
             )
+        # PRECONDITION, merge_gate only (task 10240): a re-run is evidence about a
+        # red only on the machine the red ran on, so the re-run must run THERE.
+        # A failing result that names no host, or another one, is refused before
+        # any re-run, naming the ids so the ledger counts them.
+        if policy.requires_same_host_rerun:
+            host_reason = (
+                'failing_host_unknown' if stamp.failing_host is None
+                else 'rerun_host_differs_from_failing_host'
+                if stamp.failing_host != stamp.rerun_host
+                else None
+            )
+            if host_reason is not None:
+                logger.info(
+                    '%s: failing result ran on %r, this host is %r (%s) — '
+                    'unconfirmable, not re-running %s',
+                    policy.log_label, stamp.failing_host, stamp.rerun_host,
+                    host_reason, node_ids[:10],
+                )
+                return _observe(
+                    FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
+                    stamp=stamp, reason=host_reason,
+                )
         if not node_ids:
             # We examined NOTHING — an opaque/lint/type-only failure names no
             # test. test_ids is empty, which §8 permits only on `unconfirmable`.
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=failing_output,
-                call_site=coerced_site, runner=runner,
-                reason='no_recoverable_node_ids', now=now,
+                stamp=stamp,
+                reason='no_recoverable_node_ids',
             )
 
         mc_by_prefix, groups = _rerun_groups(
@@ -15251,8 +15332,8 @@ async def confirm_isolated_rerun_verdict(
             # — unlike the "nothing to examine" branch above.
             return _observe(
                 FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
-                call_site=coerced_site, runner=runner,
-                reason='node_ids_unmapped_to_subproject', now=now,
+                stamp=stamp,
+                reason='node_ids_unmapped_to_subproject',
             )
 
         # Each subproject group gets its own scoped + forced-serial +
@@ -15295,7 +15376,7 @@ async def confirm_isolated_rerun_verdict(
                 # preserving today's early `return None`.
                 return _observe(
                     FlakeVerdict.fails_in_isolation, node_ids, failing=failing_output,
-                    call_site=coerced_site, runner=runner, now=now,
+                    stamp=stamp,
                 )
             # We could not RE-RUN this group, which is not evidence the test is
             # red. Reporting it as `fails_in_isolation` would launder an
@@ -15310,15 +15391,14 @@ async def confirm_isolated_rerun_verdict(
         if unconfirmable_observation is not None:
             return _observe(
                 FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
-                call_site=coerced_site, runner=runner,
+                stamp=stamp,
                 reason=_unconfirmable_rerun_reason(unconfirmable_observation),
-                now=now,
             )
 
         policy.log_success(node_ids, worktree)
         return _observe(
             FlakeVerdict.passes_in_isolation, node_ids, failing=failing_output,
-            call_site=coerced_site, runner=runner, now=now,
+            stamp=stamp,
         )
 
     except Exception:
@@ -15328,7 +15408,7 @@ async def confirm_isolated_rerun_verdict(
         )
         return _observe(
             FlakeVerdict.fails_in_isolation, tuple(node_ids), failing=failing_output,
-            call_site=coerced_site, runner=runner, now=now,
+            stamp=stamp,
         )
 
 
@@ -15348,6 +15428,7 @@ _CALL_SITE_POLICY: dict[FlakeCallSite, _RerunPolicy] = {
         log_success=_log_merge_gate_success,
         log_group_not_confirmed=_log_merge_gate_group_not_confirmed,
         fixed_role='merge',
+        requires_same_host_rerun=True,
     ),
     FlakeCallSite.main_probe: _RerunPolicy(
         log_label='verify_failure_is_preexisting_on_main confirm gate',
@@ -15413,7 +15494,9 @@ async def confirm_merge_verify_flake_suppressible(
     death truncated, ``session_truncated``; a session with a failing leg that
     reached no test verdict, ``leg_without_verdict:<category>``; a
     failing result whose per-leg categories were never recorded,
-    ``leg_categories_unrecorded``) are different facts, and
+    ``leg_categories_unrecorded``; a failing result naming no host,
+    ``failing_host_unknown``, or another host than this one,
+    ``rerun_host_differs_from_failing_host`` (task 10240)) are different facts, and
     θ's class-1 health check is an unconfirmable RATE that cannot be computed
     from a ``None``. The caller — ``apply_merge_flake_suppression`` — still
     suppresses on ``passes_in_isolation`` alone, so the GATE's behaviour is
