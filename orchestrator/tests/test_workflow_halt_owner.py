@@ -122,6 +122,20 @@ def fake_worker() -> _FakeMergeWorker:
     return _FakeMergeWorker()
 
 
+def _non_git_worktree(tmp_path: Path) -> Path:
+    """A worktree directory that is not a git checkout.
+
+    ``_handle_wip_conflict`` stamps ``merge_retry_pending``, which runs
+    ``git rev-parse HEAD`` in ``self.worktree``.  With ``worktree=None`` that
+    read the HEAD of whatever checkout pytest started in; pointing it here
+    makes the stamp skip deterministically (rc != 0).  Only
+    ``test_wip_conflict_stamps_merge_retry_pending`` builds a real repo.
+    """
+    path = tmp_path / 'not-a-repo'
+    path.mkdir(exist_ok=True)
+    return path
+
+
 @pytest.fixture
 def workflow(
     tmp_path: Path,
@@ -149,7 +163,7 @@ def workflow(
     )
     git_ops = MagicMock()
     escalation_event = asyncio.Event()
-    return TaskWorkflow(
+    wf = TaskWorkflow(
         assignment=assignment,
         config=mock_orch_config,
         git_ops=git_ops,
@@ -160,6 +174,8 @@ def workflow(
         escalation_event=escalation_event,
         merge_worker=fake_worker,
     )
+    wf.worktree = _non_git_worktree(tmp_path)
+    return wf
 
 
 @pytest.fixture
@@ -187,7 +203,7 @@ def workflow_no_esc(
     )
     git_ops = MagicMock()
     escalation_event = asyncio.Event()
-    return TaskWorkflow(
+    wf = TaskWorkflow(
         assignment=assignment,
         config=mock_orch_config,
         git_ops=git_ops,
@@ -198,6 +214,8 @@ def workflow_no_esc(
         escalation_event=escalation_event,
         merge_worker=fake_worker,
     )
+    wf.worktree = _non_git_worktree(tmp_path)
+    return wf
 
 
 # ---------------------------------------------------------------------------
