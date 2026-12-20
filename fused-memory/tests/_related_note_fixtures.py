@@ -1,6 +1,7 @@
 """Shared builders and fixtures for the related-note suites: ids, references and real stores.
 
-Used by ``tests/test_related_note_lifecycle.py`` and ``tests/test_related_notes.py``.
+Used by ``tests/test_related_note_lifecycle.py``, ``tests/test_related_notes.py``
+and ``tests/test_search_redirect_count.py``.
 The journal is a real ``WriteJournal`` over a caller's ``tmp_path``; the Mem0
 double is ``tests/server/notes_store_harness.py::NotesStore``; the service is a
 real ``MemoryService`` built through the conftest ``build_memory_service``
@@ -166,6 +167,30 @@ class IndexSpy:
 
     async def erase_related_notes(self, source_ids: Sequence[str]) -> int:
         return await self.journal.erase_related_notes(source_ids)
+
+
+class FailingIncidentIndex(IndexSpy):
+    """Every attempt to open an incident raises; ``attempts`` counts them."""
+
+    def __init__(self, journal: WriteJournal) -> None:
+        super().__init__(journal)
+        self.attempts = 0
+
+    async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int:
+        self.attempts += 1
+        raise RuntimeError('incident table locked')
+
+
+class CountingIncidentIndex(IndexSpy):
+    """Counts the incidents each open call names, then opens them on the journal."""
+
+    def __init__(self, journal: WriteJournal) -> None:
+        super().__init__(journal)
+        self.opened_calls: list[list[str]] = []
+
+    async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int:
+        self.opened_calls.append([incident.source_id for incident in incidents])
+        return await self.journal.open_related_note_incidents(incidents)
 
 
 @pytest_asyncio.fixture(name='journal')

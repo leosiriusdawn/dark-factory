@@ -10,12 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-import pytest_asyncio
 from _related_note_fixtures import (
     EARLIER_CATEGORY,
     EARLIER_TEXT,
@@ -23,6 +21,8 @@ from _related_note_fixtures import (
     PROJECT,
     SOURCE_CATEGORY,
     SOURCE_TEXT,
+    CountingIncidentIndex,
+    FailingIncidentIndex,
     IndexSpy,
     journal_fixture,  # noqa: F401
     new_id,
@@ -33,16 +33,6 @@ from _related_note_fixtures import (
     service_fixture,  # noqa: F401
     write_source,
 )
-from _triage_observer_fixtures import (
-    CHILD_TEXT,
-    PARENT_TEXT,
-    ParentReader,
-    SettableClock,
-    capture,
-    journal_intent,
-    journal_write_op,
-    shadow_store,
-)
 from mcp.server.fastmcp import FastMCP
 
 from fused_memory.memory_metadata import RELATED_NOTE
@@ -52,6 +42,8 @@ from fused_memory.server.grouped_read import (
     amendment_text,
 )
 from fused_memory.server.related_notes import (
+    CANDIDATES_PER_EARLIER,
+    HYDRATION_CAP,
     PER_EARLIER_LIMIT,
     PER_REPLY_LIMIT,
     RELATED_NOTE_LABEL,
@@ -64,11 +56,8 @@ from fused_memory.server.related_notes import (
     project_related_notes,
 )
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.server.triage_observer import TriageObserver
 from fused_memory.server.write_triage_judge import resolve_judge_field_chars
 from fused_memory.services.related_note_index import RelatedNoteStaleness
-from fused_memory.services.triage_evidence import Tally
-from fused_memory.services.write_journal import Mem0IntentStatus
 from fused_memory.utils.clip_disclosure import TRUNCATION_FACTS_KEY
 
 CAP = DEFAULT_AMENDMENT_TEXT_CHARS
@@ -167,7 +156,6 @@ class TestProjection:
             'created_at': '2026-12-02T00:00:00+00:00',
             'metadata': {'src_project': 'reify'},
         }]
-        assert RELATED_NOTE_LABEL == 'Related note (separate record)'
         assert projection.capacity_suppressed == 0
 
     def test_a_source_with_no_origin_tags_carries_no_metadata_key(self) -> None:
@@ -757,97 +745,106 @@ class TestExactAndMetadataDecoration:
         assert related.status().faults == 1
 
 
-# ---------------------------------------------------------------------------
-# Pre-repair redirects: search hands folded child ids to the triage observer.
-# ---------------------------------------------------------------------------
-
-_REDIRECT_QUERY = 'velvet-heron redirect probe 14597'
-_CHILD_CATEGORY = 'observations_and_summaries'
-_PARENT_CATEGORY = 'procedural_knowledge'
-
-
-@pytest_asyncio.fixture
-async def triage_live(tmp_path):
-    store, epoch = await shadow_store(tmp_path / 'triage')
-    try:
-        yield store, epoch
-    finally:
-        await store.close()
-
-
-@pytest_asyncio.fixture
-async def linked_trial(triage_live, journal, notes):
-    """An observer holding one settled, linked trial whose stored id is child C of parent P."""
-    store, epoch = triage_live
-    observer = TriageObserver(
-        store, parent_reader=ParentReader(), journal=journal,
-        clock=SettableClock(datetime.now(UTC)), settle_grace=timedelta(minutes=10), read_deadline_s=3600,
-    )
-    try:
-        parent_id = seed(notes, PARENT_TEXT, category=_PARENT_CATEGORY)
-        child_id = seed(notes, CHILD_TEXT, category=_CHILD_CATEGORY, parent_id=parent_id, kind='amendment')
-        op = observer.offer(capture())
-        observer.start()
-        await observer.drained()
-        await journal_write_op(journal, op)
-        await journal_intent(
-            journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(child_id,), parent_id=parent_id,
-        )
-        await observer.settle_offered(10)
-        yield observer, store, epoch, parent_id, child_id
-    finally:
-        await observer.aclose()
-
-
-class TestRedirectCount:
+class TestFaultsAndBounds:
     @pytest.mark.asyncio
-    async def test_a_folded_child_counts_one_redirect(self, service, journal, linked_trial):
-        observer, store, epoch, parent_id, child_id = linked_trial
-        server = create_mcp_server(service, write_journal=journal, triage_observer=observer)
-        before = (await store.tallies(epoch.epoch_id))[Tally.REDIRECT]
-
-        reply = await _call(server, 'search', query=_REDIRECT_QUERY, stores=['mem0'])
-        await observer.drained()
-
-        [entry] = reply['results']
-        assert entry['id'] == parent_id
-        matched = [
-            nested['id']
-            for nested in [*entry['grouped'].get('amendments', []), *entry['grouped'].get(MATCHED_CHILDREN_KEY, [])]
-            if nested.get('matched')
-        ]
-        assert matched == [child_id]
-        assert (await store.tallies(epoch.epoch_id))[Tally.REDIRECT] == before + 1
-
-    @pytest.mark.asyncio
-    async def test_a_search_folding_no_child_leaves_the_tally(self, service, journal, linked_trial):
-        observer, store, epoch, parent_id, _child_id = linked_trial
-        server = create_mcp_server(service, write_journal=journal, triage_observer=observer)
-        before = (await store.tallies(epoch.epoch_id))[Tally.REDIRECT]
-
-        reply = await _call(
-            server, 'search', query=_REDIRECT_QUERY, stores=['mem0'], categories=[_PARENT_CATEGORY],
-        )
-        await observer.drained()
-
-        assert [entry['id'] for entry in reply['results']] == [parent_id]
-        assert (await store.tallies(epoch.epoch_id))[Tally.REDIRECT] == before
-
-    @pytest.mark.asyncio
-    async def test_no_query_text_reaches_the_observer_or_its_store(
-        self, service, journal, linked_trial, tmp_path, caplog,
+    async def test_an_incident_that_fails_to_open_still_returns_the_decorated_reply(
+        self, service, notes, journal,
     ):
-        observer, store, epoch, _parent_id, _child_id = linked_trial
-        server = create_mcp_server(service, write_journal=journal, triage_observer=observer)
+        earlier_id = seed_earlier(notes)
+        valid_id = await write_source(service, earlier_id, text='The warning that is still valid.')
+        missing_id = await write_source(service, earlier_id, text='A warning since deleted.')
+        notes.points.pop(missing_id)
+        index = FailingIncidentIndex(journal)
+        related = RelatedNotes(index, service)
+        server = create_mcp_server(service, write_journal=journal, related_notes=related)
 
-        with caplog.at_level('DEBUG', logger='fused_memory.server.triage_observer'):
-            await _call(server, 'search', query=_REDIRECT_QUERY, stores=['mem0'])
-            await observer.drained()
+        reply = await _search_earlier_alone(server)
 
-        assert (await store.tallies(epoch.epoch_id))[Tally.REDIRECT] >= 1
-        # The store keeps its database and WAL files directly in its data dir.
-        held = b''.join(path.read_bytes() for path in (tmp_path / 'triage').iterdir() if path.is_file())
-        assert held
-        assert _REDIRECT_QUERY.encode() not in held
-        assert _REDIRECT_QUERY not in repr(vars(observer))
-        assert all(_REDIRECT_QUERY not in record.getMessage() for record in caplog.records)
+        [entry] = _decorated_entries(reply)
+        assert [preview['id'] for preview in entry[RELATED_NOTES_KEY]] == [valid_id]
+        assert RELATED_NOTES_UNAVAILABLE_KEY not in reply
+        assert index.attempts == 1
+        status = related.status()
+        assert (status.incident_faults, status.incidents_opened, status.faults) == (1, 0, 0)
+        assert status.previews_shown == 1
+        assert await journal.related_note_incidents(limit=10) == ()
+
+    @pytest.mark.asyncio
+    async def test_an_open_incident_is_written_once_across_reads(self, service, notes, journal):
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
+        notes.points.pop(source_id)
+        index = CountingIncidentIndex(journal)
+        related = RelatedNotes(index, service)
+        server = create_mcp_server(service, write_journal=journal, related_notes=related)
+
+        await _search_earlier_alone(server)
+        await _search_earlier_alone(server)
+
+        assert index.opened_calls == [[source_id]]
+        assert _stale(related) == {RelatedNoteStaleness.MISSING: 2}
+        assert related.status().incidents_opened == 1
+        assert await _incident_reasons(journal) == {source_id: RelatedNoteStaleness.MISSING}
+
+    @pytest.mark.asyncio
+    async def test_a_failed_open_is_retried_on_the_next_read(self, service, notes, journal):
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
+        notes.points.pop(source_id)
+        index = FailingIncidentIndex(journal)
+        server = create_mcp_server(
+            service, write_journal=journal, related_notes=RelatedNotes(index, service),
+        )
+
+        await _search_earlier_alone(server)
+        await _search_earlier_alone(server)
+
+        assert index.attempts == 2
+
+    @pytest.mark.asyncio
+    async def test_rows_past_the_hydration_cap_are_counted_and_never_read(
+        self, service, notes, decorated, related, monkeypatch,
+    ):
+        # Each row hydrates two ids, so one earlier more than HYDRATION_CAP // 2 overflows.
+        count = HYDRATION_CAP // 2 + 1
+        sources = {}
+        for n in range(count):
+            earlier_id = seed_earlier(notes)
+            sources[earlier_id] = await write_source(service, earlier_id, text=f'Warning number {n}.')
+        requested: list[str] = []
+        read_points = notes.get_points_by_ids
+
+        async def recording(memory_ids: Any, scope: Any) -> dict[str, dict[str, Any]]:
+            requested.extend(memory_ids)
+            return await read_points(memory_ids, scope)
+
+        monkeypatch.setattr(notes, 'get_points_by_ids', recording)
+
+        reply = await _by_metadata(decorated, {'category': EARLIER_CATEGORY})
+
+        assert reply['total'] == count
+        assert notes.batch_reads == 1
+        assert len(requested) == HYDRATION_CAP
+        assert len([source for source in sources.values() if source not in requested]) == 1
+        status = related.status()
+        assert status.previews_shown == PER_REPLY_LIMIT
+        assert len(_decorated_entries(reply, key='memories')) == PER_REPLY_LIMIT  # one note per earlier
+        assert status.capacity_suppressed == count - PER_REPLY_LIMIT
+
+    @pytest.mark.parametrize(('extra', 'exhausted'), [(0, 0), (1, 1)])
+    @pytest.mark.asyncio
+    async def test_an_earlier_past_the_candidate_window_is_counted(
+        self, service, notes, decorated, related, extra, exhausted,
+    ):
+        earlier_id = seed_earlier(notes)
+        for n in range(CANDIDATES_PER_EARLIER + extra):
+            await write_source(service, earlier_id, text=f'Warning number {n} on one record.')
+
+        reply = await _search_earlier_alone(decorated)
+
+        [entry] = _decorated_entries(reply)
+        assert len(entry[RELATED_NOTES_KEY]) == PER_EARLIER_LIMIT
+        status = related.status()
+        assert status.window_exhausted == exhausted
+        assert status.previews_shown == PER_EARLIER_LIMIT
+        assert status.capacity_suppressed == CANDIDATES_PER_EARLIER - PER_EARLIER_LIMIT

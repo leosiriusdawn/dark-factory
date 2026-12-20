@@ -7,6 +7,8 @@ the write journal indexes it under the actual stored id.
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -19,6 +21,7 @@ from _related_note_fixtures import (
     PROJECT,
     SOURCE_CATEGORY,
     SOURCE_TEXT,
+    FailingIncidentIndex,
     IndexSpy,
     RelatedNotesStore,
     build_service,
@@ -466,6 +469,40 @@ class TestBindingIndex:
         assert [row.source_id for row in remaining] == [sources[1]]
 
 
+class TestIndexGuards:
+    @pytest.mark.parametrize('limit', [0, -1])
+    @pytest.mark.asyncio
+    async def test_a_non_positive_limit_is_refused_naming_it(self, journal, limit):
+        with pytest.raises(ValueError, match=repr(limit)):
+            await journal.related_note_index_page(after=0, limit=limit)
+        with pytest.raises(ValueError, match=repr(limit)):
+            await journal.related_note_incidents(limit=limit)
+
+    @pytest.mark.asyncio
+    async def test_an_undecodable_intent_is_logged_and_indexes_nothing(self, journal, caplog):
+        earlier_id, source_id, intent_id = new_id(), new_id(), new_id()
+        await journal.log_mem0_intent(
+            intent_id=intent_id, write_op_id=new_id(), project_id=PROJECT,
+            category=SOURCE_CATEGORY, content=SOURCE_TEXT,
+            metadata={RELATED_NOTE: _ref(earlier_id).to_payload()},
+            payload_digest=None, write_method=Mem0WriteMethod.ADD,
+        )
+        with sqlite3.connect(journal.db_path, timeout=5) as raw:
+            raw.execute("UPDATE mem0_intents SET metadata = 'not json' WHERE id = ?", (intent_id,))
+        raw.close()
+
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.write_journal'):
+            resolved = await journal.resolve_mem0_intent(
+                intent_id, Mem0IntentStatus.COMPLETED, memory_ids=[source_id],
+            )
+
+        assert resolved
+        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+        [record] = [r for r in caplog.records if 'does not decode' in r.getMessage()]
+        assert intent_id in record.getMessage()
+        assert source_id in record.getMessage()
+
+
 class _IncidentBeforeErase(IndexSpy):
     """Records the order of incident opening and erasure."""
 
@@ -558,3 +595,19 @@ class TestOrphanSweep:
         status = related.status()
         assert status.orphans_erased == 2
         assert status.incidents_opened == 1
+
+    @pytest.mark.asyncio
+    async def test_an_incident_that_fails_to_open_raises_and_erases_nothing(self, service, journal, notes):
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
+        notes.points.pop(source_id)
+        index = FailingIncidentIndex(journal)
+        related = RelatedNotes(index, service)
+
+        with pytest.raises(RuntimeError, match='incident table locked'):
+            await related.sweep_orphans(after=0, limit=10)
+
+        assert index.attempts == 1
+        [row] = await journal.related_note_index_page(after=0, limit=10)
+        assert row.source_id == source_id
+        assert related.status().orphans_erased == 0
