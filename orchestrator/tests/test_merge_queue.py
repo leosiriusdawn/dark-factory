@@ -14995,7 +14995,7 @@ class TestFinalizeAdvancedMerge:
 
     async def _run_chaining_driver(
         self, tmp_path: Path, config: OrchestratorConfig,
-        retention: TerminalOutcomeRetention | None = None,
+        event_store: EventStore | None = None,
     ) -> tuple[asyncio.Queue[MergeRequest], dict[str, int], MergeRequest]:
         """Shared driver: run the SUPERSET chain path, return (queue, counts, gen_next).
 
@@ -15005,9 +15005,10 @@ class TestFinalizeAdvancedMerge:
         - queue.qsize() == 1 (gen_next request enqueued)
         - gen_next = queue.get_nowait() has its own result future
 
-        *retention* is forwarded to _GenerationChainContext so enqueue_merge_request
-        registers the _on_finalized callback with the same ring — enabling coexistence
-        tests that verify both callbacks fire on the same future.
+        *event_store* is the store _finalize_advanced_merge runs with, so the chain's
+        enqueue_merge_request registers its _on_finalized callback against it (and
+        emits merge_finalized there) — enabling coexistence tests that verify both
+        callbacks fire on the same future.
         """
         from orchestrator.merge_lane.tip_relation import TipRelation
         from orchestrator.merge_lane.worker import (
@@ -15034,7 +15035,7 @@ class TestFinalizeAdvancedMerge:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         counts: dict[str, int] = {}
         chain_ctx = _GenerationChainContext(
-            queue=queue, counts=counts, max_auto_generations=2, retention=retention,
+            queue=queue, counts=counts, max_auto_generations=2,
             maybe_auto_chain_generation=_maybe_auto_chain_generation,
         )
 
@@ -15047,7 +15048,7 @@ class TestFinalizeAdvancedMerge:
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
+                git_ops, req, event_store,
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -15131,25 +15132,25 @@ class TestFinalizeAdvancedMerge:
     async def test_both_callbacks_coexist_on_gen_next_result(
         self, tmp_path: Path, config: OrchestratorConfig,
     ) -> None:
-        """(g) COEXISTENCE: _cleanup_chain_counter and _on_finalized (retention) both fire.
+        """(g) COEXISTENCE: _cleanup_chain_counter and _on_finalized both fire.
 
         Both done-callbacks are registered on gen_next.result independently:
         - _cleanup_chain_counter pops counts[branch] on non-'superseded' terminals
-        - _on_finalized (from enqueue_merge_request) records the outcome into retention
+        - _on_finalized (from enqueue_merge_request) emits the merge_finalized row
 
         This test verifies they coexist on the same future — a regression that
         accidentally *replaced* rather than *added* the callback would leave
-        retention empty (or the counter un-popped) and be caught here.
+        no merge_finalized row (or the counter un-popped) and be caught here.
 
-        Strategy: pass a real TerminalOutcomeRetention into the driver so
-        enqueue_merge_request wires _on_finalized to it, then resolve gen_next
-        'blocked' and assert both side-effects are observed.
+        Strategy: give the driver a real EventStore so enqueue_merge_request wires
+        _on_finalized to it, then resolve gen_next 'blocked' and assert both
+        side-effects are observed.
         """
-        from orchestrator.merge_lane.worker import MergeOutcome, TerminalOutcomeRetention
+        from orchestrator.merge_lane.worker import MergeOutcome
 
-        retention = TerminalOutcomeRetention()
+        event_store = EventStore(db_path=tmp_path / 'runs.db', run_id='chain-run')
         _queue, counts, gen_next = await self._run_chaining_driver(
-            tmp_path, config, retention=retention,
+            tmp_path, config, event_store=event_store,
         )
 
         # Resolve gen_next with a non-'superseded' terminal so _cleanup fires.
@@ -15161,17 +15162,17 @@ class TestFinalizeAdvancedMerge:
         assert 't-chain' not in counts, (
             f'coexistence: _cleanup_chain_counter did not fire; counts={counts!r}'
         )
-        # _on_finalized must have fired: retention recorded the outcome.
-        rec = retention.get(gen_next.request_id)
-        assert rec is not None, (
-            f'coexistence: _on_finalized did not fire; '
-            f'retention ring is empty for request_id={gen_next.request_id!r}'
+        # _on_finalized must have fired: the merge_finalized row is durable.
+        row = event_store.latest_merge_finalized(request_id=gen_next.request_id)
+        assert row is not None, (
+            f'coexistence: _on_finalized did not fire; no merge_finalized row '
+            f'for request_id={gen_next.request_id!r}'
         )
-        assert rec.state == 'blocked', (
-            f'coexistence: retention recorded wrong state; got {rec.state!r}'
+        assert row['state'] == 'blocked', (
+            f'coexistence: merge_finalized carries wrong state; got {row["state"]!r}'
         )
-        assert rec.branch == 't-chain', (
-            f'coexistence: retention recorded wrong branch; got {rec.branch!r}'
+        assert row['branch'] == 't-chain', (
+            f'coexistence: merge_finalized carries wrong branch; got {row["branch"]!r}'
         )
 
     # step-9 RED — merged_tip forwarding and blocked-but-landed observability
@@ -18508,66 +18509,6 @@ class TestMaybeAutoChainGeneration:
             assert r3 is not None and r3.status == 'blocked'
             assert queue.empty()
             assert 't-seq' not in counts  # reset
-
-    async def test_retention_seam_chained_request_gets_recorded(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(γ2 step-21 RED) provenance retention seam: when _maybe_auto_chain_generation
-        receives a retention ring it passes it to enqueue_merge_request so the gen-(n+1)
-        terminal outcome is recorded (superseded_by pointer resolves)."""
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.types import TerminalOutcomeRecord
-        from orchestrator.merge_lane.worker import (
-            MergeOutcome,
-            TerminalOutcomeRetention,
-            _GenerationChainContext,
-            _maybe_auto_chain_generation,
-        )
-
-        # _GenerationChainContext must accept a retention kwarg and expose it.
-        ring = TerminalOutcomeRetention(maxlen=50)
-        queue: asyncio.Queue = asyncio.Queue()
-        ctx = _GenerationChainContext(
-            queue=queue,
-            counts={},
-            max_auto_generations=2,
-            retention=ring,
-            maybe_auto_chain_generation=_maybe_auto_chain_generation,
-        )
-        assert ctx.retention is ring
-
-        req = self._make_req(tmp_path, config, branch='task/t-ret', generation=1)
-        git_ops = MagicMock()
-        git_ops.project_root = tmp_path
-        event_store = MagicMock()
-        event_store.emit = MagicMock()
-
-        with (
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            result = await _maybe_auto_chain_generation(
-                req, 'sha-adv', git_ops, event_store,
-                merged_branch_tip='oldtip',
-                counts={},
-                queue=queue,
-                max_auto_generations=2,
-                retention=ring,
-            )
-
-        assert result is not None and result.status == 'superseded'
-        gen_next = await queue.get()
-        assert gen_next.generation == 2
-
-        # Resolve the gen-(n+1) future so _on_finalized fires.
-        gen_next.result.set_result(MergeOutcome('done', merge_sha='advsha'))
-        await asyncio.sleep(0)  # let callbacks run
-
-        rec = ring.get(gen_next.request_id)
-        assert rec is not None, 'ring should contain the gen-(n+1) terminal record'
-        assert isinstance(rec, TerminalOutcomeRecord)
-        assert rec.state == 'done'
-        assert rec.generation == 2
 
 
 # ---------------------------------------------------------------------------
