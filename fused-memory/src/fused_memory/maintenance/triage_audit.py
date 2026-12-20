@@ -13,10 +13,14 @@ end:
   froze, with both write-time text hashes;
 * a *changed* op is a baseline link the candidate would have separated
   (STANDALONE or STANDALONE_WITH_PREVIEW); a *retained* link is one it kept;
-* *controls* are retained links chosen deterministically (:class:`ControlSampler`):
-  each changed op, in settle order, takes the unchosen retained link settled at
-  or before it with the lowest ``sha256(seed ‖ epoch ‖ write_key ‖ lifetime)``.
-  The choice is a pure function of the store, so it is never persisted.
+* *controls* are retained links chosen deterministically (:class:`ControlSampler`,
+  the seeded control sampling of PRD §4): each changed op, in settle order,
+  takes the unchosen retained link settled at or before it with the lowest
+  ``sha256(seed ‖ epoch ‖ write_key ‖ lifetime)``. A changed op takes its
+  control only once every baseline link settled at or before it has a
+  verdict; until then its control is *deferred*. So a late verdict can never
+  displace a control once chosen (and perhaps already asked): the choice is a
+  pure function of the store that never changes, and so is never persisted.
 
 Nothing is dropped silently: a pending verdict, a member whose pair text is
 gone, a link whose parent is not the one its pair froze and a control
@@ -135,6 +139,7 @@ __all__ = [
     'AuditItem',
     'AuditRefusal',
     'AuditSnapshot',
+    'ControlChoice',
     'ControlSampler',
     'MemberRole',
     'Membership',
@@ -329,6 +334,8 @@ class Membership:
     #: Linked writes whose linked parent is not the parent their pair froze.
     unhashed_links: int
     controls_short: int
+    #: Changed ops whose control waits for an earlier-settled baseline link's verdict.
+    controls_deferred: int
 
     @property
     def members_without_pair(self) -> int:
@@ -373,26 +380,44 @@ class Membership:
             'members_without_pair': self.members_without_pair,
             'unhashed_links': self.unhashed_links,
             'controls_short': self.controls_short,
+            'controls_deferred': self.controls_deferred,
             'complete': self.complete,
         }
 
 
+@dataclass(frozen=True)
+class ControlChoice:
+    """The controls of the changed ops, in their settle order, and the ops left without one."""
+
+    controls: tuple[EvaluatedTrial, ...]
+    #: Changed ops with no unchosen retained link settled at or before them.
+    short: int
+    #: Changed ops settled at or after the frontier: their control waits for its verdict.
+    deferred: int
+
+
 def select_controls(
     changed: Sequence[EvaluatedTrial], retained: Sequence[EvaluatedTrial], *,
-    epoch_id: str, sampler: ControlSampler,
-) -> tuple[tuple[EvaluatedTrial, ...], int]:
-    """The controls of *changed*, in its settle order, and how many it ran short.
+    epoch_id: str, sampler: ControlSampler, frontier: tuple[datetime, str, int] | None = None,
+) -> ControlChoice:
+    """The controls of *changed*, in its settle order.
 
     Each changed op takes the unchosen retained link settled at or before it
-    with the lowest :meth:`ControlSampler.rank`.
+    with the lowest :meth:`ControlSampler.rank`. *frontier* is the settle order
+    of the earliest baseline link still awaiting a verdict: a changed op
+    settled at or after it takes no control yet, since that link may still
+    become a lower-ranked retained link (or a changed op) before it.
     """
     pool = sorted(retained, key=lambda trial: _settle_order(trial.cursor))
     heap: list[tuple[str, int]] = []
     next_index = 0
     controls: list[EvaluatedTrial] = []
-    short = 0
+    short = deferred = 0
     for trial in sorted(changed, key=lambda trial: _settle_order(trial.cursor)):
         settled = trial.cursor.settled_at
+        if frontier is not None and settled >= frontier[0]:
+            deferred += 1
+            continue
         while next_index < len(pool) and pool[next_index].cursor.settled_at <= settled:
             heapq.heappush(heap, (sampler.rank(epoch_id, _key(pool[next_index])), next_index))
             next_index += 1
@@ -400,7 +425,7 @@ def select_controls(
             controls.append(pool[heapq.heappop(heap)[1]])
         else:
             short += 1
-    return tuple(controls), short
+    return ControlChoice(controls=tuple(controls), short=short, deferred=deferred)
 
 
 def _awaiting_verdict(trial: EvaluatedTrial) -> bool:
@@ -435,13 +460,16 @@ async def collect_membership(
             changed.append(trial)
         elif action is ObservedAction.KEEP:
             retained.append(trial)
-    controls, short = select_controls(changed, retained, epoch_id=epoch.epoch_id, sampler=sampler)
+    frontier = min((_settle_order(trial.cursor) for trial in linked if _awaiting_verdict(trial)), default=None)
+    choice = select_controls(
+        changed, retained, epoch_id=epoch.epoch_id, sampler=sampler, frontier=frontier,
+    )
     return Membership(
         epoch=epoch,
         sampler=sampler,
         changed=tuple(changed),
         retained=tuple(retained),
-        controls=controls,
+        controls=choice.controls,
         baseline_links=tuple(links),
         projects=frozenset(trial.evidence.record.project_id for trial in trials),
         unevaluated=sum(1 for trial in linked if _awaiting_verdict(trial)),
@@ -450,7 +478,8 @@ async def collect_membership(
         ),
         evidence_lost=sum(1 for trial in linked if trial.pair is None),
         unhashed_links=sum(1 for trial in trials if _unhashed(trial)),
-        controls_short=short,
+        controls_short=choice.short,
+        controls_deferred=choice.deferred,
     )
 
 
