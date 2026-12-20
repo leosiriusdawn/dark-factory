@@ -87,6 +87,9 @@ JOURNAL_AUDIT_GAPS: frozenset[GapReason] = frozenset({
 #: Every gap counted once per write_op_id, never as a bare count.
 PER_WRITE_GAPS: frozenset[GapReason] = UNENROLLED_GAPS | JOURNAL_AUDIT_GAPS
 
+#: Every gap that may enter as a bare count: those not counted per write_op_id.
+BARE_COUNT_GAPS: frozenset[GapReason] = frozenset(GapReason) - PER_WRITE_GAPS
+
 
 class Tally(StrEnum):
     """An independent per-epoch counter the observer keeps beside the trials."""
@@ -190,12 +193,14 @@ def require_cause(target: Phase, cause: TransitionCause) -> None:
         raise ValueError(f'a {cause.value} cause cannot record a move to {target.value}')
 
 
-def require_journal_audit_gap(reason: GapReason) -> None:
-    """Raise ValueError unless *reason* is a gap the journal audit records (:data:`JOURNAL_AUDIT_GAPS`)."""
-    if reason not in JOURNAL_AUDIT_GAPS:
+def require_gap_in(reason: GapReason, allowed: frozenset[GapReason], what: str) -> None:
+    """Raise ValueError unless *reason* is in *allowed*, the gap set an entry point accepts; *what* names that set.
+
+    The one check of gap-set membership, so every gap set is enforced alike.
+    """
+    if reason not in allowed:
         raise ValueError(
-            f'{reason.value!r} is not a journal-audit gap; expected one of'
-            f' {sorted(r.value for r in JOURNAL_AUDIT_GAPS)}',
+            f'{reason.value!r} is not {what} gap; expected one of {sorted(r.value for r in allowed)}',
         )
 
 
@@ -312,7 +317,7 @@ class JournalAudit:
             )
         frozen: dict[GapReason, tuple[str, ...]] = {}
         for reason, ids in self.gaps.items():
-            require_journal_audit_gap(reason)
+            require_gap_in(reason, JOURNAL_AUDIT_GAPS, 'a journal-audit')
             if isinstance(ids, str):
                 raise ValueError(
                     f'{reason.value} holds a sequence of write_op_ids, not one str; got {ids!r}',

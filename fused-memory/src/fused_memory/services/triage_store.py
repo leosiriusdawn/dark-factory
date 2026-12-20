@@ -38,7 +38,8 @@ from shared.async_sqlite_base import (
 )
 
 from fused_memory.services.triage_evidence import (
-    PER_WRITE_GAPS,
+    BARE_COUNT_GAPS,
+    JOURNAL_AUDIT_GAPS,
     TRIAL_PHASES,
     UNENROLLED_GAPS,
     ArmRequest,
@@ -74,7 +75,7 @@ from fused_memory.services.triage_evidence import (
     WorkState,
     may_transition,
     require_cause,
-    require_journal_audit_gap,
+    require_gap_in,
 )
 from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
 
@@ -607,25 +608,39 @@ async def _latest_epoch(unit: aiosqlite.Connection) -> EpochState | None:
     return _epoch_state(rows[0]) if rows else None
 
 
+class _WatermarkMove(NamedTuple):
+    """Whether a watermark write applied, and the position stored after it."""
+
+    applied: bool
+    position: int
+
+
 async def _advance_watermark(
     unit: aiosqlite.Connection, epoch_id: str, source: WatermarkSource, position: int, stamp: str,
-) -> int:
-    """Persist *position* for *source*; refuse a regression, which would re-read settled history."""
+    *, expected: int | None = None,
+) -> _WatermarkMove:
+    """Persist *position* for *source*; refuse a regression, which would re-read settled history.
+
+    With *expected*, this is the watermark's compare-and-set: when the stored
+    position (0 when none) is not *expected*, nothing is written and the move
+    reports ``applied=False`` with the stored position.
+    """
     rows = list(await unit.execute_fetchall(
         'SELECT position FROM watermarks WHERE epoch_id = ? AND source = ?',
         (epoch_id, source.value),
     ))
-    if rows and position < rows[0]['position']:
-        raise ValueError(
-            f'the {source.value} watermark cannot move back from {rows[0]["position"]} to {position}',
-        )
+    stored = rows[0]['position'] if rows else None
+    if expected is not None and (stored or 0) != expected:
+        return _WatermarkMove(applied=False, position=stored or 0)
+    if stored is not None and position < stored:
+        raise ValueError(f'the {source.value} watermark cannot move back from {stored} to {position}')
     await unit.execute(
         'INSERT INTO watermarks (epoch_id, source, position, updated_at) VALUES (?, ?, ?, ?)'
         ' ON CONFLICT (epoch_id, source)'
         ' DO UPDATE SET position = excluded.position, updated_at = excluded.updated_at',
         (epoch_id, source.value, position, stamp),
     )
-    return position
+    return _WatermarkMove(applied=True, position=position)
 
 
 async def _apply_transition(
@@ -1020,7 +1035,7 @@ class TriageStore:
             ))
             if not known:
                 raise ValueError(f'no epoch {epoch_id!r} to hold a watermark')
-            return await _advance_watermark(unit, epoch_id, source, position, stamp)
+            return (await _advance_watermark(unit, epoch_id, source, position, stamp)).position
 
     async def offer(self, offer: TrialOffer) -> OfferResult:
         """Enroll one trial for a fresh write, at most once per write_key replay lifetime.
@@ -1211,16 +1226,12 @@ class TriageStore:
     async def record_gaps(self, epoch_id: str, reason: GapReason, count: int) -> None:
         """Count *count* *reason* gaps for *epoch_id*, for events the store itself never saw.
 
-        A per-write gap (:data:`PER_WRITE_GAPS`) is never a bare count here:
-        it enters only by its id, through :meth:`record_unenrolled` for
+        Only a :data:`BARE_COUNT_GAPS` reason enters here. A per-write gap
+        enters only by its id, through :meth:`record_unenrolled` for
         :data:`UNENROLLED_GAPS` or :meth:`record_journal_audit` for
         :data:`JOURNAL_AUDIT_GAPS`.
         """
-        if reason in PER_WRITE_GAPS:
-            raise ValueError(
-                f'{reason.value!r} is counted per write_op_id; use record_unenrolled or'
-                ' record_journal_audit, not record_gaps',
-            )
+        require_gap_in(reason, BARE_COUNT_GAPS, 'a bare-count')
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise ValueError(f'a gap count is a non-negative int; got {count!r}')
         if count == 0:
@@ -1244,7 +1255,7 @@ class TriageStore:
         between them would leave the journal rows to be read, and counted, again.
         """
         for reason in audit.gaps:
-            require_journal_audit_gap(reason)
+            require_gap_in(reason, JOURNAL_AUDIT_GAPS, 'a journal-audit')
         total = sum(len(ids) for ids in audit.gaps.values())
         if total:
             require_page(total)
@@ -1252,21 +1263,16 @@ class TriageStore:
         async with self._write('record_journal_audit') as unit:
             if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (audit.epoch_id,)) is None:
                 raise ValueError(f'no epoch {audit.epoch_id!r} to hold a journal audit')
-            row = await _first(
-                unit, 'SELECT position FROM watermarks WHERE epoch_id = ? AND source = ?',
-                (audit.epoch_id, WatermarkSource.JOURNAL.value),
+            move = await _advance_watermark(
+                unit, audit.epoch_id, WatermarkSource.JOURNAL, audit.position, stamp, expected=audit.after,
             )
-            stored = 0 if row is None else row['position']
-            if stored != audit.after:
-                return JournalAuditResult(applied=False, position=stored, recorded={})
-            position = await _advance_watermark(
-                unit, audit.epoch_id, WatermarkSource.JOURNAL, audit.position, stamp,
-            )
+            if not move.applied:
+                return JournalAuditResult(applied=False, position=move.position, recorded={})
             recorded = {
                 reason: await _record_unenrolled(unit, audit.epoch_id, reason, ids, stamp)
                 for reason, ids in audit.gaps.items() if ids
             }
-            return JournalAuditResult(applied=True, position=position, recorded=recorded)
+            return JournalAuditResult(applied=True, position=move.position, recorded=recorded)
 
     async def record_unenrolled(
         self, epoch_id: str, reason: GapReason, write_op_ids: Sequence[str], at: datetime,
@@ -1277,11 +1283,7 @@ class TriageStore:
         retried flush never counts twice. A recorded id settles UNENROLLED and
         refuses a later offer as WRITE_OP_CONFLICT.
         """
-        if reason not in UNENROLLED_GAPS:
-            raise ValueError(
-                f'{reason.value!r} is not an unenrolled-offer gap; expected one of'
-                f' {sorted(r.value for r in UNENROLLED_GAPS)}',
-            )
+        require_gap_in(reason, UNENROLLED_GAPS, 'an unenrolled-offer')
         unique = tuple(dict.fromkeys(write_op_ids))
         if not unique:
             return 0
