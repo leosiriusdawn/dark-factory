@@ -707,12 +707,11 @@ class TestTransports:
         (None, {'api_key': 'synthetic-key'}),
         (PROXY, {'api_key': 'synthetic-key', 'base_url': PROXY}),
     ], ids=['direct', 'proxied'])
-    async def test_astra_goes_through_call_openai_responses_with_medium_reasoning(self, base_url, client_kwargs):
-        seen: dict[str, Any] = {}
+    async def test_astra_asks_its_responses_transport_once_with_medium_reasoning(self, base_url, client_kwargs):
+        asked: list[dict[str, Any]] = []
 
         async def fake(client_kwargs, **kwargs):
-            seen['client_kwargs'] = dict(client_kwargs)
-            seen.update(kwargs)
+            asked.append({'client_kwargs': dict(client_kwargs), **kwargs})
             return ResponsesReply('{}', False, None, 'gpt-6.3-astra', TokenUsage(1, 1))
 
         astra = ReaderRoute(
@@ -724,6 +723,7 @@ class TestTransports:
         reply = await call(model='gpt-6.3-astra', system='S', user='U', max_output_tokens=9, timeout=FORWARDED_TIMEOUT_S)
 
         assert reply.text == '{}'
+        [seen] = asked
         assert seen == {
             'client_kwargs': client_kwargs,
             'model': 'gpt-6.3-astra', 'instructions': 'S', 'user_content': 'U',
