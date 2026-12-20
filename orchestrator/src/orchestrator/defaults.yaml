@@ -552,6 +552,10 @@ config_key_census:
 #                    idle_only_secs keeps its name as this gate's age floor.
 #   - park_blocked — the task's live park has a module held by another task
 #                    for park_blocked_age_secs.  Takes precedence; never pins.
+#   - heal_blocked_by_merge_waiter — a main-health fix's live park waits on a
+#                    task whose merge request waits in a halted merge lane, for
+#                    heal_blocked_by_merge_waiter_age_secs (default 0: at once;
+#                    task 12013).  Precedes park_blocked; never pins.
 # The age is measured from a DURABLE anchor stamped at first dispatch
 # candidacy (data/orchestrator/scheduler_eligibility.db).  It survives
 # restarts and transient candidacy gaps, so a restart no longer stamps the
@@ -595,6 +599,7 @@ starvation_watchdog:
   idle_secs: 259200.0
   idle_only_secs: 259200.0
   park_blocked_age_secs: 14400.0
+  heal_blocked_by_merge_waiter_age_secs: 0.0
   auto_pin_max_concurrent: 3
   auto_pin_ttl_secs: 86400.0
 

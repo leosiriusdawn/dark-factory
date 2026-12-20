@@ -51,6 +51,7 @@ from orchestrator.merge_lane.pool_order import PoolEntry, PoolRanker, order_pool
 from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     DecidedItem,
+    GroupMergeRequest,
     ItemLifecycleState,
     MergeLaneName,
     MergeOutcome,
@@ -244,6 +245,75 @@ async def test_the_pick_holds_everything_while_admission_is_halted(scene: Scene)
 
     scene.admission[0] = False
     assert scene.intake.pop_next_pickable() is req
+
+
+# ---------------------------------------------------------------------------
+# (c1b) The halted-lane waiter read (task 12013)
+# ---------------------------------------------------------------------------
+
+
+async def test_a_request_buffered_in_a_halted_lane_is_its_tasks_halted_lane_waiter(
+    scene: Scene,
+) -> None:
+    req = request(scene, '101')
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(req)
+
+    assert scene.intake.halted_lane_waiter('101') is req
+
+
+async def test_a_coalesced_train_is_each_members_halted_lane_waiter(scene: Scene) -> None:
+    """A member holding locks is reported with the group's request (task 12013)."""
+    tip = request(scene, '102')
+
+    async def no_statuses(_ids: list[str]) -> dict[str, str]:
+        return {}
+
+    async def mark_none(_tid: str, _sha: str) -> None:
+        return None
+
+    group = GroupMergeRequest(
+        **{f.name: getattr(tip, f.name) for f in dataclasses.fields(MergeRequest) if f.init},
+        train_id='train-102', member_task_ids=['101', '102'], tip_branch=tip.branch,
+        tip_task_id='102', status_check=no_statuses, mark_member_done=mark_none,
+    )
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(group)
+
+    assert scene.intake.halted_lane_waiter('101') is group
+    assert scene.intake.halted_lane_waiter('102') is group
+    assert scene.intake.halted_lane_waiter('999') is None
+
+
+async def test_a_request_in_an_unhalted_lane_is_no_halted_lane_waiter(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '102', lane='high'))
+
+    assert scene.intake.halted_lane_waiter('102') is None
+
+
+async def test_an_unknown_task_has_no_halted_lane_waiter(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '101'))
+
+    assert scene.intake.halted_lane_waiter('999') is None
+
+
+async def test_a_decided_request_is_no_halted_lane_waiter(scene: Scene) -> None:
+    req = request(scene, '101')
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(req)
+    req.result.set_result(MergeOutcome('done'))
+
+    assert scene.intake.halted_lane_waiter('101') is None
+
+
+async def test_unhalting_the_lane_ends_the_halted_lane_wait(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '101'))
+    scene.halt.unhalt_lane('normal')
+
+    assert scene.intake.halted_lane_waiter('101') is None
 
 
 # ---------------------------------------------------------------------------

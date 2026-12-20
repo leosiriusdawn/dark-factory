@@ -8875,6 +8875,9 @@ class SpeculativeMergeWorker:
     def is_lane_halted(self, lane: str) -> bool:
         return self._halt_state.is_lane_halted(lane)
 
+    def halted_lane_waiter(self, task_id: str) -> MergeRequest | None:
+        return self._intake.halted_lane_waiter(task_id)
+
     def set_lane_halt_owner(self, lane: str, esc_id: str) -> None:
         self._halt_state.set_lane_halt_owner(lane, esc_id)
 

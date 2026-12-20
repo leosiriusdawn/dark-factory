@@ -120,12 +120,35 @@ From `docs/code-quality.md`:
 ## 6. Residuals
 
 - A fix no longer waits behind another pin head's reservation, a PSI-deferred
-  one included: the filed fix is the pin head (§7). What remains is a fix whose
-  planned files overlap modules a merge-waiter holds while the normal merge lane
-  is halted for the heal. That holder cannot finish before the heal lands, and
-  nothing may preempt it. Today only the starvation watchdog's `park_blocked`
-  L1 names it for a human, after `park_blocked_age_secs` (default 4 h). Raising
-  that case at once for a main-health fix is task 12013.
+  one included: the filed fix is the pin head (§7). What remained was a fix
+  whose planned files overlap modules a merge-waiter holds while the normal
+  merge lane is halted for the heal. That holder cannot finish before the heal
+  lands, and nothing may preempt it.
+  - Resolved for the park path by task 12013. The starvation watchdog's
+    `heal_blocked_by_merge_waiter` gate files the L1 at once for a fix carrying
+    `metadata.main_health_signature` whose park waits on a module held, as
+    writer or sealed holder, by a task whose merge request waits, undecided, in
+    a halted lane. Its threshold is
+    `starvation_watchdog.heal_blocked_by_merge_waiter_age_secs` (default 0,
+    green-tier). The L1 names each holder's task, merge request and lane, so a
+    human or the steward can cancel or requeue that request.
+  - The gate never pins and never preempts (PRD §7 of
+    `plans/scheduler-dispatch-scoring-and-lock-layer-prd.md`).
+    `park_blocked`'s 4 h stays the backstop for every other park, and for a fix
+    whose lookup fails.
+  - The fact comes from
+    `orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.halted_lane_waiter`
+    through `SchedulerCallbacks.halted_lane_merge_waiter`. The watchdog now
+    reports a `main_health_fix`-owned override row's disposition as
+    `main_health_fix_pin`, not `operator_override`.
+  - Residual: with `early_start.enabled` on (the default), a pinned fix
+    blocked only by sealed holders starts on queued work built on them
+    (`plans/start-on-queued-work-prd.md` 5.4) instead of parking. It then
+    waits at merge entry, where only the settle's alarm after
+    `early_start.merge_entry_alert_secs` (36 h) names the waiter. The park
+    gate covers the fix only when start on queued work is refused or switched
+    off. Surfacing the merge-entry wait at once is task 14732, a follow-up
+    filed from task 12013.
 - With `pin_reservation_max_active` above 1, a pin the fix moved back off the
   head keeps the pin-rank parks it already holds. Those parks still rank as
   `PinOrder(1)`, because

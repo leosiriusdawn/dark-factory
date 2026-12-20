@@ -231,6 +231,7 @@ from orchestrator.starvation_watchdog import (
     STARVATION_WATCHDOG_ROLE,
     CandidateFacts,
     Finding,
+    HaltedLaneWaiter,
     ParkBlock,
     PinOutcome,
     StarvationDisposition,
@@ -889,6 +890,9 @@ class SchedulerCallbacks:
     paired auto-eval task this tick: its partner is in flight, or the partner
     landed and this task is being closed found_on_main
     (``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate``).
+
+    ``halted_lane_merge_waiter(task_id)`` is the merge lane's answer to "does
+    this lock holder's merge request wait in a halted lane" (task 12013).
     """
 
     on_park_stop_trip: Callable[[ParkStopTripFacts], None] | None = None
@@ -907,6 +911,7 @@ class SchedulerCallbacks:
     ) = None
     allowance_reserve_refusal: ReserveRefusalQuery | None = None
     auto_eval_pair_gate: Callable[[Mapping[str, Any], Mapping[str, str]], Awaitable[bool]] | None = None
+    halted_lane_merge_waiter: Callable[[str], HaltedLaneWaiter | None] | None = None
 
 
 _ConsultSnapshotT = TypeVar('_ConsultSnapshotT')
@@ -2242,6 +2247,10 @@ class Scheduler:
         # The cap report the queue last reflected; the cap L1 is re-synced
         # only when the report changes (a failed sync retries next tick).
         self._last_cap_report: CapReport | None = None
+        # Whether the halted-lane merge-waiter lookup raised and has not
+        # succeeded since: its traceback is logged once per failing spell,
+        # not on every tick (task 12013).
+        self._heal_lookup_failing = False
         # --- Warm-base hard-down watchdog state (task 2061) ---
         # SINGLETON latch — one host-scoped warm-lane CoW seed base, so exactly
         # one signal/window/L2 (unlike the starvation watchdog's per-task dict/
@@ -4208,12 +4217,17 @@ class Scheduler:
             escalated = self._streak_starvation.is_escalated(tid)
             if escalated and not self._may_pin_again(tid, overrides):
                 continue
+            held = self._park_holders(tid, parks)
+            park_block = self._park_blocked(tid, held, now)
             facts = CandidateFacts(
                 task_id=tid,
                 eligible_age_secs=self._eligibility.age_secs(tid, now),
                 skip_count=self._skip_count.get(tid, 0),
                 lock_refusals=self._watchdog_state.refusals(tid),
-                park_block=self._park_blocked(tid, parks, now),
+                park_block=park_block,
+                heal_blocked_by=(
+                    () if park_block is None else self._heal_blocked_by(tid, task, held)
+                ),
             )
             gate = classify(facts, cfg)
             if gate is None or (escalated and not gate.pins):
@@ -4316,22 +4330,26 @@ class Scheduler:
     ) -> PinOutcome:
         """Pin a pin-gate finding's task unless it has a row or the cap is full.
 
-        An existing row is never written: an operator's row wins, and a row the
-        watchdog already owns is reported as it stands.
+        An existing row is never written: it is reported as its owner's
+        (:meth:`PinOutcome.of_standing_row`).  A row that appears between this
+        tick's override read and the watchdog insert is re-read and reported
+        the same way; if it has vanished again, LookupError leaves the finding
+        undelivered, to retry next tick.
         """
         if row is not None:
-            owned = row.source is OverrideSource.STARVATION_WATCHDOG
-            return PinOutcome.of_row(
-                StarvationDisposition.AUTO_PINNED if owned
-                else StarvationDisposition.OPERATOR_OVERRIDE,
-                row,
-            )
+            return PinOutcome.of_standing_row(row)
         if not slot_free:
             return PinOutcome(StarvationDisposition.CAP_REACHED)
         ttl_until = now + timedelta(seconds=self.config.starvation_watchdog.auto_pin_ttl_secs)
         pin_order = store.create_watchdog_pin(self._project_root, task_id, ttl_until=ttl_until)
         if pin_order is None:
-            return PinOutcome(StarvationDisposition.OPERATOR_OVERRIDE)
+            standing = store.get_overrides(self._project_root).get(task_id)
+            if standing is None:
+                raise LookupError(
+                    f'create_watchdog_pin refused {task_id} on an override row '
+                    'it can no longer read',
+                )
+            return PinOutcome.of_standing_row(standing)
         self._watchdog_state.note_pinned(task_id, now)
         return PinOutcome(
             StarvationDisposition.AUTO_PINNED,
@@ -4393,20 +4411,29 @@ class Scheduler:
                 released.append(tid)
         return released
 
-    def _park_blocked(
-        self, task_id: str, parks: Mapping[str, Mapping[str, Any]], now: datetime,
-    ) -> ParkBlock | None:
-        """The live holder *task_id*'s active park waits on, or None.
+    def _park_holders(
+        self, task_id: str, parks: Mapping[str, Mapping[str, Any]],
+    ) -> Mapping[str, list[str]]:
+        """``{module: [holders]}`` that *task_id*'s active park waits on; empty without a park.
 
         *parks* is this pass's ``snapshot_parks()``.  The holder test is the
-        lock table's own ``blocking_holders`` (INV-5).  An unreadable park age
-        yields None: the gate refuses rather than guess, as ``park_age_secs``
-        requires.
+        lock table's own ``blocking_holders`` (INV-5): writers and refusing
+        sealed holders alike.
         """
         park = parks.get(task_id)
         if park is None:
-            return None
-        held = self.lock_table.blocking_holders(list(park['modules']), exclude_task=task_id)
+            return {}
+        return self.lock_table.blocking_holders(list(park['modules']), exclude_task=task_id)
+
+    def _park_blocked(
+        self, task_id: str, held: Mapping[str, list[str]], now: datetime,
+    ) -> ParkBlock | None:
+        """The live holder *task_id*'s active park waits on, or None.
+
+        *held* is :meth:`_park_holders`' answer for *task_id*.  An unreadable
+        park age yields None: the gate refuses rather than guess, as
+        ``park_age_secs`` requires.
+        """
         if not held:
             return None
         park_age = self.lock_table.park_age_secs(task_id, now=now)
@@ -4416,6 +4443,44 @@ class Scheduler:
         return ParkBlock(
             blocking_holder=held[module][0], blocking_module=module, park_age_secs=park_age,
         )
+
+    def _heal_blocked_by(
+        self, task_id: str, task: Mapping[str, Any], held: Mapping[str, list[str]],
+    ) -> tuple[HaltedLaneWaiter, ...]:
+        """The holders a main-health fix's park waits on whose merge request waits in a halted lane.
+
+        Empty unless the merge-lane lookup is wired and *task* is a main-health
+        fix.  A raising lookup yields (), so the ``park_blocked`` gate stays the
+        backstop and the tick never aborts (PROPERTY 1).  Its first failure is
+        logged at ERROR with the traceback; repeats log at DEBUG until a lookup
+        succeeds, so a broken lookup is reported without flooding every tick.
+        """
+        lookup = self._callbacks.halted_lane_merge_waiter
+        if lookup is None or not is_main_health_fix(task):
+            return ()
+        owners = sorted({owner for holders in held.values() for owner in holders})
+        try:
+            waiters = [lookup(owner) for owner in owners]
+        except Exception:
+            if self._heal_lookup_failing:
+                logger.debug(
+                    'Starvation watchdog: the halted-lane merge-waiter lookup for %s '
+                    'still raises', task_id, exc_info=True,
+                )
+            else:
+                self._heal_lookup_failing = True
+                logger.error(
+                    'Starvation watchdog: the halted-lane merge-waiter lookup for %s '
+                    'raised; heal_blocked_by_merge_waiter cannot fire, and a parked '
+                    'main-health fix waits for park_blocked_age_secs instead.  '
+                    'Repeats are logged at DEBUG until a lookup succeeds',
+                    task_id, exc_info=True,
+                )
+            return ()
+        if self._heal_lookup_failing:
+            self._heal_lookup_failing = False
+            logger.info('Starvation watchdog: the halted-lane merge-waiter lookup recovered')
+        return tuple(w for w in waiters if w is not None)
 
     async def _deliver_starvation_finding(self, finding: Finding, outcome: PinOutcome) -> None:
         """Emit ``starvation_detected``, then file the task's escalation trail.
@@ -4432,6 +4497,7 @@ class Scheduler:
             'skip_count': facts.skip_count,
             'lock_refusals': facts.lock_refusals,
             'blockers': [b.as_payload() for b in finding.blockers],
+            'heal_blocked_by': [w.as_payload() for w in facts.heal_blocked_by],
             **outcome.as_payload(),
         }
         if facts.park_block is not None:

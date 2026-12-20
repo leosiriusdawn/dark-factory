@@ -380,7 +380,7 @@ from orchestrator.startup_steps import (
     page_crash_loop,
     run_startup_step,
 )
-from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
+from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE, HaltedLaneWaiter
 from orchestrator.strand_conversion import record_strand_conversion
 from orchestrator.stranded_landing_git_error import StrandedLandingGitErrorEscalator
 from orchestrator.stranded_verified_green import (
@@ -1956,6 +1956,9 @@ class Harness:
         #     through the bound method so self._auto_eval_pair_gate (built
         #     below) is resolved at call time; see
         #     orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate.
+        #   - halted_lane_merge_waiter (task 12013): whether a lock holder's merge
+        #     request waits in a halted lane, through the bound method so the
+        #     merge worker built later in run() is resolved at call time.
         self.scheduler = Scheduler(
             config,
             callbacks=SchedulerCallbacks(
@@ -1973,6 +1976,7 @@ class Harness:
                 read_pending_escalations_by_task=self._read_pending_escalations_by_task,
                 allowance_reserve_refusal=self._allowance_reserve_refusal,
                 auto_eval_pair_gate=self._auto_eval_pair_dispatch_hold,
+                halted_lane_merge_waiter=self._halted_lane_merge_waiter,
             ),
             override_store=OverrideStore.from_config(config),
             park_eviction_store=ParkEvictionRequestStore.from_config(config),
@@ -14905,6 +14909,15 @@ class Harness:
         """
         gate = self.usage_gate
         return None if gate is None else gate.reserve_refusal(work_class)
+
+    def _halted_lane_merge_waiter(self, task_id: str) -> HaltedLaneWaiter | None:
+        """*task_id*'s undecided merge request waiting in a halted lane, if any (task 12013)."""
+        if self._merge_worker is None:
+            return None
+        req = self._merge_worker.halted_lane_waiter(task_id)
+        if req is None:
+            return None
+        return HaltedLaneWaiter(task_id=task_id, request_id=req.request_id, lane=req.lane)
 
     async def _read_pending_escalations_by_task(self) -> PendingEscalationsByTask | None:
         if self._escalation_queue is None:

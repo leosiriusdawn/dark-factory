@@ -2561,6 +2561,41 @@ class TestStarvationWatchdogConfig:
         assert block['auto_pin_max_concurrent'] == 3
         assert block['auto_pin_ttl_secs'] == 86400.0
 
+    @pytest.mark.usefixtures("code_default_config")
+    def test_heal_blocked_by_merge_waiter_default_fires_at_once(self):
+        """Task 12013: the heal gate's park-age floor defaults to 0 (at once)."""
+        cfg = OrchestratorConfig().starvation_watchdog
+        assert cfg.heal_blocked_by_merge_waiter_age_secs == 0.0
+
+    def test_heal_blocked_by_merge_waiter_rejects_negative(self):
+        from orchestrator.config import StarvationWatchdogConfig
+        with pytest.raises(
+            ValidationError, match='heal_blocked_by_merge_waiter_age_secs',
+        ):
+            StarvationWatchdogConfig.model_validate(
+                {'heal_blocked_by_merge_waiter_age_secs': -1.0},
+            )
+
+    @pytest.mark.parametrize('value', [0.0, 600.0])
+    def test_heal_blocked_by_merge_waiter_accepts_zero_and_positive(
+        self, value: float,
+    ):
+        from orchestrator.config import StarvationWatchdogConfig
+        cfg = StarvationWatchdogConfig.model_validate(
+            {'heal_blocked_by_merge_waiter_age_secs': value},
+        )
+        assert cfg.heal_blocked_by_merge_waiter_age_secs == value
+
+    def test_heal_blocked_by_merge_waiter_is_green_tier(self):
+        assert (
+            'starvation_watchdog.heal_blocked_by_merge_waiter_age_secs'
+            in RELOADABLE_FIELDS
+        )
+
+    def test_packaged_defaults_carry_heal_blocked_by_merge_waiter(self):
+        block = load_packaged_defaults()['starvation_watchdog']
+        assert block['heal_blocked_by_merge_waiter_age_secs'] == 0.0
+
 
 class TestParkBackfillConfig:
     """The four EASY-backfill admission knobs (task 3823 / PRD task η, C7).
