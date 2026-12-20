@@ -1053,6 +1053,38 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     Residuals. codex reads the servers in `~/.codex/config.toml` and ignores
     `strict_mcp_config`; agy enforces no tool lists; the isolation probe does not certify a
     codex, zcode or agy leg.
+
+    **Amended 2026-12-20 (task 14743): the ZCode architect route is unable, and its arm is
+    removed.** Measurement (gate 14609, orchestrator host, 2026-12-20): `uv run --project
+    orchestrator orchestrator eval --config dark-factory-orchestrator.yaml --task
+    orchestrator/src/orchestrator/evals/tasks/df_task_12.json --config-name
+    architect-glm-5.4-zcode` exited 0. Its result
+    `orchestrator/src/orchestrator/evals/results/df_task_12__architect-glm-5.4-zcode__4f8de3fc.json`
+    (gitignored, main checkout) records plan_steps 0, terminal_kind none, invocation_errors
+    null, wall_clock_ms 1423349 (about 1423 s) and turns_used 35, on the Z.ai Coding Plan.
+    GLM-5.4 answered that the plan tools were not callable and that it could not call
+    `create_plan` or `confirm_plan`. zcode-cli did spawn the plan_tools server process. A probe
+    then ran outside landlock with the backend's own builders
+    (`orchestrator/src/orchestrator/agents/zcode_backend.py::zcode_run_home` and
+    `::zcode_argv`). It wrote the cell's mcp_config, from
+    `orchestrator/src/orchestrator/evals/architect_eval.py::architect_eval_mcp_scope`, to
+    `$HOME/.zcode/cli/config.json` as `{features:{mcp:true}, mcp:{servers:{plan-tools:{type:stdio,
+    ...}}}}`. GLM-5.4 on ZCode 0.17.1 listed 15 tools: Agent, Bash, Edit, Read, SendMessage,
+    Skill, TaskOutput, TaskStop, TodoRead, TodoWrite, WebFetch, WebSearch, Write,
+    ReadSessionContext and `mcp__web_reader__webReader`. None came from plan-tools. ZCode's
+    stderr shows `ZCode Built-in updated revision=52 source=CDN`. So the fault is the harness,
+    not the sandbox and not the model.
+    Hypothesis: the CLI updates its built-in layer from a CDN at runtime, so ZCode may no longer
+    read the user-scope MCP config shape that task 5399 recorded. The wiring test
+    `orchestrator/tests/test_eval_architect_steps.py::TestInvokeArchitectBounds` checks only the
+    dispatch kwargs and cannot see this. The rule above applies: a route that leaves no
+    plan.json loses its arm. `architect-glm-5.4-zcode` is removed from
+    `orchestrator/src/orchestrator/evals/configs.py::vendor_architect_candidates` and resolves to
+    `None`, so three architect arms remain. Re-admitting a ZCode architect needs a fresh live
+    proof that ZCode lists the plan-tools tools to the model. This task does not remove the
+    implementer arm `glm-5.4-zcode` (`configs.py::zcode_candidates`), but that arm shares the
+    defect: an implementer records each step with `mark_step_done`, which is a plan-tools call
+    too. That arm is not enabled in any project.
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**
