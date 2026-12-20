@@ -28,6 +28,7 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _orch_helpers import wait_responsive
+from shared.testing_fake_clock import FakeClock
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
@@ -214,23 +215,13 @@ def test_halt_log_lines_are_unchanged(
 # ---------------------------------------------------------------------------
 
 
-class Clock:
-    """An injected ``now`` whose value the test advances by hand."""
-
-    def __init__(self, start: float = 1000.0) -> None:
-        self.value = start
-
-    def __call__(self) -> float:
-        return self.value
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock(start=1000.0)
 
 
 @pytest.fixture
-def clock() -> Clock:
-    return Clock()
-
-
-@pytest.fixture
-def timed_halt(resumes: ResumeRecorder, clock: Clock) -> HaltState:
+def timed_halt(resumes: ResumeRecorder, clock: FakeClock) -> HaltState:
     return HaltState(LANES, on_resume=resumes, now=clock)
 
 
@@ -240,23 +231,23 @@ def test_a_fresh_state_has_no_lane_halt_kind(timed_halt: HaltState) -> None:
 
 
 def test_an_operator_halt_reports_its_kind_reason_holder_and_start(
-    timed_halt: HaltState, clock: Clock,
+    timed_halt: HaltState, clock: FakeClock,
 ) -> None:
     timed_halt.operator_halt('stop: csv outage; UNHALT when X', holder='halt_merge_queue')
 
     assert timed_halt.lane_halt_kind is HaltKind.OPERATOR
     assert timed_halt.halt_owner_esc_id is None
     assert timed_halt.operator_halt_record == OperatorHalt(
-        'stop: csv outage; UNHALT when X', 'halt_merge_queue', since_ts=clock.value,
+        'stop: csv outage; UNHALT when X', 'halt_merge_queue', since_ts=clock.now,
     )
 
 
 def test_a_re_raised_operator_halt_keeps_its_start(
-    timed_halt: HaltState, clock: Clock,
+    timed_halt: HaltState, clock: FakeClock,
 ) -> None:
     timed_halt.operator_halt('first', holder='halt_merge_queue')
-    started = clock.value
-    clock.value += 60.0
+    started = clock.now
+    clock.advance(60.0)
 
     timed_halt.operator_halt('second')
 
