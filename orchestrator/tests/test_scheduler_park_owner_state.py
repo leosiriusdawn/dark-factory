@@ -26,9 +26,9 @@ from _park_test_helpers import (
 )
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from shared.scheduler_overrides import ParkEvictionRequestStore
 
 from orchestrator.delivered_checks import DeliveredCheckResult
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 
 pytestmark = pytest.mark.medium
 

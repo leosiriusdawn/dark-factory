@@ -1052,7 +1052,7 @@ async def test_a_pin_blocked_by_a_foreign_park_does_not_dispatch(schedulers: Sch
     returned before the scored phase ever ran, which is the only way to see
     the pin loop's own decision in isolation.
     """
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
 
     clock = _Clock()
     store = _RecordingEventStore()
@@ -1113,7 +1113,7 @@ async def test_backfill_borrows_through_a_pin_reservation(schedulers: Schedulers
     narrow c is admitted through that reservation, and the reservation is
     left exactly as it was — backfill borrows, it never consumes.
     """
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
 
     clock = _Clock()
     store = _RecordingEventStore()

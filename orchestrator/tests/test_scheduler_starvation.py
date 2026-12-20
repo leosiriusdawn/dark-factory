@@ -25,6 +25,7 @@ from _scheduler_owner import schedulers as schedulers
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.psi import PsiSample
+from shared.scheduler_overrides import OverrideSource, OverrideStore
 
 from orchestrator.config import (
     OrchestratorConfig,
@@ -34,7 +35,6 @@ from orchestrator.config import (
 )
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore
-from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.starvation_state import StarvationStateStore, WatchdogPin, WatchdogState
 from orchestrator.starvation_watchdog import (

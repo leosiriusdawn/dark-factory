@@ -26,9 +26,9 @@ from _park_test_helpers import (
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from shared.scheduler_overrides import ParkEvictionRequestStore
 
 from orchestrator.config import PRIORITY_RANK, OrchestratorConfig
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.scheduler import Scheduler
 
 

@@ -21,12 +21,12 @@ from _orch_helpers import wait_responsive
 from _park_test_helpers import make_task
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from shared.scheduler_overrides import OverrideStore
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 from orchestrator.starvation_state import StarvationStateStore
 

@@ -18,10 +18,10 @@ from _orch_helpers import HermeticMcpSession, wait_responsive
 from _park_test_helpers import make_task
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio]

@@ -33,6 +33,7 @@ from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, make_merge_request
 from _orch_helpers import HermeticMcpSession, wait_responsive
 from _poll_responsive import poll_responsive
 from escalation.queue import EscalationQueue
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.config import (
     GitConfig,
@@ -52,7 +53,6 @@ from orchestrator.merge_lane import (
 )
 from orchestrator.merge_lane.types import MergeLaneName
 from orchestrator.merge_pool_config import MergePoolConfig
-from orchestrator.overrides import OverrideStore
 from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import Scheduler
 from orchestrator.scheduler_priority_lookup import PAUSED_PIN_REFRESH_SECS

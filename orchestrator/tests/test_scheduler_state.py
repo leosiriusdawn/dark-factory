@@ -16,12 +16,12 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from pydantic import ValidationError
 from shared.project_layout import scheduler_state_json
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import PinQueueEntry, SchedulerStateSnapshot
 
 from orchestrator.config import OrchestratorConfig, UnlimitedHolderLocksConfig
 from orchestrator.event_store import EventType
 from orchestrator.lock_table import UNLIMITED_HOLDERS, ModuleLockTable, one_holder_per_key
-from orchestrator.overrides import OverrideStore
 from orchestrator.pin_reservation import PinOrder
 from orchestrator.scheduler import Scheduler
 
@@ -88,7 +88,7 @@ class TestReserveNowArmedDiffEmit:
         Tick 1: no override → no event (seeds _overrides_initialized).
         Tick 2: set reserve_now=True on X → exactly one reserve_now_armed with task_id='X'.
         """
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -125,7 +125,7 @@ class TestReserveNowArmedDiffEmit:
     @pytest.mark.asyncio
     async def test_boost_only_change_does_not_emit_reserve_now_armed(self, schedulers: Schedulers, tmp_path):
         """A boost_tier change with no reserve_now transition must not emit reserve_now_armed."""
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()

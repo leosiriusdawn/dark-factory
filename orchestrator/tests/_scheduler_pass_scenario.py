@@ -27,11 +27,11 @@ from _scheduler_candidate_fixture import (
     fixture_captured_at,
     load_candidate_fixture,
 )
+from shared.scheduler_overrides import OverrideRow, OverrideStore
 from shared.task_read import TASK_NOT_FOUND_ERROR_TYPE
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.overrides import OverrideRow, OverrideStore
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 
 PASSES = 4
