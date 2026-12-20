@@ -53,6 +53,7 @@ from orchestrator.landed_question import (
     answer_landed_question,
 )
 from orchestrator.lock_table import Edge
+from orchestrator.main_health_fix_owner import is_main_health_fix
 from orchestrator.own_work_replay import (
     OwnWorkReplay,
     ReplayOutcome,
@@ -83,6 +84,9 @@ logger = logging.getLogger(__name__)
 __all__ = [
     'EdgeAnswer',
     'EdgeState',
+    'HaltedLanePort',
+    'HaltedLaneRequest',
+    'HaltedLanes',
     'SETTLE_AGENT_ROLE',
     'SETTLE_BLOCK_REASON_PREFIX',
     'UNKNOWN_CATEGORY',
@@ -102,6 +106,7 @@ __all__ = [
     'built_on_start',
     'classify_settle_entry',
     'close_settle_alarms',
+    'halted_lane_port_for',
     'read_settle_entry',
     'recorded_landings',
     'wait_for_change_or_timeout',
@@ -406,6 +411,34 @@ MergerPort = Callable[[OwnWorkReplay], Awaitable[MergerDisposition]]
 WaitPort = Callable[[Awaitable[int], float], Awaitable[bool]]
 
 
+class HaltedLaneRequest(Protocol):
+    """A merge request waiting undecided in a halted lane: what the alarm names.  ``merge_lane/types.py::MergeRequest`` is one."""
+
+    @property
+    def request_id(self) -> str: ...
+
+    @property
+    def lane(self) -> str: ...
+
+
+class HaltedLanes(Protocol):
+    """The merge lanes' halted-lane read; ``merge_lane/worker.py::SpeculativeMergeWorker`` is one."""
+
+    def halted_lane_waiter(self, task_id: str) -> HaltedLaneRequest | None: ...
+
+
+#: The undecided request of a task waiting in a halted lane's buffer, or None
+#: (``orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.halted_lane_waiter``).
+HaltedLanePort = Callable[[str], HaltedLaneRequest | None]
+
+
+def halted_lane_port_for(task: Mapping[str, Any], lanes: HaltedLanes | None) -> HaltedLanePort | None:
+    """The lanes' read for a main-health fix only: the lane it waits on is unhalted only when the fix lands (docs/main-health-fix-run-slot-reserve.md section 6)."""
+    if lanes is None or not is_main_health_fix(task):
+        return None
+    return lanes.halted_lane_waiter
+
+
 async def wait_for_change_or_timeout(change: Awaitable[int], timeout: float) -> bool:
     """The production wait port: the register's change notification, bounded by *timeout* seconds."""
     try:
@@ -619,6 +652,7 @@ class QueuedWorkSettle:
         leave_pre_enqueue_window: Callable[[], Awaitable[None]],
         monotonic: Callable[[], float],
         wall_clock: Callable[[], float] = time.time,
+        halted_lane_waiter: HaltedLanePort | None = None,
     ) -> None:
         self._task_id = task_id
         self._entry = entry
@@ -644,6 +678,8 @@ class QueuedWorkSettle:
         #: The register moment the task was last built on its edges (a re-stack); None for its claim.
         self._built_at: int | None = None
         self._wall_clock = wall_clock
+        #: A main-health fix's read of the merge requests waiting in a halted lane (halted_lane_port_for); None otherwise.
+        self._halted_lane_waiter = halted_lane_waiter
 
     @property
     def _full_branch(self) -> str:
@@ -725,6 +761,8 @@ class QueuedWorkSettle:
                 if quiet:
                     # Only the settle's own move changed the register since it asked: that is no news.
                     moment = self._register.moment
+            # Synchronous with _hold: the alarm exists once early_start_waiting does.
+            self._check_halted_lane_alarm(this_run, answers)
             await self._wait_once(this_run, moment)
             self._check_wait_alarm(this_run, answers)
 
@@ -752,7 +790,10 @@ class QueuedWorkSettle:
             this_run.alarm_ids.append(filed)
 
     def _check_wait_alarm(self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...]) -> None:
-        """This run's wait past ``early_start.merge_entry_alert_secs`` (read live): one escalation naming the live attempts waited on."""
+        """The wait alarm's time arm: this run's wait past ``early_start.merge_entry_alert_secs`` (read live), one escalation naming the live attempts waited on.
+
+        Its other arm, :meth:`_check_halted_lane_alarm`, shares ``filed_wait``, so a run files one wait alarm.
+        """
         if this_run.filed_wait or this_run.waited_secs < self._config.early_start.merge_entry_alert_secs:
             return
         this_run.filed_wait = True
@@ -766,6 +807,53 @@ class QueuedWorkSettle:
             f'Task {self._task_id} has waited {this_run.waited_secs:.0f}s at merge entry on the work it is '
             f'built on: {"; ".join(owners) or "no live attempt"}. The wait holds its slot and files and '
             'stays; it ends when that work lands, is submitted again or drops out.',
+        )
+        if filed is not None:
+            this_run.alarm_ids.append(filed)
+
+    def _halted_lane_waiters(self, answers: tuple[EdgeAnswer, ...]) -> list[tuple[EdgeAnswer, HaltedLaneRequest]]:
+        """Each live edge whose task has an undecided merge request in a halted lane; a read that raises counts as none."""
+        if self._halted_lane_waiter is None:
+            return []
+        waiters = []
+        for answer in answers:
+            if answer.state not in _LIVE:
+                continue
+            try:
+                request = self._halted_lane_waiter(answer.edge.task)
+            except Exception:
+                logger.warning(
+                    'Task %s: could not read whether task %s waits in a halted merge lane',
+                    self._task_id, answer.edge.task, exc_info=True,
+                )
+                continue
+            if request is not None:
+                waiters.append((answer, request))
+        return waiters
+
+    def _check_halted_lane_alarm(self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...]) -> None:
+        """The wait alarm's halted-lane arm: filed at once when a main-health fix waits on a request in a halted lane (task 14732)."""
+        if this_run.filed_wait:
+            return
+        waiters = self._halted_lane_waiters(answers)
+        if not waiters:
+            return
+        this_run.filed_wait = True
+        named = [
+            f'task {answer.edge.task} attempt {answer.attempt.serial if answer.attempt is not None else "unknown"} '
+            f'({answer.edge.kind.value} edge, {answer.state.value}): merge request {request.request_id} '
+            f'in the halted {request.lane} lane'
+            for answer, request in waiters
+        ]
+        filed = self._file_alarm(
+            WAIT_CATEGORY,
+            f'Main-health fix {self._task_id} waits at merge entry on a merge request in a halted merge lane',
+            f'Main-health fix {self._task_id} waits at merge entry on work whose merge request waits undecided '
+            f'in a halted merge lane: {"; ".join(named)}. That lane is unhalted only when this fix lands, so '
+            'the wait cannot end on its own. Cancel or requeue the named merge request: its attempt then drops '
+            'out, and the fix cuts that lock edge and replays onto main (plans/start-on-queued-work-prd.md '
+            '5.6 step 2), or returns to pending on a dependency edge. Nothing preempts the held lock of the '
+            'task it waits on.',
         )
         if filed is not None:
             this_run.alarm_ids.append(filed)
