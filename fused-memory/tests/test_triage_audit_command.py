@@ -471,6 +471,23 @@ class TestSnapshot:
         assert report['membership'] is None
         assert report['ops'] == []
 
+    @pytest.mark.timing(reason="the snapshot's wall bound expiring is the behaviour under test")
+    def test_a_sibling_read_that_outlives_the_run_deadline_refuses_the_snapshot(self, ws, capsys):
+        ws.write_config(**ROUTED, run_deadline_seconds=0.2)
+        populate(ws)
+
+        async def stalled(*args, **kwargs):
+            # Long past the 0.2 s bound, but finite: without the bound the test fails rather than hangs.
+            await asyncio.sleep(10)
+            return 0
+
+        ws.service.count_memories_by_metadata = AsyncMock(side_effect=stalled)
+
+        code, report = ws.main('snapshot', capsys=capsys)
+
+        assert code == cli.EXIT_REFUSED
+        assert report == {'refusal': 'deadline', 'deadline_seconds': 0.2}
+
 
 class BusyTrials(TriageStore):
     """The rollout store, busy whenever its settled trials are read; the live epoch is still found."""

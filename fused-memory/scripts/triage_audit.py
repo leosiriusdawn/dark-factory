@@ -21,9 +21,11 @@ each printing JSON and exiting 0 on success, non-zero on a refusal:
   as such), reader route health, calls used today, the live epoch's due and
   overdue receipts and shed gaps. Opens no model route.
 * ``snapshot``: the live epoch's text-free ``AuditSnapshot`` for ζ, taken
-  through the same survey a run starts with. It exits 0 whenever it prints a
-  snapshot, a refused one included (read its ``decisive`` and ``refusals``);
-  only a missing live epoch or an unreadable epoch exits non-zero.
+  through the same survey a run starts with, under the same wall deadline. It
+  exits 0 whenever it prints a snapshot, a refused one included (read its
+  ``decisive`` and ``refusals``); only a missing live epoch, an unreadable
+  epoch or a survey that outlives the deadline (``{"refusal": "deadline"}``)
+  exits non-zero.
 
 Read-only against ``link_heal.db``, the rollout store and Mem0: nothing here
 runs a sweep, a heal or a calibration. Scheduling is η's.
@@ -442,8 +444,16 @@ async def snapshot(deps: CommandDeps) -> tuple[int, dict[str, Any] | str]:
         return EXIT_REFUSED, {'refusal': 'store_unavailable', 'detail': str(unavailable)}
     if epoch is None:
         return EXIT_REFUSED, {'refusal': 'no_live_epoch'}
-    async with deps.open_service() as service:
-        surveyed = await survey_epoch(deps.audit_deps(GroupedSiblings(service)), epoch, now=deps.clock())
+    # A run's wall bound covers its survey, so the same survey taken alone gets the same bound.
+    deadline_seconds = deps.config.triage_audit.run_deadline_seconds
+    bound = asyncio.timeout(deadline_seconds)
+    try:
+        async with bound, deps.open_service() as service:
+            surveyed = await survey_epoch(deps.audit_deps(GroupedSiblings(service)), epoch, now=deps.clock())
+    except TimeoutError:
+        if not bound.expired():
+            raise
+        return EXIT_REFUSED, {'refusal': 'deadline', 'deadline_seconds': deadline_seconds}
     return EXIT_OK, surveyed.snapshot.to_json()
 
 
