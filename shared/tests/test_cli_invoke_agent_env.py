@@ -25,7 +25,7 @@ from shared.claude_endpoint import ClaudeEndpoint
 from shared.claude_runner import invoke_claude_agent
 from shared.secret_env import is_secret_env_name
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.security_invariant]
 
 _SUCCESS_JSON = json.dumps({
     'result': 'ok',

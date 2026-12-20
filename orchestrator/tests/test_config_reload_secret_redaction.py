@@ -9,7 +9,7 @@ from orchestrator.config import OrchestratorConfig, TimeoutsConfig, apply_reload
 # Code defaults only: pydantic-settings deep-merges dict leaves across sources,
 # so the operational yaml's role_env_overrides/verify_env would merge into the
 # explicit values below.
-pytestmark = pytest.mark.usefixtures('code_default_config')
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.security_invariant]
 
 CANARY_KEY = 'sk-canary-test'
 ROLE_ENV_WITH_KEY = {'implementer': {'ANTHROPIC_API_KEY': CANARY_KEY, 'FOO': 'bar'}}
