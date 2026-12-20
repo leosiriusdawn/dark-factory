@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-import time
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -192,18 +191,13 @@ class TestPinning:
         pin_order values.  Post-fix (BEGIN IMMEDIATE): SQLite serializes the two
         write transactions so they assign 1 and 2 respectively.
 
-        The ``_after_max_select`` hook injects a 50 ms pause between the MAX
-        SELECT and the UPSERT.  Post-fix the pause is inside the locked
-        transaction, so the second thread blocks at its BEGIN IMMEDIATE until
-        the first commits.  Pre-fix (no BEGIN IMMEDIATE) the pause would let
-        the second thread read the same MAX=0 and produce duplicate pin_orders.
-        This makes the race deterministic rather than a probabilistic smoke test.
+        This is the end-to-end smoke test; the deterministic proof that the
+        write lock is held across the MAX read and the UPSERT is
+        TestOverrideStorePragmas.test_write_lock_is_held_between_max_read_and_upsert.
         """
         from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
-        # Inject a pause between MAX read and UPSERT to expose the race pre-fix.
-        store._after_max_select = lambda: time.sleep(0.05)
 
         barrier = threading.Barrier(2)
         errors: list[Exception] = []
@@ -1028,39 +1022,39 @@ class TestOverrideStorePragmas:
         store.set_override('proj', 'task-1', boost_tier='high')
         _assert_connection_setup(store)
 
-    def test_concurrent_pins_serialise_under_begin_immediate(
+    def test_write_lock_is_held_between_max_read_and_upsert(
         self, tmp_path: Path
     ) -> None:
-        """Two threads racing to pin get distinct pin_orders.
+        """No other writer can begin while set_override sits between MAX and UPSERT.
 
-        The _after_max_select hook holds the first writer between its
-        MAX(pin_order) read and its UPSERT; BEGIN IMMEDIATE makes the second
-        writer wait at its BEGIN until the first commits.
+        The ``_after_max_select`` hook runs inside set_override's transaction,
+        right after it read MAX(pin_order).  From there a second connection
+        tries BEGIN IMMEDIATE without waiting: it must be refused, because a
+        concurrent pin landing in that window would read the same MAX and
+        collide.  A deferred transaction would hold only a SHARED lock at that
+        point and let the second writer in.
         """
         from shared.scheduler_overrides import OverrideStore
 
-        store = OverrideStore(tmp_path / 'overrides.db')
-        store._after_max_select = lambda: time.sleep(0.05)
+        db_path = tmp_path / 'overrides.db'
+        store = OverrideStore(db_path)
+        refusals: list[str] = []
 
-        barrier = threading.Barrier(2)
-        errors: list[Exception] = []
-
-        def pin_task(task_id: str) -> None:
+        def try_competing_writer() -> None:
+            other = sqlite3.connect(str(db_path), timeout=0, isolation_level=None)
             try:
-                barrier.wait()
-                store.set_override('proj', task_id, pinned=True)
-            except Exception as exc:
-                errors.append(exc)
+                other.execute('BEGIN IMMEDIATE')
+                other.execute('ROLLBACK')
+            except sqlite3.OperationalError as exc:
+                refusals.append(str(exc))
+            finally:
+                other.close()
 
-        threads = [threading.Thread(target=pin_task, args=(t,)) for t in ('A', 'B')]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        store._after_max_select = try_competing_writer
+        store.set_override('proj', 'A', pinned=True)
 
-        assert errors == []
-        overrides = store.get_overrides('proj')
-        assert {overrides['A'].pin_order, overrides['B'].pin_order} == {1, 2}
+        assert refusals == ['database is locked']
+        assert store.get_overrides('proj')['A'].pin_order == 1
 
     def test_checkpoint_returns_result_with_busy_zero(self, tmp_path: Path) -> None:
         from shared.scheduler_overrides import OverrideStore

@@ -71,11 +71,12 @@ import contextlib
 import json
 import logging
 import re
-import sqlite3
 import sys
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
+
+from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
 
 from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     asserts_override_absence,
@@ -131,26 +132,17 @@ def read_live_overrides(project_root: str) -> dict[str, dict]:
     a non-pinned boost_tier override must not read as "absent" (the
     over-invalidation trap ``stale_priority_override_edge_sweep`` documents).
     """
-    db_path = Path(project_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
-    if not db_path.exists():
+    store = OverrideStore.if_exists(scheduler_overrides_db(project_root))
+    if store is None:
         return {}
-    con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
-    try:
-        rows = con.execute(
-            'SELECT task_id, boost_tier, pinned, pin_order, ttl_until '
-            'FROM overrides WHERE project_root=?',
-            (project_root,),
-        ).fetchall()
-    finally:
-        con.close()
     return {
-        str(tid): {
-            'boost_tier': bt,
-            'pinned': bool(pin),
-            'pin_order': po,
-            'ttl_until': ttl,
+        tid: {
+            'boost_tier': row.boost_tier,
+            'pinned': row.pinned,
+            'pin_order': row.pin_order,
+            'ttl_until': row.ttl_until.isoformat() if row.ttl_until is not None else None,
         }
-        for tid, bt, pin, po, ttl in rows
+        for tid, row in store.get_overrides(project_root).items()
     }
 
 

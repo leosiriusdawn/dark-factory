@@ -45,10 +45,9 @@ Design decisions (captured in plan.json):
   gate on the "priority override" phrase, then a SINGLE ``TASK_REF_RE``
   subject id; multi-subject and no-subject facts are never candidates,
   because a fact naming several tasks cannot be judged stale by one of them.
-- The live overrides-DB read is replicated in-module via
-  ``shared.async_sqlite_base`` plumbing (no orchestrator import, no
-  ``server.tools`` import — that would create an import cycle), injectable
-  into the orchestrator so tests run hermetically without a live database.
+- The live overrides-DB read goes through ``shared.scheduler_overrides``
+  (the store every override writer uses), injectable into the orchestrator
+  so tests run hermetically without a live database.
 
 Best-effort throughout: a transient read failure aborts the cycle no-op (self-heals next cycle); a
 per-edge ``update_edge`` failure does NOT abort the loop;
@@ -65,7 +64,8 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from shared.async_sqlite_base import apply_full_durability_pragmas, connect_daemon
+from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
 
 from fused_memory.backends.graphiti_client import apply_incompleteness_policy
 from fused_memory.models.scope import resolve_main_checkout
@@ -275,17 +275,6 @@ def select_stale_priority_override_edges(
 # --------------------------------------------------------------------------- #
 
 
-def _overrides_db_path(project_root: str) -> Path:
-    """Return the canonical scheduler_overrides.db path for *project_root*.
-
-    Source of truth: ``server/tools.py::_overrides_db_path`` — hand-mirrored
-    here (not imported) because importing ``server.tools`` into
-    ``reconciliation`` would create an import cycle (``server.tools`` imports
-    ``reconciliation``), and fused-memory has no orchestrator dependency.
-    """
-    return Path(project_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
-
-
 def _canonical_project_root(project_root: str) -> str:
     """Normalize *project_root* to the canonical form the override WRITE path
     stores rows under.
@@ -318,14 +307,22 @@ def _canonical_project_root(project_root: str) -> str:
         return str(Path(project_root).resolve())
 
 
-def _locate_existing_overrides_db(project_root: str) -> tuple[str, Path] | None:
-    """Return the canonical *project_root* and its ``scheduler_overrides.db``
-    path, or ``None`` when that DB does not exist yet."""
+def _read_live_override_state_sync(project_root: str) -> dict[str, dict]:
+    """The synchronous body of :func:`read_live_override_state`."""
     canonical_root = _canonical_project_root(project_root)
-    db_path = _overrides_db_path(canonical_root)
-    if not db_path.exists():
-        return None
-    return canonical_root, db_path
+    store = OverrideStore.if_exists(scheduler_overrides_db(canonical_root))
+    if store is None:
+        return {}
+    return {
+        str(task_id): {
+            'boost_tier': row.boost_tier,
+            'pinned': row.pinned,
+            'pin_order': row.pin_order,
+            'reserve_now': row.reserve_now,
+            'ttl_until': row.ttl_until,
+        }
+        for task_id, row in store.get_overrides(canonical_root).items()
+    }
 
 
 async def read_live_override_state(project_root: str) -> dict[str, dict]:
@@ -349,39 +346,12 @@ async def read_live_override_state(project_root: str) -> dict[str, dict]:
     'pin_order', 'reserve_now', 'ttl_until'}}`` where ``ttl_until`` is parsed
     to a tz-aware ``datetime`` (or ``None`` when the column is NULL).
 
-    Opens the DB via ``connect_daemon`` + ``apply_full_durability_pragmas``
-    (the same ``shared.async_sqlite_base`` plumbing ``server/tools.py`` uses),
-    closing the connection in ``finally``. May raise on a transient DB error;
-    the caller (``sweep_stale_priority_override_edges``) treats that
-    best-effort — aborting the cycle no-op, self-healing next cycle.
+    Reads through ``OverrideStore.if_exists(...).get_overrides`` in
+    ``asyncio.to_thread``. May raise on a transient DB error; the caller
+    (``sweep_stale_priority_override_edges``) treats that best-effort —
+    aborting the cycle no-op, self-healing next cycle.
     """
-    located = await asyncio.to_thread(_locate_existing_overrides_db, project_root)
-    if located is None:
-        return {}
-    project_root, db_path = located
-
-    db = await connect_daemon(str(db_path))
-    try:
-        await apply_full_durability_pragmas(db, busy_timeout_ms=5000)
-        cursor = await db.execute(
-            'SELECT task_id, boost_tier, pinned, pin_order, reserve_now, ttl_until '
-            'FROM overrides WHERE project_root=?',
-            (project_root,),
-        )
-        rows = await cursor.fetchall()
-    finally:
-        await db.close()
-
-    live: dict[str, dict] = {}
-    for task_id, boost_tier, pinned, pin_order, reserve_now, ttl_until in rows:
-        live[str(task_id)] = {
-            'boost_tier': boost_tier,
-            'pinned': bool(pinned),
-            'pin_order': pin_order,
-            'reserve_now': bool(reserve_now),
-            'ttl_until': datetime.fromisoformat(ttl_until) if ttl_until else None,
-        }
-    return live
+    return await asyncio.to_thread(_read_live_override_state_sync, project_root)
 
 
 # --------------------------------------------------------------------------- #

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import functools
 import json
 import logging
@@ -17,16 +16,20 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
-import aiosqlite
 from graphiti_core.errors import EdgeNotFoundError
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field, StrictBool
-from shared.async_sqlite_base import CheckpointResult, apply_full_durability_pragmas, connect_daemon
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
 from shared.delivered_check_polarity import extract_delivered_checks
+from shared.project_layout import park_eviction_requests_db, scheduler_overrides_db
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
+from shared.scheduler_overrides import (
+    OverrideStore,
+    OverrideValidationError,
+    ParkEvictionRequestStore,
+    PinOrderCollision,
+)
 from shared.task_metadata import TASK_METADATA_CAPABILITIES
-from shared.task_priorities import PRIORITY_TIERS
 from shared.task_statuses import ACTIVE
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_submit import is_ticket_id, looks_like_task_id
@@ -424,258 +427,71 @@ class _CascadePreflightOutcome(NamedTuple):
 
 
 # ---------------------------------------------------------------------------
-# Scheduler-override constants
+# Scheduler-override and park-eviction stores
 #
-# _OVERRIDE_SCHEMA is an intentional duplicate of orchestrator.overrides._SCHEMA.
-# fused-memory has no orchestrator dependency in pyproject.toml; adding one
-# would invert the dependency graph.  (The priority tiers, TERMINAL_STATUSES
-# and ACTIVE_TASK_STATUSES are imported from their canonical homes in shared
-# rather than duplicated here — see _VALID_TASK_STATUSES below.)
+# shared.scheduler_overrides owns both SQLite files: their schemas, the
+# connection setup, the transactions and the argument validation.  The tools
+# below call it through asyncio.to_thread and issue no SQL of their own; these
+# helpers are the synchronous bodies of those hops.
 # ---------------------------------------------------------------------------
 
-_OVERRIDE_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS overrides (
-    project_root  TEXT NOT NULL,
-    task_id       TEXT NOT NULL,
-    boost_tier    TEXT,
-    pinned        INTEGER NOT NULL DEFAULT 0,
-    pin_order     INTEGER,
-    reserve_now   INTEGER NOT NULL DEFAULT 0,
-    ttl_until     TEXT,
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL,
-    source        TEXT NOT NULL DEFAULT 'operator',
-    PRIMARY KEY (project_root, task_id)
-);
 
-CREATE INDEX IF NOT EXISTS idx_overrides_pinned
-    ON overrides(project_root, pinned, pin_order);
-"""  # Source of truth: orchestrator/src/orchestrator/overrides.py::_SCHEMA
-
-# Mirrors orchestrator/src/orchestrator/overrides.py::_migrate_add_source_column.
-# Every write through these tools is an operator write, so it stamps this value
-# and takes ownership of the row from the starvation watchdog.
-_OPERATOR_SOURCE = 'operator'
+def _override_store(project_root: str) -> OverrideStore:
+    return OverrideStore(scheduler_overrides_db(project_root))
 
 
-async def _migrate_overrides_source_column(db: aiosqlite.Connection) -> None:
-    """Add ``source`` to a pre-ownership overrides table, idempotently.
-
-    The orchestrator migrates the same file, so losing the race to its ALTER
-    ('duplicate column name') is success, not failure.
-    """
-    cursor = await db.execute('PRAGMA table_info(overrides)')
-    columns = {row[1] for row in await cursor.fetchall()}
-    if 'source' in columns:
-        return
-    try:
-        await db.execute(
-            'ALTER TABLE overrides ADD COLUMN source TEXT NOT NULL '
-            f"DEFAULT '{_OPERATOR_SOURCE}'"
-        )
-    except aiosqlite.OperationalError as exc:
-        if 'duplicate column name' not in str(exc):
-            raise
-
-# Valid field names for clear_task_priority_override.
-# Mirrors orchestrator.overrides.OverrideStore.clear_override validation at
-# orchestrator/src/orchestrator/overrides.py:258.
-_VALID_CLEAR_FIELDS: frozenset[str] = frozenset({'boost_tier', 'pinned', 'reserve_now', 'ttl'})
-
-
-def _overrides_db_path(project_root: str) -> Path:
-    """Return the canonical path to ``scheduler_overrides.db`` for *project_root*.
-
-    Single source of truth for ``<root>/data/orchestrator/scheduler_overrides.db``
-    so that :func:`_open_overrides_db`, :func:`_connect_overrides_db`,
-    :func:`_checkpoint_overrides_db`, and the existence guard
-    :func:`_checkpoint_overrides_db_if_exists` can never drift from each other.
-    """
-    return Path(project_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
-
-
-async def _open_overrides_db(
+def _set_override_sync(
     project_root: str,
+    task_id: str,
     *,
-    autocommit: bool = False,
-) -> aiosqlite.Connection:
-    """Open (and initialise) the scheduler_overrides.db for project_root.
-
-    Creates parent directories on first call, runs idempotent DDL, and
-    applies the full Phase-3 durability pragma triad (journal_mode=WAL,
-    busy_timeout, synchronous=FULL, wal_autocheckpoint=100,
-    journal_size_limit=64MiB) via ``apply_full_durability_pragmas``.
-    See ``docs/task-recovery-2026-05-13/`` for the production incident that
-    mandated this convention across all fused-memory SQLite stores.
-
-    When ``autocommit=True`` the connection is opened with
-    ``isolation_level=None`` and ``timeout=30`` so callers can use explicit
-    ``BEGIN IMMEDIATE`` / ``COMMIT`` / ``ROLLBACK`` to serialize
-    read-then-write sequences against concurrent writers.  Mirrors the
-    source-of-truth concurrency contract at
-    orchestrator/src/orchestrator/overrides.py:177-195 which documents
-    why ``set_override`` MUST use this pattern.
-    """
-    db_path = _overrides_db_path(project_root)
-    await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
-    if autocommit:
-        db = await connect_daemon(str(db_path), timeout=30, isolation_level=None)
-    else:
-        db = await connect_daemon(str(db_path))
-    # busy_timeout=30000ms when autocommit so BEGIN IMMEDIATE will wait up
-    # to 30s for the write lock (matches source-of-truth timeout=30 above).
-    busy_ms = 30000 if autocommit else 5000
-    await apply_full_durability_pragmas(db, busy_timeout_ms=busy_ms)
-    await db.executescript(_OVERRIDE_SCHEMA)
-    await _migrate_overrides_source_column(db)
-    return db
+    boost_tier: str | None,
+    pinned: bool | None,
+    pin_order: int | None,
+    reserve_now: bool | None,
+    ttl_until: datetime | None,
+) -> None:
+    _override_store(project_root).set_override(
+        project_root,
+        task_id,
+        boost_tier=boost_tier,
+        pinned=pinned,
+        pin_order=pin_order,
+        reserve_now=reserve_now,
+        ttl_until=ttl_until,
+    )
 
 
-async def _connect_overrides_db(
-    project_root: str,
-    *,
-    autocommit: bool = False,
-) -> aiosqlite.Connection:
-    """Open scheduler_overrides.db with the full durability pragma triad — no DDL.
-
-    Thinner sibling to :func:`_open_overrides_db`.  Applies the same five
-    Phase-3 pragmas (via ``apply_full_durability_pragmas``) but skips the
-    ``_OVERRIDE_SCHEMA`` DDL step.  Use when the schema is guaranteed to
-    exist already (e.g. :func:`_checkpoint_overrides_db`, which only needs a
-    live connection with correct pragmas — re-running DDL on every checkpoint
-    tick is wasted IO and can produce spurious write-lock contention).
-
-    When ``autocommit=True`` the connection is opened with
-    ``isolation_level=None`` and ``timeout=30``, matching the semantics of
-    :func:`_open_overrides_db`.
-    """
-    db_path = _overrides_db_path(project_root)
-    await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
-    if autocommit:
-        db = await connect_daemon(str(db_path), timeout=30, isolation_level=None)
-    else:
-        db = await connect_daemon(str(db_path))
-    busy_ms = 30000 if autocommit else 5000
-    await apply_full_durability_pragmas(db, busy_timeout_ms=busy_ms)
-    return db
+def _clear_override_sync(project_root: str, task_id: str, field: str | None) -> None:
+    _override_store(project_root).clear_override(project_root, task_id, field)
 
 
-async def _checkpoint_overrides_db(project_root: str) -> CheckpointResult:
-    """Run ``PRAGMA wal_checkpoint(TRUNCATE)`` on the scheduler_overrides.db.
-
-    Opens a fresh connection via :func:`_connect_overrides_db` (no DDL —
-    schema must already exist), executes a TRUNCATE checkpoint, parses the
-    result row into a ``CheckpointResult`` named-tuple, and closes the
-    connection.
-
-    Using :func:`_connect_overrides_db` rather than :func:`_open_overrides_db`
-    avoids re-running ``_OVERRIDE_SCHEMA`` DDL on every checkpoint tick, which
-    would be wasted IO and could produce spurious write-lock contention in a
-    periodic-checkpoint loop.
-
-    Callers drive this helper to bound WAL growth on the override DB.  It is
-    invoked from the periodic checkpoint loop via the existence-guarded wrapper
-    :func:`_checkpoint_overrides_db_if_exists`, which is registered per known
-    project in ``server.background_loops.collect_checkpoint_targets`` and driven by
-    ``periodic_checkpoint_loop`` on the standard ``CHECKPOINT_INTERVAL`` cadence.
-
-    Returns:
-        ``CheckpointResult(busy, log, checkpointed)`` — same shape as
-        ``AsyncSqliteBase.checkpoint()`` so future wiring slots in with no
-        adapter.  ``busy == 0`` means all WAL frames were checkpointed.
-
-    Raises:
-        RuntimeError: if ``PRAGMA wal_checkpoint`` returns no rows (should not
-            happen in normal operation; mirrors ``AsyncSqliteBase.checkpoint``
-            at ``shared/src/shared/async_sqlite_base.py:199-200``).
-    """
-    db = await _connect_overrides_db(project_root)
-    try:
-        async with db.execute('PRAGMA wal_checkpoint(TRUNCATE)') as cur:
-            row = await cur.fetchone()
-        if row is None:
-            raise RuntimeError('PRAGMA wal_checkpoint returned no rows')
-        return CheckpointResult(int(row[0]), int(row[1]), int(row[2]))
-    finally:
-        await db.close()
+def _reorder_pin_queue_sync(project_root: str, ordered_task_ids: list[str] | str) -> None:
+    _override_store(project_root).reorder_pin_queue(project_root, ordered_task_ids)
 
 
-async def _checkpoint_overrides_db_if_exists(project_root: str) -> CheckpointResult:
-    """Checkpoint the override DB only if it already exists on disk.
-
-    Returns ``CheckpointResult(0, 0, 0)`` immediately when
-    ``scheduler_overrides.db`` is absent — preventing the periodic checkpoint
-    loop from creating empty DB files (+ WAL + SHM side-cars) for projects that
-    have never set an override.  When the file exists, delegates to
-    :func:`_checkpoint_overrides_db`.
-
-    The existence check is re-evaluated on every call (every
-    ``CHECKPOINT_INTERVAL`` cycle) so a DB created after startup is picked up
-    on the next tick.  The TOCTOU window between ``exists()`` and
-    ``_connect_overrides_db`` is benign: a racing create yields a harmless
-    empty-DB checkpoint.
-
-    Returns:
-        ``CheckpointResult(busy, log, checkpointed)`` — ``(0, 0, 0)`` if absent;
-        otherwise the result of :func:`_checkpoint_overrides_db`.
-    """
-    if not await asyncio.to_thread(_overrides_db_path(project_root).exists):
-        return CheckpointResult(0, 0, 0)
-    return await _checkpoint_overrides_db(project_root)
+def _pin_queue_sync(project_root: str) -> list[dict[str, Any]]:
+    return [
+        {
+            'task_id': task_id,
+            'boost_tier': row.boost_tier,
+            'pinned': row.pinned,
+            'pin_order': row.pin_order,
+            'reserve_now': row.reserve_now,
+            'ttl_until': row.ttl_until.isoformat() if row.ttl_until is not None else None,
+            'source': row.source.value,
+        }
+        for task_id, row in _override_store(project_root).get_pin_queue(project_root)
+    ]
 
 
-# ---------------------------------------------------------------------------
-# Park-eviction request constants
-#
-# Intentional duplicate of orchestrator.park_eviction_requests._SCHEMA and
-# orchestrator.config.park_eviction_requests_db_path.  fused-memory has no
-# orchestrator dependency in pyproject.toml; adding one would invert the
-# dependency graph (park_eviction_requests.py documents this at the module level).
-# Hand-mirroring with a source-of-truth comment is the accepted convention —
-# the same pattern used for _OVERRIDE_SCHEMA above.
-# ---------------------------------------------------------------------------
-
-_PARK_EVICTION_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS park_eviction_requests (
-    task_id       TEXT NOT NULL,
-    project_root  TEXT NOT NULL,
-    requested_at  TEXT NOT NULL
-);
-"""  # Source of truth: orchestrator/src/orchestrator/park_eviction_requests.py:46-52
+def _enqueue_park_eviction_sync(task_id: str, canonical_root: str) -> None:
+    ParkEvictionRequestStore(park_eviction_requests_db(canonical_root)).enqueue(
+        task_id, canonical_root,
+    )
 
 
-def _park_eviction_db_path(project_root: str) -> Path:
-    """Return the canonical path to ``park_eviction_requests.db`` for *project_root*.
-
-    Mirrors ``orchestrator.config.park_eviction_requests_db_path`` — a SEPARATE
-    file from ``scheduler_overrides.db`` (see PRD §D3 separate-file pattern).
-
-    Source of truth: orchestrator/src/orchestrator/config.py:1971-1977.
-    """
-    return Path(project_root) / 'data' / 'orchestrator' / 'park_eviction_requests.db'
-
-
-async def _open_park_eviction_db(project_root: str) -> aiosqlite.Connection:
-    """Open (and initialise) the park_eviction_requests.db for *project_root*.
-
-    Creates parent directories on first call, applies the full Phase-3 durability
-    pragma triad (journal_mode=WAL, busy_timeout=5000ms, synchronous=FULL,
-    wal_autocheckpoint=100, journal_size_limit=64MiB), and runs idempotent DDL.
-
-    WAL growth is bounded by ``wal_autocheckpoint=100`` combined with the
-    scheduler draining (DELETE) every tick — no periodic-checkpoint wiring
-    is needed for this low-volume table.
-
-    Non-autocommit variant: a single INSERT has no read-modify-write race, so
-    the BEGIN IMMEDIATE pattern used by ``_open_overrides_db`` for pin-order
-    serialization is unnecessary here.
-    """
-    db_path = _park_eviction_db_path(project_root)
-    await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
-    db = await connect_daemon(str(db_path))
-    await apply_full_durability_pragmas(db, busy_timeout_ms=5000)
-    await db.executescript(_PARK_EVICTION_SCHEMA)
-    return db
+def _override_validation_error(exc: OverrideValidationError) -> dict[str, Any]:
+    return {'error': str(exc), 'error_type': 'ValidationError'}
 
 
 _CATEGORY_MEANINGS: Mapping[MemoryCategory, str] = MappingProxyType({
@@ -12459,12 +12275,11 @@ def create_mcp_server(
     # ------------------------------------------------------------------
     # Scheduler-override tools
     #
-    # These four tools operate on
-    # ``<project_root>/data/orchestrator/scheduler_overrides.db`` directly
-    # via aiosqlite.  They duplicate the SQL semantics from
-    # orchestrator.overrides.OverrideStore (no import) — the same
-    # ossified-contract pattern as TERMINAL_STATUSES at
-    # fused_memory/middleware/task_interceptor.py:108-112.
+    # These four tools read and write
+    # ``<project_root>/data/orchestrator/scheduler_overrides.db`` through
+    # shared.scheduler_overrides.OverrideStore, called via asyncio.to_thread;
+    # the store owns the SQL, the transactions and the argument validation,
+    # and the tools render its results and errors as response dicts.
     #
     # Invariant: overrides live in scheduler_overrides.db, physically separate
     # from the tasks store.  set_task_status writes to the tasks store via
@@ -12507,142 +12322,28 @@ def create_mcp_server(
             return _normalized
         project_root = _normalized
 
-        if boost_tier is not None and boost_tier not in PRIORITY_TIERS:
-            return {
-                'error': f'boost_tier must be one of {list(PRIORITY_TIERS)}; got {boost_tier!r}',
-                'error_type': 'ValidationError',
-            }
-
-        # Guard: pin_order without pinned=True is an invariant violation.
-        # Mirrors orchestrator/src/orchestrator/overrides.py:151-155.
-        if pin_order is not None and pinned is not True:
-            return {
-                'error': (
-                    'pin_order may only be supplied together with pinned=True; '
-                    f'got pin_order={pin_order!r} with pinned={pinned!r}'
-                ),
-                'error_type': 'ValidationError',
-            }
-
-        now_iso = datetime.now(UTC).isoformat()
-        ttl_until_iso: str | None = None
-        if ttl_secs is not None:
-            from datetime import timedelta
-
-            ttl_until_iso = (datetime.now(UTC) + timedelta(seconds=ttl_secs)).isoformat()
-
-        db = await _open_overrides_db(project_root, autocommit=True)
-        collision_response: dict[str, Any] | None = None
+        ttl_until = (
+            datetime.now(UTC) + timedelta(seconds=ttl_secs) if ttl_secs is not None else None
+        )
         try:
-            # Acquire a write lock up-front (IMMEDIATE) so the MAX(pin_order)
-            # read and the subsequent UPSERT are serialized against concurrent
-            # set_task_priority_override callers.  Without BEGIN IMMEDIATE
-            # two concurrent callers can both read MAX=N and both attempt
-            # to write N+1, producing a collision or silently duplicating
-            # pin_order values.  Mirrors source-of-truth at
-            # orchestrator/src/orchestrator/overrides.py:188-195.
-            await db.execute('BEGIN IMMEDIATE')
-            try:
-                # Auto-assign or preserve pin_order when pinning without an
-                # explicit order. Mirrors orchestrator/src/orchestrator/overrides.py:160-180.
-                if pinned is True and pin_order is None:
-                    already = await (
-                        await db.execute(
-                            'SELECT pin_order FROM overrides '
-                            'WHERE project_root=? AND task_id=? AND pinned=1',
-                            (project_root, task_id),
-                        )
-                    ).fetchone()
-                    if already is not None:
-                        pin_order = already[0]
-                    else:
-                        row = await (
-                            await db.execute(
-                                'SELECT COALESCE(MAX(pin_order), 0) + 1 '
-                                'FROM overrides WHERE project_root=? AND pinned=1',
-                                (project_root,),
-                            )
-                        ).fetchone()
-                        # Aggregate query always returns a row; assert for pyright.
-                        assert row is not None
-                        pin_order = row[0]
-
-                # Collision check for explicit or auto-assigned pin_order.
-                if pin_order is not None:
-                    existing = await (
-                        await db.execute(
-                            'SELECT task_id FROM overrides '
-                            'WHERE project_root=? AND pinned=1 AND pin_order=? AND task_id != ?',
-                            (project_root, pin_order, task_id),
-                        )
-                    ).fetchone()
-                    if existing:
-                        await db.execute('ROLLBACK')
-                        collision_response = {
-                            'error': 'pin_order_collision',
-                            'conflicting_task_id': existing[0],
-                            'pin_order': pin_order,
-                        }
-
-                if collision_response is None:
-                    pinned_int = int(pinned) if pinned is not None else None
-                    reserve_now_int = int(reserve_now) if reserve_now is not None else None
-
-                    # CASE WHEN ?=0 THEN NULL ELSE COALESCE(?, pin_order) END
-                    # — passing pinned=False (pinned_int=0) zeroes pinned AND
-                    # nulls pin_order in one atomic write, preserving the
-                    # structural invariant `pinned=0 → pin_order IS NULL`.
-                    # Mirrors orchestrator/src/orchestrator/overrides.py:252-253.
-                    await db.execute(
-                        """
-                        INSERT INTO overrides
-                            (project_root, task_id, boost_tier, pinned, pin_order,
-                             reserve_now, ttl_until, created_at, updated_at, source)
-                        VALUES (?, ?, ?, COALESCE(?, 0), ?, COALESCE(?, 0), ?, ?, ?, ?)
-                        ON CONFLICT(project_root, task_id) DO UPDATE SET
-                            boost_tier  = COALESCE(?, boost_tier),
-                            pinned      = COALESCE(?, pinned),
-                            pin_order   = CASE WHEN ?=0 THEN NULL
-                                               ELSE COALESCE(?, pin_order) END,
-                            reserve_now = COALESCE(?, reserve_now),
-                            ttl_until   = COALESCE(?, ttl_until),
-                            updated_at  = ?,
-                            source      = ?
-                        """,
-                        (
-                            # INSERT values
-                            project_root,
-                            task_id,
-                            boost_tier,
-                            pinned_int,
-                            pin_order,
-                            reserve_now_int,
-                            ttl_until_iso,
-                            now_iso,
-                            now_iso,
-                            _OPERATOR_SOURCE,
-                            # UPDATE SET values
-                            boost_tier,
-                            pinned_int,
-                            pinned_int,
-                            pin_order,
-                            reserve_now_int,
-                            ttl_until_iso,
-                            now_iso,
-                            _OPERATOR_SOURCE,
-                        ),
-                    )
-                    await db.execute('COMMIT')
-            except Exception:
-                with contextlib.suppress(Exception):
-                    await db.execute('ROLLBACK')
-                raise
-        finally:
-            await db.close()
-
-        if collision_response is not None:
-            return collision_response
-
+            await asyncio.to_thread(
+                _set_override_sync,
+                project_root,
+                task_id,
+                boost_tier=boost_tier,
+                pinned=pinned,
+                pin_order=pin_order,
+                reserve_now=reserve_now,
+                ttl_until=ttl_until,
+            )
+        except OverrideValidationError as exc:
+            return _override_validation_error(exc)
+        except PinOrderCollision as exc:
+            return {
+                'error': 'pin_order_collision',
+                'conflicting_task_id': exc.conflicting_task_id,
+                'pin_order': exc.pin_order,
+            }
         return {'success': True, 'task_id': task_id}
 
     @mcp.tool()
@@ -12668,51 +12369,10 @@ def create_mcp_server(
             return _normalized
         project_root = _normalized
 
-        if field is not None and field not in _VALID_CLEAR_FIELDS:
-            return {
-                'error': (
-                    f'field must be one of {sorted(_VALID_CLEAR_FIELDS)} or None; got {field!r}'
-                ),
-                'error_type': 'ValidationError',
-            }
-
-        now_iso = datetime.now(UTC).isoformat()
-        db = await _open_overrides_db(project_root)
         try:
-            if field is None:
-                await db.execute(
-                    'DELETE FROM overrides WHERE project_root=? AND task_id=?',
-                    (project_root, task_id),
-                )
-            elif field == 'boost_tier':
-                await db.execute(
-                    'UPDATE overrides SET boost_tier=NULL, updated_at=? '
-                    'WHERE project_root=? AND task_id=?',
-                    (now_iso, project_root, task_id),
-                )
-            elif field == 'pinned':
-                # Clearing pinned also clears pin_order.
-                # Mirrors orchestrator/src/orchestrator/overrides.py:267-271.
-                await db.execute(
-                    'UPDATE overrides SET pinned=0, pin_order=NULL, updated_at=? '
-                    'WHERE project_root=? AND task_id=?',
-                    (now_iso, project_root, task_id),
-                )
-            elif field == 'reserve_now':
-                await db.execute(
-                    'UPDATE overrides SET reserve_now=0, updated_at=? '
-                    'WHERE project_root=? AND task_id=?',
-                    (now_iso, project_root, task_id),
-                )
-            else:  # 'ttl'
-                await db.execute(
-                    'UPDATE overrides SET ttl_until=NULL, updated_at=? '
-                    'WHERE project_root=? AND task_id=?',
-                    (now_iso, project_root, task_id),
-                )
-            await db.commit()
-        finally:
-            await db.close()
+            await asyncio.to_thread(_clear_override_sync, project_root, task_id, field)
+        except OverrideValidationError as exc:
+            return _override_validation_error(exc)
 
         return {'success': True, 'task_id': task_id, 'field': field}
 
@@ -12730,85 +12390,16 @@ def create_mcp_server(
         Args:
             project_root: Absolute path to project root.
             ordered_task_ids: New ordering — first element gets pin_order=1.
-
-        Mirrors orchestrator/src/orchestrator/overrides.py:289-329.
         """
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
 
-        # Normalise CSV string input. Mirrors overrides.py:300-301.
-        if isinstance(ordered_task_ids, str):
-            ordered_task_ids = [t.strip() for t in ordered_task_ids.split(',') if t.strip()]
-
-        # Duplicate-id guard MUST run before the set-equality check below,
-        # otherwise an input like ['A','A','B','C'] when the current pin set is
-        # {'A','B','C'} would pass set-equality and the rewrite loop would
-        # silently produce pin_orders that don't match the user's request
-        # (UPDATE A→1 then A→2, B→3, C→4 — creating gaps/duplicates depending
-        # on order).  Mirrors orchestrator/src/orchestrator/overrides.py:352-355.
-        if len(ordered_task_ids) != len(set(ordered_task_ids)):
-            seen: set[str] = set()
-            dups: list[str] = []
-            for tid in ordered_task_ids:
-                if tid in seen and tid not in dups:
-                    dups.append(tid)
-                seen.add(tid)
-            return {
-                'error': (
-                    f'reorder_pin_queue: duplicate task ids in input: '
-                    f'{ordered_task_ids!r} (duplicates: {sorted(dups)!r})'
-                ),
-                'error_type': 'ValidationError',
-            }
-
-        now_iso = datetime.now(UTC).isoformat()
-        # Use autocommit=True so we can issue BEGIN IMMEDIATE, making the
-        # set-equality SELECT and the rewrite loop a single atomic
-        # read-then-write under a write lock.  Without BEGIN IMMEDIATE a
-        # concurrent set_task_priority_override(pinned=True) call could pin
-        # a new task between the SELECT and the UPDATE loop, invalidating
-        # the set-equality invariant that was checked before the writes.
-        # Mirrors set_task_priority_override's concurrency pattern above.
-        db = await _open_overrides_db(project_root, autocommit=True)
         try:
-            await db.execute('BEGIN IMMEDIATE')
-            try:
-                # Set-equality check before writing.
-                # Mirrors orchestrator/src/orchestrator/overrides.py:303-312.
-                cursor = await db.execute(
-                    'SELECT task_id FROM overrides WHERE project_root=? AND pinned=1',
-                    (project_root,),
-                )
-                current_rows = await cursor.fetchall()
-                current_set = {r[0] for r in current_rows}
-                supplied_set = set(ordered_task_ids)
-                if supplied_set != current_set:
-                    await db.execute('ROLLBACK')
-                    return {
-                        'error': (
-                            f'reorder_pin_queue: ids do not match current pin queue. '
-                            f'supplied={sorted(supplied_set)!r}, '
-                            f'expected={sorted(current_set)!r}'
-                        ),
-                        'error_type': 'ValidationError',
-                    }
-
-                # Single-transaction rewrite. Mirrors overrides.py:318-326.
-                for idx, tid in enumerate(ordered_task_ids, start=1):
-                    await db.execute(
-                        'UPDATE overrides SET pin_order=?, updated_at=? '
-                        'WHERE project_root=? AND task_id=?',
-                        (idx, now_iso, project_root, tid),
-                    )
-                await db.execute('COMMIT')
-            except Exception:
-                with contextlib.suppress(Exception):
-                    await db.execute('ROLLBACK')
-                raise
-        finally:
-            await db.close()
+            await asyncio.to_thread(_reorder_pin_queue_sync, project_root, ordered_task_ids)
+        except OverrideValidationError as exc:
+            return _override_validation_error(exc)
 
         return {'success': True}
 
@@ -12836,32 +12427,7 @@ def create_mcp_server(
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
-        db = await _open_overrides_db(project_root)
-        try:
-            cursor = await db.execute(
-                'SELECT task_id, boost_tier, pinned, pin_order, reserve_now, '
-                'ttl_until, source '
-                'FROM overrides '
-                'WHERE project_root=? AND pinned=1 '
-                'ORDER BY pin_order ASC',
-                (project_root,),
-            )
-            rows = await cursor.fetchall()
-            pin_queue = [
-                {
-                    'task_id': r[0],
-                    'boost_tier': r[1],
-                    'pinned': bool(r[2]),
-                    'pin_order': r[3],
-                    'reserve_now': bool(r[4]),
-                    'ttl_until': r[5],
-                    'source': r[6],
-                }
-                for r in rows
-            ]
-            return {'pin_queue': pin_queue}
-        finally:
-            await db.close()
+        return {'pin_queue': await asyncio.to_thread(_pin_queue_sync, project_root)}
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -12954,8 +12520,8 @@ def create_mcp_server(
         before storage — the same form the scheduler drain matches on via
         ``WHERE project_root = str(Path(config.project_root).resolve())``.
         A non-canonical stored value would cause the scheduler to silently never
-        drain the row (explicit interop contract documented in
-        orchestrator/src/orchestrator/park_eviction_requests.py _canonical_root).
+        drain the row (the store canonicalises on both enqueue and drain:
+        ``shared/src/shared/scheduler_overrides.py::ParkEvictionRequestStore``).
 
         Args:
             task_id: The task id that currently holds a stranded module lock.
@@ -12981,19 +12547,8 @@ def create_mcp_server(
         # is already the main checkout (worktree redirect applied); .resolve()
         # makes it the stable canonical string.
         canonical_root = str(Path(_normalized).resolve())
-        db = None
-        try:
-            db = await _open_park_eviction_db(canonical_root)
-            await db.execute(
-                'INSERT INTO park_eviction_requests (task_id, project_root, requested_at) '
-                'VALUES (?, ?, ?)',
-                (task_id, canonical_root, datetime.now(UTC).isoformat()),
-            )
-            await db.commit()
-            return {'requested': True, 'task_id': task_id}
-        finally:
-            if db is not None:
-                await db.close()
+        await asyncio.to_thread(_enqueue_park_eviction_sync, task_id, canonical_root)
+        return {'requested': True, 'task_id': task_id}
 
     @mcp.tool()
     @mcp_tool_errors()

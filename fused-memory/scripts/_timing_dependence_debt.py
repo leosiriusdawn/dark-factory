@@ -42,6 +42,10 @@
 # shared/tests/test_usage_gate_scope_attribution.py,
 # shared/tests/test_concurrency.py and shared/tests/test_usage_gate.py onto the
 # gate's public seam, removing their wall-clock waits; those entries left.
+# Task 6718 moved orchestrator/tests/test_overrides.py to
+# shared/tests/test_scheduler_overrides.py, with the override-store pragma tests
+# of orchestrator/tests/test_sqlite_pragmas.py, and replaced the one sleep each
+# file carried with a non-waiting lock probe; both entries left.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -223,7 +227,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_merge_speculation.py': 1,
     'orchestrator/tests/test_merge_verify_survivor_barrier.py': 1,
     'orchestrator/tests/test_offline_lane_records.py': 1,
-    'orchestrator/tests/test_overrides.py': 1,
     'orchestrator/tests/test_plan_markup_stamp.py': 1,
     'orchestrator/tests/test_prompt_opt_package_imports.py': 1,
     'orchestrator/tests/test_pyright_gate_for_workflow_e2e.py': 1,
@@ -235,7 +238,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_session_hooks_bash.py': 1,
     'orchestrator/tests/test_session_ownership_probes.py': 1,
     'orchestrator/tests/test_singleton_lock.py': 1,
-    'orchestrator/tests/test_sqlite_pragmas.py': 1,
     'orchestrator/tests/test_supervision_composition_integration_gate.py': 1,
     'orchestrator/tests/test_systemd_inspect.py': 1,
     'orchestrator/tests/test_verify_admission_wiring.py': 1,
