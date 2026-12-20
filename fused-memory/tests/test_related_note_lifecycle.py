@@ -24,11 +24,12 @@ from fused_memory.memory_metadata import (
 from fused_memory.server.grouped_read import child_parent_id
 
 _HEX = 'a' * 64
+_FIXED_ID = '0b7e2c1a-4f3d-4c5e-9a8b-7c6d5e4f3a2b'
 
 
 def _valid(**overrides) -> dict:
     fields = {
-        'earlier_id': new_id(),
+        'earlier_id': _FIXED_ID,
         'scope': PROJECT,
         'source_digest': _HEX,
         'earlier_digest': 'b' * 64,
@@ -48,7 +49,7 @@ class TestReferenceVocabulary:
 
     @pytest.mark.parametrize(('field', 'value'), [
         ('earlier_id', 'abc123'),
-        ('earlier_id', new_id().replace('-', '')),
+        ('earlier_id', _FIXED_ID.replace('-', '')),
         ('source_digest', 'A' * 64),
         ('source_digest', 'a' * 63),
         ('earlier_digest', 'g' * 64),
