@@ -1,34 +1,26 @@
 """Halt-owner contracts for the single-task ``_handle_*`` merge-halt handlers.
 
-The handlers split into TWO shapes, and this module pins both.
+All five handlers share ONE shape: ESCALATE WITHOUT WAITING.  They are
+``_handle_wip_conflict`` (BLOCKED, plus a durable ``merge_retry_pending``
+stamp so the re-dispatch after resolution goes straight back to the merge),
+``_handle_wip_recovery`` (DONE: the merge already landed) and the trio
+``_handle_stash_failed`` / ``_handle_unmerged_state`` /
+``_handle_wip_recovery_no_advance`` (BLOCKED).  Each files the halt-owning L1
+through ``_file_halt_owning_l1`` and returns at once, so the slot, the lane and
+the merge queue are never held on an unbounded wait (spec
+``docs/task-escalation-state-spec.md`` §7.9 / §8-E3, INV-6 + INV-7; task 3537
+for the trio, task 4838 for the other two).
 
-WAITING shape — ``_handle_wip_conflict`` (REQUEUED: the wait IS its retry
-mechanism) and ``_handle_wip_recovery`` (DONE: the merge landed).  These follow::
-
-    escalation_queue.submit(esc)
-    merge_worker.set_halt_owner(esc.id)
-    await self._escalation_event.wait()
-
-Without a try/except around that await, a CancelledError leaves
-halt_owner_esc_id set with no live workflow to clear it, blocking the merge
-queue permanently — so task 1448 hardened them to release the halt on
-cancellation, and ``*_releases_halt_on_cancel`` pins that.
-
-ESCALATE-AND-BLOCK shape — the merge-halt TRIO ``_handle_stash_failed`` /
-``_handle_unmerged_state`` / ``_handle_wip_recovery_no_advance``, i.e. exactly
-the handlers that return BLOCKED.  Task 3537 (spec
-``docs/task-escalation-state-spec.md`` §7.9 / §8-E3, INV-6 + INV-7) rewrote them
-to file the halt-owning L1 and return immediately, so the slot/lane/queue are
-never held on an unbounded wait and the task row is parked ``blocked`` rather
-than left ``in-progress`` with no claimant.  For these the cancellation contract
-is INVERTED: there is no in-handler await to interrupt and no cleanup to run, so
-an exit must NEVER unhalt — the sole unhalt edge is the durable record's
-resolution.  See the tombstone comment mid-module and
+The cancellation contract is therefore the INVERSE of task 1448's old
+waiting-shape hardening: there is no in-handler await to interrupt and no
+cleanup to run, so an exit must NEVER unhalt — the sole unhalt edge is the
+durable record's resolution.  See the tombstone comment mid-module and
 ``test_trio_cancellation_never_unhalts``.
 
 See: task 1448 (Protect merge-queue halt owner registration from workflow
 cancellation), task 1765 (orphan-halt guards), task 2758 (stash_failed),
-task 3537 (merge-halt trio escalates-and-blocks).
+task 3537 (merge-halt trio escalates-and-blocks), task 4838 (the last two
+waiting handlers converted; ``_submit_halt_escalation_and_wait`` deleted).
 """
 
 from __future__ import annotations
@@ -36,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -256,123 +249,27 @@ def test_build_wip_halt_escalation_text_stash_failed_empty_dirty_files(
 
 
 # ---------------------------------------------------------------------------
-# Step 1: _handle_wip_conflict
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_handle_wip_conflict_releases_halt_on_cancel(
-    workflow: TaskWorkflow,
-    fake_worker: _FakeMergeWorker,
-) -> None:
-    """Cancelling mid-await releases halt owner and un-halts the merge queue.
-
-    Without the fix, CancelledError escapes _handle_wip_conflict leaving
-    halt_owner_esc_id set, so _on_escalation_resolved never fires unhalt_wip
-    and the merger loop blocks forever.
-
-    Must fail today (pre-fix): the handler has no try/except around the await.
-    """
-    # Simulate the state the merge worker enters before calling the handler:
-    # the queue is halted and the handler is invoked to register the escalation.
-    fake_worker.halt_for_wip('wip_conflict')
-
-    task = asyncio.create_task(
-        workflow._handle_wip_conflict(
-            MergeOutcome(status='wip_halted', overlap_files=['x.py']),
-            'task/1448',
-        )
-    )
-
-    # Wait for the handler to submit the escalation and register the halt owner
-    # before we cancel — ensures we're testing the cancel-mid-await scenario,
-    # not a cancel-before-await race.
-    await _poll_until(lambda: fake_worker.halt_owner_esc_id is not None)
-
-    # Cancel the workflow task — simulates harness tearing down a stalled workflow.
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    # (a) Halt owner must be cleared — no orphaned registration.
-    assert fake_worker.halt_owner_esc_id is None, (
-        'halt_owner_esc_id must be cleared after workflow cancellation '
-        '(orphan halt blocks the merge queue forever)'
-    )
-    # (b) Merge queue must be un-halted.
-    assert fake_worker.is_wip_halted is False, (
-        'is_wip_halted must be False after workflow cancellation'
-    )
-    # (c) The un-halt must carry the workflow_cancelled reason for observability.
-    assert fake_worker.last_unhalt_reason == 'workflow_cancelled', (
-        f'expected reason="workflow_cancelled", got {fake_worker.last_unhalt_reason!r}'
-    )
-
-
-# ---------------------------------------------------------------------------
-# Step 3: _handle_wip_recovery
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_handle_wip_recovery_releases_halt_on_cancel(
-    workflow: TaskWorkflow,
-    fake_worker: _FakeMergeWorker,
-) -> None:
-    """Cancel mid-await in _handle_wip_recovery releases halt owner.
-
-    _handle_wip_recovery fires when the merge landed on main but the stash pop
-    conflicted.  It submits an escalation and waits — same risk as wip_conflict.
-
-    Must fail today (pre-fix): the handler has no try/except around the await.
-    """
-    fake_worker.halt_for_wip('done_wip_recovery')
-
-    task = asyncio.create_task(
-        workflow._handle_wip_recovery(
-            MergeOutcome(
-                status='done_wip_recovery',
-                recovery_branch='wip/r1',
-                merge_sha='deadbeef',
-            ),
-        )
-    )
-
-    await _poll_until(lambda: fake_worker.halt_owner_esc_id is not None)
-
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert fake_worker.halt_owner_esc_id is None, (
-        'halt_owner_esc_id must be cleared after workflow cancellation'
-    )
-    assert fake_worker.is_wip_halted is False, (
-        'is_wip_halted must be False after workflow cancellation'
-    )
-    assert fake_worker.last_unhalt_reason == 'workflow_cancelled', (
-        f'expected reason="workflow_cancelled", got {fake_worker.last_unhalt_reason!r}'
-    )
-
-
-# ---------------------------------------------------------------------------
-# Task 3537: the INVERSE of the two deleted `*_releases_halt_on_cancel` tests.
+# Tombstone (tasks 3537 and 4838): the four deleted `*_releases_halt_on_cancel`
+# tests.
 #
+# `test_handle_wip_conflict_releases_halt_on_cancel`,
+# `test_handle_wip_recovery_releases_halt_on_cancel`,
 # `test_handle_wip_recovery_no_advance_releases_halt_on_cancel` and
 # `test_handle_unmerged_state_releases_halt_on_cancel` used to live here.  They
 # cancelled the handler mid-await and asserted
 # `last_unhalt_reason == 'workflow_cancelled'` with the owner cleared — task
-# 1448's cancellation-orphan hardening of the WAITING shape, and the precise
-# OPPOSITE of spec §7.9, which requires the rewritten handlers to exit WITHOUT
-# ever running that cleanup.  Once these two handlers no longer wait there is no
-# in-handler await to interrupt and no cleanup path to run, so keeping them
-# would force the very unhalt edge the spec forbids.
+# 1448's cancellation-orphan hardening of the old WAITING shape, and the precise
+# OPPOSITE of spec §7.9, which requires the handlers to exit WITHOUT ever
+# running that cleanup.  Task 3537 retired the trio's pair; task 4838 converted
+# `_handle_wip_conflict` and `_handle_wip_recovery` to the same non-waiting
+# shape, retired their pair, and deleted `_submit_halt_escalation_and_wait`.
+# With no in-handler await left there is nothing to interrupt and no cleanup
+# path to run, so keeping these tests would force the very unhalt edge the spec
+# forbids.
 #
-# The two SIBLING cancel tests above (`_handle_wip_conflict`,
-# `_handle_wip_recovery`) are deliberately left in place: those handlers still
-# wait and still need the 1448 cleanup, which is what keeps this from being a
-# blanket weakening of cancellation coverage.
-#
-# Their replacement — the INVERSE pin, `test_trio_cancellation_never_unhalts` —
-# lives with the other boundary-#13 trio tests at the bottom of this module.
+# Their replacement — the INVERSE pin, `test_trio_cancellation_never_unhalts`,
+# run over all five handlers — lives with the other boundary-#13 tests at the
+# bottom of this module.
 # ---------------------------------------------------------------------------
 
 
@@ -390,14 +287,15 @@ async def test_submit_failure_does_not_register_halt_owner(
     The helper orders: submit → set_halt_owner.  A registered owner with no
     pending escalation cannot be resolved by _on_escalation_resolved, so the
     halt would be permanent.  This pin ensures submit-first ordering is
-    preserved through any future refactor of _submit_halt_escalation_and_wait.
+    preserved through any future refactor of _file_halt_owning_l1.
 
     The test replaces submit with a function that raises RuntimeError and calls
     _handle_wip_conflict directly (no asyncio.Task wrapper) — the RuntimeError
     must propagate and halt_owner_esc_id must remain None.
 
-    This test must pass immediately after step-2 (helper preserves the
-    submit-before-set_halt_owner ordering that gives this property for free).
+    The shared filer ``_file_halt_owning_l1`` -> ``_submit_halt_owning_escalation``
+    preserves the submit-before-set_halt_owner ordering that gives this
+    property for free.
     """
     # Inject a failing submit — no halt_for_wip call needed, we're only testing
     # that a submit failure cannot corrupt the halt-owner state.
@@ -504,10 +402,9 @@ async def test_handle_wip_conflict_releases_orphan_halt_on_submit_failure(
     """A pre-engaged merger halt is released when submit() raises inside
     _handle_wip_conflict, via the new guard in _submit_halt_owning_escalation.
 
-    _submit_halt_escalation_and_wait's existing try/except does NOT cover this
-    case: it wraps emit+await (lines after the _submit_halt_owning_escalation
-    call), so a submit failure escapes before the try. The guard in the shared
-    helper closes the gap for both the single-task path and the train path.
+    The guard in the shared helper ``_submit_halt_owning_escalation`` closes
+    the gap for every single-task handler and for the train path, which all
+    file through ``_file_halt_owning_l1``.
 
     Must FAIL today (pre-fix): no guard in _submit_halt_owning_escalation.
     """
@@ -614,7 +511,7 @@ async def test_submit_failure_does_not_release_foreign_owned_halt(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('handler_id,expected_outcome', [
-    ('wip_conflict', WorkflowOutcome.REQUEUED),
+    ('wip_conflict', WorkflowOutcome.BLOCKED),
     ('wip_recovery', WorkflowOutcome.DONE),
     ('wip_recovery_no_advance', WorkflowOutcome.BLOCKED),
     ('unmerged_state', WorkflowOutcome.BLOCKED),
@@ -717,27 +614,38 @@ async def test_handler_warns_on_orphan_halt_when_no_escalation_queue(
 
 
 # ---------------------------------------------------------------------------
-# Task 3537 / boundary #13: the merge-halt trio ESCALATES AND BLOCKS.
+# Task 3537 / boundary #13, extended by task 4838: every single-task
+# merge-halt handler ESCALATES WITHOUT WAITING.
 #
 # Spec docs/task-escalation-state-spec.md §7.9 / §8-E3, INV-6
 # (status-matches-liveness) and INV-7 (holds-owned-and-bounded).
 #
-# The three BLOCKED-returning halt handlers used to file an L1 and then
+# The handlers used to file an L1 and then
 # `await self._submit_halt_escalation_and_wait(esc)` — an UNBOUNDED wait while
-# holding the slot, the locks, the lane and the merge queue (INV-7/S5), tailed
-# by a bare `return WorkflowOutcome.BLOCKED` that never wrote the task row
-# (INV-6/S1).  They now transplant `_escalate_train_halt`'s landed non-waiting
-# shape: defensive owner re-check -> `_submit_halt_owning_escalation` ->
-# `_mark_blocked(..., skip_escalation=True)`.
-#
-# The two SIBLING handlers keep waiting and are deliberately out of scope:
-# `_handle_wip_conflict` returns REQUEUED (the wait IS its retry mechanism) and
-# `_handle_wip_recovery` returns DONE (the merge landed).  Their
-# `*_releases_halt_on_cancel` tests above must stay untouched.
+# holding the slot, the locks, the lane and the merge queue (INV-7/S5).  They
+# now share `_escalate_train_halt`'s non-waiting shape: defensive owner
+# re-check -> `_submit_halt_owning_escalation` -> return.  The four that did
+# not land the merge park the row via `_mark_blocked(..., skip_escalation=True)`
+# (`_handle_wip_conflict` first stamps `merge_retry_pending`, its durable
+# retry obligation); `_handle_wip_recovery` returns DONE because the merge is
+# already on main.
 # ---------------------------------------------------------------------------
 
-def _invoke_trio_handler(workflow: TaskWorkflow, handler_id: str):
-    """Return the un-awaited coroutine for one merge-halt trio handler."""
+def _invoke_halt_handler(workflow: TaskWorkflow, handler_id: str):
+    """Return the un-awaited coroutine for one single-task merge-halt handler."""
+    if handler_id == 'wip_halted':
+        return workflow._handle_wip_conflict(
+            MergeOutcome(status='wip_halted', overlap_files=['x.py']),
+            'task/x',
+        )
+    if handler_id == 'done_wip_recovery':
+        return workflow._handle_wip_recovery(
+            MergeOutcome(
+                status='done_wip_recovery',
+                recovery_branch='wip/r1',
+                merge_sha='deadbeef',
+            ),
+        )
     if handler_id == 'stash_failed':
         return workflow._handle_stash_failed(
             MergeOutcome(status='stash_failed', dirty_files=['README.md']),
@@ -753,22 +661,26 @@ def _invoke_trio_handler(workflow: TaskWorkflow, handler_id: str):
                 status='wip_recovery_no_advance', recovery_branch='wip/r2',
             ),
         )
-    raise AssertionError(f'unknown trio handler {handler_id!r}')
+    raise AssertionError(f'unknown merge-halt handler {handler_id!r}')
 
 
-#: ``(handler_id, expected escalation category, token required in the summary)``
+#: ``(handler_id, expected outcome, expected escalation category, token
+#: required in the summary)``
 #:
 #: The category is NOT the handler name: ``_build_wip_halt_escalation_text``
-#: maps ``wip_recovery_no_advance`` to ``'wip_conflict'``.  Assert what the
-#: shared builder actually produces — the rehydration filter and
-#: ``_on_escalation_resolved`` both key on that category, not on the status.
-_TRIO = [
-    ('stash_failed', 'stash_failed', 'README.md'),
-    ('unmerged_state', 'unmerged_state', 'UU/AA/DD'),
-    ('wip_recovery_no_advance', 'wip_conflict', 'wip/r2'),
+#: maps ``wip_halted``, ``done_wip_recovery`` and ``wip_recovery_no_advance``
+#: to ``'wip_conflict'``.  Assert what the shared builder actually produces —
+#: the rehydration filter and ``_on_escalation_resolved`` both key on that
+#: category, not on the status.
+_HALT_HANDLERS = [
+    ('wip_halted', WorkflowOutcome.BLOCKED, 'wip_conflict', 'x.py'),
+    ('done_wip_recovery', WorkflowOutcome.DONE, 'wip_conflict', 'wip/r1'),
+    ('stash_failed', WorkflowOutcome.BLOCKED, 'stash_failed', 'README.md'),
+    ('unmerged_state', WorkflowOutcome.BLOCKED, 'unmerged_state', 'UU/AA/DD'),
+    ('wip_recovery_no_advance', WorkflowOutcome.BLOCKED, 'wip_conflict', 'wip/r2'),
 ]
 
-_TRIO_IDS = [row[0] for row in _TRIO]
+_HALT_HANDLER_IDS = [row[0] for row in _HALT_HANDLERS]
 
 #: The categories ``harness._rehydrate_merge_halt`` selects a halt owner from,
 #: and that ``_on_escalation_resolved``'s owner check can therefore unhalt on.
@@ -784,42 +696,71 @@ _TRAIN_STATE = {
 
 
 def _forbid_waiting_helper(workflow: TaskWorkflow) -> None:
-    """§7.9 constraint (a), enforced STRUCTURALLY.
+    """§7.9 constraint (a), enforced STRUCTURALLY while the helper exists.
 
-    ``_submit_halt_escalation_and_wait`` is the only thing on these paths that
-    owns an ``except BaseException -> unhalt_wip('workflow_cancelled')``
-    cleanup.  A rewrite that merely BOUNDED the wait would keep that cleanup one
-    stray cancellation away from un-halting the merge queue over a dirty tree.
-    Not calling the helper at all is what makes "never unhalts" a property of
-    the code's shape rather than of its timing — so pin the absence of the call,
-    not just the absence of its effect.
+    ``_submit_halt_escalation_and_wait`` owned the only
+    ``except BaseException -> unhalt_wip('workflow_cancelled')`` cleanup on
+    these paths.  A rewrite that merely BOUNDED the wait would keep that
+    cleanup one stray cancellation away from un-halting the merge queue over a
+    dirty tree, so the helper was deleted (task 4838).  Should anything
+    reintroduce it, replace it with a raising stand-in so a call fails loudly
+    instead of silently waiting.  Once it is gone this is a no-op, and the
+    ``asyncio.wait_for`` bound plus the not-set escalation event carry the
+    "never waits" property.
     """
+    if not hasattr(workflow, '_submit_halt_escalation_and_wait'):
+        return
+
     async def _never(*_args, **_kwargs):
         raise AssertionError(
-            'merge-halt trio must NOT route through '
+            'merge-halt handlers must NOT route through '
             '_submit_halt_escalation_and_wait (spec §7.9 constraint (a)): its '
             'except-BaseException cleanup unhalts the merge queue over a dirty '
             'project_root'
         )
 
-    workflow._submit_halt_escalation_and_wait = _never  # type: ignore[method-assign]
+    workflow._submit_halt_escalation_and_wait = _never  # type: ignore[attr-defined]
+
+
+def _assert_row_matches_outcome(
+    workflow: TaskWorkflow, handler_id: str, expected_outcome: WorkflowOutcome,
+) -> None:
+    """The row write that matches the slot exit: blocked for BLOCKED, none for DONE."""
+    assert isinstance(workflow.scheduler, FakeScheduler)
+    written = workflow.scheduler.statuses.get(workflow.task_id, [])
+    if expected_outcome == WorkflowOutcome.BLOCKED:
+        assert 'blocked' in written, (
+            f'{handler_id}: returning BLOCKED exits the slot, so the task row '
+            f'must be parked blocked; got {written!r}'
+        )
+    else:
+        assert 'blocked' not in written, (
+            f'{handler_id}: the merge landed, so the handler must not park the '
+            f'row blocked; got {written!r}'
+        )
+        assert workflow._merge_sha == 'deadbeef', (
+            f'{handler_id}: the on-main SHA must be captured for the done '
+            f'transition, got {workflow._merge_sha!r}'
+        )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('handler_id,expected_category,summary_token', _TRIO, ids=_TRIO_IDS)
+@pytest.mark.parametrize(
+    'handler_id,expected_outcome,expected_category,summary_token',
+    _HALT_HANDLERS, ids=_HALT_HANDLER_IDS,
+)
 async def test_trio_escalates_and_blocks_without_waiting(
     handler_id: str,
+    expected_outcome: WorkflowOutcome,
     expected_category: str,
     summary_token: str,
     workflow: TaskWorkflow,
     fake_worker: _FakeMergeWorker,
 ) -> None:
-    """Boundary #13, full contract, for each merge-halt trio handler.
+    """Boundary #13, full contract, for each single-task merge-halt handler.
 
-    RED today: the handler parks forever on ``_escalation_event.wait()``, so it
-    never returns and never writes the row.  ``asyncio.wait_for`` makes a
-    regression back to the unbounded wait fail loudly as a timeout rather than
-    hanging the suite.
+    ``asyncio.wait_for`` makes a regression back to an unbounded wait fail
+    loudly as a timeout rather than hanging the suite.
     """
     # Merger pre-engaged the (ownerless) halt, mirroring _map_advance_failure.
     fake_worker.halt_for_wip(handler_id)
@@ -827,11 +768,11 @@ async def test_trio_escalates_and_blocks_without_waiting(
     assert fake_worker.halt_owner_esc_id is None
     _forbid_waiting_helper(workflow)
 
-    # (a) bounded — returns BLOCKED without anything releasing an escalation event
+    # (a) bounded — returns without anything releasing an escalation event
     outcome = await asyncio.wait_for(
-        _invoke_trio_handler(workflow, handler_id), timeout=2,
+        _invoke_halt_handler(workflow, handler_id), timeout=2,
     )
-    assert outcome == WorkflowOutcome.BLOCKED
+    assert outcome == expected_outcome
     assert workflow._escalation_event is not None
     assert not workflow._escalation_event.is_set(), (
         'the handler must return on its own, not because something released '
@@ -854,7 +795,7 @@ async def test_trio_escalates_and_blocks_without_waiting(
     )
 
     # (c) halt still asserted and owned by that escalation — the sole unhalt
-    #     edge is now the durable record's resolution (harness
+    #     edge is the durable record's resolution (harness
     #     _on_escalation_resolved -> is_halt_owner -> unhalt_wip).
     assert fake_worker.is_wip_halted is True, (
         f'{handler_id}: the halt must survive the handler returning — the tree '
@@ -862,13 +803,8 @@ async def test_trio_escalates_and_blocks_without_waiting(
     )
     assert fake_worker.halt_owner_esc_id == esc.id
 
-    # (d) INV-6: the slot is freed, so the row must say so
-    assert isinstance(workflow.scheduler, FakeScheduler)
-    assert 'blocked' in workflow.scheduler.statuses.get(workflow.task_id, []), (
-        f'{handler_id}: returning BLOCKED exits the slot, so the task row must '
-        f'be parked blocked; got '
-        f'{workflow.scheduler.statuses.get(workflow.task_id, [])!r}'
-    )
+    # (d) INV-6: the row write matches the slot exit
+    _assert_row_matches_outcome(workflow, handler_id, expected_outcome)
 
     # (e) §7.9 constraint (a): nothing on this exit path unhalts
     assert fake_worker.last_unhalt_reason is None, (
@@ -879,9 +815,13 @@ async def test_trio_escalates_and_blocks_without_waiting(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('handler_id,expected_category,summary_token', _TRIO, ids=_TRIO_IDS)
+@pytest.mark.parametrize(
+    'handler_id,expected_outcome,expected_category,summary_token',
+    _HALT_HANDLERS, ids=_HALT_HANDLER_IDS,
+)
 async def test_trio_never_refiles_sibling_halt_category(
     handler_id: str,
+    expected_outcome: WorkflowOutcome,
     expected_category: str,
     summary_token: str,
     workflow: TaskWorkflow,
@@ -896,30 +836,26 @@ async def test_trio_never_refiles_sibling_halt_category(
     ``_escalate_train_halt`` used to carry inline (now shared: it delegates to
     ``_file_halt_owning_l1`` too).
 
-    Filing NOTHING is not the answer either (review amendment): the caller
-    tails into ``_mark_blocked(skip_escalation=True)``, so the task would be
-    parked ``blocked`` with ZERO escalations referencing it — a LEAVE-shaped
-    row for the ground-truth sweep, while resolving the SIBLING's L1 unhalts
-    the queue with no edge back to this task.  That is a silent permanent
-    strand.  So the branch files a NON-OWNING ``task_failure`` record naming
-    the owner: invisible to rehydration's filter and to the owner check, but
-    discoverable and resolvable for this task.
-
-    RED today: the handler unconditionally submits and calls ``set_halt_owner``,
-    tripping ``_FakeMergeWorker``'s owner-collision assertion.
+    Filing NOTHING is not the answer either (review amendment): a BLOCKED
+    caller tails into ``_mark_blocked(skip_escalation=True)``, so the task
+    would be parked ``blocked`` with ZERO escalations referencing it — a
+    LEAVE-shaped row for the ground-truth sweep, while resolving the SIBLING's
+    L1 unhalts the queue with no edge back to this task.  That is a silent
+    permanent strand.  So the branch files a NON-OWNING ``task_failure`` record
+    naming the owner: invisible to rehydration's filter and to the owner
+    check, but discoverable and resolvable for this task.
     """
     fake_worker.halt_for_wip(handler_id)
     fake_worker.force_owner('esc-foreign-1')
     _forbid_waiting_helper(workflow)
 
     outcome = await asyncio.wait_for(
-        _invoke_trio_handler(workflow, handler_id), timeout=2,
+        _invoke_halt_handler(workflow, handler_id), timeout=2,
     )
 
     # (a) still a truthful slot exit
-    assert outcome == WorkflowOutcome.BLOCKED
-    assert isinstance(workflow.scheduler, FakeScheduler)
-    assert 'blocked' in workflow.scheduler.statuses.get(workflow.task_id, [])
+    assert outcome == expected_outcome
+    _assert_row_matches_outcome(workflow, handler_id, expected_outcome)
 
     # (b) exactly ONE record, and NOT in a halt category
     assert workflow.escalation_queue is not None
@@ -978,30 +914,31 @@ def test_file_halt_owning_l1_threads_train_state(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('handler_id,expected_category,summary_token', _TRIO, ids=_TRIO_IDS)
+@pytest.mark.parametrize(
+    'handler_id,expected_outcome,expected_category,summary_token',
+    _HALT_HANDLERS, ids=_HALT_HANDLER_IDS,
+)
 async def test_trio_cancellation_never_unhalts(
     handler_id: str,
+    expected_outcome: WorkflowOutcome,
     expected_category: str,
     summary_token: str,
     workflow: TaskWorkflow,
     fake_worker: _FakeMergeWorker,
 ) -> None:
-    """Cancelling AROUND a rewritten trio handler can never un-halt the queue.
+    """Cancelling AROUND a merge-halt handler can never un-halt the queue.
 
-    The INVERSE of the two deleted ``*_releases_halt_on_cancel`` tests (see the
+    The INVERSE of the four deleted ``*_releases_halt_on_cancel`` tests (see the
     tombstone comment above ``test_submit_failure_does_not_register_halt_owner``).
     The halt is engaged because project_root is dirty / unmergeable, so
     releasing it on a teardown would let the whole fleet merge over that tree.
     Whether the handler completed first or was interrupted, the halt must stay
     engaged and ``unhalt_wip`` must never have been called.
-
-    RED today: the handler parks on ``_escalation_event.wait()``, so the cancel
-    lands mid-await and ``_submit_halt_escalation_and_wait``'s
-    ``except BaseException`` cleanup fires ``unhalt_wip('workflow_cancelled')``.
     """
     fake_worker.halt_for_wip(handler_id)
+    _forbid_waiting_helper(workflow)
 
-    task = asyncio.create_task(_invoke_trio_handler(workflow, handler_id))
+    task = asyncio.create_task(_invoke_halt_handler(workflow, handler_id))
     # Let the handler get as far as owning the halt, so the cancel lands at or
     # after the point where the OLD shape would have been parked on its wait.
     await _poll_until(lambda: fake_worker.halt_owner_esc_id is not None)
@@ -1022,3 +959,57 @@ async def test_trio_cancellation_never_unhalts(
         f'{handler_id}: the halt owner registration must survive cancellation — '
         f'clearing it would strand the halt with nothing to resolve it'
     )
+
+
+def _init_git_repo(path: Path) -> str:
+    """``git init`` *path* with one commit; return its HEAD sha."""
+    def _git(*args: str) -> str:
+        return subprocess.run(
+            ['git', *args], cwd=path, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    path.mkdir(parents=True, exist_ok=True)
+    _git('init', '-q')
+    _git('config', 'user.email', 'test@example.com')
+    _git('config', 'user.name', 'test')
+    (path / 'f.txt').write_text('x\n')
+    _git('add', 'f.txt')
+    _git('commit', '-q', '-m', 'init')
+    return _git('rev-parse', 'HEAD')
+
+
+@pytest.mark.asyncio
+async def test_wip_conflict_stamps_merge_retry_pending(
+    tmp_path: Path,
+    workflow: TaskWorkflow,
+    fake_worker: _FakeMergeWorker,
+) -> None:
+    """``_handle_wip_conflict``'s retry is DURABLE, not an in-slot wait.
+
+    The merge did not land, so the task owes a merge resubmission once the
+    halt-owning record is resolved.  The handler persists that obligation as
+    ``metadata.merge_retry_pending`` before parking the row, which is what lets
+    the re-dispatch resume straight to the merge via
+    ``_resume_merge_retry_if_pending`` (and survive a restart, which the old
+    in-RAM wait did not).
+    """
+    head = _init_git_repo(tmp_path / 'wt')
+    workflow.worktree = tmp_path / 'wt'
+    fake_worker.halt_for_wip('wip_halted')
+
+    outcome = await asyncio.wait_for(
+        _invoke_halt_handler(workflow, 'wip_halted'), timeout=10,
+    )
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    assert isinstance(workflow.scheduler, FakeScheduler)
+    stamps = [
+        md['merge_retry_pending']
+        for _tid, md in workflow.scheduler.update_task_calls
+        if isinstance(md, dict) and 'merge_retry_pending' in md
+    ]
+    assert stamps, (
+        'the handler must persist a merge_retry_pending stamp through '
+        f'scheduler.update_task; calls: {workflow.scheduler.update_task_calls!r}'
+    )
+    assert stamps[-1]['branch_head'] == head
