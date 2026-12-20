@@ -105,7 +105,7 @@ def expectations(**overrides) -> AuditExpectations:
     return AuditExpectations(**values)
 
 
-def rank(epoch_id: str, write_key: str, lifetime: int = 0) -> str:
+def rank(epoch_id: str, write_key: str, lifetime: int) -> str:
     """The sampler's rank, recomputed here from its stated definition."""
     joined = '\x00'.join((str(SEED), epoch_id, write_key, str(lifetime)))
     return hashlib.sha256(joined.encode()).hexdigest()
@@ -237,8 +237,9 @@ class TestDeterministicControls:
 
         membership = await collect_membership(store, epoch, sampler=SAMPLER)
 
-        eligible = sorted(['r-a', 'r-b', 'r-c'], key=lambda k: rank(epoch.epoch_id, k))
-        assert keys(membership.controls) == eligible[:2]
+        early = [t.evidence.record.key for t in membership.retained if t.evidence.record.key.write_key != 'r-late']
+        eligible = sorted(early, key=lambda key: rank(epoch.epoch_id, key.write_key, key.lifetime))
+        assert keys(membership.controls) == [key.write_key for key in eligible[:2]]
         assert membership.controls_short == 0
         assert len(membership.controls) == len(membership.changed)
         assert membership.sampler == SAMPLER and SAMPLER.version == CONTROL_SAMPLER_VERSION
@@ -655,12 +656,16 @@ async def rig(world):
     )
 
 
-async def two_changed(rig: Rig, *, corrects: bool = False) -> None:
-    """Two retained controls, then a plain and a preview-bearing separation of one earlier record."""
+async def two_changed(rig: Rig, *, corrects: bool = False, preview: bool = True) -> None:
+    """Two retained controls, then a plain and a preview-bearing separation of one earlier record.
+
+    Every child text shares :data:`CHILD_TEXT`, so with *preview* the preview of
+    ``w-d`` shows any span quoted from ``w-c``; *preview* False keeps both plain.
+    """
     await rig.trials.trial('w-a', minute=1, action=KEEP)
     await rig.trials.trial('w-b', minute=1.5, action=KEEP, parent_id='mem-parent-2')
     await rig.trials.trial('w-c', minute=2, action=STANDALONE)
-    await rig.trials.trial('w-d', minute=3, action=PREVIEW)
+    await rig.trials.trial('w-d', minute=3, action=PREVIEW if preview else STANDALONE)
     rig.ledger.run([
         swept('w-a', verdict=Verdict.SAME),
         swept('w-b', verdict=Verdict.SAME, parent_id='mem-parent-2'),
@@ -828,7 +833,7 @@ class TestOpFlags:
 
     @pytest.mark.asyncio
     async def test_corrects_conflict_missing_span_and_hidden_dispute_are_typed_flags(self, rig):
-        await two_changed(rig, corrects=True)
+        await two_changed(rig, corrects=True, preview=False)
         rig.astra.answers['harm'] = 'astra_harm_conflict.json'
         rig.siblings = Siblings({'mem-parent-1': {
             'amendments': [{
@@ -894,17 +899,22 @@ class TestRouteHealth:
 
 class TestBounds:
     @pytest.mark.asyncio
-    async def test_the_daily_cap_stops_calls_and_the_rest_stays_due(self, rig):
+    async def test_the_daily_cap_stops_calls_and_the_rest_stays_due(self, rig, tmp_path: Path):
         await two_changed(rig)
         rig.config = TriageAuditConfig(enabled=True, daily_call_cap=3)
+        # The cap is the audit ledger's: it charges every call.
+        rig.audit = AuditLedger(ledger_path(tmp_path / 'capped'), config=rig.config)
 
-        report = await rig.run()
+        try:
+            report = await rig.run()
+        finally:
+            rig.audit.close()
 
         assert report.outcome is RunOutcome.BUDGET_EXHAUSTED
         assert len(rig.opus.requests) + len(rig.astra.requests) == 3
         assert rig.gauge.peak == 1
         assert report.snapshot.queue['due'] == 18 - 3
-        assert rig.audit.calls_left(rig.clock()) == 0
+        assert report.counts['calls'] == 3
 
     @pytest.mark.asyncio
     async def test_the_wall_deadline_ends_the_run_with_a_finished_heartbeat(self, rig):
@@ -985,14 +995,15 @@ class TestInertAndReadOnly:
     @pytest.mark.asyncio
     async def test_a_run_writes_neither_the_link_heal_ledger_nor_the_rollout_store(self, rig):
         await two_changed(rig)
-        files = sorted(rig.ledger.path.parent.glob(f'{LEDGER_FILENAME}*'))
-        before_bytes = {path.name: path.read_bytes() for path in files}
+        before_bytes = rig.ledger.path.read_bytes()
         before_trials = (await collect_membership(rig.store, rig.epoch, sampler=SAMPLER)).as_record()
         before_rows = await rig.store.evaluated_trials(rig.epoch.epoch_id, limit=100)
 
         await rig.run()
 
-        after = sorted(rig.ledger.path.parent.glob(f'{LEDGER_FILENAME}*'))
-        assert {path.name: path.read_bytes() for path in after} == before_bytes
+        # A read-only WAL reader may leave its -shm coordination file; it writes no page.
+        assert rig.ledger.path.read_bytes() == before_bytes
+        wal = rig.ledger.path.with_name(f'{LEDGER_FILENAME}-wal')
+        assert not wal.exists() or wal.read_bytes() == b''
         assert (await collect_membership(rig.store, rig.epoch, sampler=SAMPLER)).as_record() == before_trials
         assert await rig.store.evaluated_trials(rig.epoch.epoch_id, limit=100) == before_rows

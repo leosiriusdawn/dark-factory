@@ -30,7 +30,22 @@ answers separately, the earliest exact sweep examination of every baseline
 link, the repair backlog, the rendering facts of every changed op and the
 reader lineage (Opus shares the sweep's family and brief, so there are never
 three independent raters). Any drift or unreadable store is a typed
-:class:`AuditRefusal`, and a refused snapshot is never decisive.
+:class:`AuditRefusal`, and a refused snapshot is never decisive. Each op also
+carries typed :class:`OpFlag` facts ζ blocks on (a CORRECTS sweep match, a
+reader's conflict, a loss span a read hides, a hidden dispute, an unresolved
+or overdue answer).
+
+:func:`run_audit` is one bounded run of the queue: it refuses before calling
+on any refusal but an incomplete membership, enrolls every member's questions
+as receipts, renders each earlier record once, then asks the due questions one
+request at a time, MEMBERSHIP before HARM before RENDERED, in item-id order. A
+RENDERED answer is due again when its earlier record's worst rendering changed.
+A route fault (a 429, a timeout, a refused key, a drifted model) is recorded
+on the route and sheds that reader's remaining work for the run, so a route
+that reopens takes one probe first; the daily cap and the wall deadline end
+the run. Every run leaves a heartbeat with its :class:`RunOutcome`, even when
+disabled. Nothing here writes ``link_heal.db`` or the rollout store, and no
+note text, prompt or reply is logged.
 """
 
 from __future__ import annotations
@@ -39,17 +54,24 @@ import asyncio
 import hashlib
 import heapq
 import json
-from collections.abc import Mapping, Sequence
+import logging
+import uuid
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from fused_memory.config.triage_audit import TriageAuditConfig
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.triage_audit_ledger import (
+    AuditKey,
     AuditLedger,
     AuditLedgerUnavailable,
+    RouteState,
+    RunOutcome,
     StoredReading,
 )
 from fused_memory.maintenance.triage_audit_render import (
@@ -59,6 +81,7 @@ from fused_memory.maintenance.triage_audit_render import (
     Rendering,
     RenderRefused,
     Separation,
+    SpanState,
     counterfactual_renderings,
     span_visibility,
     worst_rendering,
@@ -67,7 +90,12 @@ from fused_memory.maintenance.triage_readers import (
     ModelFamily,
     Question,
     QuoteField,
+    ReaderCall,
+    ReaderFault,
     ReaderId,
+    ReaderItem,
+    ReaderRoute,
+    ask_reader,
     normalized,
     questions_digest,
 )
@@ -86,6 +114,7 @@ from fused_memory.services.triage_evidence import (
     EpochState,
     EvaluatedCursor,
     EvaluatedTrial,
+    Phase,
     TrialKey,
     WorkState,
 )
@@ -95,6 +124,7 @@ from fused_memory.services.triage_store import MAX_PAGE, TriageStore, TriageStor
 __all__ = [
     'CONTROL_SAMPLER_VERSION',
     'SWEEP_FAMILY',
+    'AuditDeps',
     'AuditExpectations',
     'AuditItem',
     'AuditRefusal',
@@ -103,14 +133,19 @@ __all__ = [
     'MemberRole',
     'Membership',
     'OpAudit',
+    'OpFlag',
     'ReaderLineage',
     'RenderReport',
+    'RunReport',
     'SiblingSource',
     'audit_snapshot',
     'collect_membership',
     'render_separations',
+    'run_audit',
     'select_controls',
 ]
+
+logger = logging.getLogger(__name__)
 
 #: Bump when the control rule or the rank's inputs change; reported in every snapshot.
 CONTROL_SAMPLER_VERSION: Final = 1
@@ -129,6 +164,25 @@ _PAIR_QUESTIONS: Final[tuple[Question, ...]] = (Question.MEMBERSHIP, Question.HA
 class MemberRole(StrEnum):
     CHANGED = 'changed'
     CONTROL = 'control'
+
+
+class OpFlag(StrEnum):
+    """A fact about one op that ζ blocks a changed op on (PRD §4)."""
+
+    #: The earliest exact sweep examination judged the link CORRECTS.
+    CORRECTS = 'corrects'
+    #: A reader answered CONFLICT YES on the original pair.
+    CONFLICT = 'conflict'
+    #: A reader-quoted loss span shows in none of some read of the earlier record.
+    MISSING_SPAN = 'missing_span'
+    #: A reader found a necessary detail missing from the worst rendering, or could not tell.
+    MISSING_DETAIL = 'missing_detail'
+    #: The earlier record carries a contesting child that the separated note, read on its own, hides.
+    HIDDEN_DISPUTE = 'hidden_dispute'
+    #: Some reader's answer is missing, stale or ambiguous: never read as a NO.
+    UNRESOLVED = 'unresolved'
+    #: A question is still unanswered past its receipt deadline.
+    OVERDUE = 'overdue'
 
 
 class AuditRefusal(StrEnum):
@@ -411,6 +465,8 @@ class RenderReport:
 
     renderings: Mapping[tuple[str, str], tuple[Rendering, ...]] = field(default_factory=dict)
     refusal: RenderFault | None = None
+    #: The earlier records whose grouped block holds a contesting child.
+    disputed: frozenset[tuple[str, str]] = frozenset()
 
     def of(self, project_id: str, earlier_id: str) -> tuple[Rendering, ...]:
         return self.renderings.get((project_id, earlier_id), ())
@@ -447,6 +503,7 @@ async def render_separations(
     The earlier record's text is the latest settled pair's frozen parent text.
     """
     renderings: dict[tuple[str, str], tuple[Rendering, ...]] = {}
+    disputed: set[tuple[str, str]] = set()
     for (project_id, earlier_id), trials in separation_groups(membership).items():
         latest = trials[-1].pair
         assert latest is not None
@@ -459,7 +516,15 @@ async def render_separations(
             )
         except RenderRefused as refused:
             return RenderReport(refusal=refused.reason)
-    return RenderReport(renderings=renderings)
+        if _contested(block):
+            disputed.add((project_id, earlier_id))
+    return RenderReport(renderings=renderings, disputed=frozenset(disputed))
+
+
+def _contested(block: Mapping[str, Any] | None) -> bool:
+    """Whether *block* (``grouped_read`` shape) holds a child that contests its parent."""
+    amendments = (block or {}).get('amendments') or ()
+    return any(isinstance(entry, Mapping) and entry.get('contested') for entry in amendments)
 
 
 def _separation(trial: EvaluatedTrial) -> Separation:
@@ -557,6 +622,7 @@ class OpAudit:
     readings: Mapping[ReaderId, Mapping[Question, Mapping[str, Any] | None]]
     sweep: SweepMatch | None
     rendering: Mapping[str, Any] | None
+    flags: frozenset[OpFlag] = frozenset()
 
     @property
     def preview(self) -> bool:
@@ -582,6 +648,7 @@ class OpAudit:
             },
             'sweep': None if self.sweep is None else _match_record(self.sweep),
             'rendering': None if self.rendering is None else dict(self.rendering),
+            'flags': sorted(flag.value for flag in self.flags),
         }
 
 
@@ -641,11 +708,13 @@ class AuditSnapshot:
 class _LedgerView:
     readings: tuple[StoredReading, ...]
     queue: Mapping[str, Any]
+    overdue_items: frozenset[str] = frozenset()
 
 
 def _ledger_view(audit_ledger: AuditLedger, epoch_id: str, now: datetime) -> _LedgerView:
     due = audit_ledger.due(epoch_id, at=now)
     return _LedgerView(
+        overdue_items=frozenset(item.key.item_id for item in due if item.overdue),
         readings=audit_ledger.readings(epoch_id),
         queue={
             'due': len(due),
@@ -712,7 +781,7 @@ async def audit_snapshot(
     if membership is not None and membership.changed:
         refusals |= _render_refusals(renders, expected.renderer_version)
 
-    ops = () if membership is None else _ops(membership, matches, view.readings, renders)
+    ops = () if membership is None else _ops(membership, matches, view, renders)
     return AuditSnapshot(
         epoch_id=epoch.epoch_id,
         phase=epoch.phase.value,
@@ -748,11 +817,12 @@ def _render_refusals(renders: RenderReport | None, renderer_version: int) -> set
 def _ops(
     membership: Membership,
     matches: Sequence[SweepMatch],
-    readings: Sequence[StoredReading],
+    view: _LedgerView,
     renders: RenderReport | None,
 ) -> tuple[OpAudit, ...]:
     by_link = {match.link: match for match in matches}
-    by_item = {(reading.key.item_id, reading.key.reader): reading for reading in readings}
+    by_item = {(reading.key.item_id, reading.key.reader): reading for reading in view.readings}
+    disputed = renders.disputed if renders is not None else frozenset()
     items_of: dict[TrialKey, dict[Question, str]] = {}
     for item in membership.items():
         items_of.setdefault(item.key, {})[item.question] = item.item_id
@@ -771,6 +841,11 @@ def _ops(
                 for reader in ReaderId
             }
             link = baseline_link(trial)
+            sweep = None if link is None else by_link.get(link)
+            facts = None if renderings is None else _rendering_facts(trial, renderings, worst, answers)
+            flags = _flags(items, answers, sweep, facts, overdue_items=view.overdue_items)
+            if role is MemberRole.CHANGED and _earlier_key(trial) in disputed:
+                flags.add(OpFlag.HIDDEN_DISPUTE)
             ops.append(OpAudit(
                 key=_key(trial),
                 role=role,
@@ -780,13 +855,49 @@ def _ops(
                 action=_action(trial),
                 items=items,
                 readings=answers,
-                sweep=None if link is None else by_link.get(link),
-                rendering=(
-                    None if renderings is None
-                    else _rendering_facts(trial, renderings, worst, answers)
-                ),
+                sweep=sweep,
+                rendering=facts,
+                flags=frozenset(flags),
             ))
     return tuple(ops)
+
+
+#: A rendered answer that leaves a necessary detail unverified.
+_DETAIL_WORDS: Final = frozenset({'YES', 'UNCLEAR'})
+
+
+def _flags(
+    items: Mapping[Question, str],
+    answers: Mapping[ReaderId, Mapping[Question, Mapping[str, Any] | None]],
+    sweep: SweepMatch | None,
+    facts: Mapping[str, Any] | None,
+    *,
+    overdue_items: frozenset[str],
+) -> set[OpFlag]:
+    """The op facts readable from its answers, sweep match and rendering facts."""
+    flags: set[OpFlag] = set()
+    if sweep is not None and sweep.corrects:
+        flags.add(OpFlag.CORRECTS)
+    for by_question in answers.values():
+        for question, answer in by_question.items():
+            if answer is None or answer.get('stale'):
+                flags.add(OpFlag.UNRESOLVED)
+                continue
+            reading = answer.get('reading') or {}
+            if question is Question.HARM:
+                if reading.get('conflict') == 'YES':
+                    flags.add(OpFlag.CONFLICT)
+                if reading.get('unclear'):
+                    flags.add(OpFlag.UNRESOLVED)
+            elif question is Question.RENDERED and reading.get('missing_detail') in _DETAIL_WORDS:
+                flags.add(OpFlag.MISSING_DETAIL)
+    if facts is not None and any(
+        SpanState.MISSING.value in states for read in facts['reads'] for states in read['spans'].values()
+    ):
+        flags.add(OpFlag.MISSING_SPAN)
+    if any(item in overdue_items for item in items.values()):
+        flags.add(OpFlag.OVERDUE)
+    return flags
 
 
 def _answer(
@@ -847,3 +958,247 @@ def _rendering_facts(
             for rendering in renderings
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# One bounded run.
+# ---------------------------------------------------------------------------
+
+#: The phases whose separations are audited (PRD §4: "in shadow and canary", and on).
+_AUDITED_PHASES: Final = frozenset({Phase.SHADOW, Phase.CANARY, Phase.FULL})
+#: Faults of the route rather than of the answer: recorded on the route, and they shed the reader.
+_ROUTE_FAULTS: Final = frozenset({
+    ReaderFault.THROTTLED, ReaderFault.QUOTA_EXHAUSTED, ReaderFault.AUTHENTICATION,
+    ReaderFault.LATE, ReaderFault.TRANSPORT, ReaderFault.MODEL_DRIFT, ReaderFault.MISSING_USAGE,
+})
+#: A refusal that makes any reader call pointless or unsafe. An incomplete membership is not one:
+#: in a live epoch some verdict is nearly always pending, and the members already known can be asked.
+_CALL_BLOCKING: Final = frozenset(AuditRefusal) - {AuditRefusal.MEMBERSHIP_INCOMPLETE}
+_QUESTION_ORDER: Final[Mapping[Question, int]] = {
+    Question.MEMBERSHIP: 0, Question.HARM: 1, Question.RENDERED: 2,
+}
+_COUNT_KEYS: Final = ('calls', 'readings', 'faults', 'enrolled', 'shed', 'skipped', 'unrouted')
+
+
+@dataclass(frozen=True)
+class AuditDeps:
+    """Everything one audit run reads, asks and writes through."""
+
+    store: TriageStore
+    link_heal_path: Path
+    audit_ledger: AuditLedger
+    #: The configured reader routes; an unconfigured reader has none.
+    routes: Mapping[ReaderId, ReaderRoute]
+    #: The transport each routed reader is asked on.
+    calls: Mapping[ReaderId, ReaderCall]
+    siblings: SiblingSource
+    renderer: RendererCommand
+    config: TriageAuditConfig
+    expected: AuditExpectations
+    clock: Callable[[], datetime]
+    text_cap: int = DEFAULT_AMENDMENT_TEXT_CHARS
+    read_timeout: float = READ_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True)
+class RunReport:
+    """One run's outcome, its counts and the snapshot it left; text-free."""
+
+    run_id: str
+    outcome: RunOutcome
+    counts: Mapping[str, int]
+    refusals: frozenset[AuditRefusal] = frozenset()
+    epoch_id: str | None = None
+    snapshot: AuditSnapshot | None = None
+
+    def as_record(self) -> dict[str, Any]:
+        return {
+            'run_id': self.run_id,
+            'outcome': self.outcome.value,
+            'counts': dict(self.counts),
+            'refusals': sorted(refusal.value for refusal in self.refusals),
+            'epoch_id': self.epoch_id,
+            'decisive': None if self.snapshot is None else self.snapshot.decisive,
+        }
+
+
+@dataclass(frozen=True)
+class _Work:
+    item: AuditItem
+    reader: ReaderId
+    #: The worst rendering a RENDERED question is asked on; ``None`` for a pair question.
+    rendering: Rendering | None
+
+
+async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> RunReport:
+    """One bounded audit run started at *now*, asking nothing once *deps.clock* reaches *deadline*.
+
+    Always leaves a finished heartbeat: the run's outcome, or FAILED when it
+    raised. Raises :class:`AuditLedgerUnavailable` when the audit ledger
+    cannot record the run at all.
+    """
+    ledger = deps.audit_ledger
+    run_id = f'audit-{uuid.uuid4().hex}'
+    await asyncio.to_thread(ledger.begin_run, run_id, at=now)
+    counts: Counter[str] = Counter(dict.fromkeys(_COUNT_KEYS, 0))
+    try:
+        report = await _run(deps, run_id, counts, now=now, deadline=deadline)
+    except BaseException:
+        try:
+            ledger.finish_run(run_id, RunOutcome.FAILED, dict(counts), at=deps.clock())
+        except Exception:  # noqa: BLE001 - the original failure is the one to raise
+            logger.exception('triage audit run %s: could not record its failure', run_id)
+        raise
+    await asyncio.to_thread(ledger.finish_run, run_id, report.outcome, report.counts, at=deps.clock())
+    logger.info('triage audit run %s: %s %s', run_id, report.outcome.value, dict(report.counts))
+    return report
+
+
+async def _run(
+    deps: AuditDeps, run_id: str, counts: Counter[str], *, now: datetime, deadline: datetime,
+) -> RunReport:
+    def report(outcome: RunOutcome, **fields: Any) -> RunReport:
+        return RunReport(run_id=run_id, outcome=outcome, counts=dict(counts), **fields)
+
+    if not deps.config.enabled:
+        return report(RunOutcome.DISABLED)
+    try:
+        async with asyncio.timeout(deps.read_timeout):
+            epoch = await deps.store.current_epoch()
+    except (TriageStoreUnavailable, TimeoutError):
+        return report(RunOutcome.REFUSED, refusals=frozenset({AuditRefusal.STORE_UNAVAILABLE}))
+    if epoch is None or epoch.phase not in _AUDITED_PHASES:
+        return report(RunOutcome.IDLE)
+
+    membership, renders, snapshot = await _survey(deps, epoch, now)
+    if membership is None or snapshot.refusals & _CALL_BLOCKING:
+        return report(RunOutcome.REFUSED, refusals=snapshot.refusals, epoch_id=epoch.epoch_id, snapshot=snapshot)
+
+    askable = [item for item in membership.items() if item.trial.pair is not None]
+    enrolled = await asyncio.to_thread(
+        deps.audit_ledger.enroll,
+        epoch.epoch_id,
+        [AuditKey(item.item_id, reader, item.question) for item in askable for reader in ReaderId],
+        at=now,
+    )
+    counts['enrolled'] += enrolled.enrolled
+    counts['shed'] += enrolled.shed
+    if not deps.routes:
+        return report(RunOutcome.REFUSED, refusals=snapshot.refusals, epoch_id=epoch.epoch_id, snapshot=snapshot)
+
+    readings = await asyncio.to_thread(deps.audit_ledger.readings, epoch.epoch_id)
+    work = _work(askable, readings, renders)
+    outcome = await _drain(deps, epoch, work, counts, deadline=deadline) if work else RunOutcome.IDLE
+    after = await audit_snapshot(
+        deps.store, deps.link_heal_path, deps.audit_ledger, epoch=epoch, expected=deps.expected,
+        now=deps.clock(), renders=renders, read_timeout=deps.read_timeout,
+    )
+    return report(outcome, refusals=after.refusals, epoch_id=epoch.epoch_id, snapshot=after)
+
+
+async def _survey(
+    deps: AuditDeps, epoch: EpochState, now: datetime,
+) -> tuple[Membership | None, RenderReport | None, AuditSnapshot]:
+    """The epoch's membership, its renderings and the snapshot they make, before any call."""
+    membership: Membership | None = None
+    renders: RenderReport | None = None
+    try:
+        async with asyncio.timeout(deps.read_timeout):
+            membership = await collect_membership(deps.store, epoch, sampler=deps.expected.sampler)
+    except (TriageStoreUnavailable, TimeoutError):
+        membership = None
+    if membership is not None:
+        renders = await render_separations(
+            membership, siblings=deps.siblings, renderer=deps.renderer, text_cap=deps.text_cap,
+        )
+    snapshot = await audit_snapshot(
+        deps.store, deps.link_heal_path, deps.audit_ledger, epoch=epoch, expected=deps.expected,
+        now=now, renders=renders, read_timeout=deps.read_timeout,
+    )
+    return membership, renders, snapshot
+
+
+def _work(
+    items: Sequence[AuditItem], readings: Sequence[StoredReading], renders: RenderReport | None,
+) -> list[_Work]:
+    """What is due: each unanswered (item, reader), and each RENDERED answer whose worst rendering changed.
+
+    MEMBERSHIP, then HARM, then RENDERED; item-id order within each.
+    """
+    answered = {(reading.key.item_id, reading.key.reader): reading.rendering_digest for reading in readings}
+    work: list[_Work] = []
+    for item in sorted(items, key=lambda item: (_QUESTION_ORDER[item.question], item.item_id)):
+        rendering: Rendering | None = None
+        if item.question is Question.RENDERED:
+            renderings = _op_renderings(item.trial, renders)
+            rendering = worst_rendering(renderings) if renderings else None
+            if rendering is None:
+                continue
+        for reader in ReaderId:
+            key = (item.item_id, reader)
+            if key in answered and (rendering is None or answered[key] == rendering.digest):
+                continue
+            work.append(_Work(item, reader, rendering))
+    return work
+
+
+async def _drain(
+    deps: AuditDeps, epoch: EpochState, work: Sequence[_Work], counts: Counter[str], *, deadline: datetime,
+) -> RunOutcome:
+    """Ask *work* one request at a time until it is done, the deadline passes or the day's cap is spent."""
+    ledger = deps.audit_ledger
+    shed: set[ReaderId] = set()
+    for entry in work:
+        reader = entry.reader
+        route = deps.routes.get(reader)
+        if route is None:
+            counts['unrouted'] += 1
+            continue
+        if reader in shed:
+            counts['skipped'] += 1
+            continue
+        at = deps.clock()
+        if at >= deadline:
+            return RunOutcome.DEADLINE
+        health = await asyncio.to_thread(ledger.route_health, reader, at=at)
+        if health.state is not RouteState.OPEN:
+            shed.add(reader)
+            counts['skipped'] += 1
+            continue
+        if not await asyncio.to_thread(ledger.charge_call, reader, at=at):
+            return RunOutcome.BUDGET_EXHAUSTED
+        counts['calls'] += 1
+        outcome = await ask_reader(route, entry.item.question, _reader_item(entry), call=deps.calls[reader])
+        done = deps.clock()
+        await asyncio.to_thread(
+            ledger.record_reading,
+            epoch.epoch_id,
+            AuditKey(entry.item.item_id, reader, entry.item.question),
+            rendering_digest=None if entry.rendering is None else entry.rendering.digest,
+            outcome=outcome,
+            at=done,
+        )
+        counts['readings' if outcome.fault is None else 'faults'] += 1
+        if outcome.fault in _ROUTE_FAULTS:
+            assert outcome.fault is not None
+            await asyncio.to_thread(
+                ledger.record_fault, reader, outcome.fault, retry_after=outcome.retry_after, at=done,
+            )
+            # No inline retry: the rest of this reader's work waits for a later run's probe.
+            shed.add(reader)
+        else:
+            await asyncio.to_thread(ledger.record_success, reader, at=done)
+    return RunOutcome.COMPLETED
+
+
+def _reader_item(entry: _Work) -> ReaderItem:
+    pair = entry.item.trial.pair
+    assert pair is not None
+    if entry.rendering is not None:
+        return ReaderItem(
+            item_id=entry.item.item_id,
+            child_text=pair.child_text,
+            rendered_text=entry.rendering.text,
+            preview_ids=entry.rendering.preview_ids,
+        )
+    return ReaderItem(item_id=entry.item.item_id, child_text=pair.child_text, parent_text=pair.parent_text)
