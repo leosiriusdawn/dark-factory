@@ -804,7 +804,7 @@ class TestFaultsAndBounds:
         assert index.attempts == 2
 
     @pytest.mark.asyncio
-    async def test_rows_past_the_hydration_cap_are_counted_and_never_read(
+    async def test_rows_past_the_hydration_cap_are_counted_as_hydration_overflow_and_never_read(
         self, service, notes, decorated, related, monkeypatch,
     ):
         # Each row hydrates two ids, so one earlier more than HYDRATION_CAP // 2 overflows.
@@ -831,7 +831,9 @@ class TestFaultsAndBounds:
         status = related.status()
         assert status.previews_shown == PER_REPLY_LIMIT
         assert len(_decorated_entries(reply, key='memories')) == PER_REPLY_LIMIT  # one note per earlier
-        assert status.capacity_suppressed == count - PER_REPLY_LIMIT
+        # The row never hydrated was never validated, so it is not a valid note the limits left out.
+        assert status.hydration_overflow == 1
+        assert status.capacity_suppressed == count - 1 - PER_REPLY_LIMIT
 
     @pytest.mark.parametrize(('extra', 'exhausted'), [(0, 0), (1, 1)])
     @pytest.mark.asyncio
