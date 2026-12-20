@@ -729,6 +729,53 @@ def test_trailing_health_is_enforced_only_on_a_hundred_recent_writes() -> None:
     assert slow.outcome is GateOutcome.STOP and slow.reasons == {GateReason.JUDGE_P95}
 
 
+def _recent_full_ops(writes: int) -> list[CohortOp]:
+    """*writes* healthy treated standalones, all settled in FULL_NOW's trailing 24 h."""
+    spec = CohortSpec(writes=writes, linked=0, matched_wrong=0, matched_useful=0, vetoed_wrong=0,
+                      vetoed_useful=0, arm=Arm.TREATED)
+    return with_live_evidence(build_ops(spec, start=FULL_NOW - DAY + timedelta(minutes=1),
+                                        span=DAY - timedelta(minutes=2)))
+
+
+def test_a_young_pending_verdict_in_a_dense_full_window_is_owed_not_unmeasured() -> None:
+    ops = _recent_full_ops(150)
+    first = ops[0]
+    pending = _pending_verdict(dataclasses.replace(first, parent_id='parent-pending'))
+    ops = [pending if op is first else op for op in ops]
+    young = _full(ops=ops)
+    assert young.outcome is GateOutcome.CONTINUE and young.reasons == frozenset()
+    assert young.metrics['window.judge_p95_seconds'] is not None
+    expired = _full(ops=ops, now=pending.settled_at + GATE_POLICY.evidence_grace + timedelta(hours=1))
+    assert expired.outcome is GateOutcome.STOP
+    assert GateReason.MISSING_MEASUREMENT not in expired.reasons
+    (owed,) = [f for f in expired.findings if f.reason is GateReason.PENDING_VERDICT]
+    assert owed.op_ids == (pending.op_id,)
+
+
+def test_a_pending_canary_verdict_before_the_cut_is_not_a_missing_measurement() -> None:
+    ops = _canary_ops()
+    early = START + 2 * DAY
+    kept = next(op for op in ops if op.arm is Arm.TREATED and op.linked and not op.changed and op.settled_at < early)
+    ops = [_pending_verdict(op) if op is kept else op for op in ops]
+    assert sum(1 for op in ops if op.arm is Arm.TREATED and op.settled_at < early) >= GATE_POLICY.canary_health_from
+    decision = _canary(ops, now=early)
+    assert decision.outcome is GateOutcome.WAIT and decision.reasons == {GateReason.AWAITING_CUT}
+
+
+@pytest.mark.defect('review:14600:2b98aae539ac')
+def test_an_unmeasured_due_write_stops_full_even_on_a_sparse_window() -> None:
+    ops = live_ops(FULL_HEALTHY)
+    first = ops[0]
+    ops = [dataclasses.replace(op, cost=None) if op is first else op for op in ops]
+    decision = _full(ops=ops)
+    assert decision.outcome is GateOutcome.STOP and decision.reasons == {GateReason.MISSING_MEASUREMENT}
+    assert {f.check for f in decision.findings} == {GateReason.JUDGE_P95, GateReason.SPEND}
+    assert all(f.op_ids == (first.op_id,) for f in decision.findings)
+    # A write younger than the evidence grace is not scored yet.
+    not_due = _full(ops=ops, now=first.settled_at + timedelta(hours=71))
+    assert GateReason.MISSING_MEASUREMENT not in not_due.reasons
+
+
 def _sparse_full(health: OperationalHealth) -> RolloutDecision:
     """FULL_HEALTHY at FULL_NOW, whose trailing 24 h hold no writes, under *health*."""
     return evaluate_rollout(inputs(live_ops(FULL_HEALTHY), phase=Phase.FULL, now=FULL_NOW, health=health))
@@ -790,8 +837,8 @@ DETERIORATED = dataclasses.replace(FULL_HEALTHY, avoided=(10, 9))
 
 
 def _pending_verdict(op: CohortOp) -> CohortOp:
-    """*op* as a linked write whose candidate verdict is still being computed."""
-    return dataclasses.replace(op, action=None, verdict_pending=True)
+    """*op* as a linked write whose candidate verdict is still being computed, priced as cohort_ops prices it."""
+    return dataclasses.replace(op, action=None, verdict_pending=True, cost=None)
 
 
 def _first_kept_link(ops: list[CohortOp]) -> CohortOp:

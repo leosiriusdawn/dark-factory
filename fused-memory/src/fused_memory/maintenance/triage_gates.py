@@ -738,16 +738,36 @@ def _missing(check: GateReason, op_ids: tuple[str, ...] = ()) -> GateFinding:
     return GateFinding(GateReason.MISSING_MEASUREMENT, check=check, op_ids=op_ids)
 
 
+def _uncosted(ops: Sequence[CohortOp]) -> list[GateFinding]:
+    """*ops*' writes whose cost was never measured, as missing judge-p95 and spend measurements.
+
+    A write whose candidate verdict is still pending is owed evidence with its
+    own deadline (see :func:`_owed`), not a missing measurement.
+    """
+    unmeasured = tuple(op.op_id for op in ops if op.cost is None and not op.verdict_pending)
+    if not unmeasured:
+        return []
+    return [_missing(GateReason.JUDGE_P95, unmeasured), _missing(GateReason.SPEND, unmeasured)]
+
+
 def _timing(
     ctx: _Context, window: Sequence[CohortOp], *, prefix: str = '',
 ) -> tuple[dict[str, MetricValue], list[GateFinding]]:
-    """Judge p95 over each write's critical path and the average spend per write (PRD §6)."""
-    unmeasured = tuple(op.op_id for op in window if op.cost is None)
-    if unmeasured or not window:
-        return {}, [_missing(GateReason.JUDGE_P95, unmeasured), _missing(GateReason.SPEND, unmeasured)]
-    costs = [op.cost for op in window if op.cost is not None]
+    """Judge p95 over each write's critical path and the average spend per write (PRD §6).
+
+    Writes whose verdict is still pending are left out of the rates: their
+    cost is not final until the candidate answers.
+    """
+    if not window:
+        return {}, [_missing(GateReason.JUDGE_P95), _missing(GateReason.SPEND)]
+    if unmeasured := _uncosted(window):
+        return {}, unmeasured
+    settled = [op for op in window if not op.verdict_pending and op.cost is not None]
+    if not settled:
+        return {}, []
+    costs = [op.cost for op in settled if op.cost is not None]
     p95 = nearest_rank(sorted(cost.total_seconds for cost in costs), _P95)
-    changed = sorted(op.cost.total_seconds for op in window if op.changed and op.cost is not None)
+    changed = sorted(op.cost.total_seconds for op in settled if op.changed and op.cost is not None)
     spend = math.fsum(cost.spend_usd for cost in costs) / len(costs)
     metrics: dict[str, MetricValue] = {
         f'{prefix}judge_p95_seconds': p95,
@@ -1133,7 +1153,9 @@ def _full(ctx: _Context) -> RolloutDecision:
         return ctx.decide(
             GateOutcome.STOP, [GateFinding(GateReason.EVIDENCE_EXPIRED, len(owed), op_ids=owed), *expired], metrics,
         )
-    if unchecked := _unchecked([op for op in due if op.changed], delivery=True):
+    # Every due write's own measurements fail closed whatever the window's size;
+    # only the sample-rate limits below wait for enough recent writes.
+    if unchecked := [*_unchecked([op for op in due if op.changed], delivery=True), *_uncosted(due)]:
         return ctx.decide(GateOutcome.STOP, unchecked, metrics)
     window = [op for op in treated if op.settled_at > now - policy.health_window]
     notices: list[GateFinding] = []
