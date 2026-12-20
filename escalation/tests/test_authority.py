@@ -1425,7 +1425,7 @@ class TestHaltCloseBlockers:
         assert frozenset(ORCH) == MERGE_HALT_CATEGORIES
 
     def test_every_halt_category_is_registered_and_rebase_conflict_is_not_one(self) -> None:
-        assert MERGE_HALT_CATEGORIES <= set(EscalationCategory)
+        assert MERGE_HALT_CATEGORIES.issubset(EscalationCategory)
         assert 'worktree_rebase_conflict' not in MERGE_HALT_CATEGORIES
 
     def test_the_forbidden_seats_are_the_watcher_and_the_executor_never_the_coordinator(self) -> None:
