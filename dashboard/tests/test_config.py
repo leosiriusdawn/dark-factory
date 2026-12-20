@@ -1,5 +1,5 @@
-"""Tests for dashboard.config — escalation URL discovery, plus the curator
-ledger path (``TestCuratorEventsDbPath``).
+"""Tests for dashboard.config — per-root escalation URL discovery, plus the
+curator ledger path (``TestCuratorEventsDbPath``).
 
 Discovery reads only ``dark-factory-orchestrator.yaml``, the canonical
 top-level orchestrator config name. Task 7138 retired the legacy spellings
@@ -7,6 +7,12 @@ left behind by the 7-project migration (commit 97f0bd9f85): a stray
 ``orchestrator.yaml``, ``orchestrator-config.yaml`` or
 ``orchestrator/config.yaml`` is never read, with or without the canonical
 file beside it.
+
+The per-file reader itself, and its warnings for malformed input, live in
+shared/src/shared/escalation_endpoint.py (task 3124) and are tested in
+shared/tests/test_escalation_endpoint.py. These tests cover what dashboard
+adds on top: the label-keyed map, the no-URL WARNING naming the root, and
+startup surviving a malformed sibling.
 """
 
 from __future__ import annotations
@@ -20,10 +26,10 @@ import yaml
 from dashboard.config import (
     DashboardConfig,
     _discover_escalation_urls,
-    discover_root_escalation_url,
 )
 
 _LOGGER_NAME = 'dashboard.config'
+_READER_LOGGER_NAME = 'shared.escalation_endpoint'
 
 
 def _write_yaml(path, data) -> None:
@@ -75,10 +81,8 @@ class TestCanonicalConfigOnly:
         _write_yaml(legacy_path, {'escalation': {'port': 9202}})
 
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
-            url = discover_root_escalation_url(root)
             result = _discover_escalation_urls([root])
 
-        assert url is None
         assert result == {}
         records = [r for r in caplog.records if r.name == _LOGGER_NAME]
         assert len(records) == 1
@@ -146,9 +150,9 @@ class TestNoUrlWarnsNamingRoot:
         """A malformed canonical config never takes a stray legacy file's port.
 
         Mirrors ``test_portless_canonical_ignores_stray_legacy_port``
-        for the ``_read_escalation_url`` parse-failure branch. Two WARNINGs
-        fire (the parse-failure naming the file, plus the no-URL one naming
-        the root), and the legacy port is ignored entirely.
+        for the reader's parse-failure branch. Dashboard's own no-URL WARNING
+        names the root (the parse-failure WARNING is the shared reader's),
+        and the legacy port is ignored entirely.
         """
         root = tmp_path / 'myproj'
         _write_yaml(root / 'orchestrator.yaml', {'escalation': {'port': 9202}})
@@ -159,106 +163,17 @@ class TestNoUrlWarnsNamingRoot:
 
         assert result == {}
         records = [r for r in caplog.records if r.name == _LOGGER_NAME]
-        assert len(records) == 2
-        assert all(r.levelno == logging.WARNING for r in records)
-        messages = [r.getMessage() for r in records]
-        assert sum('Failed to read' in m for m in messages) == 1
-        assert sum('No escalation URL discovered' in m for m in messages) == 1
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert 'No escalation URL discovered' in records[0].getMessage()
+        assert str(root) in records[0].getMessage()
 
 
-class TestNonMappingEscalationSection:
-    """Scope 3: a non-mapping ``escalation:`` value, a non-mapping YAML
-    root, or a wrong-typed ``host``/``port`` leaf inside an otherwise
-    well-formed ``escalation:`` mapping, is malformed configuration. All
-    three map to the same warn-and-return-None path as a YAML parse error
-    — never to an exception, and never to a silently-malformed URL —
-    regardless of whether the wrong-typed value is truthy (``'x'``, ``5``,
-    ``true``, ``[a, b]``) or falsy (``[]``).
+class TestMalformedCanonicalConfig:
+    """A malformed canonical config degrades its root to "no URL", never to an
+    exception, and never borrows a stray legacy file's port. The malformed
+    shapes themselves are enumerated in shared/tests/test_escalation_endpoint.py.
     """
-
-    @pytest.mark.parametrize(
-        ('raw_body', 'type_name'),
-        [
-            ('escalation: not-a-dict', 'str'),
-            ('escalation: 5', 'int'),
-            ('escalation: true', 'bool'),
-            ('escalation: [a, b]', 'list'),
-            ('escalation: []', 'list'),
-        ],
-        ids=['str', 'int', 'bool', 'nonempty-list', 'empty-list'],
-    )
-    def test_non_mapping_escalation_warns_and_skips(
-        self, tmp_path, caplog, raw_body, type_name
-    ):
-        """A non-mapping ``escalation:`` value warns and yields no URL — never raises.
-
-        Covers both truthy wrong-typed values (which previously raised
-        ``AttributeError`` out of ``_discover_escalation_urls``) and the
-        falsy ``[]`` case (which previously degraded silently, with no
-        file-naming warning at all — only the caller's generic no-URL
-        warning fired).
-        """
-        root = tmp_path / 'myproj'
-        canonical_path = root / 'dark-factory-orchestrator.yaml'
-        _write_raw(canonical_path, raw_body)
-
-        with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
-            result = _discover_escalation_urls([root])
-
-        assert result == {}
-        records = [r for r in caplog.records if r.name == _LOGGER_NAME]
-        assert len(records) == 2
-        assert all(r.levelno == logging.WARNING for r in records)
-        messages = [r.getMessage() for r in records]
-        mapping_msgs = [
-            m
-            for m in messages
-            if 'not a mapping' in m and str(canonical_path) in m and type_name in m
-        ]
-        assert len(mapping_msgs) == 1
-        assert sum('No escalation URL discovered' in m for m in messages) == 1
-
-    @pytest.mark.parametrize(
-        ('raw_body', 'type_name'),
-        [
-            ('just-a-string', 'str'),
-            ('- a\n- b', 'list'),
-            ('[]', 'list'),
-        ],
-        ids=['scalar-root', 'list-root', 'empty-list-root'],
-    )
-    def test_non_mapping_yaml_root_warns_and_skips(
-        self, tmp_path, caplog, raw_body, type_name
-    ):
-        """A YAML document whose top-level value is not a mapping warns and yields no URL.
-
-        Pins that the pre-existing root guard becomes diagnostic — naming
-        the file and the offending type — rather than silently swallowing
-        the file. Includes the FALSY ``[]`` root: a naive ``safe_load(f) or
-        {}`` coalesce would silently rewrite an empty-list document into
-        ``{}`` before the mapping check ever saw it, reopening exactly the
-        truthy/falsy asymmetry this module already closed for
-        ``escalation:`` values (see the class docstring) one level up, at
-        the whole-document level.
-        """
-        root = tmp_path / 'myproj'
-        canonical_path = root / 'dark-factory-orchestrator.yaml'
-        _write_raw(canonical_path, raw_body)
-
-        with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
-            result = _discover_escalation_urls([root])
-
-        assert result == {}
-        records = [r for r in caplog.records if r.name == _LOGGER_NAME]
-        assert len(records) == 2
-        assert all(r.levelno == logging.WARNING for r in records)
-        messages = [r.getMessage() for r in records]
-        mapping_msgs = [
-            m
-            for m in messages
-            if 'not a mapping' in m and str(canonical_path) in m and type_name in m
-        ]
-        assert len(mapping_msgs) == 1
 
     def test_non_mapping_canonical_ignores_stray_legacy_port(self, tmp_path, caplog):
         """A non-mapping canonical config never takes a stray legacy file's port.
@@ -276,51 +191,8 @@ class TestNonMappingEscalationSection:
 
         assert result == {}
         records = [r for r in caplog.records if r.name == _LOGGER_NAME]
-        assert len(records) == 2
-        assert all(r.levelno == logging.WARNING for r in records)
-        messages = [r.getMessage() for r in records]
-        assert sum('not a mapping' in m for m in messages) == 1
-        assert sum('No escalation URL discovered' in m for m in messages) == 1
-
-    @pytest.mark.parametrize(
-        ('escalation_value', 'field_name', 'type_name'),
-        [
-            ({'host': ['a'], 'port': 9101}, 'escalation.host', 'list'),
-            ({'host': '127.0.0.1', 'port': [9101]}, 'escalation.port', 'list'),
-        ],
-        ids=['bad-host-type', 'bad-port-type'],
-    )
-    def test_non_mapping_leaf_warns_and_skips(
-        self, tmp_path, caplog, escalation_value, field_name, type_name
-    ):
-        """A wrong-typed ``host`` or ``port`` LEAF warns and yields no URL — never a bad URL.
-
-        ``escalation:`` here is itself a well-formed mapping (unlike the
-        other tests in this class); only a leaf inside it is wrong-typed.
-        Without validating the leaves, a wrong-typed ``host`` or ``port``
-        previously formatted straight into the URL string with no
-        diagnostic at all — e.g. ``host: [a]`` silently produced
-        ``"http://['a']:9101/mcp"``, a malformed URL that would only fail
-        much later, at request time, with an opaque connection error
-        instead of a startup warning naming the file.
-        """
-        root = tmp_path / 'myproj'
-        canonical_path = root / 'dark-factory-orchestrator.yaml'
-        _write_yaml(canonical_path, {'escalation': escalation_value})
-
-        with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
-            result = _discover_escalation_urls([root])
-
-        assert result == {}
-        records = [r for r in caplog.records if r.name == _LOGGER_NAME]
-        assert len(records) == 2
-        assert all(r.levelno == logging.WARNING for r in records)
-        messages = [r.getMessage() for r in records]
-        leaf_msgs = [
-            m for m in messages if field_name in m and str(canonical_path) in m and type_name in m
-        ]
-        assert len(leaf_msgs) == 1
-        assert sum('No escalation URL discovered' in m for m in messages) == 1
+        assert len(records) == 1
+        assert 'No escalation URL discovered' in records[0].getMessage()
 
     def test_startup_survives_a_malformed_project_config(self, tmp_path, caplog):
         """``DashboardConfig()`` construction survives a malformed known-project config.
@@ -345,12 +217,12 @@ class TestNonMappingEscalationSection:
         broken_canonical = broken_root / 'dark-factory-orchestrator.yaml'
         _write_raw(broken_canonical, 'escalation: not-a-dict')
 
-        with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
+        with caplog.at_level(logging.WARNING, logger=_READER_LOGGER_NAME):
             cfg = DashboardConfig(project_root=main_root, known_project_roots=[broken_root])
 
         # The good root still resolves despite the broken sibling.
         assert cfg.escalation_urls == {'main': 'http://127.0.0.1:9101/mcp'}
-        messages = [r.getMessage() for r in caplog.records if r.name == _LOGGER_NAME]
+        messages = [r.getMessage() for r in caplog.records if r.name == _READER_LOGGER_NAME]
         mapping_msgs = [
             m for m in messages if 'not a mapping' in m and str(broken_canonical) in m
         ]
