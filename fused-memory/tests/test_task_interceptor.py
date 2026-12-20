@@ -8573,6 +8573,12 @@ class TestSubmitTaskGuardrailMultiProject:
             f'Expected the offending file in matched_paths: {result}'
         )
         assert result.get('suggested_project') == 'dark_factory'
+        owner_root = interceptor_with_store._prefix_registry.root_for_project(
+            'dark_factory'
+        )
+        assert owner_root is not None
+        remedies = {r['remedy']: r for r in result.get('remedies', [])}
+        assert remedies['resubmit_to_suggested_project']['project_root'] == owner_root
 
         db = ticket_store._require_access().connection
         cursor = await db.execute('SELECT COUNT(*) FROM tickets')
