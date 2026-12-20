@@ -2936,14 +2936,14 @@ def create_server(
         coordinator are unaffected: ``claim_policy_class`` refuses the executor
         the same records, so no claim it could never spend holds the coordinator
         off.  The payload is
-        ``escalation/src/escalation/policy_gate.py::residue_close_refusal``'s.
+        ``escalation/src/escalation/policy_gate.py::RESIDUE_CLOSE_POLICY``'s.
 
         **Merge-halt gate** (task 14655).  The same seats
         (``authority.HALT_CLOSE_FORBIDDEN``) are refused the same actions when the
         target or any pending cascade member is in ``authority.MERGE_HALT_CATEGORIES``:
         archiving one unhalts the merge queue, a human ruling.  ``park``, header-less
         callers and the coordinator are unaffected.  The payload is
-        ``escalation/src/escalation/policy_gate.py::halt_close_refusal``'s.
+        ``escalation/src/escalation/policy_gate.py::MERGE_HALT_CLOSE_POLICY``'s.
 
         NOTE: resolve_issue itself writes no task status — this call changes
         only the escalation record. The orchestrator harness applies the

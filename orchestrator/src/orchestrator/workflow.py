@@ -16143,7 +16143,7 @@ class TaskWorkflow:
           (code; pinned by
           ``orchestrator/tests/test_workflow_halt_owner.py::test_done_recovery_record_is_flagged_not_mooted_on_its_done_subject``).
         - The auto-watcher and the executor are refused by the server:
-          ``escalation/src/escalation/policy_gate.py::halt_close_refusal``
+          ``escalation/src/escalation/policy_gate.py::MERGE_HALT_CLOSE_POLICY``
           refuses either seat any close of a pending halt-category record,
           or of an L2 whose cascade reaches one, with
           ``merge_halt_record_requires_human`` (task 14655).  The merge-halt

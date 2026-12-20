@@ -74,10 +74,10 @@ every act gated by :func:`executor_refusal`) and ``COORDINATOR_IDENTITY``
 Task 12940 adds ``RESIDUE_CLOSE_FORBIDDEN`` and :func:`residue_close_blockers`: the
 auto-watcher and executor may not archive a pending record carrying ``cancel_children``,
 directly or through an L2's cascade, enforced by
-``escalation/src/escalation/policy_gate.py::residue_close_refusal`` from ``resolve_issue`` and,
+``escalation/src/escalation/policy_gate.py::RESIDUE_CLOSE_POLICY`` from ``resolve_issue`` and,
 for the executor's claim, ``claim_policy_class``. Task 14655 adds ``MERGE_HALT_CATEGORIES``,
 ``HALT_CLOSE_FORBIDDEN`` and :func:`halt_close_blockers`, the same rule for a pending
-merge-halt record, enforced by ``escalation/src/escalation/policy_gate.py::halt_close_refusal``.
+merge-halt record, enforced by ``escalation/src/escalation/policy_gate.py::MERGE_HALT_CLOSE_POLICY``.
 """
 
 from __future__ import annotations
@@ -149,7 +149,8 @@ MERGE_HALT_CATEGORIES: frozenset[str] = frozenset({
     EscalationCategory.STASH_FAILED,
 })
 
-# Resolving a halt record unhalts the merge queue (Harness._on_escalation_resolved): a human ruling.
+# Resolving a halt record unhalts the merge queue
+# (orchestrator/src/orchestrator/harness.py::Harness._on_escalation_resolved): a human ruling.
 HALT_CLOSE_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
 
 
