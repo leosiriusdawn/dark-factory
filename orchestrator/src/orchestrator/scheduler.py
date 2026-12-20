@@ -4213,12 +4213,17 @@ class Scheduler:
             escalated = self._streak_starvation.is_escalated(tid)
             if escalated and not self._may_pin_again(tid, overrides):
                 continue
+            held = self._park_holders(tid, parks)
+            park_block = self._park_blocked(tid, held, now)
             facts = CandidateFacts(
                 task_id=tid,
                 eligible_age_secs=self._eligibility.age_secs(tid, now),
                 skip_count=self._skip_count.get(tid, 0),
                 lock_refusals=self._watchdog_state.refusals(tid),
-                park_block=self._park_blocked(tid, parks, now),
+                park_block=park_block,
+                heal_blocked_by=(
+                    () if park_block is None else self._heal_blocked_by(tid, task, held)
+                ),
             )
             gate = classify(facts, cfg)
             if gate is None or (escalated and not gate.pins):
@@ -4398,20 +4403,29 @@ class Scheduler:
                 released.append(tid)
         return released
 
-    def _park_blocked(
-        self, task_id: str, parks: Mapping[str, Mapping[str, Any]], now: datetime,
-    ) -> ParkBlock | None:
-        """The live holder *task_id*'s active park waits on, or None.
+    def _park_holders(
+        self, task_id: str, parks: Mapping[str, Mapping[str, Any]],
+    ) -> Mapping[str, list[str]]:
+        """``{module: [holders]}`` that *task_id*'s active park waits on; empty without a park.
 
         *parks* is this pass's ``snapshot_parks()``.  The holder test is the
-        lock table's own ``blocking_holders`` (INV-5).  An unreadable park age
-        yields None: the gate refuses rather than guess, as ``park_age_secs``
-        requires.
+        lock table's own ``blocking_holders`` (INV-5): writers and refusing
+        sealed holders alike.
         """
         park = parks.get(task_id)
         if park is None:
-            return None
-        held = self.lock_table.blocking_holders(list(park['modules']), exclude_task=task_id)
+            return {}
+        return self.lock_table.blocking_holders(list(park['modules']), exclude_task=task_id)
+
+    def _park_blocked(
+        self, task_id: str, held: Mapping[str, list[str]], now: datetime,
+    ) -> ParkBlock | None:
+        """The live holder *task_id*'s active park waits on, or None.
+
+        *held* is :meth:`_park_holders`' answer for *task_id*.  An unreadable
+        park age yields None: the gate refuses rather than guess, as
+        ``park_age_secs`` requires.
+        """
         if not held:
             return None
         park_age = self.lock_table.park_age_secs(task_id, now=now)
@@ -4421,6 +4435,29 @@ class Scheduler:
         return ParkBlock(
             blocking_holder=held[module][0], blocking_module=module, park_age_secs=park_age,
         )
+
+    def _heal_blocked_by(
+        self, task_id: str, task: Mapping[str, Any], held: Mapping[str, list[str]],
+    ) -> tuple[HaltedLaneWaiter, ...]:
+        """The holders a main-health fix's park waits on whose merge request waits in a halted lane.
+
+        Empty unless the merge-lane lookup is wired and *task* is a main-health
+        fix.  A raising lookup is logged and yields (), so the ``park_blocked``
+        gate stays the backstop and the tick never aborts (PROPERTY 1).
+        """
+        lookup = self._callbacks.halted_lane_merge_waiter
+        if lookup is None or not is_main_health_fix(task):
+            return ()
+        owners = sorted({owner for holders in held.values() for owner in holders})
+        try:
+            waiters = [lookup(owner) for owner in owners]
+        except Exception:
+            logger.warning(
+                'Starvation watchdog: the halted-lane merge-waiter lookup for %s raised',
+                task_id, exc_info=True,
+            )
+            return ()
+        return tuple(w for w in waiters if w is not None)
 
     async def _deliver_starvation_finding(self, finding: Finding, outcome: PinOutcome) -> None:
         """Emit ``starvation_detected``, then file the task's escalation trail.
@@ -4437,6 +4474,7 @@ class Scheduler:
             'skip_count': facts.skip_count,
             'lock_refusals': facts.lock_refusals,
             'blockers': [b.as_payload() for b in finding.blockers],
+            'heal_blocked_by': [w.as_payload() for w in facts.heal_blocked_by],
             **outcome.as_payload(),
         }
         if facts.park_block is not None:
