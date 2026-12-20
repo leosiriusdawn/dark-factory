@@ -133,6 +133,7 @@ from orchestrator.architect_phase_verdict import (
 )
 from orchestrator.artifacts import (
     PLAN_SCHEMA_VERSION,
+    IterationEntry,
     Plan,
     PlanNotConfirmed,
     PlanState,
@@ -1054,7 +1055,7 @@ class _BriefingLike(Protocol):
         rulings: Sequence[Ruling] = ...,
     ) -> str: ...
     async def build_completion_judge_prompt(
-        self, plan: dict, iteration_log: list[dict], diff: str,
+        self, plan: dict, iteration_log: Sequence[IterationEntry], diff: str,
         task_id: str | None = ..., context: str | None = ...,
     ) -> str: ...
 
@@ -11270,7 +11271,7 @@ class TaskWorkflow:
                 return WorkflowOutcome.BLOCKED
 
             self.plan = self.artifacts.read_plan()
-            iteration_log, corrupted = self.artifacts.read_iteration_log()
+            iteration_log, corrupted = self.artifacts.read_iteration_entries()
             if corrupted:
                 self._escalate_corruption(corrupted)
 
@@ -11792,7 +11793,7 @@ class TaskWorkflow:
             )
 
     async def _run_completion_judge(
-        self, iteration_log: list[dict]
+        self, iteration_log: Sequence[IterationEntry]
     ) -> dict | None:
         """Invoke the completion judge. Returns parsed verdict dict or None on failure.
 

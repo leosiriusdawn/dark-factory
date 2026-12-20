@@ -486,6 +486,7 @@ def _recent_iterations_section(prompt: str) -> str:
     return prompt.split('## Recent Iterations', 1)[1].split('# Code Diff', 1)[0]
 
 
+@pytest.mark.asyncio
 class TestJudgePromptReadsOrchestratorEntriesOnly:
     async def test_agent_line_is_excluded_and_counted(self, artifacts, briefing):
         _write_raw_lines(
