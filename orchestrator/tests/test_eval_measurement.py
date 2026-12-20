@@ -17,11 +17,17 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _eval_refusal import (
+    CLAUDE_INIT_STDERR,
+    CODEX_INIT_STDERR,
+    claude_launch_failure,
+    codex_launch_failure,
+)
 from _orch_helpers import build_usage_gate
 from _zcode_fixture import refused_stderr
 from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_invoke import AllAccountsCappedException
-from shared.cli_result import AgentResult, SubprocessResult
+from shared.cli_result import AgentResult, SubprocessResult, parse_claude_output
 from shared.config_models import AccountConfig
 from shared.invocation_outcome import (
     NON_CAP_CLI_ERROR_MARKERS,
@@ -114,6 +120,7 @@ class TestVocabulary:
             'cap_hit', 'auth_failed', 'model_not_found', 'api_error',
             'server_error', 'wedge', 'timeout', 'cap_exhausted',
             'harness_error', 'raised', 'unparseable', 'legacy_unclassified',
+            'launch_failed',
         }
 
     def test_measurement_stage_values(self):
@@ -245,6 +252,16 @@ class TestWorkflowInvocationErrors:
 
         assert [r['reason'] for r in records] == [
             'implementer: HTTP 429', 'debugger: HTTP 429',
+        ]
+
+    def test_a_workflow_role_that_died_at_init_is_a_launch_failure(self):
+        failures = (FailedInvocation('implementer', 'codex', codex_launch_failure(), invocation_index=0),)
+
+        assert workflow_invocation_errors(failures) == [
+            {
+                'stage': 'workflow', 'cause': 'launch_failed',
+                'reason': clip_reason(f'implementer: {CODEX_INIT_STDERR}'),
+            },
         ]
 
 
@@ -384,6 +401,93 @@ class TestClassifyUnmeasured:
         assert _classify(near_with_5xx) is None
 
 
+class TestLaunchFailure:
+    """A child that exited before any model turn is launch_failed, never a candidate no-plan."""
+
+    def test_a_codex_child_that_died_at_init_is_a_launch_failure(self):
+        result = codex_launch_failure()
+
+        u = _classify(result, backend='codex')
+
+        assert u == Unmeasured(
+            MeasurementStage.ARCHITECT, UnmeasuredCause.LAUNCH_FAILED,
+            CODEX_INIT_STDERR, cost_usd=0.0,
+        )
+        # The 'permission denied' marker makes it a CliLocalError; that no longer hides it.
+        assert isinstance(
+            classify_invocation(result, strict_confirm=True, backend='codex'), CliLocalError,
+        )
+
+    def test_a_claude_child_that_died_at_init_is_a_launch_failure(self):
+        u = _classify(claude_launch_failure(), backend='claude')
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.LAUNCH_FAILED
+        assert u.reason == CLAUDE_INIT_STDERR
+
+    def test_the_claude_input_required_rejection_is_a_launch_failure(self):
+        rejected = parse_claude_output(SubprocessResult(
+            stdout='',
+            stderr='Error: Input must be provided either through stdin or as a prompt argument when using --print',
+            returncode=1, duration_ms=300,
+        ))
+        assert rejected.subtype == 'error_cli_input_rejected'
+
+        u = _classify(rejected)
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.LAUNCH_FAILED
+
+    @pytest.mark.parametrize(('stderr', 'reason'), [
+        ('WARNING: x\n\nError: boom\n', 'Error: boom'),
+        ('', '<no stderr captured>'),
+        ('x' * 200, 'x' * 80),
+    ])
+    def test_the_reason_is_the_stderr_tail(self, stderr, reason):
+        u = _classify(dataclasses.replace(codex_launch_failure(), stderr=stderr), backend='codex')
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.LAUNCH_FAILED
+        assert u.reason == reason
+        assert len(u.reason) <= 80
+
+    def test_an_external_kill_after_real_turns_is_not_a_launch_failure(self):
+        killed = parse_claude_output(SubprocessResult(
+            stdout='', stderr='', returncode=137, duration_ms=90_000,
+            timed_out=False, transcript_turns=12,
+        ))
+
+        assert _classify(killed) is None
+
+    def test_a_codex_clean_exit_without_a_plan_is_not_a_launch_failure(self):
+        answered_no_plan = AgentResult(
+            success=False, subtype='error_no_agent_message',
+            output='codex produced no agent_message (3 events parsed)',
+            turns=1, input_tokens=900, output_tokens=40, cost_usd=0.02,
+        )
+
+        assert _classify(answered_no_plan, backend='codex') is None
+
+    def test_a_claude_answer_without_a_plan_is_not_a_launch_failure(self):
+        assert _classify(_answer('I reviewed the code and have no plan', cost_usd=0.3)) is None
+
+    def test_a_usage_limit_on_an_empty_output_stays_a_cap_hit(self):
+        capped = dataclasses.replace(
+            codex_launch_failure(), stderr='Error: usage limit reached, try again at 1:07 PM',
+        )
+
+        u = _classify(capped, backend='codex')
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.CAP_HIT
+
+    def test_a_zero_output_timeout_stays_a_wedge(self):
+        u = _classify(_wedged_agent_result())
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.WEDGE
+
+
 def _answer(output: str, *, cost_usd: float = 0.0, structured_output: Any = None) -> AgentResult:
     return AgentResult(
         success=True, output=output, cost_usd=cost_usd, duration_ms=1000,
@@ -467,6 +571,17 @@ class TestMeasuredCall:
         assert outcome.stage is MeasurementStage.JUDGE
         assert outcome.cause is UnmeasuredCause.CAP_HIT
         assert outcome.cost_usd == 0.3
+
+    async def test_a_judge_child_that_died_at_init_is_a_launch_failure_not_parsed(self):
+        invoke, _ = _recording_invoke(claude_launch_failure())
+
+        outcome = await measured_call(
+            invoke, _never_parse, stage=MeasurementStage.JUDGE, backend='claude',
+            prompt='P',
+        )
+
+        assert isinstance(outcome, Unmeasured)
+        assert outcome.cause is UnmeasuredCause.LAUNCH_FAILED
 
     async def test_unparseable_answer_is_unmeasured_with_one_warning(self, caplog):
         caplog.set_level(logging.WARNING, logger='orchestrator.evals.measurement')
