@@ -1368,17 +1368,19 @@ class WriteJournal:
         if expected_status is not None:
             sql += ' AND status = ?'
             params = (*params, expected_status)
-        indexes = (
-            status == Mem0IntentStatus.COMPLETED
+        index_source_id = (
+            memory_ids[0]
+            if status == Mem0IntentStatus.COMPLETED
             and memory_ids is not None
             and len(memory_ids) == 1
+            else None
         )
         try:
             async with self._require_access().write() as db:
                 cursor = await db.execute(sql, params)
                 resolved = cursor.rowcount == 1
-                if resolved and indexes:
-                    await self._index_related_note(db, intent_id, source_id=memory_ids[0])
+                if resolved and index_source_id is not None:
+                    await self._index_related_note(db, intent_id, source_id=index_source_id)
                 return resolved
         except Exception as e:
             logger.error(
