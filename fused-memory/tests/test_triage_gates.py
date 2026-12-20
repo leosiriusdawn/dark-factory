@@ -843,6 +843,19 @@ def test_an_unmeasured_due_write_stops_full_even_on_a_sparse_window() -> None:
     assert all(f.op_ids == (first.op_id,) for f in not_due.findings)
 
 
+@pytest.mark.defect('review:14760:7b2edad0afad')
+def test_a_young_unmeasured_write_stopping_a_sparse_full_window_is_published_under_a_newer_policy() -> None:
+    # Under policy version 4 this exact input (a sparse window, an uncosted
+    # write younger than evidence_grace) got CONTINUE. Its decision now differs,
+    # so the persisted (inputs_digest, policy version) pair must name newer rules.
+    ops = live_ops(FULL_HEALTHY)
+    first = ops[0]
+    ops = [dataclasses.replace(op, cost=None) if op is first else op for op in ops]
+    decision = _full(ops=ops, now=first.settled_at + timedelta(hours=71))
+    assert decision.outcome is GateOutcome.STOP and GateReason.MISSING_MEASUREMENT in decision.reasons
+    assert decision.as_record()['policy']['version'] > 4
+
+
 def _sparse_full(health: OperationalHealth) -> RolloutDecision:
     """FULL_HEALTHY at FULL_NOW, whose trailing 24 h hold no writes, under *health*."""
     return evaluate_rollout(inputs(live_ops(FULL_HEALTHY), phase=Phase.FULL, now=FULL_NOW, health=health))
