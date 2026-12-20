@@ -8,11 +8,13 @@ from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
+from _codex_login_fixture import write_symlinked_chatgpt_login
 from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import closer
 from _markup_records import residue_record
 from _markup_sink_rig import LossRecorder
 from escalation.queue import EscalationQueue
+from shared.backends import Backend, parse_backend
 from shared.cli_result import AgentResult
 from shared.project_layout import escalation_queue_dir
 
@@ -87,6 +89,16 @@ def _plan_tools_args(kwargs: dict) -> list[str]:
 _CEILING_SECS = 3600.0
 
 
+@pytest.fixture
+def codex_layout(tmp_path: Path, monkeypatch) -> Path:
+    """A hermetic codex home in the symlinked ChatGPT layout, exported as CODEX_HOME (task 7003)."""
+    root = tmp_path / 'codex-home'
+    write_symlinked_chatgpt_login(root)
+    (root / 'installation_id').write_text('fake-installation-id\n')
+    monkeypatch.setenv('CODEX_HOME', str(root))
+    return root
+
+
 @pytest.mark.usefixtures('code_default_config')
 class TestArchitectInvocationSandbox:
     @pytest.mark.medium
@@ -112,7 +124,7 @@ class TestArchitectInvocationSandbox:
     @pytest.mark.medium
     @pytest.mark.parametrize('backend', sorted(WALL_CLOCK_ONLY_BACKENDS))
     def test_a_wall_clock_only_architect_is_confined_scoped_and_bounded(
-        self, tmp_path: Path, backend: str,
+        self, tmp_path: Path, backend: str, codex_layout: Path,
     ):
         """The vendor architect's wiring under a sandboxed orchestrator: sandbox, plan-tools alone, a wall clock."""
         checkout, worktree = main_checkout_with_lane(tmp_path)
@@ -125,6 +137,7 @@ class TestArchitectInvocationSandbox:
 
         write_set = compute_write_set(
             worktree, task_id=task['id'], task_root=open_eval_artifacts(worktree).task_root,
+            backend=parse_backend(backend),
         )
         kwargs = dispatch.kwargs
         assert dispatch.write_set == write_set
@@ -133,6 +146,40 @@ class TestArchitectInvocationSandbox:
         assert set(kwargs['mcp_config']['mcpServers']) == {'plan-tools'}
         assert kwargs['strict_mcp_config'] is True
         assert kwargs['timeout_seconds'] == _CEILING_SECS
+
+    @pytest.mark.medium
+    def test_a_codex_architect_is_granted_its_codex_home_rows(
+        self, tmp_path: Path, codex_layout: Path,
+    ):
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        task = _sandbox_task(checkout)
+        candidate = EvalConfig('probe', 'codex', 'm', 'high', role=RoleUnderTest.ARCHITECT)
+
+        dispatch = architect_invocation(
+            task, candidate, 'P', worktree, _sandboxed_orch(checkout), ceiling_secs=_CEILING_SECS,
+        )
+
+        root = codex_layout.resolve()
+        assert dispatch.write_set == compute_write_set(
+            worktree, task_id=task['id'], task_root=open_eval_artifacts(worktree).task_root,
+            backend=Backend.CODEX,
+        )
+        assert str(root / 'auth.lock') in dispatch.kwargs['sandbox_extras']
+        assert str(root / 'tmp') in dispatch.kwargs['sandbox_extras']
+
+    @pytest.mark.medium
+    def test_a_claude_architect_is_granted_no_codex_home_row(
+        self, tmp_path: Path, codex_layout: Path,
+    ):
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+
+        dispatch = architect_invocation(
+            _sandbox_task(checkout), EvalConfig('probe', 'claude', 'sonnet', 'high'),
+            'P', worktree, _sandboxed_orch(checkout), ceiling_secs=_CEILING_SECS,
+        )
+
+        assert dispatch.write_set is not None
+        assert dispatch.write_set.codex_home is None
 
     @pytest.mark.medium
     def test_the_candidates_env_wins_over_the_tool_cache_redirect(self, tmp_path: Path):
@@ -263,9 +310,10 @@ def _sandbox_cell_deps(tmp_path: Path, worktree: Path, invoke: AsyncMock) -> Arc
 
 async def _run_sandbox_cell(
     tmp_path: Path, task: dict, worktree: Path, orch: OrchestratorConfig, invoke: AsyncMock,
+    *, candidate: EvalConfig | None = None,
 ) -> ArchitectAttempt:
     return await invoke_architect(
-        task, EvalConfig('probe', 'claude', 'sonnet', 'high'),
+        task, candidate or EvalConfig('probe', 'claude', 'sonnet', 'high'),
         _sandbox_cell_deps(tmp_path, worktree, invoke),
         build_orch_config=lambda: orch,
         usage_gate=None,
@@ -392,3 +440,20 @@ class TestArchitectCellRunsUnderItsSandbox:
         )
         assert len(residue) == 1
         assert sorted(outbox.records_dir.glob('*.json')) == []
+
+    @pytest.mark.medium
+    async def test_a_codex_cell_pre_creates_its_codex_home_rows(
+        self, tmp_path: Path, monkeypatch, codex_layout: Path,
+    ):
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+
+        await _run_sandbox_cell(
+            tmp_path, _sandbox_task(checkout), worktree,
+            _sandboxed_orch(checkout, backend='none'),
+            AsyncMock(return_value=AgentResult(success=True, output='')),
+            candidate=EvalConfig('probe', 'codex', 'm', 'high', role=RoleUnderTest.ARCHITECT),
+        )
+
+        assert (codex_layout / 'thread-writer-locks').is_dir()
+        assert (codex_layout / 'auth.lock').is_file()
