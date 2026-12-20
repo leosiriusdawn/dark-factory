@@ -12712,15 +12712,30 @@ async def _signature_probe_verdict(
             )
         body_end = time.monotonic()
     times = StageTimes(ready - started, probed - ready, time.monotonic() - body_end)
-    probe_modules = (
-        only_modules if only_modules is not None
-        else {mc.prefix for mc in verify_plan.effective_merge_module_configs(config, module_configs)}
-    )
     return ProbeDecision(
         ProbePath.LEGACY_PROBE, verdict, reason,
-        probe=_probe_run(times, [] if main_result is None else [main_result], probe_modules),
+        probe=_probe_run(
+            times, [] if main_result is None else [main_result],
+            _signature_probe_modules(config, module_configs, only_modules, role=role),
+        ),
         flake_gate_secs=flake_gate_secs,
     )
+
+
+def _signature_probe_modules(
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    only_modules: frozenset[str] | None,
+    *,
+    role: CallerVerifyRole,
+) -> Iterable[str]:
+    """The modules the signature probe's ``run_scoped_verification`` ran: *only_modules* when it
+    narrowed, else the task's own modules at role 'task', and the merge gate's breadth at role 'merge'."""
+    if only_modules is not None:
+        return only_modules
+    if role == 'task':
+        return {mc.prefix for mc in module_configs}
+    return {mc.prefix for mc in verify_plan.effective_merge_module_configs(config, module_configs)}
 
 
 def _probe_run(times: StageTimes | None, results: Sequence[VerifyResult], modules: Iterable[str]) -> ProbeRun:

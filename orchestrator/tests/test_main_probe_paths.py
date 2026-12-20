@@ -232,6 +232,22 @@ class TestLegacyProbe:
         assert probe.scope.plan_hash == plan_hash({'runs': runs})
         assert probe.cpu_secs == 2.5
 
+    @pytest.mark.parametrize(('role', 'modules'), [('task', ('A',)), ('merge', ('A', 'B', 'C'))])
+    def test_an_unnarrowed_probe_names_the_modules_its_role_runs(self, config, harness, role, modules):
+        harness.scoped_result = PASSED
+        failing = replace(FAILING, units=None)
+        sink = _Sink()
+
+        with harness.patched():
+            verdict = asyncio.run(verify.verify_failure_is_preexisting_on_main(
+                config.project_root, config, [PROBE_MODULES['A']], TASK_FILES, failing,
+                harness.git_ops, role=role, record_sink=sink,
+            ))
+
+        probe = _one(sink, verdict).decision.probe
+        assert probe is not None and probe.scope is not None
+        assert probe.scope.modules == modules
+
     def test_a_probe_with_no_command_resources_has_no_cpu(self, config, harness):
         harness.scoped_result = PASSED
 
@@ -295,9 +311,8 @@ def test_the_failure_counts_the_ids_extracted_from_test_output(config, harness):
 
     record = _probed(config, harness)
 
-    ids = verify._extract_failing_test_ids(FAILING.test_output)
-    assert record.failure.tests.count == len(ids) == 2
-    assert record.failure.tests.ids == tuple(sorted(ids))
+    assert record.failure.tests.count == 2
+    assert record.failure.tests.ids == ('A/tests/test_a.py::test_x', 'A/tests/test_a.py::test_y')
     assert record.failure.category == 'test_failure'
     assert [leg.module for leg in record.failure.legs] == ['A']
 
@@ -361,6 +376,27 @@ class TestIdDiffPaths:
         assert decision.cold_fill.modules == ('A',)
         assert decision.cold_fill.secs >= 0
         assert decision.probe_host == 'local'
+
+    @pytest.mark.parametrize('by_module', [
+        pytest.param(None, id='unattributed-ids'),
+        pytest.param({'Z': [JUNIT_X]}, id='unregistered-module'),
+    ])
+    def test_a_whole_tree_cold_fill_names_every_merge_module(self, config, harness, by_module):
+        failing = replace(_merge_failing({'A': [JUNIT_X]}), failing_test_ids_by_module=by_module)
+
+        def setup() -> None:
+            harness.whole_tree_ids = [JUNIT_Y]
+
+        record = _with_and_without_sink(config, harness, failing, setup)
+
+        decision = record.decision
+        assert (decision.path, decision.verdict, decision.reason) == (
+            ProbePath.BASELINE_COLD_FILL, ProbeVerdict.TASK_OWN, ProbeReason.ID_DIFF_ATTRIBUTABLE,
+        )
+        assert decision.cold_fill is not None
+        assert decision.cold_fill.modules == ('A', 'B', 'C')
+        assert harness.module_runs == []
+        assert len(harness.whole_tree_runs) == 2
 
     def test_no_failing_ids_is_task_own_with_nothing_to_probe(self, config, harness):
         record = _with_and_without_sink(config, harness, _merge_failing({}), lambda: None)
