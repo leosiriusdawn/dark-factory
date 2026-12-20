@@ -8,6 +8,7 @@ ledger. No model is called here.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import itertools
 import json
@@ -676,6 +677,13 @@ class Siblings:
         return self.blocks.get(earlier_id)
 
 
+class HangingSiblings:
+    """A SiblingSource whose read never returns: an earlier record's children that never arrive."""
+
+    async def grouped_block(self, project_id: str, earlier_id: str):
+        await asyncio.Event().wait()
+
+
 @dataclass
 class Rig:
     store: TriageStore
@@ -1152,6 +1160,22 @@ class TestBounds:
         assert heartbeat.run_id == report.run_id
         assert heartbeat.outcome is RunOutcome.DEADLINE and heartbeat.finished_at is not None
         assert heartbeat.counts['calls'] == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.timing(reason='the whole-run wall bound expiring is the behaviour under test')
+    async def test_a_survey_that_outlives_the_run_deadline_ends_the_run_at_the_deadline(self, rig):
+        await two_changed(rig)
+        rig.siblings = HangingSiblings()
+
+        # The hang is unbounded, so only the run's own bound can end it; the guard fails a run that hangs.
+        async with asyncio.timeout(10):
+            report = await rig.run(deadline=rig.clock() + timedelta(milliseconds=200))
+
+        assert report.outcome is RunOutcome.DEADLINE
+        assert rig.opus.requests == [] and rig.astra.requests == []
+        [heartbeat] = rig.audit.last_runs(limit=1)
+        assert heartbeat.run_id == report.run_id
+        assert heartbeat.outcome is RunOutcome.DEADLINE and heartbeat.finished_at is not None
 
     @pytest.mark.asyncio
     async def test_items_past_due_without_both_readers_are_overdue(self, rig):
