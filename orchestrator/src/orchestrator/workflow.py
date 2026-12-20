@@ -16099,16 +16099,30 @@ class TaskWorkflow:
         once: the merge has already landed, so there is nothing to wait for
         (task 4838).
 
-        The halt-owning L1 stays open after DONE, and that is safe:
-        ``_cascade_unblock_member`` DEBUG-skips done rows, and the moot sweep
-        (``orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep``)
-        closes a record on a done subject only when
-        ``orchestrator/src/orchestrator/escalation_moot.py::moot_class`` puts
-        it in an allowlisted class.  ``wip_conflict`` is not in the default
-        ``escalation_revalidation_allowlist``, so the record classifies
-        UNCOVERED and is flagged for a human, never auto-closed: the halt lifts
-        only when a human resolves it.  Pinned by
-        ``orchestrator/tests/test_workflow_halt_owner.py::test_done_recovery_record_is_flagged_not_mooted_on_its_done_subject``.
+        The halt-owning L1 stays open after DONE, so every automated closer
+        that keys on a done subject would unhalt the queue if it closed the
+        record.  Which closers are excluded, and where:
+
+        - ``_cascade_unblock_member`` DEBUG-skips done rows (code).
+        - The moot sweep
+          (``orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep``)
+          closes a record on a done subject only when
+          ``orchestrator/src/orchestrator/escalation_moot.py::moot_class`` puts
+          it in an allowlisted class; ``wip_conflict`` is not in the default
+          ``escalation_revalidation_allowlist``, so it is flagged, not closed
+          (code; pinned by
+          ``orchestrator/tests/test_workflow_halt_owner.py::test_done_recovery_record_is_flagged_not_mooted_on_its_done_subject``).
+        - The auto-watcher's L2 ``stale_task_scoped`` close_only carve-out
+          (``escalation/src/escalation/authority.py::l2_auto_close_class``)
+          is NOT refused by the server: ``wip_conflict`` is not in
+          ``L2_AUTO_CLOSE_DENY_CATEGORIES``.  Only a NEVER rule in
+          ``skills/escalation-watcher-auto/SKILL.md`` (the merge-halt record
+          rule beside the carve-out table) keeps a rotation from closing it on
+          ``status=done``.  That is prose, not enforcement; a server-side
+          refusal is owned by ticket tkt_0RYB8YT9J28ZHR0KHNBQN0Z9CB.
+
+        Any other closer (a human, the steward, an operator) unhalts the queue
+        by resolving the record, which is the intended edge.
         """
         # Capture the on-main SHA so the success-path set_task_status('done', ...)
         # in run() can build a valid done_provenance. Without this, _merge_sha
