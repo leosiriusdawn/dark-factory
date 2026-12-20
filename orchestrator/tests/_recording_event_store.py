@@ -32,7 +32,6 @@ class _RecordingEventStore(EventStore):
     def __init__(self, run_id: str = 'run-test') -> None:
         object.__init__(self)
         self.events: list[tuple[str, dict]] = []
-        self._rows: list[dict] = []
         self._stamps: list[str] = []
         # Several dispatch sites read ``event_store.run_id`` unconditionally
         # when threading cost telemetry into ``invoke_with_cap_retry`` (e.g.
@@ -59,30 +58,18 @@ class _RecordingEventStore(EventStore):
                 'data': dict(data or {}),
             },
         ))
-        stamp = datetime.now(UTC).isoformat()
-        self._stamps.append(stamp)
-        self._rows.append({
-            'id': len(self.events),
-            'timestamp': stamp,
-            'run_id': self.run_id,
-            'task_id': task_id,
-            'event_type': str(event_type),
-            'phase': phase,
-            'role': role,
-            'data': dict(data or {}),
-            'cost_usd': cost_usd,
-            'duration_ms': duration_ms,
-        })
+        self._stamps.append(datetime.now(UTC).isoformat())
         return len(self.events)
 
     def fetch_events_by_type_all_runs(
         self, event_type, *, task_id=None, after_id=0, fire_safe=True,
     ) -> list[dict]:
+        kind = str(event_type)
         return [
-            dict(row) for row in self._rows
-            if row['event_type'] == str(event_type)
-            and (task_id is None or row['task_id'] == task_id)
-            and row['id'] > after_id
+            self._row(i) for i, (emitted, fields) in enumerate(self.events)
+            if emitted == kind
+            and (task_id is None or fields['task_id'] == task_id)
+            and i + 1 > after_id
         ]
 
     def _row(self, index: int) -> dict:

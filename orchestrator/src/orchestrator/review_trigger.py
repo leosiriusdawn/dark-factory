@@ -46,7 +46,9 @@ class ReviewTrigger:
         return check
 
     async def _run_due(self, checkpoint: ReviewCheckpoint) -> None:
-        mode = checkpoint.due_review(self._now())
+        # due_review reads runs.db synchronously, and the read grows with the
+        # landings since the last full review, so it runs off the event loop.
+        mode = await asyncio.to_thread(checkpoint.due_review, self._now())
         if mode is None:
             return
         report = await (checkpoint.run_full() if mode is ReviewMode.FULL else checkpoint.run_focused())

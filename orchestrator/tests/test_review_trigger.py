@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -29,6 +31,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
+from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.review_trigger import ReviewTrigger
 from orchestrator.verify import VerifyResult
@@ -296,3 +299,25 @@ async def test_a_later_landing_starts_a_fresh_check_once_the_last_is_done(
     assert second is not None and second is not first
     await second
     assert [report.mode for report, _ in reports.received] == ['focused']
+
+
+async def test_the_due_check_reads_the_backlog_off_the_event_loop(
+    root: Path, tmp_path: Path, store: EventStore, reviewer: _Reviewer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkpoint = _checkpoint(OrchestratorConfig(project_root=root, review=_review(tmp_path)), store)
+    read_on: list[int] = []
+    due_review = checkpoint.due_review
+
+    def recording_due_review(now: datetime) -> ReviewMode | None:
+        read_on.append(threading.get_ident())
+        return due_review(now)
+
+    monkeypatch.setattr(checkpoint, 'due_review', recording_due_review)
+    record_landing(store, '1', None)
+
+    check = ReviewTrigger(_Reports()).note_landing(checkpoint)
+    assert check is not None
+    await check
+
+    assert read_on and threading.get_ident() not in read_on
