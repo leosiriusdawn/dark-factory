@@ -69,8 +69,13 @@ def frontier_tip(entries: Sequence[InflightEntry]) -> str | None:
 
 
 def _verify_alive(entry: InflightEntry) -> bool:
+    """Whether *entry* can still land on a verdict: its vouch, or its own verify running or green."""
+    if entry.gate is not None:
+        return False
+    if entry.lands_on_vouch:
+        return True
     task = entry.verify_task
-    if entry.gate is not None or task is None or task.cancelled():
+    if task is None or task.cancelled():
         return False
     if not task.done():
         return True
@@ -101,7 +106,7 @@ def _owner_refusal(
 ) -> RemergeReason | None:
     """Why the entry at *at* cannot anchor a successor, or None when it can:
     its successor base is dead, an entry up to it breaks the chain or is
-    vacated, or its own verify is no longer alive."""
+    vacated, or it can no longer land on a verdict."""
     if entry_successor_base(frontier[at]) in dead_bases:
         return RemergeReason.TIP_DEAD
     chain = frontier[:at + 1]
