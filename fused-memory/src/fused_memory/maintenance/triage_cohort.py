@@ -26,6 +26,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from datetime import datetime
@@ -119,6 +120,11 @@ def _require_count(name: str, value: object, *, optional: bool = False) -> None:
         return
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f'{name} is a non-negative int; got {value!r}')
+
+
+def _require_amount(name: str, value: object) -> None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f'{name} is a finite non-negative number; got {value!r}')
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +283,12 @@ class WriteCost:
     extra_seconds: float
     spend_usd: float
     spend_is_bound: bool
+
+    def __post_init__(self) -> None:
+        for name in ('judge_seconds', 'extra_seconds', 'spend_usd'):
+            _require_amount(name, getattr(self, name))
+        if not isinstance(self.spend_is_bound, bool):
+            raise ValueError(f'spend_is_bound is a bool; got {self.spend_is_bound!r}')
 
     @property
     def total_seconds(self) -> float:
