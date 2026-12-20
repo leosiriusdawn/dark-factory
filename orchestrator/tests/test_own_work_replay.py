@@ -591,7 +591,8 @@ class TestCarryResolvedTreeOntoMain:
         parents = (await git(scene.root, 'rev-list', '--parents', '-n1', new_tip)).split()
         assert parents == [new_tip, scene.merged_main]
         assert await scene.git_ops.is_ancestor_checked(scene.base, new_tip) is False
-        assert await git(scene.root, 'show', f'{new_tip}:{G_FILE}') == G_RESOLVED
+        # The runner strips output; the tree equality above pins the bytes.
+        assert await git(scene.root, 'show', f'{new_tip}:{G_FILE}') == G_RESOLVED.rstrip('\n')
         assert await _worktree_clean(scene.n_worktree)
         assert (await scene.ledger.read(_N_BRANCH)).state is StackRecordState.ABSENT
         preserved = f'{CARRIED_TIP_REF_NAMESPACE}{_N_BRANCH}/{scene.n_tip}'
