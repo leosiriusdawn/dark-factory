@@ -21,8 +21,15 @@ _PLAN = {
 _FIRING = GrowthFiring(branch_commits=27, reviewed_at_commits=4, threshold=20)
 
 
-async def _brief(briefing: BriefingAssembler, **kwargs: object) -> str:
-    return await briefing.build_revalidation_prompt(_TASK, _PLAN, ['pkg/a.py'], context='', **kwargs)
+async def _brief(
+    briefing: BriefingAssembler,
+    *,
+    growth: GrowthFiring | None = None,
+    branch_touched: BranchTouched | None = None,
+) -> str:
+    return await briefing.build_revalidation_prompt(
+        _TASK, _PLAN, ['pkg/a.py'], context='', growth=growth, branch_touched=branch_touched,
+    )
 
 
 @pytest.mark.asyncio
@@ -45,7 +52,7 @@ class TestBranchTouchedSection:
         prompt = await _brief(briefing, branch_touched=None)
 
         assert _TOUCHED_HEADING not in prompt
-        assert prompt == await _brief(briefing)
+        assert prompt == await briefing.build_revalidation_prompt(_TASK, _PLAN, ['pkg/a.py'], context='')
 
 
 @pytest.mark.asyncio
