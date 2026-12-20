@@ -243,8 +243,6 @@ COHORT_SCOPED_REFUSALS: Final = frozenset({AuditRefusal.MEMBERSHIP_INCOMPLETE})
 SAFETY_FLAGS: Final = frozenset({
     OpFlag.CORRECTS, OpFlag.CONFLICT, OpFlag.MISSING_SPAN, OpFlag.MISSING_DETAIL, OpFlag.HIDDEN_DISPUTE,
 })
-#: Op facts that say evidence is still owed.
-PENDING_FLAGS: Final = frozenset({OpFlag.UNRESOLVED, OpFlag.OVERDUE})
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,13 +469,9 @@ def _owed(ops: Sequence[CohortOp]) -> list[GateFinding]:
     flagged: dict[OpFlag, list[str]] = defaultdict(list)
     pending = tuple(op.op_id for op in ops if op.verdict_pending)
     for op in ops:
-        if not op.changed:
-            continue
-        for reader in ReaderId:
-            answers = op.answers(reader)
-            if answers.membership is None or (op.preview and answers.clutter is None):
-                missing[reader].append(op.op_id)
-        for flag in sorted(op.flags & PENDING_FLAGS):
+        for reader in op.missing_readers:
+            missing[reader].append(op.op_id)
+        for flag in sorted(op.pending_flags):
             flagged[flag].append(op.op_id)
     findings = [
         GateFinding(GateReason.MISSING_READER, observed=len(ids), required=0, reader=reader, op_ids=tuple(ids))

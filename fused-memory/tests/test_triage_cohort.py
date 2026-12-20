@@ -52,6 +52,7 @@ from fused_memory.services.triage_evidence import (
     Phase,
     TrialEvidence,
     TrialKey,
+    TrialPair,
     TrialRecord,
     TrialState,
     WorkPriority,
@@ -71,6 +72,8 @@ from fused_memory.services.triage_observation import (
 )
 
 T0 = datetime(2026, 12, 1, tzinfo=UTC)
+#: When the cohort tests' evaluation runs.
+NOW = T0 + timedelta(days=1)
 PROJECT = 'dark_factory'
 POLICY = hashlib.sha256(b'gate test policy').hexdigest()
 
@@ -127,6 +130,7 @@ def _trial(
     measures: TrialMeasures | None = None,
     work: WorkState = WorkState.DONE,
     linked_parent_id: str | None = None,
+    pair: TrialPair | None = None,
 ) -> EvaluatedTrial:
     settled = T0 + timedelta(minutes=minute)
     record = TrialRecord(
@@ -153,7 +157,7 @@ def _trial(
             measures=_measures() if measures is None else measures,
             verdict=None if action is None else _verdict(action),
         ),
-        pair=None,
+        pair=pair,
     )
 
 
@@ -307,7 +311,7 @@ def test_cohort_ops_count_every_comparable_write_and_attach_link_sweep_and_audit
         SweepMatch(_link(kept), SweepRating.WRONG, examination_id=4),
         SweepMatch(_link(changed), SweepRating.USEFUL, examination_id=5),
     ))
-    ops = cohort_ops(snapshot, [kept, changed, unmatched, standalone, excluded], arm_of=lambda record: Arm.SHADOW)
+    ops = cohort_ops(snapshot, [kept, changed, unmatched, standalone, excluded], arm_of=lambda record: Arm.SHADOW, now=NOW)
     by_id = {op.op_id: op for op in ops}
     assert set(by_id) == {'kept/1', 'changed/1', 'unmatched/1', 'standalone/1'}
     assert by_id['kept/1'].sweep is SweepRating.WRONG and by_id['kept/1'].matched
@@ -333,7 +337,7 @@ def test_a_link_whose_candidate_never_ran_is_priced_baseline_only_and_only_a_pen
     snapshot = _snapshot((), tuple(
         SweepMatch(_link(trial), SweepRating.WRONG, examination_id=i) for i, trial in enumerate((shed, erased, pending))
     ))
-    by_id = {op.op_id: op for op in cohort_ops(snapshot, [shed, erased, pending], arm_of=lambda _: Arm.SHADOW)}
+    by_id = {op.op_id: op for op in cohort_ops(snapshot, [shed, erased, pending], arm_of=lambda _: Arm.SHADOW, now=NOW)}
     for op_id in ('shed/1', 'erased/1'):
         op = by_id[op_id]
         assert op.linked and op.matched and not op.verdict_pending
@@ -349,7 +353,7 @@ def test_a_linked_write_whose_verdict_is_still_being_computed_is_pending() -> No
     done = _trial('done', minute=2, action=None)
     unlinked = _trial('unlinked', minute=3, linked=False, action=None, work=WorkState.PENDING)
     snapshot = _snapshot((), (SweepMatch(_link(pending), SweepRating.WRONG, examination_id=1),))
-    by_id = {op.op_id: op for op in cohort_ops(snapshot, [pending, done, unlinked], arm_of=lambda _: Arm.SHADOW)}
+    by_id = {op.op_id: op for op in cohort_ops(snapshot, [pending, done, unlinked], arm_of=lambda _: Arm.SHADOW, now=NOW)}
     assert by_id['pending/1'].verdict_pending and by_id['pending/1'].linked
     assert not by_id['done/1'].verdict_pending
     assert not by_id['unlinked/1'].verdict_pending
@@ -362,7 +366,7 @@ def test_an_unhashed_link_counts_in_l_but_never_in_m() -> None:
     record = trial.evidence.record
     assert record.linked_parent_id != record.parent_id
     snapshot = _snapshot((), (SweepMatch(_link(_trial('unhashed')), SweepRating.WRONG, examination_id=1),))
-    (op,) = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.SHADOW)
+    (op,) = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.SHADOW, now=NOW)
     assert op.linked and not op.matched and not op.changed
     assert op.parent_id == 'parent-elsewhere'
     assert op.sweep is SweepRating.MISSING
@@ -387,15 +391,83 @@ def test_a_purged_op_keeps_the_answers_it_had_resolved_instead_of_owing_them_for
     }
     audit = _op_audit(trial, readings, flags=frozenset({OpFlag.UNRESOLVED, OpFlag.CORRECTS}))
     snapshot = _snapshot((audit,), (SweepMatch(_link(trial), SweepRating.WRONG, examination_id=1),))
-    reopened, = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.TREATED)
+    reopened, = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
     assert OpFlag.UNRESOLVED in reopened.flags
     assert all(reopened.answers(reader).clutter is None for reader in ReaderId)
     resolved = {reader: ReaderAnswers(membership=Verdict.RELATED, clutter=Clutter.USEFUL) for reader in ReaderId}
     kept = dataclasses.replace(reopened, readers=resolved, flags=frozenset())
-    op, = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.TREATED, retained={kept.op_id: kept})
+    op, = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.TREATED, now=NOW, prior={kept.op_id: kept})
     assert dict(op.readers) == resolved
     # Only the flags a purge re-opens are dropped; a fact ε still reads stays.
     assert op.flags == {OpFlag.CORRECTS}
+
+
+def _pair(write_key: str) -> TrialPair:
+    return TrialPair(
+        f'parent-{write_key}', _sha(f'parent text {write_key}'), _sha(f'child text {write_key}'), 'parent', 'child',
+    )
+
+
+def test_while_the_pair_text_exists_the_current_answers_stand_over_a_prior_ones() -> None:
+    trial = _trial(
+        'w1', action=ObservedAction.STANDALONE_WITH_PREVIEW,
+        pair=_pair('w1'),
+    )
+    fresh = {
+        reader: {
+            Question.MEMBERSHIP: _answer({'verdict': 'SAME'}),
+            Question.RENDERED: _answer({'missing_detail': 'NO', 'previews': [{'source_id': 'mem-w1', 'clutter': 'DISTRACTING'}]}),
+        }
+        for reader in ReaderId
+    }
+    snapshot = _snapshot((_op_audit(trial, fresh),), (SweepMatch(_link(trial), SweepRating.WRONG, examination_id=1),))
+    current, = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
+    resolved = {reader: ReaderAnswers(membership=Verdict.RELATED, clutter=Clutter.USEFUL) for reader in ReaderId}
+    kept = dataclasses.replace(current, readers=resolved)
+    op, = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.TREATED, now=NOW, prior={kept.op_id: kept})
+    assert all(op.answers(reader) == ReaderAnswers(Verdict.SAME, Clutter.DISTRACTING) for reader in ReaderId)
+
+
+def _owing_preview() -> tuple[EvaluatedTrial, AuditSnapshot, AuditSnapshot]:
+    """A preview change whose pair text exists, with the snapshot where its readers answered and the one where they still owe."""
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW, pair=_pair('w1'))
+    answered = {
+        reader: {
+            Question.MEMBERSHIP: _answer({'verdict': 'RELATED'}),
+            Question.RENDERED: _answer({'missing_detail': 'NO', 'previews': [{'source_id': 'mem-w1', 'clutter': 'USEFUL'}]}),
+        }
+        for reader in ReaderId
+    }
+    matches = (SweepMatch(_link(trial), SweepRating.WRONG, examination_id=1),)
+    return trial, _snapshot((_op_audit(trial, answered),), matches), _snapshot((), matches)
+
+
+def test_owed_evidence_has_one_definition_on_the_op() -> None:
+    assert not _op('k', parent_id='p1').owes_evidence
+    assert _op('k', parent_id='p1', verdict_pending=True).owes_evidence
+    change = _op('c', parent_id='p1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
+    assert change.missing_readers == tuple(ReaderId) and change.owes_evidence
+    full = {reader: ReaderAnswers(membership=Verdict.RELATED, clutter=Clutter.USEFUL) for reader in ReaderId}
+    answered = dataclasses.replace(change, readers=full)
+    assert answered.missing_readers == () and not answered.owes_evidence
+    flagged = dataclasses.replace(answered, flags=frozenset({OpFlag.OVERDUE, OpFlag.CORRECTS}))
+    assert flagged.pending_flags == {OpFlag.OVERDUE} and flagged.owes_evidence
+
+
+@pytest.mark.defect('review:14600:cabf77c52b40')
+def test_owed_since_is_derived_from_the_op_the_previous_evaluation_returned() -> None:
+    trial, answered, owing = _owing_preview()
+    first, = cohort_ops(owing, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
+    assert first.owes_evidence and first.owed_since is None  # never seen: owed since it settled
+    clear, = cohort_ops(answered, [trial], arm_of=lambda _: Arm.TREATED, now=NOW, prior={first.op_id: first})
+    assert not clear.owes_evidence and clear.owed_since is None
+    later = NOW + timedelta(days=36)
+    reopened, = cohort_ops(owing, [trial], arm_of=lambda _: Arm.TREATED, now=later, prior={clear.op_id: clear})
+    assert reopened.owed_since == later and reopened.owed_from == later
+    still, = cohort_ops(
+        owing, [trial], arm_of=lambda _: Arm.TREATED, now=later + timedelta(days=2), prior={reopened.op_id: reopened},
+    )
+    assert still.owed_since == later
 
 
 @pytest.mark.defect('review:14600:cabf77c52b40')
@@ -471,6 +543,13 @@ def test_inputs_refuse_duplicate_ops_and_naive_times() -> None:
 
 
 @pytest.mark.defect('review:14600:2b877d1bbba5')
+def test_an_op_cannot_owe_evidence_since_after_now() -> None:
+    now = T0 + timedelta(days=20)
+    with pytest.raises(ValueError, match='after now'):
+        _inputs((_op('a', parent_id='p1', owed_since=now + timedelta(seconds=1)),))
+    assert _inputs((_op('a', parent_id='p1', owed_since=now),)).ops[0].owed_since == now
+
+
 def test_refusal_first_seen_times_are_aware_and_not_in_the_future() -> None:
     now = T0 + timedelta(days=20)
     with pytest.raises(ValueError, match='timezone'):

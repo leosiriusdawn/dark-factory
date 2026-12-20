@@ -23,6 +23,7 @@ The adapters build these inputs from ε's text-free audit snapshot
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from collections.abc import Callable, Iterable, Mapping
@@ -55,6 +56,7 @@ __all__ = [
     'DECISIVE_RATINGS',
     'MISSING_USAGE_INPUT_TOKENS',
     'MISSING_USAGE_OUTPUT_TOKENS',
+    'PENDING_FLAGS',
     'SEPARATIONS',
     'Arm',
     'CohortOp',
@@ -78,6 +80,8 @@ MISSING_USAGE_OUTPUT_TOKENS: Final = 2_048
 
 SEPARATIONS: Final = frozenset({ObservedAction.STANDALONE, ObservedAction.STANDALONE_WITH_PREVIEW})
 DECISIVE_RATINGS: Final = frozenset({SweepRating.WRONG, SweepRating.USEFUL})
+#: Op facts that say evidence is still owed.
+PENDING_FLAGS: Final = frozenset({OpFlag.UNRESOLVED, OpFlag.OVERDUE})
 
 
 class Arm(StrEnum):
@@ -102,6 +106,11 @@ class Component(StrEnum):
 def _require_aware(name: str, value: datetime | None) -> None:
     if value is not None and value.tzinfo is None:
         raise ValueError(f'{name} needs a timezone; got naive {value.isoformat()}')
+
+
+def _require_not_after(name: str, value: datetime | None, now: datetime) -> None:
+    if value is not None and value > now:
+        raise ValueError(f'{name} at {value.isoformat()} is after now {now.isoformat()}')
 
 
 def _require_count(name: str, value: object, *, optional: bool = False) -> None:
@@ -188,10 +197,11 @@ class CohortOp:
     near_duplicate: bool | None = None
     #: The candidate's verdict on this linked write is still being computed: evidence still owed.
     verdict_pending: bool = False
-    #: When the evidence this op still owes first became owed, in an unbroken run of
-    #: evaluations that found it owed; the caller persists it, as it does a refusal's
-    #: first-seen time. ``None`` means owed since *settled_at*. An answer that went
-    #: stale long after the op settled falls due a grace after it went stale.
+    #: When the evidence this op still owes (:attr:`owes_evidence`) first became
+    #: owed, in an unbroken run of evaluations that found it owed; :func:`cohort_ops`
+    #: derives it from the op the caller's previous evaluation returned. ``None``
+    #: means owed since *settled_at*. Only FULL monitoring ages an op by it; SHADOW
+    #: and CANARY hold a cut cohort to the cut's own deadline.
     owed_since: datetime | None = None
 
     def __post_init__(self) -> None:
@@ -237,8 +247,28 @@ class CohortOp:
         return (self.project_id, self.parent_id if self.parent_id is not None else self.op_id)
 
     @property
+    def missing_readers(self) -> tuple[ReaderId, ...]:
+        """The readers that still owe a membership answer, or a clutter word on a preview, about this change."""
+        if not self.changed:
+            return ()
+        return tuple(
+            reader for reader in ReaderId
+            if (answers := self.answers(reader)).membership is None or (self.preview and answers.clutter is None)
+        )
+
+    @property
+    def pending_flags(self) -> frozenset[OpFlag]:
+        """The audit facts on this change that say evidence is still owed."""
+        return self.flags & PENDING_FLAGS if self.changed else frozenset()
+
+    @property
+    def owes_evidence(self) -> bool:
+        """The one definition of owed evidence: a pending verdict, a missing reader answer or a pending flag."""
+        return self.verdict_pending or bool(self.missing_readers) or bool(self.pending_flags)
+
+    @property
     def owed_from(self) -> datetime:
-        """When the evidence this op still owes became owed: its deadline is this plus the grace."""
+        """When the evidence this op still owes became owed: in FULL its deadline is this plus the grace."""
         return self.settled_at if self.owed_since is None else self.owed_since
 
     def answers(self, reader: ReaderId) -> ReaderAnswers:
@@ -346,16 +376,15 @@ class RolloutInputs:
         if len(set(seen)) != len(seen):
             duplicates = sorted({op_id for op_id in seen if seen.count(op_id) > 1})
             raise ValueError(f'duplicate op ids {duplicates}')
+        for op in ops:
+            _require_not_after(f'op {op.op_id!r} owed_since', op.owed_since, self.now)
         object.__setattr__(self, 'ops', ops)
         object.__setattr__(self, 'phase', Phase(self.phase))
         object.__setattr__(self, 'liveness', frozenset(self.liveness))
         refusals = {AuditRefusal(refusal): seen for refusal, seen in self.audit_refusals.items()}
         for refusal, seen in refusals.items():
             _require_aware(f'audit_refusals[{refusal.value}]', seen)
-            if seen > self.now:
-                raise ValueError(
-                    f'refusal {refusal.value} first seen at {seen.isoformat()}, after now {self.now.isoformat()}'
-                )
+            _require_not_after(f'refusal {refusal.value} first seen', seen, self.now)
         object.__setattr__(self, 'audit_refusals', MappingProxyType(refusals))
 
     def as_record(self) -> dict[str, Any]:
@@ -458,16 +487,13 @@ def _op_id(record: TrialRecord) -> str:
     return f'{record.key.write_key}/{record.key.lifetime}'
 
 
-#: The flags ε raises on a purged op only because its answers can no longer be re-asked.
-_REOPENED_FLAGS: Final = frozenset({OpFlag.UNRESOLVED, OpFlag.OVERDUE})
-
-
 def cohort_ops(
     snapshot: AuditSnapshot,
     trials: Iterable[EvaluatedTrial],
     *,
     arm_of: Callable[[TrialRecord], Arm],
-    retained: Mapping[str, CohortOp] = MappingProxyType({}),
+    now: datetime,
+    prior: Mapping[str, CohortOp] = MappingProxyType({}),
 ) -> tuple[CohortOp, ...]:
     """One op per comparable write among *trials*, joined to *snapshot*'s sweep matches and audits.
 
@@ -478,12 +504,20 @@ def cohort_ops(
     verdict is priced baseline-only, the candidate never having run. Delivery and duplicate checks
     are left unknown for the caller to supply.
 
-    *retained* maps an op id to that op as an earlier evaluation saw it with
-    no evidence owed, which the caller persisted. Once a trial's pair text is
-    gone (purged or erased) ε can no longer re-render it, so its answers go
-    stale for good; such an op keeps its retained answers instead of owing
-    evidence nobody can ever supply.
+    *prior* maps an op id to the op this function returned at the caller's
+    previous evaluation, which the caller persisted unchanged; the caller never
+    derives owed evidence itself. Two facts carry over from it:
+
+    * ``owed_since``: an op that owes evidence (:attr:`CohortOp.owes_evidence`)
+      keeps its prior ``owed_since`` while it stayed owed, owes since *now* when
+      it owed nothing before, and owes since it settled when it was never seen.
+      An op that owes nothing has none.
+    * Answers: once a trial's pair text is gone (purged or erased) ε can no
+      longer re-render it, so its answers go stale for good; an op whose prior
+      owed nothing keeps the prior's answers instead of owing evidence nobody
+      can ever supply. While the pair text exists ε's current answers stand.
     """
+    _require_aware('now', now)
     audits = {audit.key: audit for audit in snapshot.ops}
     sweeps = {match.link: match.rating for match in snapshot.sweep_matches}
     ops: list[CohortOp] = []
@@ -510,9 +544,10 @@ def cohort_ops(
         audit = audits.get(record.key)
         readers = reader_answers(audit) if audit is not None else {}
         flags = audit.flags if audit is not None else frozenset()
-        if trial.pair is None and (kept := retained.get(_op_id(record))) is not None:
-            readers, flags = kept.readers, kept.flags | (flags - _REOPENED_FLAGS)
-        ops.append(CohortOp(
+        before = prior.get(_op_id(record))
+        if trial.pair is None and before is not None and not before.owes_evidence:
+            readers, flags = before.readers, before.flags | (flags - PENDING_FLAGS)
+        op = CohortOp(
             op_id=_op_id(record),
             project_id=record.project_id,
             settled_at=record.settled_at,
@@ -524,5 +559,14 @@ def cohort_ops(
             flags=flags,
             cost=write_cost(measures, verdict, candidate_due=candidate_due),
             verdict_pending=parent_id is not None and verdict is None and record.work is WorkState.PENDING,
-        ))
+        )
+        ops.append(dataclasses.replace(op, owed_since=_owed_since(op, before, now)))
     return tuple(ops)
+
+
+def _owed_since(op: CohortOp, before: CohortOp | None, now: datetime) -> datetime | None:
+    if not op.owes_evidence or before is None:
+        return None
+    if before.owes_evidence:
+        return before.owed_since
+    return max(now, op.settled_at)
