@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -67,6 +67,7 @@ from orchestrator.queued_work_settle import (
     built_on_start,
     classify_settle_entry,
     close_settle_alarms,
+    halted_lane_port_for,
     read_settle_entry,
 )
 from orchestrator.requeue_cause import RequeueCause
@@ -1184,6 +1185,133 @@ class TestTheUnknownStreakAlarm:
         assert second.id != first.id
         await settling.stop()
         assert _alarms(scene) == []
+
+
+@dataclass(frozen=True)
+class _Request:
+    """A merge request as the halted-lane read answers it: the two fields the alarm names."""
+
+    request_id: str
+    lane: str
+
+
+@dataclass
+class _HaltedLanes:
+    """The merge lanes' halted-lane read: each task's undecided request waiting in a halted lane."""
+
+    waiting: dict[str, _Request] = field(default_factory=dict)
+
+    def halted_lane_waiter(self, task_id: str) -> _Request | None:
+        return self.waiting.get(task_id)
+
+
+_FIX = {'id': N, 'metadata': {'main_health_signature': 'sig-red-main'}}
+
+
+class TestHaltedLanePortFor:
+    async def test_a_main_health_fix_gets_the_lanes_read(self):
+        lanes = _HaltedLanes({'S': _Request('mr-S', 'normal')})
+
+        port = halted_lane_port_for(_FIX, lanes)
+
+        assert port is not None
+        assert port('S') == _Request('mr-S', 'normal')
+        assert port('T') is None
+
+    @pytest.mark.parametrize(
+        'task',
+        [{'id': N}, {'id': N, 'metadata': {}}, {'id': N, 'metadata': {'main_health_signature': '  '}}],
+        ids=['no-metadata', 'no-signature', 'blank-signature'],
+    )
+    async def test_a_task_without_the_signature_gets_none(self, task):
+        assert halted_lane_port_for(task, _HaltedLanes({'S': _Request('mr-S', 'normal')})) is None
+
+    async def test_a_fix_gets_none_without_lanes(self):
+        assert halted_lane_port_for(_FIX, None) is None
+
+
+def _halted_lane_settling(scene: SettleScene, port: Callable[[str], _Request | None]) -> Settling:
+    return Settling(scene, VirtualWait(scene.clock), halted_lane_waiter=port)
+
+
+class TestTheHaltedLaneAlarm:
+    """A main-health fix waiting on a merge request in a halted lane alarms at once (task 14732)."""
+
+    async def test_a_fix_built_on_a_request_in_a_halted_lane_alarms_at_its_first_wait_naming_it(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        lanes = _HaltedLanes({'S': _Request('mr-S', 'normal')})
+        settling = _halted_lane_settling(scene, lanes.halted_lane_waiter)
+        await settling.start()
+        await settling.waits(1)
+
+        [alarm] = _alarms(scene)
+        assert alarm.category == queued_work_settle.WAIT_CATEGORY
+        assert alarm.level == 1
+        assert alarm.severity == 'blocking'
+        assert not needs_human(alarm), 'an L1 blocking alarm that needs no human does not gate the workflow'
+        assert f'task S attempt {scene.attempt("S").serial}' in alarm.detail
+        assert 'mr-S' in alarm.detail
+        assert 'normal' in alarm.detail
+        assert scene.clock.now == 1000.0, 'filed before any poll elapsed'
+
+        for asked in (2, 3):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+        assert [esc.id for esc in _alarms(scene)] == [alarm.id], 'one wait alarm per run'
+
+        # The waiter's request was cancelled: its attempt drops out, and the fix cuts the edge.
+        scene.end('S')
+        assert settling.task is not None
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
+
+        assert isinstance(verdict, Settled)
+        assert [answer.state for answer in verdict.edges] == [EdgeState.DROPPED_OUT]
+        assert _alarms(scene) == []
+        [closed] = _alarms(scene, status=None)
+        assert closed.id == alarm.id and closed.status == 'resolved'
+
+    async def test_a_lane_that_halts_while_the_fix_waits_alarms_at_the_next_round(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        lanes = _HaltedLanes()
+        settling = _halted_lane_settling(scene, lanes.halted_lane_waiter)
+        await settling.start()
+        await settling.waits(1)
+        assert _alarms(scene) == []
+        await settling.wait.elapse()
+        await settling.waits(2)
+        assert _alarms(scene) == []
+
+        lanes.waiting['S'] = _Request('mr-S', 'normal')
+        await settling.wait.elapse()
+        await settling.waits(3)
+
+        [alarm] = _alarms(scene)
+        assert 'mr-S' in alarm.detail
+        await settling.stop()
+        assert _alarms(scene) == []
+
+    async def test_a_read_that_raises_leaves_the_wait_and_its_time_alarm(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        _alerting(scene, monkeypatch, alert_secs=600.0)
+
+        def raising(task_id: str) -> _Request | None:
+            raise RuntimeError('injected lane read failure')
+
+        settling = _halted_lane_settling(scene, raising)
+        await settling.start()
+        await settling.waits(1)
+        assert _alarms(scene) == []
+        assert settling.task is not None and not settling.task.done()
+
+        for asked in (2, 3):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+
+        [alarm] = _alarms(scene)
+        assert 'has waited' in alarm.detail, 'the time arm stays the backstop'
+        await settling.stop()
 
 
 class TestCloseSettleAlarms:

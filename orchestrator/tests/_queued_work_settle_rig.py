@@ -64,7 +64,12 @@ from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.worker import InFlightMergeRegistry
 from orchestrator.own_work_replay import OwnWorkReplay
-from orchestrator.queued_work_settle import QueuedWorkSettle, SettleEntry, read_settle_entry
+from orchestrator.queued_work_settle import (
+    HaltedLanePort,
+    QueuedWorkSettle,
+    SettleEntry,
+    read_settle_entry,
+)
 from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler
 from orchestrator.slot_lease import SlotLease
@@ -379,6 +384,8 @@ class Settling:
     entry: SettleEntry | None = None
     #: The settle's entry reader; the scene's ledger, read for a marked N, when None.
     read_entry: Callable[[], Awaitable[SettleEntry]] | None = None
+    #: The settle's halted-lane read (a main-health fix's); none when None.
+    halted_lane_waiter: HaltedLanePort | None = None
     #: The settle; built by the first start().
     settle: QueuedWorkSettle | None = None
     task: asyncio.Task | None = None
@@ -421,6 +428,7 @@ class Settling:
             wait=self.wait,
             leave_pre_enqueue_window=self._leave_window,
             monotonic=self.scene.clock,
+            halted_lane_waiter=self.halted_lane_waiter,
         )
 
     async def waits(self, count: int) -> None:
