@@ -1,10 +1,16 @@
 // merge_queue.js — the CLIENT twin of dashboard/src/dashboard/data/merge_queue.py,
 // and the ONE reader of the /merge-queue Datums — in_queue, recent_total,
-// depth (the attempts tile's spark), landing_rate, attempts and chains — and
-// of each queued row's enqueue instant. MergeTab's tiles,
-// pips and captions, the Overview live feed and the rail badge all read them
+// depth (the attempts tile's spark), landing_rate, attempts, chains and
+// verifying_now — and of each queued row's enqueue instant. MergeTab's tiles,
+// pips and captions, its "Verifying now" panel (merge_chains.jsx), the
+// Overview live feed and the rail badge all read them
 // here, so no two of them can disagree. Named for its server twin (the
 // datum.js precedent).
+//
+// verifying_now is NOT a runs.db read: it is the live get_merge_queue probe's
+// projection (dashboard/src/dashboard/data/merge_chains.py::project_verifying_now),
+// stamped at the probe instant, unknown with the probe's reason when the probe
+// failed or the orchestrator predates task 5371.
 //
 // A PLAIN-JS CLASSIC SCRIPT, NOT A .jsx MODULE, so its decisions are
 // EXECUTABLE: dashboard/tests/js/merge_queue.test.mjs runs what no harness here
@@ -56,6 +62,7 @@ const {
   unknownDatum: unknownQueueDatum,
   lowerBoundCombinedDatum: lowerBoundQueueDatums,
   missingParts: missingQueueParts,
+  datumView: viewOfQueueDatum,
   EM_DASH: QUEUE_EM_DASH,
 } = window.DF_DATUM;
 
@@ -358,6 +365,115 @@ function landingRateReading(series) {
   return `now ${rateText(values[values.length - 1])}/day · mean ${meanText}`;
 }
 
+// ── verifying_now: the live "Verifying now" reading ────────────────────────
+
+// *project*'s live reading: the verifies in flight and the chains they build.
+function projectVerifyingNow(data, project) {
+  return projectServed(data, project, 'verifying_now');
+}
+
+// The panel head's reading of a known value: how many verifies are in flight,
+// and how many reserved chains have no verify. A held chain alone is not idle.
+function verifyingNowReading(value) {
+  const verifying = value.verifies.length;
+  const held = value.held_without_verify.length;
+  if (verifying === 0 && held === 0) return 'nothing verifying';
+  const counted = `${verifying} verifying`;
+  return held === 0 ? counted : `${counted} · ${held} held without a verify`;
+}
+
+// The words for each link flag the server serves (merge_chains.py::LinkFlag),
+// held once. A live link needs none.
+const LINK_FLAG_TEXT = Object.freeze({
+  live: '',
+  no_live_request: '⚠ no live request (cancelled while chained)',
+  landing: 'landing',
+});
+
+// The flag's limit (PRD plans/merge-chain-visibility-prd.md D18), as its title.
+const LINK_FLAG_LIMIT =
+  'read from one get_merge_queue reply and keyed by task id: a duplicate live ' +
+  'request for this task would hide this flag';
+
+// One chain link as shown: its task, its flag's words and the limit behind
+// them. A flag this table does not know renders verbatim, never blank.
+function linkView(link) {
+  const known = Object.prototype.hasOwnProperty.call(LINK_FLAG_TEXT, link.flag);
+  const text = known ? LINK_FLAG_TEXT[link.flag] : String(link.flag);
+  return { taskId: link.task_id, text, title: text && known ? LINK_FLAG_LIMIT : null };
+}
+
+// A span of seconds in MergeTab's age style ('42s', '5m', '1.9h'). The style's
+// one home: tabs.jsx::fmtAgeSecs delegates here for Currently queued's ages.
+function durationText(secs) {
+  if (secs < 60) return `${Math.round(secs)}s`;
+  const minutes = secs / 60;
+  if (minutes < 60) return `${minutes.toFixed(0)}m`;
+  return `${(minutes / 60).toFixed(1)}h`;
+}
+
+// How long a verify had run when the reading was taken: against the reading's
+// own as_of, not the browser clock, so it is a fact of the same measurement.
+function verifyAgeText(startedAt, asOf) {
+  const started = Date.parse(startedAt);
+  const measured = Date.parse(asOf);
+  if (!Number.isFinite(started) || !Number.isFinite(measured) || started > measured) return QUEUE_EM_DASH;
+  return durationText((measured - started) / 1000);
+}
+
+// 'building' until the chain's tip exists, then the tip and the hold left.
+function chainText(chain) {
+  if (!chain) return '';
+  if (chain.tip === null || chain.tip === undefined) return 'building';
+  const tip = `tip ${chain.tip.slice(0, 7)}`;
+  if (!Number.isFinite(chain.seconds_left)) return tip;
+  return `${tip} · hold ${durationText(chain.seconds_left)} left`;
+}
+
+function linkViews(chain) {
+  return chain ? chain.links.map(linkView) : [];
+}
+
+// A hole has no rows: the panel renders the head's reason, never a stale row.
+// datum.js::datumView decides what a hole is, so this reader never re-derives it.
+function knownVerifyingNow(datum) {
+  return viewOfQueueDatum(datum).isHole ? null : datum.value;
+}
+
+// One display row per verify in flight, in served order.
+function verifyRows(datum) {
+  const value = knownVerifyingNow(datum);
+  if (!value) return [];
+  return value.verifies.map(row => ({
+    taskId: row.task_id,
+    kind: row.kind,
+    hostText: row.host === null || row.host === undefined ? 'host —, dispatching' : row.host,
+    ageText: verifyAgeText(row.started_at, datum.as_of),
+    deadlineAt: row.deadline_at,
+    baseText: row.base_main_sha ? row.base_main_sha.slice(0, 7) : QUEUE_EM_DASH,
+    chainText: chainText(row.chain),
+    links: linkViews(row.chain),
+  }));
+}
+
+// One display row per reserved chain no verify row carries.
+function heldRows(datum) {
+  const value = knownVerifyingNow(datum);
+  if (!value) return [];
+  return value.held_without_verify.map(chain => ({
+    ownerTaskId: chain.owner_task_id,
+    chainText: chainText(chain),
+    links: linkViews(chain),
+  }));
+}
+
+// "Currently queued"'s mark for a task a verify names (D21: verifies_in_flight
+// is the one owner of "is X verifying"), keyed by task id under α.
+function inFlightText(value, taskId) {
+  const id = String(taskId);
+  return value.verifies.some(row => String(row.task_id) === id) ? 'in flight ↑' : '';
+}
+
 // Module-unique export const, never a bare `API` — the CANONICAL note in
 // datum.js's header, enforced at runtime by classic_script_scope.test.mjs.
 const MERGE_QUEUE_API = {
@@ -385,6 +501,13 @@ const MERGE_QUEUE_API = {
   singleVerifyPassHint,
   chainLengthRows,
   deepChainsCaption,
+  projectVerifyingNow,
+  verifyingNowReading,
+  verifyRows,
+  heldRows,
+  linkView,
+  inFlightText,
+  durationText,
 };
 
 if (typeof module !== 'undefined' && module.exports) {

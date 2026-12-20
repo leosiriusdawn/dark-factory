@@ -16,6 +16,8 @@ import {
   mergeRecentRow,
   receiptsFor,
   servingEndpoint,
+  verifyRow,
+  verifyingNowValue,
   wireDatum,
 } from './wire_fixtures.mjs';
 
@@ -413,6 +415,73 @@ for (const queued of [true, false]) {
     } else {
       const titles = [...container.querySelectorAll('.panel-head > .title')].map(title => title.textContent);
       assert.ok(!titles.some(text => text.startsWith('Currently queued')), `nothing is queued, yet: ${JSON.stringify(titles)}`);
+    }
+  });
+}
+
+// ── "Verifying now" and Currently queued's "in flight ↑" (merge_queue.js::inFlightText) ──
+// verifies_in_flight is the one owner of "is X verifying" (PRD D21): MergeTab
+// reads the served verifying_now Datum once and hands it to both.
+
+function inFlightCells(container, harness) {
+  const queuedPanel = panelTitled(container, 'Currently queued');
+  const headers = [...queuedPanel.querySelectorAll('thead th')].map(th => th.textContent);
+  const column = headers.indexOf('In flight');
+  assert.ok(column >= 0, `Currently queued has no In flight column: ${JSON.stringify(headers)}`);
+  return [...queuedPanel.querySelectorAll('tbody tr')].map(row => row.querySelectorAll('td')[column].querySelector('span'));
+}
+
+test('tabs.jsx::MergeTab marks a queued task a verify names as in flight, and no other', t => {
+  const value = verifyingNowValue({ verifies: [verifyRow({ taskId: '1' })] });
+  const block = mergeQueueBlock({
+    bucketMinutes: 60,
+    active: [mergeActiveRow({ taskId: '1' }), mergeActiveRow({ taskId: '2' })],
+    verifyingNow: wireDatum(value),
+  });
+  const { harness, container } = mountMergeTab(t, block);
+  const { inFlightText } = harness.window.DF_MERGE_QUEUE;
+
+  const cells = inFlightCells(container, harness);
+  assert.deepEqual(cells.map(cell => cell.textContent), [inFlightText(value, '1'), inFlightText(value, '2')]);
+  assert.equal(cells[0].textContent, 'in flight ↑');
+  assert.equal(cells[1].textContent, '');
+});
+
+test('tabs.jsx::MergeTab reads an unknown live reading as a dash with its reason in the In flight cell', t => {
+  const reason = 'the live get_merge_queue probe failed: ConnectError: refused';
+  const block = mergeQueueBlock({
+    bucketMinutes: 60,
+    active: [mergeActiveRow({ taskId: '1' })],
+    verifyingNow: wireDatum(null, { as_of: null, state: 'unknown', reason }),
+  });
+  const { harness, container } = mountMergeTab(t, block);
+  const { EM_DASH } = harness.window.DF_DATUM;
+
+  const [cell] = inFlightCells(container, harness);
+  assert.equal(cell.textContent, EM_DASH);
+  assert.equal(cell.title, reason);
+});
+
+for (const queued of [true, false]) {
+  test(`tabs.jsx::MergeTab puts Verifying now on its own full row above Currently queued${queued ? '' : ', even with nothing queued'}`, t => {
+    const block = mergeQueueBlock({
+      bucketMinutes: 60,
+      active: queued ? [mergeActiveRow()] : [],
+      recent: [mergeRecentRow({ taskId: '2' })],
+      verifyingNow: wireDatum(verifyingNowValue()),
+    });
+    const { harness, container } = mountMergeTab(t, block);
+    const verifying = panelTitled(container, 'Verifying now');
+    const grid = panelTitled(container, 'Recent merges').parentElement;
+
+    assert.ok(verifying.parentElement === grid, "Verifying now must sit in the project's 12-column grid");
+    assert.ok(verifying.classList.contains('col-span-12'), 'Verifying now must span the whole row');
+    if (queued) {
+      const queuedPanel = panelTitled(container, 'Currently queued');
+      assert.ok(
+        verifying.compareDocumentPosition(queuedPanel) & harness.window.Node.DOCUMENT_POSITION_FOLLOWING,
+        'Verifying now must come before Currently queued',
+      );
     }
   });
 }

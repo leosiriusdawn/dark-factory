@@ -291,6 +291,17 @@ def test_sketch_8_a_declined_window_is_echoed_as_the_one_served(served_bodies):
     assert 'COSTS' in body
 
 
+def test_the_live_chain_reply_is_served_as_the_verifying_now_reading(served_bodies):
+    """L2 through the real route: the committed reply's verify, base and live link."""
+    verifying_now = served_bodies['merge_live_chain']['MERGE_QUEUE']['dark-factory']['verifying_now']
+
+    assert verifying_now['state'] == 'fresh', verifying_now
+    [verify] = verifying_now['value']['verifies']
+    assert verify['task_id'] == '14669'
+    assert verify['base_main_sha'] == '3264e904528b5c728fbe8f23ddf0e5f2eaae8e66'
+    assert verify['chain']['links'] == [{'task_id': '10621', 'flag': 'live'}]
+
+
 @pytest.mark.parametrize('window, span', [('7d', timedelta(days=7)), ('24h', timedelta(hours=24))])
 def test_sketch_9_a_window_counts_its_own_merges_and_each_attempt_once(served_bodies, window, span):
     body = served_bodies[f'merge_{window}']

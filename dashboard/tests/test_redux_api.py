@@ -24,6 +24,7 @@ from dashboard.data.memory import (
     plan_route_datum,
     write_queue_datum,
 )
+from dashboard.data.merge_chains import Chain, ChainLink, LinkFlag, VerifyingNow, VerifyRow
 from dashboard.data.merge_queue import MergeAttempts, TrainThroughput, trailing_landing_rates
 from dashboard.data.performance import PerformanceCards, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
@@ -763,6 +764,7 @@ _MQ_MEASURED_QUEUE = {
         'labels': [], 'values': [], 'trailing_minutes': 1440, 'window_mean_per_day': 0.0,
     }),
     'chains': _mq_read(ChainTelemetry()),
+    'verifying_now': Datum(VerifyingNow((), ()), MQ_SERVED_AT, DatumState.FRESH, None, 30),
 }
 """The queue fields the route resolves for every project: here, a measured empty queue."""
 
@@ -2443,6 +2445,7 @@ class TestShapeMergeQueueServedDatums:
             'labels': [], 'values': [], 'trailing_minutes': 1440, 'window_mean_per_day': 0.0,
         }),
         ('chains', 'chains', ChainTelemetry()),
+        ('verifying_now', 'verifying_now', VerifyingNow((), ())),
     ])
     def test_a_bare_value_is_a_wiring_bug(self, raw_key, wire_name, bare):
         with pytest.raises(DatumContractError) as excinfo:
@@ -2451,6 +2454,53 @@ class TestShapeMergeQueueServedDatums:
         assert excinfo.value.invariant is DatumInvariant.DATUM_REQUIRED
         assert 'myproj' in str(excinfo.value)
         assert wire_name in str(excinfo.value)
+
+    def test_verifying_now_is_a_wire_datum_of_the_live_reading(self):
+        """The probe's projection crosses the wire as VerifyingNow.to_wire renders it."""
+        started = MQ_SERVED_AT - timedelta(minutes=3)
+        reading = VerifyingNow(
+            verifies=(
+                VerifyRow(
+                    task_id='14669', kind='verify', host='verify-trial',
+                    started_at=started, deadline_at=started + timedelta(hours=2),
+                    base_main_sha='3264e904528b5c728fbe8f23ddf0e5f2eaae8e66',
+                    chain=Chain('14669', None, None, (ChainLink('10621', LinkFlag.LIVE),)),
+                ),
+            ),
+            held_without_verify=(),
+        )
+        as_of = MQ_SERVED_AT - timedelta(seconds=2)
+
+        wire = _shaped(
+            verifying_now=Datum(reading, as_of, DatumState.FRESH, None, 30),
+        )['verifying_now']
+
+        assert (wire['state'], wire['as_of']) == ('fresh', as_of.isoformat())
+        assert wire['value'] == reading.to_wire()
+
+    def test_an_unknown_verifying_now_keeps_its_reason(self):
+        unread = unknown_datum(
+            'orchestrator predates task 5371: its get_merge_queue reply has no restart_drain', 30,
+        )
+
+        assert _shaped(verifying_now=unread)['verifying_now'] == unread.to_wire()
+
+
+def test_shape_merge_queue_refuses_a_project_without_a_verifying_now():
+    """A project the route never gave the live reading is a wiring bug, not an idle lane."""
+    project = {
+        'recent': [],
+        'active': [],
+        **_MQ_MEASURED_QUEUE,
+    }
+    del project['verifying_now']
+
+    with pytest.raises(DatumContractError) as excinfo:
+        redux_api.shape_merge_queue(
+            {'/home/leo/src/reify': project}, served_at=MQ_SERVED_AT, labels=_BASENAME_LABELS,
+        )
+
+    assert excinfo.value.invariant is DatumInvariant.DATUM_REQUIRED
 
 
 # ---------------------------------------------------------------------------

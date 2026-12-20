@@ -1974,6 +1974,7 @@ _MODULE_EDGES = {
     )),
     'render_failure.js': _ModuleEdges(consumers=('app.jsx',)),
     'performance_history.js': _ModuleEdges(consumers=('tabs.jsx',)),
+    'merge_chains.jsx': _ModuleEdges(reads=('shell.jsx', 'merge_queue.js'), consumers=('tabs.jsx',)),
     'host_load_card.js': _ModuleEdges(consumers=('tab_overview.jsx',)),
     'poll_scope.js': _ModuleEdges(consumers=('data.js', 'app.jsx')),
     'scheduler_wire.js': _ModuleEdges(consumers=('data.js',)),

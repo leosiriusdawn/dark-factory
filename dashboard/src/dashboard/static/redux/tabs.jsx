@@ -7,6 +7,9 @@ const { rtCell, rtAge } = window.DF_RUNTIME_FMT;
 // tab_memory_evals.jsx BEFORE this file (guarded by test_tab_memory_evals.py),
 // which is the contract — the tab_scheduler.jsx:15 / DF_SCHED_HEATMAP idiom.
 const { MemoryEvalsSection } = window.DF_MEMORY_EVALS;
+// Unguarded, as DF_MEMORY_EVALS is: index.html loads merge_chains.jsx BEFORE
+// this file (pinned by test_index_html.py::_MODULE_EDGES).
+const { VerifyingNowPanel } = window.DF_MERGE_CHAINS;
 // Guarded, unlike the DF_* destructures above: those globals gate real
 // rendering, but orchEmptyLabel only supplies one cosmetic empty-state label.
 // A 404'd / mis-ordered orch_filter.js must not throw here and blank every tab
@@ -36,6 +39,7 @@ const {
   projectLandingRate, landingRateCaption, landingRateReading,
   projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
   singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
+  projectVerifyingNow, inFlightText, durationText,
 } = window.DF_MERGE_QUEUE;
 const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
 // The one health -> tone mapping the Overview's rows read too — system_health.js.
@@ -91,13 +95,9 @@ const fmtMs = ms => {
   return `${(m/60).toFixed(1)}h`;
 };
 
-const fmtAgeSecs = secs => {
-  if (secs == null || secs <= 0) return '—';
-  if (secs < 60) return `${Math.round(secs)}s`;
-  const m = secs / 60;
-  if (m < 60) return `${m.toFixed(0)}m`;
-  return `${(m/60).toFixed(1)}h`;
-};
+// MergeTab's age style has one home, merge_queue.js::durationText, which the
+// Verifying now panel reads too; only the no-age guard is this column's own.
+const fmtAgeSecs = secs => (secs == null || secs <= 0 ? '—' : durationText(secs));
 
 // ── Cross-project aggregation helpers (no synthetic fallbacks) ──
 // PERFORMANCE is keyed by project: a served `cards` Datum (paths/escalation/hist/ttc)
@@ -926,6 +926,8 @@ function MergeTab({ projectFilter }) {
         const landingRate = projectLandingRate(DF, pid);
         const rates = landingRate.value;
         const tried = attempts.value;
+        // Read once: the panel and Currently queued's "in flight ↑" share it (PRD D21).
+        const verifying = projectVerifyingNow(DF, pid);
         const summary = (
           <>
             <HaltPill halt={d.halt} />
@@ -987,11 +989,13 @@ function MergeTab({ projectFilter }) {
                   <NumberCard title="Live merge metrics" numbers={liveMergeNumbers(d.metrics)} />
                 </div>
 
+                <VerifyingNowPanel verifying_now={verifying} />
+
                 {d.active.length > 0 && (
                   <div className="col-span-12 panel">
                     <div className="panel-head"><span className="title">Currently queued</span></div>
                     <div className="panel-body flush">
-                      <table className="tbl"><thead><tr><th>Task</th><th>Title</th><th>State</th><th>Branch</th><th className="num">Age</th><th className="num">Pos</th><th>Waiter</th><th className="num">When</th></tr></thead>
+                      <table className="tbl"><thead><tr><th>Task</th><th>Title</th><th>State</th><th>In flight</th><th>Branch</th><th className="num">Age</th><th className="num">Pos</th><th>Waiter</th><th className="num">When</th></tr></thead>
                         <tbody>
                           {d.active.map((row, i) => {
                             const since = queuedSince(d, row);
@@ -1000,6 +1004,7 @@ function MergeTab({ projectFilter }) {
                                 <td className="mono">{row.task_id}</td>
                                 <td><DatumReading datum={servedDatum(row.title, EP.mergeQueue, 'this merge row carries no title Datum')} /></td>
                                 <td><span className={`badge ${row.state === 'in_flight' ? 'warn' : 'info'}`}>{row.state}</span></td>
+                                <td><DatumReading datum={verifying} format={v => inFlightText(v, row.task_id)} /></td>
                                 <td className="mono" style={{ color: 'var(--fg-3)', fontSize: 11 }}>{row.branch}</td>
                                 <td className="num" style={{ color: 'var(--fg-3)' }}>{row.age_secs != null ? fmtAgeSecs(row.age_secs) : '—'}</td>
                                 <td className="num">{row.position != null ? row.position : '—'}</td>

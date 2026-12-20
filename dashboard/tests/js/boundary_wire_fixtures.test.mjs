@@ -11,6 +11,8 @@ import { loadClient, payload } from './_boundary_client.mjs';
 import {
   burndownBlock,
   burndownProjectBlock,
+  chainLink,
+  chainOf,
   escalationAnalytics,
   escalationRow,
   escalationsPayload,
@@ -33,6 +35,8 @@ import {
   taskCensus,
   taskRow,
   tasksSnapshotEntry,
+  verifyRow,
+  verifyingNowValue,
   wireDatum,
 } from './wire_fixtures.mjs';
 import schedulerWire from '../../src/dashboard/static/redux/scheduler_wire.js';
@@ -112,6 +116,24 @@ test('a MERGE_QUEUE block is built only with keys /merge-queue serves', () => {
   const served = payload('merge_7d').MERGE_QUEUE['dark-factory'];
 
   assertBuiltKeysServed(mergeQueueBlock({ bucketMinutes: 60 }), served, 'MERGE_QUEUE[project]');
+});
+
+test('a verifying_now Datum is built only with keys /merge-queue serves', () => {
+  const served = payload('merge_live_chain').MERGE_QUEUE['dark-factory'];
+  assert.equal(served.verifying_now.state, 'fresh', 'the merge_live_chain body serves no live reading to check against');
+  const [servedVerify] = served.verifying_now.value.verifies;
+  assert.ok(servedVerify && servedVerify.chain && servedVerify.chain.links.length > 0,
+    'the merge_live_chain body serves no verify with a chained link to check the builders against');
+  const builtVerify = verifyRow({ chain: chainOf({ links: [chainLink('2', 'live')] }) });
+  const built = mergeQueueBlock({
+    bucketMinutes: 60, verifyingNow: wireDatum(verifyingNowValue({ verifies: [builtVerify] })),
+  });
+
+  assertBuiltKeysServed(built, served, 'MERGE_QUEUE[project]');
+  assertSameKeys(verifyingNowValue(), served.verifying_now.value, 'the verifying_now value');
+  assertSameKeys(builtVerify, servedVerify, 'a verify row');
+  assertSameKeys(builtVerify.chain, servedVerify.chain, 'a chain');
+  assertSameKeys(builtVerify.chain.links[0], servedVerify.chain.links[0], 'a chain link');
 });
 
 test('a MERGE_QUEUE recent row is built only with keys /merge-queue serves on one', () => {

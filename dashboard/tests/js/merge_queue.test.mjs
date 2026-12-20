@@ -1,5 +1,6 @@
 // Module-contract tests for merge_queue.js, the CLIENT reader of the served
-// /merge-queue Datums (in_queue, recent_total, depth, attempts, landing_rate, chains) whose server half is
+// /merge-queue Datums (in_queue, recent_total, depth, attempts, landing_rate,
+// chains, verifying_now) whose server half is
 // dashboard/src/dashboard/data/merge_queue.py, and of each queued row's enqueue
 // instant. The MergeTab tiles, its per-project pips, the live feed and the rail
 // badge all read the queue through this module, so the decisions it makes are asserted here,
@@ -20,6 +21,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 import staleness from '../../src/dashboard/static/redux/endpoint_staleness.js';
+import { chainLink, chainOf, verifyRow, verifyingNowValue } from './wire_fixtures.mjs';
 
 const REDUX = '../../src/dashboard/static/redux/';
 const LOAD_CHAIN = ['datum.js', 'window_chip.js', 'merge_queue.js'].map(name => REDUX + name);
@@ -41,6 +43,8 @@ const {
   totalHint, projectLandingRate, landingRateCaption, landingRateReading,
   projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
   singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
+  projectVerifyingNow, verifyingNowReading, verifyRows, heldRows, linkView, inFlightText,
+  durationText,
 } = mergeQueue;
 const { isDatum, datumView, EM_DASH, LOWER_BOUND_PREFIX, missingParts } = loadedWindow.DF_DATUM;
 const { recentMergesCaption } = loadedWindow.DF_WINDOW_CHIP;
@@ -191,6 +195,32 @@ function noRunsDbEntry() {
   };
 }
 
+// ── verifying_now fixtures ───────────────────────────────────────────────────
+// Built by wire_fixtures.mjs's chainLink / chainOf / verifyRow /
+// verifyingNowValue, the builders boundary_wire_fixtures.test.mjs checks
+// against the served data/merge_chains.py::VerifyingNow.to_wire, so a server
+// rename fails there rather than leaving these readers green on a stale shape.
+
+const VERIFY_STARTED = '2026-10-01T11:55:28+00:00';   // 5 min before PROBED_AT
+const VERIFY_DEADLINE = '2026-10-01T13:55:28+00:00';
+const BASE_SHA = '3264e904528b5c728fbe8f23ddf0e5f2eaae8e66';
+const TIP_SHA = 'd8e580472bbd2639b29fe07238bb24c4624e348e';
+
+// The committed fixture's verify and chain (shared/tests/fixtures/
+// merge_queue_snapshot_chain.json), as verifyRow's and chainOf's options.
+const FIXTURE_VERIFY = Object.freeze({
+  taskId: '14669', host: 'verify-trial', startedAt: VERIFY_STARTED, deadlineAt: VERIFY_DEADLINE,
+  baseMainSha: BASE_SHA,
+});
+const FIXTURE_CHAIN = Object.freeze({ ownerTaskId: '14669', tip: TIP_SHA, secondsLeft: 6948.03 });
+
+// A served verifying_now Datum, as the probe stamps it at PROBED_AT.
+function verifyingDatum(value) {
+  return runsDbRead('fresh', value);
+}
+
+const PREDATES = 'orchestrator predates task 5371: its get_merge_queue reply has no restart_drain';
+
 // ── The module ──────────────────────────────────────────────────────────────
 
 test('the module exposes its readers and assigns window.DF_MERGE_QUEUE', () => {
@@ -198,13 +228,14 @@ test('the module exposes its readers and assigns window.DF_MERGE_QUEUE', () => {
     Object.keys(mergeQueue).sort(),
     [
       'attemptCount', 'attemptsHistory', 'attemptsOver',
-      'chainLengthRows', 'deepChainsCaption', 'deepFailRateText',
+      'chainLengthRows', 'deepChainsCaption', 'deepFailRateText', 'durationText',
+      'heldRows', 'inFlightText',
       'inQueueHistory', 'inQueueOver', 'itemsPerDeepVerifyHint', 'itemsPerDeepVerifyText',
-      'landingRateCaption', 'landingRateReading', 'latencyCaption',
+      'landingRateCaption', 'landingRateReading', 'latencyCaption', 'linkView',
       'projectAttempts', 'projectChains', 'projectDepth',
-      'projectInQueue', 'projectLandingRate', 'queuedSince', 'recentTotal',
+      'projectInQueue', 'projectLandingRate', 'projectVerifyingNow', 'queuedSince', 'recentTotal',
       'singleVerifyPassHint', 'singleVerifyPassText',
-      'totalHint', 'worstP95Over',
+      'totalHint', 'verifyRows', 'verifyingNowReading', 'worstP95Over',
     ],
   );
   for (const name of Object.keys(mergeQueue)) {
@@ -481,7 +512,7 @@ test('queuedSince: reads its inputs and alters neither', () => {
 });
 
 // ── recentTotal / projectDepth / projectLandingRate / projectAttempts /
-// projectChains: one project's runs.db readings, stamped ──────────────────
+// projectChains, projectVerifyingNow: one project's served readings, stamped ─
 
 for (const [field, reader, value] of [
   ['recent_total', recentTotal, 228],
@@ -489,6 +520,9 @@ for (const [field, reader, value] of [
   ['landing_rate', projectLandingRate, landingRate([T1, T2], [2, 1.5])],
   ['attempts', projectAttempts, attemptsValue({ done: 3, conflict: 1 }, timedLatency(900, 4))],
   ['chains', projectChains, DF_CHAINS],
+  ['verifying_now', projectVerifyingNow, verifyingNowValue({
+    verifies: [verifyRow({ ...FIXTURE_VERIFY, chain: chainOf({ ...FIXTURE_CHAIN, links: [chainLink('2', 'live')] }) })],
+  })],
 ]) {
   test(`${field}: the served Datum, stamped with the /merge-queue receipt as a copy`, () => {
     const data = mqData({ a: { ...entryWith(inQueue('fresh', 0)), [field]: runsDbRead('fresh', value) } });
@@ -907,4 +941,171 @@ test('totalHint: a total missing nothing hints only what it covered, or nothing'
   assert.equal(totalHint(fresh, 'x'), 'x');
   assert.equal(totalHint(fresh), undefined);
   assert.equal(totalHint(unknown), undefined);
+});
+
+// ── verifying_now: the live "Verifying now" reading ─────────────────────────
+
+test('projectVerifyingNow: an unknown reading keeps the probe\'s reason', () => {
+  const unknown = runsDbRead('unknown', null, { reason: PREDATES });
+
+  const served = projectVerifyingNow(mqData({ a: { ...entryWith(inQueue('fresh', 0)), verifying_now: unknown } }), 'a');
+
+  assert.equal(served.state, 'unknown');
+  assert.equal(served.reason, PREDATES);
+});
+
+test('verifyingNowReading: an idle lane reads nothing verifying', () => {
+  assert.equal(verifyingNowReading(verifyingNowValue()), 'nothing verifying');
+});
+
+test('verifyingNowReading: counts the verifies in flight', () => {
+  const verifies = [verifyRow(FIXTURE_VERIFY), verifyRow({ ...FIXTURE_VERIFY, taskId: '2' })];
+
+  assert.equal(verifyingNowReading(verifyingNowValue({ verifies })), '2 verifying');
+});
+
+test('verifyingNowReading: names a reservation held without a verify', () => {
+  const held = chainOf({ ...FIXTURE_CHAIN, ownerTaskId: '9', links: [chainLink('10', 'live')] });
+  const value = verifyingNowValue({ verifies: [verifyRow(FIXTURE_VERIFY)], held: [held] });
+
+  assert.equal(verifyingNowReading(value), '1 verifying · 1 held without a verify');
+});
+
+test('verifyingNowReading: a held reservation alone is not "nothing verifying"', () => {
+  const reading = verifyingNowReading(verifyingNowValue({ held: [chainOf({ ...FIXTURE_CHAIN, ownerTaskId: '9' })] }));
+
+  assert.notEqual(reading, 'nothing verifying');
+  assert.equal(reading, '0 verifying · 1 held without a verify');
+});
+
+test('verifyRows: an unknown Datum has no rows', () => {
+  assert.deepEqual(verifyRows(runsDbRead('unknown', null, { reason: PREDATES })), []);
+});
+
+test('verifyRows: one row per verify in served order, each fact as the panel shows it', () => {
+  const datum = verifyingDatum(verifyingNowValue({ verifies: [
+    verifyRow({
+      ...FIXTURE_VERIFY,
+      chain: chainOf({ ...FIXTURE_CHAIN, links: [chainLink('10621', 'live'), chainLink('30003', 'no_live_request')] }),
+    }),
+    verifyRow({ ...FIXTURE_VERIFY, taskId: '777', kind: 'dispatching', host: null, baseMainSha: null }),
+  ] }));
+
+  const rows = verifyRows(datum);
+
+  assert.deepEqual(rows.map(row => row.taskId), ['14669', '777']);
+  const [chained, dispatching] = rows;
+  assert.equal(chained.kind, 'verify');
+  assert.equal(chained.hostText, 'verify-trial');
+  assert.equal(chained.ageText, '5m');
+  assert.equal(chained.deadlineAt, VERIFY_DEADLINE);
+  assert.equal(chained.baseText, BASE_SHA.slice(0, 7));
+  assert.equal(chained.chainText, 'tip d8e5804 · hold 1.9h left');
+  assert.deepEqual(chained.links.map(view => view.taskId), ['10621', '30003']);
+  assert.deepEqual(chained.links.map(view => view.text), ['', '⚠ no live request (cancelled while chained)']);
+  assert.equal(dispatching.kind, 'dispatching');
+  assert.equal(dispatching.hostText, 'host —, dispatching');
+  assert.equal(dispatching.baseText, EM_DASH);
+  assert.equal(dispatching.chainText, '');
+  assert.deepEqual(dispatching.links, []);
+});
+
+test('verifyRows: a chain with no tip yet is building; a tip with no hold names only the tip', () => {
+  const datum = verifyingDatum(verifyingNowValue({ verifies: [
+    verifyRow({ ...FIXTURE_VERIFY, chain: chainOf({ ...FIXTURE_CHAIN, tip: null, secondsLeft: null }) }),
+    verifyRow({ ...FIXTURE_VERIFY, taskId: '2', chain: chainOf({ ...FIXTURE_CHAIN, ownerTaskId: '2', secondsLeft: null }) }),
+    verifyRow({ ...FIXTURE_VERIFY, taskId: '3', chain: chainOf({ ...FIXTURE_CHAIN, ownerTaskId: '3', secondsLeft: 42 }) }),
+  ] }));
+
+  assert.deepEqual(verifyRows(datum).map(row => row.chainText), [
+    'building', 'tip d8e5804', 'tip d8e5804 · hold 42s left',
+  ]);
+});
+
+test('verifyRows: the age is measured against the reading\'s own instant, not the browser clock', () => {
+  const ages = [
+    [PROBED_AT, '0s'],
+    ['2026-10-01T12:00:00+00:00', '28s'],
+    ['2026-10-01T09:00:28+00:00', '3.0h'],
+  ].map(([startedAt]) => verifyRows(verifyingDatum(verifyingNowValue({
+    verifies: [verifyRow({ ...FIXTURE_VERIFY, startedAt })],
+  })))[0].ageText);
+
+  assert.deepEqual(ages, ['0s', '28s', '3.0h']);
+});
+
+test('verifyRows: an unreadable start, or one after the reading, has no age', () => {
+  for (const startedAt of ['not a time', '2026-10-01T12:00:29+00:00']) {
+    const datum = verifyingDatum(verifyingNowValue({ verifies: [verifyRow({ ...FIXTURE_VERIFY, startedAt })] }));
+    assert.equal(verifyRows(datum)[0].ageText, EM_DASH, startedAt);
+  }
+});
+
+test('heldRows: one row per reservation held without a verify; none for an unknown Datum', () => {
+  const held = chainOf({
+    ...FIXTURE_CHAIN, ownerTaskId: '9', tip: null,
+    links: [chainLink('10', 'no_live_request'), chainLink('11', 'live')],
+  });
+  const datum = verifyingDatum(verifyingNowValue({ held: [held] }));
+
+  const rows = heldRows(datum);
+
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].ownerTaskId, '9');
+  assert.equal(rows[0].chainText, 'building');
+  assert.deepEqual(rows[0].links.map(view => [view.taskId, view.text]), [
+    ['10', '⚠ no live request (cancelled while chained)'], ['11', ''],
+  ]);
+  assert.deepEqual(heldRows(runsDbRead('unknown', null, { reason: PREDATES })), []);
+});
+
+test('durationText: MergeTab\'s one age style — whole seconds, whole minutes, then tenths of an hour', () => {
+  assert.deepEqual(
+    [0, 42, 59.4, 60, 300, 3600, 6948.03].map(durationText),
+    ['0s', '42s', '59s', '1m', '5m', '1.0h', '1.9h'],
+  );
+});
+
+test('linkView: a live link has no flag; the two flagged links say why and state the limit', () => {
+  const live = linkView(chainLink('1', 'live'));
+  const cancelled = linkView(chainLink('2', 'no_live_request'));
+  const landing = linkView(chainLink('3', 'landing'));
+
+  assert.deepEqual([live.taskId, live.text], ['1', '']);
+  assert.equal(cancelled.text, '⚠ no live request (cancelled while chained)');
+  assert.equal(landing.text, 'landing');
+  for (const flagged of [cancelled, landing]) {
+    assert.match(flagged.title, /task id/);
+    assert.match(flagged.title, /duplicate live request/);
+  }
+  assert.equal(cancelled.title, landing.title, 'the limit is one statement');
+});
+
+test('linkView: an unrecognised flag renders verbatim, never blank', () => {
+  assert.equal(linkView(chainLink('4', 'decided')).text, 'decided');
+});
+
+test('inFlightText: marks a queued task that a verify names, and no other', () => {
+  const value = verifyingNowValue({ verifies: [verifyRow({ ...FIXTURE_VERIFY, taskId: '14669' })] });
+
+  assert.equal(inFlightText(value, '14669'), 'in flight ↑');
+  assert.equal(inFlightText(value, 14669), 'in flight ↑', 'a numeric id compares as its string');
+  assert.equal(inFlightText(value, '10621'), '');
+  assert.equal(inFlightText(verifyingNowValue(), '14669'), '');
+});
+
+test('the verifying_now readers read their input and alter none of it', () => {
+  const value = verifyingNowValue({
+    verifies: [verifyRow({ ...FIXTURE_VERIFY, chain: chainOf({ ...FIXTURE_CHAIN, links: [chainLink('1', 'live')] }) })],
+    held: [chainOf({ ...FIXTURE_CHAIN, ownerTaskId: '9', links: [chainLink('10', 'landing')] })],
+  });
+  const datum = verifyingDatum(value);
+  const pristine = structuredClone(datum);
+
+  verifyingNowReading(value);
+  verifyRows(datum);
+  heldRows(datum);
+  inFlightText(value, '1');
+
+  assert.deepEqual(datum, pristine);
 });

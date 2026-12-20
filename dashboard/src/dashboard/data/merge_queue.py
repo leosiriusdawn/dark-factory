@@ -39,6 +39,7 @@ from dashboard.data.datum import Datum, DatumState, map_datum, unknown_datum
 from dashboard.data.db import with_db
 from dashboard.data.mcp_fanout import describe_exc
 from dashboard.data.memory import enclosing_deadline, mcp_tool_call
+from dashboard.data.merge_chains import ReplyUnreadable, VerifyingNow, project_verifying_now
 from dashboard.data.stats_utils import percentile
 from dashboard.data.task_lookup import FETCHED_ROW_FRESHNESS_BOUND_SECONDS, TaskRef
 from dashboard.data.utils import parse_utc, resolve_now, safe_gather_result
@@ -1055,10 +1056,31 @@ async def build_per_project_merge_queue(
 _LIVE_DEFAULT_PER_CALL_TIMEOUT = 2.0
 
 
+def _verifying_now_unknown(why: str) -> Datum[VerifyingNow]:
+    return unknown_datum(
+        f'the live get_merge_queue probe failed: {why}', LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
+    )
+
+
+def _verifying_now_of(result: Mapping[str, object], now: datetime) -> Datum[VerifyingNow]:
+    """The "Verifying now" reading of one reachable reply, stamped at *now*.
+
+    The projection is ``dashboard/src/dashboard/data/merge_chains.py::project_verifying_now``;
+    a reply it cannot read is ``unknown`` with its reason, which names the key.
+    """
+    try:
+        reading = project_verifying_now(result)
+    except ReplyUnreadable as exc:
+        return unknown_datum(exc.reason, LIVE_QUEUE_FRESHNESS_BOUND_SECONDS)
+    return Datum(reading, now, DatumState.FRESH, None, LIVE_QUEUE_FRESHNESS_BOUND_SECONDS)
+
+
 async def _probe_live_one(
     client: httpx.AsyncClient,
     base_url: str,
     timeout: float,
+    *,
+    now: datetime | None = None,
 ) -> dict:
     """Probe one orchestrator's get_merge_queue tool; return a result dict.
 
@@ -1066,6 +1088,11 @@ async def _probe_live_one(
     'error' key, meaning the orchestrator/worker is not running), returns
     {entries: [], reachable: False, error: <message>}.  An authoritative empty
     queue (entries=[], no error) returns {entries: [], reachable: True}.
+
+    Every result also carries ``verifying_now``: the reply's "Verifying now"
+    Datum (PRD ``plans/merge-chain-visibility-prd.md`` D20), stamped at *now*
+    — the caller's render instant, so it shares one instant with the route's
+    other live readings — or ``unknown`` with the probe's error.
 
     *timeout* bounds the probe at two complementary layers: it is threaded
     into ``mcp_tool_call`` so it reaches ``client.post`` (bounding
@@ -1084,19 +1111,30 @@ async def _probe_live_one(
     except (TimeoutError, httpx.HTTPError, OSError, ValueError) as exc:
         detail = describe_exc(exc)
         logger.debug('get_merge_queue failed for %s: %s', base_url, detail)
-        return {'entries': [], 'reachable': False, 'error': detail, 'metrics': None}
+        return _unreachable(detail)
     # Guard against unexpected non-dict results (e.g. a list)
     if not isinstance(result, dict):
-        return {'entries': [], 'reachable': False, 'error': 'unexpected result type', 'metrics': None}
+        return _unreachable('unexpected result type')
     # Orchestrator/worker not running → result dict has an 'error' key
     if 'error' in result:
-        return {'entries': [], 'reachable': False, 'error': result['error'], 'metrics': None}
+        return _unreachable(result['error'])
     raw_entries = result.get('entries') or []
     return {
         'entries': [_normalize_entry(e) for e in raw_entries],
         'reachable': True,
         # ι=1894: carry through the live metrics emitted by SpeculativeMergeWorker
         'metrics': result.get('metrics'),
+        'verifying_now': _verifying_now_of(result, resolve_now(now)),
+    }
+
+
+def _unreachable(error: object) -> dict:
+    return {
+        'entries': [],
+        'reachable': False,
+        'error': error,
+        'metrics': None,
+        'verifying_now': _verifying_now_unknown(str(error)),
     }
 
 
@@ -1105,23 +1143,30 @@ async def fetch_live_merge_queues(
     escalation_urls: dict[str, str],
     *,
     per_call_timeout: float = _LIVE_DEFAULT_PER_CALL_TIMEOUT,
+    now: datetime | None = None,
 ) -> dict[str, dict]:
     """Fan out get_merge_queue to every escalation URL concurrently.
 
-    Returns ``{project_label: {entries, reachable, [error]}}``.  Keys match
+    Returns ``{project_label: {entries, reachable, [error], metrics,
+    verifying_now}}``.  Keys match
     the labels from ``config.escalation_urls`` (project label —
     ``dashboard/project_labels.py::ProjectLabels``).  Failures
     (transport errors, timeouts, or orchestrator/worker down) produce
     ``{entries: [], reachable: False, error: ...}`` — an authoritative empty
     queue produces ``{entries: [], reachable: True}``.
+
+    ``verifying_now`` is each label's "Verifying now" Datum
+    (:func:`_probe_live_one`), every one stamped at *now*, resolved once here
+    so the whole fan-out shares the caller's instant.
     """
     if not escalation_urls:
         return {}
+    probed_at = resolve_now(now)
     labels = list(escalation_urls.keys())
     urls = [escalation_urls[lbl] for lbl in labels]
     base_urls = [u.removesuffix('/mcp').rstrip('/') for u in urls]
     results = await asyncio.gather(
-        *(_probe_live_one(client, base, per_call_timeout) for base in base_urls),
+        *(_probe_live_one(client, base, per_call_timeout, now=probed_at) for base in base_urls),
         return_exceptions=False,
     )
     return dict(zip(labels, results, strict=True))
@@ -1141,6 +1186,15 @@ class ActiveQueue:
     in_queue: Datum[int]
     entries: list[dict]
     probe_configured: bool
+
+
+def _no_probe_reason(label: str) -> str:
+    """Why *label* has no live reading: no probe is configured for it.
+
+    The one wording :func:`resolve_active` and :func:`resolve_verifying_now`
+    both serve, since both read the same absent probe.
+    """
+    return f'no live get_merge_queue probe is configured for {label}'
 
 
 def resolve_active(
@@ -1164,10 +1218,7 @@ def resolve_active(
     live = live_map.get(label)
     if live is None:
         return ActiveQueue(
-            unknown_datum(
-                f'no live get_merge_queue probe is configured for {label}',
-                LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
-            ),
+            unknown_datum(_no_probe_reason(label), LIVE_QUEUE_FRESHNESS_BOUND_SECONDS),
             [],
             probe_configured=False,
         )
@@ -1180,6 +1231,22 @@ def resolve_active(
         )
     why = f'the live get_merge_queue probe for {label} failed: {live.get("error")}'
     return ActiveQueue(_last_sample(history, why), [], probe_configured=True)
+
+
+def resolve_verifying_now(
+    label: str, live_map: Mapping[str, Mapping[str, Any]],
+) -> Datum[VerifyingNow]:
+    """*label*'s "Verifying now" Datum: its probe's, or ``unknown`` with no probe.
+
+    *live_map* is :func:`fetch_live_merge_queues`' answer, whose every result
+    carries ``verifying_now``. No history backs it: no chain history is
+    persisted (PRD ``plans/merge-chain-visibility-prd.md`` D20), so a failed
+    probe stays ``unknown`` rather than serving a last sample.
+    """
+    live = live_map.get(label)
+    if live is None:
+        return unknown_datum(_no_probe_reason(label), LIVE_QUEUE_FRESHNESS_BOUND_SECONDS)
+    return live['verifying_now']
 
 
 def _last_sample(history: Mapping[str, Sequence[Any]], why: str) -> Datum[int]:

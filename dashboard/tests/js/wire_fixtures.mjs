@@ -260,10 +260,13 @@ function unreadWireDatum(reason) {
 // deep-chain telemetry as redux_api.py::_shape_chains serves it; when null, a
 // measured window with no deep chains (noDeepChains()). With `unread` or
 // `noRunsDb` it is unknown, as the depth is. `active`, `recent` and `metrics`
-// are served as given.
+// are served as given. `verifyingNow` is the live probe's verifying_now wire
+// Datum (verifyingNowValue below); the block carries the key ONLY when it is
+// given, so a test that has no reason to name the live reading leaves it out.
 export function mergeQueueBlock({
   bucketMinutes = null, buckets = 3, trailingMinutes = 1440, rates = null, meanPerDay = 1, outcomes = {},
   unread = false, noRunsDb = false, active = [], recent = [], metrics = {}, chains = null,
+  verifyingNow = undefined,
 } = {}) {
   const labels = sampleLabels(buckets, bucketMinutes ?? 60);
   const rateLabels = rates ? sampleLabels(rates.length, bucketMinutes ?? 60) : labels;
@@ -302,7 +305,38 @@ export function mergeQueueBlock({
     train_throughput: wireDatum({}),
     chains: unread ? unreadWireDatum(unreadReason) : wireDatum(chains ?? noDeepChains()),
     metrics,
+    ...(verifyingNow === undefined ? {} : { verifying_now: verifyingNow }),
   };
+}
+
+// ── verifying_now: the live "Verifying now" reading ──
+// Each builder emits exactly the keys its server source's to_wire emits, in
+// dashboard/src/dashboard/data/merge_chains.py.
+
+// merge_chains.py::ChainLink.to_wire; `flag` is a merge_chains.py::LinkFlag value.
+export function chainLink(taskId, flag = 'live') {
+  return { task_id: taskId, flag };
+}
+
+// merge_chains.py::Chain.to_wire: a reserved chain, its tip null while building.
+export function chainOf({ ownerTaskId = '1', tip = null, secondsLeft = null, links = [] } = {}) {
+  return { owner_task_id: ownerTaskId, tip, seconds_left: secondsLeft, links };
+}
+
+// merge_chains.py::VerifyRow.to_wire: one verify in flight, its instants ISO.
+export function verifyRow({
+  taskId = '1', kind = 'verify', host = 'verify-a', startedAt = WIRE_AS_OF, deadlineAt = WIRE_AS_OF,
+  baseMainSha = null, chain = null,
+} = {}) {
+  return {
+    task_id: taskId, kind, host, started_at: startedAt, deadline_at: deadlineAt,
+    base_main_sha: baseMainSha, chain,
+  };
+}
+
+// merge_chains.py::VerifyingNow.to_wire: the verifies, and the chains held without one.
+export function verifyingNowValue({ verifies = [], held = [] } = {}) {
+  return { verifies, held_without_verify: held };
 }
 
 // One MERGE_QUEUE[project].active row: data/merge_queue.py::_normalize_entry plus redux_api.py::shape_merge_queue's title Datum.
