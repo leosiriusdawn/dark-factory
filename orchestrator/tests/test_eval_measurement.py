@@ -14,7 +14,7 @@ import logging
 import math
 from collections.abc import Awaitable, Callable
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from _eval_refusal import (
@@ -38,6 +38,7 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 from shared.testing import make_gate_mock
+from shared.testing_retry_clock import fake_retry_clock
 
 from orchestrator.agents.zcode_backend import parse_zcode_output
 from orchestrator.evals.measurement import (
@@ -593,11 +594,11 @@ class TestMeasuredCall:
         capped = dataclasses.replace(_cap_agent_result(cost_usd=0.2), session_id='sess-judge')
         invoke, calls = _recording_invoke(capped, _answer('{"x": 2}', cost_usd=0.5))
 
-        with patch('shared.cli_invoke.asyncio.sleep', AsyncMock()) as sleep:
-            outcome = await measured_call(
-                invoke, json_answer, stage=MeasurementStage.JUDGE, backend='claude',
-                prompt='P',
-            )
+        fake, clock = fake_retry_clock()
+        outcome = await measured_call(
+            invoke, json_answer, stage=MeasurementStage.JUDGE, backend='claude',
+            prompt='P', clock=clock,
+        )
 
         assert isinstance(outcome, Scored)
         assert outcome.value == {'x': 2}
@@ -607,22 +608,22 @@ class TestMeasuredCall:
         # retries fresh with the real prompt: a stateless judge is never resumed.
         assert calls[1]['prompt'] == 'P'
         assert 'resume_session_id' not in calls[1]
-        sleep.assert_awaited_once()
+        assert len(fake.sleeps) == 1
 
     async def test_an_ungated_cap_whose_patience_is_spent_is_cap_exhausted(self):
         invoke, calls = _recording_invoke(_cap_agent_result(cost_usd=0.3))
 
-        with patch('shared.cli_invoke.asyncio.sleep', AsyncMock()) as sleep:
-            outcome = await measured_call(
-                invoke, _never_parse, stage=MeasurementStage.JUDGE, backend='claude',
-                prompt='P', max_cap_retries=1,
-            )
+        fake, clock = fake_retry_clock()
+        outcome = await measured_call(
+            invoke, _never_parse, stage=MeasurementStage.JUDGE, backend='claude',
+            prompt='P', max_cap_retries=1, clock=clock,
+        )
 
         assert isinstance(outcome, Unmeasured)
         assert outcome.cause is UnmeasuredCause.CAP_EXHAUSTED
         assert outcome.cost_usd == pytest.approx(0.3)
         assert len(calls) == 1
-        sleep.assert_not_awaited()
+        assert fake.sleeps == ()
 
     async def test_a_judge_child_that_died_at_init_is_a_launch_failure_not_parsed(self):
         invoke, _ = _recording_invoke(claude_launch_failure())
@@ -718,11 +719,11 @@ class TestMeasuredCall:
         capped = dataclasses.replace(_cap_agent_result(cost_usd=0.2), session_id='sess-judge')
         invoke, calls = _recording_invoke(capped, _answer('{"x": 2}', cost_usd=0.5))
 
-        with patch('shared.cli_invoke.asyncio.sleep', AsyncMock()):
-            outcome = await measured_call(
-                invoke, json_answer, stage=MeasurementStage.JUDGE,
-                backend='claude', usage_gate=gate, prompt='P',
-            )
+        _, clock = fake_retry_clock()
+        outcome = await measured_call(
+            invoke, json_answer, stage=MeasurementStage.JUDGE,
+            backend='claude', usage_gate=gate, prompt='P', clock=clock,
+        )
 
         assert isinstance(outcome, Scored)
         assert outcome.value == {'x': 2}

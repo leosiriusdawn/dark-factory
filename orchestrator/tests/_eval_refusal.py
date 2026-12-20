@@ -1,4 +1,11 @@
-"""AgentResult doubles of a cell's never-answered invocations, and a parseable answer beside it."""
+"""Doubles for a cell's never-answered invocations: the AgentResults, and the retry loop that ends them.
+
+The AgentResults (a cap refusal, a launch failure, a parseable answer beside
+them) are what an eval invoke returns. Since Leo's rule (2026-12-20) the retry
+loop waits out every cap, so a cap refusal ends a cell only under a loop whose
+patience is spent: ``cap_retry_without_patience`` is that loop, kept here
+beside the refusal it pairs with.
+"""
 
 from __future__ import annotations
 
