@@ -892,7 +892,7 @@ there is no separate merge process).
 `merge_request` (on the escalation server, §2.1) takes a bounded wait
 (`wait_secs`, capped at 100s — never unbounded) and either returns
 `already_merged` immediately (fast path) or enqueues via
-`coalesce_or_enqueue_merge_request`, which dedupes an in-flight branch by
+`dedupe_merge_request`, which dedupes an in-flight branch by
 marking the new request `attached` rather than double-queuing it.
 `merge_status(request_id)` answers one of three kinds of `state`:
 
