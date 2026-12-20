@@ -13,17 +13,22 @@ from typing import Any
 import httpx
 import openai
 import pytest
-import pytest_asyncio
 from _related_note_fixtures import (
+    EARLIER_TEXT,
     OTHER_PROJECT,
     PROJECT,
+    SOURCE_CATEGORY,
+    SOURCE_TEXT,
+    IndexSpy,
     RelatedNotesStore,
     build_service,
+    journal_fixture,  # noqa: F401
     new_id,
-    new_notes,
-    open_journal,
+    notes_fixture,  # noqa: F401
     reference_for,
-    seed,
+    seed_earlier,
+    service_fixture,  # noqa: F401
+    write_source,
 )
 
 from fused_memory.maintenance.link_heal import LinkImage
@@ -137,59 +142,19 @@ class TestReferenceVocabulary:
         assert LinkImage.from_metadata(payload).as_dict() == {}
 
 
-_EARLIER_TEXT = 'On 2026-12-20 the merge lane parked behind verify for an hour.'
-_SOURCE_TEXT = 'On 2026-12-20 the verify host was also short of disk; a separate cause.'
-_NOTES_CATEGORY = 'observations_and_summaries'
-
-
-@pytest_asyncio.fixture
-async def journal(tmp_path):
-    j = await open_journal(tmp_path)
-    yield j
-    await j.close()
-
-
-@pytest.fixture
-def notes():
-    return new_notes()
-
-
-@pytest.fixture
-def service(mock_config, build_memory_service, journal, notes):
-    return build_service(build_memory_service, mock_config, notes=notes, journal=journal)
-
-
-def _seed_earlier(notes) -> str:
-    return seed(notes, _EARLIER_TEXT)
-
-
 def _ref(earlier_id: str):
-    return reference_for(earlier_id=earlier_id, earlier_text=_EARLIER_TEXT, source_text=_SOURCE_TEXT)
-
-
-async def _write_source(service, earlier_id: str, **overrides: Any) -> str:
-    arguments = {
-        'content': _SOURCE_TEXT,
-        'category': _NOTES_CATEGORY,
-        'project_id': PROJECT,
-        'agent_id': 'claude-task-14597',
-        'related_note': _ref(earlier_id),
-    }
-    arguments.update(overrides)
-    written = await service.add_memory(**arguments)
-    [memory_id] = written.memory_ids
-    return memory_id
+    return reference_for(earlier_id=earlier_id, earlier_text=EARLIER_TEXT, source_text=SOURCE_TEXT)
 
 
 class TestProtectedAtEveryEntryPoint:
     @pytest.mark.asyncio
     async def test_mcp_add_memory_discards_a_caller_reference(self, service, journal, notes):
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
         server = create_mcp_server(service, write_journal=journal)
 
         written = await server._tool_manager.call_tool('add_memory', {
-            'content': _SOURCE_TEXT,
-            'category': _NOTES_CATEGORY,
+            'content': SOURCE_TEXT,
+            'category': SOURCE_CATEGORY,
             'project_id': PROJECT,
             'agent_id': 'claude-task-14597',
             'metadata': {RELATED_NOTE: _ref(earlier_id).to_payload()},
@@ -200,14 +165,14 @@ class TestProtectedAtEveryEntryPoint:
 
     @pytest.mark.asyncio
     async def test_the_service_stamps_a_server_reference_without_making_a_child(self, service, notes):
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
         ref = _ref(earlier_id)
 
-        memory_id = await _write_source(service, earlier_id)
+        memory_id = await write_source(service, earlier_id)
 
         stored = notes.points[memory_id]
         assert stored[RELATED_NOTE] == ref.to_payload()
-        assert stored['data'] == _SOURCE_TEXT
+        assert stored['data'] == SOURCE_TEXT
         assert child_parent_id(stored) is None
         assert await service.count_memories_by_metadata(PROJECT, {'parent_id': earlier_id}) == 0
 
@@ -219,11 +184,11 @@ class TestProtectedAtEveryEntryPoint:
     async def test_a_reference_on_a_write_that_keeps_no_standalone_is_refused_before_any_write(
         self, service, journal, notes, overrides,
     ):
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
         before = dict(notes.points)
 
         with pytest.raises(ValueError, match='related_note'):
-            await _write_source(service, earlier_id, **overrides)
+            await write_source(service, earlier_id, **overrides)
 
         assert notes.points == before
         assert await journal.get_mem0_intents() == []
@@ -234,11 +199,11 @@ class TestProtectedAtEveryEntryPoint:
     ):
         mock_config.memory_metadata.enforce = True
         service = build_service(build_memory_service, mock_config, notes=notes, journal=journal)
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
         before = dict(notes.points)
 
         with pytest.raises(MemoryMetadataValidationError) as raised:
-            await _write_source(
+            await write_source(
                 service, earlier_id, metadata={'kind': ['amendment'], 'parent_id': _FIXED_ID},
             )
 
@@ -248,9 +213,9 @@ class TestProtectedAtEveryEntryPoint:
 
     @pytest.mark.asyncio
     async def test_a_non_str_kind_is_not_a_child_so_the_reference_is_kept(self, service, notes):
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
 
-        memory_id = await _write_source(
+        memory_id = await write_source(
             service, earlier_id, metadata={'kind': ['amendment'], 'parent_id': _FIXED_ID},
         )
 
@@ -258,13 +223,13 @@ class TestProtectedAtEveryEntryPoint:
 
     @pytest.mark.asyncio
     async def test_add_system_record_discards_a_caller_reference(self, service, notes):
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
 
         written = await service.add_system_record(
-            _SOURCE_TEXT,
+            SOURCE_TEXT,
             project_id=PROJECT,
             agent_id='claude-task-14597',
-            category=_NOTES_CATEGORY,
+            category=SOURCE_CATEGORY,
             metadata={RELATED_NOTE: _ref(earlier_id).to_payload()},
         )
 
@@ -288,8 +253,8 @@ class TestProtectedAtEveryEntryPoint:
     async def test_update_memory_can_neither_set_nor_remove_the_reference(
         self, service, journal, notes, arguments,
     ):
-        earlier_id = _seed_earlier(notes)
-        memory_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        memory_id = await write_source(service, earlier_id)
         server = create_mcp_server(service, write_journal=journal)
 
         updated = await self._update(server, memory_id, **arguments)
@@ -300,8 +265,8 @@ class TestProtectedAtEveryEntryPoint:
 
     @pytest.mark.asyncio
     async def test_a_replace_carries_the_reference_over(self, service, journal, notes):
-        earlier_id = _seed_earlier(notes)
-        memory_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        memory_id = await write_source(service, earlier_id)
         server = create_mcp_server(service, write_journal=journal)
 
         await self._update(server, memory_id, metadata_mode='replace', metadata_patch={'topic': 'related-note'})
@@ -340,8 +305,8 @@ async def _index_by_intent(
         intent_id=intent_id,
         write_op_id=new_id(),
         project_id=project,
-        category=_NOTES_CATEGORY,
-        content=_SOURCE_TEXT,
+        category=SOURCE_CATEGORY,
+        content=SOURCE_TEXT,
         metadata={RELATED_NOTE: ref.to_payload()},
         payload_digest=None,
         write_method=Mem0WriteMethod.ADD,
@@ -356,10 +321,10 @@ async def _index_by_intent(
 class TestBindingIndex:
     @pytest.mark.asyncio
     async def test_a_landed_write_indexes_its_actual_stored_id(self, service, journal, notes):
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
         ref = _ref(earlier_id)
 
-        source_id = await _write_source(service, earlier_id)
+        source_id = await write_source(service, earlier_id)
 
         rows = await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2)
         assert list(rows) == [earlier_id]
@@ -376,10 +341,10 @@ class TestBindingIndex:
     ):
         notes = _FirstAddRateLimited()
         service = build_service(build_memory_service, mock_config, notes=notes, journal=journal)
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
 
         written = await service.add_memory(
-            content=_SOURCE_TEXT, category=_NOTES_CATEGORY, project_id=PROJECT,
+            content=SOURCE_TEXT, category=SOURCE_CATEGORY, project_id=PROJECT,
             agent_id='claude-task-14597', related_note=_ref(earlier_id),
         )
 
@@ -408,12 +373,12 @@ class TestBindingIndex:
 
     @pytest.mark.asyncio
     async def test_a_caller_forged_reference_indexes_nothing(self, service, journal, notes):
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
         server = create_mcp_server(service, write_journal=journal)
 
         await server._tool_manager.call_tool('add_memory', {
-            'content': _SOURCE_TEXT,
-            'category': _NOTES_CATEGORY,
+            'content': SOURCE_TEXT,
+            'category': SOURCE_CATEGORY,
             'project_id': PROJECT,
             'agent_id': 'claude-task-14597',
             'metadata': {RELATED_NOTE: _ref(earlier_id).to_payload()},
@@ -423,13 +388,13 @@ class TestBindingIndex:
 
     @pytest.mark.asyncio
     async def test_a_reference_scoped_to_another_project_indexes_nothing(self, service, journal, notes):
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
         foreign = reference_for(
-            earlier_id=earlier_id, earlier_text=_EARLIER_TEXT, source_text=_SOURCE_TEXT,
+            earlier_id=earlier_id, earlier_text=EARLIER_TEXT, source_text=SOURCE_TEXT,
             scope=OTHER_PROJECT,
         )
 
-        await _write_source(service, earlier_id, related_note=foreign)
+        await write_source(service, earlier_id, related_note=foreign)
 
         assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
         assert await journal.related_note_sources(OTHER_PROJECT, [earlier_id], per_earlier=2) == {}
@@ -455,7 +420,7 @@ class TestBindingIndex:
             lone = new_id()
             await _index_by_intent(journal, source_id=lone, ref=_ref(lone_earlier))
             foreign = reference_for(
-                earlier_id=earlier_id, earlier_text=_EARLIER_TEXT, source_text=_SOURCE_TEXT,
+                earlier_id=earlier_id, earlier_text=EARLIER_TEXT, source_text=SOURCE_TEXT,
                 scope=OTHER_PROJECT,
             )
             await _index_by_intent(journal, source_id=new_id(), ref=foreign, project=OTHER_PROJECT)
@@ -501,33 +466,27 @@ class TestBindingIndex:
         assert [row.source_id for row in remaining] == [sources[1]]
 
 
-class _IncidentBeforeErase:
-    """Wraps the journal to record the order of incident opening and erasure."""
+class _IncidentBeforeErase(IndexSpy):
+    """Records the order of incident opening and erasure."""
 
     def __init__(self, journal) -> None:
-        self._journal = journal
+        super().__init__(journal)
         self.calls: list[str] = []
-
-    async def related_note_sources(self, project_id, earlier_ids, *, per_earlier):
-        return await self._journal.related_note_sources(project_id, earlier_ids, per_earlier=per_earlier)
-
-    async def related_note_index_page(self, *, after, limit):
-        return await self._journal.related_note_index_page(after=after, limit=limit)
 
     async def open_related_note_incidents(self, incidents):
         self.calls.append('open')
-        return await self._journal.open_related_note_incidents(incidents)
+        return await super().open_related_note_incidents(incidents)
 
     async def erase_related_notes(self, source_ids):
         self.calls.append('erase')
-        return await self._journal.erase_related_notes(source_ids)
+        return await super().erase_related_notes(source_ids)
 
 
 class TestOrphanSweep:
     @pytest.mark.asyncio
     async def test_a_deleted_source_opens_an_incident_before_its_row_is_erased(self, service, journal, notes):
-        earlier_id = _seed_earlier(notes)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
         spy = _IncidentBeforeErase(journal)
         related = RelatedNotes(spy, service)
@@ -548,8 +507,8 @@ class TestOrphanSweep:
 
     @pytest.mark.asyncio
     async def test_a_deleted_earlier_erases_the_row_without_an_incident(self, service, journal, notes):
-        earlier_id = _seed_earlier(notes)
-        await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        await write_source(service, earlier_id)
         notes.points.pop(earlier_id)
 
         report = await RelatedNotes(journal, service).sweep_orphans(after=0, limit=10)
@@ -560,8 +519,8 @@ class TestOrphanSweep:
 
     @pytest.mark.asyncio
     async def test_rows_whose_ends_are_valid_are_untouched(self, service, journal, notes):
-        earlier_id = _seed_earlier(notes)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
 
         report = await RelatedNotes(journal, service).sweep_orphans(after=0, limit=10)
 
@@ -571,7 +530,7 @@ class TestOrphanSweep:
 
     @pytest.mark.asyncio
     async def test_limit_bounds_each_pass_and_next_after_pages_through(self, service, journal, notes):
-        sources = [await _write_source(service, _seed_earlier(notes)) for _ in range(3)]
+        sources = [await write_source(service, seed_earlier(notes)) for _ in range(3)]
         notes.points.pop(sources[2])
         related = RelatedNotes(journal, service)
 
@@ -587,9 +546,9 @@ class TestOrphanSweep:
 
     @pytest.mark.asyncio
     async def test_status_reflects_the_sweep(self, service, journal, notes):
-        orphaned_source = await _write_source(service, _seed_earlier(notes))
-        gone_earlier = _seed_earlier(notes)
-        await _write_source(service, gone_earlier)
+        orphaned_source = await write_source(service, seed_earlier(notes))
+        gone_earlier = seed_earlier(notes)
+        await write_source(service, gone_earlier)
         notes.points.pop(orphaned_source)
         notes.points.pop(gone_earlier)
         related = RelatedNotes(journal, service)

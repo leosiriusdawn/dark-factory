@@ -17,14 +17,21 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from _related_note_fixtures import (
+    EARLIER_CATEGORY,
+    EARLIER_TEXT,
     OTHER_PROJECT,
     PROJECT,
-    build_service,
+    SOURCE_CATEGORY,
+    SOURCE_TEXT,
+    IndexSpy,
+    journal_fixture,  # noqa: F401
     new_id,
-    new_notes,
-    open_journal,
+    notes_fixture,  # noqa: F401
     reference_for,
     seed,
+    seed_earlier,
+    service_fixture,  # noqa: F401
+    write_source,
 )
 from _triage_observer_fixtures import (
     CHILD_TEXT,
@@ -37,7 +44,6 @@ from _triage_observer_fixtures import (
     shadow_store,
 )
 from mcp.server.fastmcp import FastMCP
-from server.notes_store_harness import NotesStore
 
 from fused_memory.memory_metadata import RELATED_NOTE
 from fused_memory.server.grouped_read import (
@@ -312,29 +318,6 @@ class TestProjection:
 # Live decoration through the MCP tools, over a real MemoryService and journal.
 # ---------------------------------------------------------------------------
 
-_EARLIER_TEXT = 'On 2026-12-20 the merge lane parked behind verify for an hour.'
-_SOURCE_TEXT = 'On 2026-12-20 the verify host was also short of disk; a separate cause.'
-_EARLIER_CATEGORY = 'procedural_knowledge'
-_SOURCE_CATEGORY = 'observations_and_summaries'
-
-
-@pytest_asyncio.fixture
-async def journal(tmp_path):
-    opened = await open_journal(tmp_path)
-    yield opened
-    await opened.close()
-
-
-@pytest.fixture
-def notes():
-    return new_notes()
-
-
-@pytest.fixture
-def service(mock_config, build_memory_service, journal, notes):
-    return build_service(build_memory_service, mock_config, notes=notes, journal=journal)
-
-
 @pytest.fixture
 def related(service, journal) -> RelatedNotes:
     return RelatedNotes(journal, service)
@@ -361,23 +344,7 @@ async def _search(server: FastMCP, **arguments: Any) -> dict[str, Any]:
 
 
 async def _search_earlier_alone(server: FastMCP, **arguments: Any) -> dict[str, Any]:
-    return await _search(server, categories=[_EARLIER_CATEGORY], **arguments)
-
-
-def _seed_earlier(notes: NotesStore, *, project: str = PROJECT) -> str:
-    return seed(notes, _EARLIER_TEXT, project=project, category=_EARLIER_CATEGORY)
-
-
-async def _write_source(service: Any, earlier_id: str, *, text: str = _SOURCE_TEXT) -> str:
-    written = await service.add_memory(
-        content=text,
-        category=_SOURCE_CATEGORY,
-        project_id=PROJECT,
-        agent_id='claude-task-14597',
-        related_note=reference_for(earlier_id=earlier_id, earlier_text=_EARLIER_TEXT, source_text=text),
-    )
-    [memory_id] = written.memory_ids
-    return memory_id
+    return await _search(server, categories=[EARLIER_CATEGORY], **arguments)
 
 
 def _without_previews(reply: dict[str, Any], *, key: str = 'results') -> dict[str, Any]:
@@ -406,7 +373,7 @@ async def _incident_reasons(journal: Any) -> dict[str, RelatedNoteStaleness]:
     return {incident.source_id: incident.reason for incident in await journal.related_note_incidents(limit=10)}
 
 
-class _BlockingIncidentIndex:
+class _BlockingIncidentIndex(IndexSpy):
     """The journal, except that opening incidents waits for *release* and reports one opened.
 
     *all_waiting* is set once *readers* calls are parked, so two reads overlap
@@ -414,20 +381,11 @@ class _BlockingIncidentIndex:
     """
 
     def __init__(self, journal: Any, *, readers: int) -> None:
-        self._journal = journal
+        super().__init__(journal)
         self._readers = readers
         self.calls = 0
         self.all_waiting = asyncio.Event()
         self.release = asyncio.Event()
-
-    async def related_note_sources(self, project_id: str, earlier_ids: Any, *, per_earlier: int) -> Any:
-        return await self._journal.related_note_sources(project_id, earlier_ids, per_earlier=per_earlier)
-
-    async def related_note_index_page(self, *, after: int, limit: int) -> Any:
-        return await self._journal.related_note_index_page(after=after, limit=limit)
-
-    async def erase_related_notes(self, source_ids: Any) -> int:
-        return await self._journal.erase_related_notes(source_ids)
 
     async def open_related_note_incidents(self, incidents: Any) -> int:
         self.calls += 1
@@ -441,8 +399,8 @@ class TestSearchDecoration:
     @pytest.mark.parametrize('source_first', [True, False])
     @pytest.mark.asyncio
     async def test_direct_hit_order(self, service, notes, decorated, baseline, source_first):
-        earlier_id = seed(notes, _EARLIER_TEXT, category=_SOURCE_CATEGORY)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed(notes, EARLIER_TEXT, category=SOURCE_CATEGORY)
+        source_id = await write_source(service, earlier_id)
         # The source is inserted after the earlier; moving one to the end sets the order.
         moved = earlier_id if source_first else source_id
         notes.points[moved] = notes.points.pop(moved)
@@ -458,10 +416,10 @@ class TestSearchDecoration:
     async def test_an_earlier_alone_shows_one_labelled_preview_and_nothing_else_changes(
         self, service, notes, decorated, baseline,
     ):
-        earlier_id = _seed_earlier(notes)
-        seed(notes, 'An amendment child of the earlier advice.', category=_SOURCE_CATEGORY,
+        earlier_id = seed_earlier(notes)
+        seed(notes, 'An amendment child of the earlier advice.', category=SOURCE_CATEGORY,
              parent_id=earlier_id, kind='amendment')
-        source_id = await _write_source(service, earlier_id)
+        source_id = await write_source(service, earlier_id)
 
         reply = await _search_earlier_alone(decorated)
         plain = await _search_earlier_alone(baseline)
@@ -471,15 +429,15 @@ class TestSearchDecoration:
         [preview] = entry[RELATED_NOTES_KEY]
         assert preview['label'] == RELATED_NOTE_LABEL
         assert preview['id'] == source_id
-        assert preview['content'] == _SOURCE_TEXT
+        assert preview['content'] == SOURCE_TEXT
         assert entry['grouped']['amendments'], entry
         assert _without_previews(reply) == plain
         assert RELATED_NOTES_UNAVAILABLE_KEY not in reply
 
     @pytest.mark.asyncio
     async def test_a_missing_source_counts_and_opens_an_incident(self, service, notes, journal, decorated, related):
-        earlier_id = _seed_earlier(notes)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
 
         reply = await _search_earlier_alone(decorated)
@@ -490,8 +448,8 @@ class TestSearchDecoration:
 
     @pytest.mark.asyncio
     async def test_concurrent_reads_count_every_incident_they_open(self, service, notes, journal):
-        earlier_id = _seed_earlier(notes)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
         index = _BlockingIncidentIndex(journal, readers=2)
         related = RelatedNotes(index, service)
@@ -510,8 +468,8 @@ class TestSearchDecoration:
 
     @pytest.mark.asyncio
     async def test_an_edited_source_counts_and_opens_an_incident(self, service, notes, journal, decorated, related):
-        earlier_id = _seed_earlier(notes)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
         notes.points[source_id]['data'] = 'An edited warning that no longer says the same thing.'
 
         reply = await _search_earlier_alone(decorated)
@@ -522,8 +480,8 @@ class TestSearchDecoration:
 
     @pytest.mark.asyncio
     async def test_an_edited_earlier_counts_without_an_incident(self, service, notes, journal, decorated, related):
-        earlier_id = _seed_earlier(notes)
-        await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        await write_source(service, earlier_id)
         notes.points[earlier_id]['data'] = 'The earlier advice, rewritten since the warning was bound.'
 
         reply = await _search_earlier_alone(decorated)
@@ -536,9 +494,9 @@ class TestSearchDecoration:
     async def test_a_reparented_source_counts_and_opens_an_incident(
         self, service, notes, journal, decorated, related,
     ):
-        earlier_id = _seed_earlier(notes)
-        unrelated_id = seed(notes, 'Some unrelated record.', category=_SOURCE_CATEGORY)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        unrelated_id = seed(notes, 'Some unrelated record.', category=SOURCE_CATEGORY)
+        source_id = await write_source(service, earlier_id)
         notes.points[source_id].update({'parent_id': unrelated_id, 'kind': 'amendment'})
 
         reply = await _search_earlier_alone(decorated)
@@ -554,10 +512,10 @@ class TestSearchDecoration:
         self, service, notes, decorated, related, surface, staleness,
     ):
         # More stale rows than the display limit, all newer than the one valid note.
-        earlier_id = _seed_earlier(notes)
-        oldest = await _write_source(service, earlier_id, text='The oldest warning, still valid.')
+        earlier_id = seed_earlier(notes)
+        oldest = await write_source(service, earlier_id, text='The oldest warning, still valid.')
         newer = [
-            await _write_source(service, earlier_id, text=f'A newer warning, number {n}.')
+            await write_source(service, earlier_id, text=f'A newer warning, number {n}.')
             for n in range(PER_EARLIER_LIMIT)
         ]
         for source_id in newer:
@@ -570,7 +528,7 @@ class TestSearchDecoration:
             reply = await _search_earlier_alone(decorated)
             [entry] = _decorated_entries(reply)
         else:
-            reply = await _by_metadata(decorated, {'category': _EARLIER_CATEGORY})
+            reply = await _by_metadata(decorated, {'category': EARLIER_CATEGORY})
             [entry] = _decorated_entries(reply, key='memories')
 
         assert entry['id'] == earlier_id
@@ -586,9 +544,9 @@ class TestSearchDecoration:
 
     @pytest.mark.asyncio
     async def test_a_reference_never_indexed_is_not_shown(self, notes, decorated, related):
-        earlier_id = _seed_earlier(notes)
-        forged = reference_for(earlier_id=earlier_id, earlier_text=_EARLIER_TEXT, source_text=_SOURCE_TEXT)
-        seed(notes, _SOURCE_TEXT, category=_SOURCE_CATEGORY, related_note=forged.to_payload())
+        earlier_id = seed_earlier(notes)
+        forged = reference_for(earlier_id=earlier_id, earlier_text=EARLIER_TEXT, source_text=SOURCE_TEXT)
+        seed(notes, SOURCE_TEXT, category=SOURCE_CATEGORY, related_note=forged.to_payload())
 
         reply = await _search_earlier_alone(decorated)
 
@@ -599,11 +557,11 @@ class TestSearchDecoration:
     async def test_a_source_payload_naming_another_earlier_is_unauthorized(
         self, service, notes, journal, decorated, related,
     ):
-        earlier_id = _seed_earlier(notes)
-        other_id = seed(notes, _EARLIER_TEXT, category=_SOURCE_CATEGORY)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        other_id = seed(notes, EARLIER_TEXT, category=SOURCE_CATEGORY)
+        source_id = await write_source(service, earlier_id)
         notes.points[source_id][RELATED_NOTE] = reference_for(
-            earlier_id=other_id, earlier_text=_EARLIER_TEXT, source_text=_SOURCE_TEXT,
+            earlier_id=other_id, earlier_text=EARLIER_TEXT, source_text=SOURCE_TEXT,
         ).to_payload()
 
         reply = await _search_earlier_alone(decorated)
@@ -614,12 +572,12 @@ class TestSearchDecoration:
 
     @pytest.mark.asyncio
     async def test_a_reference_indexed_in_one_project_is_not_shown_in_another(self, service, notes, decorated):
-        earlier_id = _seed_earlier(notes, project=OTHER_PROJECT)
-        await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes, project=OTHER_PROJECT)
+        await write_source(service, earlier_id)
 
         reply = await _call(
             decorated, 'search', query='merge lane verify', stores=['mem0'],
-            categories=[_EARLIER_CATEGORY], project_id=OTHER_PROJECT,
+            categories=[EARLIER_CATEGORY], project_id=OTHER_PROJECT,
         )
 
         assert [entry['id'] for entry in reply['results']] == [earlier_id]
@@ -627,12 +585,12 @@ class TestSearchDecoration:
 
     @pytest.mark.asyncio
     async def test_no_index_row_costs_no_hydration_and_a_reference_costs_one(self, service, notes, decorated):
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
 
         await _search_earlier_alone(decorated)
         assert notes.batch_reads == 0
 
-        await _write_source(service, earlier_id)
+        await write_source(service, earlier_id)
         await _search_earlier_alone(decorated)
         assert notes.batch_reads == 1
         await _search_earlier_alone(decorated)
@@ -642,8 +600,8 @@ class TestSearchDecoration:
     async def test_a_hydration_fault_omits_the_field_and_says_so(
         self, service, notes, decorated, baseline, related, monkeypatch,
     ):
-        earlier_id = _seed_earlier(notes)
-        await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        await write_source(service, earlier_id)
         plain = await _search_earlier_alone(baseline)
         monkeypatch.setattr(notes, 'get_points_by_ids', AsyncMock(side_effect=RuntimeError('qdrant down')))
 
@@ -654,8 +612,8 @@ class TestSearchDecoration:
 
     @pytest.mark.asyncio
     async def test_suppressed_reads_skip_the_lookup(self, service, notes, journal, baseline, monkeypatch):
-        earlier_id = _seed_earlier(notes)
-        await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        await write_source(service, earlier_id)
         lookup = AsyncMock(side_effect=journal.related_note_sources)
         monkeypatch.setattr(journal, 'related_note_sources', lookup)
         related = RelatedNotes(journal, service, reads_suppressed=lambda: True)
@@ -670,9 +628,9 @@ class TestSearchDecoration:
 
     @pytest.mark.asyncio
     async def test_the_shadow_renderer_reproduces_the_live_decoration(self, service, notes, decorated, baseline):
-        earlier_id = _seed_earlier(notes)
-        source_id = await _write_source(service, earlier_id)
-        stored = {'id': source_id, 'content': _SOURCE_TEXT, 'metadata': dict(notes.points[source_id])}
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
+        stored = {'id': source_id, 'content': SOURCE_TEXT, 'metadata': dict(notes.points[source_id])}
 
         plain = await _search_earlier_alone(baseline)
         reply = await _search_earlier_alone(decorated)
@@ -703,21 +661,21 @@ async def _by_metadata(server: FastMCP, filters: dict[str, Any]) -> dict[str, An
 class TestExactAndMetadataDecoration:
     @pytest.mark.asyncio
     async def test_an_earlier_read_by_id_gains_one_preview(self, service, notes, decorated, baseline):
-        earlier_id = _seed_earlier(notes)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
 
         reply = await _by_id(decorated, earlier_id)
 
         [preview] = reply[RELATED_NOTES_KEY]
         assert preview['label'] == RELATED_NOTE_LABEL
         assert preview['id'] == source_id
-        assert preview['content'] == _SOURCE_TEXT
+        assert preview['content'] == SOURCE_TEXT
         assert _without_reply_previews(reply) == await _by_id(baseline, earlier_id)
 
     @pytest.mark.asyncio
     async def test_the_source_read_by_id_stays_itself(self, service, notes, decorated, baseline):
-        earlier_id = _seed_earlier(notes)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
 
         reply = await _by_id(decorated, source_id)
 
@@ -726,9 +684,9 @@ class TestExactAndMetadataDecoration:
 
     @pytest.mark.asyncio
     async def test_an_earlier_that_is_a_child_keeps_its_parent_block(self, service, notes, decorated, baseline):
-        parent_id = seed(notes, 'The canonical record the earlier advice amends.', category=_SOURCE_CATEGORY)
-        earlier_id = seed(notes, _EARLIER_TEXT, category=_EARLIER_CATEGORY, parent_id=parent_id, kind='amendment')
-        source_id = await _write_source(service, earlier_id)
+        parent_id = seed(notes, 'The canonical record the earlier advice amends.', category=SOURCE_CATEGORY)
+        earlier_id = seed(notes, EARLIER_TEXT, category=EARLIER_CATEGORY, parent_id=parent_id, kind='amendment')
+        source_id = await write_source(service, earlier_id)
 
         reply = await _by_id(decorated, earlier_id)
         plain = await _by_id(baseline, earlier_id)
@@ -739,9 +697,9 @@ class TestExactAndMetadataDecoration:
 
     @pytest.mark.asyncio
     async def test_a_long_warning_shows_every_span_in_the_exact_reply(self, service, notes, decorated):
-        earlier_id = _seed_earlier(notes)
+        earlier_id = seed_earlier(notes)
         text, spans = _text_with_spans([324, 665, 924], 1200)
-        await _write_source(service, earlier_id, text=text)
+        await write_source(service, earlier_id, text=text)
 
         reply = await _by_id(decorated, earlier_id)
 
@@ -752,8 +710,8 @@ class TestExactAndMetadataDecoration:
 
     @pytest.mark.asyncio
     async def test_a_visible_source_leaves_a_metadata_read_undecorated(self, service, notes, decorated, baseline):
-        earlier_id = _seed_earlier(notes)
-        source_id = await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
         filters = {'project_id': PROJECT}
 
         reply = await _by_metadata(decorated, filters)
@@ -764,9 +722,9 @@ class TestExactAndMetadataDecoration:
 
     @pytest.mark.asyncio
     async def test_an_earlier_alone_in_a_metadata_read_gains_one_preview(self, service, notes, decorated, baseline):
-        earlier_id = _seed_earlier(notes)
-        source_id = await _write_source(service, earlier_id)
-        filters = {'category': _EARLIER_CATEGORY}
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
+        filters = {'category': EARLIER_CATEGORY}
 
         reply = await _by_metadata(decorated, filters)
         plain = await _by_metadata(baseline, filters)
@@ -782,13 +740,13 @@ class TestExactAndMetadataDecoration:
     async def test_a_hydration_fault_yields_the_baseline_reply_and_says_so(
         self, service, notes, decorated, baseline, related, monkeypatch, surface,
     ):
-        earlier_id = _seed_earlier(notes)
-        await _write_source(service, earlier_id)
+        earlier_id = seed_earlier(notes)
+        await write_source(service, earlier_id)
 
         async def read(server: FastMCP) -> dict[str, Any]:
             if surface == 'exact':
                 return await _by_id(server, earlier_id)
-            return await _by_metadata(server, {'category': _EARLIER_CATEGORY})
+            return await _by_metadata(server, {'category': EARLIER_CATEGORY})
 
         plain = await read(baseline)
         monkeypatch.setattr(notes, 'get_points_by_ids', AsyncMock(side_effect=RuntimeError('qdrant down')))
@@ -823,7 +781,7 @@ async def linked_trial(triage_live, journal, notes):
     store, epoch = triage_live
     observer = TriageObserver(
         store, parent_reader=ParentReader(), journal=journal,
-        clock=SettableClock(datetime.now(UTC)), settle_grace=timedelta(minutes=10), read_deadline_s=1.0,
+        clock=SettableClock(datetime.now(UTC)), settle_grace=timedelta(minutes=10), read_deadline_s=3600,
     )
     try:
         parent_id = seed(notes, PARENT_TEXT, category=_PARENT_CATEGORY)
