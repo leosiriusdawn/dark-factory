@@ -28,6 +28,7 @@ from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.cli_invoke import no_mcp_servers_config
 
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
@@ -370,8 +371,8 @@ class TestEveryRoleDeniesTheUncalledBuiltins:
 
     @pytest.mark.parametrize(
         'role',
-        [*ROLES.values(), RESETTLED_ADJUDICATOR],
-        ids=[*ROLES, RESETTLED_ADJUDICATOR.name],
+        [*ROLES.values(), RESETTLED_ADJUDICATOR, BLOCKER_SEVERITY_CHECKER],
+        ids=[*ROLES, RESETTLED_ADJUDICATOR.name, BLOCKER_SEVERITY_CHECKER.name],
     )
     def test_every_shipped_role_denies_all_six(self, role):
         missing = sorted(UNCALLED_BUILTINS - set(role.disallowed_tools))
@@ -870,6 +871,7 @@ def _roles_invoke_dispatches() -> list:
             for briefing in ReviewBriefing for role in reviewers_for(briefing)
         ),
         (RESETTLED_ADJUDICATOR.name, RESETTLED_ADJUDICATOR),
+        (BLOCKER_SEVERITY_CHECKER.name, BLOCKER_SEVERITY_CHECKER),
     ]
     unique = {id(role): pytest.param(role, id=label) for label, role in labelled}
     return list(unique.values())
