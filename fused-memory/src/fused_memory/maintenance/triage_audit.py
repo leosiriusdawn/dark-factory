@@ -1068,7 +1068,12 @@ class _Work:
 
 
 async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> RunReport:
-    """One bounded audit run started at *now*, asking nothing once *deps.clock* reaches *deadline*.
+    """One bounded audit run started at *now*.
+
+    The whole run (the survey, the reader calls and the closing snapshot) is
+    bounded by ``deadline - now`` of wall time: a run cut there ends DEADLINE
+    with its counts so far. No reader call starts once *deps.clock* reaches
+    *deadline* either, so a call the bound would only cut is never made.
 
     Always leaves a finished heartbeat: the run's outcome, or FAILED when it
     raised. Raises :class:`AuditLedgerUnavailable` when the audit ledger
@@ -1079,7 +1084,7 @@ async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> Ru
     await asyncio.to_thread(ledger.begin_run, run_id, at=now)
     counts: Counter[str] = Counter(dict.fromkeys(_COUNT_KEYS, 0))
     try:
-        report = await _run(deps, run_id, counts, now=now, deadline=deadline)
+        report = await _bounded_run(deps, run_id, counts, now=now, deadline=deadline)
     except BaseException:
         try:
             ledger.finish_run(run_id, RunOutcome.FAILED, dict(counts), at=deps.clock())
@@ -1089,6 +1094,23 @@ async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> Ru
     await asyncio.to_thread(ledger.finish_run, run_id, report.outcome, report.counts, at=deps.clock())
     logger.info('triage audit run %s: %s %s', run_id, report.outcome.value, dict(report.counts))
     return report
+
+
+async def _bounded_run(
+    deps: AuditDeps, run_id: str, counts: Counter[str], *, now: datetime, deadline: datetime,
+) -> RunReport:
+    """:func:`_run`, cut after ``deadline - now`` of wall time; a cut run is DEADLINE with its counts so far.
+
+    Only this bound's own expiry is DEADLINE: any other TimeoutError raises.
+    """
+    bound = asyncio.timeout((deadline - now).total_seconds())
+    try:
+        async with bound:
+            return await _run(deps, run_id, counts, now=now, deadline=deadline)
+    except TimeoutError:
+        if not bound.expired():
+            raise
+        return RunReport(run_id=run_id, outcome=RunOutcome.DEADLINE, counts=dict(counts))
 
 
 async def _run(
