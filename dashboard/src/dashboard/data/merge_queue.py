@@ -30,6 +30,7 @@ from typing import Any, TypedDict, TypeVar
 
 import aiosqlite
 import httpx
+from shared.chain_telemetry import ChainTelemetry, summarize_chain_telemetry
 from shared.quality_series.landings import UnrecognisedTrainEvent, recorded_landing_instants
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 
@@ -830,6 +831,71 @@ async def train_throughput_stats(
     return await with_db(
         db, _query,
         unknown_datum('the train_merged and merge_attempt events could not be read from runs.db', bound),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Deep-chain telemetry — the window's merge_verify and merge_finalized
+#    payloads, summarised by shared/src/shared/chain_telemetry.py
+# ---------------------------------------------------------------------------
+
+def _json_object(raw: str | None) -> dict[str, Any] | None:
+    """*raw* parsed, when it is a JSON object; None for anything else."""
+    try:
+        parsed = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+async def chains_in_window(
+    db: aiosqlite.Connection | None,
+    *,
+    hours: int = 24,
+    now: datetime | None = None,
+) -> Datum[ChainTelemetry]:
+    """Summarise the window's deep merge-ahead chains with ONE query.
+
+    Both event types are read over the one cutoff, so the items-landed
+    numerator and the deep-verify denominator cover the same span. A row
+    whose ``data`` is not a JSON object is skipped. Every rule (the deep
+    threshold, both rates, the legacy label) is
+    shared/src/shared/chain_telemetry.py::summarize_chain_telemetry's.
+
+    Args:
+        db: aiosqlite connection, or None (no runs.db is open for the project).
+        hours: Look-back window in hours (default 24).
+        now: Reference timestamp for the cutoff. When None, ``datetime.now(UTC)``
+            is used. Pass an explicit value to share a timestamp with sibling calls.
+
+    Returns:
+        One ``Datum[ChainTelemetry]``, FRESH at *now* when the window was read.
+        A window with no deep verifies is a measured record with null rates.
+        With no runs.db, or when the read fails, the Datum is UNKNOWN with a
+        reason saying which.
+    """
+    bound = RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
+    if db is None:
+        return _no_runs_db()
+
+    async def _query(conn: aiosqlite.Connection) -> Datum[ChainTelemetry]:
+        rows = await conn.execute_fetchall(
+            "SELECT event_type, data FROM events "
+            "WHERE event_type IN ('merge_verify', 'merge_finalized') AND timestamp >= ? "
+            "ORDER BY id",
+            (_cutoff_iso(hours, now=now),),
+        )
+        payloads: dict[str, list[dict[str, Any]]] = {'merge_verify': [], 'merge_finalized': []}
+        for row in rows:
+            data = _json_object(row['data'])
+            if data is not None:
+                payloads[row['event_type']].append(data)
+        telemetry = summarize_chain_telemetry(payloads['merge_verify'], payloads['merge_finalized'])
+        return Datum(telemetry, resolve_now(now), DatumState.FRESH, None, bound)
+
+    return await with_db(
+        db, _query,
+        unknown_datum('the merge_verify and merge_finalized events could not be read from runs.db', bound),
     )
 
 

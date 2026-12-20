@@ -552,6 +552,12 @@ _MERGE_QUEUE_TRAINS = (
     'a merge-queue fact, not a per-landing quality fact'
 )
 
+_MERGE_QUEUE_CHAINS = (
+    "the Merge tab's Deep chains card summarises the window's merge_verify and merge_finalized "
+    'payloads with shared/src/shared/chain_telemetry.py::summarize_chain_telemetry; that is '
+    'deep-chain telemetry, a merge-queue fact and not a per-landing quality fact (task 10621)'
+)
+
 _QUALITY_GRANTS: tuple[AccessGrant, ...] = (
     AccessGrant(
         'data/quality_series.py', None,
@@ -576,6 +582,10 @@ _QUALITY_GRANTS: tuple[AccessGrant, ...] = (
         "the Merge tab's landing-throughput rate counts the landings recorded in its window "
         'through the shared landing read, the one landing definition (task 10620)',
     ),
+    AccessGrant('data/merge_queue.py', 'chains_in_window._query',
+                frozenset({'merge_verify', 'merge_finalized'}), _MERGE_QUEUE_CHAINS),
+    AccessGrant('data/merge_queue.py', 'chains_in_window',
+                frozenset({'merge_verify', 'merge_finalized'}), _MERGE_QUEUE_CHAINS),
 )
 
 
