@@ -281,8 +281,13 @@ class ReviewCheckpoint:
                 run.review_id,
             )
 
-    async def _run_review(self, mode: ReviewMode, merges: Sequence[str]) -> ReviewReport:
-        """Shared implementation for focused and full reviews."""
+    async def _run_review(self, mode: str, merges: Sequence[str]) -> ReviewReport:
+        """Shared implementation for focused and full reviews.
+
+        ``mode`` is a ReviewMode value. It is typed str, like ReviewReport.mode, because
+        orchestrator/tests/test_out_of_band_routing.py and test_routing_integration_gate.py
+        call this with plain strings.
+        """
         # Guard: reject pytest tmp_path fixtures to prevent junk escalations
         project_str = str(self.config.project_root)
         if '/tmp/pytest-' in project_str or '/tmp/pytest' in project_str:
