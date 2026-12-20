@@ -506,6 +506,8 @@ the single held entry of ten, which is exactly the re-derivation INV-2 exists to
 threshold is its own knob, `park_blocked_age_secs` (default 4h, green-tier): a 16h park behind
 a live holder is pathological where 72h of low-priority eligibility is routine.
 
+(Annotation 2026-12-20: task 12013 added a second non-pinning L1 gate, `heal_blocked_by_merge_waiter`, which precedes park_blocked. It fires for a main-health fix whose park waits on a holder whose merge request waits in a halted merge lane, a wait that cannot end on its own. Its threshold is `heal_blocked_by_merge_waiter_age_secs` (default 0). Rationale: `docs/main-health-fix-run-slot-reserve.md` §6.)
+
 This does **not** introduce preemption of held locks — see §7. The escape route for a
 park_blocked task is to split the urgent leaf into a narrow charter, which became viable when
 dark-factory moved to `lock_depth: 12` (commit `094d634465`); at the incident's depth of 4 the
