@@ -238,6 +238,14 @@ def project_related_notes(
 #: Candidate rows past it are counted as capacity, never read.
 HYDRATION_CAP = 32
 
+#: The index rows fetched per earlier record: deliberately more than
+#: :data:`PER_EARLIER_LIMIT`. Read-time validation drops stale rows (an edited,
+#: reparented or unauthorized source keeps its index row), so a lookup that took
+#: only the display limit would let those rows take every slot and hide an
+#: older valid note for good. The display limits are applied after validation,
+#: by the hydrated ``created_at``, in :func:`project_related_notes`.
+CANDIDATES_PER_EARLIER = 8
+
 
 def earlier_candidates(entries: Sequence[Mapping[str, Any]], surface: ReadSurface) -> list[str]:
     """The ids of *entries* that may be earlier records, in rank order, at most the lookup cap."""
@@ -336,15 +344,17 @@ async def decorate_related_notes(
     """Decorate *entries* with their authorized related notes; the stateless core.
 
     *index* is the ``WriteJournal`` and *store* the ``MemoryService``, both
-    duck-typed. One index lookup for the reply's earlier ids; when it finds no
-    row, nothing else is read. Otherwise one batched hydration of the candidate
-    sources and their earlier records, a flat validation of each row
-    (:func:`validate`), and :func:`project_related_notes` over the valid notes.
+    duck-typed. One index lookup for the reply's earlier ids, at most
+    :data:`CANDIDATES_PER_EARLIER` rows each; when it finds no row, nothing else
+    is read. Otherwise one batched hydration of the candidate sources and their
+    earlier records, a flat validation of each row (:func:`validate`), and
+    :func:`project_related_notes` over the valid notes, which alone applies the
+    display limits, so a stale row never takes a valid note's slot.
     Any fault propagates: :class:`RelatedNotes` contains it.
     """
     earlier_ids = earlier_candidates(entries, surface)
     rows_by_earlier = (
-        await index.related_note_sources(project_id, earlier_ids, per_earlier=PER_EARLIER_LIMIT)
+        await index.related_note_sources(project_id, earlier_ids, per_earlier=CANDIDATES_PER_EARLIER)
         if earlier_ids else {}
     )
     shown_ids = visible_ids(entries, surface)

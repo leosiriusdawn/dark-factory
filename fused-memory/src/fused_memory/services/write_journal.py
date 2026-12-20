@@ -1531,7 +1531,7 @@ class WriteJournal:
     # ------------------------------------------------------------------
 
     async def related_note_sources(
-        self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int = 2,
+        self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
     ) -> Mapping[str, tuple[IndexedRelatedNote, ...]]:
         """At most *per_earlier* indexed sources per earlier id in *project_id*, newest first.
 

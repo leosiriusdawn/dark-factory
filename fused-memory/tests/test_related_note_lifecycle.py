@@ -361,7 +361,7 @@ class TestBindingIndex:
 
         source_id = await _write_source(service, earlier_id)
 
-        rows = await journal.related_note_sources(PROJECT, [earlier_id])
+        rows = await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2)
         assert list(rows) == [earlier_id]
         [row] = rows[earlier_id]
         assert row.source_id == source_id
@@ -385,18 +385,18 @@ class TestBindingIndex:
 
         assert written.memory_ids == []
         assert written.stores_pending_retry, written
-        assert await journal.related_note_sources(PROJECT, [earlier_id]) == {}
+        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
 
         later = datetime.now(UTC) + timedelta(hours=1)
         await service.retry_due_mem0_intents(now=later)
 
         [landed_id] = [memory_id for memory_id in notes.points if memory_id != earlier_id]
-        [row] = (await journal.related_note_sources(PROJECT, [earlier_id]))[earlier_id]
+        [row] = (await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2))[earlier_id]
         assert row.source_id == landed_id
 
         await service.retry_due_mem0_intents(now=later + timedelta(hours=1))
 
-        assert len((await journal.related_note_sources(PROJECT, [earlier_id]))[earlier_id]) == 1
+        assert len((await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2))[earlier_id]) == 1
 
     @pytest.mark.asyncio
     async def test_a_completion_naming_no_ids_indexes_nothing(self, journal):
@@ -404,7 +404,7 @@ class TestBindingIndex:
 
         await _index_by_intent(journal, source_id=new_id(), ref=_ref(earlier_id), memory_ids=None)
 
-        assert await journal.related_note_sources(PROJECT, [earlier_id]) == {}
+        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
 
     @pytest.mark.asyncio
     async def test_a_caller_forged_reference_indexes_nothing(self, service, journal, notes):
@@ -419,7 +419,7 @@ class TestBindingIndex:
             'metadata': {RELATED_NOTE: _ref(earlier_id).to_payload()},
         })
 
-        assert await journal.related_note_sources(PROJECT, [earlier_id]) == {}
+        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
 
     @pytest.mark.asyncio
     async def test_a_reference_scoped_to_another_project_indexes_nothing(self, service, journal, notes):
@@ -431,8 +431,8 @@ class TestBindingIndex:
 
         await _write_source(service, earlier_id, related_note=foreign)
 
-        assert await journal.related_note_sources(PROJECT, [earlier_id]) == {}
-        assert await journal.related_note_sources(OTHER_PROJECT, [earlier_id]) == {}
+        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+        assert await journal.related_note_sources(OTHER_PROJECT, [earlier_id], per_earlier=2) == {}
 
     @pytest.mark.asyncio
     async def test_lookup_is_bounded_per_earlier_newest_first_and_per_project(
@@ -468,7 +468,7 @@ class TestBindingIndex:
         assert [row.source_id for row in everything[earlier_id]] == [*tied, oldest]
         with pytest.raises(ValueError, match='RELATED_NOTE_LOOKUP_CAP|1000'):
             await journal.related_note_sources(
-                PROJECT, [new_id() for _ in range(RELATED_NOTE_LOOKUP_CAP + 1)],
+                PROJECT, [new_id() for _ in range(RELATED_NOTE_LOOKUP_CAP + 1)], per_earlier=2,
             )
 
     @pytest.mark.asyncio
@@ -535,7 +535,7 @@ class TestOrphanSweep:
         assert (incident.source_id, incident.earlier_id, incident.reason) == (
             source_id, earlier_id, RelatedNoteStaleness.MISSING,
         )
-        assert await journal.related_note_sources(PROJECT, [earlier_id]) == {}
+        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
 
         again = await related.sweep_orphans(after=0, limit=10)
         assert (again.erased, again.incidents_opened) == (0, 0)
@@ -551,7 +551,7 @@ class TestOrphanSweep:
 
         assert (report.scanned, report.erased, report.incidents_opened) == (1, 1, 0)
         assert await journal.related_note_incidents(limit=10) == ()
-        assert await journal.related_note_sources(PROJECT, [earlier_id]) == {}
+        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
 
     @pytest.mark.asyncio
     async def test_rows_whose_ends_are_valid_are_untouched(self, service, journal, notes):
@@ -561,7 +561,7 @@ class TestOrphanSweep:
         report = await RelatedNotes(journal, service).sweep_orphans(after=0, limit=10)
 
         assert (report.scanned, report.erased, report.incidents_opened) == (1, 0, 0)
-        [row] = (await journal.related_note_sources(PROJECT, [earlier_id]))[earlier_id]
+        [row] = (await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2))[earlier_id]
         assert row.source_id == source_id
 
     @pytest.mark.asyncio

@@ -495,6 +495,43 @@ class TestSearchDecoration:
         assert _stale(related) == {RelatedNoteStaleness.REPARENTED: 1}
         assert await _incident_reasons(journal) == {source_id: RelatedNoteStaleness.REPARENTED}
 
+    @pytest.mark.parametrize('surface', ['search', 'metadata'])
+    @pytest.mark.parametrize('staleness', ['edited', 'reparented'])
+    @pytest.mark.asyncio
+    async def test_stale_newer_sources_never_hide_an_older_valid_note(
+        self, service, notes, decorated, related, surface, staleness,
+    ):
+        # More stale rows than the display limit, all newer than the one valid note.
+        earlier_id = _seed_earlier(notes)
+        oldest = await _write_source(service, earlier_id, text='The oldest warning, still valid.')
+        newer = [
+            await _write_source(service, earlier_id, text=f'A newer warning, number {n}.')
+            for n in range(PER_EARLIER_LIMIT)
+        ]
+        for source_id in newer:
+            if staleness == 'edited':
+                notes.points[source_id]['data'] = 'Rewritten since it was bound.'
+            else:
+                notes.points[source_id].update({'parent_id': earlier_id, 'kind': 'amendment'})
+
+        if surface == 'search':
+            reply = await _search_earlier_alone(decorated)
+            [entry] = _decorated_entries(reply)
+        else:
+            reply = await _by_metadata(decorated, {'category': _EARLIER_CATEGORY})
+            [entry] = _decorated_entries(reply, key='memories')
+
+        assert entry['id'] == earlier_id
+        assert [preview['id'] for preview in entry[RELATED_NOTES_KEY]] == [oldest]
+        assert related.status().capacity_suppressed == 0
+        if staleness == 'reparented' and surface == 'search':
+            # Search groups them under the earlier as amendments: visible, so never validated.
+            assert {child['id'] for child in entry['grouped']['amendments']} == set(newer)
+            assert _stale(related) == {}
+        else:
+            reason = RelatedNoteStaleness.EDITED if staleness == 'edited' else RelatedNoteStaleness.REPARENTED
+            assert _stale(related) == {reason: PER_EARLIER_LIMIT}
+
     @pytest.mark.asyncio
     async def test_a_reference_never_indexed_is_not_shown(self, notes, decorated, related):
         earlier_id = _seed_earlier(notes)
