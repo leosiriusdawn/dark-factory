@@ -22,6 +22,7 @@ from dashboard.data.active_tasks import (
 )
 from dashboard.data.datum import Datum, DatumState
 from dashboard.data.escalation_corpus import QueueKind, corpus_queues
+from dashboard.data.merge_chains import VerifyingNow
 from dashboard.data.merge_queue import MergeAttempts
 from dashboard.data.root_invariants import RootInvariants, ScanStatus
 from dashboard.data.scheduler import clear_scheduler_state, collect_scheduler_state
@@ -462,9 +463,15 @@ def test_the_merge_queue_route_reads_each_roots_own_live_probe(client, roots):
         'task_id': '7', 'branch': 'task/7', 'state': 'queued',
         'age_secs': 60.0, 'position': 1, 'waiter_alive': True,
     }
+    idle = Datum(VerifyingNow((), ()), datetime.now(UTC), DatumState.FRESH, None, 30)
     live_map = {
-        A_LABEL: {'reachable': True, 'entries': [entry], 'metrics': {'probe': 'a'}},
-        B_LABEL: {'reachable': True, 'entries': [entry, entry], 'metrics': {'probe': 'b'}},
+        A_LABEL: {
+            'reachable': True, 'entries': [entry], 'metrics': {'probe': 'a'}, 'verifying_now': idle,
+        },
+        B_LABEL: {
+            'reachable': True, 'entries': [entry, entry], 'metrics': {'probe': 'b'},
+            'verifying_now': idle,
+        },
     }
     per_root = {str(root): _measured_merge_queue(0) for root in roots}
     with (

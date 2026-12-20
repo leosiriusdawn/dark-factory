@@ -13,10 +13,12 @@ against a reply df's orchestrator really sent.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -431,3 +433,63 @@ class TestResolveVerifyingNow:
         live_map = await _probe(_PerPortHandler({8619: _reply()}), 8619)
 
         assert resolve_verifying_now('proj8619', live_map) is live_map['proj8619']['verifying_now']
+
+
+# ---------------------------------------------------------------------------
+# L8 at the route: one label unreachable, the other answering.
+# ---------------------------------------------------------------------------
+
+_REFUSED_PORT, _ANSWERING_PORT = 8621, 8622
+
+
+async def _route_handler(request: httpx.Request) -> httpx.Response:
+    """p1 refuses; p2 answers get_merge_queue with the fixture and its halt status."""
+    if request.url.port != _ANSWERING_PORT:
+        raise httpx.ConnectError('refused')
+    body = json.loads(request.content)
+    method = body.get('method', '')
+    request_id = body.get('id', 1)
+    if method == 'initialize':
+        return mcp_init_response(request_id)
+    if method.startswith('notifications/'):
+        return mcp_notify_response()
+    tool = body['params']['name']
+    if tool == 'get_merge_queue':
+        return mcp_tool_response(_reply(), request_id)
+    if tool == 'get_merge_halt_status':
+        return mcp_tool_response({'wired': True, 'halted': False}, request_id)
+    raise httpx.ConnectError(f'refused: unexpected tool {tool!r}')
+
+
+@pytest.mark.usefixtures('_clean_sessions')
+def test_the_route_serves_each_labels_own_reading(client, tmp_path, monkeypatch):
+    """L8: /merge-queue answers 200; the unreachable label is unknown, the other fresh."""
+    a, b = (tmp_path / 'alpha').resolve(), (tmp_path / 'beta').resolve()
+    for root in (a, b):
+        root.mkdir()
+    config = dataclasses.replace(client.app.state.config, project_root=a, known_project_roots=[b])
+    label_a, label_b = config.project_labels.of(a), config.project_labels.of(b)
+    client.app.state.config = dataclasses.replace(config, escalation_urls={
+        label_a: f'http://127.0.0.1:{_REFUSED_PORT}/mcp',
+        label_b: f'http://127.0.0.1:{_ANSWERING_PORT}/mcp',
+    })
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_route_handler))
+    monkeypatch.setattr(client.app.state, 'http_client', mock_client)
+    try:
+        with patch('dashboard.api.merge_queue.lookup_tasks', new=AsyncMock(return_value={})):
+            resp = client.get('/api/v2/dashboard/merge-queue')
+    finally:
+        client.portal.call(mock_client.aclose)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    refused = body['MERGE_QUEUE'][label_a]['verifying_now']
+    answering = body['MERGE_QUEUE'][label_b]['verifying_now']
+    assert refused['state'] == 'unknown'
+    assert 'ConnectError' in refused['reason']
+    assert answering['state'] == 'fresh'
+    assert answering['value']['verifies'][0]['task_id'] == '14669'
+    assert answering['value']['verifies'][0]['chain']['links'] == [
+        {'task_id': '10621', 'flag': 'live'},
+    ]
+    assert datetime.fromisoformat(answering['as_of']) <= datetime.fromisoformat(body['served_at'])

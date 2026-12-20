@@ -1812,6 +1812,16 @@ def _proj_raw(*roots: str) -> dict:
     }
 
 
+def _idle_verifying_now():
+    """The live reading a reachable probe of an idle lane carries, stamped before the request."""
+    from datetime import UTC
+
+    from dashboard.data.datum import Datum, DatumState
+    from dashboard.data.merge_chains import VerifyingNow
+
+    return Datum(VerifyingNow((), ()), datetime.now(UTC), DatumState.FRESH, None, 30)
+
+
 def _merge_queue_body(client, live_map: dict, raw: dict | None = None) -> dict:
     with (
         patch('dashboard.api.merge_queue.build_per_project_merge_queue',
@@ -1865,6 +1875,7 @@ def test_merge_queue_live_path_uses_live_entries(client):
         _PROJ_LABEL: {
             'reachable': True,
             'entries': [_LIVE_ENTRY_4H, _LIVE_ENTRY_RETRY],
+            'verifying_now': _idle_verifying_now(),
         },
     }
 
@@ -1888,7 +1899,14 @@ def test_merge_queue_failed_probe_serves_the_last_sample_stale(client, sampled_q
     saying why — never an approximation from another source, and never an
     entry list the probe did not return.
     """
-    live_map = {_PROJ_LABEL: {'reachable': False, 'entries': [], 'error': 'connect refused'}}
+    from dashboard.data.datum import unknown_datum
+
+    live_map = {_PROJ_LABEL: {
+        'reachable': False, 'entries': [], 'error': 'connect refused',
+        'verifying_now': unknown_datum(
+            'the live get_merge_queue probe failed: connect refused', 30,
+        ),
+    }}
 
     body = _merge_queue_body(client, live_map)
 
@@ -1915,7 +1933,9 @@ def test_merge_queue_marks_a_project_with_no_configured_probe(client):
     half). The probed project beside it reads exactly as it would alone.
     """
     raw = _proj_raw(_PROJ_ROOT, '/home/test/proj-b')
-    live_map = {_PROJ_LABEL: {'reachable': True, 'entries': [_LIVE_ENTRY_4H]}}
+    live_map = {_PROJ_LABEL: {
+        'reachable': True, 'entries': [_LIVE_ENTRY_4H], 'verifying_now': _idle_verifying_now(),
+    }}
 
     body = _merge_queue_body(client, live_map, raw)
 
@@ -1926,6 +1946,9 @@ def test_merge_queue_marks_a_project_with_no_configured_probe(client):
     assert unprobed['in_queue']['state'] == 'unknown'
     assert 'proj-b' in unprobed['in_queue']['reason']
     assert unprobed['active'] == []
+    assert probed['verifying_now']['state'] == 'fresh'
+    assert unprobed['verifying_now']['state'] == 'unknown'
+    assert 'proj-b' in unprobed['verifying_now']['reason']
 
 
 def test_merge_queue_tells_a_root_with_no_runs_db_from_one_it_cannot_read(client, tmp_path):
