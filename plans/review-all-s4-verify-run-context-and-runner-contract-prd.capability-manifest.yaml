@@ -840,7 +840,7 @@ tasks:
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: ^async def run_main_tip_sweep
+      pattern: ^async def verify_failure_is_preexisting_on_main
       paths:
       - orchestrator/src/orchestrator/verify_main_probe.py
       expect: present
