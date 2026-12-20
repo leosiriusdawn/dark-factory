@@ -300,13 +300,6 @@ def find_paths(text: str, prefixes: tuple[str, ...]) -> list[str]:
 # to a neutral name is a tracked followup.
 _ERROR_TYPE: str = 'DarkFactoryPathScopeViolation'
 
-#: A rejection's ``remedies`` list (:meth:`PathGuardVerdict._remedies`) is the
-#: rule's one agent-facing home for how to recover: each entry names the
-#: condition it applies under and the exact resubmission.
-#: fused-memory/src/fused_memory/server/agent_tool_descriptions.py::SUBMIT_TASK_DESCRIPTION
-#: only points at it.
-
-
 @dataclass(frozen=True)
 class PathGuardVerdict:
     """Outcome of a multi-project path-scope check.
@@ -381,13 +374,25 @@ class PathGuardVerdict:
     def _remedies(self) -> list[dict]:
         """The condition-keyed recoveries for this rejection, in order.
 
-        Each entry carries ``remedy`` (a stable id), ``when`` (the condition
-        under which it is the right recovery), ``action`` (the exact
+        This list is the rule's one agent-facing home for how to recover;
+        fused-memory/src/fused_memory/server/agent_tool_descriptions.py::SUBMIT_TASK_DESCRIPTION
+        only points at it. Each entry carries ``remedy`` (a stable id),
+        ``when`` (the condition under which it is the right recovery, the
+        conditions being mutually exclusive), ``action`` (the exact
         resubmission) and one structured key specific to that remedy. The
         audited bypass comes last.
+
+        The remedies are written for a FILES-certain verdict from
+        :func:`check_files_for_scope`, whose ``matched_paths`` are declared
+        metadata.files entries; that is the only verdict the interceptor
+        turns into an error dict. On a prose verdict ``matched_paths`` holds
+        registry prefixes, which no metadata.files list contains.
+
+        The resubmit remedy is offered only when ``suggested_project_root``
+        is set: without it there is no ``project_root`` to resubmit with.
         """
         remedies: list[dict] = []
-        if self.suggested_project:
+        if self.suggested_project and self.suggested_project_root:
             remedies.append({
                 'remedy': 'resubmit_to_suggested_project',
                 'when': (
@@ -405,7 +410,10 @@ class PathGuardVerdict:
             })
         remedies.append({
             'remedy': 'correct_metadata_files',
-            'when': f'The task belongs to {self.project_id}.',
+            'when': (
+                f'The task belongs to {self.project_id} and need not declare '
+                'the matched files.'
+            ),
             'action': (
                 'Resubmit here with the remove_from_metadata_files entries '
                 "removed from metadata.files; files this project owns pass "
@@ -437,10 +445,11 @@ def _rejection(
     suggested: str | None,
     registry: ProjectPrefixRegistry,
 ) -> PathGuardVerdict:
-    """Build the rejection verdict every check function returns.
+    """Build the rejection verdict; every check function builds its rejection here.
 
-    One builder, so no rejection can be built without the owner's
-    ``suggested_project_root``.
+    It fills ``suggested_project_root`` from the registry when there is a
+    single owner. A verdict constructed directly may lack it, so
+    :meth:`PathGuardVerdict._remedies` checks the root itself.
     """
     return PathGuardVerdict(
         outcome='rejection',

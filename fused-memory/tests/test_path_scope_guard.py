@@ -1434,6 +1434,20 @@ class TestVerdictErrorDict:
         assert d['suggested_project'] == 'dark_factory'
         assert 'dark_factory' in d['error']
 
+    def test_rejection_without_a_root_offers_no_resubmit_action(self):
+        # A verdict built directly, with an owner but no root, has no
+        # project_root to fill a resubmission with, so it offers none.
+        v = PathGuardVerdict(
+            outcome='rejection',
+            project_id='reify',
+            matched_paths=('fused-memory/',),
+            suggested_project='dark_factory',
+        )
+        assert [r['remedy'] for r in v.to_error_dict()['remedies']] == [
+            'correct_metadata_files',
+            'resubmit_with_routing_override_reason',
+        ]
+
     def test_rejection_without_suggested_project(self):
         v = PathGuardVerdict(
             outcome='rejection',
