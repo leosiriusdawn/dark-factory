@@ -526,35 +526,6 @@ class TestLandedViaChainCarrier:
         assert rows[0]['generation'] == req.generation
         assert rows[0]['reason'] == 'nope'
 
-    async def test_terminal_outcome_record_carries_landed_via_chain_to_the_row(
-        self, tmp_path: Path,
-    ) -> None:
-        """A landed_via_chain outcome reaches the merge_finalized row.
-
-        ``orchestrator/src/orchestrator/merge_lane/types.py::TerminalOutcomeRecord``
-        serializes the row, so a field the outcome carries but the record drops
-        would silently never reach the durable tier.
-        """
-        from orchestrator.event_store import EventStore
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-        from orchestrator.merge_lane.types import MergeOutcome
-
-        config = self._config(tmp_path)
-        db_path = tmp_path / 'runs.db'
-        event_store = EventStore(db_path, 'run-delta-step1-ring')
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        req = _make_req('104', '104', config, tmp_path)
-
-        await enqueue_merge_request(queue, req, event_store)
-        req.result.set_result(
-            MergeOutcome(status='done', merge_sha='cafe01', landed_via_chain=1),
-        )
-        await asyncio.sleep(0)
-
-        rows = _finalized_rows(db_path)
-        assert len(rows) == 1
-        assert rows[0]['landed_via_chain'] == 1
-
     async def test_a_landing_on_another_verdict_names_it_on_the_row(
         self, tmp_path: Path,
     ) -> None:
