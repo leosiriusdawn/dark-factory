@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.agents.revalidation_briefing import revalidation_reason
+from orchestrator.agents.revalidation_briefing import branch_touched_action, revalidation_reason
 from orchestrator.branch_growth import BranchTouched, GrowthFiring
 
 _TOUCHED_HEADING = '## Files Touched On This Branch'
@@ -19,6 +19,7 @@ _PLAN = {
     'steps': [{'id': 'step-1', 'type': 'impl', 'description': 'x', 'status': 'pending'}],
 }
 _FIRING = GrowthFiring(branch_commits=27, reviewed_at_commits=4, threshold=20)
+_LISTED = BranchTouched.read(('pkg/b.py',))
 
 
 async def _brief(
@@ -53,6 +54,25 @@ class TestBranchTouchedSection:
 
         assert _TOUCHED_HEADING not in prompt
         assert prompt == await briefing.build_revalidation_prompt(_TASK, _PLAN, ['pkg/a.py'], context='')
+
+    async def test_a_listed_set_carries_the_action_item(self, briefing: BriefingAssembler):
+        prompt = await _brief(briefing, branch_touched=_LISTED)
+
+        assert branch_touched_action(_LISTED)
+        assert branch_touched_action(_LISTED) in prompt.split('## Action', 1)[1]
+
+    @pytest.mark.parametrize(
+        'touched',
+        [BranchTouched.unreadable('CalledProcessError: rc=128'), BranchTouched.read(()), None],
+        ids=['unreadable', 'empty', 'absent'],
+    )
+    async def test_no_listed_files_means_no_action_item(
+        self, briefing: BriefingAssembler, touched: BranchTouched | None,
+    ):
+        prompt = await _brief(briefing, branch_touched=touched)
+
+        assert branch_touched_action(touched) == ''
+        assert branch_touched_action(_LISTED) not in prompt
 
 
 @pytest.mark.asyncio

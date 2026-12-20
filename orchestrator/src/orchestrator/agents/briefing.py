@@ -40,7 +40,11 @@ from orchestrator.agents.related_tasks import (
     dependency_refs,
     render_dependency_line,
 )
-from orchestrator.agents.revalidation_briefing import branch_touched_section, revalidation_reason
+from orchestrator.agents.revalidation_briefing import (
+    branch_touched_action,
+    branch_touched_section,
+    revalidation_reason,
+)
 from orchestrator.agents.review_briefing import (
     ReviewSubject,
     amendment_scope_section,
@@ -832,8 +836,9 @@ Build the plan using the plan-tools MCP tools, as your role instructions direct,
         advanced. Growth: the task's own work has grown past the threshold
         since an architect last reviewed the plan (task 5732). Either way the
         architect reviews the existing plan against the changes and either
-        confirms, updates, or recreates it. The trigger framing and the
-        *branch_touched* section are ``orchestrator/agents/revalidation_briefing.py``'s.
+        confirms, updates, or recreates it. The trigger framing, the
+        *branch_touched* section and its Action item are
+        ``orchestrator/agents/revalidation_briefing.py``'s.
 
         *rulings* are rendered by ``orchestrator/escalation_rulings.py`` for the PLAN audience;
         *retired_reviews* are the lock-scoped view, ``orchestrator/workflow.py::TaskWorkflow._retired_reviews_since``.
@@ -873,11 +878,6 @@ Build the plan using the plan-tools MCP tools, as your role instructions direct,
         refusal_section = _integrity_refusal_section(integrity_refusal)
         rulings_section = render_rulings_section(rulings, RulingAudience.PLAN, heading_level=2)
         dispositions = ', '.join(f'`{d}`' for d in sorted(DESCOPE_DISPOSITIONS))
-        touched_action = (
-            '\n   Bring it in line with the files touched on this branch, listed above,\n'
-            '   via `update_plan_metadata(files=...)`.'
-            if branch_touched is not None else ''
-        )
 
         return f"""\
 {preamble}
@@ -910,7 +910,7 @@ and either confirm it, update it, or recreate it from scratch.
       `remove_plan_step(step_id)`, `replace_plan_step(step_id, step_type, description)`,
       and/or `add_plan_step(...)` to adjust the plan in place.
    c. **Plan is invalid**: call `create_plan(...)` to start fresh, then add steps as usual.
-4. Ensure the `files` list is exhaustive — it drives concurrency locks.{touched_action}
+4. Ensure the `files` list is exhaustive — it drives concurrency locks.{branch_touched_action(branch_touched)}
 5. Keep every step with status "done" with its commit. If the revised plan
    genuinely drops one (e.g. `create_plan` replaced the steps), record it with
    `record_descoped_step(step_id, commit, disposition, authority, note)`:
