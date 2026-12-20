@@ -17,10 +17,15 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import ParkWorld, make_task, park_world
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from shared.task_priorities import PINNED
+
+from orchestrator.pause_policy import PauseClass
+from orchestrator.scheduler import Scheduler
+from orchestrator.scheduler_priority_lookup import PAUSED_PIN_REFRESH_SECS
 
 
 def _task(tid: str, priority: str, files: list[str], *deps: str, status: str = 'pending') -> dict:
@@ -122,3 +127,75 @@ async def test_an_unpinned_task_with_no_pinned_dependent_reads_its_base_tier(
     assert snap.effective_priorities['D'] == 'high'
     assert snap.base_tiers['D'] == 'high'
     assert 'D' not in snap.pin_orders
+
+
+# ---------------------------------------------------------------------------
+# The lookup answers an inherited pin; the start-up fill restores it (PRD 6.2)
+# ---------------------------------------------------------------------------
+
+
+def _prerequisite_world(
+    schedulers: Schedulers, tmp_path: Path, **kwargs: Any,
+) -> ParkWorld:
+    """B (polish) pinned, depending on A (low); A's own dependency Z is unfinished, so nothing dispatches."""
+    return _world(schedulers, tmp_path, [
+        _task('Z', 'low', ['z.py'], 'Y'),
+        _task('Y', 'low', ['y.py'], status='blocked'),
+        _task('A', 'low', ['a.py'], 'Z'),
+        _task('B', 'polish', ['b.py'], 'A'),
+    ], pinned=('B',), **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_the_lookup_answers_an_inherited_pin_after_a_tick(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    w = _prerequisite_world(schedulers, tmp_path)
+
+    await w.scheduler.acquire_next()
+
+    order = _pin_order(w, 'B')
+    a = w.scheduler.task_priority('A')
+    assert (a.tier, a.base_tier, a.pinned, a.pin_order) == (PINNED, 'low', False, order)
+    b = w.scheduler.task_priority('B')
+    assert (b.tier, b.pinned, b.pin_order) == (PINNED, True, order)
+
+
+@pytest.mark.asyncio
+async def test_a_restart_restores_an_inherited_pin_before_any_tick(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    snapshot_path = tmp_path / 'scheduler_state.json'
+    w = _prerequisite_world(schedulers, tmp_path, state_snapshot_path=snapshot_path)
+    await w.scheduler.acquire_next()
+    await w.scheduler.flush_state_snapshot()
+
+    restarted = schedulers.own(Scheduler(
+        w.scheduler.config,
+        override_store=w.overrides,
+        state_snapshot_path=snapshot_path,
+        mcp_session=HermeticMcpSession(),
+    ))
+
+    a = restarted.task_priority('A')
+    assert (a.tier, a.base_tier, a.pinned, a.pin_order) == (PINNED, 'low', False, _pin_order(w, 'B'))
+
+
+@pytest.mark.asyncio
+async def test_while_paused_an_own_pin_stays_fresh_and_an_inherited_one_is_the_last_ticks(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    now = [1000.0]
+    w = _prerequisite_world(schedulers, tmp_path, time_source=lambda: now[0])
+    await w.scheduler.acquire_next()
+    w.scheduler.pause('test', PauseClass.OPERATOR)
+
+    w.overrides.clear_override(w.root, 'B', 'pinned')
+    now[0] += PAUSED_PIN_REFRESH_SECS
+    assert await w.scheduler.acquire_next() is None
+
+    b = w.scheduler.task_priority('B')
+    assert (b.tier, b.pinned, b.pin_order) == ('polish', False, None)
+    assert w.scheduler.task_priority('A').tier == PINNED, (
+        'an inherited pin is as old as the last tick (PRD 6.2)'
+    )
