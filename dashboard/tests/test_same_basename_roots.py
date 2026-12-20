@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import yaml
 from _task_units import rows_in_root_order, units_by_label
+from shared.chain_telemetry import ChainTelemetry
 from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
 
 from dashboard.config import DashboardConfig
@@ -386,6 +387,7 @@ def _measured_merge_queue(depth: int) -> dict:
             _NOW, DatumState.FRESH, None, 30,
         ),
         'recent_total': Datum(0, _NOW, DatumState.FRESH, None, 30),
+        'chains': Datum(ChainTelemetry(), _NOW, DatumState.FRESH, None, 30),
     }
 
 

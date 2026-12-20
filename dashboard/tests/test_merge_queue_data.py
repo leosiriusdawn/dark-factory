@@ -1931,6 +1931,28 @@ class TestBuildPerProjectMergeQueue:
             latency['with_duration'] + latency['without_duration']
         )
 
+    async def test_the_project_serves_its_windows_deep_chains(self, tmp_path):
+        """The chains leg reads the project's own runs.db over the route's window."""
+        from dashboard.data.merge_queue import build_per_project_merge_queue
+
+        db_path = _make_db(tmp_path, 'chains.db', [
+            _verify({'chain_items': 2, 'passed': True}),
+            _verify({'chain_items': 1, 'passed': True}),
+            _verify({'chain_items': 1, 'passed': False}),
+            _finalized(1),
+            _finalized(1),
+        ])
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            conn.row_factory = aiosqlite.Row
+            result = await build_per_project_merge_queue(
+                [ProjectRunsDb('/tmp/A', conn, db_path)], hours=24, now=CHAINS_NOW,
+            )
+
+        telemetry = fresh_read(result['/tmp/A']['chains'], CHAINS_NOW)
+        assert telemetry.deep_verifies == 1
+        assert telemetry.items_landed_via_chain == 2
+
     async def test_per_project_queries_run_concurrently(self, tmp_path):
         """All N per-project gathers must run concurrently (peak-in-flight == N).
 
@@ -2077,6 +2099,7 @@ class TestBuildPerProjectMergeQueue:
         ('merge_attempts', 'attempts', 'speculative'),
         ('train_throughput_stats', 'train_throughput', 'speculative'),
         ('landing_rate', 'landing_rate', 'speculative'),
+        ('chains_in_window', 'chains', 'recent_total'),
     ])
     async def test_a_raising_leg_serves_unknown_not_zeros(self, tmp_path, leg, field, sibling):
         """A leg that raises is a hole in its own field; its siblings stay measured."""
@@ -2122,7 +2145,7 @@ class TestBuildPerProjectMergeQueue:
         assert project['runs_db_present'] is True, 'a project whose build raised had a db'
         for field in (
             'speculative', 'recent_total', 'depth_timeseries', 'attempts', 'train_throughput',
-            'landing_rate',
+            'landing_rate', 'chains',
         ):
             assert project[field].state is DatumState.UNKNOWN, field
             assert '/tmp/P' in (project[field].reason or ''), field
@@ -2152,7 +2175,7 @@ class TestBuildPerProjectMergeQueue:
         absent = result['/tmp/nofile']
         for field in (
             'depth_timeseries', 'attempts', 'recent_total', 'speculative', 'train_throughput',
-            'landing_rate',
+            'landing_rate', 'chains',
         ):
             assert_unread(absent[field], now, 'no runs.db file')
         assert (absent['recent'], absent['train_events']) == ([], [])

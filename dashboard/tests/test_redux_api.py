@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from _escalation_rows import escalation_queue_row
+from shared.chain_telemetry import ChainBucket, ChainTelemetry
 
 from dashboard.data import burndown, census, redux_api
 from dashboard.data.datum import (
@@ -762,6 +763,7 @@ _MQ_MEASURED_QUEUE = {
     'landing_rate': _mq_read({
         'labels': [], 'values': [], 'trailing_minutes': 1440, 'window_mean_per_day': 0.0,
     }),
+    'chains': _mq_read(ChainTelemetry()),
 }
 """The queue fields the route resolves for every project: here, a measured empty queue."""
 
@@ -2391,6 +2393,49 @@ class TestShapeMergeQueueServedDatums:
         assert (wire['value'], wire['as_of']) == (counts, as_of.isoformat())
         assert '30s freshness bound' in wire['reason']
 
+    def test_chains_is_a_wire_datum_with_its_histogram_in_ascending_length(self):
+        telemetry = ChainTelemetry(
+            chain_items_histogram={1: ChainBucket(237, 304), 2: ChainBucket(30, 80), 3: ChainBucket(22, 58)},
+            deep_verifies=138,
+            deep_failures=86,
+            deep_fail_rate=86 / 138,
+            items_landed_via_chain=153,
+            items_landed_per_deep_verify=153 / 138,
+            excluded_legacy_depth=0,
+        )
+        chains = Datum(telemetry, MQ_SERVED_AT - timedelta(seconds=5), DatumState.FRESH, None, 30)
+
+        wire = _shaped(chains=chains)['chains']
+
+        assert (wire['state'], wire['as_of']) == ('fresh', chains.as_of.isoformat())
+        assert wire['value'] == {
+            'histogram': [
+                {'chain_items': 1, 'passed': 237, 'total': 304},
+                {'chain_items': 2, 'passed': 30, 'total': 80},
+                {'chain_items': 3, 'passed': 22, 'total': 58},
+            ],
+            'deep_verifies': 138,
+            'deep_failures': 86,
+            'deep_fail_rate': 86 / 138,
+            'items_landed_via_chain': 153,
+            'items_landed_per_deep_verify': 153 / 138,
+            'excluded_legacy_depth': 0,
+        }
+
+    def test_an_unknown_chains_keeps_its_reason(self):
+        unread = unknown_datum('the merge_verify and merge_finalized events could not be read from runs.db', 30)
+
+        assert _shaped(chains=unread)['chains'] == unread.to_wire()
+
+    def test_a_fresh_chains_past_its_bound_is_served_stale(self):
+        as_of = MQ_SERVED_AT - timedelta(seconds=45)
+
+        wire = _shaped(chains=Datum(ChainTelemetry(), as_of, DatumState.FRESH, None, 30))['chains']
+
+        assert wire['state'] == 'stale'
+        assert wire['as_of'] == as_of.isoformat()
+        assert '30s freshness bound' in wire['reason']
+
     def test_an_unknown_recent_total_keeps_its_reason(self):
         unread = unknown_datum('the merge_attempt events could not be read from runs.db', 30)
 
@@ -2409,6 +2454,7 @@ class TestShapeMergeQueueServedDatums:
         ('landing_rate', 'landing_rate', {
             'labels': [], 'values': [], 'trailing_minutes': 1440, 'window_mean_per_day': 0.0,
         }),
+        ('chains', 'chains', ChainTelemetry()),
     ])
     def test_a_bare_value_is_a_wiring_bug(self, raw_key, wire_name, bare):
         with pytest.raises(DatumContractError) as excinfo:
