@@ -26,13 +26,12 @@ from orchestrator.merge_lane.intake import (
     register_and_enqueue_merge_request,
 )
 from orchestrator.merge_lane.queue_store import (
-    MERGE_WORKER_SHUTDOWN_REASON,
     JournaledMergeQueue,
     MergeQueueStore,
     recover_pending_merges,
-    resolved_with_shutdown,
     survives_restart,
 )
+from orchestrator.merge_lane.suspension import MERGE_WORKER_SHUTDOWN_REASON
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
@@ -544,5 +543,4 @@ async def test_only_a_shutdown_survives_a_restart(
     result: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
     settle(result)
 
-    assert resolved_with_shutdown(result) is survives
     assert survives_restart(result) is survives
