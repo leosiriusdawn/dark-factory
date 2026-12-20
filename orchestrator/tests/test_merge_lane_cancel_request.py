@@ -27,6 +27,7 @@ from _merge_lane_fakes import (
     lane_state,
     make_lane,
     passes,
+    real_paced_verify_clock,
     running_lane,
 )
 from _orch_helpers import wait_responsive
@@ -507,6 +508,45 @@ class TestTrainCancel:
                 release.set()
             assert (await run.outcome(train)).status == 'done'
         assert [c.args[0] for c in train.mark_member_done.await_args_list] == ['root', 'tip']
+
+
+    async def test_a_train_parked_behind_a_predecessor_is_dropped_without_waiting(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        """The park's bound is the predecessor's verify timeout plus slack on the
+        lane clock.  A real-paced clock keeps that bound far beyond the scene's
+        timeout, so only the park's own cancel exit lets the train go."""
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        pre_verifying, release_pre = asyncio.Event(), asyncio.Event()
+        verifier = FakeVerifier(scripts={'pre': hangs_until(release_pre, entered=pre_verifying)})
+        lane = make_lane(git_ops, queue, verifier=verifier, clock=real_paced_verify_clock())
+        pre = _request('pre', await _branch(git_ops, 'pre'), config)
+        train = await _declared_train(git_ops, config)
+
+        async with running_lane(lane) as run:
+            try:
+                await queue.put(pre)
+                await wait_responsive(
+                    pre_verifying.wait(), timeout=_SCENE_TIMEOUT, label="the predecessor's verify",
+                )
+                await queue.put(train)
+                await _until(
+                    lambda: lane_state(lane, train.request_id) == 'merging',
+                    'the train parked behind its predecessor',
+                )
+
+                assert lane.cancel_request(train.request_id).cancelled
+
+                await _until(
+                    lambda: lane_state(lane, train.request_id) is None,
+                    'the drop, while the predecessor still verifies',
+                )
+                assert not release_pre.is_set()
+                assert 'tip' not in verifier.verified
+                train.mark_member_done.assert_not_awaited()
+            finally:
+                release_pre.set()
+            assert (await run.outcome(pre)).status == 'done'
 
 
 class TestRefused:
