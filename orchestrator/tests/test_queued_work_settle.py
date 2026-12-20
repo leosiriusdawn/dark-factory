@@ -9,6 +9,7 @@ injected runner.
 from __future__ import annotations
 
 import functools
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1292,7 +1293,9 @@ class TestTheHaltedLaneAlarm:
         await settling.stop()
         assert _alarms(scene) == []
 
-    async def test_a_read_that_raises_leaves_the_wait_and_its_time_alarm(self, schedulers, tmp_path, monkeypatch):
+    async def test_a_read_that_raises_is_logged_once_and_leaves_the_wait_and_its_time_alarm(
+        self, schedulers, tmp_path, monkeypatch, caplog,
+    ):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         _alerting(scene, monkeypatch, alert_secs=600.0)
 
@@ -1300,18 +1303,67 @@ class TestTheHaltedLaneAlarm:
             raise RuntimeError('injected lane read failure')
 
         settling = _halted_lane_settling(scene, raising)
-        await settling.start()
-        await settling.waits(1)
-        assert _alarms(scene) == []
-        assert settling.task is not None and not settling.task.done()
+        with caplog.at_level(logging.WARNING, logger='orchestrator.queued_work_settle'):
+            await settling.start()
+            await settling.waits(1)
+            assert _alarms(scene) == []
+            assert settling.task is not None and not settling.task.done()
 
-        for asked in (2, 3):
-            await settling.wait.elapse()
-            await settling.waits(asked)
+            for asked in (2, 3):
+                await settling.wait.elapse()
+                await settling.waits(asked)
 
         [alarm] = _alarms(scene)
         assert 'has waited' in alarm.detail, 'the time arm stays the backstop'
+        failures = [record for record in caplog.records if 'waits in a halted merge lane' in record.getMessage()]
+        assert len(failures) == 1, 'three rounds of a failing read log once per run'
         await settling.stop()
+
+    async def test_a_lane_that_halts_after_the_time_arm_filed_files_no_second_alarm(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        _alerting(scene, monkeypatch, alert_secs=600.0)
+        lanes = _HaltedLanes()
+        settling = _halted_lane_settling(scene, lanes.halted_lane_waiter)
+        await settling.start()
+        await settling.waits(1)
+        for asked in (2, 3):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+        [alarm] = _alarms(scene)
+        assert 'has waited' in alarm.detail
+
+        lanes.waiting['S'] = _Request('mr-S', 'normal')
+        for asked in (4, 5):
+            await settling.wait.elapse()
+            await settling.waits(asked)
+
+        [still] = _alarms(scene)
+        assert still.id == alarm.id, 'one wait alarm per run, whichever arm files it'
+        assert 'mr-S' not in still.detail
+        await settling.stop()
+
+    async def test_a_dependency_edge_in_a_halted_lane_is_named_as_one(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('P', DEPENDENCY),))
+        p_tip = await scene.tip('P')
+        lanes = _HaltedLanes({'P': _Request('mr-P', 'normal')})
+        settling = _halted_lane_settling(scene, lanes.halted_lane_waiter)
+        await settling.start()
+        await settling.waits(1)
+
+        [alarm] = _alarms(scene)
+        serial = scene.attempt('P').serial
+        assert f'task P attempt {serial} (live_in_order), a dependency edge: merge request mr-P' in alarm.detail
+        assert 'returns to pending on a dependency edge' in alarm.detail
+
+        # The waiter's request was cancelled: the dependency dropped out, and the fix returns to pending.
+        scene.end('P')
+        assert settling.task is not None
+        verdict = await wait_responsive(settling.task, label='the settle returns its verdict')
+
+        assert verdict == Returned(BaseEdge('P', p_tip, BaseEdgeKind.DEPENDENCY))
+        assert _alarms(scene) == []
 
 
 class TestCloseSettleAlarms:

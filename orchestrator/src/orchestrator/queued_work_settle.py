@@ -433,7 +433,7 @@ HaltedLanePort = Callable[[str], HaltedLaneRequest | None]
 
 
 def halted_lane_port_for(task: Mapping[str, Any], lanes: HaltedLanes | None) -> HaltedLanePort | None:
-    """The lanes' read for a main-health fix only: the lane it waits on is unhalted only when the fix lands (docs/main-health-fix-run-slot-reserve.md section 6)."""
+    """The lanes' read for a main-health fix only: a lane its heal halted is unhalted only when the fix lands (docs/main-health-fix-run-slot-reserve.md section 6)."""
     if lanes is None or not is_main_health_fix(task):
         return None
     return lanes.halted_lane_waiter
@@ -610,6 +610,12 @@ def _needs_restack(answers: tuple[EdgeAnswer, ...]) -> bool:
 _WAITING = frozenset({EdgeState.LIVE_WORKING, EdgeState.LIVE_IN_ORDER, EdgeState.LIVE_RESUBMITTED, EdgeState.UNKNOWN})
 
 
+def _name_live_edge(answer: EdgeAnswer) -> str:
+    """How the wait alarms name a live edge they wait on."""
+    serial = answer.attempt.serial if answer.attempt is not None else 'unknown'
+    return f'task {answer.edge.task} attempt {serial} ({answer.state.value})'
+
+
 @dataclass
 class _SettleRun:
     """What one run() of the settle carries, from its first ask to its verdict: one wait at merge entry.
@@ -627,6 +633,8 @@ class _SettleRun:
     unknown_streak: int = 0
     filed_unknown: bool = False
     filed_wait: bool = False
+    #: A halted-lane read raised this run; later failures are not logged again.
+    logged_lane_read_failure: bool = False
     alarm_ids: list[str] = field(default_factory=list)
 
 
@@ -797,10 +805,7 @@ class QueuedWorkSettle:
         if this_run.filed_wait or this_run.waited_secs < self._config.early_start.merge_entry_alert_secs:
             return
         this_run.filed_wait = True
-        owners = [
-            f'task {answer.edge.task} attempt {answer.attempt.serial} ({answer.state.value})'
-            for answer in answers if answer.state in _LIVE and answer.attempt is not None
-        ]
+        owners = [_name_live_edge(answer) for answer in answers if answer.state in _LIVE]
         filed = self._file_alarm(
             WAIT_CATEGORY,
             f'Task {self._task_id} has waited {this_run.waited_secs / 3600:.1f}h at merge entry',
@@ -811,8 +816,14 @@ class QueuedWorkSettle:
         if filed is not None:
             this_run.alarm_ids.append(filed)
 
-    def _halted_lane_waiters(self, answers: tuple[EdgeAnswer, ...]) -> list[tuple[EdgeAnswer, HaltedLaneRequest]]:
-        """Each live edge whose task has an undecided merge request in a halted lane; a read that raises counts as none."""
+    def _halted_lane_waiters(
+        self, this_run: _SettleRun, answers: tuple[EdgeAnswer, ...],
+    ) -> list[tuple[EdgeAnswer, HaltedLaneRequest]]:
+        """Each live edge whose task has an undecided merge request in a halted lane.
+
+        A read that raises counts as none, and is logged once per run: the
+        time arm stays the backstop.
+        """
         if self._halted_lane_waiter is None:
             return []
         waiters = []
@@ -822,10 +833,13 @@ class QueuedWorkSettle:
             try:
                 request = self._halted_lane_waiter(answer.edge.task)
             except Exception:
-                logger.warning(
-                    'Task %s: could not read whether task %s waits in a halted merge lane',
-                    self._task_id, answer.edge.task, exc_info=True,
-                )
+                if not this_run.logged_lane_read_failure:
+                    this_run.logged_lane_read_failure = True
+                    logger.warning(
+                        'Task %s: could not read whether task %s waits in a halted merge lane '
+                        '(logged once per wait at merge entry)',
+                        self._task_id, answer.edge.task, exc_info=True,
+                    )
                 continue
             if request is not None:
                 waiters.append((answer, request))
@@ -835,13 +849,12 @@ class QueuedWorkSettle:
         """The wait alarm's halted-lane arm: filed at once when a main-health fix waits on a request in a halted lane (task 14732)."""
         if this_run.filed_wait:
             return
-        waiters = self._halted_lane_waiters(answers)
+        waiters = self._halted_lane_waiters(this_run, answers)
         if not waiters:
             return
         this_run.filed_wait = True
         named = [
-            f'task {answer.edge.task} attempt {answer.attempt.serial if answer.attempt is not None else "unknown"} '
-            f'({answer.edge.kind.value} edge, {answer.state.value}): merge request {request.request_id} '
+            f'{_name_live_edge(answer)}, a {answer.edge.kind.value} edge: merge request {request.request_id} '
             f'in the halted {request.lane} lane'
             for answer, request in waiters
         ]
@@ -849,8 +862,10 @@ class QueuedWorkSettle:
             WAIT_CATEGORY,
             f'Main-health fix {self._task_id} waits at merge entry on a merge request in a halted merge lane',
             f'Main-health fix {self._task_id} waits at merge entry on work whose merge request waits undecided '
-            f'in a halted merge lane: {"; ".join(named)}. That lane is unhalted only when this fix lands, so '
-            'the wait cannot end on its own. Cancel or requeue the named merge request: its attempt then drops '
+            f'in a halted merge lane: {"; ".join(named)}. If that lane was halted for this fix\'s heal, it is '
+            'unhalted only when this fix lands, and the wait cannot end on its own; if it was halted for another '
+            'reason, the wait lasts until that lane resumes and the request is decided. Cancel or requeue the '
+            'named merge request: its attempt then drops '
             'out, and the fix cuts that lock edge and replays onto main (plans/start-on-queued-work-prd.md '
             '5.6 step 2), or returns to pending on a dependency edge. Nothing preempts the held lock of the '
             'task it waits on.',
