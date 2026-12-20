@@ -2715,7 +2715,7 @@ def _make_wip_conflict_workflow(*, task_id: str = '2282') -> TaskWorkflow:
 
     wf.worktree = Path('/tmp/fake-worktree-2282')
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.artifacts.lane_plan_fault = MagicMock(return_value=None)
     wf.artifacts.read_plan = MagicMock(return_value={})
     wf.plan = {'task_id': task_id, 'steps': []}

@@ -41,7 +41,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_claimant import is_stranded
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
@@ -295,11 +295,9 @@ class TestInfraResumeKeepsBranchKeyedSkip:
         (wt / 'impl.py').write_text('implementation\n')
         step_commit = await branch_git_ops.commit(wt, 'feat: GREEN — step-1')
         assert step_commit, 'Setup: expected a real commit beyond base'
-        artifacts.append_iteration_log({
-            'agent': 'implementer',
-            'steps_completed': ['step-1'],
-            'commit': step_commit,
-        })
+        artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_completed=('step-1',), commit=step_commit, summary='step-1',
+        ))
         return workflow, artifacts, step_commit
 
     @pytest.mark.parametrize('row_status', ['infra-hold', 'in-progress', 'pending'])

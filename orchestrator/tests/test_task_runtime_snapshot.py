@@ -38,7 +38,7 @@ from _task_runtime_fixtures import make_task_artifacts, warm_config
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.lane_lifecycle import LaneState
@@ -111,9 +111,9 @@ class TestB1PooledRoundtrip:
         lifecycle.note_assigned('_lane-3', task_id='42')
         ta = make_task_artifacts(worktree_base, '_lane-3', '42')
         ta.write_plan({'steps': [{'id': 's1', 'status': 'done'}]})
-        ta.append_iteration_log({'note': 'iter-1'})
-        ta.append_iteration_log({'note': 'iter-2'})
-        ta.append_iteration_log({'note': 'iter-3'})
+        ta.append_iteration_entry(ImplementerIteration(iteration=1, summary='iter-1'))
+        ta.append_iteration_entry(ImplementerIteration(iteration=2, summary='iter-2'))
+        ta.append_iteration_entry(ImplementerIteration(iteration=3, summary='iter-3'))
         ta.write_review('reviewer-a', {'verdict': 'PASS', 'issues': []})
 
         by_task, offline = _tool_runtime_tasks(git_ops, tmp_path)
@@ -149,8 +149,8 @@ class TestB2NonPooled:
             {'id': 's1', 'status': 'done'},
             {'id': 's2', 'status': 'pending'},
         ]})
-        ta.append_iteration_log({'note': 'iter-1'})
-        ta.append_iteration_log({'note': 'iter-2'})
+        ta.append_iteration_entry(ImplementerIteration(iteration=1, summary='iter-1'))
+        ta.append_iteration_entry(ImplementerIteration(iteration=2, summary='iter-2'))
 
         by_task, offline = _tool_runtime_tasks(git_ops, tmp_path)
 

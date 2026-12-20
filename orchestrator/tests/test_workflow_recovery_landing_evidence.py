@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _workflow_helpers import _Fixture, _make
 
+from orchestrator.artifacts import ImplementerIteration
 from orchestrator.config import DeliveredChecksConfig
 from orchestrator.workflow import WorkflowOutcome
 
@@ -38,11 +39,10 @@ _VALIDATE_TARGET = 'orchestrator.workflow.validate_landing_evidence'
 
 def _record_prior_work(f: _Fixture) -> None:
     """A work-classified iteration entry for the REAL has-work classifier."""
-    f.artifacts.append_iteration_log({
-        'agent': 'implementer', 'source': 'orchestrator',
-        'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-        'commit': 'newhead',
-    })
+    f.artifacts.append_iteration_entry(ImplementerIteration(
+        iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+        commit='newhead', summary='s1',
+    ))
 
 
 async def _pre_plan(f: _Fixture) -> WorkflowOutcome | None:

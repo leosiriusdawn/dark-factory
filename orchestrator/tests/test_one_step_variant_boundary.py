@@ -38,6 +38,7 @@ from _workflow_helpers import (
 from orchestrator.agents import memory_recall
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS, BriefingAssembler
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.artifacts import ImplementerIteration
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.evals.runner import build_eval_orch_config
 from orchestrator.git_ops import GitOps, _run
@@ -205,11 +206,11 @@ async def _run_cell(
     return orch, workflow, outcome
 
 
-def _implementer_log(workflow: TaskWorkflow) -> list[dict]:
+def _implementer_log(workflow: TaskWorkflow) -> list[ImplementerIteration]:
     assert workflow.artifacts is not None
-    entries, corrupted = workflow.artifacts.read_iteration_log()
+    entries, corrupted = workflow.artifacts.read_iteration_entries()
     assert corrupted == []
-    return [entry for entry in entries if entry.get('agent') == 'implementer']
+    return [entry for entry in entries if isinstance(entry, ImplementerIteration)]
 
 
 def _action_of(prompt: str) -> str:
@@ -237,8 +238,8 @@ class TestOneStepRow15:
             assert call['max_turns'] == math.ceil(orch.max_turns.implementer / 3)
             assert call['max_budget_usd'] == orch.budgets.implementer / 3
         log = _implementer_log(workflow)
-        assert [entry['steps_completed'] for entry in log] == [
-            ['step-1'], ['step-2'], ['step-3'],
+        assert [entry.steps_completed for entry in log] == [
+            ('step-1',), ('step-2',), ('step-3',),
         ]
 
     async def test_the_cap_counts_prerequisites_and_ignores_the_task_bound(
@@ -282,7 +283,7 @@ class TestWholePlanParityTripwire:
         assert call['max_turns'] == orch.max_turns.implementer
         assert call['max_budget_usd'] == orch.budgets.implementer
         log = _implementer_log(workflow)
-        assert [entry['steps_completed'] for entry in log] == [['step-1', 'step-2', 'step-3']]
+        assert [entry.steps_completed for entry in log] == [('step-1', 'step-2', 'step-3')]
 
     async def test_a_stalled_run_stops_at_the_tasks_own_bound(self, repo, monkeypatch):
         stub = _ObedientImplementer(stalled=True)
