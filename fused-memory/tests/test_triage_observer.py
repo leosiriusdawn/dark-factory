@@ -72,7 +72,11 @@ from fused_memory.services.triage_observation import (
     ObservedOutcome,
     TargetState,
 )
-from fused_memory.services.triage_store import TriageStore
+from fused_memory.services.triage_store import (
+    TriageStore,
+    TriageStoreUnavailable,
+    UnavailableReason,
+)
 from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
 
 pytestmark = pytest.mark.medium
@@ -603,6 +607,35 @@ class TestAuditJournal:
             await reopened.close()
 
     @pytest.mark.asyncio
+    async def test_a_failed_audit_record_is_retried_without_recounting(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock, monkeypatch: pytest.MonkeyPatch,
+    ):
+        store, epoch = live
+        missing = 'op-never-offered'
+        await journal_write_op(journal, missing)
+        await journal_intent(journal, missing, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-m',))
+        clock.advance(GRACE * 2)
+        record_journal_audit = store.record_journal_audit
+        failures = [TriageStoreUnavailable(UnavailableReason.BUSY, 'record_journal_audit')]
+
+        async def busy_once(*args, **kwargs):
+            if failures:
+                raise failures.pop()
+            return await record_journal_audit(*args, **kwargs)
+
+        monkeypatch.setattr(store, 'record_journal_audit', busy_once)
+
+        with pytest.raises(TriageStoreUnavailable):
+            await settling.audit_journal(50)
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 0
+        assert WatermarkSource.JOURNAL not in await store.watermarks(epoch.epoch_id)
+        await settling.audit_journal(50)
+
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
+        assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] > 0
+
+    @pytest.mark.asyncio
     async def test_a_write_younger_than_grace_is_not_audited_yet(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
     ):
@@ -838,6 +871,45 @@ class TestUnenrolledOffers:
             assert gaps[GapReason.MISSING_OFFER] == 0
             assert summary.settled[SettleOutcome.UNENROLLED] == 1
             assert summary.missing_offers == 0
+        finally:
+            await observer.aclose()
+
+    @pytest.mark.asyncio
+    async def test_an_audit_whose_flush_fails_counts_a_dropped_write_once(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+        clock: SettableClock, monkeypatch: pytest.MonkeyPatch,
+    ):
+        store, epoch = live
+        observer = _observer(
+            store, journal, reader, handoff_capacity=1, clock=clock, settle_grace=GRACE,
+        )
+        try:
+            observer.offer(capture('wk-a'))
+            dropped = observer.offer(capture('wk-b'))
+            await journal_write_op(journal, dropped)
+            await journal_intent(
+                journal, dropped, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-b',),
+            )
+            clock.advance(GRACE * 2)
+            record_unenrolled = store.record_unenrolled
+            failures = [TriageStoreUnavailable(UnavailableReason.BUSY, 'record_unenrolled')]
+
+            async def busy_once(*args, **kwargs):
+                if failures:
+                    raise failures.pop()
+                return await record_unenrolled(*args, **kwargs)
+
+            monkeypatch.setattr(store, 'record_unenrolled', busy_once)
+
+            first = await observer.audit_journal(50)
+            observer.start()
+            await observer.drained()
+            await observer.audit_journal(50)
+
+            gaps = await store.gap_counts(epoch.epoch_id)
+            assert first.missing_offers == 0
+            assert gaps[GapReason.MISSING_OFFER] == 0
+            assert gaps[GapReason.HANDOFF_FULL] == 1
         finally:
             await observer.aclose()
 
