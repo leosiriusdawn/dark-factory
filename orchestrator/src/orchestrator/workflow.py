@@ -2510,7 +2510,7 @@ class TaskWorkflow:
         # GroupMergeRequest carries member_task_ids but not member branch names,
         # so registering them would require coupling knowledge of the branch-
         # naming convention into δ₂.  The on-disk _merge-* worktree scan in
-        # coalesce_or_enqueue_merge_request provides a fallback for member-branch
+        # dedupe_merge_request provides a fallback for member-branch
         # coalescing after the train merge starts executing.
         await register_and_enqueue_merge_request(
             self.merge_queue, req, self.event_store, self.merge_inflight_registry,
@@ -14298,7 +14298,7 @@ class TaskWorkflow:
         at merge entry (``MergeRequest.submitted_by_settle``).
         """
         from orchestrator.merge_lane.intake import (
-            emit_merge_coalesced,
+            emit_merge_deduplicated,
             register_and_enqueue_merge_request,
         )
         from orchestrator.merge_lane.tip_relation import AttachAction, resolve_attach_action
@@ -14628,7 +14628,7 @@ class TaskWorkflow:
                 # classification decision as the MCP coalesce path.  Action
                 # handling differs: on RESNAPSHOT the workflow coalesces the
                 # new request as a peer waiter (see else-branch below); the MCP
-                # path independent-enqueues instead (see coalesce_or_enqueue).
+                # path independent-enqueues instead (see dedupe_merge_request).
                 action = await resolve_attach_action(
                     new_tip, old_tip, verifying=verifying, git_ops=self.git_ops,
                 )
@@ -14660,7 +14660,7 @@ class TaskWorkflow:
                     # classify await (I10 await-gap).  Fall through to enqueue in that case.
                     attached = _registry.attach(branch_name, waiter)
                     if attached:
-                        emit_merge_coalesced(
+                        emit_merge_deduplicated(
                             self.event_store, merge_request, 'workflow',
                             _registry.eta_seconds(branch_name),
                         )

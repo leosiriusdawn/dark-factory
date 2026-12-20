@@ -181,8 +181,8 @@ class _InFlightEntry:
     primary_future: asyncio.Future | None = field(default=None, repr=False)
     """The dispatcher's future (waiter #1).  Resolved by the worker;
     its done-callbacks fan the terminal outcome out to all attached waiters."""
-    coalesced_request_ids: list[str] = field(default_factory=list)
-    """request_ids coalesced onto this entry at the merge_request door.  They
+    deduplicated_request_ids: list[str] = field(default_factory=list)
+    """request_ids deduplicated onto this entry at the merge_request door.  They
     are not waiters: no future mirror, no detach."""
     released_waiter_ids: tuple[str, ...] = ()
     """request_ids of the waiters :meth:`release_waiters` cancelled and dropped."""
@@ -208,13 +208,13 @@ class _InFlightEntry:
         """Every other request whose outcome is this entry's primary's outcome.
 
         The current waiters (so a detached one has already dropped out), the
-        released waiters, then the door-coalesced ids, de-duplicated in order,
+        released waiters, then the door-deduplicated ids, de-duplicated in order,
         without the entry's own request_id.
         """
         candidates = [
             *(w.request_id for w in self.waiters),
             *self.released_waiter_ids,
-            *self.coalesced_request_ids,
+            *self.deduplicated_request_ids,
         ]
         return tuple(
             rid for rid in dict.fromkeys(candidates) if rid and rid != self.request_id
@@ -603,15 +603,15 @@ class InFlightMergeRegistry:
             return None
         return entry
 
-    def record_coalesced(self, branch: str, request_id: str) -> bool:
-        """Note *request_id* as coalesced onto the live entry for *branch*.
+    def record_deduplicated(self, branch: str, request_id: str) -> bool:
+        """Note *request_id* as deduplicated onto the live entry for *branch*.
 
         Returns False, and records nothing, when *branch* is free.
         """
         entry = self._slots.get(branch)
         if entry is None:
             return False
-        entry.coalesced_request_ids.append(request_id)
+        entry.deduplicated_request_ids.append(request_id)
         return True
 
     def eta_seconds(self, branch: str) -> int | None:
@@ -745,7 +745,7 @@ class InFlightMergeRegistry:
         :meth:`acquire` is the normal release path; this method is the
         explicit fallback used by the slot-leak guards in
         :func:`register_and_enqueue_merge_request` and
-        :func:`coalesce_or_enqueue_merge_request`.
+        :func:`dedupe_merge_request`.
 
         *detach_waiters* (keyword-only, default False):
         When True, every still-pending waiter future (including the primary,
@@ -777,13 +777,13 @@ class InFlightMergeRegistry:
         **Why identity matters.**  ``Future.cancel()`` / ``Future.set_result()``
         schedule done-callbacks via ``loop.call_soon``, so they run on a LATER
         event-loop turn — not synchronously.  The stale-reap path in
-        :func:`coalesce_or_enqueue_merge_request` calls
+        :func:`dedupe_merge_request` calls
         ``release(branch, detach_waiters=True)``, which cancels the stale
         primary future and immediately re-acquires the slot for the same branch
         with a fresh request.  A branch-keyed ``_release(branch)`` would then
         pop the FRESH entry on the next loop turn, leaving the branch with no
         registry slot for the rest of the freshly-dispatched merge — so a
-        concurrent :func:`merge_request` would not coalesce and would
+        concurrent :func:`merge_request` would not dedupe and would
         double-dispatch, the exact failure the registry exists to prevent.
 
         The identity guard makes the late callback a no-op once the slot has
@@ -855,12 +855,12 @@ class IntakeHold(Protocol):
 
 @dataclass
 class MergeDispatchResult:
-    """Structured return value from :func:`coalesce_or_enqueue_merge_request`.
+    """Structured return value from :func:`dedupe_merge_request`.
 
     Attributes:
         dispatched: True when the request was enqueued (new work item added).
         in_flight: True when a merge for *branch* was already in-flight and
-            the caller was coalesced rather than enqueued.
+            the caller was deduplicated rather than enqueued.
         branch: The bare branch name (e.g. ``"591"``).
         inflight_task_id: task_id of the existing in-flight merger, or None
             when dispatched=True.
@@ -879,7 +879,7 @@ class MergeDispatchResult:
     source: str | None = None
     inflight_request_id: str | None = None
     """request_id of the already-in-flight MergeRequest for *branch* (D8).
-    Set on coalesce from the _InFlightEntry's stored request_id; None when
+    Set on dedupe from the _InFlightEntry's stored request_id; None when
     dispatched=True or the entry predates request_id tracking."""
 
     rejected: bool = False
@@ -887,7 +887,7 @@ class MergeDispatchResult:
     submitted for *branch* while its EARLIER SHA is already in verify
     (PRD §5 D3).  The live in-flight entry is left undisturbed.  Mutually
     exclusive with ``dispatched``/``in_flight`` — a rejected result is neither
-    enqueued nor coalesced."""
+    enqueued nor deduplicated."""
     reject_code: str | None = None
     """Machine-readable reject code (e.g. ``'duplicate_in_verify'``) when
     ``rejected=True``; None otherwise.  Surfaced as ``code`` in the
@@ -902,7 +902,7 @@ class MergeDispatchResult:
     merge_hold: MergeHold | None = None
     """What the intake hold took for a dispatched request's task (task 10214);
     None when no hold was given, it took nothing, or the request was
-    coalesced or rejected."""
+    deduplicated or rejected."""
 
 
 class MergeCancelRefusal(StrEnum):
