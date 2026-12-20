@@ -38,7 +38,10 @@ class HaltKind(enum.StrEnum):
     """Why the merge lane is halted, as read by :attr:`HaltState.lane_halt_kind`."""
 
     ESCALATION = 'escalation'
-    """An escalation owns the lane halt, and resolving it lifts the halt."""
+    """An escalation id is registered as the lane halt's owner; resolving it
+    lifts the halt.  The kind reads the owner POINTER only: if that record is
+    no longer pending, or is missing, the halt is an orphan too, and
+    ``unhalt_merge_queue`` lifts it."""
 
     OPERATOR = 'operator'
     """The operator halt is in force: ownerless by design and lifted by

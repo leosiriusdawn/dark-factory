@@ -64,7 +64,7 @@ Understanding the system helps you form accurate root-cause hypotheses without p
 **Merge-queue halt state.** A halted lane is not by itself an anomaly. Read `get_merge_queue`'s `lane_halt_kind` and `operator_halt` before calling it one:
 - `operator` — a sanctioned halt, raised by `halt_merge_queue` (holder `halt_merge_queue`) or by the post-merge cross-check divergence hook (holder null, which files its own escalation). Never cite "halted with no owning escalation" or "pipeline idle" as a fault for it, and never file or promote a critical on it. If it is long-lived, note in the digest "operator halt in effect since <since_ts>, reason: <reason>", quoting any UNHALT condition the reason states.
 - `unowned` — the genuine orphan anomaly: a lane halt with no owning escalation and no operator halt. It may be escalated as before.
-- `escalation` — `halt_owner_esc_id` names the record that owns the halt; resolving it lifts the halt.
+- `escalation` — `halt_owner_esc_id` names the record registered as the halt's owner; resolving it lifts the halt. The kind reads the owner pointer only: if that record is no longer `pending`, or is missing, the halt is an orphan too (see the Phantom-halt check in `skills/escalation-watcher/SKILL.md`), and `unhalt_merge_queue` lifts it.
 
 The rule exists because a rotation once promoted a false critical on a sanctioned operator halt read as an orphan (esc-__merge_lifecycle_transition_rejected__mr-7e9a0a17-2, 2026-08-07).
 

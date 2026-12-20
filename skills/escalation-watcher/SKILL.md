@@ -2171,9 +2171,9 @@ resolution, and is never a flake.
 **Phantom-halt check:** if the orchestrator log shows "Merge queue un-halted: halt owner &lt;esc.id&gt; resolved" but the escalation file still has `status: pending`, that is a bug — report to the human; do **not** silently dismiss.
 
 **Reading the halt itself.** `mcp__escalation__get_merge_halt_status` reports `lane_halt_kind` and `operator_halt`:
-- `escalation` — `owner_esc_id` owns the halt; resolving that record lifts it.
+- `escalation` — `owner_esc_id` is registered as the halt's owner; resolving that record lifts it. The kind reads the owner pointer only: if that record is no longer `pending`, or is missing, the halt is an orphan too (compare the Phantom-halt check above), and `unhalt_merge_queue` lifts it.
 - `operator` — the sanctioned operator halt, read with `operator_halt {reason, holder, since_ts}`. Holder `halt_merge_queue` is a deliberate operator action: leave it unless its reason's UNHALT condition holds. Holder null is the post-merge cross-check divergence hook, whose own escalation explains it. Not an orphan.
-- `unowned` — the genuine orphan: a lane halt with neither. Only this kind is an orphan for `unhalt_merge_queue`; that tool also lifts an `operator` halt, but only once the operator's UNHALT condition holds.
+- `unowned` — the genuine orphan: a lane halt with neither. It and a stale-owner `escalation` halt (above) are the orphans `unhalt_merge_queue` lifts; that tool also lifts an `operator` halt, but only once the operator's UNHALT condition holds.
 
 ### `worktree_rebase_conflict` (blocking, NOT halt-owning)
 
