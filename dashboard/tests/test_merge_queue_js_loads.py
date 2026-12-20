@@ -16,15 +16,19 @@ export table. The readers' behaviour is covered by the per-module node suites,
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
 from _dashboard_helpers import node_path
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = pytest.mark.large
 
 _BOUNDARY_CLIENT = Path(__file__).parent / 'js' / '_boundary_client.mjs'
+
+# Node's own time to load every classic script into the window shim; a loaded
+# host stretches only the wall clock, which run_on_own_time does not count.
+_LOAD_CLIENT_BUDGET_S = 120.0
 
 _EXPORT_TYPES_DRIVER = (
     f'import {{ loadClient }} from {json.dumps(_BOUNDARY_CLIENT.as_uri())};\n'
@@ -47,12 +51,9 @@ _DEEP_CHAINS_READERS = (
 
 @pytest.mark.defect('review:10621:b082af8d0ecc')
 def test_merge_queue_js_loads_with_index_html_and_exports_the_deep_chains_readers() -> None:
-    result = subprocess.run(
+    result = run_on_own_time(
         [node_path(), '--input-type=module', '-e', _EXPORT_TYPES_DRIVER],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
+        budget=_LOAD_CLIENT_BUDGET_S,
     )
     assert result.returncode == 0, (
         f'loading index.html\'s classic scripts exited {result.returncode}:\n{result.stderr}'
