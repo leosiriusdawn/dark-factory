@@ -1812,14 +1812,28 @@ def _proj_raw(*roots: str) -> dict:
     }
 
 
-def _idle_verifying_now():
-    """The live reading a reachable probe of an idle lane carries, stamped before the request."""
-    from datetime import UTC
+def _idle_verifying_now(now: datetime):
+    """The live reading a reachable probe of an idle lane carries, stamped at *now*.
 
+    A live_map passes the function itself, unstamped: _merge_queue_body stamps
+    it at the instant the route hands its probe, as the real probe does, so the
+    reading's freshness never depends on how long the request took.
+    """
     from dashboard.data.datum import Datum, DatumState
     from dashboard.data.merge_chains import VerifyingNow
 
-    return Datum(VerifyingNow((), ()), datetime.now(UTC), DatumState.FRESH, None, 30)
+    return Datum(VerifyingNow((), ()), now, DatumState.FRESH, None, 30)
+
+
+def _probe_stand_in(live_map: dict):
+    """fetch_live_merge_queues' stand-in: a callable verifying_now is stamped at the route's ``now=``."""
+    async def fetch(*_args, now: datetime, **_kwargs) -> dict:
+        return {
+            label: {**live, 'verifying_now': live['verifying_now'](now)}
+            if callable(live.get('verifying_now')) else live
+            for label, live in live_map.items()
+        }
+    return fetch
 
 
 def _merge_queue_body(client, live_map: dict, raw: dict | None = None) -> dict:
@@ -1828,7 +1842,7 @@ def _merge_queue_body(client, live_map: dict, raw: dict | None = None) -> dict:
               new=AsyncMock(return_value=raw or _proj_raw())),
         patch('dashboard.api.merge_queue.get_merge_halt_status', new=AsyncMock(return_value={})),
         patch('dashboard.api.merge_queue.fetch_live_merge_queues',
-              new=AsyncMock(return_value=live_map)),
+              new=AsyncMock(side_effect=_probe_stand_in(live_map))),
         patch('dashboard.api.merge_queue.lookup_tasks', new=AsyncMock(return_value={})),
     ):
         resp = client.get('/api/v2/dashboard/merge-queue')
@@ -1875,7 +1889,7 @@ def test_merge_queue_live_path_uses_live_entries(client):
         _PROJ_LABEL: {
             'reachable': True,
             'entries': [_LIVE_ENTRY_4H, _LIVE_ENTRY_RETRY],
-            'verifying_now': _idle_verifying_now(),
+            'verifying_now': _idle_verifying_now,
         },
     }
 
@@ -1934,7 +1948,7 @@ def test_merge_queue_marks_a_project_with_no_configured_probe(client):
     """
     raw = _proj_raw(_PROJ_ROOT, '/home/test/proj-b')
     live_map = {_PROJ_LABEL: {
-        'reachable': True, 'entries': [_LIVE_ENTRY_4H], 'verifying_now': _idle_verifying_now(),
+        'reachable': True, 'entries': [_LIVE_ENTRY_4H], 'verifying_now': _idle_verifying_now,
     }}
 
     body = _merge_queue_body(client, live_map, raw)
@@ -1947,6 +1961,7 @@ def test_merge_queue_marks_a_project_with_no_configured_probe(client):
     assert 'proj-b' in unprobed['in_queue']['reason']
     assert unprobed['active'] == []
     assert probed['verifying_now']['state'] == 'fresh'
+    assert probed['verifying_now']['as_of'] == probed['in_queue']['as_of']
     assert unprobed['verifying_now']['state'] == 'unknown'
     assert 'proj-b' in unprobed['verifying_now']['reason']
 
