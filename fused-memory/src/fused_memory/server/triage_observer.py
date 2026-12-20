@@ -580,9 +580,14 @@ class TriageObserver:
         MISSING_OFFER gap. The watermark then advances to the last row read,
         so a reopen never recounts. Adds younger than the settle grace wait.
         Dropped ids are flushed first, so a dropped write settles UNENROLLED
-        rather than counting as missing.
+        rather than counting as missing; while any dropped id is still held
+        unrecorded the pass reads nothing, since a held write would read as
+        missing now and as dropped once recorded. The gap count and the
+        watermark covering it are persisted as one unit.
         """
         await self._counted_flush('audit')
+        if self._drops:
+            return AuditSummary(0, MappingProxyType({}), 0)
         epoch = await self._store.current_epoch()
         if epoch is None or epoch.phase not in TRIAL_PHASES:
             return AuditSummary(0, MappingProxyType({}), 0)
@@ -605,12 +610,8 @@ class TriageObserver:
                     missing += 1
             else:
                 settled[outcome] += 1
-        if missing:
-            await self._store.record_gaps(epoch.epoch_id, GapReason.MISSING_OFFER, missing)
         if rows:
-            await self._store.advance_watermark(
-                epoch.epoch_id, WatermarkSource.JOURNAL, rows[-1].rowid, now,
-            )
+            await self._store.record_journal_audit(epoch.epoch_id, missing, rows[-1].rowid, now)
         return AuditSummary(len(rows), MappingProxyType(dict(settled)), missing)
 
     async def score_pending(self, model_call: ResponsesCall, *, limit: int) -> ScoreSummary:

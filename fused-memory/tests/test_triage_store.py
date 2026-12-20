@@ -623,6 +623,19 @@ class TestEpochAuthority:
         assert dict(await store.watermarks(live.epoch_id)) == {WatermarkSource.JOURNAL: 12}
 
     @pytest.mark.asyncio
+    async def test_a_journal_audit_counts_and_advances_together_or_not_at_all(self, store: TriageStore):
+        live = await _armed(store)
+
+        assert await store.record_journal_audit(live.epoch_id, 2, 8, _at(1)) == 8
+        with pytest.raises(ValueError):
+            await store.record_journal_audit(live.epoch_id, 3, 7, _at(2))
+        with pytest.raises(ValueError):
+            await store.record_journal_audit('no-such-epoch', 1, 9, _at(3))
+
+        assert (await store.gap_counts(live.epoch_id))[GapReason.MISSING_OFFER] == 2
+        assert dict(await store.watermarks(live.epoch_id)) == {WatermarkSource.JOURNAL: 8}
+
+    @pytest.mark.asyncio
     async def test_a_held_write_lock_is_busy_then_clears(self, tmp_path: Path):
         store = _store(tmp_path, busy_timeout_ms=50)
         await store.open()

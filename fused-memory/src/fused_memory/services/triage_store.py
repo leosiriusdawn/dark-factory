@@ -1220,6 +1220,27 @@ class TriageStore:
         async with self._write('record_gaps') as unit:
             await _count_gap(unit, epoch_id, reason, count)
 
+    async def record_journal_audit(
+        self, epoch_id: str, missing: int, position: int, at: datetime,
+    ) -> int:
+        """Count *missing* MISSING_OFFER gaps and advance the JOURNAL watermark to *position*, as one unit.
+
+        The count and the watermark covering it are coupled: committed apart,
+        a fault between them would leave the rows to be read, and counted,
+        again. A lower *position* raises ValueError and changes nothing.
+        Returns the persisted position.
+        """
+        if isinstance(missing, bool) or not isinstance(missing, int) or missing < 0:
+            raise ValueError(f'a gap count is a non-negative int; got {missing!r}')
+        stamp = _stamp(at)
+        async with self._write('record_journal_audit') as unit:
+            if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,)) is None:
+                raise ValueError(f'no epoch {epoch_id!r} to hold a journal audit')
+            position = await _advance_watermark(unit, epoch_id, WatermarkSource.JOURNAL, position, stamp)
+            if missing:
+                await _count_gap(unit, epoch_id, GapReason.MISSING_OFFER, missing)
+            return position
+
     async def record_unenrolled(
         self, epoch_id: str, reason: GapReason, write_op_ids: Sequence[str], at: datetime,
     ) -> int:
