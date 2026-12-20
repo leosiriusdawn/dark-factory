@@ -14,19 +14,28 @@ from orchestrator.merge_lane.remerge_base import entry_successor_base
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import InflightEntry, InflightVerifyResult
 
-__all__ = ['contained_entries', 'entries_to_adopt', 'stack_is_current']
+__all__ = ['contained_entries', 'entries_to_adopt', 'run_rests_on_main']
+
+
+def _built_on_stack(tree: TestedTree) -> tuple[str, ...]:
+    """The built-on members' merge commits, in land order."""
+    return tuple(member.merge_commit for member in tree.members if not member.own)
 
 
 def _built_on_commits(tree: TestedTree) -> frozenset[str]:
-    return frozenset(member.merge_commit for member in tree.members if not member.own)
+    return frozenset(_built_on_stack(tree))
 
 
-def stack_is_current(tree: TestedTree, main_sha: str) -> bool:
-    """Whether main is still *tree*'s root, or moved only by landing a built-on member."""
+def run_rests_on_main(tree: TestedTree, run: Sequence[InflightEntry], main_sha: str) -> bool:
+    """Whether main sits on *tree*'s stack at or above the base *run*'s oldest entry was merged onto, so no built-on member below the run left the lane without landing (task 12922)."""
     main = main_sha.strip()
-    if not main or tree.root_commit is None:
+    if not run or not main or tree.root_commit is None:
         return False
-    return main == tree.root_commit or main in _built_on_commits(tree)
+    stack = (tree.root_commit, *_built_on_stack(tree))
+    base = run[0].item.base_sha.strip()
+    if main not in stack or base not in stack:
+        return False
+    return stack.index(main) >= stack.index(base)
 
 
 def contained_entries(

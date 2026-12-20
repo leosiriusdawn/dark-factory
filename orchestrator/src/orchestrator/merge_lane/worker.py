@@ -95,7 +95,7 @@ from orchestrator.merge_lane.coalesce_unwind import restore_pre_stack_tips
 from orchestrator.merge_lane.contained_entries import (
     contained_entries,
     entries_to_adopt,
-    stack_is_current,
+    run_rests_on_main,
 )
 from orchestrator.merge_lane.conviction import ConvictionLane, apply_pending_convictions
 from orchestrator.merge_lane.dead_base_ledger import (
@@ -14614,18 +14614,20 @@ class SpeculativeMergeWorker:
         """Land every in-flight entry ahead that *slot*'s tested tree contains on
         *vouch*, cancelling their verifies (PRD decision #3, task 10995).
 
-        Only while main is the tree's root or a landed member of it; all or
-        nothing over the contained run (merge_lane/contained_entries.py).
-        Returns the adopted entries, oldest first.
+        Only while the contained run rests on main, so no member of the tree
+        below it left the lane unlanded (task 12922); all or nothing over the
+        run (merge_lane/contained_entries.py).  Returns the adopted entries,
+        oldest first.
         """
         entry = slot.entry if slot is not None else None
         tree = entry.tree if entry is not None else None
         if entry is None or tree is None or tree.members[0].own:
             return ()
         main_sha = await self._main_sha_or_empty('contained-entry adoption')
-        if not stack_is_current(tree, main_sha):
+        run = contained_entries(tree, self._entries_ahead_of(entry))
+        if not run_rests_on_main(tree, run, main_sha):
             return ()
-        adopted = entries_to_adopt(contained_entries(tree, self._entries_ahead_of(entry)))
+        adopted = entries_to_adopt(run)
         claimed = [
             verify for ahead in adopted
             if (verify := self._claim_for_vouch(ahead, vouch)) is not None
