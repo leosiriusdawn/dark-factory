@@ -308,7 +308,7 @@ class TestProjection:
 
 @pytest.fixture
 def related(service, journal) -> RelatedNotes:
-    return RelatedNotes(journal, service)
+    return RelatedNotes(journal.related_note_index_store(), service)
 
 
 @pytest.fixture
@@ -358,7 +358,8 @@ def _stale(related: RelatedNotes) -> dict[RelatedNoteStaleness, int]:
 
 
 async def _incident_reasons(journal: Any) -> dict[str, RelatedNoteStaleness]:
-    return {incident.source_id: incident.reason for incident in await journal.related_note_incidents(limit=10)}
+    incidents = await journal.related_note_index_store().related_note_incidents(limit=10)
+    return {incident.source_id: incident.reason for incident in incidents}
 
 
 class _BlockingIncidentIndex(IndexSpy):
@@ -602,9 +603,10 @@ class TestSearchDecoration:
     async def test_suppressed_reads_skip_the_lookup(self, service, notes, journal, baseline, monkeypatch):
         earlier_id = seed_earlier(notes)
         await write_source(service, earlier_id)
-        lookup = AsyncMock(side_effect=journal.related_note_sources)
-        monkeypatch.setattr(journal, 'related_note_sources', lookup)
-        related = RelatedNotes(journal, service, reads_suppressed=lambda: True)
+        index = journal.related_note_index_store()
+        lookup = AsyncMock(side_effect=index.related_note_sources)
+        monkeypatch.setattr(index, 'related_note_sources', lookup)
+        related = RelatedNotes(index, service, reads_suppressed=lambda: True)
         server = create_mcp_server(service, write_journal=journal, related_notes=related)
 
         reply = await _search_earlier_alone(server)
@@ -767,7 +769,7 @@ class TestFaultsAndBounds:
         status = related.status()
         assert (status.incident_faults, status.incidents_opened, status.faults) == (1, 0, 0)
         assert status.previews_shown == 1
-        assert await journal.related_note_incidents(limit=10) == ()
+        assert await journal.related_note_index_store().related_note_incidents(limit=10) == ()
 
     @pytest.mark.asyncio
     async def test_an_open_incident_is_written_once_across_reads(self, service, notes, journal):

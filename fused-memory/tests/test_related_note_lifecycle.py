@@ -30,6 +30,7 @@ from _related_note_fixtures import (
     seed_earlier,
     write_source,
 )
+from _related_note_fixtures import index_store_fixture as index_store_fixture
 from _related_note_fixtures import journal_fixture as journal_fixture
 from _related_note_fixtures import notes_fixture as notes_fixture
 from _related_note_fixtures import service_fixture as service_fixture
@@ -323,13 +324,13 @@ async def _index_by_intent(
 
 class TestBindingIndex:
     @pytest.mark.asyncio
-    async def test_a_landed_write_indexes_its_actual_stored_id(self, service, journal, notes):
+    async def test_a_landed_write_indexes_its_actual_stored_id(self, service, journal, index_store, notes):
         earlier_id = seed_earlier(notes)
         ref = _ref(earlier_id)
 
         source_id = await write_source(service, earlier_id)
 
-        rows = await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2)
+        rows = await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2)
         assert list(rows) == [earlier_id]
         [row] = rows[earlier_id]
         assert row.source_id == source_id
@@ -340,7 +341,7 @@ class TestBindingIndex:
 
     @pytest.mark.asyncio
     async def test_a_retried_write_indexes_once_under_the_landed_id(
-        self, mock_config, build_memory_service, journal,
+        self, mock_config, build_memory_service, journal, index_store,
     ):
         notes = _FirstAddRateLimited()
         service = build_service(build_memory_service, mock_config, notes=notes, journal=journal)
@@ -353,29 +354,29 @@ class TestBindingIndex:
 
         assert written.memory_ids == []
         assert written.stores_pending_retry, written
-        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+        assert await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
 
         later = datetime.now(UTC) + timedelta(hours=1)
         await service.retry_due_mem0_intents(now=later)
 
         [landed_id] = [memory_id for memory_id in notes.points if memory_id != earlier_id]
-        [row] = (await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2))[earlier_id]
+        [row] = (await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2))[earlier_id]
         assert row.source_id == landed_id
 
         await service.retry_due_mem0_intents(now=later + timedelta(hours=1))
 
-        assert len((await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2))[earlier_id]) == 1
+        assert len((await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2))[earlier_id]) == 1
 
     @pytest.mark.asyncio
-    async def test_a_completion_naming_no_ids_indexes_nothing(self, journal):
+    async def test_a_completion_naming_no_ids_indexes_nothing(self, journal, index_store):
         earlier_id = new_id()
 
         await _index_by_intent(journal, source_id=new_id(), ref=_ref(earlier_id), memory_ids=None)
 
-        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+        assert await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
 
     @pytest.mark.asyncio
-    async def test_a_caller_forged_reference_indexes_nothing(self, service, journal, notes):
+    async def test_a_caller_forged_reference_indexes_nothing(self, service, journal, index_store, notes):
         earlier_id = seed_earlier(notes)
         server = create_mcp_server(service, write_journal=journal)
 
@@ -387,10 +388,10 @@ class TestBindingIndex:
             'metadata': {RELATED_NOTE: _ref(earlier_id).to_payload()},
         })
 
-        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+        assert await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
 
     @pytest.mark.asyncio
-    async def test_a_reference_scoped_to_another_project_indexes_nothing(self, service, journal, notes):
+    async def test_a_reference_scoped_to_another_project_indexes_nothing(self, service, index_store, notes):
         earlier_id = seed_earlier(notes)
         foreign = reference_for(
             earlier_id=earlier_id, earlier_text=EARLIER_TEXT, source_text=SOURCE_TEXT,
@@ -399,8 +400,8 @@ class TestBindingIndex:
 
         await write_source(service, earlier_id, related_note=foreign)
 
-        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
-        assert await journal.related_note_sources(OTHER_PROJECT, [earlier_id], per_earlier=2) == {}
+        assert await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+        assert await index_store.related_note_sources(OTHER_PROJECT, [earlier_id], per_earlier=2) == {}
 
     @pytest.mark.asyncio
     async def test_lookup_is_bounded_per_earlier_newest_first_and_per_project(self, tmp_path):
@@ -428,58 +429,59 @@ class TestBindingIndex:
             )
             await _index_by_intent(journal, source_id=new_id(), ref=foreign, project=OTHER_PROJECT)
 
-            rows = await journal.related_note_sources(PROJECT, [earlier_id, lone_earlier], per_earlier=2)
+            store = journal.related_note_index_store()
+            rows = await store.related_note_sources(PROJECT, [earlier_id, lone_earlier], per_earlier=2)
 
             assert [row.source_id for row in rows[earlier_id]] == tied
             assert [row.source_id for row in rows[lone_earlier]] == [lone]
-            everything = await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=10)
+            everything = await store.related_note_sources(PROJECT, [earlier_id], per_earlier=10)
             assert [row.source_id for row in everything[earlier_id]] == [*tied, oldest]
             with pytest.raises(ValueError, match='RELATED_NOTE_LOOKUP_CAP|1000'):
-                await journal.related_note_sources(
+                await store.related_note_sources(
                     PROJECT, [new_id() for _ in range(RELATED_NOTE_LOOKUP_CAP + 1)], per_earlier=2,
                 )
         finally:
             await journal.close()
 
     @pytest.mark.asyncio
-    async def test_an_incident_opens_once_and_is_listed_with_its_reason(self, journal):
+    async def test_an_incident_opens_once_and_is_listed_with_its_reason(self, index_store):
         incident = RelatedNoteIncident(
             source_id=new_id(), project_id=PROJECT, earlier_id=new_id(),
             reason=RelatedNoteStaleness.MISSING,
         )
 
-        assert await journal.open_related_note_incidents([incident]) == 1
-        assert await journal.open_related_note_incidents([incident]) == 0
+        assert await index_store.open_related_note_incidents([incident]) == 1
+        assert await index_store.open_related_note_incidents([incident]) == 0
 
-        assert list(await journal.related_note_incidents(limit=10)) == [incident]
+        assert list(await index_store.related_note_incidents(limit=10)) == [incident]
 
     @pytest.mark.asyncio
-    async def test_the_index_pages_by_rowid_and_erases_named_rows(self, journal):
+    async def test_the_index_pages_by_rowid_and_erases_named_rows(self, journal, index_store):
         earlier_id = new_id()
         sources = [new_id() for _ in range(3)]
         for source_id in sources:
             await _index_by_intent(journal, source_id=source_id, ref=_ref(earlier_id))
 
-        first = await journal.related_note_index_page(after=0, limit=2)
-        rest = await journal.related_note_index_page(after=first[-1].rowid, limit=2)
+        first = await index_store.related_note_index_page(after=0, limit=2)
+        rest = await index_store.related_note_index_page(after=first[-1].rowid, limit=2)
 
         assert [row.source_id for row in (*first, *rest)] == sources
-        assert await journal.erase_related_notes([sources[0], sources[2]]) == 2
-        remaining = await journal.related_note_index_page(after=0, limit=10)
+        assert await index_store.erase_related_notes([sources[0], sources[2]]) == 2
+        remaining = await index_store.related_note_index_page(after=0, limit=10)
         assert [row.source_id for row in remaining] == [sources[1]]
 
 
 class TestIndexGuards:
     @pytest.mark.parametrize('limit', [0, -1])
     @pytest.mark.asyncio
-    async def test_a_non_positive_limit_is_refused_naming_it(self, journal, limit):
+    async def test_a_non_positive_limit_is_refused_naming_it(self, index_store, limit):
         with pytest.raises(ValueError, match=repr(limit)):
-            await journal.related_note_index_page(after=0, limit=limit)
+            await index_store.related_note_index_page(after=0, limit=limit)
         with pytest.raises(ValueError, match=repr(limit)):
-            await journal.related_note_incidents(limit=limit)
+            await index_store.related_note_incidents(limit=limit)
 
     @pytest.mark.asyncio
-    async def test_an_undecodable_intent_is_logged_and_indexes_nothing(self, journal, caplog):
+    async def test_an_undecodable_intent_is_logged_and_indexes_nothing(self, journal, index_store, caplog):
         earlier_id, source_id, intent_id = new_id(), new_id(), new_id()
         await journal.log_mem0_intent(
             intent_id=intent_id, write_op_id=new_id(), project_id=PROJECT,
@@ -497,7 +499,7 @@ class TestIndexGuards:
             )
 
         assert resolved
-        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+        assert await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
         [record] = [r for r in caplog.records if 'does not decode' in r.getMessage()]
         assert intent_id in record.getMessage()
         assert source_id in record.getMessage()
@@ -521,7 +523,9 @@ class _IncidentBeforeErase(IndexSpy):
 
 class TestOrphanSweep:
     @pytest.mark.asyncio
-    async def test_a_deleted_source_opens_an_incident_before_its_row_is_erased(self, service, journal, notes):
+    async def test_a_deleted_source_opens_an_incident_before_its_row_is_erased(
+        self, service, journal, index_store, notes,
+    ):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
@@ -532,44 +536,44 @@ class TestOrphanSweep:
 
         assert (report.scanned, report.erased, report.incidents_opened) == (1, 1, 1)
         assert spy.calls == ['open', 'erase']
-        [incident] = await journal.related_note_incidents(limit=10)
+        [incident] = await index_store.related_note_incidents(limit=10)
         assert (incident.source_id, incident.earlier_id, incident.reason) == (
             source_id, earlier_id, RelatedNoteStaleness.MISSING,
         )
-        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+        assert await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
 
         again = await related.sweep_orphans(after=0, limit=10)
         assert (again.erased, again.incidents_opened) == (0, 0)
-        assert len(await journal.related_note_incidents(limit=10)) == 1
+        assert len(await index_store.related_note_incidents(limit=10)) == 1
 
     @pytest.mark.asyncio
-    async def test_a_deleted_earlier_erases_the_row_without_an_incident(self, service, journal, notes):
+    async def test_a_deleted_earlier_erases_the_row_without_an_incident(self, service, index_store, notes):
         earlier_id = seed_earlier(notes)
         await write_source(service, earlier_id)
         notes.points.pop(earlier_id)
 
-        report = await RelatedNotes(journal, service).sweep_orphans(after=0, limit=10)
+        report = await RelatedNotes(index_store, service).sweep_orphans(after=0, limit=10)
 
         assert (report.scanned, report.erased, report.incidents_opened) == (1, 1, 0)
-        assert await journal.related_note_incidents(limit=10) == ()
-        assert await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
+        assert await index_store.related_note_incidents(limit=10) == ()
+        assert await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2) == {}
 
     @pytest.mark.asyncio
-    async def test_rows_whose_ends_are_valid_are_untouched(self, service, journal, notes):
+    async def test_rows_whose_ends_are_valid_are_untouched(self, service, index_store, notes):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)
 
-        report = await RelatedNotes(journal, service).sweep_orphans(after=0, limit=10)
+        report = await RelatedNotes(index_store, service).sweep_orphans(after=0, limit=10)
 
         assert (report.scanned, report.erased, report.incidents_opened) == (1, 0, 0)
-        [row] = (await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=2))[earlier_id]
+        [row] = (await index_store.related_note_sources(PROJECT, [earlier_id], per_earlier=2))[earlier_id]
         assert row.source_id == source_id
 
     @pytest.mark.asyncio
-    async def test_limit_bounds_each_pass_and_next_after_pages_through(self, service, journal, notes):
+    async def test_limit_bounds_each_pass_and_next_after_pages_through(self, service, index_store, notes):
         sources = [await write_source(service, seed_earlier(notes)) for _ in range(3)]
         notes.points.pop(sources[2])
-        related = RelatedNotes(journal, service)
+        related = RelatedNotes(index_store, service)
 
         first = await related.sweep_orphans(after=0, limit=2)
         second = await related.sweep_orphans(after=first.next_after, limit=2)
@@ -578,17 +582,17 @@ class TestOrphanSweep:
         assert (first.scanned, first.erased) == (2, 0)
         assert (second.scanned, second.erased) == (1, 1)
         assert (third.scanned, third.erased, third.next_after) == (0, 0, second.next_after)
-        remaining = await journal.related_note_index_page(after=0, limit=10)
+        remaining = await index_store.related_note_index_page(after=0, limit=10)
         assert [row.source_id for row in remaining] == sources[:2]
 
     @pytest.mark.asyncio
-    async def test_status_reflects_the_sweep(self, service, journal, notes):
+    async def test_status_reflects_the_sweep(self, service, index_store, notes):
         orphaned_source = await write_source(service, seed_earlier(notes))
         gone_earlier = seed_earlier(notes)
         await write_source(service, gone_earlier)
         notes.points.pop(orphaned_source)
         notes.points.pop(gone_earlier)
-        related = RelatedNotes(journal, service)
+        related = RelatedNotes(index_store, service)
 
         await related.sweep_orphans(after=0, limit=10)
 
@@ -597,7 +601,9 @@ class TestOrphanSweep:
         assert status.incidents_opened == 1
 
     @pytest.mark.asyncio
-    async def test_an_incident_that_fails_to_open_raises_and_erases_nothing(self, service, journal, notes):
+    async def test_an_incident_that_fails_to_open_raises_and_erases_nothing(
+        self, service, journal, index_store, notes,
+    ):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
@@ -608,6 +614,6 @@ class TestOrphanSweep:
             await related.sweep_orphans(after=0, limit=10)
 
         assert index.attempts == 1
-        [row] = await journal.related_note_index_page(after=0, limit=10)
+        [row] = await index_store.related_note_index_page(after=0, limit=10)
         assert row.source_id == source_id
         assert related.status().orphans_erased == 0
