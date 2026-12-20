@@ -54,6 +54,7 @@ from orchestrator.merge_lane.types import (
     MergeRoute,
     QueuedBranch,
     TerminalOutcomeRetention,
+    WaiterRecord,
 )
 
 pytestmark = pytest.mark.medium
@@ -670,9 +671,49 @@ async def test_a_shut_down_request_is_suspended_not_finalized(
             'request_id': req.request_id,
             'branch': req.branch.bare_id,
             'reason': MERGE_WORKER_SHUTDOWN_REASON,
+            'absorbed_request_ids': [],
         }),
     ]
     assert retention.get(req.request_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_suspended_request_names_the_ids_it_absorbed(
+    config: OrchestratorConfig, events: RecordingEvents, registry: InFlightMergeRegistry,
+) -> None:
+    req = merge_request(config, request_id='mr-suspended')
+    await register_and_enqueue_merge_request(asyncio.Queue(), req, events, registry)
+    assert registry.attach('900', WaiterRecord(
+        request_id='mr-waiter',
+        future=asyncio.get_running_loop().create_future(),
+        source='workflow',
+    ))
+
+    req.result.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON))
+    await settle()
+
+    [suspended] = events.data_of(EventType.merge_suspended)
+    assert suspended['absorbed_request_ids'] == ['mr-waiter']
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_outcome_does_not_escape_the_callback(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    loop = asyncio.get_running_loop()
+    escaped: list[dict] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: escaped.append(context))
+    try:
+        req = merge_request(config, request_id='mr-malformed')
+        await intake.enqueue_merge_request(asyncio.Queue(), req, events)
+        # An outcome whose fields were never set: reading .status raises.
+        req.result.set_result(object.__new__(MergeOutcome))
+        await settle()
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert escaped == []
 
 
 @pytest.mark.asyncio

@@ -103,6 +103,10 @@ def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
     ``merge_queue.json`` without bound. A Future still pending has settled
     nothing and does not count. A true process crash never asks: the journal
     entry recorded at admission simply stays.
+
+    intake.py::enqueue_merge_request writes merge_suspended rather than
+    merge_finalized on the same predicate, so a kept request finalizes once;
+    test_merge_lane_suspension.py pins that the two agree.
     """
     return resolved_with_shutdown(result)
 

@@ -188,10 +188,10 @@ async def enqueue_merge_request(
     task 6310): the journal keeps that request and the next start re-enqueues
     it under the same request_id, so it is suspended, not terminal, and the
     callback emits ``merge_suspended`` and records nothing.  The callback is
-    fire-and-forget: any exception is logged as a warning and never
-    propagates.
+    fire-and-forget: any exception, its classification's included, is logged
+    as a warning and never propagates.
 
-    That row's ``absorbed_request_ids`` lists the requests that resolve to this
+    Either row's ``absorbed_request_ids`` lists the requests that resolve to this
     one's outcome without a row of their own: the waiters and door-deduplicated
     ids of the *registry* slot *req* owns at enqueue time, else ``[]``
     (PRD plans/merge-status-durable-non-landed-prd.md D7).
@@ -213,8 +213,8 @@ async def enqueue_merge_request(
     queued_at = time.monotonic()
 
     def _on_finalized(fut: asyncio.Future) -> None:
-        if resolved_with_shutdown(fut):
-            _emit_merge_suspended(event_store, req, fut.result().reason)
+        if _is_suspended(req, fut):
+            _emit_merge_suspended(event_store, req, fut.result().reason, absorbing=absorbing)
             return
         _record_terminal(req, fut, event_store, retention, absorbing=absorbing, queued_at=queued_at)
 
@@ -329,10 +329,40 @@ async def _assign_lane(req: MergeRequest) -> None:
         req.lane = 'normal'
 
 
+def _is_suspended(req: MergeRequest, fut: asyncio.Future) -> bool:
+    """Whether *fut* settled *req* with the merge worker's shutdown outcome.
+
+    Fail-open: a classification error is logged as a warning and taken as
+    not suspended, so the request takes the terminal path.
+    """
+    try:
+        return resolved_with_shutdown(fut)
+    except Exception:
+        logger.warning(
+            'enqueue_merge_request: could not classify the settle of '
+            'request_id=%s task_id=%s as suspended or terminal',
+            req.request_id, req.task_id, exc_info=True,
+        )
+        return False
+
+
+def _absorbed_ids(absorbing: _InFlightEntry | None) -> list[str]:
+    """The ids the registry slot *absorbing* resolves, or ``[]`` without one."""
+    return list(absorbing.absorbed_request_ids()) if absorbing is not None else []
+
+
 def _emit_merge_suspended(
-    event_store: EventStore | None, req: MergeRequest, reason: str | None,
+    event_store: EventStore | None,
+    req: MergeRequest,
+    reason: str | None,
+    *,
+    absorbing: _InFlightEntry | None,
 ) -> None:
     """Emit a merge_suspended event for *req*.  No-op when *event_store* is None.
+
+    *absorbing* is the registry slot *req* owned at enqueue, whose absorbed
+    ids the row lists: the journal keeps no waiters, so this row is their
+    only durable trace across the restart.
 
     Fail-open: an emit error is logged as a warning and never propagates.
     """
@@ -343,11 +373,16 @@ def _emit_merge_suspended(
             EventType.merge_suspended,
             task_id=req.task_id,
             phase='merge',
-            data={'request_id': req.request_id, 'branch': req.branch.bare_id, 'reason': reason},
+            data={
+                'request_id': req.request_id,
+                'branch': req.branch.bare_id,
+                'reason': reason,
+                'absorbed_request_ids': _absorbed_ids(absorbing),
+            },
         )
     except Exception:
         logger.warning(
-            'enqueue_merge_request: _on_finalized merge_suspended emit failed '
+            'enqueue_merge_request: merge_suspended emit failed '
             'for request_id=%s task_id=%s',
             req.request_id, req.task_id, exc_info=True,
         )
@@ -397,11 +432,7 @@ def _record_terminal(
                 task_id=req.task_id,
                 phase='merge',
                 data=record.merge_finalized_data(
-                    absorbed_request_ids=(
-                        list(absorbing.absorbed_request_ids())
-                        if absorbing is not None
-                        else []
-                    ),
+                    absorbed_request_ids=_absorbed_ids(absorbing),
                     queue_to_land_secs=round(time.monotonic() - queued_at, 3),
                 ),
             )

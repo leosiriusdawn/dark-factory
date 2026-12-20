@@ -464,7 +464,8 @@ class EventType(StrEnum):
     # 'Merge worker shutting down'.
     merge_finalized = 'merge_finalized'
     # A merge request suspended by a merge worker stop (task 6310).
-    # task_id-keyed; payload shape: {request_id, branch, reason}.  Sole emit
+    # task_id-keyed; payload shape: {request_id, branch, reason,
+    # absorbed_request_ids}, the last as on merge_finalized.  Sole emit
     # site: orchestrator/src/orchestrator/merge_lane/intake.py::enqueue_merge_request,
     # when the request's future is resolved with the merge worker's shutdown
     # outcome (orchestrator/src/orchestrator/merge_lane/suspension.py::resolved_with_shutdown).
