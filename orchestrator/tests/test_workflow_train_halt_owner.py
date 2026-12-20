@@ -840,7 +840,7 @@ async def test_train_halt_spawns_no_dry_run_investigation(
     workflow.worktree = worktree
     fake_worker.halt_for_wip('stash_failed')
 
-    outcome = await workflow._escalate_train_halt(  # type: ignore[attr-defined]
+    outcome = await workflow._escalate_train_halt(
         MergeOutcome(status='stash_failed', dirty_files=['README.md']), 'T-dry',
     )
     for _ in range(3):

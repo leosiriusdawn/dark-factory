@@ -297,8 +297,7 @@ def test_resume_all_clears_the_kind_and_the_operator_record(timed_halt: HaltStat
 def test_the_operator_halt_record_is_frozen_and_wires_its_three_fields() -> None:
     record = OperatorHalt('why', 'halt_merge_queue', since_ts=12.5)
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        record.reason = 'other'  # type: ignore[misc]
+    pytest.raises(dataclasses.FrozenInstanceError, setattr, record, 'reason', 'other')
     assert record.to_wire() == {'reason': 'why', 'holder': 'halt_merge_queue', 'since_ts': 12.5}
 
 

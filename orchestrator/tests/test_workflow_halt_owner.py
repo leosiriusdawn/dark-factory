@@ -697,30 +697,22 @@ _TRAIN_STATE = {
 
 
 def _forbid_waiting_helper(workflow: TaskWorkflow) -> None:
-    """§7.9 constraint (a), enforced STRUCTURALLY while the helper exists.
+    """§7.9 constraint (a), enforced STRUCTURALLY: the helper stays deleted.
 
     ``_submit_halt_escalation_and_wait`` owned the only
     ``except BaseException -> unhalt_wip('workflow_cancelled')`` cleanup on
     these paths.  A rewrite that merely BOUNDED the wait would keep that
     cleanup one stray cancellation away from un-halting the merge queue over a
-    dirty tree, so the helper was deleted (task 4838).  Should anything
-    reintroduce it, replace it with a raising stand-in so a call fails loudly
-    instead of silently waiting.  Once it is gone this is a no-op, and the
-    ``asyncio.wait_for`` bound plus the not-set escalation event carry the
-    "never waits" property.
+    dirty tree, so the helper was deleted (task 4838).  Reintroducing it fails
+    here, loudly; the ``asyncio.wait_for`` bound plus the not-set escalation
+    event carry the "never waits" property.
     """
-    if not hasattr(workflow, '_submit_halt_escalation_and_wait'):
-        return
-
-    async def _never(*_args, **_kwargs):
-        raise AssertionError(
-            'merge-halt handlers must NOT route through '
-            '_submit_halt_escalation_and_wait (spec §7.9 constraint (a)): its '
-            'except-BaseException cleanup unhalts the merge queue over a dirty '
-            'project_root'
-        )
-
-    workflow._submit_halt_escalation_and_wait = _never  # type: ignore[attr-defined]
+    assert not hasattr(workflow, '_submit_halt_escalation_and_wait'), (
+        'merge-halt handlers must NOT route through '
+        '_submit_halt_escalation_and_wait (spec §7.9 constraint (a)): its '
+        'except-BaseException cleanup unhalts the merge queue over a dirty '
+        'project_root'
+    )
 
 
 def _assert_row_matches_outcome(
@@ -998,9 +990,7 @@ async def test_wip_conflict_stamps_merge_retry_pending(
     workflow.worktree = tmp_path / 'wt'
     fake_worker.halt_for_wip('wip_halted')
 
-    outcome = await asyncio.wait_for(
-        _invoke_halt_handler(workflow, 'wip_halted'), timeout=10,
-    )
+    outcome = await _invoke_halt_handler(workflow, 'wip_halted')
 
     assert outcome == WorkflowOutcome.BLOCKED
     assert isinstance(workflow.scheduler, FakeScheduler)
@@ -1105,9 +1095,7 @@ async def test_merge_halt_block_spawns_no_dry_run_investigation(
     calls = _record_dry_run_spawns(monkeypatch, workflow)
     fake_worker.halt_for_wip(handler_id)
 
-    outcome = await asyncio.wait_for(
-        _invoke_halt_handler(workflow, handler_id), timeout=10,
-    )
+    outcome = await _invoke_halt_handler(workflow, handler_id)
     await _drain_spawned(workflow)
 
     assert outcome == expected_outcome
