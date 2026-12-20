@@ -3789,9 +3789,8 @@ class TaskWorkflow:
             if _r is not None:
                 return _r
             # Normal path: EXECUTE + VERIFY + REVIEW loop (with escalation retry)
-            outcome = await self._execute_verify_review_with_escalations()
-            if outcome != WorkflowOutcome.DONE:
-                return outcome
+            if (ended := await self._execute_until_merge_ready()) is not None:
+                return ended
 
             # MERGE + SUCCESS/finalise tail — extracted into _merge_and_finalise
             # (task 2795) so the merge-retry resume guard can reuse it. Always
@@ -4353,6 +4352,13 @@ class TaskWorkflow:
             )
         )
 
+    async def _execute_until_merge_ready(self) -> WorkflowOutcome | None:
+        """None once the branch is ready for the merge phase; otherwise the outcome that ends the dispatch, including a DONE the machine already absorbed, which has nothing to merge."""
+        outcome = await self._execute_verify_review_with_escalations()
+        if outcome is WorkflowOutcome.DONE and not self.machine.is_terminal():
+            return None
+        return outcome
+
     async def _execute_verify_review_with_escalations(self) -> WorkflowOutcome:
         """EXECUTE, VERIFY+DEBUGFIX and REVIEW, waiting out and resuming after each gating escalation.
 
@@ -4554,7 +4560,7 @@ class TaskWorkflow:
                     _merge_result = await self._run_merge_phase(branch_name, repair_first=repair_first)
                 except SettleVerifyRed as red:
                     _back = await self._back_from_settle_to_debug_loop(red)
-                    if _back != WorkflowOutcome.DONE:
+                    if _back is not None:
                         return _back
                     repair_first = None
                     reviewed = await self._reviewed_tip()
@@ -4597,19 +4603,19 @@ class TaskWorkflow:
                 )
         return outcome
 
-    async def _back_from_settle_to_debug_loop(self, red: SettleVerifyRed) -> WorkflowOutcome:
+    async def _back_from_settle_to_debug_loop(self, red: SettleVerifyRed) -> WorkflowOutcome | None:
         """The way back from the settle at merge entry (plans/start-on-queued-work-prd.md 5.6 step 5).
 
         The task does not submit: its attempt stays working, the steward of
         the merge phase is stopped, and the execute-verify-review loop runs
         again (no EXECUTE iteration, the debugger under the ordinary verify
-        budget, a review of its change). DONE sends the caller back to the
+        budget, a review of its change). None sends the caller back to the
         top of the merge phase, where the task settles again; its first-enqueue
         time was stamped at the first merge entry and is kept.
         """
         logger.info('Task %s: %s; back to the debug loop', self.task_id, red)
         await self._stop_and_clear_steward()
-        return await self._execute_verify_review_with_escalations()
+        return await self._execute_until_merge_ready()
 
     async def _reviewed_tip(self) -> ReviewedTip:
         """The head the final review passed and its fork point, read before the merge: once the branch lands, main contains the head."""
@@ -7367,7 +7373,9 @@ class TaskWorkflow:
         revises is read, so a pass whose plan is restored keeps it spent and
         cannot refire. On success this mirrors ``_plan``'s tail: premise
         write-back, the provenance stamp, the re-baseline, ``plan_revalidated``,
-        then the scope reconcile, where a refused widen requeues.
+        then the scope reconcile, where a refused widen requeues. Any other
+        outcome already settled the dispatch, as ``_plan``'s non-PLANNED
+        outcomes do in ``_drive``.
         """
         assert self.artifacts is not None
         stamp_branch_growth(self.artifacts, BranchGrowth.spent)
@@ -10778,6 +10786,11 @@ class TaskWorkflow:
             # EXECUTE
             self._enter_phase(WorkflowState.EXECUTE)
             exec_outcome = await self._execute_iterations()
+            # A nested exit (a growth revalidation's planning outcome, task 5732, or
+            # _block_on_a_lost_plan) already recorded how this dispatch ends: re-blocking
+            # would overwrite its TerminalReport, and VERIFY cannot follow an absorbed state.
+            if self.state is WorkflowState.BLOCKED or self.machine.is_terminal():
+                return exec_outcome
             if exec_outcome == WorkflowOutcome.ESCALATED:
                 return WorkflowOutcome.ESCALATED
             # REQUEUED: the 5xx-attributed transient exit (PRD γ / contract
