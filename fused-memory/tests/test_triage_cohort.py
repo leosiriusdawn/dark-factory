@@ -472,6 +472,7 @@ def test_owed_since_is_derived_from_the_op_the_previous_evaluation_returned() ->
 
 
 @pytest.mark.defect('review:14600:cabf77c52b40')
+@pytest.mark.defect('review:14600:d5d1d6720a44')
 def test_an_op_reopened_and_then_purged_keeps_the_answers_it_last_resolved() -> None:
     # A sibling lands on the parent, so ε marks the preview's RENDERED answer
     # stale; an evaluation sees it owing; then the pair is purged before ε re-asks.
