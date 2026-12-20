@@ -6,7 +6,7 @@ task re-reads the write's final parent and enrolls the trial in
 ``services/triage_store.py::TriageStore`` (``plans/write-triage-shadow-prd.md``
 §1 population and writer, §4 evidence, §6 the 128-slot handoff and counted
 gaps). A dropped write carries its write_op_id into the store, and close
-records what the observer still holds, so each is counted once and never
+records every write the observer still owns, so each is counted once and never
 also as a missing offer. Logs carry ids and enum values only, never note
 text. Starting, supervising and stopping the observer in the server's
 lifetime is leaf η's supervisor; this module only provides start, drained
@@ -54,7 +54,9 @@ from fused_memory.server.write_triage_judge import (
 )
 from fused_memory.services.triage_evidence import (
     TRIAL_PHASES,
+    EpochState,
     GapReason,
+    JournalAudit,
     OfferOutcome,
     OfferResult,
     PendingTrial,
@@ -82,8 +84,14 @@ from fused_memory.services.triage_observation import (
     TrialMeasures,
     VerdictCall,
 )
-from fused_memory.services.triage_store import MAX_PAGE, TriageStore, TriageStoreUnavailable
+from fused_memory.services.triage_store import (
+    MAX_PAGE,
+    TriageStore,
+    TriageStoreUnavailable,
+    require_page,
+)
 from fused_memory.services.write_journal import (
+    JournaledAdd,
     Mem0IntentStatus,
     Mem0WriteReceipt,
     UndecodableJournalRow,
@@ -96,7 +104,7 @@ logger = logging.getLogger(__name__)
 ParentReader = Callable[[str, str], Awaitable[TargetRecord | None]]
 
 HANDOFF_CAPACITY = 128
-#: Dropped write_op_ids held for the store; past this a drop is counted in status() only.
+#: Dropped write_op_ids buffered for the store; past this a drop is counted in status() only.
 DROP_ID_CAPACITY = 256
 #: Candidate decisions in flight at once (PRD §6: two candidate requests in flight total).
 SCORE_CONCURRENCY = 2
@@ -141,20 +149,31 @@ class ObserverStatus:
     drops_pending_record: int
     #: Dropped writes past the id buffer's bound: counted here, never in the store.
     drops_unrecorded: int
-    #: Journal rows a settle or audit pass could not decode: each skipped as its own fault, never a wedge.
-    undecodable_rows: int
+    #: Journal reads that could not decode, each skipped as its own fault, never a wedge. It counts
+    #: reads, so a settle pass re-reading a poisoned trial counts it again; the distinct, durable
+    #: count is the store's per-write UNDECODABLE_JOURNAL_ROW gap.
+    undecodable_reads: int
 
 
 @dataclass(frozen=True, slots=True)
 class AuditSummary:
-    """One audit pass: journal adds read, writes no trial was offered for, and ``settled``.
+    """One audit pass: journal adds read, the store's settle answers, and the per-write gaps it recorded.
 
-    ``settled`` holds the store's settle answers by outcome, UNENROLLED included.
+    ``settled`` holds the store's settle answers by outcome, UNENROLLED
+    included. ``gaps`` holds the per-write gaps this pass newly recorded, by
+    reason. ``applied`` is False when the JOURNAL watermark moved under the
+    pass: it then records nothing, and any rows it read past the winning
+    pass's position are audited again by the next pass. A pass that read no
+    row has nothing to apply, so it reports True.
     """
 
     scanned: int
     settled: Mapping[SettleOutcome, int]
-    missing_offers: int
+    gaps: Mapping[GapReason, int]
+    applied: bool
+
+
+_NOTHING_AUDITED = AuditSummary(0, MappingProxyType({}), MappingProxyType({}), applied=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,7 +279,7 @@ def _utc_now() -> datetime:
 class TriageObserver:
     """Bounded handoff from the write path to the trial store. Construct, ``start()``, and ``await aclose()``.
 
-    Drops keep their write_op_id for the store, and ``aclose`` records every write it still holds.
+    Drops keep their write_op_id for the store, and ``aclose`` records every write it still owns.
     """
 
     def __init__(
@@ -296,7 +315,8 @@ class TriageObserver:
         self._dropped = 0
         self._drop_id_capacity = drop_id_capacity
         self._drops: list[_Drop] = []
-        self._drops_in_flush = 0
+        #: write_op_ids a _flush_drops call has taken from the buffer and not yet finished with.
+        self._drops_in_flush: dict[str, None] = {}
         self._drops_unrecorded = 0
         self._offers: collections.Counter[OfferOutcome] = collections.Counter()
         self._store_faults = 0
@@ -305,8 +325,8 @@ class TriageObserver:
         self._redirects_dropped = 0
         self._in_flight: _Offered | None = None
         #: write_op_ids queued in the handoff or in _process: the audit stops before their journal rows.
-        self._held: dict[str, None] = {}
-        self._undecodable_rows = 0
+        self._handed_off: dict[str, None] = {}
+        self._undecodable_reads = 0
 
     # -- the write path's side ---------------------------------------------
 
@@ -323,7 +343,7 @@ class TriageObserver:
             if self._closed:
                 raise asyncio.QueueFull
             self._queue.put_nowait(_Offered(write_op_id, capture, self._clock()))
-            self._held[write_op_id] = None
+            self._handed_off[write_op_id] = None
         except asyncio.QueueFull:
             self._dropped += 1
             reason = GapReason.OBSERVER_CLOSED if self._closed else GapReason.HANDOFF_FULL
@@ -363,34 +383,37 @@ class TriageObserver:
         await self._queue.join()
 
     async def aclose(self) -> None:
-        """Stop accepting notices, cancel the drainer, and record what is still held; never raises.
+        """Stop accepting notices, cancel the drainer, and record every write it still owns; never raises.
 
         Every queued write and the one in flight become OBSERVER_CLOSED drops,
-        flushed with the buffered ones in one final pass. When the store
-        cannot be reached the ids stay buffered and the fault is counted. A
-        second close is a no-op.
+        flushed with the buffered ones in one final pass. The in-flight drop
+        is buffered before the drainer is cancelled, so the write is owned by
+        the observer at every instant and an audit already reading never
+        sees it as missing; if its trial enrolled before the cancel landed,
+        the store skips the id. When the store cannot be reached the ids stay
+        buffered and the fault is counted. A second close is a no-op.
         """
         if self._closed:
             return
         self._closed = True
         in_flight = self._in_flight
+        if in_flight is not None:
+            self._buffer_drops([_Drop(in_flight.write_op_id, GapReason.OBSERVER_CLOSED, in_flight.at)])
         drainer, self._drainer = self._drainer, None
         if drainer is not None:
             drainer.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await drainer
-        held: list[_Drop] = []
+        closing: list[_Drop] = []
         while not self._queue.empty():
             notice = self._queue.get_nowait()
             self._queue.task_done()
             if isinstance(notice, _Offered):
-                held.append(_Drop(notice.write_op_id, GapReason.OBSERVER_CLOSED, notice.at))
+                closing.append(_Drop(notice.write_op_id, GapReason.OBSERVER_CLOSED, notice.at))
             else:
                 self._redirects_dropped += 1
-        if in_flight is not None:
-            held.append(_Drop(in_flight.write_op_id, GapReason.OBSERVER_CLOSED, in_flight.at))
-        self._held.clear()
-        self._buffer_drops(held)
+        self._handed_off.clear()
+        self._buffer_drops(closing)
         await self._counted_flush('close')
 
     async def _counted_flush(self, subject: str) -> None:
@@ -418,7 +441,7 @@ class TriageObserver:
             running=self._drainer is not None and not self._drainer.done(),
             drops_pending_record=len(self._drops),
             drops_unrecorded=self._drops_unrecorded,
-            undecodable_rows=self._undecodable_rows,
+            undecodable_reads=self._undecodable_reads,
         )
 
     # -- dropped write_op_ids ------------------------------------------------
@@ -433,8 +456,8 @@ class TriageObserver:
         """Record every buffered drop in the store by its write_op_id, under the live epoch.
 
         The buffer is taken before the first await, so a drop made meanwhile
-        waits for the next flush; the taken drops stay counted as held until
-        this flush ends, so a concurrent audit can see them. With no live
+        waits for the next flush; the taken ids stay in ``_drops_in_flush``
+        until this flush ends, so a concurrent audit can see them. With no live
         epoch the drops are discarded; a drop older than the epoch's arming
         is not the epoch's. On a failure the drops not yet recorded go back
         to the front of the buffer, and the error propagates.
@@ -443,7 +466,7 @@ class TriageObserver:
         if not drops:
             return
         remaining = drops
-        self._drops_in_flush += len(drops)
+        self._drops_in_flush.update(dict.fromkeys(drop.write_op_id for drop in drops))
         try:
             epoch = await self._store.current_epoch()
             if epoch is None or epoch.phase not in TRIAL_PHASES:
@@ -467,7 +490,16 @@ class TriageObserver:
             self._buffer_drops(remaining, front=True)
             raise
         finally:
-            self._drops_in_flush -= len(drops)
+            for drop in drops:
+                self._drops_in_flush.pop(drop.write_op_id, None)
+
+    def _observer_owns(self, write_op_id: str) -> bool:
+        """Whether the observer still owns *write_op_id*: handed off, buffered as a drop, or in a flush."""
+        return (
+            write_op_id in self._handed_off
+            or write_op_id in self._drops_in_flush
+            or any(drop.write_op_id == write_op_id for drop in self._drops)
+        )
 
     # -- the drainer ---------------------------------------------------------
 
@@ -495,7 +527,7 @@ class TriageObserver:
             finally:
                 self._in_flight = None
                 if isinstance(notice, _Offered):
-                    self._held.pop(notice.write_op_id, None)
+                    self._handed_off.pop(notice.write_op_id, None)
                 self._queue.task_done()
 
     async def _count_redirects(self, notice: _Redirects) -> None:
@@ -567,7 +599,7 @@ class TriageObserver:
         try:
             journaled = await self._journal.mem0_receipt(write_op_id)
         except UndecodableJournalRow as exc:
-            self._undecodable_rows += 1
+            self._undecodable_reads += 1
             logger.warning(
                 'triage observer: journal row of write_op_id=%s does not decode (%s); skipped',
                 write_op_id, exc.cause,
@@ -587,7 +619,8 @@ class TriageObserver:
 
         A journal read failure ends the pass: what was settled before it stays
         settled. A trial whose journal row does not decode is that row's
-        fault: it is counted in ``status().undecodable_rows`` and stays
+        fault: each read of it is counted in ``status().undecodable_reads``
+        (so every pass that re-reads it counts it again), the trial stays
         OFFERED, and the pass goes on to the next trial; the store's receipt
         expiry ends it if the row never decodes.
         """
@@ -604,63 +637,65 @@ class TriageObserver:
         return MappingProxyType(dict(counts))
 
     async def audit_journal(self, limit: int) -> AuditSummary:
-        """Reconcile up to *limit* journaled MCP adds past the JOURNAL watermark against the trials.
+        """Reconcile up to *limit* journaled adds past the JOURNAL watermark against the trials.
 
-        A known write is settled from its receipt. An add of a triaged
-        category made at or after the epoch was armed, with no trial, is a
-        MISSING_OFFER gap, counted once per write_op_id: an attach and its
-        fallback share one id, and the store records each counted id so a
-        later intent of the same write settles UNENROLLED. The watermark
-        then advances to the last row read, so a reopen never recounts.
-        Adds younger than the settle grace wait.
+        *limit* is one store page (1 to ``MAX_PAGE``), refused with
+        ValueError before anything is flushed, read or settled. Adds younger
+        than the settle grace wait. A known write is settled from its
+        receipt; an add owed an offer with no trial is one per-write gap
+        (:func:`_row_gap` names which), counted once per write_op_id; at
+        most one per row read, so a pass's gaps always fit one page. The
+        gaps and the JOURNAL watermark covering them persist as one unit, so
+        a journal range is audited at most once and a reopen never recounts;
+        ``applied`` in the summary says whether this pass was that once.
 
-        Dropped ids are flushed first, so a dropped write settles UNENROLLED
-        rather than counting as missing; while any dropped id is still held
-        unrecorded, buffered or taken by a flush still in flight, the pass
-        reads nothing, since a held write would read as missing now and as
-        dropped once recorded. A write whose notice is still queued or in
-        the drainer ends the pass just before its row, the watermark short
-        of it, so it is audited once enrolled; the rows before it are read.
-        A row that does not decode is counted in ``status()`` and passed.
-        The gap rows and the watermark covering them are persisted as one unit.
+        The pass reads nothing while a dropped id is not yet recorded, and
+        stops just before a row whose write the observer still owns (handed
+        off, or its drop buffered or in a flush), so that write is audited
+        once enrolled or recorded, never counted missing first.
         """
+        require_page(limit)
         await self._counted_flush('audit')
         if self._drops or self._drops_in_flush:
-            return AuditSummary(0, MappingProxyType({}), 0)
+            return _NOTHING_AUDITED
         epoch = await self._store.current_epoch()
         if epoch is None or epoch.phase not in TRIAL_PHASES:
-            return AuditSummary(0, MappingProxyType({}), 0)
+            return _NOTHING_AUDITED
         after = (await self._store.watermarks(epoch.epoch_id)).get(WatermarkSource.JOURNAL, 0)
         now = self._clock()
         try:
-            rows = await self._journal.scan_mcp_adds(
+            rows = await self._journal.scan_mcp_and_interrupted_adds(
                 after_rowid=after, created_before=now - self._settle_grace, limit=limit,
             )
         except Exception:
             self._journal_faults += 1
             raise
         settled: collections.Counter[SettleOutcome] = collections.Counter()
-        missing: dict[str, None] = {}
+        gap_ids: dict[GapReason, dict[str, None]] = {}
         read = 0
         for row in rows:
-            if row.write_op_id in self._held:
+            if self._observer_owns(row.write_op_id):
                 break
             read += 1
+            outcome: SettleOutcome | None
             try:
                 receipt = await self._receipt(row.write_op_id, row.created_at)
             except UndecodableJournalRow:
-                continue
-            outcome = (await self._store.settle(receipt)).outcome
-            if outcome is SettleOutcome.UNKNOWN_WRITE_OP:
-                if row.category in _TRIAGED_CATEGORIES and row.created_at >= epoch.armed_at:
-                    missing[row.write_op_id] = None
+                outcome = None
             else:
-                settled[outcome] += 1
-        if read:
-            await self._store.record_journal_audit(
-                epoch.epoch_id, tuple(missing), rows[read - 1].rowid, now,
-            )
-        return AuditSummary(read, MappingProxyType(dict(settled)), len(missing))
+                outcome = (await self._store.settle(receipt)).outcome
+                if outcome is not SettleOutcome.UNKNOWN_WRITE_OP:
+                    settled[outcome] += 1
+            reason = _row_gap(row, epoch, outcome)
+            if reason is not None:
+                gap_ids.setdefault(reason, {})[row.write_op_id] = None
+        if not read:
+            return _NOTHING_AUDITED
+        result = await self._store.record_journal_audit(JournalAudit(
+            epoch_id=epoch.epoch_id, after=after, position=rows[read - 1].rowid,
+            gaps={reason: tuple(ids) for reason, ids in gap_ids.items()}, at=now,
+        ))
+        return AuditSummary(read, MappingProxyType(dict(settled)), result.recorded, applied=result.applied)
 
     async def score_pending(self, model_call: ResponsesCall, *, limit: int) -> ScoreSummary:
         """Run the candidate on up to *limit* settled, linked trials, at most two at once.
@@ -747,6 +782,32 @@ class TriageObserver:
         if record.parent_id is not None:
             return TargetState.REPARENTED, None
         return TargetState.READ, record
+
+
+def _owed_offer(row: JournaledAdd, epoch: EpochState) -> bool:
+    """Whether the journaled add *row* was owed an offer under *epoch*: the one home of audit eligibility.
+
+    A triaged category, created at or after the epoch was armed.
+    """
+    return row.category in _TRIAGED_CATEGORIES and row.created_at >= epoch.armed_at
+
+
+def _row_gap(row: JournaledAdd, epoch: EpochState, outcome: SettleOutcome | None) -> GapReason | None:
+    """The per-write gap the audited *row* is under *epoch*, or None; *outcome* None means it did not decode.
+
+    Only an add owed an offer with no trial is a gap. Its row not decoding is
+    UNDECODABLE_JOURNAL_ROW (the store skips it if the write holds a trial);
+    otherwise it is MISSING_OFFER when its write_ops row landed, and
+    INTERRUPTED when it did not, since a process death or a recovery path
+    left only its intent.
+    """
+    if outcome is not None and outcome is not SettleOutcome.UNKNOWN_WRITE_OP:
+        return None
+    if not _owed_offer(row, epoch):
+        return None
+    if outcome is None:
+        return GapReason.UNDECODABLE_JOURNAL_ROW
+    return GapReason.MISSING_OFFER if row.write_op_logged else GapReason.INTERRUPTED
 
 
 def _measures(capture: TriageCapture, target_state: TargetState, child_sha256: str) -> TrialMeasures:

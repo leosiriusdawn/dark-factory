@@ -47,6 +47,7 @@ from server.write_triage_harness import configure_triage_config
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server import triage_candidate, write_triage
 from fused_memory.server.triage_candidate import CallerControl, CallFault, CandidateAction
+from fused_memory.server.triage_observer import ParentReader as ParentReaderFn
 from fused_memory.server.triage_observer import TriageCapture, TriageObserver, settings_digest
 from fused_memory.services.triage_evidence import (
     EpochState,
@@ -76,6 +77,7 @@ from fused_memory.services.triage_observation import (
     TargetState,
 )
 from fused_memory.services.triage_store import (
+    MAX_PAGE,
     TriageStore,
     TriageStoreUnavailable,
     UnavailableReason,
@@ -109,7 +111,7 @@ def reader() -> ParentReader:
 
 
 def _observer(
-    store: TriageStore, journal: WriteJournal, reader: ParentReader, **kwargs,
+    store: TriageStore, journal: WriteJournal, reader: ParentReaderFn, **kwargs,
 ) -> TriageObserver:
     kwargs.setdefault('clock', SettableClock())
     kwargs.setdefault('read_deadline_s', 1.0)
@@ -646,6 +648,98 @@ class TestAuditJournal:
         assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] > 0
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('limit_b', [50, 1], ids=['same-rows', 'fewer-rows'])
+    async def test_overlapping_audit_passes_record_each_write_once(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock, monkeypatch: pytest.MonkeyPatch, limit_b: int,
+    ):
+        """A pass that read from a watermark another pass has since moved records nothing and raises nothing."""
+        store, epoch = live
+        for op in ('op-unoffered-1', 'op-unoffered-2'):
+            await journal_write_op(journal, op)
+            await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{op}',))
+        clock.advance(GRACE * 2)
+        last_rowid = (await journal.scan_mcp_and_interrupted_adds(
+            after_rowid=0, created_before=clock() - GRACE, limit=50,
+        ))[-1].rowid
+        record_journal_audit = store.record_journal_audit
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[None] = []
+
+        async def first_waits(*args, **kwargs):
+            calls.append(None)
+            if len(calls) == 1:
+                entered.set()
+                await release.wait()
+            return await record_journal_audit(*args, **kwargs)
+
+        monkeypatch.setattr(store, 'record_journal_audit', first_waits)
+
+        pass_b = asyncio.create_task(settling.audit_journal(limit_b))
+        try:
+            await entered.wait()
+            pass_a = await settling.audit_journal(50)
+        finally:
+            release.set()
+        summary_b = await pass_b
+
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 2
+        reported = sum(s.gaps.get(GapReason.MISSING_OFFER, 0) for s in (pass_a, summary_b))
+        assert reported == 2
+        assert (pass_a.applied, summary_b.applied) == (True, False)
+        assert summary_b.gaps == {}
+        assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] == last_rowid
+
+    @pytest.mark.asyncio
+    async def test_a_stale_pass_that_read_further_leaves_its_extra_rows_to_the_next_pass(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A stale pass says so: rows it read past the winning pass's position are audited by the next pass."""
+        store, epoch = live
+        for op in ('op-unoffered-1', 'op-unoffered-2'):
+            await journal_write_op(journal, op)
+            await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{op}',))
+        clock.advance(GRACE * 2)
+        rows = await journal.scan_mcp_and_interrupted_adds(
+            after_rowid=0, created_before=clock() - GRACE, limit=50,
+        )
+        record_journal_audit = store.record_journal_audit
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[None] = []
+
+        async def first_waits(*args, **kwargs):
+            calls.append(None)
+            if len(calls) == 1:
+                entered.set()
+                await release.wait()
+            return await record_journal_audit(*args, **kwargs)
+
+        monkeypatch.setattr(store, 'record_journal_audit', first_waits)
+
+        further = asyncio.create_task(settling.audit_journal(50))
+        try:
+            await entered.wait()
+            winner = await settling.audit_journal(1)
+        finally:
+            release.set()
+        stale = await further
+
+        assert (winner.applied, winner.scanned, winner.gaps) == (True, 1, {GapReason.MISSING_OFFER: 1})
+        assert (stale.applied, stale.scanned, stale.gaps) == (False, 2, {})
+        assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] == rows[0].rowid
+
+        following = await settling.audit_journal(50)
+
+        assert (following.applied, following.scanned, following.gaps) == (
+            True, 1, {GapReason.MISSING_OFFER: 1},
+        )
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 2
+        assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] == rows[-1].rowid
+
+    @pytest.mark.asyncio
     async def test_a_write_younger_than_grace_is_not_audited_yet(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
     ):
@@ -653,9 +747,67 @@ class TestAuditJournal:
         await journal_write_op(journal, 'op-young')
         await journal_intent(journal, 'op-young', status=Mem0IntentStatus.PENDING)
 
-        await settling.audit_journal(50)
+        summary = await settling.audit_journal(50)
+
+        assert (summary.applied, summary.scanned, summary.gaps) == (True, 0, {})
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14669:e5e4e97adb3a')
+    @pytest.mark.parametrize('limit', [0, -1, MAX_PAGE + 1], ids=['zero', 'negative', 'over-a-page'])
+    async def test_a_limit_outside_one_page_is_refused_before_anything_is_read(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock, limit: int,
+    ):
+        """A pass reads at most one store page, so its gaps always fit the page the store accepts."""
+        store, epoch = live
+        (known,) = await _enrolled(settling, capture())
+        await journal_write_op(journal, known)
+        await journal_intent(journal, known, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-k',))
+        missing = 'op-never-offered'
+        await journal_write_op(journal, missing)
+        await journal_intent(journal, missing, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-m',))
+        clock.advance(GRACE * 2)
+
+        with pytest.raises(ValueError, match=f'1 to {MAX_PAGE} rows; got {limit}$'):
+            await settling.audit_journal(limit)
 
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 0
+        assert WatermarkSource.JOURNAL not in await store.watermarks(epoch.epoch_id)
+        assert (await _record(store, known)).state is TrialState.OFFERED
+
+        summary = await settling.audit_journal(MAX_PAGE)
+
+        assert summary.gaps == {GapReason.MISSING_OFFER: 1}
+        assert (await _record(store, known)).state is TrialState.SETTLED
+
+    @pytest.mark.asyncio
+    async def test_a_bulk_bypass_is_audited_one_page_per_pass(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock,
+    ):
+        """A producer bypassing the hook in bulk is drained a page per pass, never wedged."""
+        store, epoch = live
+        for n in range(MAX_PAGE + 4):
+            op = f'op-bulk-{n}'
+            await journal_write_op(journal, op)
+            await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{n}',))
+        clock.advance(GRACE * 2)
+        last_rowid = (await journal.scan_mcp_and_interrupted_adds(
+            after_rowid=0, created_before=clock() - GRACE, limit=MAX_PAGE + 4,
+        ))[-1].rowid
+
+        first = await settling.audit_journal(MAX_PAGE)
+
+        assert first.scanned == MAX_PAGE
+        assert first.gaps == {GapReason.MISSING_OFFER: MAX_PAGE}
+
+        second = await settling.audit_journal(MAX_PAGE)
+
+        assert second.scanned == 4
+        assert second.gaps == {GapReason.MISSING_OFFER: 4}
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == MAX_PAGE + 4
+        assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] == last_rowid
 
 
 class TestOverflowIsNotAMissingOffer:
@@ -696,7 +848,7 @@ class TestOverflowIsNotAMissingOffer:
             assert gaps[GapReason.MISSING_OFFER] == 0
             assert gaps[GapReason.HANDOFF_FULL] == 1
             assert gaps[GapReason.QUEUE_FULL] == 1
-            assert summary.missing_offers == 0
+            assert summary.gaps == {}
             record = await _record(store, op_a)
             assert record.state is TrialState.SETTLED
             assert record.stored_id == 'mem-0'
@@ -880,7 +1032,7 @@ class TestUnenrolledOffers:
             assert gaps[GapReason.HANDOFF_FULL] == 1
             assert gaps[GapReason.MISSING_OFFER] == 0
             assert summary.settled[SettleOutcome.UNENROLLED] == 1
-            assert summary.missing_offers == 0
+            assert summary.gaps == {}
         finally:
             await observer.aclose()
 
@@ -918,7 +1070,7 @@ class TestUnenrolledOffers:
             await observer.audit_journal(50)
 
             gaps = await store.gap_counts(epoch.epoch_id)
-            assert first.missing_offers == 0
+            assert first.gaps == {}
             assert gaps[GapReason.MISSING_OFFER] == 0
             assert gaps[GapReason.HANDOFF_FULL] == 1
         finally:
@@ -966,8 +1118,8 @@ class TestUnenrolledOffers:
             after = await observer.audit_journal(50)
 
             gaps = await store.gap_counts(epoch.epoch_id)
-            assert during.missing_offers == 0
-            assert after.missing_offers == 0
+            assert during.gaps == {}
+            assert after.gaps == {}
             assert gaps[GapReason.MISSING_OFFER] == 0
             assert gaps[GapReason.HANDOFF_FULL] == 1
             assert after.settled[SettleOutcome.UNENROLLED] == 1
@@ -1060,17 +1212,21 @@ class TestAuditReadsEachWriteOnce:
 
         missing = 0
         for _ in range(2 // page + 1):
-            missing += (await settling.audit_journal(page)).missing_offers
+            missing += (await settling.audit_journal(page)).gaps.get(GapReason.MISSING_OFFER, 0)
 
         assert missing == 1
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
 
     @pytest.mark.asyncio
-    async def test_an_add_whose_write_ops_row_never_landed_is_a_missing_offer(
+    async def test_an_add_whose_write_ops_row_never_landed_is_an_interrupted_write(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
         journal: WriteJournal, clock: SettableClock,
     ):
-        """A process death mid-write leaves the intent and no write_ops row; it is still a visible gap."""
+        """A process death mid-write leaves the intent and no write_ops row: a visible gap, not a missing offer.
+
+        test_counts_a_missing_offer_once_and_settles_a_known_write stays the
+        positive control: a logged MCP add no producer offered is still MISSING_OFFER.
+        """
         store, epoch = live
         await journal_intent(
             journal, 'op-interrupted', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-late',),
@@ -1079,8 +1235,10 @@ class TestAuditReadsEachWriteOnce:
 
         summary = await settling.audit_journal(50)
 
-        assert summary.missing_offers == 1
-        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
+        assert summary.gaps == {GapReason.INTERRUPTED: 1}
+        gaps = await store.gap_counts(epoch.epoch_id)
+        assert gaps[GapReason.INTERRUPTED] == 1
+        assert gaps[GapReason.MISSING_OFFER] == 0
 
     @pytest.mark.asyncio
     async def test_a_queued_notice_is_audited_after_it_is_enrolled_not_before(
@@ -1104,9 +1262,9 @@ class TestAuditReadsEachWriteOnce:
             await _drain(observer)
             after = await observer.audit_journal(50)
 
-            assert (held.scanned, held.missing_offers) == (1, 1)
+            assert (held.scanned, held.gaps) == (1, {GapReason.MISSING_OFFER: 1})
             assert after.settled == {SettleOutcome.SETTLED: 1}
-            assert after.missing_offers == 0
+            assert after.gaps == {}
             assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] > first_mark
             assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
             record = await _record(store, queued)
@@ -1169,14 +1327,13 @@ class TestUndecodableJournalRows:
         await journal_intent(journal, healthy, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-h',))
         faults = settling.status().journal_faults
 
-        for _ in range(2):
-            counts = await settling.settle_offered(10)
-            assert counts == {SettleOutcome.SETTLED: 1} or counts == {}
+        passes = [await settling.settle_offered(10) for _ in range(2)]
 
+        assert [dict(counts) for counts in passes] == [{SettleOutcome.SETTLED: 1}, {}]
         assert (await _record(store, healthy)).state is TrialState.SETTLED
         assert (await _record(store, poisoned)).state is TrialState.OFFERED
         status = settling.status()
-        assert status.undecodable_rows == 2
+        assert status.undecodable_reads == 2
         assert status.journal_faults == faults
 
     @pytest.mark.asyncio
@@ -1196,7 +1353,104 @@ class TestUndecodableJournalRows:
         first = await settling.audit_journal(50)
         again = await settling.audit_journal(50)
 
-        assert (first.scanned, first.missing_offers) == (2, 1)
+        assert first.scanned == 2
+        assert first.gaps == {GapReason.MISSING_OFFER: 1, GapReason.UNDECODABLE_JOURNAL_ROW: 1}
         assert again.scanned == 0
-        assert settling.status().undecodable_rows == 1
-        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
+        assert settling.status().undecodable_reads == 1
+        gaps = await store.gap_counts(epoch.epoch_id)
+        assert gaps[GapReason.UNDECODABLE_JOURNAL_ROW] == 1
+        assert gaps[GapReason.MISSING_OFFER] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_poisoned_row_of_an_enrolled_write_is_no_gap(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock,
+    ):
+        store, epoch = live
+        (enrolled,) = await _enrolled(settling, capture('wk-enrolled'))
+        await journal_write_op(journal, enrolled)
+        _poison(journal, await journal_intent(
+            journal, enrolled, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-e',),
+        ))
+        clock.advance(GRACE * 2)
+
+        await settling.audit_journal(50)
+
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.UNDECODABLE_JOURNAL_ROW] == 0
+        assert (await _record(store, enrolled)).state is TrialState.OFFERED
+        assert settling.status().undecodable_reads == 1
+
+
+class TestCloseDuringAudit:
+    """A write the observer still owns when it closes is OBSERVER_CLOSED, even to an audit already reading."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('where', ['buffered', 'in_flush'])
+    async def test_a_write_in_flight_at_close_is_observer_closed_not_missing(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, clock: SettableClock,
+        monkeypatch: pytest.MonkeyPatch, where: str,
+    ):
+        """The cases differ only in when the held audit resumes: 'buffered' as close cancels the read, with
+        the drop buffered; 'in_flush' once close's flush has taken the drop and not yet recorded it."""
+        store, epoch = live
+        reading = asyncio.Event()
+        scanned = asyncio.Event()
+        flushing = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hung_reader(project_id: str, memory_id: str) -> None:
+            reading.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if where == 'buffered':
+                    release.set()
+                raise
+
+        # A large read deadline keeps the hung read from timing out and enrolling the trial.
+        observer = _observer(store, journal, hung_reader, clock=clock, settle_grace=GRACE, read_deadline_s=3600)
+        try:
+            op = observer.offer(capture('wk-a', decision=attach_decision()))
+            observer.start()
+            await reading.wait()
+            await journal_write_op(journal, op)
+            await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-a',))
+            clock.advance(GRACE * 2)
+            (op_row,) = await journal.scan_mcp_and_interrupted_adds(
+                after_rowid=0, created_before=clock() - GRACE, limit=50,
+            )
+
+            scan = journal.scan_mcp_and_interrupted_adds
+
+            async def scan_then_wait(**kwargs):
+                rows = await scan(**kwargs)
+                scanned.set()
+                await release.wait()
+                return rows
+
+            monkeypatch.setattr(journal, 'scan_mcp_and_interrupted_adds', scan_then_wait)
+            audit = asyncio.create_task(observer.audit_journal(50))
+            await scanned.wait()
+            record_unenrolled = store.record_unenrolled
+
+            async def flush_after_audit(*args, **kwargs):
+                flushing.set()
+                if where == 'in_flush':
+                    release.set()
+                await asyncio.wait({audit})
+                return await record_unenrolled(*args, **kwargs)
+
+            monkeypatch.setattr(store, 'record_unenrolled', flush_after_audit)
+
+            await observer.aclose()
+            summary = await audit
+
+            assert flushing.is_set()
+            gaps = await store.gap_counts(epoch.epoch_id)
+            assert gaps[GapReason.MISSING_OFFER] == 0
+            assert gaps[GapReason.OBSERVER_CLOSED] == 1
+            assert summary.gaps == {}
+            assert (await store.watermarks(epoch.epoch_id)).get(WatermarkSource.JOURNAL, 0) < op_row.rowid
+        finally:
+            release.set()
+            await observer.aclose()
