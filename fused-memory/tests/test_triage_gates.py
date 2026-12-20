@@ -584,6 +584,34 @@ def test_an_unaudited_treated_change_waits_then_expires() -> None:
     assert expired.outcome is GateOutcome.STOP and GateReason.EVIDENCE_EXPIRED in expired.reasons
 
 
+@pytest.mark.defect('review:14600:69e8c97efc5d')
+def test_a_change_applied_after_the_canary_cut_stays_monitored_in_full() -> None:
+    tail_spec = CohortSpec(writes=10, linked=1, matched_wrong=1, matched_useful=0, vetoed_wrong=1,
+                           vetoed_useful=0, arm=Arm.TREATED)
+    tail = with_live_evidence(build_ops(
+        tail_spec, start=CANARY_CUT + timedelta(hours=1), span=timedelta(minutes=10), prefix='tail',
+    ))
+    late = _changed(tail)[0]
+    unaudited = dataclasses.replace(late, readers={}, flags=frozenset({OpFlag.UNRESOLVED}))
+    ops = [*_canary_ops(), *(unaudited if op is late else op for op in tail)]
+    full_start = CANARY_CUT + timedelta(hours=3)
+    # The canary promotes on its cut cohort alone; the later change is FULL's to audit.
+    assert _canary(ops, now=full_start).target is Phase.FULL
+
+    def full(full_ops: list[CohortOp], now: datetime) -> RolloutDecision:
+        return evaluate_rollout(inputs(full_ops, phase=Phase.FULL, start=full_start, now=now))
+
+    assert full(ops, full_start + DAY).outcome is GateOutcome.CONTINUE
+    corrected = [dataclasses.replace(op, flags=frozenset({OpFlag.CORRECTS})) if op is unaudited else op
+                 for op in ops]
+    harmed = full(corrected, full_start + 5 * DAY)
+    assert harmed.outcome is GateOutcome.STOP and harmed.reasons == {GateReason.SAFETY_FAILURE}
+    assert harmed.findings[0].op_ids == (late.op_id,)
+    expired = full(ops, late.settled_at + GATE_POLICY.evidence_grace + timedelta(hours=1))
+    assert expired.outcome is GateOutcome.STOP and GateReason.EVIDENCE_EXPIRED in expired.reasons
+    assert expired.findings[0].op_ids == (late.op_id,)
+
+
 # ---------------------------------------------------------------------------
 # Full: cumulative monitoring at each doubling of W, stops on strong deterioration.
 # ---------------------------------------------------------------------------

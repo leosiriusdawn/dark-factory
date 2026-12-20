@@ -382,6 +382,10 @@ class _Context:
             if op.arm is arm and op.settled_at >= start and (before is None or op.settled_at < before)
         ]
 
+    def epoch_ops(self, arm: Arm) -> list[CohortOp]:
+        """Every op of *arm* the inputs carry, whichever phase it settled in."""
+        return [op for op in self.inputs.ops if op.arm is arm]
+
 
 # ---------------------------------------------------------------------------
 # Counts and the daily cut.
@@ -1160,12 +1164,15 @@ def _full(ctx: _Context) -> RolloutDecision:
         return ctx.decide(GateOutcome.STOP, drift)
     policy, now = ctx.policy, ctx.inputs.now
     treated = sorted(ctx.arm_ops(Arm.TREATED), key=lambda op: (op.settled_at, op.op_id))
-    changed = [op for op in treated if op.changed]
     metrics: dict[str, MetricValue] = {**_arm_counts('', treated), 'look': 0}
-    if stop := [*_harm(changed), *_liveness(ctx)]:
+    # Harm and owed evidence cover every live change, the canary's included:
+    # a change applied after the canary cut is promoted over and audited here.
+    # Only the counts, the trailing window and the looks are phase-scoped.
+    live = ctx.epoch_ops(Arm.TREATED)
+    if stop := [*_harm([op for op in live if op.changed]), *_liveness(ctx)]:
         return ctx.decide(GateOutcome.STOP, stop, metrics)
     unreadable = _unreadable(ctx)
-    due = [op for op in treated if op.settled_at <= now - policy.evidence_grace]
+    due = [op for op in live if op.settled_at <= now - policy.evidence_grace]
     if expired := [*_owed(due), *unreadable.expired]:
         return ctx.decide(GateOutcome.STOP, _expired(expired), metrics)
     # Every due write's own measurements fail closed whatever the window's size;

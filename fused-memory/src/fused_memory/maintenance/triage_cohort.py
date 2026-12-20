@@ -310,6 +310,9 @@ class RolloutInputs:
     phase: Phase
     phase_started_at: datetime
     now: datetime
+    #: Every op of the epoch, not only this phase's: FULL audits every live
+    #: change, so the canary's treated ops must be passed into FULL as well.
+    #: Phase-scoped counts filter on *phase_started_at* themselves.
     ops: tuple[CohortOp, ...] = ()
     health: OperationalHealth = field(default_factory=OperationalHealth)
     liveness: frozenset[Component] = frozenset()
