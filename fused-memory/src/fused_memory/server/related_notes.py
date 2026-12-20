@@ -17,10 +17,11 @@ scratch replies, so both show the same thing for the same notes.
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol
 
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.memory_metadata import related_note_reference
@@ -30,6 +31,7 @@ from fused_memory.server.grouped_read import (
     child_parent_id,
     nested_entry_metadata,
     represented_child_ids,
+    require_positive_text_cap,
 )
 from fused_memory.services.related_note_index import (
     RELATED_NOTE_LOOKUP_CAP,
@@ -200,8 +202,7 @@ def project_related_notes(
     * A preview's text is ``grouped_read.amendment_clip`` at *text_cap*, the
       same cut an amendment gets, with its truncation fact when cut.
     """
-    if not isinstance(text_cap, int) or isinstance(text_cap, bool) or text_cap <= 0:
-        raise ValueError(f'text_cap must be a positive int, got {text_cap!r}')
+    require_positive_text_cap(text_cap)
     shown_ids = visible_ids(entries, surface)
     by_earlier: dict[str, dict[str, RelatedNote]] = {}
     for note in notes:
@@ -234,29 +235,58 @@ def project_related_notes(
 # Live decoration: one index lookup, one batched hydration, a flat validation.
 # ---------------------------------------------------------------------------
 
+class RelatedNoteIndex(Protocol):
+    """The index calls this module makes; ``services/write_journal.py::WriteJournal`` answers them."""
+
+    async def related_note_sources(
+        self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
+    ) -> Mapping[str, tuple[IndexedRelatedNote, ...]]: ...
+
+    async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int: ...
+
+    async def related_note_index_page(
+        self, *, after: int, limit: int,
+    ) -> tuple[IndexedRelatedNote, ...]: ...
+
+    async def erase_related_notes(self, source_ids: Sequence[str]) -> int: ...
+
+
+class RelatedNoteStore(Protocol):
+    """The record read this module makes; ``services/memory_service.py::MemoryService`` answers it."""
+
+    async def get_memories_by_ids(
+        self, project_id: str, memory_ids: Sequence[str],
+    ) -> dict[str, dict]: ...
+
+
 #: The most record ids (sources plus their earlier records) one reply hydrates.
 #: Candidate rows past it are counted as capacity, never read.
 HYDRATION_CAP = 32
 
-#: The index rows fetched per earlier record: deliberately more than
+#: The index rows considered per earlier record: deliberately more than
 #: :data:`PER_EARLIER_LIMIT`. Read-time validation drops stale rows (an edited,
-#: reparented or unauthorized source keeps its index row), so a lookup that took
-#: only the display limit would let those rows take every slot and hide an
-#: older valid note for good. The display limits are applied after validation,
-#: by the hydrated ``created_at``, in :func:`project_related_notes`.
+#: reparented or unauthorized source keeps its index row; only the orphan sweep
+#: erases rows, and only those whose source or earlier record is gone), so a
+#: lookup that took only the display limit would let those rows take every slot.
+#: The display limits are applied after validation, by the hydrated
+#: ``created_at``, in :func:`project_related_notes`. Past this many rows on one
+#: earlier record, an older valid note can still be hidden by newer rows (stale
+#: rows, or visible sources such as amendments repair reparented onto it): the
+#: lookup asks for one row more, and an earlier record that has it is counted
+#: as ``window_exhausted``, so that loss is visible.
 CANDIDATES_PER_EARLIER = 8
 
 
 def earlier_candidates(entries: Sequence[Mapping[str, Any]], surface: ReadSurface) -> list[str]:
     """The ids of *entries* that may be earlier records, in rank order, at most the lookup cap."""
     shape = _SURFACE_SHAPES[surface]
-    ids: list[str] = []
+    ids: dict[str, None] = {}
     for entry in entries:
         if shape.mixed_stores and entry.get('source_store') != SourceStore.mem0:
             continue
-        if (own := entry_id(entry, surface)) is not None and own not in ids:
-            ids.append(own)
-    return ids[:RELATED_NOTE_LOOKUP_CAP]
+        if (own := entry_id(entry, surface)) is not None:
+            ids[own] = None
+    return list(ids)[:RELATED_NOTE_LOOKUP_CAP]
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,8 +332,11 @@ def incident_for(
 
     A required warning that vanished while its earlier advice stays accessible
     is an incident. A changed or missing earlier record no longer carries the
-    advice the warning qualified, and a source reparented onto that earlier
-    record is still shown beside it, as its amendment.
+    advice the warning qualified. A source reparented onto that earlier record
+    is not an incident either: the grouped surfaces (search and the exact read)
+    show it beside the earlier record as its amendment, unless the amendment
+    list is truncated. The raw metadata read groups nothing, so there it is
+    shown only if the read's filters match it.
     """
     if verdict.stale is None or not verdict.earlier_valid:
         return None
@@ -324,12 +357,17 @@ def incident_for(
 
 @dataclass(frozen=True, slots=True)
 class Decoration:
-    """One decorated reply: its new *entries* and what validation and the limits left out."""
+    """One decorated reply: its new *entries* and what validation and the limits left out.
+
+    *window_exhausted* counts the earlier records with more than
+    :data:`CANDIDATES_PER_EARLIER` index rows, whose oldest rows were not considered.
+    """
 
     entries: list[dict[str, Any]]
     stale: Mapping[RelatedNoteStaleness, int]
     capacity_suppressed: int
     incidents: tuple[RelatedNoteIncident, ...]
+    window_exhausted: int = 0
 
 
 async def decorate_related_notes(
@@ -337,35 +375,41 @@ async def decorate_related_notes(
     *,
     surface: ReadSurface,
     project_id: str,
-    index: Any,
-    store: Any,
+    index: RelatedNoteIndex,
+    store: RelatedNoteStore,
     text_cap: int,
 ) -> Decoration:
     """Decorate *entries* with their authorized related notes; the stateless core.
 
-    *index* is the ``WriteJournal`` and *store* the ``MemoryService``, both
-    duck-typed. One index lookup for the reply's earlier ids, at most
-    :data:`CANDIDATES_PER_EARLIER` rows each; when it finds no row, nothing else
-    is read. Otherwise one batched hydration of the candidate sources and their
-    earlier records, a flat validation of each row (:func:`validate`), and
-    :func:`project_related_notes` over the valid notes, which alone applies the
-    display limits, so a stale row never takes a valid note's slot.
+    One index lookup for the reply's earlier ids, considering at most
+    :data:`CANDIDATES_PER_EARLIER` rows each, newest first; when it finds no
+    row, nothing else is read. Otherwise one batched hydration of the candidate
+    sources and their earlier records, a flat validation of each row
+    (:func:`validate`), and :func:`project_related_notes` over the valid notes,
+    which alone applies the display limits. So a stale row takes a valid note's
+    slot only when one earlier record has more than :data:`CANDIDATES_PER_EARLIER`
+    rows, and such a record is counted in ``window_exhausted``.
     Any fault propagates: :class:`RelatedNotes` contains it.
     """
     earlier_ids = earlier_candidates(entries, surface)
     rows_by_earlier = (
-        await index.related_note_sources(project_id, earlier_ids, per_earlier=CANDIDATES_PER_EARLIER)
+        await index.related_note_sources(
+            project_id, earlier_ids, per_earlier=CANDIDATES_PER_EARLIER + 1,
+        )
         if earlier_ids else {}
+    )
+    window_exhausted = sum(
+        1 for found in rows_by_earlier.values() if len(found) > CANDIDATES_PER_EARLIER
     )
     shown_ids = visible_ids(entries, surface)
     rows = [
         row
         for earlier_id in earlier_ids
-        for row in rows_by_earlier.get(earlier_id, ())
+        for row in rows_by_earlier.get(earlier_id, ())[:CANDIDATES_PER_EARLIER]
         if row.source_id not in shown_ids
     ]
     if not rows:
-        return Decoration([dict(entry) for entry in entries], {}, 0, ())
+        return Decoration([dict(entry) for entry in entries], {}, 0, (), window_exhausted)
 
     candidates: list[IndexedRelatedNote] = []
     wanted: dict[str, None] = {}
@@ -399,6 +443,7 @@ async def decorate_related_notes(
         stale=stale,
         capacity_suppressed=projection.capacity_suppressed + overflow,
         incidents=tuple(incidents),
+        window_exhausted=window_exhausted,
     )
 
 
@@ -416,6 +461,7 @@ class RelatedNoteStatus:
 
     stale: Mapping[RelatedNoteStaleness, int] = field(default_factory=dict)
     capacity_suppressed: int = 0
+    window_exhausted: int = 0
     previews_shown: int = 0
     faults: int = 0
     incidents_opened: int = 0
@@ -438,6 +484,13 @@ def _never_suppressed() -> bool:
     return False
 
 
+#: The most sources :class:`RelatedNotes` remembers as having an open incident.
+#: Incidents are never closed or pruned (``services/journal_retention.py`` keeps
+#: them whole), so a remembered source never needs its write again; past the cap
+#: the oldest is forgotten and costs at most one more no-op write.
+KNOWN_OPEN_INCIDENTS_CAP = 4096
+
+
 class RelatedNotes:
     """The live decoration: the read switch, fault containment, durable incidents and counters.
 
@@ -446,16 +499,26 @@ class RelatedNotes:
     lookup runs and replies are left as they are. A fault anywhere in the
     decoration leaves the reply's entries unchanged and is reported as
     ``RELATED_NOTES_UNAVAILABLE_KEY``; it never fails the read.
+
+    A read opens an incident only for a source not yet known to have one, so
+    repeated reads of the same stale row do not each take the journal's write
+    lock (:data:`KNOWN_OPEN_INCIDENTS_CAP`).
     """
 
     def __init__(
-        self, index: Any, store: Any, *, reads_suppressed: Callable[[], bool] = _never_suppressed,
+        self,
+        index: RelatedNoteIndex,
+        store: RelatedNoteStore,
+        *,
+        reads_suppressed: Callable[[], bool] = _never_suppressed,
     ) -> None:
         self._index = index
         self._store = store
         self._reads_suppressed = reads_suppressed
+        self._known_open: OrderedDict[str, None] = OrderedDict()
         self._stale: dict[RelatedNoteStaleness, int] = dict.fromkeys(RelatedNoteStaleness, 0)
         self._capacity_suppressed = 0
+        self._window_exhausted = 0
         self._previews_shown = 0
         self._faults = 0
         self._incidents_opened = 0
@@ -467,6 +530,7 @@ class RelatedNotes:
         return RelatedNoteStatus(
             stale=dict(self._stale),
             capacity_suppressed=self._capacity_suppressed,
+            window_exhausted=self._window_exhausted,
             previews_shown=self._previews_shown,
             faults=self._faults,
             incidents_opened=self._incidents_opened,
@@ -505,6 +569,7 @@ class RelatedNotes:
         for reason, count in decoration.stale.items():
             self._stale[reason] += count
         self._capacity_suppressed += decoration.capacity_suppressed
+        self._window_exhausted += decoration.window_exhausted
         self._previews_shown += sum(
             len(entry.get(RELATED_NOTES_KEY) or ()) for entry in decoration.entries
         )
@@ -512,18 +577,28 @@ class RelatedNotes:
         return DecoratedReply(decoration.entries)
 
     async def _open_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> None:
-        """Open *incidents* durably; a failure is counted, never raised into a read."""
-        if not incidents:
+        """Open the *incidents* not known open, durably; a failure is counted, never raised into a read."""
+        unknown = [incident for incident in incidents if incident.source_id not in self._known_open]
+        if not unknown:
             return
         try:
-            opened = await self._index.open_related_note_incidents(incidents)
+            opened = await self._index.open_related_note_incidents(unknown)
         except Exception as exc:
             logger.warning(
-                'related notes: opening %d incident(s) FAILED (%s)', len(incidents), type(exc).__name__,
+                'related notes: opening %d incident(s) FAILED (%s)', len(unknown), type(exc).__name__,
             )
             self._incident_faults += 1
             return
         self._incidents_opened += opened
+        self._remember_open(unknown)
+
+    def _remember_open(self, incidents: Sequence[RelatedNoteIncident]) -> None:
+        """Remember *incidents* as durably open: opened now, or already open (INSERT OR IGNORE)."""
+        for incident in incidents:
+            self._known_open[incident.source_id] = None
+            self._known_open.move_to_end(incident.source_id)
+        while len(self._known_open) > KNOWN_OPEN_INCIDENTS_CAP:
+            self._known_open.popitem(last=False)
 
     async def sweep_orphans(self, *, after: int, limit: int) -> SweepReport:
         """Erase the index rows past rowid *after* (at most *limit*) whose source or earlier record is gone.
@@ -555,6 +630,7 @@ class RelatedNotes:
                     incidents.append(incident)
         opened = await self._index.open_related_note_incidents(incidents) if incidents else 0
         self._incidents_opened += opened
+        self._remember_open(incidents)
         erased = await self._index.erase_related_notes(orphans) if orphans else 0
         self._orphans_erased += erased
         return SweepReport(

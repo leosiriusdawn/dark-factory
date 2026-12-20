@@ -1512,14 +1512,11 @@ class WriteJournal:
         rows = await self._require_access().read_all(sql, params)
         return {row[0]: row[1] for row in rows}
 
-    # ------------------------------------------------------------------
-    # related_note_refs / related_note_incidents (task 14597)
-    # ------------------------------------------------------------------
+    # Related-note index (task 14597): delegates to services/related_note_index.py, which documents each.
 
     async def related_note_sources(
         self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
     ) -> Mapping[str, tuple[related_note_index.IndexedRelatedNote, ...]]:
-        """``related_note_index.read_related_note_sources`` over this journal."""
         return await related_note_index.read_related_note_sources(
             self._require_access(), project_id, earlier_ids, per_earlier=per_earlier,
         )
@@ -1527,17 +1524,15 @@ class WriteJournal:
     async def related_note_index_page(
         self, *, after: int, limit: int,
     ) -> tuple[related_note_index.IndexedRelatedNote, ...]:
-        """``related_note_index.read_index_page`` over this journal."""
         return await related_note_index.read_index_page(self._require_access(), after=after, limit=limit)
 
     async def erase_related_notes(self, source_ids: Sequence[str]) -> int:
-        """``related_note_index.erase_related_notes`` over this journal."""
         return await related_note_index.erase_related_notes(self._require_access(), source_ids)
 
     async def open_related_note_incidents(
         self, incidents: Sequence[related_note_index.RelatedNoteIncident],
     ) -> int:
-        """``related_note_index.open_incidents`` over this journal, stamped by its index clock."""
+        # Stamped by this journal's index clock, as index rows are.
         return await related_note_index.open_incidents(
             self._require_access(), incidents, opened_at=self._index_clock(),
         )
@@ -1545,7 +1540,6 @@ class WriteJournal:
     async def related_note_incidents(
         self, *, limit: int,
     ) -> tuple[related_note_index.RelatedNoteIncident, ...]:
-        """``related_note_index.read_incidents`` over this journal."""
         return await related_note_index.read_incidents(self._require_access(), limit=limit)
 
     async def record_terminal_outcome(

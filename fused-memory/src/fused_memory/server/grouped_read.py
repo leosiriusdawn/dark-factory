@@ -78,8 +78,11 @@ PARENT_ID_KEY = 'parent_id'
 DEFAULT_AMENDMENT_TEXT_CHARS: int = WriteTriageConfig.model_fields['judge_field_chars'].default
 
 
-def _require_positive_text_cap(amendment_text_chars: object) -> None:
+def require_positive_text_cap(amendment_text_chars: object) -> None:
     """Reject a bad cap at the entry point, ahead of any fault containment.
+
+    The one owner of the text-cap rule: ``server/related_notes.py`` clips its
+    previews at the same cap and checks it here.
 
     Inside the child reads a bad cap would be reported as ``children_unavailable``
     — a caller's error mistaken for a backend fault.
@@ -351,7 +354,7 @@ async def build_grouped_document(
     grouping as a whole one.  A bad *amendment_text_chars* is the caller's
     error, not a read fault, so it raises ``ValueError`` instead.
     """
-    _require_positive_text_cap(amendment_text_chars)
+    require_positive_text_cap(amendment_text_chars)
     try:
         return await _read_grouped_document(
             service, project_id, canonical_id, amendment_text_chars,
@@ -810,7 +813,7 @@ async def group_search_reply(
     reporting it are taken in ONE place, so the tool stamps what grouping did
     rather than re-deriving it from the hit count.
     """
-    _require_positive_text_cap(amendment_text_chars)
+    require_positive_text_cap(amendment_text_chars)
     hits = list(results)
     skipped = grouping_skipped_marker(len(hits))
     if skipped is not None:
@@ -1003,7 +1006,7 @@ async def group_memory_document(
     satisfy D6 — a child's content is never unreachable — one by keeping the
     child, the other by surfacing the group.
     """
-    _require_positive_text_cap(amendment_text_chars)
+    require_positive_text_cap(amendment_text_chars)
     parent_id = child_parent_id(record.get('metadata'))
     if parent_id is None:
         return await build_grouped_document(

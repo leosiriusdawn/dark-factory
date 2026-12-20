@@ -5199,7 +5199,9 @@ def create_mcp_server(
             if triage_observer is not None and (folded := matched_child_ids(grouped_results)):
                 triage_observer.note_redirects(project_id, folded)
             # After ranking, promotion and grouping, so a related note never
-            # moves or groups a hit; telemetry below summarises what was shown.
+            # moves or groups a hit. The telemetry below summarises the ranked hits
+            # only: read_telemetry.summarize_search_results ignores related_notes,
+            # so a preview's source id never reaches result_summary.
             grouped_results, related_fault = await _decorate_related(
                 grouped_results, surface=ReadSurface.SEARCH, project_id=project_id,
             )
