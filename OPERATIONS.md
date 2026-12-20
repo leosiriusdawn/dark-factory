@@ -3335,7 +3335,13 @@ its owners are the live attempts it waits on. After
 orchestrator orchestrator describe-config-key
 early_start.merge_entry_alert_secs`) one L1 escalation, category
 `merge_request_stuck`, agent role `harness-queued-work-settle`, names them; it
-stays open while the wait lasts and is resolved when the wait ends. After
+stays open while the wait lasts and is resolved when the wait ends. For a
+main-health fix (`metadata.main_health_signature`) the same escalation is
+filed at once when a task it waits on has its merge request waiting,
+undecided, in a halted merge lane, and it names that request and lane. If
+that lane was halted for the fix's heal, it is unhalted only when the fix
+lands, so cancel or requeue the named request; the fix then cuts that lock
+edge and replays onto main. After
 `early_start.unknown_streak_alert` unknown answers in a row to "where is that
 work?" (git failed), one escalation of category `landing_detector_git_error`.
 Neither gates the task; it keeps asking every `early_start.settle_poll_secs`.

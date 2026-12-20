@@ -260,6 +260,51 @@ class TestRow22TheWorkBuiltOnWasCancelled:
             assert await scene.tip('S') == s_tip
 
 
+class TestAMainHealthFixWaitingOnAHaltedLane:
+    """Task 14732: a fix built on a request waiting undecided in a halted lane is named at once, and only a fix."""
+
+    @pytest.mark.parametrize('heal', [True, False], ids=['main-health-fix', 'ordinary'])
+    async def test_the_wait_alarm_names_the_waiters_request_at_once_only_for_a_fix(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, heal: bool,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch, lane_as_merge_worker=True) as scene:
+            await _seed(scene, 'f.py')
+            scene.merge_worker.halt_lane('normal', 'main is red: the normal lane waits for its fix')
+            s_request = await scene.queue_in_lane('S', {'f.py': _text(l1='s')}, files=('f.py',))
+            await scene.lane.until(
+                lambda: scene.merge_worker.halted_lane_waiter('S') is s_request,
+                label="S's request waits in the halted normal lane", unresolved=(s_request,),
+            )
+            n_task = pending('N', 'f.py')
+            # N's own request goes to the high lane, which stays open while the normal lane is halted.
+            n_task['metadata'] = {
+                **n_task['metadata'], 'merge_lane': 'high',
+                **({'main_health_signature': 'sig-red-main'} if heal else {}),
+            }
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            n_slot = scene.start(n_task)
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+
+            alarms = scene.escalations.get_by_task('N', status='pending', agent_role=SETTLE_AGENT_ROLE)
+            if heal:
+                [alarm] = alarms
+                assert alarm.category == WAIT_CATEGORY == 'merge_request_stuck'
+                assert alarm.level == 1
+                assert 'task S attempt' in alarm.detail
+                assert s_request.request_id in alarm.detail
+                assert 'normal' in alarm.detail
+            else:
+                assert alarms == [], 'an ordinary task waits for the fix to land: only the time arm names it'
+
+            # The waiter's request was cancelled: its attempt drops out.
+            scene.end('S')
+            report = await wait_responsive(n_slot, label="N's slot ends")
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert scene.escalations.get_by_task('N', status='pending', agent_role=SETTLE_AGENT_ROLE) == []
+            assert scene.merge_worker.is_lane_halted('normal'), 'nothing unhalted or preempted the waiter\'s lane'
+
+
 class TestRow42OneCancelledOneQueued:
     async def test_n_restacks_onto_main_and_s2_waits_and_lands_after_s2(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

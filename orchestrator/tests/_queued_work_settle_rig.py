@@ -60,11 +60,17 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.lock_table import EdgeKind
 from orchestrator.mcp.verdict_tools import _submit_merge_disposition, _submit_review_verdict
+from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.worker import InFlightMergeRegistry
 from orchestrator.own_work_replay import OwnWorkReplay
-from orchestrator.queued_work_settle import QueuedWorkSettle, SettleEntry, read_settle_entry
+from orchestrator.queued_work_settle import (
+    HaltedLanePort,
+    QueuedWorkSettle,
+    SettleEntry,
+    read_settle_entry,
+)
 from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler
 from orchestrator.slot_lease import SlotLease
@@ -379,6 +385,8 @@ class Settling:
     entry: SettleEntry | None = None
     #: The settle's entry reader; the scene's ledger, read for a marked N, when None.
     read_entry: Callable[[], Awaitable[SettleEntry]] | None = None
+    #: The settle's halted-lane read (a main-health fix's); none when None.
+    halted_lane_waiter: HaltedLanePort | None = None
     #: The settle; built by the first start().
     settle: QueuedWorkSettle | None = None
     task: asyncio.Task | None = None
@@ -421,6 +429,7 @@ class Settling:
             wait=self.wait,
             leave_pre_enqueue_window=self._leave_window,
             monotonic=self.scene.clock,
+            halted_lane_waiter=self.halted_lane_waiter,
         )
 
     async def waits(self, count: int) -> None:
@@ -603,6 +612,8 @@ class BoundaryScene:
     #: The harness's merge queue and in-flight registry, which its workflows submit through.
     merge_queue: asyncio.Queue
     registry: InFlightMergeRegistry
+    #: The scene's lane worker; the harness hands it to its workflows only under ``lane_as_merge_worker``.
+    merge_worker: MergeLane
     requests: list[MergeRequest] = field(default_factory=list)
     #: Outcomes answered, in order, to a task's next requests in place of the lane's.
     answers: dict[str, list[MergeOutcome]] = field(default_factory=dict)
@@ -774,8 +785,14 @@ _PROMPT_BUILDERS = (
 @contextlib.asynccontextmanager
 async def boundary_scene(
     schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, settle_poll_secs: float = 0.05,
+    lane_as_merge_worker: bool = False,
 ) -> AsyncIterator[BoundaryScene]:
-    """The boundary scene (module docstring), its lane running for the body of the block."""
+    """The boundary scene (module docstring), its lane running for the body of the block.
+
+    With *lane_as_merge_worker* the harness hands the scene's lane to its
+    workflows as their merge worker, as production's Harness.run does; by
+    default their merge worker is None, as every earlier boundary test had it.
+    """
     launch = await build_launch_rig(schedulers, tmp_path, monkeypatch, settle_poll_secs=settle_poll_secs)
     # As this repo's own root .gitignore does: what a workflow leaves under
     # <worktree>/.task is never committed (GitOps.commit relies on it).
@@ -813,11 +830,13 @@ async def boundary_scene(
         launch.git_ops, queue, verifier=lane_verifier,
         escalation_queue=launch.escalations, event_store=launch.store,
     )
+    if lane_as_merge_worker:
+        monkeypatch.setattr(launch.harness, '_merge_worker', lane)
     async with running_lane(lane) as run:
         yield BoundaryScene(
             launch=launch, agents=agents, verify=verify, lane_verifier=lane_verifier, lane=run,
-            merge_queue=queue, registry=launch.harness._merge_inflight_registry, requests=requests,
-            answers=answers,
+            merge_queue=queue, registry=launch.harness._merge_inflight_registry, merge_worker=lane,
+            requests=requests, answers=answers,
         )
 
 

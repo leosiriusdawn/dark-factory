@@ -141,14 +141,23 @@ From `docs/code-quality.md`:
     through `SchedulerCallbacks.halted_lane_merge_waiter`. The watchdog now
     reports a `main_health_fix`-owned override row's disposition as
     `main_health_fix_pin`, not `operator_override`.
-  - Residual: with `early_start.enabled` on (the default), a pinned fix
-    blocked only by sealed holders starts on queued work built on them
-    (`plans/start-on-queued-work-prd.md` 5.4) instead of parking. It then
-    waits at merge entry, where only the settle's alarm after
-    `early_start.merge_entry_alert_secs` (36 h) names the waiter. The park
-    gate covers the fix only when start on queued work is refused or switched
-    off. Surfacing the merge-entry wait at once is task 14732, a follow-up
-    filed from task 12013.
+  - Resolved for the merge-entry wait by task 14732. With
+    `early_start.enabled` on (the default), a pinned fix blocked only by
+    sealed holders starts on queued work built on them
+    (`plans/start-on-queued-work-prd.md` 5.4) instead of parking, so the park
+    gate covers it only when start on queued work is refused or switched off.
+    The fix then waits at merge entry. There the settle files its wait alarm
+    (`merge_request_stuck`, role `harness-queued-work-settle`) at once, not
+    after `early_start.merge_entry_alert_secs`, when a live edge's task has
+    an undecided merge request in a halted lane. The alarm names that task,
+    its request and its lane.
+  - The code is
+    `orchestrator/src/orchestrator/queued_work_settle.py::halted_lane_port_for`
+    and `QueuedWorkSettle`, wired by
+    `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._run_settle` from
+    the same `MergeIntake.halted_lane_waiter` read. A running fix whose plan
+    widens onto a key only the waiter holds is requeued, and its next start on
+    queued work reaches the same settle. Nothing preempts the waiter.
 - With `pin_reservation_max_active` above 1, a pin the fix moved back off the
   head keeps the pin-rank parks it already holds. Those parks still rank as
   `PinOrder(1)`, because

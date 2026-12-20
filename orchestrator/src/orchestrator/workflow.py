@@ -338,6 +338,7 @@ from orchestrator.queued_work_settle import (
     SettleVerifyRed,
     VerifyRed,
     classify_settle_entry,
+    halted_lane_port_for,
     read_settle_entry,
     wait_for_change_or_timeout,
 )
@@ -5340,6 +5341,7 @@ class TaskWorkflow:
                 verify=self._post_rebase_reverify_passed, merger=self._settle_merger,
                 wait=self._settle_wait, leave_pre_enqueue_window=self._leave_pre_enqueue_window,
                 monotonic=time.monotonic,
+                halted_lane_waiter=halted_lane_port_for(self.task, self.merge_worker),
             )
         verdict = await self._settle.run()
         match verdict:
