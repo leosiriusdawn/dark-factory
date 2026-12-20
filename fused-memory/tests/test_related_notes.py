@@ -798,7 +798,9 @@ class TestRedirectCount:
             await observer.drained()
 
         assert (await store.tallies(epoch.epoch_id))[Tally.REDIRECT] >= 1
-        held = b''.join(path.read_bytes() for path in (tmp_path / 'triage').rglob('*') if path.is_file())
+        # The store keeps its database and WAL files directly in its data dir.
+        held = b''.join(path.read_bytes() for path in (tmp_path / 'triage').iterdir() if path.is_file())
+        assert held
         assert _REDIRECT_QUERY.encode() not in held
         assert _REDIRECT_QUERY not in repr(vars(observer))
         assert all(_REDIRECT_QUERY not in record.getMessage() for record in caplog.records)
