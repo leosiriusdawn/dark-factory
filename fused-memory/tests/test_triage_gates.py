@@ -69,6 +69,12 @@ def _replace_first_change(ops: list[CohortOp], **fields: object) -> list[CohortO
     return [dataclasses.replace(op, **fields) if op is first else op for op in ops]
 
 
+def _metric(decision: RolloutDecision, key: str) -> float:
+    value = decision.metrics[key]
+    assert isinstance(value, int | float), (key, value)
+    return float(value)
+
+
 def _promoted(decision: RolloutDecision) -> None:
     assert decision.outcome is GateOutcome.PROMOTE, decision.findings
     assert decision.reasons == frozenset()
@@ -86,10 +92,10 @@ def _promoted(decision: RolloutDecision) -> None:
 def test_guarded_replay(spec: CohortSpec, drop: float, visible: float, mean: float) -> None:
     historical = evaluate_rollout(inputs(build_ops(spec), health=OperationalHealth(), liveness=frozenset()))
     metrics = historical.metrics
-    assert round(metrics['d'], 2) == drop
-    assert round(metrics['d_visible'], 2) == visible
-    assert round(metrics['mean_avoided_per_100'], 3) == mean
-    assert metrics['d_lower'] is not None and metrics['d_lower'] > 0
+    assert round(_metric(historical, 'd'), 2) == drop
+    assert round(_metric(historical, 'd_visible'), 2) == visible
+    assert round(_metric(historical, 'mean_avoided_per_100'), 3) == mean
+    assert _metric(historical, 'd_lower') > 0
     assert (metrics['writes'], metrics['linked']) == (spec.writes, spec.linked)
     assert metrics['reader.opus.avoided'] == spec.avoided[0] and metrics['reader.astra.lost'] == spec.lost[1]
     # Every computable gate passes; only the live evidence a replay cannot carry is missing.
@@ -104,7 +110,7 @@ def test_guarded_replay(spec: CohortSpec, drop: float, visible: float, mean: flo
 @pytest.mark.parametrize(('spec', 'drop'), [(DECEMBER_ORIGINAL, 3.58), (NOVEMBER_ORIGINAL, 3.91)],
                          ids=['december', 'november'])
 def test_the_original_replays_reproduce_their_published_drops(spec: CohortSpec, drop: float) -> None:
-    assert round(evaluate_rollout(inputs(build_ops(spec))).metrics['d'], 2) == drop
+    assert round(_metric(evaluate_rollout(inputs(build_ops(spec))), 'd'), 2) == drop
 
 
 def test_a_synthetic_distinct_parent_pass_promotes_to_canary_and_publishes_its_inputs() -> None:
@@ -146,7 +152,7 @@ def test_avoidance_floor_at_a_thousand_writes(
     decision = evaluate_rollout(inputs(live_ops(dataclasses.replace(AVOIDANCE, avoided=avoided, lost=lost))))
     assert decision.reasons == reasons
     # D passes while the preview-inclusive drop is only two points: D_visible never gates.
-    assert decision.metrics['d'] >= 3 and round(decision.metrics['d_visible']) == 2
+    assert _metric(decision, 'd') >= 3 and round(_metric(decision, 'd_visible')) == 2
     if reasons:
         assert decision.outcome is GateOutcome.STOP
         finding = next(f for f in decision.findings if f.reason in reasons)
@@ -167,7 +173,7 @@ def test_the_drop_is_compared_unrounded() -> None:
     _promoted(at_three)
     just_below = dataclasses.replace(exact, vetoed_useful=44)
     decision = evaluate_rollout(inputs(live_ops(just_below)))
-    assert round(decision.metrics['d'], 1) == 3.0 and decision.metrics['d'] < 3
+    assert round(_metric(decision, 'd'), 1) == 3.0 and _metric(decision, 'd') < 3
     assert decision.reasons == {GateReason.DROP_BELOW_FLOOR}
 
 
@@ -214,7 +220,7 @@ def test_vetoes_concentrated_on_one_parent_leave_the_lower_bound_at_zero() -> No
     decision = evaluate_rollout(inputs(ops))
     assert decision.metrics['d'] == pytest.approx(3.4043, abs=1e-4)
     assert decision.reasons == {GateReason.LOWER_BOUND_NOT_POSITIVE}
-    assert decision.metrics['d_lower'] <= 0
+    assert _metric(decision, 'd_lower') <= 0
 
 
 # ---------------------------------------------------------------------------

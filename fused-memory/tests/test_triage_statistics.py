@@ -141,7 +141,8 @@ def test_each_look_spends_its_own_tail_with_at_least_a_hundred_draws_in_it() -> 
 
 def test_the_drop_is_exact_and_unrounded() -> None:
     assert paired_difference(150, 500, 125, 470) == 100 * (Fraction(150, 500) - Fraction(125, 470))
-    assert float(paired_difference(150, 500, 125, 470)) == pytest.approx(3.4043, abs=1e-4)
+    drop = paired_difference(150, 500, 125, 470)
+    assert drop is not None and float(drop) == pytest.approx(3.4043, abs=1e-4)
     assert paired_difference(300, 1000, 243, 900) == Fraction(3)
     assert paired_difference(0, 0, 0, 0) is None
     assert paired_difference(5, 10, 0, 0) is None
@@ -156,7 +157,7 @@ def test_distinct_parents_give_a_lower_bound_near_two_points_as_an_independent_r
     assert interval.draws == DECISION_DRAWS and interval.seed == DECISION_SEED
     assert interval.sampler_version == SAMPLER_VERSION and interval.invalid == 0
     assert interval.clusters == 500
-    assert interval.lower is not None and interval.upper is not None
+    assert interval.lower is not None and interval.upper is not None and interval.point is not None
     assert 1.6 < interval.lower < 2.4
     assert interval.lower < interval.point < interval.upper
     independent = _independent_lower_bound(links, seed=99, draws=4000)
@@ -241,9 +242,9 @@ def test_ratio_bounds_bracket_the_point_on_the_side_asked() -> None:
     mean, loss = bounds['mean_avoided'], bounds['loss']
     assert mean.point == pytest.approx(50 * 45 / 1000)
     assert (mean.numerator, mean.denominator) == (45, 1000)
-    assert mean.bound is not None and mean.bound > mean.point
+    assert mean.bound is not None and mean.point is not None and mean.bound > mean.point
     assert loss.point == pytest.approx(2.5)
-    assert loss.bound is not None and loss.bound < loss.point
+    assert loss.bound is not None and loss.point is not None and loss.bound < loss.point
     assert mean.draws == draws_for_tail(tail) == 20_000
     assert mean.refusal is None and mean.side is Side.UPPER and loss.side is Side.LOWER
 

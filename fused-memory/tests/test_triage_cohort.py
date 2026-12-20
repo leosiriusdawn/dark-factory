@@ -35,7 +35,6 @@ from fused_memory.maintenance.triage_cohort import (
     OperationalHealth,
     ReaderAnswers,
     RolloutInputs,
-    WriteCost,
     cohort_ops,
     reader_answers,
     write_cost,
@@ -275,7 +274,9 @@ def test_baseline_attempts_are_priced_at_the_frozen_rates_and_missing_usage_is_b
 def test_a_write_the_candidate_never_saw_adds_nothing_and_a_missing_due_verdict_is_unmeasured() -> None:
     measures = _measures(attempts=(JudgeAttempt(0.5, 1000, 100, None, None),), elapsed=0.5)
     free = write_cost(measures, None, candidate_due=False)
-    assert free == WriteCost(judge_seconds=0.5, extra_seconds=0.0, spend_usd=pytest.approx(0.003), spend_is_bound=False)
+    assert free is not None
+    assert (free.judge_seconds, free.extra_seconds, free.spend_is_bound) == (0.5, 0.0, False)
+    assert free.spend_usd == pytest.approx(0.003)
     assert write_cost(measures, None, candidate_due=True) is None
     assert write_cost(None, _verdict(ObservedAction.KEEP), candidate_due=True) is None
 
