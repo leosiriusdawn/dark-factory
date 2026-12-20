@@ -611,15 +611,22 @@ class EventStore:
             return []
 
     def fetch_events_since(
-        self, event_type: EventType, since: datetime, *, fire_safe: bool = True,
+        self,
+        event_type: EventType,
+        since: datetime,
+        *,
+        exclude_task_id: str | None = None,
+        fire_safe: bool = True,
     ) -> list[dict]:
         """Return every *event_type* row timestamped at or after *since*, across ALL runs, oldest first.
 
         Rows are shaped as :meth:`fetch_events_by_type_all_runs` returns them.
         *since* is compared in UTC, the zone every row's timestamp is written
-        in.  Fire-safe: any failure, a store whose ``__init__`` never ran
-        included, logs a WARNING and returns [].  ``fire_safe=False`` re-raises
-        instead, so a caller can tell a failed read from no rows.
+        in.  *exclude_task_id* drops that task's rows in SQL, before any row's
+        data is parsed; rows with no task are kept.  Fire-safe: any failure, a
+        store whose ``__init__`` never ran included, logs a WARNING and returns
+        [].  ``fire_safe=False`` re-raises instead, so a caller can tell a
+        failed read from no rows.
         """
         try:
             conn = self._connect()
@@ -629,8 +636,9 @@ class EventStore:
                     '       data, cost_usd, duration_ms '
                     'FROM events '
                     'WHERE event_type = ? AND timestamp >= ? '
+                    '  AND (? IS NULL OR task_id IS NULL OR task_id != ?) '
                     'ORDER BY id',
-                    (event_type.value, since.astimezone(UTC).isoformat()),
+                    (event_type.value, since.astimezone(UTC).isoformat(), exclude_task_id, exclude_task_id),
                 ).fetchall()
             finally:
                 conn.close()

@@ -1855,6 +1855,18 @@ class TestFetchEventsSince:
         assert [row['data'] for row in rows] == [{'n': 1}, {'n': 2}]
         assert set(rows[0]) == set(store_b.fetch_events_by_type_all_runs(EventType.main_probe)[0])
 
+    def test_exclude_task_id_drops_only_that_tasks_rows(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        store.emit(EventType.main_probe, task_id='7', data={'n': 1})
+        store.emit(EventType.main_probe, task_id='8', data={'n': 2})
+        store.emit(EventType.main_probe, task_id=None, data={'n': 3})
+        since = datetime(2000, 1, 1, tzinfo=UTC)
+
+        rows = store.fetch_events_since(EventType.main_probe, since, exclude_task_id='7')
+
+        assert [row['data']['n'] for row in rows] == [2, 3]
+        assert len(store.fetch_events_since(EventType.main_probe, since)) == 3
+
     def test_since_in_another_timezone_is_compared_in_utc(self, tmp_path: Path) -> None:
         from datetime import timedelta, timezone
 

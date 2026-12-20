@@ -41,6 +41,7 @@ from orchestrator.main_probe_record import (
 
 NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
 MODULES = [ModuleConfig(prefix='A', test_command='pytest tests')]
+MODULE_B = ModuleConfig(prefix='B', test_command='pytest tests')
 OLD_FILE = 'A/tests/test_old.py'
 NEW_FILE = 'A/tests/test_new.py'
 _SEED = RepoSeed(files=((OLD_FILE, 'def test_x(): pass\n'), ('README.md', 'repo\n')), message='main')
@@ -124,10 +125,12 @@ class TestGitFacts:
         sha = _git(repo, 'rev-parse', 'HEAD')
         committed = int(_git(repo, 'show', '-s', '--format=%ct', 'HEAD'))
 
+        before = time.time()
         age = asyncio.run(main_tip_age_secs(repo, sha))
+        after = time.time()
 
         assert age is not None
-        assert abs(age - (time.time() - committed)) < 5
+        assert before - committed <= age <= after - committed
 
     def test_main_tip_age_is_none_outside_a_repo(self, tmp_path: Path) -> None:
         assert asyncio.run(main_tip_age_secs(tmp_path, 'a' * 40)) is None
@@ -171,7 +174,7 @@ class TestMainProbeSink:
         record = _record(sha)
         sink = main_probe_sink(
             ProbeCallContext.task('7', 2, 'local'),
-            event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES,
+            event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES, registry={},
         )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
@@ -192,6 +195,27 @@ class TestMainProbeSink:
         [line] = _sink_logs(caplog)
         assert line.startswith('contagion_guard task=7 role=task attempt=2 path=legacy_probe ')
 
+    @pytest.mark.parametrize(('registry', 'expected'), [
+        pytest.param({'B': MODULE_B}, True, id='registered-module'),
+        pytest.param({}, None, id='unregistered-module'),
+    ])
+    def test_a_failing_file_in_a_module_the_task_never_touched_resolves_through_the_registry(
+        self, repo: Path, tmp_path: Path, registry: dict[str, ModuleConfig], expected: bool | None,
+    ) -> None:
+        (repo / 'B' / 'tests').mkdir(parents=True)
+        (repo / 'B' / 'tests' / 'test_b.py').write_text('def test_x(): assert False\n')
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+        failure = ProbedFailure.of('test_failure', 'boom', None, ['tests/test_b.py::test_x'])
+        sink = main_probe_sink(
+            ProbeCallContext.merge('7', 1, origin_is_local=True),
+            event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES, registry=registry,
+        )
+
+        _drive(sink, _record(_git(repo, 'rev-parse', 'HEAD'), failure))
+
+        [row] = store.fetch_events_by_type(EventType.main_probe)
+        assert row['data']['shadow']['failing_files_all_task_added'] is expected
+
     def test_a_second_tasks_sink_sees_the_first_tasks_row(self, repo: Path, tmp_path: Path) -> None:
         store = EventStore(tmp_path / 'runs.db', 'run-a')
         sha = _git(repo, 'rev-parse', 'HEAD')
@@ -199,7 +223,7 @@ class TestMainProbeSink:
         for task_id in ('7', '8'):
             sink = main_probe_sink(
                 ProbeCallContext.task(task_id, 1, 'local'),
-                event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES,
+                event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES, registry={},
             )
             _drive(sink, _record(sha))
 
@@ -212,7 +236,7 @@ class TestMainProbeSink:
     ) -> None:
         sink = main_probe_sink(
             ProbeCallContext.merge('7', 3, origin_is_local=False),
-            event_store=None, project_root=repo, task_tree=repo, module_configs=MODULES,
+            event_store=None, project_root=repo, task_tree=repo, module_configs=MODULES, registry={},
         )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
@@ -229,7 +253,7 @@ class TestMainProbeSink:
         store.fetch_events_since.side_effect = RuntimeError('db locked')
         sink = main_probe_sink(
             ProbeCallContext.task('7', 1, 'local'),
-            event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES,
+            event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES, registry={},
         )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
@@ -247,7 +271,7 @@ class TestMainProbeSink:
 
         sink = main_probe_sink(
             ProbeCallContext.task('7', 1, 'local'),
-            event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES,
+            event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES, registry={},
         )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
@@ -266,7 +290,7 @@ class TestMainProbeSink:
         store = EventStore(tmp_path / 'runs.db', 'run-a')
         sink = main_probe_sink(
             ProbeCallContext.task('7', 1, 'local'),
-            event_store=store, project_root=tmp_path, task_tree=tmp_path, module_configs=MODULES,
+            event_store=store, project_root=tmp_path, task_tree=tmp_path, module_configs=MODULES, registry={},
         )
 
         _drive(sink, _record(None))

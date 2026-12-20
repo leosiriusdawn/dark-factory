@@ -185,6 +185,7 @@ async def _bare_main_fails_alike(
             project_root=req.config.project_root,
             task_tree=req.worktree,
             module_configs=req.module_configs,
+            registry=req.config.module_configs_or_empty,
         ),
     )
 

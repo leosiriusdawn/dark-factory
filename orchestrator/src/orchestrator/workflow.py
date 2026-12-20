@@ -3283,6 +3283,7 @@ class TaskWorkflow:
             project_root=self.config.project_root,
             task_tree=self.worktree,
             module_configs=self._module_configs,
+            registry=self.config.module_configs_or_empty,
         )
         skip = skip_path(
             enabled=self.config.escalate_preexisting_main_break,

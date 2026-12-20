@@ -10,6 +10,7 @@ raises. Fields and queries: OPERATIONS.md, "The contagion guard's main_probe eve
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -132,12 +133,17 @@ async def failing_files_all_task_added(
         return None
 
 
-def _corroborated(
+async def _corroborated(
     event_store: EventStore, record: MainProbeRecord, task_id: str, now: datetime,
 ) -> Corroboration | None:
+    """Corroboration from the store's earlier rows; None when they cannot be read.
+
+    The read runs off the event loop, and the task's own rows are dropped in SQL.
+    """
     try:
-        rows = event_store.fetch_events_since(
-            EventType.main_probe, now - CORROBORATION_WINDOWS[-1], fire_safe=False,
+        rows = await asyncio.to_thread(
+            event_store.fetch_events_since,
+            EventType.main_probe, now - CORROBORATION_WINDOWS[-1], exclude_task_id=task_id, fire_safe=False,
         )
         return corroboration(rows, record.failure, task_id, now)
     except Exception:
@@ -152,19 +158,23 @@ async def _event(
     project_root: Path,
     task_tree: Path,
     module_configs: Sequence[ModuleConfig],
+    registry: Mapping[str, ModuleConfig],
 ) -> MainProbeEvent:
     if event_store is None:
         # The git facts and corroboration live only in the row, so without a
         # store there is nothing to measure them for.
         return MainProbeEvent(ctx, record)
-    corroborated = _corroborated(event_store, record, ctx.task_id, datetime.now(UTC))
+    corroborated = await _corroborated(event_store, record, ctx.task_id, datetime.now(UTC))
     if record.main_sha is None:
         return MainProbeEvent(ctx, record, corroborated=corroborated)
     return MainProbeEvent(
         ctx, record,
         main_tip_age_secs=await main_tip_age_secs(project_root, record.main_sha),
+        # The registry widens the task's modules: a merge gate at breadth='full'
+        # fails in modules the task never touched. The task's own config wins a prefix.
         failing_files_all_task_added=await failing_files_all_task_added(
-            project_root, task_tree, module_configs, record.main_sha, record.failure.tests.files,
+            project_root, task_tree, [*registry.values(), *module_configs],
+            record.main_sha, record.failure.tests.files,
         ),
         corroborated=corroborated,
     )
@@ -177,9 +187,13 @@ def main_probe_sink(
     project_root: Path,
     task_tree: Path,
     module_configs: Iterable[ModuleConfig],
+    registry: Mapping[str, ModuleConfig],
 ) -> MainProbeSink:
     """The ``record_sink`` for one guard call: one ``main_probe`` row (when *event_store* is given) and one INFO line.
 
+    A failing file resolves against *module_configs* (the caller's) widened by
+    *registry* (``config.module_configs_or_empty``), the same widening the
+    guard's own shadow facts use (``verify.py::_entry_shadows``).
     Corroboration is read before this call's row is written. With no store no
     git runs, since only the row carries what git measures. A failure at any
     stage leaves its fields null or skips the row, and the INFO line is still logged.
@@ -188,7 +202,7 @@ def main_probe_sink(
 
     async def _sink(record: MainProbeRecord) -> None:
         try:
-            event = await _event(ctx, record, event_store, project_root, task_tree, modules)
+            event = await _event(ctx, record, event_store, project_root, task_tree, modules, registry)
         except Exception:
             logger.warning('main_probe_events: measuring the caller facts failed', exc_info=True)
             event = MainProbeEvent(ctx, record)
