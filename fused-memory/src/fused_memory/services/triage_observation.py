@@ -322,6 +322,13 @@ class TrialMeasures:
 
     ``caller_controls`` non-empty means the caller steered the write, so the
     trial is an exclusion: counted, never evaluated or routed (PRD §1).
+
+    ``fail_open_stage`` is the stage the band decision carried when triage
+    returned it, captured before the write. It is not the stage the ack
+    reports: the handler's own fail-opens (an unwired verdict before the
+    offer, an attach write that fell back or did not land durably after it)
+    are not here. Read a write-time fail-open from the settled receipt
+    instead: ``canonical_id`` set with the trial's ``linked_parent_id`` None.
     """
 
     category: str
@@ -333,6 +340,7 @@ class TrialMeasures:
     similarity: float | None
     t_high: float | None
     t_low: float | None
+    #: The band decision's stage at triage time, never a write-time fail-open; see the class docstring.
     fail_open_stage: ObservedFailOpenStage | None
     attach_refusals: frozenset[ObservedAttachRefusal]
     judge: JudgeMeasurement
