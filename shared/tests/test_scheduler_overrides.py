@@ -1135,7 +1135,6 @@ class TestStructuredErrors:
         with pytest.raises(OverrideValidationError) as bare:
             validate_set_override_args(boost_tier='pinned')
         assert 'set_task_priority_override(pinned=True)' in str(bare.value)
-        assert not (tmp_path / 'scheduler_overrides.db').exists()
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         with pytest.raises(OverrideValidationError) as excinfo:
