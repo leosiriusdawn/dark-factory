@@ -1,0 +1,233 @@
+"""The cross-project refile tools, driven through the real MCP tools (task 3124).
+
+``refile_task_preview`` is read-only: it reports what ``refile_task`` would do — the
+destination draft, the dependencies translated into the destination's spelling, the
+re-point plan for every live dependent, the spawned-only children kept, and the
+refusals — and writes nothing. ``refile_task`` performs it.
+
+Every stack is a real SQLite store, interceptor and MCP server over two git checkouts
+(``_fm_cancel_children_stack``): project A holds the misfiled source S, and project B
+is the destination.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from _fm_cancel_children_stack import (
+    Project,
+    Stack,
+    StackBuilder,
+    StackFactory,
+    StoreSnapshot,
+    assert_nothing_written,
+    store_snapshot,
+)
+from shared.cancel_dispositions import REASON_MAX_CHARS
+from shared.task_refile import CROSS_REPO_REFILE_OF_KEY
+
+pytestmark = pytest.mark.medium
+
+_REASON = 'the work lives in project B'
+_NEW = '<new>'
+"""The id placeholder the preview spells a not-yet-created destination with."""
+
+
+@pytest_asyncio.fixture
+async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
+    """StackFactory.build; every stack built is closed at teardown."""
+    factory = StackFactory(tmp_path)
+    try:
+        yield factory.build
+    finally:
+        await factory.close()
+
+
+@dataclass(frozen=True)
+class World:
+    """Source S in project A and everything around it."""
+
+    stack: Stack
+    dest: Project
+    source: str
+    live_dep: str
+    done_dep: str
+    local_dependent: str
+    dest_dependent: str
+    spawned_child: str
+
+    @property
+    def a(self) -> Project:
+        return self.stack.project
+
+
+async def _seed_source(project: Project, **fields: Any) -> str:
+    created = await project.backend.add_task(
+        project_root=project.root,
+        title='Misfiled work',
+        description='Fix the thing that lives in project B.',
+        details='Step one, then step two.',
+        priority='high',
+        metadata=json.dumps({'files': ['src/b_module.py'], 'cross_repo': True, **fields}),
+        status='pending',
+    )
+    return str(created['id'])
+
+
+async def _world(build_stack: StackBuilder, **build: Any) -> World:
+    stack = await build_stack(other_projects=1, register_roots=True, **build)
+    dest = stack.others[0]
+    live_dep = await stack.seed('pending', 'L')
+    done_dep = await stack.seed('done', 'D')
+    source = await _seed_source(stack.project)
+    for depends_on in (live_dep, done_dep):
+        await stack.backend.add_dependency(source, depends_on, stack.root)
+    local_dependent = await stack.seed('pending', 'C1', dependencies=[source])
+    dest_dependent = await dest.seed(
+        'pending', 'C2', {'external_deps': [stack.ref(source)]},
+    )
+    spawned_child = await stack.seed('pending', 'C3', {'spawned_from': int(source)})
+    return World(
+        stack=stack,
+        dest=dest,
+        source=source,
+        live_dep=live_dep,
+        done_dep=done_dep,
+        local_dependent=local_dependent,
+        dest_dependent=dest_dependent,
+        spawned_child=spawned_child,
+    )
+
+
+async def _preview(world: World, **args: Any) -> dict[str, Any]:
+    return await world.stack.call(
+        'refile_task_preview',
+        **{
+            'source_project_root': world.a.root,
+            'source_task_id': int(world.source),
+            'dest_project_root': world.dest.root,
+            'reason': _REASON,
+            **args,
+        },
+    )
+
+
+async def _dest_snapshot(world: World) -> StoreSnapshot:
+    tasks = (await world.dest.backend.get_tasks(world.dest.root))['tasks']
+    return StoreSnapshot(
+        statuses={str(task['id']): task['status'] for task in tasks},
+        edges=await world.dest.backend.get_dependency_edges(world.dest.root),
+        stamped=frozenset(
+            str(task['id']) for task in tasks if CROSS_REPO_REFILE_OF_KEY in (task.get('metadata') or {})
+        ),
+    )
+
+
+def _codes(reply: dict[str, Any]) -> list[str]:
+    return [refusal['code'] for refusal in reply['refusals']]
+
+
+# --- the preview -------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_preview_reports_the_whole_refile_and_writes_nothing(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack)
+    before_a, before_b = await store_snapshot(world.stack), await _dest_snapshot(world)
+
+    reply = await _preview(world)
+
+    assert reply['outcome'] == 'preview', reply
+    assert reply['refusals'] == []
+    assert reply['source']['ref'] == world.a.ref(world.source)
+    assert reply['destination']['project_id'] == world.dest.project_id
+    assert reply['destination']['task_id'] is None
+    assert reply['destination']['draft'] == {
+        'title': 'Misfiled work',
+        'description': 'Fix the thing that lives in project B.',
+        'details': 'Step one, then step two.',
+        'priority': 'high',
+        'metadata': {CROSS_REPO_REFILE_OF_KEY: world.a.ref(world.source)},
+    }
+    assert set(reply['dropped_metadata_keys']) >= {'files', 'cross_repo'}
+    assert reply['dependencies'] == [world.a.ref(world.live_dep)]
+    assert sorted(
+        (row['project_id'], row['task_id'], row['add'], row['remove'])
+        for row in reply['repoint']
+    ) == sorted([
+        (world.a.project_id, int(world.local_dependent),
+         f'{world.dest.project_id}:{_NEW}', world.source),
+        (world.dest.project_id, int(world.dest_dependent),
+         _NEW, world.a.ref(world.source)),
+    ])
+    assert [row['task_id'] for row in reply['kept_children']] == [int(world.spawned_child)]
+    await assert_nothing_written(world.stack, before_a, world.source)
+    assert await _dest_snapshot(world) == before_b
+
+
+async def _refused(world: World, code: str, **args: Any) -> None:
+    before_a, before_b = await store_snapshot(world.stack), await _dest_snapshot(world)
+
+    reply = await _preview(world, **args)
+
+    assert code in _codes(reply), reply
+    await assert_nothing_written(world.stack, before_a, world.source)
+    assert await _dest_snapshot(world) == before_b
+
+
+@pytest.mark.asyncio
+async def test_a_destination_in_the_source_project_is_refused(build_stack: StackBuilder) -> None:
+    world = await _world(build_stack)
+    await _refused(world, 'same_project', dest_project_root=world.a.root)
+
+
+@pytest.mark.asyncio
+async def test_a_destination_outside_the_known_projects_is_refused(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack)
+    stranger = await build_stack()
+    await _refused(world, 'unknown_destination_project', dest_project_root=stranger.root)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_source_is_refused(build_stack: StackBuilder) -> None:
+    world = await _world(build_stack)
+    await _refused(world, 'source_not_found', source_task_id=int(world.source) + 999)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['done', 'in-progress'])
+async def test_a_source_that_is_done_or_running_is_refused(
+    build_stack: StackBuilder, status: str,
+) -> None:
+    world = await _world(build_stack)
+    await world.stack.backend.set_task_status(world.source, status, world.a.root)
+    await _refused(world, 'source_status_not_refileable')
+
+
+@pytest.mark.asyncio
+async def test_a_deterministic_source_is_refused(build_stack: StackBuilder) -> None:
+    world = await _world(build_stack)
+    await world.stack.backend.update_task(
+        world.source, world.a.root,
+        metadata=json.dumps({'task_kind': 'deterministic'}), metadata_mode='merge',
+    )
+    await _refused(world, 'source_task_kind_not_normal')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['', '   ', 'x' * (REASON_MAX_CHARS + 1)])
+async def test_an_empty_or_overlong_reason_is_refused(
+    build_stack: StackBuilder, reason: str,
+) -> None:
+    world = await _world(build_stack)
+    await _refused(world, 'reason_invalid', reason=reason)

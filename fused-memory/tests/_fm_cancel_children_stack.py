@@ -268,7 +268,8 @@ class StackFactory:
     ) -> Stack:
         """The factories let a test inject a subclass; ``other_projects`` adds that many more
         git checkouts served by the same store, and ``register_roots`` names every project's
-        root in a BacklogPolicy through register_known_project_roots. ``backstop`` wires a
+        root in a BacklogPolicy through register_known_project_roots and hands the same map to
+        create_mcp_server as ``known_projects`` (the refile tools read it). ``backstop`` wires a
         TargetedReconciler both ways as server/main.py does, so a cancel's own post-write
         reconcile runs the backstop sweep and the sweep's writes re-enter the interceptor.
         ``reason_enforce`` sets the stack config's ``cancel_reason.enforce`` (task 8264), so
@@ -299,11 +300,11 @@ class StackFactory:
         config.cancel_reason.enforce = reason_enforce
         project = Project(root, backend)
         policy: BacklogPolicy | None = None
+        known_projects: dict[str, str] | None = None
         if register_roots:
+            known_projects = {known.project_id: known.root for known in (project, *others)}
             policy = BacklogPolicy(event_buffer, None, hard_limit=1_000_000)
-            policy.register_known_project_roots({
-                known.project_id: known.root for known in (project, *others)
-            })
+            policy.register_known_project_roots(known_projects)
         reconciler: TargetedReconciler | None = None
         if backstop:
             recon_journal = ReconciliationJournal(base / 'recon')
@@ -327,7 +328,9 @@ class StackFactory:
             journal=journal,
             event_buffer=event_buffer,
             config=config,
-            server=create_mcp_server(AsyncMock(), task_interceptor=interceptor),
+            server=create_mcp_server(
+                AsyncMock(), task_interceptor=interceptor, known_projects=known_projects,
+            ),
             others=others,
             reconciler=reconciler,
         )
