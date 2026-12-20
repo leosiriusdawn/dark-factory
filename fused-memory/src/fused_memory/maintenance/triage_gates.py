@@ -515,6 +515,22 @@ def _unreadable(ctx: _Context) -> _Unreadable:
     return _Unreadable(tuple(expired), tuple(young))
 
 
+def _expired(owed: Sequence[GateFinding]) -> list[GateFinding]:
+    """*owed* evidence past its deadline, led by one EVIDENCE_EXPIRED finding naming every op it covers."""
+    op_ids = tuple(sorted({op_id for finding in owed for op_id in finding.op_ids}))
+    return [GateFinding(GateReason.EVIDENCE_EXPIRED, len(op_ids), op_ids=op_ids), *owed]
+
+
+def _expired_refusals(ctx: _Context) -> list[GateFinding]:
+    """Unreadable audits refused past the grace, as STOP findings; empty when none has expired.
+
+    Every phase checks this before anything that may WAIT or CONTINUE, so an
+    unreadable audit ages the same way whether or not a cut exists yet.
+    """
+    expired = _unreadable(ctx).expired
+    return _expired(expired) if expired else []
+
+
 def _await_or_expire(
     ctx: _Context, cohort: Sequence[CohortOp], deadline: datetime, metrics: Mapping[str, MetricValue],
     *, cut: datetime | None,
@@ -530,15 +546,13 @@ def _await_or_expire(
     pending = [*owed_findings, *unreadable.expired, *unreadable.young]
     if not pending:
         return None
-    owed = tuple(sorted({op_id for finding in pending for op_id in finding.op_ids}))
-    now = ctx.inputs.now
-    if not unreadable.expired and not (owed_findings and now >= deadline):
+    if not unreadable.expired and not (owed_findings and ctx.inputs.now >= deadline):
+        owed = tuple(sorted({op_id for finding in pending for op_id in finding.op_ids}))
         return ctx.decide(
             GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_EVIDENCE, observed=len(owed), op_ids=owed)],
             metrics, cut=cut,
         )
-    expired = GateFinding(GateReason.EVIDENCE_EXPIRED, observed=len(owed), op_ids=owed)
-    return ctx.decide(GateOutcome.STOP, [expired, *pending], metrics, cut=cut)
+    return ctx.decide(GateOutcome.STOP, _expired(pending), metrics, cut=cut)
 
 
 def _liveness(ctx: _Context) -> list[GateFinding]:
@@ -899,6 +913,8 @@ def _shadow(ctx: _Context) -> RolloutDecision:
     """Score the frozen shadow cut once (PRD §5 Shadow → canary)."""
     if drift := _drift(ctx):
         return ctx.decide(GateOutcome.STOP, drift)
+    if expired := _expired_refusals(ctx):
+        return ctx.decide(GateOutcome.STOP, expired)
     policy = ctx.policy
     cut = ctx.inputs.frozen_cut
     if cut is None:
@@ -1002,6 +1018,8 @@ def _canary(ctx: _Context) -> RolloutDecision:
     metrics = _arm_counts('treated.', treated) | _arm_counts('control.', ctx.arm_ops(Arm.CONTROL))
     if harm := _harm([op for op in treated if op.changed]):
         return ctx.decide(GateOutcome.STOP, harm, metrics)
+    if expired := _expired_refusals(ctx):
+        return ctx.decide(GateOutcome.STOP, expired, metrics)
     health_metrics, health_findings = _timing(ctx, treated, prefix='treated.')
     metrics |= health_metrics
     if len(treated) >= policy.canary_health_from:
@@ -1149,10 +1167,7 @@ def _full(ctx: _Context) -> RolloutDecision:
     unreadable = _unreadable(ctx)
     due = [op for op in treated if op.settled_at <= now - policy.evidence_grace]
     if expired := [*_owed(due), *unreadable.expired]:
-        owed = tuple(sorted({op_id for finding in expired for op_id in finding.op_ids}))
-        return ctx.decide(
-            GateOutcome.STOP, [GateFinding(GateReason.EVIDENCE_EXPIRED, len(owed), op_ids=owed), *expired], metrics,
-        )
+        return ctx.decide(GateOutcome.STOP, _expired(expired), metrics)
     # Every due write's own measurements fail closed whatever the window's size;
     # only the sample-rate limits below wait for enough recent writes.
     if unchecked := [*_unchecked([op for op in due if op.changed], delivery=True), *_uncosted(due)]:

@@ -737,6 +737,7 @@ def _recent_full_ops(writes: int) -> list[CohortOp]:
                                         span=DAY - timedelta(minutes=2)))
 
 
+@pytest.mark.defect('review:14600:bc67fdc86bec')
 def test_a_young_pending_verdict_in_a_dense_full_window_is_owed_not_unmeasured() -> None:
     ops = _recent_full_ops(150)
     first = ops[0]
@@ -752,6 +753,7 @@ def test_a_young_pending_verdict_in_a_dense_full_window_is_owed_not_unmeasured()
     assert owed.op_ids == (pending.op_id,)
 
 
+@pytest.mark.defect('review:14600:bc67fdc86bec')
 def test_a_pending_canary_verdict_before_the_cut_is_not_a_missing_measurement() -> None:
     ops = _canary_ops()
     early = START + 2 * DAY
@@ -763,6 +765,7 @@ def test_a_pending_canary_verdict_before_the_cut_is_not_a_missing_measurement() 
 
 
 @pytest.mark.defect('review:14600:2b98aae539ac')
+@pytest.mark.defect('review:14600:593d81da1c62')
 def test_an_unmeasured_due_write_stops_full_even_on_a_sparse_window() -> None:
     ops = live_ops(FULL_HEALTHY)
     first = ops[0]
@@ -781,6 +784,7 @@ def _sparse_full(health: OperationalHealth) -> RolloutDecision:
     return evaluate_rollout(inputs(live_ops(FULL_HEALTHY), phase=Phase.FULL, now=FULL_NOW, health=health))
 
 
+@pytest.mark.defect('review:14600:2b98aae539ac')
 @pytest.mark.parametrize(('field', 'check'), [
     ('fail_open', GateReason.FAIL_OPEN_RISE),
     ('baseline_fail_open', GateReason.FAIL_OPEN_RISE),
@@ -808,6 +812,7 @@ def test_an_unmeasured_full_health_stops_on_a_sparse_window() -> None:
     }
 
 
+@pytest.mark.defect('review:14600:2b98aae539ac')
 @pytest.mark.parametrize(('health', 'reason'), [
     ({'sweep_overdue': True}, GateReason.SWEEP_OVERDUE),
     ({'overdue_repair': 50}, GateReason.REPAIR_BACKLOG),
@@ -868,6 +873,40 @@ def test_an_unreadable_full_audit_stops_once_refused_past_the_grace(refusal: Aud
     assert young.outcome is GateOutcome.CONTINUE and young.reasons == frozenset()
     assert GateReason.AWAITING_EVIDENCE in {n.reason for n in young.notices}
     assert young.bounds == {}
+
+
+@pytest.mark.defect('review:14600:2b877d1bbba5')
+@pytest.mark.parametrize('refusal', [AuditRefusal.STORE_UNAVAILABLE, AuditRefusal.LEDGER_UNAVAILABLE])
+def test_an_unreadable_canary_audit_stops_past_the_grace_before_any_cut(refusal: AuditRefusal) -> None:
+    # Below its floors the canary has no cut yet; the refusal still ages.
+    few = _canary_ops(dataclasses.replace(TREATED, writes=99))
+    now = START + 10 * DAY
+    grace = GATE_POLICY.evidence_grace
+    old = evaluate_rollout(
+        inputs(few, phase=Phase.CANARY, now=now, audit_refusals={refusal: now - grace - timedelta(hours=1)}),
+    )
+    assert old.outcome is GateOutcome.STOP and old.cut is None
+    assert old.reasons == {GateReason.AUDIT_UNAVAILABLE, GateReason.EVIDENCE_EXPIRED}
+    (unavailable,) = [f for f in old.findings if f.reason is GateReason.AUDIT_UNAVAILABLE]
+    assert unavailable.refusal is refusal
+    young = evaluate_rollout(
+        inputs(few, phase=Phase.CANARY, now=now, audit_refusals={refusal: now - grace + timedelta(hours=1)}),
+    )
+    assert young.outcome is GateOutcome.WAIT and young.reasons == {GateReason.AWAITING_CUT}
+
+
+@pytest.mark.defect('review:14600:2b877d1bbba5')
+def test_an_unreadable_shadow_audit_stops_past_the_grace_before_any_cut() -> None:
+    now = START + 10 * DAY
+    grace = GATE_POLICY.evidence_grace
+    refusal = AuditRefusal.STORE_UNAVAILABLE
+    old = evaluate_rollout(inputs(live_ops(SYNTHETIC), now=now,
+                                  audit_refusals={refusal: now - grace - timedelta(hours=1)}))
+    assert old.outcome is GateOutcome.STOP and old.cut is None
+    assert old.reasons == {GateReason.AUDIT_UNAVAILABLE, GateReason.EVIDENCE_EXPIRED}
+    young = evaluate_rollout(inputs(live_ops(SYNTHETIC), now=now,
+                                    audit_refusals={refusal: now - grace + timedelta(hours=1)}))
+    assert young.outcome is GateOutcome.WAIT and young.reasons == {GateReason.AWAITING_CUT}
 
 
 @pytest.mark.defect('review:14600:2b877d1bbba5')
