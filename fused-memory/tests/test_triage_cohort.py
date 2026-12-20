@@ -35,6 +35,7 @@ from fused_memory.maintenance.triage_cohort import (
     FailOpenCounts,
     OperationalHealth,
     ReaderAnswers,
+    ResolvedEvidence,
     RolloutInputs,
     cohort_ops,
     reader_answers,
@@ -471,6 +472,56 @@ def test_owed_since_is_derived_from_the_op_the_previous_evaluation_returned() ->
 
 
 @pytest.mark.defect('review:14600:cabf77c52b40')
+def test_an_op_reopened_and_then_purged_keeps_the_answers_it_last_resolved() -> None:
+    # A sibling lands on the parent, so ε marks the preview's RENDERED answer
+    # stale; an evaluation sees it owing; then the pair is purged before ε re-asks.
+    trial, answered, owing = _owing_preview()
+    clear, = cohort_ops(answered, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
+    assert not clear.owes_evidence and clear.last_resolved is None
+    stale_at = NOW + timedelta(days=34)
+    reopened, = cohort_ops(owing, [trial], arm_of=lambda _: Arm.TREATED, now=stale_at, prior={clear.op_id: clear})
+    assert reopened.owes_evidence and reopened.owed_since == stale_at
+    assert reopened.last_resolved is not None and dict(reopened.last_resolved.readers) == dict(clear.readers)
+    held, = cohort_ops(
+        owing, [trial], arm_of=lambda _: Arm.TREATED, now=stale_at + timedelta(hours=1),
+        prior={reopened.op_id: reopened},
+    )
+    assert held.last_resolved == reopened.last_resolved  # carried through every owing evaluation
+    purged = dataclasses.replace(trial, pair=None)
+    flagged = _snapshot(
+        (_op_audit(purged, {}, flags=frozenset({OpFlag.UNRESOLVED, OpFlag.CORRECTS})),),
+        (SweepMatch(_link(trial), SweepRating.WRONG, examination_id=1),),
+    )
+    for days in (35, 65):
+        op, = cohort_ops(
+            flagged, [purged], arm_of=lambda _: Arm.TREATED, now=NOW + timedelta(days=days),
+            prior={held.op_id: held},
+        )
+        assert not op.owes_evidence and op.owed_since is None and op.last_resolved is None
+        assert dict(op.readers) == dict(clear.readers)
+        assert op.flags == {OpFlag.CORRECTS}
+        held = op
+
+
+def test_an_op_never_found_owing_nothing_still_owes_once_purged() -> None:
+    trial, _answered, owing = _owing_preview()
+    first, = cohort_ops(owing, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
+    purged = dataclasses.replace(trial, pair=None)
+    op, = cohort_ops(owing, [purged], arm_of=lambda _: Arm.TREATED, now=NOW + timedelta(days=36), prior={first.op_id: first})
+    assert op.owes_evidence and op.owed_since is None and op.last_resolved is None
+
+
+def test_only_an_op_that_owes_evidence_carries_earlier_resolved_evidence() -> None:
+    answered = _op('c', parent_id='p1', action=ObservedAction.STANDALONE, readers={
+        reader: ReaderAnswers(membership=Verdict.RELATED) for reader in ReaderId
+    })
+    with pytest.raises(ValueError, match='owes nothing'):
+        dataclasses.replace(answered, last_resolved=ResolvedEvidence())
+    owing = dataclasses.replace(answered, readers={}, last_resolved=ResolvedEvidence(readers=answered.readers))
+    assert owing.as_record()['last_resolved']['readers']['opus'] == {'membership': 'RELATED', 'clutter': None}
+
+
+@pytest.mark.defect('review:14600:cabf77c52b40')
 def test_owed_evidence_is_owed_from_settling_unless_it_was_reopened_later() -> None:
     settled = _op('o1').settled_at
     assert _op('o1').owed_from == settled
@@ -542,7 +593,7 @@ def test_inputs_refuse_duplicate_ops_and_naive_times() -> None:
         FailOpenCounts(attempts=1, fail_opens=2)
 
 
-@pytest.mark.defect('review:14600:2b877d1bbba5')
+@pytest.mark.defect('review:14600:7883b1140bfd')
 def test_an_op_cannot_owe_evidence_since_after_now() -> None:
     now = T0 + timedelta(days=20)
     with pytest.raises(ValueError, match='after now'):
@@ -550,6 +601,7 @@ def test_an_op_cannot_owe_evidence_since_after_now() -> None:
     assert _inputs((_op('a', parent_id='p1', owed_since=now),)).ops[0].owed_since == now
 
 
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 def test_refusal_first_seen_times_are_aware_and_not_in_the_future() -> None:
     now = T0 + timedelta(days=20)
     with pytest.raises(ValueError, match='timezone'):
