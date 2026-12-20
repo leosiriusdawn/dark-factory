@@ -15,8 +15,12 @@ import pytest_asyncio
 from _git_fault_shim import fail_git
 from _stacked_repo import (
     D_FILE,
+    G_FILE,
     P_FILE,
+    MergedMainScene,
     RestackScene,
+    add_worktree,
+    build_merged_main_scene,
     build_restack_scene,
     commit_files,
     git,
@@ -27,10 +31,13 @@ from _stacked_repo import (
 from orchestrator.branch_stack import StackBaseLedger, StackRecordState
 from orchestrator.git_ops import _run
 from orchestrator.own_work_replay import (
+    CarryEvidence,
+    CarryEvidenceKind,
     OwnWorkReplay,
     ReplayOutcome,
     abort_own_work_replay,
     continue_own_work_replay,
+    read_carry_evidence,
     replay_own_work_onto_main,
 )
 from orchestrator.rebase_recovery import abort_recovery_hint, operation_still_in_progress
@@ -38,6 +45,7 @@ from orchestrator.rebase_recovery import abort_recovery_hint, operation_still_in
 pytestmark = pytest.mark.medium
 
 _D_BRANCH = 'task/D'
+_N_BRANCH = 'task/N'
 
 
 @pytest_asyncio.fixture
@@ -373,3 +381,150 @@ class TestResultInvariants:
                 outcome=ReplayOutcome.PAUSED, branch=_D_BRANCH, worktree=Path('/wt'),
                 onto=None, base='b' * 40, old_tip='c' * 40,
             )
+
+
+@pytest_asyncio.fixture
+async def merged_scene(tmp_path: Path) -> MergedMainScene:
+    return await build_merged_main_scene(await make_repo(tmp_path / 'repo'))
+
+
+async def _evidence(scene: MergedMainScene) -> CarryEvidence:
+    return await read_carry_evidence(
+        _run, scene.n_worktree, ledger=scene.ledger, branch=_N_BRANCH, main_ref='main',
+    )
+
+
+async def _assert_nothing_moved(scene: MergedMainScene) -> None:
+    assert await rev_parse(scene.root, _N_BRANCH) == scene.n_tip
+    assert (await scene.ledger.read(_N_BRANCH)).names(scene.base)
+
+
+@pytest.mark.asyncio
+class TestABranchThatMergedMain:
+    """Task 14699: a stacked branch that merged main above its base."""
+
+    async def test_the_replay_onto_main_pauses_on_the_resolved_conflict(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+
+        paused = await replay_own_work_onto_main(
+            _run, scene.n_worktree, ledger=scene.ledger, branch=_N_BRANCH, main_ref='main',
+        )
+
+        assert paused.outcome is ReplayOutcome.PAUSED
+        assert G_FILE in paused.conflicted_paths
+        aborted = await abort_own_work_replay(_run, paused)
+        assert aborted.outcome is ReplayOutcome.ABORTED
+        await _assert_nothing_moved(scene)
+
+    async def test_its_evidence_is_carriable_and_reading_it_moves_nothing(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+
+        evidence = await _evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.CARRIABLE, evidence.detail
+        assert evidence.main == scene.merged_main
+        assert evidence.base == scene.base
+        assert evidence.old_tip == scene.n_tip
+        assert evidence.branch == _N_BRANCH
+        await _assert_nothing_moved(scene)
+
+    async def test_a_branch_that_never_merged_main_answers_no_main_merge(
+        self, scene: RestackScene,
+    ) -> None:
+        evidence = await read_carry_evidence(
+            _run, scene.d_worktree, ledger=scene.ledger, branch=_D_BRANCH, main_ref='main',
+        )
+
+        assert evidence.kind is CarryEvidenceKind.NO_MAIN_MERGE, evidence.detail
+        assert await _d_tip(scene) == scene.d_tip
+
+
+@pytest.mark.asyncio
+class TestCarryEvidenceRejects:
+    async def test_main_merged_before_the_edge_landed(self, tmp_path: Path) -> None:
+        scene = await build_merged_main_scene(
+            await make_repo(tmp_path / 'repo'), merge_main_before_landing=True,
+        )
+
+        evidence = await _evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert scene.s_tip in evidence.detail
+        await _assert_nothing_moved(scene)
+
+    async def test_a_merged_foreign_branch(self, merged_scene: MergedMainScene) -> None:
+        scene = merged_scene
+        f_wt = await add_worktree(scene.git_ops, 'F', scene.merged_main)
+        f_tip = await commit_files(f_wt, {'f.txt': 'f\n'}, 'f1: foreign work')
+        await git(scene.n_worktree, 'merge', '--no-edit', 'task/F')
+        n_tip = await rev_parse(scene.n_worktree, 'HEAD')
+
+        evidence = await _evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert f_tip in evidence.detail
+        assert await rev_parse(scene.root, _N_BRANCH) == n_tip
+        assert (await scene.ledger.read(_N_BRANCH)).names(scene.base)
+
+    async def test_a_modified_tracked_file(self, merged_scene: MergedMainScene) -> None:
+        scene = merged_scene
+        (scene.n_worktree / G_FILE).write_text('uncommitted\n')
+
+        evidence = await _evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert 'tracked' in evidence.detail
+        assert (scene.n_worktree / G_FILE).read_text() == 'uncommitted\n'
+        await _assert_nothing_moved(scene)
+
+    async def test_a_rebase_in_progress(self, merged_scene: MergedMainScene) -> None:
+        scene = merged_scene
+        rc, _, _ = await _run(
+            ['git', 'rebase', '--onto', 'main', scene.base], cwd=scene.n_worktree,
+        )
+        assert rc != 0, 'the rebase of N onto main was expected to stop on g.txt'
+
+        evidence = await _evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert 'in progress' in evidence.detail
+        assert operation_still_in_progress(scene.n_worktree)
+        await _assert_nothing_moved(scene)
+
+    async def test_a_detached_head(self, merged_scene: MergedMainScene) -> None:
+        scene = merged_scene
+        await git(scene.n_worktree, 'checkout', '--detach')
+
+        evidence = await _evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert _N_BRANCH in evidence.detail
+        await _assert_nothing_moved(scene)
+
+    async def test_an_absent_record(self, merged_scene: MergedMainScene) -> None:
+        scene = merged_scene
+        await scene.ledger.forget(_N_BRANCH)
+
+        evidence = await _evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert 'absent' in evidence.detail
+        assert await rev_parse(scene.root, _N_BRANCH) == scene.n_tip
+        assert (await scene.ledger.read(_N_BRANCH)).state is StackRecordState.ABSENT
+
+    async def test_an_unreadable_record(
+        self, merged_scene: MergedMainScene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        scene = merged_scene
+        fail_git(monkeypatch, tmp_path / 'bin', 'for-each-ref*')
+
+        evidence = await _evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert 'unreadable' in evidence.detail
+        monkeypatch.undo()
+        await _assert_nothing_moved(scene)

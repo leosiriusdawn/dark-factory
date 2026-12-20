@@ -17,6 +17,18 @@ With ``conflicting=True``, d1 also rewrites p.txt's one line, which P's new
 tip rewrites differently, so replaying d1 onto P's new tip conflicts.
 :data:`RESTACK_SCENE` and :data:`CONFLICTING_RESTACK_SCENE` are the two
 variants as run-shared scene templates; :func:`copy_restack_scene` copies one.
+
+The merged-main scene (:func:`build_merged_main_scene`, task 14699), oldest first:
+  main M0: base.txt
+  task/S: s1 adds s.txt                                    -> S's tip
+  base: build_base(main, [S's tip]), its edge recorded
+  task/N: created on the base (create_worktree(stack_on=...)), so the ledger
+          names the base; own commit n1 adds g.txt 'n'
+  main: S lands (merge --no-ff), then a commit adds g.txt 'x'
+  task/N: merges main over the add/add conflict on g.txt, resolved to its two lines x then n
+          (main at that moment is the scene's ``merged_main``); then n2 adds h.txt
+With ``merge_main_before_landing=True``, main takes the g.txt commit and N
+merges it BEFORE S lands.
 """
 
 from __future__ import annotations
@@ -30,9 +42,10 @@ from _git_fixtures import GitScene, copy_scene
 from _seed_script_stubs import seed_default_warm_base
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.branch_stack import StackBaseLedger
+from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger, StackTarget
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
+from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 
 P_FILE = 'p.txt'
 D_FILE = 'd.txt'
@@ -233,4 +246,78 @@ def copy_restack_scene(dest: Path, scene: GitScene[RestackFacts]) -> RestackScen
         git_ops=GitOps(_git_config(warm_lane_pool=False), copy.root),
         p_old=copy.facts.p_old, p_new=copy.facts.p_new,
         main_tip=copy.facts.main_tip, d_tip=copy.facts.d_tip,
+    )
+
+
+S_FILE = 's.txt'
+G_FILE = 'g.txt'
+H_FILE = 'h.txt'
+G_RESOLVED = 'x\nn\n'
+
+
+@dataclass(frozen=True)
+class MergedMainScene:
+    """N stacked on a base built on S, which later merged main (module docstring)."""
+
+    git_ops: GitOps
+    base: str
+    s_tip: str
+    merged_main: str
+    n_tip: str
+    resolution: str = G_RESOLVED
+
+    @property
+    def root(self) -> Path:
+        return self.git_ops.project_root
+
+    @property
+    def n_worktree(self) -> Path:
+        return self.git_ops.worktree_base / 'N'
+
+    @property
+    def ledger(self) -> StackBaseLedger:
+        return ledger_of(self.git_ops)
+
+
+async def _n_merges_main(n_wt: Path) -> str:
+    """N merges main over the add/add conflict on g.txt and resolves it; returns the main it merged."""
+    merged_main = await rev_parse(n_wt, 'main')
+    rc, _, _ = await _run(['git', 'merge', '--no-edit', 'main'], cwd=n_wt)
+    if rc == 0:
+        raise SceneGitError('N merging main was expected to conflict on g.txt')
+    (n_wt / G_FILE).write_text(G_RESOLVED)
+    await git(n_wt, 'add', '--', G_FILE)
+    await git(n_wt, 'commit', '--no-edit')
+    return merged_main
+
+
+async def build_merged_main_scene(
+    git_ops: GitOps, *, merge_main_before_landing: bool = False,
+) -> MergedMainScene:
+    """Build the merged-main scene (module docstring) on *git_ops*'s repo."""
+    root = git_ops.project_root
+    s_wt = await add_worktree(git_ops, 'S', 'main')
+    s_tip = await commit_files(s_wt, {S_FILE: 's\n'}, 's1: write s.txt')
+    built = await build_base(
+        _run, root, main='main', tips=[BaseTip(BaseEdge('S', s_tip, EdgeKind.LOCK), 0.0)],
+    )
+    if not isinstance(built, BuiltBase):
+        raise SceneGitError(f'the base on S did not build: {built}')
+    await git_ops.create_worktree('N', stack_on=StackTarget('task/N+queued-work', built.commit))
+    n_wt = git_ops.worktree_base / 'N'
+    await _set_identity(n_wt)
+    await commit_files(n_wt, {G_FILE: 'n\n'}, 'n1: write g.txt')
+
+    async def land_s() -> None:
+        await git(root, 'merge', '--no-ff', '-m', 'land task/S', 'task/S')
+
+    if not merge_main_before_landing:
+        await land_s()
+    await commit_files(root, {G_FILE: 'x\n'}, 'main writes g.txt')
+    merged_main = await _n_merges_main(n_wt)
+    if merge_main_before_landing:
+        await land_s()
+    n_tip = await commit_files(n_wt, {H_FILE: 'h\n'}, 'n2: write h.txt')
+    return MergedMainScene(
+        git_ops=git_ops, base=built.commit, s_tip=s_tip, merged_main=merged_main, n_tip=n_tip,
     )
