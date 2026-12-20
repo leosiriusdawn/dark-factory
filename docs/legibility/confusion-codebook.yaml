@@ -32578,6 +32578,14 @@ entries:
     manifested_phase: recon
     note: The not_found signal fired on the phrase 'does not exist' inside quoted task-description prose from a recon record, not on a failed command. The session's only signal is this one not_found count, and the quoted text is documentation-style prose.
     evidence_quote: '(record 43) [does not exist] ...ng, deps=[], READY and unstarted) exists because the producer step 3 verifies "does not exist today": the strand_converted event, the metadata stamp naming pinning records, the conversion playbook row, and the missing escalation-watcher-auto playbook row for category workflow_exit_contract (...'
+  - date: '2026-12-19'
+    project: dark_factory
+    session: d4451831-6c08-41ff-80c3-2da45deaeb5a
+    origin_phase: unknown
+    manifested_phase: recon
+    invariant_violated: structured-facts-at-failure
+    note: 'The not_found signal counted a ''command not found'' string that appears inside a recon record''s prose describing the __fallback__ profile, not an actual failed shell command. The digest''s own signal_counts show not_found: 1 with no failed command in the excerpt, which is the mechanism the entry names.'
+    evidence_quote: '(record 46) [command not found] ...s''s __fallback__ profile, which runs bare pytest/ruff/pyright — all fail with "command not found". Fix: tests/orchestrator.yaml with test_command/"uv run pytest -q", lint_command/"uv run ruff check", type_check_command/"uv run pyright" makes _discover_module_configs return a non-empty map...'
 - id: entry-cand-20261214-4
   title: Offline-lane pass detector files a missing-dependency import failure as an unconfirmable test verdict
   severity: low
@@ -51932,6 +51940,32 @@ candidates:
     origin_phase: unknown
     manifested_phase: recon
     evidence_quote: 'ify_bundle.py referenced in gap map and /prd overlay is STALE/WRONG — that path does not exist. (2) Scores: verifier recomputes all 12 dims from coherence/residual_ledger.parquet; requires coherence_scores.json to match within 1e-12'
+- id: cand-20261219-1
+  title: Python heredoc edit script writes backslash-escaped triple quotes into a source file, producing a SyntaxError
+  cause: An agent-authored python3 heredoc edit script inserted a docstring into harness.py with its triple quotes backslash-escaped (\"\"\"), so the written source is invalid Python. The agent does not verify the written text before running the gate, and the failure surfaces only later as ruff invalid-syntax errors. This is an escape-corruption mechanism, distinct from the closing-triple-quote mechanism in entry-cand-20260919-2.
+  area: 'agent tooling: heredoc-based Python source edits'
+  first_seen: '2026-12-19'
+  disposition: pending
+  sightings:
+  - date: '2026-12-19'
+    project: dark_factory
+    session: c7e8e1d6-dd94-4555-9ab3-faa63dc4ef53
+    origin_phase: implement
+    manifested_phase: implement
+    evidence_quote: 'invalid-syntax: missing closing quote in string literal --> orchestrator/src/orchestrator/harness.py:16672:10 ... \"\"\"The actionable L1s right now, or None when the queue cannot be read.'
+- id: cand-20261219-2
+  title: Sub-agent dispatch with an unresolvable model alias fails silently at zero cost
+  cause: The task dispatches a sub-agent with the model alias 'opus', which the backend rejects as nonexistent. The run returns cost_usd=0.0 and no usable output, so the failure looks like an empty result rather than a configuration error.
+  area: sub-agent dispatch / model configuration
+  first_seen: '2026-12-19'
+  disposition: pending
+  sightings:
+  - date: '2026-12-19'
+    project: dark_factory
+    session: dcf9ca3a-9bde-431f-8f8e-94ef64e9534e
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: '(record 347) [does not exist] output=''model_not_found: The model `opus` does not exist'', cost_usd=0.0,'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
