@@ -312,6 +312,41 @@ def _due_items(rows: Iterable[sqlite3.Row], at: datetime) -> tuple[DueItem, ...]
     )
 
 
+# The queue's definitions, one home each: the single-purpose reads and the
+# locked ``queue_summary`` both run these on the connection they hold.
+
+def _due_rows(conn: sqlite3.Connection, epoch_id: str, at: datetime) -> tuple[DueItem, ...]:
+    """The epoch's OPEN receipts, oldest first; *overdue* past their ``due_by``."""
+    return _due_items(conn.execute(
+        'SELECT item_id, reader, question, first_seen_at, due_by FROM audit_items '
+        'WHERE epoch_id = ? AND state = ? ORDER BY first_seen_at, id',
+        (epoch_id, ItemState.OPEN.value),
+    ).fetchall(), at)
+
+
+def _gap_totals(conn: sqlite3.Connection, epoch_id: str) -> dict[GapKind, int]:
+    rows = conn.execute(
+        'SELECT kind, SUM(count) AS total FROM audit_gaps WHERE epoch_id = ? GROUP BY kind', (epoch_id,),
+    ).fetchall()
+    return {GapKind(row['kind']): row['total'] for row in rows}
+
+
+def _fault_totals(conn: sqlite3.Connection, epoch_id: str) -> dict[ReaderFault, int]:
+    rows = conn.execute(
+        'SELECT r.fault, COUNT(*) AS total FROM audit_readings r JOIN audit_items i ON i.id = r.item_row '
+        'WHERE i.epoch_id = ? AND r.fault IS NOT NULL GROUP BY r.fault',
+        (epoch_id,),
+    ).fetchall()
+    return {ReaderFault(row['fault']): row['total'] for row in rows}
+
+
+def _state_totals(conn: sqlite3.Connection, epoch_id: str) -> dict[ItemState, int]:
+    rows = conn.execute(
+        'SELECT state, COUNT(*) AS total FROM audit_items WHERE epoch_id = ? GROUP BY state', (epoch_id,),
+    ).fetchall()
+    return {ItemState(row['state']): row['total'] for row in rows}
+
+
 class AuditLedger:
     """The audit's durable state at *path*; see the module docstring."""
 
@@ -386,9 +421,15 @@ class AuditLedger:
 
     def _read(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
         """One read, outside any write transaction."""
+        with self._reading() as conn:
+            return conn.execute(sql, tuple(params)).fetchall()
+
+    @contextlib.contextmanager
+    def _reading(self) -> Iterator[sqlite3.Connection]:
+        """The connection under the lock, outside any write transaction; a sqlite failure becomes :class:`AuditLedgerUnavailable`."""
         with self._lock:
             try:
-                return self._conn.execute(sql, tuple(params)).fetchall()
+                yield self._conn
             except sqlite3.Error as exc:
                 raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
 
@@ -471,55 +512,31 @@ class AuditLedger:
     def due(self, epoch_id: str, *, at: datetime) -> tuple[DueItem, ...]:
         """The epoch's OPEN receipts, oldest first; *overdue* past their ``due_by``."""
         _stamp(at)
-        rows = self._read(
-            'SELECT item_id, reader, question, first_seen_at, due_by FROM audit_items '
-            'WHERE epoch_id = ? AND state = ? ORDER BY first_seen_at, id',
-            (epoch_id, ItemState.OPEN.value),
-        )
-        return _due_items(rows, at)
+        with self._reading() as conn:
+            return _due_rows(conn, epoch_id, at)
 
     def queue_summary(self, epoch_id: str, *, at: datetime) -> QueueSummary:
         """The epoch's due receipts, gaps, faults and per-state counts, in one locked read."""
         _stamp(at)
-        with self._lock:
-            try:
-                due = _due_items(self._conn.execute(
-                    'SELECT item_id, reader, question, first_seen_at, due_by FROM audit_items '
-                    'WHERE epoch_id = ? AND state = ? ORDER BY first_seen_at, id',
-                    (epoch_id, ItemState.OPEN.value),
-                ).fetchall(), at)
-                gaps = self._conn.execute(
-                    'SELECT kind, SUM(count) AS total FROM audit_gaps WHERE epoch_id = ? GROUP BY kind',
-                    (epoch_id,),
-                ).fetchall()
-                faults = self._conn.execute(
-                    'SELECT r.fault, COUNT(*) AS total FROM audit_readings r JOIN audit_items i ON i.id = r.item_row '
-                    'WHERE i.epoch_id = ? AND r.fault IS NOT NULL GROUP BY r.fault',
-                    (epoch_id,),
-                ).fetchall()
-                states = self._conn.execute(
-                    'SELECT state, COUNT(*) AS total FROM audit_items WHERE epoch_id = ? GROUP BY state',
-                    (epoch_id,),
-                ).fetchall()
-            except sqlite3.Error as exc:
-                raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
-        by_state = {ItemState(row['state']): row['total'] for row in states}
+        with self._reading() as conn:
+            due = _due_rows(conn, epoch_id, at)
+            gaps = _gap_totals(conn, epoch_id)
+            faults = _fault_totals(conn, epoch_id)
+            by_state = _state_totals(conn, epoch_id)
         overdue = frozenset(item.key.item_id for item in due if item.overdue)
         return QueueSummary(
             due=len(due),
             overdue=sum(1 for item in due if item.overdue),
             overdue_items=overdue,
-            gaps={GapKind(row['kind']): row['total'] for row in gaps},
-            faults={ReaderFault(row['fault']): row['total'] for row in faults},
+            gaps=gaps,
+            faults=faults,
             exhausted=by_state.get(ItemState.EXHAUSTED, 0),
             withdrawn=by_state.get(ItemState.WITHDRAWN, 0),
         )
 
     def gaps(self, epoch_id: str) -> Mapping[GapKind, int]:
-        rows = self._read(
-            'SELECT kind, SUM(count) AS total FROM audit_gaps WHERE epoch_id = ? GROUP BY kind', (epoch_id,),
-        )
-        return {GapKind(row['kind']): row['total'] for row in rows}
+        with self._reading() as conn:
+            return _gap_totals(conn, epoch_id)
 
     # -- readings ----------------------------------------------------------
 
@@ -592,12 +609,8 @@ class AuditLedger:
         )
 
     def fault_counts(self, epoch_id: str) -> Mapping[ReaderFault, int]:
-        rows = self._read(
-            'SELECT r.fault, COUNT(*) AS total FROM audit_readings r JOIN audit_items i ON i.id = r.item_row '
-            'WHERE i.epoch_id = ? AND r.fault IS NOT NULL GROUP BY r.fault',
-            (epoch_id,),
-        )
-        return {ReaderFault(row['fault']): row['total'] for row in rows}
+        with self._reading() as conn:
+            return _fault_totals(conn, epoch_id)
 
     # -- the daily call budget ---------------------------------------------
 
