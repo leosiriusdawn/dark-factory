@@ -1118,6 +1118,11 @@ class EventType(StrEnum):
     # A revalidation architect pass succeeded. data: {trigger, changed_files_count, overlap_count};
     #   trigger is 'requeue' (PLAN after a requeue) or 'growth' (an EXECUTE iteration head, task 5732).
     plan_revalidated = 'plan_revalidated'
+    # Task 5732 — the task's own work grew by plan_growth_revalidation_commits since an architect
+    #   last reviewed its plan, so a growth revalidation fires at an EXECUTE iteration head. Emitted
+    #   after the allowance is spent and before the architect runs.
+    #   data: GrowthFiring.event_data() = {branch_commits, reviewed_at_commits, threshold, grown}
+    plan_growth_revalidation = 'plan_growth_revalidation'
     # Task 4031 — the revalidation branch found the plan's _task_text_fp absent or unequal to the
     #   task's current text; the Lever-B skip is declined and the architect told.
     #   data: {drift, plan_text_fp, task_text_fp, plan_session_id}
