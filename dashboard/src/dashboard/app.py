@@ -30,7 +30,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from shared.asyncio_tasks import abandon_task, track_task
-from shared.task_priorities import PRIORITY_TIERS
+from shared.task_priorities import PRIORITY_TIERS, pinned_storage_refusal
 
 from dashboard.api import burndown as api_burndown_routes
 from dashboard.api import escalations as api_escalations_routes
@@ -1416,6 +1416,12 @@ async def api_scheduler_override(request: Request) -> JSONResponse:
         return JSONResponse({'error': 'invalid_project_root'}, status_code=400)
 
     boost_tier = body.get('boost_tier')
+    pinned_refusal = pinned_storage_refusal('boost_tier', boost_tier)
+    if pinned_refusal is not None:
+        return JSONResponse(
+            {'error': 'invalid_boost_tier', 'detail': pinned_refusal},
+            status_code=400,
+        )
     if boost_tier is not None and boost_tier not in PRIORITY_TIERS:
         return JSONResponse(
             {

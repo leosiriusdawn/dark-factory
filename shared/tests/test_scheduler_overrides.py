@@ -1125,6 +1125,24 @@ class TestStructuredErrors:
         for tier in PRIORITY_TIERS:
             assert repr(tier) in message
 
+    def test_pinned_boost_tier_is_refused_naming_pinned_true(self, tmp_path: Path) -> None:
+        from shared.scheduler_overrides import (
+            OverrideStore,
+            OverrideValidationError,
+            validate_set_override_args,
+        )
+
+        with pytest.raises(OverrideValidationError) as bare:
+            validate_set_override_args(boost_tier='pinned')
+        assert 'set_task_priority_override(pinned=True)' in str(bare.value)
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        with pytest.raises(OverrideValidationError) as excinfo:
+            store.set_override('proj', 'A', boost_tier='pinned')
+
+        assert 'set_task_priority_override(pinned=True)' in str(excinfo.value)
+        assert 'A' not in store.get_overrides('proj')
+
     def test_pin_order_without_pinned_is_a_validation_error(self, tmp_path: Path) -> None:
         from shared.scheduler_overrides import OverrideStore, OverrideValidationError
 

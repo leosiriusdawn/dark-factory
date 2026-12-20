@@ -52,7 +52,7 @@ from shared.task_claimant import (
     claimant_liveness_violation,
 )
 from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
-from shared.task_priorities import DEFAULT_TIER, PRIORITY_RANK, tier_table
+from shared.task_priorities import DEFAULT_TIER, PINNED, PRIORITY_RANK, tier_table
 from shared.watchdog_bounds import require_startup_extension_covers_grace
 from shared.yaml_memo import load_yaml_file
 
@@ -200,8 +200,9 @@ def coerce_tier(value: Any) -> str:
     so it falls back to DEFAULT_TIER silently; it is a default, not a
     fail-soft fallback, and the repo's no-silent-fail-soft invariant does
     not apply to it. An unrecognized non-None value (a typo or a stale tier
-    string) still falls back to DEFAULT_TIER so legacy tasks and typos never
-    crash the scheduler, but that fallback IS logged loudly (rather than
+    string) still falls back to DEFAULT_TIER so legacy tasks and typos do
+    not crash the scheduler (``PINNED`` is the one exception, see below),
+    but that fallback IS logged loudly (rather than
     silently): it means some upstream caller passed something the config
     layer doesn't understand, and that should be observable.
     ``stacklevel=2`` attributes the log record to the caller's file/line
@@ -209,8 +210,22 @@ def coerce_tier(value: Any) -> str:
     hot path (e.g. the scheduler re-coercing the same raw values every
     tick), each distinct unrecognized value is only warned about once per
     process — see ``_warned_priority_values`` above.
+
+    ``PINNED``, the effective-only tier, passes through unchanged and
+    silently: only a reader of effective tiers can hand it one, because
+    stored priorities refuse it. It is not a key of stored-tier tables such
+    as ``PRIORITY_RANK`` or ``TIER_BASE``, so a caller that indexes such a
+    table with the result fails loudly with ``KeyError`` on a ``'pinned'``
+    that reached storage anyway (a server deployed before the write
+    refusals, or a direct sqlite write): every current caller does. Those
+    are ``Scheduler._compute_effective_priorities`` (``PRIORITY_RANK``, run
+    each tick over every task, so one such row stops the tick's priority
+    walk), ``pin_reservation.py::park_rank`` (``PRIORITY_RANK``) and the
+    scheduler's ``TIER_BASE`` scores. This is deliberate: a stored
+    ``'pinned'`` is a broken invariant, not a typo to rank as medium.
+    ``orchestrator/tests/test_pinned_stored_tier_readers.py`` pins it.
     """
-    if isinstance(value, str) and value in PRIORITY_RANK:
+    if isinstance(value, str) and (value in PRIORITY_RANK or value == PINNED):
         return value
     if value is None:
         return DEFAULT_TIER

@@ -1371,6 +1371,23 @@ def test_override_endpoint_rejects_invalid_body(client, body, expected_error):
         assert resp.json().get('error') == expected_error
 
 
+def test_override_endpoint_refuses_pinned_boost_tier_naming_pinned_true(client):
+    """boost_tier='pinned' → 400 invalid_boost_tier whose detail names pinned=True; no MCP call."""
+    from unittest.mock import AsyncMock, patch
+
+    with patch(_PATCH_TARGET, new=AsyncMock()) as mock_mcp:
+        resp = client.post(
+            '/api/v2/dashboard/scheduler/override',
+            json={'task_id': 'T1', 'project_root': '/proj', 'boost_tier': 'pinned'},
+        )
+
+    assert resp.status_code == 400
+    assert mock_mcp.call_count == 0
+    body = resp.json()
+    assert body['error'] == 'invalid_boost_tier'
+    assert 'set_task_priority_override(pinned=True)' in body['detail']
+
+
 # ---------------------------------------------------------------------------
 # step-17: POST /scheduler/override — happy path and 502
 # ---------------------------------------------------------------------------

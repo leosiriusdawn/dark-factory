@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from shared.sqlite_sync_base import CheckpointResult, apply_full_durability_pragmas_sync
-from shared.task_priorities import PRIORITY_TIERS
+from shared.task_priorities import PRIORITY_TIERS, pinned_storage_refusal
 
 __all__ = [
     'VALID_CLEAR_FIELDS',
@@ -207,6 +207,9 @@ def validate_set_override_args(
     itself; a caller runs it first only to avoid constructing a store (which
     creates the file) for input that will be rejected.
     """
+    refusal = pinned_storage_refusal('boost_tier', boost_tier)
+    if refusal is not None:
+        raise OverrideValidationError(refusal)
     if boost_tier is not None and boost_tier not in PRIORITY_TIERS:
         raise OverrideValidationError(
             f'boost_tier must be one of {list(PRIORITY_TIERS)}; '

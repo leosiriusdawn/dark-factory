@@ -70,7 +70,9 @@ from fused_memory.backends.task_backend_errors import (
     LeakedEnvelopeMarkupError,
     LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
+    PinnedPriorityRefusedError,
     StatusWriteAuthorityError,
+    refuse_pinned_priority,
 )
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.backends.task_backend_types import (
@@ -4984,7 +4986,8 @@ class TaskInterceptor:
         # synchronously, before a ticket or a row is written.
         try:
             require_creation_floor(incoming_metadata)
-        except DefectCreationRefused as exc:
+            refuse_pinned_priority(kwargs.get('priority'), task_id=None)
+        except (DefectCreationRefused, PinnedPriorityRefusedError) as exc:
             return exc.to_error_dict()
 
         # Inject the override reason into task metadata (both the normal ticket
@@ -6966,6 +6969,7 @@ class TaskInterceptor:
                 DeferralWriteAuthorityError,
                 CancelReasonWriteAuthorityError,
                 MetadataNotAnObjectError,
+                PinnedPriorityRefusedError,
                 DependencyCycle,
             ) as e:
                 # The typed SqliteTaskBackend refusals update_task returns as a
