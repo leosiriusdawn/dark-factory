@@ -533,7 +533,7 @@ def cohort_ops(
 
     *prior* maps an op id to the op this function returned at the caller's
     previous evaluation, which the caller persisted unchanged; the caller never
-    derives owed evidence itself. Two facts carry over from it:
+    derives owed evidence itself. Three things carry over from it:
 
     * ``owed_since``: an op that owes evidence (:attr:`CohortOp.owes_evidence`)
       keeps its prior ``owed_since`` while it stayed owed, owes since *now* when
@@ -609,7 +609,8 @@ def _last_resolved(before: CohortOp | None) -> ResolvedEvidence | None:
 
 
 def _owed_since(op: CohortOp, before: CohortOp | None, now: datetime) -> datetime | None:
-    if not op.owes_evidence or before is None:
+    """When *op*, which owes evidence, first owed it: None (since settling) when it was never seen."""
+    if before is None:
         return None
     if before.owes_evidence:
         return before.owed_since
