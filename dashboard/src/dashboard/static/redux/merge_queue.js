@@ -62,6 +62,7 @@ const {
   unknownDatum: unknownQueueDatum,
   lowerBoundCombinedDatum: lowerBoundQueueDatums,
   missingParts: missingQueueParts,
+  datumView: viewOfQueueDatum,
   EM_DASH: QUEUE_EM_DASH,
 } = window.DF_DATUM;
 
@@ -402,7 +403,8 @@ function linkView(link) {
   return { taskId: link.task_id, text, title: text && known ? LINK_FLAG_LIMIT : null };
 }
 
-// A span of seconds in MergeTab's age style ('42s', '5m', '1.9h').
+// A span of seconds in MergeTab's age style ('42s', '5m', '1.9h'). The style's
+// one home: tabs.jsx::fmtAgeSecs delegates here for Currently queued's ages.
 function durationText(secs) {
   if (secs < 60) return `${Math.round(secs)}s`;
   const minutes = secs / 60;
@@ -433,8 +435,9 @@ function linkViews(chain) {
 }
 
 // A hole has no rows: the panel renders the head's reason, never a stale row.
+// datum.js::datumView decides what a hole is, so this reader never re-derives it.
 function knownVerifyingNow(datum) {
-  return datum.state === 'unknown' || !datum.value ? null : datum.value;
+  return viewOfQueueDatum(datum).isHole ? null : datum.value;
 }
 
 // One display row per verify in flight, in served order.
@@ -453,7 +456,7 @@ function verifyRows(datum) {
   }));
 }
 
-// One display row per reserved chain whose owner has no verify in flight.
+// One display row per reserved chain no verify row carries.
 function heldRows(datum) {
   const value = knownVerifyingNow(datum);
   if (!value) return [];
@@ -504,6 +507,7 @@ const MERGE_QUEUE_API = {
   heldRows,
   linkView,
   inFlightText,
+  durationText,
 };
 
 if (typeof module !== 'undefined' && module.exports) {

@@ -44,6 +44,7 @@ const {
   projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
   singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
   projectVerifyingNow, verifyingNowReading, verifyRows, heldRows, linkView, inFlightText,
+  durationText,
 } = mergeQueue;
 const { isDatum, datumView, EM_DASH, LOWER_BOUND_PREFIX, missingParts } = loadedWindow.DF_DATUM;
 const { recentMergesCaption } = loadedWindow.DF_WINDOW_CHIP;
@@ -227,7 +228,7 @@ test('the module exposes its readers and assigns window.DF_MERGE_QUEUE', () => {
     Object.keys(mergeQueue).sort(),
     [
       'attemptCount', 'attemptsHistory', 'attemptsOver',
-      'chainLengthRows', 'deepChainsCaption', 'deepFailRateText',
+      'chainLengthRows', 'deepChainsCaption', 'deepFailRateText', 'durationText',
       'heldRows', 'inFlightText',
       'inQueueHistory', 'inQueueOver', 'itemsPerDeepVerifyHint', 'itemsPerDeepVerifyText',
       'landingRateCaption', 'landingRateReading', 'latencyCaption', 'linkView',
@@ -1056,6 +1057,13 @@ test('heldRows: one row per reservation held without a verify; none for an unkno
     ['10', '⚠ no live request (cancelled while chained)'], ['11', ''],
   ]);
   assert.deepEqual(heldRows(runsDbRead('unknown', null, { reason: PREDATES })), []);
+});
+
+test('durationText: MergeTab\'s one age style — whole seconds, whole minutes, then tenths of an hour', () => {
+  assert.deepEqual(
+    [0, 42, 59.4, 60, 300, 3600, 6948.03].map(durationText),
+    ['0s', '42s', '59s', '1m', '5m', '1.0h', '1.9h'],
+  );
 });
 
 test('linkView: a live link has no flag; the two flagged links say why and state the limit', () => {

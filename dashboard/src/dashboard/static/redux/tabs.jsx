@@ -39,7 +39,7 @@ const {
   projectLandingRate, landingRateCaption, landingRateReading,
   projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
   singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
-  projectVerifyingNow, inFlightText,
+  projectVerifyingNow, inFlightText, durationText,
 } = window.DF_MERGE_QUEUE;
 const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
 // The one health -> tone mapping the Overview's rows read too — system_health.js.
@@ -95,13 +95,9 @@ const fmtMs = ms => {
   return `${(m/60).toFixed(1)}h`;
 };
 
-const fmtAgeSecs = secs => {
-  if (secs == null || secs <= 0) return '—';
-  if (secs < 60) return `${Math.round(secs)}s`;
-  const m = secs / 60;
-  if (m < 60) return `${m.toFixed(0)}m`;
-  return `${(m/60).toFixed(1)}h`;
-};
+// MergeTab's age style has one home, merge_queue.js::durationText, which the
+// Verifying now panel reads too; only the no-age guard is this column's own.
+const fmtAgeSecs = secs => (secs == null || secs <= 0 ? '—' : durationText(secs));
 
 // ── Cross-project aggregation helpers (no synthetic fallbacks) ──
 // PERFORMANCE is keyed by project: a served `cards` Datum (paths/escalation/hist/ttc)
