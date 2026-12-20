@@ -4,11 +4,13 @@ One SQLite file, ``<data_dir>/write_triage_audit.db``, holds what the audit
 needs to survive a restart and nothing else:
 
 * receipts (``audit_items``): each (epoch, item, reader, question) once, with
-  when it was first seen, when it is due and its :class:`ItemState`; past
-  ``pending_capacity`` OPEN receipts of the epoch, enrolment is shed and
-  counted as an ``AUDIT_SHED`` gap, and only a held (OPEN or ANSWERED) key is
-  ever asked; an OPEN receipt whose member left the membership is WITHDRAWN,
-  freeing its place, and is reopened if the member returns;
+  when it was first seen, when it is due and its :class:`ItemState`; a key
+  past ``pending_capacity`` OPEN receipts of the epoch is held as a SHED
+  receipt and counted as an ``AUDIT_SHED`` gap until it is enrolled or
+  withdrawn (a run's shed events are counted in its heartbeat), and only a
+  held (OPEN or ANSWERED) key is ever asked; an OPEN or SHED receipt whose
+  member left the membership is WITHDRAWN, freeing its place, and is reopened
+  if the member returns;
 * readings (``audit_readings``): every outcome's text-free record
   (``triage_readers.ReaderOutcome.as_record``) with the rendering digest it
   answered; only a fault-free outcome answers an item, and at
@@ -129,13 +131,6 @@ CREATE TABLE audit_runs (
     outcome TEXT,
     counts TEXT
 );
-CREATE TABLE audit_gaps (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    epoch_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    count INTEGER NOT NULL,
-    at TEXT NOT NULL
-);
 """
 
 
@@ -185,16 +180,20 @@ class ItemState(StrEnum):
     ANSWERED = 'answered'
     #: Answer faults reached ``answer_fault_limit``: no longer asked, left unresolved.
     EXHAUSTED = 'exhausted'
-    #: Its member left the membership while it was open: no longer due, its place freed.
+    #: Its member left the membership while it was open or shed: no longer due, its place freed.
     WITHDRAWN = 'withdrawn'
+    #: Past ``pending_capacity`` when last enrolled: not held and never asked; reopened when there is room.
+    SHED = 'shed'
 
 
 #: Receipts whose key may be asked (again).
 _HELD: Final = frozenset({ItemState.OPEN, ItemState.ANSWERED})
+#: Receipts enrolment reopens to OPEN when there is room.
+_REOPENABLE: Final = frozenset({ItemState.WITHDRAWN, ItemState.SHED})
 
 
 class GapKind(StrEnum):
-    #: Items enrolment dropped because ``pending_capacity`` was full.
+    #: Keys shed right now because ``pending_capacity`` was full: the epoch's SHED receipts.
     AUDIT_SHED = 'audit_shed'
 
 
@@ -329,11 +328,10 @@ def _due_rows(conn: sqlite3.Connection, epoch_id: str, at: datetime) -> tuple[Du
     ).fetchall(), at)
 
 
-def _gap_totals(conn: sqlite3.Connection, epoch_id: str) -> dict[GapKind, int]:
-    rows = conn.execute(
-        'SELECT kind, SUM(count) AS total FROM audit_gaps WHERE epoch_id = ? GROUP BY kind', (epoch_id,),
-    ).fetchall()
-    return {GapKind(row['kind']): row['total'] for row in rows}
+def _gaps(by_state: Mapping[ItemState, int]) -> dict[GapKind, int]:
+    """The evidence missing now, from the epoch's per-state receipt counts: one AUDIT_SHED gap per SHED receipt."""
+    shed = by_state.get(ItemState.SHED, 0)
+    return {GapKind.AUDIT_SHED: shed} if shed else {}
 
 
 def _fault_totals(conn: sqlite3.Connection, epoch_id: str) -> dict[ReaderFault, int]:
@@ -443,7 +441,9 @@ class AuditLedger:
     def enroll(self, epoch_id: str, keys: Iterable[AuditKey], *, at: datetime) -> EnrollReport:
         """Record each of *keys* once; past ``pending_capacity`` OPEN receipts of the epoch, shed and count the rest.
 
-        A WITHDRAWN key is reopened when there is room, and shed otherwise.
+        A shed key is held as a SHED receipt (keeping its first_seen_at and
+        due_by). A WITHDRAWN or SHED key is reopened when there is room, and
+        shed otherwise.
         """
         stamp = _stamp(at)
         due_by = _stamp(at + timedelta(hours=self._config.receipt_deadline_hours))
@@ -462,13 +462,27 @@ class AuditLedger:
                         (epoch_id, key.item_id, key.reader.value, key.question.value),
                     ).fetchone()
                     state = None if found is None else ItemState(found['state'])
-                    if state is not None and state is not ItemState.WITHDRAWN:
+                    if state is not None and state not in _REOPENABLE:
                         already += 1
                         if state in _HELD:
                             askable.add(key)
                         continue
                     if pending >= self._config.pending_capacity:
                         shed += 1
+                        if found is None:
+                            conn.execute(
+                                'INSERT INTO audit_items '
+                                '(epoch_id, item_id, reader, question, first_seen_at, due_by, state) '
+                                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                                (
+                                    epoch_id, key.item_id, key.reader.value, key.question.value, stamp, due_by,
+                                    ItemState.SHED.value,
+                                ),
+                            )
+                        elif state is ItemState.WITHDRAWN:
+                            conn.execute(
+                                'UPDATE audit_items SET state = ? WHERE id = ?', (ItemState.SHED.value, found['id']),
+                            )
                         continue
                     if found is None:
                         conn.execute(
@@ -486,24 +500,19 @@ class AuditLedger:
                     pending += 1
                     enrolled += 1
                     askable.add(key)
-                if shed:
-                    conn.execute(
-                        'INSERT INTO audit_gaps (epoch_id, kind, count, at) VALUES (?, ?, ?, ?)',
-                        (epoch_id, GapKind.AUDIT_SHED.value, shed, stamp),
-                    )
             except sqlite3.Error as exc:
                 raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
         return EnrollReport(enrolled=enrolled, already=already, shed=shed, askable=frozenset(askable))
 
     def withdraw(self, epoch_id: str, keep: Iterable[AuditKey], *, at: datetime) -> int:
-        """Withdraw every OPEN receipt of *epoch_id* not in *keep*; how many were withdrawn."""
+        """Withdraw every OPEN or SHED receipt of *epoch_id* not in *keep*; how many were withdrawn."""
         _stamp(at)
         kept = {(key.item_id, key.reader.value, key.question.value) for key in keep}
         with self._unit() as conn:
             try:
                 rows = conn.execute(
-                    'SELECT id, item_id, reader, question FROM audit_items WHERE epoch_id = ? AND state = ?',
-                    (epoch_id, ItemState.OPEN.value),
+                    'SELECT id, item_id, reader, question FROM audit_items WHERE epoch_id = ? AND state IN (?, ?)',
+                    (epoch_id, ItemState.OPEN.value, ItemState.SHED.value),
                 ).fetchall()
                 gone = [
                     (ItemState.WITHDRAWN.value, row['id']) for row in rows
@@ -525,7 +534,6 @@ class AuditLedger:
         _stamp(at)
         with self._reading() as conn:
             due = _due_rows(conn, epoch_id, at)
-            gaps = _gap_totals(conn, epoch_id)
             faults = _fault_totals(conn, epoch_id)
             by_state = _state_totals(conn, epoch_id)
         overdue = frozenset(item.key.item_id for item in due if item.overdue)
@@ -533,15 +541,16 @@ class AuditLedger:
             due=len(due),
             overdue=sum(1 for item in due if item.overdue),
             overdue_items=overdue,
-            gaps=gaps,
+            gaps=_gaps(by_state),
             faults=faults,
             exhausted=by_state.get(ItemState.EXHAUSTED, 0),
             withdrawn=by_state.get(ItemState.WITHDRAWN, 0),
         )
 
     def gaps(self, epoch_id: str) -> Mapping[GapKind, int]:
+        """The epoch's gaps now: one AUDIT_SHED gap per key currently shed."""
         with self._reading() as conn:
-            return _gap_totals(conn, epoch_id)
+            return _gaps(_state_totals(conn, epoch_id))
 
     # -- readings ----------------------------------------------------------
 
