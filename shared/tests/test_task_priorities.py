@@ -131,7 +131,7 @@ class TestPinned:
 
 class TestGateRank:
     def test_is_pinned_ahead_of_every_stored_tier(self) -> None:
-        assert GATE_RANK == (PINNED, *PRIORITY_TIERS)
+        assert (PINNED, *PRIORITY_TIERS) == GATE_RANK
 
     def test_elements_are_plain_strings(self) -> None:
         assert all(type(tier) is str for tier in GATE_RANK)
