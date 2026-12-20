@@ -9,12 +9,19 @@ the record itself, used to archive it and unhalt the queue with no human ruling.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import pytest
+from _close_refusal_http import (
+    STALE,
+    WATCHER_HEADERS,
+    level_and_status,
+    promote_l2,
+    resolve,
+    served_queue,
+)
 from _escalation_http import escalation_http_call
-from _escalation_seed import seed_escalation
+from _escalation_seed import seed_cancel_children_residue, seed_escalation
 
 from escalation.authority import COORDINATOR_IDENTITY, EXECUTOR_IDENTITY, ClassSwitch
 from escalation.models import Escalation
@@ -24,16 +31,11 @@ from escalation.queue import EscalationQueue
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _REFUSED = 'merge_halt_record_requires_human'
-_WATCHER_HEADERS = {'levels': '0,1', 'identity': 'orchestrator-escalation-watcher-auto'}
-_STALE = 'stale_task_scoped'
+_RESIDUE_REFUSED = 'cancel_children_residue_requires_late_disposition'
 _SUBJECT = '4838'
 _DONE = f'get_task {_SUBJECT}: status=done'
 
-
-@pytest.fixture
-def served(tmp_path: Path, serve_escalation_mcp) -> tuple[str, EscalationQueue]:
-    base_url, _port, queue = serve_escalation_mcp(tmp_path / 'escalations')
-    return base_url, queue
+served = pytest.fixture(served_queue)
 
 
 def _seed_halt(queue: EscalationQueue, category: str = 'wip_conflict') -> Escalation:
@@ -43,34 +45,20 @@ def _seed_halt(queue: EscalationQueue, category: str = 'wip_conflict') -> Escala
 
 
 async def _promote_alone(base_url: str, member: Escalation, category: str) -> str:
-    """The id of the watcher's 1-member L2 of *category* holding *member*."""
-    result = await escalation_http_call(
-        base_url, 'promote_to_l2', **_WATCHER_HEADERS,
-        task_id=member.task_id, agent_role='escalation-watcher-auto', member_ids=[member.id],
+    """The id of the watcher's 1-member stale-subject L2 of *category* holding *member*."""
+    return await promote_l2(
+        base_url, [member], category=category,
         root_cause=f'stale:{member.task_id}',
         evidence=f'Task {member.task_id} reads status=done.',
         options=['A: close_only as stale_task_scoped', 'B: something else'],
         summary=f'stale subject: task {member.task_id}',
-        category=category, severity='blocking',
     )
-    assert result.get('status') == 'created', result
-    return result['id']
 
 
 async def _resolve(
     base_url: str, escalation_id: str, *, action: str = 'close_only', **headers: str | None,
 ) -> dict[str, Any]:
-    return await escalation_http_call(
-        base_url, 'resolve_issue', **headers,
-        escalation_id=escalation_id, action=action, resolution=_DONE,
-        resolution_class='benign',
-    )
-
-
-def _status(queue: EscalationQueue, escalation_id: str) -> tuple[int, str]:
-    record = queue.get(escalation_id)
-    assert record is not None, escalation_id
-    return record.level, record.status
+    return await resolve(base_url, escalation_id, resolution=_DONE, action=action, **headers)
 
 
 @pytest.mark.defect('followup:4838:halt-owner-l2-autoclose')
@@ -81,7 +69,7 @@ async def test_the_watcher_cannot_stale_close_the_l2_holding_a_halt_record(serve
     halt = _seed_halt(queue)
     l2_id = await _promote_alone(base_url, halt, l2_category)
 
-    result = await _resolve(base_url, l2_id, **_WATCHER_HEADERS)
+    result = await _resolve(base_url, l2_id, **WATCHER_HEADERS)
 
     assert result.get('code') == _REFUSED, result
     # A halt-category L2 is itself a halt record, so it is named ahead of its cascade member.
@@ -90,8 +78,8 @@ async def test_the_watcher_cannot_stale_close_the_l2_holding_a_halt_record(serve
         *(named_l2 if l2_category == 'wip_conflict' else []),
         {'escalation_id': halt.id, 'task_id': _SUBJECT, 'category': 'wip_conflict'},
     ]
-    assert _status(queue, l2_id) == (2, 'pending')
-    assert _status(queue, halt.id) == (1, 'pending')
+    assert level_and_status(queue, l2_id) == (2, 'pending')
+    assert level_and_status(queue, halt.id) == (1, 'pending')
 
 
 @pytest.mark.parametrize(
@@ -109,17 +97,17 @@ async def test_the_watcher_cannot_archive_the_halt_record_itself(served, action,
     base_url, queue = served
     halt = _seed_halt(queue, category)
 
-    result = await _resolve(base_url, halt.id, action=action, **_WATCHER_HEADERS)
+    result = await _resolve(base_url, halt.id, action=action, **WATCHER_HEADERS)
 
     assert result.get('code') == _REFUSED, result
-    assert _status(queue, halt.id) == (1, 'pending')
+    assert level_and_status(queue, halt.id) == (1, 'pending')
 
 
 async def _halt_and_its_l2(base_url: str, queue: EscalationQueue, target: str) -> tuple[Escalation, str]:
     """The seeded halt record and the id *target* names: its 1-member L2, or the record itself."""
     halt = _seed_halt(queue)
     l2_id = await _promote_alone(base_url, halt, 'task_failure')
-    set_class_state(queue.queue_dir, _STALE, ClassSwitch.LIVE)
+    set_class_state(queue.queue_dir, STALE, ClassSwitch.LIVE)
     return halt, l2_id if target == 'l2' else halt.id
 
 
@@ -130,7 +118,7 @@ async def test_the_executor_cannot_claim_a_halt_record_so_the_coordinator_is_nev
 
     claimed = await escalation_http_call(
         base_url, 'claim_policy_class', identity=EXECUTOR_IDENTITY,
-        escalation_id=subject, policy_class=_STALE,
+        escalation_id=subject, policy_class=STALE,
     )
 
     assert claimed.get('code') == _REFUSED, claimed
@@ -141,7 +129,7 @@ async def test_the_executor_cannot_claim_a_halt_record_so_the_coordinator_is_nev
     assert unclaimed is not None and unclaimed.claimed_by is None, unclaimed
     closed = await _resolve(base_url, subject, identity=COORDINATOR_IDENTITY)
     assert 'error' not in closed, closed
-    assert _status(queue, halt.id)[1] != 'pending'
+    assert level_and_status(queue, halt.id)[1] != 'pending'
 
 
 @pytest.mark.parametrize('target', ['l2', 'l1'])
@@ -149,13 +137,13 @@ async def test_the_executor_cannot_stale_close_a_halt_record_it_already_holds_a_
     """A claim stamped before the claim gate existed still buys no close."""
     base_url, queue = served
     halt, subject = await _halt_and_its_l2(base_url, queue, target)
-    queue.claim_policy_class(subject, policy_class=_STALE, claimed_by=EXECUTOR_IDENTITY, refuse=lambda _: None)
+    queue.claim_policy_class(subject, policy_class=STALE, claimed_by=EXECUTOR_IDENTITY, refuse=lambda _: None)
 
     result = await _resolve(base_url, subject, identity=EXECUTOR_IDENTITY)
 
     assert result.get('code') == _REFUSED, result
-    assert _status(queue, subject)[1] == 'pending'
-    assert _status(queue, halt.id) == (1, 'pending')
+    assert level_and_status(queue, subject)[1] == 'pending'
+    assert level_and_status(queue, halt.id) == (1, 'pending')
 
 
 async def test_the_watcher_may_still_park_a_halt_record(served):
@@ -163,10 +151,10 @@ async def test_the_watcher_may_still_park_a_halt_record(served):
     base_url, queue = served
     halt = _seed_halt(queue)
 
-    result = await _resolve(base_url, halt.id, action='park', **_WATCHER_HEADERS)
+    result = await _resolve(base_url, halt.id, action='park', **WATCHER_HEADERS)
 
     assert 'error' not in result, result
-    assert _status(queue, halt.id) == (2, 'pending')
+    assert level_and_status(queue, halt.id) == (2, 'pending')
 
 
 @pytest.mark.parametrize('identity', [None, COORDINATOR_IDENTITY])
@@ -178,7 +166,7 @@ async def test_a_human_seat_closes_the_halt_l2_and_its_cascade(served, identity)
     result = await _resolve(base_url, l2_id, identity=identity)
 
     assert 'error' not in result, result
-    assert _status(queue, halt.id)[1] != 'pending'
+    assert level_and_status(queue, halt.id)[1] != 'pending'
 
 
 @pytest.mark.parametrize('category', ['worktree_rebase_conflict', 'cleanup_needed'])
@@ -187,10 +175,10 @@ async def test_the_gate_keys_on_the_halt_categories(served, category):
     ordinary = _seed_halt(queue, category)
     l2_id = await _promote_alone(base_url, ordinary, 'task_failure')
 
-    result = await _resolve(base_url, l2_id, **_WATCHER_HEADERS)
+    result = await _resolve(base_url, l2_id, **WATCHER_HEADERS)
 
     assert 'error' not in result, result
-    assert _status(queue, l2_id)[1] != 'pending'
+    assert level_and_status(queue, l2_id)[1] != 'pending'
 
 
 async def test_an_already_closed_halt_record_no_longer_blocks_its_l2(served):
@@ -200,7 +188,28 @@ async def test_an_already_closed_halt_record_no_longer_blocks_its_l2(served):
     closed = await _resolve(base_url, halt.id)
     assert 'error' not in closed, closed
 
-    result = await _resolve(base_url, l2_id, **_WATCHER_HEADERS)
+    result = await _resolve(base_url, l2_id, **WATCHER_HEADERS)
 
     assert 'error' not in result, result
-    assert _status(queue, l2_id)[1] != 'pending'
+    assert level_and_status(queue, l2_id)[1] != 'pending'
+
+
+async def test_a_residue_member_is_refused_ahead_of_a_halt_member(served):
+    """automated_seat_close_refusal walks its policies in order, and the first refusal names only its own records."""
+    base_url, queue = served
+    residue = seed_cancel_children_residue(queue, '91001')
+    halt = _seed_halt(queue)
+    l2_id = await promote_l2(
+        base_url, [residue, halt], category='task_failure',
+        root_cause='stale:91001+4838', evidence='Both subjects read terminal.',
+        options=['A: close_only as stale_task_scoped', 'B: something else'],
+        summary='stale subjects: tasks 91001 and 4838',
+    )
+
+    result = await _resolve(base_url, l2_id, **WATCHER_HEADERS)
+
+    assert result.get('code') == _RESIDUE_REFUSED, result
+    assert result['cancel_children_residue'] == [{'escalation_id': residue.id, 'task_id': '91001'}]
+    assert 'merge_halt_records' not in result, result
+    assert level_and_status(queue, residue.id) == (1, 'pending')
+    assert level_and_status(queue, halt.id) == (1, 'pending')
