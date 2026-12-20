@@ -93,6 +93,15 @@ PRDS = '/api/v2/dashboard/prds'
 QUALITY = '/api/v2/dashboard/quality'
 QUALITY_SNAPSHOT_DIFF = '/api/v2/dashboard/quality/snapshot-diff'
 
+MERGE_QUEUE_CHAIN_REPLY: dict[str, Any] = json.loads(
+    (Path(__file__).resolve().parents[2] / 'shared' / 'tests' / 'fixtures'
+     / 'merge_queue_snapshot_chain.json').read_text(),
+)
+"""df's live get_merge_queue reply with a reserved chain (PRD plans/merge-chain-visibility-prd.md D23)."""
+
+_UNSERVED_ESCALATION_URL = 'http://127.0.0.1:9/mcp'
+"""An escalation URL nothing answers; every probe of it is patched at mcp_tool_call."""
+
 # in_flight 43 (running 25), backlog 1310, terminal 4106: total 5459.
 DARK_FACTORY_COUNTS: Mapping[TaskStatus, int] = {
     TaskStatus.IN_PROGRESS: 25,
@@ -481,6 +490,20 @@ def _window_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         for window in ('7d', '24h'):
             with installed_clock(app, fixed_clock(T0)):
                 bodies[f'merge_{window}'] = _get(client, MERGE_QUEUE, window=window)
+
+    with _canned_roots(client, workdir / 'merge_live', {'dark-factory': _substrate(REIFY_COUNTS)}):
+        _write_merge_history(app.state.config.project_root)
+        app.state.config = replace(
+            app.state.config, escalation_urls={'dark-factory': _UNSERVED_ESCALATION_URL},
+        )
+        with (
+            patch('dashboard.data.merge_queue.mcp_tool_call',
+                  new=AsyncMock(return_value=MERGE_QUEUE_CHAIN_REPLY)),
+            patch('dashboard.data.merge_halt.mcp_tool_call',
+                  new=AsyncMock(return_value={'wired': True, 'halted': False})),
+            installed_clock(app, fixed_clock(T0)),
+        ):
+            bodies['merge_live_chain'] = _get(client, MERGE_QUEUE)
 
     return bodies
 
