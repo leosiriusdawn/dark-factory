@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-import test_workflow_infra_thrash as _infra
+from _iteration_log_fixtures import work_entries
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from escalation.models import Escalation
 
@@ -145,7 +145,7 @@ async def test_infra_resume_thrash_skips_train_member():
         metadata={'train': {'id': 'T1', 'order': 1}},
         # resolved L0 with category='infra_issue' — would normally trigger counter
         resolved_l0s=[_esc(category='infra_issue')],
-        iteration_log=_infra.work_entries(5),
+        iteration_log=work_entries(5),
     )
 
     outcome = await f.wf._check_infra_resume_thrash()
@@ -173,7 +173,7 @@ async def test_infra_resume_thrash_fires_for_non_train():
             },
         },
         resolved_l0s=[_esc(category='infra_issue')],
-        iteration_log=_infra.work_entries(5),  # unchanged → counter increments
+        iteration_log=work_entries(5),  # unchanged → counter increments
         max_consecutive_infra_resumes=3,
     )
 

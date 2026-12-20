@@ -13,13 +13,21 @@ work-entry growth — that is intentional and the counter resets to 1.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _iteration_log_fixtures import work_entries
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from escalation.models import Escalation
 
-from orchestrator.artifacts import ImplementerIteration, IterationEntry
+from orchestrator.artifacts import (
+    InterIterationRebase,
+    IterationEntry,
+    PlanStepRederive,
+    StaleBaseReverify,
+    TaskArtifacts,
+)
 from orchestrator.config import OrchestratorConfig
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -53,17 +61,6 @@ def _esc(
         level=level,
         resolved_at=resolved_at,
     )
-
-
-def work_entries(n: int) -> list[IterationEntry]:
-    """*n* implementer rounds that each committed one step: n work entries."""
-    return [
-        ImplementerIteration(
-            iteration=i, steps_attempted=(f'step-{i}',), steps_completed=(f'step-{i}',),
-            commit=f'{i:040x}', committed=True, summary=f'round {i}',
-        )
-        for i in range(n)
-    ]
 
 
 def _make(
@@ -530,3 +527,65 @@ async def test_get_task_failure_falls_back_to_in_memory_metadata_and_warns(caplo
     ), (
         f'Expected warning about get_task refresh failure; got: {warning_texts}'
     )
+
+
+# --- Row 9 (task 9178): bookkeeping entries are not agent progress ---------
+
+_BOOKKEEPING_ENTRIES = (
+    InterIterationRebase(
+        iteration=3, event_label='rebase', old_base='a' * 40, new_base='b' * 40,
+        distance_commits=1, cohort='continuous', summary='rebased',
+    ),
+    PlanStepRederive(iteration=3, rederived_steps=('step-1',), summary='re-derived'),
+    StaleBaseReverify(
+        verify_attempt=1, old_base='b' * 40, main='c' * 40, distance_commits=2, summary='stale',
+    ),
+)
+
+
+@pytest.mark.asyncio
+class TestInfraThrashCountsWorkEntries:
+    """Row 9: rebase, rederive and stale-base entries are not agent progress."""
+
+    _THRESHOLD = 3
+    _LAST_COUNT = 3
+
+    def _workflow(self, tmp_path: Path, *entries):
+        f = _make(
+            metadata={'retry_ledger': {
+                'consecutive_infra_resume_failures': self._THRESHOLD - 1,
+                'last_infra_resume_iteration_count': self._LAST_COUNT,
+            }},
+            resolved_l0s=[_esc(category='infra_issue')],
+            max_consecutive_infra_resumes=self._THRESHOLD,
+        )
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+        artifacts = TaskArtifacts(worktree)
+        artifacts.init('99', 'T', 'd', base_commit='base')
+        for entry in entries:
+            artifacts.append_iteration_entry(entry)
+        f.wf.artifacts = artifacts
+        return f
+
+    async def test_bookkeeping_growth_is_not_progress(self, tmp_path):
+        work = work_entries(self._LAST_COUNT)
+        f = self._workflow(tmp_path, *work, *_BOOKKEEPING_ENTRIES)
+
+        outcome = await f.wf._check_infra_resume_thrash()
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.kwargs.get('escalate_to_human') is True
+
+    async def test_one_more_work_entry_resets_the_counter(self, tmp_path):
+        work = work_entries(self._LAST_COUNT + 1)
+        f = self._workflow(tmp_path, *work, *_BOOKKEEPING_ENTRIES)
+
+        outcome = await f.wf._check_infra_resume_thrash()
+
+        assert outcome is None
+        f.mark_blocked.assert_not_awaited()
+        ledger = _persisted_metadata(f.update_task)['retry_ledger']
+        assert ledger['consecutive_infra_resume_failures'] == 1
+        assert ledger['last_infra_resume_iteration_count'] == self._LAST_COUNT + 1
