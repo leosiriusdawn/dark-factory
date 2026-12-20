@@ -606,7 +606,7 @@ def shape_merge_queue(
     ``attempts`` (one value ``{outcomes, latency}``, whose latency's
     ``with_duration`` and ``without_duration`` sum to the outcomes total),
     ``recent``, ``recent_total`` (how many merges the window holds;
-    ``recent`` is capped), ``speculative``, ``active`` (the live probe's
+    ``recent`` is capped), ``active`` (the live probe's
     entries), ``in_queue``, ``live_probe_configured`` (false keeps the
     project out of the client's multi-project in-queue totals),
     ``runs_db_present`` (false keeps the project out of the client's runs.db
@@ -614,12 +614,12 @@ def shape_merge_queue(
     ``train_throughput``, ``landing_rate`` (landings per day, its value
     shaped by :func:`_shape_landing_rate`), ``chains`` (the window's deep
     merge-ahead chains, its value shaped by :func:`_shape_chains`). ``depth``,
-    ``attempts``, ``in_queue``, ``speculative``, ``recent_total``,
+    ``attempts``, ``in_queue``, ``recent_total``,
     ``train_throughput``, ``landing_rate``, ``chains``,
     ``live_probe_configured`` and ``runs_db_present`` are required: the route
     resolves them for every project.
 
-    ``depth``, ``attempts``, ``in_queue``, ``speculative``, ``recent_total``,
+    ``depth``, ``attempts``, ``in_queue``, ``recent_total``,
     ``train_throughput``, ``landing_rate``, ``chains`` and every
     ``recent``/``active`` row's ``title`` are Datums the route resolved, each aged to *served_at*, validated against it
     and rendered to the wire. A field that is not a Datum, or a Datum that
@@ -656,7 +656,6 @@ def shape_merge_queue(
             'attempts': _served(data.get('attempts'), f'{label}.attempts', project=_shape_attempts),
             'recent': _titled(data.get('recent'), f'{label}.recent'),
             'recent_total': _served(data.get('recent_total'), f'{label}.recent_total'),
-            'speculative': _served(data.get('speculative'), f'{label}.speculative'),
             'active': _titled(data.get('active'), f'{label}.active'),
             'in_queue': _served(data.get('in_queue'), f'{label}.in_queue'),
             'live_probe_configured': bool(data['live_probe_configured']),

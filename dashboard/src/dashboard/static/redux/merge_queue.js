@@ -1,7 +1,7 @@
 // merge_queue.js — the CLIENT twin of dashboard/src/dashboard/data/merge_queue.py,
-// and the ONE reader of the /merge-queue Datums — in_queue, speculative,
-// recent_total, depth (the attempts tile's spark), landing_rate, attempts and
-// chains — and of each queued row's enqueue instant. MergeTab's tiles,
+// and the ONE reader of the /merge-queue Datums — in_queue, recent_total,
+// depth (the attempts tile's spark), landing_rate, attempts and chains — and
+// of each queued row's enqueue instant. MergeTab's tiles,
 // pips and captions, the Overview live feed and the rail badge all read them
 // here, so no two of them can disagree. Named for its server twin (the
 // datum.js precedent).
@@ -19,15 +19,15 @@
 //
 // THE CLIENT NEVER ALTERS A SERVED COUNT. Each project's `in_queue` is the
 // server's Datum — the live probe, or its own sampled history's last value,
-// stale and saying why — and its `speculative`, `recent_total`, `depth`,
-// `landing_rate`, `attempts` and `chains` are its runs.db window reads, unknown when that read failed. The
+// stale and saying why — and its `recent_total`, `depth`, `landing_rate`,
+// `attempts` and `chains` are its runs.db window reads, unknown when that read failed. The
 // only envelopes built here are datum.js's own: a receipt stamp, an unknown
 // placeholder, and a combined total. A lower-bound total over the readable
 // projects that names the unread ones is a combination, not an alteration.
 //
 // A RUNS.DB TOTAL'S SCOPE IS THE PROJECTS WITH A RUNS.DB FILE. A project served
 // `runs_db_present: false` has no runs.db to read, now or ever, so it is
-// outside every speculative, attempts and latency total and spark rather than
+// outside every attempts and latency total and spark rather than
 // a hole that blanks them for good. A runs.db that exists but did not read IS
 // a hole: its own datum says why.
 //
@@ -42,9 +42,9 @@
 // A HOLE IN SCOPE MAKES A TOTAL A LOWER BOUND. The in-queue, attempts and
 // worst-p95 totals combine monotonically (a sum, a max), so the readable
 // projects' total is a true '≥' of the whole: it is served lower_bound and
-// totalHint names the unreadable projects. The hit rate is the exception: a
-// ratio over a subset bounds the whole neither way, so a hole there is still a
-// hole in the rate.
+// totalHint names the unreadable projects. The chains Datum joins no total: its
+// rates are per project, and one pooled over several projects would hide how
+// they differ.
 //
 // SPARKS KEEP THE BLANK-ON-HOLE RULE. A spark over only the readable projects
 // draws a dip that never happened, and a shape has no '≥' to carry.
@@ -54,7 +54,6 @@
 const {
   servedDatum: servedQueueDatum,
   unknownDatum: unknownQueueDatum,
-  combinedDatum: combineQueueDatums,
   lowerBoundCombinedDatum: lowerBoundQueueDatums,
   missingParts: missingQueueParts,
   EM_DASH: QUEUE_EM_DASH,
@@ -153,32 +152,16 @@ function queuedSince(entry, row) {
   return new Date(probedAt - age * 1000).toISOString();
 }
 
-// *project*'s speculative-merge counts and rate over the window.
-function projectSpeculative(data, project) {
-  return projectServed(data, project, 'speculative');
-}
-
 // How many merges *project*'s window holds; its `recent` rows are capped.
 function recentTotal(data, project) {
   return projectServed(data, project, 'recent_total');
 }
 
-// The speculative counts summed over `projects` (null: every payload project).
-// Strict: a hole anywhere is a hole in the rate. A window with no attempts has
-// no rate, so the total is a hole rather than 0%.
-function speculativeOver(data, projects) {
-  const total = runsDbOver(data, projects, projectSpeculative, sumSpeculativeCounts, combineQueueDatums);
-  if (total.state !== 'unknown' && total.value.total === 0) {
-    return unknownQueueDatum(withTotalReason('no speculative attempts in this window', total));
-  }
-  return total;
-}
-
-// Each in-scope project's `reader` Datum, folded by `combine` under the
-// `combineParts` hole policy; a hole before the endpoint's first receipt.
-function runsDbOver(data, projects, reader, combine, combineParts) {
+// Each in-scope project's `reader` Datum, folded by `combine` into a total
+// that is a lower bound over a hole; a hole before the endpoint's first receipt.
+function runsDbOver(data, projects, reader, combine) {
   if (!queueReceipts(data)[MERGE_QUEUE_ENDPOINT]) return unknownQueueDatum(QUEUE_NOT_YET_FETCHED);
-  return combineParts(
+  return lowerBoundQueueDatums(
     runsDbScope(data, projects).map(project => [project, reader(data, project)]),
     combine,
     'no project in scope has a runs.db',
@@ -196,17 +179,6 @@ function totalHint(total, covered) {
   const missing = missingQueueParts(total);
   const parts = [covered, missing.length > 0 ? missing.join(', ') + ' unreadable' : null].filter(Boolean);
   return parts.length > 0 ? parts.join(' · ') : undefined;
-}
-
-function sumSpeculativeCounts(parts) {
-  return parts.reduce(
-    (sum, part) => ({
-      hit_count: sum.hit_count + part.hit_count,
-      discard_count: sum.discard_count + part.discard_count,
-      total: sum.total + part.total,
-    }),
-    { hit_count: 0, discard_count: 0, total: 0 },
-  );
 }
 
 // *project*'s merge_attempt counts per bucket over the window, leading empty
@@ -236,7 +208,6 @@ function attemptCount(attempts) {
 function attemptsOver(data, projects) {
   return runsDbOver(
     data, projects, projectAttempts, parts => parts.reduce((sum, part) => sum + attemptCount(part), 0),
-    lowerBoundQueueDatums,
   );
 }
 
@@ -260,7 +231,7 @@ function attemptsHistory(data, projects) {
 // The worst p95 over the in-scope projects whose window holds a timed attempt,
 // and how many did. No timed project has no worst centile: a hole, not 0.
 function worstP95Over(data, projects) {
-  const worst = runsDbOver(data, projects, projectAttempts, worstTimedP95, lowerBoundQueueDatums);
+  const worst = runsDbOver(data, projects, projectAttempts, worstTimedP95);
   if (worst.state !== 'unknown' && worst.value.timed_projects === 0) {
     return unknownQueueDatum(withTotalReason('no timed merges in this window', worst));
   }
@@ -270,66 +241,6 @@ function worstP95Over(data, projects) {
 function worstTimedP95(parts) {
   const timed = parts.map(part => part.latency.p95).filter(p95 => p95 !== null && p95 !== undefined);
   return { p95_ms: timed.length > 0 ? Math.max(...timed) : null, timed_projects: timed.length };
-}
-
-function hitRateText(counts) {
-  if (!(counts.total > 0)) return QUEUE_EM_DASH;
-  return Math.round((counts.hit_count / counts.total) * 100) + '%';
-}
-
-// *project*'s deep merge-ahead chains over the window: the per-length
-// histogram and the deep figures shared/src/shared/chain_telemetry.py
-// summarised. Per project only: it joins no cross-project total.
-function projectChains(data, project) {
-  return projectServed(data, project, 'chains');
-}
-
-// The Deep chains readers format the served summary. The deep threshold, and
-// every deep count and rate, are the shared summary's: no reader here applies
-// a threshold of its own, so a chain length is never re-classified client-side.
-function hasDeepVerifies(chains) {
-  return chains.deep_verifies > 0;
-}
-
-function deepFailRateText(chains) {
-  if (!hasDeepVerifies(chains) || !Number.isFinite(chains.deep_fail_rate)) return NO_DEEP_CHAINS;
-  return Math.round(chains.deep_fail_rate * 100) + '%';
-}
-
-function itemsPerDeepVerifyText(chains) {
-  const perVerify = chains.items_landed_per_deep_verify;
-  if (!hasDeepVerifies(chains) || !Number.isFinite(perVerify)) return NO_DEEP_CHAINS;
-  return perVerify.toFixed(2);
-}
-
-// The single-verify pass rate: the bucket the server labelled chain length 1.
-// It is the reference a deep chain's landings are read against.
-function singleVerifyBucket(chains) {
-  return chains.histogram.find(row => row.chain_items === 1) || null;
-}
-
-function singleVerifyPassText(chains) {
-  const single = singleVerifyBucket(chains);
-  if (!single || !(single.total > 0)) return NO_SINGLE_VERIFIES;
-  return (single.passed / single.total).toFixed(2);
-}
-
-// One bar row per served bucket, in the server's ascending order.
-function chainLengthRows(chains) {
-  return chains.histogram.map(row => ({
-    label: `${row.chain_items} ${row.chain_items === 1 ? 'item' : 'items'} · ${row.passed} of ${row.total} passed`,
-    passed: row.passed,
-    failed: row.total - row.passed,
-    total: row.total,
-  }));
-}
-
-// The card's caption states the counting rule behind items landed per deep
-// verify: landed_via_chain is stamped on a chain's head and on each of its
-// links, and the denominator is every deep verify, the failed ones included.
-function deepChainsCaption(chains) {
-  if (!hasDeepVerifies(chains)) return NO_DEEP_CHAINS_CAPTION;
-  return 'items landed count heads and links · over every deep verify, failed ones included';
 }
 
 // The latency centiles are computed over attempts with a recorded duration
@@ -382,9 +293,6 @@ const MERGE_QUEUE_API = {
   inQueueOver,
   inQueueHistory,
   queuedSince,
-  projectSpeculative,
-  speculativeOver,
-  hitRateText,
   recentTotal,
   latencyCaption,
   projectDepth,

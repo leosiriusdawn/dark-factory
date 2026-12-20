@@ -2393,11 +2393,11 @@ class TestShapeMergeQueueServedDatums:
             items_landed_per_deep_verify=153 / 138,
             excluded_legacy_depth=0,
         )
-        chains = Datum(telemetry, MQ_SERVED_AT - timedelta(seconds=5), DatumState.FRESH, None, 30)
+        as_of = MQ_SERVED_AT - timedelta(seconds=5)
 
-        wire = _shaped(chains=chains)['chains']
+        wire = _shaped(chains=Datum(telemetry, as_of, DatumState.FRESH, None, 30))['chains']
 
-        assert (wire['state'], wire['as_of']) == ('fresh', chains.as_of.isoformat())
+        assert (wire['state'], wire['as_of']) == ('fresh', as_of.isoformat())
         assert wire['value'] == {
             'histogram': [
                 {'chain_items': 1, 'passed': 237, 'total': 304},
