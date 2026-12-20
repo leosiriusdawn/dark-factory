@@ -23,9 +23,11 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _codex_login_fixture import write_symlinked_chatgpt_login
 from _dispatch_argv import UNCALLED_BUILTINS, assert_uncalled_builtins_denied, claude_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from shared.backends import Backend
 from shared.claude_argv import no_mcp_servers_config
 
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
@@ -718,6 +720,52 @@ class TestInvokeDerivesGatingFromRole:
         assert 'verdict-tools' in servers, (
             f"Expected 'verdict-tools' added alongside it, got {list(servers)!r}."
         )
+
+
+@pytest.fixture
+def codex_layout(tmp_path: Path, monkeypatch) -> Path:
+    """A hermetic codex home in the symlinked ChatGPT layout, exported as CODEX_HOME."""
+    root = tmp_path / 'codex-home'
+    write_symlinked_chatgpt_login(root)
+    (root / 'installation_id').write_text('fake-installation-id\n')
+    monkeypatch.setenv('CODEX_HOME', str(root))
+    return root
+
+
+@pytest.mark.asyncio
+class TestInvokeGrantsACodexRoleItsCodexHome:
+    """Task 7003: a codex-backed sandboxed role is granted, and gets pre-created,
+    the enumerated codex-home rows (plans/os-sandbox-codex-home-writer-audit.md)."""
+
+    async def test_a_codex_implementer_carries_the_codex_rows(
+        self, config, git_ops, task_assignment, codex_layout: Path,
+    ):
+        config.backends.implementer = 'codex'
+
+        call_kwargs, _workflow, cwd = await _invoke_probe(
+            ROLES['implementer'], config, git_ops, task_assignment,
+        )
+
+        expected = compute_write_set(
+            cwd, task_id=task_assignment.task_id, backend=Backend.CODEX,
+        ).writable_paths()
+        root = codex_layout.resolve()
+        assert call_kwargs['sandbox_extras'] == [str(p) for p in expected]
+        assert str(root / 'auth.lock') in call_kwargs['sandbox_extras']
+        assert str(root / 'thread-writer-locks') in call_kwargs['sandbox_extras']
+        for name in ('sessions', 'thread-writer-locks', 'tmp', 'shell_snapshots'):
+            assert (root / name).is_dir()
+        assert (root / 'auth.lock').is_file()
+
+    async def test_a_claude_implementer_carries_no_codex_row(
+        self, config, git_ops, task_assignment, codex_layout: Path,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(
+            ROLES['implementer'], config, git_ops, task_assignment,
+        )
+
+        root = codex_layout.resolve()
+        assert not [p for p in call_kwargs['sandbox_extras'] if Path(p).is_relative_to(root)]
 
 
 @pytest.mark.asyncio
