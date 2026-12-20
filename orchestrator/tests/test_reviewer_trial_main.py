@@ -14,7 +14,7 @@ from typing import NamedTuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _eval_refusal import answered, refused_agent_result
+from _eval_refusal import answered, server_refused_agent_result
 from click.testing import CliRunner
 from shared.cli_result import AgentResult
 
@@ -473,7 +473,7 @@ class TestCampaignUnmeasured:
             prompt = str(kwargs['prompt'])
             prompts.append(prompt)
             if 'REFUSED_MARKER' in prompt:
-                return refused_agent_result()
+                return server_refused_agent_result()
             return answered({'matches': [{
                 'reviewer_issue_index': 0, 'ground_truth_id': 'ok_1',
                 'confidence': 0.9, 'reasoning': 'r',
@@ -498,7 +498,7 @@ class TestCampaignUnmeasured:
         assert result.exit_code == 0, f'{result.output}\n{result.exception!r}'
         assert f'`{_ARM}` unmeasured: 1' in result.output
         refused_line = next(line for line in result.output.splitlines() if 'd_refused' in line)
-        assert 'UNMEASURED' in refused_line and 'matcher:cap_hit' in refused_line, refused_line
+        assert 'UNMEASURED' in refused_line and 'matcher:server_error' in refused_line, refused_line
         report = json.loads((tmp_path / 'camp' / 'campaign_report.json').read_text())
         arm = next(a for a in report['arms'] if a['name'] == _ARM)
         assert arm['unmeasured'] == 1

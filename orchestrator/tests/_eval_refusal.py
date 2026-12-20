@@ -39,6 +39,29 @@ def refused_agent_result(cost_usd: float = REFUSAL_COST_USD) -> AgentResult:
     )
 
 
+# classify_unmeasured's reason for a body-less 5xx: the status, nothing else.
+SERVER_REFUSAL_REASON = 'HTTP 529'
+
+
+def server_refused_agent_result(cost_usd: float = REFUSAL_COST_USD) -> AgentResult:
+    """A transport refusal that is not a cap: an HTTP 529 the retry loop returns.
+
+    Since Leo's rule (2026-12-20) ``invoke_with_cap_retry`` waits out a cap
+    instead of returning it, gate or no gate, so a call site's "a refused call
+    is unmeasured, never parsed" test answers with this rather than
+    :func:`refused_agent_result`, which the loop would sleep on and re-dispatch.
+    """
+    return AgentResult(
+        success=False,
+        subtype='error',
+        api_error_status=529,
+        output='',
+        cost_usd=cost_usd,
+        duration_ms=1200,
+        turns=0,
+    )
+
+
 def cap_retry_without_patience() -> Callable[..., Awaitable[AgentResult]]:
     """The real ``invoke_with_cap_retry`` with a patience of one cap and a frozen clock.
 

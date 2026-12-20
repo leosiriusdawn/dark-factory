@@ -2,7 +2,7 @@
 
 Each reader is driven through its public constructor with a recording
 ``invoke`` that answers with ``_eval_refusal.answered`` or
-``refused_agent_result``; no real CLI runs.
+``server_refused_agent_result``; no real CLI runs.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from _eval_reader_doubles import RecordingRunner
-from _eval_refusal import answered, refused_agent_result
+from _eval_refusal import answered, server_refused_agent_result
 from _landed_test_rig import (
     CANDIDATE,
     CANDIDATE_CELL,
@@ -174,7 +174,7 @@ class TestClaudeTestAdapter:
         assert outcome.stage is MeasurementStage.LANDED_TEST_ADAPTER
 
     async def test_a_transport_refusal_is_unmeasured_never_a_ruling(self, tree: Path):
-        invoke, _calls = _recording_invoke(refused_agent_result())
+        invoke, _calls = _recording_invoke(server_refused_agent_result())
 
         outcome = await ClaudeTestAdapter(invoke=invoke).adapt(_request(tree))
 
