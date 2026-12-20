@@ -657,7 +657,7 @@ class TestAuditJournal:
             await journal_write_op(journal, op)
             await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{op}',))
         clock.advance(GRACE * 2)
-        last_rowid = (await journal.scan_mcp_adds(
+        last_rowid = (await journal.scan_mcp_and_interrupted_adds(
             after_rowid=0, created_before=clock() - GRACE, limit=50,
         ))[-1].rowid
         record_journal_audit = store.record_journal_audit
@@ -1108,11 +1108,15 @@ class TestAuditReadsEachWriteOnce:
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
 
     @pytest.mark.asyncio
-    async def test_an_add_whose_write_ops_row_never_landed_is_a_missing_offer(
+    async def test_an_add_whose_write_ops_row_never_landed_is_an_interrupted_write(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
         journal: WriteJournal, clock: SettableClock,
     ):
-        """A process death mid-write leaves the intent and no write_ops row; it is still a visible gap."""
+        """A process death mid-write leaves the intent and no write_ops row: a visible gap, not a missing offer.
+
+        test_counts_a_missing_offer_once_and_settles_a_known_write stays the
+        positive control: a logged MCP add no producer offered is still MISSING_OFFER.
+        """
         store, epoch = live
         await journal_intent(
             journal, 'op-interrupted', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-late',),
@@ -1121,8 +1125,10 @@ class TestAuditReadsEachWriteOnce:
 
         summary = await settling.audit_journal(50)
 
-        assert summary.gaps == {GapReason.MISSING_OFFER: 1}
-        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
+        assert summary.gaps == {GapReason.INTERRUPTED: 1}
+        gaps = await store.gap_counts(epoch.epoch_id)
+        assert gaps[GapReason.INTERRUPTED] == 1
+        assert gaps[GapReason.MISSING_OFFER] == 0
 
     @pytest.mark.asyncio
     async def test_a_queued_notice_is_audited_after_it_is_enrolled_not_before(

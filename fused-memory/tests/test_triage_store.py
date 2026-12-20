@@ -680,6 +680,19 @@ class TestEpochAuthority:
         assert await store.settle(_receipt('op-m', _at(3))) == SettleResult(SettleOutcome.UNENROLLED, None)
 
     @pytest.mark.asyncio
+    async def test_an_interrupted_write_is_recorded_by_its_id(self, store: TriageStore):
+        live = await _armed(store)
+
+        result = await store.record_journal_audit(JournalAudit(
+            epoch_id=live.epoch_id, after=0, position=2,
+            gaps={GapReason.INTERRUPTED: ('op-i',)}, at=_at(1),
+        ))
+
+        assert result == JournalAuditResult(applied=True, position=2, recorded={GapReason.INTERRUPTED: 1})
+        assert (await store.gap_counts(live.epoch_id))[GapReason.INTERRUPTED] == 1
+        assert await store.settle(_receipt('op-i', _at(2))) == SettleResult(SettleOutcome.UNENROLLED, None)
+
+    @pytest.mark.asyncio
     async def test_a_journal_audit_is_page_bounded(self, store: TriageStore):
         live = await _armed(store)
 
@@ -1667,6 +1680,7 @@ class TestObservationEvidence:
         GapReason.HANDOFF_FULL,
         GapReason.OBSERVER_CLOSED,
         GapReason.LIFETIME_TAKEN,
+        GapReason.INTERRUPTED,
     ])
     async def test_record_gaps_refuses_a_gap_counted_per_write(self, store: TriageStore, reason: GapReason):
         """A gap counted once per write_op_id never enters as a bare count, so one write cannot count twice."""

@@ -2973,8 +2973,8 @@ class TestMem0WriteReceipt:
 
 
 @pytest.mark.asyncio
-class TestScanMcpAdds:
-    """A bounded scan of MCP explicit-category add intents, for the missing-producer audit."""
+class TestScanMcpAndInterruptedAdds:
+    """A bounded scan of MCP explicit-category add intents plus interrupted adds, for the journal audit."""
 
     async def test_only_mcp_explicit_add_memory_intents_are_returned_in_rowid_order(
         self, journal,
@@ -2996,7 +2996,7 @@ class TestScanMcpAdds:
                                category='preferences_and_norms')
         await _log_add(journal, 'keep-2', category='preferences_and_norms')
 
-        rows = await journal.scan_mcp_adds(
+        rows = await journal.scan_mcp_and_interrupted_adds(
             after_rowid=0, created_before=datetime.now(UTC) + timedelta(seconds=5), limit=50,
         )
 
@@ -3006,6 +3006,7 @@ class TestScanMcpAdds:
         assert (rows[0].project_id, rows[0].category) == ('proj', 'procedural_knowledge')
         assert rows[1].category == 'preferences_and_norms'
         assert isinstance(rows[0].created_at, datetime)
+        assert all(r.write_op_logged is True for r in rows)
 
     async def test_an_add_intent_with_no_write_ops_row_is_read_by_its_own_scope(self, journal):
         """A write a process death interrupted has its intent and no write_ops row; the audit must still see it."""
@@ -3020,13 +3021,14 @@ class TestScanMcpAdds:
                                category='procedural_knowledge')
         await _log_add(journal, 'queued', source='durable_queue')
 
-        rows = await journal.scan_mcp_adds(
+        rows = await journal.scan_mcp_and_interrupted_adds(
             after_rowid=0, created_before=datetime.now(UTC) + timedelta(seconds=5), limit=50,
         )
 
         assert [(r.write_op_id, r.project_id, r.category) for r in rows] == [
             ('orphan', 'proj', 'procedural_knowledge'),
         ]
+        assert rows[0].write_op_logged is False
 
     async def test_the_scan_is_bounded_and_resumes_after_a_rowid(self, journal):
         for n in range(3):
@@ -3034,8 +3036,8 @@ class TestScanMcpAdds:
             await _log_add(journal, f'op-{n}')
         horizon = datetime.now(UTC) + timedelta(seconds=5)
 
-        first = await journal.scan_mcp_adds(after_rowid=0, created_before=horizon, limit=2)
-        rest = await journal.scan_mcp_adds(
+        first = await journal.scan_mcp_and_interrupted_adds(after_rowid=0, created_before=horizon, limit=2)
+        rest = await journal.scan_mcp_and_interrupted_adds(
             after_rowid=first[-1].rowid, created_before=horizon, limit=2,
         )
 
@@ -3045,7 +3047,7 @@ class TestScanMcpAdds:
     async def test_an_intent_younger_than_the_horizon_is_not_returned(self, journal):
         await seed_mem0_intent(journal, write_op_id='young')
         await _log_add(journal, 'young')
-        rows = await journal.scan_mcp_adds(
+        rows = await journal.scan_mcp_and_interrupted_adds(
             after_rowid=0, created_before=datetime.now(UTC) - timedelta(hours=1), limit=10,
         )
         assert rows == []
