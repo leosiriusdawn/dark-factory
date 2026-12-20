@@ -15,6 +15,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from _triage_audit_fixtures import (
     CHILD_TEXT,
     LOSS_SPAN,
@@ -101,7 +102,7 @@ def swept(write_key: str, *, verdict: Verdict | None = Verdict.UNRELATED, **kwar
     )
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def world(tmp_path: Path):
     store, epoch = await shadow_store(tmp_path / 'store')
     ledger = AuditLedger(ledger_path(tmp_path), config=TriageAuditConfig())
@@ -171,6 +172,7 @@ class TestMembership:
         assert link.project_id == PROJECT and link.parent_id == 'mem-parent-1'
         assert link.parent_sha256 == hashlib.sha256(PARENT_TEXT.encode()).hexdigest()
         assert membership.unevaluated == 1
+        assert membership.verdict_lost == 0
         # One pending verdict could be a separation: never complete while it is pending.
         assert membership.complete is False
 
