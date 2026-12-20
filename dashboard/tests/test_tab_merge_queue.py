@@ -1,9 +1,9 @@
 """MergeTab's wiring probes; its behaviour is tested where it can execute.
 
 tabs.jsx and app.jsx are ``type="text/babel"`` behind CDN Babel, so nothing
-here renders MergeTab; dashboard/tests/js/jsx_render.test.mjs mounts it under
-jsdom. What the merge-queue tab DECIDES lives in plain-JS modules that node
-runs:
+here renders MergeTab; dashboard/tests/js/jsx_render_merge.test.mjs mounts it
+under jsdom. What the merge-queue tab DECIDES lives in plain-JS modules that
+node runs:
 
   * "In queue now" — the tile's headline and spark, the per-project "queued"
     pip and the rail badge — reads the one served ``in_queue`` Datum through
@@ -24,11 +24,11 @@ runs:
     ``merge_queue.js`` (``projectDepth``, ``projectAttempts``,
     ``attemptCount``, ``attemptsOver``, ``attemptsHistory``,
     ``worstP95Over``), covered by dashboard/tests/js/merge_queue.test.mjs and,
-    in the mounted MergeTab, by dashboard/tests/js/jsx_render.test.mjs.
+    in the mounted MergeTab, by dashboard/tests/js/jsx_render_merge.test.mjs.
   * The Throughput panel reads the served ``landing_rate`` Datum through
     ``merge_queue.js`` (``projectLandingRate``, ``landingRateCaption``,
     ``landingRateReading``), covered by dashboard/tests/js/merge_queue.test.mjs
-    and, in the mounted MergeTab, by dashboard/tests/js/jsx_render.test.mjs.
+    and, in the mounted MergeTab, by dashboard/tests/js/jsx_render_merge.test.mjs.
 
 What is left for this file is the WIRING that source text can settle and
 behaviour cannot: that MergeTab and the rail stopped reading two wire keys the
