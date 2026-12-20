@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import io
+import json
 import re
+import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -25,7 +28,7 @@ from _briefing_helpers import (
 )
 from shared.briefing_queries import TASK_HINT, BriefingScope, queries_for
 
-from orchestrator.agents import related_notes
+from orchestrator.agents import recorded_recall, related_notes
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.memory_recall import (
     MEMORY_HINT_RELATED_NOTES_UNAVAILABLE_NOTICE,
@@ -366,3 +369,82 @@ class TestTheWireNamesMatchTheProducer:
         assert {name: getattr(related_notes, name) for name in names} == {
             name: getattr(producer, name) for name in names
         }
+
+
+def _document(searches: Mapping[str, dict]) -> dict:
+    """The command's input for a dispatch about SCOPE whose queries *searches* answers, as serialized replies."""
+    empty = json.dumps({'results': []})
+    return {
+        'project_id': PROJECT,
+        'task_id': SCOPE.task_id,
+        'sections': [
+            {'title': spec.section_title, 'query': query,
+             'reply': json.dumps(searches[query]) if query in searches else empty}
+            for spec, query in SECTIONS
+        ],
+        'hints': [
+            {'query': query, 'reply': json.dumps(searches[query]) if query in searches else empty}
+            for query in HINTS
+        ],
+    }
+
+
+def _run(document: object) -> tuple[int, str, str]:
+    stdout, stderr = io.StringIO(), io.StringIO()
+    code = recorded_recall.main([], stdin=io.StringIO(json.dumps(document)), stdout=stdout, stderr=stderr)
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+@pytest.mark.asyncio
+class TestTheRecordedRecallCommand:
+    """ε passes real serialized replies through the dispatch renderer, without importing fused-memory."""
+
+    async def test_it_renders_what_a_dispatch_renders_and_names_the_renderer(self):
+        searches = {
+            QUERIES[0]: recorded_related_reply('earlier-with-warning'),
+            HINTS[1]: recorded_related_reply('source-alone'),
+        }
+        live = await _context(searches)
+
+        code, out, err = _run(_document(searches))
+
+        assert (code, err) == (0, '')
+        rendered = json.loads(out)
+        assert rendered == {'renderer': {'related_notes': related_notes.RENDERER_VERSION}, 'context': live}
+
+    async def test_the_warning_reaches_the_final_text_once_with_its_source_id(self):
+        searches = dict.fromkeys(ALL_QUERIES, recorded_related_reply('earlier-with-warning'))
+
+        code, out, _err = _run(_document(searches))
+
+        context = json.loads(out)['context']
+        assert code == 0
+        [line] = _preview_lines(context)
+        assert WARNING_ID in line
+        for span, _end in _spans(_warning()['content']):
+            assert context.count(span) == 1
+
+    @pytest.mark.parametrize('document', [
+        [],
+        {'sections': []},
+        {'project_id': PROJECT, 'sections': [{'title': 'Conventions'}]},
+        {'project_id': PROJECT, 'sections': [{'title': 'Conventions', 'reply': {'results': []}}]},
+        {'project_id': PROJECT, 'hints': [{'reply': '{"results": []}'}]},
+    ])
+    async def test_a_malformed_document_is_refused(self, document):
+        code, out, err = _run(document)
+
+        assert code == 2
+        assert out == ''
+        assert err
+
+    async def test_it_runs_as_a_module(self):
+        document = _document({QUERIES[0]: recorded_related_reply('earlier-with-warning')})
+
+        completed = subprocess.run(
+            [sys.executable, '-m', 'orchestrator.agents.recorded_recall'],
+            input=json.dumps(document), capture_output=True, text=True, check=False,
+        )
+
+        assert completed.returncode == 0, completed.stderr
+        assert len(_preview_lines(json.loads(completed.stdout)['context'])) == 1
