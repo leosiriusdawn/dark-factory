@@ -271,6 +271,11 @@ from fused_memory.server.near_duplicate_guard import (
 )
 from fused_memory.server.read_deadline import ReadDeadline
 from fused_memory.server.rejected_write_recording import record_rejected_write
+from fused_memory.server.related_notes import (
+    RELATED_NOTES_UNAVAILABLE_KEY,
+    ReadSurface,
+    RelatedNotes,
+)
 from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
     resolver_unavailable_body,
@@ -1645,11 +1650,15 @@ def create_mcp_server(
     read_deadline: ReadDeadline | None = None,
     add_memory_replay: AddMemoryReplay | None = None,
     triage_observer: TriageObserver | None = None,
+    related_notes: RelatedNotes | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools.
 
     ``triage_observer`` (write-triage shadow, task 14596) is handed each fresh,
     triaged add_memory write; ``None`` leaves the write path exactly as it was.
+    ``related_notes`` (``server/related_notes.py``, task 14597) decorates the
+    search, get_memory_by_id and get_memories_by_metadata replies; ``None``
+    leaves every reply exactly as it was.
     """
 
     mcp = SchemaCachingFastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
@@ -1662,6 +1671,20 @@ def create_mcp_server(
     )
 
     _resolver = per_use_id_resolver(memory_service, id_resolver)
+
+    async def _decorate_related(
+        entries: list[dict[str, Any]], response: dict[str, Any], *, surface: ReadSurface, project_id: str,
+    ) -> list[dict[str, Any]]:
+        """*entries* with their related notes, stamping *response* when a fault omitted them."""
+        if related_notes is None:
+            return entries
+        decorated = await related_notes.decorate(
+            entries, surface=surface, project_id=project_id,
+            text_cap=resolve_judge_field_chars(memory_service),
+        )
+        if decorated.unavailable is not None:
+            response[RELATED_NOTES_UNAVAILABLE_KEY] = decorated.unavailable
+        return decorated.entries
     _taskmaster_configured = task_interceptor is not None
     _task_facts_reader: TaskFactsReader | None = task_interceptor
 
@@ -5166,9 +5189,15 @@ def create_mcp_server(
                     extra={'project_id': project_id},
                 )
                 grouped_results = [r.model_dump() for r in results]
-            response: dict[str, Any] = {'results': grouped_results}
+            response: dict[str, Any] = {}
             if skipped is not None:
                 response[GROUPING_SKIPPED_KEY] = skipped
+            # After ranking, promotion and grouping, so a related note never
+            # moves or groups a hit; telemetry below summarises what was shown.
+            grouped_results = await _decorate_related(
+                grouped_results, response, surface=ReadSurface.SEARCH, project_id=project_id,
+            )
+            response['results'] = grouped_results
             task_facts = await task_facts_field(
                 results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
                 declared_links_unavailable=getattr(results, 'declared_links_unavailable', None),

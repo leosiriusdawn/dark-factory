@@ -2054,6 +2054,9 @@ class MemoryService:
     async def get_memory_by_id(self, project_id: str, memory_id: str) -> dict | None:
         return await self._reads.get_memory_by_id(project_id=project_id, memory_id=memory_id)
 
+    async def get_memories_by_ids(self, project_id: str, memory_ids: Sequence[str]) -> dict[str, dict]:
+        return await self._reads.get_memories_by_ids(project_id=project_id, memory_ids=memory_ids)
+
     async def cosine_to_memories(
         self, *, query: str, memory_ids: Sequence[str], project_id: str,
     ) -> dict[str, float]:

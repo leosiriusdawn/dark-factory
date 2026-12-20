@@ -397,8 +397,9 @@ class TestSearchDecoration:
     async def test_direct_hit_order(self, service, notes, decorated, baseline, source_first):
         earlier_id = seed(notes, _EARLIER_TEXT, category=_SOURCE_CATEGORY)
         source_id = await _write_source(service, earlier_id)
-        if not source_first:
-            notes.points[source_id] = notes.points.pop(source_id)
+        # The source is inserted after the earlier; moving one to the end sets the order.
+        moved = earlier_id if source_first else source_id
+        notes.points[moved] = notes.points.pop(moved)
 
         reply = await _search(decorated)
 
