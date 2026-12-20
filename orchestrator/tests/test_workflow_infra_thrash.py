@@ -5,9 +5,9 @@ Mirrors the style of ``test_workflow_no_plan_cycle.py``: builds a minimal
 directly to assert state transitions. Counters live inside the typed
 ``metadata.retry_ledger`` blob (:class:`shared.task_metadata.RetryLedger`).
 
-The counter is keyed by iteration-log entry count (canonical "agent ran
-real work" signal).  Steward fix-commits will reset the counter via
-iteration-log growth — that is intentional and the counter resets to 1.
+The counter is keyed by the iteration log's work-entry count (canonical
+"agent ran real work" signal).  Steward fix-commits will reset the counter via
+work-entry growth — that is intentional and the counter resets to 1.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import pytest
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from escalation.models import Escalation
 
+from orchestrator.artifacts import ImplementerIteration, IterationEntry
 from orchestrator.config import OrchestratorConfig
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -28,7 +29,7 @@ class _Fixture:
     wf: TaskWorkflow
     update_task: AsyncMock
     mark_blocked: AsyncMock
-    iteration_log: list[dict]
+    iteration_log: list[IterationEntry]
     queue: MagicMock
 
 
@@ -54,12 +55,23 @@ def _esc(
     )
 
 
+def _work_entries(n: int) -> list[IterationEntry]:
+    """*n* implementer rounds that each committed one step: n work entries."""
+    return [
+        ImplementerIteration(
+            iteration=i, steps_attempted=(f'step-{i}',), steps_completed=(f'step-{i}',),
+            commit=f'{i:040x}', committed=True, summary=f'round {i}',
+        )
+        for i in range(n)
+    ]
+
+
 def _make(
     *,
     task_id: str = '99',
     metadata: dict | None = None,
     backend_metadata: dict | None = None,
-    iteration_log: list[dict] | None = None,
+    iteration_log: list[IterationEntry] | None = None,
     resolved_l0s: list[Escalation] | None = None,
     update_task_raises: bool = False,
     get_task_raises: bool = False,
@@ -119,10 +131,10 @@ def _make(
         escalation_queue=queue,  # type: ignore[arg-type]
     )
 
-    # Stub artifacts.read_iteration_log() — no real .task/ directory needed.
+    # Stub artifacts.read_iteration_entries() — no real .task/ directory needed.
     iter_log = list(iteration_log or [])
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=(iter_log, []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=(iter_log, []))
 
     # Stub _mark_blocked — we only care about how _check_infra_resume_thrash
     # routes.
@@ -159,7 +171,7 @@ async def test_counter_increments_on_consecutive_infra_resumes_no_iter_growth():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],  # still 5
+        iteration_log=_work_entries(5),  # still 5
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -184,7 +196,7 @@ async def test_counter_resets_to_one_when_iteration_log_grows():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(8)],  # grew 5 → 8
+        iteration_log=_work_entries(8),  # grew 5 → 8
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -209,7 +221,7 @@ async def test_counter_resets_to_zero_on_non_infra_category():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],  # unchanged
+        iteration_log=_work_entries(5),  # unchanged
         resolved_l0s=[_esc(category='task_failure')],
     )
 
@@ -232,7 +244,7 @@ async def test_counter_promotes_to_l1_at_threshold():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],  # unchanged
+        iteration_log=_work_entries(5),  # unchanged
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -277,7 +289,7 @@ async def test_no_queue_skips_classification_and_resets_counter():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=_work_entries(5),
         no_queue=True,
     )
 
@@ -304,7 +316,7 @@ async def test_persistence_failure_escalates_to_human():
                 'last_infra_resume_iteration_count': 0,
             },
         },
-        iteration_log=[{'iteration': 1}],
+        iteration_log=_work_entries(1),
         resolved_l0s=[_esc(category='infra_issue')],
         update_task_raises=True,
     )
@@ -332,7 +344,7 @@ async def test_corrupt_counter_metadata_treated_as_zero():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=_work_entries(5),
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -356,7 +368,7 @@ async def test_non_dict_retry_ledger_treated_as_fresh_ledger():
     """
     f = _make(
         metadata={'retry_ledger': 'garbage'},
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=_work_entries(5),
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -373,7 +385,7 @@ async def test_list_retry_ledger_treated_as_fresh_ledger():
     """Same as above but for a list-shaped ``retry_ledger`` blob."""
     f = _make(
         metadata={'retry_ledger': ['not', 'a', 'dict']},
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=_work_entries(5),
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -396,7 +408,7 @@ async def test_picks_most_recent_resolved_l0_by_resolved_at():
                 'last_infra_resume_iteration_count': 5,
             },
         },
-        iteration_log=[{'iteration': i} for i in range(5)],
+        iteration_log=_work_entries(5),
         resolved_l0s=[older, newer],  # in any order
     )
 
@@ -416,7 +428,7 @@ async def test_metadata_round_trips_via_scheduler_update():
     keys."""
     f = _make(
         metadata={},
-        iteration_log=[{'iteration': i} for i in range(3)],
+        iteration_log=_work_entries(3),
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -456,7 +468,7 @@ async def test_persists_memory_hints_from_fresh_backend_metadata():
     f = _make(
         metadata=in_memory_md,
         backend_metadata=backend_md,
-        iteration_log=[{'iteration': i} for i in range(5)],  # unchanged → infra_issue increments
+        iteration_log=_work_entries(5),  # unchanged → infra_issue increments
         resolved_l0s=[_esc(category='infra_issue')],
     )
 
@@ -491,7 +503,7 @@ async def test_get_task_failure_falls_back_to_in_memory_metadata_and_warns(caplo
             'memory_hints': {'entities': ['E1']},
         },
         get_task_raises=True,
-        iteration_log=[{'iteration': 1}],
+        iteration_log=_work_entries(1),
         resolved_l0s=[_esc(category='infra_issue')],
     )
 

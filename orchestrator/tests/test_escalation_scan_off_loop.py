@@ -132,7 +132,7 @@ class TestWorkflowScansRunOffLoop:
                     'last_infra_resume_iteration_count': 5,
                 },
             },
-            iteration_log=[{'iteration': i} for i in range(5)],
+            iteration_log=_infra._work_entries(5),
         )
         f.wf.escalation_queue = probe
 

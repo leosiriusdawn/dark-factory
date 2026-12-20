@@ -27,7 +27,7 @@ import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 from _unreadable_head import make_head_unreadable
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import AgentAuthored, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
@@ -751,6 +751,15 @@ def _append_agent_line(artifacts: TaskArtifacts, entry: dict) -> None:
         log.write(json.dumps(entry) + '\n')
 
 
+def _assert_last_entry_is_agent_authored(artifacts: TaskArtifacts) -> None:
+    """The hand-appended line reads back as an AgentAuthored non-work entry,
+    so the rederive below sees it only as something to ignore."""
+    entries, corrupted = artifacts.read_iteration_entries()
+    assert corrupted == []
+    assert isinstance(entries[-1], AgentAuthored)
+    assert entries[-1].is_work is False
+
+
 _AGENT_LINES_NAMING_STEP_2 = [
     pytest.param(
         {
@@ -814,6 +823,7 @@ class TestRederiveIgnoresAgentAuthoredEntries:
         })
         claimed_commit = {'commit': step_commit} if agent_line.get('committed') is True else {}
         _append_agent_line(artifacts, agent_line | claimed_commit)
+        _assert_last_entry_is_agent_authored(artifacts)
 
         result = await workflow._rederive_step_status_from_branch_state()
 
@@ -849,6 +859,7 @@ class TestRederiveIgnoresAgentAuthoredEntries:
             'commit': commit_b, 'committed': True,
             'source': 'agent', 'timestamp': '2026-08-06T04:25:00',
         })
+        _assert_last_entry_is_agent_authored(artifacts)
 
         result = await workflow._rederive_step_status_from_branch_state()
 

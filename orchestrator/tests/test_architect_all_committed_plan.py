@@ -39,13 +39,14 @@ to an agent): real temp git repo, real ``GitOps``, a real worktree from
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ExecuteSkipped, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
@@ -981,16 +982,15 @@ class TestSkippedExecuteWritesDurableLogEntry:
     async def test_entry_counts_as_work_so_merge_recovery_still_fires(
         self, config, git_ops, task_assignment,
     ):
-        """The entry must satisfy _iteration_entry_is_work AND, with a real
-        diverged HEAD, _has_prior_implementation."""
-        from orchestrator.workflow import _iteration_entry_is_work
-
+        """The entry must read back as a work entry AND, with a real diverged
+        HEAD, satisfy _has_prior_implementation."""
         workflow, artifacts, head_sha = await self._run_all_committed(
             config, git_ops, task_assignment,
         )
-        entries, _ = artifacts.read_iteration_log()
+        entries, _ = artifacts.read_iteration_entries()
 
-        assert _iteration_entry_is_work(entries[0]) is True
+        assert isinstance(entries[0], ExecuteSkipped)
+        assert entries[0].is_work is True
 
         # SHA-primary path: real diverged HEAD + the log entry ⇒ has_work.
         assert head_sha != artifacts.read_base_commit(), 'Setup: HEAD must diverge'
@@ -1000,41 +1000,51 @@ class TestSkippedExecuteWritesDurableLogEntry:
 
 
 class TestClassifierExtensionOpensNoFalseDoneHole:
-    """The new architect clause must be narrow: BOTH the event name AND a
+    """The execute-skip work rule must be narrow: BOTH the event name AND a
     non-empty steps_completed are required, and the pre-existing
-    ``committed is False`` early-return still applies."""
+    ``committed is False`` early-return still applies.
+
+    Each case seeds one untagged orchestrator line (the shape the writer
+    produced before task 9178) and reads its ``is_work`` back through
+    ``read_iteration_entries``."""
 
     @staticmethod
-    def _is_work(entry: dict) -> bool:
-        from orchestrator.workflow import _iteration_entry_is_work
+    def _is_work(tmp_path: Path, line: dict) -> bool:
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+        artifacts = TaskArtifacts(worktree)
+        artifacts.init('42', 'X', 'd')
+        with open(artifacts.artifact_path('iterations.jsonl'), 'a') as log:
+            log.write(json.dumps({'source': 'orchestrator'} | line) + '\n')
+        (entry,), corrupted = artifacts.read_iteration_entries()
+        assert corrupted == []
+        return entry.is_work
 
-        return _iteration_entry_is_work(entry)
-
-    def test_architect_execute_skipped_with_no_steps_is_not_work(self):
-        assert self._is_work({
+    def test_architect_execute_skipped_with_no_steps_is_not_work(self, tmp_path):
+        assert self._is_work(tmp_path, {
             'agent': 'architect', 'event': 'execute_skipped',
             'steps_completed': [], 'committed': True,
         }) is False
 
-    def test_architect_execute_skipped_uncommitted_is_not_work(self):
-        assert self._is_work({
+    def test_architect_execute_skipped_uncommitted_is_not_work(self, tmp_path):
+        assert self._is_work(tmp_path, {
             'agent': 'architect', 'event': 'execute_skipped',
             'steps_completed': ['step-1'], 'committed': False,
         }) is False
 
-    def test_architect_entry_with_other_event_is_not_work(self):
-        assert self._is_work({
+    def test_architect_entry_with_other_event_is_not_work(self, tmp_path):
+        assert self._is_work(tmp_path, {
             'agent': 'architect', 'event': 'plan_written',
             'steps_completed': ['step-1'], 'committed': True,
         }) is False
 
-    def test_zero_work_implementer_entry_stays_not_work(self):
-        assert self._is_work({
+    def test_zero_work_implementer_entry_stays_not_work(self, tmp_path):
+        assert self._is_work(tmp_path, {
             'agent': 'implementer', 'steps_completed': [],
         }) is False
 
-    def test_debugger_entry_stays_work(self):
-        assert self._is_work({
+    def test_debugger_entry_stays_work(self, tmp_path):
+        assert self._is_work(tmp_path, {
             'agent': 'debugger', 'steps_completed': [],
         }) is True
 

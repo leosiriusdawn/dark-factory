@@ -4740,7 +4740,7 @@ class TestRecoverIfAlreadyMerged:
         """Artifacts-layer exception must log DISTINCTLY from git-layer exceptions.
 
         Set up a worktree where wt_head is an ancestor of main (is_ancestor=True
-        so the git layer passes), then force workflow.artifacts.read_iteration_log
+        so the git layer passes), then force workflow.artifacts.read_iteration_entries
         to raise RuntimeError.  The artifacts-layer try/except must catch it,
         log a WARNING containing 'artifacts read failed during merge-check'
         (distinct from the git-layer 'merge-check failed' message), and return None.
@@ -4764,11 +4764,11 @@ class TestRecoverIfAlreadyMerged:
         workflow.worktree = wt
         workflow.artifacts = TaskArtifacts(wt)
 
-        # 3. Force read_iteration_log to raise — simulates corrupted iterations.jsonl
+        # 3. Force read_iteration_entries to raise — simulates corrupted iterations.jsonl
         def _raise_artifacts():
             raise RuntimeError('simulated artifacts failure')
 
-        workflow.artifacts.read_iteration_log = _raise_artifacts  # type: ignore[method-assign]
+        workflow.artifacts.read_iteration_entries = _raise_artifacts  # type: ignore[method-assign]
 
         # 4. Call _recover_if_already_merged, capturing WARNING logs
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):

@@ -3,7 +3,8 @@
 
 Drives the public seams ``TaskArtifacts.append_iteration_entry`` and
 ``TaskArtifacts.read_iteration_entries`` on a real ``TaskArtifacts``, and the
-readers that consume what they return (the completion judge's prompt). Lines
+readers that consume what they return (the completion judge's prompt, the
+workflow's prior-implementation and infra-thrash guards). Lines
 a test needs to hand-make (legacy orchestrator lines, agent-appended lines,
 corrupt lines) are written straight into the log file.
 """
@@ -17,6 +18,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _workflow_helpers import _make as _make_recovery_workflow
+from test_workflow_infra_thrash import _esc, _persisted_metadata
+from test_workflow_infra_thrash import _make as _make_thrash_workflow
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.artifacts import (
@@ -32,6 +36,7 @@ from orchestrator.artifacts import (
     TaskArtifacts,
 )
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.workflow import WorkflowOutcome
 
 
 @pytest.fixture
@@ -535,3 +540,121 @@ class TestJudgePromptReadsOrchestratorEntriesOnly:
 
         assert 'verify attempt 3' in section
         assert 'Debug fix for: lint' in section
+
+
+# --- Rows 8 and 9 at the workflow layer ----------------------------------------
+
+_LEGACY_WORK_LINE = {
+    'iteration': 1, 'agent': 'implementer', 'steps_attempted': ['step-1'],
+    'steps_completed': ['step-1'], 'commit': 'a' * 40, 'committed': True,
+    'summary': 'did step-1', 'source': 'orchestrator',
+}
+_LEGACY_DEBUGGER_LINE = {
+    'iteration': 2, 'agent': 'debugger', 'steps_attempted': [], 'steps_completed': [],
+    'summary': 'Debug fix', 'source': 'orchestrator',
+}
+_LEGACY_ZERO_STEP_LINE = {
+    'iteration': 1, 'agent': 'implementer', 'steps_attempted': [], 'steps_completed': [],
+    'commit': 'a' * 40, 'committed': True, 'summary': 'No new steps completed',
+    'source': 'orchestrator',
+}
+_LEGACY_UNCOMMITTED_LINE = {
+    'iteration': 2, 'agent': 'implementer', 'steps_completed': ['step-1'],
+    'commit': None, 'committed': False, 'dirty': True, 'summary': 'died',
+    'source': 'orchestrator',
+}
+_AGENT_IMPLEMENTER_LINE = {
+    'iteration': 3, 'agent': 'implementer', 'steps_completed': ['step-1'],
+    'committed': True, 'summary': 'I did step-1, honest',
+}
+
+
+class TestPriorImplementationReadsIsWork:
+    """Row 8: ``_has_prior_implementation`` answers from each entry's is_work."""
+
+    @pytest.mark.parametrize(('lines', 'expected'), [
+        pytest.param([_LEGACY_WORK_LINE], True, id='legacy-implementer-work'),
+        pytest.param([_LEGACY_DEBUGGER_LINE], True, id='legacy-debugger'),
+        pytest.param([_LEGACY_ZERO_STEP_LINE, _LEGACY_UNCOMMITTED_LINE], False, id='legacy-no-work'),
+        pytest.param([_AGENT_IMPLEMENTER_LINE], False, id='agent-line-only'),
+        pytest.param([_LEGACY_ZERO_STEP_LINE, _AGENT_IMPLEMENTER_LINE], False, id='agent-line-beside-zero-step'),
+    ])
+    def test_has_work_in_both_modes(self, tmp_path, lines, expected):
+        fx = _make_recovery_workflow(worktree=tmp_path / 'wt', project_root=tmp_path)
+        _write_raw_lines(fx.artifacts, *lines)
+
+        fallback = fx.wf._has_prior_implementation()
+        sha_primary = fx.wf._has_prior_implementation(wt_head='diverged-head')
+
+        assert fallback.has_work is expected
+        assert sha_primary.has_work is expected
+        typed, _ = fx.artifacts.read_iteration_entries()
+        assert fallback.entries == typed
+        assert sha_primary.entries == typed
+
+
+def _work_entry(i: int) -> ImplementerIteration:
+    return ImplementerIteration(
+        iteration=i, steps_attempted=(f'step-{i}',), steps_completed=(f'step-{i}',),
+        commit=f'{i:040x}', committed=True, summary=f'round {i}',
+    )
+
+
+_BOOKKEEPING_ENTRIES = (
+    InterIterationRebase(
+        iteration=3, event_label='rebase', old_base='a' * 40, new_base='b' * 40,
+        distance_commits=1, cohort='continuous', summary='rebased',
+    ),
+    PlanStepRederive(iteration=3, rederived_steps=('step-1',), summary='re-derived'),
+    StaleBaseReverify(
+        verify_attempt=1, old_base='b' * 40, main='c' * 40, distance_commits=2, summary='stale',
+    ),
+)
+
+
+@pytest.mark.asyncio
+class TestInfraThrashCountsWorkEntries:
+    """Row 9: rebase, rederive and stale-base entries are not agent progress."""
+
+    _THRESHOLD = 3
+    _LAST_COUNT = 3
+
+    def _workflow(self, tmp_path: Path, *entries):
+        f = _make_thrash_workflow(
+            metadata={'retry_ledger': {
+                'consecutive_infra_resume_failures': self._THRESHOLD - 1,
+                'last_infra_resume_iteration_count': self._LAST_COUNT,
+            }},
+            resolved_l0s=[_esc(category='infra_issue')],
+            max_consecutive_infra_resumes=self._THRESHOLD,
+        )
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+        artifacts = TaskArtifacts(worktree)
+        artifacts.init('99', 'T', 'd', base_commit='base')
+        for entry in entries:
+            artifacts.append_iteration_entry(entry)
+        f.wf.artifacts = artifacts
+        return f
+
+    async def test_bookkeeping_growth_is_not_progress(self, tmp_path):
+        work = [_work_entry(i) for i in range(self._LAST_COUNT)]
+        f = self._workflow(tmp_path, *work, *_BOOKKEEPING_ENTRIES)
+
+        outcome = await f.wf._check_infra_resume_thrash()
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        f.mark_blocked.assert_awaited_once()
+        assert f.mark_blocked.await_args.kwargs.get('escalate_to_human') is True
+
+    async def test_one_more_work_entry_resets_the_counter(self, tmp_path):
+        work = [_work_entry(i) for i in range(self._LAST_COUNT + 1)]
+        f = self._workflow(tmp_path, *work, *_BOOKKEEPING_ENTRIES)
+
+        outcome = await f.wf._check_infra_resume_thrash()
+
+        assert outcome is None
+        f.mark_blocked.assert_not_awaited()
+        ledger = _persisted_metadata(f.update_task)['retry_ledger']
+        assert ledger['consecutive_infra_resume_failures'] == 1
+        assert ledger['last_infra_resume_iteration_count'] == self._LAST_COUNT + 1

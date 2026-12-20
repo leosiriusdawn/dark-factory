@@ -27,6 +27,7 @@ plus this one new file.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -40,11 +41,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
-from orchestrator.workflow import (
-    TaskWorkflow,
-    WorkflowOutcome,
-    _iteration_entry_is_work,
-)
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
 
@@ -560,46 +557,47 @@ class TestIterationEntryIsWorkCommittedGuard:
     """A committed:False entry recorded no durable commit (task 2759) and must
     not count as prior-implementation work, regardless of agent type. The guard
     keys strictly on the explicit False flag, so legacy entries lacking the key
-    keep today's classification (backward compatible with all live logs)."""
+    keep today's classification (backward compatible with all live logs).
 
-    def test_committed_false_entries_are_never_work(self):
-        # All of these classify as work TODAY (RED) but must be False once the
-        # explicit-False guard lands.
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-            'committed': False,
-        }) is False
-        assert _iteration_entry_is_work({
-            'agent': 'debugger', 'steps_completed': [], 'committed': False,
-        }) is False
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'source': 'amendment', 'committed': False,
-        }) is False
+    Each case seeds one untagged orchestrator line (the shape writers produced
+    before task 9178) and reads it back through ``read_iteration_entries``."""
 
-    def test_legacy_entries_without_committed_key_unchanged(self):
-        # No 'committed' key ⇒ entry.get('committed') is None (≠ False) ⇒ the
-        # guard falls through to today's classification.
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'source': 'amendment',
-        }) is True
-        assert _iteration_entry_is_work({
-            'agent': 'debugger', 'steps_completed': [],
-        }) is True
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-        }) is True
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'steps_completed': [],
-        }) is False
+    @staticmethod
+    def _is_work(tmp_path: Path, line: dict) -> bool:
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+        artifacts = TaskArtifacts(worktree)
+        artifacts.init('1', 'T', 'd')
+        with open(artifacts.artifact_path('iterations.jsonl'), 'a') as log:
+            log.write(json.dumps({'source': 'orchestrator'} | line) + '\n')
+        (entry,), _ = artifacts.read_iteration_entries()
+        return entry.is_work
 
-    def test_committed_true_entries_unchanged(self):
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-            'committed': True,
-        }) is True
-        assert _iteration_entry_is_work({
-            'agent': 'debugger', 'steps_completed': [], 'committed': True,
-        }) is True
+    @pytest.mark.parametrize('line', [
+        {'agent': 'implementer', 'steps_completed': ['step-1'], 'committed': False},
+        {'agent': 'debugger', 'steps_completed': [], 'committed': False},
+        {'agent': 'implementer', 'source': 'amendment', 'committed': False},
+    ])
+    def test_committed_false_entries_are_never_work(self, tmp_path, line):
+        assert self._is_work(tmp_path, line) is False
+
+    @pytest.mark.parametrize(('line', 'expected'), [
+        ({'agent': 'implementer', 'source': 'amendment'}, True),
+        ({'agent': 'debugger', 'steps_completed': []}, True),
+        ({'agent': 'implementer', 'steps_completed': ['step-1']}, True),
+        ({'agent': 'implementer', 'steps_completed': []}, False),
+    ])
+    def test_legacy_entries_without_committed_key_unchanged(self, tmp_path, line, expected):
+        # No 'committed' key ⇒ committed is None (≠ False) ⇒ the guard falls
+        # through to the kind's own classification.
+        assert self._is_work(tmp_path, line) is expected
+
+    @pytest.mark.parametrize('line', [
+        {'agent': 'implementer', 'steps_completed': ['step-1'], 'committed': True},
+        {'agent': 'debugger', 'steps_completed': [], 'committed': True},
+    ])
+    def test_committed_true_entries_unchanged(self, tmp_path, line):
+        assert self._is_work(tmp_path, line) is True
 
 
 # ---------------------------------------------------------------------------
