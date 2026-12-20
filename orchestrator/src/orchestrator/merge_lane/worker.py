@@ -95,7 +95,7 @@ from orchestrator.merge_lane.coalesce_unwind import restore_pre_stack_tips
 from orchestrator.merge_lane.contained_entries import (
     contained_entries,
     entries_to_adopt,
-    stack_is_current,
+    run_rests_on_main,
 )
 from orchestrator.merge_lane.conviction import ConvictionLane, apply_pending_convictions
 from orchestrator.merge_lane.dead_base_ledger import (
@@ -14614,18 +14614,20 @@ class SpeculativeMergeWorker:
         """Land every in-flight entry ahead that *slot*'s tested tree contains on
         *vouch*, cancelling their verifies (PRD decision #3, task 10995).
 
-        Only while main is the tree's root or a landed member of it; all or
-        nothing over the contained run (merge_lane/contained_entries.py).
-        Returns the adopted entries, oldest first.
+        Only while the contained run rests on main, so no member of the tree
+        below it left the lane unlanded (task 12922); all or nothing over the
+        run (merge_lane/contained_entries.py).  Returns the adopted entries,
+        oldest first.
         """
         entry = slot.entry if slot is not None else None
         tree = entry.tree if entry is not None else None
         if entry is None or tree is None or tree.members[0].own:
             return ()
         main_sha = await self._main_sha_or_empty('contained-entry adoption')
-        if not stack_is_current(tree, main_sha):
+        run = contained_entries(tree, self._entries_ahead_of(entry))
+        if not run_rests_on_main(tree, run, main_sha):
             return ()
-        adopted = entries_to_adopt(contained_entries(tree, self._entries_ahead_of(entry)))
+        adopted = entries_to_adopt(run)
         claimed = [
             verify for ahead in adopted
             if (verify := self._claim_for_vouch(ahead, vouch)) is not None
@@ -15119,8 +15121,8 @@ class SpeculativeMergeWorker:
           PASSTHROUGH   — immediate_outcome (conflict/already_merged/blocked):
                           deliver in submission order (respecting already_delivered),
                           set _n_failed from outcome.status.
-          FAIL/skip     — vr.outcome is not None: clean merge_wt, resolve req,
-                          _n_failed=True, return False.
+          FAIL/skip     — vr.outcome is not None: resolve req, _n_failed=True,
+                          then clean merge_wt, return False.
           DROPPED       — sole-waiter abandoned: cancel_and_release, _n_failed=True.
           REQUEUED      — operator halt, a contended-lease defer, or a deep-tip
                           NON-adopting exit (the fail and error arms only, once
@@ -15636,13 +15638,16 @@ class SpeculativeMergeWorker:
             # sends.  Declining a delivered verdict does not un-deliver it: it merely
             # sends the entry to the PASS arm, which advances main and then has
             # its `'done'` silently dropped onto the resolved future.
+            #
+            # No await sits between this predicate and the resolve; the
+            # worktree is released after it, so a containing green that comes
+            # later finds the red delivered (task 12922;
+            # contained_entries.py::run_rests_on_main).
             _delivered = req.result.done()
             if (
                 vr is not None and vr.outcome is not None
                 and (not entry.lands_on_vouch or _delivered)
             ):
-                fail_merge_wt = vr.merge_wt
-                await self._release_or_cleanup(fail_merge_wt, spec_warm=vr.spec_warm)
                 # I4 runs.db surface (task 2383 β, step 18): thread the skew
                 # attribution verdict into a merge_attempt event so gamma's
                 # digest.merge_disposition_counts (task 2384) is non-sentinel
@@ -15707,6 +15712,7 @@ class SpeculativeMergeWorker:
                 self._release_red_set_on_block(req, entry, vr.outcome)
                 self._resolve_or_drop_abandoned(req, vr.outcome)
                 _n_failed_val = True
+                await self._release_or_cleanup(vr.merge_wt, spec_warm=vr.spec_warm)
                 return False
 
             # ── PASS: CAS advance_main ───────────────────────────────────────
