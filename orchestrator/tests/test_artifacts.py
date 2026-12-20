@@ -13,6 +13,7 @@ import sys
 import threading
 from collections.abc import Callable
 from datetime import datetime
+from operator import methodcaller
 from pathlib import Path
 from unittest.mock import patch
 
@@ -460,8 +461,11 @@ class TestIterationLogProvenance:
         assert isinstance(entry, Amendment)
 
     def test_agent_authored_is_refused_before_writing(self, artifacts: TaskArtifacts):
+        # The parameter type refuses AgentAuthored for the type checker; the
+        # untyped methodcaller reaches the runtime refusal behind it.
+        append = methodcaller('append_iteration_entry', AgentAuthored(raw={'agent': 'implementer'}))
         with pytest.raises(TypeError, match='agent_authored'):
-            artifacts.append_iteration_entry(AgentAuthored(raw={'agent': 'implementer'}))
+            append(artifacts)
 
         assert artifacts.read_iteration_entries() == ([], [])
 

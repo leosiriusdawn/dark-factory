@@ -17,6 +17,7 @@ import dataclasses
 import json
 import logging
 import re
+from operator import methodcaller
 from pathlib import Path
 
 import pytest
@@ -194,9 +195,13 @@ class TestAppendWritesTaggedLines:
         assert isinstance(entry, ImplementerIteration)
         assert entry.is_work is False
 
+    # The writer's parameter type already refuses AgentAuthored for the type
+    # checker. These call it through operator.methodcaller, which is untyped as
+    # a caller outside the type checker is, to reach the runtime refusal behind it.
     def test_agent_authored_is_refused(self, artifacts):
+        append = methodcaller('append_iteration_entry', AgentAuthored(raw={'agent': 'implementer'}))
         with pytest.raises(TypeError, match='agent_authored|AgentAuthored'):
-            artifacts.append_iteration_entry(AgentAuthored(raw={'agent': 'implementer'}))
+            append(artifacts)
 
         assert not _log_path(artifacts).exists()
         assert artifacts.read_iteration_entries() == ([], [])
@@ -206,7 +211,7 @@ class TestAppendWritesTaggedLines:
         before = _log_path(artifacts).read_text()
 
         with pytest.raises(TypeError):
-            artifacts.append_iteration_entry(AgentAuthored(raw={}))
+            methodcaller('append_iteration_entry', AgentAuthored(raw={}))(artifacts)
 
         assert _log_path(artifacts).read_text() == before
 
@@ -465,8 +470,8 @@ class TestTaggedLineThatDoesNotParse:
             assert any(fragment in message for message in naming), (fragment, naming)
 
     @pytest.mark.defect(_DEFECT_TAGGED_DEMOTION)
-    def test_one_read_summarises_how_many_tagged_lines_did_not_parse(self, artifacts, caplog):
-        caplog.set_level(logging.INFO, logger='orchestrator.artifacts')
+    def test_one_read_summarises_how_many_lines_did_not_parse(self, artifacts, caplog):
+        caplog.set_level(logging.DEBUG, logger='orchestrator.artifacts')
         write_raw_lines(
             artifacts,
             _AGENT_LINE_BY_ID['tagged-unknown-kind'],
@@ -476,9 +481,46 @@ class TestTaggedLineThatDoesNotParse:
 
         artifacts.read_iteration_entries()
 
-        messages = [r.getMessage() for r in caplog.records if r.name == 'orchestrator.artifacts']
-        assert len([m for m in messages if re.search(r'\b2 tagged orchestrator line', m)]) == 1
-        assert len([m for m in messages if 'classified 1 untagged legacy' in m]) == 1
+        records = [r for r in caplog.records if r.name == 'orchestrator.artifacts']
+        [summary] = [r for r in records if re.search(r'\b2 orchestrator line\(s\) did not parse', r.getMessage())]
+        assert summary.levelno == logging.WARNING
+        assert len([r for r in records if 'classified 1 untagged legacy' in r.getMessage()]) == 1
+
+    def test_a_rejected_line_is_warned_about_once_per_process(self, artifacts, caplog):
+        """Every EXECUTE iteration and dashboard snapshot re-reads the log, so a
+        rejected line is WARNED about on its first read only; later reads still
+        log it, and the read's count, at DEBUG."""
+        caplog.set_level(logging.DEBUG, logger='orchestrator.artifacts')
+        line = _AGENT_LINE_BY_ID['tagged-missing-required-field']
+        write_raw_lines(artifacts, line)
+
+        artifacts.read_iteration_entries()
+        first_warnings = _artifacts_warnings(caplog)
+        caplog.clear()
+        (entry,), _ = artifacts.read_iteration_entries()
+
+        assert len(first_warnings) == 2, first_warnings
+        assert isinstance(entry, AgentAuthored)
+        assert _artifacts_warnings(caplog) == []
+        debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert any(json.dumps(line)[:60] in message for message in debug), debug
+        assert any(re.search(r'\b1 orchestrator line\(s\) did not parse', m) for m in debug), debug
+
+    def test_the_same_line_in_another_log_is_warned_about_again(self, tmp_path, artifacts, caplog):
+        caplog.set_level(logging.WARNING, logger='orchestrator.artifacts')
+        other_worktree = tmp_path / 'other'
+        other_worktree.mkdir()
+        other = TaskArtifacts(other_worktree)
+        other.init('task-2', 'Other', 'd')
+        line = _AGENT_LINE_BY_ID['tagged-unknown-kind']
+        write_raw_lines(artifacts, line)
+        write_raw_lines(other, line)
+
+        artifacts.read_iteration_entries()
+        other.read_iteration_entries()
+
+        naming = [m for m in _artifacts_warnings(caplog) if json.dumps(line)[:60] in m]
+        assert len(naming) == 2, naming
 
     @pytest.mark.defect(_DEFECT_TAGGED_DEMOTION)
     def test_an_extra_key_on_a_tagged_line_is_tolerated(self, artifacts, caplog):
@@ -498,6 +540,107 @@ class TestTaggedLineThatDoesNotParse:
         assert entry == dataclasses.replace(appended, timestamp=line['timestamp'])
         assert entry.is_work is True
         assert _artifacts_warnings(caplog) == []
+
+
+# Lines that reach a kind's constructor but not in its shape: only a forged or
+# corrupt line looks like this, since no writer ever produced one.
+_LEGACY_REBASE_WITHOUT_BASES = {
+    'iteration': 2, 'agent': 'orchestrator', 'event': 'rebase', 'distance_commits': 3,
+    'cohort': 'continuous', 'source': 'orchestrator', 'summary': 'Rebased',
+}
+
+
+class TestLineInTheWrongShape:
+    """A sequence field must hold a list of str and a bool field a bool,
+    whatever the line's form: a non-empty string is truthy, so a kind built
+    from one would count as work."""
+
+    @pytest.mark.parametrize(('line', 'field_name'), [
+        pytest.param(
+            {'kind': 'implementer', 'source': 'orchestrator', 'iteration': 1,
+             'steps_completed': 'step-1', 'committed': True, 'summary': 'x'},
+            'steps_completed', id='tagged-steps-as-string',
+        ),
+        pytest.param(
+            {'kind': 'execute_skipped', 'source': 'orchestrator', 'iteration': 0,
+             'steps_completed': ['step-1', 7], 'summary': 'x'},
+            'steps_completed', id='tagged-step-id-not-a-string',
+        ),
+        pytest.param(
+            {'kind': 'debugger', 'source': 'orchestrator', 'verify_attempt': 1,
+             'committed': 'yes', 'summary': 'x'},
+            'committed', id='tagged-committed-as-string',
+        ),
+        pytest.param(
+            {'kind': 'judge_early_exit', 'source': 'orchestrator', 'iteration': 1,
+             'complete': True, 'substantive_work': 'false', 'summary': 'x'},
+            'substantive_work', id='tagged-substantive-work-as-string',
+        ),
+        pytest.param(
+            {'iteration': 1, 'agent': 'implementer', 'steps_completed': 'step-1',
+             'source': 'orchestrator', 'summary': 'x'},
+            'steps_completed', id='legacy-steps-as-string',
+        ),
+    ])
+    def test_is_rejected_loudly_and_is_not_work(self, artifacts, caplog, line, field_name):
+        caplog.set_level(logging.WARNING, logger='orchestrator.artifacts')
+        write_raw_lines(artifacts, line)
+
+        (entry,), corrupt = artifacts.read_iteration_entries()
+
+        assert corrupt == []
+        assert isinstance(entry, AgentAuthored)
+        assert entry.is_work is False
+        naming = [m for m in _artifacts_warnings(caplog) if json.dumps(line)[:60] in m]
+        assert naming and repr(field_name) in naming[0], (field_name, caplog.records)
+
+    def test_a_list_of_str_and_a_none_committed_still_parse(self, artifacts, caplog):
+        caplog.set_level(logging.WARNING, logger='orchestrator.artifacts')
+        write_raw_lines(artifacts, {
+            'kind': 'implementer', 'source': 'orchestrator', 'iteration': 1,
+            'steps_completed': ['step-1'], 'committed': None, 'summary': 'x',
+        })
+
+        (entry,), _ = artifacts.read_iteration_entries()
+
+        assert isinstance(entry, ImplementerIteration)
+        assert entry.steps_completed == ('step-1',)
+        assert entry.is_work is True
+        assert _artifacts_warnings(caplog) == []
+
+
+class TestLegacyLineThatDoesNotBuild:
+    """An untagged orchestrator line its labels route to a kind, but which
+    lacks a field that kind requires, is rejected on the tagged line's loud
+    path rather than read silently as an agent's line."""
+
+    def test_is_rejected_loudly_naming_the_routed_kind(self, artifacts, caplog):
+        caplog.set_level(logging.WARNING, logger='orchestrator.artifacts')
+        write_raw_lines(artifacts, _LEGACY_REBASE_WITHOUT_BASES)
+
+        (entry,), corrupt = artifacts.read_iteration_entries()
+
+        assert corrupt == []
+        assert isinstance(entry, AgentAuthored)
+        assert entry.is_work is False
+        naming = [
+            m for m in _artifacts_warnings(caplog)
+            if json.dumps(_LEGACY_REBASE_WITHOUT_BASES)[:60] in m
+        ]
+        assert naming, caplog.records
+        assert 'untagged legacy' in naming[0]
+        assert repr(InterIterationRebase.kind) in naming[0]
+        assert 'missing' in naming[0]
+
+    def test_is_counted_as_rejected_not_as_legacy(self, artifacts, caplog):
+        caplog.set_level(logging.DEBUG, logger='orchestrator.artifacts')
+        write_raw_lines(artifacts, _LEGACY_REBASE_WITHOUT_BASES, _LEGACY_TABLE[0].values[0])
+
+        artifacts.read_iteration_entries()
+
+        messages = [r.getMessage() for r in caplog.records if r.name == 'orchestrator.artifacts']
+        assert any(re.search(r'\b1 orchestrator line\(s\) did not parse', m) for m in messages)
+        assert any('classified 1 untagged legacy' in m for m in messages)
 
 
 class TestCorruptAndMissing:

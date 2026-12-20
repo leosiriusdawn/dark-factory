@@ -244,9 +244,9 @@ class AgentAuthored:
     """A line the orchestrator did not write: agents append to the log by hand (task 5726).
 
     Never work, and never written by ``append_iteration_entry``. ``raw`` is
-    the decoded JSON value, kept for anyone who wants to show it. A tagged
-    orchestrator line that does not parse as its kind also reads as
-    ``AgentAuthored``, with a WARNING naming the tag and the reason.
+    the decoded JSON value, kept for anyone who wants to show it. An
+    orchestrator line, tagged or legacy, that does not parse as its kind also
+    reads as ``AgentAuthored``, with a WARNING naming the kind and the reason.
     """
 
     kind: ClassVar[str] = 'agent_authored'
@@ -305,18 +305,32 @@ def _tuple_if_list(value: Any) -> Any:
     return tuple(value) if isinstance(value, list) else value
 
 
-class _TaggedLineRejected(Exception):
-    """An orchestrator-source tagged line that does not parse as its kind.
+# The value shape each field annotation that can decide ``is_work`` accepts.
+# Python does not check a dataclass field's type, and ``bool('x')`` is True,
+# so without this a line carrying ``steps_completed: "step-1"`` would build a
+# kind that counts as work.
+_FIELD_SHAPES: Mapping[str, Callable[[object], bool]] = MappingProxyType({
+    'tuple[str, ...]': lambda v: isinstance(v, tuple) and all(isinstance(i, str) for i in v),
+    'bool': lambda v: isinstance(v, bool),
+    'bool | None': lambda v: v is None or isinstance(v, bool),
+})
 
-    ``tag`` is the line's ``kind`` value as written; ``reason`` says why it
-    was rejected. ``read_iteration_entries`` reports it and reads the line as
+
+class _OrchestratorLineRejected(Exception):
+    """An orchestrator-source line that does not parse as its kind.
+
+    ``tag`` names the kind: for a tagged line, its ``kind`` value as written;
+    for an untagged line written before task 9178 (``legacy``), the kind its
+    labels routed it to. ``reason`` says why it was rejected.
+    ``read_iteration_entries`` reports it and reads the line as
     ``AgentAuthored``.
     """
 
-    def __init__(self, tag: object, reason: str) -> None:
+    def __init__(self, tag: object, reason: str, *, legacy: bool = False) -> None:
         super().__init__(f'kind {tag!r}: {reason}')
         self.tag = tag
         self.reason = reason
+        self.legacy = legacy
 
 
 def _construct_kind(
@@ -327,17 +341,37 @@ def _construct_kind(
     Every other key is dropped: the ``kind``/``source``/``is_work`` envelope
     (``is_work`` is derived again, never read back), and any key a later
     writer added. Lists become tuples. Raises ``TypeError`` when a required
-    field is missing.
+    field is missing, or when a sequence or bool field holds a value of
+    another shape (``_FIELD_SHAPES``).
     """
-    names = {f.name for f in dataclass_fields(cls) if f.init}
-    return cls(**{k: _tuple_if_list(v) for k, v in {**raw, **overrides}.items() if k in names})
+    init_fields = {f.name: f for f in dataclass_fields(cls) if f.init}
+    values = {
+        k: _tuple_if_list(v) for k, v in {**raw, **overrides}.items() if k in init_fields
+    }
+    for name, value in values.items():
+        accepts = _FIELD_SHAPES.get(str(init_fields[name].type))
+        if accepts is not None and not accepts(value):
+            raise TypeError(
+                f'{cls.__name__} field {name!r} must be {init_fields[name].type}, '
+                f'got {type(value).__name__} {value!r:.80}'
+            )
+    return cls(**values)
+
+
+_WARNED_REJECTED_LINES: set[tuple[str, str]] = set()
+"""``(log path, line digest)`` of each rejected line already WARNED about in this process.
+
+``read_iteration_entries`` runs on every EXECUTE iteration and on every
+dashboard runtime snapshot, and a rejected line stays in its log, so it is
+WARNED about on its first read and logged at DEBUG on every later one.
+"""
 
 
 def _parse_iteration_line(raw: object) -> tuple[IterationEntry, bool]:
     """Parse one decoded line; the bool says it was an untagged legacy orchestrator line.
 
-    Raises ``_TaggedLineRejected`` for an orchestrator-source tagged line that
-    does not parse as its kind.
+    Raises ``_OrchestratorLineRejected`` for an orchestrator-source line,
+    tagged or legacy, that does not parse as its kind.
     """
     if not isinstance(raw, dict):
         return AgentAuthored(raw=raw), False
@@ -351,19 +385,19 @@ def _parse_iteration_line(raw: object) -> tuple[IterationEntry, bool]:
 
 
 def _parse_tagged_line(raw: dict[str, Any]) -> OrchestratorEntry:
-    """Construct a tagged orchestrator line's kind, or raise ``_TaggedLineRejected``."""
+    """Construct a tagged orchestrator line's kind, or raise ``_OrchestratorLineRejected``."""
     tag = raw['kind']
     cls = _ORCHESTRATOR_KINDS.get(tag) if isinstance(tag, str) else None
     if cls is None:
-        raise _TaggedLineRejected(tag, 'unknown kind')
+        raise _OrchestratorLineRejected(tag, 'unknown kind')
     if raw['source'] != cls.source:
-        raise _TaggedLineRejected(
+        raise _OrchestratorLineRejected(
             tag, f"source {raw['source']!r} does not match kind's source {cls.source!r}",
         )
     try:
         return _construct_kind(cls, raw)
     except TypeError as exc:
-        raise _TaggedLineRejected(tag, str(exc)) from exc
+        raise _OrchestratorLineRejected(tag, str(exc)) from exc
 
 
 def _parse_legacy_line(raw: dict[str, Any]) -> IterationEntry:
@@ -374,7 +408,9 @@ def _parse_legacy_line(raw: dict[str, Any]) -> IterationEntry:
     that classifier's answer. A line no branch accepts was never written by an
     orchestrator writer and parses as ``AgentAuthored``. So does a
     ``committed: false`` line routed to a kind with no ``committed`` field:
-    the old classifier refused it, and the kind could not.
+    the old classifier refused it, and the kind could not. A line a branch
+    routes but its kind cannot be built from raises
+    ``_OrchestratorLineRejected``, as a tagged line's failure does.
     """
     agent, event = raw.get('agent'), raw.get('event')
     cls: type[OrchestratorEntry] | None = None
@@ -398,8 +434,8 @@ def _parse_legacy_line(raw: dict[str, Any]) -> IterationEntry:
             cls, {**_LEGACY_FIELD_DEFAULTS, **raw},
             verify_attempt=raw.get('iteration', 0), event_label=event,
         )
-    except TypeError:
-        return AgentAuthored(raw=raw)
+    except TypeError as exc:
+        raise _OrchestratorLineRejected(cls.kind, str(exc), legacy=True) from exc
 
 
 class ArtifactWriteError(OSError):
@@ -2255,14 +2291,15 @@ class TaskArtifacts:
                     completed.append(item)
         return completed
 
-    def append_iteration_entry(self, entry: IterationEntry) -> None:
+    def append_iteration_entry(self, entry: OrchestratorEntry) -> None:
         """Append one orchestrator entry to iterations.jsonl as one JSON line.
 
         The line carries ``kind``, ``source``, ``is_work``, a UTC ``timestamp``
         and the kind's fields; any ``timestamp`` on *entry* is replaced.
         ``AgentAuthored`` is refused (INV-2): it is what the parser makes of a
         line the orchestrator did not write, so writing one would claim
-        orchestrator provenance for it.
+        orchestrator provenance for it. The parameter type refuses it for the
+        type checker and the runtime check refuses it again.
         """
         if isinstance(entry, AgentAuthored):
             raise TypeError(
@@ -2291,35 +2328,51 @@ class TaskArtifacts:
         its ``agent``/``event`` labels. Anything else, including every line an
         agent appended by hand, is ``AgentAuthored``. Lines that are not JSON
         come back in the second list, in file order, and are not entries.
+
+        An orchestrator line that does not parse as its kind also reads as
+        ``AgentAuthored``, and is WARNED about the first time this process
+        reads it (``_WARNED_REJECTED_LINES``); later reads log it at DEBUG.
+        Each read logs its counts of legacy and rejected lines at DEBUG, and
+        the rejected count at WARNING when the read warned about a line.
         """
         decoded, corrupted = self._decode_iteration_lines()
+        log_path = str(self.artifact_path('iterations.jsonl'))
         entries: list[IterationEntry] = []
         legacy = 0
-        rejected_tagged = 0
+        rejected_count = 0
+        warned = 0
         for raw in decoded:
             try:
                 entry, was_legacy = _parse_iteration_line(raw)
-            except _TaggedLineRejected as rejected:
-                # Fails closed for work evidence, but never silently: a tagged
+            except _OrchestratorLineRejected as rejected:
+                # Fails closed for work evidence, but never silently: an
                 # orchestrator line that does not parse is a writer/reader skew.
-                logger.warning(
-                    'iterations.jsonl: tagged orchestrator line of kind %r does not '
+                line = json.dumps(raw)
+                seen = (log_path, hashlib.sha256(line.encode()).hexdigest())
+                first_read = seen not in _WARNED_REJECTED_LINES
+                _WARNED_REJECTED_LINES.add(seen)
+                warned += first_read
+                logger.log(
+                    logging.WARNING if first_read else logging.DEBUG,
+                    'iterations.jsonl: %s orchestrator line of kind %r does not '
                     'parse as its kind (%s); reading it as AgentAuthored: %s',
-                    rejected.tag, rejected.reason, json.dumps(raw)[:200],
+                    'untagged legacy' if rejected.legacy else 'tagged',
+                    rejected.tag, rejected.reason, line[:200],
                 )
                 entry, was_legacy = AgentAuthored(raw=raw), False
-                rejected_tagged += 1
+                rejected_count += 1
             entries.append(entry)
             legacy += was_legacy
         if legacy:
-            logger.info(
+            logger.debug(
                 'iterations.jsonl: classified %d untagged legacy orchestrator '
                 'line(s) by their agent/event labels', legacy,
             )
-        if rejected_tagged:
-            logger.warning(
-                'iterations.jsonl: %d tagged orchestrator line(s) did not parse as '
-                'their kind and read as AgentAuthored', rejected_tagged,
+        if rejected_count:
+            logger.log(
+                logging.WARNING if warned else logging.DEBUG,
+                'iterations.jsonl: %d orchestrator line(s) did not parse as '
+                'their kind and read as AgentAuthored', rejected_count,
             )
         return entries, corrupted
 
