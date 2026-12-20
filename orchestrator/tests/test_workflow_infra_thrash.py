@@ -6,8 +6,9 @@ directly to assert state transitions. Counters live inside the typed
 ``metadata.retry_ledger`` blob (:class:`shared.task_metadata.RetryLedger`).
 
 The counter is keyed by the iteration log's work-entry count (canonical
-"agent ran real work" signal).  Steward fix-commits will reset the counter via
-work-entry growth — that is intentional and the counter resets to 1.
+"agent ran real work" signal): only growth in that count resets it to 1.
+Bookkeeping lines (rebases, re-derives, stale-base re-verifies) and commits
+that write no work entry, such as a steward fix-commit, leave it counting.
 """
 
 from __future__ import annotations

@@ -1367,13 +1367,15 @@ def evaluate_infra_resume(
     """Pure decision core for the infra-resume-thrash anti-thrash guard.
 
     Mirrors the counter arithmetic formerly inlined in
-    ``TaskWorkflow._check_infra_resume_thrash``. When the most recently
-    resolved L0 was classified ``'infra_issue'``: no iteration-log growth
-    since the previous resume increments the counter (thrash observed);
-    growth resets it to 1 (a steward fix-commit is forward progress). Any
-    other category — including ``None``, meaning no classifiable resolved
-    L0 — resets the counter to 0, since the thrash signal does not apply.
-    ``last_infra_resume_iteration_count`` is always refreshed to
+    ``TaskWorkflow._check_infra_resume_thrash``. ``current_iter_count`` is
+    the iteration log's work-entry count, so bookkeeping lines and commits
+    that write no work entry never count as growth. When the most recently
+    resolved L0 was classified ``'infra_issue'``: no growth in the
+    work-entry count since the previous resume increments the counter
+    (thrash observed); growth resets it to 1 (an agent round did real work
+    since). Any other category — including ``None``, meaning no classifiable
+    resolved L0 — resets the counter to 0, since the thrash signal does not
+    apply. ``last_infra_resume_iteration_count`` is always refreshed to
     ``current_iter_count`` regardless of category.
 
     Escalates when the (possibly just-incremented) counter reaches
