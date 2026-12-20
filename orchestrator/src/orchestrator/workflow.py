@@ -41,6 +41,7 @@ from escalation.dedupe import (
 from escalation.models import Escalation
 from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
+from shared.backends import parse_backend
 from shared.billing_mode import BillingMode, invocation_billing_mode
 from shared.branch_names import canonical_queued_branch_name
 from shared.cli_invoke import (
@@ -16919,6 +16920,7 @@ class TaskWorkflow:
                     (self._task_files or task_metadata.get('files')) if role.edits_files
                     else None
                 ),
+                backend=parse_backend(backend_val),
             )
             tool_env = sandbox_tool_env(write_set)
             if write_set.docs_main_paths:
@@ -19277,6 +19279,9 @@ class TaskWorkflow:
         triage. A missing carve-out degrades the one capability that writes
         beneath it, not the agent's task, so aborting the whole dispatch would
         be a disproportionate fail-closed.
+
+        The codex rows are the exception: fail-loud, so their OSError propagates out of
+        _invoke (``orchestrator/src/orchestrator/agents/write_set.py::ensure_codex_home``).
         """
         for failed_path in ensure_sandbox_dirs(write_set):
             logger.warning(
