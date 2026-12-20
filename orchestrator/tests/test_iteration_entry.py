@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import re
 from pathlib import Path
 from unittest.mock import patch
@@ -426,6 +427,92 @@ class TestAgentLines:
         assert isinstance(entry, AgentAuthored)
         assert entry.is_work is False
         assert entry.raw == line
+
+
+_DEFECT_TAGGED_DEMOTION = 'review:9178:bd9500072e7c'
+_AGENT_LINE_BY_ID = {param.id: param.values[0] for param in _AGENT_LINES}
+_AMENDMENT_UNDER_ORCHESTRATOR_SOURCE = {
+    'kind': 'amendment', 'source': 'orchestrator', 'is_work': True,
+    'timestamp': '2026-12-20T00:00:00+00:00', 'iteration': 1, 'amendment_round': 1,
+    'findings': 'suggestions', 'suggestions_count': 1, 'commit': None,
+    'committed': True, 'dirty': False, 'summary': 'x',
+}
+
+
+def _artifacts_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.artifacts' and r.levelno == logging.WARNING
+    ]
+
+
+class TestTaggedLineThatDoesNotParse:
+    """An orchestrator-source tagged line that does not parse as its kind is
+    rejected loudly, still fails closed for work evidence, and the tagged path
+    tolerates extra keys exactly as the legacy path does."""
+
+    @pytest.mark.defect(_DEFECT_TAGGED_DEMOTION)
+    @pytest.mark.parametrize(('line', 'reason_fragments'), [
+        pytest.param(_AGENT_LINE_BY_ID['tagged-unknown-kind'], (), id='unknown-kind'),
+        pytest.param(
+            _AGENT_LINE_BY_ID['tagged-missing-required-field'], ('missing', "'iteration'"),
+            id='missing-required-field',
+        ),
+        pytest.param(_AMENDMENT_UNDER_ORCHESTRATOR_SOURCE, (), id='source-mismatch'),
+    ])
+    def test_is_rejected_loudly_and_reads_as_agent_authored(
+        self, artifacts, caplog, line, reason_fragments,
+    ):
+        caplog.set_level(logging.WARNING, logger='orchestrator.artifacts')
+        _write_raw_lines(artifacts, line)
+
+        (entry,), corrupt = artifacts.read_iteration_entries()
+
+        assert corrupt == []
+        assert isinstance(entry, AgentAuthored)
+        assert entry.is_work is False
+        naming = [
+            message for message in _artifacts_warnings(caplog)
+            if line['kind'] in message and json.dumps(line)[:60] in message
+        ]
+        assert naming, f'no WARNING names {line["kind"]!r} and the line: {caplog.records}'
+        for fragment in reason_fragments:
+            assert any(fragment in message for message in naming), (fragment, naming)
+
+    @pytest.mark.defect(_DEFECT_TAGGED_DEMOTION)
+    def test_one_read_summarises_how_many_tagged_lines_did_not_parse(self, artifacts, caplog):
+        caplog.set_level(logging.INFO, logger='orchestrator.artifacts')
+        _write_raw_lines(
+            artifacts,
+            _AGENT_LINE_BY_ID['tagged-unknown-kind'],
+            _LEGACY_TABLE[0].values[0],
+            _AGENT_LINE_BY_ID['tagged-missing-required-field'],
+        )
+
+        artifacts.read_iteration_entries()
+
+        messages = [r.getMessage() for r in caplog.records if r.name == 'orchestrator.artifacts']
+        assert len([m for m in messages if re.search(r'\b2 tagged orchestrator line', m)]) == 1
+        assert len([m for m in messages if 'classified 1 untagged legacy' in m]) == 1
+
+    @pytest.mark.defect(_DEFECT_TAGGED_DEMOTION)
+    def test_an_extra_key_on_a_tagged_line_is_tolerated(self, artifacts, caplog):
+        caplog.set_level(logging.WARNING, logger='orchestrator.artifacts')
+        appended = ImplementerIteration(
+            iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+            committed=True, summary='x',
+        )
+        artifacts.append_iteration_entry(appended)
+        (line,) = _disk_lines(artifacts)
+        line['x_field_from_a_later_writer'] = 1
+        _log_path(artifacts).write_text(json.dumps(line) + '\n')
+
+        (entry,), corrupt = artifacts.read_iteration_entries()
+
+        assert corrupt == []
+        assert entry == dataclasses.replace(appended, timestamp=line['timestamp'])
+        assert entry.is_work is True
+        assert _artifacts_warnings(caplog) == []
 
 
 class TestCorruptAndMissing:
