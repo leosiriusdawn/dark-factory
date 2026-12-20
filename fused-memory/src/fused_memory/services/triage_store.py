@@ -46,6 +46,8 @@ from fused_memory.services.triage_evidence import (
     EpochState,
     FrozenReport,
     GapReason,
+    JournalAudit,
+    JournalAuditResult,
     OfferOutcome,
     OfferResult,
     PendingTrial,
@@ -72,6 +74,7 @@ from fused_memory.services.triage_evidence import (
     WorkState,
     may_transition,
     require_cause,
+    require_journal_audit_gap,
 )
 from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
 
@@ -1225,34 +1228,45 @@ class TriageStore:
         async with self._write('record_gaps') as unit:
             await _count_gap(unit, epoch_id, reason, count)
 
-    async def record_journal_audit(
-        self, epoch_id: str, missing: Sequence[str], position: int, at: datetime,
-    ) -> int:
-        """Record each of *missing* as a MISSING_OFFER and advance the JOURNAL watermark to *position*, as one unit.
+    async def record_journal_audit(self, audit: JournalAudit) -> JournalAuditResult:
+        """Record *audit*'s per-write gaps and move the JOURNAL watermark to its position, as one unit.
 
-        A missing offer is counted once per write_op_id, as an offer that
+        One journal range is audited once: the audit applies only while the
+        stored JOURNAL position (0 when none) is still *audit.after*. A pass
+        that read from a watermark another pass has since moved records
+        nothing, raises nothing, and gets ``applied=False`` with the stored
+        position. A gap is counted once per write_op_id, as an offer that
         never became a trial is: each new id gets one ``unenrolled_offers``
         row and one gap, so a second intent of the same write, in this audit
         or a later one, settles UNENROLLED and counts nothing. An id already
         recorded, or bound to a trial, counts nothing. The rows and the
         watermark covering them are coupled: committed apart, a fault
-        between them would leave the journal rows to be read, and counted,
-        again. A lower *position* raises ValueError and changes nothing.
-        Returns the persisted position.
+        between them would leave the journal rows to be read, and counted, again.
         """
-        if isinstance(missing, str):
-            raise ValueError(f'missing is a sequence of write_op_ids, not one str; got {missing!r}')
-        unique = tuple(dict.fromkeys(missing))
-        if unique:
-            _page(len(unique))
-        stamp = _stamp(at)
+        for reason in audit.gaps:
+            require_journal_audit_gap(reason)
+        total = sum(len(ids) for ids in audit.gaps.values())
+        if total:
+            _page(total)
+        stamp = _stamp(audit.at)
         async with self._write('record_journal_audit') as unit:
-            if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,)) is None:
-                raise ValueError(f'no epoch {epoch_id!r} to hold a journal audit')
-            position = await _advance_watermark(unit, epoch_id, WatermarkSource.JOURNAL, position, stamp)
-            if unique:
-                await _record_unenrolled(unit, epoch_id, GapReason.MISSING_OFFER, unique, stamp)
-            return position
+            if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (audit.epoch_id,)) is None:
+                raise ValueError(f'no epoch {audit.epoch_id!r} to hold a journal audit')
+            row = await _first(
+                unit, 'SELECT position FROM watermarks WHERE epoch_id = ? AND source = ?',
+                (audit.epoch_id, WatermarkSource.JOURNAL.value),
+            )
+            stored = 0 if row is None else row['position']
+            if stored != audit.after:
+                return JournalAuditResult(applied=False, position=stored, recorded={})
+            position = await _advance_watermark(
+                unit, audit.epoch_id, WatermarkSource.JOURNAL, audit.position, stamp,
+            )
+            recorded = {
+                reason: await _record_unenrolled(unit, audit.epoch_id, reason, ids, stamp)
+                for reason, ids in audit.gaps.items() if ids
+            }
+            return JournalAuditResult(applied=True, position=position, recorded=recorded)
 
     async def record_unenrolled(
         self, epoch_id: str, reason: GapReason, write_op_ids: Sequence[str], at: datetime,

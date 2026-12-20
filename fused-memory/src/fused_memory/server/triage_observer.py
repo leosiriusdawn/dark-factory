@@ -55,6 +55,7 @@ from fused_memory.server.write_triage_judge import (
 from fused_memory.services.triage_evidence import (
     TRIAL_PHASES,
     GapReason,
+    JournalAudit,
     OfferOutcome,
     OfferResult,
     PendingTrial,
@@ -147,14 +148,19 @@ class ObserverStatus:
 
 @dataclass(frozen=True, slots=True)
 class AuditSummary:
-    """One audit pass: journal adds read, writes no trial was offered for, and ``settled``.
+    """One audit pass: journal adds read, the store's settle answers, and the per-write gaps it recorded.
 
-    ``settled`` holds the store's settle answers by outcome, UNENROLLED included.
+    ``settled`` holds the store's settle answers by outcome, UNENROLLED
+    included. ``gaps`` holds the per-write gaps this pass newly recorded, by
+    reason; it is empty when another pass already covered its rows.
     """
 
     scanned: int
     settled: Mapping[SettleOutcome, int]
-    missing_offers: int
+    gaps: Mapping[GapReason, int]
+
+
+_NOTHING_AUDITED = AuditSummary(0, MappingProxyType({}), MappingProxyType({}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,14 +628,17 @@ class TriageObserver:
         the drainer ends the pass just before its row, the watermark short
         of it, so it is audited once enrolled; the rows before it are read.
         A row that does not decode is counted in ``status()`` and passed.
-        The gap rows and the watermark covering them are persisted as one unit.
+        The gap rows and the watermark covering them are persisted as one
+        unit, and only while the watermark still stands where this pass read
+        it: a pass overlapped by another that already covered its rows
+        records nothing and reports no gaps.
         """
         await self._counted_flush('audit')
         if self._drops or self._drops_in_flush:
-            return AuditSummary(0, MappingProxyType({}), 0)
+            return _NOTHING_AUDITED
         epoch = await self._store.current_epoch()
         if epoch is None or epoch.phase not in TRIAL_PHASES:
-            return AuditSummary(0, MappingProxyType({}), 0)
+            return _NOTHING_AUDITED
         after = (await self._store.watermarks(epoch.epoch_id)).get(WatermarkSource.JOURNAL, 0)
         now = self._clock()
         try:
@@ -656,11 +665,14 @@ class TriageObserver:
                     missing[row.write_op_id] = None
             else:
                 settled[outcome] += 1
+        gaps: Mapping[GapReason, int] = MappingProxyType({})
         if read:
-            await self._store.record_journal_audit(
-                epoch.epoch_id, tuple(missing), rows[read - 1].rowid, now,
-            )
-        return AuditSummary(read, MappingProxyType(dict(settled)), len(missing))
+            result = await self._store.record_journal_audit(JournalAudit(
+                epoch_id=epoch.epoch_id, after=after, position=rows[read - 1].rowid,
+                gaps={GapReason.MISSING_OFFER: tuple(missing)}, at=now,
+            ))
+            gaps = result.recorded
+        return AuditSummary(read, MappingProxyType(dict(settled)), gaps)
 
     async def score_pending(self, model_call: ResponsesCall, *, limit: int) -> ScoreSummary:
         """Run the candidate on up to *limit* settled, linked trials, at most two at once.

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -182,6 +182,15 @@ def require_cause(target: Phase, cause: TransitionCause) -> None:
         raise ValueError(f'a {cause.value} cause cannot record a move to {target.value}')
 
 
+def require_journal_audit_gap(reason: GapReason) -> None:
+    """Raise ValueError unless *reason* is a gap the journal audit records (:data:`JOURNAL_AUDIT_GAPS`)."""
+    if reason not in JOURNAL_AUDIT_GAPS:
+        raise ValueError(
+            f'{reason.value!r} is not a journal-audit gap; expected one of'
+            f' {sorted(r.value for r in JOURNAL_AUDIT_GAPS)}',
+        )
+
+
 def routing_bucket(salt: str, write_key: str) -> int:
     """The bucket in ``range(ROUTING_BUCKETS)`` that routes *write_key* under *salt*.
 
@@ -271,6 +280,56 @@ class EpochChange:
     @property
     def applied(self) -> bool:
         return self.refusal is None
+
+
+@dataclass(frozen=True, slots=True)
+class JournalAudit:
+    """One journal-audit pass: the rows after *after* up to *position*, and the per-write gaps it found.
+
+    *after* is the JOURNAL watermark the pass read from; the store applies
+    the audit only while the watermark still stands there, so one journal
+    range is audited once. Each reason's ids are deduplicated in order.
+    """
+
+    epoch_id: str
+    after: int
+    position: int
+    gaps: Mapping[GapReason, Sequence[str]]
+    at: datetime
+
+    def __post_init__(self) -> None:
+        if self.position < self.after:
+            raise ValueError(
+                f'a journal audit cannot end at {self.position}, before it starts at {self.after}',
+            )
+        frozen: dict[GapReason, tuple[str, ...]] = {}
+        for reason, ids in self.gaps.items():
+            require_journal_audit_gap(reason)
+            if isinstance(ids, str):
+                raise ValueError(
+                    f'{reason.value} holds a sequence of write_op_ids, not one str; got {ids!r}',
+                )
+            frozen[reason] = tuple(dict.fromkeys(ids))
+        object.__setattr__(self, 'gaps', MappingProxyType(frozen))
+
+
+@dataclass(frozen=True, slots=True)
+class JournalAuditResult:
+    """What a :class:`JournalAudit` did: whether it applied, the JOURNAL position after it, and the new gaps.
+
+    *recorded* counts the ids newly recorded per reason, zeros omitted; a
+    stale audit (*applied* False) records nothing and reports the stored position.
+    """
+
+    applied: bool
+    position: int
+    recorded: Mapping[GapReason, int]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, 'recorded',
+            MappingProxyType({reason: n for reason, n in self.recorded.items() if n}),
+        )
 
 
 @dataclass(frozen=True, slots=True)
