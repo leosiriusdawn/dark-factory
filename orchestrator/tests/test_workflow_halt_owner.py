@@ -1017,3 +1017,104 @@ async def test_wip_conflict_stamps_merge_retry_pending(
         f'scheduler.update_task; calls: {workflow.scheduler.update_task_calls!r}'
     )
     assert stamps[-1]['branch_head'] == head
+
+
+# ---------------------------------------------------------------------------
+# Task 4838 (#4256 item 3): no merge-halt block spawns a dry-run investigation.
+#
+# The block's cause is project_root, outside the task worktree, so a
+# worktree-scoped unblock investigation cannot unblock it and would race the
+# worktree teardown.
+# ---------------------------------------------------------------------------
+
+def _record_dry_run_spawns(
+    monkeypatch: pytest.MonkeyPatch, workflow: TaskWorkflow,
+) -> list[dict]:
+    """Spy on ``orchestrator.workflow.run_dry_run_unblock`` with unblock_auto ON.
+
+    Same seam as orchestrator/tests/test_block_disposition.py (it overrides
+    the conftest autouse no-op the same way).  ``unblock_auto.enabled`` is
+    True so the spawn guard in ``_spawn_dry_run_unblock`` would otherwise fire.
+    """
+    from orchestrator.config import UnblockAutoConfig
+
+    calls: list[dict] = []
+
+    async def _spy(**kwargs) -> None:
+        calls.append(kwargs)
+
+    monkeypatch.setattr('orchestrator.workflow.run_dry_run_unblock', _spy)
+    workflow.config.unblock_auto = UnblockAutoConfig(enabled=True)
+    return calls
+
+
+async def _drain_spawned(workflow: TaskWorkflow) -> None:
+    """Yield to the loop so any created investigation task gets to run."""
+    for _ in range(3):
+        await asyncio.sleep(0)
+    pending = list(workflow._background_tasks)
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_dry_run_spy_sees_a_plain_block(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow: TaskWorkflow,
+) -> None:
+    """Control for the test below: the same setup DOES see a plain block's spawn.
+
+    Without it, a spy that could never fire would pass the negative test
+    vacuously.
+    """
+    _init_git_repo(tmp_path / 'wt')
+    workflow.worktree = tmp_path / 'wt'
+    calls = _record_dry_run_spawns(monkeypatch, workflow)
+
+    await workflow._mark_blocked('control block', skip_escalation=True)
+    await _drain_spawned(workflow)
+
+    assert len(calls) == 1, f'the spy must see a default block spawn: {calls!r}'
+
+
+_BLOCKED_HALT_HANDLERS = [
+    row for row in _HALT_HANDLERS if row[1] == WorkflowOutcome.BLOCKED
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'handler_id,expected_outcome,expected_category,summary_token',
+    _BLOCKED_HALT_HANDLERS, ids=[row[0] for row in _BLOCKED_HALT_HANDLERS],
+)
+async def test_merge_halt_block_spawns_no_dry_run_investigation(
+    handler_id: str,
+    expected_outcome: WorkflowOutcome,
+    expected_category: str,
+    summary_token: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow: TaskWorkflow,
+    fake_worker: _FakeMergeWorker,
+) -> None:
+    """A merge-halt block never spawns a worktree-scoped dry-run investigation.
+
+    The cause is in project_root: an investigation of the task worktree
+    cannot clear it, and it would race the worktree's teardown.
+    """
+    _init_git_repo(tmp_path / 'wt')
+    workflow.worktree = tmp_path / 'wt'
+    calls = _record_dry_run_spawns(monkeypatch, workflow)
+    fake_worker.halt_for_wip(handler_id)
+
+    outcome = await asyncio.wait_for(
+        _invoke_halt_handler(workflow, handler_id), timeout=10,
+    )
+    await _drain_spawned(workflow)
+
+    assert outcome == expected_outcome
+    assert calls == [], (
+        f'{handler_id}: a merge-halt block must not spawn run_dry_run_unblock; '
+        f'got {calls!r}'
+    )
