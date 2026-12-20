@@ -31,7 +31,7 @@ from dataclasses import dataclass, field, fields
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
 from fused_memory.llm.list_prices import ListPrice
 from fused_memory.maintenance.link_heal import BELONGS_VERDICTS, MISFILE_VERDICTS, Verdict
@@ -121,6 +121,85 @@ def _require_count(name: str, value: object, *, optional: bool = False) -> None:
         raise ValueError(f'{name} is a non-negative int; got {value!r}')
 
 
+# ---------------------------------------------------------------------------
+# Record codec: each from_record parses what JSON cannot carry, then builds
+# through the class so its invariants hold on every decoded value.
+# ---------------------------------------------------------------------------
+
+_E = TypeVar('_E', bound=StrEnum)
+
+
+def _record_fields(cls: type, record: object) -> Mapping[str, Any]:
+    """*record* when it is a mapping with exactly *cls*'s dataclass field names as keys."""
+    if not isinstance(record, Mapping):
+        raise ValueError(f'a {cls.__name__} record is a mapping; got {record!r}')
+    expected = {item.name for item in fields(cls)}
+    missing, unknown = sorted(expected - set(record)), sorted(set(record) - expected)
+    if missing or unknown:
+        raise ValueError(f'a {cls.__name__} record has missing keys {missing} and unknown keys {unknown}')
+    return record
+
+
+def _member(enum: type[_E], name: str, value: object) -> _E:
+    if isinstance(value, str):
+        try:
+            return enum(value)
+        except ValueError:
+            pass
+    raise ValueError(f'{name} is a {enum.__name__}; got {value!r}')
+
+
+def _optional_member(enum: type[_E], name: str, value: object) -> _E | None:
+    return None if value is None else _member(enum, name, value)
+
+
+def _members(enum: type[_E], name: str, value: object) -> frozenset[_E]:
+    if not isinstance(value, list | tuple):
+        raise ValueError(f'{name} is a list of {enum.__name__}; got {value!r}')
+    return frozenset(_member(enum, name, item) for item in value)
+
+
+def _instant(name: str, value: object) -> datetime:
+    """An ISO-8601 instant; a naive one is left to the constructor's ``_require_aware``."""
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    raise ValueError(f'{name} is an ISO-8601 instant; got {value!r}')
+
+
+def _optional_instant(name: str, value: object) -> datetime | None:
+    return None if value is None else _instant(name, value)
+
+
+def _text(name: str, value: object) -> str:
+    if isinstance(value, str):
+        return value
+    raise ValueError(f'{name} is a str; got {value!r}')
+
+
+def _optional_text(name: str, value: object) -> str | None:
+    return None if value is None else _text(name, value)
+
+
+def _flag(name: str, value: object) -> bool:
+    """Exactly a bool: 0, 1 and 'true' are refused."""
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f'{name} is a bool; got {value!r}')
+
+
+def _optional_flag(name: str, value: object) -> bool | None:
+    return None if value is None else _flag(name, value)
+
+
+def _readers_of(value: object) -> dict[ReaderId, ReaderAnswers]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f'readers is a mapping of reader id to answers; got {value!r}')
+    return {_member(ReaderId, 'readers', key): ReaderAnswers.from_record(item) for key, item in value.items()}
+
+
 @dataclass(frozen=True, slots=True)
 class ReaderAnswers:
     """One blind reader's resolved answers on one op; ``None`` is unresolved, never a NO."""
@@ -154,6 +233,14 @@ class ReaderAnswers:
             'clutter': None if self.clutter is None else self.clutter.value,
         }
 
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> ReaderAnswers:
+        values = _record_fields(cls, record)
+        return cls(
+            membership=_optional_member(Verdict, 'membership', values['membership']),
+            clutter=_optional_member(Clutter, 'clutter', values['clutter']),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ResolvedEvidence:
@@ -176,6 +263,11 @@ class ResolvedEvidence:
             'flags': sorted(flag.value for flag in self.flags),
         }
 
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> ResolvedEvidence:
+        values = _record_fields(cls, record)
+        return cls(readers=_readers_of(values['readers']), flags=_members(OpFlag, 'flags', values['flags']))
+
 
 @dataclass(frozen=True, slots=True)
 class WriteCost:
@@ -195,6 +287,10 @@ class WriteCost:
             'judge_seconds': self.judge_seconds, 'extra_seconds': self.extra_seconds,
             'spend_usd': self.spend_usd, 'spend_is_bound': self.spend_is_bound,
         }
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> WriteCost:
+        return cls(**_record_fields(cls, record))
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,6 +437,31 @@ class CohortOp:
             'owed_since': None if self.owed_since is None else self.owed_since.isoformat(),
             'last_resolved': None if self.last_resolved is None else self.last_resolved.as_record(),
         }
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> CohortOp:
+        """The op *record* (an :meth:`as_record`, possibly through JSON) describes; ValueError names a bad field."""
+        values = _record_fields(cls, record)
+        return cls(
+            op_id=_text('op_id', values['op_id']),
+            project_id=_text('project_id', values['project_id']),
+            settled_at=_instant('settled_at', values['settled_at']),
+            arm=_member(Arm, 'arm', values['arm']),
+            parent_id=_optional_text('parent_id', values['parent_id']),
+            sweep=_optional_member(SweepRating, 'sweep', values['sweep']),
+            action=_optional_member(ObservedAction, 'action', values['action']),
+            readers=_readers_of(values['readers']),
+            flags=_members(OpFlag, 'flags', values['flags']),
+            cost=None if values['cost'] is None else WriteCost.from_record(values['cost']),
+            delivered=_optional_flag('delivered', values['delivered']),
+            duplicate=_optional_flag('duplicate', values['duplicate']),
+            near_duplicate=_optional_flag('near_duplicate', values['near_duplicate']),
+            verdict_pending=_flag('verdict_pending', values['verdict_pending']),
+            owed_since=_optional_instant('owed_since', values['owed_since']),
+            last_resolved=(
+                None if values['last_resolved'] is None else ResolvedEvidence.from_record(values['last_resolved'])
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
