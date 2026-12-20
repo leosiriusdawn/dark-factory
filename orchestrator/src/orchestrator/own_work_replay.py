@@ -1,11 +1,20 @@
-"""The settle's replay of a stacked branch's own commits onto main.
+"""The settle's move of a stacked branch's own work onto main
+(plans/start-on-queued-work-prd.md §5.6 step 3): by replay, or, for a branch
+that merged main above its base, by carrying its resolved tree.
 
 A branch's own commits are those above its recorded stack base
 (``orchestrator/src/orchestrator/branch_stack.py::StackBaseLedger``).  The
 replay moves them onto main and PAUSES at a conflict instead of aborting; the
-record is dropped only once the replay is complete
-(plans/start-on-queued-work-prd.md §5.6 step 3).  Each call is stateless: a
+record is dropped only once the replay is complete.  Each call is stateless: a
 paused result carries everything its continue or abort needs.
+
+A branch that merged main above its base carries main's commits, and its
+resolutions of them, above the base; a replay would linearise main's commits
+and lose those resolutions (task 14699).  :func:`read_carry_evidence` reads,
+without moving anything, whether such a branch may instead be carried onto the
+main it merged as one commit of its own tree: every merge base, borrowed tip
+and off-main commit must be accounted for, or the answer is REJECTED naming
+the first that is not.
 
 A replay that pauses records no rebase drops:
 ``orchestrator/src/orchestrator/rebase_drops.py::run_rebase_reporting_drops``
@@ -38,6 +47,7 @@ from orchestrator.rebase_recovery import (
     operation_still_in_progress,
 )
 from orchestrator.ref_ledger import GitReadError, GitRunner, git_out
+from orchestrator.stack_base_builder import BaseOriginUnreadable, read_base_origin
 
 
 class ReplayOutcome(StrEnum):
@@ -309,3 +319,159 @@ async def _is_ancestor(run: GitRunner, worktree: Path, ancestor: str, descendant
     if rc not in (0, 1):
         raise GitReadError(command, err)
     return rc == 0
+
+
+class CarryEvidenceKind(StrEnum):
+    #: Every merge base of main and the tip is below the base: the ordinary replay applies.
+    NO_MAIN_MERGE = 'no_main_merge'
+    #: The branch merged main, and everything it carries off main is accounted for.
+    CARRIABLE = 'carriable'
+    #: The branch was already carried and only its record is left to drop.
+    CARRIED = 'carried'
+    #: The branch merged main, or could not be read, and may not be carried; the detail says why.
+    REJECTED = 'rejected'
+
+
+@dataclass(frozen=True)
+class CarryEvidence:
+    """What git says of carrying *branch*'s resolved tree onto *main*, the
+    merge base it already holds.  CARRIABLE names base, old tip and main;
+    CARRIED names base, old tip and the preserved tip it was carried from;
+    REJECTED names why."""
+
+    kind: CarryEvidenceKind
+    branch: str
+    worktree: Path
+    base: str | None = None
+    old_tip: str | None = None
+    main: str | None = None
+    carried_from: str | None = None
+    detail: str = ''
+
+    def __post_init__(self) -> None:
+        needs: dict[CarryEvidenceKind, tuple[str, ...]] = {
+            CarryEvidenceKind.CARRIABLE: ('base', 'old_tip', 'main'),
+            CarryEvidenceKind.CARRIED: ('base', 'old_tip', 'carried_from'),
+            CarryEvidenceKind.REJECTED: ('detail',),
+        }
+        missing = [name for name in needs.get(self.kind, ()) if not getattr(self, name)]
+        if missing:
+            raise ValueError(
+                f'{self.kind} carry evidence for {self.branch} needs {", ".join(missing)}',
+            )
+
+
+async def read_carry_evidence(
+    run: GitRunner, worktree: Path, *, ledger: StackBaseLedger, branch: str, main_ref: str,
+) -> CarryEvidence:
+    """Whether *branch*, checked out in *worktree*, merged main above its
+    recorded base and, if so, whether its resolved tree may be carried onto
+    the main it merged.  Read-only: never moves a ref.  A git read that fails
+    answers REJECTED with its text."""
+    record = await ledger.read(branch)
+    if record.base is None:
+        return CarryEvidence(
+            CarryEvidenceKind.REJECTED, branch, worktree,
+            detail=(
+                f'the stack-base record of {branch} reads {record.state}'
+                f'{": " + record.detail if record.detail else ""}'
+            ),
+        )
+    try:
+        return await _evidence_above(run, worktree, ledger, branch, main_ref, record.base)
+    except (GitReadError, _Unmet) as exc:
+        return CarryEvidence(
+            CarryEvidenceKind.REJECTED, branch, worktree, base=record.base, detail=str(exc),
+        )
+
+
+async def _evidence_above(
+    run: GitRunner, worktree: Path, ledger: StackBaseLedger, branch: str, main_ref: str,
+    base: str,
+) -> CarryEvidence:
+    await _require_clean_on_branch(run, worktree, branch)
+    tip = await _head(run, worktree)
+    main = (await git_out(run, worktree, 'rev-parse', '--verify', f'{main_ref}^{{commit}}')).strip()
+    if not await _is_ancestor(run, worktree, base, tip):
+        raise _Unmet(f'the recorded base {base} is not below {branch} at {tip}')
+    merge_bases = (await git_out(run, worktree, 'merge-base', '--all', main, tip)).split()
+    below_base = [await _is_ancestor(run, worktree, sha, base) for sha in merge_bases]
+    if all(below_base):
+        return CarryEvidence(
+            CarryEvidenceKind.NO_MAIN_MERGE, branch, worktree, base=base, old_tip=tip, main=main,
+        )
+    if len(merge_bases) != 1:
+        raise _Unmet(
+            f'{branch} at {tip} and main {main} have {len(merge_bases)} merge bases '
+            f'({", ".join(merge_bases)}); a carry needs exactly one',
+        )
+    merged = merge_bases[0]
+    await _require_borrowed_tips_on(run, ledger, base, merged)
+    await _require_own_line(run, worktree, branch, tip=tip, base=base, merged=merged)
+    return CarryEvidence(
+        CarryEvidenceKind.CARRIABLE, branch, worktree, base=base, old_tip=tip, main=merged,
+    )
+
+
+async def _require_clean_on_branch(run: GitRunner, worktree: Path, branch: str) -> None:
+    """No git operation in progress, HEAD on *branch*, and no tracked change
+    uncommitted.  Untracked files are not read: ``.claude`` stays untracked by design."""
+    if await asyncio.to_thread(operation_still_in_progress, worktree):
+        raise _Unmet(f'a git operation is in progress in {worktree}')
+    await _require_head_on(run, worktree, branch)
+    for check in (('diff-index', '--quiet', '--cached', 'HEAD', '--'), ('diff-files', '--quiet')):
+        rc, _, err = await run(['git', *check], cwd=worktree)
+        if rc == 1:
+            raise _Unmet(f'tracked changes in {worktree} are not committed (git {check[0]})')
+        if rc != 0:
+            raise GitReadError(('git', *check), err)
+
+
+async def _require_borrowed_tips_on(
+    run: GitRunner, ledger: StackBaseLedger, base: str, merged: str,
+) -> None:
+    """The base's origin main and every recorded edge tip are on *merged*, and
+    only the base's build commits are not."""
+    root = ledger.repo_root
+    edges = await ledger.edges_of(base)
+    if not edges.edges:
+        raise _Unmet(f'the edges of the base {base} read {edges.state}: {edges.detail or "none"}')
+    origin = await read_base_origin(run, root, base, merges=len(edges.edges))
+    if isinstance(origin, BaseOriginUnreadable):
+        raise _Unmet(f'the base {base} does not read back as a built base: {origin.detail}')
+    borrowed = [('the main the base was built on', origin.main)] + [
+        (f'the tip of task {edge.task}', edge.tip)
+        for edge in sorted(edges.edges, key=lambda edge: edge.task)
+    ]
+    for what, sha in borrowed:
+        if not await _is_ancestor(run, root, sha, merged):
+            raise _Unmet(f'{what}, {sha}, is not on the main {merged} the branch merged')
+    synthetic = int((await git_out(run, root, 'rev-list', '--count', base, f'^{merged}')).strip())
+    if synthetic != len(edges.edges):
+        raise _Unmet(
+            f'{synthetic} commits of the base {base} are not on the main {merged} the branch '
+            f'merged; only its {len(edges.edges)} build commits may be',
+        )
+
+
+async def _require_own_line(
+    run: GitRunner, worktree: Path, branch: str, *, tip: str, base: str, merged: str,
+) -> None:
+    """Every commit of *tip* on neither *merged* nor *base* lies on the
+    first-parent line from *tip* down to *base*."""
+    line = (await git_out(run, worktree, 'rev-list', '--first-parent', tip, f'^{base}')).split()
+    if not line:
+        raise _Unmet(f'{branch} at {tip} has no commit above its base {base}')
+    bottom_parent = (await git_out(run, worktree, 'rev-parse', '--verify', f'{line[-1]}^1')).strip()
+    if bottom_parent != base:
+        raise _Unmet(
+            f'the first-parent line of {branch} from {tip} does not end on its base {base}',
+        )
+    own = set(line)
+    off_main = (await git_out(run, worktree, 'rev-list', tip, f'^{merged}', f'^{base}')).split()
+    stray = next((sha for sha in off_main if sha not in own), None)
+    if stray is not None:
+        raise _Unmet(
+            f'commit {stray} on {branch} is on neither the main {merged} it merged, its base '
+            f'{base}, nor its own first-parent line',
+        )
