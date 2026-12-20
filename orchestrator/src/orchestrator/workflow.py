@@ -133,6 +133,8 @@ from orchestrator.architect_phase_verdict import (
 )
 from orchestrator.artifacts import (
     PLAN_SCHEMA_VERSION,
+    ExecuteSkipped,
+    ImplementerIteration,
     IterationEntry,
     Plan,
     PlanNotConfirmed,
@@ -142,7 +144,6 @@ from orchestrator.artifacts import (
     TaskArtifacts,
     TaskRootArtifacts,
     ZeroOutputEvidencePhase,
-    iteration_entry_written_by_orchestrator,
     meta_root_for_worktree,
     recorded_reviewer_fingerprint,
     verdict_minted_under,
@@ -1531,8 +1532,8 @@ class _PriorImplStatus(NamedTuple):
     has_work: bool
     """True iff the worktree has implementation commits beyond the base."""
 
-    entries: list[dict]
-    """Full parsed iteration-log entries (may be empty)."""
+    entries: list[IterationEntry]
+    """Every parsed iteration-log entry, agent-authored ones included (may be empty)."""
 
     base_commit: str | None
     """SHA read from metadata.json, or None if the file is absent."""
@@ -1647,67 +1648,6 @@ async def _cited_commit_mismatch(
             resolved=resolved,
         )
     return None
-
-
-def _iteration_entry_is_work(entry: dict) -> bool:
-    """Classify a single iterations.jsonl entry as genuine prior-implementation
-    work (task 2372, Layer A).
-
-    Excludes ONLY the narrow zero-work signature: an ``'implementer'`` entry
-    that is not an amendment pass and recorded no completed steps — the exact
-    shape behind the task 2125/2315/2340 false-DONE recurrences. Everything
-    else that represents real agent output still counts:
-
-    - ``'debugger'`` entries always count, even though they hard-code
-      ``steps_completed: []`` (workflow.py ~5222) — a debug pass is real work
-      regardless of plan-step bookkeeping.
-    - Amendment ``'implementer'`` entries (``source == 'amendment'``) always
-      count — they omit ``steps_completed`` entirely (workflow.py ~5443).
-    - ``'judge'`` ``early_exit`` entries count only when ``substantive_work``
-      is True (workflow.py ~4559) — a judge can legitimately declare a task
-      complete with zero plan-steps marked done.
-    - ``'architect'`` ``execute_skipped`` entries count only when
-      ``steps_completed`` is non-empty (task 3033 / PRD §A1) — the entry
-      ``_execute_iterations`` writes when every plan step was pre-satisfied at
-      authoring time via ``mark_step_committed`` and EXECUTE ran zero
-      iterations. It IS real work, but NOT because of the authoring-time
-      guard: ``plan_tools._sha_exists_on_branch`` is ``git merge-base
-      --is-ancestor <sha> HEAD``, which accepts ``base_commit`` ITSELF and
-      arbitrary main ancestors below base, so it does NOT establish
-      beyond-base work (and ``update_step_status`` permits ``commit=None``
-      outright). The real basis is at the WRITER: ``_execute_iterations``
-      only ever emits this entry after confirming that every id it names
-      carries a commit that is a member of ``base_commit..HEAD`` at write
-      time, so a non-empty ``steps_completed`` is itself the evidence.
-      Deliberately narrow — BOTH the exact ``event`` name AND a non-empty
-      ``steps_completed`` are required, so a zero-work architect entry (or an
-      architect entry with any other event) can never resolve
-      ``has_work=True``. The ``judge`` clause is the direct precedent: an
-      agent legitimately declaring the plan satisfied without an implementer
-      turn.
-
-    An entry that explicitly recorded no durable commit (``committed is False``,
-    task 2759) is not prior-implementation work regardless of agent type — the
-    round ended before HEAD advanced (implementer died mid-background-wait,
-    amendment left uncommitted, …). Discriminates on the explicit ``False``
-    flag only: legacy entries lacking the key (``entry.get('committed') is
-    None``) fall through to today's classification unchanged.
-    """
-    if entry.get('committed') is False:
-        return False
-    agent = entry.get('agent')
-    if agent == 'debugger':
-        return True
-    if agent == 'implementer':
-        return entry.get('source') == 'amendment' or bool(entry.get('steps_completed'))
-    if agent == 'judge':
-        return entry.get('event') == 'early_exit' and bool(entry.get('substantive_work'))
-    if agent == 'architect':
-        return (
-            entry.get('event') == 'execute_skipped'
-            and bool(entry.get('steps_completed'))
-        )
-    return False
 
 
 def _routing_inputs_digest(
@@ -8489,8 +8429,9 @@ class TaskWorkflow:
         Called from the ESCALATED branch of :meth:`run` after the steward
         has resolved the L0 and Fix 1 confirmed the task status is still
         non-terminal (pending / in-progress).  If the most recent resolved
-        L0 was an ``infra_issue`` and the iteration log has not grown since
-        the previous resume, increment ``consecutive_infra_resume_failures``
+        L0 was an ``infra_issue`` and the iteration log's work-entry count
+        has not grown since the previous resume, increment
+        ``consecutive_infra_resume_failures``
         inside the typed ``metadata.retry_ledger`` blob (see
         :func:`evaluate_infra_resume`).  At ``max_consecutive_infra_resumes``,
         route to ``_mark_blocked(escalate_to_human=True)`` instead of
@@ -8500,10 +8441,15 @@ class TaskWorkflow:
             ``WorkflowOutcome.BLOCKED`` when the threshold is hit; ``None``
             to fall through to the existing implementer-resume path.
 
-        The iteration-log growth signal (rather than HEAD SHA) is canonical:
+        The work-entry growth signal (rather than HEAD SHA) is canonical:
         steward fix-commits and ``--allow-empty`` commits both advance HEAD
-        without representing real agent progress.  The iteration log is the
-        signal already used by ``_has_prior_implementation``.
+        without representing real agent progress.  Only entries whose
+        ``is_work`` is True count (``artifacts.py::IterationEntry``), the same
+        signal ``_has_prior_implementation`` reads: the orchestrator's own
+        bookkeeping lines (inter-iteration rebases, plan-step re-derives,
+        stale-base re-verifies) and agent-appended lines grow the log without
+        any agent having progressed, so a raw line count would reset the
+        counter on every rebase and the guard would never trip.
 
         Mirrors :meth:`_handle_no_plan_failure` style — same per-task
         concurrency assumption as the existing
@@ -8519,6 +8465,11 @@ class TaskWorkflow:
         infra-resume cycle before the counter re-accumulates. Self-healing
         and benign, same precedent as :meth:`_handle_no_plan_failure` and
         the signature-format migration note on ``_merge_outcome_signature``.
+        Likewise, a ledger stored before task 9178 holds a raw line count in
+        ``last_infra_resume_iteration_count`` rather than a work-entry count;
+        the first comparison after deploy can read it wrongly once, costing
+        at most one extra non-progress cycle before the stored count is a
+        work-entry count again.
         """
         assert self.artifacts is not None
 
@@ -8554,9 +8505,9 @@ class TaskWorkflow:
                 )
                 recent_category = resolved[0].category
 
-        # Iteration-log entry count is the progress signal.
-        iter_entries, _ = self.artifacts.read_iteration_log()
-        current_iter_count = len(iter_entries)
+        # The iteration log's work-entry count is the progress signal.
+        iter_entries, _ = self.artifacts.read_iteration_entries()
+        current_iter_count = sum(1 for e in iter_entries if e.is_work)
 
         ledger = _build_retry_ledger(metadata)
 
@@ -8601,8 +8552,8 @@ class TaskWorkflow:
                 f'Repeated infra-issue resume thrash (counter={counter})',
                 detail=(
                     f'category={recent_category!r}, '
-                    f'iteration_log_entries={current_iter_count}, '
-                    f'last_iteration_log_entries='
+                    f'iteration_log_work_entries={current_iter_count}, '
+                    f'last_iteration_log_work_entries='
                     f'{ledger.last_infra_resume_iteration_count}'
                 ),
                 escalate_to_human=True,
@@ -11104,7 +11055,8 @@ class TaskWorkflow:
             )
             # Durable honest signal, mirroring the judge early_exit entry shape
             # below. REQUIRED, not cosmetic: _has_prior_implementation needs at
-            # least one _iteration_entry_is_work entry, and the merge-phase
+            # least one work entry (``is_work``, artifacts.py::IterationEntry),
+            # and the merge-phase
             # guard _recover_before_merge uses the iteration-log-only fallback
             # (wt_head=None). An all-committed plan writes zero
             # implementer/debugger/judge entries, so without this the guard
@@ -11123,8 +11075,8 @@ class TaskWorkflow:
             # authoring-time reachability guard while representing zero work on
             # this branch. Without this filter an architect who pre-satisfied
             # every step against base-reachable shas would produce a
-            # `committed: True` entry that _iteration_entry_is_work classifies
-            # as work, letting _recover_before_merge recovery-DONE a branch
+            # `committed: True` entry whose ExecuteSkipped kind derives
+            # is_work=True, letting _recover_before_merge recovery-DONE a branch
             # that implemented nothing. `committed: True` is therefore
             # evidence-backed by the non-empty committed_step_ids set below
             # rather than asserted.
@@ -11156,14 +11108,15 @@ class TaskWorkflow:
             # which case fall through to an entry whose summary says only what
             # is true of the re-entry rather than dropping the has_work signal.
             # That fallback keeps agent='architect' deliberately: it is the only
-            # agent value _iteration_entry_is_work's execute_skipped clause
-            # recognises, so any other label would write an entry that cannot
-            # restore the very has_work signal it exists for.
+            # agent value the legacy-line parser
+            # (artifacts.py::TaskArtifacts.read_iteration_entries) routes to
+            # ExecuteSkipped, so any other label would write an entry that
+            # cannot restore the very has_work signal it exists for.
             reentry = self.metrics.execute_iterations > 0
             prior_work = False
             if reentry:
-                prior_entries, _corrupted = self.artifacts.read_iteration_log()
-                prior_work = any(_iteration_entry_is_work(e) for e in prior_entries)
+                prior_entries, _corrupted = self.artifacts.read_iteration_entries()
+                prior_work = any(e.is_work for e in prior_entries)
                 if prior_work:
                     logger.info(
                         'Task %s: EXECUTE skip at re-entry (iteration %s) — '
@@ -12421,22 +12374,24 @@ class TaskWorkflow:
         GUARD: only reconciles when :meth:`_has_prior_implementation`
         (called with the current branch HEAD, i.e. SHA-primary mode) reports
         ``has_work=True`` — branch-SHA divergence from base AND at least one
-        genuine implementer/debugger log entry. This is the same
+        work entry in the iteration log. This is the same
         battle-tested false-DONE protection used elsewhere in this class; it
         prevents re-deriving a step to "done" from an inherited/contaminated
         ``iterations.jsonl`` on a branch that has no real commits beyond
         base. Reuses ``status.entries`` from the guard call rather than
         re-reading the iteration log.
 
-        **Which entries count as evidence.** Only entries the orchestrator
-        itself wrote (``artifacts.py::iteration_entry_written_by_orchestrator``)
-        feed the union and the per-step commit map: agents also append to
-        this file by hand (task 5726). Of those, an entry recording no
-        durable commit (``committed is False``, task 2759) is skipped too,
-        since its step never landed; legacy entries lacking the key count.
-        Within the remaining entries the trust is the implementer ledger's
-        per-round done-diff, not independent per-step verification — the
-        guard above is branch-level — and VERIFY remains the semantic gate.
+        **Which entries count as evidence.** Only work entries
+        (``is_work``, ``artifacts.py::IterationEntry``) of the two kinds that
+        name completed steps, ``ImplementerIteration`` and ``ExecuteSkipped``,
+        feed the union, and only ``ImplementerIteration`` entries feed the
+        per-step commit map. A line agents appended by hand (task 5726) parses
+        as ``AgentAuthored`` and a round recording no durable commit
+        (``committed is False``, task 2759) derives ``is_work=False``, so
+        neither is evidence; legacy lines lacking the flag count. Within the
+        remaining entries the trust is the implementer ledger's per-round
+        done-diff, not independent per-step verification — the guard above is
+        branch-level — and VERIFY remains the semantic gate.
 
         Emits a single ``event='plan_step_rederive'`` iteration-log entry
         (naming every re-derived step id) when at least one step is
@@ -12477,15 +12432,16 @@ class TaskWorkflow:
             step_commit: dict[str, str] = {}
             for entry in status.entries:
                 # Agent-appended lines (task 5726) and rounds that recorded no
-                # durable commit (task 2759) are evidence of neither a step's
-                # completion nor its commit.
-                if not iteration_entry_written_by_orchestrator(entry):
-                    continue
-                if entry.get('committed') is False:
-                    continue
-                entry_steps = entry.get('steps_completed') or []
+                # durable commit (task 2759) are not work entries, so they are
+                # evidence of neither a step's completion nor its commit.
+                match entry:
+                    case ImplementerIteration(is_work=True):
+                        entry_steps, entry_commit = entry.steps_completed, entry.commit
+                    case ExecuteSkipped(is_work=True):
+                        entry_steps, entry_commit = entry.steps_completed, None
+                    case _:
+                        continue
                 completed_ids.update(entry_steps)
-                entry_commit = entry.get('commit')
                 # SINGLE-STEP ROUNDS ONLY. An entry's `commit` is the
                 # POST-ITERATION HEAD stamped by
                 # ``workflow.py::_iteration_commit_provenance``, and
@@ -14003,7 +13959,7 @@ class TaskWorkflow:
         # Read for the corruption signal alone — the amender prompt no longer
         # renders iteration history (task 5744), and this is the only place
         # that would notice a corrupt log before the pass runs.
-        _entries, corrupted = self.artifacts.read_iteration_log()
+        _entries, corrupted = self.artifacts.read_iteration_entries()
         if corrupted:
             self._escalate_corruption(corrupted)
 
@@ -18195,7 +18151,7 @@ class TaskWorkflow:
         a stale iteration entry triggers the guard on a branch with no commits.
 
         When *wt_head* is not provided, falls back to scanning
-        .task/iterations.jsonl for implementer/debugger entries.
+        .task/iterations.jsonl for work entries.
         Planning-only runs don't write these, so absence means stale branch
         point rather than a legitimately merged prior run.  This fallback is
         also used by the ghost-loop guard and the merge-phase guard, where a
@@ -18212,7 +18168,8 @@ class TaskWorkflow:
 
         Returns a :class:`_PriorImplStatus` NamedTuple with ``has_work``,
         ``entries`` (full iteration-log list — callers can use ``len(entries)``
-        in warning breadcrumbs without a second ``read_iteration_log()`` call),
+        in warning breadcrumbs without a second ``read_iteration_entries()``
+        call),
         and ``base_commit`` (may be ``None`` if metadata.json is absent).
 
         Correctness invariants: the iteration-log fallback relies on
@@ -18235,27 +18192,28 @@ class TaskWorkflow:
         .task/iterations.jsonl contamination — see the comment there for
         the full trade-off analysis.
 
-        Per-entry classification (task 2372, Layer A): both the SHA-primary
-        and bare-fallback iteration-log scans use
-        :func:`_iteration_entry_is_work` rather than a bare ``agent in
+        Per-entry classification (task 2372, Layer A; task 9178): both the
+        SHA-primary and bare-fallback iteration-log scans read each entry's
+        ``is_work``, which its kind derives from its own fields
+        (``artifacts.py::IterationEntry``), rather than a bare ``agent in
         ('implementer', 'debugger')`` check. That bare check false-positived
         on a *zero-work* implementer entry (``steps_completed: []``) left
         over from a prior dispatch onto the same worktree — the exact
         signature behind the task 2125/2315/2340 false-DONE recurrences,
         where a fresh/re-dispatched worktree (wt_head == base_commit) still
-        resolved has_work=True from a stale poison entry. The classifier
-        excludes that narrow signature while still counting debugger entries
-        (hard-code ``steps_completed: []``), amendment-implementer entries
-        (omit ``steps_completed`` entirely), and judge ``early_exit`` entries
-        with ``substantive_work=True`` — see that function's docstring.
+        resolved has_work=True from a stale poison entry. A zero-step
+        ``ImplementerIteration`` is not work, while ``DebuggerAttempt``,
+        ``Amendment`` and a ``JudgeEarlyExit`` with ``substantive_work`` are.
+        A line an agent appended by hand parses as ``AgentAuthored`` and is
+        never work, whatever labels it carries.
         """
         if self.artifacts is None:
             return _PriorImplStatus(has_work=False, entries=[], base_commit=None)
         base_commit = self.artifacts.read_base_commit()
-        entries, _ = self.artifacts.read_iteration_log()
+        entries, _ = self.artifacts.read_iteration_entries()
         if wt_head is not None and base_commit is not None:
             sha_diverges = wt_head.strip() != base_commit
-            has_iter_log_work = any(_iteration_entry_is_work(e) for e in entries)
+            has_iter_log_work = any(e.is_work for e in entries)
             # Defense in depth: SHA divergence alone is racy under
             # fused-memory's tasks.json auto-commit to main (the
             # pre-positioning rev-parse in create_worktree could lag
@@ -18281,7 +18239,7 @@ class TaskWorkflow:
             return _PriorImplStatus(has_work=False, entries=entries, base_commit=None)
         # Fallback (no wt_head): iteration-log scan for pre-EXECUTE / merge-phase guards
         return _PriorImplStatus(
-            has_work=any(_iteration_entry_is_work(e) for e in entries),
+            has_work=any(e.is_work for e in entries),
             entries=entries,
             base_commit=base_commit,
         )

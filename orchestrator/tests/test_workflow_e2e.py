@@ -2401,6 +2401,7 @@ class TestGhostLoopGuard:
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
 
@@ -4141,14 +4142,17 @@ class TestRecoverIfAlreadyMerged:
             _json.dumps({'task_id': task_assignment.task_id, 'base_commit': base_sha})
         )
 
-        # steps_completed must be non-empty: the task 2372 Layer A classifier
-        # (_iteration_entry_is_work) excludes implementer entries with no
-        # steps_completed as the zero-work signature, so a genuine-prior-work
-        # fixture must carry real steps_completed to be classified as work.
+        # steps_completed must be non-empty: an ImplementerIteration with no
+        # steps_completed is the task 2372 Layer A zero-work signature and
+        # derives is_work=False, so a genuine-prior-work fixture must carry
+        # real steps_completed. It must also carry the orchestrator's
+        # 'source' stamp: an unstamped line parses as AgentAuthored and is
+        # never work (task 9178).
         (task_dir / 'iterations.jsonl').write_text(
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
 
@@ -4838,6 +4842,7 @@ class TestRecoverIfAlreadyMerged:
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
         (wt / 'provenance_check.py').write_text('def impl():\n    return 1\n')
@@ -5338,6 +5343,7 @@ class TestRunPrePlanRecovery:
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
         (wt / 'pre_plan_recovery.py').write_text('def work():\n    return 42\n')
