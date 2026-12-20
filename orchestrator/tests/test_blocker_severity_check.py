@@ -202,6 +202,7 @@ class TestPrompt:
         _outcome, _base, _adm, invoke = await _run(reviews, _result(_mixed_verdicts()))
 
         invoke.assert_awaited_once()
+        assert invoke.await_args is not None
         prompt, schema = invoke.await_args.args
         order = [prompt.index(f'"description": "{d}"') for d in ('b0', 'b1', 'b2', 's0', 's1')]
         assert order == sorted(order)
@@ -226,7 +227,7 @@ class TestFailSafe:
         outcome, _b, _a, invoke = await _run(reviews, reason='model-ceiling-exhausted')
 
         self._assert_kept(outcome, reviews, SkipReason.MODEL_NOT_ADMITTED)
-        assert 'model-ceiling-exhausted' in outcome.skip_detail
+        assert outcome.skip_detail == 'model-ceiling-exhausted'
         invoke.assert_not_awaited()
 
     async def test_base_unavailable(self):
@@ -235,7 +236,7 @@ class TestFailSafe:
         outcome, _b, _a, invoke = await _run(reviews, base=RuntimeError('no merge-base'))
 
         self._assert_kept(outcome, reviews, SkipReason.BASE_UNAVAILABLE)
-        assert 'no merge-base' in outcome.skip_detail
+        assert outcome.skip_detail == 'no merge-base'
         invoke.assert_not_awaited()
 
     async def test_invoke_raised(self):
