@@ -21,6 +21,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
+    delegates_to,
     hangs_until,
     lane_scene_config,
     lane_state,
@@ -436,6 +437,76 @@ class TestTrainCancel:
         assert len(advances) == 1, 'a cancelled train must not CAS again'
         assert await git_ops.get_main_sha() == main_before
         train.mark_member_done.assert_not_awaited()
+
+    async def test_a_train_cancelled_after_its_verify_never_cases(
+        self, git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        verdicts: list[Any] = []
+        train_box: list[GroupMergeRequest] = []
+
+        async def _cancel_then_pass(*args: Any, **kwargs: Any) -> VerifyResult:
+            verdicts.append(lane.cancel_request(train_box[0].request_id))
+            return passes().result
+
+        lane = make_lane(git_ops, queue, verifier=FakeVerifier(
+            scripts={'tip': delegates_to(_cancel_then_pass)},
+        ))
+        train = await _declared_train(git_ops, config)
+        train_box.append(train)
+        main_before = await git_ops.get_main_sha()
+        advances: list[Any] = []
+        advance_main = git_ops.advance_main
+
+        async def _recorded_advance(*args: Any, **kwargs: Any) -> Any:
+            advances.append(args)
+            return await advance_main(*args, **kwargs)
+
+        monkeypatch.setattr(git_ops, 'advance_main', _recorded_advance)
+        async with running_lane(lane):
+            await queue.put(train)
+            await _until(lambda: verdicts, 'the cancel from inside the verify')
+            await _until(lambda: lane_state(lane, train.request_id) is None, 'the drop')
+            await _until(
+                lambda: not lane.snapshot()['owned_merge_worktrees'],
+                'the merge worktree reap',
+            )
+
+        assert [verdict.cancelled for verdict in verdicts] == [True]
+        assert advances == [], 'a cancelled train must never CAS'
+        assert await git_ops.get_main_sha() == main_before
+        train.mark_member_done.assert_not_awaited()
+
+    async def test_a_landing_train_is_refused_and_still_lands(
+        self, git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        lane = make_lane(git_ops, queue)
+        train = await _declared_train(git_ops, config)
+        advancing, release = asyncio.Event(), asyncio.Event()
+        advance_main = git_ops.advance_main
+
+        async def _held_advance(*args: Any, **kwargs: Any) -> Any:
+            advancing.set()
+            await release.wait()
+            return await advance_main(*args, **kwargs)
+
+        monkeypatch.setattr(git_ops, 'advance_main', _held_advance)
+        async with running_lane(lane) as run:
+            try:
+                await queue.put(train)
+                await wait_responsive(
+                    advancing.wait(), timeout=_SCENE_TIMEOUT, label="the train's CAS advance",
+                )
+
+                verdict = lane.cancel_request(train.request_id)
+
+                assert verdict.refusal is MergeCancelRefusal.FINALIZE_WINDOW
+                assert not train.result.done()
+            finally:
+                release.set()
+            assert (await run.outcome(train)).status == 'done'
+        assert [c.args[0] for c in train.mark_member_done.await_args_list] == ['root', 'tip']
 
 
 class TestRefused:
