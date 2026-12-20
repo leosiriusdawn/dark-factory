@@ -385,6 +385,7 @@ def _measured_merge_queue(depth: int) -> dict:
         'runs_db_present': True,
         'recent_total': Datum(0, _NOW, DatumState.FRESH, None, 30),
         'chains': Datum(ChainTelemetry(), _NOW, DatumState.FRESH, None, 30),
+        'verifying_now': Datum(VerifyingNow((), ()), _NOW, DatumState.FRESH, None, 30),
     }
 
 

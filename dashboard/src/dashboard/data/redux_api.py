@@ -613,14 +613,17 @@ def shape_merge_queue(
     totals), ``active_spark``, ``halt``, ``train_events``,
     ``train_throughput``, ``landing_rate`` (landings per day, its value
     shaped by :func:`_shape_landing_rate`), ``chains`` (the window's deep
-    merge-ahead chains, its value shaped by :func:`_shape_chains`). ``depth``,
+    merge-ahead chains, its value shaped by :func:`_shape_chains`),
+    ``verifying_now`` (the live probe's "Verifying now" reading,
+    ``dashboard/src/dashboard/data/merge_chains.py::project_verifying_now``,
+    rendered by its own ``to_wire``). ``depth``,
     ``attempts``, ``in_queue``, ``recent_total``,
-    ``train_throughput``, ``landing_rate``, ``chains``,
+    ``train_throughput``, ``landing_rate``, ``chains``, ``verifying_now``,
     ``live_probe_configured`` and ``runs_db_present`` are required: the route
     resolves them for every project.
 
     ``depth``, ``attempts``, ``in_queue``, ``recent_total``,
-    ``train_throughput``, ``landing_rate``, ``chains`` and every
+    ``train_throughput``, ``landing_rate``, ``chains``, ``verifying_now`` and every
     ``recent``/``active`` row's ``title`` are Datums the route resolved, each aged to *served_at*, validated against it
     and rendered to the wire. A field that is not a Datum, or a Datum that
     breaks its contract there, is a wiring or shaper bug, and the
@@ -673,6 +676,7 @@ def shape_merge_queue(
                 data.get('landing_rate'), f'{label}.landing_rate', project=_shape_landing_rate,
             ),
             'chains': _served(data.get('chains'), f'{label}.chains', project=_shape_chains),
+            'verifying_now': _served(data.get('verifying_now'), f'{label}.verifying_now'),
             # ι=1894: live retries-per-landing + drift-at-detection metrics
             'metrics': dict(data.get('live_metrics') or {}),
         }
