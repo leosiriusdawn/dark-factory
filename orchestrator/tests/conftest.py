@@ -123,6 +123,7 @@ from orchestrator.config import (  # noqa: E402
     SandboxConfig,
     TaskMetaGcConfig,
 )
+from orchestrator.landing_probe.settings import LandingTestProbeConfig  # noqa: E402
 from orchestrator.merge_lane import worker  # noqa: E402
 
 # Belt-and-braces direct assignment: defeats any import-order race where
@@ -1434,6 +1435,8 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     config.ptodo_liveness_sweep_interval_secs = 21600.0
     # Disabled like warm-lane-gc; a real model so its interval is a float (task 3159).
     config.task_meta_gc = TaskMetaGcConfig(enabled=False)
+    # Disabled like task-meta-gc, a real model so its interval is a float (task 12338).
+    config.landing_test_probe = LandingTestProbeConfig(enabled=False)
     # Always registered, so a real model gives it a float interval; disabled, so a
     # pass reads nothing off the mock harness (task 3171).
     config.progress_age = ProgressAgeConfig(enabled=False)
