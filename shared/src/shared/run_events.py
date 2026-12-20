@@ -201,7 +201,7 @@ class EventType(StrEnum):
     #                one release and task 4767 retires it; where both are
     #                present `chain_items` is authoritative, and a `depth`-only
     #                row is counted by
-    #                orchestrator/src/orchestrator/chain_telemetry.py::_is_legacy_deep_label,
+    #                shared/src/shared/chain_telemetry.py::_is_legacy_deep_label,
     #                never bucketed.
     # PLUS its always-present-but-NULLABLE companion (task 3185 amend,
     # reviewer_comprehensive performance):

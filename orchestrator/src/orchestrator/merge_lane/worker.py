@@ -4897,7 +4897,7 @@ class ProbePlacement:
     coincide only when the dispatched item happens to itself be the depth-d
     tip. Chain readers key on ``chain_items``, so a probe-era ``depth``
     label is counted as a legacy row, never bucketed
-    (orchestrator/src/orchestrator/chain_telemetry.py::_is_legacy_deep_label).
+    (shared/src/shared/chain_telemetry.py::_is_legacy_deep_label).
 
     Attributes:
         depth: The probed cumulative stack depth (a member of

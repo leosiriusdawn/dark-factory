@@ -45,6 +45,7 @@ from escalation.ruling_target import ruling_target
 from shared import delivered_check_polarity
 from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
+from shared.chain_telemetry import ChainTelemetry
 from shared.cli_invoke import (
     invoke_with_cap_retry,
     transcript_exists,
@@ -147,7 +148,6 @@ from orchestrator.build_cache_observer import (
     unbind_process_observer,
 )
 from orchestrator.carrier_landing import CarrierLandingCloser
-from orchestrator.chain_telemetry import ChainTelemetry
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
 from orchestrator.claimant_lease import ClaimantLease, Ownership, lease_claimant_run_id
 from orchestrator.cold_fallback import ColdFallbackReporter
