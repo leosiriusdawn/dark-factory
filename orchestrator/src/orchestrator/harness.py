@@ -69,6 +69,7 @@ from shared.repo_paths import (
     rejected_dark_factory_root_override,
     resolve_dark_factory_root,
 )
+from shared.scheduler_overrides import OverrideStore, ParkEvictionRequestStore
 from shared.storm_counter import StormCounter
 from shared.systemd_listeners import take_systemd_listeners
 from shared.task_claimant import compose_claimant_run_id, has_live_claimant
@@ -272,8 +273,6 @@ from orchestrator.merge_rejoin import pending_stamps
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
-from orchestrator.overrides import OverrideStore
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_SPEC, park_stop_escalation
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
@@ -1979,8 +1978,8 @@ class Harness:
                 auto_eval_pair_gate=self._auto_eval_pair_dispatch_hold,
                 halted_lane_merge_waiter=self._halted_lane_merge_waiter,
             ),
-            override_store=OverrideStore.from_config(config),
-            park_eviction_store=ParkEvictionRequestStore.from_config(config),
+            override_store=OverrideStore(config.overrides_db_path),
+            park_eviction_store=ParkEvictionRequestStore(config.park_eviction_requests_db_path),
             eligibility_clock_store=EligibilityClockStore.from_config(config),
             resume_record=ResumeRecord.from_config(config),
         )

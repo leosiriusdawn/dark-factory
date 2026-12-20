@@ -453,10 +453,11 @@ def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str 
 @pass_config()
 def status(config: OrchestratorConfig):
     """Show current task tree and status."""
-    from orchestrator.overrides import OverrideStore
+    from shared.scheduler_overrides import OverrideStore
+
     from orchestrator.scheduler import Scheduler
 
-    scheduler = Scheduler(config, override_store=OverrideStore.from_config(config))
+    scheduler = Scheduler(config, override_store=OverrideStore(config.overrides_db_path))
 
     async def _show():
         tasks = await scheduler.get_tasks()

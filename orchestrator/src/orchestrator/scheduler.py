@@ -57,6 +57,12 @@ from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY, carrier_held
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
 from shared.project_layout import scheduler_state_json
 from shared.psi import PsiSample, read_psi_sample
+from shared.scheduler_overrides import (
+    OverrideRow,
+    OverrideSource,
+    OverrideStore,
+    ParkEvictionRequestStore,
+)
 from shared.scheduler_state import (
     BuiltOnRecord,
     HolderRoles,
@@ -154,8 +160,6 @@ from orchestrator.main_health_fix_owner import is_main_health_fix
 from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
-from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.park_refusal import ParkRefusalEpisodes, is_park_refusal
 from orchestrator.pause_holds import ActiveHolds, PauseHold
 from orchestrator.pause_policy import PauseClass, PausePolicy, policy_for

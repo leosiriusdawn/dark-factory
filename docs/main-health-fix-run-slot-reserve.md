@@ -187,7 +187,7 @@ What is written, and by whom:
   owner. On those, `reserve_now` would be refused and consumed at once.
 - The grant goes through
   `orchestrator/src/orchestrator/scheduler.py::Scheduler.grant_main_health_fix_precedence`
-  to `orchestrator/src/orchestrator/overrides.py::OverrideStore.pin_main_health_fix`.
+  to `shared/src/shared/scheduler_overrides.py::OverrideStore.pin_main_health_fix`.
 - The row is owned by `OverrideSource.MAIN_HEALTH_FIX` (`main_health_fix`). It is
   pinned at the head, with `reserve_now` armed and no TTL.
 - A failed grant is logged. It never costs the break its fix owner.
@@ -212,7 +212,7 @@ Ownership rules:
   `clear_expired` cannot later remove the fix's pin.
 - A row of any other source raises `ValueError` and writes nothing. A new
   `OverrideSource` must be given its rule in
-  `orchestrator/src/orchestrator/overrides.py::_write_main_health_fix_pin`.
+  `shared/src/shared/scheduler_overrides.py::_write_main_health_fix_pin`.
 
 Why the in-process store, not the `set_task_priority_override` MCP tool: both
 write `scheduler_overrides.db`, but the tool stamps `source='operator'`, so a

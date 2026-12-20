@@ -12,8 +12,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from shared.mcp_envelope import resolver_failed
-
-from orchestrator.overrides import OverrideRow, OverrideSource
+from shared.scheduler_overrides import OverrideRow, OverrideSource
 
 
 @dataclass(frozen=True)
