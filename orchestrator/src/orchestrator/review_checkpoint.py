@@ -106,6 +106,15 @@ class ReviewOutcome(StrEnum):
     SKIPPED_CAPPED = 'skipped_capped'
 
 
+class Triage(StrEnum):
+    """How the deep reviewer reports it acted on a finding; the prompt's schema offers exactly these values."""
+
+    CREATE_TASK = 'create_task'
+    AMEND_TASK = 'amend_task'
+    ESCALATE = 'escalate'
+    DISMISS = 'dismiss'
+
+
 def _render_briefing_section(briefing: str | None) -> str:
     if briefing is None:
         return f"""\
@@ -163,7 +172,7 @@ def _ran_anyway(review_id: str, step: str) -> Iterator[None]:
         logger.error('Review [%s]: %s failed; the review still counts as run', review_id, step, exc_info=True)
 
 
-def _triaged_task_ids(findings: Sequence[dict], triage: str) -> list[str]:
+def _triaged_task_ids(findings: Sequence[dict], triage: Triage) -> list[str]:
     return [f['task_id'] for f in findings if f.get('triage') == triage and f.get('task_id')]
 
 
@@ -467,10 +476,10 @@ class ReviewCheckpoint:
         if parsed:
             findings = parsed.get('findings', [])
             findings_count = len(findings)
-            tasks_created = _triaged_task_ids(findings, 'create_task')
-            tasks_amended = _triaged_task_ids(findings, 'amend_task')
+            tasks_created = _triaged_task_ids(findings, Triage.CREATE_TASK)
+            tasks_amended = _triaged_task_ids(findings, Triage.AMEND_TASK)
             escalated = sum(
-                1 for f in findings if f.get('triage') == 'escalate'
+                1 for f in findings if f.get('triage') == Triage.ESCALATE
             )
         else:
             parse_failed = True
@@ -692,7 +701,7 @@ do NOT re-run these checks yourself.
      `find_tasks_by_metadata(project_root="{project_root}", key="suggestion_hash", value="<hash>", statuses=["pending", "in-progress", "blocked", "deferred"])`.
      If a task carries it, amend that task instead of filing a new one:
      `update_task(id="<its id>", project_root="{project_root}", metadata={{"review_id": "{review_id}"}}, metadata_mode="additive", details="<what this review found>", append=True)`,
-     and report the finding with `"triage": "amend_task"` and that task's id. An amendment
+     and report the finding with `"triage": "{Triage.AMEND_TASK}"` and that task's id. An amendment
      does not count toward the cap.
    - Clear-cut issues — submit a candidate (single step, no resolve_ticket):
 {submit_resolve_block}
@@ -711,7 +720,7 @@ do NOT re-run these checks yourself.
       "category": "stub|wiring|consistency|test_gap|dead_code|stability",
       "location": "path/to/file.py:line",
       "description": "what's wrong",
-      "triage": "create_task|amend_task|escalate|dismiss",
+      "triage": "{'|'.join(Triage)}",
       "task_id": "id-if-created-or-amended"
     }}
   ],
