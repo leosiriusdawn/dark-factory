@@ -19,10 +19,13 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterable, Mapping, Sequence
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from shared import safe_io
+
+from orchestrator.agents.related_notes import RELATED_NOTES_KEY, renderer_witness
 
 # Fleet-common heartbeat directory default.  Matches the stdlib watchdog's
 # hardcoded REPO_DIR (scripts/orchestrator-watchdog.py:70) so this producer
@@ -77,9 +80,9 @@ def build_heartbeat_payload(
 ) -> dict[str, Any]:
     """Build the on-disk heartbeat payload.
 
-    Returns a dict with exactly the nine fields ``{unit, merge_idle, depth,
+    Returns a dict with exactly the ten fields ``{unit, merge_idle, depth,
     queue_empty, ts_epoch, drain, verifies_in_flight, deployed_sha,
-    verify_host_benches}`` in that key order, with values passed through unchanged (no coercion) — this is
+    verify_host_benches, renderer_witness}`` in that key order, with values passed through unchanged (no coercion) — this is
     the single definition of the on-disk contract shared with the readers
     (``scripts/drain_check.py``, the watchdog's ``--report``).
 
@@ -93,6 +96,12 @@ def build_heartbeat_payload(
     class, kind, reason and since-when.  All four are keyword-only and
     required so no producer can omit them; the drain shapes are defined in
     ``orchestrator.fleet_drain``.
+
+    ``renderer_witness`` (task 14598) is
+    ``orchestrator.agents.related_notes.renderer_witness()`` of the code THIS
+    process loaded, not a parameter: it changes only when the unit restarts on
+    new code, and no producer can omit or misstate it.
+    :func:`related_note_renderer_verdict` reads it.
     """
     return {
         'unit': unit,
@@ -104,7 +113,54 @@ def build_heartbeat_payload(
         'verifies_in_flight': [dict(v) for v in verifies_in_flight],
         'deployed_sha': None if deployed_sha is None else dict(deployed_sha),
         'verify_host_benches': [dict(bench) for bench in verify_host_benches],
+        RENDERER_WITNESS_FIELD: renderer_witness(),
     }
+
+
+RENDERER_WITNESS_FIELD = 'renderer_witness'
+"""The heartbeat field naming the renderer versions the unit's running code performs."""
+
+
+class RendererWitness(Enum):
+    """What one unit's heartbeat says about the related-note renderer it runs (PRD write-triage-shadow §3).
+
+    ``ABSENT`` is a unit whose code predates the witness, so it ignores the
+    ``related_notes`` field; ``UNREFRESHED`` a heartbeat not rewritten since the
+    time given, such as the restart onto new code. Only ``CURRENT`` lets
+    write-triage promotion proceed.
+    """
+
+    CURRENT = 'current'
+    ABSENT = 'absent'
+    OUTDATED = 'outdated'
+    UNREFRESHED = 'unrefreshed'
+    MALFORMED = 'malformed'
+
+    @property
+    def blocks_promotion(self) -> bool:
+        return self is not RendererWitness.CURRENT
+
+
+def related_note_renderer_verdict(
+    payload: Mapping[str, Any], *, required_version: int, refreshed_after: float,
+) -> RendererWitness:
+    """Whether the heartbeat *payload*, written at or after *refreshed_after*, runs at least *required_version*."""
+    ts_epoch = payload.get('ts_epoch')
+    if isinstance(ts_epoch, bool) or not isinstance(ts_epoch, int | float):
+        return RendererWitness.MALFORMED
+    if ts_epoch < refreshed_after:
+        return RendererWitness.UNREFRESHED
+    witness = payload.get(RENDERER_WITNESS_FIELD)
+    if witness is None:
+        return RendererWitness.ABSENT
+    if not isinstance(witness, Mapping):
+        return RendererWitness.MALFORMED
+    if RELATED_NOTES_KEY not in witness:
+        return RendererWitness.ABSENT
+    version = witness[RELATED_NOTES_KEY]
+    if isinstance(version, bool) or not isinstance(version, int):
+        return RendererWitness.MALFORMED
+    return RendererWitness.OUTDATED if version < required_version else RendererWitness.CURRENT
 
 
 def is_bare_unit_name(unit: str) -> bool:

@@ -167,6 +167,7 @@ class TestBuildHeartbeatPayload:
             'verifies_in_flight': [verify],
             'deployed_sha': None,
             'verify_host_benches': [],
+            'renderer_witness': {'related_notes': RENDERER_VERSION},
         }
         assert json.loads(json.dumps(payload)) == payload
 
