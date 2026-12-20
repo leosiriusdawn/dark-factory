@@ -420,8 +420,14 @@ class _BlockingIncidentIndex:
         self.all_waiting = asyncio.Event()
         self.release = asyncio.Event()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._journal, name)
+    async def related_note_sources(self, project_id: str, earlier_ids: Any, *, per_earlier: int) -> Any:
+        return await self._journal.related_note_sources(project_id, earlier_ids, per_earlier=per_earlier)
+
+    async def related_note_index_page(self, *, after: int, limit: int) -> Any:
+        return await self._journal.related_note_index_page(after=after, limit=limit)
+
+    async def erase_related_notes(self, source_ids: Any) -> int:
+        return await self._journal.erase_related_notes(source_ids)
 
     async def open_related_note_incidents(self, incidents: Any) -> int:
         self.calls += 1

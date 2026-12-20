@@ -508,8 +508,11 @@ class _IncidentBeforeErase:
         self._journal = journal
         self.calls: list[str] = []
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._journal, name)
+    async def related_note_sources(self, project_id, earlier_ids, *, per_earlier):
+        return await self._journal.related_note_sources(project_id, earlier_ids, per_earlier=per_earlier)
+
+    async def related_note_index_page(self, *, after, limit):
+        return await self._journal.related_note_index_page(after=after, limit=limit)
 
     async def open_related_note_incidents(self, incidents):
         self.calls.append('open')
