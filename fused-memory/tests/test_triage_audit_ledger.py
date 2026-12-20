@@ -262,6 +262,8 @@ class TestReceipts:
 
         assert ledger.gaps(EPOCH) == {GapKind.AUDIT_SHED: 2}, 'i4 and i5, however often they were shed'
         assert ledger.queue_summary(EPOCH, at=T0).as_record()['gaps'] == {'audit_shed': 2}
+        with pytest.raises(LookupError):
+            ledger.record_reading(EPOCH, key('i5'), rendering_digest=None, outcome=await harm_outcome('i5'), at=T0)
 
         ledger.record_reading(EPOCH, key('i0'), rendering_digest=None, outcome=await harm_outcome('i0'), at=T0)
         ledger.enroll(EPOCH, keys, at=T0)

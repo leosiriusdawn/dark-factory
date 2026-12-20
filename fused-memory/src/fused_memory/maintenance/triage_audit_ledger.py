@@ -350,6 +350,27 @@ def _state_totals(conn: sqlite3.Connection, epoch_id: str) -> dict[ItemState, in
     return {ItemState(row['state']): row['total'] for row in rows}
 
 
+def _put_receipt(
+    conn: sqlite3.Connection,
+    epoch_id: str,
+    key: AuditKey,
+    found: sqlite3.Row | None,
+    state: ItemState,
+    *,
+    stamp: str,
+    due_by: str,
+) -> None:
+    """Hold *key* in *state*: insert its receipt, or move the *found* one (keeping its first_seen_at and due_by)."""
+    if found is None:
+        conn.execute(
+            'INSERT INTO audit_items (epoch_id, item_id, reader, question, first_seen_at, due_by, state) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (epoch_id, key.item_id, key.reader.value, key.question.value, stamp, due_by, state.value),
+        )
+    elif ItemState(found['state']) is not state:
+        conn.execute('UPDATE audit_items SET state = ? WHERE id = ?', (state.value, found['id']))
+
+
 class AuditLedger:
     """The audit's durable state at *path*; see the module docstring."""
 
@@ -469,34 +490,9 @@ class AuditLedger:
                         continue
                     if pending >= self._config.pending_capacity:
                         shed += 1
-                        if found is None:
-                            conn.execute(
-                                'INSERT INTO audit_items '
-                                '(epoch_id, item_id, reader, question, first_seen_at, due_by, state) '
-                                'VALUES (?, ?, ?, ?, ?, ?, ?)',
-                                (
-                                    epoch_id, key.item_id, key.reader.value, key.question.value, stamp, due_by,
-                                    ItemState.SHED.value,
-                                ),
-                            )
-                        elif state is ItemState.WITHDRAWN:
-                            conn.execute(
-                                'UPDATE audit_items SET state = ? WHERE id = ?', (ItemState.SHED.value, found['id']),
-                            )
+                        _put_receipt(conn, epoch_id, key, found, ItemState.SHED, stamp=stamp, due_by=due_by)
                         continue
-                    if found is None:
-                        conn.execute(
-                            'INSERT INTO audit_items (epoch_id, item_id, reader, question, first_seen_at, due_by, state) '
-                            'VALUES (?, ?, ?, ?, ?, ?, ?)',
-                            (
-                                epoch_id, key.item_id, key.reader.value, key.question.value, stamp, due_by,
-                                ItemState.OPEN.value,
-                            ),
-                        )
-                    else:
-                        conn.execute(
-                            'UPDATE audit_items SET state = ? WHERE id = ?', (ItemState.OPEN.value, found['id']),
-                        )
+                    _put_receipt(conn, epoch_id, key, found, ItemState.OPEN, stamp=stamp, due_by=due_by)
                     pending += 1
                     enrolled += 1
                     askable.add(key)
@@ -565,7 +561,7 @@ class AuditLedger:
     ) -> None:
         """Store *outcome*'s text-free record; a fault-free one answers the item.
 
-        :class:`LookupError` when the key is not held (unenrolled, withdrawn or exhausted).
+        :class:`LookupError` when the key is not held (unenrolled, shed, withdrawn or exhausted).
         """
         stamp = _stamp(at)
         record = json.dumps(outcome.as_record(), sort_keys=True, ensure_ascii=False)
