@@ -62,6 +62,8 @@ from fused_memory.maintenance.triage_readers import (
 )
 
 ITEM = 'itm-7f3a91c2'
+# A timeout the transport tests only forward and compare; nothing waits on it.
+FORWARDED_TIMEOUT_S = 3.0
 SOURCE_1 = 'mem-src-1'
 SOURCE_2 = 'mem-src-2'
 RENDERED = (
@@ -551,6 +553,7 @@ class TestTransportFaults:
         assert len(call.requests) == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.timing(reason='the route timeout expiring is the behaviour under test')
     async def test_a_hung_call_is_late_after_its_timeout(self):
         call = ReplayReaderCall.answering('opus', harm=HANG)
 
@@ -709,13 +712,13 @@ class TestTransports:
         monkeypatch.setattr(triage_readers, 'call_openai_responses', fake)
         call = triage_readers.reader_call(route(ReaderId.ASTRA))
 
-        reply = await call(model='gpt-6.3-astra', system='S', user='U', max_output_tokens=9, timeout=3.0)
+        reply = await call(model='gpt-6.3-astra', system='S', user='U', max_output_tokens=9, timeout=FORWARDED_TIMEOUT_S)
 
         assert reply.text == '{}'
         assert seen == {
             'client_kwargs': {'api_key': 'synthetic-key'},
             'model': 'gpt-6.3-astra', 'instructions': 'S', 'user_content': 'U',
-            'text_format': {'type': 'json_object'}, 'max_output_tokens': 9, 'timeout': 3.0,
+            'text_format': {'type': 'json_object'}, 'max_output_tokens': 9, 'timeout': FORWARDED_TIMEOUT_S,
             'reasoning_effort': 'medium', 'max_retries': 0,
         }
 
@@ -749,7 +752,7 @@ class TestTransports:
         monkeypatch.setattr(anthropic, 'AsyncAnthropic', FakeClient)
         call = triage_readers.reader_call(route(ReaderId.OPUS))
 
-        reply = await call(model='claude-opus-5-5', system='S', user='U', max_output_tokens=9, timeout=3.0)
+        reply = await call(model='claude-opus-5-5', system='S', user='U', max_output_tokens=9, timeout=FORWARDED_TIMEOUT_S)
 
         assert reply.text == '{}' and reply.incomplete is False
         assert seen['client'] == {

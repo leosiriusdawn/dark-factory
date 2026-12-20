@@ -344,6 +344,7 @@ class TestRendererRefusals:
         assert refused.value.reason is RenderFault.RENDERER_FAILED
 
     @pytest.mark.asyncio
+    @pytest.mark.timing(reason='the renderer timeout expiring is the behaviour under test')
     async def test_a_late_renderer_is_killed_reaped_and_not_retried(self, tmp_path: Path):
         launches = tmp_path / 'launches'
         script = (

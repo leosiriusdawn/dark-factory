@@ -61,7 +61,7 @@ from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.write_journal import WriteJournal
 
 # Medium: real sqlite stores, and the preflight test runs the δ2 renderer subprocess.
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'scripts' / 'triage_audit.py'
 cli = load_script_module(SCRIPT_PATH, mod_name='triage_audit_cli')

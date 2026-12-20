@@ -1046,7 +1046,7 @@ async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> Ru
     except BaseException:
         try:
             ledger.finish_run(run_id, RunOutcome.FAILED, dict(counts), at=deps.clock())
-        except Exception:  # noqa: BLE001 - the original failure is the one to raise
+        except Exception:  # the original failure is the one to raise
             logger.exception('triage audit run %s: could not record its failure', run_id)
         raise
     await asyncio.to_thread(ledger.finish_run, run_id, report.outcome, report.counts, at=deps.clock())

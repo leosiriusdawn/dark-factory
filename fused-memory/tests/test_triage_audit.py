@@ -77,8 +77,9 @@ from fused_memory.maintenance.triage_readers import (
     normalized,
 )
 from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint, SweepRating
-from fused_memory.services.triage_evidence import ArmRequest
+from fused_memory.services.triage_evidence import ArmRequest, EpochState
 from fused_memory.services.triage_observation import ObservedAction
+from fused_memory.services.triage_store import TriageStore
 
 # Medium: real sqlite stores on disk, and one test runs the δ2 renderer subprocess.
 pytestmark = pytest.mark.medium
@@ -559,6 +560,12 @@ class TestSnapshotJson:
 _ITEM = re.compile(r'^ITEM (\S+)', re.MULTILINE)
 
 
+def _item_id(user: str) -> str:
+    match = _ITEM.search(user)
+    assert match is not None, user
+    return match.group(1)
+
+
 def reader_route(reader: ReaderId) -> ReaderRoute:
     return ReaderRoute(
         reader=reader, base_url=None, api_key='synthetic-key',
@@ -599,8 +606,8 @@ class Siblings:
 
 @dataclass
 class Rig:
-    store: object
-    epoch: object
+    store: TriageStore
+    epoch: EpochState
     trials: TrialBuilder
     ledger: LinkHealBuilder
     audit: AuditLedger
@@ -614,7 +621,8 @@ class Rig:
     tick: timedelta | None = None
 
     def deps(self, **overrides) -> AuditDeps:
-        before = (lambda: self.clock.advance(self.tick)) if self.tick else None
+        tick = self.tick
+        before = (lambda: self.clock.advance(tick)) if tick else None
         values = {
             'store': self.store,
             'link_heal_path': self.ledger.path,
@@ -643,7 +651,7 @@ class Rig:
 
     def asked(self, reader: str) -> list[tuple[str, str]]:
         call = self.opus if reader == 'opus' else self.astra
-        return [(r['question'], _ITEM.search(r['user']).group(1)) for r in call.requests]
+        return [(r['question'], _item_id(r['user'])) for r in call.requests]
 
 
 @pytest_asyncio.fixture
@@ -782,8 +790,11 @@ class TestBlindPreviewAudit:
         rig.ledger.run([swept('w-e', verdict=Verdict.SAME), swept('w-f')])
         between = await snapshot_of(rig_world(rig))
         old = next(op for op in between.ops if op.key.write_key == 'w-d')
-        assert old.readings[ReaderId.OPUS][Question.RENDERED]['stale'] is True
-        assert old.readings[ReaderId.OPUS][Question.HARM]['stale'] is False
+        rendered = old.readings[ReaderId.OPUS][Question.RENDERED]
+        harm = old.readings[ReaderId.OPUS][Question.HARM]
+        assert rendered is not None and harm is not None
+        assert rendered['stale'] is True
+        assert harm['stale'] is False
         assert OpFlag.UNRESOLVED in old.flags
         asked_before = len(rig.opus.requests)
 

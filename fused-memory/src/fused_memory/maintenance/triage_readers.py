@@ -585,11 +585,12 @@ async def ask_reader(
     """
     _require_texts(question, item)
     timeout = route.call_timeout_seconds
+    system = await asyncio.to_thread(system_text, question)
     try:
         async with asyncio.timeout(timeout):
             reply = await call(
                 model=route.model,
-                system=system_text(question),
+                system=system,
                 user=_user_prompt(question, route, item),
                 max_output_tokens=MAX_OUTPUT_TOKENS,
                 timeout=timeout,

@@ -1923,6 +1923,7 @@ class TestEvaluatedTrials:
 
         (row,) = await roomy_store.evaluated_trials(epoch.epoch_id, limit=10)
 
+        assert trial.settled_at is not None
         assert row.evidence.record == dataclasses.replace(trial, work=WorkState.DONE)
         assert row.evidence.measures == _measures()
         assert row.evidence.verdict == verdict
