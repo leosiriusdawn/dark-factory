@@ -7,12 +7,17 @@ the write journal indexes it under the actual stored id.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
+import openai
 import pytest
 import pytest_asyncio
 from _related_note_fixtures import (
+    OTHER_PROJECT,
     PROJECT,
+    RelatedNotesStore,
     build_service,
     new_id,
     new_notes,
@@ -34,6 +39,17 @@ from fused_memory.memory_metadata import (
 )
 from fused_memory.server.grouped_read import child_parent_id
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services import related_note_index
+from fused_memory.services.related_note_index import (
+    RELATED_NOTE_LOOKUP_CAP,
+    RelatedNoteIncident,
+    RelatedNoteStaleness,
+)
+from fused_memory.services.write_journal import (
+    Mem0IntentStatus,
+    Mem0WriteMethod,
+    decode_mem0_intent_metadata,
+)
 
 _HEX = 'a' * 64
 _FIXED_ID = '0b7e2c1a-4f3d-4c5e-9a8b-7c6d5e4f3a2b'
@@ -228,7 +244,8 @@ class TestProtectedAtEveryEntryPoint:
     async def _update(self, server, memory_id: str, **arguments: Any) -> dict:
         updated = await server._tool_manager.call_tool('update_memory', {
             'memory_id': memory_id, 'store': 'mem0', 'project_id': PROJECT,
-            'agent_id': 'claude-task-14597', **arguments,
+            # A reconciliation stage: an agent id the metadata arms authorize.
+            'agent_id': 'recon-stage-14597', **arguments,
         })
         assert updated.get('status') == 'updated', updated
         return updated
@@ -261,3 +278,192 @@ class TestProtectedAtEveryEntryPoint:
 
         assert notes.points[memory_id][RELATED_NOTE] == _ref(earlier_id).to_payload()
         assert notes.points[memory_id]['topic'] == 'related-note'
+
+
+def _rate_limited() -> openai.RateLimitError:
+    request = httpx.Request('POST', 'https://api.openai.com/v1/embeddings')
+    return openai.RateLimitError(
+        'rate limited', response=httpx.Response(429, request=request), body=None,
+    )
+
+
+class _FirstAddRateLimited(RelatedNotesStore):
+    """Raises a transient provider error on the first add, then stores normally."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.adds = 0
+
+    async def add(self, content: str, scope: Any, metadata: dict | None = None) -> dict:
+        self.adds += 1
+        if self.adds == 1:
+            raise _rate_limited()
+        return await super().add(content, scope, metadata)
+
+
+async def _index_by_intent(
+    journal, *, source_id: str, ref, project: str = PROJECT, memory_ids: Any = 'source',
+) -> None:
+    """Journal a completed Mem0 intent carrying *ref*, as a landed write would."""
+    intent_id = new_id()
+    await journal.log_mem0_intent(
+        intent_id=intent_id,
+        write_op_id=new_id(),
+        project_id=project,
+        category=_NOTES_CATEGORY,
+        content=_SOURCE_TEXT,
+        metadata={RELATED_NOTE: ref.to_payload()},
+        payload_digest=None,
+        write_method=Mem0WriteMethod.ADD,
+    )
+    await journal.resolve_mem0_intent(
+        intent_id,
+        Mem0IntentStatus.COMPLETED,
+        memory_ids=[source_id] if memory_ids == 'source' else memory_ids,
+    )
+
+
+class TestBindingIndex:
+    @pytest.mark.asyncio
+    async def test_a_landed_write_indexes_its_actual_stored_id(self, service, journal, notes):
+        earlier_id = _seed_earlier(notes)
+        ref = _ref(earlier_id)
+
+        source_id = await _write_source(service, earlier_id)
+
+        rows = await journal.related_note_sources(PROJECT, [earlier_id])
+        assert list(rows) == [earlier_id]
+        [row] = rows[earlier_id]
+        assert row.source_id == source_id
+        assert row.project_id == PROJECT
+        assert row.reference == ref
+        [intent] = await journal.get_mem0_intents()
+        assert decode_mem0_intent_metadata(intent)[RELATED_NOTE] == ref.to_payload()
+
+    @pytest.mark.asyncio
+    async def test_a_retried_write_indexes_once_under_the_landed_id(
+        self, mock_config, build_memory_service, journal,
+    ):
+        notes = _FirstAddRateLimited()
+        service = build_service(build_memory_service, mock_config, notes=notes, journal=journal)
+        earlier_id = _seed_earlier(notes)
+
+        written = await service.add_memory(
+            content=_SOURCE_TEXT, category=_NOTES_CATEGORY, project_id=PROJECT,
+            agent_id='claude-task-14597', related_note=_ref(earlier_id),
+        )
+
+        assert written.memory_ids == []
+        assert written.stores_pending_retry, written
+        assert await journal.related_note_sources(PROJECT, [earlier_id]) == {}
+
+        later = datetime.now(UTC) + timedelta(hours=1)
+        await service.retry_due_mem0_intents(now=later)
+
+        [landed_id] = [memory_id for memory_id in notes.points if memory_id != earlier_id]
+        [row] = (await journal.related_note_sources(PROJECT, [earlier_id]))[earlier_id]
+        assert row.source_id == landed_id
+
+        await service.retry_due_mem0_intents(now=later + timedelta(hours=1))
+
+        assert len((await journal.related_note_sources(PROJECT, [earlier_id]))[earlier_id]) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_completion_naming_no_ids_indexes_nothing(self, journal):
+        earlier_id = new_id()
+
+        await _index_by_intent(journal, source_id=new_id(), ref=_ref(earlier_id), memory_ids=None)
+
+        assert await journal.related_note_sources(PROJECT, [earlier_id]) == {}
+
+    @pytest.mark.asyncio
+    async def test_a_caller_forged_reference_indexes_nothing(self, service, journal, notes):
+        earlier_id = _seed_earlier(notes)
+        server = create_mcp_server(service, write_journal=journal)
+
+        await server._tool_manager.call_tool('add_memory', {
+            'content': _SOURCE_TEXT,
+            'category': _NOTES_CATEGORY,
+            'project_id': PROJECT,
+            'agent_id': 'claude-task-14597',
+            'metadata': {RELATED_NOTE: _ref(earlier_id).to_payload()},
+        })
+
+        assert await journal.related_note_sources(PROJECT, [earlier_id]) == {}
+
+    @pytest.mark.asyncio
+    async def test_a_reference_scoped_to_another_project_indexes_nothing(self, service, journal, notes):
+        earlier_id = _seed_earlier(notes)
+        foreign = reference_for(
+            earlier_id=earlier_id, earlier_text=_EARLIER_TEXT, source_text=_SOURCE_TEXT,
+            scope=OTHER_PROJECT,
+        )
+
+        await _write_source(service, earlier_id, related_note=foreign)
+
+        assert await journal.related_note_sources(PROJECT, [earlier_id]) == {}
+        assert await journal.related_note_sources(OTHER_PROJECT, [earlier_id]) == {}
+
+    @pytest.mark.asyncio
+    async def test_lookup_is_bounded_per_earlier_newest_first_and_per_project(
+        self, journal, monkeypatch,
+    ):
+        earlier_id, lone_earlier = new_id(), new_id()
+        tied = sorted([new_id(), new_id()])
+        oldest = new_id()
+        clock = iter([
+            datetime(2026, 12, 20, 9, 0, tzinfo=UTC),   # oldest
+            datetime(2026, 12, 20, 10, 0, tzinfo=UTC),  # tied[1]
+            datetime(2026, 12, 20, 10, 0, tzinfo=UTC),  # tied[0]
+            datetime(2026, 12, 20, 11, 0, tzinfo=UTC),  # lone
+            datetime(2026, 12, 20, 12, 0, tzinfo=UTC),  # another project's row
+        ])
+        monkeypatch.setattr(related_note_index, 'index_clock', lambda: next(clock))
+        await _index_by_intent(journal, source_id=oldest, ref=_ref(earlier_id))
+        await _index_by_intent(journal, source_id=tied[1], ref=_ref(earlier_id))
+        await _index_by_intent(journal, source_id=tied[0], ref=_ref(earlier_id))
+        lone = new_id()
+        await _index_by_intent(journal, source_id=lone, ref=_ref(lone_earlier))
+        foreign = reference_for(
+            earlier_id=earlier_id, earlier_text=_EARLIER_TEXT, source_text=_SOURCE_TEXT,
+            scope=OTHER_PROJECT,
+        )
+        await _index_by_intent(journal, source_id=new_id(), ref=foreign, project=OTHER_PROJECT)
+
+        rows = await journal.related_note_sources(PROJECT, [earlier_id, lone_earlier], per_earlier=2)
+
+        assert [row.source_id for row in rows[earlier_id]] == tied
+        assert [row.source_id for row in rows[lone_earlier]] == [lone]
+        everything = await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=10)
+        assert [row.source_id for row in everything[earlier_id]] == [*tied, oldest]
+        with pytest.raises(ValueError, match='RELATED_NOTE_LOOKUP_CAP|1000'):
+            await journal.related_note_sources(
+                PROJECT, [new_id() for _ in range(RELATED_NOTE_LOOKUP_CAP + 1)],
+            )
+
+    @pytest.mark.asyncio
+    async def test_an_incident_opens_once_and_is_listed_with_its_reason(self, journal):
+        incident = RelatedNoteIncident(
+            source_id=new_id(), project_id=PROJECT, earlier_id=new_id(),
+            reason=RelatedNoteStaleness.MISSING,
+        )
+
+        assert await journal.open_related_note_incidents([incident]) == 1
+        assert await journal.open_related_note_incidents([incident]) == 0
+
+        assert list(await journal.related_note_incidents(limit=10)) == [incident]
+
+    @pytest.mark.asyncio
+    async def test_the_index_pages_by_rowid_and_erases_named_rows(self, journal):
+        earlier_id = new_id()
+        sources = [new_id() for _ in range(3)]
+        for source_id in sources:
+            await _index_by_intent(journal, source_id=source_id, ref=_ref(earlier_id))
+
+        first = await journal.related_note_index_page(after=0, limit=2)
+        rest = await journal.related_note_index_page(after=first[-1].rowid, limit=2)
+
+        assert [row.source_id for row in (*first, *rest)] == sources
+        assert await journal.erase_related_notes([sources[0], sources[2]]) == 2
+        remaining = await journal.related_note_index_page(after=0, limit=10)
+        assert [row.source_id for row in remaining] == [sources[1]]
