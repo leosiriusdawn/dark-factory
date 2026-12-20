@@ -37,6 +37,7 @@ from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult
 from shared.project_layout import escalation_queue_dir
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import WALL_CLOCK_ONLY_BACKENDS
 from orchestrator.agents.write_set import compute_write_set, sandbox_tool_env
 from orchestrator.artifacts import MARKUP_OUTBOX
@@ -62,6 +63,7 @@ from orchestrator.evals.measurement import (
     UnmeasuredCause,
 )
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
+from orchestrator.evals.profile import apply_eval_profile
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.runner import CellProfile
 from orchestrator.mcp import markup_outbox, plan_tools
@@ -1678,6 +1680,17 @@ class TestArchitectInvocationSandbox:
         ).kwargs
 
         assert architect_eval_isolation(orch, Path('/fake/wt')).items() <= kwargs.items()
+
+    def test_an_eval_profiled_dispatch_runs_codex_on_the_chatgpt_login(self, tmp_path: Path):
+        orch = apply_eval_profile(_unsandboxed_orch(tmp_path))
+
+        kwargs = architect_invocation(
+            _sandbox_task(tmp_path), EvalConfig('probe', 'codex', 'gpt-6.2-sol', 'xhigh'),
+            'P', Path('/fake/wt'), orch, ceiling_secs=_CEILING_SECS,
+        ).kwargs
+
+        assert architect_eval_isolation(orch, Path('/fake/wt'))['codex_auth'] is CodexAuth.CHATGPT_LOGIN
+        assert kwargs['codex_auth'] is CodexAuth.CHATGPT_LOGIN
 
 
 def _sandbox_cell_deps(tmp_path: Path, worktree: Path, invoke: AsyncMock) -> ArchitectEvalDeps:

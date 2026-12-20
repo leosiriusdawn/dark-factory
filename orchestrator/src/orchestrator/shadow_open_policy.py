@@ -1,10 +1,11 @@
 """Which phase moves open which shadow shapes, and whether a block of cells opens.
 
 The pure open policy of the live shadow eval: deterministic sampling, the
-host-load verdict, a candidate's credentials and cost basis, the phase
-triggers, and two ordered gate walks. Its one read of the world is an agy
-candidate's credential check, delegated to
-``agents/agy_backend.py::agy_signin_present``. The block walk over a ``BlockInputs``
+host-load verdict, a candidate's credentials (a codex candidate's being the
+ChatGPT login, read by the caller) and cost basis, the phase triggers, and
+two ordered gate walks. Its one read of the world is an agy candidate's
+credential check, delegated to ``agents/agy_backend.py::agy_signin_present``.
+The block walk over a ``BlockInputs``
 snapshot decides once whether a sampled task's block opens, for every arm;
 the arm walk over one ``ArmInputs`` per candidate then drops only the arm
 whose own facts refuse it. The coordinator
@@ -31,6 +32,7 @@ from orchestrator.agents.agy_backend import agy_signin_present
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, EvalConfig
 from orchestrator.evals.metrics import RoleUnderTest
+from orchestrator.evals.shadow_chatgpt_login import needs_chatgpt_login
 from orchestrator.event_store import ShadowSkipReason
 from orchestrator.shadow_types import CostBasis, ShadowShape
 from orchestrator.workflow_types import STATE_TO_STATUS, WorkflowState
@@ -116,17 +118,20 @@ def host_verdict(sample: PsiSample, cfg: PsiAdmissionConfig) -> HostVerdict:
 _CREDENTIAL_ENV_KEYS = ('ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY')
 
 
-def candidate_has_credentials(config: EvalConfig) -> bool:
+def candidate_has_credentials(config: EvalConfig, *, chatgpt_login: bool) -> bool:
     """False when the candidate's credential is missing.
 
     A 'gemini' (Antigravity CLI) candidate signs in from the operator's
     provisioned token file, not an env key, so it has credentials only when
-    ``agents/agy_backend.py::agy_signin_present`` finds that file. Every
-    other candidate lacks credentials when it names a credential key whose
-    value is blank.
+    ``agents/agy_backend.py::agy_signin_present`` finds that file. A codex
+    candidate needs the ChatGPT login, so it lacks credentials when
+    *chatgpt_login* is False. Every candidate also lacks credentials when it
+    names a credential key whose value is blank.
     """
     if config.backend == Backend.GEMINI:
         return agy_signin_present(os.environ)
+    if needs_chatgpt_login(config) and not chatgpt_login:
+        return False
     return not any(
         key in config.env_overrides and not config.env_overrides[key].strip()
         for key in _CREDENTIAL_ENV_KEYS

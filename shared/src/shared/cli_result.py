@@ -75,6 +75,9 @@ class CliSubtype(StrEnum):
     # Minted by non-claude backends when the session store has no usable session.
     ERROR_NO_SESSION = 'error_no_session'
     ERROR_NO_ROOT_SESSION = 'error_no_root_session'
+    # Minted by a backend restricted to one login: it refused to spawn because
+    # that login is absent.
+    ERROR_CHATGPT_LOGIN_ABSENT = 'error_chatgpt_login_absent'
 
     def __repr__(self) -> str:
         return repr(self.value)

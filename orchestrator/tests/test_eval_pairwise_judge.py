@@ -17,6 +17,7 @@ from _eval_refusal import answered, refused_agent_result
 from shared.claude_argv import no_mcp_servers_config
 from shared.cli_result import AgentResult
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.evals import judge
 from orchestrator.evals.configs import CODEX_SOL_MODEL
 from orchestrator.evals.judge import (
@@ -133,12 +134,8 @@ async def test_codex_judge_runs_sol_on_the_chatgpt_login_in_an_empty_repo():
     ((is_repo, head_rc),) = seen
     assert is_repo and head_rc != 0
     assert not Path(call['cwd']).exists()
-    await call['runner'](
-        ['codex'], Path('/x'), {'OPENAI_API_KEY': 'k1', 'CODEX_API_KEY': 'k2', 'CODEX_ACCESS_TOKEN': 'k3', 'KEEP': '1'},
-        backend='codex', model='m',
-    )
-    ((_cmd, _cwd, env), _kwargs) = inner.calls[0]
-    assert env == {'KEEP': '1'}
+    assert call['codex_auth'] is CodexAuth.CHATGPT_LOGIN
+    assert call['runner'] is inner
     assert outcome == Scored(PairwiseAnswer('tie', 0.4, 'same'), cost_usd=0.0)
 
 

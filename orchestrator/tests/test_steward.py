@@ -22,6 +22,7 @@ from shared.cli_invoke import AgentResult
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import AccountLease, InvokeSlot
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.steward_digest import EarlierAttempts
 from orchestrator.event_store import EventType
 from orchestrator.steward import (
@@ -3628,6 +3629,26 @@ async def test_steward_session_forwards_the_claude_md_switch(make_steward, liste
         )
 
     assert mock_iwcr.call_args.kwargs['claude_md_in_system_prompt'] is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('codex_auth', list(CodexAuth), ids=[auth.value for auth in CodexAuth])
+async def test_steward_session_forwards_the_configs_codex_auth(make_steward, codex_auth):
+    """The steward forwards its codex_auth decision (task 14423)."""
+    steward = make_steward(config_overrides={'codex_auth': codex_auth})
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    assert mock_iwcr.call_args.kwargs['codex_auth'] is codex_auth
 
 
 

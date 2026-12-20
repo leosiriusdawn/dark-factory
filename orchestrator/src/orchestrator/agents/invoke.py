@@ -34,6 +34,7 @@ from shared.cli_invoke import (
     require_non_blank_prompt,
     run_cli_subprocess,
 )
+from shared.cli_result import CliSubtype
 from shared.process_cost import ProcessCostBasis
 from shared.secret_env import agent_subprocess_env
 from shared.sysprompt_digest import sysprompt_sha
@@ -52,6 +53,12 @@ from orchestrator.agents.agy_backend import (
     parse_agy_usage,
     read_agy_run,
     refuse_workspace_mcp,
+)
+from orchestrator.agents.codex_login import (
+    CodexAuth,
+    chatgpt_login_present,
+    codex_child_credentials,
+    codex_home,
 )
 from orchestrator.agents.mimo_backend import (
     SESSION_READ_TIMEOUT_SECS,
@@ -172,6 +179,7 @@ async def invoke_agent(
     required_mcp_servers: frozenset[str] = frozenset(),
     runner: CliRunner = run_cli_subprocess,
     canon_root: str = '',
+    codex_auth: CodexAuth = CodexAuth.ANY,
 ) -> AgentResult:
     """Invoke an agent via CLI and return structured result.
 
@@ -219,6 +227,9 @@ async def invoke_agent(
     packaged default price table; see ``_estimate_cost``.
     The codex backend maps *allowed_tools* / *disallowed_tools* onto its
     sandbox (see ``codex_exec_argv``).
+    *codex_auth* (codex backend ONLY): ``CodexAuth.CHATGPT_LOGIN`` removes the
+    API-key variables from the child and refuses to spawn without the ChatGPT
+    login (``agents/codex_login.py``); the default ``ANY`` keeps them.
     *runner* spawns every backend's CLI; tests inject one in place of
     ``run_cli_subprocess``.
     *canon_root*, when set, is the canonical build path a sandboxed session
@@ -263,6 +274,7 @@ async def invoke_agent(
             allowed_tools=allowed_tools, disallowed_tools=disallowed_tools,
             runner=runner,
             canon_root=canon_root,
+            codex_auth=codex_auth,
         )
     elif backend == 'gemini':
         return await _invoke_agy(
@@ -543,10 +555,6 @@ async def _invoke_claude_with_sandbox(
 # Codex backend
 # ---------------------------------------------------------------------------
 
-# codex-cli's auth env vars (0.167.0 binary: "provide an API key through a supported auth env var");
-# its ChatGPT login lives in ~/.codex and needs none.
-CODEX_CREDENTIAL_VARS = frozenset({'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'})
-
 _CODEX_WRITE_TOOLS = frozenset({'Edit', 'Write'})
 
 
@@ -672,6 +680,7 @@ async def _invoke_codex(
     *,
     runner: CliRunner,
     canon_root: str = '',
+    codex_auth: CodexAuth = CodexAuth.ANY,
 ) -> AgentResult:
     """Invoke OpenAI Codex CLI.
 
@@ -690,6 +699,11 @@ async def _invoke_codex(
     ``-c`` overrides (see ``codex_exec_argv``), so nothing at all is
     written into *cwd*. CODEX_HOME is deliberately left alone: a temp home
     silently drops the ChatGPT login for OPENAI_API_KEY.
+
+    *codex_auth* picks the credential variables the child keeps
+    (``agents/codex_login.py``). Under ``CHATGPT_LOGIN`` the child keeps none,
+    and without the ChatGPT login in codex's home nothing is spawned: an
+    API-key login there would otherwise still bill the key.
 
     *max_turns* and *max_budget_usd* are accepted for dispatcher-signature
     uniformity/observability only: codex-cli (verified 0.143.0, full `codex
@@ -710,6 +724,16 @@ async def _invoke_codex(
         'the wall-clock watchdog (timeout_seconds=%r) is enforced',
         max_turns, max_budget_usd, timeout_seconds,
     )
+    if codex_auth is CodexAuth.CHATGPT_LOGIN and not chatgpt_login_present(os.environ):
+        return AgentResult(
+            success=False,
+            output=(
+                f'codex ChatGPT login absent at {codex_home(os.environ) / "auth.json"}; '
+                'an eval codex child runs on no other credential'
+            ),
+            subtype=CliSubtype.ERROR_CHATGPT_LOGIN_ABSENT,
+            timed_out=False,
+        )
     cmd = codex_exec_argv(
         model, effort=effort, mcp_config=mcp_config,
         allowed_tools=allowed_tools, disallowed_tools=disallowed_tools,
@@ -717,7 +741,7 @@ async def _invoke_codex(
     codex_input = f'{system_prompt}\n\n{prompt}'.encode()
 
     cmd, env = _sandbox_spawn(
-        cmd, agent_subprocess_env(os.environ, credentials=CODEX_CREDENTIAL_VARS),
+        cmd, agent_subprocess_env(os.environ, credentials=codex_child_credentials(codex_auth)),
         cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
     )
 

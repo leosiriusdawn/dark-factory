@@ -17264,6 +17264,7 @@ class TaskWorkflow:
                     mcp_config=mcp_config,
                     strict_mcp_config=strict_mcp,
                     claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
+                    codex_auth=scope.codex_auth,
                     output_schema=output_schema,
                     sandbox_modules=sandbox_modules,
                     sandbox_extras=sandbox_extras,

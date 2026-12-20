@@ -677,6 +677,18 @@ are asked the same question, so a family's bias toward its own kind shows as a g
    - **`cap_excluded`, reason `provider_limit`,** for an endpoint candidate's HTTP 429 or 402
      that no detector classifies yet (eval outcome `provider_limit`). This holds until tasks
      7530 and 7994 classify those limits.
+   - **`cap_excluded`, reason `chatgpt_login_absent`,** for a codex cell whose run did not
+     reach done while the ChatGPT login is absent (task 14423). The login was there when the
+     arm opened and has gone since, or the cell was re-opened without it; a codex child runs
+     on no other credential, so the run says nothing of the candidate. Every runner shape
+     decides it by one rule,
+     `orchestrator/src/orchestrator/evals/shadow_chatgpt_login.py::ended_without_chatgpt_login`:
+     the implementer-family runners and the architect runner alike. Known limit: the rule reads
+     the login again at run end rather than carrying the refusal the dispatch returned, so a
+     login that changes during the run misjudges the cell. A cell that failed on its own
+     merits is excluded when the login has gone by its end (a logout, or an `auth.json` read
+     mid-rewrite), and a cell refused at dispatch is scored, and counts toward the failure
+     streak, when the login was restored before its end.
    - **A non-pool backend never waits on the Claude pool.** codex, zcode, mimo and
      endpoint-routed claude take no Claude pool slot (`invoke_with_cap_retry`'s unleased
      slot). They neither park on, lease from nor sleep their own window behind a frozen
@@ -1149,6 +1161,14 @@ are asked the same question, so a family's bias toward its own kind shows as a g
   (`orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin_token_path`). Only Leo can
   create it (browser OAuth); operator task 14568 provisions it, by the recipe in `OPERATIONS.md`.
   Until it exists the arm skips as `no_credentials`.
+- The Codex arms run on the ChatGPT login only (task 14423). Every eval and shadow codex child
+  has `OPENAI_API_KEY`, `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` removed, and refuses to spawn
+  without the login (`orchestrator/src/orchestrator/evals/profile.py::EVAL_PROFILE`
+  `codex_auth`, `orchestrator/src/orchestrator/agents/codex_login.py`). So a `codex login`
+  with ChatGPT must be present in `$CODEX_HOME` (default `~/.codex`: `auth.json` in chatgpt
+  mode, in codex's file store) for a Codex arm to open. Without it the arm skips as
+  `shadow_cell_skipped reason=no_credentials`, never a run that bills the API key or fails. A
+  login kept in the OS keyring reads as absent, so its arm skips too.
 - Nothing else is novel: every substrate item in §Premise exists on main.
 
 ## Cross-PRD relationship
@@ -1550,8 +1570,9 @@ debugger, reviewer and any other) is included.
      at its metered (list) dollars;
   3. a codex-backend candidate model (`evals/configs.py::codex_pi_candidates`): the ChatGPT
      login, list dollars x weekly login price / measured weekly capacity in list dollars, and
-     unpriced while that capacity is unmeasured. Codex arms are taken to run on the ChatGPT
-     login; a cell cannot show which codex credential served it;
+     unpriced while that capacity is unmeasured. Codex arms can only run on the ChatGPT
+     login: the API-key variables never reach the codex child, and a missing login refuses
+     the spawn (task 14423), so the purchase is known;
   4. a model with its own weekly limit (`shared/usage_gate.py::scope_for` over
      `usage_cap.scoped_cap_models`, i.e. Fable): the Claude seat at the scoped rate, list dollars
      x weekly seat price / the scoped weekly limit. Caveat: this rule keys on the scoping
@@ -1652,6 +1673,7 @@ are rejected when the config loads (task 11756).
 | 7b | Non-pool candidate on a frozen Claude pool | a codex candidate; every pool account capped | the codex implementer dispatches at once, with no pool token; the cell's Claude-backed judge waits for the pool's reset, as production's would; the cell completes |
 | 7c | Cap-wait sanity bound spent | the cell's implementer invocation raises `AllAccountsCappedException` | `cap_excluded`, reason `usage_cap` |
 | 7d | Unclassified provider limit | an endpoint candidate's implementer fails with HTTP 429 | `cap_excluded`, reason `provider_limit`; counts in no failure streak |
+| 7e | Codex ChatGPT login absent (task 14423; not in `TestRow7CapsWaitLikeProduction`, executed by `orchestrator/tests/test_eval_shadow_runner.py::test_a_codex_cell_that_failed_without_its_login_ends_chatgpt_login_absent`, `orchestrator/tests/test_eval_shadow_runner.py::test_a_real_codex_cell_refused_its_login_at_dispatch_ends_chatgpt_login_absent` and `orchestrator/tests/test_shadow_coordinator.py::test_a_login_absent_run_neither_extends_nor_breaks_the_failure_streak`) | a codex candidate's run ends short of done while `$CODEX_HOME/auth.json` holds no ChatGPT login | `cap_excluded`, reason `chatgpt_login_absent`; counts in no failure streak |
 | 8 | Host saturated | `saturated()` true at trigger | `skipped(reason=host_saturated)`; production dispatch proceeds |
 | 9 | Consequence leg 2 | leg-1 architect cell produced a plan with `plan_steps>0` | a second cell, `plan_source=candidate`, incumbent implementer config, same `base_sha`; leg 1 and leg 2 rows linked by the `parent_cell_id` **column** — never a `cell_id` string prefix (heuristic 12; INV-1) |
 | 10 | Consequence leg 1 declines | leg-1 `terminal_kind` is a decline | **no** leg 2; leg 1 settles with the decline recorded; report counts it in the `terminal_kind` split |
@@ -1978,7 +2000,8 @@ and resolving the escalation re-runs the check and re-escalates.
 - **Blind side-by-side judging** *(task **11771**, after tasks 11768 and 11772)*. The
   pre-registered procedure of §"Blind side-by-side judging (task 11771)", in
   `orchestrator/src/orchestrator/evals/`: `judge.py` (the one blinded pairwise judge, with its
-  opus and codex seats), `chatgpt_login.py` (codex on the ChatGPT login in an empty repo),
+  opus and codex seats), `empty_repo.py` (the fresh empty repo codex runs in; the ChatGPT
+  login is `invoke_agent`'s `codex_auth`, task 14423, which retired `chatgpt_login.py`),
   `shadow_judge_records.py` (typed records and the order and swap-sample rules),
   `shadow_judging.py` (population, blinded cases and the resumable run) and
   `shadow_judge_report.py` (the per-candidate-vs-control report), run by

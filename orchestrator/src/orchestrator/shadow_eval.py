@@ -341,7 +341,9 @@ class ShadowCoordinatorDeps:
     read at the edge an implementer cell opens on: a default would claim a
     plan source nobody wired. Nor has ``budget_spend``, which counts the
     storm window's spend for the daily budget: a default would claim a
-    pricing nobody wired. ``steward`` is ``None`` where no steward shape is
+    pricing nobody wired. Nor has ``chatgpt_login``, whether codex's ChatGPT
+    login is present, which a codex arm needs to open: a default would claim
+    a login nobody read. ``steward`` is ``None`` where no steward shape is
     wired, and every steward trigger then skips as ``shape_disabled``.
     """
 
@@ -357,6 +359,7 @@ class ShadowCoordinatorDeps:
     read_task: Callable[[str], Awaitable[TaskRead]]
     read_production_plan: Callable[[str], dict | None]
     budget_spend: BudgetPricer
+    chatgpt_login: Callable[[], bool]
     resolve_candidate: Callable[[str], EvalConfig | None] = get_config_by_name
     steward: StewardShapeDeps | None = None
 
@@ -904,10 +907,11 @@ class ShadowCoordinator:
     def _arm_inputs(self, arms: Sequence[EvalConfig]) -> tuple[ArmInputs, ...]:
         """Each arm's candidate facts, read once its block is admitted."""
         since = self._deps.clock() - CREDIT_WINDOW
+        login = self._deps.chatgpt_login()
         return tuple(
             ArmInputs(
                 candidate=candidate.name,
-                has_credentials=candidate_has_credentials(candidate),
+                has_credentials=candidate_has_credentials(candidate, chatgpt_login=login),
                 credits_exhausted_recently=self._credits_exhausted_since(candidate.name, since),
             )
             for candidate in arms
