@@ -852,6 +852,10 @@ class StarvationWatchdogConfig(BaseModel):
     - ``park_blocked`` — the task owns a live park, one of whose modules is
       held by another task, for at least ``park_blocked_age_secs``.  It takes
       precedence over the other two and never pins.
+    - ``heal_blocked_by_merge_waiter`` — a main-health fix's live park waits
+      on a module held by a task whose merge request waits, undecided, in a
+      halted merge lane, for at least ``heal_blocked_by_merge_waiter_age_secs``
+      (task 12013).  It takes precedence over ``park_blocked`` and never pins.
 
     The eligibility age is measured from a durable wall-clock anchor stamped
     the first tick the task is a dispatch candidate
@@ -929,6 +933,22 @@ class StarvationWatchdogConfig(BaseModel):
             'held by another task before the park_blocked gate fires.  That gate '
             'files a level-1 INFO escalation naming the blocking holder and '
             'module, and never pins.  Must be > 0.  Default 14400s (4h).'
+        ),
+    )
+    heal_blocked_by_merge_waiter_age_secs: float = Field(
+        default=0.0,
+        ge=0,
+        description=(
+            'Minimum park age, in seconds, before the '
+            'heal_blocked_by_merge_waiter gate fires.  The gate covers a '
+            'main-health fix (metadata.main_health_signature) whose park waits '
+            'on a module held by a task whose merge request waits in a halted '
+            'merge lane: such a wait cannot end on its own.  It files a level-1 '
+            'escalation naming each such holder and its merge request, and '
+            'never pins.  0 (the default) fires on the first tick the '
+            'condition is seen.  It takes precedence over park_blocked.  '
+            '`enabled: false` silences it with the rest of the watchdog.  '
+            'Must be >= 0.'
         ),
     )
     auto_pin_max_concurrent: int = Field(
@@ -8439,6 +8459,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'starvation_watchdog.idle_secs',
         'starvation_watchdog.idle_only_secs',
         'starvation_watchdog.park_blocked_age_secs',
+        'starvation_watchdog.heal_blocked_by_merge_waiter_age_secs',
         'starvation_watchdog.auto_pin_max_concurrent',
         'starvation_watchdog.auto_pin_ttl_secs',
         'warm_base_hard_down.enabled',
