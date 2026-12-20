@@ -173,8 +173,7 @@ class TestABranchThatMergedMainCarriesItsResolvedTree:
     async def _n_merged_main(
         self, scene: BoundaryScene, *, then: Callable[[], Any] | None = None,
     ) -> tuple[Any, asyncio.Task[TaskReport | None], dict[str, str]]:
-        """S queued holding f.py; N's work, then main writes g.py, S lands, and N merges main resolving g.py."""
-        root = scene.git_ops.project_root
+        """S queued holding f.py; N's work, then S lands, main writes g.py, and N merges main resolving g.py."""
         s_request = await scene.queue_in_lane('S', {'f.py': 's\n'}, files=('f.py',))
         scene.agents.work['N'] = {'f.py': 's\nn\n', 'g.py': 'n\n'}
         seen: dict[str, str] = {}
