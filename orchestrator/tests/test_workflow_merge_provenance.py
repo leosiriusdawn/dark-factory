@@ -315,6 +315,14 @@ _CLASSIFICATION_CASES = [
     ),
 ]
 
+# The two call shapes of ``_has_prior_implementation``: no ``wt_head`` is the
+# bare iteration-log fallback, and a ``wt_head`` diverging from ``_make``'s
+# ``base_commit='oldbase'`` is the SHA-primary path with sha_diverges=True.
+_CALL_SHAPES = [
+    pytest.param(None, id='bare-fallback'),
+    pytest.param('newhead-diverged', id='sha-primary'),
+]
+
 
 @pytest.mark.asyncio
 class TestHasPriorImplementationClassification:
@@ -335,25 +343,16 @@ class TestHasPriorImplementationClassification:
     has_work reduce to exactly has_iter_log_work).
     """
 
+    @pytest.mark.parametrize('wt_head', _CALL_SHAPES)
     @pytest.mark.parametrize('entry, expected_has_work', _CLASSIFICATION_CASES)
-    async def test_bare_fallback_classification(
+    async def test_classification(
         self, tmp_path: Path, entry: dict, expected_has_work: bool,
+        wt_head: str | None,
     ):
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
         _write_legacy_line(f.artifacts, entry)
 
-        status = f.wf._has_prior_implementation()
-
-        assert status.has_work is expected_has_work
-
-    @pytest.mark.parametrize('entry, expected_has_work', _CLASSIFICATION_CASES)
-    async def test_sha_primary_classification_isolates_iter_log_term(
-        self, tmp_path: Path, entry: dict, expected_has_work: bool,
-    ):
-        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
-        _write_legacy_line(f.artifacts, entry)
-
-        status = f.wf._has_prior_implementation(wt_head='newhead-diverged')
+        status = f.wf._has_prior_implementation(wt_head=wt_head)
 
         assert status.has_work is expected_has_work
 
@@ -387,6 +386,7 @@ class TestPriorImplementationReadsIsWork:
     """Task 9178, row 8: ``_has_prior_implementation`` answers from each typed
     entry's is_work, and an agent's hand-appended line is never work."""
 
+    @pytest.mark.parametrize('wt_head', _CALL_SHAPES)
     @pytest.mark.parametrize(('lines', 'expected'), [
         pytest.param([_LEGACY_WORK_LINE], True, id='legacy-implementer-work'),
         pytest.param([_LEGACY_DEBUGGER_LINE], True, id='legacy-debugger'),
@@ -394,18 +394,15 @@ class TestPriorImplementationReadsIsWork:
         pytest.param([_AGENT_IMPLEMENTER_LINE], False, id='agent-line-only'),
         pytest.param([_LEGACY_ZERO_STEP_LINE, _AGENT_IMPLEMENTER_LINE], False, id='agent-line-beside-zero-step'),
     ])
-    def test_has_work_in_both_modes(self, tmp_path, lines, expected):
+    def test_has_work_in_both_modes(self, tmp_path, lines, expected, wt_head):
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path)
         write_raw_lines(f.artifacts, *lines)
 
-        fallback = f.wf._has_prior_implementation()
-        sha_primary = f.wf._has_prior_implementation(wt_head='diverged-head')
+        status = f.wf._has_prior_implementation(wt_head=wt_head)
 
-        assert fallback.has_work is expected
-        assert sha_primary.has_work is expected
+        assert status.has_work is expected
         typed, _ = f.artifacts.read_iteration_entries()
-        assert fallback.entries == typed
-        assert sha_primary.entries == typed
+        assert status.entries == typed
 
 
 # ---------------------------------------------------------------------------
