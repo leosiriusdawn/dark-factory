@@ -1,8 +1,9 @@
 """The typed iterations.jsonl ledger: ``IterationEntry`` kinds, writer-decided
 ``is_work``, and the one parser every reader goes through (task 9178, S9 γ).
 
-Drives only the public seams ``TaskArtifacts.append_iteration_entry`` and
-``TaskArtifacts.read_iteration_entries`` on a real ``TaskArtifacts``. Lines
+Drives the public seams ``TaskArtifacts.append_iteration_entry`` and
+``TaskArtifacts.read_iteration_entries`` on a real ``TaskArtifacts``, and the
+readers that consume what they return (the completion judge's prompt). Lines
 a test needs to hand-make (legacy orchestrator lines, agent-appended lines,
 corrupt lines) are written straight into the log file.
 """
@@ -11,10 +12,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.artifacts import (
     AgentAuthored,
     Amendment,
@@ -27,6 +31,7 @@ from orchestrator.artifacts import (
     StaleBaseReverify,
     TaskArtifacts,
 )
+from orchestrator.config import GitConfig, OrchestratorConfig
 
 
 @pytest.fixture
@@ -441,3 +446,91 @@ class TestCorruptAndMissing:
         entries, corrupt = artifacts.read_iteration_entries()
         assert len(entries) == 1
         assert corrupt == []
+
+
+# --- Row 8b: the completion judge reads orchestrator entries only -------------
+
+_AGENT_MARKER = 'AGENT-HAND-APPENDED-7f3c91'
+
+
+@pytest.fixture
+def briefing(tmp_path: Path) -> BriefingAssembler:
+    config = OrchestratorConfig(
+        project_root=tmp_path,
+        git=GitConfig(
+            main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees',
+        ),
+    )
+    return BriefingAssembler(config)
+
+
+_JUDGE_PLAN = {
+    'task_id': 'df_task_42',
+    'title': 'Add widget',
+    'analysis': 'Simple widget addition via TDD.',
+    'prerequisites': [],
+    'steps': [{'id': 'step-1', 'type': 'impl', 'description': 'Implement widget', 'status': 'done'}],
+}
+
+
+async def _judge_prompt(briefing: BriefingAssembler, entries) -> str:
+    with patch.object(BriefingAssembler, '_get_memory_context', return_value='# Context\n\n_stub_'):
+        return await briefing.build_completion_judge_prompt(
+            plan=_JUDGE_PLAN, iteration_log=entries, diff='diff --git a/w.py b/w.py\n',
+            task_id='df_task_42',
+        )
+
+
+def _recent_iterations_section(prompt: str) -> str:
+    assert '## Recent Iterations' in prompt
+    return prompt.split('## Recent Iterations', 1)[1].split('# Code Diff', 1)[0]
+
+
+class TestJudgePromptReadsOrchestratorEntriesOnly:
+    async def test_agent_line_is_excluded_and_counted(self, artifacts, briefing):
+        _write_raw_lines(
+            artifacts,
+            {'iteration': 1, 'agent': 'implementer', 'steps_completed': ['step-1'],
+             'committed': True, 'summary': 'orchestrator round one', 'source': 'orchestrator'},
+            {'iteration': 2, 'agent': 'implementer', 'steps_completed': ['step-1'],
+             'committed': True, 'summary': _AGENT_MARKER},
+            {'iteration': 2, 'agent': 'orchestrator', 'event': 'rebase', 'old_base': 'a' * 40,
+             'new_base': 'b' * 40, 'files_changed_on_main': [], 'distance_commits': 1,
+             'cohort': 'continuous', 'source': 'orchestrator', 'summary': 'orchestrator rebase'},
+        )
+        entries, _ = artifacts.read_iteration_entries()
+
+        section = _recent_iterations_section(await _judge_prompt(briefing, entries))
+
+        assert _AGENT_MARKER not in section
+        assert 'orchestrator round one' in section
+        assert 'orchestrator rebase' in section
+        assert re.search(r'\b1 agent-written\b.*\bexcluded\b', section)
+
+    async def test_only_agent_lines_renders_count_and_no_entry_lines(self, briefing):
+        entries = [AgentAuthored(raw={'summary': _AGENT_MARKER}), AgentAuthored(raw=['x'])]
+
+        section = _recent_iterations_section(await _judge_prompt(briefing, entries))
+
+        assert _AGENT_MARKER not in section
+        assert re.search(r'\b2 agent-written\b.*\bexcluded\b', section)
+        assert not [line for line in section.splitlines() if line.startswith('- ')]
+
+    async def test_no_agent_lines_no_exclusion_sentence(self, briefing):
+        entries = [ImplementerIteration(iteration=1, steps_completed=('s',), summary='round one')]
+
+        section = _recent_iterations_section(await _judge_prompt(briefing, entries))
+
+        assert 'round one' in section
+        assert 'agent-written' not in section
+        assert 'excluded' not in section
+
+    async def test_debugger_renders_its_verify_attempt(self, briefing):
+        entries = [DebuggerAttempt(
+            verify_attempt=3, commit='c' * 40, committed=True, dirty=False, summary='Debug fix for: lint',
+        )]
+
+        section = _recent_iterations_section(await _judge_prompt(briefing, entries))
+
+        assert 'verify attempt 3' in section
+        assert 'Debug fix for: lint' in section

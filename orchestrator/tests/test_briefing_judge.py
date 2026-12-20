@@ -17,6 +17,7 @@ from orchestrator.agents.briefing import (
     BriefingAssembler,
     CompletionJudgeVerdict,
 )
+from orchestrator.artifacts import AgentAuthored, ImplementerIteration, IterationEntry
 from orchestrator.config import GitConfig, OrchestratorConfig
 
 
@@ -98,10 +99,13 @@ class TestBuildCompletionJudgePrompt:
         assert '[diff truncated]' in prompt
 
     async def test_recent_iterations_capped_at_5(self, briefing, plan, small_diff):
-        iteration_log = [
-            {'iteration': i, 'agent': 'implementer', 'summary': f'iter {i} work'}
+        iteration_log: list[IterationEntry] = [
+            ImplementerIteration(iteration=i, steps_completed=(f'step-{i}',), summary=f'iter {i} work')
             for i in range(1, 11)
         ]
+        # Agent-written lines inside the window do not use up the cap of 5.
+        iteration_log[7:7] = [AgentAuthored(raw={'summary': 'agent a'})]
+        iteration_log[9:9] = [AgentAuthored(raw={'summary': 'agent b'})]
         with patch.object(
             BriefingAssembler, '_get_memory_context', return_value='# Context\n\n_stub_',
         ):
@@ -112,9 +116,11 @@ class TestBuildCompletionJudgePrompt:
                 task_id='df_task_42',
             )
 
-        # Only the last 5 entries (iterations 6..10) should appear
+        # Only the last 5 orchestrator entries (iterations 6..10) should appear
         assert 'iter 10 work' in prompt
         assert 'iter 6 work' in prompt
+        assert 'agent a' not in prompt
+        assert 'agent b' not in prompt
         # The earlier ones must not be present
         assert 'iter 1 work' not in prompt
         assert 'iter 5 work' not in prompt
