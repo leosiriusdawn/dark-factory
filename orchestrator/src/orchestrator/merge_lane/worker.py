@@ -3399,10 +3399,10 @@ async def _do_train_merge(
     6. ``wip_halted`` / ``done_wip_recovery`` / ``wip_recovery_no_advance`` /
        ``unmerged_state`` / ``stash_failed`` → halt-owning L1 escalation for
        trains (task 1599): ``_map_advance_failure`` can return any of these five
-       statuses.  For a *single* task they trigger automatic in-place recovery
-       in ``workflow.py``
-       (``_handle_wip_conflict`` / ``_handle_wip_recovery`` / etc.) — which
-       awaits escalation resolution before retrying.  For a train, the
+       statuses.  For a *single* task the ``workflow.py`` handlers
+       (``_handle_wip_conflict`` / ``_handle_wip_recovery`` / etc.) file the
+       halt-owning L1 and return without waiting (tasks 3537 and 4838).  For a
+       train, the
        GroupMergeRequest consumer gates on the orphan-halt probe:
 
            merge_worker.is_wip_halted AND halt_owner_esc_id is None
@@ -3418,17 +3418,14 @@ async def _do_train_merge(
          ``harness._on_escalation_resolved → unhalt_wip()`` (because
          ``set_halt_owner`` was called).
        • ``harness._rehydrate_merge_halt`` re-owns the L1 (category in
-         {wip_conflict, unmerged_state, stash_failed}) across restarts —
-         restart-survival parity with single tasks, with no harness change.
+         ``orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES``)
+         across restarts — restart-survival parity with single tasks, with no
+         harness change.
 
-       Two intentional remaining differences from the single-task path:
-       (i)  The train returns BLOCKED + re-dispatches rather than inline
-            wait-and-retry.  Inline-waiting reintroduces the cancellation-orphan
-            surface task 1448 had to harden; trains are multi-member so the
-            coroutine must not block waiting for human resolution.
-       (ii) ``done_wip_recovery`` escalates rather than returning DONE — the
-            merge landed on main but members were NOT flipped, a split-brain
-            that cannot safely map to the single-task DONE return.
+       One intentional remaining difference from the single-task path:
+       ``done_wip_recovery`` blocks the tip rather than returning DONE — the
+       merge landed on main but members were NOT flipped, a split-brain that
+       cannot safely map to the single-task DONE return.
 
     Implements PRD δ₁ spec §9.6:
     (a) Status pre-check — all members must be ``merge-deferred``.

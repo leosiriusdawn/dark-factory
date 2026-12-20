@@ -218,6 +218,7 @@ from orchestrator.main_health_fix_owner import ensure_fix_owner_for_escalation
 from orchestrator.main_tip_sweep_cadence import MainSweepColdControl, SweepSeedMode
 from orchestrator.mcp_lifecycle import McpLifecycle
 from orchestrator.merge_deferred_recovery import AbandonedMemberSweep
+from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
 from orchestrator.merge_halt_rehydration import rehydrate_merge_halt
 from orchestrator.merge_hold_intake import MergeHoldIntake
 from orchestrator.merge_lane import enqueue_merge_request
@@ -14449,8 +14450,9 @@ class Harness:
         owner.  (stash_failed is the main-checkout-hygiene halt category from
         task 2758: a park of project_root's dirty tracked tree failed.)
 
-        This method selects the preserved level-≥1 records of the relevant
-        categories from the settled post-dismissal queue and hands them to
+        This method selects the preserved level-≥1 records whose category is
+        in ``orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES``
+        from the settled post-dismissal queue and hands them to
         ``orchestrator/src/orchestrator/merge_halt_rehydration.py::rehydrate_merge_halt``,
         which re-tests project_root's hygiene predicate and, when it holds,
         restores the (halted, owner-registered) state, so the existing
@@ -14485,6 +14487,10 @@ class Harness:
         auto-dismissed at startup by ``dismiss_all_pending``, so honouring one
         would resurrect a halt from a record nothing will ever resolve.
 
+        ``worktree_rebase_conflict`` is deliberately absent from the category
+        set: a conflict inside one task's worktree never owns a merge-queue
+        halt (task 4838).
+
         Returns the escalation id that now owns the halt, or None if no action
         was taken.
         """
@@ -14494,7 +14500,7 @@ class Harness:
         candidates = [
             esc for esc in self._escalation_queue.get_pending()
             if esc.level >= 1
-            and esc.category in {'wip_conflict', 'unmerged_state', 'stash_failed'}
+            and esc.category in MERGE_HALT_CATEGORIES
         ]
         return await rehydrate_merge_halt(
             candidates,

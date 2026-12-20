@@ -3970,16 +3970,20 @@ class TaskWorkflow:
                 # than snapshotting conflict markers verbatim.  Route to a
                 # targeted per-task BLOCKED + human L1 — the steward corrective
                 # loop cannot resolve a conflicted worktree, so skip it entirely
-                # (mirrors the VerifyInfraError/infra_issue handling above, not
-                # _file_halt_owning_l1, which is merge-queue-halt ownership and
-                # irrelevant to a task-worktree rebase).
+                # (mirrors the VerifyInfraError/infra_issue handling above).
+                # This is a per-task worktree conflict that owns NO merge-queue
+                # halt, so it files worktree_rebase_conflict (task 4838), which
+                # sits outside merge_halt_escalation.MERGE_HALT_CATEGORIES:
+                # restart rehydration and the never-auto-resolve routing never
+                # see it.  The default dry-run spawn stays: a worktree-scoped
+                # investigation IS useful here.
                 logger.warning(
                     'Task %s: WorktreeConflictError escaped run() — %s',
                     self.task_id, e,
                 )
                 return await self._mark_blocked(
                     f'{disp.reason_prefix} ({e})',
-                    category='wip_conflict',
+                    category='worktree_rebase_conflict',
                     escalate_to_human=disp.escalate_to_human,
                     disposition=disp,
                 )
@@ -15837,7 +15841,7 @@ class TaskWorkflow:
           Resolving the returned L1 triggers harness._on_escalation_resolved →
           unhalt_wip() because ``_submit_halt_owning_escalation`` registered this
           workflow as halt owner.  harness._rehydrate_merge_halt re-owns the L1
-          across restarts (category in {wip_conflict, unmerged_state, stash_failed}).
+          across restarts (category in merge_halt_escalation.MERGE_HALT_CATEGORIES).
         """
         status = result.status
         category, summary, detail = self._build_wip_halt_escalation_text(

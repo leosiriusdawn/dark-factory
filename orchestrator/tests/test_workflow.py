@@ -2661,7 +2661,9 @@ class TestSpawnDryRunUnblockBlockClass:
 # task 2282: a WorktreeConflictError surfacing from the execute/verify path
 # (e.g. a WIP-save commit() hitting an unresolved stash-pop conflict during
 # _inter_iteration_rebase) must halt the task with a targeted human
-# escalation (category='wip_conflict'), not the generic 'Workflow error:'
+# escalation (category='worktree_rebase_conflict' since task 4838: a
+# task-worktree conflict owns no merge-queue halt, so it is not a
+# MERGE_HALT_CATEGORIES member), not the generic 'Workflow error:'
 # steward-routed path. Mirrors test_workflow_verify_infra_resume.py's
 # TestBareInfraOSErrorDefensiveNet fixture/patch convention for exercising
 # run()'s top-level exception routing without a full plan/execute setup.
