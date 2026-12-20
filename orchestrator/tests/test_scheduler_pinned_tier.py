@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
-from _park_test_helpers import ParkWorld, make_task, park_world
+from _park_test_helpers import ParkWorld, event_data_for, event_payloads, make_task, park_world
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from shared.task_priorities import PINNED
@@ -199,3 +199,101 @@ async def test_while_paused_an_own_pin_stays_fresh_and_an_inherited_one_is_the_l
     assert w.scheduler.task_priority('A').tier == PINNED, (
         'an inherited pin is as old as the last tick (PRD 6.2)'
     )
+
+
+# ---------------------------------------------------------------------------
+# One ranked dispatch order: the pinned tier first by pin order, then score
+# (rows 15, 16, 19)
+# ---------------------------------------------------------------------------
+
+
+def _ticks(w: ParkWorld) -> list[dict]:
+    return [payload['data'] for payload in event_payloads(w.store, 'scheduler_tick')]
+
+
+async def _dispatch_order(w: ParkWorld, ticks: int) -> list[str | None]:
+    order: list[str | None] = []
+    for _ in range(ticks):
+        result = await w.scheduler.acquire_next()
+        order.append(None if result is None else result.task_id)
+    return order
+
+
+@pytest.mark.asyncio
+async def test_row_15_a_pinned_tasks_prerequisite_goes_before_a_critical_task(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    w = _world(schedulers, tmp_path, [
+        _task('A', 'low', ['a.py']),
+        _task('B', 'polish', ['b.py'], 'A'),
+        _task('C', 'critical', ['c.py']),
+    ], pinned=('B',))
+
+    first = await w.scheduler.acquire_next()
+
+    assert first is not None and first.task_id == 'A'
+    assert _ticks(w)[-1]['terminal_phase'] == 'select_pins'
+    assert [d['priority'] for d in event_data_for(w.store, 'lock_acquired', 'A')] == ['low'], (
+        'lock_acquired carries the base tier'
+    )
+    second = await w.scheduler.acquire_next()
+    assert second is not None and second.task_id == 'C'
+
+
+@pytest.mark.asyncio
+async def test_row_16_prerequisites_dispatch_in_their_pin_order(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    w = _world(schedulers, tmp_path, [
+        _task('A1', 'low', ['a1.py']),
+        _task('A2', 'low', ['a2.py']),
+        _task('B', 'polish', ['b.py'], 'A1'),
+        _task('C', 'polish', ['c.py'], 'A2'),
+    ], pinned=('C', 'B'))
+    assert (_pin_order(w, 'C'), _pin_order(w, 'B')) == (1, 2)
+
+    assert await _dispatch_order(w, 2) == ['A2', 'A1']
+
+
+@pytest.mark.asyncio
+async def test_inside_one_pin_order_the_score_decides(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    w = _world(schedulers, tmp_path, [
+        _task('1', 'low', ['lo.py']),
+        _task('2', 'high', ['hi.py']),
+        _task('B', 'polish', ['b.py'], '1', '2'),
+    ], pinned=('B',))
+
+    assert await _dispatch_order(w, 2) == ['2', '1']
+
+
+@pytest.mark.asyncio
+async def test_a_lock_blocked_pinned_tier_candidate_does_not_stop_the_next(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    w = _world(schedulers, tmp_path, [
+        _task('H', 'low', ['h.py'], status='in-progress'),
+        _task('A1', 'high', ['h.py']),
+        _task('A2', 'low', ['a2.py']),
+        _task('C', 'critical', ['c.py']),
+        _task('B', 'polish', ['b.py'], 'A1', 'A2'),
+    ], pinned=('B',))
+    assert w.scheduler.lock_table.try_acquire('H', ['h.py'])
+
+    result = await w.scheduler.acquire_next()
+
+    assert result is not None and result.task_id == 'A2'
+
+
+@pytest.mark.asyncio
+async def test_row_19_stored_pins_dispatch_in_pin_order(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    w = _world(schedulers, tmp_path, [
+        _task('P1', 'low', ['p1.py']),
+        _task('P2', 'critical', ['p2.py']),
+        _task('P3', 'high', ['p3.py']),
+    ], pinned=('P1', 'P2', 'P3'))
+
+    assert await _dispatch_order(w, 3) == ['P1', 'P2', 'P3']

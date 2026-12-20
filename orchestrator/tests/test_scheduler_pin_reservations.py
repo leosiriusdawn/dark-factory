@@ -920,3 +920,59 @@ async def test_snapshot_lists_pin_reservations_apart_from_fairness_parks(schedul
     assert on_disk['pin_reservations'] == snapshot.to_json()['pin_reservations'], (
         'the tick-end snapshot write carries the same pin reservations'
     )
+
+
+# ---------------------------------------------------------------------------
+# Row 17 (task 9939) — inherited prerequisites compete for the one reservation
+# ---------------------------------------------------------------------------
+
+
+def _blocked_prerequisites_world(schedulers: Schedulers, tmp_path) -> ParkWorld:
+    """B (polish) pinned, with three unfinished prerequisites, each lock-blocked by a holder.
+
+    A1 (high) needs h1, A2 (medium) h2, A3 (low) h3; H1..H3 hold them.  In rank
+    order (score, then id) A1 is first.
+    """
+    w = park_world(schedulers, tmp_path, pinned=('B',))
+    for n in (1, 2, 3):
+        assert w.scheduler.lock_table.try_acquire(f'H{n}', [f'h{n}.py'])
+    b = make_task('B', 'polish', ['b.py'])
+    b['dependencies'] = ['A1', 'A2', 'A3']
+    w.scheduler.get_tasks = AsyncMock(return_value=[
+        *[make_task(f'H{n}', 'low', [f'h{n}.py'], status='in-progress') for n in (1, 2, 3)],
+        make_task('A1', 'high', ['h1.py']),
+        make_task('A2', 'medium', ['h2.py']),
+        make_task('A3', 'low', ['h3.py']),
+        b,
+    ])
+    return w
+
+
+@pytest.mark.asyncio
+async def test_row_17_inherited_prerequisites_share_one_bounded_reservation(schedulers: Schedulers, tmp_path):
+    w = _blocked_prerequisites_world(schedulers, tmp_path)
+    order = w.overrides.get_overrides(w.root)['B'].pin_order
+
+    assert await w.scheduler.acquire_next() is None
+
+    assert list(w.scheduler.get_state_snapshot().pin_reservations) == ['A1'], (
+        'one head, the first in rank order; the cap is unchanged'
+    )
+    assert [d['pin_order'] for d in event_data_for(w.store, 'reservation_installed', 'A1')] == [order]
+    heads = {
+        tid: [d['head'] for d in event_data_for(w.store, 'pin_blocked', tid)]
+        for tid in ('A1', 'A2', 'A3')
+    }
+    assert heads == {'A1': [True], 'A2': [False], 'A3': [False]}
+    assert all(
+        d['pin_order'] == order for tid in ('A1', 'A2', 'A3')
+        for d in event_data_for(w.store, 'pin_blocked', tid)
+    )
+
+    w.overrides.clear_override(w.root, 'B', 'pinned')
+    await w.scheduler.acquire_next()
+
+    assert event_data_for(w.store, 'reservation_expired', 'A1') == [
+        {'reason': 'unpinned', 'source': 'pin'},
+    ]
+    assert w.scheduler.lock_table.snapshot_pin_reservations() == {}
