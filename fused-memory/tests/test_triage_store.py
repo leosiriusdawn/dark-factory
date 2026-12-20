@@ -1681,6 +1681,7 @@ class TestObservationEvidence:
         GapReason.OBSERVER_CLOSED,
         GapReason.LIFETIME_TAKEN,
         GapReason.INTERRUPTED,
+        GapReason.UNDECODABLE_JOURNAL_ROW,
     ])
     async def test_record_gaps_refuses_a_gap_counted_per_write(self, store: TriageStore, reason: GapReason):
         """A gap counted once per write_op_id never enters as a bare count, so one write cannot count twice."""

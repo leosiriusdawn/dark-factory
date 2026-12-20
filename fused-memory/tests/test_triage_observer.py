@@ -1217,14 +1217,13 @@ class TestUndecodableJournalRows:
         await journal_intent(journal, healthy, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-h',))
         faults = settling.status().journal_faults
 
-        for _ in range(2):
-            counts = await settling.settle_offered(10)
-            assert counts == {SettleOutcome.SETTLED: 1} or counts == {}
+        passes = [await settling.settle_offered(10) for _ in range(2)]
 
+        assert [dict(counts) for counts in passes] == [{SettleOutcome.SETTLED: 1}, {}]
         assert (await _record(store, healthy)).state is TrialState.SETTLED
         assert (await _record(store, poisoned)).state is TrialState.OFFERED
         status = settling.status()
-        assert status.undecodable_rows == 2
+        assert status.undecodable_reads == 2
         assert status.journal_faults == faults
 
     @pytest.mark.asyncio
@@ -1244,7 +1243,29 @@ class TestUndecodableJournalRows:
         first = await settling.audit_journal(50)
         again = await settling.audit_journal(50)
 
-        assert (first.scanned, first.gaps) == (2, {GapReason.MISSING_OFFER: 1})
+        assert first.scanned == 2
+        assert first.gaps == {GapReason.MISSING_OFFER: 1, GapReason.UNDECODABLE_JOURNAL_ROW: 1}
         assert again.scanned == 0
-        assert settling.status().undecodable_rows == 1
-        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
+        assert settling.status().undecodable_reads == 1
+        gaps = await store.gap_counts(epoch.epoch_id)
+        assert gaps[GapReason.UNDECODABLE_JOURNAL_ROW] == 1
+        assert gaps[GapReason.MISSING_OFFER] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_poisoned_row_of_an_enrolled_write_is_no_gap(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock,
+    ):
+        store, epoch = live
+        (enrolled,) = await _enrolled(settling, capture('wk-enrolled'))
+        await journal_write_op(journal, enrolled)
+        _poison(journal, await journal_intent(
+            journal, enrolled, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-e',),
+        ))
+        clock.advance(GRACE * 2)
+
+        await settling.audit_journal(50)
+
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.UNDECODABLE_JOURNAL_ROW] == 0
+        assert (await _record(store, enrolled)).state is TrialState.OFFERED
+        assert settling.status().undecodable_reads == 1
