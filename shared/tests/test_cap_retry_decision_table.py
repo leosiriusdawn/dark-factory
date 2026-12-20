@@ -85,7 +85,6 @@ def _facts(result: AgentResult, **kw) -> AttemptFacts:
     base = {
         'result': result,
         'backend': 'claude',
-        'gated': True,
         'leases_account': True,
         'armed': False,
         'cli_rejections_used': 0,
@@ -262,7 +261,7 @@ class TestRowBackendWindow:
         # REAL_CLI_CAP_HIT_MESSAGES[2] names a reset 3h after the moment it
         # was classified; observe it then so the expected wait is exact.
         observed_at = decision.outcome.resets_at - timedelta(hours=3)
-        step = decide(decision, _facts(result, gated=False, observed_at=observed_at), _policy())
+        step = decide(decision, _facts(result, observed_at=observed_at), _policy())
         assert step == Wait(seconds=10800.0, then=Then.RESUME_IF_ELIGIBLE, cap_hits=1)
 
     def test_an_unattributed_cap_waits_its_window_then_resumes_if_eligible(self) -> None:
@@ -278,34 +277,46 @@ class TestRowBackendWindow:
         assert isinstance(decision.outcome, CapHit)
         step = decide(
             decision,
-            _facts(result, backend='codex', gated=False, leases_account=False),
+            _facts(result, backend='codex', leases_account=False),
             _policy(),
         )
         assert step == Wait(seconds=5.0, then=Then.FRESH, cap_hits=1)
 
+    def test_a_long_run_of_hits_stays_at_the_cap_and_never_overflows(self) -> None:
+        # Unbounded patience (the default 14-day park) on a backend that names
+        # no reset reaches thousands of hits at 300 s each; 5.0 * 2**1024
+        # raised OverflowError before the doublings were clamped.
+        result = _result(output='You have hit your usage limit.', cost_usd=0.0)
+        step = decide(
+            _decision(result, backend='codex'),
+            _facts(result, backend='codex', leases_account=False, cap_hits=4000),
+            _policy(),
+        )
+        assert step == Wait(seconds=300.0, then=Then.FRESH, cap_hits=4001)
+
     @pytest.mark.parametrize(
-        ('verdict', 'gated'),
-        [(AccountVerdict.NOT_ACCOUNT, False), (AccountVerdict.UNATTRIBUTED_CAP, True)],
+        'verdict',
+        [AccountVerdict.NOT_ACCOUNT, AccountVerdict.UNATTRIBUTED_CAP],
         ids=['ungated', 'unattributed'],
     )
-    def test_the_count_bound_gives_up_ungated_or_unattributed(self, verdict, gated) -> None:
+    def test_the_count_bound_gives_up_ungated_or_unattributed(self, verdict) -> None:
         result = _cap()
         step = decide(
-            _decision(result, verdict), _facts(result, gated=gated), _policy(max_cap_retries=1),
+            _decision(result, verdict), _facts(result), _policy(max_cap_retries=1),
         )
         assert isinstance(step, GiveUp)
         assert 'max cap-retries bound (1)' in step.why and step.cap_hits == 1
 
     @pytest.mark.parametrize(
-        ('verdict', 'gated'),
-        [(AccountVerdict.NOT_ACCOUNT, False), (AccountVerdict.UNATTRIBUTED_CAP, True)],
+        'verdict',
+        [AccountVerdict.NOT_ACCOUNT, AccountVerdict.UNATTRIBUTED_CAP],
         ids=['ungated', 'unattributed'],
     )
-    def test_the_wall_clock_bound_gives_up_ungated_or_unattributed(self, verdict, gated) -> None:
+    def test_the_wall_clock_bound_gives_up_ungated_or_unattributed(self, verdict) -> None:
         result = _cap()
         step = decide(
             _decision(result, verdict),
-            _facts(result, gated=gated, elapsed_secs=61.0),
+            _facts(result, elapsed_secs=61.0),
             _policy(cap_wait_sanity_secs=60.0),
         )
         assert isinstance(step, GiveUp)
@@ -448,12 +459,12 @@ class TestUngated:
         )
         assert isinstance(decision.outcome, CapHit)
         observed_at = decision.outcome.resets_at - timedelta(hours=3)
-        step = decide(decision, _facts(result, gated=False, observed_at=observed_at), _policy())
+        step = decide(decision, _facts(result, observed_at=observed_at), _policy())
         assert step == Wait(seconds=10800.0, then=Then.RESUME_IF_ELIGIBLE, cap_hits=1)
 
     def test_an_ungated_rejected_resume_retries_fresh(self) -> None:
         result = _resume_rejected()
-        step = decide(_decision(result), _facts(result, gated=False, armed=True), _policy())
+        step = decide(_decision(result), _facts(result, armed=True), _policy())
         assert step == RetryFresh(FreshReason.RESUME_REJECTED)
 
 

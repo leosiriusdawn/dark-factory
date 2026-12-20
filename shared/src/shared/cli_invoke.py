@@ -242,8 +242,10 @@ def _backend_window_wait_secs(resets_at: datetime | None, hits: int, now: dateti
     """Seconds to wait out a non-pool backend's cap window: the cooldown
     doubling per consecutive hit, or until *resets_at* when that is later. The
     floor holds when a named reset has already passed, so a backend that keeps
-    naming it is never redispatched back to back."""
-    backoff = min(_CAP_HIT_COOLDOWN_SECS * 2 ** (hits - 1), _MAX_CAP_COOLDOWN_SECS)
+    naming it is never redispatched back to back. The doublings are clamped
+    well past the cap, as in ``_pool_cooldown_secs``, so a long run of hits
+    cannot overflow the float conversion."""
+    backoff = min(_CAP_HIT_COOLDOWN_SECS * 2 ** min(hits - 1, 32), _MAX_CAP_COOLDOWN_SECS)
     if resets_at is None:
         return backoff
     return max(backoff, (resets_at - now).total_seconds())
@@ -379,7 +381,6 @@ class AttemptFacts:
 
     result: AgentResult
     backend: str
-    gated: bool
     leases_account: bool
     armed: bool
     cli_rejections_used: int
@@ -405,7 +406,6 @@ class ReturnReason(StrEnum):
     MODEL_NOT_FOUND = 'model_not_found'
     SERVER_ERROR = 'server_error'
     TIMED_OUT_WITH_PROGRESS = 'timed_out_with_progress'
-    UNATTRIBUTED_CAP = 'unattributed_cap'
     CLI_REJECTION_SPENT = 'cli_rejection_spent'
     RESUME_FAILED = 'resume_failed'
     FINISHED = 'finished'
@@ -506,11 +506,14 @@ def decide(decision: Decision, attempt: AttemptFacts, policy: RetryPolicy) -> St
     # 4: a resume that wedged with no output; re-resuming it repeats the hang.
     if isinstance(outcome, ZeroOutputWedge) and attempt.armed:
         return RetryFresh(FreshReason.WEDGED_RESUME)
-    # 5: a backend's own cap on a call that spends no pool account; wait its window.
-    if attempt.gated and isinstance(outcome, CapHit) and not attempt.leases_account:
+    # 5: a cap no pool account can fail over (ungated, an account-less slot, or
+    # a cap attributed to no account): wait its own window, then resume if
+    # eligible on a pool backend, else retry fresh. A cap never ends the call.
+    if isinstance(outcome, CapHit) and verdict is not AccountVerdict.CAPPED:
         hits = attempt.cap_hits + 1
         seconds = _backend_window_wait_secs(outcome.resets_at, hits, attempt.observed_at)
-        return _wait_or_give_up(seconds, Then.FRESH, hits, attempt, policy)
+        then = Then.RESUME_IF_ELIGIBLE if attempt.leases_account else Then.FRESH
+        return _wait_or_give_up(seconds, then, hits, attempt, policy)
     # 6: the leased account is capped; cool down, then resume if eligible.
     if verdict is AccountVerdict.CAPPED:
         hits = attempt.cap_hits + 1
@@ -526,8 +529,6 @@ def decide(decision: Decision, attempt: AttemptFacts, policy: RetryPolicy) -> St
     if attempt.armed and is_resume_rejected(result):
         return RetryFresh(FreshReason.RESUME_REJECTED)
     # 10: returned; the reason says which kind of ending it was.
-    if verdict is AccountVerdict.UNATTRIBUTED_CAP:
-        return Return(ReturnReason.UNATTRIBUTED_CAP)
     if is_cli_invocation_rejected(result):
         return Return(ReturnReason.CLI_REJECTION_SPENT)
     if attempt.armed and not result.success:
@@ -622,8 +623,6 @@ def _return_note(reason: ReturnReason, decision: Decision, attempt: AttemptFacts
                 f'resumed invocation timed out WITH progress (transcript_turns='
                 f'{result.transcript_turns}) — returned for the caller to re-resume'
             )
-        case ReturnReason.UNATTRIBUTED_CAP:
-            return f'cap hit attributable to no account ({outcome!r}) — returned, not waited out'
         case ReturnReason.CLI_REJECTION_SPENT:
             return (
                 f'CLI rejected the invocation before any model turn again, its '
@@ -1090,10 +1089,9 @@ async def invoke_with_cap_retry(
         invoke_kwargs.setdefault('backend', backend)
 
     # One executor for gated and ungated calls (S20 C7). Ungated, there is no
-    # pool to fail over to: the attempt is classified here, its verdict is
-    # NOT_ACCOUNT, and decide's gated-only rows (1, 5, 6) cannot match, so a
-    # cap is returned; the pre-turn-rejection and rejected-resume retries
-    # still apply.
+    # pool to fail over to: the attempt is classified here and its verdict is
+    # NOT_ACCOUNT, so the pool rows (1, 6) cannot match, while decide's row 5
+    # still waits a cap out at its own window (Leo's rule 2026-12-20).
     leases_account = _spends_leased_account(backend, invoke_kwargs)
     slot_kwargs = {} if work_class is None else {'work_class': work_class}
     placement_kwargs: dict[str, Any] = {} if placement is None else {'placement': placement}
@@ -1218,7 +1216,6 @@ async def invoke_with_cap_retry(
         facts = AttemptFacts(
             result=result,
             backend=backend,
-            gated=usage_gate is not None,
             leases_account=leases_account,
             armed=last_resumed,
             cli_rejections_used=cli_input_rejected_retries,
@@ -1287,9 +1284,8 @@ async def invoke_with_cap_retry(
             outcome = decision.outcome
             resets_at = outcome.resets_at if isinstance(outcome, CapHit) else None
             logger.warning(
-                f'{label}: {backend} cap hit (resets_at={resets_at}) is not the '
-                f"leased Claude account's cap — sleeping {step.seconds:.0f}s then "
-                f'retrying fresh on account {account_name}',
+                f'{label}: cap hit no pool account can fail over (backend={backend}, '
+                f'resets_at={resets_at}) — sleeping {step.seconds:.0f}s then retrying fresh',
             )
         else:
             # Cross-account resume is measured safe: plans/cross-account-resume-measurement.md.

@@ -9,7 +9,6 @@ every persisted scoring field.
 
 from __future__ import annotations
 
-import functools
 import logging
 from pathlib import Path
 from typing import Literal
@@ -31,6 +30,7 @@ from _eval_refusal import (
     CLAUDE_INIT_STDERR,
     CODEX_INIT_STDERR,
     REFUSAL_TEXT,
+    cap_retry_without_patience,
     claude_answer_without_plan,
     claude_launch_failure,
     codex_answer_without_plan,
@@ -70,6 +70,7 @@ from orchestrator.evals.measurement import (
     Scored,
     Unmeasured,
     UnmeasuredCause,
+    clip_reason,
 )
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.evals.profile import apply_eval_profile
@@ -169,6 +170,14 @@ class TestEvalMetricsInvocationErrorField:
 # Real AgentResult refusal shapes the runner tests feed the architect. The
 # classifier's own unit tests live in test_eval_measurement.py.
 # ---------------------------------------------------------------------------
+
+# What a capped architect cell records since Leo's rule (2026-12-20): the loop
+# waits the cap out, and cap_retry_without_patience spends its patience at once.
+_LOOP_GAVE_UP = clip_reason(
+    'Architect eval df_task_2605 × architect-sonnet-high: all accounts capped '
+    'after 1 retries (0.0s elapsed)'
+)
+
 
 def _codex_cap_agent_result():
     """A CODEX cap body — matched only by CODEX_CAP_PATTERNS, never by claude's.
@@ -344,13 +353,12 @@ class TestRunArchitectEval:
         assert result.metrics['cap_tainted'] is False
         assert result.metrics['plan_quality'] is not None
 
-    @pytest.mark.parametrize('arch_result_factory', [
-        None,
-        pytest.param(functools.partial(refused_agent_result, cost_usd=0.0),
-                     id='refused_agent_result'),
+    @pytest.mark.parametrize('capped', [
+        False,
+        pytest.param(True, id='refused_agent_result'),
     ])
     async def test_plan_only_cell_records_tests_pass_as_unknown(
-        self, arch_result_factory,
+        self, capped,
     ):
         """A plan-only cell collected NO test signal — ``tests_pass`` is None.
 
@@ -372,7 +380,8 @@ class TestRunArchitectEval:
         result, _ = await run_architect_eval_hermetic(
             self._cfg(),
             produced_plan=well_formed_plan(),
-            arch_result=arch_result_factory() if arch_result_factory else None,
+            arch_result=refused_agent_result(cost_usd=0.0) if capped else None,
+            cap_retry=cap_retry_without_patience() if capped else None,
         )
 
         assert result.metrics['tests_pass'] is None
@@ -396,6 +405,7 @@ class TestRunArchitectEval:
             self._cfg(),
             produced_plan=plan,
             arch_result=refused_agent_result(cost_usd=0.0),
+            cap_retry=cap_retry_without_patience(),
         )
 
         # The measurement SURVIVES: scored on the deterministic floor, kept in
@@ -408,7 +418,7 @@ class TestRunArchitectEval:
         # The refusal is still RECORDED, so a reader knows the LLM judge never
         # ran on this cell...
         assert only_record(result.metrics) == {
-            'stage': 'architect', 'cause': 'cap_hit', 'reason': REFUSAL_TEXT,
+            'stage': 'architect', 'cause': 'cap_exhausted', 'reason': _LOOP_GAVE_UP,
         }
         # ...and the judge is still skipped: in the same cap window it would 429
         # too, and the floor is the exact degradation a judge failure takes.
@@ -441,6 +451,7 @@ class TestRunArchitectEval:
             self._cfg(),
             produced_plan=stub_with_steps(empty_steps),
             arch_result=refused_agent_result(cost_usd=0.0),
+            cap_retry=cap_retry_without_patience(),
         )
 
         assert result.metrics['cap_tainted'] is True
@@ -449,7 +460,7 @@ class TestRunArchitectEval:
         assert result.metrics['plan_steps'] == 0
 
         record = only_record(result.metrics)
-        assert (record['stage'], record['cause']) == ('architect', 'cap_hit')
+        assert (record['stage'], record['cause']) == ('architect', 'cap_exhausted')
 
         # Nothing to judge, and inside the cap window the judge would 429 too.
         mocks['judge'].assert_not_called()
@@ -502,14 +513,17 @@ class TestRunArchitectEval:
         )
         result, _ = await run_architect_eval_hermetic(
             codex_cfg, produced_plan={}, arch_result=_codex_cap_agent_result(),
+            cap_retry=cap_retry_without_patience(),
         )
+        # Classified a cap, so the loop waited it out until its patience was spent.
         record = only_record(result.metrics)
-        assert (record['stage'], record['cause']) == ('architect', 'cap_hit')
+        assert (record['stage'], record['cause']) == ('architect', 'cap_exhausted')
         assert result.metrics['cap_tainted'] is True
 
         # Same payload, claude candidate: the codex table is never consulted.
         claude_result, _ = await run_architect_eval_hermetic(
             self._cfg(), produced_plan={}, arch_result=_codex_cap_agent_result(),
+            cap_retry=cap_retry_without_patience(),
         )
         assert claude_result.metrics['invocation_errors'] is None
         assert claude_result.metrics['cap_tainted'] is False
@@ -574,13 +588,14 @@ class TestRunArchitectEval:
             self._cfg(),
             produced_plan={},
             arch_result=refused_agent_result(cost_usd=0.0),
+            cap_retry=cap_retry_without_patience(),
         )
 
         # The cell is marked as NOT a content measurement, naming the refused
         # STAGE, the typed cause and the CLI's own words.
         assert result.metrics['cap_tainted'] is True
         assert result.metrics['invocation_errors'] == [
-            {'stage': 'architect', 'cause': 'cap_hit', 'reason': REFUSAL_TEXT},
+            {'stage': 'architect', 'cause': 'cap_exhausted', 'reason': _LOOP_GAVE_UP},
         ]
 
         # ...so the score is the explicit null, NOT a fabricated zero.
@@ -715,7 +730,10 @@ class TestArchitectCellCarriesReplayFrame:
             id='harness-error',
         ),
         pytest.param(
-            lambda: {'produced_plan': {}, 'arch_result': refused_agent_result(cost_usd=0.0)},
+            lambda: {
+                'produced_plan': {}, 'arch_result': refused_agent_result(cost_usd=0.0),
+                'cap_retry': cap_retry_without_patience(),
+            },
             id='cap-tainted',
         ),
     ])
@@ -945,6 +963,7 @@ class TestJudgedWithoutReference:
             self._cfg(),
             produced_plan={},
             arch_result=refused_agent_result(cost_usd=0.0),
+            cap_retry=cap_retry_without_patience(),
             task_override=arch_task_no_reference(),
             reference_diff='',
         )
@@ -1041,6 +1060,7 @@ class TestJudgedWithoutReference:
                 self._cfg(),
                 produced_plan={},
                 arch_result=refused_agent_result(cost_usd=0.0),
+                cap_retry=cap_retry_without_patience(),
                 task_override=arch_task_no_reference(),
                 reference_diff='',
             )
@@ -1294,9 +1314,8 @@ _FLOORED_STEPLESS = {
     'judge_cost_usd': 0.0, 'judged_without_reference': False,
     'cost_usd': 1.23, 'cost_source': 'cli',
 }
-_CAP_HIT_RECORD = {
-    'stage': 'architect', 'cause': 'cap_hit',
-    'reason': "You've hit your session limit · resets 8pm",
+_CAP_LOOP_GAVE_UP_RECORD = {
+    'stage': 'architect', 'cause': 'cap_exhausted', 'reason': _LOOP_GAVE_UP,
 }
 _CAP_EXHAUSTED_RECORD = {
     'stage': 'architect', 'cause': 'cap_exhausted',
@@ -1335,24 +1354,30 @@ _PERSISTED_FIELD_ROWS = [
         id='healthy-create-plan-stub',
     ),
     pytest.param(
-        lambda: {'produced_plan': {}, 'arch_result': refused_agent_result(cost_usd=0.0)},
+        lambda: {
+            'produced_plan': {}, 'arch_result': refused_agent_result(cost_usd=0.0),
+            'cap_retry': cap_retry_without_patience(),
+        },
         {
             **_ARCHITECT_CELL_STAMPS, **_NO_USAGE, **_UNSPENT_UNJUDGED,
             'outcome': 'blocked', 'plan_quality': None, 'cap_tainted': True,
-            'invocation_errors': [_CAP_HIT_RECORD], 'plan_steps': 0,
-            'terminal_kind': 'none', 'workflow_duration_ms': 1200,
+            'invocation_errors': [_CAP_LOOP_GAVE_UP_RECORD], 'plan_steps': 0,
+            'terminal_kind': 'none',
         },
-        id='cap-refusal-no-plan',
+        id='cap-patience-spent-no-plan',
     ),
     pytest.param(
-        lambda: {'produced_plan': well_formed_plan(), 'arch_result': refused_agent_result(cost_usd=0.0)},
+        lambda: {
+            'produced_plan': well_formed_plan(), 'arch_result': refused_agent_result(cost_usd=0.0),
+            'cap_retry': cap_retry_without_patience(),
+        },
         {
             **_ARCHITECT_CELL_STAMPS, **_NO_USAGE, **_UNSPENT_UNJUDGED,
             'outcome': 'blocked', 'plan_quality': 1.0, 'cap_tainted': False,
-            'invocation_errors': [_CAP_HIT_RECORD], 'plan_steps': 4,
-            'terminal_kind': 'planned', 'workflow_duration_ms': 1200,
+            'invocation_errors': [_CAP_LOOP_GAVE_UP_RECORD], 'plan_steps': 4,
+            'terminal_kind': 'planned',
         },
-        id='cap-refusal-scorable-plan',
+        id='cap-patience-spent-scorable-plan',
     ),
     pytest.param(
         lambda: {'produced_plan': well_formed_plan(), 'invoke_side_effect': TimeoutError()},
