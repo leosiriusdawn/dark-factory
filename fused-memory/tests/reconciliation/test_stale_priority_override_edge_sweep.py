@@ -40,13 +40,14 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import complete_paged_read, incomplete_paged_read
+from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
 
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_CENSUS_UNAVAILABLE,
@@ -132,63 +133,31 @@ def _make_memory_service() -> MagicMock:
     memory_service.update_edge = AsyncMock()
     return memory_service
 
-# Full scheduler_overrides.db schema (mirrors server/tools.py::_OVERRIDE_SCHEMA)
-# so the real-DB reader test exercises read_live_override_state against a
-# faithful table, not a trimmed stand-in.
-_OVERRIDE_SCHEMA_DDL = """
-CREATE TABLE overrides (
-    project_root  TEXT NOT NULL,
-    task_id       TEXT NOT NULL,
-    boost_tier    TEXT,
-    pinned        INTEGER NOT NULL DEFAULT 0,
-    pin_order     INTEGER,
-    reserve_now   INTEGER NOT NULL DEFAULT 0,
-    ttl_until     TEXT,
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL,
-    PRIMARY KEY (project_root, task_id)
-);
-"""
-
-
 def _seed_overrides_db(project_root: Path, rows: list[dict]) -> None:
-    """Create data/orchestrator/scheduler_overrides.db under *project_root*
-    and INSERT *rows* via raw sqlite (each dict supplies the override
-    columns; project_root/created_at/updated_at are filled in).
+    """Write *rows* into the scheduler_overrides.db under *project_root* through
+    the real ``OverrideStore`` (each dict supplies the override columns).
 
-    The project_root COLUMN is stored under the RESOLVED path
-    (``str(Path(project_root).resolve())``), mirroring the production write
-    path — ``set_task_priority_override`` funnels project_root through
-    ``resolve_main_checkout`` before persisting each row. This keeps the seed
-    key aligned with ``read_live_override_state``'s matching normalization
-    regardless of how the root is spelled (trailing slash, ``..`` segment) or
-    whether the temp root sits under a symlinked ``/tmp``."""
-    db_path = project_root / 'data' / 'orchestrator' / 'scheduler_overrides.db'
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    Rows are keyed under the RESOLVED path (``str(Path(project_root).resolve())``),
+    mirroring the production write path — ``set_task_priority_override``
+    funnels project_root through ``resolve_main_checkout`` before persisting
+    each row. This keeps the seed key aligned with ``read_live_override_state``'s
+    matching normalization regardless of how the root is spelled (trailing
+    slash, ``..`` segment) or whether the temp root sits under a symlinked
+    ``/tmp``."""
+    store = OverrideStore(scheduler_overrides_db(project_root))
     resolved_root = str(Path(project_root).resolve())
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.executescript(_OVERRIDE_SCHEMA_DDL)
-        for r in rows:
-            conn.execute(
-                'INSERT INTO overrides (project_root, task_id, boost_tier, pinned, '
-                'pin_order, reserve_now, ttl_until, created_at, updated_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                (
-                    resolved_root,
-                    r['task_id'],
-                    r.get('boost_tier'),
-                    r.get('pinned', 0),
-                    r.get('pin_order'),
-                    r.get('reserve_now', 0),
-                    r.get('ttl_until'),
-                    '2026-07-19T00:00:00+00:00',
-                    '2026-07-19T00:00:00+00:00',
-                ),
-            )
-        conn.commit()
-    finally:
-        conn.close()
+    for r in rows:
+        ttl = r.get('ttl_until')
+        store.set_override(
+            resolved_root,
+            r['task_id'],
+            boost_tier=r.get('boost_tier'),
+            pinned=True if r.get('pinned') else None,
+            pin_order=r.get('pin_order'),
+            reserve_now=bool(r['reserve_now']) if 'reserve_now' in r else None,
+            ttl_until=datetime.fromisoformat(ttl) if ttl else None,
+        )
+
 
 _NOW = datetime(2026, 7, 19, 12, 0, tzinfo=UTC)
 _PAST = _NOW - timedelta(hours=1)
