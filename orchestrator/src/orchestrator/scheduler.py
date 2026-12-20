@@ -231,6 +231,7 @@ from orchestrator.starvation_watchdog import (
     STARVATION_WATCHDOG_ROLE,
     CandidateFacts,
     Finding,
+    HaltedLaneWaiter,
     ParkBlock,
     PinOutcome,
     StarvationDisposition,
@@ -889,6 +890,9 @@ class SchedulerCallbacks:
     paired auto-eval task this tick: its partner is in flight, or the partner
     landed and this task is being closed found_on_main
     (``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate``).
+
+    ``halted_lane_merge_waiter(task_id)`` is the merge lane's answer to "does
+    this lock holder's merge request wait in a halted lane" (task 12013).
     """
 
     on_park_stop_trip: Callable[[ParkStopTripFacts], None] | None = None
@@ -907,6 +911,7 @@ class SchedulerCallbacks:
     ) = None
     allowance_reserve_refusal: ReserveRefusalQuery | None = None
     auto_eval_pair_gate: Callable[[Mapping[str, Any], Mapping[str, str]], Awaitable[bool]] | None = None
+    halted_lane_merge_waiter: Callable[[str], HaltedLaneWaiter | None] | None = None
 
 
 _ConsultSnapshotT = TypeVar('_ConsultSnapshotT')

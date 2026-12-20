@@ -293,6 +293,7 @@ class TestHaltedLaneMergeWaiterWiring:
         assert lookup is not None
         assert lookup('W') is None
 
+    @pytest.mark.medium
     @pytest.mark.asyncio
     async def test_a_request_buffered_in_the_halted_normal_lane_is_named(
         self, tmp_path: Path,
