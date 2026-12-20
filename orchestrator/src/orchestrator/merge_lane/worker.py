@@ -215,7 +215,7 @@ from orchestrator.merge_lane.post_merge_verify import (
 from orchestrator.merge_lane.queue_store import (
     MERGE_WORKER_SHUTDOWN_REASON,
     MergeQueueStore,
-    resolved_with_shutdown,
+    survives_restart,
 )
 from orchestrator.merge_lane.rebased_head import (
     is_gate_reanchor,
@@ -5848,14 +5848,11 @@ class SpeculativeMergeWorker:
             return
         # A request's CAS retries travel on its item and its landing's cursor,
         # never on the worker, so a resubmission starts at zero by construction
-        # (task 8525). Its batch state leaves the lane here (task 11051), and a
-        # drop (a cancelled Future) ends it whether or not the journal keeps the
-        # entry: it keeps a bare cancel's and drops an operator cancel's
+        # (task 8525). Its batch state leaves the lane here (task 11051) unless
+        # the journal keeps the request for the next start
         # (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart).
-        # Only the shutdown outcome keeps the batch state: the request comes back
-        # after the restart.
         request = _request_of(retired)
-        if not resolved_with_shutdown(request.result):
+        if not survives_restart(request.result):
             self._batch_state.forget(request.request_id)
 
     def _note_requeue(
