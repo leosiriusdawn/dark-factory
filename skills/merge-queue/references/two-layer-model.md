@@ -223,7 +223,7 @@ exports the public subset.
 | `InflightVerifyResult` | merge_lane/types.py | Result returned by `merge_lane/verify_dispatch.py::VerifyDispatcher.run_inflight_verify` |
 | `SoloVerifyResult` | merge_lane/types.py | Result of verifying a single train member's delta in isolation |
 | `WaiterRecord` | merge_lane/types.py | Server-side durable-intent waiter record keyed by `request_id` |
-| `MergeDispatchResult` | merge_lane/types.py | Structured return value from `coalesce_or_enqueue_merge_request` |
+| `MergeDispatchResult` | merge_lane/types.py | Structured return value from `dedupe_merge_request` |
 | `InFlightMergeRegistry` (+ `_InFlightEntry`) | merge_lane/types.py | Per-branch in-flight de-dup registry and its slot record |
 | `TerminalOutcomeRetention` (+ `TerminalOutcomeRecord`) | merge_lane/types.py | Bounded ring of recent terminal merge outcomes and its record type |
 | `MergeBounceRegistry` | merge_lane/types.py | Monotonic per-branch bounce counter (η=1892 needs-rebase bounce cap) |
@@ -489,9 +489,9 @@ API as one-statement delegators.
 | Symbol | Location | Description |
 |--------|----------|--------------|
 | `enqueue_merge_request()` / `register_and_enqueue_merge_request()` | merge_lane/intake.py | Enqueue a request and emit `merge_queued`; the workflow-path variant first registers the branch in the in-flight registry |
-| `coalesce_or_enqueue_merge_request()` | merge_lane/intake.py | De-dup gate for the `merge_request` MCP chokepoint, decomposed into named steps (registry fast path, C3 submit gate, disk scan, enqueue); façade-exported |
+| `dedupe_merge_request()` | merge_lane/intake.py | De-dup gate for the `merge_request` MCP chokepoint, decomposed into named steps (registry fast path, C3 submit gate, disk scan, enqueue); façade-exported |
 | `MERGE_LANES` / `normalize_lane()` | merge_lane/intake.py | Lane pick order (high → docs → normal; `docs` is queue-assigned, task 10996) and lane-name normalization |
-| `_emit_merge_queued()` / `emit_merge_coalesced()` | merge_lane/intake.py | `merge_queued` / `merge_coalesced` event emitters |
+| `_emit_merge_queued()` / `emit_merge_deduplicated()` | merge_lane/intake.py | `merge_queued` / `merge_deduplicated` event emitters (`merge_coalesced` is the legacy name historical rows carry) |
 | `select_train_members()` / `line_ranges_stackable()` | merge_lane/train_selection.py | Select a mutually-stackable train subset, capped at `max_members` (moved from `workflow.py`) |
 | `MergeIntake` | merge_lane/intake_buffers.py | Sole writer of the lane buffers, the redispatch park and the `SuffixConflictTracker` |
 | `IntakeLifecycle` | merge_lane/intake_buffers.py | Frozen port of the five lifecycle-registry operations the intake drives |

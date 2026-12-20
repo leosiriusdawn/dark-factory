@@ -253,9 +253,9 @@ def _merge_attempt_outcomes(store: _RecordingEventStore) -> list[str]:
     return [d['data']['outcome'] for t, d in store.events if 'merge_attempt' in t]
 
 
-def _merge_coalesced_count(store: _RecordingEventStore) -> int:
-    """How many ``merge_coalesced`` events an injected event store recorded."""
-    return sum(1 for t, _ in store.events if 'merge_coalesced' in t)
+def _merge_deduplicated_count(store: _RecordingEventStore) -> int:
+    """How many ``merge_deduplicated`` events an injected event store recorded."""
+    return sum(1 for t, _ in store.events if 'merge_deduplicated' in t)
 
 
 @dataclass(frozen=True)
@@ -1617,8 +1617,8 @@ class TestSubmitToMergeQueueAttachesAsPeer:
 
         assert outcome == WorkflowOutcome.DONE
 
-        # (4) merge_coalesced event emitted
-        assert _merge_coalesced_count(events) == 1
+        # (4) merge_deduplicated event emitted
+        assert _merge_deduplicated_count(events) == 1
 
     async def test_superset_tip_resnapshots_before_attach(
         self, tmp_path, monkeypatch,
@@ -1688,7 +1688,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         """ATTACH_AND_CHAIN (verifying=True + SUPERSET) → independent re-enqueue, no peer-attach.
 
         RED today: the code logs a warning then peer-attaches (qsize stays 0, waiters==2,
-        merge_coalesced IS emitted).  GREEN after the fix leaves attached=False so control
+        merge_deduplicated IS emitted).  GREEN after the fix leaves attached=False so control
         falls through to register_and_enqueue_merge_request (qsize==1, waiters==1, no event).
         """
         import asyncio
@@ -1743,9 +1743,9 @@ class TestSubmitToMergeQueueAttachesAsPeer:
             f'waiters={_entry.waiters!r}'
         )
 
-        # (3) No merge_coalesced event for an independent re-enqueue
-        assert _merge_coalesced_count(events) == 0, (
-            f'no merge_coalesced event may be emitted for ATTACH_AND_CHAIN; '
+        # (3) No merge_deduplicated event for an independent re-enqueue
+        assert _merge_deduplicated_count(events) == 0, (
+            f'no merge_deduplicated event may be emitted for ATTACH_AND_CHAIN; '
             f'events={events.events}'
         )
 

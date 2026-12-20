@@ -1088,7 +1088,7 @@ class TestRecoverPendingMergesRegistryDedup:
         Also locks suggestion-2 alias correctness: on the acquire-False path
         BOTH the winner and the loser alias onto the ACTUAL in-flight primary's
         request_id — not the winner's — matching
-        ``coalesce_or_enqueue_merge_request`` (a durable poll on any coalesced id
+        ``dedupe_merge_request`` (a durable poll on any coalesced id
         must resolve to the real primary outcome)."""
         config = _real_config(tmp_path)
         wt = tmp_path / 'wt'

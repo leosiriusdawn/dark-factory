@@ -4764,7 +4764,7 @@ def create_server(
             MergeRoute,
             QueuedBranch,
             WaiterRecord,
-            coalesce_or_enqueue_merge_request,
+            dedupe_merge_request,
             patch_content_contained,
         )
         from orchestrator.merge_lane.branch_resolution import (
@@ -4777,7 +4777,7 @@ def create_server(
         from orchestrator.merge_lane.lane_assignment import lane_assigned_by
 
         # Single git_ops handle reused for both the already_merged fast-path
-        # (below) and the coalesce-gate disk-scan (coalesce_or_enqueue call).
+        # (below) and the dedupe-gate disk-scan (dedupe_merge_request call).
         # git_ops=None means no harness is wired (standalone / tests without
         # orchestrator) — both paths degrade gracefully to no-op.
         git_ops_for_scan = getattr(harness, 'git_ops', None)
@@ -5151,7 +5151,7 @@ def create_server(
         # None today (no production path yet assigns
         # harness._terminal_retention — see task 3149), so this call keeps
         # behaving exactly as before until that ring is actually mounted.
-        dispatch = await coalesce_or_enqueue_merge_request(
+        dispatch = await dedupe_merge_request(
             merge_queue,
             merge_req,
             event_store,

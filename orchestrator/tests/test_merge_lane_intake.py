@@ -1,7 +1,7 @@
 """The merge lane's request intake (PRD ``plans/merge-lane-quality-prd.md`` task ι).
 
-``coalesce_or_enqueue_merge_request`` is the ``merge_request`` MCP tool's
-door: it dispatches a request, coalesces it onto a live merge of the same
+``dedupe_merge_request`` is the ``merge_request`` MCP tool's
+door: it dispatches a request, deduplicates it onto a live merge of the same
 branch, or rejects it. Every case here drives that public function with a
 real ``InFlightMergeRegistry``, a real ``TerminalOutcomeRetention`` and the
 function's own injected seams (``git_ops``, ``classifier_git_ops``,
@@ -35,7 +35,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import intake
 from orchestrator.merge_lane.intake import (
-    coalesce_or_enqueue_merge_request,
+    dedupe_merge_request,
     register_and_enqueue_merge_request,
 )
 from orchestrator.merge_lane.queue_store import (
@@ -179,7 +179,7 @@ def no_live_entries() -> dict:
     return {'entries': []}
 
 
-def coalesced_data(branch: str, source: str, eta: int | None) -> dict:
+def deduplicated_data(branch: str, source: str, eta: int | None) -> dict:
     data: dict = {'branch': branch, 'source': source}
     if eta is not None:
         data['eta_seconds'] = eta
@@ -198,7 +198,7 @@ async def settle() -> None:
 
 
 def test_the_facade_resolves_the_request_entry_to_intake() -> None:
-    assert facade.coalesce_or_enqueue_merge_request is intake.coalesce_or_enqueue_merge_request
+    assert facade.dedupe_merge_request is intake.dedupe_merge_request
     assert facade.enqueue_merge_request is intake.enqueue_merge_request
 
 
@@ -218,24 +218,25 @@ async def test_a_second_request_for_a_branch_coalesces_onto_the_first(
     first = merge_request(config)
     second = merge_request(config)
 
-    dispatched = await facade.coalesce_or_enqueue_merge_request(
+    dispatched = await facade.dedupe_merge_request(
         queue, first, events, registry, retention=retention,
     )
     assert dispatched == MergeDispatchResult(dispatched=True, in_flight=False, branch='900')
     assert queue.get_nowait() is first
 
-    coalesced = await facade.coalesce_or_enqueue_merge_request(
+    deduplicated = await facade.dedupe_merge_request(
         queue, second, events, registry, retention=retention,
     )
-    assert coalesced.in_flight is True
-    assert coalesced.dispatched is False
-    assert coalesced.source == 'registry'
-    assert coalesced.inflight_request_id == first.request_id
-    assert coalesced.inflight_task_id == first.task_id
+    assert deduplicated.in_flight is True
+    assert deduplicated.dispatched is False
+    assert deduplicated.source == 'registry'
+    assert deduplicated.inflight_request_id == first.request_id
+    assert deduplicated.inflight_task_id == first.task_id
     assert queue.empty()
-    assert events.data_of(EventType.merge_coalesced) == [
-        coalesced_data('900', 'registry', coalesced.eta_seconds),
+    assert events.data_of(EventType.merge_deduplicated) == [
+        deduplicated_data('900', 'registry', deduplicated.eta_seconds),
     ]
+    assert events.data_of(EventType.merge_coalesced) == []
 
     first.result.set_result(MergeOutcome('done', merge_sha='abc123'))
     await settle()
@@ -245,6 +246,30 @@ async def test_a_second_request_for_a_branch_coalesces_onto_the_first(
         assert record is not None
         assert (record.request_id, record.state) == (first.request_id, 'done')
     assert not registry.is_inflight('900')
+
+
+@pytest.mark.asyncio
+async def test_a_second_request_for_a_branch_logs_that_it_was_deduplicated(
+    config: OrchestratorConfig,
+    events: RecordingEvents,
+    registry: InFlightMergeRegistry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    queue: asyncio.Queue = asyncio.Queue()
+    first = merge_request(config, request_id='mr-first')
+    second = merge_request(config, request_id='mr-second')
+    await facade.dedupe_merge_request(queue, first, events, registry)
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+        await facade.dedupe_merge_request(queue, second, events, registry)
+
+    [line] = [
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith('dedupe_merge_request:')
+    ]
+    assert 'mr-second' in line
+    assert 'mr-first' in line
 
 
 # ---------------------------------------------------------------------------
@@ -261,7 +286,7 @@ async def test_a_slot_whose_request_left_the_worker_is_reaped_and_dispatched_fre
     queue: asyncio.Queue = asyncio.Queue()
     fresh = merge_request(config, request_id='mr-fresh')
 
-    result = await coalesce_or_enqueue_merge_request(
+    result = await dedupe_merge_request(
         queue, fresh, events, registry, live_snapshot=no_live_entries,
     )
 
@@ -270,24 +295,26 @@ async def test_a_slot_whose_request_left_the_worker_is_reaped_and_dispatched_fre
     entry = registry.entry('900')
     assert entry is not None and entry.request_id == 'mr-fresh'
     assert queue.get_nowait() is fresh
-    assert events.data_of(EventType.merge_coalesced) == []
+    assert events.data_of(EventType.merge_deduplicated) == []
 
 
 @pytest.mark.asyncio
-async def test_a_live_merge_worktree_on_disk_coalesces_without_enqueueing(
+async def test_a_live_merge_worktree_on_disk_dedupes_without_enqueueing(
     config: OrchestratorConfig,
     events: RecordingEvents,
     registry: InFlightMergeRegistry,
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     worktree = tmp_path / '_merge-live'
     worktree.mkdir()
     disk = MergeWorktrees(worktree)
     queue: asyncio.Queue = asyncio.Queue()
 
-    result = await coalesce_or_enqueue_merge_request(
-        queue, merge_request(config), events, registry, disk,
-    )
+    with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+        result = await dedupe_merge_request(
+            queue, merge_request(config, request_id='mr-resubmitted'), events, registry, disk,
+        )
 
     assert result == MergeDispatchResult(
         dispatched=False, in_flight=True, branch='900', source='worktree',
@@ -295,7 +322,13 @@ async def test_a_live_merge_worktree_on_disk_coalesces_without_enqueueing(
     assert queue.empty()
     assert not registry.is_inflight('900')
     assert disk.cleaned == []
-    assert events.data_of(EventType.merge_coalesced) == [coalesced_data('900', 'worktree', None)]
+    assert events.data_of(EventType.merge_deduplicated) == [deduplicated_data('900', 'worktree', None)]
+    [line] = [
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith('dedupe_merge_request:')
+    ]
+    assert 'mr-resubmitted' in line
+    assert 'source=worktree' in line
 
 
 @pytest.mark.asyncio
@@ -325,7 +358,7 @@ async def test_a_corpse_merge_worktree_is_reaped_then_dispatched(
     queue: asyncio.Queue = asyncio.Queue()
     req = merge_request(config)
 
-    result = await coalesce_or_enqueue_merge_request(
+    result = await dedupe_merge_request(
         queue, req, events, registry, disk,
         liveness_secs=liveness_secs,
         live_snapshot=lambda: {'entries': [], 'owned_merge_worktrees': ledger},
@@ -355,7 +388,7 @@ async def test_a_rival_that_claims_the_slot_during_the_disk_scan_absorbs_the_req
         ),
     )
 
-    result = await coalesce_or_enqueue_merge_request(
+    result = await dedupe_merge_request(
         queue, late, events, registry, disk, retention=retention,
     )
 
@@ -364,8 +397,8 @@ async def test_a_rival_that_claims_the_slot_during_the_disk_scan_absorbs_the_req
     assert result.inflight_request_id == 'mr-rival'
     assert queue.get_nowait() is rival
     assert queue.empty()
-    assert events.data_of(EventType.merge_coalesced) == [
-        coalesced_data('900', 'registry', result.eta_seconds),
+    assert events.data_of(EventType.merge_deduplicated) == [
+        deduplicated_data('900', 'registry', result.eta_seconds),
     ]
     rival.result.set_result(MergeOutcome('done'))
     await settle()
@@ -378,7 +411,7 @@ async def test_a_dispatch_whose_enqueue_fails_frees_the_branch(
     config: OrchestratorConfig, events: RecordingEvents, registry: InFlightMergeRegistry,
 ) -> None:
     with pytest.raises(RuntimeError, match='queue closed'):
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             ClosedQueue(), merge_request(config), events, registry,
         )
     assert not registry.is_inflight('900')
@@ -444,7 +477,7 @@ async def test_a_newer_tip_replaces_a_queued_merge_and_reaps_its_scratch(
     queue: asyncio.Queue = asyncio.Queue()
     newer_req = merge_request(config, request_id='mr-newer', snapshot_tip=newer)
 
-    result = await coalesce_or_enqueue_merge_request(
+    result = await dedupe_merge_request(
         queue, newer_req, events, registry, disk, classifier_git_ops=classifier,
     )
 
@@ -475,7 +508,7 @@ async def test_a_replacement_whose_enqueue_fails_frees_the_branch(
     )
 
     with pytest.raises(RuntimeError, match='queue closed'):
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             ClosedQueue(), merge_request(config, snapshot_tip=newer), events, registry,
             classifier_git_ops=classifier,
         )
@@ -498,7 +531,7 @@ async def test_the_registry_verifying_flag_alone_rejects_a_newer_tip(
     registry.set_verifying('900')
     queue: asyncio.Queue = asyncio.Queue()
 
-    result = await coalesce_or_enqueue_merge_request(
+    result = await dedupe_merge_request(
         queue, merge_request(config, snapshot_tip=newer), events, registry,
         classifier_git_ops=classifier,
     )
@@ -672,7 +705,7 @@ async def test_a_dispatch_takes_its_hold_once_before_the_journal_records_it(
     hold = RecordingHold()
     req = merge_request(config, route=MergeRoute.MCP)
 
-    result = await coalesce_or_enqueue_merge_request(queue, req, events, registry, hold=hold)
+    result = await dedupe_merge_request(queue, req, events, registry, hold=hold)
 
     assert hold.taken == [req]
     [persisted] = MergeQueueStore(journal).load()
@@ -697,7 +730,7 @@ async def test_a_request_coalesced_onto_a_live_slot_takes_no_hold(
     registry.acquire('900', first.task_id, first.result, request_id=first.request_id)
     hold = RecordingHold()
 
-    result = await coalesce_or_enqueue_merge_request(
+    result = await dedupe_merge_request(
         asyncio.Queue(), merge_request(config), events, registry, hold=hold,
     )
 
@@ -722,7 +755,7 @@ async def test_a_request_rejected_while_its_branch_verifies_takes_no_hold(
     registry.set_verifying('900')
     hold = RecordingHold()
 
-    result = await coalesce_or_enqueue_merge_request(
+    result = await dedupe_merge_request(
         asyncio.Queue(), merge_request(config, snapshot_tip=newer), events, registry,
         classifier_git_ops=classifier, hold=hold,
     )
@@ -746,7 +779,7 @@ async def test_a_hold_that_takes_nothing_still_enqueues_without_the_hold_keys(
     queue: asyncio.Queue = asyncio.Queue()
     req = merge_request(config)
 
-    result = await coalesce_or_enqueue_merge_request(queue, req, events, registry, hold=hold)
+    result = await dedupe_merge_request(queue, req, events, registry, hold=hold)
 
     assert result.dispatched is True
     assert result.merge_hold is None
@@ -892,7 +925,7 @@ async def test_the_workflow_door_forwards_the_provider(
 async def test_the_mcp_door_forwards_the_provider_on_dispatch(
     config: OrchestratorConfig, stored: EventStore, registry: InFlightMergeRegistry,
 ) -> None:
-    result = await coalesce_or_enqueue_merge_request(
+    result = await dedupe_merge_request(
         asyncio.Queue(), merge_request(config), stored, registry, pipeline_depth=lambda: 12,
     )
 

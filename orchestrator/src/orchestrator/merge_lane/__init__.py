@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     )
     from orchestrator.merge_lane.inflight_verify import resolve_dispatch_time_merge_base
     from orchestrator.merge_lane.intake import (
-        coalesce_or_enqueue_merge_request,
+        dedupe_merge_request,
         enqueue_merge_request,
     )
     from orchestrator.merge_lane.landing_evidence import (
@@ -127,7 +127,7 @@ class _ExportTable(dict[str, tuple[str, str]]):
 
 _EXPORTS = _ExportTable({
     'MergeLane': (_WORKER, 'SpeculativeMergeWorker'),
-    'coalesce_or_enqueue_merge_request': (_INTAKE, 'coalesce_or_enqueue_merge_request'),
+    'dedupe_merge_request': (_INTAKE, 'dedupe_merge_request'),
     'enqueue_merge_request': (_INTAKE, 'enqueue_merge_request'),
     'retire_cancelled_merge_request': (_WORKER, 'retire_cancelled_merge_request'),
     'resolve_dispatch_time_merge_base': (_INFLIGHT_VERIFY, 'resolve_dispatch_time_merge_base'),
@@ -231,7 +231,7 @@ __all__ = [
     'VerifyPort',
     'WORKTREE_MISSING_REASON_PREFIX',
     'WaiterRecord',
-    'coalesce_or_enqueue_merge_request',
+    'dedupe_merge_request',
     'enqueue_merge_request',
     'is_merge_worker_shutdown',
     'patch_content_contained',

@@ -4026,13 +4026,13 @@ class TestMergeRequestDedup:
         # The disk-scan arm needs a real git repo + worktree to reach, so return
         # its exact result shape directly: no inflight_task_id, no
         # inflight_request_id, source='worktree'.
-        async def _fake_coalesce(*args, **kwargs):
+        async def _fake_dedupe(*args, **kwargs):
             return MergeDispatchResult(
                 dispatched=False, in_flight=True, branch='X', source='worktree',
             )
 
         monkeypatch.setattr(
-            intake, 'coalesce_or_enqueue_merge_request', _fake_coalesce,
+            intake, 'dedupe_merge_request', _fake_dedupe,
         )
 
         server = create_server(
@@ -4509,7 +4509,7 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
     The server reads it through the façade, whose home for it is
     ``orchestrator.merge_lane.landing_evidence``; the C3 gate of
-    ``coalesce_or_enqueue_merge_request`` reads it through
+    ``dedupe_merge_request`` reads it through
     ``orchestrator.merge_lane.tip_relation.resolve_divergent``.
     """
     import orchestrator.merge_lane.landing_evidence as landing_evidence
