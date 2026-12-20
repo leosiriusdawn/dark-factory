@@ -6,21 +6,36 @@ note's Mem0 intent COMPLETED under exactly one stored id, so it is keyed on the
 actual standalone id. ``server/related_notes.py`` reads it and validates every
 row against the live records at read time.
 
-This module holds the vocabulary, the DDL, the SQL and the row codecs, and
-imports nothing from ``write_journal`` (the ``services/rejected_writes.py``
-partition).
+This module holds the vocabulary, the DDL, the SQL, the row codecs and the
+reads and writes over the journal's connection, and imports nothing from
+``write_journal`` (the ``services/rejected_writes.py`` partition).
+``WriteJournal``'s related-note methods are one-line delegates to it.
+
+``memory_metadata`` is imported inside the two functions that need it, never at
+module scope: ``write_journal`` imports this module, and ``memory_metadata``
+loads ``backends.mem0_client`` with mem0 and qdrant_client (about 140 more
+modules, measured 2026-12-20), a cost the offline scripts that import only the
+journal (``scripts/telemetry_query.py``, ``scripts/replay_failed_mem0_intents.py``)
+should not pay.
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from fused_memory.memory_metadata import RelatedNoteReference
+if TYPE_CHECKING:
+    import aiosqlite
+    from shared.async_sqlite_base import AtomicConnection
+
+    from fused_memory.memory_metadata import RelatedNoteReference
+
+logger = logging.getLogger(__name__)
 
 
 class RelatedNoteStaleness(StrEnum):
@@ -95,8 +110,12 @@ _ROW_COLUMNS = (
 )
 
 
+#: What stamps a row's ``indexed_at`` or an incident's ``opened_at``; ``WriteJournal`` takes one.
+IndexClock = Callable[[], datetime]
+
+
 def index_clock() -> datetime:
-    """The instant a row is indexed or an incident opened."""
+    """The default :data:`IndexClock`: now, in UTC."""
     return datetime.now(UTC)
 
 
@@ -106,6 +125,7 @@ def _timestamp(moment: datetime) -> str:
 
 def encode_related_note(
     *, source_id: str, project_id: str, reference: RelatedNoteReference, intent_id: str,
+    indexed_at: datetime,
 ) -> tuple[Any, ...]:
     """The ``INSERT_RELATED_NOTE_SQL`` parameters; the reference's scope is *project_id*."""
     return (
@@ -116,12 +136,14 @@ def encode_related_note(
         reference.source_digest,
         reference.policy_version,
         intent_id,
-        _timestamp(index_clock()),
+        _timestamp(indexed_at),
     )
 
 
 def decode_related_note(row: sqlite3.Row) -> IndexedRelatedNote:
     """One ``related_note_refs`` row (selected with its rowid): the one decoder of that table."""
+    from fused_memory.memory_metadata import RelatedNoteReference  # see the module docstring
+
     return IndexedRelatedNote(
         rowid=row['rowid'],
         source_id=row['source_id'],
@@ -137,13 +159,13 @@ def decode_related_note(row: sqlite3.Row) -> IndexedRelatedNote:
     )
 
 
-def encode_incident(incident: RelatedNoteIncident) -> tuple[Any, ...]:
+def encode_incident(incident: RelatedNoteIncident, *, opened_at: datetime) -> tuple[Any, ...]:
     return (
         incident.source_id,
         incident.project_id,
         incident.earlier_id,
         incident.reason.value,
-        _timestamp(index_clock()),
+        _timestamp(opened_at),
     )
 
 
@@ -182,8 +204,15 @@ def related_note_sources_query(
     return sql, (project_id, *earlier_ids, per_earlier)
 
 
+def _require_positive_limit(limit: int) -> None:
+    """SQLite reads a negative LIMIT as no limit, which would unbound a bounded read."""
+    if limit < 1:
+        raise ValueError(f'limit must be positive: {limit!r}')
+
+
 def index_page_query(*, after: int, limit: int) -> tuple[str, tuple[int, int]]:
-    """SQL and parameters for the rows past rowid *after*, in rowid order."""
+    """SQL and parameters for the rows past rowid *after*, in rowid order; ``ValueError`` when *limit* < 1."""
+    _require_positive_limit(limit)
     return (
         f'SELECT {_ROW_COLUMNS} FROM related_note_refs WHERE rowid > ? ORDER BY rowid LIMIT ?',
         (after, limit),
@@ -199,7 +228,99 @@ def erase_related_notes_query(source_ids: Sequence[str]) -> tuple[str, tuple[str
 
 
 def incidents_query(*, limit: int) -> tuple[str, tuple[int]]:
+    """SQL and parameters for the oldest open incidents; ``ValueError`` when *limit* < 1."""
+    _require_positive_limit(limit)
     return (
         'SELECT * FROM related_note_incidents ORDER BY opened_at, rowid LIMIT ?',
         (limit,),
     )
+
+
+# ---------------------------------------------------------------------------
+# Reads and writes over the journal's connection; WriteJournal delegates here.
+# ---------------------------------------------------------------------------
+
+
+async def index_reference(
+    db: aiosqlite.Connection,
+    metadata: Mapping[str, Any],
+    *,
+    intent_id: str,
+    source_id: str,
+    project_id: str,
+    indexed_at: datetime,
+) -> None:
+    """Index the reference in a completed intent's *metadata*, inside the caller's transaction.
+
+    Nothing is written when *metadata* carries no reference. A malformed one, or
+    one scoped to another project than the intent's, is logged and not indexed.
+    """
+    from fused_memory.memory_metadata import RELATED_NOTE, related_note_reference  # see the module docstring
+
+    if RELATED_NOTE not in metadata:
+        return
+    reference = related_note_reference(metadata, on_malformed=lambda _problem: None)
+    if reference is None or reference.scope != project_id:
+        logger.warning(
+            'related-note reference not indexed (malformed or out of scope): '
+            'intent=%s source=%s', intent_id, source_id,
+        )
+        return
+    await db.execute(INSERT_RELATED_NOTE_SQL, encode_related_note(
+        source_id=source_id, project_id=project_id, reference=reference,
+        intent_id=intent_id, indexed_at=indexed_at,
+    ))
+
+
+async def read_related_note_sources(
+    access: AtomicConnection, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
+) -> Mapping[str, tuple[IndexedRelatedNote, ...]]:
+    """At most *per_earlier* indexed sources per earlier id in *project_id*, newest first.
+
+    Only earlier ids with rows appear. Raises on failure, and ``ValueError`` as
+    :func:`related_note_sources_query` does.
+    """
+    if not earlier_ids:
+        return {}
+    sql, params = related_note_sources_query(project_id, earlier_ids, per_earlier=per_earlier)
+    found: dict[str, list[IndexedRelatedNote]] = {}
+    for row in await access.read_all(sql, params):
+        note = decode_related_note(row)
+        found.setdefault(note.reference.earlier_id, []).append(note)
+    return {earlier_id: tuple(notes) for earlier_id, notes in found.items()}
+
+
+async def read_index_page(
+    access: AtomicConnection, *, after: int, limit: int,
+) -> tuple[IndexedRelatedNote, ...]:
+    """The index rows past rowid *after*, at most *limit*, in rowid order; raises on failure."""
+    sql, params = index_page_query(after=after, limit=limit)
+    return tuple(decode_related_note(row) for row in await access.read_all(sql, params))
+
+
+async def erase_related_notes(access: AtomicConnection, source_ids: Sequence[str]) -> int:
+    """Erase the index rows of *source_ids*; returns the rows erased."""
+    if not source_ids:
+        return 0
+    sql, params = erase_related_notes_query(source_ids)
+    async with access.write() as db:
+        cursor = await db.execute(sql, params)
+        return cursor.rowcount
+
+
+async def open_incidents(
+    access: AtomicConnection, incidents: Sequence[RelatedNoteIncident], *, opened_at: datetime,
+) -> int:
+    """Open each incident not already open for its source; returns the incidents opened."""
+    opened = 0
+    async with access.write() as db:
+        for incident in incidents:
+            cursor = await db.execute(INSERT_INCIDENT_SQL, encode_incident(incident, opened_at=opened_at))
+            opened += cursor.rowcount
+    return opened
+
+
+async def read_incidents(access: AtomicConnection, *, limit: int) -> tuple[RelatedNoteIncident, ...]:
+    """The open incidents, oldest first, at most *limit*; raises on failure."""
+    sql, params = incidents_query(limit=limit)
+    return tuple(decode_incident(row) for row in await access.read_all(sql, params))

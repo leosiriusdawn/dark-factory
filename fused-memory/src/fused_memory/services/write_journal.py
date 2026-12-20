@@ -37,7 +37,6 @@ from shared.async_sqlite_base import (
 from shared.sqlite_column_migration import add_column_if_missing
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
-from fused_memory.memory_metadata import RELATED_NOTE, related_note_reference
 from fused_memory.services.read_rollup import (
     COUNT_READ_SQL,
     NON_PER_ROW_OPERATION_READ_PREDICATE,
@@ -55,21 +54,7 @@ from fused_memory.services.rejected_writes import (
     encode_rejected_write,
     select_rejected_writes_query,
 )
-from fused_memory.services.related_note_index import (
-    INSERT_INCIDENT_SQL,
-    INSERT_RELATED_NOTE_SQL,
-    RELATED_NOTE_INDEX_SCHEMA_SQL,
-    IndexedRelatedNote,
-    RelatedNoteIncident,
-    decode_incident,
-    decode_related_note,
-    encode_incident,
-    encode_related_note,
-    erase_related_notes_query,
-    incidents_query,
-    index_page_query,
-    related_note_sources_query,
-)
+from fused_memory.services import related_note_index
 
 logger = logging.getLogger(__name__)
 
@@ -648,8 +633,15 @@ class Mem0RetryBacklog:
 class WriteJournal:
     """Two-layer write journal backed by SQLite (WAL mode)."""
 
-    def __init__(self, data_dir: Path | str):
+    def __init__(
+        self,
+        data_dir: Path | str,
+        *,
+        index_clock: related_note_index.IndexClock = related_note_index.index_clock,
+    ):
+        """*index_clock* stamps related-note index rows and incidents (``services/related_note_index.py``)."""
         self.data_dir = Path(data_dir)
+        self._index_clock = index_clock
         self._access: AtomicConnection | None = None
         self._dropped: collections.Counter[str] = collections.Counter()
         self._pruned_below: dict[str, str] = {}
@@ -669,7 +661,7 @@ class WriteJournal:
             await db.executescript(SCHEMA_SQL)
             await db.executescript(READ_OP_COUNTS_SCHEMA_SQL)
             await db.executescript(REJECTED_WRITES_SCHEMA_SQL)
-            await db.executescript(RELATED_NOTE_INDEX_SCHEMA_SQL)
+            await db.executescript(related_note_index.RELATED_NOTE_INDEX_SCHEMA_SQL)
         await self._migrate()
         logger.info(f'Write journal initialized at {db_path}')
 
@@ -1388,8 +1380,7 @@ class WriteJournal:
             )
             return False
 
-    @staticmethod
-    async def _index_related_note(db: Any, intent_id: str, *, source_id: str) -> None:
+    async def _index_related_note(self, db: Any, intent_id: str, *, source_id: str) -> None:
         """Index the reference a just-completed intent carries, inside the resolving transaction."""
         cursor = await db.execute(
             'SELECT metadata, project_id FROM mem0_intents WHERE id = ?', (intent_id,),
@@ -1400,20 +1391,15 @@ class WriteJournal:
         try:
             metadata = decode_mem0_intent_metadata(dict(row))
         except ValueError:
-            return
-        if RELATED_NOTE not in metadata:
-            return
-        reference = related_note_reference(metadata, on_malformed=lambda _problem: None)
-        if reference is None or reference.scope != row['project_id']:
             logger.warning(
-                'related-note reference not indexed (malformed or out of scope): '
+                'related-note reference not indexed (intent metadata does not decode): '
                 'intent=%s source=%s', intent_id, source_id,
             )
             return
-        await db.execute(INSERT_RELATED_NOTE_SQL, encode_related_note(
-            source_id=source_id, project_id=row['project_id'],
-            reference=reference, intent_id=intent_id,
-        ))
+        await related_note_index.index_reference(
+            db, metadata, intent_id=intent_id, source_id=source_id,
+            project_id=row['project_id'], indexed_at=self._index_clock(),
+        )
 
     async def schedule_mem0_retry(
         self, intent_id: str, *, reason: str, retry_at: datetime
@@ -1532,53 +1518,35 @@ class WriteJournal:
 
     async def related_note_sources(
         self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
-    ) -> Mapping[str, tuple[IndexedRelatedNote, ...]]:
-        """At most *per_earlier* indexed sources per earlier id in *project_id*, newest first.
-
-        Only earlier ids with rows appear. Raises on failure, and ``ValueError``
-        past ``related_note_index.RELATED_NOTE_LOOKUP_CAP`` ids.
-        """
-        if not earlier_ids:
-            return {}
-        sql, params = related_note_sources_query(project_id, earlier_ids, per_earlier=per_earlier)
-        rows = await self._require_access().read_all(sql, params)
-        found: dict[str, list[IndexedRelatedNote]] = {}
-        for row in rows:
-            note = decode_related_note(row)
-            found.setdefault(note.reference.earlier_id, []).append(note)
-        return {earlier_id: tuple(notes) for earlier_id, notes in found.items()}
+    ) -> Mapping[str, tuple[related_note_index.IndexedRelatedNote, ...]]:
+        """``related_note_index.read_related_note_sources`` over this journal."""
+        return await related_note_index.read_related_note_sources(
+            self._require_access(), project_id, earlier_ids, per_earlier=per_earlier,
+        )
 
     async def related_note_index_page(
         self, *, after: int, limit: int,
-    ) -> tuple[IndexedRelatedNote, ...]:
-        """The index rows past rowid *after*, at most *limit*, in rowid order; raises on failure."""
-        sql, params = index_page_query(after=after, limit=limit)
-        rows = await self._require_access().read_all(sql, params)
-        return tuple(decode_related_note(row) for row in rows)
+    ) -> tuple[related_note_index.IndexedRelatedNote, ...]:
+        """``related_note_index.read_index_page`` over this journal."""
+        return await related_note_index.read_index_page(self._require_access(), after=after, limit=limit)
 
     async def erase_related_notes(self, source_ids: Sequence[str]) -> int:
-        """Erase the index rows of *source_ids*; returns the rows erased."""
-        if not source_ids:
-            return 0
-        sql, params = erase_related_notes_query(source_ids)
-        async with self._require_access().write() as db:
-            cursor = await db.execute(sql, params)
-            return cursor.rowcount
+        """``related_note_index.erase_related_notes`` over this journal."""
+        return await related_note_index.erase_related_notes(self._require_access(), source_ids)
 
-    async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int:
-        """Open each incident not already open for its source; returns the incidents opened."""
-        opened = 0
-        async with self._require_access().write() as db:
-            for incident in incidents:
-                cursor = await db.execute(INSERT_INCIDENT_SQL, encode_incident(incident))
-                opened += cursor.rowcount
-        return opened
+    async def open_related_note_incidents(
+        self, incidents: Sequence[related_note_index.RelatedNoteIncident],
+    ) -> int:
+        """``related_note_index.open_incidents`` over this journal, stamped by its index clock."""
+        return await related_note_index.open_incidents(
+            self._require_access(), incidents, opened_at=self._index_clock(),
+        )
 
-    async def related_note_incidents(self, *, limit: int) -> tuple[RelatedNoteIncident, ...]:
-        """The open incidents, oldest first, at most *limit*; raises on failure."""
-        sql, params = incidents_query(limit=limit)
-        rows = await self._require_access().read_all(sql, params)
-        return tuple(decode_incident(row) for row in rows)
+    async def related_note_incidents(
+        self, *, limit: int,
+    ) -> tuple[related_note_index.RelatedNoteIncident, ...]:
+        """``related_note_index.read_incidents`` over this journal."""
+        return await related_note_index.read_incidents(self._require_access(), limit=limit)
 
     async def record_terminal_outcome(
         self,
