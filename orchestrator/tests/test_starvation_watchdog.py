@@ -13,6 +13,7 @@ from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.starvation_watchdog import (
     STARVATION_WATCHDOG_MARKER,
     CandidateFacts,
+    HaltedLaneWaiter,
     ParkBlock,
     StarvationGate,
     classify,
@@ -26,15 +27,17 @@ CFG = StarvationWatchdogConfig(
     park_blocked_age_secs=14400.0,
 )
 HOLDER = Blocker(module='orchestrator/src/orchestrator/harness.py', owner='H', kind=BlockerKind.HELD)
+WAITER = HaltedLaneWaiter(task_id='H', request_id='mr-h', lane='normal')
 
 
 def _facts(
     *, age: float = 0.0, skips: int = 0, refusals: int = 0,
     park: ParkBlock | None = None, task_id: str = 'T',
+    heal_blocked_by: tuple[HaltedLaneWaiter, ...] = (),
 ) -> CandidateFacts:
     return CandidateFacts(
         task_id=task_id, eligible_age_secs=age, skip_count=skips,
-        lock_refusals=refusals, park_block=park,
+        lock_refusals=refusals, park_block=park, heal_blocked_by=heal_blocked_by,
     )
 
 
@@ -54,6 +57,17 @@ def _park(age: float) -> ParkBlock:
         _facts(age=FLOOR, skips=50, refusals=50, park=_park(14399.0)), None,
         id='young-park-never-routes-to-a-pinning-gate',
     ),
+    pytest.param(
+        _facts(park=_park(0.0), heal_blocked_by=(WAITER,)),
+        StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER, id='heal-blocked-at-once',
+    ),
+    pytest.param(
+        _facts(park=_park(20000.0), heal_blocked_by=(WAITER,)),
+        StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER,
+        id='heal-blocked-precedes-park-blocked',
+    ),
+    pytest.param(_facts(park=_park(0.0)), None, id='young-park-without-waiter'),
+    pytest.param(_facts(heal_blocked_by=(WAITER,)), None, id='waiter-without-park'),
 ])
 def test_classify_known_answers(facts: CandidateFacts, expected: StarvationGate | None) -> None:
     assert classify(facts, CFG) is expected
@@ -67,8 +81,27 @@ def test_each_gate_has_its_own_age_floor() -> None:
     assert classify(_facts(age=200.0, refusals=5), cfg) is StarvationGate.LOCK_REFUSED
 
 
-def test_only_park_blocked_does_not_pin() -> None:
-    assert {gate for gate in StarvationGate if not gate.pins} == {StarvationGate.PARK_BLOCKED}
+def test_heal_gate_has_its_own_age_floor() -> None:
+    cfg = StarvationWatchdogConfig(heal_blocked_by_merge_waiter_age_secs=600.0)
+
+    assert classify(_facts(park=_park(599.0), heal_blocked_by=(WAITER,)), cfg) is None
+    assert (
+        classify(_facts(park=_park(600.0), heal_blocked_by=(WAITER,)), cfg)
+        is StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER
+    )
+
+
+def test_the_non_pinning_gates_escalate_at_level_one() -> None:
+    non_pinning = {gate for gate in StarvationGate if not gate.pins}
+
+    assert non_pinning == {
+        StarvationGate.PARK_BLOCKED, StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER,
+    }
+    assert {gate.escalation_level for gate in non_pinning} == {1}
+
+
+def test_halted_lane_waiter_payload() -> None:
+    assert WAITER.as_payload() == {'task_id': 'H', 'request_id': 'mr-h', 'lane': 'normal'}
 
 
 class TestEscalationText:
@@ -76,6 +109,10 @@ class TestEscalationText:
         (_facts(age=FLOOR, skips=50), StarvationGate.DUAL),
         (_facts(age=FLOOR, refusals=50), StarvationGate.LOCK_REFUSED),
         (_facts(age=FLOOR, park=_park(20000.0)), StarvationGate.PARK_BLOCKED),
+        (
+            _facts(park=_park(0.0), heal_blocked_by=(WAITER,)),
+            StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER,
+        ),
     ])
     def test_summary_carries_marker_and_gate(
         self, facts: CandidateFacts, gate: StarvationGate,
@@ -105,3 +142,18 @@ class TestEscalationText:
         assert 'escalation/src' in detail
 
 
+
+    def test_heal_blocked_text_names_every_waiter(self) -> None:
+        second = HaltedLaneWaiter(task_id='H2', request_id='mr-h2', lane='normal')
+        summary, detail = escalation_text(
+            _facts(park=_park(0.0), heal_blocked_by=(WAITER, second)),
+            StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER, CFG, [HOLDER],
+        )
+
+        assert 'T' in summary
+        assert 'H' in summary
+        assert len(summary) <= 200
+        for waiter in (WAITER, second):
+            assert waiter.task_id in detail
+            assert waiter.request_id in detail
+            assert waiter.lane in detail
