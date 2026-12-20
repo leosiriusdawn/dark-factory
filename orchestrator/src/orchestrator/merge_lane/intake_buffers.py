@@ -615,7 +615,7 @@ class MergeIntake:
         operation: every requeue site pairs ``on_requeued`` with
         ``_note_requeue``, so it fires only if a requeue site regresses.
 
-        In BOTH cases a ``merge_coalesced`` observability event is emitted via
+        In BOTH cases a ``merge_deduplicated`` observability event is emitted via
         the shared :func:`emit_merge_coalesced` helper (None-safe when no
         event store is wired) — observability must not depend on which branch
         was taken. The ``source`` DISCRIMINATES them, because the two

@@ -472,10 +472,10 @@ def emit_merge_coalesced(
     source: str,
     eta: int | None,
 ) -> None:
-    """Emit a merge_coalesced event.  No-op when *event_store* is None.
+    """Emit a merge_deduplicated event.  No-op when *event_store* is None.
 
-    Mirrors the ``_emit_merge_queued`` helper so the coalesced path emits
-    an identical-shape record but with ``merge_coalesced`` as the event type.
+    Mirrors the ``_emit_merge_queued`` helper so the deduplicated path emits
+    an identical-shape record but with ``merge_deduplicated`` as the event type.
     """
     if event_store is None:
         return
@@ -486,7 +486,7 @@ def emit_merge_coalesced(
     if eta is not None:
         data['eta_seconds'] = eta
     event_store.emit(
-        EventType.merge_coalesced,
+        EventType.merge_deduplicated,
         task_id=req.task_id,
         phase='merge',
         data=data,
@@ -730,7 +730,7 @@ async def coalesce_or_enqueue_merge_request(
     Returns a :class:`MergeDispatchResult` with ``dispatched=True`` if the
     request was enqueued, or ``in_flight=True`` if it was coalesced.
 
-    On coalesce a ``merge_coalesced`` event is emitted so observers can track
+    On dedupe a ``merge_deduplicated`` event is emitted so observers can track
     the de-dup rate without polling the queue depth.
 
     **NOT** used by workflow.py's single-task or train paths — those call

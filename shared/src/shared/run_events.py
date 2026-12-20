@@ -413,7 +413,15 @@ class EventType(StrEnum):
     # and each waiting entry also carry rank, age_secs and, when promotion moved
     # it, base_rank (task 9935).
     merge_dequeued = 'merge_dequeued'
+    # Legacy: merge_deduplicated's name before task 9152, kept so historical rows still parse; nothing writes it.
     merge_coalesced = 'merge_coalesced'
+    # A merge submission deduplicated onto one already in flight (task 9152).
+    # data: {branch, source, eta_seconds when known}. source is 'registry' or
+    # 'worktree' (merge_lane/intake.py), 'workflow'
+    # (workflow.py::TaskWorkflow._submit_to_merge_queue), or
+    # 'duplicate_submission' / 'live_original_redrain'
+    # (merge_lane/intake_buffers.py).
+    merge_deduplicated = 'merge_deduplicated'
     # Periodic queue-depth heartbeat: emitted while items wait in the pipeline.
     # Queue-scoped (task_id=None). Payload: {depth, oldest_age_secs, head_of_line,
     # verify_in_progress}.  Closes the journalctl blind spot during long queue waits.
