@@ -36,6 +36,7 @@ def _run(
         mode=mode,
         findings_count=0,
         tasks_filed=0,
+        tasks_amended=0,
         cost_usd=0.0,
         reviewed_through=reviewed_through,
         landings_covered=0,

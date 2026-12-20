@@ -23,7 +23,7 @@ from shared.cli_result import AgentResult
 from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.review_cadence import ReviewMode
-from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome
+from orchestrator.review_checkpoint import MAX_FILINGS_PER_REVIEW, ReviewCheckpoint, ReviewOutcome
 from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
@@ -32,6 +32,7 @@ _FINDINGS = [
     {'triage': 'create_task', 'task_id': '901'},
     {'triage': 'escalate'},
     {'triage': 'create_task', 'task_id': '902'},
+    {'triage': 'amend_task', 'task_id': '777'},
 ]
 
 
@@ -64,15 +65,18 @@ class _Reviewer:
         self.store = store
         self.lands_mid_review = 0
         self.caps = False
+        self.findings: list[dict] = _FINDINGS
+        self.prompts: list[str] = []
 
     async def __call__(self, **kwargs: object) -> AgentResult:
+        self.prompts.append(str(kwargs['prompt']))
         for n in range(self.lands_mid_review):
             record_landing(self.store, f'late-{n}', f'{n:040d}')
         if self.caps:
             raise AllAccountsCappedException(retries=1, elapsed_secs=1.0, label='Review checkpoint [x]')
         return AgentResult(
             success=True, output='', subtype='success', cost_usd=3.5,
-            structured_output={'findings': _FINDINGS, 'summary': 'ok'},
+            structured_output={'findings': self.findings, 'summary': 'ok'},
         )
 
 
@@ -136,8 +140,9 @@ async def test_a_focused_review_that_ran_writes_one_row_describing_it(
     assert [row['data'] for row in _run_rows(store)] == [{
         'review_id': report.review_id,
         'mode': 'focused',
-        'findings_count': 3,
+        'findings_count': 4,
         'tasks_filed': 2,
+        'tasks_amended': 1,
         'cost_usd': 3.5,
         'reviewed_through': newest_at_start,
         'landings_covered': 2,
@@ -189,6 +194,84 @@ async def test_a_review_whose_row_was_lost_still_counts_and_says_so(
 
     assert report.ran
     assert _run_rows(store) == []
+    assert checkpoint.due_review(datetime.now(UTC)) is None
+    assert any(
+        record.levelno == logging.ERROR and report.review_id in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_the_reviewer_is_asked_to_report_an_amendment_as_amend_task(
+    root: Path, tmp_path: Path, store: EventStore, reviewer: _Reviewer,
+) -> None:
+    checkpoint = _checkpoint(root, tmp_path, store)
+
+    await checkpoint.run_focused()
+
+    [prompt] = reviewer.prompts
+    assert '"triage": "create_task|amend_task|escalate|dismiss"' in prompt
+    assert 'report the finding with `"triage": "amend_task"`' in prompt
+
+
+async def test_amended_tasks_count_apart_from_filed_ones_and_never_toward_the_cap(
+    root: Path, tmp_path: Path, store: EventStore, reviewer: _Reviewer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    checkpoint = _checkpoint(root, tmp_path, store)
+    reviewer.findings = [
+        *({'triage': 'create_task', 'task_id': f'90{n}'} for n in range(MAX_FILINGS_PER_REVIEW)),
+        {'triage': 'amend_task', 'task_id': '777'},
+        {'triage': 'amend_task', 'task_id': '778'},
+    ]
+    caplog.set_level(logging.WARNING, logger='orchestrator.review_checkpoint')
+
+    report = await checkpoint.run_focused()
+
+    assert report.tasks_created == ['900', '901', '902']
+    assert report.tasks_amended == ['777', '778']
+    [row] = _run_rows(store)
+    assert (row['data']['tasks_filed'], row['data']['tasks_amended']) == (3, 2)
+    assert not any('over the cap' in record.getMessage() for record in caplog.records)
+
+
+async def test_a_review_whose_report_cannot_be_saved_still_records_its_run(
+    root: Path, tmp_path: Path, store: EventStore, reviewer: _Reviewer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    checkpoint = _checkpoint(root, tmp_path, store)
+    (tmp_path / 'reports').write_text('a file where the reports directory belongs')
+    record_landing(store, '1', None)
+    record_landing(store, '2', None)
+    caplog.set_level(logging.ERROR, logger='orchestrator.review_checkpoint')
+
+    report = await checkpoint.run_focused()
+
+    assert report.ran
+    [row] = _run_rows(store)
+    assert row['data']['review_id'] == report.review_id
+    assert checkpoint.due_review(datetime.now(UTC)) is None
+    assert any(
+        record.levelno == logging.ERROR and report.review_id in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_a_review_whose_escalation_promotion_fails_still_records_its_run(
+    root: Path, tmp_path: Path, store: EventStore, reviewer: _Reviewer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    checkpoint = _checkpoint(root, tmp_path, store)
+    queue = MagicMock()
+    queue.get_by_task.side_effect = OSError('escalation queue unreadable')
+    checkpoint.escalation_queue = queue
+    record_landing(store, '1', None)
+    record_landing(store, '2', None)
+    caplog.set_level(logging.ERROR, logger='orchestrator.review_checkpoint')
+
+    report = await checkpoint.run_focused()
+
+    assert report.ran
+    assert len(_run_rows(store)) == 1
     assert checkpoint.due_review(datetime.now(UTC)) is None
     assert any(
         record.levelno == logging.ERROR and report.review_id in record.getMessage()

@@ -136,6 +136,7 @@ class ReviewReport:
     briefing_missing: bool
     findings_count: int = 0
     tasks_created: list[str] = field(default_factory=list)
+    tasks_amended: list[str] = field(default_factory=list)
     escalated_findings: int = 0
     cost_usd: float = 0.0
     duration_ms: int = 0
@@ -147,6 +148,23 @@ class ReviewReport:
     @property
     def ran(self) -> bool:
         return self.outcome is ReviewOutcome.RAN
+
+
+@contextmanager
+def _ran_anyway(review_id: str, step: str) -> Iterator[None]:
+    """Log a failed step after the reviewer returned instead of raising it.
+
+    The review ran and was paid for, so it must still be recorded as a run.
+    Otherwise every following landing would start another deep review.
+    """
+    try:
+        yield
+    except Exception:
+        logger.error('Review [%s]: %s failed; the review still counts as run', review_id, step, exc_info=True)
+
+
+def _triaged_task_ids(findings: Sequence[dict], triage: str) -> list[str]:
+    return [f['task_id'] for f in findings if f.get('triage') == triage and f.get('task_id')]
 
 
 MAX_FILINGS_PER_REVIEW = 3
@@ -240,6 +258,7 @@ class ReviewCheckpoint:
             mode=mode,
             findings_count=report.findings_count,
             tasks_filed=len(report.tasks_created),
+            tasks_amended=len(report.tasks_amended),
             cost_usd=report.cost_usd,
             reviewed_through=backlog.covered_through,
             landings_covered=(
@@ -433,6 +452,7 @@ class ReviewCheckpoint:
 
         # Parse agent output for task creation info
         tasks_created: list[str] = []
+        tasks_amended: list[str] = []
         findings_count = 0
         escalated = 0
         parse_failed = False
@@ -442,10 +462,8 @@ class ReviewCheckpoint:
         if parsed:
             findings = parsed.get('findings', [])
             findings_count = len(findings)
-            tasks_created = [
-                f.get('task_id', '') for f in findings
-                if f.get('triage') == 'create_task' and f.get('task_id')
-            ]
+            tasks_created = _triaged_task_ids(findings, 'create_task')
+            tasks_amended = _triaged_task_ids(findings, 'amend_task')
             escalated = sum(
                 1 for f in findings if f.get('triage') == 'escalate'
             )
@@ -459,7 +477,8 @@ class ReviewCheckpoint:
         # Promote any L0 escalations the reviewer filed to L1.  The reviewer
         # runs outside a task workflow, so no steward reads what it files
         # under review_escalation_task_id(review_id).
-        self._promote_reviewer_escalations(review_id)
+        with _ran_anyway(review_id, 'promoting its L0 escalations'):
+            self._promote_reviewer_escalations(review_id)
 
         report = ReviewReport(
             review_id=review_id,
@@ -469,6 +488,7 @@ class ReviewCheckpoint:
             briefing_missing=briefing_missing,
             findings_count=findings_count,
             tasks_created=tasks_created,
+            tasks_amended=tasks_amended,
             escalated_findings=escalated,
             cost_usd=result.cost_usd,
             duration_ms=elapsed_ms,
@@ -478,12 +498,13 @@ class ReviewCheckpoint:
             scope=scope,
         )
 
-        self._save_report(report, result.output)
+        with _ran_anyway(review_id, 'saving its report'):
+            self._save_report(report, result.output)
 
         logger.info(
-            'Review [%s] complete: %d findings, %d tasks created, '
+            'Review [%s] complete: %d findings, %d tasks created, %d amended, '
             '%d escalated, cost=$%.2f',
-            review_id, findings_count, len(tasks_created),
+            review_id, findings_count, len(tasks_created), len(tasks_amended),
             escalated, result.cost_usd,
         )
 
@@ -665,7 +686,9 @@ do NOT re-run these checks yourself.
    - Before every `submit_task`, look the hash up:
      `find_tasks_by_metadata(project_root="{project_root}", key="suggestion_hash", value="<hash>", statuses=["pending", "in-progress", "blocked", "deferred"])`.
      If a task carries it, amend that task instead of filing a new one:
-     `update_task(id="<its id>", project_root="{project_root}", metadata={{"review_id": "{review_id}"}}, metadata_mode="additive", details="<what this review found>", append=True)`.
+     `update_task(id="<its id>", project_root="{project_root}", metadata={{"review_id": "{review_id}"}}, metadata_mode="additive", details="<what this review found>", append=True)`,
+     and report the finding with `"triage": "amend_task"` and that task's id. An amendment
+     does not count toward the cap.
    - Clear-cut issues — submit a candidate (single step, no resolve_ticket):
 {submit_resolve_block}
    - Ambiguous/architectural → `escalate_info(task_id="{escalation_task_id}", category=..., summary=...)`
@@ -683,8 +706,8 @@ do NOT re-run these checks yourself.
       "category": "stub|wiring|consistency|test_gap|dead_code|stability",
       "location": "path/to/file.py:line",
       "description": "what's wrong",
-      "triage": "create_task|escalate|dismiss",
-      "task_id": "id-if-created"
+      "triage": "create_task|amend_task|escalate|dismiss",
+      "task_id": "id-if-created-or-amended"
     }}
   ],
   "summary": "one paragraph overview"
@@ -710,6 +733,7 @@ do NOT re-run these checks yourself.
             'findings_count': report.findings_count,
             'parse_failed': report.parse_failed,
             'tasks_created': report.tasks_created,
+            'tasks_amended': report.tasks_amended,
             'escalated_findings': report.escalated_findings,
             'cost_usd': report.cost_usd,
             'duration_ms': report.duration_ms,

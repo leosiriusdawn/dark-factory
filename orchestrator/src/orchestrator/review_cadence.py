@@ -47,6 +47,8 @@ class ReviewRun:
     mode: ReviewMode
     findings_count: int
     tasks_filed: int
+    tasks_amended: int
+    """Open tasks the review amended instead of filing anew; they do not count toward the filing cap."""
     cost_usd: float
     reviewed_through: int
     """The events-table id of the newest landing the review covered."""
@@ -60,6 +62,7 @@ class ReviewRun:
             'mode': self.mode.value,
             'findings_count': self.findings_count,
             'tasks_filed': self.tasks_filed,
+            'tasks_amended': self.tasks_amended,
             'cost_usd': self.cost_usd,
             'reviewed_through': self.reviewed_through,
             'landings_covered': self.landings_covered,
@@ -73,6 +76,7 @@ class ReviewRun:
             mode=ReviewMode(data['mode']),
             findings_count=data['findings_count'],
             tasks_filed=data['tasks_filed'],
+            tasks_amended=data['tasks_amended'],
             cost_usd=data['cost_usd'],
             reviewed_through=data['reviewed_through'],
             landings_covered=data['landings_covered'],
