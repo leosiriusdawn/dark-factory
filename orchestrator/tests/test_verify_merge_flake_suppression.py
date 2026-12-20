@@ -1538,6 +1538,53 @@ class TestLocalRunnerMergeFlakeSuppressionHook:
         run_unscoped.assert_awaited_once()
         assert result.passed is True
 
+    # -- task 10240: the scoped result names the machine it ran on --------
+
+    def test_the_failing_result_the_hook_sees_names_this_host(self, tmp_path: Path) -> None:
+        """LocalRunner ran `_run_scoped` in-process, so it stamps the scoped red
+        with this machine BEFORE the discriminator reads it."""
+        import socket
+
+        from orchestrator import verify as verify_module
+
+        failing = _result(False)
+        assert failing.ran_on_host is None
+        runner, _run_scoped, _run_unscoped = _make_hook_runner(
+            tmp_path, scoped_result=failing,
+        )
+        apply = AsyncMock(side_effect=lambda fr, **kw: fr)
+
+        with patch.object(verify_module, 'apply_merge_flake_suppression', apply):
+            asyncio.run(runner.run_merge_verify(_MERGE_VERIFY_SHA, _merge_spec()))
+
+        apply.assert_awaited_once()
+        assert apply.call_args.args[0].ran_on_host == socket.gethostname()
+
+    def test_a_passing_scoped_result_names_this_host(self, tmp_path: Path) -> None:
+        import socket
+
+        runner, _run_scoped, _run_unscoped = _make_hook_runner(
+            tmp_path, scoped_result=_result(True),
+        )
+
+        result = asyncio.run(runner.run_merge_verify(_MERGE_VERIFY_SHA, _merge_spec()))
+
+        assert result.passed is True
+        assert result.ran_on_host == socket.gethostname()
+
+    def test_a_non_dataclass_scoped_result_survives_the_stamp(self, tmp_path: Path) -> None:
+        """A fake `_run_scoped` returning a MagicMock passes through unchanged."""
+        scoped = MagicMock()
+        scoped.passed = True
+        scoped.ran_narrow_gate = True
+        runner, _run_scoped, _run_unscoped = _make_hook_runner(
+            tmp_path, scoped_result=scoped,
+        )
+
+        result = asyncio.run(runner.run_merge_verify(_MERGE_VERIFY_SHA, _merge_spec()))
+
+        assert result is scoped
+
     # -- (c) the hook call is NARROWED to the four producer arguments -------
 
     def test_hook_receives_only_the_producer_arguments(self, tmp_path: Path) -> None:

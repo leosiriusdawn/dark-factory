@@ -1080,6 +1080,27 @@ class TestGoldenRoundTrip:
         vr = self._make_result()
         assert result_to_json(vr) == result_to_json(vr)
 
+    def test_result_round_trips_ran_on_host(self):
+        """Task 10240: the host a result's commands ran on is a WIRE field, so a
+        dispatcher holding a remote result sees the remote's host."""
+        import dataclasses
+
+        vr = dataclasses.replace(self._make_result(), ran_on_host='leo-laptop')
+        s = result_to_json(vr)
+        assert json.loads(s)['ran_on_host'] == 'leo-laptop'
+        assert result_from_json(s).ran_on_host == 'leo-laptop'
+        assert result_to_json(result_from_json(s)) == s
+
+    def test_ran_on_host_does_not_take_part_in_equality(self):
+        """compare=False, like duration_secs: equality-based runner tests are
+        unaffected by which machine stamped a result."""
+        import dataclasses
+
+        vr = self._make_result()
+        assert dataclasses.replace(vr, ran_on_host='host-a') == dataclasses.replace(
+            vr, ran_on_host='host-b',
+        )
+
     def test_spec_byte_identical_with_int_cold_timeout(self):
         """A spec constructed with an integer cold_timeout_secs round-trips byte-identically.
 
