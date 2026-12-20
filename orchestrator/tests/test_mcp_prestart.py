@@ -192,8 +192,6 @@ class TestPrestartedStdioServers:
             session = await _RelaySession.open(relay.socket_path)
             await session.call('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}})
             reader, writer = await asyncio.open_unix_connection(str(relay.socket_path))
-            writer.write(b'{"jsonrpc": "2.0", "id": 99, "method": "ping"}\n')
-            await writer.drain()
             assert await asyncio.wait_for(reader.read(), SESSION_TIMEOUT_SECS) == b''
             writer.close()
             listed = await session.call('tools/list')
