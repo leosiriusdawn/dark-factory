@@ -207,8 +207,9 @@ class TestQualnamesFollowPytestsDefaultCollection:
 
     def test_a_nested_method_edit_is_named_by_its_full_qualname(self):
         new = _COLLECTION.replace(
-            'def test_deep(self):\n                pass', 'def test_deep(self):\n                assert 1'
+            'def test_deep(self):\n            pass', 'def test_deep(self):\n            assert 1'
         )
+        assert new != _COLLECTION
         assert modified_test_functions(_COLLECTION, new) == ('TestOuter::TestInner::test_deep',)
 
     def test_an_edit_inside_an_uncollected_class_is_not_a_modification(self):
