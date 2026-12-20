@@ -486,7 +486,7 @@ def _rule_matches(rule: RoutingRule, inputs: RouteInputs) -> bool:
     return True
 
 
-def _model_rejection_reason(
+def model_rejection_reason(
     candidate: str,
     config: OrchestratorConfig,
     spend_by_model: Mapping[str, float | None],
@@ -631,7 +631,7 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
     candidate = configured_model(inputs.role_name, config.models)
     if candidate is not None:
         reason = (
-            _model_rejection_reason(
+            model_rejection_reason(
                 candidate, config, inputs.spend_by_model, inputs.scope_capacity,
             )
             if claude_backend else None
@@ -662,7 +662,7 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
                 candidate = rule.set.model
             if candidate is not None:
                 reason = (
-                    _model_rejection_reason(
+                    model_rejection_reason(
                         candidate, config, inputs.spend_by_model, inputs.scope_capacity,
                     )
                     if claude_backend else None
@@ -690,7 +690,7 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
     override_model = overrides.get(inputs.role_name) if isinstance(overrides, dict) else None
     if override_model is not None:
         reason = (
-            _model_rejection_reason(
+            model_rejection_reason(
                 override_model, config, inputs.spend_by_model, inputs.scope_capacity,
             )
             if claude_backend else None

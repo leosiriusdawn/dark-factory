@@ -7,6 +7,7 @@ the dispatch and the review_severity_check event row.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -47,7 +48,16 @@ def _demoting_result() -> AgentResult:
     )
 
 
-def _workflow(tmp_path: Path, *, switch: bool = True, blocking: bool = True) -> TaskWorkflow:
+@dataclass(frozen=True)
+class _Spies:
+    invoke: AsyncMock
+    own_work_base: AsyncMock
+    replan: AsyncMock
+
+
+def _workflow(
+    tmp_path: Path, *, switch: bool = True, blocking: bool = True,
+) -> tuple[TaskWorkflow, _Spies]:
     wf = review_loop_workflow(
         tmp_path,
         event_store=EventStore(tmp_path / 'runs.db', run_id='r'),
@@ -57,11 +67,21 @@ def _workflow(tmp_path: Path, *, switch: bool = True, blocking: bool = True) -> 
     wf.config.routing.allowed_models = ['opus', 'claude-fable-5-2']
     wf.config.routing.per_model_daily_ceiling_usd = {}
     wf.usage_gate = None
-    wf._own_work_base = AsyncMock(return_value='base0sha')
+    spies = _Spies(
+        invoke=AsyncMock(return_value=_demoting_result()),
+        own_work_base=AsyncMock(return_value='base0sha'),
+        replan=AsyncMock(),
+    )
+    wf._own_work_base = spies.own_work_base
+    wf._replan = spies.replan
+    wf._invoke = spies.invoke
     blockers = [review_issue('b0', 'blocking'), review_issue('b1', 'blocking')] if blocking else []
-    wf._review = AsyncMock(return_value=_aggregation(blockers, [review_issue('s0')]))
-    wf._invoke = AsyncMock(return_value=_demoting_result())
-    return wf
+    # A blocked first review replans and re-reviews; the re-review comes back clean.
+    wf._review = AsyncMock(side_effect=[
+        _aggregation(blockers, [review_issue('s0')]),
+        _aggregation([], []),
+    ])
+    return wf, spies
 
 
 def _rows(wf: TaskWorkflow) -> list[dict]:
@@ -70,14 +90,14 @@ def _rows(wf: TaskWorkflow) -> list[dict]:
 
 
 async def test_check_demotes_both_blockers_and_records_one_row(tmp_path: Path):
-    wf = _workflow(tmp_path)
+    wf, spies = _workflow(tmp_path)
 
     outcome = await wf._execute_verify_review_loop()
 
     assert outcome == WorkflowOutcome.DONE
-    wf._replan.assert_not_awaited()
-    wf._invoke.assert_awaited_once()
-    call = wf._invoke.await_args
+    spies.replan.assert_not_awaited()
+    spies.invoke.assert_awaited_once()
+    call = spies.invoke.await_args
     assert call is not None
     role, build_prompt, cwd = call.args[:3]
     assert role is BLOCKER_SEVERITY_CHECKER
@@ -100,36 +120,37 @@ async def test_check_demotes_both_blockers_and_records_one_row(tmp_path: Path):
 
 
 async def test_switch_off_never_calls_and_records_nothing(tmp_path: Path):
-    wf = _workflow(tmp_path, switch=False)
+    wf, spies = _workflow(tmp_path, switch=False)
 
     await wf._execute_verify_review_loop()
 
-    wf._invoke.assert_not_awaited()
-    wf._own_work_base.assert_not_awaited()
-    wf._replan.assert_awaited()
+    spies.invoke.assert_not_awaited()
+    spies.own_work_base.assert_not_awaited()
+    spies.replan.assert_awaited()
     assert _rows(wf) == []
 
 
 async def test_no_blocking_findings_records_a_skip_without_a_call(tmp_path: Path):
-    wf = _workflow(tmp_path, blocking=False)
+    wf, spies = _workflow(tmp_path, blocking=False)
 
     await wf._execute_verify_review_loop()
 
-    wf._invoke.assert_not_awaited()
-    wf._own_work_base.assert_not_awaited()
+    spies.invoke.assert_not_awaited()
+    spies.own_work_base.assert_not_awaited()
     [row] = _rows(wf)
     assert row['data']['checked'] is False
     assert row['data']['skip_reason'] == 'no_blocking_findings'
 
 
 async def test_unadmitted_model_keeps_the_blockers(tmp_path: Path):
-    wf = _workflow(tmp_path)
+    wf, spies = _workflow(tmp_path)
     wf.config.routing.allowed_models = ['opus']
 
     await wf._execute_verify_review_loop()
 
-    wf._invoke.assert_not_awaited()
-    wf._replan.assert_awaited()
-    [row] = _rows(wf)
-    assert row['data']['skip_reason'] == 'model_not_admitted'
-    assert row['data']['skip_detail'] == 'model-not-in-allowlist'
+    spies.invoke.assert_not_awaited()
+    spies.replan.assert_awaited()
+    first, second = _rows(wf)
+    assert first['data']['skip_reason'] == 'model_not_admitted'
+    assert first['data']['skip_detail'] == 'model-not-in-allowlist'
+    assert second['data']['skip_reason'] == 'no_blocking_findings'

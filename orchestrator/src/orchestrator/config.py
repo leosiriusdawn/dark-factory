@@ -4885,6 +4885,11 @@ class OrchestratorConfig(BaseSettings):
     # to disable the temporal suppression entirely (the spatial task-2750
     # amendment-delta scope is unaffected).
     suppress_resettled_review_suggestions: bool = Field(default=True)
+    # The blocker severity check (task 12182): after the review is aggregated,
+    # one claude-fable-5-2 call demotes the blocking findings it judges
+    # needless to suggestions (never drops one). Fleet default off; on in
+    # dark-factory-orchestrator.yaml, the one project that admits the model.
+    review_blocker_severity_check: bool = Field(default=False)
     # Circuit-breaker threshold for consecutive fresh-invocation zero-output
     # timeouts (timed_out=True, turns=0, cost_usd=0.0).  After this many
     # consecutive such timeouts the orchestrator fast-fails to BLOCKED with an
@@ -8674,6 +8679,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # leaf compared by equality, so widening/narrowing the allowlist reloads
         # cleanly (order-independent, no spurious diffs) with no new reload code.
         'escalation_revalidation_allowlist',
+        # Read per review off the shared live config
+        # (workflow.py::TaskWorkflow._check_blocker_severity), so a reload is a
+        # live kill switch for the blocker severity check (task 12182).
+        'review_blocker_severity_check',
     },
 )
 

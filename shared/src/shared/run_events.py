@@ -327,6 +327,10 @@ class EventType(StrEnum):
     # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._emit_review_completed; data:
     # orchestrator/src/orchestrator/review_outcome.py::review_completed_payload.
     review_completed = 'review_completed'
+    # The blocker severity check (task 12182), one per review while it is on. Producer:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._check_blocker_severity; data:
+    # orchestrator/src/orchestrator/blocker_severity_check.py::SeverityCheckOutcome.event_data.
+    review_severity_check = 'review_severity_check'
     # Local-vs-remote verdict AGREEMENT.  THREE producers emit this member with
     # deliberately DIFFERENT data shapes — read the producer before the payload:
     #   - verify_runner.DriftDetector.check (the off-lane drift detective) emits

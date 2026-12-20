@@ -27,6 +27,10 @@ max_amendment_rounds: 1
 # re-flagging of suggestions already settled in a prior amendment round.
 # Opt-out; default on.
 suppress_resettled_review_suggestions: true
+# Blocker severity check (task 12182): one claude-fable-5-2 call per review
+# with a blocking finding demotes needless blockers to suggestions. Off by
+# default: only a project that admits the model should turn it on.
+review_blocker_severity_check: false
 
 # Merge conflict reduction
 max_advance_attempts: 3
