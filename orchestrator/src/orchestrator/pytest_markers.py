@@ -121,10 +121,7 @@ def registered_marker_names(config_name: str, text: str | None) -> frozenset[str
     """
     if posixpath.basename(config_name) != 'pyproject.toml':
         return None
-    try:
-        options = ini_options(text)
-    except Exception:
-        return None
+    options = ini_options(text)
     if options is None:
         return None
     entries = options.get('markers', [])

@@ -1933,6 +1933,7 @@ CREATE TABLE IF NOT EXISTS flake_occurrence (   -- append-only; many rows per te
         assert (wire['failing_host'], wire['rerun_host']) == ('host-a', 'host-b')
 
         rt = flake_suppression_from_wire(wire)
+        assert rt is not None
         assert rt == s
         assert (rt.failing_host, rt.rerun_host) == ('host-a', 'host-b')
 

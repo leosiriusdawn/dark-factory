@@ -15200,11 +15200,12 @@ def _observe(
     idempotency key: a replayed merge-path write must land one row, not two.
     """
     ids = tuple(test_ids)
+    call_site = stamp.call_site
     return FlakeSuppression(
         verdict=verdict,
         test_ids=ids,
         observed_at=(stamp.now or datetime.now(UTC)).isoformat(),
-        call_site=stamp.call_site,  # type: ignore[arg-type]  # see coercion in the caller
+        call_site=call_site,  # type: ignore[arg-type]  # see coercion in the caller
         runner=stamp.runner,
         psi_cpu_some10=_psi_cpu_some10_or_none(),
         unconfirmable_reason=reason,
@@ -15968,6 +15969,9 @@ def this_verify_host() -> str:
 
 _Stamped = TypeVar('_Stamped')
 
+#: The attribute :func:`on_this_host` stamps; ``_Stamped`` names no attribute, so it is set by name.
+_RAN_ON_HOST = 'ran_on_host'
+
 
 def on_this_host(result: _Stamped) -> _Stamped:
     """*result*, with ``ran_on_host`` set to :func:`this_verify_host`.
@@ -15984,11 +15988,7 @@ def on_this_host(result: _Stamped) -> _Stamped:
     if not _is_attachable(result):
         return result
     try:
-        setattr(result, 'ran_on_host', this_verify_host())  # noqa: B010 - `_Stamped` names no attribute
+        setattr(result, _RAN_ON_HOST, this_verify_host())
     except Exception:
         logger.warning('on_this_host: could not stamp %s', type(result).__name__, exc_info=True)
     return result
-    try:
-        return replace(result, ran_on_host=this_verify_host())  # type: ignore[type-var]  # guarded by _is_attachable
-    except TypeError:
-        return result

@@ -861,6 +861,7 @@ class TestSecurityInvariantRedIsNeverSuppressed:
         assert s.unconfirmable_reason == 'security_invariant', s
         assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s
         probe.assert_awaited()
+        assert probe.await_args is not None
         assert probe.await_args.kwargs['marker'] == 'security_invariant'
 
     def test_an_undetermined_probe_is_unconfirmable(self, tmp_path: Path) -> None:
