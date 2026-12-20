@@ -161,15 +161,19 @@ class AuditSummary:
 
     ``settled`` holds the store's settle answers by outcome, UNENROLLED
     included. ``gaps`` holds the per-write gaps this pass newly recorded, by
-    reason; it is empty when another pass already covered its rows.
+    reason. ``applied`` is False when the JOURNAL watermark moved under the
+    pass: it then records nothing, and any rows it read past the winning
+    pass's position are audited again by the next pass. A pass that read no
+    row has nothing to apply, so it reports True.
     """
 
     scanned: int
     settled: Mapping[SettleOutcome, int]
     gaps: Mapping[GapReason, int]
+    applied: bool
 
 
-_NOTHING_AUDITED = AuditSummary(0, MappingProxyType({}), MappingProxyType({}))
+_NOTHING_AUDITED = AuditSummary(0, MappingProxyType({}), MappingProxyType({}), applied=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -659,8 +663,9 @@ class TriageObserver:
         which the store skips if the write holds a trial.
         The gap rows and the watermark covering them are persisted as one
         unit, and only while the watermark still stands where this pass read
-        it: a pass overlapped by another that already covered its rows
-        records nothing and reports no gaps.
+        it: a pass whose watermark moved under it records nothing and reports
+        ``applied=False``; rows it read past the winning pass's position are
+        audited again by the next pass.
 
         *limit* is one store page (1 to ``MAX_PAGE``), refused with
         ValueError before anything is flushed, read or settled. A pass
@@ -704,14 +709,13 @@ class TriageObserver:
                     gap_ids.setdefault(reason, {})[row.write_op_id] = None
             else:
                 settled[outcome] += 1
-        gaps: Mapping[GapReason, int] = MappingProxyType({})
-        if read:
-            result = await self._store.record_journal_audit(JournalAudit(
-                epoch_id=epoch.epoch_id, after=after, position=rows[read - 1].rowid,
-                gaps={reason: tuple(ids) for reason, ids in gap_ids.items()}, at=now,
-            ))
-            gaps = result.recorded
-        return AuditSummary(read, MappingProxyType(dict(settled)), gaps)
+        if not read:
+            return AuditSummary(0, MappingProxyType(dict(settled)), MappingProxyType({}), applied=True)
+        result = await self._store.record_journal_audit(JournalAudit(
+            epoch_id=epoch.epoch_id, after=after, position=rows[read - 1].rowid,
+            gaps={reason: tuple(ids) for reason, ids in gap_ids.items()}, at=now,
+        ))
+        return AuditSummary(read, MappingProxyType(dict(settled)), result.recorded, applied=result.applied)
 
     async def score_pending(self, model_call: ResponsesCall, *, limit: int) -> ScoreSummary:
         """Run the candidate on up to *limit* settled, linked trials, at most two at once.

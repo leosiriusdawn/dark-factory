@@ -686,7 +686,57 @@ class TestAuditJournal:
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 2
         reported = sum(s.gaps.get(GapReason.MISSING_OFFER, 0) for s in (pass_a, summary_b))
         assert reported == 2
+        assert (pass_a.applied, summary_b.applied) == (True, False)
+        assert summary_b.gaps == {}
         assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] == last_rowid
+
+    @pytest.mark.asyncio
+    async def test_a_stale_pass_that_read_further_leaves_its_extra_rows_to_the_next_pass(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A stale pass says so: rows it read past the winning pass's position are audited by the next pass."""
+        store, epoch = live
+        for op in ('op-unoffered-1', 'op-unoffered-2'):
+            await journal_write_op(journal, op)
+            await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{op}',))
+        clock.advance(GRACE * 2)
+        rows = await journal.scan_mcp_and_interrupted_adds(
+            after_rowid=0, created_before=clock() - GRACE, limit=50,
+        )
+        record_journal_audit = store.record_journal_audit
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[None] = []
+
+        async def first_waits(*args, **kwargs):
+            calls.append(None)
+            if len(calls) == 1:
+                entered.set()
+                await release.wait()
+            return await record_journal_audit(*args, **kwargs)
+
+        monkeypatch.setattr(store, 'record_journal_audit', first_waits)
+
+        further = asyncio.create_task(settling.audit_journal(50))
+        try:
+            await entered.wait()
+            winner = await settling.audit_journal(1)
+        finally:
+            release.set()
+        stale = await further
+
+        assert (winner.applied, winner.scanned, winner.gaps) == (True, 1, {GapReason.MISSING_OFFER: 1})
+        assert (stale.applied, stale.scanned, stale.gaps) == (False, 2, {})
+        assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] == rows[0].rowid
+
+        following = await settling.audit_journal(50)
+
+        assert (following.applied, following.scanned, following.gaps) == (
+            True, 1, {GapReason.MISSING_OFFER: 1},
+        )
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 2
+        assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] == rows[-1].rowid
 
     @pytest.mark.asyncio
     async def test_a_write_younger_than_grace_is_not_audited_yet(
@@ -696,8 +746,9 @@ class TestAuditJournal:
         await journal_write_op(journal, 'op-young')
         await journal_intent(journal, 'op-young', status=Mem0IntentStatus.PENDING)
 
-        await settling.audit_journal(50)
+        summary = await settling.audit_journal(50)
 
+        assert (summary.applied, summary.scanned, summary.gaps) == (True, 0, {})
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 0
 
     @pytest.mark.asyncio
