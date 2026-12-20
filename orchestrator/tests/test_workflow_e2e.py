@@ -4781,7 +4781,7 @@ class TestRecoverIfAlreadyMerged:
         def _raise_artifacts():
             raise RuntimeError('simulated artifacts failure')
 
-        workflow.artifacts.read_iteration_entries = _raise_artifacts  # type: ignore[method-assign]
+        workflow.artifacts.read_iteration_entries = _raise_artifacts
 
         # 4. Call _recover_if_already_merged, capturing WARNING logs
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):

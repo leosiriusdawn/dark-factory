@@ -187,7 +187,7 @@ class TestIterationCommitProvenanceHelper:
         new_commit = await git_ops.commit(wt, 'feat: real commit')
         assert new_commit, 'Setup: expected a real commit to be made'
         dirty_probe = AsyncMock(wraps=git_ops.has_uncommitted_work)
-        workflow.git_ops.has_uncommitted_work = dirty_probe  # type: ignore[method-assign]
+        workflow.git_ops.has_uncommitted_work = dirty_probe
 
         result = await workflow._iteration_commit_provenance(pre_head)
 
