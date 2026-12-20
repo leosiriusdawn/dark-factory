@@ -553,8 +553,8 @@ def _index_clock_down() -> datetime:
 class _IncidentBeforeErase(IndexSpy):
     """Records the order of incident opening and erasure."""
 
-    def __init__(self, journal) -> None:
-        super().__init__(journal)
+    def __init__(self, store) -> None:
+        super().__init__(store)
         self.calls: list[str] = []
 
     async def open_related_note_incidents(self, incidents):
@@ -569,12 +569,12 @@ class _IncidentBeforeErase(IndexSpy):
 class TestOrphanSweep:
     @pytest.mark.asyncio
     async def test_a_deleted_source_opens_an_incident_before_its_row_is_erased(
-        self, service, journal, index_store, notes,
+        self, service, index_store, notes,
     ):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
-        spy = _IncidentBeforeErase(journal)
+        spy = _IncidentBeforeErase(index_store)
         related = RelatedNotes(spy, service)
 
         report = await related.sweep_orphans(after=0, limit=10)
@@ -647,12 +647,12 @@ class TestOrphanSweep:
 
     @pytest.mark.asyncio
     async def test_an_incident_that_fails_to_open_raises_and_erases_nothing(
-        self, service, journal, index_store, notes,
+        self, service, index_store, notes,
     ):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
-        index = FailingIncidentIndex(journal)
+        index = FailingIncidentIndex(index_store)
         related = RelatedNotes(index, service)
 
         with pytest.raises(RuntimeError, match='incident table locked'):

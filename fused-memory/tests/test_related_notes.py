@@ -32,6 +32,7 @@ from _related_note_fixtures import (
     seed_earlier,
     write_source,
 )
+from _related_note_fixtures import index_store_fixture as index_store_fixture
 from _related_note_fixtures import journal_fixture as journal_fixture
 from _related_note_fixtures import notes_fixture as notes_fixture
 from _related_note_fixtures import service_fixture as service_fixture
@@ -59,7 +60,7 @@ from fused_memory.server.related_notes import (
 )
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.write_triage_judge import resolve_judge_field_chars
-from fused_memory.services.related_note_index import RelatedNoteStaleness
+from fused_memory.services.related_note_index import RelatedNoteIndexStore, RelatedNoteStaleness
 from fused_memory.utils.clip_disclosure import TRUNCATION_FACTS_KEY
 
 CAP = DEFAULT_AMENDMENT_TEXT_CHARS
@@ -309,8 +310,8 @@ class TestProjection:
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def related(service, journal) -> RelatedNotes:
-    return RelatedNotes(journal.related_note_index_store(), service)
+def related(service, index_store) -> RelatedNotes:
+    return RelatedNotes(index_store, service)
 
 
 @pytest.fixture
@@ -353,20 +354,20 @@ def _stale(related: RelatedNotes) -> dict[RelatedNoteStaleness, int]:
     return {reason: count for reason, count in related.status().stale.items() if count}
 
 
-async def _incident_reasons(journal: Any) -> dict[str, RelatedNoteStaleness]:
-    incidents = await journal.related_note_index_store().related_note_incidents(limit=10)
+async def _incident_reasons(index_store: RelatedNoteIndexStore) -> dict[str, RelatedNoteStaleness]:
+    incidents = await index_store.related_note_incidents(limit=10)
     return {incident.source_id: incident.reason for incident in incidents}
 
 
 class _BlockingIncidentIndex(IndexSpy):
-    """The journal, except that opening incidents waits for *release* and reports one opened.
+    """The store, except that opening incidents waits for *release* and reports one opened.
 
     *all_waiting* is set once *readers* calls are parked, so two reads overlap
     inside ``open_related_note_incidents`` with no sleep.
     """
 
-    def __init__(self, journal: Any, *, readers: int) -> None:
-        super().__init__(journal)
+    def __init__(self, store: RelatedNoteIndexStore, *, readers: int) -> None:
+        super().__init__(store)
         self._readers = readers
         self.calls = 0
         self.all_waiting = asyncio.Event()
@@ -420,7 +421,7 @@ class TestSearchDecoration:
         assert RELATED_NOTES_UNAVAILABLE_KEY not in reply
 
     @pytest.mark.asyncio
-    async def test_a_missing_source_counts_and_opens_an_incident(self, service, notes, journal, decorated, related):
+    async def test_a_missing_source_counts_and_opens_an_incident(self, service, notes, index_store, decorated, related):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
@@ -429,14 +430,14 @@ class TestSearchDecoration:
 
         assert _decorated_entries(reply) == []
         assert _stale(related) == {RelatedNoteStaleness.MISSING: 1}
-        assert await _incident_reasons(journal) == {source_id: RelatedNoteStaleness.MISSING}
+        assert await _incident_reasons(index_store) == {source_id: RelatedNoteStaleness.MISSING}
 
     @pytest.mark.asyncio
-    async def test_concurrent_reads_count_every_incident_they_open(self, service, notes, journal):
+    async def test_concurrent_reads_count_every_incident_they_open(self, service, notes, journal, index_store):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
-        index = _BlockingIncidentIndex(journal, readers=2)
+        index = _BlockingIncidentIndex(index_store, readers=2)
         related = RelatedNotes(index, service)
         server = create_mcp_server(service, write_journal=journal, related_notes=related)
 
@@ -452,7 +453,7 @@ class TestSearchDecoration:
         assert related.status().incidents_opened == 2
 
     @pytest.mark.asyncio
-    async def test_an_edited_source_counts_and_opens_an_incident(self, service, notes, journal, decorated, related):
+    async def test_an_edited_source_counts_and_opens_an_incident(self, service, notes, index_store, decorated, related):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)
         notes.points[source_id]['data'] = 'An edited warning that no longer says the same thing.'
@@ -461,10 +462,10 @@ class TestSearchDecoration:
 
         assert _decorated_entries(reply) == []
         assert _stale(related) == {RelatedNoteStaleness.EDITED: 1}
-        assert await _incident_reasons(journal) == {source_id: RelatedNoteStaleness.EDITED}
+        assert await _incident_reasons(index_store) == {source_id: RelatedNoteStaleness.EDITED}
 
     @pytest.mark.asyncio
-    async def test_an_edited_earlier_counts_without_an_incident(self, service, notes, journal, decorated, related):
+    async def test_an_edited_earlier_counts_without_an_incident(self, service, notes, index_store, decorated, related):
         earlier_id = seed_earlier(notes)
         await write_source(service, earlier_id)
         notes.points[earlier_id]['data'] = 'The earlier advice, rewritten since the warning was bound.'
@@ -473,11 +474,11 @@ class TestSearchDecoration:
 
         assert _decorated_entries(reply) == []
         assert _stale(related) == {RelatedNoteStaleness.EDITED: 1}
-        assert await _incident_reasons(journal) == {}
+        assert await _incident_reasons(index_store) == {}
 
     @pytest.mark.asyncio
     async def test_a_reparented_source_counts_and_opens_an_incident(
-        self, service, notes, journal, decorated, related,
+        self, service, notes, index_store, decorated, related,
     ):
         earlier_id = seed_earlier(notes)
         unrelated_id = seed(notes, 'Some unrelated record.', category=SOURCE_CATEGORY)
@@ -488,7 +489,7 @@ class TestSearchDecoration:
 
         assert _decorated_entries(reply) == []
         assert _stale(related) == {RelatedNoteStaleness.REPARENTED: 1}
-        assert await _incident_reasons(journal) == {source_id: RelatedNoteStaleness.REPARENTED}
+        assert await _incident_reasons(index_store) == {source_id: RelatedNoteStaleness.REPARENTED}
 
     @pytest.mark.parametrize('surface', ['search', 'metadata'])
     @pytest.mark.parametrize('staleness', ['edited', 'reparented'])
@@ -540,7 +541,7 @@ class TestSearchDecoration:
 
     @pytest.mark.asyncio
     async def test_a_source_payload_naming_another_earlier_is_unauthorized(
-        self, service, notes, journal, decorated, related,
+        self, service, notes, index_store, decorated, related,
     ):
         earlier_id = seed_earlier(notes)
         other_id = seed(notes, EARLIER_TEXT, category=SOURCE_CATEGORY)
@@ -553,7 +554,7 @@ class TestSearchDecoration:
 
         assert _decorated_entries(reply) == []
         assert _stale(related) == {RelatedNoteStaleness.UNAUTHORIZED: 1}
-        assert await _incident_reasons(journal) == {source_id: RelatedNoteStaleness.UNAUTHORIZED}
+        assert await _incident_reasons(index_store) == {source_id: RelatedNoteStaleness.UNAUTHORIZED}
 
     @pytest.mark.asyncio
     async def test_a_reference_indexed_in_one_project_is_not_shown_in_another(self, service, notes, decorated):
@@ -596,10 +597,10 @@ class TestSearchDecoration:
         assert related.status().faults == 1
 
     @pytest.mark.asyncio
-    async def test_suppressed_reads_skip_the_lookup(self, service, notes, journal, baseline):
+    async def test_suppressed_reads_skip_the_lookup(self, service, notes, journal, index_store, baseline):
         earlier_id = seed_earlier(notes)
         await write_source(service, earlier_id)
-        index = LookupCountingIndex(journal)
+        index = LookupCountingIndex(index_store)
         related = RelatedNotes(index, service, reads_suppressed=lambda: True)
         server = create_mcp_server(service, write_journal=journal, related_notes=related)
 
@@ -748,13 +749,13 @@ class TestExactAndMetadataDecoration:
 class TestFaultsAndBounds:
     @pytest.mark.asyncio
     async def test_an_incident_that_fails_to_open_still_returns_the_decorated_reply(
-        self, service, notes, journal,
+        self, service, notes, journal, index_store,
     ):
         earlier_id = seed_earlier(notes)
         valid_id = await write_source(service, earlier_id, text='The warning that is still valid.')
         missing_id = await write_source(service, earlier_id, text='A warning since deleted.')
         notes.points.pop(missing_id)
-        index = FailingIncidentIndex(journal)
+        index = FailingIncidentIndex(index_store)
         related = RelatedNotes(index, service)
         server = create_mcp_server(service, write_journal=journal, related_notes=related)
 
@@ -767,14 +768,14 @@ class TestFaultsAndBounds:
         status = related.status()
         assert (status.incident_faults, status.incidents_opened, status.faults) == (1, 0, 0)
         assert status.previews_shown == 1
-        assert await journal.related_note_index_store().related_note_incidents(limit=10) == ()
+        assert await index_store.related_note_incidents(limit=10) == ()
 
     @pytest.mark.asyncio
-    async def test_an_open_incident_is_written_once_across_reads(self, service, notes, journal):
+    async def test_an_open_incident_is_written_once_across_reads(self, service, notes, journal, index_store):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
-        index = CountingIncidentIndex(journal)
+        index = CountingIncidentIndex(index_store)
         related = RelatedNotes(index, service)
         server = create_mcp_server(service, write_journal=journal, related_notes=related)
 
@@ -784,14 +785,14 @@ class TestFaultsAndBounds:
         assert index.opened_calls == [[source_id]]
         assert _stale(related) == {RelatedNoteStaleness.MISSING: 2}
         assert related.status().incidents_opened == 1
-        assert await _incident_reasons(journal) == {source_id: RelatedNoteStaleness.MISSING}
+        assert await _incident_reasons(index_store) == {source_id: RelatedNoteStaleness.MISSING}
 
     @pytest.mark.asyncio
-    async def test_a_failed_open_is_retried_on_the_next_read(self, service, notes, journal):
+    async def test_a_failed_open_is_retried_on_the_next_read(self, service, notes, journal, index_store):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)
         notes.points.pop(source_id)
-        index = FailingIncidentIndex(journal)
+        index = FailingIncidentIndex(index_store)
         server = create_mcp_server(
             service, write_journal=journal, related_notes=RelatedNotes(index, service),
         )

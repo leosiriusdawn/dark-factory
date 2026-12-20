@@ -155,15 +155,14 @@ async def call_tool(server: FastMCP, tool: str, **arguments: Any) -> dict[str, A
 
 
 class IndexSpy:
-    """The journal's related-note index store, delegated; a test overrides the call it observes.
+    """A related-note index store, delegated; a test overrides the call it observes.
 
     Implements ``server/related_notes.py::RelatedNoteIndex`` explicitly, so a
     signature change there breaks every spy loudly.
     """
 
-    def __init__(self, journal: WriteJournal) -> None:
-        self.journal = journal
-        self.store = journal.related_note_index_store()
+    def __init__(self, store: RelatedNoteIndexStore) -> None:
+        self.store = store
 
     async def related_note_sources(
         self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
@@ -183,8 +182,8 @@ class IndexSpy:
 class FailingIncidentIndex(IndexSpy):
     """Every attempt to open an incident raises; ``attempts`` counts them."""
 
-    def __init__(self, journal: WriteJournal) -> None:
-        super().__init__(journal)
+    def __init__(self, store: RelatedNoteIndexStore) -> None:
+        super().__init__(store)
         self.attempts = 0
 
     async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int:
@@ -193,10 +192,10 @@ class FailingIncidentIndex(IndexSpy):
 
 
 class CountingIncidentIndex(IndexSpy):
-    """Counts the incidents each open call names, then opens them in the journal's store."""
+    """Counts the incidents each open call names, then opens them in the store."""
 
-    def __init__(self, journal: WriteJournal) -> None:
-        super().__init__(journal)
+    def __init__(self, store: RelatedNoteIndexStore) -> None:
+        super().__init__(store)
         self.opened_calls: list[list[str]] = []
 
     async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int:
@@ -205,10 +204,10 @@ class CountingIncidentIndex(IndexSpy):
 
 
 class LookupCountingIndex(IndexSpy):
-    """Counts the ``related_note_sources`` lookups, then answers them from the journal's store."""
+    """Counts the ``related_note_sources`` lookups, then answers them from the store."""
 
-    def __init__(self, journal: WriteJournal) -> None:
-        super().__init__(journal)
+    def __init__(self, store: RelatedNoteIndexStore) -> None:
+        super().__init__(store)
         self.lookups = 0
 
     async def related_note_sources(
