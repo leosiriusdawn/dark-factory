@@ -26,7 +26,7 @@ from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, Revi
 
 def _harness_with_review(tmp_path: Path, review: ReviewReport) -> Harness:
     harness = Harness(OrchestratorConfig(project_root=tmp_path))
-    harness.git_ops.get_merge_diff_files = AsyncMock(return_value=([], None))  # type: ignore[method-assign]
+    harness.git_ops.get_merge_diff_files = AsyncMock(return_value=([], None))
     stand_in = MagicMock(spec_set=ReviewCheckpoint)
     stand_in.due_review.return_value = ReviewMode.FOCUSED
     stand_in.run_focused = AsyncMock(return_value=review)

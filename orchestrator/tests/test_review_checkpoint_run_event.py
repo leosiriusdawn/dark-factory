@@ -38,10 +38,23 @@ _FINDINGS = [
 class _RunRowLostStore(EventStore):
     """An EventStore whose review_checkpoint_run writes fail, as emit reports a failure: None."""
 
-    def emit(self, event_type: EventType, **kwargs: object) -> int | None:  # type: ignore[override]
+    def emit(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = None,
+        phase: str | None = None,
+        role: str | None = None,
+        data: dict | None = None,
+        cost_usd: float | None = None,
+        duration_ms: int | None = None,
+    ) -> int | None:
         if event_type is EventType.review_checkpoint_run:
             return None
-        return super().emit(event_type, **kwargs)  # type: ignore[arg-type]
+        return super().emit(
+            event_type, task_id=task_id, phase=phase, role=role, data=data,
+            cost_usd=cost_usd, duration_ms=duration_ms,
+        )
 
 
 class _Reviewer:
