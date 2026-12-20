@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -37,6 +38,7 @@ from fused_memory.maintenance.triage_cohort import (
     ReaderAnswers,
     ResolvedEvidence,
     RolloutInputs,
+    WriteCost,
     cohort_ops,
     reader_answers,
     write_cost,
@@ -664,3 +666,115 @@ def test_the_digest_moves_with_a_first_seen_time_and_a_pending_verdict() -> None
         (dataclasses.replace(op, verdict_pending=True),), audit_refusals={AuditRefusal.STORE_UNAVAILABLE: seen},
     )
     assert len({base.digest(), later.digest(), pending.digest()}) == 3
+
+
+# ---------------------------------------------------------------------------
+# CohortOp record codec
+# ---------------------------------------------------------------------------
+
+#: An owing preview change that sets every field a separation can carry.
+OWING = dataclasses.replace(_op(
+    'c1', parent_id='p1', sweep=SweepRating.WRONG, action=ObservedAction.STANDALONE_WITH_PREVIEW,
+    readers={
+        ReaderId.OPUS: ReaderAnswers(Verdict.RELATED, Clutter.DISTRACTING),
+        ReaderId.ASTRA: ReaderAnswers(Verdict.EXTENDS),
+    },
+    flags=frozenset({OpFlag.OVERDUE, OpFlag.CORRECTS}),
+    cost=WriteCost(judge_seconds=1.25, extra_seconds=2.5, spend_usd=0.0125, spend_is_bound=True),
+    delivered=True, duplicate=False, near_duplicate=True,
+    owed_since=T0 + timedelta(days=3, microseconds=7),
+    last_resolved=ResolvedEvidence(
+        readers={reader: ReaderAnswers(Verdict.RELATED, Clutter.USEFUL) for reader in ReaderId},
+        flags=frozenset({OpFlag.CORRECTS}),
+    ),
+), arm=Arm.TREATED)
+#: A linked write whose verdict is still pending, which forbids an action.
+PENDING = _op(
+    'v1', parent_id='p2', sweep=SweepRating.USEFUL, verdict_pending=True,
+    owed_since=T0 + timedelta(hours=5), last_resolved=ResolvedEvidence(flags=frozenset({OpFlag.CONFLICT})),
+)
+CODEC_OPS = (OWING, PENDING, _op('k'))
+
+
+def _default(item: dataclasses.Field[Any]) -> Any:
+    if item.default is not dataclasses.MISSING:
+        return item.default
+    assert item.default_factory is not dataclasses.MISSING
+    return item.default_factory()
+
+
+def test_every_cohort_op_field_survives_a_json_round_trip() -> None:
+    defaultable = [
+        item for item in dataclasses.fields(CohortOp)
+        if item.default is not dataclasses.MISSING or item.default_factory is not dataclasses.MISSING
+    ]
+    left_at_default = [
+        item.name for item in defaultable
+        if all(getattr(op, item.name) == _default(item) for op in CODEC_OPS)
+    ]
+    assert left_at_default == [], 'a fixture op must set every defaultable field away from its default'
+    for op in CODEC_OPS:
+        record = op.as_record()
+        assert CohortOp.from_record(json.loads(json.dumps(record))) == op
+        assert CohortOp.from_record(record).as_record() == record
+
+
+def _owing_record() -> dict[str, Any]:
+    return json.loads(json.dumps(OWING.as_record()))
+
+
+def _with(**changes: Any) -> Any:
+    def mutate(record: dict[str, Any]) -> Any:
+        record.update(changes)
+        return record
+    return mutate
+
+
+def _without(key: str) -> Any:
+    def mutate(record: dict[str, Any]) -> Any:
+        del record[key]
+        return record
+    return mutate
+
+
+def _with_opus(**changes: Any) -> Any:
+    def mutate(record: dict[str, Any]) -> Any:
+        record['readers']['opus'].update(changes)
+        return record
+    return mutate
+
+
+def _with_last_resolved(**changes: Any) -> Any:
+    def mutate(record: dict[str, Any]) -> Any:
+        record['last_resolved'].update(changes)
+        return record
+    return mutate
+
+
+@pytest.mark.parametrize(('mutate', 'match'), [
+    pytest.param(_with(extra=1), 'extra', id='unknown-key'),
+    pytest.param(_without('owed_since'), 'owed_since', id='missing-key'),
+    pytest.param(lambda record: list(record.items()), 'CohortOp', id='not-a-mapping'),
+    pytest.param(_with(arm='bogus'), 'arm', id='arm'),
+    pytest.param(_with(sweep='bogus'), 'sweep', id='sweep'),
+    pytest.param(_with(action='bogus'), 'action', id='action'),
+    pytest.param(_with(flags='overdue'), 'flags', id='flags-bare-string'),
+    pytest.param(_with(flags=['bogus']), 'flags', id='flags-unknown'),
+    pytest.param(_with(readers={'gpt': {'membership': None, 'clutter': None}}), 'gpt', id='unknown-reader'),
+    pytest.param(_with_opus(membership='MAYBE'), 'membership', id='membership'),
+    pytest.param(_with_opus(clutter='LOUD'), 'clutter', id='clutter'),
+    pytest.param(_with_opus(confidence=0.9), 'confidence', id='reader-extra-key'),
+    pytest.param(_with(settled_at=5), 'settled_at', id='settled-at-number'),
+    pytest.param(_with(settled_at='yesterday'), 'settled_at', id='settled-at-unparseable'),
+    pytest.param(_with(settled_at='2026-12-01T00:00:00'), 'settled_at', id='settled-at-naive'),
+    pytest.param(_with(owed_since='2026-12-04T00:00:00'), 'owed_since', id='owed-since-naive'),
+    pytest.param(_with(verdict_pending=1), 'verdict_pending', id='verdict-pending-int'),
+    pytest.param(_with(delivered='true'), 'delivered', id='delivered-str'),
+    pytest.param(_with(op_id=7), 'op_id', id='op-id-int'),
+    pytest.param(_with(parent_id=['p1']), 'parent_id', id='parent-id-list'),
+    pytest.param(_with_last_resolved(stale=True), 'stale', id='last-resolved-extra-key'),
+    pytest.param(_with(last_resolved=None), 'last_resolved', id='broken-invariant'),
+])
+def test_a_malformed_cohort_op_record_is_refused_naming_the_field(mutate: Any, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        CohortOp.from_record(mutate(_owing_record()))
