@@ -195,7 +195,8 @@ _DDL: tuple[str, ...] = (
         erased_at TEXT NOT NULL
     )""",
     'CREATE INDEX erased_ids_by_time ON erased_ids (erased_at)',
-    # Text-free: an offer that never became a trial, so its write is counted once, under its own reason.
+    # Text-free: a write that never became a trial (dropped, refused, or never offered at all),
+    # so it is counted once, under its own reason.
     """CREATE TABLE unenrolled_offers (
         write_op_id TEXT PRIMARY KEY,
         epoch_id TEXT NOT NULL,
@@ -1221,24 +1222,30 @@ class TriageStore:
             await _count_gap(unit, epoch_id, reason, count)
 
     async def record_journal_audit(
-        self, epoch_id: str, missing: int, position: int, at: datetime,
+        self, epoch_id: str, missing: Sequence[str], position: int, at: datetime,
     ) -> int:
-        """Count *missing* MISSING_OFFER gaps and advance the JOURNAL watermark to *position*, as one unit.
+        """Record each of *missing* as a MISSING_OFFER and advance the JOURNAL watermark to *position*, as one unit.
 
-        The count and the watermark covering it are coupled: committed apart,
-        a fault between them would leave the rows to be read, and counted,
+        A missing offer is counted once per write_op_id, as an offer that
+        never became a trial is: each new id gets one ``unenrolled_offers``
+        row and one gap, so a second intent of the same write, in this audit
+        or a later one, settles UNENROLLED and counts nothing. An id already
+        recorded, or bound to a trial, counts nothing. The rows and the
+        watermark covering them are coupled: committed apart, a fault
+        between them would leave the journal rows to be read, and counted,
         again. A lower *position* raises ValueError and changes nothing.
         Returns the persisted position.
         """
-        if isinstance(missing, bool) or not isinstance(missing, int) or missing < 0:
-            raise ValueError(f'a gap count is a non-negative int; got {missing!r}')
+        if isinstance(missing, str):
+            raise ValueError(f'missing is a sequence of write_op_ids, not one str; got {missing!r}')
+        unique = tuple(dict.fromkeys(missing))
         stamp = _stamp(at)
         async with self._write('record_journal_audit') as unit:
             if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,)) is None:
                 raise ValueError(f'no epoch {epoch_id!r} to hold a journal audit')
             position = await _advance_watermark(unit, epoch_id, WatermarkSource.JOURNAL, position, stamp)
-            if missing:
-                await _count_gap(unit, epoch_id, GapReason.MISSING_OFFER, missing)
+            if unique:
+                await _record_unenrolled(unit, epoch_id, GapReason.MISSING_OFFER, unique, stamp)
             return position
 
     async def record_unenrolled(

@@ -86,6 +86,7 @@ from fused_memory.services.triage_store import MAX_PAGE, TriageStore, TriageStor
 from fused_memory.services.write_journal import (
     Mem0IntentStatus,
     Mem0WriteReceipt,
+    UndecodableJournalRow,
     WriteJournal,
 )
 
@@ -140,6 +141,8 @@ class ObserverStatus:
     drops_pending_record: int
     #: Dropped writes past the id buffer's bound: counted here, never in the store.
     drops_unrecorded: int
+    #: Journal rows a settle or audit pass could not decode: each skipped as its own fault, never a wedge.
+    undecodable_rows: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +304,9 @@ class TriageObserver:
         self._errors = 0
         self._redirects_dropped = 0
         self._in_flight: _Offered | None = None
+        #: write_op_ids queued in the handoff or in _process: the audit stops before their journal rows.
+        self._held: dict[str, None] = {}
+        self._undecodable_rows = 0
 
     # -- the write path's side ---------------------------------------------
 
@@ -317,6 +323,7 @@ class TriageObserver:
             if self._closed:
                 raise asyncio.QueueFull
             self._queue.put_nowait(_Offered(write_op_id, capture, self._clock()))
+            self._held[write_op_id] = None
         except asyncio.QueueFull:
             self._dropped += 1
             reason = GapReason.OBSERVER_CLOSED if self._closed else GapReason.HANDOFF_FULL
@@ -382,6 +389,7 @@ class TriageObserver:
                 self._redirects_dropped += 1
         if in_flight is not None:
             held.append(_Drop(in_flight.write_op_id, GapReason.OBSERVER_CLOSED, in_flight.at))
+        self._held.clear()
         self._buffer_drops(held)
         await self._counted_flush('close')
 
@@ -410,6 +418,7 @@ class TriageObserver:
             running=self._drainer is not None and not self._drainer.done(),
             drops_pending_record=len(self._drops),
             drops_unrecorded=self._drops_unrecorded,
+            undecodable_rows=self._undecodable_rows,
         )
 
     # -- dropped write_op_ids ------------------------------------------------
@@ -485,6 +494,8 @@ class TriageObserver:
                 logger.warning('triage observer: %s processing %s', type(exc).__name__, subject)
             finally:
                 self._in_flight = None
+                if isinstance(notice, _Offered):
+                    self._held.pop(notice.write_op_id, None)
                 self._queue.task_done()
 
     async def _count_redirects(self, notice: _Redirects) -> None:
@@ -494,7 +505,8 @@ class TriageObserver:
         await self._store.count_redirects(epoch.epoch_id, notice.ids)
 
     async def _process(self, notice: _Offered) -> None:
-        await self._flush_drops()
+        # Other writes' drops: a fault recording them leaves them buffered, never costs this notice its trial.
+        await self._counted_flush('drain')
         epoch = await self._store.current_epoch()
         if epoch is None or epoch.phase not in TRIAL_PHASES:
             self._offers[OfferOutcome.NO_LIVE_EPOCH] += 1
@@ -551,8 +563,16 @@ class TriageObserver:
         return True
 
     async def _receipt(self, write_op_id: str, offered_at: datetime) -> Receipt:
+        """The store's receipt for *write_op_id*; an undecodable row is counted apart from a journal fault."""
         try:
             journaled = await self._journal.mem0_receipt(write_op_id)
+        except UndecodableJournalRow as exc:
+            self._undecodable_rows += 1
+            logger.warning(
+                'triage observer: journal row of write_op_id=%s does not decode (%s); skipped',
+                write_op_id, exc.cause,
+            )
+            raise
         except Exception:
             self._journal_faults += 1
             raise
@@ -565,12 +585,18 @@ class TriageObserver:
     async def settle_offered(self, limit: int) -> Mapping[SettleOutcome, int]:
         """Settle up to *limit* OFFERED trials, oldest first, from the journal; counts by outcome.
 
-        A journal read failure ends the pass: what was settled before it stays settled.
+        A journal read failure ends the pass: what was settled before it stays
+        settled. A trial whose journal row does not decode is that row's
+        fault: it is counted in ``status().undecodable_rows`` and stays
+        OFFERED, and the pass goes on to the next trial; the store's receipt
+        expiry ends it if the row never decodes.
         """
         counts: collections.Counter[SettleOutcome] = collections.Counter()
         for trial in await self._store.unsettled(limit):
             try:
                 receipt = await self._receipt(trial.write_op_id, trial.offered_at)
+            except UndecodableJournalRow:
+                continue
             except Exception as exc:  # an unreadable journal leaves trials OFFERED
                 logger.warning('triage observer: journal read %s; settle pass ended', type(exc).__name__)
                 break
@@ -582,14 +608,21 @@ class TriageObserver:
 
         A known write is settled from its receipt. An add of a triaged
         category made at or after the epoch was armed, with no trial, is a
-        MISSING_OFFER gap. The watermark then advances to the last row read,
-        so a reopen never recounts. Adds younger than the settle grace wait.
+        MISSING_OFFER gap, counted once per write_op_id: an attach and its
+        fallback share one id, and the store records each counted id so a
+        later intent of the same write settles UNENROLLED. The watermark
+        then advances to the last row read, so a reopen never recounts.
+        Adds younger than the settle grace wait.
+
         Dropped ids are flushed first, so a dropped write settles UNENROLLED
         rather than counting as missing; while any dropped id is still held
         unrecorded, buffered or taken by a flush still in flight, the pass
         reads nothing, since a held write would read as missing now and as
-        dropped once recorded. The gap count and the
-        watermark covering it are persisted as one unit.
+        dropped once recorded. A write whose notice is still queued or in
+        the drainer ends the pass just before its row, the watermark short
+        of it, so it is audited once enrolled; the rows before it are read.
+        A row that does not decode is counted in ``status()`` and passed.
+        The gap rows and the watermark covering them are persisted as one unit.
         """
         await self._counted_flush('audit')
         if self._drops or self._drops_in_flush:
@@ -607,18 +640,27 @@ class TriageObserver:
             self._journal_faults += 1
             raise
         settled: collections.Counter[SettleOutcome] = collections.Counter()
-        missing = 0
+        missing: dict[str, None] = {}
+        read = 0
         for row in rows:
-            receipt = await self._receipt(row.write_op_id, row.created_at)
+            if row.write_op_id in self._held:
+                break
+            read += 1
+            try:
+                receipt = await self._receipt(row.write_op_id, row.created_at)
+            except UndecodableJournalRow:
+                continue
             outcome = (await self._store.settle(receipt)).outcome
             if outcome is SettleOutcome.UNKNOWN_WRITE_OP:
                 if row.category in _TRIAGED_CATEGORIES and row.created_at >= epoch.armed_at:
-                    missing += 1
+                    missing[row.write_op_id] = None
             else:
                 settled[outcome] += 1
-        if rows:
-            await self._store.record_journal_audit(epoch.epoch_id, missing, rows[-1].rowid, now)
-        return AuditSummary(len(rows), MappingProxyType(dict(settled)), missing)
+        if read:
+            await self._store.record_journal_audit(
+                epoch.epoch_id, tuple(missing), rows[read - 1].rowid, now,
+            )
+        return AuditSummary(read, MappingProxyType(dict(settled)), len(missing))
 
     async def score_pending(self, model_call: ResponsesCall, *, limit: int) -> ScoreSummary:
         """Run the candidate on up to *limit* settled, linked trials, at most two at once.

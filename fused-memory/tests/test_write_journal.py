@@ -28,6 +28,7 @@ from fused_memory.services.write_journal import (
     Mem0RetryBacklog,
     Mem0WriteMethod,
     Mem0WriteReceipt,
+    UndecodableJournalRow,
     WriteJournal,
     decode_mem0_intent_metadata,
     decode_mem0_intent_write_method,
@@ -2943,6 +2944,25 @@ class TestMem0WriteReceipt:
         finally:
             await second.close()
 
+    @pytest.mark.parametrize(('column', 'raw'), [
+        ('memory_ids', 'not json'),
+        ('memory_ids', '"m-1"'),
+        ('metadata', '[1, 2]'),
+        ('status', 'mystery'),
+    ])
+    async def test_an_undecodable_row_names_its_write_and_not_its_text(self, journal, column, raw):
+        """One row that cannot decode is that row's fault: a distinct ValueError a caller can skip on."""
+        intent_id = await seed_mem0_intent(journal, write_op_id='op-bad', content='secret body')
+        with closing(sqlite3.connect(journal.db_path)) as conn, conn:
+            conn.execute(f'UPDATE mem0_intents SET {column} = ? WHERE id = ?', (raw, intent_id))
+
+        with pytest.raises(UndecodableJournalRow) as caught:
+            await journal.mem0_receipt('op-bad')
+
+        assert caught.value.write_op_id == 'op-bad'
+        assert 'secret body' not in str(caught.value)
+        assert isinstance(caught.value, ValueError)
+
     async def test_a_receipt_read_on_a_closed_journal_raises(self, tmp_path):
         """Unlike the fire-and-forget writers, an unreadable receipt is not "absent"."""
         closed = WriteJournal(tmp_path / 'closed_wj')
@@ -2986,6 +3006,27 @@ class TestScanMcpAdds:
         assert (rows[0].project_id, rows[0].category) == ('proj', 'procedural_knowledge')
         assert rows[1].category == 'preferences_and_norms'
         assert isinstance(rows[0].created_at, datetime)
+
+    async def test_an_add_intent_with_no_write_ops_row_is_read_by_its_own_scope(self, journal):
+        """A write a process death interrupted has its intent and no write_ops row; the audit must still see it."""
+        await seed_mem0_intent(journal, write_op_id='orphan', project_id='proj',
+                               category='procedural_knowledge', status=Mem0IntentStatus.COMPLETED)
+        await seed_mem0_intent(journal, write_op_id='no-category', project_id='proj')
+        await seed_mem0_intent(journal, write_op_id='no-project', category='procedural_knowledge')
+        await seed_mem0_intent(journal, write_op_id='orphan-sysrec', project_id='proj',
+                               category='procedural_knowledge',
+                               write_method=Mem0WriteMethod.ADD_SYSTEM_RECORD)
+        await seed_mem0_intent(journal, write_op_id='queued', project_id='proj',
+                               category='procedural_knowledge')
+        await _log_add(journal, 'queued', source='durable_queue')
+
+        rows = await journal.scan_mcp_adds(
+            after_rowid=0, created_before=datetime.now(UTC) + timedelta(seconds=5), limit=50,
+        )
+
+        assert [(r.write_op_id, r.project_id, r.category) for r in rows] == [
+            ('orphan', 'proj', 'procedural_knowledge'),
+        ]
 
     async def test_the_scan_is_bounded_and_resumes_after_a_rowid(self, journal):
         for n in range(3):

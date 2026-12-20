@@ -626,14 +626,29 @@ class TestEpochAuthority:
     async def test_a_journal_audit_counts_and_advances_together_or_not_at_all(self, store: TriageStore):
         live = await _armed(store)
 
-        assert await store.record_journal_audit(live.epoch_id, 2, 8, _at(1)) == 8
+        assert await store.record_journal_audit(live.epoch_id, ['op-1', 'op-2'], 8, _at(1)) == 8
         with pytest.raises(ValueError):
-            await store.record_journal_audit(live.epoch_id, 3, 7, _at(2))
+            await store.record_journal_audit(live.epoch_id, ['op-3', 'op-4', 'op-5'], 7, _at(2))
         with pytest.raises(ValueError):
-            await store.record_journal_audit('no-such-epoch', 1, 9, _at(3))
+            await store.record_journal_audit('no-such-epoch', ['op-6'], 9, _at(3))
 
         assert (await store.gap_counts(live.epoch_id))[GapReason.MISSING_OFFER] == 2
         assert dict(await store.watermarks(live.epoch_id)) == {WatermarkSource.JOURNAL: 8}
+        for refused in ('op-3', 'op-6'):
+            assert (await store.settle(_receipt(refused, _at(4)))).outcome is SettleOutcome.UNKNOWN_WRITE_OP
+
+    @pytest.mark.asyncio
+    async def test_a_missing_offer_is_counted_once_per_write_op_id(self, store: TriageStore):
+        """One write journals an attach and its fallback under one id: a second sight of it counts nothing."""
+        live = await _armed(store)
+
+        await store.record_journal_audit(live.epoch_id, ['op-m', 'op-m'], 3, _at(1))
+        await store.record_journal_audit(live.epoch_id, ['op-m'], 4, _at(2))
+
+        assert (await store.gap_counts(live.epoch_id))[GapReason.MISSING_OFFER] == 1
+        assert await store.settle(_receipt('op-m', _at(3))) == SettleResult(SettleOutcome.UNENROLLED, None)
+        with pytest.raises(ValueError):
+            await store.record_journal_audit(live.epoch_id, 'op-m', 5, _at(4))
 
     @pytest.mark.asyncio
     async def test_a_held_write_lock_is_busy_then_clears(self, tmp_path: Path):

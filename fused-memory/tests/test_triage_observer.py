@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -279,12 +281,18 @@ class TestEnrollment:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('answer', 'expected'), [
-        (None, TargetState.MISSING),
-        (parent_record('mem-parent', parent_id='mem-grand'), TargetState.REPARENTED),
-        (TimeoutError(), TargetState.READ_FAILED),
-        (RuntimeError('backend down'), TargetState.READ_FAILED),
-        (HANG, TargetState.READ_FAILED),
-    ], ids=['missing', 'reparented', 'timeout', 'error', 'past-deadline'])
+        pytest.param(None, TargetState.MISSING, id='missing'),
+        pytest.param(
+            parent_record('mem-parent', parent_id='mem-grand'), TargetState.REPARENTED, id='reparented',
+        ),
+        pytest.param(TimeoutError(), TargetState.READ_FAILED, id='timeout'),
+        pytest.param(RuntimeError('backend down'), TargetState.READ_FAILED, id='error'),
+        # Waits out the real 50 ms read deadline: the deadline is the behaviour under test.
+        pytest.param(
+            HANG, TargetState.READ_FAILED, id='past-deadline',
+            marks=pytest.mark.timing(reason='parent read deadline'),
+        ),
+    ])
     async def test_an_unreadable_parent_is_one_trial_without_a_pair(
         self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
         answer: object, expected: TargetState,
@@ -1028,3 +1036,167 @@ class TestUnenrolledOffers:
         record = await _record(store, first)
         assert record.state is TrialState.SETTLED
         assert record.stored_id == 'mem-1st'
+
+
+class TestAuditReadsEachWriteOnce:
+    """One write is one gap at most, whatever the journal holds for it or wherever its notice is."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('page', [50, 1], ids=['one-pass', 'pass-per-row'])
+    async def test_an_attach_and_its_fallback_are_one_missing_offer(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock, page: int,
+    ):
+        store, epoch = live
+        unoffered = 'op-attach-then-fallback'
+        await journal_write_op(journal, unoffered)
+        await journal_intent(
+            journal, unoffered, status=Mem0IntentStatus.FAILED, parent_id='mem-parent',
+        )
+        await journal_intent(
+            journal, unoffered, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-fallback',),
+        )
+        clock.advance(GRACE * 2)
+
+        missing = 0
+        for _ in range(2 // page + 1):
+            missing += (await settling.audit_journal(page)).missing_offers
+
+        assert missing == 1
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
+
+    @pytest.mark.asyncio
+    async def test_an_add_whose_write_ops_row_never_landed_is_a_missing_offer(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock,
+    ):
+        """A process death mid-write leaves the intent and no write_ops row; it is still a visible gap."""
+        store, epoch = live
+        await journal_intent(
+            journal, 'op-interrupted', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-late',),
+        )
+        clock.advance(GRACE * 2)
+
+        summary = await settling.audit_journal(50)
+
+        assert summary.missing_offers == 1
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_queued_notice_is_audited_after_it_is_enrolled_not_before(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+        clock: SettableClock,
+    ):
+        store, epoch = live
+        observer = _observer(store, journal, reader, clock=clock, settle_grace=GRACE)
+        try:
+            await journal_write_op(journal, 'op-never-offered')
+            await journal_intent(
+                journal, 'op-never-offered', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-m',),
+            )
+            queued = observer.offer(capture('wk-queued'))
+            await journal_write_op(journal, queued)
+            await journal_intent(journal, queued, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-q',))
+            clock.advance(GRACE * 2)
+
+            held = await observer.audit_journal(50)
+            first_mark = (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL]
+            await _drain(observer)
+            after = await observer.audit_journal(50)
+
+            assert (held.scanned, held.missing_offers) == (1, 1)
+            assert after.settled == {SettleOutcome.SETTLED: 1}
+            assert after.missing_offers == 0
+            assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] > first_mark
+            assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
+            record = await _record(store, queued)
+            assert (record.state, record.stored_id) == (TrialState.SETTLED, 'mem-q')
+        finally:
+            await observer.aclose()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_drop_flush_does_not_cost_the_notice_its_trial(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        store, epoch = live
+        observer = _observer(store, journal, reader, handoff_capacity=1)
+        record_unenrolled = store.record_unenrolled
+        failures = [TriageStoreUnavailable(UnavailableReason.BUSY, 'record_unenrolled')]
+
+        async def busy_once(*args, **kwargs):
+            if failures:
+                raise failures.pop()
+            return await record_unenrolled(*args, **kwargs)
+
+        monkeypatch.setattr(store, 'record_unenrolled', busy_once)
+        try:
+            enrolled = observer.offer(capture('wk-enrolled'))
+            dropped = observer.offer(capture('wk-dropped'))
+            await _drain(observer)
+
+            status = observer.status()
+            assert status.offers[OfferOutcome.ENROLLED] == 1
+            assert (await _only_trial(store)).write_op_id == enrolled
+            assert status.store_faults == 1
+            assert status.drops_pending_record == 1
+
+            await observer.audit_journal(50)
+            assert (await store.gap_counts(epoch.epoch_id))[GapReason.HANDOFF_FULL] == 1
+            receipt = Receipt(dropped, ReceiptState.DURABLE, ('mem-d',), datetime.now(UTC))
+            assert (await store.settle(receipt)).outcome is SettleOutcome.UNENROLLED
+        finally:
+            await observer.aclose()
+
+
+def _poison(journal: WriteJournal, intent_id: str) -> None:
+    with closing(sqlite3.connect(journal.db_path)) as conn, conn:
+        conn.execute("UPDATE mem0_intents SET memory_ids = 'not json' WHERE id = ?", (intent_id,))
+
+
+class TestUndecodableJournalRows:
+    """One row that cannot decode is that row's fault: counted, skipped, and never a wedge."""
+
+    @pytest.mark.asyncio
+    async def test_settle_skips_a_poisoned_trial_and_settles_the_rest(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+    ):
+        store, _ = live
+        poisoned, healthy = await _enrolled(settling, capture('wk-poisoned'), capture('wk-healthy'))
+        _poison(journal, await journal_intent(
+            journal, poisoned, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-p',),
+        ))
+        await journal_intent(journal, healthy, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-h',))
+        faults = settling.status().journal_faults
+
+        for _ in range(2):
+            counts = await settling.settle_offered(10)
+            assert counts == {SettleOutcome.SETTLED: 1} or counts == {}
+
+        assert (await _record(store, healthy)).state is TrialState.SETTLED
+        assert (await _record(store, poisoned)).state is TrialState.OFFERED
+        status = settling.status()
+        assert status.undecodable_rows == 2
+        assert status.journal_faults == faults
+
+    @pytest.mark.asyncio
+    async def test_the_audit_advances_past_a_poisoned_row(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock,
+    ):
+        store, epoch = live
+        await journal_write_op(journal, 'op-poisoned')
+        _poison(journal, await journal_intent(
+            journal, 'op-poisoned', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-p',),
+        ))
+        await journal_write_op(journal, 'op-after')
+        await journal_intent(journal, 'op-after', status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-a',))
+        clock.advance(GRACE * 2)
+
+        first = await settling.audit_journal(50)
+        again = await settling.audit_journal(50)
+
+        assert (first.scanned, first.missing_offers) == (2, 1)
+        assert again.scanned == 0
+        assert settling.status().undecodable_rows == 1
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1

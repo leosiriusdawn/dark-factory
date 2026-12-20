@@ -577,14 +577,37 @@ class JournaledAdd:
 _RECEIPT_INTENT_CAP = 16
 
 
-def _journaled_intent(row: Mapping[str, Any]) -> JournaledIntent:
-    raw_ids = row['memory_ids']
-    parent = decode_mem0_intent_metadata(row).get(_INTENT_PARENT_ID_KEY)
-    return JournaledIntent(
-        status=Mem0IntentStatus(row['status']),
-        memory_ids=None if raw_ids is None else tuple(json.loads(raw_ids)),
-        parent_id=parent if isinstance(parent, str) else None,
-    )
+class UndecodableJournalRow(ValueError):
+    """A ``mem0_intents`` row a receipt read cannot decode: that row's own fault, not an outage.
+
+    Raised by :meth:`WriteJournal.mem0_receipt` for one row whose status,
+    ``memory_ids`` or metadata does not decode, so a caller can skip that
+    write rather than stop as it would on an unreadable journal. Carries the
+    write_op_id and the decoder's error class name, never the row's text.
+    """
+
+    def __init__(self, write_op_id: str, cause: str) -> None:
+        super().__init__(f'mem0 intent of write_op_id={write_op_id} does not decode ({cause})')
+        self.write_op_id = write_op_id
+        self.cause = cause
+
+
+def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledIntent:
+    try:
+        raw_ids = row['memory_ids']
+        parent = decode_mem0_intent_metadata(row).get(_INTENT_PARENT_ID_KEY)
+        ids = None if raw_ids is None else json.loads(raw_ids)
+        if ids is not None and (
+            not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)
+        ):
+            raise TypeError('memory_ids is not a list of str')
+        return JournaledIntent(
+            status=Mem0IntentStatus(row['status']),
+            memory_ids=None if ids is None else tuple(ids),
+            parent_id=parent if isinstance(parent, str) else None,
+        )
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise UndecodableJournalRow(write_op_id, type(exc).__name__) from exc
 
 
 @dataclass(frozen=True)
@@ -1539,7 +1562,8 @@ class WriteJournal:
         """Every Mem0 intent journaled under *write_op_id*, and its write_ops row.
 
         Two bounded reads. Unlike the fire-and-forget writers this RAISES on a
-        read error, so a caller can tell "unknown" from "absent".
+        read error, so a caller can tell "unknown" from "absent", and raises
+        :class:`UndecodableJournalRow` when one of the rows does not decode.
         """
         access = self._require_access()
         rows = await access.read_all(
@@ -1552,7 +1576,7 @@ class WriteJournal:
         )
         return Mem0WriteReceipt(
             write_op_id=write_op_id,
-            intents=tuple(_journaled_intent(dict(row)) for row in rows),
+            intents=tuple(_journaled_intent(write_op_id, dict(row)) for row in rows),
             write_op_logged=write_op is not None,
             write_op_success=None if write_op is None else bool(write_op[0]),
         )
@@ -1562,17 +1586,26 @@ class WriteJournal:
     ) -> list[JournaledAdd]:
         """Up to *limit* MCP explicit-category ``add_memory`` intents after *after_rowid*, in rowid order.
 
-        Only ``add``-method intents whose write_ops row is ``add_memory`` from
-        ``mcp_tool`` with ``category_source`` explicit, created before
-        *created_before*. One bounded join on write_ops by id. Raises on a
-        read error.
+        Only ``add``-method intents created before *created_before* whose
+        write_ops row is ``add_memory`` from ``mcp_tool`` with
+        ``category_source`` explicit, or whose write_ops row is absent while
+        the intent names its own project and category. ``journaled_op`` logs
+        the write_ops row only on exit, and neither startup recovery nor the
+        Mem0 retry worker logs one, so a write a process death interrupted
+        has its intent and nothing else; read by its own scope it stays
+        visible to the missing-producer audit (PRD
+        ``plans/write-triage-shadow-prd.md`` §1: process death is a visible
+        gap). Such an intent cannot show it came from the MCP tool, so a
+        non-MCP add interrupted the same way is read too. One bounded left
+        join on write_ops by id. Raises on a read error.
         """
         rows = await self._require_access().read_all(
             'SELECT mi.rowid AS rowid, mi.write_op_id, mi.project_id, mi.category, '
-            'mi.created_at FROM mem0_intents mi JOIN write_ops wo ON wo.id = mi.write_op_id '
+            'mi.created_at FROM mem0_intents mi LEFT JOIN write_ops wo ON wo.id = mi.write_op_id '
             'WHERE mi.rowid > ? AND mi.created_at < ? AND mi.write_method = ? '
-            "AND wo.operation = 'add_memory' AND wo.source = 'mcp_tool' "
-            "AND json_extract(wo.params, '$.category_source') = 'explicit' "
+            "AND ((wo.id IS NULL AND mi.project_id IS NOT NULL AND mi.category IS NOT NULL) "
+            "OR (wo.operation = 'add_memory' AND wo.source = 'mcp_tool' "
+            "AND json_extract(wo.params, '$.category_source') = 'explicit')) "
             'ORDER BY mi.rowid LIMIT ?',
             (
                 after_rowid,
