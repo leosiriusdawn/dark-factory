@@ -35,11 +35,13 @@ from escalation.authority import (
     COORDINATOR_IDENTITY,
     EXECUTOR_DENY_ROLES,
     EXECUTOR_IDENTITY,
+    HALT_CLOSE_FORBIDDEN,
     HOST_FILER_ROLES,
     L2_AUTO_CLOSE_ACTION,
     L2_AUTO_CLOSE_ALLOWLIST,
     L2_AUTO_CLOSE_DENY_CATEGORIES,
     L2_AUTO_CLOSE_DENY_ROLES,
+    MERGE_HALT_CATEGORIES,
     POLICY_TABLE,
     PROMOTE_ALLOWED,
     PROMOTE_SENTINEL_BOUND_ROLES,
@@ -62,6 +64,7 @@ from escalation.authority import (
     coordinator_denied,
     executor_policy_class,
     executor_refusal,
+    halt_close_blockers,
     l2_auto_close_class,
     policy_row,
     residue_close_blockers,
@@ -1371,10 +1374,11 @@ class TestResidueCloseBlockers:
         assert COORDINATOR_IDENTITY not in RESIDUE_CLOSE_FORBIDDEN
 
     @pytest.mark.parametrize('identity', sorted(ROLE_LEVEL_ALLOWLIST))
-    def test_every_rotation_identity_is_refused_by_both_automated_seat_policies(self, identity: str) -> None:
-        """Both policies are denylists, so a rotation identity missing from one would pass its gate."""
+    def test_every_rotation_identity_is_refused_by_every_automated_seat_policy(self, identity: str) -> None:
+        """Every policy is a denylist, so a rotation identity missing from one would pass its gate."""
         assert identity in RESIDUE_CLOSE_FORBIDDEN
         assert identity in RULED_BY_HUMAN_FORBIDDEN
+        assert identity in HALT_CLOSE_FORBIDDEN
 
     @pytest.mark.parametrize('identity', (WATCHER, EXECUTOR_IDENTITY))
     def test_a_forbidden_seat_is_blocked_by_a_pending_residue(self, identity: str) -> None:
@@ -1398,3 +1402,52 @@ class TestResidueCloseBlockers:
         ordinary = _residue('esc-91003-1', cancel_children=None)
         first, second = _residue('esc-91001-1'), _residue('esc-91002-1')
         assert residue_close_blockers(EXECUTOR_IDENTITY, [ordinary, first, second]) == (first, second)
+
+
+def _halt_record(
+    escalation_id: str = 'esc-4838-1', *, category: str = 'wip_conflict', status: str = 'pending',
+) -> Escalation:
+    return Escalation(
+        id=escalation_id, task_id='4838', agent_role='orchestrator', severity='blocking',
+        category=category, summary='s', level=1, status=status,
+    )
+
+
+class TestHaltCloseBlockers:
+    """Task 14655: neither the auto-watcher nor the executor may archive a pending merge-halt record."""
+
+    WATCHER = 'orchestrator-escalation-watcher-auto'
+
+    def test_the_halt_categories_match_orchestrator(self) -> None:
+        """Duplicated per the module docstring's layer rule; the orchestrator set is the home."""
+        from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES as ORCH
+
+        assert frozenset(ORCH) == MERGE_HALT_CATEGORIES
+
+    def test_the_forbidden_seats_are_the_watcher_and_the_executor_never_the_coordinator(self) -> None:
+        assert {self.WATCHER, EXECUTOR_IDENTITY} <= HALT_CLOSE_FORBIDDEN
+        assert COORDINATOR_IDENTITY not in HALT_CLOSE_FORBIDDEN
+
+    @pytest.mark.parametrize('category', sorted(MERGE_HALT_CATEGORIES))
+    @pytest.mark.parametrize('identity', (WATCHER, EXECUTOR_IDENTITY))
+    def test_a_forbidden_seat_is_blocked_by_a_pending_halt_record(self, identity: str, category: str) -> None:
+        record = _halt_record(category=category)
+        assert halt_close_blockers(identity, [record]) == (record,)
+
+    @pytest.mark.parametrize('identity', (None, COORDINATOR_IDENTITY, 'some-other-identity'))
+    def test_any_other_caller_is_never_blocked(self, identity: str | None) -> None:
+        assert halt_close_blockers(identity, [_halt_record()]) == ()
+
+    @pytest.mark.parametrize('status', ('dismissed', 'resolved'))
+    def test_an_archived_halt_record_no_longer_blocks(self, status: str) -> None:
+        assert halt_close_blockers(self.WATCHER, [_halt_record(status=status)]) == ()
+
+    @pytest.mark.parametrize('category', ('worktree_rebase_conflict', 'cleanup_needed', 'task_failure'))
+    def test_a_record_outside_the_halt_categories_does_not_block(self, category: str) -> None:
+        assert halt_close_blockers(self.WATCHER, [_halt_record(category=category)]) == ()
+
+    def test_the_blockers_keep_input_order(self) -> None:
+        ordinary = _halt_record('esc-4838-3', category='task_failure')
+        first = _halt_record('esc-4838-1', category='stash_failed')
+        second = _halt_record('esc-4838-2', category='wip_conflict')
+        assert halt_close_blockers(EXECUTOR_IDENTITY, [ordinary, first, second]) == (first, second)

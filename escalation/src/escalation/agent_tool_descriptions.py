@@ -36,7 +36,7 @@ from escalation.models import (
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
 )
-from escalation.policy_gate import RESIDUE_CLOSE_REFUSED_CODE
+from escalation.policy_gate import MERGE_HALT_CLOSE_REFUSED_CODE, RESIDUE_CLOSE_REFUSED_CODE
 
 # The abandon pre-flight's refusals that resolve_issue can return.
 _ABANDON_PREFLIGHT_CODES = (
@@ -76,6 +76,7 @@ Refusals. Each changes nothing; fix the call and resend:
 - bad_capability_header, {LEVEL_FORBIDDEN_CODE}, claimed_by_executor, ruled_by_human_forbidden, policy_state_unreadable: identity gates. The policy executor must hold a fresh claim_policy_class claim and pass resolution_class; the refusal names what is missing.
 - declared_pin_refused: something outside this store relies on the record, or a cluster member, staying open. First read what each declared_pins entry's declared_by names. To spend the pins, resend with acknowledge_declared_pins naming every listed id; a partial list still refuses.
 - {RESIDUE_CLOSE_REFUSED_CODE}: only a human disposes a residue record; leave it pending.
+- {MERGE_HALT_CLOSE_REFUSED_CODE}: resolving a merge-halt record unhalts the merge queue; only a human rules that, so leave it pending.
 - {RESOLUTION_CLASS_REQUIRED_CODE}: pass resolution_class.
 
 Reply keys to read:

@@ -16142,14 +16142,13 @@ class TaskWorkflow:
           ``escalation_revalidation_allowlist``, so it is flagged, not closed
           (code; pinned by
           ``orchestrator/tests/test_workflow_halt_owner.py::test_done_recovery_record_is_flagged_not_mooted_on_its_done_subject``).
-        - The auto-watcher's L2 ``stale_task_scoped`` close_only carve-out
-          (``escalation/src/escalation/authority.py::l2_auto_close_class``)
-          is NOT refused by the server: ``wip_conflict`` is not in
-          ``L2_AUTO_CLOSE_DENY_CATEGORIES``.  Only a NEVER rule in
-          ``skills/escalation-watcher-auto/SKILL.md`` (the merge-halt record
-          rule beside the carve-out table) keeps a rotation from closing it on
-          ``status=done``.  That is prose, not enforcement; a server-side
-          refusal is owned by task 14655.
+        - The auto-watcher and the executor are refused by the server:
+          ``escalation/src/escalation/policy_gate.py::MERGE_HALT_CLOSE_POLICY``
+          refuses either seat any close of a pending halt-category record,
+          or of an L2 whose cascade reaches one, with
+          ``merge_halt_record_requires_human`` (task 14655).  The merge-halt
+          NEVER rule in ``skills/escalation-watcher-auto/SKILL.md`` stays as
+          the rotation's guidance.
 
         Any other closer (a human, the steward, an operator) unhalts the queue
         by resolving the record, which is the intended edge.
