@@ -48,6 +48,9 @@
 # moved test_overrides.py race test, which now runs as a plain two-thread smoke
 # test, and turned the pragma-class copy of that race test into a non-waiting
 # lock probe; both entries left.
+# Task 9167 moved escalation/tests/test_release_workflow.py into
+# orchestrator/tests/test_ops_tools.py, where its six sites run on
+# virtual_clock_test; that entry left.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -442,7 +445,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'escalation/tests/test_queue.py': 19,
     'escalation/tests/test_watcher.py': 11,
     'escalation/tests/test_server.py': 8,
-    'escalation/tests/test_release_workflow.py': 6,
     'escalation/tests/test_prefix_resolver_client.py': 4,
     'escalation/tests/test_serve_escalation_mcp_fixture.py': 3,
     'escalation/tests/conftest.py': 2,

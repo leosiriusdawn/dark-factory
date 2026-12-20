@@ -400,7 +400,7 @@ async def test_idle_task_returns_immediately(queue):
     assert result['slot_cleared'] is True
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_active_task_clears_after_event_set(queue):
     harness = _FakeHarness()
     ev = asyncio.Event()
@@ -441,7 +441,7 @@ async def test_active_task_times_out_when_slot_does_not_clear(queue):
     assert result['parked'] is None
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_in_progress_task_parked_as_blocked(queue):
     """Slot clears while the task is still 'in-progress' → parked as 'blocked'.
 
@@ -528,7 +528,7 @@ async def test_no_slot_park_stamps_reaper_grace(queue):
     )
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_active_slot_park_does_not_restamp_grace(queue):
     """The slot-cancel arm must NOT be re-stamped — explicit non-goal.
 
@@ -691,7 +691,7 @@ async def test_slot_dispatched_during_status_read_not_parked(queue):
     harness.scheduler.note_workflow_cancelled.assert_not_called()
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_terminal_task_not_parked(queue):
     """Slot clears but the task already went terminal ('done') → no park.
 
@@ -724,7 +724,7 @@ async def test_terminal_task_not_parked(queue):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_release_workflow_real_slot_exit_parks_blocked(
     queue: EscalationQueue,
 ) -> None:
