@@ -145,7 +145,7 @@ async def test_infra_resume_thrash_skips_train_member():
         metadata={'train': {'id': 'T1', 'order': 1}},
         # resolved L0 with category='infra_issue' — would normally trigger counter
         resolved_l0s=[_esc(category='infra_issue')],
-        iteration_log=_infra._work_entries(5),
+        iteration_log=_infra.work_entries(5),
     )
 
     outcome = await f.wf._check_infra_resume_thrash()
@@ -173,7 +173,7 @@ async def test_infra_resume_thrash_fires_for_non_train():
             },
         },
         resolved_l0s=[_esc(category='infra_issue')],
-        iteration_log=_infra._work_entries(5),  # unchanged → counter increments
+        iteration_log=_infra.work_entries(5),  # unchanged → counter increments
         max_consecutive_infra_resumes=3,
     )
 
