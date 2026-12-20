@@ -2352,6 +2352,25 @@ class TaskWorkflow:
             return trigger_outcome
         return WorkflowOutcome.MERGE_DEFERRED
 
+    async def _await_merge_future(
+        self,
+        future: asyncio.Future[MergeOutcome],
+        *,
+        on_soft_cancel: Callable[[], None] | None = None,
+    ) -> MergeOutcome | OperatorMergeCancel:
+        """The outcome of this task's merge *future*, or the operator cancel that ended it.
+
+        Awaited through :meth:`_await_cancellable`.  A cancellation that carries
+        no :class:`OperatorMergeCancel` is not an operator's, and propagates.
+        """
+        try:
+            return await self._await_cancellable(future, on_soft_cancel=on_soft_cancel)
+        except asyncio.CancelledError as cancelled:
+            operator_cancel = OperatorMergeCancel.carried_by(cancelled)
+            if operator_cancel is None:
+                raise
+            return operator_cancel
+
     async def _block_on_operator_merge_cancel(
         self, operator_cancel: OperatorMergeCancel, *, merge_phase: bool,
     ) -> WorkflowOutcome:
@@ -2428,6 +2447,10 @@ class TaskWorkflow:
         * soft-cancel (``_cancel_event`` wins) → ``_await_cancellable`` raises
           ``WorkflowCancelled('soft')`` (W9-θ), which propagates straight to
           ``run()``'s single catch — not handled in this method.
+        * an operator's ``merge_cancel`` of the train (task 7309) →
+          :meth:`_block_on_operator_merge_cancel` with ``merge_phase=False``:
+          the tip blocks with the ``merge_cancelled_by_operator`` L1, and its
+          peers stay merge-deferred for the tip's re-fire once a human unblocks it
         * ``result.status == 'done'`` → ``WorkflowOutcome.DONE``
         * ``MAIN_HEALTH_RED_REASON_PREFIX`` (the train verify found main itself
           red) → :meth:`_route_main_health_red`, the solo merge's main-health
@@ -2570,6 +2593,7 @@ class TaskWorkflow:
             tip_task_id=self.task_id,
             status_check=_status_check,
             mark_member_done=_mark_member_done,
+            awaited_by_workflow=True,
         )
 
         logger.info(
@@ -2593,7 +2617,11 @@ class TaskWorkflow:
         # W9-θ: a cancel-win now raises WorkflowCancelled('soft') instead of
         # returning None — it propagates straight to run()'s single catch,
         # so there is no `result is None` branch to handle here any more.
-        result = await self._await_cancellable(future)
+        result = await self._await_merge_future(future)
+        if isinstance(result, OperatorMergeCancel):
+            # merge_phase=False: the tip is not in _run_merge_phase's retry
+            # loop, as for the main-health arm below.  Peers stay merge-deferred.
+            return await self._block_on_operator_merge_cancel(result, merge_phase=False)
         if result.status == 'done':
             if result.merge_sha:
                 self._merge_sha = result.merge_sha
@@ -15330,17 +15358,12 @@ class TaskWorkflow:
         # waiting for the merge worker to finish. W9-θ: a cancel-win now
         # raises WorkflowCancelled('soft') (propagating to run()'s single
         # catch) instead of returning None — no `result is None` branch.
-        try:
-            result = await self._await_cancellable(
-                future,
-                on_soft_cancel=_on_soft_cancel_detach,
-            )
-        except asyncio.CancelledError as cancelled:
-            operator_cancel = OperatorMergeCancel.carried_by(cancelled)
-            if operator_cancel is None:
-                raise
+        result = await self._await_merge_future(
+            future, on_soft_cancel=_on_soft_cancel_detach,
+        )
+        if isinstance(result, OperatorMergeCancel):
             return await self._block_on_operator_merge_cancel(
-                operator_cancel, merge_phase=merge_phase,
+                result, merge_phase=merge_phase,
             )
 
         if result.status == 'wip_halted':

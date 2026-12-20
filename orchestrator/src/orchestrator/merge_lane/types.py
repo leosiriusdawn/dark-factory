@@ -1060,16 +1060,20 @@ class MergeRequest:
     Default ``False`` remains a strict no-op: no payload is built, no probe is
     run, and every retry path behaves byte-identically."""
     awaited_by_workflow: bool = field(default=False, kw_only=True)
-    """True when a TaskWorkflow awaits this request's result and parks the task
-    at merge-deferred on a 'superseded' outcome
-    (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._handle_superseded``).
+    """True when a TaskWorkflow awaits this request's result: a single whose
+    workflow parks the task at merge-deferred on a 'superseded' outcome
+    (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._handle_superseded``),
+    or a declared train, which its tip workflow awaits
+    (``TaskWorkflow._maybe_enqueue_group_merge``, task 7309).
 
-    The coalescing pass absorbs only such requests: a coalesce train lands only
+    The coalescing pass absorbs only such singles: a coalesce train lands only
     once every member is merge-deferred, and only a workflow parks a task
     there. The default covers the MCP ``merge_request``, the stranded-branch
     reaper and journal recovery, whose submitters never park. Not journaled: a
-    recovered request's workflow died with the process. Read only on single
-    requests; a GroupMergeRequest is never a coalesce candidate."""
+    recovered request's workflow died with the process. The coalescing pass
+    reads it only on singles; a GroupMergeRequest is never a coalesce
+    candidate. ``MergeLane.cancel_request`` reports it, so the escalation
+    server files no second L1 for a cancel the awaiting workflow escalates."""
     submitted_by_settle: bool = field(default=False, kw_only=True)
     """True only on the first submission after the settle at merge entry
     (``orchestrator/src/orchestrator/queued_work_settle.py``): the task's own
