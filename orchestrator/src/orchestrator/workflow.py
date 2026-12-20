@@ -163,7 +163,15 @@ from orchestrator.artifacts import (
 )
 from orchestrator.base_staleness import BaseStaleness, measure_base_staleness
 from orchestrator.blocker_severity_check import check_blocker_severity
-from orchestrator.branch_base import own_work_base
+from orchestrator.branch_base import commits_above, own_work_base
+from orchestrator.branch_growth import (
+    BRANCH_GROWTH_KEY,
+    BranchGrowth,
+    BranchTouched,
+    GrowthFiring,
+    RevalidationTrigger,
+    stamp_branch_growth,
+)
 from orchestrator.branch_mergeability import Mergeability, read_branch_state
 from orchestrator.branch_stack import (
     STACKED_ON_UNLANDED_BASE_REASON_PREFIX,
@@ -1066,6 +1074,8 @@ class _BriefingLike(Protocol):
         integrity_refusal: DoneStepIntegrityVerdict | None = ...,
         rulings: Sequence[Ruling] = ...,
         retired_reviews: Sequence[RetiredReview] = ...,
+        growth: GrowthFiring | None = ...,
+        branch_touched: BranchTouched | None = ...,
     ) -> str: ...
     async def build_plan_completion_prompt(
         self, task: dict, partial_plan: dict,
@@ -1728,6 +1738,12 @@ def _routing_inputs_digest(
 
 InitialPlanOrigin = Literal['injected', 'recovered']
 """Where a workflow's ``initial_plan`` came from; ``TaskWorkflow._adopt_initial_plan`` confirms only an injected one."""
+
+RevalidationPromptBuilder = Callable[[DoneStepIntegrityVerdict | None], Awaitable[str | None]]
+"""The revalidation pass's prompt builder: None for the first pass, the β verdict for its remedy pass.
+
+Its one definition is ``TaskWorkflow._revalidate_with_architect``.
+"""
 
 
 def _charter_class_detail(detail: str, charter_class: CharterClass | None) -> str:
@@ -6658,7 +6674,7 @@ class TaskWorkflow:
         revalidation_changed_files: list[str] = []
         before_plan: dict | None = None
         text_drift: TaskTextDrift | None = None
-        build_prompt: PromptBuilder
+        build_prompt: PromptBuilder | None = None
         completion_spent = False
         existing = self.artifacts.read_plan_model()
         pre = existing
@@ -6717,18 +6733,6 @@ class TaskWorkflow:
                     # the skip (e.g. a plan check, or plan.lock contended) —
                     # fall through.
 
-                changed_files = revalidation_changed_files
-                confirmed_at = plan_confirmed_at(existing_plan)
-
-                async def build_revalidation_prompt() -> str:
-                    return await self.briefing.build_revalidation_prompt(
-                        self.task, self._live_plan() or existing_plan, changed_files,
-                        worktree=self.worktree, text_drift=text_drift,
-                        rulings=await self._escalation_rulings(ARCHITECT.name, since=confirmed_at),
-                        retired_reviews=self._retired_reviews_since(confirmed_at),
-                    )
-
-                build_prompt = build_revalidation_prompt
                 revalidation = True
             case _:
                 # include_prior_proposals=True only when a plan fell through
@@ -6775,6 +6779,7 @@ class TaskWorkflow:
                 build_prompt = build_fresh_prompt
 
         if before_plan is None:
+            assert build_prompt is not None
             check = partial(self._validate_prerequisites_or_block, 'initial plan')
             if outcome := await self._run_architect_for_plan(build_prompt, completion_spent=completion_spent):
                 return outcome
@@ -6784,30 +6789,23 @@ class TaskWorkflow:
                 PlanCheckSite.PLAN, 'initial plan', revalidate=check,
             ):
                 return outcome
-        elif outcome := await self._revise_plan_keeping_done_steps(
-            before_plan, build_prompt, revalidation_changed_files, text_drift,
+        elif outcome := await self._revalidate_with_architect(
+            before_plan, revalidation_changed_files, text_drift=text_drift, growth=None,
         ):
             return outcome
 
         # Stamp provenance and acquire lock
         applied = await self._write_back_premise_corrections()
         await self._stamp_architect_plan(pre, applied=applied)
+        if revalidation:
+            # Only a revalidation pass reviewed the plan against the branch; the
+            # fresh and completion paths spawn no git here (task 5732).
+            await self._rebaseline_branch_growth()
         self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
 
-        if revalidation and self.event_store:
-            plan_file_set = set(self.plan.get('files', []))
-            self.event_store.emit(
-                EventType.plan_revalidated,
-                task_id=self.task_id,
-                data={
-                    'changed_files_count': len(revalidation_changed_files),
-                    'overlap_count': len(
-                        [f for f in revalidation_changed_files
-                         if f in plan_file_set]
-                    ),
-                },
-            )
+        if revalidation:
+            self._emit_plan_revalidated(RevalidationTrigger.REQUEUE, revalidation_changed_files)
 
         plan_files = self.plan.get('files', [])
         if not plan_files:
@@ -7239,15 +7237,104 @@ class TaskWorkflow:
             category='planning_stalled',
         )
 
+    async def _revalidate_with_architect(
+        self, existing_plan: dict, changed_files: list[str], *,
+        text_drift: TaskTextDrift | None, growth: GrowthFiring | None,
+    ) -> WorkflowOutcome | None:
+        """The architect revalidation pass over *existing_plan*, for either trigger (task 5732).
+
+        The one home of the revalidation prompt: the first pass builds it with
+        no integrity refusal, β's remedy pass with its verdict. *growth* is
+        None for a requeue revalidation. Every brief lists the files the
+        task's own work touched.
+        """
+        assert self.worktree is not None
+        confirmed_at = plan_confirmed_at(existing_plan)
+
+        async def build(integrity_refusal: DoneStepIntegrityVerdict | None) -> str:
+            return await self.briefing.build_revalidation_prompt(
+                self.task, self._live_plan() or existing_plan, changed_files,
+                worktree=self.worktree, text_drift=text_drift,
+                integrity_refusal=integrity_refusal,
+                rulings=await self._escalation_rulings(ARCHITECT.name, since=confirmed_at),
+                retired_reviews=self._retired_reviews_since(confirmed_at),
+                growth=growth, branch_touched=await self._branch_touched(),
+            )
+
+        return await self._revise_plan_keeping_done_steps(existing_plan, build)
+
+    async def _own_commit_count(self) -> int | None:
+        """How many commits the task's own work carries (``_own_work_base()..HEAD``); None when HEAD or the count is unreadable."""
+        assert self.worktree is not None
+        if await self._head_commit_or_none('the own-commit count') is None:
+            return None
+        return await commits_above(self.worktree, await self._own_work_base())
+
+    async def _branch_touched(self) -> BranchTouched:
+        """The files the task's own work touched, for the revalidation brief. Never raises.
+
+        An unknown HEAD or a failed history read is briefed as unreadable,
+        never as an empty list. Best-effort, as ``_plan``'s committed-work call
+        site: a prompt section must never sink PLAN.
+        """
+        try:
+            head = await self._head_commit_or_none('the branch-touched set')
+            if head is None:
+                return BranchTouched.unreadable('HEAD could not be read')
+            files, error = await self.git_ops.get_files_touched_in_branch(await self._own_work_base(), head)
+            if error is not None:
+                return BranchTouched.unreadable(f'{type(error).__name__}: {error}')
+            return BranchTouched.read(files)
+        except Exception as exc:
+            logger.warning(
+                'Task %s: reading the files this branch touched raised; briefing them as unreadable',
+                self.task_id, exc_info=True,
+            )
+            return BranchTouched.unreadable(repr(exc))
+
+    async def _rebaseline_branch_growth(self) -> None:
+        """Record the own-commit count an architect revalidation just reviewed the plan against. Best-effort.
+
+        Writes only when the count is known and differs from the stored
+        baseline, so a branch with no own commits keeps plan.json unchanged.
+        A failure is logged and never sinks the phase.
+        """
+        assert self.artifacts is not None
+        artifacts = self.artifacts
+        try:
+            count = await self._own_commit_count()
+            if count is None or BranchGrowth.from_plan(artifacts.read_plan()).reviewed_at_commits == count:
+                return
+            stamp_branch_growth(artifacts, lambda growth: growth.reviewed_at(count))
+        except Exception:
+            logger.warning(
+                'Task %s: could not re-baseline %s; the next growth check measures from the old baseline',
+                self.task_id, BRANCH_GROWTH_KEY, exc_info=True,
+            )
+
+    def _emit_plan_revalidated(self, trigger: RevalidationTrigger, changed_files: list[str]) -> None:
+        """``plan_revalidated`` for a successful revalidation pass of *trigger*, measured against ``self.plan``'s files."""
+        if not self.event_store:
+            return
+        plan_file_set = set(self.plan.get('files', []))
+        self.event_store.emit(
+            EventType.plan_revalidated,
+            task_id=self.task_id,
+            data={
+                'trigger': trigger.value,
+                'changed_files_count': len(changed_files),
+                'overlap_count': len([f for f in changed_files if f in plan_file_set]),
+            },
+        )
+
     async def _revise_plan_keeping_done_steps(
-        self, before: dict, build_prompt: PromptBuilder,
-        changed_files: list[str], text_drift: TaskTextDrift | None,
+        self, before: dict, build: RevalidationPromptBuilder,
     ) -> WorkflowOutcome | None:
         """Until β, the prerequisite check and the declared-defect plan check pass, every exit puts *before* back, so the next dispatch revalidates under β instead of taking the completion pass or fresh-plan branch."""
-        check = partial(self._check_revised_plan, before, changed_files, text_drift)
+        check = partial(self._check_revised_plan, before, build)
         try:
             outcome = (
-                await self._run_architect_for_plan(build_prompt)
+                await self._run_architect_for_plan(partial(build, None))
                 or await check()
                 or await self._gate_plan_on_declared_defects(PlanCheckSite.PLAN, 'initial plan', revalidate=check)
             )
@@ -7259,11 +7346,11 @@ class TaskWorkflow:
         return outcome
 
     async def _check_revised_plan(
-        self, before: dict, changed_files: list[str], text_drift: TaskTextDrift | None,
+        self, before: dict, build: RevalidationPromptBuilder,
     ) -> WorkflowOutcome | None:
         """β, then the prerequisite check, over the plan an architect pass left on the revalidation branch."""
         return (
-            await self._enforce_done_step_integrity(before, changed_files, text_drift)
+            await self._enforce_done_step_integrity(before, build)
             or await self._validate_prerequisites_or_block('initial plan')
         )
 
@@ -7279,7 +7366,7 @@ class TaskWorkflow:
             )
 
     async def _enforce_done_step_integrity(
-        self, before: dict, changed_files: list[str], text_drift: TaskTextDrift | None,
+        self, before: dict, build: RevalidationPromptBuilder,
     ) -> WorkflowOutcome | None:
         """The revalidation β check (``plans/task-amendment-delivery-prd.md`` C5).
 
@@ -7291,19 +7378,7 @@ class TaskWorkflow:
         verdict = check_done_step_integrity(before, await self._reconciled_plan())
         if verdict.passed:
             return None
-        assert self.worktree is not None
-        confirmed_at = plan_confirmed_at(before)
-
-        async def build_remedy_prompt() -> str:
-            return await self.briefing.build_revalidation_prompt(
-                self.task, self._live_plan(), changed_files,
-                worktree=self.worktree, text_drift=text_drift,
-                integrity_refusal=verdict,
-                rulings=await self._escalation_rulings(ARCHITECT.name, since=confirmed_at),
-                retired_reviews=self._retired_reviews_since(confirmed_at),
-            )
-
-        if outcome := await self._run_architect_for_plan(build_remedy_prompt):
+        if outcome := await self._run_architect_for_plan(partial(build, verdict)):
             return outcome
         verdict = check_done_step_integrity(before, await self._reconciled_plan())
         if verdict.passed:

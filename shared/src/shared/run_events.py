@@ -1115,6 +1115,8 @@ class EventType(StrEnum):
     repend_while_paused = 'repend_while_paused'
 
     # Plan revalidation
+    # A revalidation architect pass succeeded. data: {trigger, changed_files_count, overlap_count};
+    #   trigger is 'requeue' (PLAN after a requeue) or 'growth' (an EXECUTE iteration head, task 5732).
     plan_revalidated = 'plan_revalidated'
     # Task 4031 — the revalidation branch found the plan's _task_text_fp absent or unequal to the
     #   task's current text; the Lever-B skip is declined and the architect told.
