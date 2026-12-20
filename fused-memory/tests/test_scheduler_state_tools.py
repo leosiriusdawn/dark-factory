@@ -87,6 +87,8 @@ _COLD_START = {
     'park_stacks': {},
     'pin_reservations': {},
     'effective_priorities': {},
+    'pin_orders': {},
+    'base_tiers': {},
     'pin_queue': [],
     'start_first_queue': [],
     'overrides': {},

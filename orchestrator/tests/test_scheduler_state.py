@@ -561,6 +561,7 @@ _SNAPSHOT_KEYS = frozenset({
     'is_paused', 'pause_reason', 'pause_class', 'requeue_cooldowns',
     'pin_reservations', 'held_by_task', 'holder_limits', 'successor_of',
     'holder_roles', 'built_on', 'start_first_queue', 'active_holds',
+    'pin_orders', 'base_tiers',
 })
 
 
