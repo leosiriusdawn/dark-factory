@@ -1,5 +1,5 @@
 // Module-contract tests for merge_queue.js, the CLIENT reader of the served
-// /merge-queue Datums (in_queue, speculative, recent_total, depth, attempts) whose server half is
+// /merge-queue Datums (in_queue, speculative, recent_total, depth, attempts, chains) whose server half is
 // dashboard/src/dashboard/data/merge_queue.py, and of each queued row's enqueue
 // instant. The MergeTab tiles, its per-project pips, the live feed and the rail
 // badge all read the queue through this module, so the decisions it makes are asserted here,
@@ -39,6 +39,8 @@ const {
   queuedSince, projectSpeculative, speculativeOver, hitRateText, recentTotal,
   projectDepth, projectAttempts, attemptCount, attemptsOver, attemptsHistory, worstP95Over,
   totalHint, projectLandingRate, landingRateCaption, landingRateReading,
+  projectChains, deepFailRateText, itemsPerDeepVerifyText, singleVerifyPassText,
+  chainLengthRows, deepChainsCaption,
 } = mergeQueue;
 const { isDatum, datumView, EM_DASH, LOWER_BOUND_PREFIX, missingParts } = loadedWindow.DF_DATUM;
 const { recentMergesCaption } = loadedWindow.DF_WINDOW_CHIP;
@@ -146,6 +148,35 @@ function timedLatency(p95, withDuration, withoutDuration = 0) {
   return { p50: p95 / 2, p95, p99: p95 + 1, mean_ms: p95 / 2, with_duration: withDuration, without_duration: withoutDuration };
 }
 
+// A served chains value, as redux_api.py::_shape_chains projects one window's
+// shared/src/shared/chain_telemetry.py::ChainTelemetry: the histogram a list in
+// ascending chain length, beside the deep figures the shared summary computed.
+// *histogram* maps chain_items to [passed, total]. The fixture derives the deep
+// figures (chain_items >= 2) only so the readers run on the wire shape; no
+// reader applies that threshold itself.
+function chainsValue(histogram, { landed = 0 } = {}) {
+  const rows = Object.entries(histogram)
+    .map(([chainItems, [passed, total]]) => ({ chain_items: Number(chainItems), passed, total }))
+    .sort((a, b) => a.chain_items - b.chain_items);
+  const deep = rows.filter(row => row.chain_items >= 2);
+  const deepVerifies = deep.reduce((sum, row) => sum + row.total, 0);
+  const deepFailures = deep.reduce((sum, row) => sum + row.total - row.passed, 0);
+  return {
+    histogram: rows,
+    deep_verifies: deepVerifies,
+    deep_failures: deepFailures,
+    deep_fail_rate: deepVerifies > 0 ? deepFailures / deepVerifies : null,
+    items_landed_via_chain: landed,
+    items_landed_per_deep_verify: deepVerifies > 0 ? landed / deepVerifies : null,
+    excluded_legacy_depth: 0,
+  };
+}
+
+// df's week to 2026-11-17T16:37Z: 86 of 138 deep verifies failed, and 153
+// items landed over them.
+const DF_HISTOGRAM = Object.freeze({ 1: [237, 304], 2: [30, 80], 3: [22, 58] });
+const DF_CHAINS = chainsValue(DF_HISTOGRAM, { landed: 153 });
+
 // One MERGE_QUEUE[label] entry carrying its depth and attempts readings.
 function entryWindow(depth, attempts, served = inQueue('fresh', 0)) {
   return { ...entryWith(served), depth, attempts };
@@ -172,11 +203,12 @@ test('the module exposes its readers and assigns window.DF_MERGE_QUEUE', () => {
     Object.keys(mergeQueue).sort(),
     [
       'attemptCount', 'attemptsHistory', 'attemptsOver',
-      'hitRateText', 'inQueueHistory', 'inQueueOver',
+      'chainLengthRows', 'deepChainsCaption', 'deepFailRateText',
+      'hitRateText', 'inQueueHistory', 'inQueueOver', 'itemsPerDeepVerifyText',
       'landingRateCaption', 'landingRateReading', 'latencyCaption',
-      'projectAttempts', 'projectDepth',
+      'projectAttempts', 'projectChains', 'projectDepth',
       'projectInQueue', 'projectLandingRate', 'projectSpeculative', 'queuedSince', 'recentTotal',
-      'speculativeOver',
+      'singleVerifyPassText', 'speculativeOver',
       'totalHint', 'worstP95Over',
     ],
   );
@@ -454,7 +486,7 @@ test('queuedSince: reads its inputs and alters neither', () => {
 });
 
 // ── projectSpeculative / recentTotal / projectDepth / projectLandingRate /
-// projectAttempts: one project's runs.db readings, stamped ────────────────
+// projectAttempts / projectChains: one project's runs.db readings, stamped ─
 
 for (const [field, reader, value] of [
   ['speculative', projectSpeculative, counts(5, 3)],
@@ -462,6 +494,7 @@ for (const [field, reader, value] of [
   ['depth', projectDepth, depthSeries([T1, T2], [2, 0])],
   ['landing_rate', projectLandingRate, landingRate([T1, T2], [2, 1.5])],
   ['attempts', projectAttempts, attemptsValue({ done: 3, conflict: 1 }, timedLatency(900, 4))],
+  ['chains', projectChains, DF_CHAINS],
 ]) {
   test(`${field}: the served Datum, stamped with the /merge-queue receipt as a copy`, () => {
     const data = mqData({ a: { ...entryWith(inQueue('fresh', 0)), [field]: runsDbRead('fresh', value) } });
@@ -532,6 +565,86 @@ test('recentTotal: a measured window total captions as its count', () => {
   const echo = Object.freeze({ requested: '24h', served: '24h', days: 1 });
   const total = recentTotal(mqData({ a: entryReading(runsDbRead('fresh', counts(0, 0)), runsDbRead('fresh', 0)) }), 'a');
   assert.equal(recentMergesCaption(0, total.value, echo), 'showing 0 of 0 in 24h');
+});
+
+// ── The Deep chains card: one project's served chain summary, as text ─────
+// Every deep figure is the served shared summary's own; these readers format
+// it, and read only the histogram's chain_items 1 bucket themselves.
+
+test('deepFailRateText: the served deep-fail rate as a whole percentage', () => {
+  assert.equal(DF_CHAINS.deep_verifies, 138);
+  assert.equal(DF_CHAINS.deep_failures, 86);
+  assert.equal(deepFailRateText(DF_CHAINS), '62%');
+});
+
+test('deepFailRateText: a window with no deep verify has no rate — never 0%, never a dash', () => {
+  for (const [label, chains] of [
+    ['only single verifies', chainsValue({ 1: [3, 4] })],
+    ['no verify at all', chainsValue({})],
+  ]) {
+    assert.equal(chains.deep_verifies, 0, label);
+    assert.equal(deepFailRateText(chains), 'no deep chains', label);
+  }
+});
+
+test('itemsPerDeepVerifyText: the served items landed per deep verify, to two decimals', () => {
+  assert.equal(itemsPerDeepVerifyText(DF_CHAINS), '1.11');
+  assert.equal(itemsPerDeepVerifyText(chainsValue({ 2: [1, 2] }, { landed: 3 })), '1.50');
+});
+
+test('itemsPerDeepVerifyText: a window with no deep verify has no ratio — never 0.00', () => {
+  assert.equal(itemsPerDeepVerifyText(chainsValue({ 1: [3, 4] }, { landed: 0 })), 'no deep chains');
+});
+
+test('singleVerifyPassText: the chain_items 1 bucket\'s passed over total, to two decimals', () => {
+  assert.equal(singleVerifyPassText(DF_CHAINS), '0.78');
+});
+
+test('singleVerifyPassText: a window with no single verify has no reference rate', () => {
+  assert.equal(singleVerifyPassText(chainsValue({ 2: [1, 2] })), 'no single verifies');
+  assert.equal(singleVerifyPassText(chainsValue({})), 'no single verifies');
+});
+
+test('the chains readers format the served summary, never a threshold of their own', () => {
+  // A served summary whose deep figures the histogram would not give: the
+  // readers show the server's, so the deep threshold lives in one place.
+  const served = { ...DF_CHAINS, deep_fail_rate: 0.25, items_landed_per_deep_verify: 2 };
+  assert.equal(deepFailRateText(served), '25%');
+  assert.equal(itemsPerDeepVerifyText(served), '2.00');
+});
+
+test('chainLengthRows: one row per served bucket, ascending, each stating its length and passes', () => {
+  assert.deepEqual(chainLengthRows(DF_CHAINS), [
+    { label: '1 item · 237 of 304 passed', passed: 237, failed: 67, total: 304 },
+    { label: '2 items · 30 of 80 passed', passed: 30, failed: 50, total: 80 },
+    { label: '3 items · 22 of 58 passed', passed: 22, failed: 36, total: 58 },
+  ]);
+  assert.deepEqual(chainLengthRows(chainsValue({})), []);
+});
+
+test('deepChainsCaption: a window with no deep verify says so, rather than captioning zeros', () => {
+  assert.equal(deepChainsCaption(chainsValue({ 1: [3, 4] })), 'no deep chains in this window');
+});
+
+test('deepChainsCaption: names the rule behind items landed per deep verify', () => {
+  const caption = deepChainsCaption(DF_CHAINS);
+  // landed_via_chain is stamped on a chain's head and on each link, and the
+  // denominator is every deep verify, the failed ones included.
+  assert.match(caption, /heads and links/);
+  assert.match(caption, /failed ones included/);
+});
+
+test('the chains readers read their input and alter none of it', () => {
+  const chains = chainsValue(DF_HISTOGRAM, { landed: 153 });
+  const pristine = structuredClone(chains);
+
+  for (const reader of [
+    deepFailRateText, itemsPerDeepVerifyText, singleVerifyPassText, chainLengthRows, deepChainsCaption,
+  ]) {
+    reader(chains);
+  }
+
+  assert.deepEqual(chains, pristine);
 });
 
 // ── speculativeOver: the cross-project speculative tile ────────────────────
