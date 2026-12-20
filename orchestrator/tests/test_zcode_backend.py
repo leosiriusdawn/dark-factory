@@ -20,18 +20,31 @@ from _fake_stdio_mcp_server import fake_server_entry
 from _operator_home_fixture import OPERATOR_EMAIL, OPERATOR_IGNORED_FILE, write_operator_home
 from _orch_helpers import build_usage_gate
 from _plan_tools_mcp_fixture import plan_tools_mcp
-from _zcode_fixture import BASE_URL, measured_output, refused_stderr
+from _zcode_fixture import (
+    BASE_URL,
+    measured_output,
+    on_time_log_events,
+    race_log_events,
+    refused_stderr,
+    write_zcode_log,
+    zcode_log_event,
+)
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.cli_invoke import invoke_with_cap_retry
 from shared.cli_result import CliSubtype, SubprocessResult, is_timed_out_with_progress
 from shared.config_models import AccountConfig
 from shared.process_cost import ProcessCostBasis
 
-from orchestrator.agents.mcp_prestart import RELAY_SCRIPT, stdio_relays
+from orchestrator.agents.mcp_prestart import RELAY_SCRIPT, McpServersNotReady, stdio_relays
 from orchestrator.agents.zcode_backend import (
     ZCodeEndpoint,
     ZCodeEndpointMissing,
     ZCodeRunHome,
+    mcp_not_ready_result,
     parse_zcode_output,
+    required_mcp_servers,
+    unregistered_mcp_servers,
+    with_unregistered_mcp_servers,
     zcode_argv,
     zcode_cli_config,
     zcode_provider_config,
@@ -660,3 +673,133 @@ class TestZCodeSpawnEnvGit:
         with _run_home(operator_home=op) as home:
             status = _git(repo, zcode_spawn_env(_operator_env(op), home), 'status')
         assert status.returncode == 0, status.stderr
+
+
+class TestRequiredMcpServers:
+
+    def test_the_configured_per_invocation_servers_whatever_their_transport(self, tmp_path):
+        mcp_config = {'mcpServers': {
+            'plan-tools': fake_server_entry('plan-tools', tmp_path),
+            'verdict-tools': {'type': 'http', 'url': 'http://127.0.0.1:9000/mcp'},
+            'fused-memory': {'type': 'http', 'url': 'http://127.0.0.1:8002/mcp'},
+        }}
+        assert required_mcp_servers(mcp_config) == frozenset({'plan-tools', 'verdict-tools'})
+
+    @pytest.mark.parametrize('mcp_config', [None, {}, {'mcpServers': {}}])
+    def test_no_servers_require_nothing(self, mcp_config):
+        assert required_mcp_servers(mcp_config) == frozenset()
+
+
+PLAN_TOOLS = frozenset({'plan-tools'})
+BOTH = frozenset({'plan-tools', 'verdict-tools'})
+
+
+class TestUnregisteredMcpServers:
+
+    def test_the_measured_startup_window_miss_is_unregistered(self, tmp_path):
+        write_zcode_log(tmp_path, race_log_events())
+        assert unregistered_mcp_servers(tmp_path, PLAN_TOOLS, run_succeeded=True) == PLAN_TOOLS
+
+    def test_a_server_connected_before_the_first_registration_is_registered(self, tmp_path):
+        write_zcode_log(tmp_path, on_time_log_events('plan-tools'))
+        assert unregistered_mcp_servers(tmp_path, PLAN_TOOLS, run_succeeded=True) == frozenset()
+
+    def test_only_the_server_that_missed_the_snapshot_is_returned(self, tmp_path):
+        write_zcode_log(tmp_path, [
+            *on_time_log_events('plan-tools'),
+            zcode_log_event('mcp.server.connected', mcpServerName='verdict-tools'),
+        ])
+        assert unregistered_mcp_servers(tmp_path, BOTH, run_succeeded=True) == frozenset(
+            {'verdict-tools'},
+        )
+
+    def test_no_registration_event_flags_every_server_of_a_successful_run(self, tmp_path):
+        write_zcode_log(tmp_path, [zcode_log_event('mcp.server.connected', mcpServerName='plan-tools')])
+        assert unregistered_mcp_servers(tmp_path, BOTH, run_succeeded=True) == BOTH
+
+    def test_no_registration_event_flags_nothing_on_a_failed_run(self, tmp_path):
+        write_zcode_log(tmp_path, [zcode_log_event('mcp.server.connect.started', mcpServerName='plan-tools')])
+        assert unregistered_mcp_servers(tmp_path, BOTH, run_succeeded=False) == frozenset()
+
+    @pytest.mark.parametrize(('run_succeeded', 'expected'), [(True, BOTH), (False, frozenset())])
+    def test_a_missing_log_dir_reads_as_no_registration_event(self, tmp_path, run_succeeded, expected):
+        missing = tmp_path / 'never-written'
+        assert unregistered_mcp_servers(missing, BOTH, run_succeeded=run_succeeded) == expected
+
+    def test_a_run_spanning_midnight_is_read_across_both_files_in_name_order(self, tmp_path):
+        write_zcode_log(
+            tmp_path, [zcode_log_event('mcp.server.connected', mcpServerName='plan-tools')],
+            date='2026-12-20',
+        )
+        write_zcode_log(
+            tmp_path, [zcode_log_event('mcp.tools.registered', registeredToolCount=3)],
+            date='2026-12-21',
+        )
+        assert unregistered_mcp_servers(tmp_path, PLAN_TOOLS, run_succeeded=True) == frozenset()
+
+    def test_blank_non_json_and_non_object_lines_are_skipped(self, tmp_path):
+        write_zcode_log(tmp_path, [
+            '', 'not json {', '[1, 2]', '"a string"',
+            *on_time_log_events('plan-tools'),
+        ])
+        assert unregistered_mcp_servers(tmp_path, PLAN_TOOLS, run_succeeded=True) == frozenset()
+
+    def test_nothing_required_reads_nothing(self, tmp_path):
+        write_zcode_log(tmp_path, race_log_events())
+        assert unregistered_mcp_servers(tmp_path, frozenset(), run_succeeded=True) == frozenset()
+        assert unregistered_mcp_servers(
+            tmp_path / 'absent', frozenset(), run_succeeded=True,
+        ) == frozenset()
+
+
+def _measured_success():
+    return parse_zcode_output(
+        _subprocess_result(stdout=json.dumps(measured_output())),
+        cost_of=lambda uncached, output, cached: 0.4,
+    )
+
+
+class TestWithUnregisteredMcpServers:
+
+    def test_no_servers_leave_the_result_unchanged(self):
+        result = _measured_success()
+        assert with_unregistered_mcp_servers(result, frozenset()) is result
+
+    def test_a_missing_server_fails_the_run_and_keeps_its_usage(self):
+        result = _measured_success()
+        stamped = with_unregistered_mcp_servers(result, BOTH)
+        assert stamped.success is False
+        assert stamped.subtype is CliSubtype.ERROR
+        assert stamped.unregistered_mcp_servers == BOTH
+        assert stamped.cost_usd == result.cost_usd == 0.4
+        assert stamped.turns == result.turns == 2
+        assert stamped.input_tokens == result.input_tokens
+        assert stamped.output_tokens == result.output_tokens
+        first_line = stamped.output.splitlines()[0]
+        assert "['plan-tools', 'verdict-tools']" in first_line
+        assert 'snapshot' in first_line
+        assert result.output in stamped.output
+
+    def test_the_stamped_run_classifies_as_an_unregistered_mcp_server(self):
+        stamped = with_unregistered_mcp_servers(_measured_success(), PLAN_TOOLS)
+        assert classify_agent_failure(stamped).kind is AgentFailureKind.MCP_SERVER_UNREGISTERED
+
+
+class TestMcpNotReadyResult:
+
+    def test_a_server_that_never_became_ready_is_a_zero_cost_failure_naming_it(self):
+        error = McpServersNotReady({
+            'plan-tools': 'closed its stdout before answering a ping (exit rc=3); stderr: boom',
+            'verdict-tools': 'no reply to a ping within 60 s',
+        })
+        result = mcp_not_ready_result(error, duration_ms=4321)
+        assert result.success is False
+        assert result.cost_usd == 0.0
+        assert result.turns == 0
+        assert result.duration_ms == 4321
+        assert result.cost_basis is ProcessCostBasis.USAGE_ESTIMATE
+        assert result.unregistered_mcp_servers == error.servers
+        assert 'boom' in result.output
+        assert 'no reply to a ping within 60 s' in result.output
+        assert 'boom' in result.stderr
+        assert classify_agent_failure(result).kind is AgentFailureKind.MCP_SERVER_UNREGISTERED
