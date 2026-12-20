@@ -60,14 +60,25 @@ def _lay_out(home: Path, *relpaths: Path) -> None:
         path.chmod(0o600)
 
 
-@pytest.fixture(params=['legacy', 'unified'])
-def signin(request, tmp_path: Path) -> AgySignin:
-    home = tmp_path / 'provisioned'
-    if request.param == 'unified':
+def _provision(home: Path, *, unified: bool) -> AgySignin:
+    """Lay out the sign-in agy reads in *home*: marker and unified token, or the legacy token alone."""
+    if unified:
         _lay_out(home, MARKER_RELPATH, UNIFIED_TOKEN_RELPATH)
     else:
         _lay_out(home, LEGACY_TOKEN_RELPATH)
-    return AgySignin(home=home, unified=request.param == 'unified')
+    return AgySignin(home=home, unified=unified)
+
+
+@pytest.fixture(params=['legacy', 'unified'])
+def signin(request, tmp_path: Path) -> AgySignin:
+    """Each sign-in layout in turn, for the tests whose subject is the layout."""
+    return _provision(tmp_path / 'provisioned', unified=request.param == 'unified')
+
+
+@pytest.fixture
+def unified_signin(tmp_path: Path) -> AgySignin:
+    """One sign-in layout, for the tests whose subject does not depend on which one it is."""
+    return _provision(tmp_path / 'provisioned', unified=True)
 
 
 def _run_home(signin: AgySignin | None, *, system_prompt: str = 'SYS PROMPT', mcp_config=None):
@@ -191,75 +202,75 @@ class TestAgyRunHome:
         assert LEGACY_TOKEN_RELPATH in files
         assert not {MARKER_RELPATH, UNIFIED_TOKEN_RELPATH} & files
 
-    def test_the_home_root_is_private_and_carries_tmp(self, signin):
-        with _run_home(signin) as home:
+    def test_the_home_root_is_private_and_carries_tmp(self, unified_signin):
+        with _run_home(unified_signin) as home:
             assert home.root.name.startswith('agy-home-')
             assert _mode(home.root) == 0o700
             assert (home.root / 'tmp').is_dir()
             assert home.operator_home == OPERATOR_HOME
 
-    def test_a_stdio_server_is_carried_with_its_command_args_and_env(self, signin):
+    def test_a_stdio_server_is_carried_with_its_command_args_and_env(self, unified_signin):
         mcp = {'mcpServers': {'plan-tools': {
             'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'], 'env': {'A': 'b'},
         }}}
-        with _run_home(signin, mcp_config=mcp) as home:
+        with _run_home(unified_signin, mcp_config=mcp) as home:
             document = json.loads((home.root / '.gemini/config/mcp_config.json').read_text())
         assert document == {'mcpServers': {'plan-tools': {
             'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'], 'env': {'A': 'b'},
         }}}
 
-    def test_a_stdio_server_without_env_or_args_gets_empty_ones(self, signin):
+    def test_a_stdio_server_without_env_or_args_gets_empty_ones(self, unified_signin):
         mcp = {'mcpServers': {'bare': {'command': 'serve'}}}
-        with _run_home(signin, mcp_config=mcp) as home:
+        with _run_home(unified_signin, mcp_config=mcp) as home:
             document = json.loads((home.root / '.gemini/config/mcp_config.json').read_text())
         assert document == {'mcpServers': {'bare': {'command': 'serve', 'args': [], 'env': {}}}}
 
-    def test_an_http_server_is_carried_with_its_url_and_headers(self, signin):
+    def test_an_http_server_is_carried_with_its_url_and_headers(self, unified_signin):
         mcp = {'mcpServers': {
             'remote': {'type': 'http', 'url': 'http://127.0.0.1:9/mcp', 'headers': {'X': 'y'}},
             'plain': {'url': 'http://127.0.0.1:8/mcp'},
         }}
-        with _run_home(signin, mcp_config=mcp) as home:
+        with _run_home(unified_signin, mcp_config=mcp) as home:
             document = json.loads((home.root / '.gemini/config/mcp_config.json').read_text())
         assert document == {'mcpServers': {
             'remote': {'url': 'http://127.0.0.1:9/mcp', 'headers': {'X': 'y'}},
             'plain': {'url': 'http://127.0.0.1:8/mcp'},
         }}
 
-    def test_the_mcp_config_is_owner_only(self, signin):
-        with _run_home(signin) as home:
+    def test_the_mcp_config_is_owner_only(self, unified_signin):
+        with _run_home(unified_signin) as home:
             assert _mode(home.root / '.gemini/config/mcp_config.json') == 0o600
 
-    def test_no_mcp_config_configures_no_servers(self, signin):
+    def test_no_mcp_config_configures_no_servers(self, unified_signin):
         with agy_run_home(
-            system_prompt='S', mcp_config=None, signin=signin,
+            system_prompt='S', mcp_config=None, signin=unified_signin,
             operator_home=OPERATOR_HOME,
         ) as home:
             document = json.loads((home.root / '.gemini/config/mcp_config.json').read_text())
         assert document == {'mcpServers': {}}
 
-    def test_a_server_with_neither_shape_is_refused_by_name(self, signin):
+    def test_a_server_with_neither_shape_is_refused_by_name(self, unified_signin):
         mcp = {'mcpServers': {'odd-one': {'transport': 'pigeon'}}}
-        with pytest.raises(ValueError, match='odd-one'), _run_home(signin, mcp_config=mcp):
+        with pytest.raises(ValueError, match='odd-one'), _run_home(unified_signin, mcp_config=mcp):
             pass
 
-    def test_the_system_prompt_is_the_home_gemini_md(self, signin):
-        with _run_home(signin, system_prompt='ROLE PROMPT') as home:
+    def test_the_system_prompt_is_the_home_gemini_md(self, unified_signin):
+        with _run_home(unified_signin, system_prompt='ROLE PROMPT') as home:
             assert (home.root / '.gemini/GEMINI.md').read_text() == 'ROLE PROMPT'
 
-    def test_the_home_value_is_frozen(self, signin):
-        with _run_home(signin) as home:
+    def test_the_home_value_is_frozen(self, unified_signin):
+        with _run_home(unified_signin) as home:
             for field in dataclasses.fields(AgyRunHome):
                 with pytest.raises(dataclasses.FrozenInstanceError):
                     setattr(home, field.name, Path('/elsewhere'))
 
-    def test_the_home_is_removed_after_the_block(self, signin):
-        with _run_home(signin) as home:
+    def test_the_home_is_removed_after_the_block(self, unified_signin):
+        with _run_home(unified_signin) as home:
             root = home.root
         assert not root.exists()
 
-    def test_the_home_is_removed_when_the_block_raises(self, signin):
-        with pytest.raises(RuntimeError, match='body failed'), _run_home(signin) as home:
+    def test_the_home_is_removed_when_the_block_raises(self, unified_signin):
+        with pytest.raises(RuntimeError, match='body failed'), _run_home(unified_signin) as home:
             root = home.root
             raise RuntimeError('body failed')
         assert not root.exists()
@@ -278,15 +289,15 @@ class TestAgyRunHome:
 
 class TestAgySpawnEnv:
 
-    def test_home_and_tmp_point_into_the_run_home(self, signin):
-        with _run_home(signin) as home:
+    def test_home_and_tmp_point_into_the_run_home(self, unified_signin):
+        with _run_home(unified_signin) as home:
             env = agy_spawn_env({'HOME': '/home/operator', 'PATH': '/usr/bin'}, home)
             assert env['HOME'] == str(home.root)
             assert env['USERPROFILE'] == str(home.root)
             assert env['TMPDIR'] == str(home.root / 'tmp')
         assert env['PATH'] == '/usr/bin'
 
-    def test_every_gemini_google_and_agy_variable_is_dropped(self, signin):
+    def test_every_gemini_google_and_agy_variable_is_dropped(self, unified_signin):
         base_env = {
             'HOME': '/home/operator',
             'GEMINI_API_KEY': 'gem-secret',
@@ -297,14 +308,14 @@ class TestAgySpawnEnv:
             'GOOGLE_APPLICATION_CREDENTIALS': '/home/operator/sa.json',
             'AGY_ACP_FORCE_FILE_STORAGE': '1',
         }
-        with _run_home(signin) as home:
+        with _run_home(unified_signin) as home:
             env = agy_spawn_env(base_env, home)
         for name in base_env:
             if name != 'HOME':
                 assert name not in env, name
 
     @pytest.mark.parametrize('parent', ['operator-address', 'runtime-dir-bus', 'neither'])
-    def test_the_session_bus_is_unreachable(self, signin, tmp_path, parent):
+    def test_the_session_bus_is_unreachable(self, unified_signin, tmp_path, parent):
         """An absent address is reachable: agy 1.6.1 then dials /run/user/<uid>/bus (probe note (a2))."""
         base_env = {'HOME': '/home/operator'}
         if parent == 'operator-address':
@@ -316,15 +327,15 @@ class TestAgySpawnEnv:
             runtime_dir.mkdir()
             (runtime_dir / 'bus').touch()
             base_env['XDG_RUNTIME_DIR'] = str(runtime_dir)
-        with _run_home(signin) as home:
+        with _run_home(unified_signin) as home:
             env = agy_spawn_env(base_env, home)
         address = env['DBUS_SESSION_BUS_ADDRESS']
         assert address.startswith('unix:path=')
         assert not Path(address.removeprefix('unix:path=')).exists()
         assert address != base_env.get('DBUS_SESSION_BUS_ADDRESS')
 
-    def test_the_session_bus_address_is_the_same_whatever_the_parent_had(self, signin):
-        with _run_home(signin) as home:
+    def test_the_session_bus_address_is_the_same_whatever_the_parent_had(self, unified_signin):
+        with _run_home(unified_signin) as home:
             bare = agy_spawn_env({'HOME': '/home/operator'}, home)
             with_bus = agy_spawn_env({
                 'HOME': '/home/operator',
@@ -333,21 +344,21 @@ class TestAgySpawnEnv:
             }, home)
         assert bare['DBUS_SESSION_BUS_ADDRESS'] == with_bus['DBUS_SESSION_BUS_ADDRESS']
 
-    def test_every_secret_named_variable_is_dropped(self, signin):
+    def test_every_secret_named_variable_is_dropped(self, unified_signin):
         base_env = {
             'HOME': '/home/operator',
             'SOME_TOKEN': 'some-secret',
             'OPENAI_API_KEY': 'oa-secret',
             'CLAUDE_CODE_OAUTH_TOKEN': 'claude-secret',
         }
-        with _run_home(signin) as home:
+        with _run_home(unified_signin) as home:
             env = agy_spawn_env(base_env, home)
         for name in ('SOME_TOKEN', 'OPENAI_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'):
             assert name not in env
         assert not {'some-secret', 'oa-secret', 'claude-secret'} & set(env.values())
 
-    def test_the_operator_tool_homes_are_kept(self, signin):
-        with _run_home(signin) as home:
+    def test_the_operator_tool_homes_are_kept(self, unified_signin):
+        with _run_home(unified_signin) as home:
             env = agy_spawn_env(
                 {'HOME': '/home/operator', 'XDG_CONFIG_HOME': '/home/operator/.xdg'}, home,
             )
