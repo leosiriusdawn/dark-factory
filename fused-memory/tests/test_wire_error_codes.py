@@ -10,6 +10,7 @@ codes changed nothing on the wire.
 from __future__ import annotations
 
 import importlib
+import pkgutil
 from collections.abc import Callable
 from typing import Any
 
@@ -21,6 +22,7 @@ from shared.followup_items import BundleViolation, FollowupBundleInvalid
 from shared.legacy_cancel_reason import LegacyRestampRefusal
 from shared.mcp_envelope import McpErrorType, error_envelope, wire_error_type
 
+import fused_memory
 from fused_memory.backends.defect_records import (
     DefectCreationRefused,
     DefectEventInvalid,
@@ -62,7 +64,7 @@ from fused_memory.middleware.followup_hold import (
 )
 from fused_memory.middleware.path_hold import PathHoldUnavailableError
 
-WIRE_CODES: dict[type[TaskmasterError], str] = {
+WIRE_CODES: dict[type[BaseException], str] = {
     TaskmasterError: 'TaskmasterError',
     # backends/task_backend_errors.py
     DuplicateCandidateKeyError: 'DuplicateCandidateKeyError',
@@ -104,7 +106,7 @@ WIRE_CODES: dict[type[TaskmasterError], str] = {
 _SUBCLASSES = [cls for cls in WIRE_CODES if cls is not TaskmasterError]
 
 
-def _renamed(cls: type[TaskmasterError]) -> type[TaskmasterError]:
+def _renamed(cls: type[BaseException]) -> type[BaseException]:
     """A subclass of *cls* under another name, with no declaration of its own."""
 
     class Renamed(cls):
@@ -123,17 +125,17 @@ def _all_subclasses(cls: type) -> set[type]:
 
 
 def test_the_contract_covers_every_member_of_mcp_error_type() -> None:
-    assert len(WIRE_CODES) == 32
+    assert len(WIRE_CODES) == len(McpErrorType)
     assert set(WIRE_CODES.values()) == {member.value for member in McpErrorType}
 
 
 @pytest.mark.parametrize('cls', list(WIRE_CODES), ids=lambda cls: cls.__name__)
-def test_each_class_renders_its_wire_code(cls: type[TaskmasterError]) -> None:
+def test_each_class_renders_its_wire_code(cls: type[BaseException]) -> None:
     assert wire_error_type(cls.__new__(cls)) == WIRE_CODES[cls]
 
 
 @pytest.mark.parametrize('cls', _SUBCLASSES, ids=lambda cls: cls.__name__)
-def test_a_renamed_subclass_keeps_its_declared_wire_code(cls: type[TaskmasterError]) -> None:
+def test_a_renamed_subclass_keeps_its_declared_wire_code(cls: type[BaseException]) -> None:
     renamed = _renamed(cls)
 
     assert renamed.__name__ != WIRE_CODES[cls]
@@ -158,9 +160,28 @@ def test_a_direct_subclass_that_declares_its_code_is_accepted() -> None:
     assert error_envelope(declared('TASKMASTER_TOOL_ERROR', 'gone'))['error_type'] == 'TaskNotFoundError'
 
 
+#: Modules the census does not import, for an import-time side effect on the
+#: test process: ``server.main`` calls ``load_dotenv()`` at import (task 10130's
+#: debt). A package's ``__main__`` module is a program entry point and is
+#: skipped by name as well. A class defined in a skipped module is outside the census.
+_CENSUS_SKIPPED_MODULES = frozenset({'fused_memory.server.main'})
+
+
+def _refuse_unimportable(name: str) -> None:
+    """Fail the census on a package it cannot import; ``walk_packages`` would otherwise skip it silently."""
+    raise AssertionError(f'the census could not import {name}')
+
+
+def _import_every_fused_memory_module() -> None:
+    for info in pkgutil.walk_packages(fused_memory.__path__, 'fused_memory.', onerror=_refuse_unimportable):
+        if info.name in _CENSUS_SKIPPED_MODULES or info.name.rpartition('.')[2] == '__main__':
+            continue
+        importlib.import_module(info.name)
+
+
 def test_every_fused_memory_subclass_is_in_the_contract() -> None:
-    importlib.import_module('fused_memory.server.tools')
-    importlib.import_module('fused_memory.middleware.task_interceptor')
+    """A subclass of an already-declared class inherits its parent's code, past the class-creation guard; this census catches it."""
+    _import_every_fused_memory_module()
 
     first_party = {
         cls for cls in _all_subclasses(TaskmasterError) if cls.__module__.startswith('fused_memory.')
