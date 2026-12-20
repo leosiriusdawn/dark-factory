@@ -41,9 +41,9 @@ from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from shared.psi import PsiSample
+from shared.scheduler_overrides import ParkEvictionRequestStore
 
 from orchestrator.config import PRIORITY_RANK, PsiAdmissionConfig, apply_reload
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.pin_reservation import PinOrder, pin_release_reason
 from orchestrator.scheduler import Scheduler
 

@@ -18,12 +18,12 @@ from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from shared.psi import PsiSample
+from shared.scheduler_overrides import OverrideRow, OverrideSource, OverrideStore
 
 from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, apply_reload
 from orchestrator.delivered_checks import ChecksAtCommit
 from orchestrator.event_store import EventStore
-from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import _CONTINUE, PsiHold, Scheduler, TickContext, TickOutcome
 from orchestrator.tip_checks import TipChecks

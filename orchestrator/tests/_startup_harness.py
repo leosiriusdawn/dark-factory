@@ -22,13 +22,13 @@ from _task_store_session import AppliedWritesTaskStoreSession
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 from shared.project_layout import scheduler_state_json
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import SchedulerStateSnapshot
 
 from orchestrator.config import GitConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.module_charter import derive_modules
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 
 #: The stubbed table steps in run() order, as (step name, Harness attribute).

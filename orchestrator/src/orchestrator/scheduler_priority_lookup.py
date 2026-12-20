@@ -12,9 +12,9 @@ import logging
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from shared.scheduler_overrides import OverrideRow, OverrideSource, OverrideStore
 from shared.scheduler_state import MalformedSnapshotError, SchedulerStateSnapshot
 
-from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.task_priority import PINNED, TaskPriority
 
 logger = logging.getLogger(__name__)

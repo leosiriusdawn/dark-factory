@@ -19,6 +19,7 @@ from _scheduler_owner import schedulers as schedulers
 from escalation.models import ParkStopTripFacts
 from shared.locking import directory_locks
 from shared.mcp_envelope import resolver_failed
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import HoldRecord
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
 from shared.task_metadata_wire import coerce_task_metadata
@@ -37,7 +38,6 @@ from orchestrator.event_store import EventType
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.lock_table import ModuleLockTable
 from orchestrator.module_charter import derive_modules
-from orchestrator.overrides import OverrideStore
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
@@ -5995,7 +5995,7 @@ class TestReserveNowShortCircuit:
         otherwise be cleared when A dispatches successfully as top candidate).
         B uses different modules and IS dispatched.
         """
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         store = OverrideStore(tmp_path / 'o.db')
@@ -6066,7 +6066,7 @@ class TestReserveNowShortCircuit:
         """
         import logging as _logging
 
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')
@@ -6135,7 +6135,7 @@ class TestReserveNowShortCircuit:
         """
         import logging as _logging
 
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')
@@ -6208,7 +6208,7 @@ class TestSchedulerOverrideStoreInjection:
 
     def test_init_accepts_explicit_override_store(self, tmp_path):
         """Scheduler(config, override_store=...) stores the instance."""
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'overrides.db')
@@ -6219,7 +6219,7 @@ class TestSchedulerOverrideStoreInjection:
     @pytest.mark.asyncio
     async def test_acquire_next_queries_override_store_when_present(self, tmp_path):
         """acquire_next() runs without error when an override_store is wired in."""
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'overrides.db')
@@ -6259,8 +6259,9 @@ class TestSchedulerOverrideRestartSemantics:
         fresh user actions.  Emitting them would spam downstream consumers and
         confuse them into treating a restart as a batch of new user commands.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6326,7 +6327,7 @@ class TestPinDispatch:
         Without pin: B (critical) would score higher and be dispatched first.
         With pin on A: A must dispatch even though B has a far higher score.
         """
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')
@@ -6371,8 +6372,9 @@ class TestPinDispatch:
         B is pinned pin_order=2 with a free module (eval/src).
         Result: B is dispatched.  A accumulates NO skip bookkeeping.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6437,7 +6439,7 @@ class TestOverrideGCIntegration:
         B = done    (override must be removed by GC).
         C = cancelled (override must be removed by GC).
         """
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')
@@ -6493,7 +6495,7 @@ class TestOverrideGCIntegration:
         """
         from datetime import datetime, timedelta
 
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         now_dt = datetime.now(UTC)
 
@@ -6546,8 +6548,9 @@ class TestOverrideEventEmission:
         Tick 2: boost='high' set on A → priority_override_set emitted.
         Tick 3: boost cleared → priority_override_cleared emitted.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6618,8 +6621,9 @@ class TestOverrideEventEmission:
         Tick 3: reorder [B, A] → pin_queue_reordered with new_order=['B','A'].
         Tick 4: unpin A → task_unpinned for A.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6702,8 +6706,9 @@ class TestOverrideEventEmission:
         fully described by task_pinned; emitting pin_queue_reordered on top
         would be redundant noise for downstream consumers.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6763,8 +6768,9 @@ class TestOverrideEventEmission:
         implicitly shift), but the change is already described by task_unpinned.
         Consumers that need the updated order can re-query get_pin_queue.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -6830,8 +6836,9 @@ class TestOverrideEventEmission:
         Net-new coverage: existing tests assert pin events individually but
         never the recomposition-equals-snapshot invariant.
         """
+        from shared.scheduler_overrides import OverrideStore
+
         from orchestrator.event_store import EventType
-        from orchestrator.overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -11893,7 +11900,7 @@ class TestDrainParkEvictionRequests:
     """
 
     def _make_scheduler(self, tmp_path, event_store=None):
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         eviction_store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         if event_store is None:
@@ -11993,7 +12000,7 @@ class TestDrainParkEvictionGuard:
     """
 
     def _make_scheduler(self, tmp_path, event_store=None):
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         eviction_store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         if event_store is None:
@@ -12101,7 +12108,7 @@ class TestDrainCalledFromAcquireNext:
 
     @pytest.mark.asyncio
     async def test_acquire_next_drains_eviction_store_before_park_gc(self, schedulers: Schedulers, tmp_path):
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
@@ -12175,7 +12182,7 @@ class TestDrainFiresWithNoActiveTasks:
     @pytest.mark.asyncio
     async def test_drain_processes_request_when_tasks_empty(self, tmp_path):
         """With get_tasks returning [], enqueued evictions are still processed."""
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         event_store = _RecordingEventStore()
@@ -12227,7 +12234,7 @@ class TestAcquireNextFmReadFailureFailSafe:
     """
 
     def _make_scheduler(self, tmp_path, event_store=None):
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         eviction_store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         if event_store is None:
@@ -12458,7 +12465,7 @@ class TestDrainBuriedOwnerRestoredEvents:
     """
 
     def _make_scheduler(self, tmp_path, event_store=None):
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
         config = OrchestratorConfig(max_per_module=1, lock_depth=3)
         eviction_store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         if event_store is None:
@@ -13026,7 +13033,7 @@ class TestAcquireNextAlreadyLandedGate:
 
     async def test_gated_pinned_candidate_is_not_dispatched(self, tmp_path):
         """Pin-loop parity: a gated PINNED candidate must also be skipped."""
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         store = OverrideStore(tmp_path / 'o.db')
