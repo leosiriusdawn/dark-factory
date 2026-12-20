@@ -1,10 +1,11 @@
 """A green stacked verify lands every in-flight entry its tree contains (task 10995).
 
 Any passing verify, chained or not, adopts the undelivered entries ahead of it
-whose successor bases its tested tree holds, while main is still the stack's
-root or a landed stack member: their verifies are cancelled (cause
-``tip_adopted``) and they land on its verdict, in deque order.  An earlier
-build, a moved main, or a delivered outcome in the run adopts nothing.
+whose successor bases its tested tree holds, while that run rests on main (no
+stack member below it left the lane unlanded, task 12922): their verifies are
+cancelled (cause ``tip_adopted``) and they land on its verdict, in deque
+order.  An earlier build, a moved main, or a delivered outcome in the run
+adopts nothing.
 
 Each scene puts real merge commits on a lane's deque through
 ``_merge_deep_scene.StackedFrontier`` and runs the tip's real verify through
