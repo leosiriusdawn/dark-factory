@@ -31,6 +31,8 @@ from fused_memory.services.triage_evidence import (
     EpochState,
     FrozenReport,
     GapReason,
+    JournalAudit,
+    JournalAuditResult,
     OfferOutcome,
     OfferResult,
     Phase,
@@ -361,6 +363,16 @@ async def _advanced(store: TriageStore, state: EpochState, target: Phase) -> Epo
     return state
 
 
+def _journal_audit(
+    epoch_id: str, after: int, position: int, *missing: str, at: datetime | None = None,
+) -> JournalAudit:
+    """A journal audit from *after* to *position* that found *missing* with no trial."""
+    return JournalAudit(
+        epoch_id=epoch_id, after=after, position=position,
+        gaps={GapReason.MISSING_OFFER: missing}, at=_at(1) if at is None else at,
+    )
+
+
 def _lock_holder(store: TriageStore) -> closing[sqlite3.Connection]:
     """A raw connection that can take the write lock out from under *store*.
 
@@ -626,29 +638,46 @@ class TestEpochAuthority:
     async def test_a_journal_audit_counts_and_advances_together_or_not_at_all(self, store: TriageStore):
         live = await _armed(store)
 
-        assert await store.record_journal_audit(live.epoch_id, ['op-1', 'op-2'], 8, _at(1)) == 8
-        with pytest.raises(ValueError):
-            await store.record_journal_audit(live.epoch_id, ['op-3', 'op-4', 'op-5'], 7, _at(2))
-        with pytest.raises(ValueError):
-            await store.record_journal_audit('no-such-epoch', ['op-6'], 9, _at(3))
+        first = await store.record_journal_audit(_journal_audit(live.epoch_id, 0, 8, 'op-1', 'op-2'))
+        stale = await store.record_journal_audit(_journal_audit(live.epoch_id, 0, 9, 'op-3', at=_at(2)))
+        with pytest.raises(ValueError, match='no-such-epoch'):
+            await store.record_journal_audit(_journal_audit('no-such-epoch', 8, 9, 'op-6', at=_at(3)))
 
+        assert first == JournalAuditResult(applied=True, position=8, recorded={GapReason.MISSING_OFFER: 2})
+        assert stale == JournalAuditResult(applied=False, position=8, recorded={})
         assert (await store.gap_counts(live.epoch_id))[GapReason.MISSING_OFFER] == 2
         assert dict(await store.watermarks(live.epoch_id)) == {WatermarkSource.JOURNAL: 8}
         for refused in ('op-3', 'op-6'):
             assert (await store.settle(_receipt(refused, _at(4)))).outcome is SettleOutcome.UNKNOWN_WRITE_OP
+
+    def test_a_journal_audit_request_is_validated_at_construction(self):
+        with pytest.raises(ValueError) as caught:
+            _journal_audit('epoch', 7, 6, 'op-1')
+        assert '7' in str(caught.value)
+        assert '6' in str(caught.value)
+        with pytest.raises(ValueError, match=GapReason.HANDOFF_FULL.value):
+            JournalAudit(
+                epoch_id='epoch', after=0, position=1,
+                gaps={GapReason.HANDOFF_FULL: ('op-1',)}, at=_at(1),
+            )
+        with pytest.raises(ValueError):
+            JournalAudit(
+                epoch_id='epoch', after=0, position=1,
+                gaps={GapReason.MISSING_OFFER: 'op-1'}, at=_at(1),
+            )
 
     @pytest.mark.asyncio
     async def test_a_missing_offer_is_counted_once_per_write_op_id(self, store: TriageStore):
         """One write journals an attach and its fallback under one id: a second sight of it counts nothing."""
         live = await _armed(store)
 
-        await store.record_journal_audit(live.epoch_id, ['op-m', 'op-m'], 3, _at(1))
-        await store.record_journal_audit(live.epoch_id, ['op-m'], 4, _at(2))
+        once = await store.record_journal_audit(_journal_audit(live.epoch_id, 0, 3, 'op-m', 'op-m'))
+        again = await store.record_journal_audit(_journal_audit(live.epoch_id, 3, 4, 'op-m', at=_at(2)))
 
+        assert once.recorded == {GapReason.MISSING_OFFER: 1}
+        assert (again.applied, again.position, again.recorded) == (True, 4, {})
         assert (await store.gap_counts(live.epoch_id))[GapReason.MISSING_OFFER] == 1
         assert await store.settle(_receipt('op-m', _at(3))) == SettleResult(SettleOutcome.UNENROLLED, None)
-        with pytest.raises(ValueError):
-            await store.record_journal_audit(live.epoch_id, 'op-m', 5, _at(4))
 
     @pytest.mark.asyncio
     async def test_a_journal_audit_is_page_bounded(self, store: TriageStore):
@@ -656,7 +685,7 @@ class TestEpochAuthority:
 
         with pytest.raises(ValueError, match=str(MAX_PAGE + 1)):
             await store.record_journal_audit(
-                live.epoch_id, [f'op-{n}' for n in range(MAX_PAGE + 1)], 1, _at(1),
+                _journal_audit(live.epoch_id, 0, 1, *(f'op-{n}' for n in range(MAX_PAGE + 1))),
             )
 
         assert (await store.gap_counts(live.epoch_id))[GapReason.MISSING_OFFER] == 0

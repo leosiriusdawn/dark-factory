@@ -646,6 +646,48 @@ class TestAuditJournal:
         assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] > 0
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('limit_b', [50, 1], ids=['same-rows', 'fewer-rows'])
+    async def test_overlapping_audit_passes_record_each_write_once(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock, monkeypatch: pytest.MonkeyPatch, limit_b: int,
+    ):
+        """A pass that read from a watermark another pass has since moved records nothing and raises nothing."""
+        store, epoch = live
+        for op in ('op-unoffered-1', 'op-unoffered-2'):
+            await journal_write_op(journal, op)
+            await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{op}',))
+        clock.advance(GRACE * 2)
+        last_rowid = (await journal.scan_mcp_adds(
+            after_rowid=0, created_before=clock() - GRACE, limit=50,
+        ))[-1].rowid
+        record_journal_audit = store.record_journal_audit
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[None] = []
+
+        async def first_waits(*args, **kwargs):
+            calls.append(None)
+            if len(calls) == 1:
+                entered.set()
+                await release.wait()
+            return await record_journal_audit(*args, **kwargs)
+
+        monkeypatch.setattr(store, 'record_journal_audit', first_waits)
+
+        pass_b = asyncio.create_task(settling.audit_journal(limit_b))
+        try:
+            await entered.wait()
+            pass_a = await settling.audit_journal(50)
+        finally:
+            release.set()
+        summary_b = await pass_b
+
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 2
+        reported = sum(s.gaps.get(GapReason.MISSING_OFFER, 0) for s in (pass_a, summary_b))
+        assert reported == 2
+        assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] == last_rowid
+
+    @pytest.mark.asyncio
     async def test_a_write_younger_than_grace_is_not_audited_yet(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
     ):
@@ -696,7 +738,7 @@ class TestOverflowIsNotAMissingOffer:
             assert gaps[GapReason.MISSING_OFFER] == 0
             assert gaps[GapReason.HANDOFF_FULL] == 1
             assert gaps[GapReason.QUEUE_FULL] == 1
-            assert summary.missing_offers == 0
+            assert summary.gaps == {}
             record = await _record(store, op_a)
             assert record.state is TrialState.SETTLED
             assert record.stored_id == 'mem-0'
@@ -880,7 +922,7 @@ class TestUnenrolledOffers:
             assert gaps[GapReason.HANDOFF_FULL] == 1
             assert gaps[GapReason.MISSING_OFFER] == 0
             assert summary.settled[SettleOutcome.UNENROLLED] == 1
-            assert summary.missing_offers == 0
+            assert summary.gaps == {}
         finally:
             await observer.aclose()
 
@@ -918,7 +960,7 @@ class TestUnenrolledOffers:
             await observer.audit_journal(50)
 
             gaps = await store.gap_counts(epoch.epoch_id)
-            assert first.missing_offers == 0
+            assert first.gaps == {}
             assert gaps[GapReason.MISSING_OFFER] == 0
             assert gaps[GapReason.HANDOFF_FULL] == 1
         finally:
@@ -966,8 +1008,8 @@ class TestUnenrolledOffers:
             after = await observer.audit_journal(50)
 
             gaps = await store.gap_counts(epoch.epoch_id)
-            assert during.missing_offers == 0
-            assert after.missing_offers == 0
+            assert during.gaps == {}
+            assert after.gaps == {}
             assert gaps[GapReason.MISSING_OFFER] == 0
             assert gaps[GapReason.HANDOFF_FULL] == 1
             assert after.settled[SettleOutcome.UNENROLLED] == 1
@@ -1060,7 +1102,7 @@ class TestAuditReadsEachWriteOnce:
 
         missing = 0
         for _ in range(2 // page + 1):
-            missing += (await settling.audit_journal(page)).missing_offers
+            missing += (await settling.audit_journal(page)).gaps.get(GapReason.MISSING_OFFER, 0)
 
         assert missing == 1
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
@@ -1079,7 +1121,7 @@ class TestAuditReadsEachWriteOnce:
 
         summary = await settling.audit_journal(50)
 
-        assert summary.missing_offers == 1
+        assert summary.gaps == {GapReason.MISSING_OFFER: 1}
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
 
     @pytest.mark.asyncio
@@ -1104,9 +1146,9 @@ class TestAuditReadsEachWriteOnce:
             await _drain(observer)
             after = await observer.audit_journal(50)
 
-            assert (held.scanned, held.missing_offers) == (1, 1)
+            assert (held.scanned, held.gaps) == (1, {GapReason.MISSING_OFFER: 1})
             assert after.settled == {SettleOutcome.SETTLED: 1}
-            assert after.missing_offers == 0
+            assert after.gaps == {}
             assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] > first_mark
             assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
             record = await _record(store, queued)
@@ -1196,7 +1238,7 @@ class TestUndecodableJournalRows:
         first = await settling.audit_journal(50)
         again = await settling.audit_journal(50)
 
-        assert (first.scanned, first.missing_offers) == (2, 1)
+        assert (first.scanned, first.gaps) == (2, {GapReason.MISSING_OFFER: 1})
         assert again.scanned == 0
         assert settling.status().undecodable_rows == 1
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 1
