@@ -58,15 +58,20 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(timestamp);
 # ---------------------------------------------------------------------------
 
 def _insert_event(conn, *, event_type, timestamp, run_id='run-1', task_id=None,
-                  phase='merge', data=None, duration_ms=None):
-    """Insert a single event row into the events table."""
+                  phase='merge', data=None, duration_ms=None, raw_data=None):
+    """Insert a single event row into the events table.
+
+    *data* is stored as JSON. *raw_data*, when given, is stored verbatim in its
+    place, for a row whose ``data`` column is not JSON at all.
+    """
     if data is None:
         data = {}
     ts = timestamp.isoformat() if isinstance(timestamp, datetime) else timestamp
+    stored = raw_data if raw_data is not None else json.dumps(data)
     conn.execute(
         'INSERT INTO events (timestamp, run_id, task_id, event_type, phase, data, duration_ms) '
         'VALUES (?, ?, ?, ?, ?, ?, ?)',
-        (ts, run_id, task_id, event_type, phase, json.dumps(data), duration_ms),
+        (ts, run_id, task_id, event_type, phase, stored, duration_ms),
     )
 
 
@@ -1294,6 +1299,8 @@ CHAIN_EVENTS = [
     _verify({'chain_items': 3, 'passed': True}),
     _verify({'depth': 2, 'passed': True}),
     _verify(['not', 'an', 'object']),
+    {'event_type': 'merge_verify', 'timestamp': CHAINS_NOW - timedelta(hours=1), 'raw_data': '{not json'},
+    {'event_type': 'merge_finalized', 'timestamp': CHAINS_NOW - timedelta(hours=1), 'raw_data': '{not json'},
     _finalized(1),
     _finalized(1),
     _finalized(1),
@@ -1303,7 +1310,9 @@ CHAIN_EVENTS = [
     _finalized(1, hours_ago=30),
 ]
 """One window of chain events: inside 24h, a legacy label, a non-object
-payload, a merge_attempt as noise, and two rows 30 hours old."""
+payload, two payloads that are not JSON at all, a merge_attempt as noise, and
+two rows 30 hours old. Neither the non-object nor the non-JSON payloads count,
+and neither fails the read."""
 
 
 async def _chains_over(tmp_path, events, *, hours):
@@ -1335,6 +1344,17 @@ class TestChainsInWindow:
         assert telemetry.chain_items_histogram[4] == ChainBucket(0, 1)
         assert (telemetry.deep_verifies, telemetry.deep_failures) == (3, 2)
         assert telemetry.items_landed_via_chain == 4
+
+    async def test_the_window_is_anchored_at_the_given_now(self, tmp_path):
+        # CHAINS_NOW is weeks from the wall clock, so a read that ignored *now*
+        # would count neither row; one that took it counts only the inner one.
+        events = [
+            _verify({'chain_items': 2, 'passed': True}, hours_ago=23.9),
+            _verify({'chain_items': 3, 'passed': False}, hours_ago=24.1),
+        ]
+        telemetry = fresh_read(await _chains_over(tmp_path, events, hours=24), CHAINS_NOW)
+
+        assert telemetry.chain_items_histogram == {2: ChainBucket(1, 1)}
 
     async def test_a_window_with_no_deep_verifies_is_measured_not_zeros(self, tmp_path):
         events = [_verify({'chain_items': 1, 'passed': True}), _verify({'chain_items': 1, 'passed': False})]
@@ -1390,7 +1410,7 @@ class TestCutoffIso:
 
 @pytest.mark.parametrize(
     'fn_under_test',
-    [merge_attempts, chains_in_window],
+    [merge_attempts],
     ids=lambda fn: fn.__name__,
 )
 class TestNowThreadingToCutoffIso:
