@@ -14,7 +14,9 @@ each printing JSON and exiting 0 on success, non-zero on a refusal:
 * ``run``: one bounded audit run under the audit run lock
   (``<data_dir>/write_triage_audit.lock``) and the configured wall deadline.
   With the shipped config (``triage_audit.enabled`` false) it records a
-  DISABLED heartbeat and calls nothing.
+  DISABLED heartbeat, calls nothing and opens no READS maintenance service
+  (``maintenance_stores``); only the rollout store and the audit ledger it
+  records the heartbeat through are open.
 * ``status``: read-only. The last heartbeats (an unfinished one is reported
   as such), reader route health, calls used today, the live epoch's due and
   overdue receipts and shed gaps. Opens no model route.
@@ -69,6 +71,7 @@ from fused_memory.maintenance.triage_audit import (
     AuditDeps,
     AuditExpectations,
     ControlSampler,
+    SiblingSource,
     run_audit,
     survey_epoch,
 )
@@ -195,14 +198,14 @@ class CommandDeps:
     def link_heal_path(self) -> Path:
         return self.data_dir / LEDGER_FILENAME
 
-    def audit_deps(self, service: Any) -> AuditDeps:
+    def audit_deps(self, siblings: SiblingSource) -> AuditDeps:
         return AuditDeps(
             store=self.store,
             link_heal_path=self.link_heal_path,
             audit_ledger=self.audit_ledger,
             routes=self.routes,
             calls=self.calls,
-            siblings=GroupedSiblings(service),
+            siblings=siblings,
             renderer=self.renderer,
             config=self.config.triage_audit,
             expected=self.expected,
@@ -358,14 +361,34 @@ async def preflight(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     return (EXIT_OK if passed else EXIT_REFUSED), {'passed': passed, 'checks': checks}
 
 
+class _UnopenedSiblings:
+    """The siblings of a disabled audit, which opened no READS service: reading one is a bug."""
+
+    async def grouped_block(self, project_id: str, earlier_id: str) -> Mapping[str, Any] | None:
+        raise RuntimeError(
+            'a disabled triage audit opened no READS service and reads no sibling; '
+            'run_audit must stop at DISABLED before any survey',
+        )
+
+
+@contextlib.asynccontextmanager
+async def _run_siblings(deps: CommandDeps) -> AsyncIterator[SiblingSource]:
+    """The siblings a run reads: the READS service's grouped reads, opened only for an enabled audit."""
+    if not deps.config.triage_audit.enabled:
+        yield _UnopenedSiblings()
+        return
+    async with deps.open_service() as service:
+        yield GroupedSiblings(service)
+
+
 async def run(deps: CommandDeps) -> tuple[int, dict[str, Any]]:
     lock_path = deps.data_dir / LOCK_FILENAME
     try:
         with RunLock(lock_path):
-            async with deps.open_service() as service:
+            async with _run_siblings(deps) as siblings:
                 now = deps.clock()
                 deadline = now + timedelta(seconds=deps.config.triage_audit.run_deadline_seconds)
-                report = await run_audit(deps.audit_deps(service), now=now, deadline=deadline)
+                report = await run_audit(deps.audit_deps(siblings), now=now, deadline=deadline)
     except RunLockHeld as held:
         return EXIT_LOCKED, {'outcome': 'locked', 'holder': str(held)}
     record = report.as_record()
@@ -420,7 +443,7 @@ async def snapshot(deps: CommandDeps) -> tuple[int, dict[str, Any] | str]:
     if epoch is None:
         return EXIT_REFUSED, {'refusal': 'no_live_epoch'}
     async with deps.open_service() as service:
-        surveyed = await survey_epoch(deps.audit_deps(service), epoch, now=deps.clock())
+        surveyed = await survey_epoch(deps.audit_deps(GroupedSiblings(service)), epoch, now=deps.clock())
     return EXIT_OK, surveyed.snapshot.to_json()
 
 
