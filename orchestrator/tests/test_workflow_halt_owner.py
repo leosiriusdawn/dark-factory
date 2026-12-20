@@ -29,6 +29,7 @@ import asyncio
 import contextlib
 import logging
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -36,6 +37,16 @@ import pytest
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler
 from escalation.queue import EscalationQueue
 
+from orchestrator.config import OrchestratorConfig
+from orchestrator.escalation_moot import (
+    MootClass,
+    MootEvidence,
+    MootReason,
+    SubjectState,
+    Verdict,
+    judge,
+    moot_class,
+)
 from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
 from orchestrator.merge_lane.worker import MergeOutcome
 from orchestrator.scheduler import TaskAssignment
@@ -982,6 +993,52 @@ async def test_wip_conflict_stamps_merge_retry_pending(
         f'scheduler.update_task; calls: {workflow.scheduler.update_task_calls!r}'
     )
     assert stamps[-1]['branch_head'] == head
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('level', [1, 2], ids=['l1', 'promoted_l2'])
+@pytest.mark.parametrize(
+    'state', [SubjectState.DONE, SubjectState.DONE_MERGED], ids=['done', 'done_merged'],
+)
+async def test_done_recovery_record_is_flagged_not_mooted_on_its_done_subject(
+    workflow: TaskWorkflow, fake_worker: _FakeMergeWorker,
+    state: SubjectState, level: int,
+) -> None:
+    """``_handle_wip_recovery``'s halt-owning record outlives its DONE task.
+
+    The handler returns DONE (the merge landed) while the L1 it filed still
+    owns the merge-queue halt.  The open-record moot sweep
+    (``orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep``)
+    judges that record against a done subject; it must FLAG it for a human,
+    never CLOSE it, because ``wip_conflict`` is outside the CODE default
+    ``escalation_revalidation_allowlist``.  Read from the field default, so a
+    widening of that default trips this pin.
+    """
+    fake_worker.halt_for_wip('done_wip_recovery')
+    outcome = await _invoke_halt_handler(workflow, 'done_wip_recovery')
+    assert outcome == WorkflowOutcome.DONE
+
+    assert workflow.escalation_queue is not None
+    pending = workflow.escalation_queue.get_pending()
+    assert len(pending) == 1, pending
+    record = replace(pending[0], level=level)
+    allowlist = OrchestratorConfig.model_fields['escalation_revalidation_allowlist'].default
+
+    evidence = MootEvidence(
+        subjects={workflow.task_id: state}, members={},
+        pending_parents={}, successor_owned=frozenset(),
+    )
+    verdict = judge(record, evidence, allowlist)
+    assert (verdict.verdict, verdict.reason) == (
+        Verdict.FLAG, MootReason.CLASS_NOT_COVERED,
+    ), (
+        f'the moot judge returned {verdict!r} for the halt-owning '
+        f'{record.category} record on a {state} subject. A CLOSE means MootSweep '
+        'would resolve the record that owns the merge-queue halt, and '
+        'Harness._on_escalation_resolved would then unhalt the queue over '
+        'project_root with no human ruling'
+    )
+    assert moot_class(record, allowlist) is MootClass.UNCOVERED
 
 
 # ---------------------------------------------------------------------------
