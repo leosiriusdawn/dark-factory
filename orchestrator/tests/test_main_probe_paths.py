@@ -680,3 +680,38 @@ class TestIdsWhollyInBaseline:
         ))
 
         assert record.ids_wholly_in_baseline == BaselineShadow(wholly=False, mapped_root_to_module=False)
+
+
+class TestASkipRecordNeverRaises:
+    """``record_skipped_main_probe`` is the call-site skip's hand-off, fire-safe like the guard's own."""
+
+    def test_a_skip_hands_one_failsafe_record(self):
+        sink = _Sink()
+
+        asyncio.run(verify.record_skipped_main_probe(sink, FAILING, ProbePath.SKIPPED_TIMED_OUT))
+
+        [record] = sink.records
+        assert (record.decision.path, record.decision.verdict) == (ProbePath.SKIPPED_TIMED_OUT, ProbeVerdict.FAILSAFE)
+        assert record.failure.tests.count == 2
+
+    def test_a_failure_building_the_record_is_logged_not_raised(self, caplog, monkeypatch):
+        def _unreadable(result: VerifyResult) -> None:
+            raise ValueError('unreadable failure')
+
+        monkeypatch.setattr(verify, 'probed_failure', _unreadable)
+        sink = _Sink()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            asyncio.run(verify.record_skipped_main_probe(sink, FAILING, ProbePath.SKIPPED_CATEGORY))
+
+        assert sink.records == []
+        assert any('record_sink' in r.getMessage() for r in caplog.records)
+
+    def test_a_raising_sink_is_logged_not_raised(self, caplog):
+        async def _raising(record: MainProbeRecord) -> None:
+            raise RuntimeError('store down')
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            asyncio.run(verify.record_skipped_main_probe(_raising, FAILING, ProbePath.SKIPPED_DISABLED))
+
+        assert any('path=skipped_disabled' in r.getMessage() for r in caplog.records)

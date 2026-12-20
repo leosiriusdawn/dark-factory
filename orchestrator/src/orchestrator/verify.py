@@ -12344,6 +12344,16 @@ class _GuardOutcome:
     ids_wholly_in_baseline: BaselineShadow | None = None
 
 
+async def record_skipped_main_probe(record_sink: MainProbeSink, failing_result: VerifyResult, skip: ProbePath) -> None:
+    """Hand *record_sink* the record of a call-site skip of the guard on *failing_result* (task 12045).
+
+    Fire-safe exactly as the guard's own hand-off: building the record or a
+    raising sink is logged, never raised, so recording a skip cannot fail
+    the caller's verify loop.
+    """
+    await _hand_record(record_sink, lambda: MainProbeRecord.skipped(probed_failure(failing_result), skip), skip)
+
+
 async def _hand_main_probe_record(
     record_sink: MainProbeSink,
     failing_result: VerifyResult,
@@ -12351,17 +12361,24 @@ async def _hand_main_probe_record(
     duration_secs: float,
 ) -> None:
     """Build this call's record and await *record_sink* with it; any failure is logged, never raised."""
-    try:
-        record = MainProbeRecord(
+    await _hand_record(
+        record_sink,
+        lambda: MainProbeRecord(
             probed_failure(failing_result), outcome.decision,
             main_sha=outcome.main_sha or None, duration_secs=duration_secs,
             tip_seeded=outcome.tip_seeded, ids_wholly_in_baseline=outcome.ids_wholly_in_baseline,
-        )
-        await record_sink(record)
+        ),
+        outcome.decision.path,
+    )
+
+
+async def _hand_record(record_sink: MainProbeSink, build: Callable[[], MainProbeRecord], path: ProbePath) -> None:
+    try:
+        await record_sink(build())
     except Exception:
         logger.warning(
             'verify_failure_is_preexisting_on_main: handing the main_probe record to record_sink '
-            'failed (path=%s); the verdict is unaffected', outcome.decision.path.value, exc_info=True,
+            'failed (path=%s); the verdict is unaffected', path.value, exc_info=True,
         )
 
 

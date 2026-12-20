@@ -254,7 +254,7 @@ from orchestrator.main_health_fix_owner import (
     verify_failure_key,
 )
 from orchestrator.main_probe_events import main_probe_sink
-from orchestrator.main_probe_record import MainProbeRecord, ProbeCallContext, skip_path
+from orchestrator.main_probe_record import ProbeCallContext, skip_path
 from orchestrator.mcp.plan_tools import (
     deliver_markup_outbox as deliver_plan_tools_markup_outbox,
 )
@@ -478,7 +478,7 @@ from orchestrator.verify import (
     VerifyInfraError,
     VerifyResult,
     _is_infra_oserror,
-    probed_failure,
+    record_skipped_main_probe,
     run_scoped_verification,
     verify_failure_is_preexisting_on_main,
 )
@@ -3290,7 +3290,7 @@ class TaskWorkflow:
             category=result.category or '',
         )
         if skip is not None:
-            await sink(MainProbeRecord.skipped(probed_failure(result), skip))
+            await record_skipped_main_probe(sink, result, skip)
             return False, ''
         return await verify_failure_is_preexisting_on_main(
             self.worktree, self.config, self._module_configs,
