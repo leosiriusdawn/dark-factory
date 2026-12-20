@@ -86,13 +86,13 @@ for section in document['sections']:
             '- [Related note (separate record) · %s · undated] %s' % (note.get('id'), note.get('content') or '')
             for note in entry.get('related_notes') or ()
         )
-print(json.dumps({'renderer': {'related_notes': %d}, 'context': '\n'.join(shown)}))
+print(json.dumps({'renderer': {'related_notes': VERSION}, 'context': '\n'.join(shown)}))
 """
 
 
 def fast_renderer(version: int = 1) -> RendererCommand:
     return RendererCommand(
-        argv=(sys.executable, '-c', FAST_RENDERER_SOURCE % version), timeout=30.0, renderer_version=1,
+        argv=(sys.executable, '-c', FAST_RENDERER_SOURCE.replace('VERSION', str(version))), timeout=30.0, renderer_version=1,
     )
 
 
@@ -181,10 +181,11 @@ def populate(ws: Workspace) -> None:
 
     asyncio.run(build())
     config = cli.load_config(str(ws.config_path))
-    model, prompt = cli.expected_adjudicator(config)
+    sweep = cli.expected_adjudicator(config)
     ws.link_heal().run([
         SweptLink(child_id=f'mem-{key}', parent_id='mem-parent-1', child_text=tagged(CHILD_TEXT, key),
-                  parent_text=PARENT_TEXT, verdict=Verdict.SAME, model=model, prompt_sha256=prompt)
+                  parent_text=PARENT_TEXT, verdict=Verdict.SAME, model=sweep.model,
+                  prompt_sha256=sweep.prompt_sha256)
         for key in ('w-a', 'w-d')
     ])
 
