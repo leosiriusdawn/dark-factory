@@ -75,6 +75,16 @@ class TestReadReviewBacklog:
         assert backlog.merges == ('sha1', 'sha6')
         assert backlog.landings_since_full == 2
 
+    def test_a_landing_whose_wip_restore_conflicted_still_counts(self, store: EventStore) -> None:
+        """done_wip_recovery advanced main; already_merged advanced nothing."""
+        landed = record_landing(store, '1', 'sha1', state='done_wip_recovery')
+        record_landing(store, '2', 'sha2', state='already_merged')
+
+        backlog = read_review_backlog(store)
+
+        assert backlog.unreviewed == (Landing(landed, 'sha1'),)
+        assert backlog.landings_since_full == 1
+
     def test_landings_written_by_two_runs_on_one_db_add_up(self, tmp_path: Path) -> None:
         db_path = tmp_path / 'runs.db'
         before_redeploy = EventStore(db_path, 'run-A')

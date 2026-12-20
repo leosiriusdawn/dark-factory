@@ -682,8 +682,9 @@ class ReviewConfig(BaseModel):
     interval: int = Field(
         default=5,
         description=(
-            'A focused review is due every N landings: merge_finalized done '
-            'events since the last review checkpoint that ran'
+            'A focused review is due every N landings: merge_finalized '
+            'events whose request advanced main (state done or '
+            'done_wip_recovery) since the last review checkpoint that ran'
         ),
     )
     # Enables the full review: due on landings and time (the two

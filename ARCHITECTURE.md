@@ -511,7 +511,8 @@ For a normal task, `TaskWorkflow._drive()`
    `deep_reviewer` for cross-task integration issues, filing at most three
    coalesced tasks (and escalations) per review. A focused review, over the
    modules those landings changed, is due every `review.interval` landings
-   (default 40): `merge_finalized` events with state `done` since the last
+   (default 40): `merge_finalized` events whose request advanced main
+   (state `done` or `done_wip_recovery`) since the last
    `review_checkpoint_run`. A full review is due once
    `review.full_review_min_tasks` landings and
    `review.full_review_min_interval_secs` have both passed since the last

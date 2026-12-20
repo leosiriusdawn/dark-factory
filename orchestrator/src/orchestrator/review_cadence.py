@@ -1,9 +1,9 @@
 """When the review checkpoint is due, derived from run events.
 
-The backlog is the merge landings, the 'done' merge_finalized rows, after the
-watermark the newest review_checkpoint_run row records.  Both live in runs.db,
-so the count survives a restart and adds up across every orchestrator run that
-wrote to it.
+The backlog is the merge landings, the merge_finalized rows whose request
+advanced main, after the watermark the newest review_checkpoint_run row
+records.  Both live in runs.db, so the count survives a restart and adds up
+across every orchestrator run that wrote to it.
 """
 
 from __future__ import annotations
@@ -17,8 +17,16 @@ from typing import Any
 from orchestrator.config import ReviewConfig
 from orchestrator.event_store import EventStore, EventType
 
-_LANDED = 'done'
-"""The merge_finalized state of a request that landed on main (MergeOutcome.status)."""
+_LANDING_STATES = frozenset({'done', 'done_wip_recovery'})
+"""The merge_finalized states (MergeOutcome.status) whose request advanced main.
+
+done_wip_recovery landed the merge and then failed only to restore the
+checkout's WIP.  already_merged is left out: it found the branch on main and
+merged nothing.  The same set is
+orchestrator/src/orchestrator/shadow_scoring.py::_LANDING_STATES; one home
+for both is follow-up work, since neither that module nor
+orchestrator/src/orchestrator/merge_lane/types.py is this task's to edit.
+"""
 
 
 class ReviewMode(StrEnum):
@@ -127,7 +135,7 @@ def read_review_backlog(store: EventStore, *, also_ran: Iterable[ReviewRun] = ()
     landings = [
         Landing(row['id'], row['data'].get('merge_sha'))
         for row in rows
-        if row['data'].get('state') == _LANDED
+        if row['data'].get('state') in _LANDING_STATES
     ]
     return ReviewBacklog(
         unreviewed=tuple(landing for landing in landings if landing.event_id > reviewed_through),
