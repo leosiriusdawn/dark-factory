@@ -1939,20 +1939,23 @@ Code: `orchestrator/src/orchestrator/evals/eval_gate.py`
 and `reviewer_trial/__main__.py::campaign`.
 
 **Why an eval invoke is gated at all (eval-revival φ).** Ungated, a capped
-account refuses the architect outright and the cell is recorded `cap_tainted`,
-so it is excluded from the reported mean. The 2026-07-28 architect wave lost
-about 40% of its cells that way (37 blocked). Exclusion is not neutral: the
-costlier candidate runs longer, is more cap-exposed, and so loses more cells
-than its cheaper rival. The surviving cells are then a biased sample, and the
-comparison the campaign exists to make is silently wrong. Failing over to a
-healthy account measures the candidate instead of the schedule.
+login is waited out at its reset by the retry loop and re-dispatched (task
+14766, Leo's rule of 2026-12-20: an invocation never ends on a cap; see
+`shared/src/shared/cli_invoke.py`'s module docstring). Before that rule an
+ungated cap refused the architect outright and the cell was recorded
+`cap_tainted`: the 2026-07-28 architect wave lost about 40% of its cells that
+way (37 blocked), and since the costlier candidate runs longer and is more
+cap-exposed, the surviving cells were a biased sample. Gating now buys
+failover to a healthy account: a shorter wall clock, and less cap exposure
+for the costlier candidate, rather than the difference between measured and
+refused.
 
 **One builder.** `build_eval_usage_gate` is the single construction every eval
 entry point uses. It replaced three byte-identical copies, the shape that
 drifts: the zero-account degrade below would otherwise have had to be
 remembered in three places. It comes back ungated (`None`) three ways, all
-warn-and-degrade rather than raise. Losing failover costs cells, but raising
-costs the whole campaign, for a reason that has nothing to do with the
+warn-and-degrade rather than raise. Losing failover costs wall clock (a cap
+waits out its reset), but raising costs the whole campaign, for a reason that has nothing to do with the
 candidate under test.
 
 1. `usage_cap.enabled=False`. This is a real production configuration: a
@@ -1977,7 +1980,8 @@ candidate under test.
 
 **The three readings of a `usage_gate=` argument (`InjectedGate`, task 4427).**
 A `UsageGate` is a live gate a campaign owner handed down. `None` is a campaign
-owner that is deliberately ungated: run without failover and do not build one.
+owner with no account pool: run without failover (a cap is still waited out
+by the retry loop) and do not build one.
 `GATE_UNSET`, the default, means nobody supplied anything: build a gate and own
 it. A plain `None` default cannot express this, because `build_eval_usage_gate`
 legitimately returns `None` three ways. A campaign whose gate degraded would

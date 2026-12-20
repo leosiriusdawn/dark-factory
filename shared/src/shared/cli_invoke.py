@@ -1,4 +1,18 @@
-"""Shared Claude CLI invocation with cap-retry and structured output parsing."""
+"""Shared Claude CLI invocation with cap-retry and structured output parsing.
+
+Leo's rule (2026-12-20): an invocation never ends on a cap. When the Claude
+account pool or a backend's own subscription plan (Z.ai Coding Plan, the
+ChatGPT login for codex, Antigravity, pi, MiMo) is capped,
+``invoke_with_cap_retry`` waits and retries, with or without a usage gate; the
+gate adds account failover and park. The only cap exit is
+``AllAccountsCappedException`` once the caller's patience bound is spent; a
+caller that narrows the default patience (``DEFAULT_CAP_WAIT_SANITY_SECS``),
+passes ``max_cap_retries`` or ``park_on_frozen_pool=False`` states beside the
+call a reason that is not cap-related. A call that bypasses this function
+waits for nothing. A cap is recognised only if
+``shared/src/shared/invocation_outcome.py::classify_invocation`` classifies it
+as ``CapHit``.
+"""
 
 from __future__ import annotations
 
@@ -735,10 +749,12 @@ async def invoke_with_cap_retry(
     maps that Decision, the attempt's facts and the caller's policy to one
     Step (return, retry fresh, wait, or give up), and the executor carries
     it out. In particular a near-cap failure is the attempt's own failure
-    and is returned (D5), and an exact cap whose token resolves to no account
-    is returned rather than waited out, its row recording
-    ``capped_reason='account'`` (D4). Nothing but the classifier decides
-    what a cap is: there is no zero-cost instant-exit heuristic (D3).
+    and is returned (D5), while a cap no pool account can fail over (an
+    ungated call, an account-less slot, or a cap whose token resolves to no
+    account) is waited out at its own window like any other cap, its row
+    recording ``capped_reason='account'`` (the module docstring's rule).
+    Nothing but the classifier decides what a cap is: there is no zero-cost
+    instant-exit heuristic (D3).
 
     Uses exponential backoff: the first pass through all accounts uses the
     base cooldown (5 s).  After each full cycle through every account, the
@@ -812,11 +828,13 @@ async def invoke_with_cap_retry(
     With no *usage_gate* (the gate-less fused-memory callers: reconciliation,
     judge, curator) the same executor runs with no slot: each attempt is
     dispatched with no ``oauth_token``, classified once here
-    (``strict_confirm=True``) and given the verdict ``NOT_ACCOUNT``. With no
-    pool to fail over to, nothing waits: a cap, an auth failure and a near-cap
-    failure are returned. The pre-turn-rejection retry, the wedged-resume and
-    rejected-resume fresh retries and the per-attempt rows apply exactly as
-    on the gated path.
+    (``strict_confirm=True``) and given the verdict ``NOT_ACCOUNT``. There is
+    no pool to fail over to, but a cap is still waited out at its own window
+    (until the ``resets_at`` it names, else the doubling backoff), then
+    resumed when eligible, within the same patience bounds (the module
+    docstring's rule). An auth failure and a near-cap failure are returned.
+    The pre-turn-rejection retry, the wedged-resume and rejected-resume fresh
+    retries and the per-attempt rows apply exactly as on the gated path.
 
     *work_class* is the caller's class for the allowance reserve
     (plans/allowance-reserve-by-account-prd.md §6.1): a ``WorkClass`` or a
