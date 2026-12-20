@@ -232,8 +232,9 @@ class GateReason(StrEnum):
     SPARSE_DATA = 'sparse_data'
     #: A notice: the full phase is still sparse after the alert horizon.
     SPARSE_ALERT = 'sparse_alert'
-    #: A notice: the look scored these ops on the answers they last resolved;
-    #: their re-opened evidence is still within its grace.
+    #: A notice: the look stood these ops on the answers they last resolved,
+    #: whether or not it went on to compute bounds; their re-opened evidence is
+    #: still within its grace.
     REOPENED_EVIDENCE = 'reopened_evidence'
 
 

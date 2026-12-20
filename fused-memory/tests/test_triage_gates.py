@@ -59,6 +59,7 @@ from fused_memory.maintenance.triage_gates import (
 from fused_memory.maintenance.triage_readers import Clutter, ReaderId
 from fused_memory.maintenance.triage_statistics import ResamplingCancelled, look_tail
 from fused_memory.services.triage_evidence import FrozenReport, Phase
+from fused_memory.services.triage_observation import ObservedAction
 
 #: Reasons that say live operational evidence is absent, never that the benefit failed.
 EVIDENCE_REASONS = frozenset({GateReason.MISSING_MEASUREMENT, GateReason.MISSING_INSTRUMENTATION})
@@ -742,16 +743,16 @@ def test_unresolved_full_evidence_stops_only_after_seventy_two_hours() -> None:
 def test_full_evidence_reopened_long_after_settling_waits_its_own_grace_then_stops() -> None:
     # An old preview change whose RENDERED answer just went stale (a later
     # sibling changed its worst rendering) owes evidence from that moment on.
+    # While young, the look stands it on the answers it last resolved.
     ops = live_ops(FULL_HEALTHY)
     first = next(op for op in _changed(ops) if op.preview)
     stale_at = first.settled_at + 36 * DAY
-    reopened = [
-        dataclasses.replace(op, flags=frozenset({OpFlag.UNRESOLVED}), owed_since=stale_at) if op is first else op
-        for op in ops
-    ]
+    reopened = [_reowed(op, stale_at) if op is first else op for op in ops]
     young = _full(ops=reopened, now=stale_at + timedelta(hours=71))
-    assert young.outcome is GateOutcome.CONTINUE
-    assert GateReason.AWAITING_EVIDENCE in {n.reason for n in young.notices}
+    assert young.outcome is GateOutcome.CONTINUE and young.bounds
+    (notice,) = [n for n in young.notices if n.reason is GateReason.REOPENED_EVIDENCE]
+    assert notice.op_ids == (first.op_id,)
+    assert GateReason.AWAITING_EVIDENCE not in {n.reason for n in young.notices}
     old = _full(ops=reopened, now=stale_at + timedelta(hours=73))
     assert old.outcome is GateOutcome.STOP
     assert {GateReason.EVIDENCE_EXPIRED, GateReason.UNRESOLVED_EVIDENCE} <= old.reasons
@@ -1022,7 +1023,6 @@ def test_a_full_pending_verdict_older_than_the_grace_stops() -> None:
 
 def _reowed(
     op: CohortOp, since: datetime, *, readers: Mapping[ReaderId, ReaderAnswers] | None = None,
-    resolved: bool = True,
 ) -> CohortOp:
     """*op* as cohort_ops returns it once ε re-opened its answers at *since*."""
     stale = {reader: ReaderAnswers(membership=answers.membership) for reader, answers in op.readers.items()}
@@ -1031,7 +1031,7 @@ def _reowed(
         readers=stale if readers is None else readers,
         flags=op.flags | {OpFlag.UNRESOLVED},
         owed_since=since,
-        last_resolved=ResolvedEvidence(readers=op.readers, flags=op.flags) if resolved else None,
+        last_resolved=ResolvedEvidence(readers=op.readers, flags=op.flags),
     )
 
 
@@ -1042,8 +1042,8 @@ def test_a_young_reowed_op_never_defers_a_deteriorated_look() -> None:
     clean = _full(ops=ops)
     assert GateReason.AVOIDANCE_DETERIORATED in clean.reasons
 
-    def reopened(since: datetime, *, resolved: bool = True) -> RolloutDecision:
-        return _full(ops=[_reowed(op, since, resolved=resolved) if op is first else op for op in ops])
+    def reopened(since: datetime) -> RolloutDecision:
+        return _full(ops=[_reowed(op, since) if op is first else op for op in ops])
 
     young = FULL_NOW - timedelta(hours=1)
     scored = reopened(young)
@@ -1053,10 +1053,21 @@ def test_a_young_reowed_op_never_defers_a_deteriorated_look() -> None:
     assert notice.op_ids == (first.op_id,) and notice.observed == 1
     assert GateReason.AWAITING_EVIDENCE not in {n.reason for n in scored.notices}
 
-    # Evidence never resolved has no earlier answers to stand on: it still defers, within its grace.
-    never = reopened(young, resolved=False)
+    # Evidence never resolved has no earlier answers to stand on: a change that
+    # settled inside the grace and that no reader has answered yet still defers
+    # the look. The deferred look still names the op it stood on its last answers.
+    late = ops[-1]
+    assert not late.changed and FULL_NOW - late.settled_at < GATE_POLICY.evidence_grace
+    unanswered = dataclasses.replace(
+        late, action=ObservedAction.STANDALONE, parent_id=f'parent-{late.op_id}', readers={},
+        delivered=True, duplicate=False,
+    )
+    assert unanswered.owes_evidence and unanswered.owed_since is None
+    never = _full(ops=[_reowed(op, young) if op is first else unanswered if op is late else op for op in ops])
     assert never.outcome is GateOutcome.CONTINUE and never.bounds == {}
-    assert GateReason.AWAITING_EVIDENCE in {n.reason for n in never.notices}
+    notices = {n.reason: n for n in never.notices}
+    assert GateReason.AWAITING_EVIDENCE in notices
+    assert notices[GateReason.REOPENED_EVIDENCE].op_ids == (first.op_id,)
 
     # Standing on last answers never masks the deadline.
     old = reopened(FULL_NOW - GATE_POLICY.evidence_grace - timedelta(hours=1))
