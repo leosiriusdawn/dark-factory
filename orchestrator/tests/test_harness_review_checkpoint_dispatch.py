@@ -95,7 +95,7 @@ def _held_checkpoint_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _
         scene.entered.set()
         await scene.release.wait()
         return ReviewReport(
-            review_id='held', mode='focused', phase1=_PHASE1_PASSED,
+            review_id='held', mode=ReviewMode.FOCUSED, phase1=_PHASE1_PASSED,
             outcome=ReviewOutcome.RAN, briefing_missing=False,
         )
 

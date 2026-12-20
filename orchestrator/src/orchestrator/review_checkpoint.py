@@ -130,7 +130,7 @@ violations are always bugs. Pay special attention to `stability_concerns`.
 @dataclass
 class ReviewReport:
     review_id: str
-    mode: str  # 'focused' or 'full'
+    mode: str  # a ReviewMode value; typed str while orchestrator/tests/_review_reports.py passes a plain string
     phase1: VerifyResult
     outcome: ReviewOutcome
     briefing_missing: bool
@@ -262,7 +262,7 @@ class ReviewCheckpoint:
                 run.review_id,
             )
 
-    async def _run_review(self, mode: str, merges: Sequence[str]) -> ReviewReport:
+    async def _run_review(self, mode: ReviewMode, merges: Sequence[str]) -> ReviewReport:
         """Shared implementation for focused and full reviews."""
         # Guard: reject pytest tmp_path fixtures to prevent junk escalations
         project_str = str(self.config.project_root)

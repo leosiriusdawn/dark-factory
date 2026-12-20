@@ -331,6 +331,7 @@ from orchestrator.reserve_work_class import (
     reserve_tier_names_root_cause,
 )
 from orchestrator.resume_record import ResumeRecord
+from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.review_trigger import ReviewTrigger
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
@@ -12963,7 +12964,7 @@ class Harness:
         assert self.review_checkpoint is not None
         logger.info('Running full post-completion review...')
         try:
-            await self._account_review(await self.review_checkpoint.run_full(), 'Full review')
+            await self._account_review(await self.review_checkpoint.run_full(), ReviewMode.FULL.label)
         except Exception as e:
             logger.error(f'Full review failed: {e}')
 

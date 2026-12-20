@@ -33,6 +33,11 @@ class ReviewMode(StrEnum):
     FOCUSED = 'focused'
     FULL = 'full'
 
+    @property
+    def label(self) -> str:
+        """What the harness's log lines call a review of this mode."""
+        return 'Full review' if self is ReviewMode.FULL else 'Review checkpoint'
+
 
 @dataclass(frozen=True)
 class ReviewRun:

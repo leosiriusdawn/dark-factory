@@ -18,8 +18,6 @@ from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 
 logger = logging.getLogger(__name__)
 
-_LABELS = {ReviewMode.FOCUSED: 'Review checkpoint', ReviewMode.FULL: 'Full review'}
-
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
@@ -52,7 +50,7 @@ class ReviewTrigger:
         if mode is None:
             return
         report = await (checkpoint.run_full() if mode is ReviewMode.FULL else checkpoint.run_focused())
-        await self._on_report(report, _LABELS[mode])
+        await self._on_report(report, mode.label)
 
     def _finished(self, check: asyncio.Task[None]) -> None:
         self._check = None
