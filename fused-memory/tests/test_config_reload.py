@@ -54,7 +54,7 @@ pytestmark = pytest.mark.medium
 def _edit_yaml(path: Path, dotted_leaf: str, value: Any) -> None:
     """Rewrite one dotted leaf on the YAML file at *path*, preserving the rest.
 
-    Ported from escalation/tests/test_reload_config_integration.py._edit_yaml.
+    Ported from orchestrator/tests/test_ops_tools.py::_edit_yaml.
     """
     data = yaml.safe_load(path.read_text()) or {}
     node = data

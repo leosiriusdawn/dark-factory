@@ -156,7 +156,7 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.IN_PROGRESS,
             TaskStatus.BLOCKED,
-        ),  # workflow.py::TaskWorkflow._mark_blocked via _persist_blocked_row; CONVERT_TO_BLOCKED harness.py::Harness._reconcile_one_stranded; Table B park harness.py::Harness._action_teardown_and_set_status and escalation/src/escalation/server.py::release_workflow
+        ),  # workflow.py::TaskWorkflow._mark_blocked via _persist_blocked_row; CONVERT_TO_BLOCKED harness.py::Harness._reconcile_one_stranded; Table B park harness.py::Harness._action_teardown_and_set_status and orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools
         (TaskStatus.MERGE_DEFERRED, TaskStatus.BLOCKED),  # train failer workflow.py::TaskWorkflow._attribute_train_failure
         (TaskStatus.DEFERRED, TaskStatus.BLOCKED),  # recon block cancel_backstop.py::CancelBackstop._block
         (
@@ -347,7 +347,8 @@ _OUTCOME_ALLOWED: dict[str, frozenset[TaskStatus]] = {
     'requeued': frozenset({TaskStatus.PENDING}),
     'cancelled': frozenset({TaskStatus.CANCELLED}),
     'merge-deferred': frozenset({TaskStatus.MERGE_DEFERRED}),
-    # escalation/src/escalation/server.py::release_workflow parks
+    # The release_workflow tool registered by
+    # orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools parks
     # 'in-progress' -> 'blocked' only after the slot clears;
     # orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status
     # writes the park / restart row before the kill; a parked train member
