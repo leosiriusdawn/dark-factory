@@ -12,19 +12,25 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from _git_fixtures import seed_repo
+from _merge_lane_fakes import lane_state, make_lane, running_lane
+from _orch_helpers import wait_responsive
 from escalation.classify import INFO_L0_MECHANICAL_ROLES
 from escalation.disposition import ExitKind, StatusInfo, route_info_l0
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
+from orchestrator.merge_lane import MergeLane, MergeRequest, QueuedBranch
 from orchestrator.run_store import RunStore
-from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
+from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE, HaltedLaneWaiter
 
 # ---------------------------------------------------------------------------
 # Shared helper
@@ -273,6 +279,62 @@ class TestHarnessStarvationWatchdogWiring:
         assert len(pending) == 0, (
             f'Expected no pending escalations after resolve callback; got {pending!r}'
         )
+
+
+class TestHaltedLaneMergeWaiterWiring:
+    """The scheduler's halted-lane waiter lookup reads the harness's merge worker (task 12013)."""
+
+    def test_the_lookup_is_wired_and_answers_none_without_a_merge_worker(
+        self, tmp_path: Path,
+    ) -> None:
+        harness, _queue = _make_harness_with_queue(tmp_path)
+        lookup = harness.scheduler.callbacks.halted_lane_merge_waiter
+
+        assert lookup is not None
+        assert lookup('W') is None
+
+    @pytest.mark.asyncio
+    async def test_a_request_buffered_in_the_halted_normal_lane_is_named(
+        self, tmp_path: Path,
+    ) -> None:
+        harness, _queue = _make_harness_with_queue(tmp_path)
+        git_config = GitConfig(
+            main_branch='main', branch_prefix='task/', remote='origin',
+            worktree_dir='.worktrees', push_after_advance=False,
+        )
+        git_ops = GitOps(git_config, seed_repo(tmp_path / 'repo'))
+        merge_queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        lane = make_lane(git_ops, merge_queue)
+        lane.halt_lane('normal', 'red main')
+        request = MergeRequest(
+            task_id='W',
+            branch=QueuedBranch.parse('W', git_config.branch_prefix),
+            worktree=git_ops.project_root,
+            pre_rebased=False,
+            task_files=None,
+            module_configs=[],
+            config=OrchestratorConfig(project_root=git_ops.project_root, git=git_config),
+            result=asyncio.get_running_loop().create_future(),
+        )
+
+        async with running_lane(lane):
+            await merge_queue.put(request)
+            await wait_responsive(
+                _until_queued(lane, request.request_id), label='request buffered',
+            )
+            harness._merge_worker = lane
+            lookup = harness.scheduler.callbacks.halted_lane_merge_waiter
+            assert lookup is not None
+
+            assert lookup('W') == HaltedLaneWaiter(
+                task_id='W', request_id=request.request_id, lane='normal',
+            )
+            assert lookup('other') is None
+
+
+async def _until_queued(lane: MergeLane, request_id: str) -> None:
+    while lane_state(lane, request_id) != 'queued':
+        await asyncio.sleep(0.01)
 
 
 class TestFleetScaleKnownAnswer:
