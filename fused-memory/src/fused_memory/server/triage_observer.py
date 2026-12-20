@@ -144,8 +144,10 @@ class ObserverStatus:
     drops_pending_record: int
     #: Dropped writes past the id buffer's bound: counted here, never in the store.
     drops_unrecorded: int
-    #: Journal rows a settle or audit pass could not decode: each skipped as its own fault, never a wedge.
-    undecodable_rows: int
+    #: Journal reads that could not decode, each skipped as its own fault, never a wedge. It counts
+    #: reads, so a settle pass re-reading a poisoned trial counts it again; the distinct, durable
+    #: count is the store's per-write UNDECODABLE_JOURNAL_ROW gap.
+    undecodable_reads: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,7 +316,7 @@ class TriageObserver:
         self._in_flight: _Offered | None = None
         #: write_op_ids queued in the handoff or in _process: the audit stops before their journal rows.
         self._held: dict[str, None] = {}
-        self._undecodable_rows = 0
+        self._undecodable_reads = 0
 
     # -- the write path's side ---------------------------------------------
 
@@ -426,7 +428,7 @@ class TriageObserver:
             running=self._drainer is not None and not self._drainer.done(),
             drops_pending_record=len(self._drops),
             drops_unrecorded=self._drops_unrecorded,
-            undecodable_rows=self._undecodable_rows,
+            undecodable_reads=self._undecodable_reads,
         )
 
     # -- dropped write_op_ids ------------------------------------------------
@@ -575,7 +577,7 @@ class TriageObserver:
         try:
             journaled = await self._journal.mem0_receipt(write_op_id)
         except UndecodableJournalRow as exc:
-            self._undecodable_rows += 1
+            self._undecodable_reads += 1
             logger.warning(
                 'triage observer: journal row of write_op_id=%s does not decode (%s); skipped',
                 write_op_id, exc.cause,
@@ -595,7 +597,8 @@ class TriageObserver:
 
         A journal read failure ends the pass: what was settled before it stays
         settled. A trial whose journal row does not decode is that row's
-        fault: it is counted in ``status().undecodable_rows`` and stays
+        fault: each read of it is counted in ``status().undecodable_reads``
+        (so every pass that re-reads it counts it again), the trial stays
         OFFERED, and the pass goes on to the next trial; the store's receipt
         expiry ends it if the row never decodes.
         """
@@ -631,7 +634,9 @@ class TriageObserver:
         dropped once recorded. A write whose notice is still queued or in
         the drainer ends the pass just before its row, the watermark short
         of it, so it is audited once enrolled; the rows before it are read.
-        A row that does not decode is counted in ``status()`` and passed.
+        A row that does not decode is counted in ``status()`` and passed;
+        when it was owed an offer it is also an UNDECODABLE_JOURNAL_ROW gap,
+        which the store skips if the write holds a trial.
         The gap rows and the watermark covering them are persisted as one
         unit, and only while the watermark still stands where this pass read
         it: a pass overlapped by another that already covered its rows
@@ -662,6 +667,8 @@ class TriageObserver:
             try:
                 receipt = await self._receipt(row.write_op_id, row.created_at)
             except UndecodableJournalRow:
+                if _owed_offer(row, epoch):
+                    gap_ids.setdefault(GapReason.UNDECODABLE_JOURNAL_ROW, {})[row.write_op_id] = None
                 continue
             outcome = (await self._store.settle(receipt)).outcome
             if outcome is SettleOutcome.UNKNOWN_WRITE_OP:
