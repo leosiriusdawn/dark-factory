@@ -215,10 +215,9 @@ class TestAgySpawnEnv:
             assert env['TMPDIR'] == str(home.root / 'tmp')
         assert env['PATH'] == '/usr/bin'
 
-    def test_dbus_and_every_google_variable_are_dropped(self, signin_token):
+    def test_every_gemini_google_and_agy_variable_is_dropped(self, signin_token):
         base_env = {
             'HOME': '/home/operator',
-            'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus',
             'GEMINI_API_KEY': 'gem-secret',
             'GEMINI_HOME': '/home/operator/.t3/agy',
             'GEMINI_MODEL': 'gemini-4-neon',
@@ -232,6 +231,36 @@ class TestAgySpawnEnv:
         for name in base_env:
             if name != 'HOME':
                 assert name not in env, name
+
+    @pytest.mark.parametrize('parent', ['operator-address', 'runtime-dir-bus', 'neither'])
+    def test_the_session_bus_is_unreachable(self, signin_token, tmp_path, parent):
+        """An absent address is reachable: agy 1.6.1 then dials /run/user/<uid>/bus (probe note (a2))."""
+        base_env = {'HOME': '/home/operator'}
+        if parent == 'operator-address':
+            operator_bus = tmp_path / 'operator-bus'
+            operator_bus.touch()
+            base_env['DBUS_SESSION_BUS_ADDRESS'] = f'unix:path={operator_bus}'
+        elif parent == 'runtime-dir-bus':
+            runtime_dir = tmp_path / 'run'
+            runtime_dir.mkdir()
+            (runtime_dir / 'bus').touch()
+            base_env['XDG_RUNTIME_DIR'] = str(runtime_dir)
+        with _run_home(signin_token) as home:
+            env = agy_spawn_env(base_env, home)
+        address = env['DBUS_SESSION_BUS_ADDRESS']
+        assert address.startswith('unix:path=')
+        assert not Path(address.removeprefix('unix:path=')).exists()
+        assert address != base_env.get('DBUS_SESSION_BUS_ADDRESS')
+
+    def test_the_session_bus_address_is_the_same_whatever_the_parent_had(self, signin_token):
+        with _run_home(signin_token) as home:
+            bare = agy_spawn_env({'HOME': '/home/operator'}, home)
+            with_bus = agy_spawn_env({
+                'HOME': '/home/operator',
+                'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus',
+                'XDG_RUNTIME_DIR': '/run/user/1000',
+            }, home)
+        assert bare['DBUS_SESSION_BUS_ADDRESS'] == with_bus['DBUS_SESSION_BUS_ADDRESS']
 
     def test_every_secret_named_variable_is_dropped(self, signin_token):
         base_env = {

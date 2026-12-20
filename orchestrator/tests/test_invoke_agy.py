@@ -189,14 +189,21 @@ class TestTheRunHome:
         }}
         assert run.files['.gemini/GEMINI.md'] == 'ROLE SYSTEM PROMPT'
 
-    async def test_dbus_and_the_google_api_keys_never_reach_the_child(self, worktree, monkeypatch):
-        monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/run/user/1000/bus')
+    async def test_the_operators_session_bus_and_the_google_api_keys_never_reach_the_child(
+        self, worktree, monkeypatch,
+    ):
+        operator_bus = 'unix:path=/run/user/1000/bus'
+        monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', operator_bus)
         monkeypatch.setenv('GEMINI_API_KEY', 'gem-secret')
         monkeypatch.setenv('GOOGLE_API_KEY', 'goog-secret')
         runner = AgyRunner()
         await _invoke(worktree, runner)
         [run] = runner.spawns
-        for name in ('DBUS_SESSION_BUS_ADDRESS', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'):
+        address = run.env['DBUS_SESSION_BUS_ADDRESS']
+        assert address.startswith('unix:path=')
+        assert not Path(address.removeprefix('unix:path=')).exists()
+        assert address != operator_bus
+        for name in ('GEMINI_API_KEY', 'GOOGLE_API_KEY'):
             assert name not in run.env
         assert run.env['HOME'] == str(run.home)
 
