@@ -13,6 +13,14 @@ REFUSAL_TEXT = "You've hit your session limit · resets 8pm"
 CODEX_INIT_STDERR = 'Error: failed to initialize in-process app-server client: Permission denied'
 # Carries no NON_CAP_CLI_ERROR_MARKERS text: the launch-failure tier keys on shape, not marker text.
 CLAUDE_INIT_STDERR = "TypeError: Cannot read properties of undefined (reading 'mcpServers')"
+# A crashed JS runtime prints the error, then its stack frames, then its version banner.
+CLAUDE_CRASH_STDERR = '\n'.join([
+    CLAUDE_INIT_STDERR,
+    '    at loadMcpConfig (/$bunfs/root/claude:1:41234)',
+    '    at main (/$bunfs/root/claude:1:98765)',
+    '',
+    'Bun v1.2.19 (Linux x64)',
+])
 
 
 def refused_agent_result(cost_usd: float = REFUSAL_COST_USD) -> AgentResult:
@@ -54,9 +62,26 @@ def codex_launch_failure() -> AgentResult:
     )
 
 
-def claude_launch_failure() -> AgentResult:
+def claude_launch_failure(stderr: str = CLAUDE_INIT_STDERR) -> AgentResult:
     """A claude child that died before any model turn, through the real parser."""
     return parse_claude_output(SubprocessResult(
-        stdout='', stderr=CLAUDE_INIT_STDERR, returncode=1, duration_ms=850,
+        stdout='', stderr=stderr, returncode=1, duration_ms=850,
         timed_out=False, transcript_turns=None,
     ))
+
+
+def claude_answer_without_plan() -> AgentResult:
+    """A claude architect that took real turns and exited cleanly without calling a plan tool."""
+    return AgentResult(
+        success=True, output='I reviewed the code and have no plan',
+        turns=4, cost_usd=0.3, input_tokens=2000, output_tokens=100,
+    )
+
+
+def codex_answer_without_plan() -> AgentResult:
+    """A codex child that took a turn but sent no agent message: a candidate answer, not a launch."""
+    return AgentResult(
+        success=False, subtype='error_no_agent_message',
+        output='codex produced no agent_message (3 events parsed)',
+        turns=1, input_tokens=900, output_tokens=40, cost_usd=0.02,
+    )

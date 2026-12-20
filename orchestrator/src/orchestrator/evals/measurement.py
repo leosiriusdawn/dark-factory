@@ -256,14 +256,22 @@ def _transport_refusal(
     if isinstance(outcome, ZeroOutputWedge):
         return UnmeasuredCause.WEDGE, 'zero-output timeout (no transcript turns)'
     if is_zero_work_failure(result):
-        return UnmeasuredCause.LAUNCH_FAILED, _stderr_tail(result.stderr)
+        return UnmeasuredCause.LAUNCH_FAILED, _launch_failure_reason(result.stderr)
     return None
 
 
-def _stderr_tail(stderr: str) -> str:
-    """The last non-empty line of *stderr* as a reason, or an honest absence."""
+def _launch_failure_reason(stderr: str) -> str:
+    """The stderr line that names why the child died, or an honest absence.
+
+    The first line mentioning ``error`` wins, because a crashing JS runtime
+    prints the error, then stack frames, then its own version banner; failing
+    that, the last non-empty line.
+    """
     lines = [line.strip() for line in stderr.splitlines() if line.strip()]
-    return clip_reason(lines[-1]) if lines else '<no stderr captured>'
+    if not lines:
+        return '<no stderr captured>'
+    cause = next((line for line in lines if 'error' in line.lower()), lines[-1])
+    return clip_reason(cause)
 
 
 def json_answer(result: AgentResult) -> dict[str, Any]:

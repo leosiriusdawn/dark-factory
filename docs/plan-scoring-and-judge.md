@@ -1017,7 +1017,9 @@ tainted. The ladder, in order:
   (or the claude CLI's input-required rejection), not timed out, no transcript
   turns, the shape
   `orchestrator/src/orchestrator/zero_work_failure.py::is_zero_work_failure`
-  defines. Its reason is the last stderr line. It ranks last, so a cap, auth,
+  defines. Its reason is the first stderr line mentioning `error` (a crashed
+  JS runtime prints its stack frames and version banner after the error),
+  else the last stderr line. It ranks last, so a cap, auth,
   model-not-found, 429 or 5xx signal on the same result keeps its own cause
   (task 14739).
 - Anything else (`NearCap`, a `CliLocalError` on a run that produced output,

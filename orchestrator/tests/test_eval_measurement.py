@@ -18,9 +18,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _eval_refusal import (
+    CLAUDE_CRASH_STDERR,
     CLAUDE_INIT_STDERR,
     CODEX_INIT_STDERR,
+    claude_answer_without_plan,
     claude_launch_failure,
+    codex_answer_without_plan,
     codex_launch_failure,
 )
 from _orch_helpers import build_usage_gate
@@ -419,11 +422,24 @@ class TestLaunchFailure:
         )
 
     def test_a_claude_child_that_died_at_init_is_a_launch_failure(self):
-        u = _classify(claude_launch_failure(), backend='claude')
+        result = claude_launch_failure()
+
+        u = _classify(result, backend='claude')
 
         assert u is not None
         assert u.cause is UnmeasuredCause.LAUNCH_FAILED
         assert u.reason == CLAUDE_INIT_STDERR
+        # No CliLocalError marker matches: the tier keys on the zero-work shape, not marker text.
+        assert not isinstance(
+            classify_invocation(result, strict_confirm=True, backend='claude'), CliLocalError,
+        )
+
+    def test_a_crashed_runtime_s_reason_is_its_error_not_its_banner(self):
+        u = _classify(claude_launch_failure(CLAUDE_CRASH_STDERR), backend='claude')
+
+        assert u is not None
+        assert u.cause is UnmeasuredCause.LAUNCH_FAILED
+        assert u.reason == clip_reason(CLAUDE_INIT_STDERR)
 
     def test_the_claude_input_required_rejection_is_a_launch_failure(self):
         rejected = parse_claude_output(SubprocessResult(
@@ -440,10 +456,12 @@ class TestLaunchFailure:
 
     @pytest.mark.parametrize(('stderr', 'reason'), [
         ('WARNING: x\n\nError: boom\n', 'Error: boom'),
+        ('Error: boom\nfatal\n', 'Error: boom'),
+        ('WARNING: x\nfatal\n', 'fatal'),
         ('', '<no stderr captured>'),
         ('x' * 200, 'x' * 80),
     ])
-    def test_the_reason_is_the_stderr_tail(self, stderr, reason):
+    def test_the_reason_is_the_first_error_line_else_the_stderr_tail(self, stderr, reason):
         u = _classify(dataclasses.replace(codex_launch_failure(), stderr=stderr), backend='codex')
 
         assert u is not None
@@ -460,16 +478,10 @@ class TestLaunchFailure:
         assert _classify(killed) is None
 
     def test_a_codex_clean_exit_without_a_plan_is_not_a_launch_failure(self):
-        answered_no_plan = AgentResult(
-            success=False, subtype='error_no_agent_message',
-            output='codex produced no agent_message (3 events parsed)',
-            turns=1, input_tokens=900, output_tokens=40, cost_usd=0.02,
-        )
-
-        assert _classify(answered_no_plan, backend='codex') is None
+        assert _classify(codex_answer_without_plan(), backend='codex') is None
 
     def test_a_claude_answer_without_a_plan_is_not_a_launch_failure(self):
-        assert _classify(_answer('I reviewed the code and have no plan', cost_usd=0.3)) is None
+        assert _classify(claude_answer_without_plan()) is None
 
     def test_a_usage_limit_on_an_empty_output_stays_a_cap_hit(self):
         capped = dataclasses.replace(
