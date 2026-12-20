@@ -293,7 +293,10 @@ from orchestrator.merge_lane.tip_relation import (
     resolve_divergent,
 )
 from orchestrator.merge_lane.train_cancel import (
+    TrainAbandoned,
+    TrainAbandonPoint,
     TrainLandingWindow,
+    TrainMergeAbandoned,
     declared_train_refusal,
 )
 from orchestrator.merge_lane.train_selection import select_train_members
@@ -3258,10 +3261,27 @@ async def _advance_train(
         cursor = settled
 
 
+async def _until_done_or_abandoned(
+    task: asyncio.Task[MergeOutcome | None], abandoned: asyncio.Future[Any] | None,
+) -> None:
+    """Wait until *task* is done, or until *abandoned* is cancelled.
+
+    A future resolved any other way is no abandonment: the wait goes on for
+    *task* alone.
+    """
+    if abandoned is not None and not abandoned.done():
+        await asyncio.wait({task, abandoned}, return_when=asyncio.FIRST_COMPLETED)
+    if task.done() or (abandoned is not None and abandoned.cancelled()):
+        return
+    await asyncio.wait({task})
+
+
 async def _run_verify_reaped(
     verify: Coroutine[Any, Any, MergeOutcome | None],
     *,
-    reap: Callable[[asyncio.Task[MergeOutcome | None]], Awaitable[None]],
+    reap: Callable[..., Awaitable[None]],
+    abandoned: asyncio.Future[Any] | None = None,
+    host: str | None = None,
 ) -> MergeOutcome | None:
     """Run *verify* as its own task, for a merger that awaits it inline.
 
@@ -3270,14 +3290,25 @@ async def _run_verify_reaped(
     remote verify is aborted on its host before the local task unwinds; then
     the interruption propagates.  The verify's own outcome or exception is
     returned or raised as is.
+
+    The verify races the request's *abandoned* future (task 7309): cancelled
+    by an operator while the verify still runs, the verify is reaped with an
+    ABANDONED :class:`VerifyCancel` on *host*, which writes one
+    ``merge_verify_cancelled`` row, and :class:`TrainMergeAbandoned` is
+    raised.  A verify that already finished is never torn down.
     """
     task = asyncio.create_task(verify)
     try:
-        await asyncio.wait({task})
+        await _until_done_or_abandoned(task, abandoned)
     except BaseException:
-        await reap(task)
+        await reap(task, cancel=None)
         raise
-    return task.result()
+    if task.done():
+        return task.result()
+    await reap(task, cancel=VerifyCancel(
+        VerifyCancelCause.ABANDONED, started_at=None, host=host,
+    ))
+    raise TrainMergeAbandoned(TrainAbandonPoint.DURING_VERIFY)
 
 
 class _TrainVerifyHost:
@@ -3289,15 +3320,15 @@ class _TrainVerifyHost:
         allocator: HostAllocator,
         local_factory: Callable[[], LocalRunner],
         lease: HostLease | None,
-        task_id: str,
-        request_id: str,
+        req: GroupMergeRequest,
     ) -> None:
         self._worker = worker
         self._allocator = allocator
         self._local_factory = local_factory
         self._lease = lease
-        self._task_id = task_id
-        self._request_id = request_id
+        self._task_id = req.task_id
+        self._request_id = req.request_id
+        self._abandoned = req.result
 
     @classmethod
     async def acquire(
@@ -3310,7 +3341,7 @@ class _TrainVerifyHost:
         allocator = worker.ensure_host_allocator(req.config)
         factory = functools.partial(placeholder_local_runner, merge_wt, req, worker._verifier)
         lease = await allocator.acquire(factory, policy=req.config.verify_host_policy)
-        return cls(worker, allocator, factory, lease, req.task_id, req.request_id)
+        return cls(worker, allocator, factory, lease, req)
 
     @property
     def name(self) -> str:
@@ -3341,14 +3372,20 @@ class _TrainVerifyHost:
 
         Every train verify, the CAS-retry re-verifies and the local fallback
         included, restarts the drain's deadline clock and is reported on this
-        host while it runs. Interrupted, the verify is aborted on its host and
+        host while it runs. Interrupted, or its train cancelled by an operator
+        (:class:`TrainMergeAbandoned`), the verify is aborted on its host and
         reaped through the worker's teardown chokepoint while it is still live.
         """
         with self._worker._held_verify_on(self._request_id, self.name):
-            return await _run_verify_reaped(verify, reap=functools.partial(
-                self._worker._teardown_verify_task,
-                self._lease, task_id=self._task_id, cancel=None, shutdown_defensive=True,
-            ))
+            return await _run_verify_reaped(
+                verify,
+                reap=functools.partial(
+                    self._worker._teardown_verify_task,
+                    self._lease, task_id=self._task_id, shutdown_defensive=True,
+                ),
+                abandoned=self._abandoned,
+                host=self.name,
+            )
 
     async def release(self, *, aborted: bool) -> None:
         """Give the slot back.
@@ -3436,10 +3473,16 @@ async def _rebase_tip_onto_main(git_ops: GitOps, req: GroupMergeRequest) -> str 
     return f'{prefix} conflicts with current main; rebase aborted — resolve in the tip worktree'
 
 
+def _train_abandoned(req: GroupMergeRequest, point: TrainAbandonPoint) -> TrainAbandoned:
+    """The outcome of a train an operator cancelled, stopped at *point*."""
+    logger.info('Train %s: cancelled by an operator at %s', req.train_id, point)
+    return TrainAbandoned(point)
+
+
 async def _do_train_merge(
     worker: _TrainMergeHost,
     req: GroupMergeRequest,
-) -> MergeOutcome:
+) -> MergeOutcome | TrainAbandoned:
     """Atomic train-merge pipeline run by SpeculativeMergeWorker (typed by
     :class:`_TrainMergeHost`, the ``worker`` parameter's type above).
 
@@ -3541,7 +3584,18 @@ async def _do_train_merge(
         flip iff main lands AND post-merge gates pass).  On that same
         condition, and before any flip, every member's stack-base record is
         dropped (:func:`_forget_landed_stack_bases`).
+
+    Abandonment checkpoints (task 7309).  A train whose result future an
+    operator cancelled (``SpeculativeMergeWorker.cancel_request``) stops at
+    the next checkpoint and returns :class:`TrainAbandoned` naming it: on
+    entry, before any git work; after the merge and screen, before a verify
+    host is leased; during the verify, which races the cancel
+    (:func:`_run_verify_reaped`); and before every CAS
+    (:meth:`_TrainCasPorts.advance`).  Each reads ``req.result`` itself and
+    removes the merge worktree it made; main never moves, and no member flips.
     """
+    if req.result.cancelled():
+        return _train_abandoned(req, TrainAbandonPoint.BEFORE_MERGE)
     # Unpack worker state so the rest of the function reads like the single-task path.
     git_ops = worker._git_ops
     event_store = worker._event_store
@@ -3685,6 +3739,9 @@ async def _do_train_merge(
     screened = await _screen_train_tip(worker, req, merge_result, started_monotonic=t0)
     if screened is not None:
         return screened
+    if req.result.cancelled():
+        await git_ops.cleanup_merge_worktree(merge_wt)
+        return _train_abandoned(req, TrainAbandonPoint.BEFORE_VERIFY)
 
     # (e) Workspace-wide post-merge verify via the shared helper, on the
     # worker's injected VerifyPort and a leased host (_leased_train_verify).
@@ -3700,33 +3757,38 @@ async def _do_train_merge(
     # builds for role='merge': merge_verify_breadth=='full' fans out to
     # every REGISTERED module's full suite per-module; =='scoped' (the
     # shipped default) stays the pre-λ opaque global workspace command.
-    async with _leased_train_verify(worker, req, merge_wt) as train_verify:
-        verify_outcome = await train_verify(git_ops, req, merge_wt, merge_sha=merge_commit)
-        if verify_outcome is not None:
-            return _derail_on_train_verify_failure(
-                event_store, req, verify_outcome, started_monotonic=t0,
-            )
+    try:
+        async with _leased_train_verify(worker, req, merge_wt) as train_verify:
+            verify_outcome = await train_verify(git_ops, req, merge_wt, merge_sha=merge_commit)
+            if verify_outcome is not None:
+                return _derail_on_train_verify_failure(
+                    event_store, req, verify_outcome, started_monotonic=t0,
+                )
 
-        # (f) CAS-advance main.
-        # branch_tip_sha is best-effort (resolve_branch_sha returns str | None;
-        # _do_train_merge has no MergedOk.branch_tip like the single-branch path).
-        # Performance (amendment, task 2154): this costs one extra git subprocess
-        # per train CAS-advance. Nothing upstream in this function already holds
-        # a resolved tip SHA to reuse — rebase_onto_main returns bool only, and
-        # the raw MergeResult from merge_to_main has no branch_tip field (that
-        # field lives only on MergedOk, single-branch's classify_and_merge
-        # result; see git_ops.py:368). The resolve is therefore an accepted,
-        # intentional best-effort cost rather than a deferred TODO.
-        _train_branch_tip = await git_ops.resolve_branch_sha(req.branch.full_name)
-        train_advance = await _advance_train(
-            worker, req,
-            merge_commit=merge_commit,
-            merge_wt=merge_wt,
-            main_sha=main_sha,
-            branch_tip_sha=_train_branch_tip,
-            train_verify=train_verify,
-            started_monotonic=t0,
-        )
+            # (f) CAS-advance main.
+            # branch_tip_sha is best-effort (resolve_branch_sha returns str | None;
+            # _do_train_merge has no MergedOk.branch_tip like the single-branch path).
+            # Performance (amendment, task 2154): this costs one extra git subprocess
+            # per train CAS-advance. Nothing upstream in this function already holds
+            # a resolved tip SHA to reuse — rebase_onto_main returns bool only, and
+            # the raw MergeResult from merge_to_main has no branch_tip field (that
+            # field lives only on MergedOk, single-branch's classify_and_merge
+            # result; see git_ops.py:368). The resolve is therefore an accepted,
+            # intentional best-effort cost rather than a deferred TODO.
+            _train_branch_tip = await git_ops.resolve_branch_sha(req.branch.full_name)
+            train_advance = await _advance_train(
+                worker, req,
+                merge_commit=merge_commit,
+                merge_wt=merge_wt,
+                main_sha=main_sha,
+                branch_tip_sha=_train_branch_tip,
+                train_verify=train_verify,
+                started_monotonic=t0,
+            )
+    except TrainMergeAbandoned as abandoned:
+        # The lease was released as aborted on the way out of the block.
+        await git_ops.cleanup_merge_worktree(merge_wt)
+        return _train_abandoned(req, abandoned.point)
     if train_advance.reverify_failure is not None:
         return _derail_on_train_verify_failure(
             event_store, req, train_advance.reverify_failure, started_monotonic=t0,
@@ -9132,6 +9194,19 @@ class SpeculativeMergeWorker:
             ),
         )
 
+    def _drop_abandoned(self, req: MergeRequest) -> None:
+        """Drop *req*, MERGING on the merger, whose waiter or operator cancelled it.
+
+        Its future is already cancelled and nothing resolves it.
+        """
+        self._speculation_controller.on_abort()
+        # ι=1894 amend: drop stashed drift base — request retired without
+        # landing or conflict detection, so it would otherwise leak forever.
+        self._drift_base.pop(req.request_id, None)
+        # MQ-reliability kappa (task 2169): this request never proceeds past
+        # MERGING — retire it here or it leaks in the registry forever.
+        self._retire_item(req.request_id)
+
     def _request_abandoned(self, req: MergeRequest) -> bool:
         """True iff the requester cancelled the result future — drop the request."""
         if req.result.cancelled():
@@ -12231,15 +12306,7 @@ class SpeculativeMergeWorker:
                 # dequeued.  Skipping merge work avoids the orphan-halt
                 # window where no escalation owner is registered.
                 if self._request_abandoned(req):
-                    self._speculation_controller.on_abort()
-                    # ι=1894 amend: drop stashed drift base — request retired without
-                    # landing or conflict detection, so it would otherwise leak forever.
-                    self._drift_base.pop(req.request_id, None)
-                    # MQ-reliability kappa (task 2169): this request never
-                    # proceeds past MERGING — retire it here or it leaks in
-                    # the registry forever (no Future is ever resolved on
-                    # this path; the waiter already cancelled it).
-                    self._retire_item(req.request_id)
+                    self._drop_abandoned(req)
                     merging = None
                     continue
                 route = self._docs_route(req)
@@ -12300,6 +12367,12 @@ class SpeculativeMergeWorker:
                             # over it.
                             continue
                         outcome = await _do_train_merge(self, req)
+                        if isinstance(outcome, TrainAbandoned):
+                            # An operator cancelled it (task 7309): nothing
+                            # landed and nothing awaits an outcome.
+                            self._drop_abandoned(req)
+                            merging = None
+                            continue
                         # 1867: coalesce-train derail recovery.
                         # Both hooks below are gated on the coalesce prefix so
                         # declared trains (kept alive by the tip workflow's re-fire)
