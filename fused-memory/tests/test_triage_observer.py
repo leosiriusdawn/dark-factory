@@ -1389,6 +1389,8 @@ class TestCloseDuringAudit:
         self, live: tuple[TriageStore, EpochState], journal: WriteJournal, clock: SettableClock,
         monkeypatch: pytest.MonkeyPatch, where: str,
     ):
+        """The cases differ only in when the held audit resumes: 'buffered' as close cancels the read, with
+        the drop buffered; 'in_flush' once close's flush has taken the drop and not yet recorded it."""
         store, epoch = live
         reading = asyncio.Event()
         scanned = asyncio.Event()
@@ -1405,10 +1407,7 @@ class TestCloseDuringAudit:
                 raise
 
         # A large read deadline keeps the hung read from timing out and enrolling the trial.
-        observer = TriageObserver(
-            store, parent_reader=hung_reader, journal=journal,
-            clock=clock, settle_grace=GRACE, read_deadline_s=3600,
-        )
+        observer = _observer(store, journal, hung_reader, clock=clock, settle_grace=GRACE, read_deadline_s=3600)
         try:
             op = observer.offer(capture('wk-a', decision=attach_decision()))
             observer.start()
@@ -1442,11 +1441,7 @@ class TestCloseDuringAudit:
 
             monkeypatch.setattr(store, 'record_unenrolled', flush_after_audit)
 
-            if where == 'buffered':
-                await observer.aclose()
-            else:
-                closing_task = asyncio.create_task(observer.aclose())
-                await closing_task
+            await observer.aclose()
             summary = await audit
 
             assert flushing.is_set()
