@@ -1126,6 +1126,13 @@ landings and observed chain lengths — see
 for the mechanism those numbers measure). `--json` emits the same numbers
 keyed by project root and nothing else on stdout.
 
+A merge worker stop emits `merge_suspended` and no `merge_finalized`: the
+request stays journaled and the next start re-enqueues it under the same
+request_id (task 6310). So in windows before task 6310, the
+`merge_finalized` mix counts each restart-suspended request as `blocked`
+with reason 'Merge worker shutting down', and that request_id may finalize
+more than once.
+
 `--chains` reads three event fields, and naming them is how you get from
 the report back to the raw `runs.db` rows: `merge_finalized.state`, which
 defines a landing (`state == 'done'` — every other row is skipped outright)

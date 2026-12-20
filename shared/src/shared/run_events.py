@@ -459,7 +459,19 @@ class EventType(StrEnum):
     # the verify a request landed on -- its request, verified commit and host
     # -- and are null unless that verify was another request's, not its own.
     # The serializer is merge_lane/types.py::TerminalOutcomeRecord.merge_finalized_data.
+    # A merge worker stop writes merge_suspended instead (task 6310); rows
+    # written before that task record a restart as state 'blocked' with reason
+    # 'Merge worker shutting down'.
     merge_finalized = 'merge_finalized'
+    # A merge request suspended by a merge worker stop (task 6310).
+    # task_id-keyed; payload shape: {request_id, branch, reason,
+    # absorbed_request_ids}, the last as on merge_finalized.  Sole emit
+    # site: orchestrator/src/orchestrator/merge_lane/intake.py::enqueue_merge_request,
+    # when the request's future is resolved with the merge worker's shutdown
+    # outcome (orchestrator/src/orchestrator/merge_lane/suspension.py::resolved_with_shutdown).
+    # The journal keeps such a request, and the next start re-enqueues it under
+    # the same request_id, so it is not terminal and gets no merge_finalized row.
+    merge_suspended = 'merge_suspended'
     # One review checkpoint that RAN (task 5343); a skipped or capped review
     # emits nothing.  Payload: {review_id, mode, findings_count, tasks_filed,
     # cost_usd, reviewed_through, landings_covered}, where reviewed_through is

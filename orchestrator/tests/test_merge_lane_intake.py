@@ -43,6 +43,7 @@ from orchestrator.merge_lane.queue_store import (
     MergeQueueStore,
     reconstruct_merge_request,
 )
+from orchestrator.merge_lane.suspension import MERGE_WORKER_SHUTDOWN_REASON
 from orchestrator.merge_lane.types import (
     HeldElsewhere,
     InFlightMergeRegistry,
@@ -53,6 +54,7 @@ from orchestrator.merge_lane.types import (
     MergeRoute,
     QueuedBranch,
     TerminalOutcomeRetention,
+    WaiterRecord,
 )
 
 pytestmark = pytest.mark.medium
@@ -645,6 +647,91 @@ async def test_a_request_with_no_route_emits_no_source(
 
     [queued] = events.data_of(EventType.merge_queued)
     assert 'source' not in queued
+
+
+# ---------------------------------------------------------------------------
+# (E) A worker stop suspends a request; it does not finalize it (task 6310)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_shut_down_request_is_suspended_not_finalized(
+    config: OrchestratorConfig, events: RecordingEvents,
+    retention: TerminalOutcomeRetention,
+) -> None:
+    req = merge_request(config, request_id='mr-suspended')
+
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events, retention=retention)
+    req.result.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON))
+    await settle()
+
+    assert events.data_of(EventType.merge_finalized) == []
+    assert [e for e in events.emitted if e[0] is EventType.merge_suspended] == [
+        (EventType.merge_suspended, req.task_id, {
+            'request_id': req.request_id,
+            'branch': req.branch.bare_id,
+            'reason': MERGE_WORKER_SHUTDOWN_REASON,
+            'absorbed_request_ids': [],
+        }),
+    ]
+    assert retention.get(req.request_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_suspended_request_names_the_ids_it_absorbed(
+    config: OrchestratorConfig, events: RecordingEvents, registry: InFlightMergeRegistry,
+) -> None:
+    req = merge_request(config, request_id='mr-suspended')
+    await register_and_enqueue_merge_request(asyncio.Queue(), req, events, registry)
+    assert registry.attach('900', WaiterRecord(
+        request_id='mr-waiter',
+        future=asyncio.get_running_loop().create_future(),
+        source='workflow',
+    ))
+
+    req.result.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON))
+    await settle()
+
+    [suspended] = events.data_of(EventType.merge_suspended)
+    assert suspended['absorbed_request_ids'] == ['mr-waiter']
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_outcome_does_not_escape_the_callback(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    loop = asyncio.get_running_loop()
+    escaped: list[dict] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: escaped.append(context))
+    try:
+        req = merge_request(config, request_id='mr-malformed')
+        await intake.enqueue_merge_request(asyncio.Queue(), req, events)
+        # An outcome whose fields were never set: reading .status raises.
+        req.result.set_result(object.__new__(MergeOutcome))
+        await settle()
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert escaped == []
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_outcome_for_another_reason_still_finalizes(
+    config: OrchestratorConfig, events: RecordingEvents,
+    retention: TerminalOutcomeRetention,
+) -> None:
+    req = merge_request(config, request_id='mr-conflict')
+
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events, retention=retention)
+    req.result.set_result(MergeOutcome('blocked', reason='merge conflict'))
+    await settle()
+
+    assert [data['state'] for data in events.data_of(EventType.merge_finalized)] == ['blocked']
+    assert [e for e in events.emitted if e[0] is EventType.merge_suspended] == []
+    record = retention.get(req.request_id)
+    assert record is not None
+    assert record.state == 'blocked'
 
 
 # ---------------------------------------------------------------------------
