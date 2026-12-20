@@ -1,8 +1,9 @@
 """Runner for reviewer panel trial.
 
-Executes reviewer panels against corpus diffs, calling invoke_agent()
-directly (bypassing the OrchestratorConfig reviewer dispatch) so each
-ReviewerSpec controls its own model, budget, and effort. Every panel runs in
+Executes reviewer panels against corpus diffs, dispatching invoke_agent()
+through invoke_with_cap_retry (which waits out a cap) rather than the
+OrchestratorConfig reviewer dispatch, so each ReviewerSpec controls its own
+model, budget, and effort. Every panel runs in
 a scratch clone of its fixture's reviewed tree and is briefed by the
 production BriefingAssembler builders with an empty memory block, so the
 trial scores the prompt production dispatches.
@@ -236,20 +237,21 @@ async def _review_subject(diff: CorpusDiff, checkout: FixtureCheckout) -> Review
 
 
 async def _dispatch_reviewer(usage_gate: UsageGate | None, label: str, **kwargs):
-    """Invoke one reviewer, through the shared OAuth pool when a gate is given.
+    """Invoke one reviewer through ``invoke_with_cap_retry``, which waits out a cap.
 
-    Without a gate the CLI's own default credentials are used (the
-    historical trial behaviour). With a gate, ``invoke_with_cap_retry``
-    leases a pool account per attempt and fails over on cap hits, so a
-    campaign never burns the interactive account and survives a capped
-    pool. A spec-supplied ``oauth_token`` still wins over the pool.
+    A gate adds pool failover: the loop leases a pool account per attempt,
+    so a campaign never burns the interactive account and survives a capped
+    pool. Without a gate the CLI's own default credentials are used. A
+    spec-supplied ``oauth_token`` names an account outside the pool, so that
+    dispatch is ungated and the token rides in kwargs (an ungated dispatch
+    injects no token of its own).
     """
-    if usage_gate is None or kwargs.get('oauth_token'):
-        return await invoke_agent(**kwargs)
     backend = kwargs.pop('backend', 'claude')
-    kwargs.pop('oauth_token', None)
+    gate = None if kwargs.get('oauth_token') else usage_gate
+    if gate is not None:
+        kwargs.pop('oauth_token', None)
     return await invoke_with_cap_retry(
-        usage_gate, label, invoke_fn=invoke_agent, backend=backend,
+        gate, label, invoke_fn=invoke_agent, backend=backend,
         work_class=_RESERVE_CLASS, **kwargs,
     )
 
