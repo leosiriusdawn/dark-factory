@@ -411,6 +411,17 @@ class RelatedNoteStatus:
     incidents_opened: int = 0
     incident_faults: int = 0
     suppressed_reads: int = 0
+    orphans_erased: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SweepReport:
+    """One orphan-sweep pass: rows examined, erased, incidents opened, and the next cursor."""
+
+    scanned: int
+    erased: int
+    incidents_opened: int
+    next_after: int
 
 
 def _never_suppressed() -> bool:
@@ -440,6 +451,7 @@ class RelatedNotes:
         self._incidents_opened = 0
         self._incident_faults = 0
         self._suppressed_reads = 0
+        self._orphans_erased = 0
 
     def status(self) -> RelatedNoteStatus:
         return RelatedNoteStatus(
@@ -450,6 +462,7 @@ class RelatedNotes:
             incidents_opened=self._incidents_opened,
             incident_faults=self._incident_faults,
             suppressed_reads=self._suppressed_reads,
+            orphans_erased=self._orphans_erased,
         )
 
     async def decorate(
@@ -499,3 +512,42 @@ class RelatedNotes:
                 'related notes: opening %d incident(s) FAILED (%s)', len(incidents), type(exc).__name__,
             )
             self._incident_faults += 1
+
+    async def sweep_orphans(self, *, after: int, limit: int) -> SweepReport:
+        """Erase the index rows past rowid *after* (at most *limit*) whose source or earlier record is gone.
+
+        Bounded maintenance, scheduled by no one here. One index page, one
+        batched hydration per project, then the incident each orphan earns
+        under :func:`incident_for` (the rule the reads use) is opened BEFORE
+        any row is erased, so a warning never vanishes silently: an incident
+        that fails to open raises, and nothing is erased. Faults propagate to
+        the caller.
+        """
+        rows = await self._index.related_note_index_page(after=after, limit=limit)
+        by_project: dict[str, list[IndexedRelatedNote]] = {}
+        for row in rows:
+            by_project.setdefault(row.project_id, []).append(row)
+        orphans: list[str] = []
+        incidents: list[RelatedNoteIncident] = []
+        for project_id, project_rows in by_project.items():
+            ids = dict.fromkeys(
+                memory_id for row in project_rows for memory_id in (row.source_id, row.reference.earlier_id)
+            )
+            records = await self._store.get_memories_by_ids(project_id, list(ids))
+            for row in project_rows:
+                if row.source_id in records and row.reference.earlier_id in records:
+                    continue
+                orphans.append(row.source_id)
+                verdict = validate(row, records, project_id=project_id)
+                if (incident := incident_for(row, verdict, records.get(row.source_id))) is not None:
+                    incidents.append(incident)
+        opened = await self._index.open_related_note_incidents(incidents) if incidents else 0
+        self._incidents_opened += opened
+        erased = await self._index.erase_related_notes(orphans) if orphans else 0
+        self._orphans_erased += erased
+        return SweepReport(
+            scanned=len(rows),
+            erased=erased,
+            incidents_opened=opened,
+            next_after=rows[-1].rowid if rows else after,
+        )
