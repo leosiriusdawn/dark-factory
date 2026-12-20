@@ -66,7 +66,6 @@ _UNGUARDED_TEARDOWN_DEBT: frozenset[str] = frozenset({
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_oob_delivery_unblocks_waiter_while_verifier_busy',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_pickup_rebase_pre_rebased_forces_verify',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_pre_rebased_main_unchanged_runs_merge_gate_speculative',
-    'test_merge_queue.py::TestSpeculativeMergeWorker::test_retention_ring_populated_on_oob_conflict',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_revparse_failure_produces_blocked',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_basic_throughput',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_cas_failure_retries_until_advanced',

@@ -4439,18 +4439,18 @@ class TestSpeculativeMergeWorker:
         worker_task = asyncio.create_task(worker.run())
 
         req = _make_request('ret-oob-cfl', 'ret-oob-cfl', wt, config)
-        await register_and_enqueue_merge_request(
-            queue, req, event_store, None,
-        )
+        try:
+            await register_and_enqueue_merge_request(
+                queue, req, event_store, None,
+            )
+            outcome = await wait_responsive(req.result, label='ret-oob-cfl: MergeOutcome')
+        finally:
+            await stop_merge_worker(worker, worker_task)
 
-        outcome = await wait_responsive(req.result, label='ret-oob-cfl: MergeOutcome')
         assert outcome.status == 'blocked'
         assert NEEDS_REBASE_REASON_PREFIX in outcome.reason, (
             f'Expected rebase-conflict escalation reason, got: {outcome.reason!r}'
         )
-
-        await worker.stop()
-        await asyncio.wait_for(worker_task, timeout=30)
 
         # Yield to the event loop so the add_done_callback scheduled by
         # set_result fires (call_soon semantics — one tick suffices).
