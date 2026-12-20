@@ -12067,11 +12067,12 @@ async def _wholly_preexisting_after_flake_gate(
 ) -> ProbeDecision:
     """The task-mu fork's verdict once every one of *branch_ids* is red in main's baseline.
 
-    ``(True, main_sha)`` stands unless the named failures, re-run in isolation
-    on main, all PASS: a load flake can starve the same test in the branch's
-    gate and in main's one-shot baseline probe, so matching id sets alone can
-    declare a green main broken. On ``passes_in_isolation`` the answer is
-    ``(False, '')`` and *flake_sink* receives the observation.
+    The verdict is ``ProbeVerdict.INHERITED`` (reason ``ID_DIFF_PREEXISTING``)
+    unless the named failures, re-run in isolation on main, all PASS: a load
+    flake can starve the same test in the branch's gate and in main's one-shot
+    baseline probe, so matching id sets alone can declare a green main broken.
+    On ``passes_in_isolation`` the verdict is ``ProbeVerdict.TASK_OWN`` with
+    reason ``MU_FORK_DOWNGRADE_3788``, and *flake_sink* receives the observation.
 
     The re-run happens in a worktree pinned at *main_sha*, never the task's
     worktree the caller passes: the verdict is a claim about main, and the
@@ -12080,7 +12081,7 @@ async def _wholly_preexisting_after_flake_gate(
     A task tree is older main plus the branch, so a break that main gained
     after the branch's base would pass there and be wrongly suppressed.
 
-    One-way ratchet: every other outcome keeps ``(True, main_sha)`` — no
+    One-way ratchet: every other outcome keeps ``INHERITED`` — no
     recoverable node-id (checked before any worktree is made), a worktree that
     could not be made, ``unconfirmable``, or an isolated pass that examined
     fewer tests than the junit report names. A confirmed red is cached per
@@ -12707,7 +12708,7 @@ async def _signature_probe_verdict(
         else:
             verdict, reason, flake_gate_secs = await _signature_verdict_on_main(
                 failing_result, main_result, probe_tree, config, module_configs, main_sha,
-                _cache_key, lambda inherited: _remember(inherited, probe_tree), role=role,
+                _norm_hint, _cache_key, lambda inherited: _remember(inherited, probe_tree), role=role,
             )
         body_end = time.monotonic()
     times = StageTimes(ready - started, probed - ready, time.monotonic() - body_end)
@@ -12744,19 +12745,24 @@ async def _signature_verdict_on_main(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     main_sha: str,
+    norm_hint: str,
     cache_key: tuple[str, str, str],
     remember: Callable[[bool], None],
     *,
     role: CallerVerifyRole,
 ) -> tuple[ProbeVerdict, ProbeReason, float | None]:
-    """The signature probe's verdict and reason once *main_result* answered, and the 3597 flake gate's wall time when it ran."""
+    """The signature probe's verdict and reason once *main_result* answered, and the 3597 flake gate's wall time when it ran.
+
+    *norm_hint* is *failing_result*'s normalised cause hint; *cache_key* only
+    keys the downgrade repeat count.
+    """
     if main_result.passed:
         # Main is clean — the break is task-own.
         remember(False)
         return ProbeVerdict.TASK_OWN, ProbeReason.PROBE_PASSED, None
 
     # Compare (category, normalised cause_hint).
-    branch_sig = (failing_result.category or '', cache_key[2])
+    branch_sig = (failing_result.category or '', norm_hint)
     main_sig = (main_result.category or '', RetryLedger.normalize_cause_hint(main_result.cause_hint))
     if branch_sig != main_sig:
         remember(False)

@@ -13,6 +13,7 @@ from shared.task_metadata import RetryLedger
 
 from orchestrator.main_probe_record import (
     MAIN_PROBE_INFO_FORMAT,
+    SKIP_PATHS,
     BaselineShadow,
     ColdFill,
     Corroboration,
@@ -143,7 +144,7 @@ class TestMainProbeRecordInvariants:
         with pytest.raises(ValueError, match=r'error.*failsafe.*probe_passed'):
             MainProbeRecord(_FAILURE, ProbeDecision(ProbePath.ERROR, ProbeVerdict.FAILSAFE, ProbeReason.PROBE_PASSED))
 
-    @pytest.mark.parametrize('path', [p for p in ProbePath if p.value.startswith('skipped_')])
+    @pytest.mark.parametrize('path', sorted(SKIP_PATHS))
     def test_a_skipped_path_is_failsafe(self, path: ProbePath) -> None:
         with pytest.raises(ValueError, match=path.value):
             MainProbeRecord(_FAILURE, ProbeDecision(path, ProbeVerdict.TASK_OWN, ProbeReason.PROBE_PASSED))

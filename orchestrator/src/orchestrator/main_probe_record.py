@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     'MAIN_PROBE_INFO_FORMAT',
+    'SKIP_PATHS',
     'BaselineShadow',
     'ColdFill',
     'Corroboration',
@@ -77,7 +78,16 @@ class ProbePath(StrEnum):
 
     @property
     def is_skip(self) -> bool:
-        return self.value.startswith('skipped_')
+        return self in SKIP_PATHS
+
+
+#: The paths on which the guard never ran: a call-site skip, or a failure the guard declines to probe.
+SKIP_PATHS: Final = frozenset({
+    ProbePath.SKIPPED_CATEGORY,
+    ProbePath.SKIPPED_TIMED_OUT,
+    ProbePath.SKIPPED_NO_TESTS_RAN,
+    ProbePath.SKIPPED_DISABLED,
+})
 
 
 class ProbeVerdict(StrEnum):

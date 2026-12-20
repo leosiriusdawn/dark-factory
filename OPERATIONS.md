@@ -710,8 +710,11 @@ what a null means:
 - `origin_host`: where the red verify ran. A task records the runner its
   verdict came from (`task_verify_dispatch.py::verdict_runner`, the local
   runner when none was recorded); the merge lane knows only `local` or `remote`.
-- `probe_host`: where anything ran on a main worktree. Null when nothing did
-  (a skip, a cache hit, a baseline hit).
+- `probe_host`: where anything ran on a main worktree. A probe, a baseline
+  cold fill and a flake gate re-run each count as running, so a
+  `baseline_hit` whose flake gate ran, or a `skipped_category` after a cold
+  fill, records a host. Null only when nothing ran on a main worktree (a
+  call-site skip, a cache hit with no flake gate).
 - `main_sha`, `main_tip_age_secs`: the main tip the guard judged, and its
   commit age. Null on a skip before main was read, or when git could not tell.
 - `category`, `hint_digest` (the first 16 hex of the sha1 of the normalised
