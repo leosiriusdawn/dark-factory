@@ -10,17 +10,22 @@ A test whose pass spawns a nested pytest is ``large`` and runs off the gate
 
 from __future__ import annotations
 
+import fcntl
 import sys
 import textwrap
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from _landing_probe_repo import MOD, TEST_MOD, ProbeRepo, record_landings
+from _landing_probe_repo import MOD, TEST_MOD, ProbeRepo, record_landings, record_train_landing
 from shared.project_layout import landing_test_probe_db, runs_db
 
 from orchestrator.landing_probe.outcomes import ProbeOutcome
-from orchestrator.landing_probe.probe import ProbePassReport, run_landing_probe_pass
+from orchestrator.landing_probe.probe import (
+    ProbePassReport,
+    probe_lock_path,
+    run_landing_probe_pass,
+)
 from orchestrator.landing_probe.settings import LandingTestProbeConfig
 from orchestrator.landing_probe.store import LandingProbeStatus, LandingProbeStore, ProbedLanding
 
@@ -245,3 +250,104 @@ class TestLandingsWithNothingToRun:
         assert probed.landing.base_sha == history.repo.git('rev-parse', f'{sha}^1')
         assert probed.landing.task_ids == ('8',)
         assert probed.results == ()
+
+
+_TEST_EDIT = {'tests/test_mod.py': TEST_MOD.replace('assert value() == 1', 'assert value() >= 1')}
+_SRC_EDIT = {'src/pkg/mod.py': MOD.replace('return 1', 'return 5')}
+
+
+class TestPassBookkeeping:
+    async def test_a_second_pass_over_the_same_history_records_nothing_new(self, tmp_path):
+        history = _History(tmp_path)
+        history.land('11', _SRC_EDIT)
+        first = await history.run_pass()
+        second = await history.run_pass()
+
+        assert first.no_modified_tests == 1
+        assert second == ProbePassReport()
+
+    async def test_a_landing_older_than_the_lookback_is_never_recorded(self, tmp_path):
+        history = _History(tmp_path)
+        sha = history.repo.land('12', _SRC_EDIT)
+        history.record('12', sha, age=timedelta(days=8))
+        report = await history.run_pass(settings=_settings(lookback_days=7))
+
+        assert report == ProbePassReport()
+        assert history.store.landing(sha) is None
+
+    async def test_the_limit_takes_the_older_landing_and_defers_the_rest(self, tmp_path):
+        history = _History(tmp_path)
+        older = history.land('13', _SRC_EDIT)
+        newer = history.land('14', {'src/pkg/mod.py': MOD.replace('return 1', 'return 6')})
+
+        first = await history.run_pass(limit=1)
+        assert (first.no_modified_tests, first.deferred_over_limit) == (1, 1)
+        assert history.store.landing(older) is not None
+        assert history.store.landing(newer) is None
+
+        second = await history.run_pass(limit=1)
+        assert (second.no_modified_tests, second.deferred_over_limit) == (1, 0)
+        assert history.store.landing(newer) is not None
+
+    async def test_a_failed_provision_is_an_error_retried_until_max_attempts(self, tmp_path):
+        history = _History(tmp_path)
+        sha = history.land('15', _TEST_EDIT)
+        settings = _settings(provision_command='exit 3', max_attempts=2)
+
+        first = await history.run_pass(settings=settings)
+        recorded = history.landing(sha).landing
+        assert first.errors == 1
+        assert (recorded.status, recorded.attempts) == (LandingProbeStatus.ERROR, 1)
+        assert recorded.detail is not None and 'provision' in recorded.detail
+
+        second = await history.run_pass(settings=settings)
+        assert second.errors == 1
+        assert history.landing(sha).landing.attempts == 2
+
+        third = await history.run_pass(settings=settings)
+        assert third == ProbePassReport()
+        assert history.landing(sha).landing.attempts == 2
+        assert list(history.scratch_parent.iterdir()) == []
+
+    async def test_a_run_that_leaves_no_outcome_file_is_an_error(self, tmp_path):
+        history = _History(tmp_path)
+        sha = history.land('16', _TEST_EDIT)
+        report = await history.run_pass(settings=_settings(pytest_command=['false']))
+
+        recorded = history.landing(sha)
+        assert report.errors == 1
+        assert recorded.landing.status is LandingProbeStatus.ERROR
+        assert recorded.landing.detail is not None and 'no outcome file' in recorded.landing.detail
+        assert recorded.results == ()
+
+    async def test_a_train_is_one_landing_row_naming_every_member(self, tmp_path):
+        history = _History(tmp_path)
+        sha = history.repo.land('21', _SRC_EDIT)
+        landed_at = (_NOW - timedelta(hours=1)).isoformat()
+        record_train_landing(runs_db(history.root), '21', ['20', '21'], sha, landed_at)
+        report = await history.run_pass()
+
+        assert report.no_modified_tests == 1
+        assert history.landing(sha).landing.task_ids == ('20', '21')
+
+
+class TestAPassThatDoesNotRun:
+    async def test_a_held_lock_skips_the_pass(self, tmp_path):
+        history = _History(tmp_path)
+        sha = history.land('17', _SRC_EDIT)
+        lock_path = probe_lock_path(history.root)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open('w') as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            report = await history.run_pass()
+
+        assert report == ProbePassReport(skipped_reason='in_flight')
+        assert history.store.landing(sha) is None
+
+    async def test_a_project_without_a_runs_db_is_skipped_without_raising(self, tmp_path):
+        history = _History(tmp_path)
+        report = await history.run_pass()
+
+        assert report.skipped_reason is not None
+        assert 'runs.db' in report.skipped_reason
+        assert (report.probed, report.errors) == (0, 0)
