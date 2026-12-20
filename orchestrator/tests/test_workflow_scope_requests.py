@@ -10,6 +10,7 @@ and no outcome re-pends or escalates.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,7 @@ from shared.testing import make_gate_mock
 from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import PlanState, TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, PlanState, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.scope_drift import ScopeDriftReason, ScopeDriftReport, ScopeRequest
@@ -344,6 +345,22 @@ class TestImplementerScopeRequest:
         assert drift.contested == ((_REQUESTED, _HOLDER),)
         assert agent.await_count == 2
         _assert_never_repended(scheduler)
+        # The follow-up session is logged as an implementer round that
+        # completed no step: never work.
+        assert wf.artifacts is not None
+        entries, _ = wf.artifacts.read_iteration_entries()
+        [followup] = [
+            e for e in entries
+            if isinstance(e, ImplementerIteration) and e.summary.startswith('Scope request follow-up')
+        ]
+        assert followup.steps_completed == ()
+        assert followup.is_work is False
+        log = wf.artifacts.artifact_path('iterations.jsonl').read_text().splitlines()
+        [line] = [
+            raw for raw in map(json.loads, log)
+            if str(raw.get('summary', '')).startswith('Scope request follow-up')
+        ]
+        assert (line.get('kind'), line.get('is_work')) == ('implementer', False)
 
     async def test_a_contested_request_before_a_progress_timeout_resume_gets_a_follow_up(
         self, tmp_path, monkeypatch

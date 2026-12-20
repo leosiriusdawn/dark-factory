@@ -43,7 +43,7 @@ from orchestrator import session_records
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, JUDGE, MERGER
 from orchestrator.architect_phase_verdict import read_exit_reports
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import JudgeEarlyExit, TaskArtifacts
 from orchestrator.config import (
     CpuGovernConfig,
     CpuPriorityConfig,
@@ -514,11 +514,13 @@ class TestCompletionJudge:
         await workflow.run()
 
         assert workflow.artifacts is not None
-        entries, _ = workflow.artifacts.read_iteration_log()
-        [early_exit] = [
-            e for e in entries if e.get('agent') == 'judge' and e.get('event') == 'early_exit'
-        ]
-        assert early_exit['summary'] == reasoning
+        entries, _ = workflow.artifacts.read_iteration_entries()
+        [early_exit] = [e for e in entries if isinstance(e, JudgeEarlyExit)]
+        assert early_exit.summary == reasoning
+        assert early_exit.is_work is True
+        log = workflow.artifacts.artifact_path('iterations.jsonl').read_text().splitlines()
+        [line] = [raw for raw in map(json.loads, log) if raw.get('kind') == 'judge_early_exit']
+        assert (line['is_work'], line['substantive_work']) == (True, True)
 
     async def test_execute_iterations_rejects_judge_complete_when_substantive_work_false(
         self, config, git_ops, task_assignment, monkeypatch

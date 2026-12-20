@@ -81,6 +81,7 @@ from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.token_pricing import TokenUsage
+from orchestrator.artifacts import ImplementerIteration
 from orchestrator.config import SandboxConfig
 from orchestrator.evals.configs import (
     DEEPSEEK_AUTH_TOKEN_ENV,
@@ -590,5 +591,5 @@ class TestRow15OneStepCandidate:
         assert cell.result_path is not None
         assert json.loads(cell.result_path.read_text())['metrics']['iterations'] == 3
         [log] = live.released_logs.values()
-        sessions = [entry['steps_completed'] for entry in log if entry.get('agent') == 'implementer']
-        assert sessions == [['step-1'], ['step-2'], ['step-3']]
+        sessions = [entry.steps_completed for entry in log if isinstance(entry, ImplementerIteration)]
+        assert sessions == [('step-1',), ('step-2',), ('step-3',)]

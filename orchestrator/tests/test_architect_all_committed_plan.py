@@ -18,8 +18,8 @@ Covered surfaces:
     (briefing.py)
   - ``_plan()`` threading the detector into the architect briefing (workflow.py)
   - ``_execute_iterations`` emitting ``phase_skipped(phase='execute')`` and an
-    honest ``agent='architect', event='execute_skipped'`` iteration-log entry
-    when nothing is pending (workflow.py)
+    ``ExecuteSkipped`` iteration-log entry (``kind: execute_skipped``, no
+    agent label) when nothing is pending (workflow.py)
 
 Boundary tests from the PRD:
 
@@ -920,8 +920,8 @@ class TestA1PartiallyCommittedPlanStillRunsExecute:
 # ---------------------------------------------------------------------------
 #
 # Why an iteration-log entry is REQUIRED, not cosmetic: _has_prior_implementation
-# (workflow.py:11156) requires BOTH SHA divergence AND at least one
-# _iteration_entry_is_work entry, and the merge-phase guard _recover_before_merge
+# requires BOTH SHA divergence AND at least one work entry (an entry whose kind
+# derives is_work=True), and the merge-phase guard _recover_before_merge
 # uses the iteration-log-only fallback (wt_head=None). An all-committed plan
 # writes zero implementer/debugger/judge entries, so without an entry of its own
 # γ would make an already-landed branch resolve has_work=False and REFUSE to
@@ -952,32 +952,35 @@ class TestSkippedExecuteWritesDurableLogEntry:
         assert outcome == WorkflowOutcome.DONE
         return workflow, artifacts, green_sha
 
-    async def test_writes_one_honest_architect_execute_skipped_entry(
+    async def test_writes_one_execute_skipped_entry_of_its_own_kind(
         self, config, git_ops, task_assignment,
     ):
-        """An HONEST label, not a forged implementer entry.
+        """An entry of its own kind, not a forged implementer entry.
 
-        Forging ``agent='implementer'`` would pass the existing classifier with
-        zero code change but would assert in the durable record that an
-        implementer ran when none did — corrupting the very log the reconciler
-        and future architects read.
+        Forging an implementer round would assert in the durable record that
+        an implementer ran when none did — corrupting the very log the
+        reconciler and future architects read. The line names what happened
+        (``kind: execute_skipped``) and carries no agent label at all.
         """
         _workflow, artifacts, _sha = await self._run_all_committed(
             config, git_ops, task_assignment,
         )
 
-        entries, corrupted = artifacts.read_iteration_log()
+        entries, corrupted = artifacts.read_iteration_entries()
 
         assert corrupted == []
         assert len(entries) == 1, (
             f'Expected exactly one iteration-log entry, got {entries}'
         )
         entry = entries[0]
-        assert entry['agent'] == 'architect'
-        assert entry['event'] == 'execute_skipped'
-        assert set(entry['steps_completed']) == {'pre-1', 'step-1', 'step-2'}
-        assert entry['committed'] is True
-        assert entry['source'] == 'orchestrator'
+        assert isinstance(entry, ExecuteSkipped)
+        assert set(entry.steps_completed) == {'pre-1', 'step-1', 'step-2'}
+        assert entry.is_work is True
+        [line] = _disk_lines(artifacts)
+        assert (line['kind'], line['source'], line['is_work']) == (
+            'execute_skipped', 'orchestrator', True,
+        )
+        assert 'agent' not in line
 
     async def test_entry_counts_as_work_so_merge_recovery_still_fires(
         self, config, git_ops, task_assignment,
@@ -1150,8 +1153,8 @@ class TestA1VerifyRemainsTheGate:
 # is satisfied by `base_commit` ITSELF and by every main ancestor below base.
 # An architect can therefore pre-satisfy every step against base-reachable
 # shas on a branch carrying ZERO commits beyond base and still get a
-# `committed: True` work entry — which _iteration_entry_is_work classifies as
-# real work, which lets _recover_before_merge resolve has_work=True and
+# work entry — an ExecuteSkipped naming steps derives is_work=True — which
+# lets _recover_before_merge resolve has_work=True and
 # recovery-DONE a branch that implemented nothing.
 #
 # The fix belongs at the WRITER: only ids whose recorded commit is a genuine
@@ -1214,10 +1217,27 @@ def _skip_event(workflow: TaskWorkflow) -> dict:
     return skips[0]
 
 
-def _skipped_entries(artifacts: TaskArtifacts) -> list[dict]:
-    entries, corrupted = artifacts.read_iteration_log()
+def _disk_lines(artifacts: TaskArtifacts) -> list[dict]:
+    """Every raw iterations.jsonl line, exactly as written."""
+    path = artifacts.artifact_path('iterations.jsonl')
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _skipped_entries(artifacts: TaskArtifacts) -> list[ExecuteSkipped]:
+    """The ExecuteSkipped entries, each asserted to be a tagged line with no agent label."""
+    entries, corrupted = artifacts.read_iteration_entries()
     assert corrupted == []
-    return [e for e in entries if e.get('event') == 'execute_skipped']
+    skipped = [e for e in entries if isinstance(e, ExecuteSkipped)]
+    lines = [line for line in _disk_lines(artifacts) if line.get('kind') == 'execute_skipped']
+    assert len(lines) == len(skipped), (
+        f'every execute-skip entry must be written tagged; lines={_disk_lines(artifacts)}'
+    )
+    for line, entry in zip(lines, skipped, strict=True):
+        assert 'agent' not in line
+        assert line['is_work'] is entry.is_work
+    return skipped
 
 
 @pytest.mark.asyncio
@@ -1432,7 +1452,7 @@ class TestSkippedExecuteEntryRequiresBeyondBaseProvenance:
         assert _skip_event(workflow)['data']['committed_step_ids'] == ['step-1']
         entries = _skipped_entries(artifacts)
         assert len(entries) == 1
-        assert entries[0]['steps_completed'] == ['step-1']
+        assert entries[0].steps_completed == ('step-1',)
 
     # -- (e) MIXED plan ----------------------------------------------------
 
@@ -1471,13 +1491,12 @@ class TestSkippedExecuteEntryRequiresBeyondBaseProvenance:
         entries = _skipped_entries(artifacts)
         assert len(entries) == 1, f'Expected exactly one entry, got {entries}'
         entry = entries[0]
-        assert entry['agent'] == 'architect'
-        assert entry['steps_completed'] == ['step-good']
-        assert 'step-base' not in entry['steps_completed'], (
+        assert entry.steps_completed == ('step-good',)
+        assert 'step-base' not in entry.steps_completed, (
             'A base-reachable sha is not beyond-base work'
         )
-        assert 'step-bare' not in entry['steps_completed']
-        assert entry['committed'] is True
+        assert 'step-bare' not in entry.steps_completed
+        assert entry.is_work is True
 
     # -- (f) FAIL-CLOSED on a detector failure -----------------------------
 
@@ -1559,8 +1578,8 @@ class TestSkippedExecuteEntryRequiresBeyondBaseProvenance:
         }
         entries = _skipped_entries(artifacts)
         assert len(entries) == 1
-        assert set(entries[0]['steps_completed']) == {'pre-1', 'step-1', 'step-2'}
-        assert entries[0]['committed'] is True
+        assert set(entries[0].steps_completed) == {'pre-1', 'step-1', 'step-2'}
+        assert entries[0].is_work is True
         assert workflow._has_prior_implementation(wt_head=None).has_work is True
 
 
@@ -1579,7 +1598,7 @@ class TestSkippedExecuteEntryRequiresBeyondBaseProvenance:
 # On that path the steps were completed by an IMPLEMENTER, so the authoring-time
 # 'pre-satisfied via mark_step_committed' summary would be a false statement in
 # the durable record the reconciler and future architects read — the same harm
-# the honest 'architect' (not forged 'implementer') label avoids — and would
+# its own entry kind (not a forged implementer round) avoids — and would
 # re-list step ids the implementer entries already attribute, once per review
 # cycle. The merge-recovery motivation is already satisfied there by those
 # earlier work entries, so nothing is written; the fallback (a log with no work
@@ -1664,13 +1683,13 @@ class TestSkippedExecuteAtReEntry:
         entries = _skipped_entries(artifacts)
         assert len(entries) == 1, f'Expected the fallback entry, got {entries}'
         entry = entries[0]
-        assert entry['iteration'] == 3
-        assert set(entry['steps_completed']) == {'step-1', 'step-2'}
-        assert 'authoring time' not in entry['summary'], (
+        assert entry.iteration == 3
+        assert set(entry.steps_completed) == {'step-1', 'step-2'}
+        assert 'authoring time' not in entry.summary, (
             'The re-entry path must not claim authoring-time pre-satisfaction'
         )
-        assert 'mark_step_committed' not in entry['summary']
-        assert 're-entry' in entry['summary']
+        assert 'mark_step_committed' not in entry.summary
+        assert 're-entry' in entry.summary
         assert workflow._has_prior_implementation(wt_head=None).has_work is True
 
     async def test_authoring_path_keeps_the_pre_satisfied_summary(
@@ -1687,7 +1706,7 @@ class TestSkippedExecuteAtReEntry:
         assert _skip_event(workflow)['data']['execute_iterations'] == 0
         entries = _skipped_entries(artifacts)
         assert len(entries) == 1
-        assert entries[0]['summary'] == (
+        assert entries[0].summary == (
             'EXECUTE skipped — every plan step pre-satisfied at authoring time '
             'via mark_step_committed'
         )

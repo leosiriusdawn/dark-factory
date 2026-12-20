@@ -27,7 +27,7 @@ import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 from _unreadable_head import make_head_unreadable
 
-from orchestrator.artifacts import AgentAuthored, TaskArtifacts
+from orchestrator.artifacts import AgentAuthored, PlanStepRederive, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
@@ -383,8 +383,8 @@ class TestRederiveStepStatusDefensive:
         step = artifacts.read_plan()['steps'][0]
         assert step['status'] == 'pending'
         assert step['commit'] is None
-        entries, _ = artifacts.read_iteration_log()
-        assert not any(e.get('event') == 'plan_step_rederive' for e in entries), entries
+        entries, _ = artifacts.read_iteration_entries()
+        assert not any(isinstance(e, PlanStepRederive) for e in entries), entries
 
 
 # ---------------------------------------------------------------------------
@@ -418,12 +418,21 @@ class TestRederiveStepStatusLogEntry:
         result = await workflow._rederive_step_status_from_branch_state()
         assert result == ['step-1']
 
-        entries, _ = artifacts.read_iteration_log()
-        rederive_entries = [e for e in entries if e.get('event') == 'plan_step_rederive']
+        entries, _ = artifacts.read_iteration_entries()
+        rederive_entries = [e for e in entries if isinstance(e, PlanStepRederive)]
         assert len(rederive_entries) == 1, (
             f'Expected exactly one plan_step_rederive entry, got {rederive_entries}'
         )
-        assert rederive_entries[0]['rederived_steps'] == ['step-1']
+        assert rederive_entries[0].rederived_steps == ('step-1',)
+        assert rederive_entries[0].is_work is False
+        lines = [
+            json.loads(line)
+            for line in artifacts.artifact_path('iterations.jsonl').read_text().splitlines()
+        ]
+        [line] = [line for line in lines if line.get('kind') == 'plan_step_rederive']
+        assert (line['rederived_steps'], line['is_work'], line['source']) == (
+            ['step-1'], False, 'orchestrator',
+        )
 
     async def test_no_rederive_emits_no_log_entry(
         self, config, git_ops, task_assignment,
@@ -447,8 +456,8 @@ class TestRederiveStepStatusLogEntry:
         result = await workflow._rederive_step_status_from_branch_state()
         assert result == []
 
-        entries, _ = artifacts.read_iteration_log()
-        assert not any(e.get('event') == 'plan_step_rederive' for e in entries), (
+        entries, _ = artifacts.read_iteration_entries()
+        assert not any(isinstance(e, PlanStepRederive) for e in entries), (
             f'No plan_step_rederive entry should be written when nothing was '
             f're-derived; entries: {entries}'
         )
