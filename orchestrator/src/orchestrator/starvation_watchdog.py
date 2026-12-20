@@ -182,84 +182,119 @@ def _blocker_lines(blockers: Sequence[Blocker]) -> str:
     return '\n'.join(f'  - {b.module}: {b.kind.value} by task {b.owner}' for b in blockers)
 
 
+def _heal_blocked_text(
+    facts: CandidateFacts, cfg: StarvationWatchdogConfig, head: str, tail: str,
+) -> tuple[str, str]:
+    park = facts.park_block
+    assert park is not None and facts.heal_blocked_by
+    first = facts.heal_blocked_by[0]
+    summary = (
+        f'{head} main-health fix parked behind task {first.task_id}, whose '
+        f'merge request {first.request_id} waits in halted lane {first.lane}'
+    )
+    waiters = '\n'.join(
+        f'  - task {w.task_id}: merge request {w.request_id}, lane {w.lane} (halted)'
+        for w in facts.heal_blocked_by
+    )
+    detail = (
+        f'Task {facts.task_id} is a main-health fix.  It owns a live park '
+        f'{park.park_age_secs:.0f}s old (heal_blocked_by_merge_waiter_age_secs='
+        f'{cfg.heal_blocked_by_merge_waiter_age_secs}) on modules held by '
+        f'tasks whose merge requests wait in a halted merge lane:\n'
+        f'{waiters}\n\n'
+        f'This wait cannot end on its own.  A holder keeps its locks until its '
+        f'merge lands, and its lane resumes only after this fix lands.  The '
+        f'held lock is never preempted '
+        f'(plans/scheduler-dispatch-scoring-and-lock-layer-prd.md §7), and an '
+        f'auto-pin cannot help.  A human or the steward can cancel or requeue '
+        f'the waiter\'s merge request so it releases its locks.\n\n'
+        f'{tail}'
+    )
+    return summary, detail
+
+
+def _park_blocked_text(
+    facts: CandidateFacts, cfg: StarvationWatchdogConfig, head: str, tail: str,
+) -> tuple[str, str]:
+    park = facts.park_block
+    assert park is not None
+    summary = (
+        f'{head} parked {_hours(park.park_age_secs)} behind live holder '
+        f'task {park.blocking_holder}'
+    )
+    detail = (
+        f'Task {facts.task_id} owns a live park, and its module '
+        f'{park.blocking_module} is held by task {park.blocking_holder}.  The '
+        f'park is {park.park_age_secs:.0f}s old (park_blocked_age_secs='
+        f'{cfg.park_blocked_age_secs}).  An auto-pin cannot help: the task '
+        f'waits on that holder finishing, so check whether task '
+        f'{park.blocking_holder} is progressing or wedged.\n\n'
+        f'{tail}'
+    )
+    return summary, detail
+
+
+def _dual_text(
+    facts: CandidateFacts, cfg: StarvationWatchdogConfig, head: str, tail: str,
+    blockers: Sequence[Blocker],
+) -> tuple[str, str]:
+    age = facts.eligible_age_secs
+    summary = (
+        f'{head} eligible {_hours(age)}, {facts.skip_count} top-skips '
+        f'(threshold {cfg.skip_threshold}); first blocker {_first_blocker(blockers)}'
+    )
+    detail = (
+        f'Task {facts.task_id} has been dispatch-eligible for {age:.0f}s (idle_secs='
+        f'{cfg.idle_secs}) and was skipped {facts.skip_count} times as the '
+        f'top-scored candidate because it could not take its module locks.  '
+        f'No reservation has resolved the contention.\n\n'
+        f'{tail}'
+    )
+    return summary, detail
+
+
+def _lock_refused_text(
+    facts: CandidateFacts, cfg: StarvationWatchdogConfig, head: str, tail: str,
+    blockers: Sequence[Blocker],
+) -> tuple[str, str]:
+    age = facts.eligible_age_secs
+    summary = (
+        f'{head} eligible {_hours(age)}, refused its locks in '
+        f'{facts.lock_refusals} scans while lower-ranked tasks dispatched; '
+        f'first blocker {_first_blocker(blockers)}'
+    )
+    detail = (
+        f'Task {facts.task_id} has been dispatch-eligible for {age:.0f}s (idle_only_secs='
+        f'{cfg.idle_only_secs}) and in {facts.lock_refusals} scans was refused '
+        f'its module locks while a lower-ranked candidate dispatched, so its '
+        f'priority does not explain the wait: its locks do.\n\n'
+        f'{tail}'
+    )
+    return summary, detail
+
+
 def escalation_text(
     facts: CandidateFacts,
     gate: StarvationGate,
     cfg: StarvationWatchdogConfig,
     blockers: Sequence[Blocker],
 ) -> tuple[str, str]:
-    """The (summary, detail) of one task's watchdog escalation."""
-    tid, age = facts.task_id, facts.eligible_age_secs
-    head = f'{STARVATION_WATCHDOG_MARKER} [{gate.value}]: task {tid}'
-    counts = (
-        f'eligible_age_secs={age:.0f}, skip_count={facts.skip_count}, '
+    """The (summary, detail) of one task's watchdog escalation: one text builder per gate."""
+    head = f'{STARVATION_WATCHDOG_MARKER} [{gate.value}]: task {facts.task_id}'
+    tail = (
+        f'eligible_age_secs={facts.eligible_age_secs:.0f}, skip_count={facts.skip_count}, '
         f'lock_refusals={facts.lock_refusals}, skip_threshold={cfg.skip_threshold}'
+        f'\nBlockers:\n{_blocker_lines(blockers)}'
     )
-    if gate is StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER:
-        park = facts.park_block
-        assert park is not None and facts.heal_blocked_by
-        first = facts.heal_blocked_by[0]
-        summary = (
-            f'{head} main-health fix parked behind task {first.task_id}, whose '
-            f'merge request {first.request_id} waits in halted lane {first.lane}'
-        )
-        waiters = '\n'.join(
-            f'  - task {w.task_id}: merge request {w.request_id}, lane {w.lane} (halted)'
-            for w in facts.heal_blocked_by
-        )
-        detail = (
-            f'Task {tid} is a main-health fix.  It owns a live park '
-            f'{park.park_age_secs:.0f}s old (heal_blocked_by_merge_waiter_age_secs='
-            f'{cfg.heal_blocked_by_merge_waiter_age_secs}) on modules held by '
-            f'tasks whose merge requests wait in a halted merge lane:\n'
-            f'{waiters}\n\n'
-            f'This wait cannot end on its own.  A holder keeps its locks until its '
-            f'merge lands, and its lane resumes only after this fix lands.  The '
-            f'held lock is never preempted '
-            f'(plans/scheduler-dispatch-scoring-and-lock-layer-prd.md §7), and an '
-            f'auto-pin cannot help.  A human or the steward can cancel or requeue '
-            f'the waiter\'s merge request so it releases its locks.\n\n'
-            f'{counts}\nBlockers:\n{_blocker_lines(blockers)}'
-        )
-    elif gate is StarvationGate.PARK_BLOCKED:
-        park = facts.park_block
-        assert park is not None
-        summary = (
-            f'{head} parked {_hours(park.park_age_secs)} behind live holder '
-            f'task {park.blocking_holder}'
-        )
-        detail = (
-            f'Task {tid} owns a live park, and its module '
-            f'{park.blocking_module} is held by task {park.blocking_holder}.  The '
-            f'park is {park.park_age_secs:.0f}s old (park_blocked_age_secs='
-            f'{cfg.park_blocked_age_secs}).  An auto-pin cannot help: the task '
-            f'waits on that holder finishing, so check whether task '
-            f'{park.blocking_holder} is progressing or wedged.\n\n'
-            f'{counts}\nBlockers:\n{_blocker_lines(blockers)}'
-        )
-    elif gate is StarvationGate.DUAL:
-        summary = (
-            f'{head} eligible {_hours(age)}, {facts.skip_count} top-skips '
-            f'(threshold {cfg.skip_threshold}); first blocker {_first_blocker(blockers)}'
-        )
-        detail = (
-            f'Task {tid} has been dispatch-eligible for {age:.0f}s (idle_secs='
-            f'{cfg.idle_secs}) and was skipped {facts.skip_count} times as the '
-            f'top-scored candidate because it could not take its module locks.  '
-            f'No reservation has resolved the contention.\n\n'
-            f'{counts}\nBlockers:\n{_blocker_lines(blockers)}'
-        )
-    else:
-        summary = (
-            f'{head} eligible {_hours(age)}, refused its locks in '
-            f'{facts.lock_refusals} scans while lower-ranked tasks dispatched; '
-            f'first blocker {_first_blocker(blockers)}'
-        )
-        detail = (
-            f'Task {tid} has been dispatch-eligible for {age:.0f}s (idle_only_secs='
-            f'{cfg.idle_only_secs}) and in {facts.lock_refusals} scans was refused '
-            f'its module locks while a lower-ranked candidate dispatched, so its '
-            f'priority does not explain the wait: its locks do.\n\n'
-            f'{counts}\nBlockers:\n{_blocker_lines(blockers)}'
-        )
+    match gate:
+        case StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER:
+            summary, detail = _heal_blocked_text(facts, cfg, head, tail)
+        case StarvationGate.PARK_BLOCKED:
+            summary, detail = _park_blocked_text(facts, cfg, head, tail)
+        case StarvationGate.DUAL:
+            summary, detail = _dual_text(facts, cfg, head, tail, blockers)
+        case StarvationGate.LOCK_REFUSED:
+            summary, detail = _lock_refused_text(facts, cfg, head, tail, blockers)
+        case _:
+            assert_never(gate)
     return summary[:_SUMMARY_LIMIT], detail

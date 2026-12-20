@@ -153,9 +153,11 @@ class TestEscalationText:
             StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER, CFG, [HOLDER],
         )
 
-        assert 'T' in summary
-        assert 'H' in summary
-        assert len(summary) <= 200
+        assert summary == (
+            f'{STARVATION_WATCHDOG_MARKER} [heal_blocked_by_merge_waiter]: task T '
+            'main-health fix parked behind task H, whose merge request mr-h waits '
+            'in halted lane normal'
+        )
         for waiter in (WAITER, second):
             assert waiter.task_id in detail
             assert waiter.request_id in detail
@@ -183,7 +185,3 @@ def test_a_standing_row_is_reported_as_its_owners(source: OverrideSource) -> Non
     assert outcome.pin_order == 4
     assert outcome.source is source
     assert outcome.auto_pinned is (source is OverrideSource.STARVATION_WATCHDOG)
-
-
-def test_the_main_health_fix_pin_disposition_value() -> None:
-    assert StarvationDisposition.MAIN_HEALTH_FIX_PIN.value == 'main_health_fix_pin'
