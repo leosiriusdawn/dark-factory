@@ -1888,5 +1888,5 @@ class TestFetchEventsSince:
         store = EventStore(tmp_path / 'runs.db', 'run-A')
         store.db_path = tmp_path  # a directory where the file should be
 
-        with pytest.raises(Exception):  # noqa: B017 - whatever sqlite raises; the point is it is not swallowed
+        with pytest.raises(sqlite3.OperationalError):
             store.fetch_events_since(EventType.main_probe, datetime.now(UTC), fire_safe=False)
