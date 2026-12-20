@@ -175,6 +175,25 @@ class TestRowsWithMissingParts:
 
         assert held.links[0].flag is LinkFlag.NO_LIVE_REQUEST
 
+    def test_a_second_reservation_a_verifying_task_owns_is_held_without_verify(self):
+        # Reservations are keyed by owner REQUEST id, so a task with two live
+        # requests can own two; the verify row carries one, never both, and the
+        # other must still be listed rather than dropped.
+        reply = _reply()
+        second = copy.deepcopy(_reservation_wire(reply))
+        second['link_task_ids'] = ['777']
+        reply['chain_reservations'].append(second)
+
+        reading = project_verifying_now(reply)
+
+        chain = reading.verifies[0].chain
+        assert chain is not None
+        assert [link.task_id for link in chain.links] == ['10621']
+        assert [
+            (held.owner_task_id, [link.task_id for link in held.links])
+            for held in reading.held_without_verify
+        ] == [('14669', ['777'])]
+
     def test_a_verify_with_no_reservation_has_no_chain(self):
         reply = _reply()
         reply['chain_reservations'] = []

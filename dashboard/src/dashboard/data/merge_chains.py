@@ -2,7 +2,7 @@
 
 One purpose: :func:`project_verifying_now` turns ONE orchestrator
 ``get_merge_queue`` reply into the merge verifies running now, each with the
-chain it is building, plus any reserved chain whose owner has no verify
+chain it is building, plus any reserved chain no verify row carries
 (PRD ``plans/merge-chain-visibility-prd.md`` D18, D20, §8.3). It is pure: the
 probe that holds the reply stamps the result as a Datum
 (``dashboard/src/dashboard/data/merge_queue.py::_probe_live_one``), so this
@@ -351,9 +351,13 @@ def project_verifying_now(reply: Mapping[str, object]) -> VerifyingNow:
 
     Each verify in ``restart_drain.verifies_in_flight[]`` becomes a row, in
     served order, with the base main sha of the first ``entries[]`` row of its
-    task that carries a ``verify_base`` and the reservation its task owns (the
-    first, when one task owns two). A reservation whose owner has no verify is
-    listed under ``held_without_verify``.
+    task that carries a ``verify_base`` and the reservation its task owns.
+    Every reservation no verify row carries is listed under
+    ``held_without_verify``: one whose owner has no verify, and also a second
+    one a verifying task owns. Reservations are keyed by owner REQUEST id
+    (``orchestrator/src/orchestrator/merge_lane/chain_reservation.py::ChainReservations``),
+    so a task with two live requests can own two, and a verify row carries
+    only the first; the other is listed rather than dropped.
 
     Raises:
         ReplyUnreadable: *reply* has no ``restart_drain`` (it predates task
@@ -367,12 +371,19 @@ def project_verifying_now(reply: Mapping[str, object]) -> VerifyingNow:
     for reservation in reservations:
         reservation_of.setdefault(reservation.owner_task_id, reservation)
     verifying = {verify.task_id for verify in verifies}
+    # By identity, not equality: two reservations with equal fields are still
+    # two, and only the one a verify row carries is accounted for there.
+    carried = {
+        id(reservation)
+        for task_id, reservation in reservation_of.items()
+        if task_id in verifying
+    }
     return VerifyingNow(
         verifies=tuple(_verify_row(verify, entries, reservation_of) for verify in verifies),
         held_without_verify=tuple(
             _chain(reservation, entries, None)
             for reservation in reservations
-            if reservation.owner_task_id not in verifying
+            if id(reservation) not in carried
         ),
     )
 
