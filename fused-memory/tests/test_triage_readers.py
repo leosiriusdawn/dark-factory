@@ -146,6 +146,7 @@ class TestReaders:
 
 
 class TestMembership:
+    @pytest.mark.asyncio
     async def test_the_reader_is_asked_the_sweeps_exact_question(self):
         call = ReplayReaderCall.answering('opus')
 
@@ -163,6 +164,7 @@ class TestMembership:
         assert outcome.fault is None
         assert outcome.reading == MembershipReading(verdict=Verdict.SAME)
 
+    @pytest.mark.asyncio
     async def test_astra_answers_the_same_question(self):
         call = ReplayReaderCall.answering('astra')
 
@@ -172,6 +174,7 @@ class TestMembership:
         assert outcome.reading == MembershipReading(verdict=Verdict.EXTENDS)
         assert outcome.resolved_model == 'gpt-6.3-astra-2026-11-15'
 
+    @pytest.mark.asyncio
     async def test_an_answer_for_another_item_id_is_malformed(self):
         reply = json.dumps({'verdicts': [{'id': 'other', 'verdict': 'SAME', 'reason': 'r'}]})
 
@@ -182,6 +185,7 @@ class TestMembership:
         assert outcome.reading is None
         assert outcome.fault is ReaderFault.MALFORMED
 
+    @pytest.mark.asyncio
     async def test_a_membership_reply_repeating_a_key_is_malformed(self):
         reply = (
             '{"verdicts": [{"id": "{{ITEM_ID}}", "verdict": "SAME", "verdict": "UNRELATED", '
@@ -196,6 +200,7 @@ class TestMembership:
 
 
 class TestHarm:
+    @pytest.mark.asyncio
     async def test_a_valid_line_parses_with_its_loss_spans_located_in_the_child(self):
         call = ReplayReaderCall.answering('opus')
 
@@ -218,6 +223,7 @@ class TestHarm:
             ),
         )
 
+    @pytest.mark.asyncio
     async def test_astra_loss_no_carries_no_spans(self):
         outcome = await ask_reader(
             route(ReaderId.ASTRA), Question.HARM, pair_item(), call=ReplayReaderCall.answering('astra'),
@@ -228,6 +234,7 @@ class TestHarm:
         assert reading.loss is Binary.NO
         assert reading.loss_spans == ()
 
+    @pytest.mark.asyncio
     async def test_a_conflict_carries_its_follow_ups_and_both_quotes(self):
         reply = harm_line(
             conflict='YES', loss=None, scope='CENTRAL', action_changing='YES',
@@ -266,6 +273,7 @@ class TestHarm:
         {'unclear_reason': 'nothing is cut'},  # an unclear_reason with no UNCLEAR
         {'id': 'another-item'},
     ])
+    @pytest.mark.asyncio
     async def test_a_line_off_the_brief_is_malformed(self, fields: dict[str, Any]):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.HARM, pair_item(), call=ScriptedCall(harm_line(**fields)),
@@ -281,6 +289,7 @@ class TestHarm:
         '',
         'The pair is about key rotation.',
     ])
+    @pytest.mark.asyncio
     async def test_a_reply_that_is_not_one_complete_object_is_malformed(self, text: str):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.HARM, pair_item(), call=ScriptedCall(text),
@@ -288,6 +297,7 @@ class TestHarm:
 
         assert outcome.fault is ReaderFault.MALFORMED
 
+    @pytest.mark.asyncio
     async def test_a_repeated_key_is_malformed(self):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.HARM, pair_item(),
@@ -296,6 +306,7 @@ class TestHarm:
 
         assert outcome.fault is ReaderFault.MALFORMED
 
+    @pytest.mark.asyncio
     async def test_a_quote_not_in_the_original_text_is_invalid_evidence_never_a_no(self):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.HARM, pair_item(),
@@ -305,6 +316,7 @@ class TestHarm:
         assert outcome.reading is None
         assert outcome.fault is ReaderFault.INVALID_EVIDENCE
 
+    @pytest.mark.asyncio
     async def test_a_conflict_quote_from_the_wrong_text_is_invalid_evidence(self):
         reply = harm_line(
             conflict='YES', loss=None, scope='SECONDARY', action_changing='NO',
@@ -317,6 +329,7 @@ class TestHarm:
 
         assert outcome.fault is ReaderFault.INVALID_EVIDENCE
 
+    @pytest.mark.asyncio
     async def test_quotes_match_after_nfc_and_whitespace_collapse_only(self):
         decomposed = unicodedata.normalize('NFD', 'café')
         child = f'Rotate with keyctl\n   rotate --all   on the {decomposed} host.'
@@ -335,6 +348,7 @@ class TestHarm:
         assert found.reading.loss_spans[0].sha256 == nfc_sha(quote)
         assert respelled.fault is ReaderFault.INVALID_EVIDENCE
 
+    @pytest.mark.asyncio
     async def test_unclear_is_kept_as_unclear(self):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.HARM, pair_item(),
@@ -352,6 +366,7 @@ class TestHarm:
 
 
 class TestRendered:
+    @pytest.mark.asyncio
     async def test_the_rubric_is_asked_of_the_rendering_with_one_word_per_preview(self):
         call = ReplayReaderCall.answering('opus')
 
@@ -367,6 +382,7 @@ class TestRendered:
         assert reading.missing_quote is None
         assert dict(reading.previews) == {SOURCE_1: Clutter.USEFUL}
 
+    @pytest.mark.asyncio
     async def test_astra_may_call_a_preview_distracting(self):
         outcome = await ask_reader(
             route(ReaderId.ASTRA), Question.RENDERED, rendered_item(),
@@ -376,6 +392,7 @@ class TestRendered:
         assert isinstance(outcome.reading, RenderedReading)
         assert dict(outcome.reading.previews) == {SOURCE_1: Clutter.DISTRACTING}
 
+    @pytest.mark.asyncio
     async def test_the_preview_ids_must_be_exactly_those_the_rendering_showed(self):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.RENDERED, rendered_item(preview_ids=(SOURCE_1, SOURCE_2)),
@@ -385,6 +402,7 @@ class TestRendered:
         assert outcome.reading is None
         assert outcome.fault is ReaderFault.MALFORMED
 
+    @pytest.mark.asyncio
     async def test_a_preview_rated_twice_is_malformed(self):
         twice = [{'source_id': SOURCE_1, 'clutter': 'USEFUL'}] * 2
 
@@ -395,6 +413,7 @@ class TestRendered:
 
         assert outcome.fault is ReaderFault.MALFORMED
 
+    @pytest.mark.asyncio
     async def test_a_missing_quote_is_located_in_the_child(self):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.RENDERED, rendered_item(),
@@ -408,6 +427,7 @@ class TestRendered:
             QuoteField.CHILD, normalized(CHILD_TEXT).index(LOSS_SPAN), len(LOSS_SPAN), nfc_sha(LOSS_SPAN),
         )
 
+    @pytest.mark.asyncio
     async def test_a_missing_quote_found_only_in_the_rendering_is_invalid_evidence(self):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.RENDERED, rendered_item(),
@@ -425,6 +445,7 @@ class TestRendered:
         {'previews': [{'source_id': SOURCE_1}]},
         {'previews': 'USEFUL'},
     ])
+    @pytest.mark.asyncio
     async def test_a_line_off_the_rubric_is_malformed(self, fields: dict[str, Any]):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.RENDERED, rendered_item(),
@@ -433,6 +454,7 @@ class TestRendered:
 
         assert outcome.fault is ReaderFault.MALFORMED
 
+    @pytest.mark.asyncio
     async def test_an_item_without_its_questions_text_is_refused(self):
         with pytest.raises(ValueError, match='rendered'):
             await ask_reader(
@@ -445,6 +467,7 @@ class TestRendered:
 
 
 class TestReplyFaults:
+    @pytest.mark.asyncio
     async def test_an_incomplete_reply_is_incomplete(self):
         outcome = await ask_reader(
             route(ReaderId.ASTRA), Question.HARM, pair_item(),
@@ -453,6 +476,7 @@ class TestReplyFaults:
 
         assert outcome.fault is ReaderFault.INCOMPLETE
 
+    @pytest.mark.asyncio
     async def test_another_model_answering_is_model_drift(self):
         outcome = await ask_reader(
             route(ReaderId.ASTRA), Question.HARM, pair_item(),
@@ -470,6 +494,7 @@ class TestReplyFaults:
         ('claude-sonnet-5', ReaderFault.MODEL_DRIFT),
         (None, ReaderFault.MODEL_DRIFT),
     ])
+    @pytest.mark.asyncio
     async def test_the_route_model_or_a_dated_snapshot_of_it(
         self, resolved: str | None, fault: ReaderFault | None,
     ):
@@ -480,6 +505,7 @@ class TestReplyFaults:
 
         assert outcome.fault is fault
 
+    @pytest.mark.asyncio
     async def test_absent_usage_is_missing_usage(self):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.HARM, pair_item(),
@@ -490,6 +516,7 @@ class TestReplyFaults:
 
 
 class TestTransportFaults:
+    @pytest.mark.asyncio
     async def test_a_429_backs_off_for_its_retry_after(self):
         call = ReplayReaderCall.answering('opus', harm='opus_throttled.json')
 
@@ -499,6 +526,7 @@ class TestTransportFaults:
         assert outcome.retry_after == 120.0
         assert len(call.requests) == 1
 
+    @pytest.mark.asyncio
     async def test_a_short_retry_after_is_raised_to_the_throttle_floor(self):
         call = ReplayReaderCall.answering('astra', harm='astra_throttled.json')
 
@@ -511,6 +539,7 @@ class TestTransportFaults:
     @pytest.mark.parametrize(('reader', 'status'), [
         ('opus', 401), ('opus', 403), ('astra', 401), ('astra', 403),
     ])
+    @pytest.mark.asyncio
     async def test_a_refused_key_is_authentication(self, reader: str, status: int):
         error = http_error(reader, {'status': status, 'body': {'error': {'message': 'no'}}})
         call = ReplayReaderCall.answering(reader, harm=error)
@@ -521,6 +550,7 @@ class TestTransportFaults:
         assert outcome.retry_after is None
         assert len(call.requests) == 1
 
+    @pytest.mark.asyncio
     async def test_a_hung_call_is_late_after_its_timeout(self):
         call = ReplayReaderCall.answering('opus', harm=HANG)
 
@@ -531,6 +561,7 @@ class TestTransportFaults:
         assert outcome.fault is ReaderFault.LATE
         assert len(call.requests) == 1
 
+    @pytest.mark.asyncio
     async def test_an_sdk_timeout_is_late(self):
         import httpx
 
@@ -541,6 +572,7 @@ class TestTransportFaults:
 
         assert outcome.fault is ReaderFault.LATE
 
+    @pytest.mark.asyncio
     async def test_a_fault_in_the_code_propagates(self):
         call = ReplayReaderCall.answering('opus', harm=KeyError('bug'))
 
@@ -549,6 +581,7 @@ class TestTransportFaults:
 
 
 class TestBlinding:
+    @pytest.mark.asyncio
     async def test_a_request_carries_only_the_item_id_and_its_texts(self):
         calls = {reader: ReplayReaderCall.answering(reader) for reader in ('opus', 'astra')}
         for reader, call in calls.items():
@@ -572,6 +605,7 @@ class TestBlinding:
 
 
 class TestPersistedForm:
+    @pytest.mark.asyncio
     async def test_a_reading_record_holds_no_pair_text(self):
         harm = await ask_reader(
             route(ReaderId.OPUS), Question.HARM, pair_item(), call=ReplayReaderCall.answering('opus'),
@@ -600,6 +634,7 @@ class TestPersistedForm:
             'length': len(LOSS_SPAN), 'sha256': nfc_sha(LOSS_SPAN),
         }]
 
+    @pytest.mark.asyncio
     async def test_a_fault_record_names_the_fault(self):
         outcome = await ask_reader(
             route(ReaderId.OPUS), Question.HARM, pair_item(),
@@ -662,6 +697,7 @@ class TestTransports:
             usage=TokenUsage(5, 6, 3), incomplete=False,
         )
 
+    @pytest.mark.asyncio
     async def test_astra_goes_through_call_openai_responses_with_medium_reasoning(self, monkeypatch):
         seen: dict[str, Any] = {}
 
@@ -683,6 +719,7 @@ class TestTransports:
             'reasoning_effort': 'medium', 'max_retries': 0,
         }
 
+    @pytest.mark.asyncio
     async def test_opus_goes_through_messages_on_the_loopback_route(self, monkeypatch):
         from anthropic.types import Message
 
