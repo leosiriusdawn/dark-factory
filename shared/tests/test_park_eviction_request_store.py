@@ -1,6 +1,6 @@
 """Tests for the ParkEvictionRequestStore SQLite persistence layer.
 
-Mirrors test_overrides.py TestSchema pattern for schema/WAL introspection.
+Mirrors test_scheduler_overrides.py TestSchema pattern for schema/WAL introspection.
 """
 
 from __future__ import annotations
@@ -8,14 +8,12 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from orchestrator.config import OrchestratorConfig
-
 
 class TestSchema:
     def test_creates_table_and_wal_on_init(self, tmp_path: Path) -> None:
         """Constructing the store auto-creates parent dirs, the DB file,
         the park_eviction_requests table, and enables WAL journal mode."""
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         db_path = tmp_path / 'sub' / 'park_eviction_requests.db'
         _store = ParkEvictionRequestStore(db_path)
@@ -43,7 +41,7 @@ class TestSchema:
 
     def test_table_columns(self, tmp_path: Path) -> None:
         """The table has exactly the columns task_id, project_root, requested_at."""
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         db_path = tmp_path / 'park_eviction_requests.db'
         _store = ParkEvictionRequestStore(db_path)
@@ -61,20 +59,11 @@ class TestSchema:
 
         assert cols == {'task_id', 'project_root', 'requested_at'}
 
-    def test_from_config_uses_canonical_path(self, tmp_path: Path) -> None:
-        """from_config builds the store at config.park_eviction_requests_db_path."""
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
-
-        config = OrchestratorConfig(project_root=tmp_path)
-        store = ParkEvictionRequestStore.from_config(config)
-        expected = tmp_path / 'data' / 'orchestrator' / 'park_eviction_requests.db'
-        assert store.db_path == expected
-
 
 class TestEnqueue:
     def test_enqueue_inserts_well_formed_row(self, tmp_path: Path) -> None:
         """enqueue(task_id, project_root) inserts one row with non-empty requested_at."""
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         store.enqueue('task-1', '/proj/root')
@@ -95,7 +84,7 @@ class TestEnqueue:
 
     def test_enqueue_with_explicit_requested_at_round_trips(self, tmp_path: Path) -> None:
         """Explicit requested_at is stored verbatim and returned in the stored row."""
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         explicit_ts = '2026-01-15T09:30:00+00:00'
@@ -115,7 +104,7 @@ class TestEnqueue:
 
     def test_enqueue_same_task_id_twice_both_rows_stored(self, tmp_path: Path) -> None:
         """Enqueueing the same task_id twice creates two rows (no uniqueness constraint)."""
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         store.enqueue('dup', '/proj/root')
@@ -133,7 +122,7 @@ class TestDrain:
         self, tmp_path: Path
     ) -> None:
         """drain(project_root) returns the queued task_ids AND deletes them."""
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         store.enqueue('T1', '/proj')
@@ -148,7 +137,7 @@ class TestDrain:
 
     def test_drain_is_project_root_scoped(self, tmp_path: Path) -> None:
         """drain(A) leaves rows for project B untouched."""
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
         store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
         store.enqueue('TA', '/proj/A')
@@ -162,20 +151,21 @@ class TestDrain:
         assert result_b == ['TB']
 
     def test_drain_matches_enqueue_after_normalization(self, tmp_path: Path) -> None:
-        """drain() matches enqueue() even when path forms differ (normalization contract).
+        """drain() matches enqueue() even when the two path spellings differ.
 
-        Pins the canonical-form contract: if the fused-memory ε-layer enqueues
-        with the resolved absolute path and the scheduler drains with the same
-        resolved path, the WHERE project_root=? filter must match.
+        Pins the canonical-form contract: the fused-memory tool may enqueue
+        under a non-canonical spelling (a trailing slash, a ``..`` segment)
+        while the scheduler drains under the resolved path, and the
+        ``WHERE project_root=?`` filter must still match.
         """
-        from orchestrator.park_eviction_requests import ParkEvictionRequestStore, _canonical_root
+        from shared.scheduler_overrides import ParkEvictionRequestStore
 
+        project = tmp_path / 'myproject'
+        project.mkdir()
+        (tmp_path / 'other').mkdir()
         store = ParkEvictionRequestStore(tmp_path / 'park_eviction_requests.db')
-        # Use the resolved path (as config.project_root produces) for enqueue.
-        resolved = _canonical_root(str(tmp_path / 'myproject'))
-        store.enqueue('T1', resolved)
+        store.enqueue('T1', str(tmp_path / 'other' / '..' / 'myproject') + '/')
 
-        # drain() with the same canonical form must find the row.
-        result = store.drain(resolved)
-        assert result == ['T1']
+        resolved = str(Path(project).resolve())
+        assert store.drain(resolved) == ['T1']
         assert store.drain(resolved) == []
