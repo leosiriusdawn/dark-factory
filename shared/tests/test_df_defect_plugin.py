@@ -493,22 +493,38 @@ def test_runtime_fixture(runtime_error):
 
 def test_call_phase_import():
     from json import definitely_absent_fn
+
+
+def test_multiline_message():
+    raise RuntimeError('the first line\\nthe second line\\nthe third line')
+
+
+def test_long_message():
+    raise ValueError('x' * 600)
 """
 
 
-def _record(side_outcome, exc_type=None, module=None, symbol=None, owner_type=None):
+def _record(side_outcome, exc_type=None, module=None, symbol=None, owner_type=None, message=None):
     return {
         'side_outcome': side_outcome,
         'exc_type': exc_type,
         'module': module,
         'symbol': symbol,
         'owner_type': owner_type,
+        'message': message,
     }
+
+
+#: The plugin's message cap, the value of orchestrator/src/orchestrator/junit_executions.py::MESSAGE_MAX_CHARS.
+_MESSAGE_CAP = 500
+
+#: The child runs this interpreter, so its ImportError names the same json package path.
+_ABSENT_FN_MESSAGE = f"cannot import name 'definitely_absent_fn' from 'json' ({json.__file__})"
 
 
 _EXPECTED_OUTCOMES_B = {
     'tests/test_b.py::test_pass': _record('passed'),
-    'tests/test_b.py::test_assert': _record('failed', 'builtins.AssertionError'),
+    'tests/test_b.py::test_assert': _record('failed', 'builtins.AssertionError', message='assert False'),
     'tests/test_b.py::test_skip': _record('skipped'),
     'tests/test_b.py::test_xfail': _record('skipped'),
     'tests/test_b.py::test_attribute_fixture': _record(
@@ -517,24 +533,34 @@ _EXPECTED_OUTCOMES_B = {
         module='json',
         symbol='definitely_absent_attr',
         owner_type='builtins.module',
+        message="module 'json' has no attribute 'definitely_absent_attr'",
     ),
     'tests/test_b.py::test_nameless_import_fixture': _record(
-        'error_unattributed', 'builtins.ImportError', module='m'
+        'error_unattributed', 'builtins.ImportError', module='m', message='cannot import'
     ),
-    'tests/test_b.py::test_runtime_fixture': _record('error_unattributed', 'builtins.RuntimeError'),
+    'tests/test_b.py::test_runtime_fixture': _record('error_unattributed', 'builtins.RuntimeError', message='boom'),
     'tests/test_b.py::test_call_phase_import': _record(
-        'failed', 'builtins.ImportError', module='json', symbol='definitely_absent_fn'
+        'failed', 'builtins.ImportError', module='json', symbol='definitely_absent_fn', message=_ABSENT_FN_MESSAGE
     ),
+    'tests/test_b.py::test_multiline_message': _record(
+        'failed', 'builtins.RuntimeError', message='the first line'
+    ),
+    'tests/test_b.py::test_long_message': _record('failed', 'builtins.ValueError', message='x' * _MESSAGE_CAP),
 }
 
 _EXPECTED_OUTCOMES_C = {
     'tests/test_new_symbol.py': _record(
-        'error_attributed', 'builtins.ImportError', module='json', symbol='definitely_absent_fn'
+        'error_attributed',
+        'builtins.ImportError',
+        module='json',
+        symbol='definitely_absent_fn',
+        message=_ABSENT_FN_MESSAGE,
     ),
     'tests/test_new_module.py': _record(
         'error_attributed',
         'builtins.ModuleNotFoundError',
         module='definitely_absent_module_7045',
+        message="No module named 'definitely_absent_module_7045'",
     ),
     'tests/test_ok.py::test_ok': _record('passed'),
 }
@@ -612,6 +638,18 @@ class TestOutcomeRecorder:
         serial = _read_outcomes(outcome_runs(name, 'serial')[1])
         xdist = _read_outcomes(outcome_runs(name, 'xdist')[1])
         assert serial == xdist
+
+    @pytest.mark.large
+    @pytest.mark.parametrize('label', ['serial', 'xdist'])
+    def test_a_multi_line_message_is_recorded_as_its_first_line(self, outcome_runs, label):
+        _, path = outcome_runs('B', label)
+        assert _read_outcomes(path)['tests/test_b.py::test_multiline_message']['message'] == 'the first line'
+
+    @pytest.mark.large
+    @pytest.mark.parametrize('label', ['serial', 'xdist'])
+    def test_a_message_longer_than_the_cap_is_truncated_to_it(self, outcome_runs, label):
+        _, path = outcome_runs('B', label)
+        assert _read_outcomes(path)['tests/test_b.py::test_long_message']['message'] == 'x' * _MESSAGE_CAP
 
     @pytest.mark.large
     def test_no_option_writes_no_outcome_file(self, tmp_path, item_deadline):
