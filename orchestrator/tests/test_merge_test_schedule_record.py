@@ -172,6 +172,21 @@ class TestCredited:
         )
         assert credited(None, ENUMERATION, PREFIXES, verify) == {'a': _all(A1, A2)}
 
+    @pytest.mark.defect('review:12427:4c0999b1c7c8')
+    def test_suppressed_ids_walk_the_enumeration_a_bounded_number_of_times(self):
+        # INV-8: mapping K failing ids to files walks the enumeration once per verdict, not once per id.
+        def walks_for(count: int) -> int:
+            ids = tuple(f'tests.test_3::t{n}' for n in range(count))
+            enumeration = _CountingEnumeration(ENUMERATION)
+            verify = _verify(
+                *_green('a', 'b'), flake_suppression=_suppression(*ids),
+                failing_test_ids=list(ids), failing_test_ids_by_module={'b': list(ids)},
+            )
+            assert credited(None, enumeration, PREFIXES, verify) == {'a': _all(A1, A2)}
+            return enumeration.walks
+
+        assert walks_for(500) == walks_for(1)
+
     def test_an_unmappable_suppressed_id_withholds_everything(self):
         verify = _verify(*_green('a', 'b'), flake_suppression=_suppression('elsewhere.test_z::t'))
         assert credited(None, ENUMERATION, PREFIXES, verify) == {}
@@ -189,6 +204,19 @@ class TestCredited:
         nested = 'a/sub/tests/test_5.py'
         verify = _verify(*_green('a'), module_leg_unit('a/sub', Leg.TEST, 1), passed=False)
         assert credited(None, (*ENUMERATION, nested), ('a', 'a/sub', 'b'), verify) == {'a': _all(A1, A2)}
+
+
+class _CountingEnumeration(tuple):
+    """An enumeration that counts how many times it is walked."""
+
+    def __new__(cls, paths):
+        enumeration = super().__new__(cls, paths)
+        enumeration.walks = 0
+        return enumeration
+
+    def __iter__(self):
+        self.walks += 1
+        return super().__iter__()
 
 
 def _suppression(*test_ids: str) -> FlakeSuppression:
