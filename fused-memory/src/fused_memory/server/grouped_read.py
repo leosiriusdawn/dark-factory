@@ -54,7 +54,7 @@ from fused_memory.memory_metadata import EXPERIMENTAL_KEY_PREFIX, SUPERSEDED_BY_
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult, mem0_hit_attribution
 from fused_memory.utils.async_utils import gather_collect
-from fused_memory.utils.clip_disclosure import elide_text
+from fused_memory.utils.clip_disclosure import TextClip, elide_text
 from fused_memory.utils.mem0_content_keys import mem0_payload_text
 
 if TYPE_CHECKING:
@@ -238,12 +238,21 @@ def is_contested_child(meta: Mapping[str, Any] | None) -> bool:
     return bool((meta or {}).get(CONTESTED_METADATA_KEY))
 
 
+def amendment_clip(text: str, cap: int = DEFAULT_AMENDMENT_TEXT_CHARS) -> TextClip:
+    """The single text rule for a nested body: *text* up to *cap*, and the fact of any cut.
+
+    ``server/related_notes.py`` reads the fact too, so a related-note preview
+    quotes exactly what an amendment would and says when it was cut.
+    """
+    return elide_text(text, cap, field='content')
+
+
 def amendment_text(text: str, cap: int = DEFAULT_AMENDMENT_TEXT_CHARS) -> str:
     """What a reader of the parent sees of an amendment: *text* up to *cap*, a cut marked and counted."""
-    return elide_text(text, cap, field='content').text
+    return amendment_clip(text, cap).text
 
 
-def _nested_entry_metadata(meta: Mapping[str, Any] | None) -> dict[str, str]:
+def nested_entry_metadata(meta: Mapping[str, Any] | None) -> dict[str, str]:
     """The metadata a nested entry carries, projected from *meta* for the wire.
 
     A PROJECTION over :data:`NESTED_ENTRY_METADATA_KEYS`, never the payload
@@ -284,11 +293,11 @@ def _amendment_entry(row: Mapping[str, Any], amendment_text_chars: int) -> dict[
         entry['contested'] = True
     # The child's ORIGIN project and supersession mark, so a consumer holding
     # only this entry can still classify the body it carries — see
-    # :func:`_nested_entry_metadata`.  Omitted (never ``{}``) when the child
+    # :func:`nested_entry_metadata`.  Omitted (never ``{}``) when the child
     # carries none, matching the fault-only/omit-when-absent convention
     # ``contested`` and ``truncated`` already follow: the common corpus is
     # untagged and pays no wire cost.
-    if projected := _nested_entry_metadata(payload):
+    if projected := nested_entry_metadata(payload):
         entry['metadata'] = projected
     return entry
 
@@ -623,7 +632,7 @@ def _pin_matched_child(block: dict[str, Any], hit: Any) -> None:
     regression this function exists to stop.
 
     A pinned entry also carries the child's ORIGIN-PROJECT TAGS and
-    supersession mark (see :func:`_nested_entry_metadata`) alongside ``kind``,
+    supersession mark (see :func:`nested_entry_metadata`) alongside ``kind``,
     because a pinned body is agent-visible content — the orchestrator briefing
     renders it verbatim into a dispatched agent's prompt — and a reader can
     only classify it if that metadata rides along with the body.
@@ -662,13 +671,13 @@ def _pin_matched_child(block: dict[str, Any], hit: Any) -> None:
         'kind': meta.get('kind'),
         'matched': True,
     }
-    # Omitted (never ``{}``) when untagged — see :func:`_nested_entry_metadata`.
-    if projected := _nested_entry_metadata(meta):
+    # Omitted (never ``{}``) when untagged — see :func:`nested_entry_metadata`.
+    if projected := nested_entry_metadata(meta):
         entry['metadata'] = projected
     pinned.append(entry)
 
 
-def _represented_ids(parent_block: Mapping[str, Any] | None) -> set[str]:
+def represented_child_ids(parent_block: Mapping[str, Any] | None) -> set[str]:
     """Every child id *parent_block* demonstrably accounts for.
 
     A listed amendment names the child whose text it carries; a pin
@@ -714,7 +723,7 @@ def _suppress_child(
     if not isinstance(child_id, str) or not child_id:
         # Neither pinnable nor checkable — so it cannot be shown to be there.
         return False
-    return child_id in _represented_ids(parent_block)
+    return child_id in represented_child_ids(parent_block)
 
 
 async def group_search_results(
