@@ -460,6 +460,14 @@ class EventType(StrEnum):
     # -- and are null unless that verify was another request's, not its own.
     # The serializer is merge_lane/types.py::TerminalOutcomeRecord.merge_finalized_data.
     merge_finalized = 'merge_finalized'
+    # One review checkpoint that RAN (task 5343); a skipped or capped review
+    # emits nothing.  Payload: {review_id, mode, findings_count, tasks_filed,
+    # cost_usd, reviewed_through, landings_covered}, where reviewed_through is
+    # the events-table id of the newest 'done' merge_finalized row the review
+    # covered.  Serializer:
+    # orchestrator/src/orchestrator/review_cadence.py::ReviewRun.event_data;
+    # reader: orchestrator/src/orchestrator/review_cadence.py::read_review_backlog.
+    review_checkpoint_run = 'review_checkpoint_run'
     # Unconditional observability of the generic merge-blocked fall-through in
     # TaskWorkflow._submit_to_merge_queue.  Emitted BEFORE _mark_blocked and
     # ungated by has_open_l1, so `merge_finalized state=blocked` can never again

@@ -166,7 +166,7 @@ class TestTaskReportFromRun:
     def test_a_done_run(self):
         terminal = TerminalReport(
             outcome=WorkflowOutcome.DONE, reason='', phase=WorkflowState.DONE, detail='',
-            category=None, merge_sha='m' * 40,
+            category=None,
         )
 
         report = task_report_from_run(
@@ -180,7 +180,7 @@ class TestTaskReportFromRun:
             verify_attempts=2, review_cycles=2, steward_cost_usd=0.5, steward_invocations=1,
             completed_at=_COMPLETED_AT, block_reason='', block_detail='', block_phase='',
             block_category='', counts_against_requeue_cap=True, api_error_status=None,
-            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None, merge_sha='m' * 40,
+            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None,
         )
 
     def test_a_blocked_run_names_the_phase_it_blocked_from(self):
@@ -203,7 +203,7 @@ class TestTaskReportFromRun:
             completed_at=_COMPLETED_AT, block_reason='hard_cancel: drain',
             block_detail='3 tests failed', block_phase='verify', block_category='task_failure',
             counts_against_requeue_cap=False, api_error_status=429,
-            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None, merge_sha=None,
+            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None,
         )
 
 

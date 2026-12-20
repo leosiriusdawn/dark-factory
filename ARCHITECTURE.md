@@ -507,13 +507,24 @@ For a normal task, `TaskWorkflow._drive()`
    (historically several specialists, since consolidated) — reads the diff
    read-only and submits a verdict via a stdio verdict-tools MCP. Blocking
    issues trigger a bounded replan/amendment cycle (`max_review_cycles`/
-   `max_amendment_rounds`). Independently, every `review.interval` merges
-   (default 40), a `ReviewCheckpoint` runs `deep_reviewer` across
-   recently-merged modules for cross-task integration issues, filing its own
-   tasks/escalations if it finds any. The merge count lives in the
-   orchestrator process's memory
-   (`orchestrator/src/orchestrator/review_checkpoint.py::ReviewCheckpoint.should_trigger`),
-   so a restart resets it; task 5343 tracks deriving it from run events.
+   `max_amendment_rounds`). Independently, a `ReviewCheckpoint` runs
+   `deep_reviewer` for cross-task integration issues. Its prompt tells it to
+   file at most three coalesced tasks per review, to amend an open task that
+   already carries a finding rather than file it again, and to escalate the
+   overflow or drop it if minor. That cap is an instruction, not a hard
+   limit: `tasks_filed` and `tasks_amended` on the review's
+   `review_checkpoint_run` row measure what it did. A focused review, over
+   the modules those landings changed, is due every `review.interval`
+   landings (default 40): `merge_finalized` events whose request advanced main
+   (state `done` or `done_wip_recovery`) since the last
+   `review_checkpoint_run`. A full review is due once
+   `review.full_review_min_tasks` landings and
+   `review.full_review_min_interval_secs` have both passed since the last
+   full run. The check fires from the merge worker's `on_merge_landed` hook
+   (`orchestrator/src/orchestrator/review_trigger.py::ReviewTrigger`), and the
+   count is read from run events
+   (`orchestrator/src/orchestrator/review_cadence.py::read_review_backlog`),
+   so restarts do not reset it.
    Before its Phase 1 verification the checkpoint runs any project-declared
    `review.pre_test_commands` (e.g. rebuilding the frontend bundles e2e
    tests serve) in the main checkout,
