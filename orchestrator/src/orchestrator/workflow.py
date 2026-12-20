@@ -488,9 +488,6 @@ from orchestrator.verify_categories import (
     INFRA_TRANSIENT_CATEGORIES,
     FailureCategory,
 )
-from orchestrator.verify_categories import (
-    PREEXISTING_BREAK_SKIP_CATEGORIES as PREEXISTING_BREAK_SKIP_CATEGORIES,  # re-exported; test_verify_categories.py pins it
-)
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.verify_evidence import TipUnresolved, VerifySite, workflow_verify_event_data
 from orchestrator.verify_repeat_guard import failure_signature, repeat_falsifies_transient_label
