@@ -219,6 +219,27 @@ class _CountingEnumeration(tuple):
         return super().__iter__()
 
 
+class _VisitTally:
+    """Counts the module-prefix checks made against the paths it hands out: one per file a mapping visits.
+
+    A copy of the enumeration (a tuple, a dict) still holds these same path objects, so the tally sees every
+    walk over the files whatever container a mapping walks, which a counting container cannot.
+    """
+
+    def __init__(self) -> None:
+        self.visits = 0
+
+    def paths(self, paths) -> tuple[str, ...]:
+        tally = self
+
+        class _Path(str):
+            def startswith(self, *args, **kwargs) -> bool:
+                tally.visits += 1
+                return super().startswith(*args, **kwargs)
+
+        return tuple(_Path(path) for path in paths)
+
+
 def _suppression(*test_ids: str) -> FlakeSuppression:
     return FlakeSuppression(
         verdict=FlakeVerdict.passes_in_isolation, test_ids=test_ids, observed_at=NOW.isoformat(),
@@ -356,6 +377,21 @@ class TestScheduleBlock:
         assert block['failing_overflow'] == 3246 - FAILING_CAP
         assert [entry['path'] for entry in block['failing']] == list(paths[:FAILING_CAP])
 
+
+    @pytest.mark.defect('review:12427:4c0999b1c7c8')
+    def test_failing_ids_visit_each_file_a_bounded_number_of_times(self):
+        # INV-8: schedule_block runs in the pool's _emit on the loop thread; K failing ids must not cost K x N.
+        def visits_for(count: int) -> int:
+            tally = _VisitTally()
+            paths = tally.paths(ENUMERATION)
+            selection = _selection(dict(zip(paths, (None, RunReason.VALUE, RunReason.VALUE, None), strict=True)))
+            ids = [f'tests.test_3::t{n}' for n in range(count)]
+            verify = _verify(passed=False, failing_test_ids=ids, failing_test_ids_by_module={'b': ids})
+            block = schedule_block(_dispatch(selection, paths), verify, runner_is_local=True)
+            assert [entry['path'] for entry in block['failing']] == [B3]
+            return tally.visits
+
+        assert visits_for(500) == visits_for(1)
 
 def _many(count: int, module: str | None = None) -> tuple[str, ...]:
     return tuple(sorted(f'{module or f"m{i % 7}"}/tests/test_{i:05d}.py' for i in range(count)))
@@ -566,6 +602,21 @@ class TestRecordVerdictOutcome:
         await record_verdict_outcome(dispatch, _red(*many), _MODULES, tip_commit=repo.head(),
                                      infrastructure_red=False, now=NOW)
         assert [row.file for row in await read_would_leaks(_store(repo))] == [A1]
+
+    @pytest.mark.defect('review:12427:4c0999b1c7c8')
+    async def test_failing_ids_visit_each_file_a_bounded_number_of_times(self, repo):
+        # INV-8: record_verdict_outcome runs on the loop thread; K failing ids must not cost K x N.
+        async def visits_for(count: int) -> int:
+            tally = _VisitTally()
+            a1, a2, b3, b4 = tally.paths(ENUMERATION)
+            dispatch = _left_out_dispatch(repo, {a1: None, a2: RunReason.VALUE, b3: RunReason.VALUE, b4: None})
+            many = [('a', f'tests.test_1::test_{n}') for n in range(count)]
+            await record_verdict_outcome(dispatch, _red(*many), _MODULES, tip_commit=repo.head(),
+                                         infrastructure_red=False, now=NOW)
+            assert A1 in {row.file for row in await read_would_leaks(_store(repo))}
+            return tally.visits
+
+        assert await visits_for(500) == await visits_for(1)
 
     async def test_a_passed_verdict_writes_no_would_leak(self, repo):
         dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
