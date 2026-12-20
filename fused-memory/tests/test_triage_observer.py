@@ -6,6 +6,7 @@ reads the store's public methods or the observer's own status.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import AsyncIterator
@@ -607,6 +608,7 @@ class TestAuditJournal:
             await reopened.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:14596:33d156b90aa6')
     async def test_a_failed_audit_record_is_retried_without_recounting(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
         journal: WriteJournal, clock: SettableClock, monkeypatch: pytest.MonkeyPatch,
@@ -875,6 +877,7 @@ class TestUnenrolledOffers:
             await observer.aclose()
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:14596:06b6977830d9')
     async def test_an_audit_whose_flush_fails_counts_a_dropped_write_once(
         self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
         clock: SettableClock, monkeypatch: pytest.MonkeyPatch,
@@ -911,6 +914,57 @@ class TestUnenrolledOffers:
             assert gaps[GapReason.MISSING_OFFER] == 0
             assert gaps[GapReason.HANDOFF_FULL] == 1
         finally:
+            await observer.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14596:06b6977830d9')
+    async def test_an_audit_during_a_failing_drainer_flush_counts_a_dropped_write_once(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+        clock: SettableClock, monkeypatch: pytest.MonkeyPatch,
+    ):
+        store, epoch = live
+        observer = _observer(
+            store, journal, reader, handoff_capacity=1, clock=clock, settle_grace=GRACE,
+        )
+        try:
+            observer.offer(capture('wk-a'))
+            dropped = observer.offer(capture('wk-b'))
+            await journal_write_op(journal, dropped)
+            await journal_intent(
+                journal, dropped, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-b',),
+            )
+            clock.advance(GRACE * 2)
+            record_unenrolled = store.record_unenrolled
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            calls: list[None] = []
+
+            async def blocked_then_busy(*args, **kwargs):
+                calls.append(None)
+                if len(calls) == 1:
+                    entered.set()
+                    await release.wait()
+                    raise TriageStoreUnavailable(UnavailableReason.BUSY, 'record_unenrolled')
+                return await record_unenrolled(*args, **kwargs)
+
+            monkeypatch.setattr(store, 'record_unenrolled', blocked_then_busy)
+
+            observer.start()
+            await entered.wait()
+            during = await observer.audit_journal(50)
+            release.set()
+            observer.offer(capture('wk-c'))
+            await observer.drained()
+            after = await observer.audit_journal(50)
+
+            gaps = await store.gap_counts(epoch.epoch_id)
+            assert during.missing_offers == 0
+            assert after.missing_offers == 0
+            assert gaps[GapReason.MISSING_OFFER] == 0
+            assert gaps[GapReason.HANDOFF_FULL] == 1
+            assert after.settled[SettleOutcome.UNENROLLED] == 1
+        finally:
+            release.set()
             await observer.aclose()
 
     @pytest.mark.asyncio
