@@ -312,6 +312,10 @@ from orchestrator.merge_rejoin import (
     emit_task_rejoined_merge,
     merge_entry,
 )
+from orchestrator.merge_retry_stamp import (
+    MERGE_RETRY_PENDING_KEY,
+    merge_retry_pending_stamp,
+)
 from orchestrator.merger_failure import merger_failure_report
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.narrow_gate_delta import train_exclusions
@@ -8896,11 +8900,10 @@ class TaskWorkflow:
         fresh = await self._merge_fresh_metadata(
             metadata, log_context='merge_retry_pending stamp',
         )
-        fresh['merge_retry_pending'] = {
-            'branch_head': branch_head,
-            'base_sha': base_sha,
-            'resolved_at': datetime.now(UTC).isoformat(),
-        }
+        fresh[MERGE_RETRY_PENDING_KEY] = merge_retry_pending_stamp(
+            branch_head=branch_head, base_sha=base_sha,
+            recorded_at=datetime.now(UTC),
+        )
         self.task['metadata'] = fresh
         try:
             await self.scheduler.update_task(self.task_id, metadata=fresh)

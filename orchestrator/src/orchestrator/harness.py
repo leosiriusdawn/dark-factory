@@ -268,6 +268,10 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.merge_phase_strand import MergePhaseStrandSweep, StrandRecovery, StrandSources
 from orchestrator.merge_rejoin import pending_stamps
+from orchestrator.merge_retry_stamp import (
+    MERGE_RETRY_PENDING_KEY,
+    merge_retry_pending_stamp,
+)
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
@@ -1411,6 +1415,62 @@ def build_train_callback_factory(
             train_id, mid, site, reason,
         )
 
+    async def _stamp_resume_at_merge(mid: str, *, train_id: str) -> None:
+        """Stamp ``metadata.merge_retry_pending`` with *mid*'s branch tip (task 6658).
+
+        A member re-pended by ``redrive_member`` was merge-deferred, a status
+        entered only after a green verify and review, so its re-dispatch can
+        resume straight at the merge phase
+        (``workflow.py::TaskWorkflow._resume_merge_retry_if_pending``) while
+        its branch tip is unchanged and still merges cleanly onto main.
+        Called BEFORE the pending flip, so any dispatch that reads 'pending'
+        also reads the stamp.
+
+        NEVER raises and never blocks the flip, which is the member's only
+        recovery edge: a missing stamp only costs a full-pipeline re-run.
+        """
+        if git_ops is None:
+            logger.debug(
+                'train %s: merge_retry_pending stamp skipped for %s — '
+                'factory built without git_ops (missing wiring?)',
+                train_id, mid,
+            )
+            return
+        try:
+            branch = f'{git_ops.config.branch_prefix}{mid}'
+            branch_head = await git_ops.resolve_branch_sha(branch)
+            if not branch_head:
+                logger.warning(
+                    'train %s: member %s — branch %s unresolvable; no '
+                    'merge_retry_pending stamp, the re-dispatch runs the full '
+                    'pipeline', train_id, mid, branch,
+                )
+                return
+            try:
+                base_sha = await git_ops.get_main_sha()
+            except Exception:
+                base_sha = ''
+            stamp = merge_retry_pending_stamp(
+                branch_head=branch_head.strip(), base_sha=base_sha,
+                recorded_at=datetime.now(UTC),
+            )
+            landed = await scheduler.update_task(
+                mid, metadata={MERGE_RETRY_PENDING_KEY: stamp},
+            )
+        except Exception:
+            logger.warning(
+                'train %s: member %s — merge_retry_pending stamp failed; the '
+                're-dispatch runs the full pipeline', train_id, mid,
+                exc_info=True,
+            )
+            return
+        if landed is False:
+            logger.warning(
+                'train %s: member %s — merge_retry_pending stamp not persisted '
+                '(update_task returned False); the re-dispatch runs the full '
+                'pipeline', train_id, mid,
+            )
+
     def factory(train_id: str) -> TrainCallbacks:
         async def status_check(ids: list[str]) -> dict[str, str]:
             statuses, err = await scheduler.get_statuses(ids)
@@ -1589,8 +1649,11 @@ def build_train_callback_factory(
                         train_id, mid, current,
                     )
                     return
-                # Flip to pending so the scheduler re-dispatches a fresh solo
-                # merge workflow that will own the merge-deferred→done transition.
+                # Flip to pending so the scheduler re-dispatches the member,
+                # which owns the merge-deferred→done transition. The stamp
+                # written first lets that dispatch resume straight at the
+                # merge phase while the branch tip is unchanged (task 6658).
+                await _stamp_resume_at_merge(mid, train_id=train_id)
                 await scheduler.set_task_status(mid, 'pending')
                 scheduler.clear_requeue_count(mid)
 
