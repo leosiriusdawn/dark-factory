@@ -45,6 +45,7 @@ from fused_memory.maintenance.triage_cohort import (
     FailOpenCounts,
     OperationalHealth,
     ReaderAnswers,
+    ResolvedEvidence,
 )
 from fused_memory.maintenance.triage_gates import (
     GATE_POLICY,
@@ -1012,6 +1013,68 @@ def test_a_full_pending_verdict_older_than_the_grace_stops() -> None:
     assert {GateReason.EVIDENCE_EXPIRED, GateReason.PENDING_VERDICT} <= decision.reasons
     (pending,) = [f for f in decision.findings if f.reason is GateReason.PENDING_VERDICT]
     assert pending.op_ids == (kept.op_id,)
+
+
+# ---------------------------------------------------------------------------
+# Full: re-owed evidence never defers a look.
+# ---------------------------------------------------------------------------
+
+
+def _reowed(
+    op: CohortOp, since: datetime, *, readers: Mapping[ReaderId, ReaderAnswers] | None = None,
+    resolved: bool = True,
+) -> CohortOp:
+    """*op* as cohort_ops returns it once ε re-opened its answers at *since*."""
+    stale = {reader: ReaderAnswers(membership=answers.membership) for reader, answers in op.readers.items()}
+    return dataclasses.replace(
+        op,
+        readers=stale if readers is None else readers,
+        flags=op.flags | {OpFlag.UNRESOLVED},
+        owed_since=since,
+        last_resolved=ResolvedEvidence(readers=op.readers, flags=op.flags) if resolved else None,
+    )
+
+
+@pytest.mark.defect('followup:14600:esc-14600-8-s1-look-starvation')
+def test_a_young_reowed_op_never_defers_a_deteriorated_look() -> None:
+    ops = live_ops(DETERIORATED)
+    first = next(op for op in _changed(ops) if op.preview)
+    clean = _full(ops=ops)
+    assert GateReason.AVOIDANCE_DETERIORATED in clean.reasons
+
+    def reopened(since: datetime, *, resolved: bool = True) -> RolloutDecision:
+        return _full(ops=[_reowed(op, since, resolved=resolved) if op is first else op for op in ops])
+
+    young = FULL_NOW - timedelta(hours=1)
+    scored = reopened(young)
+    assert scored.outcome is GateOutcome.STOP and GateReason.AVOIDANCE_DETERIORATED in scored.reasons
+    assert dict(scored.bounds) == dict(clean.bounds)
+    (notice,) = [n for n in scored.notices if n.reason is GateReason.REOPENED_EVIDENCE]
+    assert notice.op_ids == (first.op_id,) and notice.observed == 1
+    assert GateReason.AWAITING_EVIDENCE not in {n.reason for n in scored.notices}
+
+    # Evidence never resolved has no earlier answers to stand on: it still defers, within its grace.
+    never = reopened(young, resolved=False)
+    assert never.outcome is GateOutcome.CONTINUE and never.bounds == {}
+    assert GateReason.AWAITING_EVIDENCE in {n.reason for n in never.notices}
+
+    # Standing on last answers never masks the deadline.
+    old = reopened(FULL_NOW - GATE_POLICY.evidence_grace - timedelta(hours=1))
+    assert old.outcome is GateOutcome.STOP and GateReason.EVIDENCE_EXPIRED in old.reasons
+    assert old.findings[0].op_ids == (first.op_id,)
+
+
+def test_a_look_scores_reowed_ops_on_the_answers_they_last_resolved() -> None:
+    ops = live_ops(FULL_HEALTHY)
+    clean = _full(ops=ops)
+    since = FULL_NOW - timedelta(hours=1)
+    changed = {op.op_id for op in _changed(ops)}
+    decision = _full(ops=[_reowed(op, since, readers={}) if op.changed else op for op in ops])
+    assert decision.outcome is GateOutcome.CONTINUE and decision.reasons == frozenset()
+    assert dict(decision.metrics) == dict(clean.metrics)
+    assert dict(decision.bounds) == dict(clean.bounds)
+    (notice,) = [n for n in decision.notices if n.reason is GateReason.REOPENED_EVIDENCE]
+    assert set(notice.op_ids) == changed and notice.observed == len(changed)
 
 
 # ---------------------------------------------------------------------------

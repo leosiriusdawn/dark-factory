@@ -504,6 +504,26 @@ def test_an_op_reopened_and_then_purged_keeps_the_answers_it_last_resolved() -> 
         held = op
 
 
+def test_an_op_on_its_last_resolved_answers_keeps_every_fact_that_owes_nothing() -> None:
+    trial, answered, owing = _owing_preview()
+    clear, = cohort_ops(answered, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
+    stale_at = NOW + timedelta(days=34)
+    reopened, = cohort_ops(owing, [trial], arm_of=lambda _: Arm.TREATED, now=stale_at, prior={clear.op_id: clear})
+    assert reopened.owes_evidence and reopened.last_resolved is not None
+    restored = reopened.on_last_resolved()
+    assert dict(restored.readers) == dict(clear.readers)
+    assert not restored.owes_evidence
+    assert restored.owed_since is None and restored.last_resolved is None
+    assert (restored.op_id, restored.settled_at, restored.action) == (
+        reopened.op_id, reopened.settled_at, reopened.action,
+    )
+    harmed = dataclasses.replace(reopened, flags=frozenset({OpFlag.UNRESOLVED, OpFlag.CORRECTS}))
+    assert harmed.on_last_resolved().flags == clear.flags | {OpFlag.CORRECTS}
+    first, = cohort_ops(owing, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
+    assert first.last_resolved is None and first.on_last_resolved() == first
+    assert clear.on_last_resolved() == clear
+
+
 def test_an_op_never_found_owing_nothing_still_owes_once_purged() -> None:
     trial, _answered, owing = _owing_preview()
     first, = cohort_ops(owing, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
