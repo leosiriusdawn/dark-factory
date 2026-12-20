@@ -29,6 +29,7 @@ from _workflow_helpers import FakeScheduler
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.types import QueuedBranch
+from shared.task_metadata import parse_metadata
 
 
 @pytest.fixture(autouse=True)
@@ -519,7 +520,10 @@ class TestRedriveStampsMergeRetryPending:
         assert stamp['branch_head'] == 'TIP-SHA'
         assert stamp['base_sha'] == 'MAIN-SHA'
         datetime.fromisoformat(stamp['resolved_at'])  # ISO timestamp
-        assert set(stamp) == {'branch_head', 'base_sha', 'resolved_at'}
+        # The fused-memory write boundary accepts the stamp the re-drive
+        # persists, which FakeScheduler does not check.
+        _, warnings = parse_metadata(metadata, direction='write', enforce=True)
+        assert warnings == []
         assert git_ops.resolved == ['task/5001']
 
         flip = ('set_task_status', '5001', 'pending')
