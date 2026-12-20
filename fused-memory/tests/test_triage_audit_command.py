@@ -16,6 +16,7 @@ import asyncio
 import json
 import sqlite3
 import sys
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -69,6 +70,9 @@ cli = load_script_module(SCRIPT_PATH, mod_name='triage_audit_cli')
 OPUS_KEY_ENV = 'TRIAGE_AUDIT_OPUS_KEY'
 ASTRA_KEY_ENV = 'TRIAGE_AUDIT_ASTRA_KEY'
 ENVIRON = {OPUS_KEY_ENV: 'synthetic-opus-key', ASTRA_KEY_ENV: 'synthetic-astra-key'}
+#: A fixed preflight time, so the UTC-day call budget does not depend on the wall clock.
+PREFLIGHT_AT = datetime(2026, 12, 20, 9, 0, tzinfo=UTC)
+
 ROUTED = {
     'enabled': True,
     'opus': {'base_url': 'http://127.0.0.1:8787', 'api_key_env': OPUS_KEY_ENV},
@@ -125,7 +129,10 @@ class Workspace:
     def call(self, route):
         return self.opus if route.reader is ReaderId.OPUS else self.astra
 
-    def factory(self, *, renderer: RendererCommand | None = None, environ=ENVIRON):
+    def factory(
+        self, *, renderer: RendererCommand | None = None, environ=ENVIRON,
+        clock: Callable[[], datetime] | None = None,
+    ):
         def stores_factory(*args, config=None, **kwargs):
             if self.stores is None:
                 self.stores = self.make_stores(
@@ -134,9 +141,10 @@ class Workspace:
                 )
             return self.stores(*args, config=config, **kwargs)
 
+        timing = {} if clock is None else {'clock': clock}
         return partial(
             cli.open_deps, stores_factory=stores_factory, call_factory=self.call, environ=environ,
-            renderer=renderer or fast_renderer(),
+            renderer=renderer or fast_renderer(), **timing,
         )
 
     def main(self, *args: str, capsys, **factory: Any) -> tuple[int, Any]:
@@ -228,6 +236,68 @@ class TestPreflight:
         audit = ws.audit()
         try:
             assert audit.route_health(ReaderId.OPUS, at=cli_now(0)).state is RouteState.OPEN
+        finally:
+            audit.close()
+
+    @pytest.mark.defect('followup:14599:esc-14599-1-defects')
+    def test_each_reader_call_is_charged_to_the_daily_budget(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        ws.link_heal().run([])
+
+        code, report = ws.main('preflight', capsys=capsys, clock=lambda: PREFLIGHT_AT)
+
+        assert code == 0, report
+        asked = len(ws.opus.requests) + len(ws.astra.requests)
+        assert asked == 6
+        audit = ws.audit()
+        try:
+            assert audit.calls_left(PREFLIGHT_AT) == TriageAuditConfig().daily_call_cap - asked
+        finally:
+            audit.close()
+
+    @pytest.mark.defect('followup:14599:esc-14599-1-defects')
+    def test_a_cap_spent_mid_preflight_refuses_the_remaining_reader_checks_by_name(self, ws, capsys):
+        ws.write_config(**ROUTED, daily_call_cap=4)
+        ws.link_heal().run([])
+
+        code, report = ws.main('preflight', capsys=capsys, clock=lambda: PREFLIGHT_AT)
+
+        assert code != 0
+        assert len(ws.opus.requests) + len(ws.astra.requests) == 4
+        failed = [check for check in report['checks'] if not check['passed']]
+        assert len(failed) == 2, failed
+        for check in failed:
+            reader, _, question = check['check'].partition(':')
+            assert reader in {r.value for r in ReaderId} and question, check
+            assert check['detail'] == RunOutcome.BUDGET_EXHAUSTED.value == 'budget_exhausted'
+
+    @pytest.mark.defect('followup:14599:esc-14599-1-defects')
+    def test_a_spent_cap_asks_nothing_and_keeps_a_latched_route_latched(self, ws, capsys):
+        ws.write_config(**ROUTED, daily_call_cap=3)
+        ws.link_heal().run([])
+        config = TriageAuditConfig(daily_call_cap=3)
+        audit = AuditLedger(ledger_path(ws.data_dir), config=config)
+        try:
+            for _ in range(3):
+                assert audit.charge_call(ReaderId.ASTRA, at=PREFLIGHT_AT)
+            for _ in range(config.latch_after_failures):
+                audit.record_fault(ReaderId.OPUS, ReaderFault.TRANSPORT, retry_after=None, at=PREFLIGHT_AT)
+            assert audit.route_health(ReaderId.OPUS, at=PREFLIGHT_AT).state is RouteState.LATCHED
+        finally:
+            audit.close()
+
+        code, report = ws.main('preflight', capsys=capsys, clock=lambda: PREFLIGHT_AT)
+
+        assert code != 0
+        assert ws.opus.requests == [] and ws.astra.requests == []
+        checks = {check['check']: check for check in report['checks']}
+        for reader in ('opus', 'astra'):
+            for question in ('membership', 'harm', 'rendered'):
+                check = checks[f'{reader}:{question}']
+                assert (check['passed'], check['detail']) == (False, 'budget_exhausted'), check
+        audit = ws.audit()
+        try:
+            assert audit.route_health(ReaderId.OPUS, at=PREFLIGHT_AT).state is RouteState.LATCHED
         finally:
             audit.close()
 

@@ -232,7 +232,7 @@ class TestReceipts:
     def test_queue_summary_counts_due_overdue_gaps_and_withdrawn(self, ledger: AuditLedger):
         ledger.enroll(EPOCH, [key(f'i{n}') for n in range(6)], at=T0)
         ledger.record_reading(EPOCH, key('i1'), rendering_digest=None, outcome=throttled('i1'), at=T0)
-        ledger.withdraw(EPOCH, keep=[key('i0'), key('i1'), key('i2')], at=T0)
+        ledger.withdraw(EPOCH, keep=[key(f'i{n}') for n in (0, 1, 2, 4, 5)], at=T0)
         ledger.enroll('epoch-2', [key('j0')], at=T0)
 
         on_time = ledger.queue_summary(EPOCH, at=T0)
@@ -252,6 +252,42 @@ class TestReceipts:
         assert ledger.queue_summary('epoch-none', at=T0).as_record() == {
             'due': 0, 'overdue': 0, 'gaps': {}, 'faults': {}, 'exhausted': 0, 'withdrawn': 0,
         }
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('followup:14599:esc-14599-1-defects')
+    async def test_a_key_shed_on_every_enrol_is_one_gap_until_it_is_held(self, ledger: AuditLedger):
+        keys = [key(f'i{n}') for n in range(6)]
+        for _ in range(3):
+            ledger.enroll(EPOCH, keys, at=T0)
+
+        assert ledger.gaps(EPOCH) == {GapKind.AUDIT_SHED: 2}, 'i4 and i5, however often they were shed'
+        assert ledger.queue_summary(EPOCH, at=T0).as_record()['gaps'] == {'audit_shed': 2}
+        with pytest.raises(LookupError):
+            ledger.record_reading(EPOCH, key('i5'), rendering_digest=None, outcome=await harm_outcome('i5'), at=T0)
+
+        ledger.record_reading(EPOCH, key('i0'), rendering_digest=None, outcome=await harm_outcome('i0'), at=T0)
+        ledger.enroll(EPOCH, keys, at=T0)
+        assert key('i4') in {d.key for d in ledger.due(EPOCH, at=T0)}
+        assert ledger.gaps(EPOCH) == {GapKind.AUDIT_SHED: 1}
+
+        ledger.record_reading(EPOCH, key('i1'), rendering_digest=None, outcome=await harm_outcome('i1'), at=T0)
+        ledger.enroll(EPOCH, keys, at=T0)
+        assert key('i5') in {d.key for d in ledger.due(EPOCH, at=T0)}
+        assert ledger.gaps(EPOCH) == {}
+
+    @pytest.mark.defect('followup:14599:esc-14599-1-defects')
+    def test_a_shed_key_whose_member_leaves_is_no_longer_a_gap(self, ledger: AuditLedger):
+        ledger.enroll(EPOCH, [key(f'i{n}') for n in range(6)], at=T0)
+
+        withdrawn = ledger.withdraw(EPOCH, keep=[key(f'i{n}') for n in range(5)], at=T0)
+
+        assert withdrawn == 1, 'i5: shed and not kept'
+        assert ledger.gaps(EPOCH) == {GapKind.AUDIT_SHED: 1}
+        assert ledger.queue_summary(EPOCH, at=T0).withdrawn == 1
+
+        again = ledger.enroll(EPOCH, [key('i5')], at=T0)
+        assert again.shed == 1, 'still no room'
+        assert ledger.gaps(EPOCH) == {GapKind.AUDIT_SHED: 2}
 
     def test_the_empty_summary_is_what_an_epoch_without_receipts_reads(self, ledger: AuditLedger):
         """``status`` reports QueueSummary.empty() when no epoch is live: it must match a real read."""
