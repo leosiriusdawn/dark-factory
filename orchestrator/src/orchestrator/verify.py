@@ -22,7 +22,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 import uuid
 import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict
@@ -151,7 +150,7 @@ from orchestrator.narrow_gate_class import (
 )
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.open_file_limit import current_open_file_limit
-from orchestrator.pytest_markers import registered_marker_names
+from orchestrator.pytest_markers import marker_provably_unregistered
 from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
@@ -225,7 +224,6 @@ from orchestrator.verify_cmd import (
     cargo_scope,
     carries_defect_plugin,
     govern_cpu,
-    names_a_config_file,
     parse_config_command,
     positive_worker_count,
     render,
@@ -14116,40 +14114,6 @@ class MarkerSelection(StrEnum):
 SECURITY_INVARIANT_MARKER = 'security_invariant'
 
 
-def _marker_cannot_be_registered(probe: VerifyCmd, tree: Path, marker: str) -> bool:
-    """True only on positive proof that the pytest config governing *probe* registers no *marker*.
-
-    Proof is a located ``pyproject.toml`` whose ini ``markers`` list lacks the
-    name, or no pytest config located at all on a walk that read cleanly. An
-    explicit ``-c``, a non-pyproject config, a malformed one, or a walk that read
-    nothing proves nothing (False). The config walk is
-    ``verify_plan.pytest_config_path_for_command``'s, the one shared with the
-    serial-recovery addopts read.
-    """
-    if any(names_a_config_file(flag) for flag in probe.base_flags):
-        return False
-    reader = _worktree_reader(tree, cache={})
-    read: dict[str, str | None] = {}
-
-    def recording_reader(path: str) -> str | None:
-        read[path] = reader(path)
-        return read[path]
-
-    config_path = verify_plan.pytest_config_path_for_command(probe, recording_reader)
-    if config_path is not None:
-        names = registered_marker_names(config_path, read.get(config_path, reader(config_path)))
-        return names is not None and marker not in names
-    if not read:
-        return False
-    for path, text in read.items():
-        if text is not None and posixpath.basename(path) == 'pyproject.toml':
-            try:
-                tomllib.loads(text)
-            except (tomllib.TOMLDecodeError, ValueError):
-                return False
-    return True
-
-
 async def marker_selects_any(
     tree: Path,
     config: OrchestratorConfig,
@@ -14170,8 +14134,9 @@ async def marker_selects_any(
     inherited classes, parametrize marks, conftest hooks).
 
     The subprocess runs only when the governing config might register *marker*:
-    positive proof that it does not (:func:`_marker_cannot_be_registered`) is
-    ``NONE`` with no subprocess, so a project that never opted in pays nothing.
+    positive proof that it does not is ``NONE`` with no subprocess, so a project
+    that never opted in pays nothing. Which config lookup outcomes are proof is
+    ``pytest_markers.py::marker_provably_unregistered``'s to say.
     Never raises.
     """
     try:
@@ -14187,7 +14152,9 @@ async def marker_selects_any(
             )
             return MarkerSelection.UNKNOWN
         cmd, probe = formed
-        if _marker_cannot_be_registered(probe, tree, marker):
+        if marker_provably_unregistered(
+            verify_plan.pytest_config_lookup_for_command(probe, _worktree_reader(tree, cache={})), marker,
+        ):
             return MarkerSelection.NONE
         rc = await _collect_only_exit(tree, config, module_config, cmd, label='marker_selects_any')
     except Exception:
