@@ -176,6 +176,7 @@ from orchestrator.pin_reservation import (
     priority_payload,
     rank_payload,
 )
+from orchestrator.pinned_tier import PinReach, combined_tiers, pin_reach
 from orchestrator.queued_work_claim import (
     BuiltOnPlan,
     ClaimFacts,
@@ -215,7 +216,7 @@ from orchestrator.restored_hold import RestoredHold, RestoredHoldKind, start_fir
 from orchestrator.resume_record import ResumeRecord
 from orchestrator.resume_row_faults import ResumeRowFaults
 from orchestrator.run_slots import DispatchScope
-from orchestrator.scheduler_priority_lookup import LookupPins, last_written_tiers
+from orchestrator.scheduler_priority_lookup import LookupPins, PinsInForce, last_written_tiers
 from orchestrator.scheduler_reads import (
     DeliveredCheckSweep,
     DepStatusRead,
@@ -1310,6 +1311,7 @@ class TickContext:
     overrides: dict[str, OverrideRow] = field(default_factory=dict)
     overrides_for_diff: dict[str, OverrideRow] = field(default_factory=dict)
     effective_priorities: dict[str, str] = field(default_factory=dict)
+    pin_orders: dict[str, int] = field(default_factory=dict)
     transitive_counts: dict[str, int] = field(default_factory=dict)
     candidates: list[dict] = field(default_factory=list)
     candidate_signals: dict[str, str | None] = field(default_factory=dict)
@@ -2009,6 +2011,10 @@ class Scheduler:
         # replaced at the end of each acquire_next tick so get_state_snapshot()
         # can include it without re-fetching tasks.
         self._last_effective_priorities: dict[str, str] = last_written_tiers(self._snapshot_path())
+        # The last tick's pin reach (pinned_tier.py::PinReach): which tasks a
+        # pin reaches and at what order. Kept beside the base map above, which
+        # every internal reader keeps reading.
+        self._last_pin_reach: PinReach = PinReach.empty()
         # --- Priority-override state ---
         self._override_store: OverrideStore | None = override_store
         self._lookup_pins = LookupPins(
@@ -7619,17 +7625,21 @@ class Scheduler:
         return _CONTINUE
 
     async def _phase_compute_priorities(self, ctx: TickContext) -> object:
-        """Build reverse index + compute effective priorities + CPM counts.
+        """Build reverse index + compute effective priorities, pin reach + CPM counts.
 
         Reads: ``ctx.tasks``, ``ctx.overrides``, ``ctx.tasks_by_id``,
-        ``ctx.status_map``. Writes: ``ctx.effective_priorities``,
-        ``ctx.transitive_counts``. Computed once per tick (O(N+E)).
-        Always continues.
+        ``ctx.status_map``. Writes: ``ctx.effective_priorities`` (the base
+        tiers, pins ignored, which score, parks and lock events read),
+        ``ctx.pin_orders`` (each pinned-tier task's pin order, own or
+        inherited) and ``ctx.transitive_counts``. Computed once per tick
+        (O(N+E)). Always continues.
         """
         read = self._read_priorities(ctx.tasks, ctx.tasks_by_id, ctx.status_map, ctx.overrides)
         self._last_effective_priorities = dict(read.effective_priorities)
+        self._last_pin_reach = read.pin_reach
         self._lookup_pins.adopt(ctx.overrides)
         ctx.effective_priorities = dict(read.effective_priorities)
+        ctx.pin_orders = dict(read.pin_reach.orders)
         ctx.transitive_counts = dict(read.transitive_counts)
         return _CONTINUE
 
@@ -7640,7 +7650,7 @@ class Scheduler:
         status_map: dict[str, str],
         overrides: Mapping[str, OverrideRow],
     ) -> PriorityRead:
-        """The read part of the tier step: effective tiers (inheritance plus boosts) and CPM counts."""
+        """The read part of the tier step: base tiers (inheritance plus boosts), CPM counts and the pin reach."""
         reverse_index = self._build_reverse_index(tasks)
         override_boosts = {tid: row.boost_tier for tid, row in overrides.items() if row.boost_tier}
         return PriorityRead(
@@ -7649,6 +7659,9 @@ class Scheduler:
                 override_boosts=override_boosts or None,
             ),
             transitive_counts=self._compute_transitive_counts(tasks_by_id, reverse_index, status_map),
+            pin_reach=pin_reach(
+                tasks_by_id, reverse_index, status_map, PinsInForce.from_rows(overrides).orders,
+            ),
         )
 
     async def _phase_build_candidates(self, ctx: TickContext) -> object:
@@ -9137,6 +9150,8 @@ class Scheduler:
         Field shapes live in shared/src/shared/scheduler_state.py::SchedulerStateSnapshot.
         ``parks`` reports every active top, pin reservations included;
         ``pin_reservations`` lists the pin-ranked park entries, top or buried.
+        ``effective_priorities`` is the last tick's base tiers with every
+        pinned-tier task (own or inherited pin) read as ``'pinned'``.
         """
         pin_queue: list[PinQueueEntry] = []
         if self._override_store:
@@ -9180,7 +9195,9 @@ class Scheduler:
                 for module, entries in self.lock_table.snapshot_park_stacks().items()
             },
             pin_reservations=_park_records(self.lock_table.snapshot_pin_reservations()),
-            effective_priorities=dict(self._last_effective_priorities),
+            effective_priorities=combined_tiers(self._last_effective_priorities, self._last_pin_reach.orders),
+            pin_orders=dict(self._last_pin_reach.orders),
+            base_tiers=dict(self._last_effective_priorities),
             pin_queue=tuple(pin_queue),
             start_first_queue=self._start_first_queue(),
             overrides=overrides,

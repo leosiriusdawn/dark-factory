@@ -193,8 +193,9 @@ class TestSchedulerTaskPriority:
             tier='high', pinned=False, base_tier='high', age_anchor=_TICK_AT,
         )
         assert scheduler.task_priority('unranked') == TaskPriority(tier=None, pinned=False)
-        effective = scheduler.get_state_snapshot().effective_priorities
-        assert (effective['A'], effective['P']) == ('high', 'low')
+        snapshot = scheduler.get_state_snapshot()
+        assert (snapshot.effective_priorities['A'], snapshot.effective_priorities['P']) == ('high', PINNED)
+        assert (snapshot.base_tiers['A'], snapshot.base_tiers['P']) == ('high', 'low')
 
     @pytest.mark.asyncio
     async def test_a_watchdog_pin_reads_pinned_and_automatic(self, schedulers: Schedulers, tmp_path: Path) -> None:

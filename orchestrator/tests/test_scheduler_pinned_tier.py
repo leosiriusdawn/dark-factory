@@ -2,7 +2,10 @@
 
 A pin reaches every unfinished prerequisite of the pinned task: each reads
 'pinned' with the smallest pin order among its pinned dependents, while its
-base tier (pins ignored) stays what score, parks and lock events read.
+base tier (pins ignored) stays what score, parks and lock events read. The
+base tier still inherits the ordinary tiers of its dependents, so the worlds
+below give a pinned dependent a lower tier than its prerequisites wherever a
+prerequisite's own base tier is asserted.
 
 Every module is a single-segment ``.py`` file, so its lock key is its own name.
 """
@@ -10,6 +13,7 @@ Every module is a single-segment ``.py`` file, so its lock key is its own name.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -27,7 +31,7 @@ def _task(tid: str, priority: str, files: list[str], *deps: str, status: str = '
 
 def _world(
     schedulers: Schedulers, tmp_path: Path, tasks: list[dict], *, pinned: tuple[str, ...] = (),
-    **config_overrides: object,
+    **config_overrides: Any,
 ) -> ParkWorld:
     w = park_world(schedulers, tmp_path, pinned=pinned, **config_overrides)
     w.scheduler.get_tasks = AsyncMock(return_value=tasks)
@@ -51,7 +55,7 @@ async def test_an_unfinished_prerequisite_of_a_pin_reads_pinned_with_its_order(
 ) -> None:
     w = _world(schedulers, tmp_path, [
         _task('A', 'low', ['a.py']),
-        _task('B', 'medium', ['b.py'], 'A'),
+        _task('B', 'polish', ['b.py'], 'A'),
     ], pinned=('B',))
 
     await w.scheduler.acquire_next()
@@ -62,7 +66,7 @@ async def test_an_unfinished_prerequisite_of_a_pin_reads_pinned_with_its_order(
     assert snap.effective_priorities['B'] == PINNED
     assert snap.pin_orders['A'] == snap.pin_orders['B'] == order
     assert snap.base_tiers['A'] == 'low'
-    assert snap.base_tiers['B'] == 'medium'
+    assert snap.base_tiers['B'] == 'polish'
     assert [e.task_id for e in snap.pin_queue] == ['B'], 'pin_queue lists stored pins only'
 
 
@@ -73,7 +77,7 @@ async def test_the_pin_reaches_prerequisites_transitively(
     w = _world(schedulers, tmp_path, [
         _task('A', 'low', ['a.py']),
         _task('B', 'polish', ['b.py'], 'A'),
-        _task('C', 'medium', ['c.py'], 'B'),
+        _task('C', 'polish', ['c.py'], 'B'),
     ], pinned=('C',))
 
     await w.scheduler.acquire_next()
@@ -82,6 +86,7 @@ async def test_the_pin_reaches_prerequisites_transitively(
     order = _pin_order(w, 'C')
     assert snap.effective_priorities['A'] == snap.effective_priorities['B'] == PINNED
     assert snap.pin_orders['A'] == snap.pin_orders['B'] == order
+    assert snap.base_tiers['A'] == 'low'
     assert snap.base_tiers['B'] == 'polish'
 
 
