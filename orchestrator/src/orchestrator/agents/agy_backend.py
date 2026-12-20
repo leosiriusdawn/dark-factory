@@ -28,7 +28,9 @@ from orchestrator.operator_config_home import operator_config_dir
 PROBE_NOTE = 'plans/antigravity-harness-probe-2026-12.md'
 SIGNIN_HOME_ENV = 'ORCH_ANTIGRAVITY_HOME'
 SIGNIN_HOME_DIRNAME = 'antigravity'
-SIGNIN_TOKEN_RELPATH = '.gemini/antigravity-cli/antigravity-oauth-token'
+SIGNIN_MARKER_RELPATH = '.gemini/antigravity-unified-session'
+UNIFIED_TOKEN_RELPATH = '.gemini/antigravity-cli/antigravity-oauth-token-unified'
+LEGACY_TOKEN_RELPATH = '.gemini/antigravity-cli/antigravity-oauth-token'
 MCP_CONFIG_RELPATH = '.gemini/config/mcp_config.json'
 INSTRUCTIONS_RELPATH = '.gemini/GEMINI.md'
 WORKSPACE_MCP_RELPATH = '.agents/mcp_config.json'
@@ -60,21 +62,42 @@ class AgySigninMissing(ValueError):
     """The operator-provisioned Antigravity sign-in file the arm copies into each run home is absent."""
 
 
-def agy_signin_token_path(env: Mapping[str, str]) -> Path | None:
+@dataclass(frozen=True)
+class AgySignin:
+    """agy's sign-in in *home*: the unified token while the marker exists, else the legacy one (probe note (a2))."""
+
+    home: Path
+    unified: bool
+
+    @classmethod
+    def in_home(cls, home: Path) -> AgySignin:
+        """The layout agy would read in *home* now; like agy, it only checks that the marker exists."""
+        return cls(home=home, unified=(home / SIGNIN_MARKER_RELPATH).exists())
+
+    @property
+    def token_relpath(self) -> str:
+        return UNIFIED_TOKEN_RELPATH if self.unified else LEGACY_TOKEN_RELPATH
+
+    @property
+    def token(self) -> Path:
+        return self.home / self.token_relpath
+
+
+def agy_signin(env: Mapping[str, str]) -> AgySignin | None:
     """The provisioned sign-in: under $ORCH_ANTIGRAVITY_HOME, else <operator config dir>/antigravity; None when neither is known."""
     override = (env.get(SIGNIN_HOME_ENV) or '').strip()
     if override:
-        return Path(override) / SIGNIN_TOKEN_RELPATH
+        return AgySignin.in_home(Path(override))
     config_dir = operator_config_dir(env)
     if config_dir is None:
         return None
-    return config_dir / SIGNIN_HOME_DIRNAME / SIGNIN_TOKEN_RELPATH
+    return AgySignin.in_home(config_dir / SIGNIN_HOME_DIRNAME)
 
 
 def agy_signin_present(env: Mapping[str, str]) -> bool:
-    """Whether the provisioned sign-in file exists now; read at each call, so provisioning needs no restart."""
-    token = agy_signin_token_path(env)
-    return token is not None and token.is_file()
+    """Whether agy would find a sign-in file in the provisioned home now; read at each call, so provisioning needs no restart."""
+    signin = agy_signin(env)
+    return signin is not None and signin.token.is_file()
 
 
 @dataclass(frozen=True)
@@ -88,34 +111,42 @@ def agy_run_home(
     *,
     system_prompt: str,
     mcp_config: Mapping[str, Any] | None,
-    signin_token: Path | None,
+    signin: AgySignin | None,
     operator_home: Path,
 ) -> Iterator[AgyRunHome]:
     """A private HOME for one agy run, holding a 0600 copy of the sign-in, the run's MCP servers and its system prompt; removed on exit.
 
-    The copy is never written back: agy refreshes an expired access token from the unchanged
-    refresh token (probe note (a)).
+    The copy sits at the provisioned token's own relpath, beside the marker when the sign-in is
+    unified, so agy reads it by the same rule as in the provisioned home. It is never written
+    back: agy refreshes an expired access token from the unchanged refresh token (probe note (a)).
     """
-    token = _signin_bytes(signin_token)
+    provisioned = _known_signin(signin)
+    token = _signin_bytes(provisioned)
     mcp_document = agy_mcp_document(mcp_config)
     with private_run_home(backend='agy', operator_home=operator_home) as root:
-        _write_owner_only_bytes(root / SIGNIN_TOKEN_RELPATH, token)
+        _write_owner_only_bytes(root / provisioned.token_relpath, token)
+        if provisioned.unified:
+            _write_owner_only_bytes(root / SIGNIN_MARKER_RELPATH, b'')
         write_owner_only_json(root / MCP_CONFIG_RELPATH, mcp_document)
         (root / INSTRUCTIONS_RELPATH).write_text(system_prompt)
         yield AgyRunHome(root=root, operator_home=operator_home)
 
 
-def _signin_bytes(signin_token: Path | None) -> bytes:
-    if signin_token is None:
+def _known_signin(signin: AgySignin | None) -> AgySignin:
+    if signin is None:
         raise AgySigninMissing(
             f'the gemini backend has no Antigravity sign-in path: neither {SIGNIN_HOME_ENV} nor '
             'an operator config dir (XDG_CONFIG_HOME or HOME) is set',
         )
+    return signin
+
+
+def _signin_bytes(signin: AgySignin) -> bytes:
     try:
-        return signin_token.read_bytes()
+        return signin.token.read_bytes()
     except FileNotFoundError:
         raise AgySigninMissing(
-            f'the gemini backend signs in to the Antigravity plan from {signin_token}, which does '
+            f'the gemini backend signs in to the Antigravity plan from {signin.token}, which does '
             f'not exist; provision it with `agy login` as OPERATIONS.md describes ({PROBE_NOTE})',
         ) from None
 

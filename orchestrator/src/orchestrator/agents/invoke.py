@@ -46,7 +46,7 @@ from orchestrator.agents.agy_backend import (
     agy_agent_result,
     agy_argv,
     agy_run_home,
-    agy_signin_token_path,
+    agy_signin,
     agy_spawn_env,
     agy_stdin,
     agy_usage_argv,
@@ -1551,7 +1551,7 @@ async def _invoke_agy(
 
     with agy_run_home(
         system_prompt=system_prompt, mcp_config=mcp_config,
-        signin_token=agy_signin_token_path(base_env), operator_home=operator_home,
+        signin=agy_signin(base_env), operator_home=operator_home,
     ) as home:
         env = agy_spawn_env(base_env, home)
         extras = [*(sandbox_extras or []), str(home.root)]
