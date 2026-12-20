@@ -12,8 +12,11 @@ Every case here drives the public names only.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import operator
+import pickle
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -44,6 +47,10 @@ def terminal(
     state: MergeState, *, reason: MergeReason | None = None, request_id: str = 'mr-1',
 ) -> TerminalRequestState:
     return TerminalRequestState(request_id=request_id, state=state, reason=reason, at=200.0)
+
+
+def pickled(err: QueryUnavailable) -> QueryUnavailable:
+    return pickle.loads(pickle.dumps(err))
 
 
 class TestLiveRequestState:
@@ -112,6 +119,20 @@ class TestTerminalRequestState:
         assert repr('probe_failed') in message
 
 
+class TestRecordsAreKeywordOnly:
+    @pytest.mark.parametrize(
+        'record',
+        [live(MergeState.queued), terminal(MergeState.done)],
+        ids=['live', 'terminal'],
+    )
+    def test_positional_construction_is_refused(
+        self, record: LiveRequestState | TerminalRequestState,
+    ) -> None:
+        values = [getattr(record, field.name) for field in dataclasses.fields(record)]
+
+        pytest.raises(TypeError, type(record), *values)
+
+
 class TestRecordsAreImmutable:
     @pytest.mark.parametrize(
         'record',
@@ -159,52 +180,44 @@ class TestQueryUnavailable:
         pytest.raises(TypeError, operator.setitem, err.arguments, 'branch', '593')
         assert err.arguments == {'branch': '591', 'task_id': None}
 
+    @pytest.mark.parametrize('round_trip', [copy.copy, pickled], ids=['copy', 'pickle'])
+    def test_it_survives_a_copy_and_a_pickle(
+        self, round_trip: Callable[[QueryUnavailable], QueryUnavailable],
+    ) -> None:
+        err = QueryUnavailable(
+            'terminal_state', {'request_id': 'mr-1'}, reason='journal unreadable',
+        )
 
-class _StubLane:
-    """A lane view answering from fixed records: what S6's implementation provides."""
+        again = round_trip(err)
 
-    def __init__(self) -> None:
-        self.record = live(MergeState.verifying)
+        assert type(again) is QueryUnavailable
+        assert (again.query, again.arguments, again.reason, str(again)) == (
+            'terminal_state', {'request_id': 'mr-1'}, 'journal unreadable', str(err),
+        )
+        pytest.raises(TypeError, operator.setitem, again.arguments, 'request_id', 'mr-2')
+
+
+class _ConformingLane:
+    """The smallest view that satisfies the Protocol.
+
+    Behaviour belongs to S6 μ's implementation and is tested there.
+    """
 
     def live_request_state(self, request_id: str) -> LiveRequestState | None:
-        return self.record if request_id == self.record.request_id else None
+        return None
 
     def live_states_for(
         self, *, branch: str | None = None, task_id: str | None = None,
     ) -> tuple[LiveRequestState, ...]:
-        if branch == self.record.branch or task_id == self.record.task_id:
-            return (self.record,)
         return ()
 
     def owns_merge_worktree(self, path: Path) -> bool:
         return False
 
     def terminal_state(self, request_id: str) -> TerminalRequestState | None:
-        raise QueryUnavailable(
-            'terminal_state', {'request_id': request_id}, reason='journal unreadable',
-        )
+        return None
 
 
-# Pyright checks that the stub conforms to the Protocol here (INV-1: one typed
-# Protocol both sides check against).
-_LANE: MergeLaneQueries = _StubLane()
-
-
-class TestTheProtocol:
-    def test_a_conforming_view_answers_through_the_protocol(self) -> None:
-        lane: MergeLaneQueries = _LANE
-
-        assert lane.live_states_for(branch='591') == (_LANE.live_request_state('mr-1'),)
-        found = lane.live_request_state('mr-1')
-        assert isinstance(found, LiveRequestState)
-        assert found.state is MergeState.verifying
-        assert lane.live_request_state('mr-2') is None
-
-    def test_a_query_that_cannot_answer_names_itself(self) -> None:
-        lane: MergeLaneQueries = _LANE
-
-        with pytest.raises(QueryUnavailable) as caught:
-            lane.terminal_state('mr-1')
-
-        assert caught.value.query == 'terminal_state'
-        assert caught.value.arguments == {'request_id': 'mr-1'}
+# Pyright checks this binding: a view with the Protocol's four methods
+# conforms to it (INV-1: one typed Protocol both sides check against).
+_LANE: MergeLaneQueries = _ConformingLane()

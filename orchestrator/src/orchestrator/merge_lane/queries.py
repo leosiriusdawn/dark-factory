@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Protocol
@@ -52,9 +53,14 @@ def _require_state(
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class LiveRequestState:
-    """A merge request the lane still holds, as the port reports it."""
+    """A merge request the lane still holds, as the port reports it.
+
+    Keyword-only, so the adjacent optional numbers (``position``,
+    ``enqueued_at``, ``verify_started_at``) cannot be transposed: ``int`` is
+    assignable to ``float``, and the type checker would not catch it.
+    """
 
     request_id: str
     #: The bare queued-branch id.
@@ -72,7 +78,7 @@ class LiveRequestState:
         _require_state('LiveRequestState', self.state, LIVE_STATES, 'LIVE_STATES')
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class TerminalRequestState:
     """A merge request that reached an outcome, as the port reports it."""
 
@@ -109,6 +115,14 @@ class QueryUnavailable(RuntimeError):
         self.reason = reason
         rendered = ', '.join(f'{name}={value!r}' for name, value in self.arguments.items())
         super().__init__(f'merge lane query {query}({rendered}) is unavailable: {reason}')
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild from the three facts, so a copy or a pickle round-trips.
+
+        ``BaseException.__reduce__`` re-calls the class with the rendered
+        message alone, which this constructor refuses.
+        """
+        return partial(type(self), reason=self.reason), (self.query, dict(self.arguments))
 
 
 class MergeLaneQueries(Protocol):
