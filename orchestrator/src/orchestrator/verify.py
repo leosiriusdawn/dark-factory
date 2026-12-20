@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict
@@ -150,6 +151,7 @@ from orchestrator.narrow_gate_class import (
 )
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.open_file_limit import current_open_file_limit
+from orchestrator.pytest_markers import registered_marker_names
 from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
@@ -223,6 +225,7 @@ from orchestrator.verify_cmd import (
     cargo_scope,
     carries_defect_plugin,
     govern_cpu,
+    names_a_config_file,
     parse_config_command,
     positive_worker_count,
     render,
@@ -234,6 +237,7 @@ from orchestrator.verify_cmd import (
     with_collect_only,
     with_defect_plugin,
     with_junitxml,
+    with_marker_expression,
     with_pytest_timeout,
 )
 from orchestrator.verify_command_resources import (
@@ -14037,19 +14041,36 @@ async def node_id_collections(
     return held
 
 
-def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Path) -> str | None:
-    """The module's test command scoped to *target*, serial, collect-only; None when it cannot be."""
+def _collect_only_probe(
+    module_config: ModuleConfig, targets: Sequence[str], *, tree: Path, marker: str | None = None,
+) -> tuple[str, VerifyCmd] | None:
+    """The module's test command scoped to *targets*, serial, collect-only, and
+    selecting by *marker* when given: the command to run, with its structured core
+    (uv sync flags peeled); None when it cannot be formed."""
     if module_config.test_command is None:
         return None
     peeled = peel_uv_run_sync_flags(module_config.test_command)
     serial = _serial_confirm_pytest_str(
-        _isolation_scope_str(peeled.core, [target]), invocation_dir=tree,
+        _isolation_scope_str(peeled.core, list(targets)), invocation_dir=tree,
     )
     if serial is None:
         return None
     parsed = parse_config_command(serial)
     probe = with_collect_only(parsed)
-    return None if probe is parsed else peeled.restore(render(probe))
+    if probe is parsed:
+        return None
+    if marker is not None:
+        marked = with_marker_expression(probe, marker)
+        if marked is probe:
+            return None
+        probe = marked
+    return peeled.restore(render(probe)), probe
+
+
+def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Path) -> str | None:
+    """The module's test command scoped to *target*, serial, collect-only; None when it cannot be."""
+    formed = _collect_only_probe(module_config, [target], tree=tree)
+    return None if formed is None else formed[0]
 
 
 async def _collect_only_rc(
@@ -14063,17 +14084,122 @@ async def _collect_only_rc(
             module_config.prefix, module_config.test_command, target,
         )
         return None
+    return await _collect_only_exit(tree, config, module_config, cmd, label='node_id_collections')
+
+
+async def _collect_only_exit(
+    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, cmd: str, *, label: str,
+) -> int | None:
+    """The exit code of the collect-only *cmd* in *tree*; None when it was not run to an exit."""
     try:
         outcome = await _run_cmd(
             cmd, tree, _NODE_ID_RUN_TIMEOUT_SECS,
             env=_resolve_verify_env(config, module_config, role='merge'),
         )
     except Exception:
-        logger.warning('node_id_collections: collecting %s in %s raised', target, tree, exc_info=True)
+        logger.warning('%s: collecting %r in %s raised', label, cmd, tree, exc_info=True)
         return None
     if isinstance(outcome, LaunchRefused) or outcome[2]:
         return None
     return outcome[0]
+
+
+class MarkerSelection(StrEnum):
+    """Whether a pytest marker selects any of a set of node ids (:func:`marker_selects_any`)."""
+
+    SOME = 'some'
+    NONE = 'none'
+    UNKNOWN = 'unknown'
+
+
+#: The marker whose tests the merge gate never suppresses a red of (task 10240).
+SECURITY_INVARIANT_MARKER = 'security_invariant'
+
+
+def _marker_cannot_be_registered(probe: VerifyCmd, tree: Path, marker: str) -> bool:
+    """True only on positive proof that the pytest config governing *probe* registers no *marker*.
+
+    Proof is a located ``pyproject.toml`` whose ini ``markers`` list lacks the
+    name, or no pytest config located at all on a walk that read cleanly. An
+    explicit ``-c``, a non-pyproject config, a malformed one, or a walk that read
+    nothing proves nothing (False). The config walk is
+    ``verify_plan.pytest_config_path_for_command``'s, the one shared with the
+    serial-recovery addopts read.
+    """
+    if any(names_a_config_file(flag) for flag in probe.base_flags):
+        return False
+    reader = _worktree_reader(tree, cache={})
+    read: dict[str, str | None] = {}
+
+    def recording_reader(path: str) -> str | None:
+        read[path] = reader(path)
+        return read[path]
+
+    config_path = verify_plan.pytest_config_path_for_command(probe, recording_reader)
+    if config_path is not None:
+        names = registered_marker_names(config_path, read.get(config_path, reader(config_path)))
+        return names is not None and marker not in names
+    if not read:
+        return False
+    for path, text in read.items():
+        if text is not None and posixpath.basename(path) == 'pyproject.toml':
+            try:
+                tomllib.loads(text)
+            except (tomllib.TOMLDecodeError, ValueError):
+                return False
+    return True
+
+
+async def marker_selects_any(
+    tree: Path,
+    config: OrchestratorConfig,
+    module_config: ModuleConfig,
+    qualified_ids: Iterable[str],
+    *,
+    marker: str,
+) -> MarkerSelection:
+    """Whether *marker* selects any of *qualified_ids* in *tree*, from one pytest
+    ``--collect-only -m <marker>`` exit code (task 10240).
+
+    The probe is the module's test command in ``_node_id_test_config``'s serial
+    form, minus the per-test timeout, as :func:`node_id_collections` builds its
+    own, and is read by exit code alone for the same reason: exit 0 is ``SOME``,
+    5 (nothing selected) is ``NONE``, anything else, or a probe that cannot be
+    formed, is refused, times out or raises, is ``UNKNOWN``. A collection pass is
+    authoritative for every way a mark arrives (decorators, ``pytestmark``,
+    inherited classes, parametrize marks, conftest hooks).
+
+    The subprocess runs only when the governing config might register *marker*:
+    positive proof that it does not (:func:`_marker_cannot_be_registered`) is
+    ``NONE`` with no subprocess, so a project that never opted in pays nothing.
+    Never raises.
+    """
+    try:
+        ids = list(qualified_ids)
+        if not ids:
+            return MarkerSelection.NONE
+        formed = _collect_only_probe(module_config, ids, tree=tree, marker=marker)
+        if formed is None:
+            logger.info(
+                'marker_selects_any: module %r test command %r cannot be made a -m %s '
+                'collect-only probe for %s',
+                module_config.prefix, module_config.test_command, marker, ids[:10],
+            )
+            return MarkerSelection.UNKNOWN
+        cmd, probe = formed
+        if _marker_cannot_be_registered(probe, tree, marker):
+            return MarkerSelection.NONE
+        rc = await _collect_only_exit(tree, config, module_config, cmd, label='marker_selects_any')
+    except Exception:
+        logger.warning(
+            'marker_selects_any: probing %s for -m %s raised', tree, marker, exc_info=True,
+        )
+        return MarkerSelection.UNKNOWN
+    if rc == _PYTEST_RC_OK:
+        return MarkerSelection.SOME
+    if rc == _PYTEST_RC_NO_TESTS:
+        return MarkerSelection.NONE
+    return MarkerSelection.UNKNOWN
 
 
 def _node_ids_by_module(
@@ -14696,6 +14822,10 @@ class _RerunPolicy:
     #: re-runs on a probe worktree pinned at main, by design another tree, and
     #: its failing result is not runner-stamped.
     requires_same_host_rerun: bool = False
+    #: Whether a red whose every group passed alone is still refused when any of
+    #: its tests carries ``SECURITY_INVARIANT_MARKER`` (task 10240), read by
+    #: :func:`marker_selects_any`. merge_gate only: there a pass lands the tree.
+    refuses_security_invariant_reds: bool = False
 
 
 def _load_sample(
@@ -14966,6 +15096,46 @@ def _failure_evidence(
         return None
 
 
+async def _security_invariant_refusal(
+    worktree: Path,
+    config: 'OrchestratorConfig',
+    mc_by_prefix: Mapping[str, ModuleConfig],
+    groups: Mapping[str, list[str]],
+    node_ids: Sequence[str],
+    *,
+    policy: _RerunPolicy,
+) -> str | None:
+    """Why a red whose every group passed alone must still not be suppressed, else None.
+
+    Task 10240: each group is probed for ``SECURITY_INVARIANT_MARKER``. Any
+    group that selects one is ``'security_invariant'`` at once; any that cannot
+    be read is ``'security_invariant_undetermined'``. The tests passed alone, so
+    the refusal is policy, and ``unconfirmable`` is the honest observation.
+    """
+    undetermined = False
+    for prefix, group_node_ids in groups.items():
+        selection = await marker_selects_any(
+            worktree, config, mc_by_prefix[prefix], group_node_ids,
+            marker=SECURITY_INVARIANT_MARKER,
+        )
+        if selection is MarkerSelection.SOME:
+            logger.info(
+                '%s: a %s test is among %s — unconfirmable, never suppressing it',
+                policy.log_label, SECURITY_INVARIANT_MARKER, list(node_ids[:10]),
+            )
+            return 'security_invariant'
+        if selection is not MarkerSelection.NONE:
+            undetermined = True
+    if undetermined:
+        logger.info(
+            '%s: could not tell whether %s includes a %s test — unconfirmable, '
+            'not suppressing',
+            policy.log_label, list(node_ids[:10]), SECURITY_INVARIANT_MARKER,
+        )
+        return 'security_invariant_undetermined'
+    return None
+
+
 @dataclass(frozen=True)
 class _ObservationStamp:
     """The per-call facts every observation of one discriminator call carries,
@@ -15116,7 +15286,11 @@ async def confirm_isolated_rerun_verdict(
     naming another machine is
     ``unconfirmable('rerun_host_differs_from_failing_host')``, both before any
     re-run. Every observation, at every site, records ``failing_host`` and
-    ``rerun_host``.
+    ``rerun_host``. And where every group passed alone, the merge gate
+    (``policy.refuses_security_invariant_reds``) probes each group with
+    :func:`marker_selects_any`: a ``security_invariant`` test among them is
+    ``unconfirmable('security_invariant')``, an unreadable probe
+    ``unconfirmable('security_invariant_undetermined')``; neither suppresses.
 
     That command is one WE BUILD, which is why pytest REJECTING it
     (``FailureCategory.PYTEST_USAGE_ERROR``) is ``unconfirmable`` rather than
@@ -15395,6 +15569,16 @@ async def confirm_isolated_rerun_verdict(
                 reason=_unconfirmable_rerun_reason(unconfirmable_observation),
             )
 
+        if policy.refuses_security_invariant_reds:
+            security_reason = await _security_invariant_refusal(
+                worktree, config, mc_by_prefix, groups, node_ids, policy=policy,
+            )
+            if security_reason is not None:
+                return _observe(
+                    FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
+                    stamp=stamp, reason=security_reason,
+                )
+
         policy.log_success(node_ids, worktree)
         return _observe(
             FlakeVerdict.passes_in_isolation, node_ids, failing=failing_output,
@@ -15429,6 +15613,7 @@ _CALL_SITE_POLICY: dict[FlakeCallSite, _RerunPolicy] = {
         log_group_not_confirmed=_log_merge_gate_group_not_confirmed,
         fixed_role='merge',
         requires_same_host_rerun=True,
+        refuses_security_invariant_reds=True,
     ),
     FlakeCallSite.main_probe: _RerunPolicy(
         log_label='verify_failure_is_preexisting_on_main confirm gate',
@@ -15496,7 +15681,10 @@ async def confirm_merge_verify_flake_suppressible(
     failing result whose per-leg categories were never recorded,
     ``leg_categories_unrecorded``; a failing result naming no host,
     ``failing_host_unknown``, or another host than this one,
-    ``rerun_host_differs_from_failing_host`` (task 10240)) are different facts, and
+    ``rerun_host_differs_from_failing_host``; a red whose tests passed alone
+    but which includes a ``security_invariant`` test, ``security_invariant``,
+    or for which that could not be determined, ``security_invariant_undetermined``
+    (task 10240)) are different facts, and
     θ's class-1 health check is an unconfirmable RATE that cannot be computed
     from a ``None``. The caller — ``apply_merge_flake_suppression`` — still
     suppresses on ``passes_in_isolation`` alone, so the GATE's behaviour is
