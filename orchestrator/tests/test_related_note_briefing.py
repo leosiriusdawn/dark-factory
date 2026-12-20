@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import re
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -345,7 +346,7 @@ class TestTheWireNamesMatchTheProducer:
     loads ``grouped_read``: a raised producer limit would otherwise drop a warning here silently.
     """
 
-    def test_the_copies_equal_the_producer(self):
+    def test_the_copies_equal_the_producer(self, monkeypatch: pytest.MonkeyPatch):
         producer_file = (
             Path(__file__).resolve().parents[2]
             / 'fused-memory' / 'src' / 'fused_memory' / 'server' / 'related_notes.py'
@@ -353,6 +354,8 @@ class TestTheWireNamesMatchTheProducer:
         spec = importlib.util.spec_from_file_location('_fm_related_notes', producer_file)
         assert spec is not None and spec.loader is not None
         producer = importlib.util.module_from_spec(spec)
+        # Its dataclasses resolve their module through sys.modules, for this test only.
+        monkeypatch.setitem(sys.modules, spec.name, producer)
         try:
             spec.loader.exec_module(producer)
         except ImportError as exc:
