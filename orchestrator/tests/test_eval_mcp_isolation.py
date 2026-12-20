@@ -333,14 +333,20 @@ async def test_invoke_production_default_keeps_the_composed_plan_tools_config(tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('role', 'composed'), [
-    (_ORCH_ONLY, {}),
-    (_NO_MCP, None),
-], ids=['falsy-orchestrator-config', 'no-families'])
-async def test_invoke_production_default_passes_a_falsy_config_through(
-    tmp_path: Path, role: AgentRole, composed: dict | None,
-) -> None:
-    kw = await _invoke_probe(tmp_path, role, strict=False)
+async def test_invoke_production_default_passes_a_falsy_config_through(tmp_path: Path) -> None:
+    kw = await _invoke_probe(tmp_path, _ORCH_ONLY, strict=False)
 
     assert kw.get('strict_mcp_config') is False
-    assert kw['mcp_config'] == composed
+    assert kw['mcp_config'] == {}
+
+
+@pytest.mark.asyncio
+async def test_invoke_production_default_scopes_a_no_family_role_to_zero_servers(
+    tmp_path: Path,
+) -> None:
+    """A role with no family and no mcp__ grant is strict by itself (task 12182),
+    so even a non-strict project config hands it the zero-server config."""
+    kw = await _invoke_probe(tmp_path, _NO_MCP, strict=False)
+
+    assert kw.get('strict_mcp_config') is True
+    assert kw['mcp_config'] == {'mcpServers': {}}

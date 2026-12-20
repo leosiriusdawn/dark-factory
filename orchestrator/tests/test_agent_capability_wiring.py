@@ -810,15 +810,32 @@ class TestInvokeScopesSelfContainedRolesStrictly:
             f"them. Got strict_mcp_config={call_kwargs['strict_mcp_config']!r}."
         )
 
-    async def test_family_less_role_keeps_the_ambient_merge(
+    async def test_family_less_role_is_strictly_scoped_to_zero_servers(
         self, config, git_ops, task_assignment,
     ):
         role = AgentRole(name='probe_bare', system_prompt='x', allowed_tools=[])
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
+        assert call_kwargs['strict_mcp_config'] is True, (
+            'A role declaring no MCP family and granting no mcp__ tool has an '
+            'empty MCP surface, so it must not inherit the ambient .mcp.json '
+            '(task 12182). '
+            f"Got strict_mcp_config={call_kwargs['strict_mcp_config']!r}."
+        )
+        assert call_kwargs['mcp_config'] == no_mcp_servers_config()
+
+    async def test_family_less_role_with_an_ambient_grant_keeps_the_ambient_merge(
+        self, config, git_ops, task_assignment,
+    ):
+        role = AgentRole(
+            name='probe_bare_ambient', system_prompt='x',
+            allowed_tools=['mcp__ambient-probe__*'],
+        )
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
         assert call_kwargs['strict_mcp_config'] is False, (
-            'A role declaring no MCP family has no per-invocation server, so its '
-            'only MCP surface is the ambient one; strict scoping would remove it. '
+            'The role grants mcp__ambient-probe__*, which only the ambient config '
+            'serves; strict scoping would silently strip a granted tool. '
             f"Got strict_mcp_config={call_kwargs['strict_mcp_config']!r}."
         )
 
