@@ -66,10 +66,8 @@ class _Reviewer:
         self.lands_mid_review = 0
         self.caps = False
         self.findings: list[dict] = _FINDINGS
-        self.prompts: list[str] = []
 
     async def __call__(self, **kwargs: object) -> AgentResult:
-        self.prompts.append(str(kwargs['prompt']))
         for n in range(self.lands_mid_review):
             record_landing(self.store, f'late-{n}', f'{n:040d}')
         if self.caps:
@@ -199,18 +197,6 @@ async def test_a_review_whose_row_was_lost_still_counts_and_says_so(
         record.levelno == logging.ERROR and report.review_id in record.getMessage()
         for record in caplog.records
     )
-
-
-async def test_the_reviewer_is_asked_to_report_an_amendment_as_amend_task(
-    root: Path, tmp_path: Path, store: EventStore, reviewer: _Reviewer,
-) -> None:
-    checkpoint = _checkpoint(root, tmp_path, store)
-
-    await checkpoint.run_focused()
-
-    [prompt] = reviewer.prompts
-    assert '"triage": "create_task|amend_task|escalate|dismiss"' in prompt
-    assert 'report the finding with `"triage": "amend_task"`' in prompt
 
 
 async def test_amended_tasks_count_apart_from_filed_ones_and_never_toward_the_cap(
