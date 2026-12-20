@@ -5648,6 +5648,23 @@ class OrchestratorConfig(BaseSettings):
             'revalidates (task 7708).'
         ),
     )
+    plan_growth_revalidation_commits: int = Field(
+        default=20,
+        ge=0,
+        description=(
+            'Task 5732: re-run the architect revalidation pass at an EXECUTE '
+            'iteration head once the task\'s own work carries this many more '
+            'commits than when an architect last authored or reviewed the plan, '
+            'so the plan\'s files are re-declared against the work actually '
+            'done. At most once per task unless the architect requests another '
+            '(update_plan_metadata(request_growth_revalidation=True)). 0 '
+            'disables. The default is set against the drift curve measured on '
+            '2026-09-21 (share of landed tasks touching an undeclared path: '
+            '4.1% under 5 commits, 14.3% at 10-20, 40.0% at 20-40, 84.2% at '
+            '40+), so it fires only in the 20-40 and 40+ strata. Each firing '
+            'is one architect run (mean $3.91).'
+        ),
+    )
 
     # Lever C — replace architect+implementer with a single SIMPLE_TASK
     # (sonnet) agent when the classifier matches a trivial doc/comment/
@@ -8569,6 +8586,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Flat field read at use by the brief, the EXECUTE cap and resolve_route off
         # the shared live object (task 5385), like pre_merge_reverify.
         'implementer_brief_variant',
+        # Read at each iteration head off the shared live config, like implementer_brief_variant (task 5732).
+        'plan_growth_revalidation_commits',
         # Read at each dispatch through invocation_scope off the shared live config (task 10454).
         'claude_md_in_system_prompt',
         # EASY-backfill admission (task 3823 / PRD C7).  Explicit literals, not

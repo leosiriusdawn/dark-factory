@@ -4829,6 +4829,12 @@ write it.
   apart from them. An eval axis
   (`<candidate>@one-step`, `plans/live-shadow-eval-prd.md` decision 14); no
   production config sets it. Read at each brief, cap check and route.
+- `plan_growth_revalidation_commits` (default `20`, `0` disables; task 5732).
+  How many more own commits a task branch must carry than when an architect
+  last reviewed its plan before an EXECUTE iteration head re-runs the
+  architect revalidation pass. Read at each iteration head, so a retune
+  applies from the next one. Normative home:
+  `orchestrator/src/orchestrator/config.py::OrchestratorConfig.plan_growth_revalidation_commits`.
 - `claude_md_in_system_prompt` (default `[]`; task 10454). Each role named
   (by `role.name`: TaskWorkflow roles, `steward`, `deep_reviewer`) gets its
   session directory's `CLAUDE.md` and `~/.claude/CLAUDE.md` appended to its
