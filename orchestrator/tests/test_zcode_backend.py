@@ -11,10 +11,12 @@ import logging
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 import pytest
+from _fake_stdio_mcp_server import fake_server_entry
 from _operator_home_fixture import OPERATOR_EMAIL, OPERATOR_IGNORED_FILE, write_operator_home
 from _orch_helpers import build_usage_gate
 from _plan_tools_mcp_fixture import plan_tools_mcp
@@ -24,6 +26,7 @@ from shared.cli_result import CliSubtype, SubprocessResult, is_timed_out_with_pr
 from shared.config_models import AccountConfig
 from shared.process_cost import ProcessCostBasis
 
+from orchestrator.agents.mcp_prestart import RELAY_SCRIPT, stdio_relays
 from orchestrator.agents.zcode_backend import (
     ZCodeEndpoint,
     ZCodeEndpointMissing,
@@ -147,12 +150,37 @@ class TestZCodeCliConfig:
             **declared_type, 'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'],
             'env': {'PLAN_PATH': '/wt/.task/plan.json'},
         }}}
-        doc = zcode_cli_config(mcp_config)
+        doc = zcode_cli_config(mcp_config, relays=())
         assert doc['features'] == {'mcp': True}
         assert doc['mcp']['servers'] == {'plan-tools': {
             'type': 'stdio', 'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'],
             'env': {'PLAN_PATH': '/wt/.task/plan.json'}, 'enabled': True,
         }}
+
+    def test_a_relayed_server_is_written_as_its_relay_entry(self, tmp_path):
+        mcp_config = {'mcpServers': {
+            'plan-tools': {
+                'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'],
+                'env': {'PLAN_PATH': '/wt/.task/plan.json'},
+            },
+            'other-stdio': {'command': 'srv', 'args': ['a']},
+            'fused-memory': {'type': 'http', 'url': 'http://127.0.0.1:8002/mcp'},
+        }}
+        relays = stdio_relays(mcp_config, tmp_path)
+        doc = zcode_cli_config(mcp_config, relays=relays)
+        assert doc['mcp']['servers'] == {
+            'plan-tools': {
+                'type': 'stdio', 'command': sys.executable,
+                'args': ['-I', str(RELAY_SCRIPT), str(tmp_path / '0.sock')],
+                'env': {}, 'enabled': True,
+            },
+            'other-stdio': {
+                'type': 'stdio', 'command': 'srv', 'args': ['a'], 'env': {}, 'enabled': True,
+            },
+            'fused-memory': {
+                'type': 'http', 'url': 'http://127.0.0.1:8002/mcp', 'enabled': True,
+            },
+        }
 
     def test_a_stdio_server_without_args_or_env_gets_empty_ones(self):
         doc = zcode_cli_config({'mcpServers': {'bare': {'command': 'srv'}}})
@@ -193,7 +221,8 @@ class TestZCodeCliConfig:
 def _home_at(path: Path) -> ZCodeRunHome:
     return ZCodeRunHome(
         root=path, provider_config_path=path / 'provider_config.json',
-        operator_home=OPERATOR_HOME, workspace=path / 'workspace',
+        operator_home=OPERATOR_HOME, workspace=path / 'workspace', relays=(),
+        log_dir=path / '.zcode' / 'cli' / 'log',
     )
 
 
@@ -454,9 +483,36 @@ class TestZCodeRunHome:
             )
             assert _mode(home.provider_config_path) == 0o600
             cli_config = home.root / '.zcode' / 'cli' / 'config.json'
-            assert json.loads(cli_config.read_text()) == zcode_cli_config(plan_tools_mcp())
+            assert json.loads(cli_config.read_text()) == zcode_cli_config(
+                plan_tools_mcp(), relays=home.relays,
+            )
             assert (home.root / '.zcode' / 'AGENTS.md').read_text() == 'SYS PROMPT'
             assert (home.root / 'tmp').is_dir()
+
+    def test_the_home_relays_its_per_invocation_servers_over_sockets_inside_it(self, tmp_path):
+        mcp_config = {'mcpServers': {
+            'plan-tools': fake_server_entry('plan-tools', tmp_path),
+            'fused-memory': {'type': 'http', 'url': 'http://127.0.0.1:8002/mcp'},
+        }}
+        with zcode_run_home(
+            system_prompt='SYS', model='glm-5.3', endpoint=ENDPOINT, mcp_config=mcp_config,
+            operator_home=OPERATOR_HOME, worktree=WORKTREE,
+        ) as home:
+            socket_dir = home.root / 'mcp'
+            assert home.relays == stdio_relays(mcp_config, socket_dir)
+            assert [relay.name for relay in home.relays] == ['plan-tools']
+            assert all(relay.socket_path.parent == socket_dir for relay in home.relays)
+            assert _mode(socket_dir) == 0o700
+            servers = json.loads(
+                (home.root / '.zcode' / 'cli' / 'config.json').read_text(),
+            )['mcp']['servers']
+            [relay] = home.relays
+            assert servers['plan-tools']['args'] == relay.relay_entry()['args']
+            assert servers['fused-memory']['url'] == 'http://127.0.0.1:8002/mcp'
+
+    def test_the_home_holds_zcode_s_log_dir(self):
+        with _run_home() as home:
+            assert home.log_dir == home.root / '.zcode' / 'cli' / 'log'
 
     def test_the_home_carries_the_operator_home(self, tmp_path):
         with _run_home(operator_home=tmp_path / 'op') as home:
@@ -526,6 +582,7 @@ class TestZCodeSpawnEnv:
             assert env['USERPROFILE'] == str(home.root)
             assert env['ZCODE_DATA_BASE_DIR'] == str(home.root)
             assert env['ZCODE_PERSONAL_PROVIDER_CONFIG_FILE'] == str(home.provider_config_path)
+            assert env['ZCODE_LOG_DIR'] == str(home.log_dir)
             assert env['TMPDIR'] == str(home.root / 'tmp')
         assert env['PATH'] == '/usr/local/bin:/usr/bin'
         for name in ('ZAI_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'SOME_TOKEN',
