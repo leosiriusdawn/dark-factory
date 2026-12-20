@@ -845,3 +845,66 @@ class TestDrivePlacement:
         assert outcome == WorkflowOutcome.DONE
         guard.assert_awaited_once()
         plan_spy.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# task 6658: the stamp a train re-drive writes is one the resume guard accepts
+# ---------------------------------------------------------------------------
+
+
+class TestRedrivenTrainMemberResumes:
+    """Cross-module contract: harness re-drive stamp -> 2795 resume guard.
+
+    ``harness.py::build_train_callback_factory``'s ``redrive_member``
+    not-on-main arm re-pends a merge-deferred member. The stamp it persists
+    must make that member's re-dispatch resume straight at the merge phase,
+    which for a declared-train tip re-parks merge-deferred and enqueues the
+    group merge, instead of re-running plan/execute/verify/review.
+    """
+
+    @pytest.mark.asyncio
+    async def test_redrive_stamp_makes_the_tip_resume_at_the_merge_phase(
+        self, monkeypatch,
+    ):
+        from _workflow_helpers import FakeScheduler
+
+        from orchestrator.harness import build_train_callback_factory
+
+        class _GitOps:
+            config = MagicMock(branch_prefix='task/', main_branch='main')
+            release_lane_for_terminal_task = AsyncMock()
+
+            async def resolve_branch_sha(self, branch_name: str) -> str | None:
+                return 'TIP-SHA' if branch_name == 'task/5001' else None
+
+            async def get_main_sha(self) -> str:
+                return 'MAIN-SHA'
+
+        sched = FakeScheduler()
+        await sched.set_task_status('5001', 'merge-deferred')
+        cbs = build_train_callback_factory(sched, _GitOps())('T1')
+        assert cbs.redrive_member is not None
+        await cbs.redrive_member('5001', False, None)
+
+        persisted: dict = {}
+        for task_id, md in sched.update_task_calls:
+            if task_id == '5001' and isinstance(md, dict):
+                persisted.update(md)
+        assert 'merge_retry_pending' in persisted, sched.update_task_calls
+
+        f = _make(
+            task_id='5001',
+            metadata={'train': {'id': 'T1', 'order': 1}, **persisted},
+            main_sha='MAIN-SHA',
+        )
+        f.wf.artifacts = MagicMock(
+            read_plan=MagicMock(return_value={'files': ['pkg/src/pkg/mod.py']}),
+        )
+        spies = _wire_resume_guard_spies(f)
+        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='TIP-SHA'))
+
+        outcome = await f.wf._resume_merge_retry_if_pending('task/5001')
+
+        assert outcome == WorkflowOutcome.DONE
+        spies.merge_and_finalise.assert_awaited_once_with('task/5001')
+        f.git_ops.merge_tree_conflicts.assert_awaited_once_with('MAIN-SHA', 'TIP-SHA')
