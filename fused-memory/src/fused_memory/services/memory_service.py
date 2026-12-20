@@ -27,7 +27,12 @@ from fused_memory.backends.mem0_client import (
 from fused_memory.config.schema import (
     FusedMemoryConfig,
 )
-from fused_memory.memory_metadata import stamp_declaration
+from fused_memory.memory_metadata import (
+    CHILD_KINDS,
+    RelatedNoteReference,
+    stamp_declaration,
+    stamp_related_note,
+)
 from fused_memory.middleware import dead_letter_escalator
 from fused_memory.models.enums import (
     CATEGORY_SOURCE_METADATA_KEY,
@@ -201,6 +206,24 @@ _MEM0_GROUP_PREFIX = 'mem0_'
 # result and an empty one is anomalous (the empty-result WARNING). Flip this in
 # lockstep if that pin is ever lifted.
 _MEM0_ADD_INFER_PINNED_FALSE = True
+
+
+def _require_standalone_mem0_note(meta: dict[str, Any], *, write_mem0: bool) -> None:
+    """Refuse a related-note reference on a write that keeps no standalone Mem0 note.
+
+    Invariant (PRD write-triage-shadow §3): the reference rides on the NEW
+    standalone note, so the write must reach Mem0 and must not be a child
+    (``parent_id`` plus a ``memory_metadata.CHILD_KINDS`` kind, the grouped-read
+    child rule).
+    """
+    parent_id = meta.get('parent_id')
+    is_child = meta.get('kind') in CHILD_KINDS and isinstance(parent_id, str) and bool(parent_id)
+    if not write_mem0 or is_child:
+        raise ValueError(
+            'related_note needs a standalone Mem0 note: '
+            f'reaches_mem0={write_mem0}, child={is_child} '
+            '(the reference is never carried by a Graphiti-only write or a child)'
+        )
 
 
 class MemoryService:
@@ -1184,6 +1207,7 @@ class MemoryService:
         declared_referents: list[dict] | None = None,
         defer_transient_mem0_failure: bool = True,
         write_op_id: str | None = None,
+        related_note: RelatedNoteReference | None = None,
     ) -> AddMemoryResponse:
         """Classified write: the Graphiti-primary leg enqueues a full Graphiti extraction, the Mem0-primary leg writes Mem0 directly.
 
@@ -1213,6 +1237,13 @@ class MemoryService:
         fresh one, so the caller can read its durable receipt
         (``WriteJournal.mem0_receipt``); the triage observer shares one id
         between an attach and its fallback (task 14596).
+
+        ``related_note`` is a server-only binding of the new standalone note to
+        an earlier record (``memory_metadata.RELATED_NOTE``); only the
+        write-triage live writer passes it. A caller's value in ``metadata``
+        is always discarded. It needs a Mem0 standalone to ride on, so a write
+        that keeps no Mem0 note, or whose metadata makes it a child, raises
+        ``ValueError`` before anything is written.
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
 
@@ -1244,6 +1275,7 @@ class MemoryService:
             else parse_declaration(declared_referents, group_id=scope.graphiti_group_id)
         )
         stamp_declaration(meta, declaration, project_id=scope.project_id)
+        stamp_related_note(meta, related_note)
 
         normalize_task_id_metadata(meta)
         apply_cycle_summary_metadata_tagging(
@@ -1254,6 +1286,8 @@ class MemoryService:
         # censused as unknown, and before any intent or backend call, so a
         # rejection leaves nothing half-written on either store.
         write_mem0 = routes_to_mem0(resolved_category, dual_write=dual_write)
+        if related_note is not None:
+            _require_standalone_mem0_note(meta, write_mem0=write_mem0)
 
         await apply_memory_metadata_validation(
             meta,
@@ -1764,8 +1798,10 @@ class MemoryService:
         meta[CATEGORY_SOURCE_METADATA_KEY] = CategorySource.explicit.value
         # No completion-claim gate runs on this path, so it never tags.
         stamp_unverified_claim(meta, False)
-        # A system record carries no declaration: a forged link key is dropped.
+        # A system record carries no declaration and no related note: a forged
+        # link key or reference is dropped.
         stamp_declaration(meta, None, project_id=project_id)
+        stamp_related_note(meta, None)
 
         # The same task_id, cycle_summary and vocabulary handling as add_memory.
         normalize_task_id_metadata(meta)
