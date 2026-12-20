@@ -239,6 +239,23 @@ class TestMainProbeSink:
         assert 'corroborated=-' in line
         store.emit.assert_called_once()
 
+    def test_a_real_store_whose_read_fails_leaves_corroboration_null(
+        self, repo: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+        store.db_path = tmp_path  # a directory where the file should be: every read fails
+
+        sink = main_probe_sink(
+            ProbeCallContext.task('7', 1, 'local'),
+            event_store=store, project_root=repo, task_tree=repo, module_configs=MODULES,
+        )
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.main_probe_events'):
+            _drive(sink, _record(_git(repo, 'rev-parse', 'HEAD')))
+
+        [line] = _sink_logs(caplog)
+        assert 'corroborated=-' in line
+
     def test_a_skipped_record_runs_no_git(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from orchestrator import main_probe_events
 

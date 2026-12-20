@@ -610,13 +610,16 @@ class EventStore:
             logger.warning('event_store.fetch_recent_events_by_type failed', exc_info=True)
             return []
 
-    def fetch_events_since(self, event_type: EventType, since: datetime) -> list[dict]:
+    def fetch_events_since(
+        self, event_type: EventType, since: datetime, *, fire_safe: bool = True,
+    ) -> list[dict]:
         """Return every *event_type* row timestamped at or after *since*, across ALL runs, oldest first.
 
         Rows are shaped as :meth:`fetch_events_by_type_all_runs` returns them.
         *since* is compared in UTC, the zone every row's timestamp is written
         in.  Fire-safe: any failure, a store whose ``__init__`` never ran
-        included, logs a WARNING and returns [].
+        included, logs a WARNING and returns [].  ``fire_safe=False`` re-raises
+        instead, so a caller can tell a failed read from no rows.
         """
         try:
             conn = self._connect()
@@ -633,6 +636,8 @@ class EventStore:
                 conn.close()
             return [_event_row_dict(row) for row in rows]
         except Exception:
+            if not fire_safe:
+                raise
             logger.warning('event_store.fetch_events_since failed', exc_info=True)
             return []
 

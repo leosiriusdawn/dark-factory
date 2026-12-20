@@ -1883,3 +1883,10 @@ class TestFetchEventsSince:
         store = EventStore.__new__(EventStore)
 
         assert store.fetch_events_since(EventType.main_probe, datetime.now(UTC)) == []
+
+    def test_fire_safe_false_re_raises_a_failed_read(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        store.db_path = tmp_path  # a directory where the file should be
+
+        with pytest.raises(Exception):  # noqa: B017 - whatever sqlite raises; the point is it is not swallowed
+            store.fetch_events_since(EventType.main_probe, datetime.now(UTC), fire_safe=False)

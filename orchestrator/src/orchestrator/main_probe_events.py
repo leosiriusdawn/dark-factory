@@ -136,7 +136,9 @@ def _corroborated(
     event_store: EventStore, record: MainProbeRecord, task_id: str, now: datetime,
 ) -> Corroboration | None:
     try:
-        rows = event_store.fetch_events_since(EventType.main_probe, now - CORROBORATION_WINDOWS[-1])
+        rows = event_store.fetch_events_since(
+            EventType.main_probe, now - CORROBORATION_WINDOWS[-1], fire_safe=False,
+        )
         return corroboration(rows, record.failure, task_id, now)
     except Exception:
         logger.warning('main_probe_events: reading earlier main_probe rows failed', exc_info=True)
