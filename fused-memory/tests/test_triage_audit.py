@@ -8,6 +8,7 @@ ledger. No model is called here.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import itertools
 import json
@@ -37,7 +38,7 @@ from _triage_audit_fixtures import (
     shadow_verdict,
     tagged,
 )
-from _triage_observer_fixtures import POLICY, store_at
+from _triage_observer_fixtures import POLICY, REPLAY_WINDOW, store_at
 from df_pytest_child_env import workspace_child_env
 
 from fused_memory.config.triage_audit import TriageAuditConfig
@@ -56,6 +57,7 @@ from fused_memory.maintenance.triage_audit import (
     collect_membership,
     render_separations,
     run_audit,
+    survey_epoch,
 )
 from fused_memory.maintenance.triage_audit_ledger import (
     AuditKey,
@@ -79,7 +81,13 @@ from fused_memory.maintenance.triage_readers import (
     normalized,
 )
 from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint, SweepRating
-from fused_memory.services.triage_evidence import ArmRequest, EpochState, TrialKey
+from fused_memory.services.triage_evidence import (
+    ArmRequest,
+    EpochState,
+    EvaluatedCursor,
+    EvaluatedTrial,
+    TrialKey,
+)
 from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.triage_store import TriageStore
 
@@ -166,7 +174,7 @@ async def snapshot_of(world, *, expected: AuditExpectations | None = None,
     membership = await collect_membership(store, epoch, sampler=SAMPLER)
     renders = await render_separations(membership, siblings=NoSiblings(), renderer=renderer)
     return await audit_snapshot(
-        store, link_heal_path or ledger.path, audit or own_audit, epoch=epoch,
+        link_heal_path or ledger.path, audit or own_audit, epoch=epoch, membership=membership,
         expected=expected or expectations(), now=NOW, renders=renders,
     )
 
@@ -479,17 +487,19 @@ class TestSnapshot:
         await trials.trial('w-sep', minute=2, action=STANDALONE)
         ledger.run([swept('w-keep'), swept('w-sep')])
 
+        membership = await collect_membership(store, epoch, sampler=SAMPLER)
         snapshot = await audit_snapshot(
-            store, ledger.path, audit, epoch=epoch, expected=expectations(), now=NOW, renders=None,
+            ledger.path, audit, epoch=epoch, membership=membership, expected=expectations(), now=NOW,
+            renders=None,
         )
 
         assert snapshot.refusals == frozenset({AuditRefusal.RENDERINGS_ABSENT})
         assert snapshot.decisive is False
 
     @pytest.mark.asyncio
-    async def test_unreadable_ledgers_and_stores_refuse_with_their_own_reason(self, world, tmp_path: Path):
+    async def test_unreadable_ledgers_and_stores_refuse_with_their_own_reason(self, rig, tmp_path: Path):
+        world = rig_world(rig)
         store, epoch = await _populated(world)
-        _, _, _, ledger, audit = world
 
         missing = await snapshot_of(world, link_heal_path=tmp_path / 'absent' / LEDGER_FILENAME)
         assert AuditRefusal.LEDGER_UNAVAILABLE in missing.refusals
@@ -500,14 +510,11 @@ class TestSnapshot:
         unreadable = await snapshot_of(world, audit=broken)
         assert AuditRefusal.AUDIT_LEDGER_UNAVAILABLE in unreadable.refusals
 
-        membership = await collect_membership(store, epoch, sampler=SAMPLER)
-        renders = await render_separations(membership, siblings=NoSiblings(), renderer=FAKE_RENDERER)
         await store.close()
-        closed = await audit_snapshot(
-            store, ledger.path, audit, epoch=epoch, expected=expectations(), now=NOW, renders=renders,
-        )
-        assert AuditRefusal.STORE_UNAVAILABLE in closed.refusals
-        assert closed.decisive is False
+        closed = await survey_epoch(rig.deps(), epoch, now=NOW)
+        assert AuditRefusal.STORE_UNAVAILABLE in closed.snapshot.refusals
+        assert closed.membership is None
+        assert closed.snapshot.decisive is False
 
     @pytest.mark.asyncio
     async def test_a_renderer_witness_mismatch_refuses(self, world):
@@ -586,7 +593,8 @@ class TestSnapshotJson:
 
         renders = await render_separations(membership, siblings=NoSiblings(), renderer=_renderer())
         snapshot = await audit_snapshot(
-            store, ledger.path, audit, epoch=epoch, expected=expectations(), now=NOW, renders=renders,
+            ledger.path, audit, epoch=epoch, membership=membership, expected=expectations(), now=NOW,
+            renders=renders,
         )
 
         text = snapshot.to_json()
@@ -667,6 +675,13 @@ class Siblings:
 
     async def grouped_block(self, project_id: str, earlier_id: str):
         return self.blocks.get(earlier_id)
+
+
+class HangingSiblings:
+    """A SiblingSource whose read never returns: an earlier record's children that never arrive."""
+
+    async def grouped_block(self, project_id: str, earlier_id: str):
+        await asyncio.Event().wait()
 
 
 @dataclass
@@ -878,6 +893,66 @@ def rig_world(rig: Rig):
     return rig.store, rig.epoch, rig.trials, rig.ledger, rig.audit
 
 
+class CountingStore(TriageStore):
+    """The rollout store, counting the membership reads it is asked for (a read starts with no cursor)."""
+
+    membership_reads = 0
+
+    async def evaluated_trials(
+        self, epoch_id: str, *, after: EvaluatedCursor | None = None, limit: int,
+    ) -> tuple[EvaluatedTrial, ...]:
+        if after is None:
+            self.membership_reads += 1
+        return await super().evaluated_trials(epoch_id, after=after, limit=limit)
+
+
+class TestOneSurveyPerRun:
+    @pytest.mark.asyncio
+    async def test_a_run_reads_the_epochs_membership_once(self, rig, tmp_path: Path):
+        await two_changed(rig)
+        counting = CountingStore.in_data_dir(tmp_path / 'store', replay_window=REPLAY_WINDOW)
+        assert isinstance(counting, CountingStore)
+        await counting.open()
+        try:
+            report = await rig.run(store=counting)
+        finally:
+            await counting.close()
+
+        assert report.outcome is RunOutcome.COMPLETED, report
+        assert counting.membership_reads == 1
+
+    @pytest.mark.asyncio
+    async def test_a_trial_settling_mid_run_waits_for_the_next_run(self, rig):
+        await two_changed(rig)
+        settled_mid_run = False
+
+        async def settling_opus(**kwargs):
+            nonlocal settled_mid_run
+            if not settled_mid_run:
+                settled_mid_run = True
+                await rig.trials.trial('w-e', minute=4, action=STANDALONE)
+            return await rig.opus(**kwargs)
+
+        report = await rig.run(calls={ReaderId.OPUS: settling_opus, ReaderId.ASTRA: rig.astra})
+
+        assert settled_mid_run
+        assert report.outcome is RunOutcome.COMPLETED, report
+        assert set(ops_of(report)) == {'w-a', 'w-b', 'w-c', 'w-d'}, 'the run reports what it asked'
+        assert report.snapshot is not None and report.snapshot.membership is not None
+        assert report.snapshot.membership['changed'] == 2
+        ids = await item_ids(rig)
+        late = {ids[('w-e', question)] for question in (Question.MEMBERSHIP, Question.HARM)}
+        for reader in ('opus', 'astra'):
+            assert not late & {item for _q, item in rig.asked(reader)}, reader
+        asked_before = {reader: len(rig.asked(reader)) for reader in ('opus', 'astra')}
+
+        await rig.run()
+
+        for reader in ('opus', 'astra'):
+            now_asked = {item for _q, item in rig.asked(reader)[asked_before[reader]:]}
+            assert late <= now_asked, reader
+
+
 class TestOpFlags:
     @pytest.mark.asyncio
     async def test_an_unclear_harm_leaves_the_op_unresolved_never_no(self, rig):
@@ -1085,6 +1160,38 @@ class TestBounds:
         assert heartbeat.run_id == report.run_id
         assert heartbeat.outcome is RunOutcome.DEADLINE and heartbeat.finished_at is not None
         assert heartbeat.counts['calls'] == 3
+
+    @pytest.mark.asyncio
+    async def test_a_call_its_timeout_would_carry_past_the_deadline_is_neither_charged_nor_made(self, rig):
+        await two_changed(rig)
+        rig.tick = timedelta(minutes=10)
+        start = rig.clock()
+        left = rig.audit.calls_left(start)
+
+        # The third call would start at +20 min with 30 s to run: 15 s past the deadline.
+        report = await rig.run(deadline=start + timedelta(minutes=20, seconds=15))
+
+        assert report.outcome is RunOutcome.DEADLINE
+        assert report.counts['calls'] == 2 == len(rig.opus.requests) + len(rig.astra.requests)
+        assert rig.audit.calls_left(start) == left - 2, 'no call is charged that the run bound would cut'
+
+    @pytest.mark.asyncio
+    @pytest.mark.timing(reason='the whole-run wall bound expiring is the behaviour under test')
+    async def test_a_survey_that_outlives_the_run_deadline_ends_the_run_at_the_deadline(self, rig):
+        await two_changed(rig)
+        rig.siblings = HangingSiblings()
+
+        # The hang is unbounded, so only the run's own bound can end it; the guard fails a run that hangs.
+        async with asyncio.timeout(10):
+            report = await rig.run(deadline=rig.clock() + timedelta(milliseconds=200))
+
+        assert report.outcome is RunOutcome.DEADLINE
+        assert report.epoch_id == rig.epoch.epoch_id, 'a cut run still names the epoch it was auditing'
+        assert report.snapshot is None and report.as_record()['decisive'] is None, 'it took no closing snapshot'
+        assert rig.opus.requests == [] and rig.astra.requests == []
+        [heartbeat] = rig.audit.last_runs(limit=1)
+        assert heartbeat.run_id == report.run_id
+        assert heartbeat.outcome is RunOutcome.DEADLINE and heartbeat.finished_at is not None
 
     @pytest.mark.asyncio
     async def test_items_past_due_without_both_readers_are_overdue(self, rig):

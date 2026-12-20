@@ -146,7 +146,13 @@ class TriageAuditConfig(BaseModel):
         default=72.0, gt=0, description='An item without both readers past this is OVERDUE.',
     )
     call_timeout_seconds: float = Field(default=180.0, gt=0, description='One reader call.')
-    run_deadline_seconds: float = Field(default=1200.0, gt=0, description='One audit run, wall clock.')
+    run_deadline_seconds: float = Field(
+        default=1200.0, gt=0,
+        description=(
+            'One audit run, wall clock: the survey, the reader calls and the closing snapshot. '
+            "Also bounds the snapshot command's survey."
+        ),
+    )
     renderer_version: int = Field(
         default=1, gt=0, description='The related-notes renderer version the witness must name.',
     )

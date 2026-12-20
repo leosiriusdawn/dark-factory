@@ -13,6 +13,8 @@ run lock under a temporary data dir.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import json
 import sqlite3
 import sys
@@ -36,7 +38,7 @@ from _triage_audit_fixtures import (
     TrialBuilder,
     tagged,
 )
-from _triage_observer_fixtures import store_at
+from _triage_observer_fixtures import REPLAY_WINDOW, store_at
 from df_pytest_child_env import workspace_child_env
 
 from fused_memory.config.triage_audit import TriageAuditConfig
@@ -54,11 +56,18 @@ from fused_memory.maintenance.triage_readers import ReaderFault, ReaderId
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.triage_evidence import (
     ArmRequest,
+    EvaluatedCursor,
+    EvaluatedTrial,
     Phase,
     TransitionCause,
     TransitionRequest,
 )
 from fused_memory.services.triage_observation import ObservedAction
+from fused_memory.services.triage_store import (
+    TriageStore,
+    TriageStoreUnavailable,
+    UnavailableReason,
+)
 from fused_memory.services.write_journal import WriteJournal
 
 # Medium: real sqlite stores, and the preflight test runs the δ2 renderer subprocess.
@@ -348,12 +357,13 @@ class TestPreflight:
 
 
 class TestRun:
-    def test_the_shipped_defaults_are_disabled_with_a_heartbeat(self, ws, capsys):
+    def test_the_shipped_defaults_are_disabled_with_a_heartbeat_and_open_no_store(self, ws, capsys):
         code, report = ws.main('run', capsys=capsys)
 
         assert code == 0
         assert report['outcome'] == RunOutcome.DISABLED.value
         assert ws.opus.requests == [] and ws.astra.requests == []
+        assert ws.stores is None, 'a disabled audit opens no READS service'
         audit = ws.audit()
         try:
             [heartbeat] = audit.last_runs(limit=5)
@@ -436,6 +446,56 @@ class TestSnapshot:
 
         assert code != 0
         assert report['refusal'] == 'no_live_epoch'
+
+    def test_a_store_that_fails_mid_read_gives_a_refused_snapshot_not_a_traceback(self, ws, capsys):
+        ws.write_config(**ROUTED)
+        populate(ws)
+        open_deps = ws.factory()
+
+        @contextlib.asynccontextmanager
+        async def busy_deps(config_path):
+            async with open_deps(config_path) as deps:
+                busy = BusyTrials.in_data_dir(deps.data_dir, replay_window=REPLAY_WINDOW)
+                await busy.open()
+                try:
+                    yield dataclasses.replace(deps, store=busy)
+                finally:
+                    await busy.close()
+
+        code = cli.main(['snapshot', '--config', str(ws.config_path)], deps_factory=busy_deps)
+        report = json.loads(capsys.readouterr().out)
+
+        assert code == cli.EXIT_OK
+        assert 'store_unavailable' in report['refusals']
+        assert report['decisive'] is False
+        assert report['membership'] is None
+        assert report['ops'] == []
+
+    @pytest.mark.timing(reason="the snapshot's wall bound expiring is the behaviour under test")
+    def test_a_sibling_read_that_outlives_the_run_deadline_refuses_the_snapshot(self, ws, capsys):
+        ws.write_config(**ROUTED, run_deadline_seconds=0.2)
+        populate(ws)
+
+        async def stalled(*args, **kwargs):
+            # Long past the 0.2 s bound, but finite: without the bound the test fails rather than hangs.
+            await asyncio.sleep(10)
+            return 0
+
+        ws.service.count_memories_by_metadata = AsyncMock(side_effect=stalled)
+
+        code, report = ws.main('snapshot', capsys=capsys)
+
+        assert code == cli.EXIT_REFUSED
+        assert report == {'refusal': 'deadline', 'deadline_seconds': 0.2}
+
+
+class BusyTrials(TriageStore):
+    """The rollout store, busy whenever its settled trials are read; the live epoch is still found."""
+
+    async def evaluated_trials(
+        self, epoch_id: str, *, after: EvaluatedCursor | None = None, limit: int,
+    ) -> tuple[EvaluatedTrial, ...]:
+        raise TriageStoreUnavailable(UnavailableReason.BUSY, 'evaluated_trials')
 
 
 def test_the_script_obtains_its_service_only_through_maintenance_stores():

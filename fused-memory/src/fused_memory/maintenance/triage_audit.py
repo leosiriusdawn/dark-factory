@@ -29,15 +29,20 @@ shortfall each keep the membership incomplete, and so the snapshot refused.
 Each member is asked about through opaque per-question item ids
 (:meth:`Membership.items`), so a changed op and a control look alike.
 
-:func:`audit_snapshot` hands ζ the whole picture, text-free: both readers'
-answers separately, the earliest exact sweep examination of every baseline
-link, the repair backlog, the rendering facts of every changed op and the
-reader lineage (Opus shares the sweep's family and brief, so there are never
-three independent raters). Any drift or unreadable store is a typed
+:func:`audit_snapshot` hands ζ the whole picture of a membership, text-free:
+both readers' answers separately, the earliest exact sweep examination of
+every baseline link, the repair backlog, the rendering facts of every changed
+op and the reader lineage (Opus shares the sweep's family and brief, so there
+are never three independent raters). Any drift or unreadable store is a typed
 :class:`AuditRefusal`, and a refused snapshot is never decisive. Each op also
 carries typed :class:`OpFlag` facts ζ blocks on (a CORRECTS sweep match, a
 reader's conflict, a loss span a read hides, a hidden dispute, an unresolved
 or overdue answer).
+
+:func:`survey_epoch` is the one membership read: it reads the epoch's
+membership once, renders its changed ops and takes the snapshot of both. A
+run asks about exactly those members, and its closing snapshot reports them,
+so a trial settled mid-run waits for the next run.
 
 :func:`run_audit` is one bounded run of the queue: it refuses before calling
 on any refusal but an incomplete membership, withdraws the open receipts of
@@ -69,7 +74,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -132,6 +137,7 @@ from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.triage_store import MAX_PAGE, TriageStore, TriageStoreUnavailable
 
 __all__ = [
+    'AUDITED_PHASES',
     'CONTROL_SAMPLER_VERSION',
     'SWEEP_FAMILY',
     'AuditDeps',
@@ -149,11 +155,13 @@ __all__ = [
     'RenderReport',
     'RunReport',
     'SiblingSource',
+    'Survey',
     'audit_snapshot',
     'collect_membership',
     'render_separations',
     'run_audit',
     'select_controls',
+    'survey_epoch',
 ]
 
 logger = logging.getLogger(__name__)
@@ -761,20 +769,23 @@ def _ledger_view(audit_ledger: AuditLedger, epoch_id: str, now: datetime) -> _Le
 
 
 async def audit_snapshot(
-    store: TriageStore,
     ledger_path: Path,
     audit_ledger: AuditLedger,
     *,
     epoch: EpochState,
+    membership: Membership | None,
     expected: AuditExpectations,
     now: datetime,
     renders: RenderReport | None,
     read_timeout: float = READ_TIMEOUT_SECONDS,
 ) -> AuditSnapshot:
-    """*epoch*'s audit as ζ reads it. Never raises for an unreadable store: it refuses instead.
+    """*epoch*'s audit as ζ reads it. Never raises for an unreadable ledger: it refuses instead.
 
-    *renders* is the :func:`render_separations` report of the same epoch;
-    ``None`` refuses a snapshot that has changed ops (RENDERINGS_ABSENT).
+    *membership* is :func:`collect_membership`'s read of the same epoch,
+    ``None`` when the rollout store could not be read (STORE_UNAVAILABLE);
+    this reads no rollout store itself. *renders* is the
+    :func:`render_separations` report of that membership; ``None`` refuses a
+    snapshot that has changed ops (RENDERINGS_ABSENT).
     """
     refusals: set[AuditRefusal] = set()
     if epoch.policy_digest != expected.policy_digest:
@@ -782,13 +793,9 @@ async def audit_snapshot(
     if await asyncio.to_thread(questions_digest) != expected.questions_digest:
         refusals.add(AuditRefusal.DRIFT_QUESTIONS)
 
-    membership: Membership | None = None
-    try:
-        async with asyncio.timeout(read_timeout):
-            membership = await collect_membership(store, epoch, sampler=expected.sampler)
-    except (TriageStoreUnavailable, TimeoutError):
+    if membership is None:
         refusals.add(AuditRefusal.STORE_UNAVAILABLE)
-    if membership is not None and not membership.complete:
+    elif not membership.complete:
         refusals.add(AuditRefusal.MEMBERSHIP_INCOMPLETE)
 
     links = membership.baseline_links if membership is not None else ()
@@ -1000,7 +1007,7 @@ def _rendering_facts(
 # ---------------------------------------------------------------------------
 
 #: The phases whose separations are audited (PRD §4: "in shadow and canary", and on).
-_AUDITED_PHASES: Final = frozenset({Phase.SHADOW, Phase.CANARY, Phase.FULL})
+AUDITED_PHASES: Final = frozenset({Phase.SHADOW, Phase.CANARY, Phase.FULL})
 #: A refusal that makes any reader call pointless or unsafe. An incomplete membership is not one:
 #: in a live epoch some verdict is nearly always pending, and the members already known can be asked.
 _CALL_BLOCKING: Final = frozenset(AuditRefusal) - {AuditRefusal.MEMBERSHIP_INCOMPLETE}
@@ -1032,7 +1039,16 @@ class AuditDeps:
 
 @dataclass(frozen=True)
 class RunReport:
-    """One run's outcome, its counts and the snapshot it left; text-free."""
+    """One run's outcome, its counts and the snapshot it left; text-free.
+
+    ``epoch_id`` names the epoch the run audited; it is ``None`` when the run
+    reached no audited epoch (DISABLED, IDLE, an unreadable rollout store, or
+    a cut before the epoch was read). A run its wall bound cut (DEADLINE)
+    took no closing snapshot: it still names its epoch, but its ``snapshot``
+    is ``None`` and so its record's ``decisive`` is ``None``. A DEADLINE run
+    that stopped before a call it could not finish in time took its closing
+    snapshot, as a finished run does.
+    """
 
     run_id: str
     outcome: RunOutcome
@@ -1052,6 +1068,18 @@ class RunReport:
         }
 
 
+@dataclass
+class _Progress:
+    """What a run has learnt so far, held outside its wall bound so a run the bound cuts still reports it."""
+
+    counts: Counter[str] = field(default_factory=lambda: Counter(dict.fromkeys(_COUNT_KEYS, 0)))
+    #: The epoch under audit, once the run has read it and found it in an audited phase.
+    epoch_id: str | None = None
+
+    def report(self, run_id: str, outcome: RunOutcome, **fields: Any) -> RunReport:
+        return RunReport(run_id=run_id, outcome=outcome, counts=dict(self.counts), epoch_id=self.epoch_id, **fields)
+
+
 @dataclass(frozen=True)
 class _Work:
     item: AuditItem
@@ -1061,7 +1089,13 @@ class _Work:
 
 
 async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> RunReport:
-    """One bounded audit run started at *now*, asking nothing once *deps.clock* reaches *deadline*.
+    """One bounded audit run started at *now*.
+
+    The whole run (the survey, the reader calls and the closing snapshot) is
+    bounded by ``deadline - now`` of wall time: a run cut there ends DEADLINE
+    with its counts so far. No reader call is charged or started unless its
+    ``call_timeout_seconds`` ends by *deadline* on *deps.clock*, so a call the
+    bound would only cut is never made.
 
     Always leaves a finished heartbeat: the run's outcome, or FAILED when it
     raised. Raises :class:`AuditLedgerUnavailable` when the audit ledger
@@ -1070,12 +1104,12 @@ async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> Ru
     ledger = deps.audit_ledger
     run_id = f'audit-{uuid.uuid4().hex}'
     await asyncio.to_thread(ledger.begin_run, run_id, at=now)
-    counts: Counter[str] = Counter(dict.fromkeys(_COUNT_KEYS, 0))
+    progress = _Progress()
     try:
-        report = await _run(deps, run_id, counts, now=now, deadline=deadline)
+        report = await _bounded_run(deps, run_id, progress, now=now, deadline=deadline)
     except BaseException:
         try:
-            ledger.finish_run(run_id, RunOutcome.FAILED, dict(counts), at=deps.clock())
+            ledger.finish_run(run_id, RunOutcome.FAILED, dict(progress.counts), at=deps.clock())
         except Exception:  # the original failure is the one to raise
             logger.exception('triage audit run %s: could not record its failure', run_id)
         raise
@@ -1084,11 +1118,30 @@ async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> Ru
     return report
 
 
-async def _run(
-    deps: AuditDeps, run_id: str, counts: Counter[str], *, now: datetime, deadline: datetime,
+async def _bounded_run(
+    deps: AuditDeps, run_id: str, progress: _Progress, *, now: datetime, deadline: datetime,
 ) -> RunReport:
+    """:func:`_run`, cut after ``deadline - now`` of wall time; a cut run is DEADLINE with its progress so far.
+
+    Only this bound's own expiry is DEADLINE: any other TimeoutError raises.
+    """
+    bound = asyncio.timeout((deadline - now).total_seconds())
+    try:
+        async with bound:
+            return await _run(deps, run_id, progress, now=now, deadline=deadline)
+    except TimeoutError:
+        if not bound.expired():
+            raise
+        return progress.report(run_id, RunOutcome.DEADLINE)
+
+
+async def _run(
+    deps: AuditDeps, run_id: str, progress: _Progress, *, now: datetime, deadline: datetime,
+) -> RunReport:
+    counts = progress.counts
+
     def report(outcome: RunOutcome, **fields: Any) -> RunReport:
-        return RunReport(run_id=run_id, outcome=outcome, counts=dict(counts), **fields)
+        return progress.report(run_id, outcome, **fields)
 
     if not deps.config.enabled:
         return report(RunOutcome.DISABLED)
@@ -1097,12 +1150,14 @@ async def _run(
             epoch = await deps.store.current_epoch()
     except (TriageStoreUnavailable, TimeoutError):
         return report(RunOutcome.REFUSED, refusals=frozenset({AuditRefusal.STORE_UNAVAILABLE}))
-    if epoch is None or epoch.phase not in _AUDITED_PHASES:
+    if epoch is None or epoch.phase not in AUDITED_PHASES:
         return report(RunOutcome.IDLE)
+    progress.epoch_id = epoch.epoch_id
 
-    membership, renders, snapshot = await _survey(deps, epoch, now)
+    surveyed = await survey_epoch(deps, epoch, now=now)
+    membership, renders, snapshot = surveyed.membership, surveyed.renders, surveyed.snapshot
     if membership is None or snapshot.refusals & _CALL_BLOCKING:
-        return report(RunOutcome.REFUSED, refusals=snapshot.refusals, epoch_id=epoch.epoch_id, snapshot=snapshot)
+        return report(RunOutcome.REFUSED, refusals=snapshot.refusals, snapshot=snapshot)
 
     askable = [item for item in membership.items() if item.trial.pair is not None]
     keys = [AuditKey(item.item_id, reader, item.question) for item in askable for reader in ReaderId]
@@ -1113,22 +1168,40 @@ async def _run(
     counts['enrolled'] += enrolled.enrolled
     counts['shed'] += enrolled.shed
     if not deps.routes:
-        return report(RunOutcome.REFUSED, refusals=snapshot.refusals, epoch_id=epoch.epoch_id, snapshot=snapshot)
+        return report(RunOutcome.REFUSED, refusals=snapshot.refusals, snapshot=snapshot)
 
     readings = await asyncio.to_thread(deps.audit_ledger.readings, epoch.epoch_id)
     work = _work(askable, readings, renders, held=enrolled.askable)
     outcome = await _drain(deps, epoch, work, counts, deadline=deadline) if work else RunOutcome.IDLE
+    # Taken again for the drain's readings; membership and renderings stay the survey's (see survey_epoch).
     after = await audit_snapshot(
-        deps.store, deps.link_heal_path, deps.audit_ledger, epoch=epoch, expected=deps.expected,
-        now=deps.clock(), renders=renders, read_timeout=deps.read_timeout,
+        deps.link_heal_path, deps.audit_ledger, epoch=epoch, membership=membership,
+        expected=deps.expected, now=deps.clock(), renders=renders, read_timeout=deps.read_timeout,
     )
-    return report(outcome, refusals=after.refusals, epoch_id=epoch.epoch_id, snapshot=after)
+    return report(outcome, refusals=after.refusals, snapshot=after)
 
 
-async def _survey(
-    deps: AuditDeps, epoch: EpochState, now: datetime,
-) -> tuple[Membership | None, RenderReport | None, AuditSnapshot]:
-    """The epoch's membership, its renderings and the snapshot they make, before any call."""
+@dataclass(frozen=True)
+class Survey:
+    """One read of an epoch's audit before any call: its membership, their renderings and the snapshot they make.
+
+    ``membership`` is ``None`` when the rollout store could not be read, and
+    ``renders`` is ``None`` with it.
+    """
+
+    membership: Membership | None
+    renders: RenderReport | None
+    snapshot: AuditSnapshot
+
+
+async def survey_epoch(deps: AuditDeps, epoch: EpochState, *, now: datetime) -> Survey:
+    """*epoch*'s membership, read ONCE, its renderings and the snapshot they make, as of *now*.
+
+    The one place an audit reads membership: a run asks about exactly the
+    members this read, and its closing snapshot reports those. Never raises
+    for an unreadable store: a membership read that fails or outlives
+    ``deps.read_timeout`` gives a snapshot refused STORE_UNAVAILABLE.
+    """
     membership: Membership | None = None
     renders: RenderReport | None = None
     try:
@@ -1141,10 +1214,10 @@ async def _survey(
             membership, siblings=deps.siblings, renderer=deps.renderer, text_cap=deps.text_cap,
         )
     snapshot = await audit_snapshot(
-        deps.store, deps.link_heal_path, deps.audit_ledger, epoch=epoch, expected=deps.expected,
-        now=now, renders=renders, read_timeout=deps.read_timeout,
+        deps.link_heal_path, deps.audit_ledger, epoch=epoch, membership=membership,
+        expected=deps.expected, now=now, renders=renders, read_timeout=deps.read_timeout,
     )
-    return membership, renders, snapshot
+    return Survey(membership=membership, renders=renders, snapshot=snapshot)
 
 
 def _work(
@@ -1180,7 +1253,7 @@ def _work(
 async def _drain(
     deps: AuditDeps, epoch: EpochState, work: Sequence[_Work], counts: Counter[str], *, deadline: datetime,
 ) -> RunOutcome:
-    """Ask *work* one request at a time until it is done, the deadline passes or the day's cap is spent."""
+    """Ask *work* one request at a time until it is done, the next call could outrun the deadline or the day's cap is spent."""
     ledger = deps.audit_ledger
     shed: set[ReaderId] = set()
     for entry in work:
@@ -1193,7 +1266,8 @@ async def _drain(
             counts['skipped'] += 1
             continue
         at = deps.clock()
-        if at >= deadline:
+        # A call whose timeout could carry it past the deadline would only be cut by the run's bound.
+        if at + timedelta(seconds=route.call_timeout_seconds) > deadline:
             return RunOutcome.DEADLINE
         health = await asyncio.to_thread(ledger.route_health, reader, at=at)
         if health.state is not RouteState.OPEN:
