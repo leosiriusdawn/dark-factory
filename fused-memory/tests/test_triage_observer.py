@@ -1269,3 +1269,84 @@ class TestUndecodableJournalRows:
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.UNDECODABLE_JOURNAL_ROW] == 0
         assert (await _record(store, enrolled)).state is TrialState.OFFERED
         assert settling.status().undecodable_reads == 1
+
+
+class TestCloseDuringAudit:
+    """A write the observer still owns when it closes is OBSERVER_CLOSED, even to an audit already reading."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('where', ['buffered', 'in_flush'])
+    async def test_a_write_in_flight_at_close_is_observer_closed_not_missing(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, clock: SettableClock,
+        monkeypatch: pytest.MonkeyPatch, where: str,
+    ):
+        store, epoch = live
+        reading = asyncio.Event()
+        scanned = asyncio.Event()
+        flushing = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hung_reader(project_id: str, memory_id: str) -> None:
+            reading.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if where == 'buffered':
+                    release.set()
+                raise
+
+        # A large read deadline keeps the hung read from timing out and enrolling the trial.
+        observer = TriageObserver(
+            store, parent_reader=hung_reader, journal=journal,
+            clock=clock, settle_grace=GRACE, read_deadline_s=3600,
+        )
+        try:
+            async with asyncio.timeout(30):
+                op = observer.offer(capture('wk-a', decision=attach_decision()))
+                observer.start()
+                await reading.wait()
+                await journal_write_op(journal, op)
+                await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-a',))
+                clock.advance(GRACE * 2)
+                (op_row,) = await journal.scan_mcp_and_interrupted_adds(
+                    after_rowid=0, created_before=clock() - GRACE, limit=50,
+                )
+
+                scan = journal.scan_mcp_and_interrupted_adds
+
+                async def scan_then_wait(**kwargs):
+                    rows = await scan(**kwargs)
+                    scanned.set()
+                    await release.wait()
+                    return rows
+
+                monkeypatch.setattr(journal, 'scan_mcp_and_interrupted_adds', scan_then_wait)
+                audit = asyncio.create_task(observer.audit_journal(50))
+                await scanned.wait()
+                record_unenrolled = store.record_unenrolled
+
+                async def flush_after_audit(*args, **kwargs):
+                    flushing.set()
+                    if where == 'in_flush':
+                        release.set()
+                    await asyncio.wait({audit})
+                    return await record_unenrolled(*args, **kwargs)
+
+                monkeypatch.setattr(store, 'record_unenrolled', flush_after_audit)
+
+                if where == 'buffered':
+                    await observer.aclose()
+                else:
+                    closing_task = asyncio.create_task(observer.aclose())
+                    await closing_task
+                summary = await audit
+
+            assert flushing.is_set()
+            gaps = await store.gap_counts(epoch.epoch_id)
+            assert gaps[GapReason.MISSING_OFFER] == 0
+            assert gaps[GapReason.OBSERVER_CLOSED] == 1
+            assert summary.gaps == {}
+            assert (await store.watermarks(epoch.epoch_id)).get(WatermarkSource.JOURNAL, 0) < op_row.rowid
+        finally:
+            release.set()
+            await observer.aclose()
