@@ -166,6 +166,10 @@ class ResolvedEvidence:
         object.__setattr__(self, 'readers', MappingProxyType(dict(self.readers)))
         object.__setattr__(self, 'flags', frozenset(self.flags))
 
+    def standing_flags(self, current: frozenset[OpFlag]) -> frozenset[OpFlag]:
+        """These facts plus every *current* one that owes no evidence, so a stand-in never hides harm found since."""
+        return self.flags | (current - PENDING_FLAGS)
+
     def as_record(self) -> dict[str, Any]:
         return {
             'readers': {reader.value: answers.as_record() for reader, answers in sorted(self.readers.items())},
@@ -299,6 +303,17 @@ class CohortOp:
 
     def answers(self, reader: ReaderId) -> ReaderAnswers:
         return self.readers.get(reader, ReaderAnswers())
+
+    def on_last_resolved(self) -> CohortOp:
+        """This op with the answers it last resolved standing in for the evidence it re-owes,
+        or the op itself when it never resolved any."""
+        kept = self.last_resolved
+        if kept is None:
+            return self
+        op = dataclasses.replace(
+            self, readers=kept.readers, flags=kept.standing_flags(self.flags), last_resolved=None,
+        )
+        return op if op.owes_evidence else dataclasses.replace(op, owed_since=None)
 
     def as_record(self) -> dict[str, Any]:
         return {
@@ -579,7 +594,7 @@ def cohort_ops(
         before = prior.get(_op_id(record))
         kept = _last_resolved(before)
         if trial.pair is None and kept is not None:
-            readers, flags = kept.readers, kept.flags | (flags - PENDING_FLAGS)
+            readers, flags = kept.readers, kept.standing_flags(flags)
         op = CohortOp(
             op_id=_op_id(record),
             project_id=record.project_id,
