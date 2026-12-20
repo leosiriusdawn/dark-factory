@@ -255,7 +255,10 @@ async def index_reference(
     Nothing is written when *metadata* carries no reference. A malformed one, or
     one scoped to another project than the intent's, is logged and not indexed.
     """
-    from fused_memory.memory_metadata import RELATED_NOTE, related_note_reference  # see the module docstring
+    from fused_memory.memory_metadata import (  # see the module docstring
+        RELATED_NOTE,
+        related_note_reference,
+    )
 
     if RELATED_NOTE not in metadata:
         return

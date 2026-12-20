@@ -37,6 +37,7 @@ from shared.async_sqlite_base import (
 from shared.sqlite_column_migration import add_column_if_missing
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
+from fused_memory.services import related_note_index
 from fused_memory.services.read_rollup import (
     COUNT_READ_SQL,
     NON_PER_ROW_OPERATION_READ_PREDICATE,
@@ -54,7 +55,6 @@ from fused_memory.services.rejected_writes import (
     encode_rejected_write,
     select_rejected_writes_query,
 )
-from fused_memory.services import related_note_index
 
 logger = logging.getLogger(__name__)
 
