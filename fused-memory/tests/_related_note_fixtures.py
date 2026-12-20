@@ -13,11 +13,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from server.notes_store_harness import NotesStore
+
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.memory_metadata import RelatedNoteReference
 from fused_memory.server.triage_prompts import PROMPTS_VERSION
 from fused_memory.services.write_journal import WriteJournal
-from server.notes_store_harness import NotesStore
 
 PROJECT = 'dark_factory'
 OTHER_PROJECT = 'reify'

@@ -8,8 +8,8 @@ the write journal indexes it under the actual stored id.
 from __future__ import annotations
 
 import pytest
-
 from _related_note_fixtures import PROJECT, new_id, reference_for
+
 from fused_memory.maintenance.link_heal import LinkImage
 from fused_memory.memory_metadata import (
     DECLARED_LINK_KEYS,
