@@ -1014,6 +1014,42 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     architect-codex-gpt6.3-astra` once task 14423 lands. No arm is enabled before its route's
     run is recorded here, and a route that leaves no plan.json loses its arm.
 
+    **Measured 2026-12-20 (gate task 14609).** An operator ran each route from an unsandboxed
+    interactive shell on the orchestrator host, at main `e0f9cfed16`, on fixture
+    `orchestrator/src/orchestrator/evals/tasks/df_task_12.json`, as `uv run --project
+    orchestrator orchestrator eval --config dark-factory-orchestrator.yaml --task <fixture>
+    --config-name <arm>`. `ZAI_API_KEY` reaches that command from the checkout's `.env` through
+    the CLI's `load_dotenv()`. Each cell ran on a subscription: GLM on the Coding Plan key, codex
+    on the ChatGPT login (`EVAL_PROFILE` `codex_auth`, task 14423).
+    - `architect-glm-5.4-endpoint`: rc 0, `plan_steps` 2, `terminal_kind` `planned`, 40 turns,
+      591 s. **Route proved.** `invocation_errors` is not empty, but its one entry is the
+      Claude plan judge's: `judge` / `cap_hit` ("You've hit your weekly limit"). The plan went
+      unjudged, so its `plan_quality` 1.0 is the structural score
+      (`architect_eval.py::_plan_quality`), and the architect leg is clean.
+    - `architect-codex-gpt6.3-astra`: rc 0, `plan_steps` 0, `terminal_kind` `none`,
+      `invocation_errors` null. **Unmeasured, not unable**: the model was never reached. The
+      codex child exited 1 within 4 s with no stdout: `failed to initialize in-process
+      app-server client: Permission denied`, after EACCES at `~/.codex/tmp/arg0-linux`. The
+      refusal comes from the eval cell's OWN landlock sandbox, which has no write row for
+      codex's home (`orchestrator/src/orchestrator/agents/write_set.py::build_write_set`), not
+      from the dispatched session's sandbox as task 14579 supposed. So it fails from any shell,
+      and plan-tools' write of plan.json was never reached. Task 7003 owns the grant. The
+      arm's removal is not filed: the PRD's rule is for a route whose model leaves no plan,
+      and this one was never asked. The cell also floored the dead launch at 0.0 as a
+      candidate no-plan instead of excluding it as unmeasurable, which task 14739 fixes.
+      The live proof is re-run once task 7003 lands, under gate task 14742.
+    - `architect-glm-5.4-zcode` (optional): rc 0, `plan_steps` 0, `terminal_kind` `none`,
+      `invocation_errors` null, 35 turns, 1423 s. **Unable.** GLM-5.4 worked the plan out but
+      answered "plan-tools were not callable this session". ZCode 0.17.1 spawns the
+      plan-tools server from `$HOME/.zcode/cli/config.json` but does not expose its tools to
+      the model. Outside the sandbox, with the same config, it listed 15 tools and none was a
+      plan tool. Task 14743 removes the arm. The implementer arm `glm-5.4-zcode` needs
+      plan-tools too (`mark_step_committed`).
+    - `architect-gemini-4-neon-high-antigravity`: not run; its sign-in (task 14568) is not
+      provisioned.
+
+    No arm was enabled in any project's `shadow_eval.candidates`.
+
     Residuals. codex reads the servers in `~/.codex/config.toml` and ignores
     `strict_mcp_config`; agy enforces no tool lists; the isolation probe does not certify a
     codex, zcode or agy leg.
