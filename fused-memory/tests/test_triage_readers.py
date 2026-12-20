@@ -64,6 +64,8 @@ from fused_memory.maintenance.triage_readers import (
 ITEM = 'itm-7f3a91c2'
 # A timeout the transport tests only forward and compare; nothing waits on it.
 FORWARDED_TIMEOUT_S = 3.0
+#: An OpenAI-compatible proxy on the loopback, as the plan route names it.
+PROXY = 'http://127.0.0.1:8090/v1'
 SOURCE_1 = 'mem-src-1'
 SOURCE_2 = 'mem-src-2'
 RENDERED = (
@@ -701,7 +703,11 @@ class TestTransports:
         )
 
     @pytest.mark.asyncio
-    async def test_astra_goes_through_call_openai_responses_with_medium_reasoning(self, monkeypatch):
+    @pytest.mark.parametrize(('base_url', 'client_kwargs'), [
+        (None, {'api_key': 'synthetic-key'}),
+        (PROXY, {'api_key': 'synthetic-key', 'base_url': PROXY}),
+    ], ids=['direct', 'proxied'])
+    async def test_astra_goes_through_call_openai_responses_with_medium_reasoning(self, base_url, client_kwargs):
         seen: dict[str, Any] = {}
 
         async def fake(client_kwargs, **kwargs):
@@ -709,14 +715,17 @@ class TestTransports:
             seen.update(kwargs)
             return ResponsesReply('{}', False, None, 'gpt-6.3-astra', TokenUsage(1, 1))
 
-        monkeypatch.setattr(triage_readers, 'call_openai_responses', fake)
-        call = triage_readers.reader_call(route(ReaderId.ASTRA))
+        astra = ReaderRoute(
+            reader=ReaderId.ASTRA, base_url=base_url, api_key='synthetic-key',
+            call_timeout_seconds=5.0, throttle_floor_seconds=60.0,
+        )
+        call = triage_readers.reader_call(astra, responses=fake)
 
         reply = await call(model='gpt-6.3-astra', system='S', user='U', max_output_tokens=9, timeout=FORWARDED_TIMEOUT_S)
 
         assert reply.text == '{}'
         assert seen == {
-            'client_kwargs': {'api_key': 'synthetic-key'},
+            'client_kwargs': client_kwargs,
             'model': 'gpt-6.3-astra', 'instructions': 'S', 'user_content': 'U',
             'text_format': {'type': 'json_object'}, 'max_output_tokens': 9, 'timeout': FORWARDED_TIMEOUT_S,
             'reasoning_effort': 'medium', 'max_retries': 0,
@@ -763,9 +772,6 @@ class TestTransports:
             'messages': [{'role': 'user', 'content': 'U'}],
         }
         assert seen['closed'] is True
-
-
-PROXY = 'http://127.0.0.1:8090/v1'
 
 
 def audit_config(**routes: Any) -> TriageAuditConfig:
