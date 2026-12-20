@@ -64,10 +64,11 @@ from orchestrator.mcp.plan_tools import (
     _create_plan,
     _record_descoped_step,
     _record_premise_correction,
+    _report_task_already_done,
     _update_plan_metadata,
 )
 from orchestrator.scheduler import BlastRadiusResult, TaskAssignment
-from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 
 TASK_ID = '4037'
 TITLE = 'Greet the caller'
@@ -174,6 +175,16 @@ def retitle_stored(title: str) -> Action:
     return act
 
 
+def report_already_done(commit: str, evidence: str = 'already on main') -> Action:
+    """``report_task_already_done`` at *commit*, as an architect calls it on finding the task's work on main."""
+    return lambda scene: _ok(_report_task_already_done(scene.artifacts, commit, evidence))
+
+
+def lose_plan() -> Action:
+    """plan.json unlinked, as an implementer's raw edit would leave it."""
+    return lambda scene: scene.artifacts.artifact_path('plan.json').unlink()
+
+
 def replay(name: str) -> dict:
     """A recorded incident shape from ``fixtures/amendment_delivery/replays.json``."""
     return json.loads(_REPLAYS.read_text())[name]
@@ -208,13 +219,16 @@ class Dispatch:
 
 @dataclass(frozen=True)
 class Execution:
-    outcome: WorkflowOutcome
+    outcome: WorkflowOutcome | None
+    """None means the branch is ready for the merge phase."""
     session_id: str
     prompts: list[str]
     roles: list[str] = field(default_factory=list)
     """The role name of each agent invocation, in order, beside *prompts*."""
     terminal_reason: str | None = None
     block_category: str | None = None
+    state: WorkflowState | None = None
+    """The machine's final state."""
 
 
 @dataclass(frozen=True)
@@ -249,6 +263,8 @@ class AmendmentScene:
         self._text: _TaskText = {'description': '', 'details': None}
         self._title = TITLE
         self._amend_task_text_calls: list[dict] = []
+        self._status_writes: list[str] = []
+        self._marked_done: list[dict] = []
         self._refused_recall = AsyncMock(side_effect=ConnectionRefusedError('no memory in tests'))
         with memory_transport(self._refused_recall):
             self.briefing = BriefingAssembler(self.config)
@@ -394,6 +410,14 @@ class AmendmentScene:
         """The keyword arguments of every ``amend_task_text`` call the workflows made, in order."""
         return list(self._amend_task_text_calls)
 
+    def status_writes(self) -> list[str]:
+        """Every status the workflows wrote to the task's row, in order."""
+        return list(self._status_writes)
+
+    def marked_done(self) -> list[dict]:
+        """The keyword arguments of every ``mark_done`` the workflows made for the task, in order."""
+        return list(self._marked_done)
+
     def metadata_writes(self) -> list[dict]:
         """The payload of every metadata write the workflows made, in order."""
         return [call['metadata'] for call in self._metadata.update_task_calls]
@@ -476,11 +500,36 @@ class AmendmentScene:
         roles: list[str] = []
         with self._agent(prompts, passes, roles):
             outcome = await workflow._execute_iterations()
+        return self._execution(workflow, outcome, prompts, roles)
+
+    async def execute_to_merge_entry(
+        self, description: str, details: str | None = None, *, passes: Sequence[Sequence[Action]],
+    ) -> Execution:
+        """As :meth:`execute_passes`, but drives the execute-verify-review loop up to the merge phase's entry.
+
+        After the PLAN skip it runs ``_execute_until_merge_ready``, the seam
+        ``_drive`` crosses before its merge tail.
+        """
+        workflow = self._workflow(description, details)
+        with self._agent([], []):
+            planned = await workflow._plan()
+        assert planned is WorkflowOutcome.PLANNED, planned
+        prompts: list[str] = []
+        roles: list[str] = []
+        with self._agent(prompts, passes, roles):
+            outcome = await workflow._execute_until_merge_ready()
+        return self._execution(workflow, outcome, prompts, roles)
+
+    @staticmethod
+    def _execution(
+        workflow: TaskWorkflow, outcome: WorkflowOutcome | None, prompts: list[str], roles: list[str],
+    ) -> Execution:
         report = workflow._terminal_report
         return Execution(
             outcome=outcome, session_id=workflow.session_id, prompts=prompts, roles=roles,
             terminal_reason=report.reason if report else None,
             block_category=report.block_category if report else None,
+            state=workflow.state,
         )
 
     async def submit(self) -> Submission:
@@ -568,12 +617,21 @@ class AmendmentScene:
         await self._metadata.update_task(task_id, metadata, metadata_mode='merge')
         return True
 
+    async def _write_status(self, task_id: str, status: str, /, **_kwargs: Any) -> None:
+        if task_id == TASK_ID:
+            self._status_writes.append(str(status))
+
+    async def _mark_done(self, task_id: str, /, **kwargs: Any) -> None:
+        if task_id == TASK_ID:
+            self._marked_done.append(kwargs)
+
     def _workflow(self, description: str, details: str | None) -> TaskWorkflow:
         """A fresh dispatch, reading this task text and the stored metadata."""
         self._text = {'description': description, 'details': details}
         task = self._stored_task()
         scheduler = MagicMock()
-        scheduler.set_task_status = AsyncMock()
+        scheduler.set_task_status = AsyncMock(side_effect=self._write_status)
+        scheduler.mark_done = AsyncMock(side_effect=self._mark_done)
         wire_metadata_backend(scheduler, self._metadata, seed=task['metadata'], grants=self._lock_grants)
         scheduler.get_task = AsyncMock(side_effect=lambda _task_id: self._stored_task())
         scheduler.amend_task_text = AsyncMock(side_effect=self._amend_task_text)

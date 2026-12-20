@@ -21,6 +21,8 @@ from _amendment_delivery_scene import (
     add_step,
     confirm,
     deny_lock_grants,
+    lose_plan,
+    report_already_done,
     request_growth_revalidation,
     widen,
 )
@@ -28,7 +30,7 @@ from _amendment_delivery_scene import (
 from orchestrator.agents.revalidation_briefing import BRANCH_TOUCHED_HEADING, revalidation_reason
 from orchestrator.branch_growth import BRANCH_GROWTH_KEY, GrowthFiring
 from orchestrator.event_store import EventType
-from orchestrator.workflow import WorkflowOutcome
+from orchestrator.workflow import WorkflowOutcome, WorkflowState
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
@@ -250,3 +252,49 @@ class TestGrowthTrigger:
 
         assert execution.roles == ['implementer']
         assert scene.events(EventType.plan_growth_revalidation) == []
+
+
+@pytest.mark.defect('review:5732:7def1f72a3c3')
+class TestASettledGrowthPassEndsTheDispatch:
+    """An outcome a nested exit already settled reaches the merge-entry decision unchanged."""
+
+    async def test_a_stalled_growth_pass_blocks_once(self, tmp_path: Path) -> None:
+        scene = await _grown_scene(tmp_path)
+
+        execution = await scene.execute_to_merge_entry(
+            _TEXT, passes=[[add_step('step-3', 'impl')], [add_step('step-4', 'impl')]],
+        )
+
+        assert execution.outcome is WorkflowOutcome.BLOCKED
+        assert execution.block_category == 'planning_stalled'
+        assert scene.status_writes().count('blocked') == 1
+        assert execution.roles == ['architect', 'architect']
+
+    async def test_a_growth_pass_finding_the_task_on_main_ends_done_without_merging(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = AmendmentScene(tmp_path, plan_growth_revalidation_commits=_THRESHOLD)
+        main_sha = scene.advance_main({PLAN_FILE: 'def greet(name):\n    return f"Hello, {name}"\n'})
+        scene.rebase_onto_main()
+        await scene.seed_plan(_TEXT, _STEPS)
+        _grow(scene, _THRESHOLD)
+
+        execution = await scene.execute_to_merge_entry(
+            _TEXT, passes=[[report_already_done(main_sha)]],
+        )
+
+        assert execution.outcome is WorkflowOutcome.DONE
+        assert execution.state is WorkflowState.DONE
+        assert [call['kind'] for call in scene.marked_done()] == ['found_on_main']
+        assert 'blocked' not in scene.status_writes()
+        assert execution.roles == ['architect']
+
+    async def test_a_lost_plan_keeps_its_own_block(self, tmp_path: Path) -> None:
+        scene = AmendmentScene(tmp_path, plan_growth_revalidation_commits=0)
+        await scene.seed_plan(_TEXT, _STEPS)
+
+        execution = await scene.execute_to_merge_entry(_TEXT, passes=[[lose_plan()]])
+
+        assert execution.outcome is WorkflowOutcome.BLOCKED
+        assert scene.status_writes().count('blocked') == 1
+        assert execution.terminal_reason == 'Implementer iteration left no confirmed plan'
