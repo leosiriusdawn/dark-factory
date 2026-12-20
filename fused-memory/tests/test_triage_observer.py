@@ -76,6 +76,7 @@ from fused_memory.services.triage_observation import (
     TargetState,
 )
 from fused_memory.services.triage_store import (
+    MAX_PAGE,
     TriageStore,
     TriageStoreUnavailable,
     UnavailableReason,
@@ -698,6 +699,63 @@ class TestAuditJournal:
         await settling.audit_journal(50)
 
         assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14669:e5e4e97adb3a')
+    @pytest.mark.parametrize('limit', [0, -1, MAX_PAGE + 1], ids=['zero', 'negative', 'over-a-page'])
+    async def test_a_limit_outside_one_page_is_refused_before_anything_is_read(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock, limit: int,
+    ):
+        """A pass reads at most one store page, so its gaps always fit the page the store accepts."""
+        store, epoch = live
+        (known,) = await _enrolled(settling, capture())
+        await journal_write_op(journal, known)
+        await journal_intent(journal, known, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-k',))
+        missing = 'op-never-offered'
+        await journal_write_op(journal, missing)
+        await journal_intent(journal, missing, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-m',))
+        clock.advance(GRACE * 2)
+
+        with pytest.raises(ValueError, match=f'1 to {MAX_PAGE} rows; got {limit}$'):
+            await settling.audit_journal(limit)
+
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == 0
+        assert WatermarkSource.JOURNAL not in await store.watermarks(epoch.epoch_id)
+        assert (await _record(store, known)).state is TrialState.OFFERED
+
+        summary = await settling.audit_journal(MAX_PAGE)
+
+        assert summary.gaps == {GapReason.MISSING_OFFER: 1}
+        assert (await _record(store, known)).state is TrialState.SETTLED
+
+    @pytest.mark.asyncio
+    async def test_a_bulk_bypass_is_audited_one_page_per_pass(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState],
+        journal: WriteJournal, clock: SettableClock,
+    ):
+        """A producer bypassing the hook in bulk is drained a page per pass, never wedged."""
+        store, epoch = live
+        for n in range(MAX_PAGE + 4):
+            op = f'op-bulk-{n}'
+            await journal_write_op(journal, op)
+            await journal_intent(journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=(f'mem-{n}',))
+        clock.advance(GRACE * 2)
+        last_rowid = (await journal.scan_mcp_and_interrupted_adds(
+            after_rowid=0, created_before=clock() - GRACE, limit=MAX_PAGE + 4,
+        ))[-1].rowid
+
+        first = await settling.audit_journal(MAX_PAGE)
+
+        assert first.scanned == MAX_PAGE
+        assert first.gaps == {GapReason.MISSING_OFFER: MAX_PAGE}
+
+        second = await settling.audit_journal(MAX_PAGE)
+
+        assert second.scanned == 4
+        assert second.gaps == {GapReason.MISSING_OFFER: 4}
+        assert (await store.gap_counts(epoch.epoch_id))[GapReason.MISSING_OFFER] == MAX_PAGE + 4
+        assert (await store.watermarks(epoch.epoch_id))[WatermarkSource.JOURNAL] == last_rowid
 
 
 class TestOverflowIsNotAMissingOffer:
