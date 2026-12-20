@@ -142,7 +142,7 @@ def test_a_synthetic_distinct_parent_pass_promotes_to_canary_and_publishes_its_i
     assert evaluate_rollout(rollout_inputs) == decision
 
 
-
+@pytest.mark.defect('review:14600:90e6c694d871')
 def test_a_shed_pair_is_left_to_the_coverage_gate_and_does_not_stop_the_epoch() -> None:
     ops = live_ops(SYNTHETIC)
     kept = _first_kept_link(ops)
@@ -452,7 +452,6 @@ def test_off_and_stopped_epochs_decide_nothing(phase: Phase, reason: GateReason)
     assert decision.reasons == {reason}
 
 
-
 # ---------------------------------------------------------------------------
 # Baseline: seven healthy complete days with proven liveness.
 # ---------------------------------------------------------------------------
@@ -611,7 +610,9 @@ def _full(
 def test_healthy_full_monitoring_continues_with_its_first_look() -> None:
     decision = _full()
     assert decision.outcome is GateOutcome.CONTINUE and decision.target is None
-    assert decision.reasons == frozenset() and decision.notices == ()
+    assert decision.reasons == frozenset()
+    # Its trailing 24 h are empty: health rates are not judged, and the report says so.
+    assert [(n.reason, n.metric) for n in decision.notices] == [(GateReason.SPARSE_DATA, 'window.writes')]
     assert decision.metrics['look'] == 1 and decision.metrics['look.writes'] == 1000
     mean = decision.bounds['mean_avoided']
     assert mean.tail == look_tail(1) and mean.draws == 20_000
@@ -728,11 +729,63 @@ def test_trailing_health_is_enforced_only_on_a_hundred_recent_writes() -> None:
     assert slow.outcome is GateOutcome.STOP and slow.reasons == {GateReason.JUDGE_P95}
 
 
+def _sparse_full(health: OperationalHealth) -> RolloutDecision:
+    """FULL_HEALTHY at FULL_NOW, whose trailing 24 h hold no writes, under *health*."""
+    return evaluate_rollout(inputs(live_ops(FULL_HEALTHY), phase=Phase.FULL, now=FULL_NOW, health=health))
+
+
+@pytest.mark.parametrize(('field', 'check'), [
+    ('fail_open', GateReason.FAIL_OPEN_RISE),
+    ('baseline_fail_open', GateReason.FAIL_OPEN_RISE),
+    ('eligible_pairs', GateReason.COVERAGE),
+    ('executed_pairs', GateReason.COVERAGE),
+    ('journal_writes', GateReason.RECONCILIATION),
+    ('reconciled_writes', GateReason.RECONCILIATION),
+    ('decorated_read_extra_p95_ms', GateReason.READ_LATENCY),
+    ('overdue_repair', GateReason.REPAIR_BACKLOG),
+    ('baseline_overdue_repair_max', GateReason.REPAIR_BACKLOG),
+    ('sweep_overdue', GateReason.SWEEP_OVERDUE),
+])
+def test_a_missing_health_measurement_stops_full_even_on_a_sparse_window(field: str, check: GateReason) -> None:
+    decision = _sparse_full(dataclasses.replace(HEALTHY, **{field: None}))
+    assert decision.outcome is GateOutcome.STOP and decision.reasons == {GateReason.MISSING_MEASUREMENT}
+    assert {f.check for f in decision.findings} == {check}
+
+
+def test_an_unmeasured_full_health_stops_on_a_sparse_window() -> None:
+    decision = _sparse_full(OperationalHealth())
+    assert decision.outcome is GateOutcome.STOP and decision.reasons == {GateReason.MISSING_MEASUREMENT}
+    assert {f.check for f in decision.findings} == {
+        GateReason.FAIL_OPEN_RISE, GateReason.COVERAGE, GateReason.RECONCILIATION,
+        GateReason.READ_LATENCY, GateReason.REPAIR_BACKLOG, GateReason.SWEEP_OVERDUE,
+    }
+
+
+@pytest.mark.parametrize(('health', 'reason'), [
+    ({'sweep_overdue': True}, GateReason.SWEEP_OVERDUE),
+    ({'overdue_repair': 50}, GateReason.REPAIR_BACKLOG),
+])
+def test_a_sampleless_health_fact_stops_full_even_on_a_sparse_window(
+    health: dict[str, object], reason: GateReason,
+) -> None:
+    decision = _sparse_full(dataclasses.replace(HEALTHY, **health))
+    assert decision.outcome is GateOutcome.STOP and decision.reasons == {reason}
+
+
+def test_a_sparse_full_window_skips_only_the_rate_limits_and_says_so() -> None:
+    # Rates far past their limits are not judged on a window this small.
+    poor = dataclasses.replace(HEALTHY, executed_pairs=500, decorated_read_extra_p95_ms=10_000.0)
+    decision = _sparse_full(poor)
+    assert decision.outcome is GateOutcome.CONTINUE and decision.reasons == frozenset()
+    (sparse,) = [n for n in decision.notices if n.metric == 'window.writes']
+    assert sparse.reason is GateReason.SPARSE_DATA
+    assert sparse.observed == 0 and sparse.required == GATE_POLICY.health_min_observations
+
+
 # ---------------------------------------------------------------------------
 # Refusals age by their first-seen time; membership is checked on the cohort's own ops.
 # ---------------------------------------------------------------------------
 
-REFUSAL_DEFECT = 'review:14600:2b877d1bbba5'
 DETERIORATED = dataclasses.replace(FULL_HEALTHY, avoided=(10, 9))
 
 
@@ -745,7 +798,7 @@ def _first_kept_link(ops: list[CohortOp]) -> CohortOp:
     return next(op for op in ops if op.linked and not op.changed)
 
 
-@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 def test_an_epoch_wide_membership_refusal_never_blinds_full_monitoring() -> None:
     decision = _full(
         DETERIORATED, audit_refusals={AuditRefusal.MEMBERSHIP_INCOMPLETE: FULL_NOW - 400 * DAY},
@@ -755,7 +808,7 @@ def test_an_epoch_wide_membership_refusal_never_blinds_full_monitoring() -> None
     assert GateReason.AUDIT_UNAVAILABLE not in decision.reasons
 
 
-@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 @pytest.mark.parametrize('refusal', [AuditRefusal.STORE_UNAVAILABLE, AuditRefusal.LEDGER_UNAVAILABLE])
 def test_an_unreadable_full_audit_stops_once_refused_past_the_grace(refusal: AuditRefusal) -> None:
     grace = GATE_POLICY.evidence_grace
@@ -770,7 +823,7 @@ def test_an_unreadable_full_audit_stops_once_refused_past_the_grace(refusal: Aud
     assert young.bounds == {}
 
 
-@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 def test_pending_verdicts_after_the_shadow_cut_do_not_hold_its_decision() -> None:
     after = build_ops(
         dataclasses.replace(SYNTHETIC, writes=200, linked=100, matched_wrong=50, matched_useful=50,
@@ -786,7 +839,7 @@ def test_pending_verdicts_after_the_shadow_cut_do_not_hold_its_decision() -> Non
     assert decision.target is Phase.CANARY and decision.cut == CUT_14
 
 
-@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 def test_a_pending_verdict_inside_the_shadow_cut_waits_then_expires() -> None:
     ops = live_ops(SYNTHETIC)
     kept = _first_kept_link(ops)
@@ -801,7 +854,7 @@ def test_a_pending_verdict_inside_the_shadow_cut_waits_then_expires() -> None:
     assert pending.op_ids == (kept.op_id,)
 
 
-@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 def test_a_full_pending_verdict_older_than_the_grace_stops() -> None:
     ops = live_ops(FULL_HEALTHY)
     kept = _first_kept_link(ops)

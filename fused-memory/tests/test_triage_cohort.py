@@ -324,7 +324,7 @@ def test_cohort_ops_count_every_comparable_write_and_attach_link_sweep_and_audit
     assert all(op.arm is Arm.SHADOW and op.settled_at.tzinfo is not None for op in ops)
 
 
-
+@pytest.mark.defect('review:14600:90e6c694d871')
 def test_a_link_whose_candidate_never_ran_is_priced_baseline_only_and_only_a_pending_one_is_unmeasured() -> None:
     attempts = (JudgeAttempt(0.5, 1000, 100, None, None),)
     shed = _trial('shed', minute=1, action=None, work=WorkState.SHED, measures=_measures(attempts=attempts, elapsed=0.5))
@@ -343,10 +343,7 @@ def test_a_link_whose_candidate_never_ran_is_priced_baseline_only_and_only_a_pen
     assert by_id['pending/1'].verdict_pending and by_id['pending/1'].cost is None
 
 
-REFUSAL_DEFECT = 'review:14600:2b877d1bbba5'
-
-
-@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 def test_a_linked_write_whose_verdict_is_still_being_computed_is_pending() -> None:
     pending = _trial('pending', minute=1, action=None, work=WorkState.PENDING)
     done = _trial('done', minute=2, action=None)
@@ -359,7 +356,7 @@ def test_a_linked_write_whose_verdict_is_still_being_computed_is_pending() -> No
     assert by_id['pending/1'].as_record()['verdict_pending'] is True
 
 
-@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 def test_an_unhashed_link_counts_in_l_but_never_in_m() -> None:
     trial = _trial('unhashed', action=None, linked_parent_id='parent-elsewhere')
     record = trial.evidence.record
@@ -390,7 +387,7 @@ def test_a_change_without_the_parent_it_separates_from_is_refused() -> None:
         CohortOp(op_id='x', project_id=PROJECT, settled_at=datetime(2026, 12, 1), arm=Arm.SHADOW)
 
 
-@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 def test_a_pending_verdict_needs_a_parent_and_no_action() -> None:
     with pytest.raises(ValueError, match='pending'):
         _op('x', parent_id='p1', action=ObservedAction.KEEP, verdict_pending=True)
@@ -437,7 +434,7 @@ def test_inputs_refuse_duplicate_ops_and_naive_times() -> None:
         FailOpenCounts(attempts=1, fail_opens=2)
 
 
-@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 def test_refusal_first_seen_times_are_aware_and_not_in_the_future() -> None:
     now = T0 + timedelta(days=20)
     with pytest.raises(ValueError, match='timezone'):
@@ -448,7 +445,7 @@ def test_refusal_first_seen_times_are_aware_and_not_in_the_future() -> None:
     assert refused.as_record()['audit_refusals'] == {'store_unavailable': now.isoformat()}
 
 
-@pytest.mark.defect(REFUSAL_DEFECT)
+@pytest.mark.defect('review:14600:2b877d1bbba5')
 def test_the_digest_moves_with_a_first_seen_time_and_a_pending_verdict() -> None:
     seen = T0 + timedelta(days=10)
     op = _op('a', parent_id='p1')

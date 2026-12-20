@@ -224,7 +224,8 @@ class GateReason(StrEnum):
     CLUTTER_DETERIORATED = 'clutter_deteriorated'
     #: The next look needs more than the draw cap: a fresh measurement epoch is required.
     MONITORING_CAP = 'monitoring_cap'
-    #: A notice: the look holds too few changes or previews to bound.
+    #: A notice: the look holds too few changes or previews to bound, or
+    #: FULL's trailing window too few writes to judge its health rates.
     SPARSE_DATA = 'sparse_data'
     #: A notice: the full phase is still sparse after the alert horizon.
     SPARSE_ALERT = 'sparse_alert'
@@ -818,6 +819,13 @@ def _operations(
     if add_latency:
         parts.append(_ceiling(GateReason.ADD_LATENCY, health.add_p95_extra_ms,
                               policy.max_add_p95_extra_ms, 'add_p95_extra_ms'))
+    parts.append(_health_facts(health))
+    return _merge(parts)
+
+
+def _health_facts(health: OperationalHealth) -> tuple[dict[str, MetricValue], list[GateFinding]]:
+    """The health facts that need no sample: the repair backlog and the sweep's lateness (PRD §6)."""
+    parts: list[tuple[Mapping[str, MetricValue], Sequence[GateFinding]]] = []
     if health.overdue_repair is None or health.baseline_overdue_repair_max is None:
         parts.append(({'overdue_repair': health.overdue_repair}, [_missing(GateReason.REPAIR_BACKLOG)]))
     else:
@@ -829,6 +837,21 @@ def _operations(
         overdue = [GateFinding(GateReason.SWEEP_OVERDUE, 1, 0, 'sweep_overdue')] if health.sweep_overdue else []
         parts.append(({'sweep_overdue': health.sweep_overdue}, overdue))
     return _merge(parts)
+
+
+def _unmeasured_rates(health: OperationalHealth) -> list[GateFinding]:
+    """FULL's sample-rate limits whose measurement is absent.
+
+    A window too sparse to judge a rate still fails closed on a rate that was
+    never measured (PRD §5 Full, §6).
+    """
+    measured: dict[GateReason, tuple[object, ...]] = {
+        GateReason.FAIL_OPEN_RISE: (health.fail_open, health.baseline_fail_open),
+        GateReason.COVERAGE: (health.executed_pairs, health.eligible_pairs),
+        GateReason.RECONCILIATION: (health.reconciled_writes, health.journal_writes),
+        GateReason.READ_LATENCY: (health.decorated_read_extra_p95_ms,),
+    }
+    return [_missing(reason) for reason, values in measured.items() if any(value is None for value in values)]
 
 
 def _merge(
@@ -1112,26 +1135,36 @@ def _full(ctx: _Context) -> RolloutDecision:
         )
     if unchecked := _unchecked([op for op in due if op.changed], delivery=True):
         return ctx.decide(GateOutcome.STOP, unchecked, metrics)
-    window =[op for op in treated if op.settled_at > now - policy.health_window]
+    window = [op for op in treated if op.settled_at > now - policy.health_window]
+    notices: list[GateFinding] = []
     if len(window) >= policy.health_min_observations:
         timing_metrics, timing_findings = _timing(ctx, window, prefix='window.')
         ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
         metrics |= timing_metrics | ops_metrics
         if findings := [*timing_findings, *ops_findings]:
             return ctx.decide(GateOutcome.STOP, findings, metrics)
+    else:
+        # Too few writes to judge the window's rates, but never too few to
+        # notice a measurement that is missing or a fact that needs no sample.
+        facts_metrics, facts = _health_facts(ctx.inputs.health)
+        metrics |= facts_metrics
+        if findings := [*_unmeasured_rates(ctx.inputs.health), *facts]:
+            return ctx.decide(GateOutcome.STOP, findings, metrics)
+        notices.append(GateFinding(
+            GateReason.SPARSE_DATA, len(window), policy.health_min_observations, 'window.writes',
+        ))
     if len(treated) < policy.first_look_writes:
-        return ctx.decide(GateOutcome.CONTINUE, (), metrics)
+        return ctx.decide(GateOutcome.CONTINUE, (), metrics, notices=notices)
     look = (len(treated) // policy.first_look_writes).bit_length()
     metrics['look'] = look
     if look_draws(look) > MAX_DRAWS:
         return ctx.decide(GateOutcome.STOP, [GateFinding(
             GateReason.MONITORING_CAP, look_draws(look), MAX_DRAWS, 'look',
-        )], metrics)
+        )], metrics, notices=notices)
     cohort = treated[:policy.first_look_writes * 2 ** (look - 1)]
     look_changed = [op for op in cohort if op.changed]
     metrics |= _arm_counts('look.', cohort)
     metrics |= _readers(ctx, cohort, look_changed)[0] | _projects(ctx, cohort)[0]
-    notices: list[GateFinding] = []
     if owed := [*_owed(cohort), *unreadable.young]:
         notices.append(GateFinding(GateReason.AWAITING_EVIDENCE, len(owed)))
         return ctx.decide(GateOutcome.CONTINUE, (), metrics, notices=notices)
@@ -1150,7 +1183,7 @@ def _full(ctx: _Context) -> RolloutDecision:
     ]
     findings += _deterioration(monitors, bounds)
     outcome = GateOutcome.STOP if findings else GateOutcome.CONTINUE
-    return ctx.decide(outcome, findings, metrics, bounds=bounds)
+    return ctx.decide(outcome, findings, metrics, bounds=bounds, notices=notices)
 
 
 _EVALUATORS: Final[Mapping[Phase, Callable[[_Context], RolloutDecision]]] = MappingProxyType({
