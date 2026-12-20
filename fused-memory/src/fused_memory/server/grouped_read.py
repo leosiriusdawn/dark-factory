@@ -693,6 +693,27 @@ def represented_child_ids(parent_block: Mapping[str, Any] | None) -> set[str]:
     return ids
 
 
+def matched_child_ids(results: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    """The ids of the children a grouped reply folded because they matched, in reply order.
+
+    A matched child is a nested entry marked ``matched`` by
+    :func:`_pin_matched_child`, in its parent's ``amendments`` or
+    ``matched_children``; this module owns that marker. Ids only, never text.
+    """
+    ids: dict[str, None] = {}
+    for entry in results:
+        block = entry.get('grouped') if isinstance(entry, dict) else None
+        if not isinstance(block, dict):
+            continue
+        for nested in [*(block.get('amendments') or []), *(block.get(MATCHED_CHILDREN_KEY) or [])]:
+            if not isinstance(nested, dict) or not nested.get('matched'):
+                continue
+            nested_id = nested.get('id')
+            if isinstance(nested_id, str) and nested_id:
+                ids[nested_id] = None
+    return tuple(ids)
+
+
 def _suppress_child(
     child_id: Any,
     child_meta: Mapping[str, Any] | None,

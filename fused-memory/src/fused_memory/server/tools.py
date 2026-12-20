@@ -234,6 +234,7 @@ from fused_memory.server.grouped_read import (
     SIGHTING_KIND,
     group_memory_document,
     group_search_reply,
+    matched_child_ids,
 )
 from fused_memory.server.guard_excerpt import excerpt_fields
 from fused_memory.server.link_ack import LINK_ACK_KEY, link_ack
@@ -5192,6 +5193,11 @@ def create_mcp_server(
             response: dict[str, Any] = {}
             if skipped is not None:
                 response[GROUPING_SKIPPED_KEY] = skipped
+            # Pre-repair redirect count (write-triage shadow): the ids of the
+            # children this reply folded into their parents, never the query.
+            # note_redirects is synchronous and never raises.
+            if triage_observer is not None and (folded := matched_child_ids(grouped_results)):
+                triage_observer.note_redirects(project_id, folded)
             # After ranking, promotion and grouping, so a related note never
             # moves or groups a hit; telemetry below summarises what was shown.
             grouped_results, related_fault = await _decorate_related(
