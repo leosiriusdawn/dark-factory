@@ -73,6 +73,7 @@ from orchestrator.agents.mimo_backend import (
 )
 from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
+from orchestrator.agents.write_set import codex_sandbox_env
 from orchestrator.agents.zcode_backend import (
     ZCodeEndpoint,
     run_zcode_with_mcp,
@@ -698,7 +699,10 @@ async def _invoke_codex(
     (git_ops.py:5320) — can ever pick it up. MCP servers likewise arrive as
     ``-c`` overrides (see ``codex_exec_argv``), so nothing at all is
     written into *cwd*. CODEX_HOME is deliberately left alone: a temp home
-    silently drops the ChatGPT login for OPENAI_API_KEY.
+    silently drops the ChatGPT login for OPENAI_API_KEY. A sandboxed run
+    relocates only codex's sqlite state and temp files, into the worktree's
+    ``.task`` dir, because those DBs live in the codex-home root that no
+    enumerated grant can cover (``plans/os-sandbox-codex-home-writer-audit.md``).
 
     *codex_auth* picks the credential variables the child keeps
     (``agents/codex_login.py``). Under ``CHATGPT_LOGIN`` the child keeps none,
@@ -744,6 +748,8 @@ async def _invoke_codex(
         cmd, agent_subprocess_env(os.environ, credentials=codex_child_credentials(codex_auth)),
         cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
     )
+    if sandbox_modules is not None:
+        env.update(codex_sandbox_env(cwd))
 
     result = await runner(
         cmd, cwd, env, backend='codex', model=model, timeout_seconds=timeout_seconds,

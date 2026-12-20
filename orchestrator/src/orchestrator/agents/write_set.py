@@ -517,6 +517,13 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     return failed
 
 
+def codex_sandbox_env(worktree: Path) -> dict[str, str]:
+    """Where a sandboxed codex keeps its sqlite state and temp files: the worktree's granted ``.task``
+    dir, since no enumerated grant covers the codex-home root (``plans/os-sandbox-codex-home-writer-audit.md``)."""
+    sqlite_dir = str(worktree / '.task' / 'codex-sqlite')
+    return {'CODEX_SQLITE_HOME': sqlite_dir, 'SQLITE_TMPDIR': sqlite_dir}
+
+
 _TOOL_CACHE_REDIRECTS: tuple[tuple[str, str], ...] = (
     ('npm_config_cache', 'npm-cache'),
 )
