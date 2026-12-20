@@ -282,6 +282,33 @@ async def test_pi_env_override_reaches_the_child(backend_child, tmp_path):
     assert backend_child()['ZAI_API_KEY'] == zai_key
 
 
+@pytest.mark.spawns_agent_cli
+@pytest.mark.asyncio
+@_DISPATCH_PATHS
+async def test_a_gemini_child_reaches_no_session_bus(
+    backend_child, tmp_path, monkeypatch, sandbox_modules, dispatch_context,
+):
+    """agy copies its sign-in into the desktop keyring over any bus it can reach."""
+    operator_bus = tmp_path / 'operator-bus'
+    operator_bus.touch()
+    operator_address = f'unix:path={operator_bus}'
+    monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', operator_address)
+    runtime_dir = tmp_path / 'run'
+    runtime_dir.mkdir()
+    (runtime_dir / 'bus').touch()
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime_dir))
+
+    await _dispatch_backend(
+        tmp_path / 'work', 'gemini',
+        sandbox_modules=sandbox_modules, dispatch_context=dispatch_context,
+    )
+    address = backend_child()['DBUS_SESSION_BUS_ADDRESS']
+
+    assert address.startswith('unix:path=')
+    assert not Path(address.removeprefix('unix:path=')).exists()
+    assert os.environ['DBUS_SESSION_BUS_ADDRESS'] == operator_address, 'the parent keeps its bus'
+
+
 _CODEX_CREDENTIALS = set(CODEX_CREDENTIAL_NAMES)
 
 
