@@ -9,37 +9,20 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_git_repos import _init_git_repo
-from fastmcp import Client
 from shared.mcp_envelope import McpErrorType
 from shared.task_read import TaskAbsent, parse_get_task_result
 
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
-from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.server.tools import create_mcp_server
+from server.get_task_tool_harness import call_get_task_tool
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+pytestmark = pytest.mark.medium
 
 
 class RenamedAbsence(TaskNotFoundError):
     """A different class name and no declaration of its own."""
-
-
-async def call_get_task(raised: BaseException, project_root: Path) -> dict[str, Any]:
-    """The get_task tool's structured reply when the store raises *raised*."""
-    interceptor = MagicMock(spec=TaskInterceptor)
-    interceptor.get_task = AsyncMock(side_effect=raised)
-    server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
-    async with Client(server) as client:
-        answer = await client.call_tool(
-            'get_task', {'id': '42', 'project_root': str(project_root)}, raise_on_error=False,
-        )
-    assert answer.structured_content is not None
-    return answer.structured_content
 
 
 @pytest.mark.asyncio
@@ -47,7 +30,7 @@ async def test_a_not_found_store_error_answers_its_wire_code(tmp_path: Path) -> 
     _init_git_repo(tmp_path)
     exc = TaskNotFoundError('42')
 
-    reply = await call_get_task(exc, tmp_path)
+    reply = await call_get_task_tool(exc, tmp_path, task_id='42')
 
     assert reply == {'error': str(exc), 'error_type': 'TaskNotFoundError'}
 
@@ -57,7 +40,7 @@ async def test_a_renamed_not_found_error_keeps_the_declared_code(tmp_path: Path)
     _init_git_repo(tmp_path)
     exc = RenamedAbsence('42')
 
-    reply = await call_get_task(exc, tmp_path)
+    reply = await call_get_task_tool(exc, tmp_path, task_id='42')
 
     assert reply == {'error': str(exc), 'error_type': 'TaskNotFoundError'}
     assert reply['error_type'] == McpErrorType.TASK_NOT_FOUND
@@ -66,7 +49,7 @@ async def test_a_renamed_not_found_error_keeps_the_declared_code(tmp_path: Path)
 @pytest.mark.asyncio
 async def test_a_consumer_reads_the_renamed_error_reply_as_absent(tmp_path: Path) -> None:
     _init_git_repo(tmp_path)
-    reply = await call_get_task(RenamedAbsence('42'), tmp_path)
+    reply = await call_get_task_tool(RenamedAbsence('42'), tmp_path, task_id='42')
     body = {
         'jsonrpc': '2.0',
         'id': 1,
@@ -80,6 +63,6 @@ async def test_a_consumer_reads_the_renamed_error_reply_as_absent(tmp_path: Path
 async def test_an_undeclared_error_keeps_its_class_name(tmp_path: Path) -> None:
     _init_git_repo(tmp_path)
 
-    reply = await call_get_task(RuntimeError('boom'), tmp_path)
+    reply = await call_get_task_tool(RuntimeError('boom'), tmp_path, task_id='42')
 
     assert reply == {'error': 'boom', 'error_type': 'RuntimeError'}
