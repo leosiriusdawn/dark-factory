@@ -22,6 +22,7 @@ from _amendment_delivery_scene import (
     confirm,
     deny_lock_grants,
     lose_plan,
+    mark,
     report_already_done,
     request_growth_revalidation,
     widen,
@@ -185,6 +186,33 @@ class TestGrowthTrigger:
 
         assert again.roles == ['implementer']
         assert len(scene.events(EventType.plan_growth_revalidation)) == 1
+
+    async def test_a_spent_allowance_counts_no_commits(self, tmp_path: Path) -> None:
+        scene = await _grown_scene(tmp_path)
+        await scene.execute_passes(_TEXT, passes=[_WIDENING_PASS, _IMPLEMENTER_PASS])
+        _grow(scene, _THRESHOLD, start=_THRESHOLD)
+
+        with scene.own_commit_counts() as counts:
+            again = await scene.execute_passes(_TEXT, passes=[_IMPLEMENTER_PASS])
+
+        assert again.roles == ['implementer']
+        assert counts == []
+
+    async def test_a_pass_leaving_nothing_pending_ends_execute_without_the_implementer(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _grown_scene(tmp_path)
+        newest, older, _ = scene.branch_commits()
+
+        execution = await scene.execute_passes(
+            _TEXT, passes=[[mark('step-1', older), mark('step-2', newest), confirm()]],
+        )
+
+        assert execution.outcome is WorkflowOutcome.DONE
+        assert execution.roles == ['architect']
+        assert execution.state is not WorkflowState.DONE
+        assert len(scene.events(EventType.plan_growth_revalidation)) == 1
+        assert [step['status'] for step in scene.plan()['steps']] == ['done', 'done']
 
     async def test_a_requested_revalidation_fires_once_more(self, tmp_path: Path) -> None:
         scene = await _grown_scene(tmp_path)

@@ -57,6 +57,7 @@ from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY, TaskArtifacts
+from orchestrator.branch_base import commits_above
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.mcp.plan_tools import (
     _add_plan_step,
@@ -434,6 +435,18 @@ class AmendmentScene:
 
     def no_plan_failures(self) -> int:
         return self.metadata()['retry_ledger']['consecutive_no_plan_failures']
+
+    @contextmanager
+    def own_commit_counts(self) -> Iterator[list[int | None]]:
+        """Record every own-commit count a workflow reads in this block (``branch_base.commits_above``), in order."""
+        counts: list[int | None] = []
+
+        async def counting(checkout: Path, base: str) -> int | None:
+            counts.append(count := await commits_above(checkout, base))
+            return count
+
+        with patch('orchestrator.workflow.commits_above', side_effect=counting):
+            yield counts
 
     async def dispatch(
         self,

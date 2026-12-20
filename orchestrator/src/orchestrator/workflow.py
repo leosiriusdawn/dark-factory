@@ -5986,7 +5986,12 @@ class TaskWorkflow:
         return expansion
 
     async def _reconcile_plan_scope(self, plan_files: list[str]) -> BlastRadiusResult:
-        """The plan boundary's scope reconcile, for ``_plan()``, ``_apply_revalidation_skip()`` and ``_run_single_session()``.
+        """The plan boundary's scope reconcile, for ``_plan()``, ``_revalidate_on_branch_growth()`` (task 5732), ``_apply_revalidation_skip()`` and ``_run_single_session()``.
+
+        The first two reach it through :meth:`_settle_architect_plan`. The
+        growth revalidation is the one caller that runs mid-EXECUTE, where a
+        narrowed plan releases locks on modules the branch may already have
+        edited.
 
         :meth:`_reconcile_scope_locks`, then — when it left the module set as
         it was, so the scheduler persisted nothing — a repair of a diverged
@@ -6330,9 +6335,10 @@ class TaskWorkflow:
 
         Shared by every site that converts "the scheduler couldn't
         acquire an additional module lock for a widened file scope" into a
-        requeue: ``_plan()``'s blast-radius path, ``_apply_revalidation_skip()``'s
-        skip-path reconcile (task 6119), ``_revalidate_on_branch_growth()``'s
-        growth-revalidation reconcile (task 5732), ``_run_single_session()``'s
+        requeue: ``_settle_architect_plan()``'s blast-radius path (for
+        ``_plan()`` and ``_revalidate_on_branch_growth()``'s growth
+        revalidation, task 5732), ``_apply_revalidation_skip()``'s
+        skip-path reconcile (task 6119), ``_run_single_session()``'s
         scope refinement, the escalation-resume scope-grant path, and
         ``_execute_verify_review_loop()``'s post-replan reconcile. *files*
         is the full target file set the caller wanted scope to cover (not
@@ -6801,20 +6807,52 @@ class TaskWorkflow:
         ):
             return outcome
 
-        # Stamp provenance and acquire lock
+        if outcome := await self._settle_architect_plan(
+            pre, RevalidationTrigger.REQUEUE if revalidation else None,
+            revalidation_changed_files, requeue_label='Plan expansion',
+        ):
+            return outcome
+
+        logger.info(
+            f'Task {self.task_id}: plan created with '
+            f'{len(self.plan.get("prerequisites", []))} prerequisites, '
+            f'{len(self.plan.get("steps", []))} steps'
+        )
+        return WorkflowOutcome.PLANNED
+
+    async def _settle_architect_plan(
+        self, pre: Plan | None, trigger: RevalidationTrigger | None, changed_files: list[str],
+        *, requeue_label: str,
+    ) -> WorkflowOutcome | None:
+        """The one tail after an architect pass leaves a valid plan; None once it is settled, else the outcome that ends the dispatch.
+
+        Its two callers are ``_plan`` (*trigger* ``REQUEUE`` after its
+        revalidation, None after a fresh or completion pass) and
+        ``_revalidate_on_branch_growth`` (``GROWTH``, at an EXECUTE iteration
+        head, task 5732), so a growth pass settles exactly as a requeue
+        revalidation does. In order: premise write-back, the provenance stamp,
+        the ``_branch_growth`` re-baseline, the plan lock, ``plan_revalidated``,
+        the empty-``files`` guard, the scope reconcile (a refused widen requeues
+        with *requeue_label* opening its detail), and the design decisions
+        written to memory. *pre* is the plan before the pass, for the stamp.
+
+        Only a revalidation reviewed the plan against the branch, so only it
+        re-baselines; the fresh and completion paths spawn no git here. In
+        EXECUTE this session already holds the plan lock, so ``lock_plan`` is a
+        no-op there.
+        """
+        assert self.artifacts is not None
         applied = await self._write_back_premise_corrections()
         await self._stamp_architect_plan(pre, applied=applied)
-        if revalidation:
-            # Only a revalidation pass reviewed the plan against the branch; the
-            # fresh and completion paths spawn no git here (task 5732).
+        if trigger is not None:
             await self._rebaseline_branch_growth()
         self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
 
-        if revalidation:
-            self._emit_plan_revalidated(RevalidationTrigger.REQUEUE, revalidation_changed_files)
+        if trigger is not None:
+            self._emit_plan_revalidated(trigger, changed_files)
 
-        plan_files = self.plan.get('files', [])
+        plan_files: list[str] = list(self.plan.get('files', []))
         if not plan_files:
             return await self._handle_no_plan_failure(
                 'Planning failed: plan missing "files"',
@@ -6837,21 +6875,13 @@ class TaskWorkflow:
             # row produce a cap-exhaust report with phase/reason='unknown'
             # (REVIEW-CYCLE-1; block_phase='plan').
             return await self._requeue_on_lock_conflict(
-                expansion, plan_files, 'plan_blast_radius_lock_conflict',
-                'Plan expansion',
+                expansion, plan_files, 'plan_blast_radius_lock_conflict', requeue_label,
             )
         # self.modules/_module_configs already updated by
         # _reconcile_plan_scope on success (unchanged if the module set is).
 
-        # Write plan decisions to memory
         await self._write_decisions_to_memory()
-
-        logger.info(
-            f'Task {self.task_id}: plan created with '
-            f'{len(self.plan.get("prerequisites", []))} prerequisites, '
-            f'{len(self.plan.get("steps", []))} steps'
-        )
-        return WorkflowOutcome.PLANNED
+        return None
 
     def _completion_prompt_builder(self) -> PromptBuilder:
         """The completion pass's prompt builder: the architect finishes the PARTIAL plan on disk.
@@ -7337,14 +7367,25 @@ class TaskWorkflow:
     async def _growth_firing(self) -> GrowthFiring | None:
         """The growth revalidation due at this EXECUTE iteration head, else None (task 5732). Never raises.
 
-        Fails closed on cost: the threshold is read first, so a disabled
-        trigger reads no git, and an unreadable own-commit count or a malformed
-        ``_branch_growth`` record is logged and answers None. A growth check
-        never sinks EXECUTE.
+        Fails closed on cost: the threshold and then the ``_branch_growth``
+        record are read before any git, so a disabled trigger or a spent
+        allowance (the usual state after the first firing) runs no git. A
+        malformed record or an unreadable own-commit count is logged and
+        answers None. A growth check never sinks EXECUTE.
         """
         assert self.artifacts is not None
         threshold = self.config.plan_growth_revalidation_commits
         if threshold <= 0:
+            return None
+        try:
+            growth = BranchGrowth.from_plan(self.artifacts.read_plan())
+        except ValueError as exc:
+            logger.warning(
+                'Task %s: the plan\'s %s record is malformed (%s); the growth trigger does not fire',
+                self.task_id, BRANCH_GROWTH_KEY, exc,
+            )
+            return None
+        if growth.remaining <= 0:
             return None
         try:
             count = await self._own_commit_count()
@@ -7356,14 +7397,6 @@ class TaskWorkflow:
             return None
         if count is None:
             return None
-        try:
-            growth = BranchGrowth.from_plan(self.artifacts.read_plan())
-        except ValueError as exc:
-            logger.warning(
-                'Task %s: the plan\'s %s record is malformed (%s); the growth trigger does not fire',
-                self.task_id, BRANCH_GROWTH_KEY, exc,
-            )
-            return None
         return growth.firing(branch_commits=count, threshold=threshold)
 
     async def _revalidate_on_branch_growth(self, firing: GrowthFiring) -> WorkflowOutcome | None:
@@ -7371,11 +7404,10 @@ class TaskWorkflow:
 
         The allowance is spent and the firing emitted BEFORE the plan the pass
         revises is read, so a pass whose plan is restored keeps it spent and
-        cannot refire. On success this mirrors ``_plan``'s tail: premise
-        write-back, the provenance stamp, the re-baseline, ``plan_revalidated``,
-        then the scope reconcile, where a refused widen requeues. Any other
-        outcome already settled the dispatch, as ``_plan``'s non-PLANNED
-        outcomes do in ``_drive``.
+        cannot refire. On success the plan settles through
+        :meth:`_settle_architect_plan`, the tail ``_plan`` runs, where a refused
+        widen requeues. Any other outcome already settled the dispatch, as
+        ``_plan``'s non-PLANNED outcomes do in ``_drive``.
         """
         assert self.artifacts is not None
         stamp_branch_growth(self.artifacts, BranchGrowth.spent)
@@ -7402,18 +7434,9 @@ class TaskWorkflow:
             existing_plan, changed, text_drift=text_drift, growth=firing,
         ):
             return outcome
-        applied = await self._write_back_premise_corrections()
-        await self._stamp_architect_plan(pre, applied=applied)
-        await self._rebaseline_branch_growth()
-        self.plan = self.artifacts.read_plan()
-        self._emit_plan_revalidated(RevalidationTrigger.GROWTH, changed)
-        plan_files: list[str] = list(self.plan.get('files', []))
-        if not (scope := await self._reconcile_plan_scope(plan_files)).applied:
-            return await self._requeue_on_lock_conflict(
-                scope, plan_files, 'plan_blast_radius_lock_conflict',
-                'Growth revalidation expansion',
-            )
-        return None
+        return await self._settle_architect_plan(
+            pre, RevalidationTrigger.GROWTH, changed, requeue_label='Growth revalidation expansion',
+        )
 
     async def _revise_plan_keeping_done_steps(
         self, before: dict, build: RevalidationPromptBuilder,
