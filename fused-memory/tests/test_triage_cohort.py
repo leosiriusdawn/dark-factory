@@ -778,3 +778,30 @@ def _with_last_resolved(**changes: Any) -> Any:
 def test_a_malformed_cohort_op_record_is_refused_naming_the_field(mutate: Any, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         CohortOp.from_record(mutate(_owing_record()))
+
+
+VALID_COST: dict[str, Any] = {'judge_seconds': 1.0, 'extra_seconds': 0.5, 'spend_usd': 0.01, 'spend_is_bound': False}
+
+
+@pytest.mark.parametrize(('name', 'bad'), [
+    pytest.param('spend_usd', -0.01, id='negative-spend'),
+    pytest.param('judge_seconds', float('nan'), id='nan-seconds'),
+    pytest.param('extra_seconds', float('inf'), id='infinite-seconds'),
+    pytest.param('judge_seconds', True, id='bool-amount'),
+    pytest.param('spend_usd', '0.3', id='str-amount'),
+    pytest.param('spend_is_bound', 1, id='int-bound'),
+])
+def test_a_write_cost_refuses_a_malformed_amount_at_construction_and_on_decode(name: str, bad: Any) -> None:
+    with pytest.raises(ValueError, match=name):
+        WriteCost(**{**VALID_COST, name: bad})
+    record = _owing_record()
+    record['cost'][name] = bad
+    with pytest.raises(ValueError, match=name):
+        CohortOp.from_record(record)
+
+
+def test_a_write_cost_record_with_an_unknown_key_is_refused() -> None:
+    record = _owing_record()
+    record['cost']['currency'] = 'usd'
+    with pytest.raises(ValueError, match='currency'):
+        CohortOp.from_record(record)
