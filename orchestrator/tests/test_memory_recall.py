@@ -580,6 +580,77 @@ class TestGroupedChildrenAreFiltered:
             assert body not in text, f'{body!r} must go with its parent'
 
 
+def _with_previews(previews: object) -> dict:
+    """A native earlier record carrying *previews* as fused-memory's ``related_notes`` field."""
+    entry = _result('e1', 'Native earlier advice.', metadata={'project_id': PROJECT}, source_store='mem0')
+    entry['related_notes'] = previews
+    return entry
+
+
+def _preview(id_: str, metadata: dict | None = None) -> dict:
+    preview = {'label': 'Related note (separate record)', 'id': id_,
+               'content': f'WARNING BODY {id_}', 'created_at': None}
+    if metadata is not None:
+        preview['metadata'] = metadata
+    return preview
+
+
+class TestRelatedNotesAreFiltered:
+    """A related-note preview is judged by the grouped-children rule (PRD write-triage-shadow §3).
+
+    A preview is a separate record shown beside a kept result, so it is a
+    nested record: a foreign one is dropped and counted as a nested drop.
+    """
+
+    def test_a_relocated_foreign_preview_is_dropped_and_native_ones_kept(self):
+        entry = _with_previews([
+            _preview('s1', {'src_project': 'reify', 'project_id': PROJECT}),
+            _preview('s2', {'project_id': 'dark-factory'}),
+            _preview('s3'),
+        ])
+
+        filtered = _filter([entry])
+
+        assert [p['id'] for p in filtered.kept[0]['related_notes']] == ['s2', 's3']
+        assert 'WARNING BODY s1' not in _all_text(filtered.kept)
+        assert (filtered.dropped, filtered.nested_dropped) == (0, 1)
+
+    def test_previews_and_grouped_children_are_counted_together(self):
+        entry = _grouped_parent()
+        entry['related_notes'] = [_preview('s1', {'src_project': 'reify'})]
+
+        filtered = _filter([entry])
+
+        assert filtered.nested_dropped == 3
+        assert filtered.kept[0]['related_notes'] == []
+
+    def test_the_callers_previews_are_never_mutated(self):
+        entry = _with_previews([_preview('s1', {'src_project': 'reify'}), _preview('s2')])
+
+        filtered = _filter([entry])
+
+        assert [p['id'] for p in entry['related_notes']] == ['s1', 's2']
+        assert filtered.kept[0] is not entry
+
+    def test_a_non_list_value_is_left_as_received(self, caplog):
+        entry = _with_previews('not a list')
+
+        with caplog.at_level(logging.WARNING):
+            filtered = _filter([entry])
+
+        assert filtered.kept[0]['related_notes'] == 'not a list'
+        assert filtered.nested_dropped == 0
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+    def test_a_dropped_earlier_takes_its_previews_without_counting_them(self):
+        entry = _with_previews([_preview('s1', {'src_project': 'reify'})])
+        entry['metadata'] = {'src_project': 'reify'}
+
+        filtered = _filter([entry])
+
+        assert (filtered.dropped, filtered.nested_dropped) == (1, 0)
+
+
 class TestGroupedDescentIsSurgicalAndFailsOpen:
     """The descent rewrites the child LISTS and nothing else, and never raises.
 
