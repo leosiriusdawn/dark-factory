@@ -602,7 +602,7 @@ class LinkHealLedger:
     def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = db_path
         if read_only:
-            self._conn = _open_read_only(db_path)
+            self._conn = open_read_only(db_path)
             return
         self._conn = sqlite3.connect(db_path)
         apply_full_durability_pragmas_sync(self._conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
@@ -1262,7 +1262,7 @@ _RECORD_SELECT = (
     'AND adjudications.id = CAST(examinations.basis_key AS INTEGER)'
 )
 
-def _open_read_only(db_path: Path) -> sqlite3.Connection:
+def open_read_only(db_path: Path) -> sqlite3.Connection:
     """*db_path* opened read-only, refused with :class:`LedgerOutdated` when it lacks
     any column of ``_ADDED_COLUMNS``."""
     conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)
