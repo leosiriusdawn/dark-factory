@@ -127,8 +127,7 @@ class TestIsWorkPerKind:
 
     def test_kinds_are_frozen(self):
         entry = ImplementerIteration(iteration=1, steps_completed=('s',), summary='')
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(entry, 'steps_completed', ())
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, entry, 'steps_completed', ())
 
     def test_agent_authored_cannot_be_constructed_as_work(self):
         with pytest.raises(TypeError):
@@ -161,9 +160,12 @@ class TestAppendWritesTaggedLines:
         assert len(set(tags)) == len(tags)
         assert AgentAuthored.kind not in tags
 
-    @pytest.mark.parametrize('kind', [DebuggerAttempt, StaleBaseReverify])
-    def test_verify_attempt_kinds_write_verify_attempt_not_iteration(self, artifacts, kind):
-        (entry,) = [e for e in _ONE_OF_EACH_ORCHESTRATOR_KIND if isinstance(e, kind)]
+    @pytest.mark.parametrize('entry', [
+        e for e in _ONE_OF_EACH_ORCHESTRATOR_KIND if isinstance(e, DebuggerAttempt | StaleBaseReverify)
+    ])
+    def test_verify_attempt_kinds_write_verify_attempt_not_iteration(
+        self, artifacts, entry: DebuggerAttempt | StaleBaseReverify,
+    ):
         artifacts.append_iteration_entry(entry)
 
         (line,) = _disk_lines(artifacts)
