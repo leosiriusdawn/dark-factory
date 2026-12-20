@@ -236,7 +236,7 @@ def project_related_notes(
 # ---------------------------------------------------------------------------
 
 class RelatedNoteIndex(Protocol):
-    """The index calls this module makes; ``services/write_journal.py::WriteJournal`` answers them."""
+    """The index calls this module makes; ``services/related_note_index.py::RelatedNoteIndexStore`` answers them."""
 
     async def related_note_sources(
         self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
@@ -494,7 +494,8 @@ KNOWN_OPEN_INCIDENTS_CAP = 4096
 class RelatedNotes:
     """The live decoration: the read switch, fault containment, durable incidents and counters.
 
-    *index* is the ``WriteJournal`` and *store* the ``MemoryService``.
+    *index* is the journal's ``WriteJournal.related_note_index_store()`` and
+    *store* the ``MemoryService``.
     *reads_suppressed* is the emergency read switch: while it answers True no
     lookup runs and replies are left as they are. A fault anywhere in the
     decoration leaves the reply's entries unchanged and is reported as
