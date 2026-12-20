@@ -16,6 +16,7 @@ from _git_fault_shim import fail_git
 from _stacked_repo import (
     D_FILE,
     G_FILE,
+    G_RESOLVED,
     P_FILE,
     MergedMainScene,
     RestackScene,
@@ -31,11 +32,15 @@ from _stacked_repo import (
 from orchestrator.branch_stack import StackBaseLedger, StackRecordState
 from orchestrator.git_ops import _run
 from orchestrator.own_work_replay import (
+    CARRIED_TIP_REF_NAMESPACE,
     CarryEvidence,
     CarryEvidenceKind,
+    CarryOutcome,
     OwnWorkReplay,
     ReplayOutcome,
+    TreeCarry,
     abort_own_work_replay,
+    carry_resolved_tree_onto_main,
     continue_own_work_replay,
     read_carry_evidence,
     replay_own_work_onto_main,
@@ -528,3 +533,171 @@ class TestCarryEvidenceRejects:
         assert 'unreadable' in evidence.detail
         monkeypatch.undo()
         await _assert_nothing_moved(scene)
+
+
+async def _carry(
+    scene: MergedMainScene, evidence: CarryEvidence, *, ledger: StackBaseLedger | None = None,
+    main_ref: str = 'main',
+) -> TreeCarry:
+    return await carry_resolved_tree_onto_main(
+        _run, evidence, ledger=ledger or scene.ledger, main_ref=main_ref,
+    )
+
+
+def _n_ledger_rewritten_before_each_drop(scene: MergedMainScene, rewritten_to: str) -> StackBaseLedger:
+    """The scene's ledger, except that another writer records *rewritten_to*
+    for task/N just before each delete of a record reaches git."""
+    ref = scene.ledger.ref_for(_N_BRANCH)
+
+    async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        if cmd[:3] == ['git', 'update-ref', '-d']:
+            await git(scene.root, 'update-ref', ref, rewritten_to)
+        return await _run(cmd, cwd=cwd)
+
+    return StackBaseLedger(repo_root=scene.root, run=run)
+
+
+async def _carried_commits_on_n(scene: MergedMainScene) -> list[str]:
+    out = await git(
+        scene.root, 'log', '--format=%H', '--grep', 'Settle-carried-from', _N_BRANCH,
+    )
+    return out.split()
+
+
+async def _worktree_clean(worktree: Path) -> bool:
+    cached, _, _ = await _run(['git', 'diff-index', '--quiet', '--cached', 'HEAD', '--'], cwd=worktree)
+    files, _, _ = await _run(['git', 'diff-files', '--quiet'], cwd=worktree)
+    return cached == 0 and files == 0
+
+
+@pytest.mark.asyncio
+class TestCarryResolvedTreeOntoMain:
+    async def test_the_carry_keeps_the_tree_on_the_merged_main_alone(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+
+        carry = await _carry(scene, await _evidence(scene))
+
+        assert carry.outcome is CarryOutcome.COMPLETED, carry.detail
+        new_tip = carry.new_tip
+        assert new_tip is not None
+        assert await rev_parse(scene.n_worktree, 'HEAD') == new_tip
+        head_ref = await git(scene.n_worktree, 'symbolic-ref', 'HEAD')
+        assert head_ref.strip() == f'refs/heads/{_N_BRANCH}'
+        assert await rev_parse(scene.root, f'{new_tip}^{{tree}}') == await rev_parse(
+            scene.root, f'{scene.n_tip}^{{tree}}',
+        )
+        parents = (await git(scene.root, 'rev-list', '--parents', '-n1', new_tip)).split()
+        assert parents == [new_tip, scene.merged_main]
+        assert await scene.git_ops.is_ancestor_checked(scene.base, new_tip) is False
+        assert await git(scene.root, 'show', f'{new_tip}:{G_FILE}') == G_RESOLVED
+        assert await _worktree_clean(scene.n_worktree)
+        assert (await scene.ledger.read(_N_BRANCH)).state is StackRecordState.ABSENT
+        preserved = f'{CARRIED_TIP_REF_NAMESPACE}{_N_BRANCH}/{scene.n_tip}'
+        assert await rev_parse(scene.root, preserved) == scene.n_tip
+        message = await git(scene.root, 'log', '-1', '--format=%B', new_tip)
+        assert f'Settle-carried-from: {scene.n_tip}' in message
+
+    async def test_a_main_that_advanced_after_the_read_still_carries_onto_the_merged_main(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+        evidence = await _evidence(scene)
+        await commit_files(scene.root, {'later.txt': 'later\n'}, 'main advances')
+
+        carry = await _carry(scene, evidence)
+
+        assert carry.outcome is CarryOutcome.COMPLETED, carry.detail
+        parents = (await git(scene.root, 'rev-list', '--parents', '-n1', _N_BRANCH)).split()
+        assert parents[1:] == [scene.merged_main]
+
+    async def test_a_branch_moved_after_the_read_is_refused(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+        evidence = await _evidence(scene)
+        mover = await commit_files(scene.n_worktree, {'late.txt': 'late\n'}, 'n3: late work')
+
+        carry = await _carry(scene, evidence)
+
+        assert carry.outcome is CarryOutcome.REFUSED
+        assert await rev_parse(scene.root, _N_BRANCH) == mover
+        assert (await scene.ledger.read(_N_BRANCH)).names(scene.base)
+        assert await _carried_commits_on_n(scene) == []
+
+    async def test_a_record_rewritten_before_its_drop_puts_the_branch_back(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+        evidence = await _evidence(scene)
+        racing = _n_ledger_rewritten_before_each_drop(scene, scene.s_tip)
+
+        carry = await _carry(scene, evidence, ledger=racing)
+
+        assert carry.outcome is CarryOutcome.CHECK_FAILED
+        assert await rev_parse(scene.root, _N_BRANCH) == scene.n_tip
+        assert (await scene.ledger.read(_N_BRANCH)).names(scene.s_tip)
+        assert 'back' in carry.detail
+        assert await _worktree_clean(scene.n_worktree)
+
+    async def test_a_main_that_does_not_hold_the_merged_main_is_refused(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+        evidence = await _evidence(scene)
+        m0 = (await git(scene.root, 'rev-list', '--max-parents=0', 'main')).strip()
+        await git(scene.root, 'update-ref', 'refs/heads/scratch', m0)
+
+        carry = await _carry(scene, evidence, main_ref='scratch')
+
+        assert carry.outcome is CarryOutcome.REFUSED
+        await _assert_nothing_moved(scene)
+        assert await _carried_commits_on_n(scene) == []
+
+    async def test_an_interrupted_carry_is_completed_by_dropping_the_record(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+        first = await _carry(scene, await _evidence(scene))
+        assert first.outcome is CarryOutcome.COMPLETED, first.detail
+        await scene.ledger.record(_N_BRANCH, scene.base)
+
+        evidence = await _evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.CARRIED, evidence.detail
+        assert evidence.carried_from == scene.n_tip
+        again = await _carry(scene, evidence)
+        assert again.outcome is CarryOutcome.COMPLETED, again.detail
+        assert again.new_tip == first.new_tip
+        assert await rev_parse(scene.root, _N_BRANCH) == first.new_tip
+        assert (await scene.ledger.read(_N_BRANCH)).state is StackRecordState.ABSENT
+
+    async def test_work_above_a_carried_branch_is_not_carried(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+        first = await _carry(scene, await _evidence(scene))
+        assert first.outcome is CarryOutcome.COMPLETED, first.detail
+        await scene.ledger.record(_N_BRANCH, scene.base)
+        await commit_files(scene.n_worktree, {'late.txt': 'late\n'}, 'n3: late work')
+
+        evidence = await _evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+
+    async def test_evidence_that_is_not_carriable_raises(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+        await scene.ledger.forget(_N_BRANCH)
+        rejected = await _evidence(scene)
+        assert rejected.kind is CarryEvidenceKind.REJECTED
+
+        with pytest.raises(ValueError, match='rejected'):
+            await _carry(scene, rejected)
+        no_merge = CarryEvidence(
+            CarryEvidenceKind.NO_MAIN_MERGE, _N_BRANCH, scene.n_worktree,
+        )
+        with pytest.raises(ValueError, match='no_main_merge'):
+            await _carry(scene, no_merge)
