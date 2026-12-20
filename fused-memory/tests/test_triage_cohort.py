@@ -1,0 +1,376 @@
+"""What one rollout evaluation reads, built from ε's audit and β's trials (PRD plans/write-triage-shadow-prd.md §§1, 4, 6; leaf ζ).
+
+Exercises fused_memory/maintenance/triage_cohort.py over real frozen records of
+the audit (``maintenance/triage_audit.py::AuditSnapshot``) and the rollout
+store (``services/triage_evidence.py::EvaluatedTrial``).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from fused_memory.maintenance.link_heal import Verdict
+from fused_memory.maintenance.triage_audit import (
+    AuditExpectations,
+    AuditSnapshot,
+    ControlSampler,
+    MemberRole,
+    OpAudit,
+    OpFlag,
+    reader_lineage,
+)
+from fused_memory.maintenance.triage_cohort import (
+    BASELINE_PRICE,
+    MISSING_USAGE_INPUT_TOKENS,
+    MISSING_USAGE_OUTPUT_TOKENS,
+    Arm,
+    CohortOp,
+    Component,
+    FailOpenCounts,
+    OperationalHealth,
+    ReaderAnswers,
+    RolloutInputs,
+    WriteCost,
+    cohort_ops,
+    reader_answers,
+    write_cost,
+)
+from fused_memory.maintenance.triage_readers import Clutter, Question, ReaderId
+from fused_memory.maintenance.triage_sweep_evidence import (
+    AdjudicatorFingerprint,
+    BaselineLink,
+    SweepMatch,
+    SweepRating,
+)
+from fused_memory.services.triage_evidence import (
+    EvaluatedTrial,
+    Phase,
+    TrialEvidence,
+    TrialKey,
+    TrialRecord,
+    TrialState,
+    WorkPriority,
+    WorkState,
+)
+from fused_memory.services.triage_observation import (
+    JudgeAttempt,
+    JudgeMeasurement,
+    ObservedAction,
+    ObservedCallerControl,
+    ObservedCheck,
+    ObservedKeepReason,
+    ObservedOutcome,
+    ShadowVerdict,
+    TargetState,
+    TrialMeasures,
+)
+
+T0 = datetime(2026, 12, 1, tzinfo=UTC)
+PROJECT = 'dark_factory'
+POLICY = hashlib.sha256(b'gate test policy').hexdigest()
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _measures(*, attempts: tuple[JudgeAttempt, ...] = (), elapsed: float = 0.9, **overrides: Any) -> TrialMeasures:
+    fields: dict[str, Any] = {
+        'category': 'procedural_knowledge',
+        'caller_controls': frozenset(),
+        'outcome': ObservedOutcome.AMENDED,
+        'canonical_id': 'mem-parent',
+        'source_id': 'mem-parent',
+        'hoisted': False,
+        'similarity': 0.81,
+        't_high': 0.92,
+        't_low': 0.70,
+        'fail_open_stage': None,
+        'attach_refusals': frozenset(),
+        'judge': JudgeMeasurement(
+            judge_called=bool(attempts), budget_seconds=8.0, elapsed_seconds=elapsed, attempts=attempts,
+        ),
+        'target_state': TargetState.READ,
+        'child_sha256': _sha('child'),
+        'settings_digest': 'a' * 64,
+        'judge_model': 'gpt-judge-test',
+        'agent_id': None,
+    }
+    fields.update(overrides)
+    return TrialMeasures(**fields)
+
+
+def _verdict(action: ObservedAction, *, seconds: float = 2.5, spend: float = 0.003, bound: bool = False) -> ShadowVerdict:
+    keep = action is ObservedAction.KEEP
+    return ShadowVerdict(
+        action=action,
+        keep_reason=ObservedKeepReason.CHECK_KEPT if keep else None,
+        keep_check=ObservedCheck.SHARED_CLAIM if keep else None,
+        critical_path_seconds=seconds,
+        spend_usd=spend,
+        spend_is_bound=bound,
+        policy_digest=POLICY,
+    )
+
+
+def _trial(
+    write_key: str,
+    *,
+    minute: int = 0,
+    linked: bool = True,
+    action: ObservedAction | None = ObservedAction.KEEP,
+    measures: TrialMeasures | None = None,
+) -> EvaluatedTrial:
+    settled = T0 + timedelta(minutes=minute)
+    record = TrialRecord(
+        key=TrialKey(write_key, 1),
+        epoch_id='epoch-1',
+        phase_version=2,
+        write_op_id=f'op-{write_key}',
+        project_id=PROJECT,
+        bucket=17,
+        priority=WorkPriority.LIVE,
+        state=TrialState.SETTLED,
+        work=WorkState.DONE,
+        offered_at=settled - timedelta(seconds=1),
+        settled_at=settled,
+        stored_id=f'mem-{write_key}',
+        parent_id=f'parent-{write_key}',
+        parent_sha256=_sha(f'parent text {write_key}'),
+        child_sha256=_sha(f'child text {write_key}'),
+        linked_parent_id=f'parent-{write_key}' if linked else None,
+    )
+    return EvaluatedTrial(
+        evidence=TrialEvidence(
+            record=record,
+            measures=_measures() if measures is None else measures,
+            verdict=None if action is None else _verdict(action),
+        ),
+        pair=None,
+    )
+
+
+def _link(trial: EvaluatedTrial) -> BaselineLink:
+    record = trial.evidence.record
+    assert record.stored_id and record.parent_id and record.child_sha256 and record.parent_sha256
+    return BaselineLink(PROJECT, record.stored_id, record.parent_id, record.child_sha256, record.parent_sha256)
+
+
+def _answer(reading: dict[str, Any] | None, *, stale: bool = False) -> dict[str, Any]:
+    return {'reading': reading, 'fault': None if reading else 'malformed', 'stale': stale}
+
+
+def _op_audit(trial: EvaluatedTrial, readings: dict[ReaderId, dict[Question, Any]], *,
+              flags: frozenset[OpFlag] = frozenset()) -> OpAudit:
+    record, verdict = trial.evidence.record, trial.evidence.verdict
+    return OpAudit(
+        key=record.key,
+        role=MemberRole.CHANGED,
+        project_id=record.project_id,
+        child_id=record.stored_id,
+        parent_id=record.parent_id,
+        action=None if verdict is None else verdict.action,
+        items={},
+        readings=readings,
+        sweep=None,
+        rendering=None,
+        flags=flags,
+    )
+
+
+def _snapshot(ops: tuple[OpAudit, ...], matches: tuple[SweepMatch, ...]) -> AuditSnapshot:
+    return AuditSnapshot(
+        epoch_id='epoch-1',
+        phase='shadow',
+        policy_digest=POLICY,
+        taken_at=T0 + timedelta(days=20),
+        expected=AuditExpectations(
+            policy_digest=POLICY,
+            adjudicator=AdjudicatorFingerprint('claude-sweep-test', 'b' * 64),
+            renderer_version=1,
+            questions_digest='c' * 64,
+            sampler=ControlSampler(seed=3),
+        ),
+        refusals=frozenset(),
+        membership=None,
+        ops=ops,
+        sweep_matches=matches,
+        repair_backlog={},
+        lineage=reader_lineage(),
+        queue={},
+    )
+
+
+# ---------------------------------------------------------------------------
+# reader_answers
+# ---------------------------------------------------------------------------
+
+
+def test_each_reader_answer_is_its_membership_verdict_and_its_own_preview_word() -> None:
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
+    previews = [
+        {'source_id': 'mem-sibling', 'clutter': 'USEFUL'},
+        {'source_id': 'mem-w1', 'clutter': 'DISTRACTING'},
+    ]
+    op = _op_audit(trial, {
+        ReaderId.OPUS: {
+            Question.MEMBERSHIP: _answer({'verdict': 'RELATED'}),
+            Question.RENDERED: _answer({'missing_detail': 'NO', 'previews': previews}),
+        },
+        ReaderId.ASTRA: {
+            Question.MEMBERSHIP: _answer({'verdict': 'EXTENDS'}),
+            Question.RENDERED: _answer({'missing_detail': 'NO', 'previews': previews[:1]}),
+        },
+    })
+    answers = reader_answers(op)
+    assert answers[ReaderId.OPUS] == ReaderAnswers(membership=Verdict.RELATED, clutter=Clutter.DISTRACTING)
+    assert answers[ReaderId.OPUS].avoided and not answers[ReaderId.OPUS].lost
+    # Astra's worst rendering did not show this op's own preview: unresolved, never USEFUL.
+    assert answers[ReaderId.ASTRA] == ReaderAnswers(membership=Verdict.EXTENDS, clutter=None)
+    assert answers[ReaderId.ASTRA].lost and not answers[ReaderId.ASTRA].avoided
+
+
+@pytest.mark.parametrize('answer', [
+    None,
+    _answer({'verdict': 'RELATED'}, stale=True),
+    _answer(None),
+    _answer({'verdict': 'MAYBE'}),
+])
+def test_an_absent_stale_faulted_or_unreadable_answer_is_unresolved(answer: dict[str, Any] | None) -> None:
+    trial = _trial('w1', action=ObservedAction.STANDALONE)
+    op = _op_audit(trial, {ReaderId.OPUS: {Question.MEMBERSHIP: answer}})
+    answers = reader_answers(op)
+    assert answers[ReaderId.OPUS] == ReaderAnswers()
+    assert answers[ReaderId.ASTRA] == ReaderAnswers()
+
+
+def test_an_unclear_membership_is_neither_avoided_nor_lost() -> None:
+    unclear = ReaderAnswers(membership=Verdict.UNCLEAR)
+    assert not unclear.avoided and not unclear.lost and unclear.answered
+
+
+# ---------------------------------------------------------------------------
+# write_cost
+# ---------------------------------------------------------------------------
+
+
+def test_baseline_attempts_are_priced_at_the_frozen_rates_and_missing_usage_is_bounded() -> None:
+    measures = _measures(elapsed=1.4, attempts=(
+        JudgeAttempt(0.4, None, None, None, 'InternalServerError'),
+        JudgeAttempt(0.9, 1000, 200, 50, None),
+    ))
+    cost = write_cost(measures, _verdict(ObservedAction.KEEP, seconds=2.5, spend=0.003), candidate_due=True)
+    assert cost is not None
+    bound = BASELINE_PRICE.usd(MISSING_USAGE_INPUT_TOKENS, MISSING_USAGE_OUTPUT_TOKENS)
+    assert cost.spend_usd == pytest.approx(bound + 0.002 + 0.002 + 0.003)
+    assert cost.spend_is_bound
+    assert (cost.judge_seconds, cost.extra_seconds, cost.total_seconds) == (1.4, 2.5, pytest.approx(3.9))
+
+
+def test_a_write_the_candidate_never_saw_adds_nothing_and_a_missing_due_verdict_is_unmeasured() -> None:
+    measures = _measures(attempts=(JudgeAttempt(0.5, 1000, 100, None, None),), elapsed=0.5)
+    free = write_cost(measures, None, candidate_due=False)
+    assert free == WriteCost(judge_seconds=0.5, extra_seconds=0.0, spend_usd=pytest.approx(0.003), spend_is_bound=False)
+    assert write_cost(measures, None, candidate_due=True) is None
+    assert write_cost(None, _verdict(ObservedAction.KEEP), candidate_due=True) is None
+
+
+# ---------------------------------------------------------------------------
+# cohort_ops
+# ---------------------------------------------------------------------------
+
+
+def test_cohort_ops_count_every_comparable_write_and_attach_link_sweep_and_audit() -> None:
+    kept = _trial('kept', minute=1)
+    changed = _trial('changed', minute=2, action=ObservedAction.STANDALONE_WITH_PREVIEW)
+    unmatched = _trial('unmatched', minute=3)
+    standalone = _trial('standalone', minute=4, linked=False, action=None)
+    excluded = _trial(
+        'excluded', minute=5,
+        measures=_measures(caller_controls=frozenset({ObservedCallerControl.OWNS_ATTACH_KEYS})),
+    )
+    audit = _op_audit(
+        changed,
+        {ReaderId.OPUS: {Question.MEMBERSHIP: _answer({'verdict': 'UNRELATED'})}},
+        flags=frozenset({OpFlag.UNRESOLVED}),
+    )
+    snapshot = _snapshot((audit,), (
+        SweepMatch(_link(kept), SweepRating.WRONG, examination_id=4),
+        SweepMatch(_link(changed), SweepRating.USEFUL, examination_id=5),
+    ))
+    ops = cohort_ops(snapshot, [kept, changed, unmatched, standalone, excluded], arm_of=lambda record: Arm.SHADOW)
+    by_id = {op.op_id: op for op in ops}
+    assert set(by_id) == {'kept/1', 'changed/1', 'unmatched/1', 'standalone/1'}
+    assert by_id['kept/1'].sweep is SweepRating.WRONG and by_id['kept/1'].matched
+    assert by_id['kept/1'].parent_id == 'parent-kept' and not by_id['kept/1'].changed
+    assert by_id['changed/1'].changed and by_id['changed/1'].preview
+    assert by_id['changed/1'].readers[ReaderId.OPUS].membership is Verdict.UNRELATED
+    assert by_id['changed/1'].flags == frozenset({OpFlag.UNRESOLVED})
+    assert by_id['unmatched/1'].sweep is SweepRating.MISSING and not by_id['unmatched/1'].matched
+    alone = by_id['standalone/1']
+    assert alone.parent_id is None and alone.sweep is None and not alone.linked
+    assert alone.cluster == (PROJECT, 'standalone/1')
+    assert alone.cost is not None and alone.cost.extra_seconds == 0.0
+    assert by_id['kept/1'].cluster == (PROJECT, 'parent-kept')
+    assert all(op.arm is Arm.SHADOW and op.settled_at.tzinfo is not None for op in ops)
+
+
+# ---------------------------------------------------------------------------
+# CohortOp and RolloutInputs
+# ---------------------------------------------------------------------------
+
+
+def _op(op_id: str, **fields: Any) -> CohortOp:
+    return CohortOp(op_id=op_id, project_id=PROJECT, settled_at=T0, arm=Arm.SHADOW, **fields)
+
+
+def test_a_change_without_the_parent_it_separates_from_is_refused() -> None:
+    with pytest.raises(ValueError, match='parent'):
+        _op('x', action=ObservedAction.STANDALONE)
+    with pytest.raises(ValueError, match='sweep'):
+        _op('x', sweep=SweepRating.WRONG)
+    with pytest.raises(ValueError, match='timezone'):
+        CohortOp(op_id='x', project_id=PROJECT, settled_at=datetime(2026, 12, 1), arm=Arm.SHADOW)
+
+
+def _inputs(ops: tuple[CohortOp, ...], **fields: Any) -> RolloutInputs:
+    return RolloutInputs(
+        epoch_id='epoch-1', phase=Phase.SHADOW, phase_started_at=T0, now=T0 + timedelta(days=20), ops=ops,
+        **fields,
+    )
+
+
+def test_the_inputs_digest_is_blind_to_op_order_and_moves_with_any_fact() -> None:
+    ops = (
+        _op('a', parent_id='p1', sweep=SweepRating.WRONG, action=ObservedAction.STANDALONE,
+            readers={ReaderId.OPUS: ReaderAnswers(Verdict.RELATED)}),
+        _op('b', parent_id='p2', sweep=SweepRating.USEFUL, action=ObservedAction.KEEP),
+    )
+    health = OperationalHealth(fail_open=FailOpenCounts(attempts=10, fail_opens=1))
+    base = _inputs(ops, health=health, liveness=frozenset({Component.PRODUCER}))
+    assert base.digest() == _inputs(ops[::-1], health=health, liveness=frozenset({Component.PRODUCER})).digest()
+    changed_reader = dataclasses.replace(ops[0], readers={ReaderId.OPUS: ReaderAnswers(Verdict.SAME)})
+    variants = [
+        _inputs((changed_reader, ops[1]), health=health, liveness=frozenset({Component.PRODUCER})),
+        _inputs(ops, health=OperationalHealth(), liveness=frozenset({Component.PRODUCER})),
+        _inputs(ops, health=health),
+        dataclasses.replace(base, frozen_cut=T0 + timedelta(days=14)),
+    ]
+    assert len({base.digest(), *(variant.digest() for variant in variants)}) == 1 + len(variants)
+    record = base.as_record()
+    assert record['ops'][0]['op_id'] == 'a' and record['phase'] == 'shadow'
+
+
+def test_inputs_refuse_duplicate_ops_and_naive_times() -> None:
+    op = _op('a')
+    with pytest.raises(ValueError, match='duplicate'):
+        _inputs((op, op))
+    with pytest.raises(ValueError, match='timezone'):
+        RolloutInputs(epoch_id='e', phase=Phase.SHADOW, phase_started_at=T0, now=datetime(2026, 12, 20))
+    with pytest.raises(ValueError, match='fail_opens'):
+        FailOpenCounts(attempts=1, fail_opens=2)
