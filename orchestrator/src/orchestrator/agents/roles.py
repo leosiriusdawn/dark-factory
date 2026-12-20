@@ -1962,49 +1962,9 @@ ARCHITECT.system_prompt += _FOLLOWUP_FILING_INSTRUCTIONS
 IMPLEMENTER.system_prompt += _FOLLOWUP_FILING_INSTRUCTIONS + IMPLEMENTER_SUPPRESSION_RULES
 
 
-MERGE_HALT_ESCALATION_CATEGORIES: tuple[str, ...] = (
-    'wip_conflict', 'unmerged_state', 'stash_failed',
-)
-"""Escalation categories that OWN a merge-queue halt.
-
-The authority for this membership is the ``esc.category in {...}`` gate in
-:meth:`orchestrator.harness.Harness._rehydrate_merge_halt` (cited by name --
-roles.py and harness.py both churn, and a hand-copied line number goes stale
-silently; every offset in task 4130's own brief had already drifted before the
-work started).  When an escalation in one of these categories is pending at
-level 1, the ENTIRE merge queue is stopped until that specific escalation is
-resolved -- which is why the steward must never try to auto-resolve one.
-
-``stash_failed`` (task 2758) is the main-checkout-hygiene member: ``advance_main``
-could not park project_root's dirty tracked WIP, so the queue halts once rather
-than failing task after task.
-
-Membership here is a correctness requirement, not a preference.  It is checked
-against the harness gate at CI time -- textually by
-``test_roles_merge_halt_safety.test_safety_rule_categories_match_the_harness_gate``
-and behaviourally by that file's
-``TestHaltCategoriesAreBehaviourallyLoadBearing``, which drives
-``_rehydrate_merge_halt`` once per member -- and every member is required to be
-named in :data:`MERGE_HALT_SAFETY_RULE` (with no non-member named there) by its
-sibling tests.  WHY those anchors exist is recorded ONCE, in
-``orchestrator/tests/test_roles_merge_halt_safety.py``'s module docstring; cite
-it, do not restate it here.
-
-When task 3859 lands a shared ``MERGE_HALT_CATEGORIES`` constant, REPLACE this
-tuple with an import of it rather than letting it become a fourth independent
-spelling of the same set.
-
-Do NOT substitute either near-miss constant for this one -- they are different
-vocabularies that merely share the ``stash_failed`` token.
-:data:`orchestrator.merge_lane.worker._HALT_ADVANCE_RESULTS` holds ``advance_main``
-RESULT codes (its ``wip_overlap`` / ``pop_conflict`` /
-``pop_conflict_no_advance`` members are not escalation categories at all), and
-:data:`orchestrator.stranded_verified_green.DURABLE_MERGE_FAILURE_STATUSES`
-holds ``MergeOutcome.status`` values.  Splicing either into the steward's
-safety rule would widen it with categories that do not exist and break the
-harness-coherence anchor."""
-
-
+# The halt-category membership lives at
+# orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES,
+# and orchestrator/tests/test_roles_merge_halt_safety.py ties this rule to it.
 MERGE_HALT_SAFETY_RULE: str = """\
 6. **Working-tree conflict escalations (`wip_conflict`, `unmerged_state`, or
    `stash_failed` category).**
@@ -2033,7 +1993,9 @@ module docstring is the canonical account of why -- the drift history, the
 safety consequence of a category the steward is never told about.  Cite it; do
 not restate it here.
 
-Every member of :data:`MERGE_HALT_ESCALATION_CATEGORIES` must be named here,
+Every member of
+``orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES``
+must be named here,
 and nothing category-shaped may be named here that is NOT a member (both
 directions are tested).  The destructive-command prohibition and the
 ``level=1`` re-escalate recourse deliberately live in this SAME constant as the

@@ -362,11 +362,13 @@ against code on 2026-10-26 (task 6082).
   handlers: each files its halt-owning L1 (`_file_halt_owning_l1`) and
   returns `_mark_blocked(...)` without waiting. The record's resolution is
   the sole unhalt edge, and `harness.py::Harness._rehydrate_merge_halt`
-  matches the halt categories at `level >= 1`. Outside this entry's list
-  and still open: `_handle_wip_conflict` and `_handle_wip_recovery` still
-  await `_submit_halt_escalation_and_wait`'s unbounded
-  `_escalation_event.wait()` in-slot (live claimant, so no strand, but no
-  S5 bound). Task 4224 owns that.
+  matches the halt categories at `level >= 1`. Outside this entry's list,
+  task 4838 closed the two remaining waiters with the same shape:
+  `_handle_wip_conflict` files its halt-owning L1 and returns BLOCKED with a
+  durable `merge_retry_pending` stamp (the re-dispatch resumes straight to
+  the merge via `_resume_merge_retry_if_pending`), and `_handle_wip_recovery`
+  files its halt-owning L1 and returns DONE, since its merge already landed.
+  `_submit_halt_escalation_and_wait` is deleted.
 - **E4 — REQUEUED without `pending`**: `WarmLaneRequeue`
   (`workflow.py:2853-2901`) and the soft-cancel spurious-wakeup fallback
   rely on the sweep; any open escalation converts a transient capacity

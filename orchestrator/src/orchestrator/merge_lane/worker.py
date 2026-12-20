@@ -152,7 +152,7 @@ from orchestrator.merge_lane.gates import (
     _run_unscoped_typechecks,
 )
 from orchestrator.merge_lane.git_read import second_parents
-from orchestrator.merge_lane.halt import AdmissionHalt, HaltState
+from orchestrator.merge_lane.halt import AdmissionHalt, HaltKind, HaltState, OperatorHalt
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
@@ -1397,7 +1397,7 @@ class _TrainMergeHost(_GateHost, Protocol):
     # ── WIP halt / abandon helpers ────────────────────────────────────────
     def halt_for_wip(self, reason: str) -> None: ...
     def unhalt_wip(self, reason: str | None = None) -> None: ...
-    def operator_halt(self, reason: str) -> None: ...
+    def operator_halt(self, reason: str, *, holder: str | None = None) -> None: ...
     def _abandon_outcome(self, task_id: str, count: int) -> MergeOutcome: ...
 
     # ── verify hosts ──────────────────────────────────────────────────────
@@ -3399,10 +3399,10 @@ async def _do_train_merge(
     6. ``wip_halted`` / ``done_wip_recovery`` / ``wip_recovery_no_advance`` /
        ``unmerged_state`` / ``stash_failed`` → halt-owning L1 escalation for
        trains (task 1599): ``_map_advance_failure`` can return any of these five
-       statuses.  For a *single* task they trigger automatic in-place recovery
-       in ``workflow.py``
-       (``_handle_wip_conflict`` / ``_handle_wip_recovery`` / etc.) — which
-       awaits escalation resolution before retrying.  For a train, the
+       statuses.  For a *single* task the ``workflow.py`` handlers
+       (``_handle_wip_conflict`` / ``_handle_wip_recovery`` / etc.) file the
+       halt-owning L1 and return without waiting (tasks 3537 and 4838).  For a
+       train, the
        GroupMergeRequest consumer gates on the orphan-halt probe:
 
            merge_worker.is_wip_halted AND halt_owner_esc_id is None
@@ -3418,17 +3418,14 @@ async def _do_train_merge(
          ``harness._on_escalation_resolved → unhalt_wip()`` (because
          ``set_halt_owner`` was called).
        • ``harness._rehydrate_merge_halt`` re-owns the L1 (category in
-         {wip_conflict, unmerged_state, stash_failed}) across restarts —
-         restart-survival parity with single tasks, with no harness change.
+         ``orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES``)
+         across restarts — restart-survival parity with single tasks, with no
+         harness change.
 
-       Two intentional remaining differences from the single-task path:
-       (i)  The train returns BLOCKED + re-dispatches rather than inline
-            wait-and-retry.  Inline-waiting reintroduces the cancellation-orphan
-            surface task 1448 had to harden; trains are multi-member so the
-            coroutine must not block waiting for human resolution.
-       (ii) ``done_wip_recovery`` escalates rather than returning DONE — the
-            merge landed on main but members were NOT flipped, a split-brain
-            that cannot safely map to the single-task DONE return.
+       One intentional remaining difference from the single-task path:
+       ``done_wip_recovery`` blocks the tip rather than returning DONE — the
+       merge landed on main but members were NOT flipped, a split-brain that
+       cannot safely map to the single-task DONE return.
 
     Implements PRD δ₁ spec §9.6:
     (a) Status pre-check — all members must be ``merge-deferred``.
@@ -5537,7 +5534,9 @@ class SpeculativeMergeWorker:
         # (waiting with no pickable item) wakes up to re-check lanes.
         # Cleared by the merger before each wait; never cancelled.
         self._resume_signal = asyncio.Event()
-        self._halt_state = HaltState(MERGE_LANES, on_resume=self._resume_signal.set)
+        self._halt_state = HaltState(
+            MERGE_LANES, on_resume=self._resume_signal.set, now=self._clock.now,
+        )
         self._verify_dispatch = self._compose_verify_dispatch()
         # The lane-buffered requests each deep chain holds for its tip verify
         # (task 7720); a release wakes the merger, since links became pickable.
@@ -8888,8 +8887,8 @@ class SpeculativeMergeWorker:
     def halt_for_wip(self, reason: str) -> None:
         self._halt_state.halt_for_wip(reason)
 
-    def operator_halt(self, reason: str) -> None:
-        self._halt_state.operator_halt(reason)
+    def operator_halt(self, reason: str, *, holder: str | None = None) -> None:
+        self._halt_state.operator_halt(reason, holder=holder)
 
     def set_halt_owner(self, esc_id: str) -> None:
         self._halt_state.set_halt_owner(esc_id)
@@ -8914,6 +8913,14 @@ class SpeculativeMergeWorker:
     @property
     def is_operator_halted(self) -> bool:
         return self._halt_state.is_operator_halted
+
+    @property
+    def lane_halt_kind(self) -> HaltKind | None:
+        return self._halt_state.lane_halt_kind
+
+    @property
+    def operator_halt_record(self) -> OperatorHalt | None:
+        return self._halt_state.operator_halt_record
 
     def _abandon_outcome(self, task_id: str, count: int) -> MergeOutcome:
         """Build the terminal MergeOutcome for the loop-breaker.
@@ -9590,6 +9597,10 @@ class SpeculativeMergeWorker:
               - free, never asked for  : slot_state == 'free', quarantined False
           is_wip_halted: bool.
           halt_owner_esc_id: str or None.
+          lane_halt_kind: 'escalation' | 'operator' | 'unowned', or None when
+            no lane is halted (task 4838; see :class:`HaltKind`).
+          operator_halt: {reason, holder, since_ts} of the operator halt in
+            force (:class:`OperatorHalt`), or None.
           restart_drain: {admission_halted, admission_halt_reason,
             verifies_in_flight} (task 5371) — the admission halt and every merge
             verify a restart would kill, from :meth:`_verifies_in_flight`.
@@ -9641,6 +9652,10 @@ class SpeculativeMergeWorker:
             'verify_in_progress': self._verify_in_progress(now, _fh_entry, _occupying, _held),
             'is_wip_halted': self.is_wip_halted,
             'halt_owner_esc_id': self.halt_owner_esc_id,
+            'lane_halt_kind': None if (kind := self.lane_halt_kind) is None else kind.value,
+            'operator_halt': (
+                None if (record := self.operator_halt_record) is None else record.to_wire()
+            ),
             'occupancy': occupancy,
             'evidence': {
                 'rebuilt_ok': self._batch_state.rebuilt_ok,
