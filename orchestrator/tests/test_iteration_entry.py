@@ -225,9 +225,9 @@ class TestAppendWritesTaggedLines:
         assert _log_path(artifacts).read_text() == before
 
 
-# Row 8: untagged lines in the shapes today's writers produce. The last column
-# is the answer the pre-9178 label classifier (workflow.py's
-# ``_iteration_entry_is_work``) gave for the line, written out by hand.
+# Row 8: untagged lines in the shapes the writers produced before task 9178.
+# The last column is the answer the pre-9178 label classifier in workflow.py
+# gave for the line, written out by hand.
 _LEGACY_TABLE = [
     pytest.param(
         {'iteration': 1, 'agent': 'implementer', 'steps_attempted': ['s1'],

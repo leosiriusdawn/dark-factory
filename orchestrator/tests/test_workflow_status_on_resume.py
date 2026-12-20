@@ -34,7 +34,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.pin_reservation import Blocker, BlockerKind
@@ -1033,7 +1033,9 @@ class TestStatusPreservationOnResume:
         workflow._has_prior_implementation = MagicMock(  # type: ignore[method-assign]
             return_value=_PriorImplStatus(
                 has_work=True,
-                entries=[{'agent': 'implementer', 'steps_completed': ['step-1']}],
+                entries=[ImplementerIteration(
+                    iteration=1, steps_completed=('step-1',), summary='step-1',
+                )],
                 base_commit='base',
             ),
         )

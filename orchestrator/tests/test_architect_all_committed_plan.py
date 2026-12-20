@@ -46,7 +46,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 
-from orchestrator.artifacts import ExecuteSkipped, TaskArtifacts
+from orchestrator.artifacts import ExecuteSkipped, ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
@@ -1638,11 +1638,10 @@ class TestSkippedExecuteAtReEntry:
             config, git_ops, task_assignment,
         )
         # An earlier EXECUTE pass that really did the work.
-        artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer',
-            'steps_completed': ['step-1', 'step-2'], 'committed': True,
-            'summary': 'implemented both steps', 'source': 'orchestrator',
-        })
+        artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_completed=('step-1', 'step-2'), committed=True,
+            summary='implemented both steps',
+        ))
         workflow.metrics.execute_iterations = 2
 
         outcome = await workflow._execute_iterations()
@@ -1669,11 +1668,9 @@ class TestSkippedExecuteAtReEntry:
             config, git_ops, task_assignment,
         )
         # Non-empty log, but the zero-work implementer shape — not work.
-        artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer',
-            'steps_completed': [], 'committed': True,
-            'summary': 'no steps completed', 'source': 'orchestrator',
-        })
+        artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, committed=True, summary='no steps completed',
+        ))
         workflow.metrics.execute_iterations = 3
 
         outcome = await workflow._execute_iterations()

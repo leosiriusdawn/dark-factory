@@ -10,14 +10,14 @@ unrelated pre-existing commit. Recovery guards then consumed that false
 provenance (reify 5164 RCA).
 
 The fix factors a single shared helper
-``TaskWorkflow._iteration_commit_provenance(pre_head)`` that every writer
-merges into its entry dict: HEAD advanced ⇒ ``{commit: <new sha>,
-committed: True}``; HEAD unchanged ⇒ ``{commit: None, committed: False,
-dirty: <porcelain-nonempty>}``. Two recovery guards
-(``_iteration_entry_is_work`` and the ``_rederive_step_status_from_branch_state``
-union) then treat ``committed is False`` as "no durable work this entry",
-discriminating on the explicit ``False`` flag only so pre-2759 legacy entries
-(no ``committed`` key) keep today's classification.
+``TaskWorkflow._iteration_commit_provenance(pre_head)`` whose typed result
+every writer passes to its entry kind: HEAD advanced ⇒ ``commit=<new sha>,
+committed=True``; HEAD unchanged ⇒ ``commit=None, committed=False,
+dirty=<porcelain-nonempty>``. The kind then derives ``is_work=False`` for a
+``committed is False`` round, so neither ``_has_prior_implementation`` nor the
+``_rederive_step_status_from_branch_state`` union counts it, discriminating on
+the explicit ``False`` flag only so pre-2759 legacy lines (no ``committed``
+key) keep their classification.
 
 This file holds everything — the small real-git harness is replicated here
 (mirroring test_harness_plan_step_rederive.py / test_workflow_verify_retry.py)
@@ -44,6 +44,17 @@ from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
+
+
+def _seed_round(
+    artifacts: TaskArtifacts, *steps: str,
+    commit: str | None = None, committed: bool | None = None,
+) -> None:
+    """Append the implementer round the orchestrator writes after a session completed *steps*."""
+    artifacts.append_iteration_entry(ImplementerIteration(
+        iteration=1, steps_attempted=steps, steps_completed=steps,
+        commit=commit, committed=committed, summary=f'completed {", ".join(steps)}',
+    ))
 
 # ---------------------------------------------------------------------------
 # Real-git harness — mirrors test_harness_plan_step_rederive.py /
@@ -568,7 +579,7 @@ class TestDebuggerWriterTruthfulCommit:
 
 
 # ---------------------------------------------------------------------------
-# step-9 RED: _iteration_entry_is_work treats committed:False as no work
+# step-9 RED: a committed:False round is not work
 # ---------------------------------------------------------------------------
 
 
@@ -648,15 +659,9 @@ class TestRederiveUnionExcludesUncommitted:
             {'id': 'step-2', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
         # Durable legacy entry (no committed key) — genuine prior work.
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-            'commit': real_sha,
-        })
+        _seed_round(artifacts, 'step-1', commit=real_sha)
         # No-durable-work entry — HEAD did not advance for this round.
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-2'],
-            'commit': None, 'committed': False,
-        })
+        _seed_round(artifacts, 'step-2', commit=None, committed=False)
 
         result = await workflow._rederive_step_status_from_branch_state()
 

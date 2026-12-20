@@ -165,7 +165,6 @@ def _stub_iteration_scaffolding(wf: TaskWorkflow) -> None:
         },
     )
     wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))  # type: ignore[method-assign]
-    wf.artifacts.append_iteration_log = MagicMock()  # type: ignore[method-assign]
     wf.artifacts.stamp_plan_provenance = MagicMock()  # type: ignore[method-assign]
     wf._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
     wf._get_head_commit = AsyncMock(return_value='abc123')  # type: ignore[method-assign]

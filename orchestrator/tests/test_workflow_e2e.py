@@ -4958,7 +4958,7 @@ class TestRecoverBeforeExecuteGhostLoop:
         signature behind the task 2125 false-DONE recurrence.
 
         Seeding goes through the real ``TaskArtifacts`` object (``.init()`` /
-        ``.append_iteration_log()``) rather than hand-written files under
+        ``.append_iteration_entry()``) rather than hand-written files under
         ``wt/.task`` — this file's autouse ``_derive_meta_root_like_production``
         fixture redirects ``TaskArtifacts(wt)`` to the sibling
         ``.task-meta/<name>`` root, so hand-written legacy-path files would be
@@ -4981,13 +4981,11 @@ class TestRecoverBeforeExecuteGhostLoop:
             task_assignment.task['description'], base_commit=base_sha,
         )
 
-        # 3. Seed the EXACT task-2125 poison entry: zero-work implementer,
-        #    no 'source' key.
-        workflow.artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer',
-            'steps_attempted': [], 'steps_completed': [],
-            'commit': base_sha, 'summary': 'No new steps completed',
-        })
+        # 3. Seed the EXACT task-2125 poison entry: a zero-work implementer
+        #    round.
+        workflow.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, commit=base_sha, summary='No new steps completed',
+        ))
 
         # 4. Call _recover_before_execute directly.
         outcome = await workflow._recover_before_execute()
@@ -5038,11 +5036,10 @@ class TestRecoverBeforeExecuteGhostLoop:
         #    survives from a prior, orphaned worktree for this same task id.
         #    This entry legitimately classifies as work under Layer A; only
         #    the branch-diff gate can catch it on THIS fresh worktree.
-        workflow.artifacts.append_iteration_log({
-            'iteration': 3, 'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-            'commit': 'orphaned-worktree-sha', 'summary': 'Implemented step 1',
-        })
+        workflow.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=3, steps_attempted=('s1',), steps_completed=('s1',),
+            commit='orphaned-worktree-sha', summary='Implemented step 1',
+        ))
 
         # 4. Call _recover_before_execute directly.
         outcome = await workflow._recover_before_execute()
@@ -5187,11 +5184,9 @@ class TestRedispatchIterationLogHygiene:
             task_assignment.task_id, task_assignment.task['title'],
             task_assignment.task['description'], base_commit=old_base,
         )
-        stale_artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': [], 'steps_completed': [],
-            'commit': old_base, 'summary': 'No new steps completed',
-        })
+        stale_artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, commit=old_base, summary='No new steps completed',
+        ))
         stale_artifacts.write_false_premise('false', 'the premise', 'ev', 'respec')
         stale_artifacts.write_blocking_dependency('202', 'needs it', old_base)
 
@@ -5214,7 +5209,7 @@ class TestRedispatchIterationLogHygiene:
         # 4. The stale log must be gone — not merely unread, but wiped, so
         #    a subsequent append starts from a clean slate.
         assert workflow.artifacts is not None
-        entries, corrupted = workflow.artifacts.read_iteration_log()
+        entries, corrupted = workflow.artifacts.read_iteration_entries()
         assert entries == [] and corrupted == [], (
             f'Expected iterations.jsonl to be wiped on re-dispatch onto a new '
             f'base, but found entries={entries!r} corrupted={corrupted!r}'
@@ -5240,11 +5235,10 @@ class TestRedispatchIterationLogHygiene:
             task_assignment.task_id, task_assignment.task['title'],
             task_assignment.task['description'], base_commit=main_sha,
         )
-        stale_artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['step-1'], 'steps_completed': ['step-1'],
-            'commit': main_sha, 'summary': 'Completed step-1',
-        })
+        stale_artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_attempted=('step-1',), steps_completed=('step-1',),
+            commit=main_sha, summary='Completed step-1',
+        ))
         stale_artifacts.write_false_premise('false', 'the premise', 'ev', 'respec')
 
         # 2. Build a workflow with worktree=None so _setup_worktree_and_artifacts
@@ -5262,13 +5256,14 @@ class TestRedispatchIterationLogHygiene:
 
         # 4. The in-flight log must survive untouched.
         assert workflow.artifacts is not None
-        entries, corrupted = workflow.artifacts.read_iteration_log()
+        entries, corrupted = workflow.artifacts.read_iteration_entries()
         assert corrupted == []
         assert len(entries) == 1, (
             f'Expected the seeded entry to survive a same-base re-dispatch, '
             f'got entries={entries!r}'
         )
-        assert entries[0]['steps_completed'] == ['step-1']
+        assert isinstance(entries[0], ImplementerIteration)
+        assert entries[0].steps_completed == ('step-1',)
         assert workflow.artifacts.read_false_premise() is not None
 
 

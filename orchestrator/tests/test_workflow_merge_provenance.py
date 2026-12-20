@@ -12,6 +12,7 @@ test in this module so a bound outbox never leaks into another test.
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import cast
@@ -25,6 +26,7 @@ from _workflow_helpers import (  # _Fixture: re-export, see test_workflow_helper
 )
 from escalation.queue import EscalationQueue
 
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import DeliveredChecksConfig
 from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
@@ -64,18 +66,17 @@ def _record_prior_work(f: _Fixture) -> None:
     """Give the REAL ``_has_prior_implementation`` a work entry to find.
 
     The classifier reads only ``artifacts.read_base_commit()`` and
-    ``read_iteration_log()``, and ``_Fixture.artifacts`` is a real
+    ``read_iteration_entries()``, and ``_Fixture.artifacts`` is a real
     ``TaskArtifacts`` under tmp_path — so a guard's has-work term is driven by
     writing the artifact production actually reads rather than by replacing the
     classifier with a stub.  ``_make`` stamps ``base_commit='oldbase'``, so a
     SHA-primary caller passing any other wt_head sees divergence; the entry is
     the work-classified shape from ``_CLASSIFICATION_CASES`` below.
     """
-    f.artifacts.append_iteration_log({
-        'agent': 'implementer', 'source': 'orchestrator',
-        'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-        'commit': 'newhead',
-    })
+    f.artifacts.append_iteration_entry(ImplementerIteration(
+        iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+        commit='newhead', summary='s1',
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -252,11 +253,20 @@ class TestRecoverIfAlreadyMerged:
 # (Layer A, task 2372 — recurrence class 2125/2315/2340)
 # ---------------------------------------------------------------------------
 
-# Each case: (iteration-log entry, expected has_work). Covers the entry
-# shapes actually written by the codebase (see workflow.py:4443 main
-# implementer, :4559 judge early_exit, :5218 debugger, :5443 amendment
-# implementer) plus the exact task-2125 poison shape (zero-work implementer
-# entry with no 'source' key).
+# Each case: (untagged iteration-log line, expected has_work). Covers the
+# line shapes the writers produced before task 9178 (main implementer, judge
+# early_exit, debugger, amendment implementer) plus the exact task-2125 poison
+# shape (zero-work implementer line written with no 'source' key, which the
+# pre-9178 writer stamped 'orchestrator'). ``_write_legacy_line`` writes each
+# the way that writer did, so these pin the parser's legacy routing.
+
+
+def _write_legacy_line(artifacts: TaskArtifacts, entry: dict) -> None:
+    line = {'source': 'orchestrator', **entry}
+    with open(artifacts.artifact_path('iterations.jsonl'), 'a') as log:
+        log.write(json.dumps(line) + '\n')
+
+
 _CLASSIFICATION_CASES = [
     pytest.param(
         {
@@ -332,7 +342,7 @@ class TestHasPriorImplementationClassification:
         self, tmp_path: Path, entry: dict, expected_has_work: bool,
     ):
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
-        f.artifacts.append_iteration_log(dict(entry))
+        _write_legacy_line(f.artifacts, entry)
 
         status = f.wf._has_prior_implementation()
 
@@ -343,7 +353,7 @@ class TestHasPriorImplementationClassification:
         self, tmp_path: Path, entry: dict, expected_has_work: bool,
     ):
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
-        f.artifacts.append_iteration_log(dict(entry))
+        _write_legacy_line(f.artifacts, entry)
 
         status = f.wf._has_prior_implementation(wt_head='newhead-diverged')
 
@@ -632,11 +642,10 @@ class TestBranchWorkLandedOnMain:
         """Ancestor + genuinely-implemented branch (SHA diverged from base
         AND a work-classified iteration-log entry) → True."""
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', branch_on_main=True)
-        f.artifacts.append_iteration_log({
-            'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-            'commit': 'newhead',
-        })
+        f.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+            commit='newhead', summary='s1',
+        ))
 
         result = await f.wf._branch_work_landed_on_main(
             'newhead-diverged', 'mainsha123', wt_head='newhead-diverged',
@@ -651,11 +660,10 @@ class TestBranchWorkLandedOnMain:
         non-divergence vetoes the log signal, per
         ``_has_prior_implementation``'s defense-in-depth contract)."""
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', branch_on_main=True)
-        f.artifacts.append_iteration_log({
-            'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-            'commit': 'newhead',
-        })
+        f.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+            commit='newhead', summary='s1',
+        ))
 
         result = await f.wf._branch_work_landed_on_main(
             'oldbase', 'mainsha123', wt_head='oldbase',

@@ -27,13 +27,29 @@ import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 from _unreadable_head import make_head_unreadable
 
-from orchestrator.artifacts import AgentAuthored, PlanStepRederive, TaskArtifacts
+from orchestrator.artifacts import (
+    AgentAuthored,
+    ImplementerIteration,
+    PlanStepRederive,
+    TaskArtifacts,
+)
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
 
 pytestmark = pytest.mark.medium
+
+
+def _seed_round(
+    artifacts: TaskArtifacts, *steps: str,
+    commit: str | None = None, committed: bool | None = None,
+) -> None:
+    """Append the implementer round the orchestrator writes after a session completed *steps*."""
+    artifacts.append_iteration_entry(ImplementerIteration(
+        iteration=1, steps_attempted=steps, steps_completed=steps,
+        commit=commit, committed=committed, summary=f'completed {", ".join(steps)}',
+    ))
 
 # ---------------------------------------------------------------------------
 # Fixtures — mirrors test_harness_wip_step_detection.py's git_repo/config/
@@ -161,11 +177,7 @@ class TestRederiveStepStatusHappyPath:
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
             {'id': 'step-2', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer',
-            'steps_completed': ['step-1'],
-            'commit': step_commit,
-        })
+        _seed_round(artifacts, 'step-1', commit=step_commit)
 
         result = await workflow._rederive_step_status_from_branch_state()
 
@@ -213,11 +225,7 @@ class TestRederiveStepStatusPrerequisite:
                 {'id': 'prereq-1', 'type': 'impl', 'status': 'pending', 'commit': None},
             ],
         )
-        artifacts.append_iteration_log({
-            'agent': 'implementer',
-            'steps_completed': ['prereq-1'],
-            'commit': prereq_commit,
-        })
+        _seed_round(artifacts, 'prereq-1', commit=prereq_commit)
 
         result = await workflow._rederive_step_status_from_branch_state()
 
@@ -256,11 +264,7 @@ class TestRederiveStepStatusNoWorkGuard:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer',
-            'steps_completed': ['step-1'],
-            'commit': 'orphan-sha',
-        })
+        _seed_round(artifacts, 'step-1', commit='orphan-sha')
 
         result = await workflow._rederive_step_status_from_branch_state()
 
@@ -292,9 +296,7 @@ class TestRederiveStepStatusDefensive:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'], 'commit': step_commit,
-        })
+        _seed_round(artifacts, 'step-1', commit=step_commit)
         workflow.worktree = None
 
         result = await workflow._rederive_step_status_from_branch_state()
@@ -317,9 +319,7 @@ class TestRederiveStepStatusDefensive:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'], 'commit': step_commit,
-        })
+        _seed_round(artifacts, 'step-1', commit=step_commit)
         workflow.git_ops = None  # type: ignore[assignment]
 
         result = await workflow._rederive_step_status_from_branch_state()
@@ -342,9 +342,7 @@ class TestRederiveStepStatusDefensive:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'], 'commit': step_commit,
-        })
+        _seed_round(artifacts, 'step-1', commit=step_commit)
         workflow._get_head_commit = AsyncMock(  # type: ignore[method-assign]
             side_effect=RuntimeError('boom'),
         )
@@ -372,9 +370,7 @@ class TestRederiveStepStatusDefensive:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'], 'commit': step_commit,
-        })
+        _seed_round(artifacts, 'step-1', commit=step_commit)
         await make_head_unreadable(wt)
 
         result = await workflow._rederive_step_status_from_branch_state()
@@ -411,9 +407,7 @@ class TestRederiveStepStatusLogEntry:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'], 'commit': step_commit,
-        })
+        _seed_round(artifacts, 'step-1', commit=step_commit)
 
         result = await workflow._rederive_step_status_from_branch_state()
         assert result == ['step-1']
@@ -447,11 +441,7 @@ class TestRederiveStepStatusLogEntry:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer',
-            'steps_completed': ['step-1'],
-            'commit': 'orphan-sha',
-        })
+        _seed_round(artifacts, 'step-1', commit='orphan-sha')
 
         result = await workflow._rederive_step_status_from_branch_state()
         assert result == []
@@ -495,9 +485,7 @@ class TestInterIterationRebaseRederivesStepStatus:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'], 'commit': step_commit,
-        })
+        _seed_round(artifacts, 'step-1', commit=step_commit)
 
         # Advance main so the rebase actually runs.
         repo = config.project_root
@@ -539,9 +527,7 @@ class TestInterIterationRebaseRederivesStepStatus:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'], 'commit': step_commit,
-        })
+        _seed_round(artifacts, 'step-1', commit=step_commit)
 
         result = await workflow._inter_iteration_rebase()
 
@@ -577,12 +563,8 @@ class TestInterIterationRebaseRederivesStepStatus:
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
             {'id': 'step-2', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'], 'commit': commit_a,
-        })
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-2'], 'commit': commit_b,
-        })
+        _seed_round(artifacts, 'step-1', commit=commit_a)
+        _seed_round(artifacts, 'step-2', commit=commit_b)
 
         # Advance main so the rebase actually runs.
         repo = config.project_root
@@ -650,9 +632,7 @@ class TestInterIterationRebaseRederivesStepStatus:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-        })
+        _seed_round(artifacts, 'step-1')
 
         repo = config.project_root
         (repo / 'sibling.txt').write_text('sibling fix\n')
@@ -701,11 +681,7 @@ class TestInterIterationRebaseRederivesStepStatus:
         # ONE entry for BOTH steps, carrying the round's post-iteration HEAD —
         # exactly the shape the real implementer ledger writer emits when an
         # iteration commits more than one step.
-        artifacts.append_iteration_log({
-            'agent': 'implementer',
-            'steps_completed': ['step-1', 'step-2'],
-            'commit': commit_b,
-        })
+        _seed_round(artifacts, 'step-1', 'step-2', commit=commit_b)
         # An uncommitted tail, so the rebase's WIP-save commit lands on top
         # of step-2's replay and the post-rebase HEAD is a sha distinct from
         # it. Without this, whether HEAD differs from step-2's replay hinges
@@ -755,7 +731,7 @@ class TestInterIterationRebaseRederivesStepStatus:
 
 def _append_agent_line(artifacts: TaskArtifacts, entry: dict) -> None:
     """Append *entry* the way an agent's shell heredoc does, bypassing
-    ``TaskArtifacts.append_iteration_log``."""
+    ``TaskArtifacts.append_iteration_entry``."""
     with open(artifacts.artifact_path('iterations.jsonl'), 'a') as log:
         log.write(json.dumps(entry) + '\n')
 
@@ -826,10 +802,7 @@ class TestRederiveIgnoresAgentAuthoredEntries:
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
             {'id': 'step-2', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-            'commit': step_commit, 'committed': True,
-        })
+        _seed_round(artifacts, 'step-1', commit=step_commit, committed=True)
         claimed_commit = {'commit': step_commit} if agent_line.get('committed') is True else {}
         _append_agent_line(artifacts, agent_line | claimed_commit)
         _assert_last_entry_is_agent_authored(artifacts)
@@ -859,10 +832,7 @@ class TestRederiveIgnoresAgentAuthoredEntries:
         workflow.plan = _write_plan(artifacts, workflow, [
             {'id': 'step-1', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-            'commit': commit_a, 'committed': True,
-        })
+        _seed_round(artifacts, 'step-1', commit=commit_a, committed=True)
         _append_agent_line(artifacts, {
             'agent': 'implementer', 'steps_completed': ['step-1'],
             'commit': commit_b, 'committed': True,
