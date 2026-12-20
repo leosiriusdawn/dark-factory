@@ -16100,9 +16100,15 @@ class TaskWorkflow:
         (task 4838).
 
         The halt-owning L1 stays open after DONE, and that is safe:
-        ``_cascade_unblock_member`` DEBUG-skips done rows, and
-        ``_revalidate_open_l2``'s allowlist excludes ``wip_conflict``, so the
-        record's resolution only unhalts the merge queue.
+        ``_cascade_unblock_member`` DEBUG-skips done rows, and the moot sweep
+        (``orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep``)
+        closes a record on a done subject only when
+        ``orchestrator/src/orchestrator/escalation_moot.py::moot_class`` puts
+        it in an allowlisted class.  ``wip_conflict`` is not in the default
+        ``escalation_revalidation_allowlist``, so the record classifies
+        UNCOVERED and is flagged for a human, never auto-closed: the halt lifts
+        only when a human resolves it.  Pinned by
+        ``orchestrator/tests/test_workflow_halt_owner.py::test_done_recovery_record_is_flagged_not_mooted_on_its_done_subject``.
         """
         # Capture the on-main SHA so the success-path set_task_status('done', ...)
         # in run() can build a valid done_provenance. Without this, _merge_sha
