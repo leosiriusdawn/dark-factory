@@ -1162,6 +1162,20 @@ class TestBounds:
         assert heartbeat.counts['calls'] == 3
 
     @pytest.mark.asyncio
+    async def test_a_call_its_timeout_would_carry_past_the_deadline_is_neither_charged_nor_made(self, rig):
+        await two_changed(rig)
+        rig.tick = timedelta(minutes=10)
+        start = rig.clock()
+        left = rig.audit.calls_left(start)
+
+        # The third call would start at +20 min with 30 s to run: 15 s past the deadline.
+        report = await rig.run(deadline=start + timedelta(minutes=20, seconds=15))
+
+        assert report.outcome is RunOutcome.DEADLINE
+        assert report.counts['calls'] == 2 == len(rig.opus.requests) + len(rig.astra.requests)
+        assert rig.audit.calls_left(start) == left - 2, 'no call is charged that the run bound would cut'
+
+    @pytest.mark.asyncio
     @pytest.mark.timing(reason='the whole-run wall bound expiring is the behaviour under test')
     async def test_a_survey_that_outlives_the_run_deadline_ends_the_run_at_the_deadline(self, rig):
         await two_changed(rig)

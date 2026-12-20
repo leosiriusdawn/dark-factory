@@ -74,7 +74,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -1072,8 +1072,9 @@ async def run_audit(deps: AuditDeps, *, now: datetime, deadline: datetime) -> Ru
 
     The whole run (the survey, the reader calls and the closing snapshot) is
     bounded by ``deadline - now`` of wall time: a run cut there ends DEADLINE
-    with its counts so far. No reader call starts once *deps.clock* reaches
-    *deadline* either, so a call the bound would only cut is never made.
+    with its counts so far. No reader call is charged or started unless its
+    ``call_timeout_seconds`` ends by *deadline* on *deps.clock*, so a call the
+    bound would only cut is never made.
 
     Always leaves a finished heartbeat: the run's outcome, or FAILED when it
     raised. Raises :class:`AuditLedgerUnavailable` when the audit ledger
@@ -1229,7 +1230,7 @@ def _work(
 async def _drain(
     deps: AuditDeps, epoch: EpochState, work: Sequence[_Work], counts: Counter[str], *, deadline: datetime,
 ) -> RunOutcome:
-    """Ask *work* one request at a time until it is done, the deadline passes or the day's cap is spent."""
+    """Ask *work* one request at a time until it is done, the next call could outrun the deadline or the day's cap is spent."""
     ledger = deps.audit_ledger
     shed: set[ReaderId] = set()
     for entry in work:
@@ -1242,7 +1243,8 @@ async def _drain(
             counts['skipped'] += 1
             continue
         at = deps.clock()
-        if at >= deadline:
+        # A call whose timeout could carry it past the deadline would only be cut by the run's bound.
+        if at + timedelta(seconds=route.call_timeout_seconds) > deadline:
             return RunOutcome.DEADLINE
         health = await asyncio.to_thread(ledger.route_health, reader, at=at)
         if health.state is not RouteState.OPEN:
