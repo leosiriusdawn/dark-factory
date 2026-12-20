@@ -17,20 +17,20 @@ tasks:
             - "shared/src/shared/runs_read/pin_history.py"
           expect: present
       - name: "override-store-writes-pin-transitions"
-        binding: "built here; the writers are on `grep:orchestrator/src/orchestrator/overrides.py::OverrideStore`"
+        binding: "built here; the writers are on `grep:shared/src/shared/scheduler_overrides.py::OverrideStore`"
         verdict: PASS
         delivered_check:
           kind: grep
           pattern: "pin_transitions"
-          paths: ["orchestrator/src/orchestrator/overrides.py"]
+          paths: ["shared/src/shared/scheduler_overrides.py"]
           expect: present
       - name: "fused-memory-pin-tools-write-pin-transitions"
-        binding: "built here; the pin tools are closures in `grep:fused-memory/src/fused_memory/server/tools.py`"
+        binding: "built here; the pin tools in `grep:fused-memory/src/fused_memory/server/tools.py` write through the shared store `grep:shared/src/shared/scheduler_overrides.py::OverrideStore` (task 6718 I3)"
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "pin_transitions|transition_rows"
-          paths: ["fused-memory/src/fused_memory/server/tools.py"]
+          pattern: "transition_rows"
+          paths: ["shared/src/shared/scheduler_overrides.py"]
           expect: present
       - name: "journal-checkpoint-event-type"
         binding: "built here; extends `grep:shared/src/shared/run_events.py::EventType`"
