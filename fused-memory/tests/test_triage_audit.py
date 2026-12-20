@@ -928,6 +928,56 @@ class TestBounds:
         assert report.counts['calls'] == 3
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:14599:81992db4d7d0')
+    async def test_keys_shed_at_capacity_are_never_asked_and_wait_for_a_later_run(self, rig, tmp_path: Path):
+        await two_changed(rig)
+        rig.config = TriageAuditConfig(enabled=True, pending_capacity=4)
+        rig.audit = AuditLedger(ledger_path(tmp_path / 'small'), config=rig.config)
+
+        try:
+            first = await rig.run()
+            assert first.outcome is RunOutcome.COMPLETED, first
+            assert first.counts['shed'] == 18 - 4
+            assert first.counts['calls'] == 4 == len(rig.opus.requests) + len(rig.astra.requests)
+            [heartbeat] = rig.audit.last_runs(limit=1)
+            assert heartbeat.outcome is RunOutcome.COMPLETED
+
+            last = first
+            for _ in range(6):
+                last = await rig.run()
+                if last.outcome is RunOutcome.IDLE:
+                    break
+        finally:
+            rig.audit.close()
+
+        assert last.outcome is RunOutcome.IDLE, 'the shed keys were asked in later runs'
+        ids = await item_ids(rig)
+        expected = sorted((question.value, item) for (_key, question), item in ids.items())
+        for reader in ('opus', 'astra'):
+            assert sorted(rig.asked(reader)) == expected, 'each question asked exactly once per reader'
+        assert last.snapshot is not None and last.snapshot.queue['due'] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14599:81992db4d7d0')
+    async def test_a_member_whose_pair_is_purged_has_its_open_receipts_withdrawn(self, rig):
+        await two_changed(rig)
+        only_astra = {ReaderId.ASTRA: reader_route(ReaderId.ASTRA)}
+        ids = await item_ids(rig)
+        purged = {ids[('w-c', question)] for question in (Question.MEMBERSHIP, Question.HARM)}
+        await rig.run(routes=only_astra)
+        asked_before = len(rig.astra.requests)
+
+        await rig.store.erase_memory('mem-w-c', at=NOW)
+        report = await rig.run(routes=only_astra)
+
+        assert report.counts['withdrawn'] == 2, "w-c's open Opus MEMBERSHIP and HARM receipts"
+        assert report.snapshot is not None
+        assert report.snapshot.queue['due'] == 9 - 2
+        assert report.snapshot.queue['withdrawn'] == 2
+        assert not purged & {item for _question, item in rig.asked('astra')[asked_before:]}
+        assert rig.opus.requests == []
+
+    @pytest.mark.asyncio
     async def test_the_wall_deadline_ends_the_run_with_a_finished_heartbeat(self, rig):
         await two_changed(rig)
         rig.tick = timedelta(minutes=10)

@@ -8,6 +8,7 @@ the trial store; the needle scan below proves none reaches this file.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -168,6 +169,88 @@ class TestReceipts:
 
         report = ledger.enroll(EPOCH, [key('i4')], at=T0)
         assert (report.enrolled, report.shed) == (1, 0)
+
+    @pytest.mark.defect('review:14599:81992db4d7d0')
+    def test_capacity_counts_each_epochs_open_receipts_only(self, ledger: AuditLedger):
+        ledger.enroll(EPOCH, [key(f'i{n}') for n in range(4)], at=T0)
+
+        report = ledger.enroll('epoch-2', [key('j0')], at=T0)
+
+        assert (report.enrolled, report.shed) == (1, 0)
+        assert [d.key for d in ledger.due('epoch-2', at=T0)] == [key('j0')]
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14599:81992db4d7d0')
+    async def test_enroll_reports_the_keys_it_holds(self, ledger: AuditLedger):
+        keys = [key(f'i{n}') for n in range(6)]
+
+        first = ledger.enroll(EPOCH, keys, at=T0)
+        again = ledger.enroll(EPOCH, keys, at=T0)
+
+        assert first.askable == frozenset(keys[:4])
+        assert again.askable == frozenset(keys[:4])
+        assert (again.enrolled, again.already, again.shed) == (0, 4, 2)
+
+        ledger.record_reading(EPOCH, key('i0'), rendering_digest=None, outcome=await harm_outcome('i0'), at=T0)
+        third = ledger.enroll(EPOCH, keys, at=T0)
+        assert key('i0') in third.askable, 'an answered key is still held'
+        assert third.askable == frozenset(keys[:5])
+        assert (third.enrolled, third.shed) == (1, 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:14599:81992db4d7d0')
+    async def test_withdraw_retires_open_receipts_not_kept(self, ledger: AuditLedger):
+        ledger.enroll(EPOCH, [key(f'i{n}') for n in range(4)], at=T0)
+        ledger.enroll('epoch-2', [key('i2')], at=T0)
+        answered = await harm_outcome('i0')
+        ledger.record_reading(EPOCH, key('i0'), rendering_digest=None, outcome=answered, at=T0)
+
+        withdrawn = ledger.withdraw(EPOCH, keep=[key('i1')], at=T0)
+
+        assert withdrawn == 2, 'i2 and i3: open and not kept'
+        assert [d.key for d in ledger.due(EPOCH, at=T0)] == [key('i1')]
+        assert [r.key for r in ledger.readings(EPOCH)] == [key('i0')], 'an answered key is untouched'
+        assert [d.key for d in ledger.due('epoch-2', at=T0)] == [key('i2')], 'another epoch is untouched'
+        with pytest.raises(LookupError):
+            ledger.record_reading(EPOCH, key('i2'), rendering_digest=None, outcome=throttled('i2'), at=T0)
+
+        # The withdrawn keys freed their places: three new ones fit beside i1.
+        fresh = ledger.enroll(EPOCH, [key('i4'), key('i5'), key('i6')], at=T0)
+        assert (fresh.enrolled, fresh.shed) == (3, 0)
+        full = ledger.enroll(EPOCH, [key('i0'), key('i2')], at=T0)
+        assert full.askable == frozenset({key('i0')}), 'a withdrawn key is not held'
+        assert (full.already, full.shed) == (1, 1)
+
+        ledger.withdraw(EPOCH, keep=[key('i1'), key('i4'), key('i5')], at=T0)
+        reopened = ledger.enroll(EPOCH, [key('i2')], at=T0)
+        assert (reopened.enrolled, reopened.shed) == (1, 0)
+        assert reopened.askable == frozenset({key('i2')})
+        assert key('i2') in {d.key for d in ledger.due(EPOCH, at=T0)}
+
+    @pytest.mark.defect('review:14599:81992db4d7d0')
+    def test_queue_summary_counts_due_overdue_gaps_and_withdrawn(self, ledger: AuditLedger):
+        ledger.enroll(EPOCH, [key(f'i{n}') for n in range(6)], at=T0)
+        ledger.record_reading(EPOCH, key('i1'), rendering_digest=None, outcome=throttled('i1'), at=T0)
+        ledger.withdraw(EPOCH, keep=[key('i0'), key('i1'), key('i2')], at=T0)
+        ledger.enroll('epoch-2', [key('j0')], at=T0)
+
+        on_time = ledger.queue_summary(EPOCH, at=T0)
+        late = ledger.queue_summary(EPOCH, at=T0 + timedelta(hours=73))
+
+        assert (on_time.due, on_time.overdue, on_time.overdue_items) == (3, 0, frozenset())
+        assert late.due == late.overdue == 3
+        assert late.overdue_items == frozenset({'i0', 'i1', 'i2'})
+        assert late.gaps == {GapKind.AUDIT_SHED: 2}
+        assert late.faults == {ReaderFault.THROTTLED: 1}
+        assert (late.withdrawn, late.exhausted) == (1, 0)
+        record = late.as_record()
+        assert json.loads(json.dumps(record)) == record == {
+            'due': 3, 'overdue': 3, 'gaps': {'audit_shed': 2}, 'faults': {'throttled': 1},
+            'exhausted': 0, 'withdrawn': 1,
+        }
+        assert ledger.queue_summary('epoch-none', at=T0).as_record() == {
+            'due': 0, 'overdue': 0, 'gaps': {}, 'faults': {}, 'exhausted': 0, 'withdrawn': 0,
+        }
 
 
 class TestReadings:
