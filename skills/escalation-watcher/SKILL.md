@@ -2173,7 +2173,7 @@ resolution, and is never a flake.
 **Reading the halt itself.** `mcp__escalation__get_merge_halt_status` reports `lane_halt_kind` and `operator_halt`:
 - `escalation` — `owner_esc_id` owns the halt; resolving that record lifts it.
 - `operator` — the sanctioned operator halt, read with `operator_halt {reason, holder, since_ts}`. Holder `halt_merge_queue` is a deliberate operator action: leave it unless its reason's UNHALT condition holds. Holder null is the post-merge cross-check divergence hook, whose own escalation explains it. Not an orphan.
-- `unowned` — the genuine orphan: a lane halt with neither. Only this kind is a case for `unhalt_merge_queue`.
+- `unowned` — the genuine orphan: a lane halt with neither. Only this kind is an orphan for `unhalt_merge_queue`; that tool also lifts an `operator` halt, but only once the operator's UNHALT condition holds.
 
 ### `worktree_rebase_conflict` (blocking, NOT halt-owning)
 
