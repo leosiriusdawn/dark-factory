@@ -144,6 +144,12 @@ def _text_block_envelope(text: str) -> dict:
 CONTESTING_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_contesting_child'
 SUPERSEDED_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_superseded_child'
 AMENDMENT_BODY_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_amendment_bodies'
+RELATED_NOTE_REPLIES = Path(__file__).parent / 'fixtures' / 'related_notes' / 'replies.json'
+
+
+def recorded_related_reply(name: str) -> dict:
+    """The recorded related-note ``search`` reply for scenario *name*; see that directory's PROVENANCE.md."""
+    return json.loads(RELATED_NOTE_REPLIES.read_text(encoding='utf-8'))[name]
 
 WORST_CASE_AMENDMENT_LIST_CHARS = 41_000
 """The most one parent's amendment bullets may add to a briefing, about 10k tokens.
