@@ -267,6 +267,58 @@ _INI_OPTIONS = '[tool.pytest.ini_options]\naddopts = "-q"\n'
 _ROOT_INI_OPTIONS = '[tool.pytest.ini_options]\naddopts = "--import-mode=importlib"\n'
 
 
+class TestRegisteredMarkerNames:
+    """``registered_marker_names`` reads the marker names a pyproject registers, the
+    static opt-in gate of the merge gate's security_invariant probe (task 10240)."""
+
+    def test_a_pyprojects_registered_markers_yield_their_bare_names(self) -> None:
+        from orchestrator.pytest_markers import registered_marker_names
+
+        text = (
+            '[tool.pytest.ini_options]\n'
+            'markers = [\n'
+            '    "security_invariant: the test guards a security invariant",\n'
+            '    "defect(ref): the test reproduces a declared defect",\n'
+            '    "  spaced : padded entry",\n'
+            '    7,\n'
+            ']\n'
+        )
+
+        assert registered_marker_names('pyproject.toml', text) == frozenset(
+            {'security_invariant', 'defect', 'spaced'},
+        )
+
+    def test_a_nested_pyproject_path_is_read_by_its_file_name(self) -> None:
+        from orchestrator.pytest_markers import registered_marker_names
+
+        text = '[tool.pytest.ini_options]\nmarkers = ["slow: slow"]\n'
+
+        assert registered_marker_names('orchestrator/pyproject.toml', text) == frozenset({'slow'})
+
+    def test_a_pyproject_without_markers_yields_an_empty_set(self) -> None:
+        from orchestrator.pytest_markers import registered_marker_names
+
+        text = '[tool.pytest.ini_options]\naddopts = "-q"\n'
+
+        assert registered_marker_names('pyproject.toml', text) == frozenset()
+
+    @pytest.mark.parametrize(
+        ('config_name', 'text'),
+        [
+            ('pyproject.toml', '[tool.pytest.ini_options\nmarkers = ['),
+            ('pyproject.toml', None),
+            ('pytest.ini', '[pytest]\nmarkers =\n    security_invariant: x\n'),
+            ('tox.ini', '[pytest]\nmarkers =\n    security_invariant: x\n'),
+            ('setup.cfg', '[tool:pytest]\nmarkers =\n    security_invariant: x\n'),
+        ],
+        ids=['malformed-toml', 'no-text', 'pytest-ini', 'tox-ini', 'setup-cfg'],
+    )
+    def test_anything_it_cannot_read_is_unknown(self, config_name, text) -> None:
+        from orchestrator.pytest_markers import registered_marker_names
+
+        assert registered_marker_names(config_name, text) is None
+
+
 class TestLocatePytestConfig:
     """``locate_pytest_config(start_dir, read)``: pytest's own config walk, bounded at the reader root.
 
