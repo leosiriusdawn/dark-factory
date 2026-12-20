@@ -107,4 +107,27 @@ This host was migrated under gate 10798.
 
 ## Re-measure
 
-To be filled in by task 7003's final step.
+**2026-12-20, codex-cli 0.177.4, through the production functions.**
+Execution context: a landlock-sandboxed implementer agent session (task 7003),
+running a nested landlock inside it; loopback networking available. Fake
+credentials only (`mkcred`-style JWTs with a non-empty fake signature), a local
+token endpoint via `CODEX_REFRESH_TOKEN_URL_OVERRIDE`, a scratch `git init`
+repo plus a linked worktree and a scratch home, all under the task worktree's
+`.task/` (never `/tmp`, never the real `~/.codex`).
+
+The chain, exactly as a dispatch builds it:
+
+- `ws = compute_write_set(wt, task_id='7003', home=<scratch>, backend=Backend.CODEX)`;
+  `ensure_sandbox_dirs(ws)` returned `[]`;
+- `shared.sandbox.backends.build_wrapped_command('landlock', codex_exec_argv('gpt-5.5'), wt, [], writable_extras=ws.writable_paths())`;
+- run in `wt` with `codex_sandbox_env(wt)` and `CODEX_HOME=<scratch>/.codex`.
+
+| Run | Result |
+|---|---|
+| Positive (all codex rows) | no `failed to initialize in-process app-server client`, no `Failed to refresh token`, no `failed to migrate state DB`. 19 refresh POSTs; `auth/auth.json` holds the endpoint's latest rotated token (`rt-fake-rotated-19`, from `rt-fake-1`); the `auth.json -> auth/auth.json` symlink intact. All 7 DBs under `<wt>/.task/codex-sqlite`, none in the codex-home root. The only `Permission denied` lines are 4 × `failed to install system skills` (denied by design). `turn.failed` with a 401, as expected for a fake credential. |
+| Negative control (i): auth rows filtered out of `writable_extras` | 51 refresh POSTs, 34 × `Failed to refresh token: Permission denied`, on-disk refresh token unchanged (`rt-fake-1`). The burn hazard of §Auth layout re-confirmed on 0.177.4. |
+| Negative control (ii): regular-file ChatGPT `auth.json` | `compute_write_set` raised the auth-layout `ValueError` before any spawn. |
+
+**Real-model acceptance** is gate task 14742, already filed and waiting on task
+7003: it runs the codex architect eval cell through this exact chain with the
+host's real (migrated, symlinked) ChatGPT login.
