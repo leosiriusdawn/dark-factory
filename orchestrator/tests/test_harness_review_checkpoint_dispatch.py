@@ -6,19 +6,23 @@ focused review due and its public ``run_focused`` held until the test releases
 it.  The test lands a merge the way the merge worker does, by awaiting
 ``Harness._note_merge_all`` (SpeculativeMergeWorker's ``on_merge_landed``
 callback), which starts a checkpoint that does not finish while the test
-watches the loop.
+watches the loop.  One test stubs nothing on the checkpoint: its review is
+due only through the event store ``Harness.run`` wires into it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _review_checkpoint_root import review_scratch_root
+from _review_landings import record_landing
 from _run_loop_board import (
     Board,
     build_board_harness,
@@ -28,9 +32,12 @@ from _run_loop_board import (
     run_ready_callbacks,
     until,
 )
+from shared.cli_result import AgentResult
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import SchedulerStateSnapshot
 
+from orchestrator.config import ReviewConfig
+from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
@@ -47,6 +54,12 @@ _PHASE1_PASSED = VerifyResult(
 @pytest.fixture(autouse=True)
 def _fleet_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fleet_dir_env(monkeypatch, tmp_path, _UNIT)
+
+
+@pytest.fixture
+def review_root() -> Iterator[Path]:
+    with review_scratch_root('df-harness-review-dispatch-') as root:
+        yield root
 
 
 def _reviews_running() -> list[asyncio.Task]:
@@ -248,3 +261,59 @@ async def test_a_done_slot_report_does_not_reach_the_checkpoint(
     checkpoint.due_review.assert_not_called()
     checkpoint.run_focused.assert_not_called()
     checkpoint.run_full.assert_not_called()
+
+
+class _CostStoreThatFailsToOpen:
+    def __init__(self, db_path: Path) -> None:
+        raise OSError('cost store unavailable')
+
+
+@pytest.mark.parametrize('cost_store_opens', [True, False], ids=['cost-store', 'no-cost-store'])
+async def test_landings_make_a_review_due_through_the_event_store_the_run_wires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, review_root: Path, cost_store_opens: bool,
+) -> None:
+    """Nothing on the checkpoint is stubbed: only Harness.run's wiring lets it read the landings."""
+    h, board = build_board_harness(
+        tmp_path, monkeypatch, general_slots=1, reserve=0, tasks=[plain('1')],
+    )
+    h.git_ops.get_merge_diff_files = AsyncMock(return_value=([], None))
+    if not cost_store_opens:
+        monkeypatch.setattr('orchestrator.harness.CostStore', _CostStoreThatFailsToOpen)
+    interval = 2
+    review_config = h.config.model_copy(update={
+        'project_root': review_root,
+        'review': ReviewConfig(
+            interval=interval, full_review_on_complete=False,
+            reports_dir=str(tmp_path / 'reports'),
+        ),
+    })
+    mcp = MagicMock()
+    mcp.mcp_config_json.return_value = {'mcpServers': {}}
+    h.review_checkpoint = ReviewCheckpoint(review_config, mcp=mcp, usage_gate=None)
+    reviewer = AsyncMock(return_value=AgentResult(
+        success=True, output='', subtype='success',
+        structured_output={'findings': [], 'summary': 'ok'},
+    ))
+    monkeypatch.setattr('orchestrator.review_checkpoint.invoke_with_cap_retry', reviewer)
+    monkeypatch.setattr(
+        'orchestrator.review_checkpoint.run_full_verification', AsyncMock(return_value=_PHASE1_PASSED),
+    )
+    landed: list[int] = []
+
+    async def drive() -> None:
+        await board.until(lambda: board.started('1'), 'task 1 dispatches')
+        assert h.event_store is not None
+        landed.extend(record_landing(h.event_store, f'landed-{n}', None) for n in range(interval))
+        await h._note_merge_all('landed-1', 'base-landed-1', 'head-landed-1')
+        await until(lambda: h.report.review_checkpoints == 1, 'the landings start a review that runs')
+        board.gates['1'].set()
+
+    await run_driven(h, board, drive)
+
+    assert reviewer.await_count == 1
+    assert (h.cost_store is not None) is cost_store_opens
+    assert h.event_store is not None
+    [run] = h.event_store.fetch_events_by_type_all_runs(EventType.review_checkpoint_run, fire_safe=False)
+    assert run['data']['mode'] == 'focused'
+    assert run['data']['reviewed_through'] == landed[-1]
+    assert run['data']['landings_covered'] == interval
