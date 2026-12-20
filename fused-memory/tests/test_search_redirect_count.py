@@ -2,19 +2,17 @@
 
 PRD ``plans/write-triage-shadow-prd.md`` §3, leaf δ (task 14597): the
 pre-repair redirect count of ``server/triage_observer.py::TriageObserver.note_redirects``,
-fed by ``server/grouped_read.py::matched_child_ids`` on the search reply. Moved
-out of ``tests/test_related_notes.py``, whose subject is related notes.
+fed by ``server/grouped_read.py::matched_child_ids`` on the search reply.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 import pytest
 import pytest_asyncio
 from _related_note_fixtures import (
-    PROJECT,
+    call_tool,
     seed,
 )
 from _related_note_fixtures import journal_fixture as journal_fixture
@@ -30,21 +28,12 @@ from _triage_observer_fixtures import (
     journal_write_op,
     shadow_store,
 )
-from mcp.server.fastmcp import FastMCP
 
 from fused_memory.server.grouped_read import MATCHED_CHILDREN_KEY
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_observer import TriageObserver
 from fused_memory.services.triage_evidence import Tally
 from fused_memory.services.write_journal import Mem0IntentStatus
-
-
-async def _call(server: FastMCP, tool: str, **arguments: Any) -> dict[str, Any]:
-    reply = await server._tool_manager.call_tool(tool, {'project_id': PROJECT, **arguments})
-    assert 'error' not in reply, reply
-    return reply
-
-
 
 _REDIRECT_QUERY = 'velvet-heron redirect probe 14597'
 _CHILD_CATEGORY = 'observations_and_summaries'
@@ -91,7 +80,7 @@ class TestRedirectCount:
         server = create_mcp_server(service, write_journal=journal, triage_observer=observer)
         before = (await store.tallies(epoch.epoch_id))[Tally.REDIRECT]
 
-        reply = await _call(server, 'search', query=_REDIRECT_QUERY, stores=['mem0'])
+        reply = await call_tool(server, 'search', query=_REDIRECT_QUERY, stores=['mem0'])
         await observer.drained()
 
         [entry] = reply['results']
@@ -110,7 +99,7 @@ class TestRedirectCount:
         server = create_mcp_server(service, write_journal=journal, triage_observer=observer)
         before = (await store.tallies(epoch.epoch_id))[Tally.REDIRECT]
 
-        reply = await _call(
+        reply = await call_tool(
             server, 'search', query=_REDIRECT_QUERY, stores=['mem0'], categories=[_PARENT_CATEGORY],
         )
         await observer.drained()
@@ -126,7 +115,7 @@ class TestRedirectCount:
         server = create_mcp_server(service, write_journal=journal, triage_observer=observer)
 
         with caplog.at_level('DEBUG', logger='fused_memory.server.triage_observer'):
-            await _call(server, 'search', query=_REDIRECT_QUERY, stores=['mem0'])
+            await call_tool(server, 'search', query=_REDIRECT_QUERY, stores=['mem0'])
             await observer.drained()
 
         assert (await store.tallies(epoch.epoch_id))[Tally.REDIRECT] >= 1

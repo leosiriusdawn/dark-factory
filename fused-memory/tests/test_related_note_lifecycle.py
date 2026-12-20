@@ -24,7 +24,6 @@ from _related_note_fixtures import (
     FailingIncidentIndex,
     IndexSpy,
     RelatedNotesStore,
-    build_service,
     new_id,
     reference_for,
     seed_earlier,
@@ -202,7 +201,7 @@ class TestProtectedAtEveryEntryPoint:
         self, mock_config, build_memory_service, journal, notes,
     ):
         mock_config.memory_metadata.enforce = True
-        service = build_service(build_memory_service, mock_config, notes=notes, journal=journal)
+        service = build_memory_service(mock_config, mem0=notes, write_journal=journal)
         earlier_id = seed_earlier(notes)
         before = dict(notes.points)
 
@@ -344,7 +343,7 @@ class TestBindingIndex:
         self, mock_config, build_memory_service, journal, index_store,
     ):
         notes = _FirstAddRateLimited()
-        service = build_service(build_memory_service, mock_config, notes=notes, journal=journal)
+        service = build_memory_service(mock_config, mem0=notes, write_journal=journal)
         earlier_id = seed_earlier(notes)
 
         written = await service.add_memory(

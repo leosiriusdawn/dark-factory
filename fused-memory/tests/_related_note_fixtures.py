@@ -28,6 +28,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from mcp.server.fastmcp import FastMCP
 from server.notes_store_harness import NotesStore
 
 from fused_memory.maintenance.link_heal_store import text_sha256
@@ -122,11 +123,6 @@ def seed(
     return memory_id
 
 
-def build_service(build_memory_service: Any, config: Any, *, notes: Any, journal: Any) -> Any:
-    """A real ``MemoryService`` over *notes* and *journal* (never initialised)."""
-    return build_memory_service(config, mem0=notes, write_journal=journal)
-
-
 def seed_earlier(notes: NotesStore, *, project: str = PROJECT) -> str:
     """Seed one earlier record of :data:`EARLIER_TEXT` in :data:`EARLIER_CATEGORY`; returns its id."""
     return seed(notes, EARLIER_TEXT, project=project, category=EARLIER_CATEGORY)
@@ -149,6 +145,13 @@ async def write_source(service: Any, earlier_id: str, *, text: str = SOURCE_TEXT
     written = await service.add_memory(**arguments)
     [memory_id] = written.memory_ids
     return memory_id
+
+
+async def call_tool(server: FastMCP, tool: str, **arguments: Any) -> dict[str, Any]:
+    """Call *tool* on *server* in :data:`PROJECT` unless *arguments* name another; the reply must carry no error."""
+    reply = await server._tool_manager.call_tool(tool, {'project_id': PROJECT, **arguments})
+    assert 'error' not in reply, reply
+    return reply
 
 
 class IndexSpy:
@@ -201,6 +204,20 @@ class CountingIncidentIndex(IndexSpy):
         return await super().open_related_note_incidents(incidents)
 
 
+class LookupCountingIndex(IndexSpy):
+    """Counts the ``related_note_sources`` lookups, then answers them from the journal's store."""
+
+    def __init__(self, journal: WriteJournal) -> None:
+        super().__init__(journal)
+        self.lookups = 0
+
+    async def related_note_sources(
+        self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
+    ) -> Mapping[str, tuple[IndexedRelatedNote, ...]]:
+        self.lookups += 1
+        return await super().related_note_sources(project_id, earlier_ids, per_earlier=per_earlier)
+
+
 @pytest_asyncio.fixture(name='journal')
 async def journal_fixture(tmp_path: Path) -> AsyncIterator[WriteJournal]:
     opened = await open_journal(tmp_path)
@@ -220,4 +237,4 @@ def notes_fixture() -> RelatedNotesStore:
 
 @pytest.fixture(name='service')
 def service_fixture(mock_config: Any, build_memory_service: Any, journal: WriteJournal, notes: Any) -> Any:
-    return build_service(build_memory_service, mock_config, notes=notes, journal=journal)
+    return build_memory_service(mock_config, mem0=notes, write_journal=journal)

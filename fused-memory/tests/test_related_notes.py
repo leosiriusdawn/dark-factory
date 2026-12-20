@@ -24,6 +24,8 @@ from _related_note_fixtures import (
     CountingIncidentIndex,
     FailingIncidentIndex,
     IndexSpy,
+    LookupCountingIndex,
+    call_tool,
     new_id,
     reference_for,
     seed,
@@ -321,14 +323,8 @@ def baseline(service, journal) -> FastMCP:
     return create_mcp_server(service, write_journal=journal)
 
 
-async def _call(server: FastMCP, tool: str, **arguments: Any) -> dict[str, Any]:
-    reply = await server._tool_manager.call_tool(tool, {'project_id': PROJECT, **arguments})
-    assert 'error' not in reply, reply
-    return reply
-
-
 async def _search(server: FastMCP, **arguments: Any) -> dict[str, Any]:
-    return await _call(server, 'search', query='merge lane verify', stores=['mem0'], **arguments)
+    return await call_tool(server, 'search', query='merge lane verify', stores=['mem0'], **arguments)
 
 
 async def _search_earlier_alone(server: FastMCP, **arguments: Any) -> dict[str, Any]:
@@ -564,7 +560,7 @@ class TestSearchDecoration:
         earlier_id = seed_earlier(notes, project=OTHER_PROJECT)
         await write_source(service, earlier_id)
 
-        reply = await _call(
+        reply = await call_tool(
             decorated, 'search', query='merge lane verify', stores=['mem0'],
             categories=[EARLIER_CATEGORY], project_id=OTHER_PROJECT,
         )
@@ -600,21 +596,23 @@ class TestSearchDecoration:
         assert related.status().faults == 1
 
     @pytest.mark.asyncio
-    async def test_suppressed_reads_skip_the_lookup(self, service, notes, journal, baseline, monkeypatch):
+    async def test_suppressed_reads_skip_the_lookup(self, service, notes, journal, baseline):
         earlier_id = seed_earlier(notes)
         await write_source(service, earlier_id)
-        index = journal.related_note_index_store()
-        lookup = AsyncMock(side_effect=index.related_note_sources)
-        monkeypatch.setattr(index, 'related_note_sources', lookup)
+        index = LookupCountingIndex(journal)
         related = RelatedNotes(index, service, reads_suppressed=lambda: True)
         server = create_mcp_server(service, write_journal=journal, related_notes=related)
 
         reply = await _search_earlier_alone(server)
 
         assert reply == await _search_earlier_alone(baseline)
-        lookup.assert_not_awaited()
+        assert index.lookups == 0
         assert notes.batch_reads == 0
         assert related.status().suppressed_reads == 1
+        # Control: the same spy does see the lookup of a read that is not suppressed.
+        live = RelatedNotes(index, service)
+        await _search_earlier_alone(create_mcp_server(service, write_journal=journal, related_notes=live))
+        assert index.lookups == 1
 
     @pytest.mark.asyncio
     async def test_the_shadow_renderer_reproduces_the_live_decoration(self, service, notes, decorated, baseline):
@@ -641,11 +639,11 @@ def _without_reply_previews(reply: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _by_id(server: FastMCP, memory_id: str) -> dict[str, Any]:
-    return await _call(server, 'get_memory_by_id', memory_id=memory_id)
+    return await call_tool(server, 'get_memory_by_id', memory_id=memory_id)
 
 
 async def _by_metadata(server: FastMCP, filters: dict[str, Any]) -> dict[str, Any]:
-    return await _call(server, 'get_memories_by_metadata', filters=filters)
+    return await call_tool(server, 'get_memories_by_metadata', filters=filters)
 
 
 class TestExactAndMetadataDecoration:
