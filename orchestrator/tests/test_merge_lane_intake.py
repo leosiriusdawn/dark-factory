@@ -299,20 +299,22 @@ async def test_a_slot_whose_request_left_the_worker_is_reaped_and_dispatched_fre
 
 
 @pytest.mark.asyncio
-async def test_a_live_merge_worktree_on_disk_coalesces_without_enqueueing(
+async def test_a_live_merge_worktree_on_disk_dedupes_without_enqueueing(
     config: OrchestratorConfig,
     events: RecordingEvents,
     registry: InFlightMergeRegistry,
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     worktree = tmp_path / '_merge-live'
     worktree.mkdir()
     disk = MergeWorktrees(worktree)
     queue: asyncio.Queue = asyncio.Queue()
 
-    result = await dedupe_merge_request(
-        queue, merge_request(config), events, registry, disk,
-    )
+    with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+        result = await dedupe_merge_request(
+            queue, merge_request(config, request_id='mr-resubmitted'), events, registry, disk,
+        )
 
     assert result == MergeDispatchResult(
         dispatched=False, in_flight=True, branch='900', source='worktree',
@@ -321,6 +323,12 @@ async def test_a_live_merge_worktree_on_disk_coalesces_without_enqueueing(
     assert not registry.is_inflight('900')
     assert disk.cleaned == []
     assert events.data_of(EventType.merge_deduplicated) == [deduplicated_data('900', 'worktree', None)]
+    [line] = [
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith('dedupe_merge_request:')
+    ]
+    assert 'mr-resubmitted' in line
+    assert 'source=worktree' in line
 
 
 @pytest.mark.asyncio
