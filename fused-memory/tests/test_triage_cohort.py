@@ -324,6 +324,25 @@ def test_cohort_ops_count_every_comparable_write_and_attach_link_sweep_and_audit
     assert all(op.arm is Arm.SHADOW and op.settled_at.tzinfo is not None for op in ops)
 
 
+
+def test_a_link_whose_candidate_never_ran_is_priced_baseline_only_and_only_a_pending_one_is_unmeasured() -> None:
+    attempts = (JudgeAttempt(0.5, 1000, 100, None, None),)
+    shed = _trial('shed', minute=1, action=None, work=WorkState.SHED, measures=_measures(attempts=attempts, elapsed=0.5))
+    erased = _trial('erased', minute=2, action=None, measures=_measures(attempts=attempts, elapsed=0.5))
+    pending = _trial('pending', minute=3, action=None, work=WorkState.PENDING)
+    snapshot = _snapshot((), tuple(
+        SweepMatch(_link(trial), SweepRating.WRONG, examination_id=i) for i, trial in enumerate((shed, erased, pending))
+    ))
+    by_id = {op.op_id: op for op in cohort_ops(snapshot, [shed, erased, pending], arm_of=lambda _: Arm.SHADOW)}
+    for op_id in ('shed/1', 'erased/1'):
+        op = by_id[op_id]
+        assert op.linked and op.matched and not op.verdict_pending
+        assert op.cost is not None
+        assert (op.cost.judge_seconds, op.cost.extra_seconds, op.cost.spend_is_bound) == (0.5, 0.0, False)
+        assert op.cost.spend_usd == pytest.approx(0.003)
+    assert by_id['pending/1'].verdict_pending and by_id['pending/1'].cost is None
+
+
 REFUSAL_DEFECT = 'review:14600:2b877d1bbba5'
 
 

@@ -449,7 +449,8 @@ def cohort_ops(
     A trial the caller steered (``measures.excluded``) or with no stored id is
     not comparable. A baseline link absent from the snapshot's sweep matches is
     MISSING, and so is an unhashed link. A linked write with no verdict while
-    its work is pending has its verdict pending. Delivery and duplicate checks
+    its work is pending has its verdict pending; one whose work ended without a
+    verdict is priced baseline-only, the candidate never having run. Delivery and duplicate checks
     are left unknown for the caller to supply.
     """
     audits = {audit.key: audit for audit in snapshot.ops}
@@ -462,7 +463,12 @@ def cohort_ops(
         link = baseline_link(trial)
         action = None if verdict is None else verdict.action
         separated = action in SEPARATIONS
-        candidate_due = link is not None or separated
+        # A verdict is owed only while the candidate can still produce one: a hashed
+        # link whose work ended without a verdict (shed, or erased) never ran, so it
+        # is priced baseline-only and its absence is left to the coverage gate.
+        candidate_due = separated or (
+            link is not None and (verdict is not None or record.work is WorkState.PENDING)
+        )
         if link is not None:
             parent_id, sweep = link.parent_id, sweeps.get(link, SweepRating.MISSING)
         elif record.linked_parent_id is not None:

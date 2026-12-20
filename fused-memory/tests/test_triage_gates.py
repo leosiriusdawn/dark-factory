@@ -142,6 +142,22 @@ def test_a_synthetic_distinct_parent_pass_promotes_to_canary_and_publishes_its_i
     assert evaluate_rollout(rollout_inputs) == decision
 
 
+
+def test_a_shed_pair_is_left_to_the_coverage_gate_and_does_not_stop_the_epoch() -> None:
+    ops = live_ops(SYNTHETIC)
+    kept = _first_kept_link(ops)
+    assert kept.cost is not None
+    shed = dataclasses.replace(
+        kept, action=None, verdict_pending=False, cost=dataclasses.replace(kept.cost, extra_seconds=0.0),
+    )
+    ops = [shed if op is kept else op for op in ops]
+    covered = dataclasses.replace(HEALTHY, executed_pairs=990)
+    _promoted(evaluate_rollout(inputs(ops, health=covered)))
+    short = evaluate_rollout(inputs(ops, health=dataclasses.replace(HEALTHY, executed_pairs=989)))
+    assert short.outcome is GateOutcome.STOP and GateReason.COVERAGE in short.reasons
+    assert GateReason.MISSING_MEASUREMENT not in short.reasons
+
+
 # ---------------------------------------------------------------------------
 # Leo's avoidance floor and the per-reader ceilings.
 # ---------------------------------------------------------------------------
