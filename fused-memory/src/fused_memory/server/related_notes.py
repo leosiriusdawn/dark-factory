@@ -516,12 +516,14 @@ class RelatedNotes:
         if not incidents:
             return
         try:
-            self._incidents_opened += await self._index.open_related_note_incidents(incidents)
+            opened = await self._index.open_related_note_incidents(incidents)
         except Exception as exc:
             logger.warning(
                 'related notes: opening %d incident(s) FAILED (%s)', len(incidents), type(exc).__name__,
             )
             self._incident_faults += 1
+            return
+        self._incidents_opened += opened
 
     async def sweep_orphans(self, *, after: int, limit: int) -> SweepReport:
         """Erase the index rows past rowid *after* (at most *limit*) whose source or earlier record is gone.

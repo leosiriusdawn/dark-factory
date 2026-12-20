@@ -8,6 +8,7 @@ the standalone hit under it.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -405,6 +406,31 @@ async def _incident_reasons(journal: Any) -> dict[str, RelatedNoteStaleness]:
     return {incident.source_id: incident.reason for incident in await journal.related_note_incidents(limit=10)}
 
 
+class _BlockingIncidentIndex:
+    """The journal, except that opening incidents waits for *release* and reports one opened.
+
+    *all_waiting* is set once *readers* calls are parked, so two reads overlap
+    inside ``open_related_note_incidents`` with no sleep.
+    """
+
+    def __init__(self, journal: Any, *, readers: int) -> None:
+        self._journal = journal
+        self._readers = readers
+        self.calls = 0
+        self.all_waiting = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._journal, name)
+
+    async def open_related_note_incidents(self, incidents: Any) -> int:
+        self.calls += 1
+        if self.calls == self._readers:
+            self.all_waiting.set()
+        await self.release.wait()
+        return 1
+
+
 class TestSearchDecoration:
     @pytest.mark.parametrize('source_first', [True, False])
     @pytest.mark.asyncio
@@ -455,6 +481,26 @@ class TestSearchDecoration:
         assert _decorated_entries(reply) == []
         assert _stale(related) == {RelatedNoteStaleness.MISSING: 1}
         assert await _incident_reasons(journal) == {source_id: RelatedNoteStaleness.MISSING}
+
+    @pytest.mark.asyncio
+    async def test_concurrent_reads_count_every_incident_they_open(self, service, notes, journal):
+        earlier_id = _seed_earlier(notes)
+        source_id = await _write_source(service, earlier_id)
+        notes.points.pop(source_id)
+        index = _BlockingIncidentIndex(journal, readers=2)
+        related = RelatedNotes(index, service)
+        server = create_mcp_server(service, write_journal=journal, related_notes=related)
+
+        async def release_when_both_wait() -> None:
+            await index.all_waiting.wait()
+            index.release.set()
+
+        await asyncio.gather(
+            _search_earlier_alone(server), _search_earlier_alone(server), release_when_both_wait(),
+        )
+
+        assert index.calls == 2
+        assert related.status().incidents_opened == 2
 
     @pytest.mark.asyncio
     async def test_an_edited_source_counts_and_opens_an_incident(self, service, notes, journal, decorated, related):

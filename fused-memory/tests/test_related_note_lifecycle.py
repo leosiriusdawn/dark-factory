@@ -41,7 +41,6 @@ from fused_memory.memory_metadata import (
 from fused_memory.server.grouped_read import child_parent_id
 from fused_memory.server.related_notes import RelatedNotes
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services import related_note_index
 from fused_memory.services.related_note_index import (
     RELATED_NOTE_LOOKUP_CAP,
     RelatedNoteIncident,
@@ -50,6 +49,7 @@ from fused_memory.services.related_note_index import (
 from fused_memory.services.write_journal import (
     Mem0IntentStatus,
     Mem0WriteMethod,
+    WriteJournal,
     decode_mem0_intent_metadata,
 )
 
@@ -435,9 +435,7 @@ class TestBindingIndex:
         assert await journal.related_note_sources(OTHER_PROJECT, [earlier_id], per_earlier=2) == {}
 
     @pytest.mark.asyncio
-    async def test_lookup_is_bounded_per_earlier_newest_first_and_per_project(
-        self, journal, monkeypatch,
-    ):
+    async def test_lookup_is_bounded_per_earlier_newest_first_and_per_project(self, tmp_path):
         earlier_id, lone_earlier = new_id(), new_id()
         tied = sorted([new_id(), new_id()])
         oldest = new_id()
@@ -448,28 +446,32 @@ class TestBindingIndex:
             datetime(2026, 12, 20, 11, 0, tzinfo=UTC),  # lone
             datetime(2026, 12, 20, 12, 0, tzinfo=UTC),  # another project's row
         ])
-        monkeypatch.setattr(related_note_index, 'index_clock', lambda: next(clock))
-        await _index_by_intent(journal, source_id=oldest, ref=_ref(earlier_id))
-        await _index_by_intent(journal, source_id=tied[1], ref=_ref(earlier_id))
-        await _index_by_intent(journal, source_id=tied[0], ref=_ref(earlier_id))
-        lone = new_id()
-        await _index_by_intent(journal, source_id=lone, ref=_ref(lone_earlier))
-        foreign = reference_for(
-            earlier_id=earlier_id, earlier_text=_EARLIER_TEXT, source_text=_SOURCE_TEXT,
-            scope=OTHER_PROJECT,
-        )
-        await _index_by_intent(journal, source_id=new_id(), ref=foreign, project=OTHER_PROJECT)
-
-        rows = await journal.related_note_sources(PROJECT, [earlier_id, lone_earlier], per_earlier=2)
-
-        assert [row.source_id for row in rows[earlier_id]] == tied
-        assert [row.source_id for row in rows[lone_earlier]] == [lone]
-        everything = await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=10)
-        assert [row.source_id for row in everything[earlier_id]] == [*tied, oldest]
-        with pytest.raises(ValueError, match='RELATED_NOTE_LOOKUP_CAP|1000'):
-            await journal.related_note_sources(
-                PROJECT, [new_id() for _ in range(RELATED_NOTE_LOOKUP_CAP + 1)], per_earlier=2,
+        journal = WriteJournal(tmp_path / 'lookup', index_clock=lambda: next(clock))
+        await journal.initialize()
+        try:
+            await _index_by_intent(journal, source_id=oldest, ref=_ref(earlier_id))
+            await _index_by_intent(journal, source_id=tied[1], ref=_ref(earlier_id))
+            await _index_by_intent(journal, source_id=tied[0], ref=_ref(earlier_id))
+            lone = new_id()
+            await _index_by_intent(journal, source_id=lone, ref=_ref(lone_earlier))
+            foreign = reference_for(
+                earlier_id=earlier_id, earlier_text=_EARLIER_TEXT, source_text=_SOURCE_TEXT,
+                scope=OTHER_PROJECT,
             )
+            await _index_by_intent(journal, source_id=new_id(), ref=foreign, project=OTHER_PROJECT)
+
+            rows = await journal.related_note_sources(PROJECT, [earlier_id, lone_earlier], per_earlier=2)
+
+            assert [row.source_id for row in rows[earlier_id]] == tied
+            assert [row.source_id for row in rows[lone_earlier]] == [lone]
+            everything = await journal.related_note_sources(PROJECT, [earlier_id], per_earlier=10)
+            assert [row.source_id for row in everything[earlier_id]] == [*tied, oldest]
+            with pytest.raises(ValueError, match='RELATED_NOTE_LOOKUP_CAP|1000'):
+                await journal.related_note_sources(
+                    PROJECT, [new_id() for _ in range(RELATED_NOTE_LOOKUP_CAP + 1)], per_earlier=2,
+                )
+        finally:
+            await journal.close()
 
     @pytest.mark.asyncio
     async def test_an_incident_opens_once_and_is_listed_with_its_reason(self, journal):
