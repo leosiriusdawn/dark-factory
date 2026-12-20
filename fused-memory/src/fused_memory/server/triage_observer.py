@@ -84,7 +84,12 @@ from fused_memory.services.triage_observation import (
     TrialMeasures,
     VerdictCall,
 )
-from fused_memory.services.triage_store import MAX_PAGE, TriageStore, TriageStoreUnavailable
+from fused_memory.services.triage_store import (
+    MAX_PAGE,
+    TriageStore,
+    TriageStoreUnavailable,
+    require_page,
+)
 from fused_memory.services.write_journal import (
     JournaledAdd,
     Mem0IntentStatus,
@@ -656,7 +661,14 @@ class TriageObserver:
         unit, and only while the watermark still stands where this pass read
         it: a pass overlapped by another that already covered its rows
         records nothing and reports no gaps.
+
+        *limit* is one store page (1 to ``MAX_PAGE``), refused with
+        ValueError before anything is flushed, read or settled. A pass
+        records at most one gap per row it reads, so its gaps always fit the
+        page that ``record_journal_audit`` accepts, and a bulk bypass is
+        audited one page per pass.
         """
+        require_page(limit)
         await self._counted_flush('audit')
         if self._drops or self._drops_in_flush:
             return _NOTHING_AUDITED

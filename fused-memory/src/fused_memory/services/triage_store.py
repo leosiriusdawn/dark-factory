@@ -366,7 +366,7 @@ def _pending_trial(row: aiosqlite.Row) -> PendingTrial:
     )
 
 
-def _page(limit: int) -> int:
+def require_page(limit: int) -> int:
     """*limit*, refused unless it is in ``1..MAX_PAGE``, so no list read is unbounded."""
     if not 1 <= limit <= MAX_PAGE:
         raise ValueError(f'a page holds 1 to {MAX_PAGE} rows; got {limit}')
@@ -1153,7 +1153,7 @@ class TriageStore:
 
     async def unsettled(self, limit: int) -> tuple[TrialRecord, ...]:
         """OFFERED trials awaiting a receipt, oldest first."""
-        page = _page(limit)
+        page = require_page(limit)
         async with self._read('unsettled') as access:
             rows = await access.read_all(
                 f'SELECT {_TRIAL_COLUMNS} FROM trials WHERE state = ?'
@@ -1164,7 +1164,7 @@ class TriageStore:
 
     async def pending_work(self, limit: int) -> tuple[PendingTrial, ...]:
         """Settled trials whose evaluation is still due, with their frozen pair; live first, then oldest."""
-        page = _page(limit)
+        page = require_page(limit)
         async with self._read('pending_work') as access:
             rows = await access.read_all(
                 f'SELECT {_TRIAL_JOIN_COLUMNS}, p.parent_text, p.child_text'
@@ -1247,7 +1247,7 @@ class TriageStore:
             require_journal_audit_gap(reason)
         total = sum(len(ids) for ids in audit.gaps.values())
         if total:
-            _page(total)
+            require_page(total)
         stamp = _stamp(audit.at)
         async with self._write('record_journal_audit') as unit:
             if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (audit.epoch_id,)) is None:
@@ -1285,7 +1285,7 @@ class TriageStore:
         unique = tuple(dict.fromkeys(write_op_ids))
         if not unique:
             return 0
-        _page(len(unique))
+        require_page(len(unique))
         stamp = _stamp(at)
         async with self._write('record_unenrolled') as unit:
             if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,)) is None:
@@ -1297,7 +1297,7 @@ class TriageStore:
         unique = tuple(dict.fromkeys(ids))
         if not unique:
             return 0
-        _page(len(unique))
+        require_page(len(unique))
         marks = ', '.join('?' for _ in unique)
         async with self._write('count_redirects') as unit:
             row = await _first(
@@ -1365,7 +1365,7 @@ class TriageStore:
         committed. A retry is safe: it deletes only what is still due, then
         truncates again.
         """
-        page = _page(limit)
+        page = require_page(limit)
         pair_cutoff = _stamp(now - self._limits.pair_text_retention)
         hold_cutoff = _stamp(now - self._limits.receipt_hold)
         async with self._write('purge_expired') as unit:
