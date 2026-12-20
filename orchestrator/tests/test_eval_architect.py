@@ -27,7 +27,16 @@ from _architect_eval_harness import (
     token_agent_result,
 )
 from _architect_plan_shapes import create_plan_stub, stub_with_steps, well_formed_plan
-from _eval_refusal import REFUSAL_TEXT, refused_agent_result
+from _eval_refusal import (
+    CLAUDE_INIT_STDERR,
+    CODEX_INIT_STDERR,
+    REFUSAL_TEXT,
+    claude_answer_without_plan,
+    claude_launch_failure,
+    codex_answer_without_plan,
+    codex_launch_failure,
+    refused_agent_result,
+)
 from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import closer
 from _markup_records import residue_record
@@ -504,6 +513,49 @@ class TestRunArchitectEval:
         )
         assert claude_result.metrics['invocation_errors'] is None
         assert claude_result.metrics['cap_tainted'] is False
+
+    def _codex_cfg(self):
+        return EvalConfig(
+            'architect-codex-high', 'codex', 'gpt-5', 'high', role=RoleUnderTest.ARCHITECT,
+        )
+
+    async def test_a_codex_child_that_died_at_init_is_excluded_not_floored(self):
+        """Task 14739: rc 1 with empty stdout is a harness failure, not a candidate no-plan."""
+        result, mocks = await run_architect_eval_hermetic(
+            self._codex_cfg(), produced_plan={}, arch_result=codex_launch_failure(),
+        )
+
+        assert result.metrics['cap_tainted'] is True
+        assert result.metrics['plan_quality'] is None
+        assert only_record(result.metrics) == {
+            'stage': 'architect', 'cause': 'launch_failed', 'reason': CODEX_INIT_STDERR,
+        }
+        mocks['judge'].assert_not_called()
+
+    async def test_a_claude_child_that_died_at_init_is_excluded_not_floored(self):
+        result, mocks = await run_architect_eval_hermetic(
+            self._cfg(), produced_plan={}, arch_result=claude_launch_failure(),
+        )
+
+        assert result.metrics['cap_tainted'] is True
+        assert result.metrics['plan_quality'] is None
+        assert only_record(result.metrics) == {
+            'stage': 'architect', 'cause': 'launch_failed', 'reason': CLAUDE_INIT_STDERR,
+        }
+        mocks['judge'].assert_not_called()
+
+    @pytest.mark.parametrize(('cfg_factory', 'answer'), [
+        pytest.param(_cfg, claude_answer_without_plan, id='claude'),
+        pytest.param(_codex_cfg, codex_answer_without_plan, id='codex'),
+    ])
+    async def test_a_clean_exit_that_called_no_plan_tool_stays_floored(self, cfg_factory, answer):
+        result, _ = await run_architect_eval_hermetic(
+            cfg_factory(self), produced_plan={}, arch_result=answer(),
+        )
+
+        assert result.metrics['plan_quality'] == 0.0
+        assert result.metrics['cap_tainted'] is False
+        assert result.metrics['invocation_errors'] is None
 
     async def test_cap_refused_architect_invoke_is_marked_not_scored_zero(self):
         """A CLI 429 must be MARKED as infra, never scored as a terrible plan.

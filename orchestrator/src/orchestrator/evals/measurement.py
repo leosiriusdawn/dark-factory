@@ -28,6 +28,8 @@ from shared.invocation_outcome import (
     classify_invocation,
 )
 
+from orchestrator.zero_work_failure import is_zero_work_failure
+
 if TYPE_CHECKING:
     from shared.cli_invoke import AgentResult
     from shared.usage_gate import UsageGate
@@ -80,6 +82,7 @@ class UnmeasuredCause(StrEnum):
     API_ERROR = 'api_error'
     SERVER_ERROR = 'server_error'
     WEDGE = 'wedge'
+    LAUNCH_FAILED = 'launch_failed'
     TIMEOUT = 'timeout'
     CAP_EXHAUSTED = 'cap_exhausted'
     HARNESS_ERROR = 'harness_error'
@@ -200,11 +203,14 @@ def coerce_cost_usd(value: object) -> float:
 def classify_unmeasured(
     result: AgentResult, *, stage: MeasurementStage, backend: str,
 ) -> Unmeasured | None:
-    """The transport refusal behind *result*, or ``None`` if the model answered.
+    """Why *result* carries no answer from the model, or ``None`` if the model answered.
 
     Built on ``classify_invocation(strict_confirm=True)``. Precedence: CapHit,
     AuthFailed, ModelNotFound; an OK result is never a refusal; then a
-    body-less HTTP 429, ServerError, ZeroOutputWedge. Every other outcome is
+    body-less HTTP 429, ServerError, ZeroOutputWedge, then a child that exited
+    before any model turn
+    (``orchestrator/zero_work_failure.py::is_zero_work_failure``) as
+    ``launch_failed``, its reason the last stderr line. Every other outcome is
     ``None``.
     """
     refusal = _transport_refusal(result, backend)
@@ -249,7 +255,23 @@ def _transport_refusal(
         return UnmeasuredCause.SERVER_ERROR, f'HTTP {outcome.status}'
     if isinstance(outcome, ZeroOutputWedge):
         return UnmeasuredCause.WEDGE, 'zero-output timeout (no transcript turns)'
+    if is_zero_work_failure(result):
+        return UnmeasuredCause.LAUNCH_FAILED, _launch_failure_reason(result.stderr)
     return None
+
+
+def _launch_failure_reason(stderr: str) -> str:
+    """The stderr line that names why the child died, or an honest absence.
+
+    The first line mentioning ``error`` wins, because a crashing JS runtime
+    prints the error, then stack frames, then its own version banner; failing
+    that, the last non-empty line.
+    """
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return '<no stderr captured>'
+    cause = next((line for line in lines if 'error' in line.lower()), lines[-1])
+    return clip_reason(cause)
 
 
 def json_answer(result: AgentResult) -> dict[str, Any]:

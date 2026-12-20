@@ -18,6 +18,7 @@ from uuid import uuid4
 import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
 from _codex_login_fixture import CountingLoginProbe
+from _eval_refusal import codex_launch_failure
 from _git_fixtures import seed_repo
 from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN
@@ -38,7 +39,7 @@ from orchestrator.evals.configs import (
 )
 from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.judge import PlanQualityVerdict
-from orchestrator.evals.measurement import Scored
+from orchestrator.evals.measurement import Scored, UnmeasuredCause
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.shadow_architect_runner import (
@@ -381,6 +382,18 @@ async def test_a_codex_architect_that_fails_with_its_login_present_is_a_scored_f
     outcome = await shadow.run(request, worktree)
 
     assert outcome.end is RunEnd.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_codex_architect_whose_child_died_at_init_is_not_scored_as_the_candidate(rig: _Rig) -> None:
+    shadow = rig.runner(_Architect(answer=codex_launch_failure()), chatgpt_login=CountingLoginProbe(present=True))
+    request = _codex_request(rig)
+    worktree = await shadow.prepare(request)
+
+    with pytest.raises(ArchitectNotMeasured, match='launch_failed') as raised:
+        await shadow.run(request, worktree)
+
+    assert raised.value.cause is UnmeasuredCause.LAUNCH_FAILED
 
 
 @pytest.mark.asyncio

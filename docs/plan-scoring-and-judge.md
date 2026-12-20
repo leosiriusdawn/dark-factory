@@ -1013,8 +1013,18 @@ tainted. The ladder, in order:
   CLI is a provider outage, not a local wedge (the 2026-07-29 incident).
 - `wedge`: a full timeout with zero transcript turns produced no answer at all;
   scoring it `0.0` would be the fabricated zero this exists to remove.
-- Anything else (`NearCap`, `CliLocalError`, an unclassified failure) is not a
-  refusal.
+- `launch_failed`: the CLI child exited before any model turn — empty stdout
+  (or the claude CLI's input-required rejection), not timed out, no transcript
+  turns, the shape
+  `orchestrator/src/orchestrator/zero_work_failure.py::is_zero_work_failure`
+  defines. Its reason is the first stderr line mentioning `error` (a crashed
+  JS runtime prints its stack frames and version banner after the error),
+  else the last stderr line. It ranks last, so a cap, auth,
+  model-not-found, 429 or 5xx signal on the same result keeps its own cause
+  (task 14739).
+- Anything else (`NearCap`, a `CliLocalError` on a run that produced output,
+  an unclassified failure) is not a refusal. A `CliLocalError` marker on a
+  zero-work run is the `launch_failed` tier.
 
 The runner adds the causes no `AgentResult` can show: `timeout`,
 `cap_exhausted` (every account stayed capped past the shared cap-wait patience),
@@ -1105,7 +1115,9 @@ refusals. A record has stage `workflow` and names the role in its reason:
 
 There is one stage rather than one per role, because role names are
 open-ended (`reviewer_<name>` comes from config). An ordinary content failure,
-such as a debugger that ran and did not fix the tests, yields no record.
+such as a debugger that ran and did not fix the tests, yields no record. A
+role whose child died before any model turn is recorded as `launch_failed`, so
+it taints the cell like any other refusal.
 
 **Stamping.** `metrics.py::workflow_taint_stamps` turns the records into
 `invocation_errors` (the records, or `None`) and `cap_tainted`.
@@ -1862,7 +1874,7 @@ Per row, and why the line falls there (the general recorded-vs-tainted
 argument is in "Unmeasured cells: typed causes" above):
 
 - A transport refusal (cap hit, auth failure, model not found, body-less 429,
-  5xx, zero-output wedge), cap exhaustion or a harness error, with no scorable
+  5xx, zero-output wedge, launch failure), cap exhaustion or a harness error, with no scorable
   plan, is tainted. The candidate was never asked, and charging a schedule,
   a configuration or our own crash to it would be a fabricated score. "No
   scorable plan" covers an absent artifact and the header-only stub
