@@ -64,6 +64,7 @@ from fused_memory.services.provider_billing import classify_billing_exhaustion
 
 if TYPE_CHECKING:
     from anthropic.types import Message
+    from openai.types.responses import ResponseFormatTextConfigParam
 
     from fused_memory.config.schema import PlanRouteConfig
     from fused_memory.config.triage_audit import TriageAuditConfig
@@ -91,6 +92,7 @@ __all__ = [
     'ReaderRoute',
     'Reading',
     'RenderedReading',
+    'ResponsesTransport',
     'RouteRefused',
     'Scope',
     'ask_reader',
@@ -417,6 +419,25 @@ class ReaderCall(Protocol):
     ) -> ReaderReply: ...
 
 
+class ResponsesTransport(Protocol):
+    """One Responses API attempt, shaped as ``llm/openai_responses.py::call_openai_responses``."""
+
+    async def __call__(
+        self,
+        client_kwargs: Mapping[str, Any],
+        /,
+        *,
+        model: str,
+        instructions: str,
+        user_content: str,
+        text_format: ResponseFormatTextConfigParam,
+        max_output_tokens: int,
+        timeout: float,
+        reasoning_effort: str | None,
+        max_retries: int = ...,
+    ) -> ResponsesReply: ...
+
+
 @dataclass(frozen=True)
 class ReaderRoute:
     """A configured reader: its endpoint, its key and the audit's per-call bounds."""
@@ -458,11 +479,14 @@ def astra_reply(reply: ResponsesReply) -> ReaderReply:
     )
 
 
-def reader_call(route: ReaderRoute) -> ReaderCall:
-    """The production transport for *route*: one SDK attempt, never retried."""
+def reader_call(route: ReaderRoute, *, responses: ResponsesTransport = call_openai_responses) -> ReaderCall:
+    """The production transport for *route*: one SDK attempt, never retried.
+
+    *responses* is the Responses API attempt the Astra reader is asked through.
+    """
     if route.reader is ReaderId.OPUS:
         return _OpusCall(route)
-    return _AstraCall(route)
+    return _AstraCall(route, responses)
 
 
 @dataclass(frozen=True)
@@ -492,6 +516,7 @@ class _OpusCall:
 @dataclass(frozen=True)
 class _AstraCall:
     route: ReaderRoute
+    responses: ResponsesTransport
 
     async def __call__(
         self, *, model: str, system: str, user: str, max_output_tokens: int, timeout: float,
@@ -499,7 +524,7 @@ class _AstraCall:
         client_kwargs: dict[str, Any] = {'api_key': self.route.api_key}
         if self.route.base_url is not None:
             client_kwargs['base_url'] = self.route.base_url
-        reply = await call_openai_responses(
+        reply = await self.responses(
             client_kwargs,
             model=model,
             instructions=system,
