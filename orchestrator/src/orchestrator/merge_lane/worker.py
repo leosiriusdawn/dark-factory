@@ -15121,8 +15121,8 @@ class SpeculativeMergeWorker:
           PASSTHROUGH   — immediate_outcome (conflict/already_merged/blocked):
                           deliver in submission order (respecting already_delivered),
                           set _n_failed from outcome.status.
-          FAIL/skip     — vr.outcome is not None: clean merge_wt, resolve req,
-                          _n_failed=True, return False.
+          FAIL/skip     — vr.outcome is not None: resolve req, _n_failed=True,
+                          then clean merge_wt, return False.
           DROPPED       — sole-waiter abandoned: cancel_and_release, _n_failed=True.
           REQUEUED      — operator halt, a contended-lease defer, or a deep-tip
                           NON-adopting exit (the fail and error arms only, once
@@ -15638,13 +15638,16 @@ class SpeculativeMergeWorker:
             # sends.  Declining a delivered verdict does not un-deliver it: it merely
             # sends the entry to the PASS arm, which advances main and then has
             # its `'done'` silently dropped onto the resolved future.
+            #
+            # No await sits between this predicate and the resolve; the
+            # worktree is released after it, so a containing green that comes
+            # later finds the red delivered (task 12922;
+            # contained_entries.py::run_rests_on_main).
             _delivered = req.result.done()
             if (
                 vr is not None and vr.outcome is not None
                 and (not entry.lands_on_vouch or _delivered)
             ):
-                fail_merge_wt = vr.merge_wt
-                await self._release_or_cleanup(fail_merge_wt, spec_warm=vr.spec_warm)
                 # I4 runs.db surface (task 2383 β, step 18): thread the skew
                 # attribution verdict into a merge_attempt event so gamma's
                 # digest.merge_disposition_counts (task 2384) is non-sentinel
@@ -15709,6 +15712,7 @@ class SpeculativeMergeWorker:
                 self._release_red_set_on_block(req, entry, vr.outcome)
                 self._resolve_or_drop_abandoned(req, vr.outcome)
                 _n_failed_val = True
+                await self._release_or_cleanup(vr.merge_wt, spec_warm=vr.spec_warm)
                 return False
 
             # ── PASS: CAS advance_main ───────────────────────────────────────
