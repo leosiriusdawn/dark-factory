@@ -32,6 +32,7 @@ from fused_memory.memory_metadata import (
     RELATED_NOTE,
     SERVER_OWNED_KEYS,
     SERVER_STAMPED_KEYS,
+    MemoryMetadataValidationError,
     RelatedNoteReference,
     classify_unknown_keys,
     related_note_reference,
@@ -226,6 +227,34 @@ class TestProtectedAtEveryEntryPoint:
 
         assert notes.points == before
         assert await journal.get_mem0_intents() == []
+
+    @pytest.mark.asyncio
+    async def test_a_non_str_kind_is_refused_by_the_kind_validator_not_the_child_rule(
+        self, mock_config, build_memory_service, journal, notes,
+    ):
+        mock_config.memory_metadata.enforce = True
+        service = build_service(build_memory_service, mock_config, notes=notes, journal=journal)
+        earlier_id = _seed_earlier(notes)
+        before = dict(notes.points)
+
+        with pytest.raises(MemoryMetadataValidationError) as raised:
+            await _write_source(
+                service, earlier_id, metadata={'kind': ['amendment'], 'parent_id': _FIXED_ID},
+            )
+
+        assert 'invalid_kind_type' in {v.code for v in raised.value.violations}
+        assert notes.points == before
+        assert await journal.get_mem0_intents() == []
+
+    @pytest.mark.asyncio
+    async def test_a_non_str_kind_is_not_a_child_so_the_reference_is_kept(self, service, notes):
+        earlier_id = _seed_earlier(notes)
+
+        memory_id = await _write_source(
+            service, earlier_id, metadata={'kind': ['amendment'], 'parent_id': _FIXED_ID},
+        )
+
+        assert notes.points[memory_id][RELATED_NOTE] == _ref(earlier_id).to_payload()
 
     @pytest.mark.asyncio
     async def test_add_system_record_discards_a_caller_reference(self, service, notes):
