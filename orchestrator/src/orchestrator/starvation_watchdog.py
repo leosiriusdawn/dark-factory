@@ -14,6 +14,10 @@ age alone never fires.
 - ``park_blocked`` — the task's live park has a module held by another task,
   and the park is at least ``park_blocked_age_secs`` old.  It takes precedence:
   a task parked behind a holder is never routed to a pinning gate.
+- ``heal_blocked_by_merge_waiter`` — a main-health fix's live park waits on a
+  holder whose merge request waits, undecided, in a halted merge lane, and the
+  park is at least ``heal_blocked_by_merge_waiter_age_secs`` old (task 12013).
+  That wait cannot end on its own, so it precedes ``park_blocked``.
 
 This module owns the predicate and the text; ``Scheduler`` gathers the facts
 (the durable counts live in ``starvation_state.py``) and delivers the
@@ -41,11 +45,12 @@ class StarvationGate(StrEnum):
     DUAL = 'dual'
     LOCK_REFUSED = 'lock_refused'
     PARK_BLOCKED = 'park_blocked'
+    HEAL_BLOCKED_BY_MERGE_WAITER = 'heal_blocked_by_merge_waiter'
 
     @property
     def pins(self) -> bool:
-        """Whether a firing earns an auto-pin; a park-blocked task needs its holder to finish."""
-        return self is not StarvationGate.PARK_BLOCKED
+        """Whether a firing earns an auto-pin; a parked task needs its holder to finish."""
+        return self in (StarvationGate.DUAL, StarvationGate.LOCK_REFUSED)
 
     @property
     def escalation_level(self) -> int:
@@ -68,12 +73,26 @@ class ParkBlock:
 
 
 @dataclass(frozen=True)
+class HaltedLaneWaiter:
+    """A lock holder whose merge request waits, undecided, in a halted merge lane."""
+
+    task_id: str
+    request_id: str
+    lane: str
+
+    def as_payload(self) -> dict[str, str]:
+        return {'task_id': self.task_id, 'request_id': self.request_id, 'lane': self.lane}
+
+
+@dataclass(frozen=True)
 class CandidateFacts:
     task_id: str
     eligible_age_secs: float
     skip_count: int
     lock_refusals: int
     park_block: ParkBlock | None
+    # Filled only for a main-health fix with a park: its holders waiting in a halted lane.
+    heal_blocked_by: tuple[HaltedLaneWaiter, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,7 +135,10 @@ class PinOutcome:
 
 def classify(facts: CandidateFacts, cfg: StarvationWatchdogConfig) -> StarvationGate | None:
     if facts.park_block is not None:
-        if facts.park_block.park_age_secs >= cfg.park_blocked_age_secs:
+        park_age = facts.park_block.park_age_secs
+        if facts.heal_blocked_by and park_age >= cfg.heal_blocked_by_merge_waiter_age_secs:
+            return StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER
+        if park_age >= cfg.park_blocked_age_secs:
             return StarvationGate.PARK_BLOCKED
         return None
     age = facts.eligible_age_secs
@@ -157,7 +179,33 @@ def escalation_text(
         f'eligible_age_secs={age:.0f}, skip_count={facts.skip_count}, '
         f'lock_refusals={facts.lock_refusals}, skip_threshold={cfg.skip_threshold}'
     )
-    if gate is StarvationGate.PARK_BLOCKED:
+    if gate is StarvationGate.HEAL_BLOCKED_BY_MERGE_WAITER:
+        park = facts.park_block
+        assert park is not None and facts.heal_blocked_by
+        first = facts.heal_blocked_by[0]
+        summary = (
+            f'{head} main-health fix parked behind task {first.task_id}, whose '
+            f'merge request {first.request_id} waits in halted lane {first.lane}'
+        )
+        waiters = '\n'.join(
+            f'  - task {w.task_id}: merge request {w.request_id}, lane {w.lane} (halted)'
+            for w in facts.heal_blocked_by
+        )
+        detail = (
+            f'Task {tid} is a main-health fix.  It owns a live park '
+            f'{park.park_age_secs:.0f}s old (heal_blocked_by_merge_waiter_age_secs='
+            f'{cfg.heal_blocked_by_merge_waiter_age_secs}) on modules held by '
+            f'tasks whose merge requests wait in a halted merge lane:\n'
+            f'{waiters}\n\n'
+            f'This wait cannot end on its own.  A holder keeps its locks until its '
+            f'merge lands, and its lane resumes only after this fix lands.  The '
+            f'held lock is never preempted '
+            f'(plans/scheduler-dispatch-scoring-and-lock-layer-prd.md §7), and an '
+            f'auto-pin cannot help.  A human or the steward can cancel or requeue '
+            f'the waiter\'s merge request so it releases its locks.\n\n'
+            f'{counts}\nBlockers:\n{_blocker_lines(blockers)}'
+        )
+    elif gate is StarvationGate.PARK_BLOCKED:
         park = facts.park_block
         assert park is not None
         summary = (
