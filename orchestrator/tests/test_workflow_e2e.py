@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _iteration_log_fixtures import disk_lines
 from _replanning_review_stub import ReplanningReviewStub
 from _shared_baseline import SharedOutcome
 from _workflow_helpers import (
@@ -523,8 +524,7 @@ class TestCompletionJudge:
         [early_exit] = [e for e in entries if isinstance(e, JudgeEarlyExit)]
         assert early_exit.summary == reasoning
         assert early_exit.is_work is True
-        log = workflow.artifacts.artifact_path('iterations.jsonl').read_text().splitlines()
-        [line] = [raw for raw in map(json.loads, log) if raw.get('kind') == 'judge_early_exit']
+        [line] = disk_lines(workflow.artifacts, 'judge_early_exit')
         assert (line['is_work'], line['substantive_work']) == (True, True)
 
     async def test_execute_iterations_rejects_judge_complete_when_substantive_work_false(

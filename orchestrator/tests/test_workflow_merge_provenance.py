@@ -12,13 +12,13 @@ test in this module so a bound outbox never leaks into another test.
 
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _iteration_log_fixtures import write_raw_lines
 from _workflow_helpers import (  # _Fixture: re-export, see test_workflow_helpers.py
     _bind_landed_row,
     _Fixture,
@@ -262,9 +262,7 @@ class TestRecoverIfAlreadyMerged:
 
 
 def _write_legacy_line(artifacts: TaskArtifacts, entry: dict) -> None:
-    line = {'source': 'orchestrator', **entry}
-    with open(artifacts.artifact_path('iterations.jsonl'), 'a') as log:
-        log.write(json.dumps(line) + '\n')
+    write_raw_lines(artifacts, {'source': 'orchestrator', **entry})
 
 
 _CLASSIFICATION_CASES = [
@@ -358,6 +356,56 @@ class TestHasPriorImplementationClassification:
         status = f.wf._has_prior_implementation(wt_head='newhead-diverged')
 
         assert status.has_work is expected_has_work
+
+
+_LEGACY_WORK_LINE = {
+    'iteration': 1, 'agent': 'implementer', 'steps_attempted': ['step-1'],
+    'steps_completed': ['step-1'], 'commit': 'a' * 40, 'committed': True,
+    'summary': 'did step-1', 'source': 'orchestrator',
+}
+_LEGACY_DEBUGGER_LINE = {
+    'iteration': 2, 'agent': 'debugger', 'steps_attempted': [], 'steps_completed': [],
+    'summary': 'Debug fix', 'source': 'orchestrator',
+}
+_LEGACY_ZERO_STEP_LINE = {
+    'iteration': 1, 'agent': 'implementer', 'steps_attempted': [], 'steps_completed': [],
+    'commit': 'a' * 40, 'committed': True, 'summary': 'No new steps completed',
+    'source': 'orchestrator',
+}
+_LEGACY_UNCOMMITTED_LINE = {
+    'iteration': 2, 'agent': 'implementer', 'steps_completed': ['step-1'],
+    'commit': None, 'committed': False, 'dirty': True, 'summary': 'died',
+    'source': 'orchestrator',
+}
+_AGENT_IMPLEMENTER_LINE = {
+    'iteration': 3, 'agent': 'implementer', 'steps_completed': ['step-1'],
+    'committed': True, 'summary': 'I did step-1, honest',
+}
+
+
+class TestPriorImplementationReadsIsWork:
+    """Task 9178, row 8: ``_has_prior_implementation`` answers from each typed
+    entry's is_work, and an agent's hand-appended line is never work."""
+
+    @pytest.mark.parametrize(('lines', 'expected'), [
+        pytest.param([_LEGACY_WORK_LINE], True, id='legacy-implementer-work'),
+        pytest.param([_LEGACY_DEBUGGER_LINE], True, id='legacy-debugger'),
+        pytest.param([_LEGACY_ZERO_STEP_LINE, _LEGACY_UNCOMMITTED_LINE], False, id='legacy-no-work'),
+        pytest.param([_AGENT_IMPLEMENTER_LINE], False, id='agent-line-only'),
+        pytest.param([_LEGACY_ZERO_STEP_LINE, _AGENT_IMPLEMENTER_LINE], False, id='agent-line-beside-zero-step'),
+    ])
+    def test_has_work_in_both_modes(self, tmp_path, lines, expected):
+        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path)
+        write_raw_lines(f.artifacts, *lines)
+
+        fallback = f.wf._has_prior_implementation()
+        sha_primary = f.wf._has_prior_implementation(wt_head='diverged-head')
+
+        assert fallback.has_work is expected
+        assert sha_primary.has_work is expected
+        typed, _ = f.artifacts.read_iteration_entries()
+        assert fallback.entries == typed
+        assert sha_primary.entries == typed
 
 
 # ---------------------------------------------------------------------------

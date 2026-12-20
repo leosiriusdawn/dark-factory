@@ -13,7 +13,6 @@ The fix wires ``_inter_iteration_rebase`` (now parametrized with an
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
+from _iteration_log_fixtures import disk_lines
 from _review_merge_repo import commit_on_main
 from _verify_artifact_fixtures import registry_config
 
@@ -39,13 +39,6 @@ from orchestrator.workflow import (
     TaskWorkflow,
     WorkflowOutcome,
 )
-
-
-def _disk_lines(artifacts: TaskArtifacts, kind: str) -> list[dict]:
-    """The raw iterations.jsonl lines tagged *kind*, as written."""
-    path = artifacts.artifact_path('iterations.jsonl')
-    lines = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    return [line for line in lines if line.get('kind') == kind]
 
 
 def _rebase_labels(artifacts: TaskArtifacts) -> list[str]:
@@ -179,7 +172,7 @@ class TestInterIterationRebaseEventLabel:
         # Exactly one rebase entry, labelled verify_phase_rebase (no
         # "rebase"-labelled one), written as a tagged non-work line.
         assert _rebase_labels(artifacts) == ['verify_phase_rebase']
-        [line] = _disk_lines(artifacts, 'inter_iteration_rebase')
+        [line] = disk_lines(artifacts, 'inter_iteration_rebase')
         assert line['event_label'] == 'verify_phase_rebase'
         assert line['is_work'] is False
         assert line['source'] == 'orchestrator'
@@ -202,7 +195,7 @@ class TestInterIterationRebaseEventLabel:
 
         assert result is not None
         assert _rebase_labels(artifacts) == ['rebase'], 'Default call must use "rebase"'
-        [line] = _disk_lines(artifacts, 'inter_iteration_rebase')
+        [line] = disk_lines(artifacts, 'inter_iteration_rebase')
         assert line['event_label'] == 'rebase'
         assert line['is_work'] is False
 
@@ -489,7 +482,7 @@ class TestStaleBaseReverify:
             outcome=outcome,
             original_base=wt_info.base_commit,
             stale_base_entries=[e for e in entries if isinstance(e, StaleBaseReverify)],
-            stale_base_lines=_disk_lines(artifacts, 'stale_base_reverify'),
+            stale_base_lines=disk_lines(artifacts, 'stale_base_reverify'),
             debugger_contexts=[
                 call.kwargs['attempt_context'] for call in debugger_prompt.await_args_list
             ],

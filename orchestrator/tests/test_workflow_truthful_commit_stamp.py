@@ -27,12 +27,12 @@ plus this one new file.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
+from _iteration_log_fixtures import disk_lines, seed_implementer_round, write_raw_lines
 from _orch_helpers import pydantic_spec
 
 from orchestrator.agents.invoke import AgentResult
@@ -46,15 +46,6 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 pytestmark = pytest.mark.medium
 
 
-def _seed_round(
-    artifacts: TaskArtifacts, *steps: str,
-    commit: str | None = None, committed: bool | None = None,
-) -> None:
-    """Append the implementer round the orchestrator writes after a session completed *steps*."""
-    artifacts.append_iteration_entry(ImplementerIteration(
-        iteration=1, steps_attempted=steps, steps_completed=steps,
-        commit=commit, committed=committed, summary=f'completed {", ".join(steps)}',
-    ))
 
 # ---------------------------------------------------------------------------
 # Real-git harness — mirrors test_harness_plan_step_rederive.py /
@@ -153,13 +144,6 @@ def _write_plan(
     artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     return artifacts.read_plan()
-
-
-def _disk_lines(artifacts: TaskArtifacts, kind: str) -> list[dict]:
-    """The raw iterations.jsonl lines tagged *kind*, exactly as written."""
-    path = artifacts.artifact_path('iterations.jsonl')
-    lines = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    return [line for line in lines if line.get('kind') == kind]
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +306,7 @@ class TestAmendWriterTruthfulCommit:
         )
         assert entry.committed is False
         assert entry.is_work is False
-        [line] = _disk_lines(artifacts, 'amendment')
+        [line] = disk_lines(artifacts, 'amendment')
         assert (line['source'], line['committed'], line['is_work']) == ('amendment', False, False)
 
     async def test_amend_with_commit_records_new_head_and_committed(
@@ -354,7 +338,7 @@ class TestAmendWriterTruthfulCommit:
         )
         assert entry.committed is True
         assert entry.is_work is True
-        [line] = _disk_lines(artifacts, 'amendment')
+        [line] = disk_lines(artifacts, 'amendment')
         assert (line['source'], line['commit'], line['is_work']) == ('amendment', head, True)
 
 
@@ -476,7 +460,7 @@ class TestImplementerWriterTruthfulCommit:
         assert entry.committed is False
         assert entry.dirty is True
         assert entry.is_work is False
-        [line] = _disk_lines(wf.artifacts, 'implementer')
+        [line] = disk_lines(wf.artifacts, 'implementer')
         assert (line['committed'], line['dirty'], line['is_work']) == (False, True, False)
         assert line['source'] == 'orchestrator'
 
@@ -572,7 +556,7 @@ class TestDebuggerWriterTruthfulCommit:
         assert entry.committed is False
         assert entry.is_work is False
         assert entry.verify_attempt == 1
-        [line] = _disk_lines(artifacts, 'debugger')
+        [line] = disk_lines(artifacts, 'debugger')
         assert line['verify_attempt'] == 1
         assert 'iteration' not in line, 'a debugger line names its verify attempt, not an iteration'
         assert (line['committed'], line['is_work']) == (False, False)
@@ -598,8 +582,7 @@ class TestIterationEntryIsWorkCommittedGuard:
         worktree.mkdir()
         artifacts = TaskArtifacts(worktree)
         artifacts.init('1', 'T', 'd')
-        with open(artifacts.artifact_path('iterations.jsonl'), 'a') as log:
-            log.write(json.dumps({'source': 'orchestrator'} | line) + '\n')
+        write_raw_lines(artifacts, {'source': 'orchestrator'} | line)
         (entry,), _ = artifacts.read_iteration_entries()
         return entry.is_work
 
@@ -659,9 +642,9 @@ class TestRederiveUnionExcludesUncommitted:
             {'id': 'step-2', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
         # Durable legacy entry (no committed key) — genuine prior work.
-        _seed_round(artifacts, 'step-1', commit=real_sha)
+        seed_implementer_round(artifacts, 'step-1', commit=real_sha)
         # No-durable-work entry — HEAD did not advance for this round.
-        _seed_round(artifacts, 'step-2', commit=None, committed=False)
+        seed_implementer_round(artifacts, 'step-2', commit=None, committed=False)
 
         result = await workflow._rederive_step_status_from_branch_state()
 

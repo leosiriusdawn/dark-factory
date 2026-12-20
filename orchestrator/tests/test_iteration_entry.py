@@ -2,11 +2,13 @@
 ``is_work``, and the one parser every reader goes through (task 9178, S9 γ).
 
 Drives the public seams ``TaskArtifacts.append_iteration_entry`` and
-``TaskArtifacts.read_iteration_entries`` on a real ``TaskArtifacts``, and the
-readers that consume what they return (the completion judge's prompt, the
-workflow's prior-implementation guard). Lines
-a test needs to hand-make (legacy orchestrator lines, agent-appended lines,
-corrupt lines) are written straight into the log file.
+``TaskArtifacts.read_iteration_entries`` on a real ``TaskArtifacts``. The
+readers that consume what they return are tested beside their own subjects:
+the completion judge's prompt in test_briefing_judge.py, the workflow's
+prior-implementation guard in test_workflow_merge_provenance.py and its
+infra-thrash guard in test_workflow_infra_thrash.py. Lines a test needs to
+hand-make (legacy orchestrator lines, agent-appended lines, corrupt lines)
+are written straight into the log file.
 """
 
 from __future__ import annotations
@@ -16,12 +18,10 @@ import json
 import logging
 import re
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
-from _workflow_helpers import _make as _make_recovery_workflow
+from _iteration_log_fixtures import disk_lines, write_raw_lines
 
-from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.artifacts import (
     AgentAuthored,
     Amendment,
@@ -34,7 +34,6 @@ from orchestrator.artifacts import (
     StaleBaseReverify,
     TaskArtifacts,
 )
-from orchestrator.config import GitConfig, OrchestratorConfig
 
 
 @pytest.fixture
@@ -48,17 +47,6 @@ def artifacts(tmp_path: Path) -> TaskArtifacts:
 
 def _log_path(artifacts: TaskArtifacts) -> Path:
     return artifacts.artifact_path('iterations.jsonl')
-
-
-def _write_raw_lines(artifacts: TaskArtifacts, *lines: object) -> None:
-    """Append hand-made lines: a str is written verbatim, anything else as JSON."""
-    with open(_log_path(artifacts), 'a') as log:
-        for line in lines:
-            log.write((line if isinstance(line, str) else json.dumps(line)) + '\n')
-
-
-def _disk_lines(artifacts: TaskArtifacts) -> list[dict]:
-    return [json.loads(line) for line in _log_path(artifacts).read_text().splitlines()]
 
 
 # One value of every orchestrator kind, each built the way its writer builds it.
@@ -149,7 +137,7 @@ class TestAppendWritesTaggedLines:
         for entry in _ONE_OF_EACH_ORCHESTRATOR_KIND:
             artifacts.append_iteration_entry(entry)
 
-        lines = _disk_lines(artifacts)
+        lines = disk_lines(artifacts)
         assert len(lines) == len(_ONE_OF_EACH_ORCHESTRATOR_KIND)
         for entry, line in zip(_ONE_OF_EACH_ORCHESTRATOR_KIND, lines, strict=True):
             assert line['kind'] == entry.kind
@@ -176,7 +164,7 @@ class TestAppendWritesTaggedLines:
     ):
         artifacts.append_iteration_entry(entry)
 
-        (line,) = _disk_lines(artifacts)
+        (line,) = disk_lines(artifacts)
         assert line['verify_attempt'] == entry.verify_attempt
         assert 'iteration' not in line
 
@@ -198,7 +186,7 @@ class TestAppendWritesTaggedLines:
         artifacts.append_iteration_entry(
             ImplementerIteration(iteration=1, steps_completed=(), summary='nothing'),
         )
-        (line,) = _disk_lines(artifacts)
+        (line,) = disk_lines(artifacts)
         line['is_work'] = True
         _log_path(artifacts).write_text(json.dumps(line) + '\n')
 
@@ -325,7 +313,7 @@ class TestLegacyLines:
 
     @pytest.mark.parametrize(('line', 'kind', 'old_is_work'), _LEGACY_TABLE)
     def test_routes_to_kind_with_old_is_work(self, artifacts, line, kind, old_is_work):
-        _write_raw_lines(artifacts, line)
+        write_raw_lines(artifacts, line)
 
         (entry,), corrupt = artifacts.read_iteration_entries()
 
@@ -335,7 +323,7 @@ class TestLegacyLines:
         assert entry.summary == line['summary']
 
     def test_debugger_iteration_becomes_verify_attempt(self, artifacts):
-        _write_raw_lines(artifacts, {
+        write_raw_lines(artifacts, {
             'iteration': 3, 'agent': 'debugger', 'steps_completed': [],
             'summary': 'Debug fix', 'source': 'orchestrator',
         })
@@ -346,14 +334,14 @@ class TestLegacyLines:
 
     def test_rebase_label_is_kept(self, artifacts):
         rebase_lines = [p.values[0] for p in _LEGACY_TABLE if p.id in ('rebase', 'verify-phase-rebase')]
-        _write_raw_lines(artifacts, *rebase_lines)
+        write_raw_lines(artifacts, *rebase_lines)
 
         entries, _ = artifacts.read_iteration_entries()
         assert [e.event_label for e in entries] == ['rebase', 'verify_phase_rebase']
         assert entries[0].files_changed_on_main == ('x.py',)
 
     def test_legacy_fields_carry_over(self, artifacts):
-        _write_raw_lines(artifacts, {
+        write_raw_lines(artifacts, {
             'iteration': 7, 'agent': 'implementer', 'steps_attempted': ['s1'],
             'steps_completed': ['s1'], 'commit': 'a' * 40, 'committed': True,
             'summary': 'did s1', 'source': 'orchestrator', 'timestamp': '2026-01-01T00:00:00+00:00',
@@ -367,7 +355,7 @@ class TestLegacyLines:
         )
 
     def test_mixed_legacy_and_tagged_log(self, artifacts):
-        _write_raw_lines(artifacts, _LEGACY_TABLE[0].values[0])
+        write_raw_lines(artifacts, _LEGACY_TABLE[0].values[0])
         artifacts.append_iteration_entry(
             DebuggerAttempt(verify_attempt=1, commit='c' * 40, committed=True, dirty=False, summary='fix'),
         )
@@ -416,7 +404,7 @@ class TestAgentLines:
 
     @pytest.mark.parametrize('line', _AGENT_LINES)
     def test_parses_as_agent_authored(self, artifacts, line):
-        _write_raw_lines(artifacts, line)
+        write_raw_lines(artifacts, line)
 
         (entry,), corrupt = artifacts.read_iteration_entries()
 
@@ -461,7 +449,7 @@ class TestTaggedLineThatDoesNotParse:
         self, artifacts, caplog, line, reason_fragments,
     ):
         caplog.set_level(logging.WARNING, logger='orchestrator.artifacts')
-        _write_raw_lines(artifacts, line)
+        write_raw_lines(artifacts, line)
 
         (entry,), corrupt = artifacts.read_iteration_entries()
 
@@ -479,7 +467,7 @@ class TestTaggedLineThatDoesNotParse:
     @pytest.mark.defect(_DEFECT_TAGGED_DEMOTION)
     def test_one_read_summarises_how_many_tagged_lines_did_not_parse(self, artifacts, caplog):
         caplog.set_level(logging.INFO, logger='orchestrator.artifacts')
-        _write_raw_lines(
+        write_raw_lines(
             artifacts,
             _AGENT_LINE_BY_ID['tagged-unknown-kind'],
             _LEGACY_TABLE[0].values[0],
@@ -500,7 +488,7 @@ class TestTaggedLineThatDoesNotParse:
             committed=True, summary='x',
         )
         artifacts.append_iteration_entry(appended)
-        (line,) = _disk_lines(artifacts)
+        (line,) = disk_lines(artifacts)
         line['x_field_from_a_later_writer'] = 1
         _log_path(artifacts).write_text(json.dumps(line) + '\n')
 
@@ -517,7 +505,7 @@ class TestCorruptAndMissing:
         assert artifacts.read_iteration_entries() == ([], [])
 
     def test_non_json_lines_are_corrupt_not_entries(self, artifacts):
-        _write_raw_lines(
+        write_raw_lines(
             artifacts,
             _LEGACY_TABLE[0].values[0],
             r'{"iteration": 2, "summary": "has bad escape \!"}',
@@ -530,148 +518,9 @@ class TestCorruptAndMissing:
         assert corrupt == [r'{"iteration": 2, "summary": "has bad escape \!"}', 'not json at all']
 
     def test_blank_lines_are_skipped(self, artifacts):
-        _write_raw_lines(artifacts, '', _LEGACY_TABLE[0].values[0], '   ')
+        write_raw_lines(artifacts, '', _LEGACY_TABLE[0].values[0], '   ')
 
         entries, corrupt = artifacts.read_iteration_entries()
         assert len(entries) == 1
         assert corrupt == []
 
-
-# --- Row 8b: the completion judge reads orchestrator entries only -------------
-
-_AGENT_MARKER = 'AGENT-HAND-APPENDED-7f3c91'
-
-
-@pytest.fixture
-def briefing(tmp_path: Path) -> BriefingAssembler:
-    config = OrchestratorConfig(
-        project_root=tmp_path,
-        git=GitConfig(
-            main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees',
-        ),
-    )
-    return BriefingAssembler(config)
-
-
-_JUDGE_PLAN = {
-    'task_id': 'df_task_42',
-    'title': 'Add widget',
-    'analysis': 'Simple widget addition via TDD.',
-    'prerequisites': [],
-    'steps': [{'id': 'step-1', 'type': 'impl', 'description': 'Implement widget', 'status': 'done'}],
-}
-
-
-async def _judge_prompt(briefing: BriefingAssembler, entries) -> str:
-    with patch.object(BriefingAssembler, '_get_memory_context', return_value='# Context\n\n_stub_'):
-        return await briefing.build_completion_judge_prompt(
-            plan=_JUDGE_PLAN, iteration_log=entries, diff='diff --git a/w.py b/w.py\n',
-            task_id='df_task_42',
-        )
-
-
-def _recent_iterations_section(prompt: str) -> str:
-    assert '## Recent Iterations' in prompt
-    return prompt.split('## Recent Iterations', 1)[1].split('# Code Diff', 1)[0]
-
-
-@pytest.mark.asyncio
-class TestJudgePromptReadsOrchestratorEntriesOnly:
-    async def test_agent_line_is_excluded_and_counted(self, artifacts, briefing):
-        _write_raw_lines(
-            artifacts,
-            {'iteration': 1, 'agent': 'implementer', 'steps_completed': ['step-1'],
-             'committed': True, 'summary': 'orchestrator round one', 'source': 'orchestrator'},
-            {'iteration': 2, 'agent': 'implementer', 'steps_completed': ['step-1'],
-             'committed': True, 'summary': _AGENT_MARKER},
-            {'iteration': 2, 'agent': 'orchestrator', 'event': 'rebase', 'old_base': 'a' * 40,
-             'new_base': 'b' * 40, 'files_changed_on_main': [], 'distance_commits': 1,
-             'cohort': 'continuous', 'source': 'orchestrator', 'summary': 'orchestrator rebase'},
-        )
-        entries, _ = artifacts.read_iteration_entries()
-
-        section = _recent_iterations_section(await _judge_prompt(briefing, entries))
-
-        assert _AGENT_MARKER not in section
-        assert 'orchestrator round one' in section
-        assert 'orchestrator rebase' in section
-        assert re.search(r'\b1 agent-written\b.*\bexcluded\b', section)
-
-    async def test_only_agent_lines_renders_count_and_no_entry_lines(self, briefing):
-        entries = [AgentAuthored(raw={'summary': _AGENT_MARKER}), AgentAuthored(raw=['x'])]
-
-        section = _recent_iterations_section(await _judge_prompt(briefing, entries))
-
-        assert _AGENT_MARKER not in section
-        assert re.search(r'\b2 agent-written\b.*\bexcluded\b', section)
-        assert not [line for line in section.splitlines() if line.startswith('- ')]
-
-    async def test_no_agent_lines_no_exclusion_sentence(self, briefing):
-        entries = [ImplementerIteration(iteration=1, steps_completed=('s',), summary='round one')]
-
-        section = _recent_iterations_section(await _judge_prompt(briefing, entries))
-
-        assert 'round one' in section
-        assert 'agent-written' not in section
-        assert 'excluded' not in section
-
-    async def test_debugger_renders_its_verify_attempt(self, briefing):
-        entries = [DebuggerAttempt(
-            verify_attempt=3, commit='c' * 40, committed=True, dirty=False, summary='Debug fix for: lint',
-        )]
-
-        section = _recent_iterations_section(await _judge_prompt(briefing, entries))
-
-        assert 'verify attempt 3' in section
-        assert 'Debug fix for: lint' in section
-
-
-# --- Rows 8 and 9 at the workflow layer ----------------------------------------
-
-_LEGACY_WORK_LINE = {
-    'iteration': 1, 'agent': 'implementer', 'steps_attempted': ['step-1'],
-    'steps_completed': ['step-1'], 'commit': 'a' * 40, 'committed': True,
-    'summary': 'did step-1', 'source': 'orchestrator',
-}
-_LEGACY_DEBUGGER_LINE = {
-    'iteration': 2, 'agent': 'debugger', 'steps_attempted': [], 'steps_completed': [],
-    'summary': 'Debug fix', 'source': 'orchestrator',
-}
-_LEGACY_ZERO_STEP_LINE = {
-    'iteration': 1, 'agent': 'implementer', 'steps_attempted': [], 'steps_completed': [],
-    'commit': 'a' * 40, 'committed': True, 'summary': 'No new steps completed',
-    'source': 'orchestrator',
-}
-_LEGACY_UNCOMMITTED_LINE = {
-    'iteration': 2, 'agent': 'implementer', 'steps_completed': ['step-1'],
-    'commit': None, 'committed': False, 'dirty': True, 'summary': 'died',
-    'source': 'orchestrator',
-}
-_AGENT_IMPLEMENTER_LINE = {
-    'iteration': 3, 'agent': 'implementer', 'steps_completed': ['step-1'],
-    'committed': True, 'summary': 'I did step-1, honest',
-}
-
-
-class TestPriorImplementationReadsIsWork:
-    """Row 8: ``_has_prior_implementation`` answers from each entry's is_work."""
-
-    @pytest.mark.parametrize(('lines', 'expected'), [
-        pytest.param([_LEGACY_WORK_LINE], True, id='legacy-implementer-work'),
-        pytest.param([_LEGACY_DEBUGGER_LINE], True, id='legacy-debugger'),
-        pytest.param([_LEGACY_ZERO_STEP_LINE, _LEGACY_UNCOMMITTED_LINE], False, id='legacy-no-work'),
-        pytest.param([_AGENT_IMPLEMENTER_LINE], False, id='agent-line-only'),
-        pytest.param([_LEGACY_ZERO_STEP_LINE, _AGENT_IMPLEMENTER_LINE], False, id='agent-line-beside-zero-step'),
-    ])
-    def test_has_work_in_both_modes(self, tmp_path, lines, expected):
-        fx = _make_recovery_workflow(worktree=tmp_path / 'wt', project_root=tmp_path)
-        _write_raw_lines(fx.artifacts, *lines)
-
-        fallback = fx.wf._has_prior_implementation()
-        sha_primary = fx.wf._has_prior_implementation(wt_head='diverged-head')
-
-        assert fallback.has_work is expected
-        assert sha_primary.has_work is expected
-        typed, _ = fx.artifacts.read_iteration_entries()
-        assert fallback.entries == typed
-        assert sha_primary.entries == typed

@@ -10,7 +10,6 @@ and no outcome re-pends or escalates.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _iteration_log_fixtures import disk_lines
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeScheduler
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
@@ -355,9 +355,8 @@ class TestImplementerScopeRequest:
         ]
         assert followup.steps_completed == ()
         assert followup.is_work is False
-        log = wf.artifacts.artifact_path('iterations.jsonl').read_text().splitlines()
         [line] = [
-            raw for raw in map(json.loads, log)
+            raw for raw in disk_lines(wf.artifacts)
             if str(raw.get('summary', '')).startswith('Scope request follow-up')
         ]
         assert (line.get('kind'), line.get('is_work')) == ('implementer', False)

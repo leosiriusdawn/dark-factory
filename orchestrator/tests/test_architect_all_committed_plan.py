@@ -39,12 +39,12 @@ to an agent): real temp git repo, real ``GitOps``, a real worktree from
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
+from _iteration_log_fixtures import disk_lines, write_raw_lines
 
 from orchestrator.artifacts import ExecuteSkipped, ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -976,7 +976,7 @@ class TestSkippedExecuteWritesDurableLogEntry:
         assert isinstance(entry, ExecuteSkipped)
         assert set(entry.steps_completed) == {'pre-1', 'step-1', 'step-2'}
         assert entry.is_work is True
-        [line] = _disk_lines(artifacts)
+        [line] = disk_lines(artifacts)
         assert (line['kind'], line['source'], line['is_work']) == (
             'execute_skipped', 'orchestrator', True,
         )
@@ -1017,8 +1017,7 @@ class TestClassifierExtensionOpensNoFalseDoneHole:
         worktree.mkdir()
         artifacts = TaskArtifacts(worktree)
         artifacts.init('42', 'X', 'd')
-        with open(artifacts.artifact_path('iterations.jsonl'), 'a') as log:
-            log.write(json.dumps({'source': 'orchestrator'} | line) + '\n')
+        write_raw_lines(artifacts, {'source': 'orchestrator'} | line)
         (entry,), corrupted = artifacts.read_iteration_entries()
         assert corrupted == []
         return entry.is_work
@@ -1217,22 +1216,14 @@ def _skip_event(workflow: TaskWorkflow) -> dict:
     return skips[0]
 
 
-def _disk_lines(artifacts: TaskArtifacts) -> list[dict]:
-    """Every raw iterations.jsonl line, exactly as written."""
-    path = artifacts.artifact_path('iterations.jsonl')
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-
-
 def _skipped_entries(artifacts: TaskArtifacts) -> list[ExecuteSkipped]:
     """The ExecuteSkipped entries, each asserted to be a tagged line with no agent label."""
     entries, corrupted = artifacts.read_iteration_entries()
     assert corrupted == []
     skipped = [e for e in entries if isinstance(e, ExecuteSkipped)]
-    lines = [line for line in _disk_lines(artifacts) if line.get('kind') == 'execute_skipped']
+    lines = [line for line in disk_lines(artifacts) if line.get('kind') == 'execute_skipped']
     assert len(lines) == len(skipped), (
-        f'every execute-skip entry must be written tagged; lines={_disk_lines(artifacts)}'
+        f'every execute-skip entry must be written tagged; lines={disk_lines(artifacts)}'
     )
     for line, entry in zip(lines, skipped, strict=True):
         assert 'agent' not in line
