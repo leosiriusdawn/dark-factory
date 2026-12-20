@@ -26,6 +26,7 @@ from orchestrator.merge_test_schedule.plan import (
     ScheduleSnapshot,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
+    TestFileIndex,
     enumerate_test_files,
     enumeration_digest,
     excluded_bits,
@@ -456,3 +457,35 @@ class TestOwningModule:
 
     def test_needs_a_whole_path_segment(self):
         assert owning_module('AB/tests/test_x.py', frozenset({'A'})) is None
+
+
+class TestTestFileIndex:
+    _FILES = ('A/tests/test_x.py', 'A/tests/sub/test_y.py', 'B/tests/test_x.py', 'test_root.py')
+
+    @pytest.mark.parametrize(
+        ('test_id', 'module', 'expected'),
+        [
+            ('tests.test_x::test_it', 'A', ['A/tests/test_x.py']),
+            ('tests.test_x.TestCase::test_it', 'A', ['A/tests/test_x.py']),
+            ('tests.sub.test_y::test_it', 'A/', ['A/tests/sub/test_y.py']),
+            ('tests/sub/test_y.py::TestCase::test_it', 'A', ['A/tests/sub/test_y.py']),
+            ('tests.test_x::test_it', 'B', ['B/tests/test_x.py']),
+            ('A.tests.test_x::test_it', '', ['A/tests/test_x.py']),
+            ('test_root::test_it', '.', ['test_root.py']),
+            ('tests.test_xy::test_it', 'A', []),
+            ('tests.test_missing::test_it', 'A', []),
+            ('tests.test_x::test_it', 'C', []),
+        ],
+    )
+    def test_names_each_file_an_id_names(self, test_id, module, expected):
+        assert TestFileIndex(self._FILES).files_of(test_id, module) == expected
+
+    def test_thousands_of_ids_over_a_tree_sized_enumeration(self):
+        files = tuple(sorted(f'm{i % 7}/tests/test_{i:05d}.py' for i in range(3246)))
+        index = TestFileIndex(files)
+        named = [
+            index.files_of(f"{path.split('/', 1)[1].removesuffix('.py').replace('/', '.')}::test_{n}", path.split('/')[0])
+            for path in files for n in range(2)
+        ]
+        assert [found for found in named if len(found) != 1] == []
+        assert sorted({found[0] for found in named}) == list(files)

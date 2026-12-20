@@ -205,6 +205,49 @@ def owning_module(path: str, prefixes: frozenset[str]) -> str | None:
     return next((root for root in ('.', '') if root in prefixes), None)
 
 
+class TestFileIndex:
+    """Which enumerated test files a failing test id names, answered by lookup rather than a scan per id.
+
+    A junit id names its file as a dotted classname (``verify.py::_junit_dotted_path``), possibly followed
+    by a class; a pytest node id names it as a path. Either is relative to the module's root, and an empty
+    module reads the id repo-relative. Build one per verdict: each module's index is built once, on first
+    use, so mapping K ids over N files costs O(N + K x the id's dotted depth), not O(K x N) (INV-8).
+    """
+
+    __test__ = False
+
+    def __init__(self, enumeration: Iterable[str]) -> None:
+        self._enumeration = tuple(enumeration)
+        self._modules: dict[str, tuple[dict[str, list[int]], dict[str, list[int]]]] = {}
+
+    def files_of(self, test_id: str, module: str) -> list[str]:
+        """Each enumerated file under *module* that *test_id* names, in enumeration order."""
+        by_relative, by_dotted = self._module_index(module)
+        owner = test_id.split('::', 1)[0]
+        found: set[int] = set(by_relative.get(owner, ())) | set(by_dotted.get(owner, ()))
+        parts = owner.split('.')
+        for depth in range(len(parts) - 1, 0, -1):
+            found.update(by_dotted.get('.'.join(parts[:depth]), ()))
+        return [self._enumeration[position] for position in sorted(found)]
+
+    def _module_index(self, module: str) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+        key = module.strip('/')
+        if key == '.':
+            key = ''
+        index = self._modules.get(key)
+        if index is None:
+            by_relative: dict[str, list[int]] = {}
+            by_dotted: dict[str, list[int]] = {}
+            for position, path in enumerate(self._enumeration):
+                if not is_under_module(path, key):
+                    continue
+                relative = path[len(key) + 1:] if key else path
+                by_relative.setdefault(relative, []).append(position)
+                by_dotted.setdefault(relative.removesuffix('.py').replace('/', '.'), []).append(position)
+            index = self._modules[key] = (by_relative, by_dotted)
+        return index
+
+
 def excluded_bits(selection: MergeTestSelection) -> str:
     """The left-out files as base64 of an MSB-first bitmap over the decisions' order."""
     bitmap = bytearray((len(selection.decisions) + 7) // 8)

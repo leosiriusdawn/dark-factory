@@ -33,9 +33,9 @@ from orchestrator.merge_test_schedule.plan import (
     ScheduleSnapshot,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
+    TestFileIndex,
     excluded_bits,
     is_rotation_turn,
-    is_under_module,
     owning_module,
     select_or_unavailable,
 )
@@ -193,9 +193,10 @@ def _withheld_modules(
         return None
     by_module = verify.failing_test_ids_by_module or {}
     withheld: set[str] = set()
+    files_of = TestFileIndex(enumeration)
     for test_id in suppression.test_ids:
         modules = {module.strip('/') for module, ids in by_module.items() if test_id in ids}
-        named = (owning_module(path, owners) for path in _files_of_test_id(test_id, '', enumeration))
+        named = (owning_module(path, owners) for path in files_of.files_of(test_id, ''))
         modules |= {module for module in named if module is not None}
         if not modules:
             return None
@@ -203,29 +204,11 @@ def _withheld_modules(
     return frozenset(withheld)
 
 
-def _files_of_test_id(test_id: str, module: str, enumeration: Iterable[str]) -> list[str]:
-    """Each enumerated file under *module* that a test id names; an empty *module* reads the id repo-relative.
-
-    A junit id names its file as a dotted classname (``verify.py::_junit_dotted_path``), possibly followed by
-    a class; a pytest node id names it as a path. Either is relative to the module's root.
-    """
-    owner = test_id.split('::', 1)[0]
-    found = []
-    for path in enumeration:
-        if not is_under_module(path, module):
-            continue
-        relative = path if module in ('', '.') else path[len(module.strip('/')) + 1:]
-        dotted = relative.removesuffix('.py').replace('/', '.')
-        if owner in (relative, dotted) or owner.startswith(dotted + '.'):
-            found.append(path)
-    return found
-
-
-def _failing_paths(verify: VerifyResult, enumeration: Sequence[str]) -> list[str]:
+def _failing_paths(verify: VerifyResult, files_of: TestFileIndex) -> list[str]:
     paths: set[str] = set()
     for module, ids in (verify.failing_test_ids_by_module or {}).items():
         for test_id in ids:
-            paths.update(_files_of_test_id(test_id, module, enumeration))
+            paths.update(files_of.files_of(test_id, module))
     return sorted(paths)
 
 
@@ -301,7 +284,7 @@ def _failing_entries(
             'value': decisions[path].value,
             'would_exclude': path in excluded,
         }
-        for path in _failing_paths(verdict, tuple(decisions))
+        for path in _failing_paths(verdict, TestFileIndex(decisions))
         if path in states
     ]
 
@@ -465,9 +448,10 @@ def _would_leaked_files(
 ) -> tuple[str, ...]:
     """The failing files of a red when every failing id maps to a file and every such file was left out."""
     failing: set[str] = set()
+    files_of = TestFileIndex(enumeration)
     for module, ids in (verdict.failing_test_ids_by_module or {}).items():
         for test_id in ids:
-            files = _files_of_test_id(test_id, module, enumeration)
+            files = files_of.files_of(test_id, module)
             if not files:
                 return ()
             failing.update(files)

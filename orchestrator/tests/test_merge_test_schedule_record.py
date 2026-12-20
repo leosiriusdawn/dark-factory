@@ -315,6 +315,20 @@ class TestScheduleBlock:
         assert len(json.dumps(block)) < 12_000
 
 
+    def test_thousands_of_failing_ids_map_every_failing_file(self):
+        paths = _many(3246)
+        selection = _selection({path: (None if i % 3 else RunReason.VALUE) for i, path in enumerate(paths)})
+        by_module: dict[str, list[str]] = {}
+        for path in paths:
+            for n in range(2):
+                by_module.setdefault(path.split('/')[0], []).append(_junit_id(path).replace('test_it', f'test_{n}'))
+        ids = [i for module_ids in by_module.values() for i in module_ids]
+        verify = _verify(passed=False, failing_test_ids=ids, failing_test_ids_by_module=by_module)
+        block = schedule_block(_dispatch(selection, paths), verify, runner_is_local=True)
+        assert block['failing_overflow'] == 3246 - FAILING_CAP
+        assert [entry['path'] for entry in block['failing']] == list(paths[:FAILING_CAP])
+
+
 def _many(count: int, module: str | None = None) -> tuple[str, ...]:
     return tuple(sorted(f'{module or f"m{i % 7}"}/tests/test_{i:05d}.py' for i in range(count)))
 
@@ -517,6 +531,13 @@ class TestRecordVerdictOutcome:
         await record_verdict_outcome(dispatch, _red(*verdict_ids), _MODULES, tip_commit=repo.head(),
                                      infrastructure_red=infra, now=NOW)
         assert await read_would_leaks(_store(repo)) == ()
+
+    async def test_thousands_of_failing_ids_on_one_left_out_file_write_one_would_leak(self, repo):
+        dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
+        many = [('a', f'tests.test_1::test_{n}') for n in range(3000)]
+        await record_verdict_outcome(dispatch, _red(*many), _MODULES, tip_commit=repo.head(),
+                                     infrastructure_red=False, now=NOW)
+        assert [row.file for row in await read_would_leaks(_store(repo))] == [A1]
 
     async def test_a_passed_verdict_writes_no_would_leak(self, repo):
         dispatch = _left_out_dispatch(repo, _RUN_ALL_BUT_A1)
