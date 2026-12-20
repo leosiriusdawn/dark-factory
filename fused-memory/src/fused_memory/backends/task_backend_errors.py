@@ -24,6 +24,7 @@ from shared.followup_items import (
     FollowupBundleInvalid,
 )
 from shared.legacy_cancel_reason import LegacyRestampRefusal
+from shared.mcp_envelope import McpErrorType
 from shared.task_deferral import DeferralRefusalCode
 from shared.task_priorities import pinned_storage_refusal
 
@@ -40,7 +41,24 @@ class TaskmasterError(Exception):
     backend-specific code propagated unchanged.
 
     ``raw`` preserves the underlying response for post-mortem diagnosis.
+
+    ``error_type`` is the declared wire code an MCP boundary answers with
+    (``shared/src/shared/mcp_envelope.py::error_envelope``). Every subclass
+    declares its own, so a rename never changes the wire; a subclass that
+    would inherit ``TASKMASTER`` is refused at class creation (PRD
+    ``plans/review-all-s14-shared-leaves-prd.md`` decision 9, I6).
     """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.TASKMASTER
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if 'error_type' not in vars(cls) and cls.error_type is McpErrorType.TASKMASTER:
+            raise TypeError(
+                f'{cls.__qualname__} must declare error_type: ClassVar[McpErrorType]. Inheriting '
+                f'McpErrorType.TASKMASTER would put {McpErrorType.TASKMASTER.value!r} on the wire '
+                'in place of its own code (PRD review-all-s14 decision 9, I6).'
+            )
 
     def __init__(self, code: str, message: str, raw: Any = None) -> None:
         super().__init__(f'{code}: {message}')
@@ -72,6 +90,8 @@ class DuplicateCandidateKeyError(TaskmasterError):
         tag: The tag the collision occurred under.
         candidate_key: The colliding ``candidate_key`` value.
     """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.DUPLICATE_CANDIDATE_KEY
 
     def __init__(
         self,
@@ -112,6 +132,8 @@ class LeakedEnvelopeMarkupError(TaskmasterError):
         clean_value: The column's value up to the fragment, or ``None`` under
             that same condition.
     """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.LEAKED_ENVELOPE_MARKUP
 
     def __init__(
         self,
@@ -154,6 +176,8 @@ class TaskNotFoundError(TaskmasterError):
         tag: The tag the lookup was scoped to (``None`` if not supplied),
             documenting the (project, tag) absence scope.
     """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.TASK_NOT_FOUND
 
     def __init__(self, task_id: str, tag: str | None = None, raw: Any = None) -> None:
         self.task_id = task_id
@@ -229,6 +253,8 @@ class StatusWriteAuthorityError(TaskmasterError):
     for the canonical wire shape.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.STATUS_WRITE_AUTHORITY
+
     def __init__(self, task_id: str, status: object) -> None:
         self.task_id = task_id
         self.status = status
@@ -253,6 +279,8 @@ class DoneProvenanceWriteAuthorityError(TaskmasterError):
     existing ``TaskmasterError`` catchers/assertions keep working unchanged;
     call :meth:`to_error_dict` for the canonical wire shape.
     """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.DONE_PROVENANCE_WRITE_AUTHORITY
 
     def __init__(self, task_id: str) -> None:
         self.task_id = task_id
@@ -281,6 +309,8 @@ class DefectRecordsWriteAuthorityError(TaskmasterError):
     (``plans/defect-tests-prd.md`` decision 7). Call :meth:`to_error_dict` for
     the wire shape; callers branch on ``error == 'defect_records_via_update_task'``.
     """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEFECT_RECORDS_WRITE_AUTHORITY
 
     def __init__(self, task_id: str, key: str) -> None:
         self.task_id = task_id
@@ -313,6 +343,8 @@ class DeferralWriteAuthorityError(TaskmasterError):
     for the wire shape.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEFERRAL_WRITE_AUTHORITY
+
     def __init__(self, task_id: str | None, path: str = 'metadata.deferral') -> None:
         self.task_id = task_id
         self.path = path
@@ -344,6 +376,8 @@ class CancelReasonWriteAuthorityError(TaskmasterError):
     the task-8264 amendment). Call :meth:`to_error_dict` for the wire shape.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.CANCEL_REASON_WRITE_AUTHORITY
+
     def __init__(self, task_id: str | None) -> None:
         self.task_id = task_id
         super().__init__('TASKMASTER_TOOL_ERROR', _CANCEL_REASON_WRITE_AUTHORITY_HINT)
@@ -373,6 +407,7 @@ class LegacyCancelReasonRefusedError(TaskmasterError):
     :meth:`to_error_dict` for the wire shape; callers branch on ``error == ERROR``.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.LEGACY_CANCEL_REASON_REFUSED
     ERROR: ClassVar[str] = 'legacy_cancel_reason_refused'
 
     def __init__(self, task_id: str, reason: LegacyRestampRefusal, status: str | None = None) -> None:
@@ -385,7 +420,7 @@ class LegacyCancelReasonRefusedError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             'task_id': self.task_id,
             'reason_code': self.reason.value,
             'status': self.status,
@@ -409,6 +444,7 @@ class DeclaredScopeWriteAuthorityError(TaskmasterError):
     :meth:`to_error_dict` for the wire shape; callers branch on ``error == ERROR``.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.DECLARED_SCOPE_WRITE_AUTHORITY
     ERROR: ClassVar[str] = 'declared_scope_write_authority'
 
     def __init__(self, task_id: str | None, reason: StampViolation, stored: Any = None) -> None:
@@ -423,7 +459,7 @@ class DeclaredScopeWriteAuthorityError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             'task_id': self.task_id,
             'path': f'metadata.{DECLARED_SCOPE_METADATA_KEY}',
             'reason': self.reason.value,
@@ -485,6 +521,7 @@ class FollowupItemsRefusedError(TaskmasterError):
     :meth:`to_error_dict` for the wire shape; callers branch on ``error == ERROR`` and ``reason``.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.FOLLOWUP_ITEMS_REFUSED
     ERROR: ClassVar[str] = FOLLOWUP_ITEMS_REFUSED_ERROR
 
     def __init__(self, refusal: FollowupBundleInvalid) -> None:
@@ -497,7 +534,7 @@ class FollowupItemsRefusedError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             'path': f'metadata.{FOLLOWUP_ITEMS_METADATA_KEY}',
             'reason': self.reason.value,
             'index': self.index,
@@ -514,6 +551,7 @@ class DependencyCycle(TaskmasterError):
     for the wire shape; callers branch on ``error == ERROR`` and act on ``cycle``.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.DEPENDENCY_CYCLE
     ERROR: ClassVar[str] = 'dependency_cycle'
 
     def __init__(self, operation: str, cycle: Sequence[int]) -> None:
@@ -536,7 +574,7 @@ class DependencyCycle(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             'operation': self.operation,
             'task_id': self.cycle[0],
             'depends_on': self.cycle[1],
@@ -589,6 +627,8 @@ class MetadataNotAnObjectError(TaskmasterError):
             ``'string'``, ``'number'`` or ``'boolean'``.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.METADATA_NOT_AN_OBJECT
+
     def __init__(self, task_id: str | None, received: str) -> None:
         self.task_id = task_id
         self.received = received
@@ -610,11 +650,14 @@ class MetadataTooDeepError(TaskmasterError):
     ``done_provenance`` included, is left unchanged. Keeps the
     ``TASKMASTER_TOOL_ERROR`` code. Like :class:`AppendUnsupportedFieldError`
     it has no ``to_error_dict()`` and reaches callers raw through
-    ``server/tool_errors.py::mcp_tool_errors``.
+    ``server/tool_errors.py::mcp_tool_errors``, which reports its declared
+    code, ``McpErrorType.METADATA_TOO_DEEP``.
 
     Attributes:
         task_id: The task the rejected write targeted (``None`` if not supplied).
     """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.METADATA_TOO_DEEP
 
     def __init__(self, task_id: str | None) -> None:
         self.task_id = task_id
@@ -650,8 +693,8 @@ class AppendUnsupportedFieldError(TaskmasterError):
     TaskmasterError`` site and ``err.code == 'TASKMASTER_TOOL_ERROR'`` branch
     keeps working unchanged (the same compatibility trick
     :class:`TaskNotFoundError` uses); the subclass exists for ``isinstance``
-    discrimination and so the MCP boundary reports a specific
-    ``error_type='AppendUnsupportedFieldError'``. Deliberately has no
+    discrimination and so the MCP boundary reports its declared
+    ``error_type`` code, ``McpErrorType.APPEND_UNSUPPORTED_FIELD``. Deliberately has no
     ``to_error_dict()`` — unlike the two write-authority errors above it has
     no historical ``success: False`` wire shape to reproduce, and it reaches
     callers by propagating raw to ``server/tool_errors.py::mcp_tool_errors``.
@@ -661,6 +704,8 @@ class AppendUnsupportedFieldError(TaskmasterError):
             ``sqlite_task_backend.py::_REPLACE_ONLY_FIELDS`` order.
         task_id: The task the rejected write targeted (``None`` if not supplied).
     """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.APPEND_UNSUPPORTED_FIELD
 
     def __init__(self, fields: tuple[str, ...], task_id: str | None = None) -> None:
         self.fields = fields
@@ -698,7 +743,7 @@ class NoFieldsToUpdateError(TaskmasterError):
     Keeps ``code='TASKMASTER_TOOL_ERROR'`` and, like
     :class:`AppendUnsupportedFieldError`, has no ``to_error_dict()``: it
     reaches callers by propagating raw to ``server/tool_errors.py::mcp_tool_errors``,
-    which reports ``error_type='NoFieldsToUpdateError'``.
+    which reports its declared code, ``McpErrorType.NO_FIELDS_TO_UPDATE``.
 
     Attributes:
         operation: The writer that refused the call, e.g. ``'update_task'``.
@@ -707,6 +752,8 @@ class NoFieldsToUpdateError(TaskmasterError):
             write, in the order the backend declares them; empty when the
             writer accepts any key (``stamp_audit_metadata``).
     """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.NO_FIELDS_TO_UPDATE
 
     def __init__(
         self, operation: str, task_id: str, accepted_fields: tuple[str, ...] = (),

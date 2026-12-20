@@ -104,9 +104,14 @@ WIRE_CODES: dict[type[TaskmasterError], str] = {
 _SUBCLASSES = [cls for cls in WIRE_CODES if cls is not TaskmasterError]
 
 
-def _renamed(cls: type[TaskmasterError]) -> type[Any]:
+def _renamed(cls: type[TaskmasterError]) -> type[TaskmasterError]:
     """A subclass of *cls* under another name, with no declaration of its own."""
-    return type(f'Renamed{cls.__name__}', (cls,), {})
+
+    class Renamed(cls):
+        pass
+
+    Renamed.__name__ = Renamed.__qualname__ = f'Renamed{cls.__name__}'
+    return Renamed
 
 
 def _all_subclasses(cls: type) -> set[type]:
@@ -223,8 +228,12 @@ def test_to_error_dict_reports_the_declared_code(
     assert error.to_error_dict()['error_type'] == WIRE_CODES[cls]
 
 
+class RenamedCancelReasonRefusal(CancelReasonWriteAuthorityError):
+    """A different class name and no declaration of its own."""
+
+
 def test_cancel_reason_to_error_dict_keeps_its_refusal_code() -> None:
-    error = _renamed(CancelReasonWriteAuthorityError)('42')
+    error = RenamedCancelReasonRefusal('42')
 
     assert error.to_error_dict()['error_type'] == CancelReasonRefusalCode.WRITE_AUTHORITY.error_type
     assert wire_error_type(error) == 'CancelReasonWriteAuthorityError'
