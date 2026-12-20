@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from shared.account_reserve import WorkClass, WorkKind
-from shared.backends import parse_backend
+from shared.backends import Backend, parse_backend
 from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
 
 from orchestrator.agents.invocation_scope import invocation_scope
@@ -419,12 +419,15 @@ def _deliver_plan_tools_outbox(artifacts: TaskArtifacts, label: str) -> None:
         )
 
 
-def eval_write_set(worktree: Path, *, task_id: str) -> WriteSet:
+def eval_write_set(worktree: Path, *, task_id: str, backend: Backend = Backend.CLAUDE) -> WriteSet:
     """An eval dispatch's write set: its worktree, with the meta root as its task root.
 
     The architect's and the shadow steward's confined dispatches share it.
+    *backend* is the candidate's parsed backend (codex adds its codex-home rows).
     """
-    return compute_write_set(worktree, task_id=task_id, task_root=meta_root_for_worktree(worktree))
+    return compute_write_set(
+        worktree, task_id=task_id, task_root=meta_root_for_worktree(worktree), backend=backend,
+    )
 
 
 class ArchitectDispatch(NamedTuple):
@@ -446,7 +449,8 @@ def architect_invocation(
 
     The isolation is ``architect_eval_isolation``'s, spread unchanged. The
     write set is derived as ``workflow.py::TaskWorkflow._invoke`` derives a
-    workflow cell's, the full contract set, and only for a confined cell.
+    workflow cell's, the full contract set (with the codex-home rows for a codex
+    candidate), and only for a confined cell.
     The env takes three layers in the order
     ``workflow.py::TaskWorkflow._build_agent_env`` merges them, each winning
     over the one before: the sandbox_tool_env redirect (sandboxed cells only),
@@ -457,7 +461,9 @@ def architect_invocation(
     """
     isolation = architect_eval_isolation(orch_config, worktree)
     confined = isolation['sandbox_modules'] is not None
-    write_set = eval_write_set(worktree, task_id=str(task['id'])) if confined else None
+    write_set = eval_write_set(
+        worktree, task_id=str(task['id']), backend=parse_backend(config.backend),
+    ) if confined else None
     tool_env = sandbox_tool_env(write_set) if write_set is not None else {}
     invocation: dict[str, Any] = {
         'prompt': prompt,
