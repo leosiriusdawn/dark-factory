@@ -429,6 +429,93 @@ def test_a_suppressed_reds_failure_text_reaches_its_deflake_task(tmp_path):
     assert failing_source in evidence['report'], evidence['report']
 
 
+
+#: Task 10240: one test marked security_invariant and one not, both PASSING alone,
+#: in a tree whose config registers the marker.
+SECURITY_PROBE_REL = 'pkg/tests/test_security_probe.py'
+SECURITY_MARKED_NODE_ID = f'{SECURITY_PROBE_REL}::test_guarded'
+SECURITY_UNMARKED_NODE_ID = f'{SECURITY_PROBE_REL}::test_plain'
+_SECURITY_PROBE = """\
+import pytest
+
+
+@pytest.mark.security_invariant
+def test_guarded():
+    assert True
+
+
+def test_plain():
+    assert True
+"""
+
+
+def _make_security_worktree(tmp_path: Path) -> Path:
+    worktree = tmp_path / 'worktree'
+    (worktree / SECURITY_PROBE_REL).parent.mkdir(parents=True)
+    (worktree / SECURITY_PROBE_REL).write_text(_SECURITY_PROBE, encoding='utf-8')
+    (worktree / 'pyproject.toml').write_text(
+        '[tool.pytest.ini_options]\n'
+        'markers = ["security_invariant: guards a security invariant"]\n',
+        encoding='utf-8',
+    )
+    return worktree
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_a_security_invariant_red_that_passes_alone_is_never_suppressed(tmp_path):
+    """Real pytest collects the marker: exit 0 for the marked id is a refusal."""
+    worktree = _make_security_worktree(tmp_path)
+    failing = _failing_result(node_id=SECURITY_MARKED_NODE_ID)
+
+    suppression = asyncio.run(confirm_isolated_rerun_verdict(
+        worktree, _make_config(worktree), [_module_config()], failing,
+        call_site='merge_gate', role='merge',
+    ))
+    rendered = f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
+    assert suppression.verdict is FlakeVerdict.unconfirmable, rendered
+    assert suppression.unconfirmable_reason == 'security_invariant', rendered
+
+    applied = asyncio.run(verify_module.apply_merge_flake_suppression(
+        failing, worktree=worktree, config=_make_config(worktree),
+        module_configs=[_module_config()],
+    ))
+    assert applied.passed is False, applied
+    assert applied.category != 'merge_flake_suppressed', applied
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_an_unmarked_red_beside_it_is_still_suppressed_and_records_both_hosts(tmp_path):
+    """Exit 5 for the unmarked id (nothing selected) still suppresses, and the
+    recorded ledger row names the same host for the red and its re-run."""
+    worktree = _make_security_worktree(tmp_path)
+
+    suppressed = asyncio.run(verify_module.apply_merge_flake_suppression(
+        _failing_result(node_id=SECURITY_UNMARKED_NODE_ID),
+        worktree=worktree, config=_make_config(worktree), module_configs=[_module_config()],
+    ))
+    wired = result_from_json(result_to_json(suppressed))
+    suppression = wired.flake_suppression
+    assert suppression is not None
+    assert suppression.verdict == FlakeVerdict.passes_in_isolation, (
+        f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
+    )
+    assert wired.passed is True
+
+    project_root = tmp_path / 'dispatcher'
+    project_root.mkdir()
+    asyncio.run(flake_recorder.record_merge_flake_suppression(
+        wired, project_root=project_root, project_id='dark_factory',
+        merge_sha='b' * 40, task_id='10240',
+    ))
+    (row,) = [
+        r for r in read_occurrences(ledger_db_path(project_root))
+        if r.call_site == 'merge_gate'
+    ]
+    assert row.test_id == SECURITY_UNMARKED_NODE_ID
+    assert (row.failing_host, row.rerun_host) == (socket.gethostname(), socket.gethostname())
+
 ROOT_PROBE_REL = 'tests/test_root_probe.py'
 ROOT_PROBE_NODE_ID = f'{ROOT_PROBE_REL}::test_ok'
 

@@ -818,6 +818,119 @@ class TestMergeGateReRunsOnlyOnTheFailingHost:
         )
         rerun.assert_not_awaited()
 
+
+#: A pyproject registering the marker the merge gate refuses to suppress.
+_REGISTERS_SECURITY_INVARIANT = (
+    '[tool.pytest.ini_options]\n'
+    'markers = ["security_invariant: guards a security invariant"]\n'
+)
+
+
+class TestSecurityInvariantRedIsNeverSuppressed:
+    """Task 10240: a merge-gate red that includes a ``security_invariant`` test is
+    never suppressed, however its isolated re-run went.  The marker is read by a
+    collection probe (``verify.marker_selects_any``), patched here by attribute as
+    ``run_verification`` is."""
+
+    def _confirm(self, verify_module, tmp_path, *, probe, rerun_passes=True, call_site='merge_gate'):
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        (tmp_path / 'orchestrator' / 'pyproject.toml').write_text(_REGISTERS_SECURITY_INVARIANT)
+        rerun = AsyncMock(
+            return_value=_result(True) if rerun_passes else _rerun_result(TEST_OUTPUT),
+        )
+        with (
+            patch.object(verify_module, 'run_verification', rerun),
+            patch.object(verify_module, 'marker_selects_any', probe),
+        ):
+            s = asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
+                    _failing_result(), call_site=call_site, role=_role_asked_at(call_site),
+                )
+            )
+        return s
+
+    def test_a_marked_red_that_passes_alone_is_unconfirmable(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        probe = AsyncMock(return_value=verify_module.MarkerSelection.SOME)
+        s = self._confirm(verify_module, tmp_path, probe=probe)
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == 'security_invariant', s
+        assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s
+        probe.assert_awaited()
+        assert probe.await_args.kwargs['marker'] == 'security_invariant'
+
+    def test_an_undetermined_probe_is_unconfirmable(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        probe = AsyncMock(return_value=verify_module.MarkerSelection.UNKNOWN)
+        s = self._confirm(verify_module, tmp_path, probe=probe)
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == 'security_invariant_undetermined', s
+
+    def test_an_unmarked_red_that_passes_alone_is_still_suppressible(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        probe = AsyncMock(return_value=verify_module.MarkerSelection.NONE)
+        s = self._confirm(verify_module, tmp_path, probe=probe)
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        probe.assert_awaited()
+
+    def test_a_red_that_fails_alone_stays_fails_in_isolation_unprobed(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        probe = AsyncMock(return_value=verify_module.MarkerSelection.SOME)
+        s = self._confirm(verify_module, tmp_path, probe=probe, rerun_passes=False)
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s
+        probe.assert_not_awaited()
+
+    def test_the_main_probe_never_asks_for_the_marker(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        probe = AsyncMock(return_value=verify_module.MarkerSelection.SOME)
+        s = self._confirm(verify_module, tmp_path, probe=probe, call_site='main_probe')
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        probe.assert_not_awaited()
+
+    def test_a_config_that_does_not_register_the_marker_answers_none_unprobed(
+        self, tmp_path: Path,
+    ) -> None:
+        """The static registration gate: with the marker unregistered, no collection
+        subprocess runs.  Run for real against a tmp tree, a subprocess could only
+        answer UNKNOWN, so NONE here proves the gate answered."""
+        from orchestrator import verify as verify_module
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        (tmp_path / 'orchestrator' / 'pyproject.toml').write_text(
+            '[tool.pytest.ini_options]\nmarkers = ["slow: slow tests"]\n',
+        )
+        run_cmd = AsyncMock(side_effect=AssertionError('no subprocess expected'))
+        with patch.object(verify_module, '_run_cmd', run_cmd):
+            answer = asyncio.run(
+                verify_module.marker_selects_any(
+                    tmp_path, _make_config(tmp_path), _module_config('orchestrator'),
+                    [FAILED_ID], marker='security_invariant',
+                )
+            )
+
+        assert answer is verify_module.MarkerSelection.NONE
+        run_cmd.assert_not_awaited()
+
 class TestConfirmIsolatedRerunVerdictTotality:
     """The whole point of β: the facts both gates drop today as a bare
     `return None` become typed verdicts with named reasons."""
