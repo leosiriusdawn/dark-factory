@@ -22,6 +22,7 @@ from orchestrator.agents.agent_run_home import (
     redirected_home_env,
     write_owner_only_json,
 )
+from orchestrator.agents.mcp_prestart import StdioRelay, stdio_relays
 
 logger = logging.getLogger(__name__)
 
@@ -83,9 +84,16 @@ def zcode_provider_config(model: str, endpoint: ZCodeEndpoint) -> dict[str, Any]
     }
 
 
-def zcode_cli_config(mcp_config: Mapping[str, Any] | None) -> dict[str, Any]:
+def zcode_cli_config(
+    mcp_config: Mapping[str, Any] | None, relays: Iterable[StdioRelay] = (),
+) -> dict[str, Any]:
+    """ZCode's user-scope cli config; a server with a relay is written as its relay entry.
+
+    See plans/zcode-harness-probe-2026-11.md §"MCP startup window".
+    """
+    relay_entries = {relay.name: relay.relay_entry() for relay in relays}
     servers = {
-        name: _zcode_mcp_server(name, server)
+        name: _zcode_mcp_server(name, relay_entries.get(name, server))
         for name, server in (mcp_config or {}).get('mcpServers', {}).items()
     }
     return {'features': {'mcp': bool(servers)}, 'mcp': {'servers': servers}}
@@ -115,6 +123,8 @@ class ZCodeRunHome:
     provider_config_path: Path
     operator_home: Path
     workspace: Path
+    relays: tuple[StdioRelay, ...]
+    log_dir: Path
 
 
 @contextmanager
@@ -132,14 +142,17 @@ def zcode_run_home(
         zcode_dir = root / '.zcode'
         provider_config_path = zcode_dir / 'v2' / 'provider_config.json'
         write_owner_only_json(provider_config_path, zcode_provider_config(model, endpoint))
+        socket_dir = root / 'mcp'
+        relays = stdio_relays(mcp_config, socket_dir)
+        socket_dir.mkdir(mode=0o700)
         cli_config_path = zcode_dir / 'cli' / 'config.json'
         cli_config_path.parent.mkdir(parents=True)
-        cli_config_path.write_text(json.dumps(zcode_cli_config(mcp_config)))
+        cli_config_path.write_text(json.dumps(zcode_cli_config(mcp_config, relays)))
         (zcode_dir / 'AGENTS.md').write_text(system_prompt)
         workspace = _fenced_workspace(root, worktree)
         yield ZCodeRunHome(
             root=root, provider_config_path=provider_config_path, operator_home=operator_home,
-            workspace=workspace,
+            workspace=workspace, relays=relays, log_dir=zcode_dir / 'cli' / 'log',
         )
 
 
@@ -156,6 +169,9 @@ def zcode_spawn_env(base_env: Mapping[str, str], home: ZCodeRunHome) -> dict[str
         **redirected_home_env(base_env, root=home.root, operator_home=home.operator_home),
         'ZCODE_DATA_BASE_DIR': str(home.root),
         'ZCODE_PERSONAL_PROVIDER_CONFIG_FILE': str(home.provider_config_path),
+        # zai-org/ZCode a9fe401e adapters/src/logging/index.ts reads it: the log
+        # lands where unregistered_mcp_servers reads it, whatever ZCode's default.
+        'ZCODE_LOG_DIR': str(home.log_dir),
     }
 
 

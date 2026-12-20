@@ -49,6 +49,8 @@ _ZCODE_HOME = ZCodeRunHome(
     provider_config_path=Path('/run-home/provider_config.json'),
     operator_home=Path('/home/op'),
     workspace=Path('/run-home/workspace'),
+    relays=(),
+    log_dir=Path('/run-home/.zcode/cli/log'),
 )
 
 _UNMOCKED_INVOKE_KWARGS: dict[str, dict[str, Any]] = {
