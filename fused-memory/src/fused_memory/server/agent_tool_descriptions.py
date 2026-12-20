@@ -133,7 +133,7 @@ Refusals. Each comes back before anything is written, with its fix:
 
 Human gates. metadata.execution_class 'operational' (a one-time act no agent can carry out) or 'decision' (it needs a human ruling) turns the task into a gate that escalates to a human; the reply then carries routing_notice. A normal task whose declared files are all gitignored can be delivered by no commit: it is flagged (gitignored_deliverable_warning), and an agent's filing is converted into such a gate. Docs, comment and code edits are agent work: file them normally.
 
-Path scope. A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply's suggested_project, or follow the reply's hint, which says when to correct metadata.files instead and when the audited TOP-LEVEL routing_override_reason applies.
+Path scope. A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation. The reply's remedies list gives each recovery with its when condition and exact action: apply the one entry whose when holds. routing_override_reason, the audited bypass, is a TOP-LEVEL argument, not a metadata key.
 """
 
 UPDATE_TASK_DESCRIPTION = """\
