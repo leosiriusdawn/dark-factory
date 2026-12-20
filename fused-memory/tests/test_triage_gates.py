@@ -836,9 +836,11 @@ def test_an_unmeasured_due_write_stops_full_even_on_a_sparse_window() -> None:
     assert decision.outcome is GateOutcome.STOP and decision.reasons == {GateReason.MISSING_MEASUREMENT}
     assert {f.check for f in decision.findings} == {GateReason.JUDGE_P95, GateReason.SPEND}
     assert all(f.op_ids == (first.op_id,) for f in decision.findings)
-    # A write younger than the evidence grace is not scored yet.
+    # A lost measurement is an integrity failure, not late evidence: it stops
+    # the epoch at once, as it does on a dense window, grace or no grace.
     not_due = _full(ops=ops, now=first.settled_at + timedelta(hours=71))
-    assert GateReason.MISSING_MEASUREMENT not in not_due.reasons
+    assert not_due.outcome is GateOutcome.STOP and GateReason.MISSING_MEASUREMENT in not_due.reasons
+    assert all(f.op_ids == (first.op_id,) for f in not_due.findings)
 
 
 def _sparse_full(health: OperationalHealth) -> RolloutDecision:

@@ -1169,7 +1169,9 @@ def _full(ctx: _Context) -> RolloutDecision:
     # a change applied after the canary cut is promoted over and audited here.
     # Only the counts, the trailing window and the looks are phase-scoped.
     live = ctx.epoch_ops(Arm.TREATED)
-    if stop := [*_harm([op for op in live if op.changed]), *_liveness(ctx)]:
+    # A lost cost measurement is an integrity failure, not late evidence: it
+    # stops the epoch at once, whatever the window's size or the write's age.
+    if stop := [*_harm([op for op in live if op.changed]), *_uncosted(live), *_liveness(ctx)]:
         return ctx.decide(GateOutcome.STOP, stop, metrics)
     unreadable = _unreadable(ctx)
     # Owed evidence falls due a grace after it became owed, which for an answer
@@ -1178,9 +1180,9 @@ def _full(ctx: _Context) -> RolloutDecision:
     due = [op for op in live if op.settled_at <= now - policy.evidence_grace]
     if expired := [*_owed(overdue), *unreadable.expired]:
         return ctx.decide(GateOutcome.STOP, _expired(expired), metrics)
-    # Every due write's own measurements fail closed whatever the window's size;
+    # Every due write's own delivery check fails closed whatever the window's size;
     # only the sample-rate limits below wait for enough recent writes.
-    if unchecked := [*_unchecked([op for op in due if op.changed], delivery=True), *_uncosted(due)]:
+    if unchecked := _unchecked([op for op in due if op.changed], delivery=True):
         return ctx.decide(GateOutcome.STOP, unchecked, metrics)
     window = [op for op in treated if op.settled_at > now - policy.health_window]
     notices: list[GateFinding] = []
