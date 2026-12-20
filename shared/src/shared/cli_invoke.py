@@ -116,6 +116,9 @@ logger = logging.getLogger(__name__)
 
 _CAP_HIT_COOLDOWN_SECS = 5.0
 _MAX_CAP_COOLDOWN_SECS = 300.0
+# The cooldown doublings are clamped here, well past _MAX_CAP_COOLDOWN_SECS,
+# so a huge hit count cannot overflow the float conversion of 2**n.
+_MAX_COOLDOWN_DOUBLINGS = 32
 
 
 def _spends_leased_account(backend: str, invoke_kwargs: Mapping[str, Any]) -> bool:
@@ -256,10 +259,11 @@ def _backend_window_wait_secs(resets_at: datetime | None, hits: int, now: dateti
     """Seconds to wait out a non-pool backend's cap window: the cooldown
     doubling per consecutive hit, or until *resets_at* when that is later. The
     floor holds when a named reset has already passed, so a backend that keeps
-    naming it is never redispatched back to back. The doublings are clamped
-    well past the cap, as in ``_pool_cooldown_secs``, so a long run of hits
-    cannot overflow the float conversion."""
-    backoff = min(_CAP_HIT_COOLDOWN_SECS * 2 ** min(hits - 1, 32), _MAX_CAP_COOLDOWN_SECS)
+    naming it is never redispatched back to back. The doublings stop at
+    ``_MAX_COOLDOWN_DOUBLINGS``."""
+    backoff = min(
+        _CAP_HIT_COOLDOWN_SECS * 2 ** min(hits - 1, _MAX_COOLDOWN_DOUBLINGS), _MAX_CAP_COOLDOWN_SECS,
+    )
     if resets_at is None:
         return backoff
     return max(backoff, (resets_at - now).total_seconds())
@@ -467,13 +471,17 @@ class GiveUp:
 Step = Return | RetryFresh | Wait | GiveUp
 
 
+# The verdicts whose next dispatch re-leases through the gate, so a cap
+# behind them fails over rather than waiting out its banner's reset (row 6).
+_POOL_FAILOVER_VERDICTS = frozenset({AccountVerdict.CAPPED, AccountVerdict.UNATTRIBUTED_CAP})
+
+
 def _pool_cooldown_secs(hits: int, num_accounts: int) -> float:
     """The pool cooldown after *hits* consecutive cap hits: doubles per full cycle, capped.
 
-    The doublings are clamped well past the cap, so a huge hit count cannot
-    overflow the float conversion.
+    The doublings stop at ``_MAX_COOLDOWN_DOUBLINGS``.
     """
-    full_cycles = min((hits - 1) // max(num_accounts, 1), 32)
+    full_cycles = min((hits - 1) // max(num_accounts, 1), _MAX_COOLDOWN_DOUBLINGS)
     return min(_CAP_HIT_COOLDOWN_SECS * 2**full_cycles, _MAX_CAP_COOLDOWN_SECS)
 
 
@@ -520,16 +528,21 @@ def decide(decision: Decision, attempt: AttemptFacts, policy: RetryPolicy) -> St
     # 4: a resume that wedged with no output; re-resuming it repeats the hang.
     if isinstance(outcome, ZeroOutputWedge) and attempt.armed:
         return RetryFresh(FreshReason.WEDGED_RESUME)
-    # 5: a cap no pool account can fail over (ungated, an account-less slot, or
-    # a cap attributed to no account): wait its own window, then resume if
-    # eligible on a pool backend, else retry fresh. A cap never ends the call.
-    if isinstance(outcome, CapHit) and verdict is not AccountVerdict.CAPPED:
+    # 5: a cap no pool account can fail over (ungated, or an account-less
+    # slot): nothing but the cap's own reset makes the next dispatch succeed,
+    # so wait that window, then resume if eligible on a pool backend, else
+    # retry fresh. A cap never ends the call.
+    if isinstance(outcome, CapHit) and verdict not in _POOL_FAILOVER_VERDICTS:
         hits = attempt.cap_hits + 1
         seconds = _backend_window_wait_secs(outcome.resets_at, hits, attempt.observed_at)
         then = Then.RESUME_IF_ELIGIBLE if attempt.leases_account else Then.FRESH
         return _wait_or_give_up(seconds, then, hits, attempt, policy)
-    # 6: the leased account is capped; cool down, then resume if eligible.
-    if verdict is AccountVerdict.CAPPED:
+    # 6: a gated slot's cap: its account is capped, or the cap is attributed to
+    # no account (a lease the pool no longer holds). Either way the next
+    # dispatch re-leases through the gate, which can fail over to a healthy
+    # account and parks a fully capped pool itself, so cool down a pool cycle,
+    # never the banner's reset, then resume if eligible.
+    if verdict in _POOL_FAILOVER_VERDICTS:
         hits = attempt.cap_hits + 1
         seconds = _pool_cooldown_secs(hits, policy.num_accounts)
         return _wait_or_give_up(seconds, Then.RESUME_IF_ELIGIBLE, hits, attempt, policy)
@@ -750,9 +763,10 @@ async def invoke_with_cap_retry(
     Step (return, retry fresh, wait, or give up), and the executor carries
     it out. In particular a near-cap failure is the attempt's own failure
     and is returned (D5), while a cap no pool account can fail over (an
-    ungated call, an account-less slot, or a cap whose token resolves to no
-    account) is waited out at its own window like any other cap, its row
-    recording ``capped_reason='account'`` (the module docstring's rule).
+    ungated call or an account-less slot) is waited out at its own window,
+    and a cap whose token resolves to no account cools down a pool cycle
+    like a capped account's, since the next lease can fail over; either way
+    its row records ``capped_reason='account'`` (the module docstring's rule).
     Nothing but the classifier decides what a cap is: there is no zero-cost
     instant-exit heuristic (D3).
 

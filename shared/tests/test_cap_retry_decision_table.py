@@ -11,11 +11,12 @@ retry policy.  The first matching row wins:
 - 2: ModelNotFound -> Return;
 - 3: a pre-turn CLI rejection with retries left -> RetryFresh(CLI_REJECTION);
 - 4: a zero-output wedge on an armed resume -> RetryFresh(WEDGED_RESUME);
-- 5: a CapHit no pool account can fail over (verdict not CAPPED: ungated,
-  an account-less slot, or an unattributed cap) -> Wait its own window, then
-  RESUME_IF_ELIGIBLE on a pool backend or FRESH otherwise (Leo's rule
-  2026-12-20: an invocation never ends on a cap);
-- 6: verdict CAPPED -> Wait(RESUME_IF_ELIGIBLE);
+- 5: a CapHit no pool account can fail over (verdict NOT_ACCOUNT: ungated,
+  or an account-less slot) -> Wait its own window, then RESUME_IF_ELIGIBLE on
+  a pool backend or FRESH otherwise (Leo's rule 2026-12-20: an invocation
+  never ends on a cap);
+- 6: verdict CAPPED or UNATTRIBUTED_CAP (the next lease can fail over) ->
+  Wait a pool cooldown, never the banner's reset, then RESUME_IF_ELIGIBLE;
 - 7: ServerError -> Return;
 - 8: an armed resume that timed out with progress -> Return;
 - 9: an armed resume the CLI rejected -> RetryFresh(RESUME_REJECTED);
@@ -265,15 +266,6 @@ class TestRowBackendWindow:
         step = decide(decision, _facts(result, observed_at=observed_at), _policy())
         assert step == Wait(seconds=10800.0, then=Then.RESUME_IF_ELIGIBLE, cap_hits=1)
 
-    def test_an_unattributed_cap_waits_its_window_then_resumes_if_eligible(self) -> None:
-        result = _cap()
-        decision = _decision(result, AccountVerdict.UNATTRIBUTED_CAP)
-        assert isinstance(decision.outcome, CapHit)
-        assert decision.outcome.resets_at is not None
-        observed_at = decision.outcome.resets_at - timedelta(hours=3)
-        step = decide(decision, _facts(result, observed_at=observed_at), _policy())
-        assert step == Wait(seconds=10800.0, then=Then.RESUME_IF_ELIGIBLE, cap_hits=1)
-
     def test_an_ungated_non_pool_backend_cap_retries_fresh(self) -> None:
         result = _result(output='You have hit your usage limit.', cost_usd=0.0)
         decision = _decision(result, backend='codex')
@@ -297,28 +289,18 @@ class TestRowBackendWindow:
         )
         assert step == Wait(seconds=300.0, then=Then.FRESH, cap_hits=4001)
 
-    @pytest.mark.parametrize(
-        'verdict',
-        [AccountVerdict.NOT_ACCOUNT, AccountVerdict.UNATTRIBUTED_CAP],
-        ids=['ungated', 'unattributed'],
-    )
-    def test_the_count_bound_gives_up_ungated_or_unattributed(self, verdict) -> None:
+    def test_the_count_bound_gives_up_ungated(self) -> None:
         result = _cap()
         step = decide(
-            _decision(result, verdict), _facts(result), _policy(max_cap_retries=1),
+            _decision(result), _facts(result), _policy(max_cap_retries=1),
         )
         assert isinstance(step, GiveUp)
         assert 'max cap-retries bound (1)' in step.why and step.cap_hits == 1
 
-    @pytest.mark.parametrize(
-        'verdict',
-        [AccountVerdict.NOT_ACCOUNT, AccountVerdict.UNATTRIBUTED_CAP],
-        ids=['ungated', 'unattributed'],
-    )
-    def test_the_wall_clock_bound_gives_up_ungated_or_unattributed(self, verdict) -> None:
+    def test_the_wall_clock_bound_gives_up_ungated(self) -> None:
         result = _cap()
         step = decide(
-            _decision(result, verdict),
+            _decision(result),
             _facts(result, elapsed_secs=61.0),
             _policy(cap_wait_sanity_secs=60.0),
         )
@@ -355,6 +337,29 @@ class TestRowPoolCap:
             _policy(num_accounts=num_accounts),
         )
         assert step == Wait(seconds=seconds, then=Then.RESUME_IF_ELIGIBLE, cap_hits=hits_before + 1)
+
+    @pytest.mark.parametrize(('hits_before', 'seconds'), [(0, 5.0), (2, 10.0)])
+    def test_an_unattributed_cap_cools_down_a_pool_cycle_not_its_banner_reset(
+        self, hits_before: int, seconds: float,
+    ) -> None:
+        # A weekly banner names a reset days away, but the gate re-leases on
+        # the next dispatch and can fail over to a healthy account (a lease
+        # the pool no longer holds, e.g. after a SIGHUP reload removed it).
+        result = _cap()
+        decision = Decision(
+            CapHit(resets_at=NOW + timedelta(days=5), reason='weekly'),
+            AccountVerdict.UNATTRIBUTED_CAP, '', None,
+        )
+        step = decide(decision, _facts(result, cap_hits=hits_before), _policy())
+        assert step == Wait(seconds=seconds, then=Then.RESUME_IF_ELIGIBLE, cap_hits=hits_before + 1)
+
+    def test_an_unattributed_cap_gives_up_once_patience_is_spent(self) -> None:
+        result = _cap()
+        step = decide(
+            _decision(result, AccountVerdict.UNATTRIBUTED_CAP), _facts(result), _policy(max_cap_retries=1),
+        )
+        assert isinstance(step, GiveUp)
+        assert 'max cap-retries bound (1)' in step.why and step.cap_hits == 1
 
     def test_the_count_bound_is_checked_first(self) -> None:
         result = _cap()
@@ -455,17 +460,8 @@ class TestTerminalAndResumeRows:
 
 
 class TestUngated:
-    def test_an_ungated_cap_is_waited_out(self) -> None:
-        result = _cap()
-        decision = Decision(
-            classify_invocation(result, strict_confirm=True), AccountVerdict.NOT_ACCOUNT, '', None,
-        )
-        assert isinstance(decision.outcome, CapHit)
-        assert decision.outcome.resets_at is not None
-        observed_at = decision.outcome.resets_at - timedelta(hours=3)
-        step = decide(decision, _facts(result, observed_at=observed_at), _policy())
-        assert step == Wait(seconds=10800.0, then=Then.RESUME_IF_ELIGIBLE, cap_hits=1)
-
+    # An ungated cap is pinned once, in TestRowBackendWindow
+    # (test_an_ungated_cap_waits_its_window_then_resumes_if_eligible).
     def test_an_ungated_rejected_resume_retries_fresh(self) -> None:
         result = _resume_rejected()
         step = decide(_decision(result), _facts(result, armed=True), _policy())

@@ -40,8 +40,9 @@ async def test_an_unattributed_cap_is_waited_out_and_redispatched():
     """An exact cap the gate cannot attribute is waited out, not returned.
 
     Leo's rule (2026-12-20) supersedes S20 D4: the token resolves to no
-    account (UNATTRIBUTED_CAP), so no failover is possible, and the loop waits
-    the cap's own window and re-dispatches. The capped attempt's row records
+    account (UNATTRIBUTED_CAP), so no account state changes; the loop cools
+    down a pool cycle, as for a capped account, and re-dispatches through a
+    fresh lease that can fail over. The capped attempt's row records
     the account cap and is not the returned one; both rows share one
     invocation_id, and both attempts' cost reaches the session tally.
     """

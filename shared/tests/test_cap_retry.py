@@ -2312,8 +2312,9 @@ class TestCapRetryUnattributedCapHit:
 
     The slot classifies the attempt once; an exact cap it cannot attribute is
     UNATTRIBUTED_CAP. Leo's rule (2026-12-20: an invocation never ends on a
-    cap) supersedes S20 D4, which returned it: decide's row 5 waits the cap's
-    own window and the loop re-dispatches. The capped attempt's row still
+    cap) supersedes S20 D4, which returned it: decide's row 6 cools down a
+    pool cycle (the next lease can fail over) and the loop re-dispatches.
+    The capped attempt's row still
     records the account cap, and its cost joins the session tally like every
     verdict's.
     """
