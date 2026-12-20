@@ -639,39 +639,20 @@ class TriageObserver:
     async def audit_journal(self, limit: int) -> AuditSummary:
         """Reconcile up to *limit* journaled adds past the JOURNAL watermark against the trials.
 
-        A known write is settled from its receipt. An add owed an offer (a
-        triaged category made at or after the epoch was armed) with no trial
-        is a MISSING_OFFER gap when its write_ops row landed, and an
-        INTERRUPTED gap when it did not, since a process death or a recovery
-        path left only its intent. Each is counted once per write_op_id: an attach and its
-        fallback share one id, and the store records each counted id so a
-        later intent of the same write settles UNENROLLED. The watermark
-        then advances to the last row read, so a reopen never recounts.
-        Adds younger than the settle grace wait.
-
-        Dropped ids are flushed first, so a dropped write settles UNENROLLED
-        rather than counting as missing; while any dropped id is still
-        unrecorded, buffered or taken by a flush still in flight, the pass
-        reads nothing, since such a write would read as missing now and as
-        dropped once recorded. A write the observer still owns when its row
-        is reached (its notice queued or in the drainer, or its drop buffered
-        or in a flush, as at close) ends the pass just before that row, the
-        watermark short of it, so it is audited once enrolled or recorded;
-        the rows before it are read.
-        A row that does not decode is counted in ``status()`` and passed;
-        when it was owed an offer it is also an UNDECODABLE_JOURNAL_ROW gap,
-        which the store skips if the write holds a trial.
-        The gap rows and the watermark covering them are persisted as one
-        unit, and only while the watermark still stands where this pass read
-        it: a pass whose watermark moved under it records nothing and reports
-        ``applied=False``; rows it read past the winning pass's position are
-        audited again by the next pass.
-
         *limit* is one store page (1 to ``MAX_PAGE``), refused with
-        ValueError before anything is flushed, read or settled. A pass
-        records at most one gap per row it reads, so its gaps always fit the
-        page that ``record_journal_audit`` accepts, and a bulk bypass is
-        audited one page per pass.
+        ValueError before anything is flushed, read or settled. Adds younger
+        than the settle grace wait. A known write is settled from its
+        receipt; an add owed an offer with no trial is one per-write gap
+        (:func:`_row_gap` names which), counted once per write_op_id; at
+        most one per row read, so a pass's gaps always fit one page. The
+        gaps and the JOURNAL watermark covering them persist as one unit, so
+        a journal range is audited at most once and a reopen never recounts;
+        ``applied`` in the summary says whether this pass was that once.
+
+        The pass reads nothing while a dropped id is not yet recorded, and
+        stops just before a row whose write the observer still owns (handed
+        off, or its drop buffered or in a flush), so that write is audited
+        once enrolled or recorded, never counted missing first.
         """
         require_page(limit)
         await self._counted_flush('audit')
@@ -696,21 +677,20 @@ class TriageObserver:
             if self._observer_owns(row.write_op_id):
                 break
             read += 1
+            outcome: SettleOutcome | None
             try:
                 receipt = await self._receipt(row.write_op_id, row.created_at)
             except UndecodableJournalRow:
-                if _owed_offer(row, epoch):
-                    gap_ids.setdefault(GapReason.UNDECODABLE_JOURNAL_ROW, {})[row.write_op_id] = None
-                continue
-            outcome = (await self._store.settle(receipt)).outcome
-            if outcome is SettleOutcome.UNKNOWN_WRITE_OP:
-                if _owed_offer(row, epoch):
-                    reason = GapReason.MISSING_OFFER if row.write_op_logged else GapReason.INTERRUPTED
-                    gap_ids.setdefault(reason, {})[row.write_op_id] = None
+                outcome = None
             else:
-                settled[outcome] += 1
+                outcome = (await self._store.settle(receipt)).outcome
+                if outcome is not SettleOutcome.UNKNOWN_WRITE_OP:
+                    settled[outcome] += 1
+            reason = _row_gap(row, epoch, outcome)
+            if reason is not None:
+                gap_ids.setdefault(reason, {})[row.write_op_id] = None
         if not read:
-            return AuditSummary(0, MappingProxyType(dict(settled)), MappingProxyType({}), applied=True)
+            return _NOTHING_AUDITED
         result = await self._store.record_journal_audit(JournalAudit(
             epoch_id=epoch.epoch_id, after=after, position=rows[read - 1].rowid,
             gaps={reason: tuple(ids) for reason, ids in gap_ids.items()}, at=now,
@@ -810,6 +790,24 @@ def _owed_offer(row: JournaledAdd, epoch: EpochState) -> bool:
     A triaged category, created at or after the epoch was armed.
     """
     return row.category in _TRIAGED_CATEGORIES and row.created_at >= epoch.armed_at
+
+
+def _row_gap(row: JournaledAdd, epoch: EpochState, outcome: SettleOutcome | None) -> GapReason | None:
+    """The per-write gap the audited *row* is under *epoch*, or None; *outcome* None means it did not decode.
+
+    Only an add owed an offer with no trial is a gap. Its row not decoding is
+    UNDECODABLE_JOURNAL_ROW (the store skips it if the write holds a trial);
+    otherwise it is MISSING_OFFER when its write_ops row landed, and
+    INTERRUPTED when it did not, since a process death or a recovery path
+    left only its intent.
+    """
+    if outcome is not None and outcome is not SettleOutcome.UNKNOWN_WRITE_OP:
+        return None
+    if not _owed_offer(row, epoch):
+        return None
+    if outcome is None:
+        return GapReason.UNDECODABLE_JOURNAL_ROW
+    return GapReason.MISSING_OFFER if row.write_op_logged else GapReason.INTERRUPTED
 
 
 def _measures(capture: TriageCapture, target_state: TargetState, child_sha256: str) -> TrialMeasures:
