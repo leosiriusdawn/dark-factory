@@ -7,6 +7,11 @@ above its floor, still through the battery gate every automatic readmission
 passes.  ``HostQuarantine`` is driven ALONE here, through its public methods,
 over a ``FakeClock``, a real ``EscalationQueue`` on a scratch directory, a
 recording ``EventStore`` and a real ``HostAllocator`` from ``allocator_over``.
+
+A host that stays below its floor raises one dedup'd ``verify_host_low_disk``
+L1, filed on time alone (a benched host takes no dispatch, so a streak says
+nothing about it), re-asserted by every sweep while it is due, and resolved
+when the host is readmitted or by the next process at its start.
 """
 
 from __future__ import annotations
@@ -15,18 +20,22 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
-from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
+from _gate_fixtures import TEST_DEPLOYED_SHA, TEST_DF_REMOTE, TEST_GATE_ROOT, gated_remote_runner
 from _merge_lane_fakes import FakeClock
+from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from pydantic import ValidationError
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.env_probe_seam import EnvProbeSeam
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.host_disk import HostDiskReading
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
+from orchestrator.merge_lane.types import escalation_policy
 from orchestrator.remote_gate import GateIdentity, GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify_runner import (
     MergeVerifySpec,
+    RemoteRunner,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
     VerifyCommand,
@@ -78,6 +87,23 @@ class _Remote:
         return None
 
 
+class _SshRemote(RemoteRunner):
+    """A real RemoteRunner, so the allocator knows its ssh target, that stays below its disk floor."""
+
+    def __init__(self, name: str, ssh_target: str) -> None:
+        super().__init__(
+            name, ssh_target, ssh_target, '/project',
+            df_remote_checkout=TEST_DF_REMOTE, gate_checkouts_path=TEST_GATE_ROOT,
+            deployed_sha=TEST_DEPLOYED_SHA,
+        )
+
+    async def disk_reading(self) -> HostDiskReading | None:
+        return _LOW
+
+    async def launch_remote_reapers(self) -> None:
+        return None
+
+
 class _Events(EventStore):
     """An EventStore that keeps what is emitted instead of writing it."""
 
@@ -93,13 +119,25 @@ class _Events(EventStore):
 
 
 class _Scene:
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, *, remote: Any = None, **knobs: Any) -> None:
         self.tmp_path = tmp_path
         self.clock = FakeClock()
         self.events = _Events()
         self.escalations = EscalationQueue(tmp_path / 'escalations')
-        self.remote = _Remote(_HOST)
-        self.quarantine = HostQuarantine(
+        self.remote = _Remote(_HOST) if remote is None else remote
+        self.config = OrchestratorConfig.model_validate({
+            'project_root': tmp_path,
+            'verify_host_unreachable_escalate_after_n': 100,
+            'verify_host_unreachable_escalate_after_secs': 0,
+            'verify_host_battery': {'floor_percent': 40, 'readmit_percent': 60},
+            **knobs,
+        })
+        self.quarantine = self.quarantine_process()
+        self.allocator = self.quarantine.allocator_over([self.remote])
+
+    def quarantine_process(self) -> HostQuarantine:
+        """A HostQuarantine of a process over this scene's queue, clock and allocator."""
+        quarantine = HostQuarantine(
             clock=self.clock,
             allocator=lambda: self.allocator,
             event_store=lambda: self.events,
@@ -108,16 +146,15 @@ class _Scene:
             verify_hosts=(_HOST,),
             host_holder_reader=lambda: {},
         )
-        self.allocator = self.quarantine.allocator_over([self.remote])
-        self.quarantine.adopt_config(OrchestratorConfig.model_validate({
-            'project_root': tmp_path,
-            'verify_host_unreachable_escalate_after_n': 100,
-            'verify_host_unreachable_escalate_after_secs': 0,
-            'verify_host_battery': {'floor_percent': 40, 'readmit_percent': 60},
-        }))
+        quarantine.adopt_config(self.config)
+        return quarantine
 
-    def bench(self, kind: RunnerUnavailableKind = 'host_disk_pressure', **kwargs: Any) -> None:
-        self.quarantine.bench(_HOST, RunnerUnavailable(f'{kind} bench', kind=kind, **kwargs))
+    def bench(
+        self, kind: RunnerUnavailableKind = 'host_disk_pressure', *,
+        message: str | None = None, **kwargs: Any,
+    ) -> None:
+        reason = f'{kind} bench' if message is None else message
+        self.quarantine.bench(_HOST, RunnerUnavailable(reason, kind=kind, **kwargs))
 
     def row(self) -> dict[str, Any]:
         [row] = [r for r in self.quarantine.host_states(self.clock.now()) if r['name'] == _HOST]
@@ -126,6 +163,13 @@ class _Scene:
     async def sweep(self, *, advance: float = 120.0) -> None:
         self.clock.time += advance
         await self.quarantine.sweep(self.clock.now())
+
+    async def sweep_at(self, at: float) -> None:
+        self.clock.time = at
+        await self.quarantine.sweep(self.clock.now())
+
+    def pending(self, sentinel: str) -> list[Escalation]:
+        return self.escalations.get_by_task(sentinel, status='pending')
 
     def handed_out(self) -> str | None:
         lease = self.allocator.acquire_remote()
@@ -305,3 +349,185 @@ async def test_a_hosts_refusal_benches_it_as_disk_and_the_verify_goes_local(scen
     assert scene.row()['quarantine_class'] == 'disk'
     lease = await scene.allocator.acquire(lambda: object(), policy='prefer_remote')
     assert lease is not None and lease.is_local
+
+
+# ---------------------------------------------------------------------------
+# Task test (f): the verify_host_low_disk alarm
+# ---------------------------------------------------------------------------
+
+_LOW_DISK = f'__verify_host_low_disk__{_HOST}'
+_UNREACHABLE = f'__verify_host_unreachable__{_HOST}'
+_SKEW = f'__verify_host_skew__{_HOST}'
+_ALARM_KNOBS: dict[str, Any] = {
+    'verify_host_low_disk_escalate_after_secs': 1800,
+    'verify_host_unreachable_escalate_after_n': 3,
+    'verify_host_unreachable_escalate_after_secs': 600,
+}
+
+
+@pytest.fixture
+def alarm_scene(tmp_path: Path) -> _Scene:
+    return _Scene(tmp_path, **_ALARM_KNOBS)
+
+
+def _disk_bench(scene: _Scene) -> None:
+    scene.bench(message=f'{_HOST!r} is below its disk floor: {_LOW.describe()}')
+
+
+def test_a_disk_bench_files_its_l1_on_time_alone() -> None:
+    assert escalation_policy('host_disk_pressure', sticky=False) == 'timed'
+
+
+def test_a_disk_episode_is_due_only_once_it_has_lasted_the_knob(alarm_scene: _Scene) -> None:
+    for _ in range(10):
+        alarm_scene.bench()
+    entry = alarm_scene.quarantine.unavailability(_HOST)
+    assert entry is not None and entry.streak == 10
+    start = entry.first_unavailable_at
+
+    assert not entry.alarm_due(start + 1799, after_n=3, after_secs=1800)
+    assert entry.alarm_due(start + 1800, after_n=3, after_secs=1800)
+    assert not entry.alarm_due(start + 10**6, after_n=3, after_secs=0)
+
+
+def test_the_low_disk_alarm_knob_defaults_to_half_an_hour(tmp_path: Path) -> None:
+    config = OrchestratorConfig.model_validate({'project_root': tmp_path})
+
+    assert config.verify_host_low_disk_escalate_after_secs == 1800.0
+
+
+def test_a_negative_low_disk_alarm_knob_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        OrchestratorConfig.model_validate({
+            'project_root': tmp_path, 'verify_host_low_disk_escalate_after_secs': -1,
+        })
+
+
+@pytest.mark.asyncio
+async def test_no_low_disk_l1_before_the_host_has_been_below_its_floor_for_the_knob(
+    alarm_scene: _Scene,
+) -> None:
+    start = alarm_scene.clock.now()
+    _disk_bench(alarm_scene)
+    assert alarm_scene.escalations.get_pending() == []
+
+    for _ in range(4):
+        alarm_scene.clock.time += 60
+        _disk_bench(alarm_scene)
+    assert alarm_scene.escalations.get_pending() == []
+
+    for at in (600, 1200, 1799):
+        await alarm_scene.sweep_at(start + at)
+    assert alarm_scene.escalations.get_pending() == []
+
+
+@pytest.mark.asyncio
+async def test_the_first_sweep_at_the_knob_files_one_low_disk_l1_naming_reason_and_ssh_target(
+    tmp_path: Path,
+) -> None:
+    scene = _Scene(tmp_path, remote=_SshRemote(_HOST, 'leo-laptop.lan'), **_ALARM_KNOBS)
+    start = scene.clock.now()
+    _disk_bench(scene)
+
+    await scene.sweep_at(start + 1800)
+
+    [alarm] = scene.pending(_LOW_DISK)
+    assert (alarm.category, alarm.task_id, alarm.agent_role, alarm.level) == (
+        'verify_host_low_disk', _LOW_DISK, 'orchestrator-verify-host-monitor', 1,
+    )
+    assert _LOW.describe() in alarm.detail
+    assert 'leo-laptop.lan' in alarm.detail
+    assert len(scene.escalations.get_pending()) == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_disk_benches_and_sweeps_keep_one_low_disk_l1(alarm_scene: _Scene) -> None:
+    start = alarm_scene.clock.now()
+    _disk_bench(alarm_scene)
+    await alarm_scene.sweep_at(start + 1800)
+
+    for at in (1900, 2000, 2100):
+        alarm_scene.clock.time = start + at
+        _disk_bench(alarm_scene)
+        await alarm_scene.sweep_at(start + at + 30)
+
+    assert len(alarm_scene.pending(_LOW_DISK)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_low_disk_l1_resolved_while_below_the_floor_is_reopened_by_the_next_sweep(
+    alarm_scene: _Scene,
+) -> None:
+    start = alarm_scene.clock.now()
+    _disk_bench(alarm_scene)
+    await alarm_scene.sweep_at(start + 1800)
+    [alarm] = alarm_scene.pending(_LOW_DISK)
+    alarm_scene.escalations.resolve(alarm.id, 'freed some space, I think')
+
+    await alarm_scene.sweep_at(start + 1920)
+
+    [reopened] = alarm_scene.pending(_LOW_DISK)
+    assert reopened.id != alarm.id
+
+
+@pytest.mark.asyncio
+async def test_a_disk_bench_never_files_an_unreachable_or_skew_alarm(alarm_scene: _Scene) -> None:
+    start = alarm_scene.clock.now()
+    for _ in range(5):
+        _disk_bench(alarm_scene)
+    for at in (600, 1200, 1800, 3600, 7200):
+        await alarm_scene.sweep_at(start + at)
+
+    assert alarm_scene.pending(_UNREACHABLE) == []
+    assert alarm_scene.pending(_SKEW) == []
+    assert alarm_scene.events.of(EventType.verify_host_unreachable) == []
+    assert alarm_scene.events.of(EventType.verify_host_skew) == []
+
+
+@pytest.mark.asyncio
+async def test_a_readmission_at_the_floor_resolves_the_low_disk_l1_on_the_disk_probe(
+    alarm_scene: _Scene,
+) -> None:
+    start = alarm_scene.clock.now()
+    _disk_bench(alarm_scene)
+    await alarm_scene.sweep_at(start + 1800)
+    [alarm] = alarm_scene.pending(_LOW_DISK)
+    alarm_scene.remote.disk = _ENOUGH
+
+    await alarm_scene.sweep_at(start + 1920)
+
+    assert alarm_scene.handed_out() == _HOST
+    assert alarm_scene.pending(_LOW_DISK) == []
+    [closed] = [esc for esc in alarm_scene.escalations.get_by_task(_LOW_DISK) if esc.id == alarm.id]
+    assert closed.status == 'resolved'
+    assert closed.resolution is not None and 'host_disk_probe' in closed.resolution
+    [recovered] = alarm_scene.events.of(EventType.verify_host_recovered)
+    assert (recovered['quarantine_class'], recovered['evidence']) == ('disk', 'host_disk_probe')
+    assert recovered['resolved_escalation_ids'] == [alarm.id]
+
+
+@pytest.mark.asyncio
+async def test_a_new_process_resolves_the_low_disk_l1_its_predecessor_left_open(
+    alarm_scene: _Scene,
+) -> None:
+    start = alarm_scene.clock.now()
+    _disk_bench(alarm_scene)
+    await alarm_scene.sweep_at(start + 1800)
+    assert len(alarm_scene.pending(_LOW_DISK)) == 1
+
+    alarm_scene.quarantine_process().clear_bench_alarms_of_an_earlier_process()
+
+    assert alarm_scene.pending(_LOW_DISK) == []
+
+
+@pytest.mark.asyncio
+async def test_a_zero_knob_never_files_a_low_disk_l1(tmp_path: Path) -> None:
+    scene = _Scene(tmp_path, **{**_ALARM_KNOBS, 'verify_host_low_disk_escalate_after_secs': 0})
+    start = scene.clock.now()
+    for _ in range(5):
+        _disk_bench(scene)
+    for at in (600, 1800, 3600, 36000):
+        await scene.sweep_at(start + at)
+
+    assert scene.pending(_LOW_DISK) == []
+    assert scene.escalations.get_pending() == []
