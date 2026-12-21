@@ -127,6 +127,12 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
         'api_scheduler_clear_override',
         'api_scheduler_reorder_pin_queue',
         'api_scheduler_evict_park',
+        'OverrideBody',
+        'ClearOverrideBody',
+        'ClearableField',
+        'ReorderPinQueueBody',
+        'EvictParkBody',
+        'CancelTicketBody',
     ),
 }
 
@@ -369,11 +375,13 @@ def test_app_py_serves_only_the_shell_routes_itself():
     """
     from dashboard.app import app
 
-    served_by_app = {
-        getattr(route, 'path', None): getattr(route.endpoint, '__name__', repr(route.endpoint))
-        for route in app.routes
-        if getattr(getattr(route, 'endpoint', None), '__module__', None) == 'dashboard.app'
-    }
+    # path -> handler name, for every route whose handler app.py defines.
+    served_by_app: dict[str, str] = {}
+    for route in app.routes:
+        endpoint = getattr(route, 'endpoint', None)
+        path = getattr(route, 'path', None)
+        if isinstance(path, str) and getattr(endpoint, '__module__', None) == 'dashboard.app':
+            served_by_app[path] = getattr(endpoint, '__name__', repr(endpoint))
     extra = sorted(
         f'{path} (handler {name})'
         for path, name in served_by_app.items()

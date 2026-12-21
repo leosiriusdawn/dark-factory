@@ -1365,8 +1365,8 @@ def test_compose_rows_propagates_project_and_project_root():
     """_compose_rows copies project and project_root from input tasks verbatim.
 
     Without these fields the React drawer's ActionsPanel.submit and
-    ActivePinsStrip unpin handlers send empty project_root, causing every
-    override/unpin call to 400 with invalid_project_root.
+    ActivePinsStrip unpin handlers send empty project_root, so every
+    override/unpin call is refused with 422 at ('body', 'project_root').
     """
     from dashboard.data.scheduler import _compose_rows
 
@@ -1413,8 +1413,8 @@ async def test_collect_scheduler_state_enriches_active_tasks_with_project_root(
     """collect_scheduler_state must populate project_root and project on every row.
 
     Regression: the enrichment loop only added task_id; rows were missing
-    project_root and project, causing override/unpin calls to 400 with
-    invalid_project_root.
+    project_root and project, so override/unpin calls were refused for an
+    invalid project_root (now 422 at ('body', 'project_root')).
     """
     from unittest.mock import AsyncMock, patch
 
