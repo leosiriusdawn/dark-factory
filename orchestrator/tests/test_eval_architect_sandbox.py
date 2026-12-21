@@ -453,6 +453,7 @@ class TestArchitectCellRunsUnderItsSandbox:
 
         assert (codex_layout / 'thread-writer-locks').is_dir()
         assert (codex_layout / 'auth.lock').is_file()
+        assert invoke.await_args is not None
         extras = invoke.await_args.kwargs['sandbox_extras']
         root = codex_layout.resolve()
         for row in ('sessions', 'tmp', 'thread-writer-locks', 'shell_snapshots', 'auth', 'auth.lock'):
