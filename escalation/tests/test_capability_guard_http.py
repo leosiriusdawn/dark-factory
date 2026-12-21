@@ -530,10 +530,21 @@ class TestWatcherConnectionHeaders:
     """Row 16: ``watcher_connection_headers()`` sent verbatim over real HTTP.
 
     That mapping is exactly what the harness puts in the supervised watcher's
-    mcp_config. Its levels deny a ``close_only`` resolve on an L2, and its
-    identity stamps ``resolved_by`` on an allowed L1 resolve, overriding a
-    spoofed tool arg. This pins the title-case to lower-case fold between the
-    client's names and the server's ``read_caller_headers`` end to end.
+    mcp_config. The watcher identity's ``ROLE_LEVEL_ALLOWLIST`` ceiling refuses
+    a ``close_only`` resolve on an L2, and the identity stamps ``resolved_by``
+    on an allowed L1 resolve, overriding a spoofed tool arg. So this pins the
+    title-case to lower-case fold of ``IDENTITY_HEADER`` end to end.
+
+    It does NOT observe the levels header: the identity ceiling refuses the L2
+    whether or not a levels value arrives (see
+    ``TestIdentityDerivedCeiling::test_real_watcher_identity_still_capped_without_levels_header``),
+    so part (a) would stay green if that header were lost or widened. The
+    levels value equals the ceiling by construction
+    (``test_authority.py::TestWatcherConnectionHeaders``), and the levels
+    header's case fold is pinned by the cases that send ``LEVELS_HEADER``
+    through ``capability_headers``:
+    ``TestIdentityDerivedCeiling::test_mapped_identity_levels_header_narrows_ceiling``
+    and ``TestMalformedHeaderFailsClosed``.
     """
 
     @pytest.mark.asyncio
@@ -542,7 +553,7 @@ class TestWatcherConnectionHeaders:
     ) -> None:
         base_url, queue = http_server
 
-        # (a) Real watcher headers deny a close_only resolve on an L2 — no mutation.
+        # (a) The watcher identity's ceiling denies a close_only resolve on an L2 — no mutation.
         esc_l2 = _seed(queue, level=2, task_id='task-lockstep-l2')
         result_a = await _resolve_over_http(
             base_url, headers=watcher_connection_headers(),

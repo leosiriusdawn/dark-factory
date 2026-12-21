@@ -36,7 +36,13 @@ from escalation.models import IDENTITY_HEADER, LEVELS_HEADER, Escalation
 pytestmark = pytest.mark.medium
 
 # The capability header names no test module may spell as a literal (C6): they
-# have one home, escalation/src/escalation/models.py.
+# have one home, escalation/src/escalation/models.py. These are the exact
+# title-case wire spellings only. The lower-case keys read_caller_headers looks
+# up (fastmcp's get_http_headers folds names) still appear as literals in the
+# monkeypatched get_http_headers dicts of test_server.py and
+# test_level_forbidden_audit.py; S2's repo-wide C6 scan (task 9760 lineage)
+# owns those. A rename of either constant still fails them, so they cannot
+# drift silently.
 _CAPABILITY_HEADER_NAMES = frozenset({LEVELS_HEADER, IDENTITY_HEADER})
 
 # Modules the C6 scan below skips, as paths relative to ``escalation/tests/``
@@ -273,7 +279,10 @@ class TestHeaderReachesServer:
 
 
 def _spells_capability_header(source: str) -> bool:
-    """True iff *source* has a str ``ast.Constant`` equal to a header name.
+    """True iff *source* has a str ``ast.Constant`` equal to a title-case header name.
+
+    The comparison is case-SENSITIVE: a lower-case spelling is not detected (see
+    the comment on ``_CAPABILITY_HEADER_NAMES`` for where those live and why).
 
     The rule is deliberately BROAD: any bare-name Constant counts, wherever it
     appears -- an assignment, a dict key, a ``setdefault`` argument, an alias
@@ -369,8 +378,12 @@ class TestHeaderNameDetector:
         assert _spells_capability_header(source) is False
 
 
-def test_no_module_spells_a_capability_header_name() -> None:
-    """C6: no module under ``escalation/tests/`` spells a header name literally.
+def test_no_module_spells_a_title_case_capability_header_name() -> None:
+    """C6: no module under ``escalation/tests/`` spells a title-case header name literally.
+
+    Only the exact title-case wire spellings are scanned. The lower-case keys in
+    the monkeypatched ``get_http_headers`` dicts of ``test_server.py`` and
+    ``test_level_forbidden_audit.py`` are left to S2's repo-wide C6 scan.
 
     Every module reads ``LEVELS_HEADER`` / ``IDENTITY_HEADER`` from
     ``escalation.models``, the names' one home, which the server and every
@@ -392,8 +405,9 @@ def test_no_module_spells_a_capability_header_name() -> None:
             sites.append(relpath)
 
     assert sites == [], (
-        f'Expected no module under {tests_dir.name}/ to spell a capability '
-        f'header name ({sorted(_CAPABILITY_HEADER_NAMES)}) as a literal, found: '
+        f'Expected no module under {tests_dir.name}/ to spell a title-case '
+        f'capability header name ({sorted(_CAPABILITY_HEADER_NAMES)}) as a '
+        f'literal, found: '
         f'{sites}.\n'
         'Import LEVELS_HEADER / IDENTITY_HEADER from escalation.models instead. '
         'The one independent pin of the wire values lives in '
