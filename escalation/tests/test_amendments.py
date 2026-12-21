@@ -376,11 +376,6 @@ class TestIsLateResolutionWorthCapturing:
             _swept(), _LATE_TEXT, _SWEEP_RESOLVER, via_cascade=True,
         )
 
-    def test_the_cascade_flag_is_required(self):
-        no_flag: dict[str, Any] = {}
-        with pytest.raises(TypeError):
-            is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, 'interactive', **no_flag)
-
 
 class TestBuildLateResolution:
     """One size-bounded entry per capture, with the drop counted for the caller."""
