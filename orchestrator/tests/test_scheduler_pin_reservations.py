@@ -1033,8 +1033,10 @@ async def test_a_lower_order_prerequisite_still_displaces_a_sticky_head(schedule
     assert w.scheduler.lock_table.try_acquire('H3', ['h3.py'])
     p = make_task('P', 'low', ['h3.py'])
     w.overrides.set_override(w.root, 'P', pinned=True, pin_order=0)
+    offered = w.scheduler.get_tasks
+    assert isinstance(offered, AsyncMock), 'premise: _offer_prerequisites installed the task list'
     w.scheduler.get_tasks = AsyncMock(return_value=[
-        *w.scheduler.get_tasks.return_value,  # type: ignore[attr-defined]
+        *offered.return_value,
         make_task('H3', 'low', ['h3.py'], status='in-progress'),
         p,
     ])
