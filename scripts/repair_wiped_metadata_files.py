@@ -88,8 +88,8 @@ if str(_SHARED_SRC) not in sys.path:
     sys.path.insert(0, str(_SHARED_SRC))
 
 from shared.locking import directory_locks  # noqa: E402
-from shared.mcp_envelope import McpErrorType, write_failure_reason  # noqa: E402
-from shared.mcp_session import McpCallError, McpToolSession  # noqa: E402
+from shared.mcp_envelope import McpErrorType, write_failure_reason  # noqa: E402  # debt: task 6759
+from shared.mcp_session import McpCallError, McpToolSession  # noqa: E402  # debt: task 6759
 
 
 def select_repairable_candidates(

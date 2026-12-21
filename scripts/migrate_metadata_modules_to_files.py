@@ -81,7 +81,7 @@ if str(_SHARED_SRC) not in sys.path:
     sys.path.insert(0, str(_SHARED_SRC))
 
 # scripts/ is this script's own directory, so sys.path[0] when it runs.
-from _task_db_scan import resolve_project_roots  # noqa: E402
+from _task_db_scan import resolve_project_roots  # noqa: E402  # debt: task 6759
 
 # WHY `shared.locking` AND NOT `orchestrator.module_charter.
 # sanitize_files_for_persist`: `orchestrator` is not importable from this
@@ -96,9 +96,13 @@ from _task_db_scan import resolve_project_roots  # noqa: E402
 # branch's sanitizer never sees, so the gate's own predicate is what decides
 # whether that payload could ever be accepted.
 from shared.locking import directory_locks, strip_directory_locks  # noqa: E402
-from shared.mcp_envelope import write_failure_reason  # noqa: E402
-from shared.mcp_idempotency import maybe_inject_client_op_id  # noqa: E402
-from shared.mcp_session import McpCallError, McpFailureKind, McpToolSession  # noqa: E402
+from shared.mcp_envelope import write_failure_reason  # noqa: E402  # debt: task 6759
+from shared.mcp_idempotency import maybe_inject_client_op_id  # noqa: E402  # debt: task 6759
+from shared.mcp_session import (  # noqa: E402  # debt: task 6759
+    McpCallError,
+    McpFailureKind,
+    McpToolSession,
+)
 
 DEFAULT_SERVER = 'http://127.0.0.1:8002'
 
