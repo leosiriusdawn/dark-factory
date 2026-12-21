@@ -136,3 +136,27 @@ class TestCascadeParentIsPersisted:
         stored = _stored(queue, member.id)
         assert stored.status == 'resolved'
         assert stored.cascade_parent_id is None
+
+    def test_a_park_delivers_and_holds_only_the_pending_member(self, queue, fired, caplog):
+        pending = seed_escalation(queue, level=1, task_id='44')
+        closed = seed_escalation(queue, level=1, task_id='45')
+        queue.resolve(closed.id, 'fixed directly', resolved_by='interactive')
+        unparseable_id = 'esc-47-1'
+        (queue.queue_dir / f'{unparseable_id}.json').write_text('{not json')
+        unknown_id = 'esc-48-1'
+        l2 = seed_escalation(
+            queue, level=2, task_id='42',
+            members=[pending.id, closed.id, unparseable_id, unknown_id],
+        )
+        fired.clear()
+
+        with caplog.at_level('WARNING', logger='escalation.queue'):
+            queue.park(l2.id, 'held for a human', resolved_by='interactive')
+
+        assert sorted(e.id for e in fired) == sorted([l2.id, pending.id])
+        assert _stored(queue, pending.id).cascade_parent_id == l2.id
+        assert _stored(queue, closed.id).cascade_parent_id is None
+        warned = [r.getMessage() for r in caplog.records if r.levelname == 'WARNING']
+        assert any(unparseable_id in m and 'unparseable' in m for m in warned)
+        assert any(unknown_id in m and 'not found' in m for m in warned)
+        assert not any(closed.id in m for m in warned)

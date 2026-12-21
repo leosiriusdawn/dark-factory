@@ -312,6 +312,22 @@ class MutationResult:
     record: Escalation | None
 
 
+def _set_cascade_parent_if_unset(parent_id: str) -> Callable[[Escalation], bool]:
+    """The mutate behind both cascade-parent writers: name *parent_id* unless a parent is already named.
+
+    :meth:`EscalationQueue.mark_held_by_parent` (pending tier) and
+    :meth:`EscalationQueue.mark_closed_by_cascade` (terminal tier) differ only
+    in the tier they pass this to.
+    """
+    def set_if_unset(esc: Escalation) -> bool:
+        if esc.cascade_parent_id is not None:
+            return False
+        esc.cascade_parent_id = parent_id
+        return True
+
+    return set_if_unset
+
+
 # Side outputs of a mutate closure (see EscalationQueue._mutate). ONE idiom for
 # every closure: it assigns what it learned under the lock to an enclosing local
 # through `nonlocal`, read back after the mutation returns.  A single value is a
@@ -1594,32 +1610,41 @@ class EscalationQueue:
             for member_id in esc.members:
                 try:
                     held = self.mark_held_by_parent(member_id, escalation_id)
-                    member = held.record
-                    if held.outcome in ('mutated', 'unchanged') and member is not None:
-                        # The attribution stays in memory only (until S2 β2).
-                        member.resolved_by = cascade_resolved_by(escalation_id)
-                        self._deliver(self._resolve_subscription, member)
-                        continue
-                    if held.outcome == 'not_in_root':
-                        member = self.get(member_id)
-                    if held.outcome == 'unparseable':
-                        logger.warning(
-                            'park cascade: member %s of L2 %s is unparseable — skipping',
-                            member_id, escalation_id,
-                        )
-                    elif member is None:
-                        logger.warning(
-                            'park cascade: member %s of L2 %s not found — skipping',
-                            member_id, escalation_id,
-                        )
-                    else:
-                        # Mirror resolve()'s idempotent-member contract: skip members
-                        # that are already resolved/dismissed so that a terminal member
-                        # does not have its task driven to 'blocked' after closure.
-                        logger.debug(
-                            'park cascade: member %s of L2 %s already %s — skipping',
-                            member_id, escalation_id, member.status,
-                        )
+                    match held:
+                        case MutationResult(outcome='mutated' | 'unchanged', record=Escalation() as member):
+                            # The attribution stays in memory only (until S2 β2).
+                            member.resolved_by = cascade_resolved_by(escalation_id)
+                            self._deliver(self._resolve_subscription, member)
+                        case MutationResult(outcome='not_pending', record=Escalation() as member):
+                            # Mirror resolve()'s idempotent-member contract: a member
+                            # already resolved/dismissed must not have its task
+                            # driven to 'blocked' after closure.
+                            logger.debug(
+                                'park cascade: member %s of L2 %s already %s — skipping',
+                                member_id, escalation_id, member.status,
+                            )
+                        case MutationResult(outcome='not_in_root'):
+                            archived = self.get(member_id)
+                            if archived is None:
+                                logger.warning(
+                                    'park cascade: member %s of L2 %s not found — skipping',
+                                    member_id, escalation_id,
+                                )
+                            else:
+                                logger.debug(
+                                    'park cascade: member %s of L2 %s already %s — skipping',
+                                    member_id, escalation_id, archived.status,
+                                )
+                        case MutationResult(outcome='unparseable'):
+                            logger.warning(
+                                'park cascade: member %s of L2 %s is unparseable — skipping',
+                                member_id, escalation_id,
+                            )
+                        case _:
+                            logger.warning(
+                                'park cascade: member %s of L2 %s answered %s — skipping',
+                                member_id, escalation_id, held.outcome,
+                            )
                 except Exception as e:
                     logger.warning(
                         'park cascade: error processing member %s of L2 %s: %s',
@@ -1630,23 +1655,11 @@ class EscalationQueue:
 
     def mark_held_by_parent(self, member_id: str, parent_id: str) -> MutationResult:
         """Persist that pending *member_id* is held by parked L2 *parent_id*; a parent already named is kept."""
-        def hold(esc: Escalation) -> bool:
-            if esc.cascade_parent_id is not None:
-                return False
-            esc.cascade_parent_id = parent_id
-            return True
-
-        return self._mutate_pending(member_id, hold)
+        return self._mutate_pending(member_id, _set_cascade_parent_if_unset(parent_id))
 
     def mark_closed_by_cascade(self, member_id: str, parent_id: str) -> MutationResult:
         """Persist that terminal *member_id* was closed by *parent_id*'s cascade; a parent already named is kept."""
-        def attribute(esc: Escalation) -> bool:
-            if esc.cascade_parent_id is not None:
-                return False
-            esc.cascade_parent_id = parent_id
-            return True
-
-        return self._mutate_terminal(member_id, attribute)
+        return self._mutate_terminal(member_id, _set_cascade_parent_if_unset(parent_id))
 
     def submit_resolved(
         self,
