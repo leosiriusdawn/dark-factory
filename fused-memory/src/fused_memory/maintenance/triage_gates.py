@@ -548,7 +548,7 @@ def _awaiting(owed: Sequence[GateFinding]) -> list[GateFinding]:
 
 def _erased_evidence(ops: Sequence[CohortOp]) -> list[GateFinding]:
     """One ERASED_EVIDENCE notice counting and naming the *ops* whose evidence an erasure withdrew; empty when none."""
-    op_ids = tuple(sorted(op.op_id for op in ops if op.erased_evidence))
+    op_ids = tuple(sorted(op.op_id for op in ops if op.evidence_withdrawn))
     return [GateFinding(GateReason.ERASED_EVIDENCE, observed=len(op_ids), op_ids=op_ids)] if op_ids else []
 
 

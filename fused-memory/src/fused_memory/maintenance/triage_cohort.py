@@ -445,7 +445,7 @@ class CohortOp:
         return frozenset() if self.pair_erased else self._unresolved_flags()
 
     @property
-    def erased_evidence(self) -> bool:
+    def evidence_withdrawn(self) -> bool:
         """An erasure took this change's pair while it still lacked a reader answer or had a pending flag,
         so that evidence is withdrawn rather than owed."""
         return self.pair_erased and bool(self._unanswered_readers() or self._unresolved_flags())
@@ -458,7 +458,7 @@ class CohortOp:
     @property
     def evidence_resolved(self) -> bool:
         """The one definition of resolved evidence: owing nothing, and with nothing an erasure withdrew."""
-        return not self.owes_evidence and not self.erased_evidence
+        return not self.owes_evidence and not self.evidence_withdrawn
 
     @property
     def owed_from(self) -> datetime:
@@ -775,7 +775,7 @@ def cohort_ops(
       owing evidence nobody can ever supply, whatever it owed in between.
       While the pair text exists ε's current answers stand. Otherwise an
       erasure withdraws whatever reader evidence was still owed (the op stays
-      in W and in harm, :attr:`CohortOp.erased_evidence` names it), whereas a
+      in W and in harm, :attr:`CohortOp.evidence_withdrawn` names it), whereas a
       purge of never-resolved evidence keeps it owed.
     """
     _require_aware('now', now)
