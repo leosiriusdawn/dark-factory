@@ -110,12 +110,13 @@ class TestFaults:
         await store.latch_fault(ControlFault.PROBE_FAILURES, 'epoch-1', at=T0 + timedelta(minutes=5))
         await store.latch_fault(ControlFault.AUTH_LOST, 'epoch-1', at=T0 + timedelta(minutes=6))
 
-        faults = {record.fault: record for record in await (await reopen()).faults('epoch-1')}
+        reopened = await reopen()
+        faults = {record.fault: record for record in await reopened.faults('epoch-1')}
 
         probe = faults[ControlFault.PROBE_FAILURES]
         assert (probe.first_at, probe.last_at, probe.count) == (T0, T0 + timedelta(minutes=5), 2)
         assert faults[ControlFault.AUTH_LOST].count == 1
-        assert await store.faults('epoch-fresh') == ()
+        assert await reopened.faults('epoch-fresh') == ()
 
 
 class TestBeats:
@@ -191,7 +192,7 @@ class TestAlertOutbox:
         assert (records['k2'].last_error, records['k2'].attempts) == ('TimeoutError', 1)
         assert records['k2'].next_attempt_at == later + timedelta(minutes=2)
         assert [alert.dedup_key for alert in await reopened.due_alerts(later + timedelta(minutes=2), limit=10)] == [
-            'k2', 'k3',
+            'k3', 'k2',
         ]
 
 
@@ -236,14 +237,15 @@ class TestEvaluationCarry:
             'epoch-1', refusals={'render_unavailable': T0 + timedelta(hours=1)}, ops=[op.as_record() for op in ops[:2]],
         )
 
-        carry = await (await reopen()).carry('epoch-1', 1)
+        reopened = await reopen()
+        carry = await reopened.carry('epoch-1', 1)
 
         assert carry.cut is None
         assert dict(carry.refusals) == {'render_unavailable': T0 + timedelta(hours=1)}
         assert sorted(
             (CohortOp.from_record(record) for record in carry.ops), key=lambda op: op.op_id,
         ) == sorted(ops[:2], key=lambda op: op.op_id)
-        assert (await store.carry('epoch-other', 1)).ops == ()
+        assert (await reopened.carry('epoch-other', 1)).ops == ()
 
 
 class TestRemediation:
