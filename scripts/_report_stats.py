@@ -92,14 +92,20 @@ def parse_window(spec: str, now: datetime) -> tuple[datetime, datetime]:
     reproduced. *now* is a parameter, never read inside.
 
     Raises :class:`argparse.ArgumentTypeError`, echoing the spec, for a
-    malformed, empty or reversed window. A reversed range is rejected rather
-    than swapped: it far more often means bounds pasted backwards.
+    malformed, empty, reversed or out-of-range window. A reversed range is
+    rejected rather than swapped: it far more often means bounds pasted
+    backwards.
     """
     relative = _RELATIVE_RE.fullmatch(spec)
     if relative:
         size = int(relative.group(1))
         unit = 'hours' if relative.group(2) == 'h' else 'days'
-        return (now - timedelta(**{unit: size}), now)
+        try:
+            return (now - timedelta(**{unit: size}), now)
+        except (OverflowError, ValueError) as exc:
+            raise argparse.ArgumentTypeError(
+                f'bad --window {spec!r}: span out of range'
+            ) from exc
 
     if _RANGE_SEP in spec:
         parts = spec.split(_RANGE_SEP)

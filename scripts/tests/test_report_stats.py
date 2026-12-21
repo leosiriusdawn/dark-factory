@@ -173,6 +173,8 @@ def test_date_only_endpoints_are_midnight_utc():
         '', 'd', 'h', '14', '14x', '24hours', '24h ', '24 h', '24H', '1.5d',
         '0d', '0h', '-3d', '-1h', 'fortnight', '..', 'a..b',
         '2026-09-14T00:00:00+00:00..', 'nonsense..alsononsense', '24h\n',
+        # out of range: the span overflows datetime or C int arithmetic
+        '999999999d', '9999999999h', '99999999999d',
     ],
 )
 def test_a_malformed_spec_is_rejected_echoing_the_spec(spec):
