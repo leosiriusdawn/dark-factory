@@ -29,6 +29,7 @@ from dashboard.data.ttl_cache import (
     KeyState,
     SlotPhase,
     TTLCache,
+    reap_detached_refreshes,
 )
 
 pytestmark = pytest.mark.medium
@@ -750,8 +751,6 @@ class TestBypassSweepsAndLogs:
 class TestBoundaryRow5:
     @virtual_clock_test
     async def test_a_wedge_bypasses_caps_joins_heals_and_is_reaped(self):
-        from dashboard.data.ttl_cache import reap_detached_refreshes
-
         cache: TTLCache[object] = TTLCache(CachePolicy(
             ttl_seconds=1, lock_acquire_timeout_seconds=_BOUND, max_live_bypasses_per_key=2,
         ))
@@ -849,16 +848,12 @@ class _ExplodingCache(TTLCache[object]):
 class TestReapDetachedRefreshes:
     @virtual_clock_test
     async def test_a_new_cache_is_reached_by_the_reaper(self):
-        from dashboard.data.ttl_cache import reap_detached_refreshes
-
         cache = _ObservedCache(_bounded())
         await reap_detached_refreshes()
         assert cache.reached == 1, 'every cache enrols itself, so no list can miss one'
 
     @virtual_clock_test
     async def test_the_reap_cancels_awaits_and_forgets_every_in_flight_bypass(self):
-        from dashboard.data.ttl_cache import reap_detached_refreshes
-
         cache: TTLCache[object] = TTLCache(_bounded())
         wedge = await wedge_one_bypass(cache, 'k')
 
@@ -871,15 +866,11 @@ class TestReapDetachedRefreshes:
 
     @virtual_clock_test
     async def test_a_reap_with_nothing_in_flight_returns_zero(self):
-        from dashboard.data.ttl_cache import reap_detached_refreshes
-
         TTLCache(_bounded())
         assert await reap_detached_refreshes() == 0
 
     @virtual_clock_test
     async def test_a_raising_unwind_neither_escapes_nor_strands_its_neighbour(self):
-        from dashboard.data.ttl_cache import reap_detached_refreshes
-
         cache: TTLCache[object] = TTLCache(_bounded())
         # Hostile first, so a reap that stopped at the first raiser would
         # leave its neighbour cancelled but never awaited.
@@ -898,8 +889,6 @@ class TestReapDetachedRefreshes:
     async def test_a_cleanup_that_never_finishes_is_abandoned_and_not_counted(
         self, monkeypatch, caplog,
     ):
-        from dashboard.data.ttl_cache import reap_detached_refreshes
-
         monkeypatch.setattr(shutdown_reap, 'REAP_UNWIND_TIMEOUT_SECONDS', 0.2)
         cache: TTLCache[object] = TTLCache(_bounded())
         stuck = await wedge_one_bypass(cache, 'stuck', _refresh_that_refuses_to_unwind())
@@ -922,8 +911,6 @@ class TestReapDetachedRefreshes:
 
     @virtual_clock_test
     async def test_one_failing_cache_neither_aborts_nor_silences_the_sweep(self, caplog):
-        from dashboard.data.ttl_cache import reap_detached_refreshes
-
         _exploder = _ExplodingCache(_bounded())
         healthy: TTLCache[object] = TTLCache(_bounded())
         wedge = await wedge_one_bypass(healthy, 'k')
@@ -990,8 +977,6 @@ def _a_loop_running_in_another_thread() -> Iterator[asyncio.AbstractEventLoop]:
 
 class TestReapIsScopedToTheRunningLoop:
     async def test_a_bypass_on_a_closed_loop_is_dropped_and_not_counted(self):
-        from dashboard.data.ttl_cache import reap_detached_refreshes
-
         cache: TTLCache[object] = TTLCache(_bounded())
         foreign = _wedge_on_a_loop_that_then_closes(cache, 'from-a-dead-loop')
         assert cache.key_state('from-a-dead-loop').live_bypasses == 1, (
@@ -1010,8 +995,6 @@ class TestReapIsScopedToTheRunningLoop:
         await drain(*mine.callers)
 
     async def test_a_bypass_on_another_live_loop_keeps_counting_and_is_not_cancelled(self):
-        from dashboard.data.ttl_cache import reap_detached_refreshes
-
         cache: TTLCache[object] = TTLCache(_bounded())
         with _a_loop_running_in_another_thread() as foreign_loop:
             theirs = asyncio.run_coroutine_threadsafe(

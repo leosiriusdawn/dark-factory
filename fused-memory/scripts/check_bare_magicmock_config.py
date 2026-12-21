@@ -734,7 +734,6 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_workflow_halt_owner.py': 1,
     # dashboard/tests
     'dashboard/tests/test_db.py': 26,
-    'dashboard/tests/test_mcp_fanout.py': 18,
     'dashboard/tests/test_durability.py': 4,
     'dashboard/tests/test_metrics_curator.py': 4,
     'dashboard/tests/test_api_curator.py': 2,

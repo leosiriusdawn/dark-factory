@@ -53,6 +53,9 @@
 # virtual_clock_test; that entry left.
 # Task 9783 moved the mcp_tool_call budget test into dashboard/tests/test_mcp_client.py
 # under a timing mark, so dashboard/tests/test_memory.py dropped from 7 to 6.
+# Task 9807 moved the TTLCache tests out of dashboard/tests/test_mcp_fanout.py into
+# dashboard/tests/test_ttl_cache.py, on virtual_clock_test, so test_mcp_fanout.py
+# dropped from 33 to 4.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -398,7 +401,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'shared/tests/test_strand_conversion.py': 1,
     'shared/tests/test_uuid_prefix_guard.py': 1,
     # dashboard/tests
-    'dashboard/tests/test_mcp_fanout.py': 33,
+    'dashboard/tests/test_mcp_fanout.py': 4,
     'dashboard/tests/test_db.py': 20,
     'dashboard/tests/test_task_lineage.py': 8,
     'dashboard/tests/test_healthz_deadline.py': 7,
