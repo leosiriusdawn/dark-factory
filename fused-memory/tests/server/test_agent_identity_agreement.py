@@ -10,12 +10,17 @@ refuses (or admits) exactly the two recon spellings.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _hermetic_task_stack import HermeticTaskStack, hermetic_task_stack
 
 from fused_memory.server.tools import create_mcp_server
+
+# The recon write policy's live-workflow probe reads git for a recon caller.
+pytestmark = pytest.mark.medium
 
 _PROJECT_ID = 'dark_factory'
 
@@ -86,3 +91,68 @@ class TestMemoryToolAgreement:
         )
         refused = isinstance(result, dict) and result.get('error_type') == 'DedupExemptNotPermitted'
         assert refused is (agent_id not in _RECON_SPELLINGS), result
+
+
+async def _task_in(stack: HermeticTaskStack, status: str) -> str:
+    task_id = await stack.file_task('B7 agreement probe')
+    if status != 'pending':
+        await stack.backend.set_task_status(task_id, status, stack.root)
+    return task_id
+
+
+class TestTaskToolAgreement:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('agent_id', _B7_INPUTS)
+    async def test_operational_close_refused_for_recon_spellings_only(self, tmp_path: Path, agent_id):
+        async with hermetic_task_stack(tmp_path) as stack:
+            task_id = await _task_in(stack, 'pending')
+            result = await stack.call(
+                'set_task_status',
+                _with_agent(
+                    {
+                        'id': task_id,
+                        'project_root': stack.root,
+                        'status': 'done',
+                        'done_provenance': {
+                            'kind': 'operational-verified',
+                            'escalation_id': 'esc-1',
+                            'note': 'n',
+                        },
+                    },
+                    agent_id,
+                ),
+            )
+        refused = result.get('error') == 'done_provenance_invalid' and 'recon-stage caller' in str(
+            result.get('reason', '')
+        )
+        assert refused is (agent_id in _RECON_SPELLINGS), result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('agent_id', _B7_INPUTS)
+    async def test_in_progress_exit_refused_for_recon_spellings_only(self, tmp_path: Path, agent_id):
+        async with hermetic_task_stack(tmp_path) as stack:
+            task_id = await _task_in(stack, 'in-progress')
+            result = await stack.call(
+                'set_task_status',
+                _with_agent({'id': task_id, 'project_root': stack.root, 'status': 'pending'}, agent_id),
+            )
+            task = await stack.call('get_task', {'id': task_id, 'project_root': stack.root})
+        refused = result.get('error') == 'illegal_transition'
+        assert refused is (agent_id in _RECON_SPELLINGS), result
+        if refused:
+            assert task['status'] == 'in-progress', task
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('agent_id', _B7_INPUTS)
+    async def test_terminal_update_refused_for_recon_spellings_only(self, tmp_path: Path, agent_id):
+        async with hermetic_task_stack(tmp_path) as stack:
+            task_id = await _task_in(stack, 'done')
+            result = await stack.call(
+                'update_task',
+                _with_agent(
+                    {'id': task_id, 'project_root': stack.root, 'metadata': {'probe_note': 'b7'}},
+                    agent_id,
+                ),
+            )
+        refused = result.get('error_type') == 'ReconTerminalWriteRejected'
+        assert refused is (agent_id in _RECON_SPELLINGS), result
