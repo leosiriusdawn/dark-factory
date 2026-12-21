@@ -1284,7 +1284,9 @@ class TickContext:
 
     ``dropped_at_confirmation`` names the claimed winners this tick's store
     re-read refused (:meth:`Scheduler._confirm_claim`), so a later phase does
-    not claim and re-read a row already known to be stale.
+    not claim and re-read a row already known to be stale.  ``refused_by_plan``
+    names the candidates whose own plan refused their claim this tick (a
+    ``QueuedWorkRefusal``), which no phase bumps as a passed-over top.
 
     ``tasks_read_at`` is the wall-clock instant just before this tick's
     ``get_tasks`` read, which the claimant heartbeats in ``tasks`` are judged
@@ -1327,6 +1329,7 @@ class TickContext:
     dispatch_deferred_emitted: bool = False
     scope: DispatchScope = DispatchScope.ANY
     dropped_at_confirmation: set[str] = field(default_factory=set)
+    refused_by_plan: set[str] = field(default_factory=set)
     tasks_read_at: datetime | None = None
     reserve_holds: dict[str, ReserveHold] = field(default_factory=dict)
     sealed_tasks: frozenset[str] = frozenset()
@@ -1413,13 +1416,6 @@ class _Ranking:
 
     def unpinned(self) -> tuple[_Ranked, ...]:
         return tuple(entry for entry in self.by_rank if entry.pin_order is None)
-
-
-@dataclass(frozen=True)
-class _ScanEnd:
-    """A ranked scan that dispatched nothing: the candidates their own plan refused."""
-
-    refused_by_plan: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -7985,8 +7981,10 @@ class Scheduler:
         (``_settle_fairness_on_dispatch``).  Fairness is unchanged by a pin
         (D6): the score-top, the best live candidate by score alone, is taken
         before the scan, and a pinned-tier winner other than it bumps its
-        skip, exactly as a scored winner would; a scan with no winner bumps
-        nobody here, since the scored phase still runs.
+        skip, exactly as a scored winner would.  A scan with no winner bumps
+        nobody here: the scored phase then bumps the score-top unless this
+        tick's store re-read dropped it or its own plan refused it this tick,
+        in either phase (``ctx.refused_by_plan``).
 
         On a lock conflict the scan falls through to the next entry.  The
         first ``pin_reservation_max_active`` lock-blocked, non-deterministic
@@ -8359,7 +8357,8 @@ class Scheduler:
         ``TickOutcome(TaskAssignment)`` on a successful dispatch, or
         ``TickOutcome(None)`` once the scan is exhausted with no acquire
         (the score-top's skip counter is bumped either way it is passed
-        over, unless confirmation dropped it or its own plan refused it).
+        over, unless confirmation dropped it or its own plan refused it this
+        tick, in either phase).
         The score-top is the best live candidate by score alone, pinned-tier
         or not, so a pin changes nobody's fairness (D6). Only an unpinned
         candidate refused its locks counts as refused for the starvation
@@ -8407,10 +8406,7 @@ class Scheduler:
         if isinstance(outcome, TickOutcome):
             return outcome
         # Scan exhausted with no dispatch — the top was also skipped.
-        self._bump_passed_over_top(
-            top.task_id, self._get_modules(top.task), top.tier,
-            dropped=ctx.dropped_at_confirmation, refused_by_plan=outcome.refused_by_plan,
-        )
+        self._bump_passed_over_top(ctx, top.task_id, self._get_modules(top.task), top.tier)
         await self._write_snapshot_best_effort()
         return TickOutcome(None)
 
@@ -8451,7 +8447,7 @@ class Scheduler:
         *,
         top: _Ranked | None,
         heads: PinHeads | None,
-    ) -> TickOutcome | _ScanEnd:
+    ) -> TickOutcome | None:
         """Try *entries* in order and dispatch the first the gates admit: the one scan body of the pin and scored phases.
 
         Every entry is claimed through :meth:`_claim_with_backfill`, so a
@@ -8459,9 +8455,10 @@ class Scheduler:
         *heads* given, a lock-blocked pinned-tier entry takes the pin duties
         (:meth:`_reserve_for_pin`); a pinned-tier entry is never counted as
         refused for the starvation watchdog. With *top* given, a winner other
-        than it bumps its skip. Returns the dispatch's ``TickOutcome``
-        (``TickOutcome(None)`` when the store re-read fails), else a
-        :class:`_ScanEnd`.
+        than it bumps its skip. An entry its own plan refuses is recorded in
+        ``ctx.refused_by_plan``, which every later bump this tick consults.
+        Returns the dispatch's ``TickOutcome`` (``TickOutcome(None)`` when the
+        store re-read fails), else None: the scan dispatched nothing.
         """
         top_modules = self._get_modules(top.task) if top is not None else []
         # One scan, one memo for admission's read-only inputs (task 3823 /
@@ -8478,7 +8475,6 @@ class Scheduler:
         # A plan refusal is not lock contention (the plan, not the lock
         # table, refused it), so it is neither.
         refused: list[str] = []
-        refused_by_plan: set[str] = set()
         try:
             for entry in entries:
                 task_id, task = entry.task_id, entry.task
@@ -8504,7 +8500,7 @@ class Scheduler:
                     continue
                 if outcome is not _ClaimOutcome.CLAIMED:
                     if isinstance(outcome, QueuedWorkRefusal):
-                        refused_by_plan.add(task_id)
+                        ctx.refused_by_plan.add(task_id)
                     if pin_heads is not None and self._holds_pin_reservation(task_id):
                         pin_heads.keep()
                     continue
@@ -8521,16 +8517,13 @@ class Scheduler:
                         # Settle the winner, then count the passed-over top's skip.
                         await self._settle_dispatch(task_id, modules, tier=entry.tier, signal=winner.signal)
                         if top is not None and task_id != top.task_id:
-                            self._bump_passed_over_top(
-                                top.task_id, top_modules, top.tier,
-                                dropped=ctx.dropped_at_confirmation, refused_by_plan=refused_by_plan,
-                            )
+                            self._bump_passed_over_top(ctx, top.task_id, top_modules, top.tier)
                         if grant is not None:
                             self._record_backfill_grant(grant)
                         return await self._finish_dispatch(task_id, winner, modules, tier=entry.tier)
         finally:
             self._backfill_scan_cache = None
-        return _ScanEnd(frozenset(refused_by_plan))
+        return None
 
     def _reserve_for_pin(
         self, ctx: TickContext, entry: _Ranked, pin_order: int, modules: list[str], heads: PinHeads,
@@ -8581,21 +8574,21 @@ class Scheduler:
         return outcome, grant if outcome is _ClaimOutcome.CLAIMED else None
 
     def _bump_passed_over_top(
-        self,
-        top_id: str,
-        top_modules: list[str],
-        top_pri: str,
-        *,
-        dropped: Collection[str],
-        refused_by_plan: Collection[str],
+        self, ctx: TickContext, top_id: str, top_modules: list[str], top_pri: str,
     ) -> None:
-        """Bump the scan's top as passed over, unless confirmation *dropped* it, its own plan refused it, or it was started meanwhile (invariant 11).
+        """Bump the tick's top as passed over, unless this tick's store re-read dropped it, its own plan refused it this tick, or it was started meanwhile (invariant 11).
 
         A plan refusal (a ``QueuedWorkRefusal``) is not lock contention: the
         plan, not the lock table, refused the top, so a skip would not change
-        the answer.
+        the answer.  Both records are tick-wide (``ctx.dropped_at_confirmation``,
+        ``ctx.refused_by_plan``), so a refusal the pin phase met reaches the
+        scored phase's bump.
         """
-        if top_id in dropped or top_id in refused_by_plan or top_id in self._dispatched:
+        if (
+            top_id in ctx.dropped_at_confirmation
+            or top_id in ctx.refused_by_plan
+            or top_id in self._dispatched
+        ):
             return
         self._bump_skip(top_id, top_modules, top_pri)
 
