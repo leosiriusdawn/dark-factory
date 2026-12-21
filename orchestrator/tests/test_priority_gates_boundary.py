@@ -26,6 +26,7 @@ import shlex
 import shutil
 import time
 from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -166,6 +167,7 @@ class _SchedulerRig:
         self.wall = [self._constructed_wall]
         self.mono = [_MONO_AT_CONSTRUCTION]
         self.overrides = OverrideStore(root / 'scheduler_overrides.db')
+        self.event_store = EventStore(root / 'runs.db', 'run-9940')
         self.scheduler = self._build()
         self.scheduler.finish_startup()
 
@@ -176,7 +178,6 @@ class _SchedulerRig:
             psi_admission=PsiAdmissionConfig(enabled=False),
             starvation_watchdog=self.watchdog,
         )
-        self.event_store = EventStore(self.root / 'runs.db', 'run-9940')
         return Scheduler(
             config,
             event_store=self.event_store,
@@ -992,6 +993,7 @@ class TestPinTierBoundary:
 
         snapshot = world.rig.snapshot()
         assert snapshot.effective_priorities['A'] == 'pinned'
+        assert snapshot.effective_priorities['A2'] == 'pinned', 'A2 went out in the pinned tier, not the scored loop'
         assert dict(snapshot.skip_counts) == {'C': 2}
 
     async def test_row_19_a_recorded_pin_queue_is_tried_in_that_order(self, worlds: _Worlds) -> None:
@@ -1043,18 +1045,22 @@ class TestPinTierBoundary:
         assert (snapshot.effective_priorities['T'], snapshot.base_tiers['T']) == ('low', 'low')
 
         store_root = str(tmp_path / 'task-store')
-        backend = SqliteTaskBackend(TaskmasterConfig(project_root=store_root), task_metadata_enforce=True)
-        await backend.start()
-        event_buffer = EventBuffer(db_path=tmp_path / 'task-events.db')
-        ticket_store = TicketStore(tmp_path / 'tickets.db')
-        interceptor: TaskInterceptor | None = None
-        try:
+        async with AsyncExitStack() as opened:
+            backend = SqliteTaskBackend(TaskmasterConfig(project_root=store_root), task_metadata_enforce=True)
+            await backend.start()
+            opened.push_async_callback(backend.close)
+            event_buffer = EventBuffer(db_path=tmp_path / 'task-events.db')
             await event_buffer.initialize()
+            opened.push_async_callback(event_buffer.close)
+            ticket_store = TicketStore(tmp_path / 'tickets.db')
             await ticket_store.initialize()
+            opened.push_async_callback(ticket_store.close)
             interceptor = TaskInterceptor(
                 backend, None, event_buffer, ticket_store=ticket_store,
                 prefix_registry=ProjectPrefixRegistry(project_to_root={resolve_project_id(store_root): store_root}),
             )
+            opened.push_async_callback(interceptor.close)
+
             submitted = await interceptor.submit_task(
                 store_root, title='Pinned at birth', description='Stores the effective-only tier.', priority='pinned',
             )
@@ -1070,12 +1076,6 @@ class TestPinTierBoundary:
             assert updated['error'] == 'pinned_priority_refused', updated
             assert 'set_task_priority_override(pinned=True)' in updated['hint']
             assert (await backend.get_task(task_id, store_root))['priority'] == 'low'
-        finally:
-            if interceptor is not None:
-                await interceptor.close()
-            await ticket_store.close()
-            await event_buffer.close()
-            await backend.close()
 
     async def test_row_24_an_inherited_prerequisite_is_never_auto_pinned_and_its_refusals_are_not_counted(
         self, worlds: _Worlds,
