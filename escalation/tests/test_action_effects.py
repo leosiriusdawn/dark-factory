@@ -149,7 +149,7 @@ class TestTypedActionVocabulary:
         assert {action for action, _, _ in ACTION_EFFECTS} == set(ResolveAction)
 
     def test_resolve_actions_is_the_enum_in_order(self) -> None:
-        assert RESOLVE_ACTIONS == tuple(ResolveAction)
+        assert tuple(ResolveAction) == RESOLVE_ACTIONS
 
     @pytest.mark.parametrize('action', _VALID_ACTIONS)
     def test_record_disposition_per_row(self, action: str) -> None:
