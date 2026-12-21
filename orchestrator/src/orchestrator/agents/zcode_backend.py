@@ -58,6 +58,8 @@ LOG_SERVER_CONNECTED = 'mcp.server.connected'
 LOG_TOOLS_REGISTERED = 'mcp.tools.registered'
 LOG_SERVER_NAME = 'mcpServerName'
 MCP_STARTUP_WINDOW_DOC = 'plans/zcode-harness-probe-2026-11.md §"MCP startup window"'
+# ZCode's per-server protocolVersion for every stdio entry; why: MCP_STARTUP_WINDOW_DOC.
+STDIO_PROTOCOL_VERSION = 'legacy'
 
 CostOf = Callable[[int, int, int], float]
 #: (cmd, env, timeout_seconds) -> the finished zcode process.
@@ -134,6 +136,7 @@ def _zcode_mcp_server(name: str, server: Mapping[str, Any]) -> dict[str, Any]:
             'args': [str(arg) for arg in server.get('args') or []],
             'env': {str(key): str(value) for key, value in (server.get('env') or {}).items()},
             'enabled': True,
+            'protocolVersion': STDIO_PROTOCOL_VERSION,
         }
     if server.get('url') and transport in (None, 'http', 'sse'):
         headers = {'headers': dict(server['headers'])} if 'headers' in server else {}
