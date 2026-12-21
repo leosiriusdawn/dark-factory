@@ -136,15 +136,13 @@ def _clean_sessions():
 
 
 class TestAggregateTimeoutBudget:
-    """The two multi-URL aggregates must thread a budget to every post.
+    """The status and queue reads must thread a budget to every post.
 
     ``metrics.py`` wraps ``get_memory_status`` and ``get_queue_stats`` in
-    ``asyncio.wait_for``, but those wrappers bound the *aggregate*: both
-    functions walk N fused-memory URLs (``get_memory_status`` short-circuits
-    on the first success, ``get_queue_stats`` visits all of them), so the
-    outer bound alone left each individual post free to wait httpx's 10s
-    default — including for a pool slot. The two layers are complementary,
-    not redundant, so both must be present.
+    ``asyncio.wait_for``, but those wrappers bound the whole failover across
+    N fused-memory URLs, so the outer bound alone left each individual post
+    free to wait httpx's 10s default — including for a pool slot. The two
+    layers are complementary, not redundant, so both must be present.
     """
 
     async def test_get_memory_status_threads_budget_across_failover(
@@ -187,43 +185,39 @@ class TestAggregateTimeoutBudget:
         timeouts = [c.kwargs['timeout'] for c in mock_client.post.call_args_list]
         assert timeouts == [10, 10, 10], f'default must stay 10, got {timeouts}'
 
-    async def test_get_queue_stats_threads_budget_to_every_url(self, two_url_config):
+    async def test_get_queue_stats_threads_budget_across_failover(self, two_url_config):
         from dashboard.data.memory import get_queue_stats
 
-        url_a, url_b = two_url_config.fused_memory_urls
+        url_a, _url_b = two_url_config.fused_memory_urls
         stats = {'counts': {'graphiti': 1}, 'oldest_pending_age_seconds': 2.0}
         mock_client = AsyncMock()
-        # get_queue_stats visits ALL urls — two cold sessions, six posts.
-        mock_client.post.side_effect = [
-            *cold_session_responses(stats, url_a),
-            *cold_session_responses(stats, url_b),
-        ]
+        # Both paths would answer; failover reads only the first — one cold
+        # session, three posts.
+        mock_client.post.side_effect = cold_session_responses(stats, url_a)
 
         result = await get_queue_stats(mock_client, two_url_config, timeout=3.0)
 
         assert result.get('offline') is not True, f'expected success: {result}'
-        assert result['counts'] == {'graphiti': 2}, 'both urls must be summed'
+        assert result['counts'] == {'graphiti': 1}, 'one path answers; nothing is summed'
+        assert result['failed_paths'] == []
         timeouts = [c.kwargs['timeout'] for c in mock_client.post.call_args_list]
-        assert timeouts == [3.0] * 6, (
-            f'the budget must reach every post of all N urls, got {timeouts}'
+        assert timeouts == [3.0] * 3, (
+            f'the budget must reach every post of the answering url, got {timeouts}'
         )
 
     async def test_get_queue_stats_default_timeout_is_ten(self, two_url_config):
         """Guard: omitting the budget keeps the pre-existing 10s default."""
         from dashboard.data.memory import get_queue_stats
 
-        url_a, url_b = two_url_config.fused_memory_urls
+        url_a, _url_b = two_url_config.fused_memory_urls
         stats = {'counts': {'graphiti': 1}, 'oldest_pending_age_seconds': 2.0}
         mock_client = AsyncMock()
-        mock_client.post.side_effect = [
-            *cold_session_responses(stats, url_a),
-            *cold_session_responses(stats, url_b),
-        ]
+        mock_client.post.side_effect = cold_session_responses(stats, url_a)
 
         await get_queue_stats(mock_client, two_url_config)
 
         timeouts = [c.kwargs['timeout'] for c in mock_client.post.call_args_list]
-        assert timeouts == [10] * 6, f'default must stay 10, got {timeouts}'
+        assert timeouts == [10] * 3, f'default must stay 10, got {timeouts}'
 
 
 class TestRemainingHelpersThreadTheirBudget:
@@ -236,42 +230,37 @@ class TestRemainingHelpersThreadTheirBudget:
     ``get_wal_status`` had the same shape inside /memory.
     """
 
-    async def test_get_wal_status_threads_budget_to_every_url(self, two_url_config):
+    async def test_get_wal_status_threads_budget_across_failover(self, two_url_config):
         from dashboard.data.memory import get_wal_status
 
-        url_a, url_b = two_url_config.fused_memory_urls
+        url_a, _url_b = two_url_config.fused_memory_urls
         payload = {'stores': {'tasks': {'busy': 0}}}
         mock_client = AsyncMock()
-        # get_wal_status collects from ALL urls — two cold sessions, six posts.
-        mock_client.post.side_effect = [
-            *cold_session_responses(payload, url_a),
-            *cold_session_responses(payload, url_b),
-        ]
+        # Both paths would answer; failover reads only the first — one cold
+        # session, three posts.
+        mock_client.post.side_effect = cold_session_responses(payload, url_a)
 
         result = await get_wal_status(mock_client, two_url_config, timeout=3.0)
 
         assert result.get('offline') is not True, f'expected success: {result}'
-        assert set(result['stores']) == {url_a, url_b}, 'one column per server'
+        assert set(result['stores']) == {url_a}, 'keyed by the answering path only'
         timeouts = [c.kwargs['timeout'] for c in mock_client.post.call_args_list]
-        assert timeouts == [3.0] * 6, (
-            f'the budget must reach every post of all N urls, got {timeouts}'
+        assert timeouts == [3.0] * 3, (
+            f'the budget must reach every post of the answering url, got {timeouts}'
         )
 
     async def test_get_wal_status_default_timeout_is_ten(self, two_url_config):
         from dashboard.data.memory import get_wal_status
 
-        url_a, url_b = two_url_config.fused_memory_urls
+        url_a, _url_b = two_url_config.fused_memory_urls
         payload = {'stores': {}}
         mock_client = AsyncMock()
-        mock_client.post.side_effect = [
-            *cold_session_responses(payload, url_a),
-            *cold_session_responses(payload, url_b),
-        ]
+        mock_client.post.side_effect = cold_session_responses(payload, url_a)
 
         await get_wal_status(mock_client, two_url_config)
 
         timeouts = [c.kwargs['timeout'] for c in mock_client.post.call_args_list]
-        assert timeouts == [10] * 6, f'default must stay 10, got {timeouts}'
+        assert timeouts == [10] * 3, f'default must stay 10, got {timeouts}'
 
     async def test_get_curator_state_threads_budget_across_failover(
         self, two_url_config,
@@ -408,7 +397,7 @@ class TestGetQueueStats:
     """Tests for get_queue_stats."""
 
     async def test_successful_stats(self, dashboard_config):
-        """Returns aggregated queue stats from all reachable servers."""
+        """Returns the queue stats the answering server reports."""
         from dashboard.data.memory import get_queue_stats
 
         handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD)
@@ -416,7 +405,6 @@ class TestGetQueueStats:
         async with httpx.AsyncClient(transport=transport) as client:
             result = await get_queue_stats(client, dashboard_config)
 
-        # 1 server × 3 pending = 3 (all share same transport/handler)
         assert result['counts']['pending'] == 3
         assert result['oldest_pending_age_seconds'] == 5.5
 
@@ -433,12 +421,10 @@ class TestGetQueueStats:
         assert 'http://localhost:9000: ConnectError: refused' in result['error']
         assert 'http://localhost:9001: ConnectError: refused' in result['error']
 
-    async def test_partial_failure_aggregates_available(self, two_url_config):
-        """If some servers are down, aggregate from those that are up.
+    async def test_partial_failure_reads_the_next_path(self, two_url_config):
+        """If the first path is down, the next one answers.
 
         Uses two_url_config [9000, 9001]: port 9000 fails, port 9001 succeeds.
-        Multi-server aggregation (1 server × 3 = 3) is already covered by
-        test_successful_stats; this test focuses on the partial-failure path.
         """
         from dashboard.data.memory import get_queue_stats
 
@@ -447,12 +433,117 @@ class TestGetQueueStats:
         async with httpx.AsyncClient(transport=transport) as client:
             result = await get_queue_stats(client, two_url_config)
 
-        # 1 server (9001) × 3 pending = 3
         assert result['counts']['pending'] == 3
         assert 'offline' not in result
         # Prove both ports were actually contacted
         assert 9000 in handler.ports_seen
         assert 9001 in handler.ports_seen
+
+
+def _raise_for_port(port, exc, handler):
+    """Wrap *handler* so a request to *port* raises *exc* instead of dispatching."""
+
+    async def failing(request: httpx.Request) -> httpx.Response:
+        if request.url.port == port:
+            raise exc
+        return await handler(request)
+
+    return failing
+
+
+def _route_by_port(handlers):
+    """A transport handler dispatching each request to ``handlers[port]``."""
+
+    async def routed(request: httpx.Request) -> httpx.Response:
+        return await handlers[request.url.port](request)
+
+    return routed
+
+
+class TestQueueAndWalFailOverNeverSum:
+    """The queue and WAL reads fail over across network paths to ONE store.
+
+    ``DASHBOARD_FUSED_MEMORY_URLS`` is failover-only, not sharding (DESIGN.md),
+    so a failed first path is recorded, evicted and skipped, and the next
+    path's answer is the whole reading. The queue answer names the paths that
+    failed before the answering one.
+    """
+
+    FAILED = 'http://localhost:9000'
+    ANSWERING = 'http://localhost:9001'
+
+    async def _queue_stats(self, config, transport_handler):
+        from dashboard.data.memory import get_queue_stats
+
+        transport = httpx.MockTransport(transport_handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await get_queue_stats(client, config)
+
+    async def test_a_refused_first_path_fails_over(self, two_url_config, monkeypatch):
+        from dashboard.data import mcp_client
+
+        invalidated = record_invalidations(monkeypatch, mcp_client)
+        handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD, fail_port=9000)
+
+        result = await self._queue_stats(two_url_config, handler)
+
+        assert result['counts'] == _QUEUE_STATS_PAYLOAD['counts']
+        assert result['oldest_pending_age_seconds'] == 5.5
+        assert result['failed_paths'] == [self.FAILED]
+        assert invalidated == [self.FAILED]
+
+    async def test_a_read_error_on_the_first_path_fails_over(
+        self, two_url_config, monkeypatch,
+    ):
+        from dashboard.data import mcp_client
+
+        invalidated = record_invalidations(monkeypatch, mcp_client)
+        handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD)
+
+        result = await self._queue_stats(
+            two_url_config, _raise_for_port(9000, httpx.ReadError('reset'), handler),
+        )
+
+        assert result['counts'] == _QUEUE_STATS_PAYLOAD['counts']
+        assert result['failed_paths'] == [self.FAILED]
+        assert invalidated == [self.FAILED]
+
+    async def test_a_non_object_reply_on_the_first_path_fails_over(
+        self, two_url_config, monkeypatch,
+    ):
+        from dashboard.data import mcp_client
+
+        invalidated = record_invalidations(monkeypatch, mcp_client)
+        handler = _route_by_port({
+            9000: SessionAwareHandler(
+                make_raw_tool_response=lambda: httpx.Response(
+                    200,
+                    json={
+                        'jsonrpc': '2.0', 'id': 1,
+                        'result': {'content': [{'type': 'text', 'text': '[1, 2]'}]},
+                    },
+                    headers={'mcp-session-id': 'test'},
+                ),
+            ),
+            9001: SessionAwareHandler(_QUEUE_STATS_PAYLOAD),
+        })
+
+        result = await self._queue_stats(two_url_config, handler)
+
+        assert result['counts'] == _QUEUE_STATS_PAYLOAD['counts']
+        assert result['failed_paths'] == [self.FAILED]
+        assert invalidated == [self.FAILED]
+
+    async def test_wal_status_is_keyed_by_the_answering_path(self, two_url_config):
+        from dashboard.data.memory import get_wal_status
+
+        stores = {'graphiti': {'busy': 0}}
+        handler = SessionAwareHandler({'stores': stores}, fail_port=9000)
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await get_wal_status(client, two_url_config)
+
+        assert result == {'stores': {self.ANSWERING: stores}}
 
 
 class TestWriteQueueDatum:
@@ -476,6 +567,7 @@ class TestWriteQueueDatum:
             {
                 'pending': 4, 'retry': 1, 'parked': 0, 'dead': 0,
                 'awaiting_operator': 0, 'oldest_pending_age_seconds': 12.5,
+                'failed_paths': [],
             },
             self.MEASURED_AT,
             DatumState.FRESH,
@@ -521,9 +613,29 @@ class TestWriteQueueDatum:
         assert datum.value is not None
         shown = [
             key for key in datum.value
-            if key not in ('awaiting_operator', 'oldest_pending_age_seconds')
+            if key not in ('awaiting_operator', 'oldest_pending_age_seconds', 'failed_paths')
         ]
         assert shown == [s.value for s in (*CLAIMABLE, WriteQueueStatus.DEAD)]
+
+    def test_a_failover_reading_is_fresh_and_names_the_failed_paths(self):
+        from dashboard.data.memory import write_queue_datum
+
+        datum = write_queue_datum(
+            {**self.REACHABLE, 'failed_paths': ['http://localhost:9000']},
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.FRESH
+        assert datum.value is not None
+        assert datum.value['failed_paths'] == ['http://localhost:9000']
+
+    def test_an_answer_without_failed_paths_names_none(self):
+        from dashboard.data.memory import write_queue_datum
+
+        datum = write_queue_datum(self.REACHABLE, measured_at=self.MEASURED_AT)
+
+        assert datum.value is not None
+        assert datum.value['failed_paths'] == []
 
     def test_offline_answer_is_unknown_with_the_verbatim_error(self):
         from dashboard.data.memory import (
@@ -670,17 +782,15 @@ class TestPlanRouteDatum:
         validate_datum(datum, self.MEASURED_AT)
 
 
-# ── the hand-rolled per-URL loops obey the same log policy ──────
+# ── the queue and WAL reads obey the fan-out log policy ─────────
 
 
 class TestAggregatingLoopsLogFailuresAtWarning:
-    """get_queue_stats / get_wal_status visit ALL N urls, not first-success.
+    """A failed path under get_queue_stats / get_wal_status leaves one WARNING.
 
-    They are therefore the paths where a *partial* outage silently
-    under-reports — a summed count quietly missing one server's contribution,
-    a WAL column quietly absent — and at DEBUG that left no journal trace at
-    all. They now share mcp_fanout's transition-only WARNING policy (task
-    3871) instead of each hand-rolling its own level.
+    The next path answers, so a partial outage is otherwise invisible to the
+    caller; mcp_fanout's transition-only WARNING policy (task 3871) keeps a
+    journal trace naming the read and the failed path without flooding.
     """
 
     async def test_get_queue_stats_partial_failure_warns_once_per_url(
@@ -694,7 +804,7 @@ class TestAggregatingLoopsLogFailuresAtWarning:
             async with httpx.AsyncClient(transport=transport) as client:
                 result = await get_queue_stats(client, two_url_config)
 
-        assert 'offline' not in result, 'the reachable server still aggregates'
+        assert 'offline' not in result, 'the reachable server still answers'
         warnings = [
             r.getMessage() for r in caplog.records
             if r.levelno == logging.WARNING and r.name == 'dashboard.data.mcp_fanout'
@@ -750,18 +860,15 @@ class TestAggregatingLoopsLogFailuresAtWarning:
         )
 
 
-# ── one hung url must not starve the hand-rolled per-URL loops ──
+# ── one hung path must not starve the queue and WAL reads ───────
 
 
-class TestHandRolledLoopsBoundEachUrl:
-    """get_queue_stats / get_wal_status visit ALL N urls, in a plain for-loop.
+class TestQueueAndWalBoundEachPath:
+    """A path that accepts the request and goes silent is bounded and skipped.
 
-    Neither goes through ``first_success``, so neither inherited its
-    whole-operation deadline: a url that accepted the request and then went
-    silent parked the loop forever, and the remaining urls were never visited —
-    the aggregate simply never returned. Each url now gets the same
-    ``call_with_deadline`` bound, after which the hung url is logged,
-    invalidated and skipped.
+    get_queue_stats / get_wal_status fail over through ``first_success``, so
+    each path's attempt carries its whole-operation deadline; on expiry the
+    hung path is logged, invalidated and skipped, and the next path answers.
 
     Both run on shared/src/shared/testing_virtual_clock.py::virtual_clock_test.
     The outer ``asyncio.wait_for(..., 5)`` is mandatory: without it a regression
@@ -780,13 +887,13 @@ class TestHandRolledLoopsBoundEachUrl:
         )
 
     @virtual_clock_test
-    async def test_get_queue_stats_skips_the_hung_url_and_aggregates_the_rest(
+    async def test_get_queue_stats_skips_the_hung_path_and_reads_the_next(
         self, two_url_config, monkeypatch,
     ):
-        from dashboard.data import memory
+        from dashboard.data import mcp_client
         from dashboard.data.memory import get_queue_stats
 
-        invalidated = record_invalidations(monkeypatch, memory)
+        invalidated = record_invalidations(monkeypatch, mcp_client)
         hung = 'http://localhost:9000'
         handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD, hang_port=9000)
         transport = httpx.MockTransport(
@@ -799,22 +906,23 @@ class TestHandRolledLoopsBoundEachUrl:
             )
 
         assert 'offline' not in result, (
-            f'the healthy server must still aggregate, got {result}'
+            f'the healthy server must still answer, got {result}'
         )
         assert result['counts']['pending'] == 3, (
-            f"port 9001's contribution must be present, got {result}"
+            f"port 9001's reading must be served, got {result}"
         )
-        assert 9001 in handler.ports_seen, 'the loop must reach the second url'
+        assert result['failed_paths'] == [hung]
+        assert 9001 in handler.ports_seen, 'the failover must reach the second url'
         assert invalidated == [hung], "the hung url's session must be evicted"
 
     @virtual_clock_test
-    async def test_get_wal_status_skips_the_hung_url_and_reports_the_rest(
+    async def test_get_wal_status_skips_the_hung_path_and_reads_the_next(
         self, two_url_config, monkeypatch,
     ):
-        from dashboard.data import memory
+        from dashboard.data import mcp_client
         from dashboard.data.memory import get_wal_status
 
-        invalidated = record_invalidations(monkeypatch, memory)
+        invalidated = record_invalidations(monkeypatch, mcp_client)
         hung = 'http://localhost:9000'
         stores = {'graphiti': {'busy': 0}}
         handler = SessionAwareHandler({'stores': stores}, hang_port=9000)
@@ -833,7 +941,7 @@ class TestHandRolledLoopsBoundEachUrl:
         assert result['stores'] == {'http://localhost:9001': stores}, (
             f"only port 9001's per-url entry is expected, got {result}"
         )
-        assert 9001 in handler.ports_seen, 'the loop must reach the second url'
+        assert 9001 in handler.ports_seen, 'the failover must reach the second url'
         assert invalidated == [hung], "the hung url's session must be evicted"
 
 # ── Every reply failure is typed (task 6722, B9) ────────────────
