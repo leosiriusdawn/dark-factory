@@ -280,8 +280,8 @@ def classify_fanout_failure(exc: BaseException) -> FanoutFailureKind:
 # that forgot to.
 #
 # This is a BACKSTOP, not a latency target: it is ~950x below the 19.8h hang
-# that motivated it, and callers needing tight latency keep their own enclosing
-# ``asyncio.wait_for`` (metrics.py does, at 2-5s).
+# that motivated it, and callers needing tight latency pass a tighter
+# ``per_url_timeout`` (metrics.py does, at ``enclosing_deadline`` of 5s).
 _DEFAULT_PER_URL_DEADLINE_SECONDS = 75.0
 
 # ── why a per-HTTP-request budget cannot bound the operation ────────
@@ -332,9 +332,7 @@ _DEFAULT_PER_URL_DEADLINE_SECONDS = 75.0
 # Most live :func:`first_success` call sites carry no enclosing deadline of
 # their own — measured under task 4958: ``app::_mcp_write_proxy`` (the
 # ``cancel_ticket`` and scheduler write proxy), the three ``tasks`` sites, and
-# ``scheduler``'s. Only ``metrics`` wraps its own inner call, and it
-# had to hand-convert ``TimeoutError`` into ``ValueError`` to do so. Those
-# unwrapped sites are precisely the ones that could park forever, and they are
+# ``scheduler``'s. Those unwrapped sites are precisely the ones that could park forever, and they are
 # outside this module — so an opt-in parameter would have left the hole open
 # for exactly the population it exists to protect.
 
@@ -480,9 +478,7 @@ async def call_with_deadline(
     The shared layering primitive for this cluster: an MCP ``timeout`` is a
     per-HTTP-request budget and cannot bound an operation (see the note beside
     :data:`_DEFAULT_PER_URL_DEADLINE_SECONDS`), so a hard bound has to come
-    from an enclosing deadline. ``task_runtime``, ``metrics`` and
-    ``merge_halt`` each hand-rolled that pairing; this is the one copy the
-    fan-out helpers use.
+    from an enclosing deadline. This is the one copy the fan-out helpers use.
 
     ``deadline=None`` means :data:`_DEFAULT_PER_URL_DEADLINE_SECONDS`, resolved
     HERE at *call* time rather than captured as a def-time default argument, so
@@ -546,12 +542,6 @@ async def first_success(
     to the next URL, unless ``ambiguous_result`` is given (see below). Any
     other exception type propagates uncaught.
 
-    Before the builtin ``TimeoutError`` was listed there, it propagated
-    uncaught (it is not a ``httpx.TimeoutException``), which is why
-    ``metrics.py`` hand-converts ``TimeoutError`` into ``ValueError`` before
-    calling in. That conversion is still correct — it happens before this
-    frame sees the exception — and is deliberately left in place.
-
     If every URL fails, returns ``offline_result(errors)`` where *errors*
     is the list of collected ``f'{url}: {e}'`` strings — letting each
     caller reproduce its own existing offline shape (e.g.
@@ -604,10 +594,8 @@ async def first_success(
     call sites (``app.py``'s MCP-write proxy, the three ``tasks.py`` sites,
     ``scheduler.py``'s) have no enclosing deadline of their own and are the
     ones that can park forever; a default-on bound closes that for them without
-    editing any of them, and is non-binding for the callers that already wrap
-    in their own 2-5s ``asyncio.wait_for``. A caller wanting a looser bound
-    passes a larger float; a caller wanting a tighter one keeps its own
-    enclosing ``wait_for``. Expiry is an ordinary per-URL failure: it is logged,
+    editing any of them. A caller wanting a different bound passes its own
+    float, as ``metrics.py`` does. Expiry is an ordinary per-URL failure: it is logged,
     collected, invalidated and fallen through like any other, except under
     ``ambiguous_result``, where it counts as ambiguous and ends the fan-out.
 

@@ -261,9 +261,7 @@ class TestFirstSuccessTimeoutIsAFailure:
     raising the builtin (the type ``asyncio.wait_for`` raises on expiry)
     escaped first_success's catch tuple entirely and propagated to the caller,
     skipping the WARNING, the collected error string and the session teardown.
-    ``metrics.py`` hand-converts ``TimeoutError`` into ``ValueError`` before it
-    can reach here precisely because of that gap; catching it directly closes
-    it for the call sites that do not.
+    Catching it directly closes that gap for every call site.
     """
 
     async def test_timeout_error_falls_through_and_invalidates(self, caplog, invalidated):
