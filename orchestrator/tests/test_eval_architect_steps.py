@@ -575,6 +575,17 @@ class _FakeArtifacts:
         return self._plan
 
 
+def _base_without_sandbox(project_root: Path) -> OrchestratorConfig:
+    """A cell base config whose sandbox is off.
+
+    The worktree is a bare tmp dir, not a linked worktree, so the sandbox write
+    set cannot be derived; these cells are not about the sandbox.
+    """
+    return eval_base_config(project_root).model_copy(
+        update={'sandbox': SandboxConfig(enabled=False)},
+    )
+
+
 @dataclasses.dataclass
 class _Cell:
     """One architect cell's doubles, the deps that carry them, and what they saw."""
@@ -596,12 +607,9 @@ class _Cell:
         return _arch_task(project_root=str(self.project_root))
 
     def orch_config(self) -> OrchestratorConfig:
-        # The worktree is a bare tmp dir, not a linked worktree, so the sandbox
-        # write set cannot be derived; these cells are not about the sandbox.
-        base = eval_base_config(self.project_root).model_copy(
-            update={'sandbox': SandboxConfig(enabled=False)},
+        return runner.build_eval_orch_config(
+            _CFG, self.task, _base_without_sandbox(self.project_root),
         )
-        return runner.build_eval_orch_config(_CFG, self.task, base)
 
 
 def _cell(
@@ -1134,19 +1142,11 @@ class TestRunArchitectEvalComposesTheSteps:
         cell.invoke.assert_not_awaited()
 
 
-
-def _base_without_sandbox(tmp_path: Path) -> OrchestratorConfig:
-    """A cell base config whose sandbox is off: the tmp worktree is not a linked worktree."""
-    return eval_base_config(tmp_path).model_copy(
-        update={'sandbox': SandboxConfig(enabled=False)},
-    )
-
-
 @pytest.mark.asyncio
 class TestRunArchitectEvalOwnsTheCellsGate:
     """One gate spans the cell: the architect and the plan judge both ride it (task 14765)."""
 
-    async def test_an_omitted_gate_is_built_once_ridden_by_both_and_shut_down_after_the_judge(
+    async def test_an_omitted_gate_is_built_once_ridden_by_the_architect_handed_to_the_judge_and_shut_down_after_it(
         self, tmp_path: Path,
     ):
         order: list[str] = []
@@ -1165,6 +1165,10 @@ class TestRunArchitectEvalOwnsTheCellsGate:
 
         cell.judge.assert_awaited_once()
         cell.gate_factory.assert_awaited_once()
+        # Built from the cell's own config, the one the architect's prompt is
+        # built from, not from base_config or a fresh default.
+        cell.build_prompt.assert_awaited_once()
+        assert cell.gate_factory.await_args.args[0] is cell.build_prompt.await_args.args[0]
         gate.before_invoke.assert_awaited()
         assert cell.judge.call_args.kwargs['usage_gate'] is gate
         gate.shutdown.assert_awaited_once()
