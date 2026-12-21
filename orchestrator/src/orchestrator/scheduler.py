@@ -4159,8 +4159,12 @@ class Scheduler:
         delivers nothing, so the findings recur next tick.  A capped task
         waiting on a full cap is not re-delivered until a slot frees, and
         leaves the waiting cohort once it is a candidate that no longer fires
-        a pinning gate (a hot-reload) or the watchdog is disabled.  Every pass
-        ends by syncing the cap L1 with the cohort.  Called once per tick by
+        a pinning gate (a hot-reload) or the watchdog is disabled.  A
+        candidate already in the pinned tier, a prerequisite of a pin with no
+        pinned row of its own, fires no pinning gate (:meth:`_starvation_findings`),
+        and the scan never counts its lock refusals (:meth:`_scan`), so the
+        watchdog neither counts refusals for nor pins it (task 9939).  Every
+        pass ends by syncing the cap L1 with the cohort.  Called once per tick by
         ``_phase_starvation``, whose try/except keeps a watchdog failure from
         ever aborting the tick (PROPERTY 1).
         """
@@ -4178,7 +4182,7 @@ class Scheduler:
             1 for row in ctx.overrides.values()
             if row.pinned and row.source is OverrideSource.STARVATION_WATCHDOG
         )
-        all_findings = self._starvation_findings(candidates, ctx.overrides, now)
+        all_findings = self._starvation_findings(candidates, ctx.overrides, ctx.pin_orders, now)
         firing = {f.facts.task_id for f in all_findings if f.gate.pins}
         state.drop_waiting([
             tid for tid in state.waiting() if tid in candidates and tid not in firing
@@ -4249,12 +4253,20 @@ class Scheduler:
         self,
         candidates: Mapping[str, dict[str, Any]],
         overrides: Mapping[str, OverrideRow],
+        pin_orders: Mapping[str, int],
         now: datetime,
     ) -> list[Finding]:
         """Classify every candidate not yet escalated or free to be pinned again; the predicate's firings.
 
         An escalated task free to be pinned again counts only on a pinning
-        gate: its first escalation still speaks for anything else.
+        gate: its first escalation still speaks for anything else.  A
+        pinning-gate firing is dropped for a task in the pinned tier
+        (*pin_orders*) with no pinned row of its own, an unfinished
+        prerequisite of a pin: it is already ahead of every unpinned
+        candidate, so a watchdog pin would add nothing and take an auto-pin
+        slot (plans/priority-at-later-gates-prd.md D6).  A task with its own
+        pinned row is still reported as its owner's, and the non-pinning
+        gates still fire.
         """
         cfg = self.config.starvation_watchdog
         parks = self.lock_table.snapshot_parks()
@@ -4278,9 +4290,17 @@ class Scheduler:
             gate = classify(facts, cfg)
             if gate is None or (escalated and not gate.pins):
                 continue
+            if gate.pins and tid in pin_orders and not self._has_own_pin(tid, overrides):
+                continue
             blockers = tuple(self.lock_table.blockers(tid, self._get_modules(task)))
             findings.append(Finding(facts, gate, blockers))
         return findings
+
+    @staticmethod
+    def _has_own_pin(task_id: str, overrides: Mapping[str, OverrideRow]) -> bool:
+        """Whether *task_id* has a pinned override row of its own, rather than a pin it inherits."""
+        row = overrides.get(task_id)
+        return row is not None and row.pinned
 
     def _may_pin_again(self, task_id: str, overrides: Mapping[str, OverrideRow]) -> bool:
         """Whether *task_id*'s last watchdog pin lapsed unstarted and no override row stands for it."""
