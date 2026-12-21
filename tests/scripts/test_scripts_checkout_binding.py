@@ -1,9 +1,11 @@
 """``scripts/_checkout.py`` binds the importing script's own checkout.
 
 Contract: ``plans/review-all-s25-scripts-instruments-prd.md`` C1/D2. Every test
-runs a real interpreter against a COPY of the module laid out as a checkout under
-``tmp_path``, with a decoy ``shared``/``sampler`` on ``PYTHONPATH`` outside it;
-nothing here imports ``_checkout`` in-process.
+runs a real interpreter with a decoy ``shared``/``sampler``/``fused_memory`` on
+``PYTHONPATH`` outside the checkout; nothing here imports ``_checkout``
+in-process. Most tests run a COPY of the module laid out as a checkout under
+``tmp_path``; the per-script probe imports each script from this checkout's own
+``scripts/``.
 """
 from __future__ import annotations
 
@@ -279,18 +281,22 @@ _IMPORT_THEN_PRINT_MEMBER_FILES = (
     'print(shared.__file__); print(sampler.__file__); print(fused_memory.__file__)'
 )
 
+# The ``shared`` entry is a decoy member on the toolkit path: run_vllm_eval puts
+# RUNPOD_TOOLKIT_PATH on sys.path BEFORE ``import _checkout``, so the member srcs
+# stay ahead of the toolkit, and reversing that order makes its probe resolve it.
 _STUB_RUNPOD_TOOLKIT: Mapping[str, str] = MappingProxyType({
-    '__init__.py': '',
-    'compute.py': 'class PodStatus:\n    pass\n\n\nclass RunPodClient:\n    pass\n',
-    'config.py': 'class RunPodConfig:\n    pass\n',
+    'runpod_toolkit/__init__.py': '',
+    'runpod_toolkit/compute.py': 'class PodStatus:\n    pass\n\n\nclass RunPodClient:\n    pass\n',
+    'runpod_toolkit/config.py': 'class RunPodConfig:\n    pass\n',
+    'shared/__init__.py': '',
 })
 
 
 def _stub_runpod_toolkit(tmp_path: Path) -> Path:
     toolkit = tmp_path / 'runpod-toolkit'
-    (toolkit / 'runpod_toolkit').mkdir(parents=True)
-    for name, source in _STUB_RUNPOD_TOOLKIT.items():
-        (toolkit / 'runpod_toolkit' / name).write_text(source, encoding='utf-8')
+    for relative, source in _STUB_RUNPOD_TOOLKIT.items():
+        (toolkit / relative).parent.mkdir(parents=True, exist_ok=True)
+        (toolkit / relative).write_text(source, encoding='utf-8')
     return toolkit
 
 
