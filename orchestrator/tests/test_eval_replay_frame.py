@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from _eval_refusal import refused_agent_result
+from _eval_refusal import REFUSAL_COST_USD, refused_agent_result
 from shared.cli_result import AgentResult
 
 from orchestrator.review_lineage import RetiredReview
@@ -181,6 +181,7 @@ class TestPlanOnlyCliBriefsInReplayFrame:
 
         assert r.exit_code == 0, r.output
         assert json.loads(fixture.read_text())['plan']['steps']
+        assert f'cost=${REFUSAL_COST_USD + 0.5:.2f}' in r.output
         assert invoke_agent.await_count == 2
         sleep.assert_awaited_once()
 
