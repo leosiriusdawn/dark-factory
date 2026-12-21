@@ -32,16 +32,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sqlite3
 import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import _checkout as _checkout
+from _report_stats import WINDOW_GRAMMAR, parse_instant, parse_window
 from shared.invocation_attempts import invocation_key_sql_sync, returned_attempt_sql_sync
 from shared.project_layout import default_project_root, runs_db
 
@@ -50,12 +50,6 @@ def default_runs_db() -> Path:
     """The main checkout's runs.db: data/ is gitignored, so no task worktree has a live store."""
     return runs_db(default_project_root())
 
-
-# A trailing-window spec: N hours or N days, N a POSITIVE integer. Anchored so
-# '24' and '24x' are both rejected rather than silently truncated to 24, and
-# leading digit 1-9 so '0h' is rejected too: an empty window renders a truthful
-# $0.00 of spend, which reads as a measurement rather than as a typo.
-_WINDOW_RE = re.compile(r'^([1-9]\d*)([hd])$')
 
 # orchestrator/src/orchestrator/routing.py::model_rejection_reason returns
 # exactly these four; resolve_route namespaces each as "<layer>:<reason>"
@@ -1197,36 +1191,16 @@ def _first_line(text: str) -> str:
     return f"{lines[0]} \N{HORIZONTAL ELLIPSIS} +{dropped} line{'' if dropped == 1 else 's'}"
 
 
-def _parse_window(spec: str) -> timedelta:
-    """Parse a `<N>h` / `<N>d` trailing-window spec, N a positive integer.
-
-    Anchored: '24' and '24x' must both be rejected rather than silently
-    truncated to 24 hours — a truncation would move the window every spend
-    figure is measured over without saying so.  '0h' is rejected for the same
-    reason: an empty window reports $0.00, which reads as a measurement.
-    """
-    match = _WINDOW_RE.match(spec)
-    if not match:
-        raise argparse.ArgumentTypeError(
-            f'bad --window {spec!r}: expected <N>h or <N>d with N positive, '
-            f'e.g. 24h or 14d.'
-        )
-    size = int(match.group(1))
-    return timedelta(hours=size) if match.group(2) == 'h' else timedelta(days=size)
-
-
 def parse_moment(spec: str) -> datetime:
-    """Parse an ISO-8601 instant, reading a naive one as UTC.
+    """Parse an ISO-8601 instant, reading a naive one as UTC, for argparse ``type=``.
 
-    Naive-means-UTC rather than naive-means-local: the store is UTC throughout,
-    and silently shifting a hand-typed bound by the host's offset would move
-    the window without saying so.
+    The raising form of scripts/_report_stats.py::parse_instant: junk raises
+    :class:`argparse.ArgumentTypeError` rather than returning ``None``.
     """
-    try:
-        parsed = datetime.fromisoformat(spec)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f'bad ISO-8601 instant {spec!r}: {exc}') from exc
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    parsed = parse_instant(spec)
+    if parsed is None:
+        raise argparse.ArgumentTypeError(f'bad ISO-8601 instant {spec!r}')
+    return parsed
 
 
 def _parse_role_ceiling(spec: str) -> tuple[str, int]:
@@ -1265,13 +1239,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         '--until', default=None, type=parse_moment,
         help='ISO-8601 instant that ends sections 1-4 and 6 (half-open: a row at '
-             'it is out) and the spend window; omitted means now, open-ended. '
-             'Fix it for a report that must reproduce on a re-run.',
+             'it is out) and a relative spend window; omitted means now, '
+             'open-ended. A dated --window <iso>..<iso> sets the spend window by '
+             'itself and ignores --until. Fix it for a report that must '
+             'reproduce on a re-run.',
     )
     parser.add_argument(
-        '--window', default='24h', type=_parse_window,
-        help='trailing window, ending at --until, for the spend-vs-ceiling section '
-             '(default: 24h)',
+        '--window', default='24h', metavar='SPEC',
+        help=f'{WINDOW_GRAMMAR}: the spend-vs-ceiling window, <N>h or <N>d '
+             'trailing and ending at --until, or a dated <iso>..<iso> that '
+             'sets it by itself (default: 24h)',
     )
     parser.add_argument(
         '--ceiling', default=None, type=float,
@@ -1293,6 +1270,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     window_end = args.until or datetime.now(UTC)
+    try:
+        window = parse_window(args.window, window_end)
+    except argparse.ArgumentTypeError as exc:
+        parser.error(str(exc))
     conn = connect_ro(args.runs_db if args.runs_db is not None else default_runs_db())
     try:
         result = audit(
@@ -1303,7 +1284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_roles=tuple(
                 r.strip() for r in args.expect_roles.split(',') if r.strip()
             ),
-            window=(window_end - args.window, window_end),
+            window=window,
             ceiling_usd=args.ceiling,
             role_ceilings_secs={
                 **DEFAULT_ROLE_CEILINGS_SECS, **dict(args.role_ceiling),

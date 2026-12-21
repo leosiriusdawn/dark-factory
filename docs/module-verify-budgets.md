@@ -85,7 +85,7 @@ except by a registered leg-run retirement.
 
 The key declares the larger of the two gated floors:
 `max(min_budget(W), min_leg_budget_for_ceiling(W, ceiling))`
-(`tests/scripts/module_budget_family.py::min_budget`,
+(`scripts/verify_budget_policy.py::min_budget`,
 `shared/src/shared/testing_ceiling_anchors.py::min_leg_budget_for_ceiling`), and
 stays strictly below the repo-root warm ceiling. The 2.6x multiple and the 600s
 absolute floor are task 3473's historical sizing habits, recorded in older
@@ -110,5 +110,5 @@ commit. Never widen one without the other. Each module block names its own
 table entry; most are in
 `tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS`.
 A raise past ruling D17's ceiling
-(`tests/scripts/test_module_verify_budgets.py::CENSUS_FLOOR_REFUSAL_CEILING`) is
+(`scripts/verify_budget_policy.py::CENSUS_FLOOR_REFUSAL_CEILING`) is
 not made: escalate instead.

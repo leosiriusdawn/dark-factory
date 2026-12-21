@@ -17,7 +17,6 @@ and renders. The verdict belongs to the reader and to the milestone task.
 from __future__ import annotations
 
 import argparse
-import math
 import sqlite3
 import sys
 from collections import Counter
@@ -27,6 +26,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
+from _report_stats import nearest_rank_percentile
 from audit_model_admission import (
     MERGER_ROLE,
     InvocationRecord,
@@ -86,21 +86,7 @@ CEILING_EXHAUSTED_REASON = 'model-ceiling-exhausted'
 DAY = timedelta(days=1)
 UNKNOWN_KEY = '-'
 
-_Number = TypeVar('_Number', int, float)
 _Key = TypeVar('_Key', str, int)
-
-
-def nearest_rank(values: Iterable[_Number], pct: float) -> _Number | None:
-    """The *pct*-th percentile by nearest rank: the ceil(pct/100 * n)-th smallest.
-
-    Nearest rank always returns an OBSERVED value, so a reader can reproduce it
-    by hand from the per-run rows. None for no values.
-    """
-    ordered = sorted(values)
-    if not ordered:
-        return None
-    rank = max(1, math.ceil(pct / 100 * len(ordered)))
-    return ordered[rank - 1]
 
 
 def _tally(keys: Iterable[_Key | None]) -> tuple[tuple[_Key | str, int], ...]:
@@ -158,12 +144,12 @@ def summarize_outcomes(records: Sequence[InvocationRecord]) -> OutcomeSummary:
         no_end_event=sum(1 for r in records if r.succeeded is None and r.subtype is None),
         over_flat_ceiling=sum(1 for r in records if r.at_or_over_flat_role_ceiling is True),
         cost_total_usd=sum(costs, 0.0),
-        cost_usd_p50=nearest_rank(costs, 50),
-        cost_usd_p95=nearest_rank(costs, 95),
-        turns_p50=nearest_rank(turns, 50),
-        turns_p95=nearest_rank(turns, 95),
-        duration_ms_p50=nearest_rank(durations, 50),
-        duration_ms_p95=nearest_rank(durations, 95),
+        cost_usd_p50=nearest_rank_percentile(costs, 50),
+        cost_usd_p95=nearest_rank_percentile(costs, 95),
+        turns_p50=nearest_rank_percentile(turns, 50),
+        turns_p95=nearest_rank_percentile(turns, 95),
+        duration_ms_p50=nearest_rank_percentile(durations, 50),
+        duration_ms_p95=nearest_rank_percentile(durations, 95),
         duration_ms_max=max(durations, default=None),
         merge_states=_tally(r.merge_outcome.state if r.merge_outcome else None
                             for r in records),
