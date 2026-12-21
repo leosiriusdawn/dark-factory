@@ -36,15 +36,15 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from _task_db_scan import (
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
-)
 from _plan_scope import (
     EVENT_PLAN_SOURCES,
     FIDELITY_FILE_LEVEL,
     FIDELITY_LOCK_LEVEL,
+)
+from _task_db_scan import (
+    AUDIT_EXIT_NO_ROOT,
+    AUDIT_EXIT_NOTHING_AUDITED,
+    AUDIT_EXIT_OK,
 )
 from audit_wiped_metadata_files import (
     CONFIRMED_NULL_SHA_DONE_PATH,
@@ -82,6 +82,7 @@ from census_tagger_debris import (
     write_artifacts,
 )
 from shared.project_id import project_id_for_root
+from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 from tasks_db_schema import columns_outside, introspect, introspect_ddl
@@ -163,9 +164,18 @@ def test_classification_vocabulary_constants_have_exact_string_values():
 
 @pytest.mark.parametrize("status", ["done", "cancelled"])
 def test_terminal_statuses_classify_terminal(status):
-    """(b) The terminal axis is the repair's own allowlist, not a re-spelling."""
+    """(b) The terminal axis is shared.task_statuses.TERMINAL, not a re-spelling."""
     result = classify_record(_STAMP, status, [], metadata_files=())
     assert result.status_class == STATUS_TERMINAL
+
+
+@pytest.mark.parametrize("status", list(TaskStatus), ids=str)
+def test_every_shared_status_classifies_by_the_shared_terminal_partition(status):
+    """(b) Over the WHOLE shared vocabulary, not a hand-picked list: a status is
+    terminal here exactly when shared.task_statuses.TERMINAL says it is."""
+    result = classify_record(_STAMP, str(status), [], metadata_files=())
+    expected = STATUS_TERMINAL if status in TERMINAL else STATUS_NON_TERMINAL
+    assert result.status_class == expected
 
 
 @pytest.mark.parametrize(

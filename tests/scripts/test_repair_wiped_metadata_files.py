@@ -33,6 +33,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 
 # All three modules live in <repo>/scripts, which tests/scripts/conftest.py puts
 # on sys.path at collection time. As of task 3456, scripts/ is ALSO listed in
@@ -54,7 +55,6 @@ from _task_db_scan import (
     AUDIT_EXIT_NOTHING_AUDITED,
     AUDIT_EXIT_OK,
 )
-from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 from audit_wiped_metadata_files import (
     CLEAN_MERGE_SHA,
     CONFIRMED_NULL_SHA_DONE_PATH,
@@ -103,6 +103,7 @@ from repair_wiped_metadata_files import (
 )
 from shared.mcp_envelope import McpErrorType, write_failure_reason
 from shared.mcp_session import MCP_PROTOCOL_VERSION
+from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer
@@ -457,6 +458,17 @@ def test_classify_live_task_terminal_set_is_an_allowlist_so_new_statuses_fail_cl
     live = {"status": "some_future_status", "metadata": {"files": []}}
 
     assert classify_live_task(live, _candidate(22)) == SKIP_NOT_TERMINAL
+
+
+@pytest.mark.parametrize("status", list(TaskStatus), ids=str)
+def test_classify_live_task_partitions_every_shared_status_by_terminal(status):
+    """Over the WHOLE shared vocabulary — infra-hold, merge-deferred and review
+    included, which the hand-listed tests above omit: an empty-files live task
+    is repaired exactly when shared.task_statuses.TERMINAL holds its status."""
+    live = {"status": str(status), "metadata": {"files": []}}
+
+    expected = REPAIR if status in TERMINAL else SKIP_NOT_TERMINAL
+    assert classify_live_task(live, _candidate(28)) == expected
 
 
 def test_classify_live_task_skips_a_task_whose_files_are_already_present():
