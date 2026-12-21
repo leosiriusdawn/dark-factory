@@ -49,7 +49,7 @@ nor closed, is unreachable, and an in-flight one is owned, so never reaped.
 ``httpcore/_async/connection_pool.py::PoolByteStream.aclose`` delists its
 request on every path but one: a native asyncio cancel at ``_response_closed``'s
 lock checkpoint (no anyio shield stops one) strands an OWNED connection ACTIVE,
-unseen here. ``dashboard/data/memory.py::_post`` keeps such cancels out.
+unseen here. ``dashboard/data/mcp_client.py::_post`` keeps such cancels out.
 
 VERIFIED AGAINST httpx 0.28.1 / httpcore 1.0.9 — the same discipline, and the
 same reason, as ``app.py::_HTTP_KEEPALIVE_EXPIRY_SECONDS``: this module reads

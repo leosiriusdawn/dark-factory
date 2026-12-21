@@ -20,7 +20,7 @@ fast-polling dashboard):
    because layer 1 alone cannot cap the call: a *cold* session performs
    three posts (initialize, notifications/initialized, tools/call), so a
    per-request bound of T permits roughly 3T overall. It sits at
-   ``memory.py::enclosing_deadline(per_call_timeout)``, strictly above the
+   ``mcp_client.py::enclosing_deadline(per_call_timeout)``, strictly above the
    per-request budget, so the transport's own exception is not pre-empted.
 
 The wire payload is decoded through ``TaskRuntimeSnapshot.model_validate`` —
@@ -31,7 +31,7 @@ that ONE project to ``TaskRuntimeSnapshot(offline=True, offline_reason=...)``
 prescribes — and names the FAULT DOMAIN of the failure (task 3517):
 
 - ``'deadline_exceeded'`` — a client-side budget expired: either the
-  whole-operation deadline (``memory.py::enclosing_deadline`` of
+  whole-operation deadline (``mcp_client.py::enclosing_deadline`` of
   ``per_call_timeout``) or an httpx per-request timeout, ``httpx.PoolTimeout``
   included (the dashboard's own connection pool is saturated). None of them
   says anything about the orchestrator's health: under a starved dashboard

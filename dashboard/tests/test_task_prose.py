@@ -122,7 +122,7 @@ async def _open_session(client: httpx.AsyncClient, config: DashboardConfig, root
 
     Only a later read through the same *client* reuses it: the session cache
     binds a session to the client it was opened through
-    (``dashboard/src/dashboard/data/memory.py::_get_session``). *client*'s
+    (``dashboard/src/dashboard/data/mcp_client.py::_get_session``). *client*'s
     fused-memory must answer task 19's prose as ``d`` / ``t``.
     """
     assert await fetch_task_prose(client, config, root, 19) == TaskProse(description='d', details='t')

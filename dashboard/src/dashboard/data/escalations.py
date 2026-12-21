@@ -444,7 +444,7 @@ async def fetch_pins_recovery(
 
     The default ``mcp_tool_call`` timeout is 10s — too slow for a polling loop —
     so each call is wrapped in ``asyncio.wait_for`` at
-    ``memory.py::enclosing_deadline(per_call_timeout)``: worst-case latency
+    ``mcp_client.py::enclosing_deadline(per_call_timeout)``: worst-case latency
     stays one second above *per_call_timeout* even when every orchestrator is
     down, and a saturated pool is still named.
     """

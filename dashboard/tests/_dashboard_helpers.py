@@ -389,7 +389,7 @@ def app_with_loops(loops: BackgroundLoops) -> FastAPI:
 # every test module's ``_PerPortHandler`` and the shared ``SessionAwareHandler``
 # below, which use these rather than redefining them.  That single source is the point —
 # these envelopes encode what ``shared.mcp_session.McpSession`` and
-# ``shared.mcp_envelope.tool_payload`` accept, as ``dashboard.data.memory``
+# ``shared.mcp_envelope.tool_payload`` accept, as ``dashboard.data.mcp_client``
 # drives them (the negotiated ``protocolVersion``, the ``mcp-session-id``
 # header, the ``result.content[0].text`` JSON-in-text nesting), so were they
 # duplicated per module a change on the session side could be applied to some

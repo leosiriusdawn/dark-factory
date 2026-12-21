@@ -125,7 +125,7 @@ async def fan_out_list_tickets(
                         # pool acquisition on the shared client, which otherwise
                         # ran to mcp_tool_call's 10s default regardless of the
                         # sampler's own deadline. The enclosing wait_for stays,
-                        # at a larger bound — see memory.py::enclosing_deadline.
+                        # at a larger bound — see mcp_client.py::enclosing_deadline.
                         timeout=timeout,
                     ),
                     timeout=per_url_deadline,

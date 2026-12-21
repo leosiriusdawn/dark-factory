@@ -22,7 +22,7 @@ required:
    connection slot on the shared client.
 2. **Per whole operation** — each call stays wrapped in
    ``asyncio.wait_for`` so worst-case latency is capped at
-   ``memory.py::enclosing_deadline(per_call_timeout)`` even when every
+   ``mcp_client.py::enclosing_deadline(per_call_timeout)`` even when every
    orchestrator is down. That bound is strictly above the per-request budget,
    so the transport's own exception (``httpx.PoolTimeout`` above all) is not
    pre-empted. Layer 1 alone cannot deliver the cap: a *cold* session

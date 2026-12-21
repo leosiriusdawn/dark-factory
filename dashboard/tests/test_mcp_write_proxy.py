@@ -1,7 +1,7 @@
 """Every MCP-write route renders tool results and failures, and fails over, identically.
 
 Driven through the public HTTP seam only: each route is posted a valid body
-while ``memory.mcp_tool_call`` is scripted to answer that route's tool. The
+while ``mcp_client.mcp_tool_call`` is scripted to answer that route's tool. The
 two-URL cases pin that a write is failed over to the next fused-memory URL only
 when the failure proves it never reached the server.
 """

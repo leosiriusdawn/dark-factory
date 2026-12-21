@@ -8,7 +8,8 @@ Two patterns recur across the dashboard's MCP data-fetchers
    each configured fused-memory URL in order, returning the first success;
    on a transport error or a "soft failure" (a malformed/errored MCP result,
    signalled by the caller raising ``ValueError``) invalidate that URL's
-   cached session and fall through to the next URL. If every URL fails,
+   cached session (``mcp_client.py::invalidate_session``) and fall through
+   to the next URL. If every URL fails,
    return a caller-defined offline sentinel built from the collected
    per-URL error strings.
 
@@ -228,7 +229,7 @@ def _delivery_ruled_out(exc: BaseException) -> bool:
 # ``get_scheduler_state`` plus two ``get_scheduler_events``. Against a COLD
 # session that is FIVE posts — ``initialize`` and
 # ``notifications/initialized``, then three ``tools/call`` — each at
-# ``memory.mcp_tool_call``'s 10s per-request default, so 50s is the worst
+# ``mcp_client.mcp_tool_call``'s 10s per-request default, so 50s is the worst
 # LEGITIMATE cost of a supported closure. 75.0 adds 50% margin for server
 # think time so a slow-but-healthy endpoint is never converted into a false
 # offline sentinel — for the scheduler that sentinel is ``(None, [], [])``,
@@ -269,7 +270,7 @@ _DEFAULT_PER_URL_DEADLINE_SECONDS = 75.0
 #    every individual ``self._network_stream.read(...)``. So the budget is
 #    re-armed per socket read, and a peer emitting one byte just inside each
 #    read window keeps the request alive indefinitely with the budget never
-#    firing. This is not exotic on this transport: ``memory.McpSession``
+#    firing. This is not exotic on this transport: ``mcp_client``'s ``McpSession``
 #    sends ``shared.mcp_post.MCP_POST_HEADERS``, whose ``Accept`` is
 #    ``application/json, text/event-stream``, and ``client.post`` reads the
 #    FULL body, so an SSE response the server never closes parks
@@ -280,7 +281,7 @@ _DEFAULT_PER_URL_DEADLINE_SECONDS = 75.0
 #    the ``_connect`` inside it is budgeted.
 #
 # Layered on top of that, a COLD session performs three posts (see
-# :func:`memory.mcp_tool_call`), each with its own budget. Hence the
+# :func:`mcp_client.mcp_tool_call`), each with its own budget. Hence the
 # whole-operation deadline above, applied per URL.
 #
 # ── why there is deliberately NO per-endpoint pool cap ──────────────
@@ -539,7 +540,7 @@ async def first_success(
     Invariant"). Only the members of :data:`_UNDELIVERED_FAILURES` rule
     delivery out and still fail over. The whole-operation deadline counts as
     ambiguous, because the abandoned exchange keeps running
-    (``memory.py::_post``).
+    (``mcp_client.py::_post``).
 
     **Per-URL failures are surfaced at WARNING on transition only** — see
     :func:`log_fanout_failure`. The fall-through is silent to the caller (a

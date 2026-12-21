@@ -1128,7 +1128,7 @@ class TestFetchPinsRecovery:
         into the surrounding `asyncio.wait_for`.
 
         The two layers are complementary, not redundant — `mcp_tool_call`'s
-        docstring (dashboard/data/memory.py) is explicit: the per-request
+        docstring (dashboard/data/mcp_client.py) is explicit: the per-request
         value is handed to `client.post`, so it bounds connect/read/write
         **and pool acquisition**.  That last one is why threading it matters.
         With only the outer `wait_for`, a probe working to a 2.0s budget still

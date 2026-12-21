@@ -1100,7 +1100,7 @@ async def _probe_live_one(
     the enclosing ``asyncio.wait_for`` still bounds the operation as a whole
     — a cold session performs three posts, so the per-request layer alone
     would permit roughly 3x *timeout*. That enclosing bound sits at
-    ``memory.py::enclosing_deadline(timeout)``, strictly above the
+    ``mcp_client.py::enclosing_deadline(timeout)``, strictly above the
     per-request budget, so the transport's own exception is not pre-empted.
     """
     try:

@@ -5,7 +5,7 @@ The dashboard's budgets are native asyncio cancellations (``wait_for``,
 scopes, which a native cancel passes straight through, so a cancel landing
 there strands the connection ACTIVE under a pool request no task holds
 (``dashboard/src/dashboard/http_pool.py`` states the class). The contract
-pinned here is therefore stated at ``memory.py::mcp_tool_call``, the choke
+pinned here is therefore stated at ``mcp_client.py::mcp_tool_call``, the choke
 point every dashboard HTTP call goes through: the caller's deadline still
 fires on time, and the exchange finishes on its own and hands its connection
 back to the pool.
