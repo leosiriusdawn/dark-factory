@@ -1235,7 +1235,8 @@ class TestOnlyHumanRulingsAreComparable:
         klass = fixture.report().for_class(_BRANCH_BEHIND)
         assert klass is not None and klass.comparable == 1
 
-    def test_a_cascade_member_inheriting_a_ruling_is_comparable(self, tmp_path: Path):
+    def test_a_cascade_member_of_a_ruled_l2_is_in_the_cascade_tier(self, tmp_path: Path):
+        """Lead ruling S2/OQ-8: the cluster's ruling is scored once, on the L2, not on each member."""
         fixture = _Fixture(tmp_path)
         member = Escalation(
             id='esc-5374-90', task_id='5374', agent_role='claude-task-1-implementer',
@@ -1257,8 +1258,9 @@ class TestOnlyHumanRulingsAreComparable:
 
         report = fixture.report()
         klass = report.for_class(_BRANCH_BEHIND)
-        assert klass is not None and klass.comparable == 1
-        assert report.resolver_tiers.get('human-ruled') == 1
+        assert klass is not None and klass.comparable == 0
+        assert report.resolver_tiers.get('cascade') == 1
+        assert report.resolver_tiers.get('human-ruled') is None
 
 
 class TestRejectedStamps:

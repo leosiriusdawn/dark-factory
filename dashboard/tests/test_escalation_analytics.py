@@ -661,7 +661,8 @@ class TestAggregateProjectLifespan:
 
 class TestResolverTierFromTheRecord:
     """Every block tiers a record through escalation.classify.resolver_tier
-    (plans/instruments-honesty-prd.md decision 10): the human-ruling flag first."""
+    (plans/instruments-honesty-prd.md decision 10): a cascade first (S2 β1),
+    then the human-ruling flag."""
 
     def _one_terminal(self, esc_dir: Path, now: datetime, **fields) -> None:
         esc = {
@@ -694,6 +695,14 @@ class TestResolverTierFromTheRecord:
 
     def test_a_cascade_close_keeps_its_tier(self, tmp_path):
         tiers = self._tiers(tmp_path, resolved_by='l2-cascade:esc-76-1')
+        assert tiers == ({'cascade'},) * 3
+
+    @pytest.mark.parametrize('resolved_by', ['interactive:coordinator', 'l2-cascade:esc-76-1'])
+    def test_a_member_of_a_ruled_l2_is_cascade_in_every_block(self, tmp_path, resolved_by):
+        """Lead ruling S2/OQ-8: the cluster's ruling is scored once, on the L2."""
+        tiers = self._tiers(
+            tmp_path, resolved_by=resolved_by, cascade_parent_id='esc-76-1', ruled_by_human=True,
+        )
         assert tiers == ({'cascade'},) * 3
 
     def test_an_unstamped_legacy_resolve_still_infers_actionable(self, tmp_path):
