@@ -23,7 +23,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _codex_login_fixture import write_symlinked_chatgpt_login
+from _codex_login_fixture import write_codex_home
 from _dispatch_argv import UNCALLED_BUILTINS, assert_uncalled_builtins_denied, claude_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
@@ -726,8 +726,7 @@ class TestInvokeDerivesGatingFromRole:
 def codex_layout(tmp_path: Path, monkeypatch) -> Path:
     """A hermetic codex home in the symlinked ChatGPT layout, exported as CODEX_HOME."""
     root = tmp_path / 'codex-home'
-    write_symlinked_chatgpt_login(root)
-    (root / 'installation_id').write_text('fake-installation-id\n')
+    write_codex_home(root)
     monkeypatch.setenv('CODEX_HOME', str(root))
     return root
 

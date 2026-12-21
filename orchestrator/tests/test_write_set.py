@@ -32,6 +32,7 @@ import pytest
 from _codex_login_fixture import (
     write_api_key_login,
     write_chatgpt_login,
+    write_codex_home,
     write_symlinked_chatgpt_login,
 )
 from _write_set_helpers import make_write_set
@@ -867,9 +868,7 @@ _AUDIT_DOC = 'plans/os-sandbox-codex-home-writer-audit.md'
 def codex_layout(tmp_home: Path) -> Path:
     """A codex home in the symlinked ChatGPT layout, with an installation_id."""
     root = tmp_home / '.codex'
-    write_symlinked_chatgpt_login(root)
-    (root / 'installation_id').write_text('fake-installation-id\n')
-    return root
+    return write_codex_home(root)
 
 
 def _codex_ws(worktree: Path, home: Path) -> WriteSet:

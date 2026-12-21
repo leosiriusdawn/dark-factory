@@ -8,7 +8,7 @@ from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
-from _codex_login_fixture import write_symlinked_chatgpt_login
+from _codex_login_fixture import write_codex_home
 from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import closer
 from _markup_records import residue_record
@@ -93,8 +93,7 @@ _CEILING_SECS = 3600.0
 def codex_layout(tmp_path: Path, monkeypatch) -> Path:
     """A hermetic codex home in the symlinked ChatGPT layout, exported as CODEX_HOME (task 7003)."""
     root = tmp_path / 'codex-home'
-    write_symlinked_chatgpt_login(root)
-    (root / 'installation_id').write_text('fake-installation-id\n')
+    write_codex_home(root)
     monkeypatch.setenv('CODEX_HOME', str(root))
     return root
 
