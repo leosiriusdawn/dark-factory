@@ -126,7 +126,7 @@ class TestEvictionMatrix:
     re-runs the handshake, so the stub sees two ``initialize`` posts; a kept
     session sees one. ``McpSession.call_tool`` has no knowledge of the cache,
     so the eviction can only happen here, and every MCP caller passes through
-    here, ``task_runtime._probe_one`` included.
+    here, ``escalation_probe.probe_escalation_urls`` included.
     """
 
     URL = 'http://localhost:8000'
