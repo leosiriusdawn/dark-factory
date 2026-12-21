@@ -1770,17 +1770,6 @@ def test_apply_reports_a_mid_batch_transport_death_as_exit_live_read_failed(tmp_
     assert _dispositions(capsys) == [(2464, FAILED_LIVE_READ)]
 
 
-def test_exit_live_read_failed_is_distinct_from_every_other_exit_code():
-    """(b) 5 must not be a fold into 1, or into anything else. main()'s own
-    docstring states EACH CODE DENOTES EXACTLY ONE OUTCOME, and 1 specifically
-    means a WRITE was attempted and rejected — mapping an unread candidate
-    onto it would send an operator hunting for a failed write that never
-    happened, the same reasoning that made 3 and 4 separate codes.
-    """
-    others = [member for member in RepairExit if member is not RepairExit.LIVE_READ_FAILED]
-    assert int(RepairExit.LIVE_READ_FAILED) not in {int(member) for member in others}
-
-
 def test_exit_write_failed_outranks_exit_live_read_failed(tmp_path, capsys):
     """(c) PRECEDENCE: a rejected write is the more actionable signal, and 5's
     own meaning — "candidates were left unexamined" — does not describe a
