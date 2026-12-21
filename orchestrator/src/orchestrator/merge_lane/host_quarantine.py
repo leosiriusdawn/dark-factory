@@ -47,6 +47,7 @@ from orchestrator.merge_lane.types import (
     RecoveryEvidence,
     _HostUnavailability,
     quarantine_class,
+    replaces_bench,
 )
 from orchestrator.remote_gate import GateIdentityPair
 from orchestrator.verify_host_power import BatteryPolicy, HostPowerGate
@@ -298,11 +299,10 @@ class HostQuarantine:
         increments ``streak`` on each subsequent call.  ``first_unavailable_at``
         is fixed to the first-call timestamp so duration can be computed later.
 
-        Any kind but 'transport' sets the entry's kind, reason and identity; a
-        'skew'-class *kind* (:func:`quarantine_class`) that opens a skew bench
-        counts toward the host's sticky bound (:meth:`_open_skew_bench`).  A
-        'transport' RU never downgrades a skew or power entry: it refreshes the
-        reason of a transport entry only.
+        A 'skew'-class *kind* (:func:`quarantine_class`) that opens a skew bench
+        counts toward the host's sticky bound (:meth:`_open_skew_bench`).  The
+        entry's kind, reason and identity are then set iff :func:`replaces_bench`
+        says *kind* replaces the entry's kind (design D6's no-downgrade rule).
 
         Returns whether the caller should alarm: the entry's
         :meth:`_HostUnavailability.alarm_due` against this lane's streak and
@@ -314,12 +314,10 @@ class HostQuarantine:
             host, _HostUnavailability(streak=0, first_unavailable_at=now, reason=reason),
         )
         entry.streak += 1
-        if kind != 'transport':
-            if quarantine_class(kind) == 'skew' and quarantine_class(entry.kind) != 'skew':
-                self._open_skew_bench(host, entry)
+        if quarantine_class(kind) == 'skew' and quarantine_class(entry.kind) != 'skew':
+            self._open_skew_bench(host, entry)
+        if replaces_bench(kind, entry.kind):
             entry.kind, entry.reason, entry.identity = kind, reason, identity
-        elif quarantine_class(entry.kind) == 'ru':
-            entry.reason = reason
         return entry.alarm_due(
             now,
             after_n=self._unreachable_escalate_after_n,
@@ -533,8 +531,9 @@ class HostQuarantine:
           for verdict divergence (stored reason) or quarantined untracked,
           cleared only by an operator; else the tracked entry's
           :func:`quarantine_class` — ``'ru'`` (re-probed by ``ssh true``),
-          ``'skew'`` (re-probed by ensure-gate, task 6565) or ``'power'``
-          (readmitted once its battery recharges, task 9050).  A divergence
+          ``'skew'`` (re-probed by ensure-gate, task 6565), ``'power'``
+          (readmitted once its battery recharges, task 9050) or ``'disk'``
+          (re-probed by ``orchestrator host-disk``, task 7038).  A divergence
           bench never has a tracker entry, the predicate the reprobe sweep
           loops on, and :meth:`probe_host` dispatches on the same function,
           so this snapshot and the reprobe can never disagree.  ``kind``, ``sticky``
@@ -918,6 +917,9 @@ class HostQuarantine:
         ``runner.health()`` (``ssh true``), giving ``SSH_HEALTH_PROBE``.  A 'skew' bench answers ``runner.ensure_gate()``
         — publish, build or reuse the gate, handshake — giving ``ENSURE_GATE``,
         so a host only comes back once it can run this dispatcher's gate.  A
+        'disk' bench answers ``runner.disk_reading()`` (``orchestrator
+        host-disk`` through the gate), giving ``HOST_DISK_PROBE`` once the host
+        reads at least its floor free (task 7038).  A
         sticky bench is never probed: it waits for an operator clear or a
         restart.
         """
@@ -929,6 +931,8 @@ class HostQuarantine:
             return RecoveryEvidence.BATTERY_RECOVERED
         if bench_class == 'ru':
             return await self._ssh_health_evidence(runner)
+        if bench_class == 'disk':
+            return await self._disk_evidence(name, runner)
         try:
             await runner.ensure_gate(event_store=self._event_store())
         except RunnerUnavailable as exc:
@@ -940,6 +944,17 @@ class HostQuarantine:
     @staticmethod
     async def _ssh_health_evidence(runner: Any) -> RecoveryEvidence | None:
         return RecoveryEvidence.SSH_HEALTH_PROBE if await runner.health() else None
+
+    @staticmethod
+    async def _disk_evidence(name: str, runner: Any) -> RecoveryEvidence | None:
+        reading = await runner.disk_reading()
+        if reading is not None and not reading.below_floor:
+            return RecoveryEvidence.HOST_DISK_PROBE
+        logger.info(
+            'reprobe: disk-benched host %r is still below its floor: %s',
+            name, 'no reading' if reading is None else reading.describe(),
+        )
+        return None
 
     async def _readmit_benched_host(
         self, allocator: HostAllocator, name: str, runner: Any, now: float, *,
@@ -1079,9 +1094,9 @@ class HostQuarantine:
     async def clear(self, name: str) -> dict[str, Any]:
         """The operator clear (escalation tool ``clear_verify_host_quarantine``).
 
-        Re-admits remote *name* whatever benched it — an 'ru', 'skew' or
-        'power' bench, sticky or not, or a verdict-divergence quarantine —
-        without probing its health or reading its battery (so a host still
+        Re-admits remote *name* whatever benched it — an 'ru', 'skew',
+        'power' or 'disk' bench, sticky or not, or a verdict-divergence
+        quarantine — without probing its health, disk or battery (so a host still
         draining below the floor is benched again by the next sweep's battery
         watch); a PARKED slot is still freed only once ``probe_clean()``
         finds no stale verify there.  Like a restart, a clear resets the

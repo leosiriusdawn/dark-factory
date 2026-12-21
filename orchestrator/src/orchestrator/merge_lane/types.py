@@ -2734,7 +2734,8 @@ BenchKind = RunnerUnavailableKind | Literal['power']
 # unreachable and come back when ``ssh true`` answers; 'skew' hosts were reached
 # but could not run the dispatcher's gate, and come back when ensure-gate passes;
 # 'power' hosts come back once their battery recharges (task 9050).
-QuarantineClass = Literal['ru', 'skew', 'power']
+# 'disk' hosts were below their disk floor and come back when `host-disk` reads it (task 7038).
+QuarantineClass = Literal['ru', 'skew', 'power', 'disk']
 
 # When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, or never.
 EscalationTiming = Literal['immediate', 'ladder', 'never']
@@ -2744,7 +2745,25 @@ def quarantine_class(kind: BenchKind) -> QuarantineClass:
     """The quarantine class of a bench *kind* (design D6)."""
     if kind == 'power':
         return 'power'
+    if kind == 'host_disk_pressure':
+        return 'disk'
     return 'ru' if kind == 'transport' else 'skew'
+
+
+def replaces_bench(kind: BenchKind, current: BenchKind) -> bool:
+    """Whether a bench of *kind* replaces an open episode's *current* kind: design D6's no-downgrade rule.
+
+    A 'transport' bench replaces only an 'ru'-class entry (it refreshes the
+    reason).  A 'host_disk_pressure' bench replaces anything but a 'skew'-class
+    entry: a skew host cannot run the gate the disk probe needs.  Every other
+    kind replaces, which is how a power refusal turns a skew entry whose probe
+    passed into 'power'.
+    """
+    if kind == 'transport':
+        return quarantine_class(current) == 'ru'
+    if kind == 'host_disk_pressure':
+        return quarantine_class(current) != 'skew'
+    return True
 
 
 def escalation_policy(kind: BenchKind, *, sticky: bool) -> EscalationTiming:
@@ -2770,6 +2789,7 @@ class RecoveryEvidence(StrEnum):
     ENSURE_GATE = 'ensure_gate'
     OPERATOR_CLEAR = 'operator_clear'
     BATTERY_RECOVERED = 'battery_recovered'
+    HOST_DISK_PROBE = 'host_disk_probe'
 
     def describe(self) -> str:
         """The clause an alarm resolution names this evidence with, led by its value."""
@@ -2787,6 +2807,8 @@ _RECOVERY_EVIDENCE_DETAIL: Mapping[RecoveryEvidence, str] = MappingProxyType({
     RecoveryEvidence.BATTERY_RECOVERED:
         'the host was reached and its battery read at the readmit level, '
         'or charging at the floor or above, or could not be read (fail-open)',
+    RecoveryEvidence.HOST_DISK_PROBE:
+        'the host reported at least its disk floor free (`orchestrator host-disk` through the gate)',
 })
 
 
