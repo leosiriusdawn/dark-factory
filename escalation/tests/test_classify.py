@@ -23,7 +23,14 @@ from escalation.classify import (
     is_harness_filed,
     resolver_tier,
 )
-from escalation.models import HARNESS_SENTINEL_ROLE_PREFIXES, Escalation
+from escalation.models import (
+    HARNESS_SENTINEL_ROLE_PREFIXES,
+    OPEN_STATUSES,
+    TERMINAL_STATUSES,
+    Escalation,
+    EscalationStatus,
+    UnknownEscalationValue,
+)
 
 
 def _make_escalation(
@@ -213,12 +220,30 @@ class TestEffectiveBenign:
         record = _make_escalation(status='pending', resolution_class=None)
         assert effective_benign(record) == (None, 'excluded')
 
-    def test_unmodeled_status_raises(self):
-        """An unstamped record with a status outside {pending,resolved,dismissed}
-        must raise, not silently resolve to ('excluded') — no-silent-fail-soft."""
-        record = _make_escalation(status='cancelled', resolution_class=None)
-        with pytest.raises(ValueError, match='cancelled'):
+    @pytest.mark.parametrize('status', list(EscalationStatus))
+    def test_every_status_member_is_answered(self, status):
+        """Each status member is answered from the status sets (task 9687)."""
+        record = _make_escalation(status=status, resolution_class=None)
+        expected = {
+            EscalationStatus.PENDING: (None, 'excluded'),
+            EscalationStatus.DISMISSED: ('benign', 'inferred'),
+            EscalationStatus.RESOLVED: ('actionable', 'inferred'),
+        }[status]
+        if status in OPEN_STATUSES:
+            assert expected == (None, 'excluded')
+        assert effective_benign(record) == expected
+
+    def test_unmodeled_status_raises_unknown_escalation_value(self):
+        """A status assigned after construction bypassed the parse; the use-site
+        re-parse refuses it rather than folding it into 'excluded'
+        (no-silent-fail-soft)."""
+        record = _make_escalation(status='pending', resolution_class=None)
+        record.status = 'cancelled'
+        with pytest.raises(UnknownEscalationValue) as info:
             effective_benign(record)
+        assert info.value.field == 'status'
+        assert info.value.value == 'cancelled'
+        assert info.value.record_id == record.id
 
 
 class TestDefaultResolutionClassForResolver:
@@ -299,6 +324,16 @@ class TestClosedByNonSweepResolver:
     def test_unattributed_close_counts(self):
         """An agent close the steward has not yet attributed lands in tier 'unknown'."""
         record = _make_escalation(status='resolved', resolved_by=None)
+        assert closed_by_non_sweep_resolver(record) is True
+
+    @pytest.mark.parametrize('status', sorted(OPEN_STATUSES))
+    def test_every_open_status_is_not_closed(self, status):
+        record = _make_escalation(status=status, resolved_by='interactive')
+        assert closed_by_non_sweep_resolver(record) is False
+
+    @pytest.mark.parametrize('status', sorted(TERMINAL_STATUSES))
+    def test_every_terminal_status_with_a_non_sweep_resolver_counts(self, status):
+        record = _make_escalation(status=status, resolved_by='interactive')
         assert closed_by_non_sweep_resolver(record) is True
 
     @pytest.mark.parametrize('resolved_by', ['auto-dismissed', 'harness-orphan-reaper'])
