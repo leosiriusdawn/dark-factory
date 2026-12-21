@@ -77,7 +77,7 @@ class DbPool:
     connect completes, so between ``aiosqlite.connect(...)`` and the value
     landing in ``_conns`` there is a live OS thread that ``close_all()`` cannot
     see.  A caller cancelled in that window (``lifespan()`` cancelling
-    ``_metrics_loop`` at shutdown; ``_probe_db`` abandoning a /healthz probe on
+    ``metrics_loop`` at shutdown; ``_probe_db`` abandoning a /healthz probe on
     its deadline) would strand that thread permanently — and DbPool connects
     via plain ``aiosqlite.connect``, whose thread is NOT a daemon, so a
     stranded one also blocks process exit.  Every in-flight connect is

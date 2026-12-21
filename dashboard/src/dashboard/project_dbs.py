@@ -10,7 +10,7 @@ tree, to the cost view's runs.db list.
 
 This is its own module rather than part of ``app.py`` because its callers
 land on both sides of the route/loop boundary:
-``project_scoped_dbs_labeled`` is called by ``loops.py::_metrics_loop``
+``project_scoped_dbs_labeled`` is called by ``loops.py::metrics_loop``
 *and* ``api/prds.py``, and ``project_scoped_dbs`` by ``cost_dbs`` (whose
 callers stay in ``app.py``) *and* ``burndown_dbs`` (whose caller is
 ``api/burndown.py``). Importing back into ``app.py``

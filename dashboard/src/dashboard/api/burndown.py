@@ -1,6 +1,6 @@
 """`/api/v2/dashboard/burndown` — task burndown series, aggregate and per-project.
 
-Reads the snapshot history that ``dashboard.loops::_burndown_loop`` writes,
+Reads the snapshot history that ``dashboard.loops::burndown_loop`` writes,
 capturing ``now`` once per request. That one instant is the window cutoff for
 the project listing and every per-project aggregate, so the series cannot skew
 across projects and the listing names exactly the projects the window sampled,

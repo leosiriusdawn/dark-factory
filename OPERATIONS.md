@@ -1761,7 +1761,7 @@ selector starts at the first configured project and remembers the last one chose
 localStorage (`df.quality.project`). Every figure comes from `data/burndown/quality.db`, which the
 dashboard's 600 s quality loop fills from each project's runs.db and git, its quality-metrics
 snapshot files and `dashboard/regime-markers.yaml`
-(`dashboard/src/dashboard/loops.py::_quality_loop`; `plans/quality-dashboard-prd.md` decision 14 and
+(`dashboard/src/dashboard/loops.py::quality_loop`; `plans/quality-dashboard-prd.md` decision 14 and
 its β Correction).
 
 Each section and where its rules live (decisions are in `plans/quality-dashboard-prd.md`):

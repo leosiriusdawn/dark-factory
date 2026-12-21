@@ -116,7 +116,7 @@ from dashboard.data.task_snapshot import ROW_READ_FIELDS, ROW_READ_STATUSES
 from dashboard.data.tasks import fetch_task_page
 from dashboard.data.utils import safe_gather_result
 from dashboard.data.write_journal import MEMORY_OPS_FRESHNESS_BOUND_SECONDS, get_memory_ops
-from dashboard.loops import _BurndownStore, _MetricsStore, _QualityStore
+from dashboard.loops import BurndownStore, MetricsStore, QualityStore
 from dashboard.project_dbs import cost_dbs, cost_sources
 
 _pkg_dir = Path(__file__).parent
@@ -327,7 +327,7 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     this lifespan would wire its stores and loops to a config it never built.
     ``app.state`` assignment is retained purely for request handlers (which
     read ``request.app.state.config``) and for the tests that swap it.
-    ``dashboard/src/dashboard/loops.py::_metrics_loop``'s docstring states the
+    ``dashboard/src/dashboard/loops.py::metrics_loop``'s docstring states the
     resulting invariant in full;
     ``dashboard/tests/test_lifespan_resource_binding.py`` pins it.
 
@@ -372,20 +372,20 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
 
     # Burndown snapshot collector (writable WAL connection with full durability triad).
     burndown_path = config.burndown_db
-    burndown_store = _BurndownStore(burndown_path, busy_timeout_ms=5000)
+    burndown_store = BurndownStore(burndown_path, busy_timeout_ms=5000)
     await burndown_store.open()
     app.state.burndown_store = burndown_store
 
     # Metrics snapshot collector (separate WAL writer with full durability triad).
     metrics_path = config.metrics_db
-    metrics_store = _MetricsStore(metrics_path, busy_timeout_ms=5000)
+    metrics_store = MetricsStore(metrics_path, busy_timeout_ms=5000)
     await metrics_store.open()
     app.state.metrics_store = metrics_store
     app.state.metrics_db_path = metrics_path  # preserved for healthz / other callers
 
     # Quality sampler store (third WAL writer). Bound to the LOCAL config only:
     # its loop is its one user, so app.state gets no handle.
-    quality_store = _QualityStore(config.quality_db, busy_timeout_ms=5000)
+    quality_store = QualityStore(config.quality_db, busy_timeout_ms=5000)
     await quality_store.open()
 
     # Every background task is created here, LAST, with nothing awaited between
@@ -399,7 +399,7 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     # The reaper reclaims pool connections a cancelled request orphaned, which
     # httpcore itself cannot: dashboard/src/dashboard/http_pool.py states the
     # mechanism. It takes the LOCAL http_client — never app.state.http_client —
-    # for the reason dashboard/src/dashboard/loops.py::_metrics_loop's docstring
+    # for the reason dashboard/src/dashboard/loops.py::metrics_loop's docstring
     # gives in full (task 3771).
     samplers = (
         (

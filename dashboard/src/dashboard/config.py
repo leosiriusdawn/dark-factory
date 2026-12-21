@@ -186,8 +186,8 @@ class DashboardConfig:
     known_project_roots: list[Path] = field(default_factory=list)
     escalation_urls: dict[str, str] = field(default_factory=dict)
     # Whether lifespan starts the three background samplers
-    # (dashboard/src/dashboard/loops.py::_burndown_loop / ::_metrics_loop /
-    # ::_quality_loop), the only writers of the history the charts read.
+    # (dashboard/src/dashboard/loops.py::burndown_loop / ::metrics_loop /
+    # ::quality_loop), the only writers of the history the charts read.
     # Env DASHBOARD_SAMPLERS=on|off, default on. What off means for an operator:
     # SETUP.md §"7. Dashboard + watchdog units", the DASHBOARD_SAMPLERS entry.
     # The whole test suite runs with it off

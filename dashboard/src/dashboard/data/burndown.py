@@ -1,7 +1,7 @@
 """Burndown snapshot collection, downsampling, and chart queries.
 
 Periodically writes one row per project into a SQLite ``snapshots`` table.
-The background collector (``loops._burndown_loop``) writes via a dedicated
+The background collector (``loops.burndown_loop``) writes via a dedicated
 writable connection; route handlers read via DbPool (read-only).
 
 THE SOURCE is the task snapshot unit,
