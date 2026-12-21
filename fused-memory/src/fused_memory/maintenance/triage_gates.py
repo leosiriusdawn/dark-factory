@@ -849,27 +849,79 @@ def _ceiling(
     return {metric: observed}, [GateFinding(reason, observed, limit, metric)] if observed > limit else []
 
 
+#: One gate's published metrics and findings.
+_Judged = tuple[dict[str, MetricValue], list[GateFinding]]
+
+
+@dataclass(frozen=True)
+class _RateGate:
+    """One sample-rate limit: the health values it reads and how it judges them (PRD §6)."""
+
+    reason: GateReason
+    #: The OperationalHealth values the gate reads; any None means unmeasured.
+    inputs: Callable[[OperationalHealth], tuple[object, ...]]
+    judge: Callable[[_Context, OperationalHealth], _Judged]
+
+
+def _rate_gates(*, add_latency: bool) -> tuple[_RateGate, ...]:
+    """The window's sample-rate limits, in publishing order; add latency only where *add_latency*."""
+    gates = [
+        _RateGate(
+            GateReason.FAIL_OPEN_RISE,
+            lambda health: (health.fail_open, health.baseline_fail_open),
+            lambda ctx, health: _fail_open_rise(
+                ctx, health.fail_open, health.baseline_fail_open, 'fail_open_rise_points',
+            ),
+        ),
+        _RateGate(
+            GateReason.COVERAGE,
+            lambda health: (health.executed_pairs, health.eligible_pairs),
+            lambda ctx, health: _share(
+                GateReason.COVERAGE, health.executed_pairs, health.eligible_pairs,
+                ctx.policy.min_coverage_percent, 'coverage_percent',
+            ),
+        ),
+        _RateGate(
+            GateReason.RECONCILIATION,
+            lambda health: (health.reconciled_writes, health.journal_writes),
+            lambda ctx, health: _share(
+                GateReason.RECONCILIATION, health.reconciled_writes, health.journal_writes,
+                ctx.policy.min_reconciliation_percent, 'reconciliation_percent',
+            ),
+        ),
+        _RateGate(
+            GateReason.READ_LATENCY,
+            lambda health: (health.decorated_read_extra_p95_ms,),
+            lambda ctx, health: _ceiling(
+                GateReason.READ_LATENCY, health.decorated_read_extra_p95_ms,
+                ctx.policy.max_decorated_read_extra_ms, 'decorated_read_extra_p95_ms',
+            ),
+        ),
+        # The concurrent controls are optional, so their absence is never a missing measurement.
+        _RateGate(
+            GateReason.FAIL_OPEN_RISE,
+            lambda health: (),
+            lambda ctx, health: ({}, []) if health.control_fail_open is None else _fail_open_rise(
+                ctx, health.fail_open, health.control_fail_open, 'fail_open_rise_vs_control',
+            ),
+        ),
+    ]
+    if add_latency:
+        gates.append(_RateGate(
+            GateReason.ADD_LATENCY,
+            lambda health: (health.add_p95_extra_ms,),
+            lambda ctx, health: _ceiling(
+                GateReason.ADD_LATENCY, health.add_p95_extra_ms, ctx.policy.max_add_p95_extra_ms, 'add_p95_extra_ms',
+            ),
+        ))
+    return tuple(gates)
+
+
 def _operations(
-    ctx: _Context, health: OperationalHealth, *, add_latency: bool,
+    ctx: _Context, health: OperationalHealth, gates: Sequence[_RateGate],
 ) -> tuple[dict[str, MetricValue], list[GateFinding]]:
     """The window's operational limits beyond the ops' own costs (PRD §6)."""
-    policy = ctx.policy
-    parts = [
-        _fail_open_rise(ctx, health.fail_open, health.baseline_fail_open, 'fail_open_rise_points'),
-        _share(GateReason.COVERAGE, health.executed_pairs, health.eligible_pairs,
-               policy.min_coverage_percent, 'coverage_percent'),
-        _share(GateReason.RECONCILIATION, health.reconciled_writes, health.journal_writes,
-               policy.min_reconciliation_percent, 'reconciliation_percent'),
-        _ceiling(GateReason.READ_LATENCY, health.decorated_read_extra_p95_ms,
-                 policy.max_decorated_read_extra_ms, 'decorated_read_extra_p95_ms'),
-    ]
-    if health.control_fail_open is not None:
-        parts.append(_fail_open_rise(ctx, health.fail_open, health.control_fail_open, 'fail_open_rise_vs_control'))
-    if add_latency:
-        parts.append(_ceiling(GateReason.ADD_LATENCY, health.add_p95_extra_ms,
-                              policy.max_add_p95_extra_ms, 'add_p95_extra_ms'))
-    parts.append(_health_facts(health))
-    return _merge(parts)
+    return _merge([*(gate.judge(ctx, health) for gate in gates), _health_facts(health)])
 
 
 def _health_facts(health: OperationalHealth) -> tuple[dict[str, MetricValue], list[GateFinding]]:
@@ -888,19 +940,14 @@ def _health_facts(health: OperationalHealth) -> tuple[dict[str, MetricValue], li
     return _merge(parts)
 
 
-def _unmeasured_rates(health: OperationalHealth) -> list[GateFinding]:
-    """FULL's sample-rate limits whose measurement is absent.
+def _unmeasured_rates(health: OperationalHealth, gates: Sequence[_RateGate]) -> list[GateFinding]:
+    """*gates* whose measurement is absent.
 
     A window too sparse to judge a rate still fails closed on a rate that was
-    never measured (PRD §5 Full, §6).
+    never measured (PRD §5 Full, §6). Only presence is checked: a sparse
+    window can legitimately have no attempts.
     """
-    measured: dict[GateReason, tuple[object, ...]] = {
-        GateReason.FAIL_OPEN_RISE: (health.fail_open, health.baseline_fail_open),
-        GateReason.COVERAGE: (health.executed_pairs, health.eligible_pairs),
-        GateReason.RECONCILIATION: (health.reconciled_writes, health.journal_writes),
-        GateReason.READ_LATENCY: (health.decorated_read_extra_p95_ms,),
-    }
-    return [_missing(reason) for reason, values in measured.items() if any(value is None for value in values)]
+    return [_missing(gate.reason) for gate in gates if any(value is None for value in gate.inputs(health))]
 
 
 def _merge(
@@ -953,7 +1000,7 @@ def _shadow(ctx: _Context) -> RolloutDecision:
     reader_metrics, reader_findings = _readers(ctx, cohort, changed)
     project_metrics, project_findings = _projects(ctx, cohort)
     timing_metrics, timing_findings = _timing(ctx, cohort)
-    ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=True)
+    ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, _rate_gates(add_latency=True))
     findings = [
         *drop_findings, *reader_findings, *project_findings,
         *_clutter(ctx, changed, min_previews=policy.min_previews),
@@ -1042,7 +1089,7 @@ def _canary(ctx: _Context) -> RolloutDecision:
     health_metrics, health_findings = _timing(ctx, treated, prefix='treated.')
     metrics |= health_metrics
     if len(treated) >= policy.canary_health_from:
-        ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
+        ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, _rate_gates(add_latency=False))
         metrics |= ops_metrics
         if findings := [*health_findings, *ops_findings]:
             return ctx.decide(GateOutcome.STOP, findings, metrics)
@@ -1064,7 +1111,7 @@ def _canary(ctx: _Context) -> RolloutDecision:
     if (owed := _await_or_expire(ctx, cohort, cut + policy.evidence_grace, metrics, cut=cut)) is not None:
         return owed
     timing_metrics, timing_findings = _timing(ctx, cohort, prefix='treated.')
-    ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
+    ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, _rate_gates(add_latency=False))
     findings = [
         *_unchecked(changed, delivery=True), *_clutter(ctx, changed, min_previews=policy.canary_min_previews),
         *timing_findings, *ops_findings,
@@ -1201,9 +1248,11 @@ def _full(ctx: _Context) -> RolloutDecision:
         return ctx.decide(GateOutcome.STOP, unchecked, metrics)
     window = [op for op in treated if op.settled_at > now - policy.health_window]
     notices: list[GateFinding] = []
+    # One decision, read by both paths: FULL never judges add latency.
+    gates = _rate_gates(add_latency=False)
     if len(window) >= policy.health_min_observations:
         timing_metrics, timing_findings = _timing(ctx, window, prefix='window.')
-        ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
+        ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, gates)
         metrics |= timing_metrics | ops_metrics
         if findings := [*timing_findings, *ops_findings]:
             return ctx.decide(GateOutcome.STOP, findings, metrics)
@@ -1212,7 +1261,7 @@ def _full(ctx: _Context) -> RolloutDecision:
         # notice a measurement that is missing or a fact that needs no sample.
         facts_metrics, facts = _health_facts(ctx.inputs.health)
         metrics |= facts_metrics
-        if findings := [*_unmeasured_rates(ctx.inputs.health), *facts]:
+        if findings := [*_unmeasured_rates(ctx.inputs.health, gates), *facts]:
             return ctx.decide(GateOutcome.STOP, findings, metrics)
         notices.append(GateFinding(
             GateReason.SPARSE_DATA, len(window), policy.health_min_observations, 'window.writes',
