@@ -9,7 +9,8 @@ scan's verdict is applied to the batch state with no await, a ``merge_scan``
 row records it, and the merger is woken. A supervisor abandons a scan whose
 run dies or outlives twice its trees' budget; an open scan reached while
 ``scan`` is off is abandoned unrun; a scan the lane's shutdown interrupts
-stays open and runs again after the restart (S3). When the root
+stays open and runs again after the restart (S3); a drain that dies turns
+scanning off until the restart and files one L1. When the root
 fails, the main-health probe is spawned for the owner, from the verify result
 kept in memory beside the scan.
 """
@@ -369,9 +370,19 @@ class ScanQueue:
         return self._scanning_at(self._rates())
 
     def _scanning_at(self, rates: Rates) -> bool:
-        return self._runner is not None and batch_rule.scanning(
+        return self._can_scan and batch_rule.scanning(
             self._settings.scan, rates, max_tree_cost=self._settings.scan_max_tree_cost,
         )
+
+    @property
+    def _can_scan(self) -> bool:
+        """A runner exists and no drain has died since the last ``start``."""
+        return self._runner is not None and not self._drain_died
+
+    @property
+    def _drain_died(self) -> bool:
+        """The drain ended by itself: ``stop`` drops it before cancelling, so a stop never reads as a death."""
+        return self._drain_task is not None and self._drain_task.done()
 
     @property
     def waiting(self) -> tuple[ScanInput, ...]:
@@ -414,8 +425,8 @@ class ScanQueue:
         return began
 
     def _alarm_if_auto_off(self, rates: Rates, *, scanning: bool) -> None:
-        """File the auto-off L1 when a runner exists and ``auto`` is off by the tree cost."""
-        if self._runner is not None and self._settings.scan == 'auto' and not scanning:
+        """File the auto-off L1 when the queue can scan and ``auto`` is off by the tree cost."""
+        if self._can_scan and self._settings.scan == 'auto' and not scanning:
             self._file_auto_off(rates)
 
     def _file_auto_off(self, rates: Rates) -> None:
@@ -423,30 +434,37 @@ class ScanQueue:
         try:
             if self._escalations.has_open_l1(AUTO_OFF_TASK_ID, category='infra_issue'):
                 return
+        except Exception:
+            logger.error('merge scan queue: probing for an open auto-off L1 raised', exc_info=True)
+            return
+        self._file_l1(
+            f'merge culprit scans are off under scan: auto: a scanned tree costs '
+            f'{rates.scan_tree_cost:.3g} of a verify, above scan_max_tree_cost '
+            f'{self._settings.scan_max_tree_cost:g} (fitted over {rates.n.scan_tree_cost} trees)',
+            'Red batches now take the fallback: their members verify alone instead of being scanned '
+            'for their culprit. No tree is scanned while scanning is off, so the numerator of the tree cost '
+            '(mean scanned-tree seconds) stops moving; only its denominator (mean passed-verify seconds) '
+            'still moves, so auto will rarely turn back on by itself.',
+            'Decide whether scanning pays in this project: set merge_evidence.scan to on (scan whatever '
+            'a tree costs) or off (always take the fallback), and apply it with reload_config.',
+            task_id=AUTO_OFF_TASK_ID,
+        )
+
+    def _file_l1(self, summary: str, detail: str, action: str, *, task_id: str = ESCALATION_TASK_ID) -> None:
+        """File one level-1 infra_issue; a failure to file is logged, never raised."""
+        try:
             self._escalations.file(EscalationRecord(
-                task_id=AUTO_OFF_TASK_ID,
+                task_id=task_id,
                 agent_role='orchestrator-merge-scan',
                 severity='blocking',
                 level=1,
                 category='infra_issue',
-                summary=(
-                    f'merge culprit scans are off under scan: auto: a scanned tree costs '
-                    f'{rates.scan_tree_cost:.3g} of a verify, above scan_max_tree_cost '
-                    f'{self._settings.scan_max_tree_cost:g} (fitted over {rates.n.scan_tree_cost} trees)'
-                ),
-                detail=(
-                    'Red batches now take the fallback: their members verify alone instead of being scanned '
-                    'for their culprit. No tree is scanned while scanning is off, so the numerator of the tree cost '
-                    '(mean scanned-tree seconds) stops moving; only its denominator (mean passed-verify seconds) '
-                    'still moves, so auto will rarely turn back on by itself.'
-                ),
-                suggested_action=(
-                    'Decide whether scanning pays in this project: set merge_evidence.scan to on (scan whatever '
-                    'a tree costs) or off (always take the fallback), and apply it with reload_config.'
-                ),
+                summary=summary,
+                detail=detail,
+                suggested_action=action,
             ))
         except Exception:
-            logger.error('merge scan queue: filing the auto-off L1 raised', exc_info=True)
+            logger.error('merge scan queue: filing the L1 %r raised', summary, exc_info=True)
 
     # -- lifetime ------------------------------------------------------------
 
@@ -457,15 +475,29 @@ class ScanQueue:
         self._drain_task = asyncio.create_task(self._drain(self._runner), name='merge-scan-queue')
         self._background_tasks.add(self._drain_task)
         self._drain_task.add_done_callback(self._background_tasks.discard)
+        self._drain_task.add_done_callback(self._on_drain_done)
 
     async def stop(self) -> None:
         task, self._drain_task = self._drain_task, None
         if task is None:
             return
         task.cancel()
-        [ended] = await asyncio.gather(task, return_exceptions=True)
-        if isinstance(ended, Exception):
-            logger.error('merge scan queue: the drain had died', exc_info=ended)
+        await asyncio.gather(task, return_exceptions=True)
+
+    def _on_drain_done(self, task: asyncio.Task[None]) -> None:
+        """A drain that raised: log it, file one L1, and wake the merger, which now reads ``scanning`` off."""
+        if task.cancelled():
+            return
+        exc = task.exception()
+        logger.error('merge scan queue: the drain died; scanning is off until a restart', exc_info=exc)
+        self._file_l1(
+            'merge culprit scans: the scan drain died, so scanning is off until the orchestrator restarts',
+            f'The drain running the scans raised {type(exc).__name__}: {exc}. Until the orchestrator restarts, '
+            'red batches take the fallback: their members verify alone instead of being scanned for their '
+            'culprit. Scans still open when it died stay open and run again after the restart.',
+            'Read the traceback in the orchestrator log, then restart the orchestrator.',
+        )
+        self._wake()
 
     # -- the drain -----------------------------------------------------------
 
@@ -509,22 +541,12 @@ class ScanQueue:
         self._probe_for.pop(scan.observation_id, None)
         if any(s.observation_id == scan.observation_id for s in self._batch_state.open_scans()):
             self._batch_state.abandon_scan(scan.observation_id)
-        try:
-            self._escalations.file(EscalationRecord(
-                task_id=ESCALATION_TASK_ID,
-                agent_role='orchestrator-merge-scan',
-                severity='blocking',
-                level=1,
-                category='infra_issue',
-                summary=f'merge culprit scan {scan.observation_id}: settling its verdict raised',
-                detail=(
-                    'The scan was abandoned and its members take the fallback; the drain carries on with '
-                    'the next scan. The orchestrator log holds the traceback.'
-                ),
-                suggested_action='Read the traceback beside this scan id in the orchestrator log.',
-            ))
-        except Exception:
-            logger.error('merge scan %s: filing the L1 for the failure raised', scan.observation_id, exc_info=True)
+        self._file_l1(
+            f'merge culprit scan {scan.observation_id}: settling its verdict raised',
+            'The scan was abandoned and its members take the fallback; the drain carries on with '
+            'the next scan. The orchestrator log holds the traceback.',
+            'Read the traceback beside this scan id in the orchestrator log.',
+        )
         self._wake()
 
     async def _supervised(self, runner: ScanRunner, scan: ScanInput) -> tuple[TreeRun, ...]:
@@ -588,22 +610,13 @@ class ScanQueue:
             return
         self._unsettled += 1
         if self._unsettled == UNSETTLED_STREAK:
-            self._escalations.file(EscalationRecord(
-                task_id=ESCALATION_TASK_ID,
-                agent_role='orchestrator-merge-scan',
-                severity='blocking',
-                level=1,
-                category='infra_issue',
-                summary=f'merge culprit scans: {UNSETTLED_STREAK} scans in a row convicted and cleared nobody',
-                detail=(
-                    'Every red batch since took the fallback after its scan (merge_scan rows in the events db '
-                    'record each tree); the members verified alone, so merging continues at single-verify cost.'
-                ),
-                suggested_action=(
-                    "Read the newest merge_scan rows for why the scans settle nothing (a control failing, "
-                    "problems building trees, unmappable ids). merge_evidence.scan: off stops scanning."
-                ),
-            ))
+            self._file_l1(
+                f'merge culprit scans: {UNSETTLED_STREAK} scans in a row convicted and cleared nobody',
+                'Every red batch since took the fallback after its scan (merge_scan rows in the events db '
+                'record each tree); the members verified alone, so merging continues at single-verify cost.',
+                "Read the newest merge_scan rows for why the scans settle nothing (a control failing, "
+                "problems building trees, unmappable ids). merge_evidence.scan: off stops scanning.",
+            )
 
     def _write(self, data: dict[str, Any]) -> None:
         if self._event_store is not None:
