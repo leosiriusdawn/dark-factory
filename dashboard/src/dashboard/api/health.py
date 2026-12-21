@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import httpx
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.responses import JSONResponse
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
 
 from dashboard.config import DashboardConfig
@@ -451,3 +453,30 @@ def build_health_probe(
         db_targets=db_targets(config),
         traverse=functools.partial(traverse_task_read, http_client, config),
     )
+
+
+def install_health(app: FastAPI, probe: HealthProbe) -> None:
+    app.state.health = probe
+
+
+def app_health(app: FastAPI) -> HealthProbe:
+    return app.state.health
+
+
+router = APIRouter()
+
+
+@router.get('/healthz')
+async def healthz(request: Request) -> JSONResponse:
+    """Deep health check — detects thread leaks, unresponsive DB connections
+    and a wedged MCP fan-out.
+
+    A deep diagnostic/readiness surface — deliberately NOT a liveness probe,
+    and deliberately wired to nothing that kills (see
+    plans/dashboard-availability-prd.md task epsilon, Resolved-decision 1).
+    Always returns a verdict within the probe's budget and states it, plus
+    whether any probe hit its deadline (``checks['budget_seconds']`` /
+    ``checks['deadline_exceeded']``).
+    """
+    report = await app_health(request.app).check()
+    return JSONResponse(content=report.body, status_code=report.status_code)

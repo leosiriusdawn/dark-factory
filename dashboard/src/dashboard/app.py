@@ -5,9 +5,9 @@ under ``/api/v2/dashboard/*`` that the React app polls every few seconds.
 The aggregator layer in ``dashboard.data.*`` is shared by every endpoint.
 
 This file owns app construction, lifespan wiring, the route table for the
-handlers that live in ``dashboard.api.*``, the ``/healthz`` probe apparatus
-and the endpoints not yet extracted. The three background samplers live in
-``dashboard.loops``.
+handlers that live in ``dashboard.api.*`` and the endpoints not yet
+extracted. The ``/healthz`` probe apparatus lives in ``dashboard.api.health``
+and the three background samplers in ``dashboard.loops``.
 """
 
 from __future__ import annotations
@@ -16,25 +16,23 @@ import asyncio
 import contextlib
 import json
 import logging
-import threading
-import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import cast
 
 import aiosqlite
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from shared.asyncio_tasks import abandon_task, track_task
 from shared.project_layout import escalation_queue_dir, runs_db
 from shared.task_priorities import PRIORITY_TIERS, pinned_storage_refusal
 
 from dashboard.api import burndown as api_burndown_routes
 from dashboard.api import escalations as api_escalations_routes
+from dashboard.api import health as api_health_routes
 from dashboard.api import invariants as api_invariants_routes
 from dashboard.api import memory as api_memory_routes
 from dashboard.api import merge_queue as api_merge_queue_routes
@@ -45,6 +43,7 @@ from dashboard.api import referent_sources as api_referent_sources_routes
 from dashboard.api import task_prose as api_task_prose_routes
 from dashboard.api import tasks as api_tasks_routes
 from dashboard.api.clock import app_clock, install_clock, live_clock
+from dashboard.api.health import build_health_probe, install_health
 from dashboard.api.window import parse_window, with_window
 from dashboard.asset_build import (
     AssetBuild,
@@ -112,8 +111,6 @@ from dashboard.data.reconciliation import (
     partition_burst_state,
 )
 from dashboard.data.scheduler import get_scheduler_snapshot
-from dashboard.data.task_snapshot import ROW_READ_FIELDS, ROW_READ_STATUSES
-from dashboard.data.tasks import fetch_task_page
 from dashboard.data.utils import safe_gather_result
 from dashboard.data.write_journal import MEMORY_OPS_FRESHNESS_BOUND_SECONDS, get_memory_ops
 from dashboard.loops import BurndownStore, MetricsStore, QualityStore
@@ -368,7 +365,8 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     app.state.http_client = http_client
     pool = DbPool()
     app.state.db = pool
-    app.state.start_time = time.monotonic()
+    health = build_health_probe(config, pool, http_client)
+    install_health(app, health)
 
     # Burndown snapshot collector (writable WAL connection with full durability triad).
     burndown_path = config.burndown_db
@@ -423,6 +421,9 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
         for task in background:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        # While http_client and pool are still open, so a live fan-out probe
+        # unwinds against them rather than against closed ones.
+        await health.aclose()
         # After the loops above, so THIS app's background tasks cannot
         # enqueue a fresh refresh behind this reap; before http_client.aclose()
         # below, so a cancelled refresh unwinds into a pool that still
@@ -452,6 +453,7 @@ app.mount('/static', StaticFiles(directory=str(_pkg_dir / 'static')), name='stat
 # module owns its own router and declares its own literal path, so a path
 # and the handler serving it stay in one file.
 app.include_router(api_tasks_routes.router)
+app.include_router(api_health_routes.router)
 app.include_router(api_merge_queue_routes.router)
 app.include_router(api_burndown_routes.router)
 app.include_router(api_memory_routes.router)
@@ -480,474 +482,6 @@ async def index(request: Request) -> HTMLResponse:
 @app.get('/api/health')
 async def health() -> dict:
     return {'status': 'ok'}
-
-
-_THREAD_LIMIT = 50
-# Per-DB probe deadline. Invariant (machine-checked by
-# test_healthz_budget_is_structurally_deliverable):
-#   _DB_PROBE_TIMEOUT * len(_healthz_db_targets(...)) <= _HEALTHZ_TOTAL_BUDGET
-#   0.9 * 3 = 2.7 <= 3.0, leaving 0.3s of slack so the total deadline is a
-#   real backstop for non-probe overhead rather than a bound that coincides
-#   exactly with the sum of the parts. Raising either constant requires
-#   raising the other.
-_DB_PROBE_TIMEOUT = 0.9
-# Whole-handler deadline, strictly below the tightest real caller
-# (`curl -sf --max-time 5` in dark-factory-dashboard-watchdog.service:6),
-# leaving ~2s of headroom for HTTP connect/serialisation so the degraded
-# verdict is actually deliverable to that caller instead of arriving behind it
-# (measured before this budget existed: 503 delivered at 50.6s).
-_HEALTHZ_TOTAL_BUDGET = 3.0
-
-# Per-request budget for the DATA-PLANE (MCP fan-out) probe. Invariant
-# (machine-checked by test_healthz_data_plane_budget_is_structurally_deliverable):
-#   _DB_PROBE_TIMEOUT * len(_healthz_db_targets(...)) + _MCP_PROBE_TIMEOUT
-#     <= _HEALTHZ_TOTAL_BUDGET
-#   0.9 * 3 + 0.2 = 2.9 <= 3.0, leaving 0.1s of slack.
-#
-# NOTHING WAS WIDENED to make room: _DB_PROBE_TIMEOUT and _HEALTHZ_TOTAL_BUDGET
-# are untouched. 0.2s is sufficient precisely BECAUSE the probe never needs to
-# see a healthy fetch FINISH -- it either finds grace for free, or it leaves a
-# background task running for the NEXT /healthz to observe. See
-# _probe_mcp_fanout.
-_MCP_PROBE_TIMEOUT = 0.2
-
-# How long a single observed fan-out COMPLETION answers for.
-#
-# A lapsed grace is cheap rather than alarming: the next /healthz starts a
-# probe, and a probe younger than _MCP_PROBE_OUTSTANDING_LIMIT reports
-# 'probing', never 'timeout'. So this window only decides how often /healthz
-# spends an MCP traversal. 30.0 also absorbs the journal's routine ~2.0s
-# ReadTimeout/recovered cycles against localhost:8002 without flipping the
-# verdict.
-_MCP_FANOUT_OK_GRACE_SECONDS = 30.0
-
-# How long a LIVE probe may be outstanding before it is reported as a wedge.
-#
-# Only a completed probe stamps the grace, so an unattended dashboard's grace
-# lapses every 30.0 s and the next /healthz launches a probe it cannot observe
-# inside 0.2 s. Younger than this, that probe reports 'probing' -- it has shown
-# nothing yet -- rather than a false 'timeout'. Older, it has outlived
-# tasks.DEFAULT_WHOLE_OPERATION_BUDGET (the cap on one healthy cold task read)
-# nearly three times over, and the wedge is reported for as long as it
-# lasts. Invariant (machine-checked by
-# test_healthz_data_plane_budget_is_structurally_deliverable):
-#   _MCP_PROBE_OUTSTANDING_LIMIT >= tasks.DEFAULT_WHOLE_OPERATION_BUDGET
-_MCP_PROBE_OUTSTANDING_LIMIT = 20.0
-
-
-def _healthz_db_targets(config: DashboardConfig) -> list[tuple[str, Path]]:
-    """The (name, path) pairs /healthz probes.
-
-    Kept introspectable (rather than inlined in the handler) so the budget
-    invariant above can be checked against however many DBs are actually
-    probed instead of a hard-coded count.
-    """
-    return [
-        ('reconciliation', config.reconciliation_db),
-        ('write_journal', config.write_journal_db),
-        ('runs', config.runs_db),
-    ]
-
-
-# Abandoned _probe_db tasks (see below): the strong references that keep them
-# alive until they unwind, per shared/src/shared/asyncio_tasks.py::track_task.
-_ABANDONED_PROBES: set[asyncio.Task] = set()
-
-
-async def _probe_db(pool: DbPool, db_path: Path, budget: float) -> str:
-    """Probe one database under a single deadline covering acquire + execute + fetch.
-
-    Returns 'ok' | 'failed' | 'timeout' | 'error' | 'unavailable'. Never
-    raises for any DB-level failure — every probe outcome is a status
-    string. The single exception is caller cancellation, which is
-    propagated deliberately (see below).
-
-    'timeout' means the probe did not finish inside *budget*. 'error' means
-    it finished fast by RAISING (corrupt DB, connection closed under us,
-    disk I/O error) — a distinct fact, kept distinct because the handler
-    keys `checks['deadline_exceeded']` on 'timeout' and would otherwise tell
-    the operator a ~0ms failure blew the deadline. Only the status string
-    reaches the payload, so the exception itself is logged at WARNING with
-    exc_info; without that it would be unrecoverable anywhere.
-
-    Runs the probe in its own task and ABANDONS it — rather than awaiting
-    its cancellation — on EVERY exceptional exit from the `asyncio.wait`
-    below: budget expiry, or the caller (this coroutine's own task) being
-    cancelled out from under it. A deadline wrapped around `async with
-    conn.execute(...)` is not actually hang-free: when it fires mid-fetch,
-    the cancellation is consumed unwinding into the cursor's `__aexit__`,
-    which issues a NEW `await cursor.close()` that nothing will cancel a
-    second time. `asyncio.wait_for`/`asyncio.timeout` both await that
-    cancelled operation's unwinding, reintroducing the hazard.
-    `asyncio.wait(..., timeout=budget)` returns at the deadline WITHOUT
-    awaiting the task, so a hung cleanup can never block this handler.
-
-    Abandoning the task does not repair a wedged connection — it stays
-    wedged and will simply time out again on the next /healthz call. That's
-    intended: /healthz reports, it does not repair, and per-DB caps mean a
-    poisoned connection costs one _DB_PROBE_TIMEOUT, never the whole handler.
-
-    It does not LEAK one either, though it once did (task 3466, and again —
-    via caller cancellation rather than budget expiry — as task 4089). When
-    the abandoned task is cancelled inside `pool.get()`, DbPool keeps the
-    in-flight `aiosqlite.connect()` alive under `asyncio.shield` and adopts
-    the connection when it lands, so a slow open becomes a warm cached
-    connection for the next probe rather than a stranded (non-daemon)
-    aiosqlite worker thread. That matters here specifically: the
-    `_THREAD_LIMIT` check above exists to detect exactly such leaks, so
-    /healthz must not manufacture them itself. Caller cancellation (uvicorn
-    `--timeout-graceful-shutdown` force-cancelling request tasks at
-    restart; a client disconnect) reaches this same await, which is why the
-    `except BaseException` below re-raises rather than swallowing it — a
-    cancelled request must stay cancelled, never be laundered into a
-    'timeout' verdict.
-    """
-
-    async def _inner() -> str:
-        conn = await pool.get(db_path)
-        if conn is None:
-            return 'unavailable'
-        # Explicit await + close on the success path only — no `async with`,
-        # so cancellation never triggers a second, uncancellable close().
-        cursor = await conn.execute('SELECT 1')
-        row = await cursor.fetchone()
-        await cursor.close()
-        return 'ok' if row is not None else 'failed'
-
-    task = asyncio.create_task(_inner())
-    try:
-        done, _pending = await asyncio.wait({task}, timeout=budget)
-    except BaseException:
-        # asyncio.wait() does not cancel what it waits on, and we catch
-        # BaseException (not just CancelledError) so no exceptional exit
-        # from this await leaves the task untracked — rationale above.
-        abandon_task(task, _ABANDONED_PROBES)
-        raise
-    if task not in done:
-        abandon_task(task, _ABANDONED_PROBES)
-        return 'timeout'  # ONLY a real budget expiry is a 'timeout'
-    try:
-        return task.result()
-    except Exception:
-        # The payload can only carry a status string, so the exception itself
-        # would be unrecoverable if it were not logged here (INV-2
-        # structured-facts-at-failure).
-        logger.warning('/healthz probe failed for %s', db_path, exc_info=True)
-        return 'error'
-
-
-# --- Data-plane probe state (task 4884 / #4790) ------------------------------
-#
-# The single-flight probe, and the loop time at which a fan-out last
-# COMPLETED. Module state rather than app.state because /healthz is the only
-# reader and a test hook resets both: _mcp_probe_state_clear.
-
-
-class _LiveProbe(NamedTuple):
-    """The in-flight fan-out probe task, paired with WHEN it was started.
-
-    One value rather than two globals because the two must move together: a
-    start instant is only meaningful for the task it belongs to, so a clear
-    that forgot the timestamp would date the NEXT probe from the previous
-    one's launch and report a brand-new probe as a wedge.
-    """
-
-    task: asyncio.Task
-    started_at: float
-
-
-_mcp_probe: _LiveProbe | None = None
-_mcp_fanout_last_ok: float | None = None
-
-# Strong references to live probe tasks, held until they end -- the same hazard
-# _ABANDONED_PROBES exists for; see shared/src/shared/asyncio_tasks.py::track_task.
-_MCP_PROBES: set[asyncio.Task] = set()
-
-
-def _mcp_probe_state_clear() -> None:
-    """Test hook: forget the grace stamp and abandon any live probe task.
-
-    Deliberately DOES cancel, unlike budget expiry (see _probe_mcp_fanout): a
-    test hook's job is to leave no cross-test state behind, whereas expiry's
-    whole point is that the task keeps running for the next call to observe.
-    """
-    global _mcp_probe, _mcp_fanout_last_ok
-    live = _mcp_probe
-    _mcp_probe = None
-    _mcp_fanout_last_ok = None
-    if live is not None and not (task := live.task).done():
-        # Fire-and-forget: track_task already holds the strong reference and
-        # consumes the exception, so do NOT await the unwinding here.
-        task.cancel()
-
-
-async def _fanout_probe_completion(
-    client: httpx.AsyncClient,
-    config: DashboardConfig,
-) -> float:
-    """Run ONE fan-out fetch; return the loop time at which it COMPLETED.
-
-    Stamping the instant INSIDE the task is what makes
-    ``_MCP_FANOUT_OK_GRACE_SECONDS`` mean what its name says. Nothing consumes
-    a finished probe until the next /healthz happens to run, which can be a
-    watchdog tick — or minutes — later; dating the grace from that OBSERVATION
-    would hand a full fresh window to a fan-out that finished long ago, and so
-    mask a wedge that began in between. The two readings diverge in precisely
-    the case this probe exists to catch.
-
-    It reads ONE row of the snapshot unit's row query, because the verdict
-    needs a completed traversal and not its rows; the reasoning is recorded in
-    ``plans/dashboard-one-datum-one-path-prd.md`` ("The ``/healthz`` probe
-    reads one row of the unit's row query").
-    """
-    await fetch_task_page(
-        client, config, config.project_root,
-        statuses=sorted(ROW_READ_STATUSES), page_size=1, offset=0,
-        fields=ROW_READ_FIELDS,
-    )
-    return asyncio.get_running_loop().time()
-
-
-async def _probe_mcp_fanout(
-    client: httpx.AsyncClient,
-    config: DashboardConfig,
-    budget: float,
-) -> str:
-    """Probe whether a caller can traverse the MCP fan-out, inside *budget*.
-
-    Returns 'ok' | 'probing' | 'timeout' | 'error', extending
-    :func:`_probe_db`'s verdict-string contract by one value. Never raises for
-    a data-plane failure.
-
-    THE LOAD-BEARING RULE, in the same voice as _probe_db's: ``'timeout'``
-    means the FAN-OUT PATH could not be traversed inside the budget. It is NOT
-    a claim about fused-memory's reachability, and it is NOT a claim that a
-    fetch failed. ``'probing'`` is the fourth value and means strictly less
-    than any of them: a fan-out is in flight and has not yet demonstrated
-    anything either way. It does not flip the verdict, exactly as _probe_db's
-    ``'unavailable'`` does not.
-
-    Both of the obvious probes are wrong, and the 2026-08-27 incident is what
-    proves it. fused-memory was REACHABLE for all 19.8 hours of that wedge --
-    /api/v2/dashboard/{memory,scheduler} served fine from the same MCP server
-    over the same shared httpx client -- so a probe keyed on reachability would
-    have reported healthy throughout, which is exactly the blind spot this
-    closes. Conversely a probe keyed on the fetch SUCCEEDING false-alarms: the
-    journal's routine ReadTimeout/recovered cycles return the
-    ``{'offline': True, ...}`` marker after ~2.0s, longer than any budget that
-    fits inside _HEALTHZ_TOTAL_BUDGET. Only "could a caller get THROUGH to
-    the substrate, inside a bound" separates the two, and that is the property
-    the incident actually violated. So a COMPLETED fan-out is 'ok' whatever it
-    returned, the offline marker included.
-
-    Two signals, cheapest first:
-
-    1. GRACE -- a completion of THIS probe observed within
-       _MCP_FANOUT_OK_GRACE_SECONDS. This is what keeps an occasional 2.0s
-       ReadTimeout from flipping the verdict.
-    2. PROBE -- start, or JOIN if one is already live, a single-flight
-       background ``fetch_task_page`` and wait at most *budget* using
-       ``asyncio.wait({task}, timeout=...)`` (NOT ``wait_for``, which awaits
-       the cancelled operation's unwinding -- the same reason _probe_db uses
-       this idiom).
-
-    The probe is deliberately the RAW, uncached ``fetch_task_page``, and
-    nothing another caller stored is consulted: a stored value must never
-    answer for a traversal (one-datum-one-path PRD decision 17), because a read
-    that completed before a wedge began says nothing about whether a caller can
-    get through now.
-
-    The task is NOT cancelled on expiry and NOT relaunched while live. That is
-    what makes the two cases distinguishable at all: a healthy-but-COLD system
-    reports 'probing' while its background fetch runs (~6s worst case) and
-    'ok' from the moment it lands; a WEDGED key never lands, so once the probe
-    has been outstanding for _MCP_PROBE_OUTSTANDING_LIMIT the verdict becomes
-    'timeout' and STAYS there -- which is precisely the 19.8h fact nothing
-    reported. Cancelling on expiry would instead relaunch a doomed task per
-    watchdog tick, and single-flight is what stops three /healthz calls costing
-    three.
-
-    The grace lapses on a healthy but unattended dashboard too, and the
-    'probing' verdict is what stops that lapse reading as a wedge. See
-    _MCP_PROBE_OUTSTANDING_LIMIT.
-    """
-    global _mcp_probe, _mcp_fanout_last_ok
-    loop = asyncio.get_running_loop()
-
-    last_ok = _mcp_fanout_last_ok
-    if last_ok is not None and (loop.time() - last_ok) < _MCP_FANOUT_OK_GRACE_SECONDS:
-        return 'ok'
-
-    live = _mcp_probe
-    if live is not None and live.task.get_loop() is not loop:
-        # A Task is bound to the loop that CREATED it, and asyncio.wait()
-        # raises on one belonging to another (typically closed) loop instead
-        # of returning -- which would 500 the one handler whose entire
-        # contract is that it always delivers a verdict. Every TestClient
-        # context and every in-process loop restart makes this reachable, so
-        # the invariant is enforced here rather than left to each caller's
-        # teardown. Forget it (its own loop is gone, so nothing here can
-        # await it) and probe afresh.
-        live = None
-    if live is None:
-        task = asyncio.create_task(_fanout_probe_completion(client, config))
-        live = _LiveProbe(task=task, started_at=loop.time())
-        _mcp_probe = live
-        track_task(task, _MCP_PROBES)
-
-    done, _pending = await asyncio.wait({live.task}, timeout=budget)
-    if live.task not in done:
-        # STILL RUNNING -- leave it alone, deliberately (see above). Whether
-        # that is news depends ONLY on how long it has been outstanding.
-        if (loop.time() - live.started_at) < _MCP_PROBE_OUTSTANDING_LIMIT:
-            return 'probing'
-        return 'timeout'  # ONLY an outstanding probe past its limit is a wedge
-
-    # It completed, now or between calls. Consume it exactly once.
-    _mcp_probe = None
-    try:
-        completed_at = live.task.result()
-    except asyncio.CancelledError:
-        # Only _mcp_probe_state_clear or loop shutdown cancels a probe; report
-        # it rather than laundering it into a verdict about the data plane.
-        return 'error'
-    except Exception:
-        # The payload can only carry a status string, so the exception itself
-        # would be unrecoverable if it were not logged here (INV-2
-        # structured-facts-at-failure) -- _probe_db's rationale, verbatim.
-        logger.warning('/healthz MCP fan-out probe raised', exc_info=True)
-        return 'error'
-    # The COMPLETION instant, measured inside the task -- not the instant this
-    # call happened to observe it. See _fanout_probe_completion.
-    _mcp_fanout_last_ok = completed_at
-    return 'ok'
-
-
-@app.get('/healthz')
-async def healthz(request: Request) -> JSONResponse:
-    """Deep health check — detects thread leaks and unresponsive DB connections.
-
-    A deep diagnostic/readiness surface — deliberately NOT a liveness probe,
-    and deliberately wired to nothing that kills (see
-    plans/dashboard-availability-prd.md task epsilon, Resolved-decision 1).
-    Always returns a verdict within `_HEALTHZ_TOTAL_BUDGET` seconds, no
-    matter how badly a backing DB connection is wedged, and states that
-    budget plus whether any probe hit its deadline in the response
-    (`checks['budget_seconds']` / `checks['deadline_exceeded']`) so an
-    operator reading a 503 doesn't have to read the source to recover facts
-    the handler already had in hand.
-
-    `checks['deadline_exceeded']` reflects budget expiry ONLY. A probe that
-    fails fast by raising is reported as `'error'` (with the exception
-    logged), not `'timeout'`, so the field means what it says.
-    """
-    checks: dict = {}
-    healthy = True
-    deadline_exceeded = False
-
-    thread_count = threading.active_count()
-    threads_ok = thread_count < _THREAD_LIMIT
-    checks['threads'] = {'count': thread_count, 'limit': _THREAD_LIMIT, 'ok': threads_ok}
-    if not threads_ok:
-        healthy = False
-
-    pool: DbPool = request.app.state.db
-    config: DashboardConfig = request.app.state.config
-    checks['connections'] = {'open': pool.open_count}
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _HEALTHZ_TOTAL_BUDGET
-    for name, db_path in _healthz_db_targets(config):
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            checks[f'db_{name}'] = 'deadline_exceeded'
-            healthy = False
-            deadline_exceeded = True
-            continue
-        # _probe_db covers acquire + execute + fetch under ONE deadline, so a
-        # stalled pool.get() (per-path open-lock contention, a slow
-        # aiosqlite.connect()) can't hang the handler any more than a slow
-        # query can.
-        status = await _probe_db(pool, db_path, min(remaining, _DB_PROBE_TIMEOUT))
-        checks[f'db_{name}'] = status
-        if status not in ('ok', 'unavailable'):
-            healthy = False
-        # Load-bearing: keyed on 'timeout' ALONE. _probe_db reports a probe
-        # that raised as 'error', which flips healthy above but must not
-        # claim the handler blew its budget — folding 'error' back into
-        # 'timeout' here would silently re-break this flag.
-        if status == 'timeout':
-            deadline_exceeded = True
-
-    # DATA-PLANE CHECK (task 4884 / #4790), inside the SAME deadline as the DB
-    # probes above.
-    #
-    # THE RESTART DECISION, stated here so it cannot be silently reversed: a
-    # data-plane failure surfaces as this 503 with a named check and
-    # deliberately does NOT trip the watchdog's restart path. Three reasons,
-    # each with its evidence:
-    #
-    #  1. scripts/dashboard-watchdog.py::PROBE_URL already defaults to the
-    #     SHALLOW /api/health handler, not /healthz. The task text's premise
-    #     ("FAIL_STREAK consecutive /healthz failures") does not describe the
-    #     shipped watchdog.
-    #  2. Probing /healthz WAS the 2026-07-30 defect -- 192 restarts in 3
-    #     hours, ~27% downtime, from a service that was serving requests
-    #     throughout -- and moving off it was the fix. This handler's own
-    #     docstring records /healthz as deliberately wired to nothing that
-    #     kills (plans/dashboard-availability-prd.md task epsilon,
-    #     Resolved-decision 1).
-    #  3. Task 4789 has since bounded the refresh latch
-    #     (mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS = 15.0, plus a tracked
-    #     self-healing bypass), so the specific unbounded wedge a restart once
-    #     cleared can no longer persist. The residual is a slow or hung MCP
-    #     SUBSTRATE, which is not in this process -- restarting the dashboard
-    #     does not fix it, and MAX_RESTARTS/RATE_WINDOW_SECS would merely
-    #     rate-limit the flapping.
-    #
-    # THE COUNTER-ARGUMENT, named so a future reader can re-open this on
-    # evidence rather than rediscover it: a restart DID clear the 2026-08-27
-    # wedge. It no longer applies, for reason 3 -- what a restart cleared then
-    # was the never-released latch, which cannot recur. If a wedge is ever
-    # observed that a restart clears AND that 4789's bypass does not, that is
-    # new evidence and this decision should be re-opened, not worked around.
-    #
-    # Pinned by test_watchdog_probes_the_shallow_endpoint_not_healthz.
-    remaining = deadline - loop.time()
-    if remaining <= 0:
-        checks['mcp_fanout'] = 'deadline_exceeded'
-        healthy = False
-        deadline_exceeded = True
-    else:
-        http_client: httpx.AsyncClient = request.app.state.http_client
-        status = await _probe_mcp_fanout(
-            http_client, config, min(remaining, _MCP_PROBE_TIMEOUT),
-        )
-        checks['mcp_fanout'] = status
-        # 'probing' is NOT a claim of ill-health, exactly as the DB loop's
-        # 'unavailable' is not: a fan-out started moments ago has demonstrated
-        # nothing yet, and an unattended dashboard reaches that state every
-        # time the grace lapses. Folding it into the verdict would 503 an idle but
-        # perfectly healthy dashboard on a fixed cadence forever — a false
-        # alarm on the exact signal this check adds. See
-        # _MCP_PROBE_OUTSTANDING_LIMIT for the bound that keeps 'probing' from
-        # absorbing a real wedge.
-        if status not in ('ok', 'probing'):
-            healthy = False
-        # Load-bearing, exactly as in the DB loop: keyed on 'timeout' ALONE.
-        # An 'error' verdict flips healthy but must not claim the handler blew
-        # its budget.
-        if status == 'timeout':
-            deadline_exceeded = True
-
-    checks['uptime_seconds'] = round(time.monotonic() - request.app.state.start_time, 1)
-    checks['budget_seconds'] = _HEALTHZ_TOTAL_BUDGET
-    checks['deadline_exceeded'] = deadline_exceeded
-
-    return JSONResponse(
-        content={'status': 'healthy' if healthy else 'degraded', 'checks': checks},
-        status_code=200 if healthy else 503,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1733,6 +1267,5 @@ __all__: Sequence[str] = (
     'app',
     'lifespan',
     '_performance_resources',
-    '_mcp_probe_state_clear',
     '_memory_evals_cache_clear',
 )
