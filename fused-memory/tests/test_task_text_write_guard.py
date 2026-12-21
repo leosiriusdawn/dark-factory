@@ -632,7 +632,7 @@ class TestInterceptorTextBaseBoundary:
         self, interceptor, taskmaster, live_row,
     ):
         await interceptor.update_task(
-            '4644', '/project', metadata='{"x_note": "seen"}', agent_id=RECON_AGENT,
+            '4644', '/project', metadata='{"x_note": "seen"}', metadata_mode='merge', agent_id=RECON_AGENT,
         )
 
         taskmaster.update_task.assert_awaited_once()
@@ -806,7 +806,7 @@ class TestInterceptorTextVerificationBoundary:
         self, interceptor, taskmaster, live_row,
     ):
         result = await interceptor.update_task(
-            '4644', '/project', metadata='{"x_note": "seen"}', agent_id=RECON_AGENT,
+            '4644', '/project', metadata='{"x_note": "seen"}', metadata_mode='merge', agent_id=RECON_AGENT,
         )
 
         assert 'text_verified' not in result

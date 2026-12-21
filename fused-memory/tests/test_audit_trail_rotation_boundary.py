@@ -140,7 +140,7 @@ async def recon_cycle(interceptor: TaskInterceptor, root: str, agent_id: str | N
         '1',
         root,
         description=DESCRIPTION + '\n\n' + NEW_BLOCK,
-        metadata=json.dumps(RELAY_KEYS),
+        metadata=json.dumps(RELAY_KEYS), metadata_mode='merge',
         agent_id=agent_id,
         expected_text_fp=text_fp_of(composed_against),
     )
@@ -237,7 +237,7 @@ async def test_details_dominated_task_is_reported_unrotatable(stack):
     )
 
     result = await interceptor.update_task(
-        '2', root, metadata=json.dumps({'x_note': 'cycle 9'}), agent_id=RECON_AGENT
+        '2', root, metadata=json.dumps({'x_note': 'cycle 9'}), metadata_mode='merge', agent_id=RECON_AGENT
     )
 
     after = await backend.get_task('2', root)
@@ -256,7 +256,7 @@ async def test_a_task_changed_between_planning_and_commit_is_left_alone(stack):
     interceptor, backend, root = stack
 
     async def concurrent_edit() -> None:
-        await backend.update_task('1', root, metadata=json.dumps({'x_concurrent': 'edit'}))
+        await backend.update_task('1', root, metadata=json.dumps({'x_concurrent': 'edit'}), metadata_mode='merge')
 
     archive = FakeArchive(after_write=concurrent_edit)
     interceptor.set_audit_trail_archive(archive)
@@ -282,7 +282,7 @@ async def test_a_description_only_the_rotation_rewrote_is_re_embedded(curated_st
     interceptor.set_audit_trail_archive(FakeArchive())
 
     result = await interceptor.update_task(
-        '1', root, metadata=json.dumps({'x_note': 'cycle 21'}), agent_id=RECON_AGENT
+        '1', root, metadata=json.dumps({'x_note': 'cycle 21'}), metadata_mode='merge', agent_id=RECON_AGENT
     )
     await interceptor.drain()
 
@@ -306,7 +306,7 @@ async def test_a_small_recon_write_comes_back_unchanged(stack):
     )
 
     result = await interceptor.update_task(
-        '2', root, metadata=json.dumps({'x_note': 'cycle 1'}), agent_id=RECON_AGENT
+        '2', root, metadata=json.dumps({'x_note': 'cycle 1'}), metadata_mode='merge', agent_id=RECON_AGENT
     )
 
     after = await backend.get_task('2', root)

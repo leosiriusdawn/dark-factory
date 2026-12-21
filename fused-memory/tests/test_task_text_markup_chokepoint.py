@@ -221,7 +221,7 @@ async def test_update_task_refuses_leaked_text_and_rolls_back_the_whole_write(
     with pytest.raises(LeakedEnvelopeMarkupError) as excinfo:
         await backend.update_task(
             task_id, project_root, priority='high',
-            metadata=json.dumps({'note': 'written alongside the leak'}),
+            metadata=json.dumps({'note': 'written alongside the leak'}), metadata_mode='merge',
             **{column: TASK_4358_DESCRIPTION},
         )
 

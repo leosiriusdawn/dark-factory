@@ -470,7 +470,7 @@ class TestUpdateTaskBoundary:
     @pytest.mark.asyncio
     async def test_write_without_details_is_a_no_op(self, interceptor, taskmaster, live_row):
         await interceptor.update_task(
-            '3708', '/project', metadata={'x_relay_note': 'ok'}, agent_id=AGENT_ID,
+            '3708', '/project', metadata={'x_relay_note': 'ok'}, metadata_mode='merge', agent_id=AGENT_ID,
         )
 
         taskmaster.update_task.assert_awaited_once()

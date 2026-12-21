@@ -245,7 +245,7 @@ async def test_retry_ledger_roundtrips_through_backend(make_backend, tmp_path):
 
     await backend.update_task(
         dto['id'], project_root=project_root,
-        metadata=json.dumps({'retry_ledger': dumped}),
+        metadata=json.dumps({'retry_ledger': dumped}), metadata_mode='merge',
     )
 
     task = await backend.get_task(dto['id'], project_root=project_root)
@@ -433,7 +433,7 @@ async def test_update_task_kind_deterministic_on_normal_task_rejected_post_merge
     with pytest.raises(ValidationError):
         await enforce_backend.update_task(
             dto['id'], project_root=enforce_root,
-            metadata=json.dumps({'task_kind': 'deterministic'}),
+            metadata=json.dumps({'task_kind': 'deterministic'}), metadata_mode='merge',
         )
 
     # The rolled-back txn leaves updated_at at the insert's own clock read,
@@ -462,7 +462,7 @@ async def test_update_task_kind_deterministic_on_normal_task_rejected_post_merge
         caplog.clear()
         await warn_backend.update_task(
             dto2['id'], project_root=warn_root,
-            metadata=json.dumps({'task_kind': 'deterministic'}),
+            metadata=json.dumps({'task_kind': 'deterministic'}), metadata_mode='merge',
         )
 
     census = _schema_warning_messages(caplog)
@@ -667,7 +667,7 @@ class TestCuratorGateContradictionAtWriteBoundary:
         with pytest.raises(ValidationError):
             await backend.update_task(
                 dto['id'], project_root=project_root,
-                metadata=json.dumps({'human_curator_gate': True}),
+                metadata=json.dumps({'human_curator_gate': True}), metadata_mode='merge',
             )
 
         # Rolled back — the marker never landed on the deploy task, and

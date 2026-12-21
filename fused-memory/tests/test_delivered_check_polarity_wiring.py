@@ -110,7 +110,7 @@ class TestUpdateTask:
         before = await _stored_metadata(stack, task_id)
 
         result = await stack.call(
-            'update_task', id=str(task_id), metadata={'delivered_checks': [grep_check(), VACUOUS]}
+            'update_task', id=str(task_id), metadata={'delivered_checks': [grep_check(), VACUOUS]}, metadata_mode='merge'
         )
 
         assert result.get('error_type') == 'DeliveredCheckPolarityViolation', result
@@ -122,7 +122,7 @@ class TestUpdateTask:
         task_id = await stack.seed('pending', metadata=_metadata())
 
         result = await stack.call(
-            'update_task', id=str(task_id), metadata={'delivered_checks': [grep_check()]}
+            'update_task', id=str(task_id), metadata={'delivered_checks': [grep_check()]}, metadata_mode='merge'
         )
 
         assert 'error' not in result, result
@@ -134,7 +134,7 @@ class TestUpdateTask:
         task_id = await unseeded_stack.seed('pending', metadata=_metadata())
 
         result = await unseeded_stack.call(
-            'update_task', id=str(task_id), metadata={'delivered_checks': [grep_check()]}
+            'update_task', id=str(task_id), metadata={'delivered_checks': [grep_check()]}, metadata_mode='merge'
         )
 
         assert 'error' not in result, result
@@ -157,7 +157,7 @@ class TestUpdateTask:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'mode_args', [{}, {'metadata_mode': 'replace'}], ids=['default-merge', 'replace']
+        'mode_args', [{'metadata_mode': 'merge'}, {'metadata_mode': 'replace'}], ids=['merge', 'replace']
     )
     async def test_echoing_a_pending_tasks_stored_vacuous_check_succeeds(self, stack, mode_args):
         """The echo filter compares against metadata that has been through the

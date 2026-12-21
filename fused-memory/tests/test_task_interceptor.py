@@ -6234,7 +6234,7 @@ async def test_update_task_rejects_metadata_done_provenance(event_buffer, tmp_pa
             str(tmp_path),
             metadata=json.dumps(
                 {'done_provenance': {'kind': 'merged', 'commit': 'abc123'}},
-            ),
+            ), metadata_mode='merge',
         )
 
         assert result == done_provenance_via_update_task_error('1')
@@ -6315,7 +6315,7 @@ async def test_update_task_allows_other_metadata(taskmaster, reconciler, event_b
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}),
+        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}), metadata_mode='merge',
     )
 
     assert 'error' not in result
@@ -6337,7 +6337,7 @@ async def test_update_task_rejects_directory_in_files(taskmaster, reconciler, ev
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['orchestrator/']}),
+        metadata=json.dumps({'files': ['orchestrator/']}), metadata_mode='merge',
     )
 
     assert result.get('error_type') == 'LockCharterViolation', (
@@ -6358,7 +6358,7 @@ async def test_update_task_accepts_file_level_files(taskmaster, reconciler, even
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}),
+        metadata=json.dumps({'files': ['orchestrator/src/foo.py']}), metadata_mode='merge',
     )
 
     assert 'error' not in result, f'Expected success; got {result}'
@@ -6393,7 +6393,7 @@ async def test_update_task_accepts_manifest_file(taskmaster, reconciler, event_b
     result = await interceptor.update_task(
         '1',
         '/project',
-        metadata=json.dumps({'files': ['tests/infra/run-all-classification.manifest']}),
+        metadata=json.dumps({'files': ['tests/infra/run-all-classification.manifest']}), metadata_mode='merge',
     )
 
     assert 'error' not in result, (

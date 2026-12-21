@@ -115,7 +115,7 @@ async def test_update_task_metadata_dict_coerced_to_json_string(
     the tool should JSON-serialize it before forwarding to the interceptor."""
     await mcp_server_with_tasks._tool_manager.call_tool(
         'update_task',
-        {'id': '1', 'project_root': '/project', 'metadata': {'key': 'value'}},
+        {'id': '1', 'project_root': '/project', 'metadata': {'key': 'value'}, 'metadata_mode': 'merge'},
     )
     task_interceptor.update_task.assert_called_once()
     _, kwargs = task_interceptor.update_task.call_args
@@ -129,7 +129,7 @@ async def test_update_task_metadata_string_passed_through(
     """When metadata is already a JSON string, it should pass through unchanged."""
     await mcp_server_with_tasks._tool_manager.call_tool(
         'update_task',
-        {'id': '1', 'project_root': '/project', 'metadata': '{"key": "value"}'},
+        {'id': '1', 'project_root': '/project', 'metadata': '{"key": "value"}', 'metadata_mode': 'merge'},
     )
     task_interceptor.update_task.assert_called_once()
     _, kwargs = task_interceptor.update_task.call_args
@@ -286,7 +286,7 @@ async def test_update_task_forwards_dotted_subtask_id_to_interceptor(
         {
             'id': '2696.1',
             'project_root': '/project',
-            'metadata': {'memory_hints': {'entities': ['X']}},
+            'metadata': {'memory_hints': {'entities': ['X']}}, 'metadata_mode': 'merge',
         },
     )
     # (a) No ValidationError or numeric-id rejection.
@@ -368,10 +368,10 @@ async def test_update_task_done_provenance_rejection_byte_identical_across_surfa
 
     dict_tools = await server._tool_manager.call_tool(
         'update_task',
-        {'id': '1', 'project_root': str(tmp_path), 'metadata': payload},
+        {'id': '1', 'project_root': str(tmp_path), 'metadata': payload, 'metadata_mode': 'merge'},
     )
     dict_interceptor = await interceptor.update_task(
-        '1', str(tmp_path), metadata=json.dumps(payload),
+        '1', str(tmp_path), metadata=json.dumps(payload), metadata_mode='merge',
     )
 
     expected = done_provenance_via_update_task_error('1')
@@ -395,7 +395,7 @@ async def test_update_task_rejects_metadata_done_provenance_dict(
         'update_task',
         {
             'id': '1', 'project_root': str(tmp_path),
-            'metadata': {'done_provenance': {'kind': 'merged', 'commit': 'abc'}},
+            'metadata': {'done_provenance': {'kind': 'merged', 'commit': 'abc'}}, 'metadata_mode': 'merge',
         },
     )
     assert result == done_provenance_via_update_task_error('1')
@@ -413,7 +413,7 @@ async def test_update_task_rejects_metadata_done_provenance_json_string(
         'update_task',
         {
             'id': '1', 'project_root': str(tmp_path),
-            'metadata': '{"done_provenance": {"kind": "merged", "commit": "abc"}}',
+            'metadata': '{"done_provenance": {"kind": "merged", "commit": "abc"}}', 'metadata_mode': 'merge',
         },
     )
     assert result == done_provenance_via_update_task_error('1')
@@ -518,7 +518,7 @@ async def test_update_task_non_object_metadata_rejection_byte_identical_across_s
     before = await _seed_task_with_done_provenance(interceptor, root)
 
     dict_tools = await server._tool_manager.call_tool(
-        'update_task', {'id': '1', 'project_root': root, 'metadata': payload},
+        'update_task', {'id': '1', 'project_root': root, 'metadata': payload, 'metadata_mode': 'merge'},
     )
     dict_interceptor = await interceptor.update_task(
         '1', root, metadata=payload, metadata_mode='replace',
@@ -551,7 +551,7 @@ async def test_update_task_array_metadata_fails_mcp_argument_validation(
 
     with pytest.raises(ToolError, match=r'validation errors? for update_taskArguments\nmetadata\.'):
         await server._tool_manager.call_tool(
-            'update_task', {'id': '1', 'project_root': root, 'metadata': payload},
+            'update_task', {'id': '1', 'project_root': root, 'metadata': payload, 'metadata_mode': 'merge'},
         )
     assert (await interceptor.get_task('1', root))['metadata'] == before
 
@@ -570,7 +570,7 @@ async def test_update_task_null_metadata_reads_as_omitted_at_mcp_surface(
     before = await _seed_task_with_done_provenance(interceptor, root)
 
     result = await server._tool_manager.call_tool(
-        'update_task', {'id': '1', 'project_root': root, 'metadata': 'null'},
+        'update_task', {'id': '1', 'project_root': root, 'metadata': 'null', 'metadata_mode': 'merge'},
     )
     assert result['error_type'] == 'NoFieldsToUpdateError', result
     assert (await interceptor.get_task('1', root))['metadata'] == before
@@ -586,7 +586,7 @@ async def test_update_task_allows_unrelated_metadata(
         'update_task',
         {
             'id': '1', 'project_root': '/project',
-            'metadata': {'files': ['orchestrator/src/foo.py'], 'priority': 'high'},
+            'metadata': {'files': ['orchestrator/src/foo.py'], 'priority': 'high'}, 'metadata_mode': 'merge',
         },
     )
     assert result == {'success': True}
@@ -619,7 +619,7 @@ async def test_update_task_json_string_with_done_provenance_still_rejected(
             'update_task',
             {
                 'id': '1', 'project_root': str(tmp_path),
-                'metadata': '{"done_provenance": {"kind": "merged", "commit": "abc"}}',
+                'metadata': '{"done_provenance": {"kind": "merged", "commit": "abc"}}', 'metadata_mode': 'merge',
             },
         )
     assert result == done_provenance_via_update_task_error('1')
@@ -644,7 +644,7 @@ async def test_update_task_json_string_without_done_provenance_not_rejected(
             'update_task',
             {
                 'id': '1', 'project_root': '/project',
-                'metadata': '{"priority": "high"}',
+                'metadata': '{"priority": "high"}', 'metadata_mode': 'merge',
             },
         )
     assert result == {'success': True}
@@ -677,7 +677,7 @@ async def test_update_task_rejects_directory_in_files_dict_metadata(
         'update_task',
         {
             'id': '1', 'project_root': '/project',
-            'metadata': {'files': ['orchestrator/']},
+            'metadata': {'files': ['orchestrator/']}, 'metadata_mode': 'merge',
         },
     )
     assert result.get('error_type') == 'LockCharterViolation', (
@@ -721,7 +721,7 @@ async def test_update_task_accepts_file_level_files(
         'update_task',
         {
             'id': '1', 'project_root': '/project',
-            'metadata': {'files': ['pkg/mod/foo.py']},
+            'metadata': {'files': ['pkg/mod/foo.py']}, 'metadata_mode': 'merge',
         },
     )
     assert result == {'success': True}, f'Expected forwarded success; got {result}'
@@ -737,7 +737,7 @@ async def test_update_task_accepts_empty_files_list(
         'update_task',
         {
             'id': '1', 'project_root': '/project',
-            'metadata': {'files': []},
+            'metadata': {'files': []}, 'metadata_mode': 'merge',
         },
     )
     assert result == {'success': True}, f'Expected forwarded success; got {result}'
@@ -2802,7 +2802,7 @@ async def test_update_task_rewrite_of_existing_modules_carrier_is_not_rejected_b
 
     merged = await server._tool_manager.call_tool(
         'update_task',
-        {'id': task_id, 'project_root': root, 'metadata': {'note': 'amended'}},
+        {'id': task_id, 'project_root': root, 'metadata': {'note': 'amended'}, 'metadata_mode': 'merge'},
     )
     assert interceptor_write_succeeded(merged), merged
 
@@ -3348,7 +3348,7 @@ async def test_commit_planning_surfaces_unlabeled_task_without_blocking_flip(
 
     await server._tool_manager.call_tool(
         'update_task',
-        {'id': task_id, 'project_root': root, 'metadata': {'prd_task_label': 'alpha'}},
+        {'id': task_id, 'project_root': root, 'metadata': {'prd_task_label': 'alpha'}, 'metadata_mode': 'merge'},
     )
     rerun = await server._tool_manager.call_tool(
         'commit_planning', {'project_root': root, 'task_ids': task_id},

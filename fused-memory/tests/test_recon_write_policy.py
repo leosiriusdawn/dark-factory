@@ -1568,7 +1568,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'possible_scope_mismatch': None},
+            metadata={'possible_scope_mismatch': None}, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1593,7 +1593,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
             metadata={
                 'possible_scope_mismatch': None,
                 '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1608,7 +1608,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'possible_scope_mismatch': None},
+            metadata={'possible_scope_mismatch': None}, metadata_mode='merge',
             title='x',
             agent_id=AGENT_ID,
         )
@@ -1622,7 +1622,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'arbitrary_key': 1},
+            metadata={'arbitrary_key': 1}, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1651,7 +1651,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         await interceptor.update_task(
             '1', '/project',
-            metadata={'possible_scope_mismatch': None},
+            metadata={'possible_scope_mismatch': None}, metadata_mode='merge',
             agent_id=None,
         )
 
@@ -1677,7 +1677,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
             metadata={
                 'x_refile_superseded_by': 'task-2431',
                 'x_reopen_abandoned_reason': 'superseded',
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1700,7 +1700,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
                 'x_refile_superseded_by': '2673',
                 'x_reopen_abandoned_reason': 'superseded',
                 '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1722,7 +1722,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
                 'x_reopen_abandoned_reason': 'superseded',
                 '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
                 'files': ['a/b.py'],
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1737,7 +1737,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'x_foo': 1},
+            metadata={'x_foo': 1}, metadata_mode='merge',
             title='x',
             agent_id=AGENT_ID,
         )
@@ -1753,7 +1753,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'x_foo': 1, 'files': ['a/b.py']},
+            metadata={'x_foo': 1, 'files': ['a/b.py']}, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1768,7 +1768,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
 
         await interceptor.update_task(
             '1', '/project',
-            metadata={'x_foo': 1},
+            metadata={'x_foo': 1}, metadata_mode='merge',
             agent_id=None,
         )
 
@@ -3256,7 +3256,7 @@ class TestInterceptorUpdateTaskStaleSnapshotBoundary:
         )
 
         result = await interceptor.update_task(
-            '1', '/project', metadata={'snapshot_status': 'pending'}, agent_id=AGENT_ID,
+            '1', '/project', metadata={'snapshot_status': 'pending'}, metadata_mode='merge', agent_id=AGENT_ID,
         )
 
         assert result.get('error_type') == 'ReconStaleSnapshotRejected'
@@ -3269,7 +3269,7 @@ class TestInterceptorUpdateTaskStaleSnapshotBoundary:
         )
 
         await interceptor.update_task(
-            '1', '/project', metadata={'snapshot_status': 'in-progress'}, agent_id=AGENT_ID,
+            '1', '/project', metadata={'snapshot_status': 'in-progress'}, metadata_mode='merge', agent_id=AGENT_ID,
         )
 
         taskmaster.update_task.assert_awaited_once()

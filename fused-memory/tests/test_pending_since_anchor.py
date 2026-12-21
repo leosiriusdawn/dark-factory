@@ -987,7 +987,7 @@ class TestPendingSinceIsMachineAuthored:
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             result = await backend.update_task(
                 str(dto['id']), project_root=project_root,
-                metadata=json.dumps({'pending_since': _ANCIENT, 'files': ['b.py']}),
+                metadata=json.dumps({'pending_since': _ANCIENT, 'files': ['b.py']}), metadata_mode='merge',
             )
         assert result['updated'] is True, 'ignoring the forged key must not fail the call'
 

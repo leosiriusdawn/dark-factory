@@ -660,7 +660,7 @@ async def test_row_14b_setting_trigger_met_on_the_holder_is_refused(gate: tuple[
     stack, _llm = gate
     _parent, _bundle, holder = await _scenario_one(stack)
 
-    answer = await stack.call('update_task', id=holder, metadata={'trigger_met': True})
+    answer = await stack.call('update_task', id=holder, metadata={'trigger_met': True}, metadata_mode='merge')
 
     assert answer.get('error_type') == 'FollowupHolderProtectedError', answer
     metadata = await stack.metadata(holder)

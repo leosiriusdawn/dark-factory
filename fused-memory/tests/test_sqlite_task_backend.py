@@ -1158,7 +1158,7 @@ async def test_update_task_rejects_done_provenance_in_metadata(backend, project_
     with pytest.raises(DoneProvenanceWriteAuthorityError) as exc:
         await backend.update_task(
             '1', project_root=project_root,
-            metadata=json.dumps({'done_provenance': {'kind': 'merged', 'commit': 'abc'}}),
+            metadata=json.dumps({'done_provenance': {'kind': 'merged', 'commit': 'abc'}}), metadata_mode='merge',
         )
     assert exc.value.to_error_dict() == done_provenance_via_update_task_error('1')
     task = await backend.get_task('1', project_root=project_root)
@@ -1178,7 +1178,7 @@ async def test_update_task_rejects_done_provenance_in_dict_metadata(backend, pro
     with pytest.raises(DoneProvenanceWriteAuthorityError) as exc:
         await backend.update_task(
             '1', project_root=project_root,
-            metadata={'done_provenance': {'kind': 'merged', 'commit': 'abc'}},
+            metadata={'done_provenance': {'kind': 'merged', 'commit': 'abc'}}, metadata_mode='merge',
         )
     assert exc.value.to_error_dict() == done_provenance_via_update_task_error('1')
     task = await backend.get_task('1', project_root=project_root)
@@ -1191,7 +1191,7 @@ async def test_update_task_done_provenance_rejection_precedes_existence_check(ba
     with pytest.raises(DoneProvenanceWriteAuthorityError) as exc:
         await backend.update_task(
             '999', project_root=project_root,
-            metadata=json.dumps({'done_provenance': {'kind': 'merged', 'commit': 'abc'}}),
+            metadata=json.dumps({'done_provenance': {'kind': 'merged', 'commit': 'abc'}}), metadata_mode='merge',
         )
     assert exc.value.to_error_dict() == done_provenance_via_update_task_error('999')
     assert 'No tasks found' not in exc.value.message
@@ -1203,7 +1203,7 @@ async def test_update_task_allows_metadata_without_done_provenance(backend, proj
     await backend.add_task(project_root=project_root, title='x')
     await backend.update_task(
         '1', project_root=project_root,
-        metadata=json.dumps({'files': ['src']}),
+        metadata=json.dumps({'files': ['src']}), metadata_mode='merge',
     )
     task = await backend.get_task('1', project_root=project_root)
     assert task['metadata']['files'] == ['src']
@@ -1410,13 +1410,11 @@ async def test_update_task_replace_done_provenance_on_missing_task_reports_not_f
 _NON_OBJECT_MODES = pytest.mark.parametrize(
     'mode_kwargs',
     [
-        {},
         {'metadata_mode': 'merge'},
         {'metadata_mode': 'additive'},
-        {'append': True},
         {'metadata_mode': 'replace'},
     ],
-    ids=['default', 'merge', 'additive', 'append-shim', 'replace'],
+    ids=['merge', 'additive', 'replace'],
 )
 
 
@@ -1478,7 +1476,7 @@ async def test_update_task_rejects_non_object_metadata_on_task_without_done_prov
     )
     before = (await backend.get_task('1', project_root=project_root))['metadata']
     with pytest.raises(MetadataNotAnObjectError) as exc:
-        await backend.update_task('1', project_root=project_root, metadata=payload)
+        await backend.update_task('1', project_root=project_root, metadata=payload, metadata_mode='merge')
     assert not isinstance(exc.value, DoneProvenanceWriteAuthorityError)
     assert exc.value.received == received
     task = await backend.get_task('1', project_root=project_root)
@@ -1487,7 +1485,7 @@ async def test_update_task_rejects_non_object_metadata_on_task_without_done_prov
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    'mode_kwargs', [{}, {'metadata_mode': 'replace'}], ids=['default', 'replace'],
+    'mode_kwargs', [{'metadata_mode': 'merge'}, {'metadata_mode': 'replace'}], ids=['merge', 'replace'],
 )
 async def test_update_task_non_object_metadata_rejection_precedes_existence_check(
     backend, project_root, mode_kwargs,
@@ -1522,7 +1520,7 @@ async def test_update_task_non_object_metadata_is_typed_under_enforce_mode(
         )
         before = (await backend.get_task('1', project_root=project_root))['metadata']
         with pytest.raises(MetadataNotAnObjectError) as exc:
-            await backend.update_task('1', project_root=project_root, metadata='[]')
+            await backend.update_task('1', project_root=project_root, metadata='[]', metadata_mode='merge')
         assert exc.value.received == 'array'
         task = await backend.get_task('1', project_root=project_root)
         assert task['metadata'] == before
@@ -1563,8 +1561,8 @@ async def _seed_row_with_deep_key(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'mode_kwargs',
-    [{'metadata_mode': 'additive'}, {'append': True}],
-    ids=['additive', 'append-shim'],
+    [{'metadata_mode': 'additive'}],
+    ids=['additive'],
 )
 async def test_update_task_additive_merge_too_deep_never_drops_stored_done_provenance(
     backend, project_root, mode_kwargs,
@@ -1645,7 +1643,7 @@ async def test_update_task_appends_metadata(backend, project_root):
     dto = await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'files': ['src']}),
-        append=True,
+        metadata_mode='additive',
     )
     assert dto['updated'] is True
     one = await backend.get_task('1', project_root=project_root)
@@ -2157,7 +2155,7 @@ async def test_update_task_memory_hints_union(backend, project_root):
     await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'memory_hints': {'entities': ['B'], 'queries': ['q2']}}),
-        append=True,
+        metadata_mode='additive',
     )
     task = await backend.get_task('1', project_root=project_root)
     hints = task['metadata']['memory_hints']
@@ -2186,7 +2184,7 @@ async def test_update_task_preserves_sibling_keys_during_memory_hints_append(bac
     await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'memory_hints': {'entities': ['E1'], 'queries': ['q1']}}),
-        append=True,
+        metadata_mode='additive',
     )
     task = await backend.get_task('1', project_root=project_root)
     assert task['metadata'] == {
@@ -2298,7 +2296,7 @@ async def test_update_task_legacy_list_hints_coerce_under_append_true(backend, p
     await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'memory_hints': {'entities': ['E2'], 'queries': ['q2']}}),
-        append=True,
+        metadata_mode='additive',
     )
     task = await backend.get_task('1', project_root=project_root)
     assert task['metadata']['memory_hints'] == {
@@ -2333,7 +2331,7 @@ async def test_update_task_legacy_hints_migration_preserves_sibling_metadata(bac
     await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'memory_hints': {'entities': ['E2'], 'queries': ['q2']}}),
-        append=True,
+        metadata_mode='additive',
     )
     task = await backend.get_task('1', project_root=project_root)
     assert task['metadata'] == {
@@ -2448,7 +2446,7 @@ async def test_update_task_never_persists_reserved_control_keys(backend, project
             'append': True,
             'metadata_mode': 'additive',
         }),
-        append=True,
+        metadata_mode='additive',
     )
     task = await backend.get_task('1', project_root=project_root)
     metadata = task['metadata']
@@ -2933,7 +2931,7 @@ async def test_qualified_dep_preserves_sibling_metadata(backend, project_root):
     """Qualified add_dependency preserves other metadata keys (e.g. memory_hints)."""
     import json as _json
     await backend.add_task(project_root=project_root, title='a')
-    await backend.update_task('1', project_root, metadata=_json.dumps({'sibling_key': 'preserved'}))
+    await backend.update_task('1', project_root, metadata=_json.dumps({'sibling_key': 'preserved'}), metadata_mode='merge')
     await backend.add_dependency('1', 'dark_factory:13', project_root=project_root)
 
     task = await backend.get_task('1', project_root)
@@ -3038,7 +3036,7 @@ async def test_qualified_remove_dep_removes_one_leaves_other(backend, project_ro
     await backend.add_dependency('1', 'reify:7', project_root=project_root)
     # Also set a sibling key to verify it survives.
     sibling_meta = _json.dumps({'extra': 'keep'})
-    await backend.update_task('1', project_root, metadata=sibling_meta, append=True)
+    await backend.update_task('1', project_root, metadata=sibling_meta, metadata_mode='additive')
 
     await backend.remove_dependency('1', 'dark_factory:13', project_root=project_root)
 
@@ -5269,7 +5267,7 @@ async def test_update_task_dedup_guard_rejects_recompute_collision_when_index_ab
                 task_id='4',
                 project_root=project_root,
                 title='Task A',
-                metadata=json.dumps({'files': ['a.py']}),
+                metadata=json.dumps({'files': ['a.py']}), metadata_mode='merge',
             )
         exc = exc_info.value
         assert exc.existing_id == 3, f'Expected the collision to name survivor id=3; got {exc.existing_id!r}'
@@ -5430,7 +5428,7 @@ async def test_update_task_recompute_collision_raises_duplicate_candidate_key_er
             other['id'],
             project_root=project_root,
             title='fix  parser',
-            metadata=json.dumps({'files': ['b.py', 'a.py']}),
+            metadata=json.dumps({'files': ['b.py', 'a.py']}), metadata_mode='merge',
         )
 
     exc = exc_info.value
@@ -6444,7 +6442,7 @@ async def test_update_task_refuses_to_clobber_corrupt_metadata(
         await backend.update_task(
             '1', project_root=project_root,
             metadata=json.dumps({'note': 'incoming'}),
-            append=True,
+            metadata_mode='additive',
         )
 
     # Exactly one deduped malformed-metadata WARNING must have been emitted.
@@ -6712,7 +6710,7 @@ async def test_malformed_metadata_warn_dedup_shared_across_read_and_write(
             await backend.update_task(
                 '1', project_root=project_root,
                 metadata=json.dumps({'x': 1}),
-                append=True,
+                metadata_mode='additive',
             )
 
     warn_records = [
@@ -7059,7 +7057,7 @@ async def test_update_task_default_merge_regression_4271(backend, project_root):
     )
     await backend.update_task(
         '1', project_root=project_root,
-        metadata=json.dumps({'files': ['src/a.py']}),
+        metadata=json.dumps({'files': ['src/a.py']}), metadata_mode='merge',
     )
     task = await backend.get_task('1', project_root=project_root)
     meta = task['metadata']
@@ -7079,7 +7077,7 @@ async def test_update_task_default_merge_updates_existing_scalar(backend, projec
     )
     await backend.update_task(
         '1', project_root=project_root,
-        metadata=json.dumps({'branch_base_sha': 'bbb'}),
+        metadata=json.dumps({'branch_base_sha': 'bbb'}), metadata_mode='merge',
     )
     task = await backend.get_task('1', project_root=project_root)
     meta = task['metadata']
@@ -7874,7 +7872,7 @@ async def test_update_task_default_corrupt_blob_refused(backend, project_root, c
     ), pytest.raises(TaskmasterError):
         await backend.update_task(
             '1', project_root=project_root,
-            metadata=json.dumps({'note': 'x'}),
+            metadata=json.dumps({'note': 'x'}), metadata_mode='merge',
         )
 
     raw_conn = await _raw_write_conn(backend, project_root)
@@ -8132,7 +8130,7 @@ async def test_update_task_empty_metadata_object_is_a_real_write(
     before = await _updated_at(backend, project_root)
     await asyncio.sleep(0.01)
 
-    result = await backend.update_task('1', project_root=project_root, metadata='{}')
+    result = await backend.update_task('1', project_root=project_root, metadata='{}', metadata_mode='merge')
 
     assert result['updated'] is True
     assert await _updated_at(backend, project_root) != before
@@ -8201,7 +8199,7 @@ async def test_update_task_warn_mode_emits_schema_warning_and_proceeds(
     with caplog.at_level(logging.WARNING, logger='fused_memory.backends.sqlite_task_backend'):
         result = await backend.update_task(
             tid, project_root=project_root,
-            metadata=json.dumps({'task_kind': 'deterministic'}),
+            metadata=json.dumps({'task_kind': 'deterministic'}), metadata_mode='merge',
         )
     assert result['updated'] is True
 
@@ -8246,7 +8244,7 @@ async def test_update_task_valid_metadata_emits_no_schema_warning(
     with caplog.at_level(logging.WARNING, logger='fused_memory.backends.sqlite_task_backend'):
         await backend.update_task(
             '1', project_root=project_root,
-            metadata=json.dumps({'files': ['b.py']}),
+            metadata=json.dumps({'files': ['b.py']}), metadata_mode='merge',
         )
 
     census_msgs = [
@@ -8285,7 +8283,7 @@ async def test_update_task_enforce_mode_rejects_invariant_violation(tmp_path, pr
         with pytest.raises(ValidationError):
             await backend.update_task(
                 tid, project_root=project_root,
-                metadata=json.dumps({'task_kind': 'deterministic'}),
+                metadata=json.dumps({'task_kind': 'deterministic'}), metadata_mode='merge',
             )
 
         task = await backend.get_task(tid, project_root=project_root)
@@ -8338,7 +8336,7 @@ async def test_update_task_tolerates_untouched_invalid_done_provenance(tmp_path,
         # done_provenance survives, and the new field lands.
         await backend.update_task(
             dto['id'], project_root=project_root,
-            metadata=json.dumps({'files': ['b.py']}),
+            metadata=json.dumps({'files': ['b.py']}), metadata_mode='merge',
         )
         task = await backend.get_task(dto['id'], project_root=project_root)
         assert task['metadata']['files'] == ['b.py']
@@ -8355,7 +8353,7 @@ async def test_update_task_tolerates_untouched_invalid_done_provenance(tmp_path,
         with pytest.raises(DoneProvenanceWriteAuthorityError):
             await backend.update_task(
                 dto['id'], project_root=project_root,
-                metadata=json.dumps({'done_provenance': {'commit': 'x'}}),
+                metadata=json.dumps({'done_provenance': {'commit': 'x'}}), metadata_mode='merge',
             )
     finally:
         await backend.close()
@@ -8439,7 +8437,7 @@ async def test_update_task_unknown_key_patch_tolerates_untouched_invalid_done_pr
                 metadata=json.dumps({
                     'done_provenance': {'commit': 'x'},
                     'duplicate_check_required': True,
-                }),
+                }), metadata_mode='merge',
             )
     finally:
         await backend.close()
