@@ -1764,10 +1764,9 @@ async def test_fan_out_list_tickets_failover_on_malformed_result(tmp_path: Path)
     - mock_mcp.call_count == 2 (both URLs attempted — failover happened)
     - tickets == [] (url[1]'s empty tickets list)
 
-    Regression guard: _call's result-processing (`result.get(...)`) must live
-    INSIDE the try/except so an AttributeError from a non-dict result is
-    normalized to ValueError and caught by first_success's narrow catch tuple,
-    instead of escaping uncaught and aborting the entire root to (0, []).
+    Regression guard: a non-object reply is a bad reply. ``_call`` raises it
+    as a ``ValueError``, a fan-out failure, so the root fails over to the next
+    URL instead of escaping first_success and losing the whole root to (0, []).
     """
     from dashboard.data.metrics import fan_out_list_tickets
 
@@ -1796,6 +1795,51 @@ async def test_fan_out_list_tickets_failover_on_malformed_result(tmp_path: Path)
         f'Expected 2 mcp_tool_call invocations (both URLs tried), got {mock_mcp.call_count}'
     )
     assert tickets == [], f'Expected empty tickets list, got {tickets}'
+
+
+@pytest.mark.asyncio
+async def test_fan_out_list_tickets_decoding_error_loses_the_root_without_failover(
+    tmp_path: Path, caplog,
+):
+    """An httpx error outside FANOUT_FAILURE_EXCEPTIONS is not a fan-out failure.
+
+    ``httpx.DecodingError`` is a ``RequestError`` but not a ``TransportError``,
+    so it is outside C2a's tuple: url[1] is never tried, the root falls to
+    ``safe_gather_result``'s ``(0, [])``, and that is reported once, as a
+    ``curator/fan_out_root`` WARNING. Pinned so a later widening (or
+    narrowing) of the tuple is a visible decision, not a silent one.
+    """
+    from dashboard.data.metrics import fan_out_list_tickets
+
+    cfg = DashboardConfig(
+        project_root=tmp_path,
+        fused_memory_urls=['http://bad', 'http://good'],
+        known_project_roots=[],
+    )
+
+    async def _side_effect(http_client, url, *args, **kwargs):
+        if url == 'http://bad':
+            raise httpx.DecodingError('garbled body')
+        return {'count': 3, 'tickets': [], 'project_id': 'p'}
+
+    mock_mcp = AsyncMock(side_effect=_side_effect)
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
+
+    with (
+        patch('dashboard.data.metrics.mcp_tool_call', mock_mcp),
+        caplog.at_level(logging.WARNING),
+    ):
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            tickets, pending_total = await fan_out_list_tickets(http_client, cfg)
+
+    assert (tickets, pending_total) == ([], 0)
+    assert mock_mcp.call_count == 1
+    root_lost = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and 'curator/fan_out_root' in r.getMessage()
+    ]
+    assert len(root_lost) == 1, [(r.name, r.getMessage()) for r in caplog.records]
+    assert 'DecodingError' in root_lost[0].getMessage()
 
 
 # ---------------------------------------------------------------------------
