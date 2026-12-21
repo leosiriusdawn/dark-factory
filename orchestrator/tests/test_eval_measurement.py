@@ -249,12 +249,13 @@ class TestWorkflowInvocationErrors:
             {'stage': 'workflow', 'cause': 'api_error', 'reason': 'debugger: HTTP 429'},
         ]
 
-    def test_a_refused_zcode_debugger_is_an_api_error(self):
+    def test_a_refused_zcode_debugger_is_a_cap_hit(self):
         failures = (FailedInvocation('debugger', 'zcode', _refused_zcode_run(), invocation_index=0),)
 
         records = workflow_invocation_errors(failures)
 
-        assert [(r['stage'], r['cause']) for r in records] == [('workflow', 'api_error')]
+        assert [(r['stage'], r['cause']) for r in records] == [('workflow', 'cap_hit')]
+        assert [r['reason'] for r in records] == ['debugger: zcode cap hit: HTTP 429']
 
     def test_an_ordinary_content_failure_is_no_record(self):
         content_failure = AgentResult(success=False, output='tests still failing')
@@ -272,7 +273,7 @@ class TestWorkflowInvocationErrors:
         records = workflow_invocation_errors(failures)
 
         assert [r['reason'] for r in records] == [
-            'implementer: HTTP 429', 'debugger: HTTP 429',
+            'implementer: HTTP 429', 'debugger: zcode cap hit: HTTP 429',
         ]
 
     def test_an_implementer_without_its_plan_tools_is_mcp_unregistered(self):

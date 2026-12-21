@@ -34,6 +34,7 @@ from shared.cli_invoke import invoke_with_cap_retry
 from shared.cli_result import CliSubtype, SubprocessResult, is_timed_out_with_progress
 from shared.config_models import AccountConfig
 from shared.process_cost import ProcessCostBasis
+from shared.testing_retry_clock import fake_retry_clock
 
 from orchestrator.agents.mcp_prestart import RELAY_SCRIPT, McpServersNotReady, stdio_relays
 from orchestrator.agents.zcode_backend import (
@@ -463,6 +464,45 @@ class TestZCodeRejectionThroughCapRetry:
         assert got.api_error_status == status
         assert gate.auth_failed_account_names == ()
         assert gate.active_account_name == 'max-a'
+
+    @pytest.mark.defect('followup:14766:bfae64840cf7e511')
+    @pytest.mark.asyncio
+    async def test_a_plan_refusal_is_waited_out_and_redispatched(self):
+        """A Z.ai 429 is the plan's cap: the loop waits it out and redispatches
+        instead of returning the refusal, and the Claude pool stays untouched."""
+        refused = parse_zcode_output(
+            _subprocess_result(stdout='', stderr=refused_stderr(429), returncode=1),
+            cost_of=_recording_cost_of()[0],
+        )
+        answered = parse_zcode_output(
+            _subprocess_result(stdout=json.dumps(measured_output())),
+            cost_of=_recording_cost_of()[0],
+        )
+        gate = build_usage_gate(
+            [
+                AccountConfig(name='max-a', oauth_token_env='CLAUDE_OAUTH_A'),
+                AccountConfig(name='max-b', oauth_token_env='CLAUDE_OAUTH_B'),
+            ],
+            ['tok-a', 'tok-b'],
+        )
+        dispatches: list[dict] = []
+
+        async def invoke_fn(**kwargs):
+            dispatches.append(kwargs)
+            return refused if len(dispatches) == 1 else answered
+
+        fake, clock = fake_retry_clock()
+        got = await invoke_with_cap_retry(
+            gate, 'zcode-cap', invoke_fn=invoke_fn, backend='zcode',
+            park_on_frozen_pool=False, prompt='hi', clock=clock,
+        )
+
+        assert len(dispatches) == 2
+        assert got is answered
+        assert len(fake.sleeps) == 1
+        assert gate.active_account_name == 'max-a'
+        assert gate.is_paused is False
+        assert gate.auth_failed_account_names == ()
 
 
 def _mode(path: Path) -> int:
