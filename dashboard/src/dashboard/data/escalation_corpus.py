@@ -44,9 +44,9 @@ from shared.task_tags import DEFAULT_TAG
 
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.served_read import ServedRead
 from dashboard.data.task_ids import parse_task_id
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
 logger = logging.getLogger(__name__)
 
@@ -228,7 +228,7 @@ def _partial_disclosure(scans: Iterable[QueueScan]) -> str | None:
 
 
 _corpus_cache: TTLCache[Datum[EscalationCorpus], tuple[QueueRef, ...]] = TTLCache(
-    ttl_seconds=lambda: CORPUS_TTL_SECONDS
+    CachePolicy(ttl_seconds=lambda: CORPUS_TTL_SECONDS)
 )
 
 

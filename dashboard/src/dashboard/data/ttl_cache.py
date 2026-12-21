@@ -430,22 +430,30 @@ class TTLCache(Generic[V, K]):
             slot.streak = 0
 
     def _reclaim(self, key: K) -> None:
-        """The one removal decision for *key*'s slot."""
+        """The one removal decision for *key*'s slot.
+
+        A value past ``ttl * eviction_ttl_multiple`` is dropped even from a
+        slot still in use, so a callable TTL that grows later cannot revive
+        it. The slot itself goes when it is retired, or holds no value and
+        nobody holds, waits on or bypasses its lock.
+        """
         slot = self._slots.get(key)
         if slot is None:
             return
+        entry = slot.entry
+        horizon = self._policy.resolve_ttl() * self._policy.eviction_ttl_multiple
+        if entry is not None and time.monotonic() - entry[0] >= horizon:
+            slot.entry = None
         if slot.retired or self._unused(slot):
             del self._slots[key]
 
     def _unused(self, slot: _Slot[V]) -> bool:
-        if slot.lock.locked() or slot.waiters:
-            return False
-        if any(not task.done() for task in slot.live):
-            return False
-        if slot.entry is None:
-            return True
-        horizon = self._policy.resolve_ttl() * self._policy.eviction_ttl_multiple
-        return time.monotonic() - slot.entry[0] >= horizon
+        return (
+            slot.entry is None
+            and not slot.lock.locked()
+            and not slot.waiters
+            and all(task.done() for task in slot.live)
+        )
 
 
 _live_caches: weakref.WeakSet[TTLCache[Any, Any]] = weakref.WeakSet()

@@ -58,9 +58,9 @@ from dashboard.data.escalations import (
     card_task_refs,
     fetch_pins_recovery,
 )
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.task_lookup import lookup_tasks
 from dashboard.data.task_snapshot import acquire_snapshot
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +162,7 @@ def _miss_answer(kind: MissKind) -> tuple[int, str]:
 _AnalyticsKey = tuple[tuple[QueueRef, ...], datetime | None]
 
 _analytics_memo: TTLCache[dict, _AnalyticsKey] = TTLCache(
-    ttl_seconds=lambda: escalation_corpus.CORPUS_TTL_SECONDS
+    CachePolicy(ttl_seconds=lambda: escalation_corpus.CORPUS_TTL_SECONDS)
 )
 
 

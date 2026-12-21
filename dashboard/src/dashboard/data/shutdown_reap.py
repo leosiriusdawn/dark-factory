@@ -1,7 +1,7 @@
 """The shutdown reap's one mechanism: cancel tasks and wait, within a bound, for them to end.
 
 Shared by the two lifespan-teardown reaps, ``mcp_client.py::cancel_inflight_exchanges``
-and ``mcp_fanout.py::TTLCache.cancel_live_bypasses``. Imports nothing
+and ``ttl_cache.py::TTLCache.cancel_live_bypasses``. Imports nothing
 first-party, so both can import it downward.
 """
 

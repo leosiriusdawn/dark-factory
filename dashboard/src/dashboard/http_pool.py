@@ -32,7 +32,7 @@ has returned. A cancellation delivered in that window, or inside the
 shielded ``_response_closed()`` cleanup, leaves the connection parked. The
 dashboard cancels in-flight requests as a matter of routine design (the
 ``active_tasks`` per-project and total budgets, ``task_runtime``'s probe
-budget, ``mcp_fanout``'s lock-acquire timeout, abandoned bypass refreshes), so
+budget, ``ttl_cache``'s lock-acquire timeout, abandoned bypass refreshes), so
 every one of those is a draw against this race.
 
 RELATIONSHIP TO TASK 3857. 3857's refutation stands, and this extends it

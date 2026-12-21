@@ -23,14 +23,16 @@ from dashboard.data.escalation_corpus import (
     corpus_queues,
     reconciliation_queue,
 )
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.memory_evals import build_memory_evals, root_scan_succeeded
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
 _MEMORY_EVALS_TTL_SECONDS = 60.0
-_memory_evals_cache: TTLCache[dict] = TTLCache(ttl_seconds=lambda: _MEMORY_EVALS_TTL_SECONDS)
+_memory_evals_cache: TTLCache[dict] = TTLCache(
+    CachePolicy(ttl_seconds=lambda: _MEMORY_EVALS_TTL_SECONDS)
+)
 
 
 def _memory_evals_cache_clear() -> None:

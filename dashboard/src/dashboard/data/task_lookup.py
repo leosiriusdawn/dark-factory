@@ -38,7 +38,6 @@ from shared.task_statuses import TERMINAL
 
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.task_snapshot import acquire_snapshot
 from dashboard.data.tasks import (
     DEFAULT_PER_CALL_TIMEOUT,
@@ -48,6 +47,7 @@ from dashboard.data.tasks import (
     TaskRowRead,
     fetch_task,
 )
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ class _Fetched:
 
 
 _lookup_cache: TTLCache[_Fetched, TaskRef] = TTLCache(
-    ttl_seconds=lambda: TERMINAL_ROW_TTL_SECONDS
+    CachePolicy(ttl_seconds=lambda: TERMINAL_ROW_TTL_SECONDS)
 )
 
 

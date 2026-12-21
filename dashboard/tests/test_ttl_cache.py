@@ -268,6 +268,25 @@ class TestCoreCache:
         assert cache.key_state('keep-me').phase is SlotPhase.FRESH
         assert cache.get_fresh('keep-me') == 'value'
 
+    async def test_a_sweep_drops_a_value_past_the_horizon_even_while_its_key_is_busy(self):
+        """A value past ``ttl * eviction_ttl_multiple`` is gone, so a TTL that grows back cannot revive it."""
+        ttl = [60.0]
+        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=lambda: ttl[0]))
+        await cache.get_or_refresh('k', _Counted('old'))
+        ttl[0] = 0.0
+        refreshing = _Counted('new', gate=asyncio.Event())
+        caller = asyncio.create_task(cache.get_or_refresh('k', refreshing))
+        await refreshing.entered.wait()  # its sweep ran with the TTL at 0.0
+
+        ttl[0] = 60.0
+        assert cache.get_fresh('k') is None, (
+            'a value past the eviction horizon must not be served again when the TTL grows'
+        )
+        assert refreshing.gate is not None
+        refreshing.gate.set()
+        assert await caller == 'new'
+        assert cache.get_fresh('k') == 'new'
+
     async def test_a_sweep_never_reclaims_a_slot_a_caller_still_needs(self):
         """The released-but-not-yet-resumed window: the lock reads free while a waiter is woken.
 

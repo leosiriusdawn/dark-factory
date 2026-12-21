@@ -60,7 +60,7 @@ from dashboard.background_loops import PRODUCTION_LOOPS, BackgroundLoops
 from dashboard.config import DashboardConfig
 from dashboard.data import mcp_client
 from dashboard.data.db import DbPool
-from dashboard.data.mcp_fanout import reap_detached_refreshes
+from dashboard.data.ttl_cache import reap_detached_refreshes
 from dashboard.loops import BurndownStore, MetricsStore, QualityStore
 
 _pkg_dir = Path(__file__).parent
@@ -220,7 +220,7 @@ async def _close_each(*closers: Callable[[], Awaitable[object]]) -> None:
     are written in.
 
     ``Exception``, never ``BaseException``, matching
-    :func:`~dashboard.data.mcp_fanout.reap_detached_refreshes`: a
+    ``dashboard/src/dashboard/data/ttl_cache.py::reap_detached_refreshes``: a
     ``CancelledError`` here is the shutdown ITSELF being cancelled, and
     carrying on through it would make teardown unkillable. Every failure is
     logged and the first also propagates, for the reason ``lifespan`` lets a
@@ -277,14 +277,14 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
 
     **Shutdown also reaps detached cache refreshes**, which are the one thing
     it ends that this lifespan did not open.  ``TTLCache`` instances are
-    module-level and so process-global: a bypass refresh abandoned by its
-    caller (``TTLCache._start_bypass``) is deliberately never cancelled while
-    the process runs, because a late store still heals the key for whoever
-    asks next.  No one asks next after shutdown, while the task still pins a
+    module-level and so process-global: a bypass refresh its caller abandoned
+    runs on as its own task, and is deliberately never cancelled while the
+    process runs, because a late store still heals the key for whoever asks
+    next.  No one asks next after shutdown, while the task still pins a
     connection on the ``http_client`` closed below — and, the caches being
     global, it outlives this app into the next one.  See
-    ``TTLCache.cancel_live_bypasses`` for why that reap is scoped to the
-    running event loop.
+    ``dashboard/src/dashboard/data/ttl_cache.py::TTLCache.cancel_live_bypasses``
+    for why that reap is scoped to the running event loop.
 
     **Whatever else shutdown does, the resources this lifespan OPENED are
     closed on every exit path** — one where a teardown step above them raises,
