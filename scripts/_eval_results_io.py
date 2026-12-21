@@ -6,21 +6,13 @@ errors into a ``SystemExit`` naming the missing dir or the bad cell.
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import _checkout as _checkout
+
 if TYPE_CHECKING:
     from orchestrator.evals.results import EvalResult
-
-# scripts/ is not on sys.path when this module is imported as a plain script
-# sibling rather than through scripts/tests/conftest.py's insertion — add the
-# orchestrator src so the import inside load_results_from_dir resolves the same
-# way it does for both callers (idempotent — a no-op when already present).
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-_ORCHESTRATOR_SRC = str(_REPO_ROOT / 'orchestrator' / 'src')
-if _ORCHESTRATOR_SRC not in sys.path:
-    sys.path.insert(0, _ORCHESTRATOR_SRC)
 
 
 def load_results_from_dir(results_dir: Path) -> list[EvalResult]:
