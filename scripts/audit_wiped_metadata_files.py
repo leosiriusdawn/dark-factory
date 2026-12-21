@@ -673,7 +673,7 @@ def _format_candidate_line(candidate: WipeCandidate) -> str:
     ])
 
 
-def _format_coverage(coverage: AuditCoverage) -> list[str]:
+def format_coverage(coverage: AuditCoverage) -> list[str]:
     """Render the always-printed coverage block.
 
     Never omitted, never abbreviated when there are no candidates: the whole
@@ -761,7 +761,7 @@ def format_report(audits: list[ProjectAudit]) -> str:
                 if candidate.plan_files_fidelity == FIDELITY_LOCK_LEVEL:
                     lines.append(_LOCK_LEVEL_CAVEAT)
 
-        lines.extend(_format_coverage(audit.coverage))
+        lines.extend(format_coverage(audit.coverage))
 
     lines.append(
         f"{total_confirmed + total_contradicted} candidate(s) across "

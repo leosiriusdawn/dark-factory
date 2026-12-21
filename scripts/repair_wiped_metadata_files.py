@@ -71,9 +71,9 @@ from audit_wiped_metadata_files import (
     CONTRADICTED_REAL_MERGE_SHA,
     AuditCoverage,
     WipeCandidate,
-    _format_coverage,
     audit_project,
     discover_project_roots,
+    format_coverage,
 )
 from shared.locking import directory_locks
 from shared.mcp_envelope import McpErrorType, write_failure_reason
@@ -938,7 +938,7 @@ def format_summary(result: RepairResult) -> str:
     # Reuse the audit's own coverage phrasing rather than paraphrasing it —
     # one wording for one claim, so the two reports can never drift into
     # describing the same counts differently.
-    lines.extend(_format_coverage(result.coverage))
+    lines.extend(format_coverage(result.coverage))
     lines.extend(_OBSERVABLE_SUBSET_CAVEAT)
     return "\n".join(lines)
 
