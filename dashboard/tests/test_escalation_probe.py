@@ -283,3 +283,196 @@ class TestProbeReadingInvariant:
         assert f'failure={failure!r}' in message
         assert f'detail={detail!r}' in message
         assert f'value={value!r}' in message
+
+
+# ── log policy ────────────────────────────────────────────────────────
+
+_PROBE_LOGGER = 'dashboard.data.escalation_probe'
+
+
+@pytest.fixture
+def probe_log(caplog):
+    from dashboard.data import escalation_probe
+
+    escalation_probe.reset_probe_streaks()
+    caplog.set_level('DEBUG', logger=_PROBE_LOGGER)
+    yield caplog
+    escalation_probe.reset_probe_streaks()
+
+
+def _records(caplog, level: str | None = None, *, aggregate: bool | None = None):
+    found = [r for r in caplog.records if r.name == _PROBE_LOGGER]
+    if level is not None:
+        found = [r for r in found if r.levelname == level]
+    if aggregate is not None:
+        found = [r for r in found if ('probed' in r.getMessage()) == aggregate]
+    return found
+
+
+async def _ticks(handler: PerPortMcpHandler, urls: dict[str, str], n: int, **kwargs) -> None:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        for _ in range(n):
+            await probe_escalation_urls(
+                client, urls, kwargs.get('tool', _TOOL), {}, kwargs.get('project', _dict_only),
+                per_call_timeout=kwargs.get('per_call_timeout', 2.0),
+            )
+
+
+class TestPerLabelTransitionLog:
+    async def test_a_steady_failure_warns_once_then_debugs(self, probe_log):
+        handler = PerPortMcpHandler(fail_ports={_FAILING})
+        await _ticks(handler, escalation_urls(_FAILING), 4)
+
+        records = _records(probe_log)
+        assert [r.levelname for r in records] == ['WARNING', 'DEBUG', 'DEBUG', 'DEBUG']
+        for record in records:
+            text = record.getMessage()
+            for needle in (_TOOL, f'proj{_FAILING}', f'http://127.0.0.1:{_FAILING}',
+                           'unreachable', 'ConnectError: refused'):
+                assert needle in text, (needle, text)
+
+    async def test_a_bad_reply_recovers_with_one_info(self, probe_log):
+        handler = PerPortMcpHandler(replies={_FAILING: []})
+        urls = escalation_urls(_FAILING)
+        await _ticks(handler, urls, 2)
+        handler.replies[_FAILING] = {'ok': True}
+        await _ticks(handler, urls, 1)
+
+        records = _records(probe_log)
+        assert [r.levelname for r in records] == ['WARNING', 'DEBUG', 'INFO']
+        info = records[-1].getMessage()
+        assert 'recovered' in info and 'bad_reply' in info, info
+
+    async def test_a_change_of_kind_warns_again(self, probe_log):
+        handler = PerPortMcpHandler(fail_ports={_FAILING})
+        urls = escalation_urls(_FAILING)
+        await _ticks(handler, urls, 1)
+        handler.fail_ports.clear()
+        handler.raise_ports[_FAILING] = httpx.ConnectTimeout('connect timed out')
+        await _ticks(handler, urls, 1)
+
+        warnings = _records(probe_log, 'WARNING')
+        assert len(warnings) == 2
+        assert 'unreachable' in warnings[0].getMessage()
+        assert 'deadline' in warnings[1].getMessage()
+
+    async def test_recovery_re_arms_the_warning(self, probe_log):
+        handler = PerPortMcpHandler(fail_ports={_FAILING})
+        urls = escalation_urls(_FAILING)
+        await _ticks(handler, urls, 1)
+        handler.fail_ports.clear()
+        await _ticks(handler, urls, 1)
+        handler.fail_ports.add(_FAILING)
+        await _ticks(handler, urls, 1)
+
+        assert len(_records(probe_log, 'WARNING')) == 2
+        assert len(_records(probe_log, 'INFO')) == 1
+
+    async def test_two_tools_on_one_port_keep_independent_runs(self, probe_log):
+        handler = PerPortMcpHandler(tool_replies={(_FAILING, 'tool_a'): [], (_FAILING, 'tool_b'): {}})
+        urls = escalation_urls(_FAILING)
+        for _ in range(2):
+            await _ticks(handler, urls, 1, tool='tool_a')
+            await _ticks(handler, urls, 1, tool='tool_b')
+
+        warnings = _records(probe_log, 'WARNING')
+        assert len(warnings) == 1 and 'tool_a' in warnings[0].getMessage()
+        assert _records(probe_log, 'INFO') == []
+
+    async def test_an_unanticipated_failure_logs_its_traceback(self, probe_log):
+        handler = PerPortMcpHandler(
+            fail_ports={8101},
+            raise_ports={_FAILING: RuntimeError('session state went sideways')},
+        )
+        await _ticks(handler, escalation_urls(8101, _FAILING), 1)
+
+        by_label = {
+            label: [r for r in _records(probe_log, 'WARNING') if label in r.getMessage()]
+            for label in ('proj8101', f'proj{_FAILING}')
+        }
+        [anticipated] = by_label['proj8101']
+        [unanticipated] = by_label[f'proj{_FAILING}']
+        assert anticipated.exc_info is None
+        assert unanticipated.exc_info is not None
+        assert unanticipated.exc_info[0] is RuntimeError
+
+    async def test_a_projection_type_error_logs_its_traceback(self, probe_log):
+        def explode(_reply: object) -> object:
+            raise TypeError('unhashable thing')
+
+        handler = PerPortMcpHandler(replies={_FAILING: {'x': 1}})
+        await _ticks(handler, escalation_urls(_FAILING), 1, project=explode)
+
+        [warning] = _records(probe_log, 'WARNING')
+        assert warning.exc_info is not None and warning.exc_info[0] is TypeError
+
+
+class TestAllLabelsDeadlineAggregate:
+    """Every label of >= 2 hitting the deadline in one pass names the dashboard's loop."""
+
+    @virtual_clock_test
+    async def test_every_label_timing_out_warns_once(self, probe_log):
+        handler = PerPortMcpHandler(slow_ports={8105: 0.5, 8106: 0.5, 8107: 0.5})
+        await _ticks(
+            handler, escalation_urls(8105, 8106, 8107), 1,
+            per_call_timeout=_PROBE_DEADLINE_SECONDS,
+        )
+
+        [aggregate] = _records(probe_log, 'WARNING', aggregate=True)
+        text = aggregate.getMessage()
+        assert _TOOL in text
+        assert 'all 3 probed' in text
+        assert 'dashboard' in text.lower()
+
+    @virtual_clock_test
+    async def test_a_repeated_pass_debugs_and_a_changed_set_warns_again(self, probe_log):
+        handler = PerPortMcpHandler(slow_ports={8105: 0.5, 8106: 0.5})
+        await _ticks(
+            handler, escalation_urls(8105, 8106), 2, per_call_timeout=_PROBE_DEADLINE_SECONDS,
+        )
+        assert len(_records(probe_log, 'WARNING', aggregate=True)) == 1
+        assert len(_records(probe_log, 'DEBUG', aggregate=True)) == 1
+
+        handler.slow_ports[8107] = 0.5
+        await _ticks(
+            handler, escalation_urls(8105, 8106, 8107), 1,
+            per_call_timeout=_PROBE_DEADLINE_SECONDS,
+        )
+        assert len(_records(probe_log, 'WARNING', aggregate=True)) == 2
+
+    @virtual_clock_test
+    async def test_one_of_two_timing_out_is_not_the_pattern(self, probe_log):
+        handler = PerPortMcpHandler(
+            replies={_HEALTHY: {'ok': True}},
+            slow_ports={8105: 0.5},
+            stall_ports={_HEALTHY: _HOST_STALL_SECONDS},
+        )
+        await _ticks(
+            handler, escalation_urls(_HEALTHY, 8105), 1,
+            per_call_timeout=_PROBE_DEADLINE_SECONDS,
+        )
+        assert _records(probe_log, aggregate=True) == []
+
+    @virtual_clock_test
+    async def test_mixed_failures_are_not_the_pattern(self, probe_log):
+        handler = PerPortMcpHandler(
+            slow_ports={8105: 0.5},
+            fail_ports={_FAILING},
+            stall_ports={_FAILING: _HOST_STALL_SECONDS},
+        )
+        await _ticks(
+            handler, escalation_urls(_FAILING, 8105), 1,
+            per_call_timeout=_PROBE_DEADLINE_SECONDS,
+        )
+        assert _records(probe_log, aggregate=True) == []
+
+    @virtual_clock_test
+    async def test_a_single_label_timing_out_is_not_the_pattern(self, probe_log):
+        handler = PerPortMcpHandler(slow_ports={8105: 0.5})
+        await _ticks(handler, escalation_urls(8105), 1, per_call_timeout=_PROBE_DEADLINE_SECONDS)
+        assert _records(probe_log, aggregate=True) == []
+
+    async def test_all_healthy_is_not_the_pattern(self, probe_log):
+        handler = PerPortMcpHandler(replies={8100: {}, 8101: {}})
+        await _ticks(handler, escalation_urls(8100, 8101), 1)
+        assert _records(probe_log) == []
