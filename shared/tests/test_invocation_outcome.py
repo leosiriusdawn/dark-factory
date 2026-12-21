@@ -1370,6 +1370,65 @@ class TestClassifyInvocationStructured429:
         assert outcome == ServerError(status=503)
 
 
+_PROVIDER_RETRY_AT = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
+
+
+class TestClassifyInvocationProviderRetryAt:
+    """A CapHit takes the provider's own structured retry time as its reset (task 14767)."""
+
+    def test_a_bare_429_takes_the_provider_retry_time(self):
+        result = AgentResult(
+            success=False, output='', api_error_status=429, provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == CapHit(resets_at=_PROVIDER_RETRY_AT, reason='zcode cap hit: HTTP 429')
+
+    def test_a_text_cap_keeps_its_reason_and_takes_the_structured_time(self):
+        result = AgentResult(
+            success=False,
+            output=(
+                'RESOURCE_EXHAUSTED: the Antigravity plan refused '
+                '(gemini-5h at 0, resets 2026-12-21T06:00:00Z)'
+            ),
+            api_error_status=429,
+            provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='gemini')
+        assert outcome == CapHit(
+            resets_at=_PROVIDER_RETRY_AT, reason='Gemini cap hit: RESOURCE_EXHAUSTED',
+        )
+
+    def test_the_structured_time_outranks_a_parsed_one(self):
+        result = AgentResult(
+            success=False, output=_CODEX_1_07_PM_WINDOW, provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='codex')
+        assert isinstance(outcome, CapHit)
+        assert outcome.reason.startswith('Codex cap hit')
+        assert outcome.resets_at == _PROVIDER_RETRY_AT
+
+    def test_a_naive_provider_retry_time_is_ignored(self):
+        result = AgentResult(
+            success=False, output='', api_error_status=429,
+            provider_retry_at=_PROVIDER_RETRY_AT.replace(tzinfo=None),
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == CapHit(resets_at=None, reason='zcode cap hit: HTTP 429')
+
+    def test_a_server_error_is_unchanged_by_the_field(self):
+        result = AgentResult(
+            success=False, output='', api_error_status=503, provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == ServerError(status=503)
+
+    def test_without_the_field_a_bare_429_names_no_reset(self):
+        result = AgentResult(success=False, output='', api_error_status=429)
+        assert result.provider_retry_at is None
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == CapHit(resets_at=None, reason='zcode cap hit: HTTP 429')
+
+
 class TestClassifyInvocationWedgeOkFailure:
     """ZeroOutputWedge + OK + Failure tail, and the full precedence chain."""
 
