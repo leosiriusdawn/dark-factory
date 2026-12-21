@@ -92,14 +92,15 @@ class TestEvidenceGateArm1:
         assert stamped['agent_id'] == 'claude-interactive-leo'
 
     @pytest.mark.asyncio
-    async def test_agent_authored_mem0_ref_does_not_satisfy_arm1(self):
+    @pytest.mark.parametrize('agent_id', ['reconciliation-stage-2', 'claude-task-9'])
+    async def test_agent_authored_mem0_ref_does_not_satisfy_arm1(self, agent_id):
         """A resolvable mem0 ref authored by a stage/agent id (not human) is
         locally_resolved but does NOT satisfy arm 1 (under-suppression bias)."""
         service = _memory_service(
             memory_record={
                 'id': _MEM0_REF_ID,
                 'content': 'stage-authored note',
-                'metadata': {'agent_id': 'reconciliation-stage-2'},
+                'metadata': {'agent_id': agent_id},
             },
             metadata_records=[],
         )
@@ -113,7 +114,17 @@ class TestEvidenceGateArm1:
         assert result.satisfied is False
         stamped = result.resolved_evidence[0]
         assert stamped['locally_resolved'] is True
-        assert stamped['agent_id'] == 'reconciliation-stage-2'
+        assert stamped['agent_id'] == agent_id
+
+    def test_human_authored_kinds_are_interactive_only(self):
+        """Arm 1's human-authored population is the INTERACTIVE kind alone,
+        parsed by shared.agent_identity (PRD decision 10's under-suppression
+        bias)."""
+        from shared.agent_identity import AgentKind
+
+        from fused_memory.reconciliation.standing_decision_writer import HUMAN_AUTHORED_KINDS
+
+        assert frozenset({AgentKind.INTERACTIVE}) == HUMAN_AUTHORED_KINDS
 
     @pytest.mark.asyncio
     async def test_foreign_escalation_ref_never_counts(self):
