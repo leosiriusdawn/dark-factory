@@ -582,12 +582,26 @@ class AuditCoverage(NamedTuple):
 @dataclasses.dataclass(frozen=True)
 class CoverageTally:
     """A slice of an audit's coverage, combined with ``+`` and built into
-    :class:`AuditCoverage` only by :meth:`to_coverage`."""
+    :class:`AuditCoverage` only by :meth:`to_coverage`.
+
+    One idiom per pass shape. A helper reporting ONE item's outcome returns a
+    slice built with :meth:`of`, so a count and the details explaining it
+    travel together; a pass that combines such helpers folds their slices
+    with ``+``. A pass that counts inline keeps a local ``Counter`` (and a
+    local detail list) and builds ONE tally at its end.
+
+    The tally owns ``counts``: construction copies the Counter it is handed,
+    so a pass's working Counter is never aliased, and nothing mutates
+    ``counts`` after construction — ``+`` returns a new tally.
+    """
 
     counts: Counter[CoverageCount] = dataclasses.field(default_factory=Counter)
     parse_failure_details: tuple[str, ...] = ()
     uncomparable_details: tuple[str, ...] = ()
     git_discovery_failed: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "counts", Counter(self.counts))
 
     @classmethod
     def of(
@@ -596,15 +610,21 @@ class CoverageTally:
         parse_failure_details: tuple[str, ...] = (),
     ) -> CoverageTally:
         """A slice counting *count* of one *category*, with its details."""
-        return cls(Counter({category: count}), parse_failure_details,
-                   uncomparable_details)
+        return cls(
+            counts=Counter({category: count}),
+            parse_failure_details=parse_failure_details,
+            uncomparable_details=uncomparable_details,
+        )
 
     def __add__(self, other: CoverageTally) -> CoverageTally:
         return CoverageTally(
-            self.counts + other.counts,
-            self.parse_failure_details + other.parse_failure_details,
-            self.uncomparable_details + other.uncomparable_details,
-            self.git_discovery_failed or other.git_discovery_failed,
+            counts=self.counts + other.counts,
+            parse_failure_details=(
+                self.parse_failure_details + other.parse_failure_details),
+            uncomparable_details=(
+                self.uncomparable_details + other.uncomparable_details),
+            git_discovery_failed=(
+                self.git_discovery_failed or other.git_discovery_failed),
         )
 
     def to_coverage(self) -> AuditCoverage:
@@ -846,7 +866,8 @@ def _sweep_label_bindings(
                 declared_labels=declared,
             ))
     rows.sort(key=_unbound_sort_key)
-    return LabelBindingSweep(unbound_labels=rows, coverage=CoverageTally(counts))
+    return LabelBindingSweep(
+        unbound_labels=rows, coverage=CoverageTally(counts=counts))
 
 
 def _resolve_audited_project_id(root: str) -> tuple[str | None, CoverageTally]:
@@ -892,21 +913,22 @@ def _load_sidecars(manifests_root: str, relpaths: list[str]) -> SidecarCorpus:
     """
     parsed: list[tuple[str, CapabilityManifestDoc]] = []
     unparseable: set[str] = set()
-    coverage = CoverageTally()
+    counts: Counter[CoverageCount] = Counter()
+    failure_details: list[str] = []
     for relpath in relpaths:
         try:
             doc = load_capability_manifest(Path(manifests_root) / relpath)
         except Exception as exc:  # recorded, never swallowed
             # NAMED, not merely counted: a sweep that could not read half the
             # corpus must never read as complete (no-silent-fail-soft).
-            coverage += CoverageTally.of(
-                CoverageCount.MANIFEST_PARSE_FAILURES,
-                parse_failure_details=(f"{relpath}: {exc}",))
+            counts[CoverageCount.MANIFEST_PARSE_FAILURES] += 1
+            failure_details.append(f"{relpath}: {exc}")
             unparseable.add(relpath)
             continue
-        coverage += CoverageTally.of(CoverageCount.MANIFESTS_SWEPT)
+        counts[CoverageCount.MANIFESTS_SWEPT] += 1
         parsed.append((relpath, doc))
-    return SidecarCorpus(tuple(parsed), frozenset(unparseable), coverage)
+    return SidecarCorpus(tuple(parsed), frozenset(unparseable), CoverageTally(
+        counts=counts, parse_failure_details=tuple(failure_details)))
 
 
 def _check_signal_bindings(
@@ -922,7 +944,7 @@ def _check_signal_bindings(
         counts[CoverageCount.SIGNAL_LEAVES_CHECKED] += len(bound_signal_leaves)
         rows.extend(_stale_signal_bindings(
             relpath, doc.prd, bound_signal_leaves, scan, project_root=project_root))
-    return rows, CoverageTally(counts)
+    return rows, CoverageTally(counts=counts)
 
 
 def _classify_block(
@@ -948,10 +970,10 @@ def _classify_block(
         # That block is a mis-authoring, not an absence, and it is
         # counted and NAMED separately. See AuditCoverage.
         #
-        # Both branches classify HERE, above the capability loop and
-        # beside the other whole-block skips, so neither block's
-        # capabilities enter the eligible population and the
-        # seen == compared + skips identity is arithmetically
+        # Both branches classify here, before _compare_block's
+        # capability loop and its no-db-row whole-block skip, so
+        # neither block's capabilities enter the eligible population
+        # and the seen == compared + skips identity is arithmetically
         # untouched.
         external_project = _external_project_id(task.external_task_id)
         if audited_project_id is not None and external_project == audited_project_id:
@@ -977,7 +999,7 @@ def _classify_block(
 
 
 def _compare_capability(
-    relpath: str, task_id: int, label: str, name: str,
+    relpath: str, task_id: int, *, block_label: str, capability_name: str,
     check: DeliveredCheck, entry: dict | None,
 ) -> tuple[DescriptorDrift | None, CoverageTally]:
     """Compare one mechanical capability with its task-record entry.
@@ -985,13 +1007,17 @@ def _compare_capability(
     The slice always counts it SEEN, not compared: it is merely ELIGIBLE for a
     comparison. COMPARED is counted only once both sides have actually
     normalized; every other outcome is one skip class. See AuditCoverage.
+
+    The parameters after *task_id* are keyword-only: the block label and the
+    capability name are both ``str``, so a positional swap would type-check
+    and mislabel every row.
     """
     seen = CoverageTally.of(CoverageCount.MECHANICAL_CAPABILITIES_SEEN)
     if entry is None:
         return None, seen + CoverageTally.of(CoverageCount.CAPABILITIES_WITHOUT_TASK_ENTRY)
 
     try:
-        expected = _expected_meta(name, check)
+        expected = _expected_meta(capability_name, check)
     except Exception as exc:  # recorded, never swallowed
         # SYMMETRIC with the task-record guard below, and for the
         # same reason: an unconvertible descriptor is a coverage
@@ -1001,7 +1027,7 @@ def _compare_capability(
         return None, seen + CoverageTally.of(
             CoverageCount.UNCONVERTIBLE_SIDECAR_DESCRIPTORS,
             uncomparable_details=(
-                f"{relpath} task {task_id} capability {name!r}: "
+                f"{relpath} task {task_id} capability {capability_name!r}: "
                 f"unconvertible sidecar descriptor: {exc}",
             ))
 
@@ -1015,7 +1041,7 @@ def _compare_capability(
         return None, seen + CoverageTally.of(
             CoverageCount.MALFORMED_TASK_ENTRIES,
             uncomparable_details=(
-                f"task {task_id} capability {name!r}: "
+                f"task {task_id} capability {capability_name!r}: "
                 f"unvalidatable task-record entry: {exc}",
             ))
 
@@ -1029,8 +1055,8 @@ def _compare_capability(
     return DescriptorDrift(
         manifest=relpath,
         task_id=task_id,
-        label=label,
-        capability=name,
+        label=block_label,
+        capability=capability_name,
         differing_fields=differing,
         sidecar_check=expected,
         task_check=actual,
@@ -1083,8 +1109,9 @@ def _compare_block(
             continue
         mechanical_names.add(capability.name)
         drift, slice_ = _compare_capability(
-            relpath, task_id, task.label, capability.name, check,
-            entries.get(capability.name))
+            relpath, task_id, block_label=task.label,
+            capability_name=capability.name, check=check,
+            entry=entries.get(capability.name))
         coverage += slice_
         if drift is not None:
             findings.append(drift)
