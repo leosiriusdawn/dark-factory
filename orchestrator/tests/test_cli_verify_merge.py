@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from _verify_host_fakes import nearest_existing
 from _verify_merge_cli_fixtures import (
     _VERIFY_MERGE_PGID,
     _VERIFY_MERGE_RESULT_JSON,
@@ -1295,12 +1296,6 @@ def test_verify_merge_hands_exit_to_a_fired_watchdog_when_its_cleanup_raises(
 _ABOVE_ANY_VOLUME = 2**60
 
 
-def _nearest_existing(path: Path) -> Path:
-    while not path.exists():
-        path = path.parent
-    return path
-
-
 @pytest.mark.parametrize('persistent', [False, True], ids=['ephemeral', 'persistent'])
 def test_verify_merge_below_its_disk_floor_prints_a_refusal_and_builds_nothing(
     tmp_path, monkeypatch, persistent,
@@ -1321,7 +1316,7 @@ def test_verify_merge_below_its_disk_floor_prints_a_refusal_and_builds_nothing(
     result = result_from_json(r.stdout)
     reading = result.host_disk_pressure
     assert isinstance(reading, HostDiskReading)
-    assert reading.path == str(_nearest_existing(worktree_base))
+    assert reading.path == str(nearest_existing(worktree_base))
     assert reading.floor_bytes == _ABOVE_ANY_VOLUME
     assert result.passed is False
     patched.git_ops.acquire_host_verify_worktree.assert_not_awaited()
@@ -1340,4 +1335,25 @@ def test_verify_merge_above_its_disk_floor_runs_the_body(tmp_path, monkeypatch):
 
     assert r.exit_code == 0, r.output
     assert r.stdout.strip() == _VERIFY_MERGE_RESULT_JSON
+    patched.git_ops.acquire_host_verify_worktree.assert_awaited_once()
+
+
+def test_verify_merge_whose_disk_floor_cannot_be_read_warns_and_runs_the_body(
+    tmp_path, monkeypatch,
+):
+    import shutil
+    from typing import NoReturn
+
+    patched = _patched_verify_merge(tmp_path, monkeypatch)
+
+    def _unreadable(path: object) -> NoReturn:
+        raise OSError(5, 'Input/output error', str(path))
+
+    monkeypatch.setattr(shutil, 'disk_usage', _unreadable)
+
+    r = patched.invoke('--min-free-disk-bytes', str(_ABOVE_ANY_VOLUME))
+
+    assert r.exit_code == 0, r.output
+    assert r.stdout.strip() == _VERIFY_MERGE_RESULT_JSON
+    assert 'Warning: disk floor not checked' in r.stderr
     patched.git_ops.acquire_host_verify_worktree.assert_awaited_once()

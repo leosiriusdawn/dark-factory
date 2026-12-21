@@ -1246,9 +1246,11 @@ def _run_remote_verify(
 ) -> None:
     """The prologue and exit contract every remote verify subcommand shares.
 
-    Below a *min_free_disk_bytes* floor it prints a refusal carrying the disk
-    reading and exits 0 before it touches anything (task 7038).  Otherwise it
-    parses ``--spec``, joins its own process group and writes the pgid file
+    It parses ``--spec`` first.  Then, below a *min_free_disk_bytes* floor, it
+    prints a refusal carrying the disk reading and exits 0 before the pgid
+    file, *preflight* or any build (task 7038); a volume it cannot read is
+    warned about on stderr and the verify proceeds.  Otherwise it joins its
+    own process group and writes the pgid file
     (with ``--request-id``), enters *preflight*, enters the run's scope
     record, starts the stdin watchdog, then runs *body*.  Prints one
     VerifyResult JSON to stdout and exits 0 whenever it has one (even

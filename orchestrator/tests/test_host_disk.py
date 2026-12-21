@@ -4,6 +4,7 @@ import dataclasses
 import json
 import re
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -81,22 +82,27 @@ class TestFloorFromGib:
 
 class TestReadHostDisk:
     # The volume is shared with every other process on the host, so its free
-    # figure can move between two reads: bracket the reading by one before and
-    # one after instead of comparing against a single later read.
-    def _free_around(self, tmp_path, measure):
-        before = shutil.disk_usage(tmp_path).free
-        reading = measure()
-        after = shutil.disk_usage(tmp_path).free
-        assert min(before, after) <= reading.free_bytes <= max(before, after)
-        return reading
+    # figure moves between any two reads: assert only what no concurrent
+    # writer can change.
+    @staticmethod
+    def _assert_a_real_reading(reading: HostDiskReading, volume: Path) -> None:
+        assert 0 <= reading.free_bytes <= shutil.disk_usage(volume).total
 
     def test_reads_the_volume_free_figure(self, tmp_path):
-        reading = self._free_around(tmp_path, lambda: read_host_disk(tmp_path, floor_bytes=123))
+        reading = read_host_disk(tmp_path, floor_bytes=123)
+
+        self._assert_a_real_reading(reading, tmp_path)
         assert reading.path == str(tmp_path)
         assert reading.floor_bytes == 123
 
     def test_a_missing_path_is_measured_at_its_nearest_existing_ancestor(self, tmp_path):
-        reading = self._free_around(
-            tmp_path, lambda: read_host_disk(tmp_path / 'a' / 'b', floor_bytes=0)
-        )
+        reading = read_host_disk(tmp_path / 'a' / 'b', floor_bytes=0)
+
+        self._assert_a_real_reading(reading, tmp_path)
         assert reading.path == str(tmp_path)
+
+    def test_a_real_reading_is_never_below_a_zero_floor(self, tmp_path):
+        assert not read_host_disk(tmp_path, floor_bytes=0).below_floor
+
+    def test_a_real_reading_is_below_a_floor_no_volume_reaches(self, tmp_path):
+        assert read_host_disk(tmp_path, floor_bytes=2**62).below_floor
