@@ -33,8 +33,8 @@ from shared.quality_series.rows import LandingRow, Outcomes
 from dashboard.api.window import (
     ServedLandingWindow,
     ServedWindow,
-    _parse_window,
     parse_landing_window,
+    parse_window,
     with_window,
 )
 from dashboard.config import DashboardConfig
@@ -89,7 +89,7 @@ def test_a_served_landing_window_names_landings_not_days() -> None:
 
 
 def test_the_day_vocabulary_is_untouched() -> None:
-    assert _parse_window({'window': '7d'}) == ServedWindow(requested='7d', served='7d', days=7)
+    assert parse_window({'window': '7d'}) == ServedWindow(requested='7d', served='7d', days=7)
 
 
 # --- the route ------------------------------------------------------------------------------

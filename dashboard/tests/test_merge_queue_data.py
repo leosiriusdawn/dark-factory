@@ -24,7 +24,7 @@ from _runs_db_fixture import runs_db_path, write_runs_db
 from shared.chain_telemetry import ChainBucket, ChainTelemetry
 from shared.testing_virtual_clock import virtual_clock_test
 
-from dashboard.api.window import _WINDOW_DAYS
+from dashboard.api.window import WINDOW_DAYS
 
 pytestmark = pytest.mark.medium
 
@@ -698,7 +698,7 @@ class TestTrailingLandingRates:
         assert TRAILING_WINDOW_LADDER[-1][0] is None
 
     @pytest.mark.parametrize(
-        'days', [pytest.param(days, id=label) for label, days in sorted(_WINDOW_DAYS.items())],
+        'days', [pytest.param(days, id=label) for label, days in sorted(WINDOW_DAYS.items())],
     )
     def test_every_offered_window_is_longer_than_its_trailing_window(self, days):
         """A trailing span as long as the window makes its newest point the window mean."""

@@ -65,7 +65,7 @@ _APP_PY = _SRC / 'dashboard' / 'app.py'
 
 # New module dotted path -> the top-level names it must define.
 MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
-    'dashboard.api.window': ('_WINDOW_DAYS', '_parse_window'),
+    'dashboard.api.window': ('WINDOW_DAYS', 'parse_window'),
     'dashboard.project_dbs': (
         'project_scoped_dbs',
         'project_scoped_dbs_labeled',
@@ -316,7 +316,7 @@ _HIDDEN_DEFINITIONS: tuple[tuple[str, str], ...] = (
      '_SAMPLE_INTERVAL_SECONDS'),
     ('try:\n    pass\nexcept ImportError:\n    async def metrics_loop(): ...\n',
      'metrics_loop'),
-    ('try:\n    pass\nfinally:\n    _WINDOW_DAYS: dict[str, int] = {}\n', '_WINDOW_DAYS'),
+    ('try:\n    pass\nfinally:\n    WINDOW_DAYS: dict[str, int] = {}\n', 'WINDOW_DAYS'),
     ('if TYPE_CHECKING:\n    if True:\n        def _load_task_cards(): ...\n',
      '_load_task_cards'),
 )
@@ -346,7 +346,7 @@ _REACH_BACK_SPELLINGS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     ('from .. import app', ('dashboard', 'api'), True),
     ('from ..app import lifespan', ('dashboard', 'api'), True),
     ('from dashboard import config', ('dashboard', 'api'), False),
-    ('from dashboard.api.window import _parse_window', ('dashboard', 'api'), False),
+    ('from dashboard.api.window import parse_window', ('dashboard', 'api'), False),
     ('import dashboard.loops', ('dashboard', 'api'), False),
     ('from . import window', ('dashboard', 'api'), False),
     ('from ..project_dbs import cost_dbs', ('dashboard', 'api'), False),
