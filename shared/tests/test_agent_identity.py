@@ -19,6 +19,7 @@ import enum
 import pytest
 
 from shared.agent_identity import (
+    AGENT_KIND_ACTOR_CLASS,
     AGENT_KIND_PREFIXES,
     AgentIdentity,
     AgentKind,
@@ -58,6 +59,12 @@ _PARSE_CASES = [
     ('claude-interactive', _K.INTERACTIVE, None, _A.HUMAN),
     ('attacker-xyz', _K.OTHER, None, _A.HUMAN),
     (42, _K.ABSENT, None, _A.HUMAN),
+    # -- grammar edges: the kind is decided by the prefix alone, and the stage
+    # is whatever follows it, unvalidated (S12 inherits these verdicts) --
+    ('recon-stage-', _K.RECON_STAGE, '', _A.RECONCILIATION),
+    ('reconciliation-stage', _K.RECON_STAGE, '', _A.RECONCILIATION),
+    ('reconciliation-stage-', _K.RECON_STAGE, '', _A.RECONCILIATION),
+    ('reconciliation-stages-x', _K.RECON_STAGE, 's-x', _A.RECONCILIATION),
 ]
 
 
@@ -159,6 +166,25 @@ class TestAgentIdentityInvariants:
         assert 'recon_stage' in message
         assert AgentKind.RECON_STAGE.value in message
 
+    @pytest.mark.parametrize('raw', [None, ''])
+    def test_non_absent_kind_requires_non_empty_raw(self, raw):
+        with pytest.raises(ValueError) as excinfo:
+            AgentIdentity(raw=raw, kind=AgentKind.RECON_STAGE, recon_stage='x')
+        message = str(excinfo.value)
+        assert 'raw' in message
+        assert AgentKind.RECON_STAGE.value in message
+
+    def test_absent_kind_rejects_non_empty_raw(self):
+        with pytest.raises(ValueError) as excinfo:
+            AgentIdentity(raw='recon-stage-x', kind=AgentKind.ABSENT)
+        message = str(excinfo.value)
+        assert 'raw' in message
+        assert AgentKind.ABSENT.value in message
+
+    @pytest.mark.parametrize('raw', [None, ''])
+    def test_absent_kind_accepts_none_or_empty_raw(self, raw):
+        assert AgentIdentity(raw=raw, kind=AgentKind.ABSENT).raw == raw
+
     def test_non_recon_kind_rejects_stage(self):
         with pytest.raises(ValueError) as excinfo:
             AgentIdentity(raw='claude-task-9', kind=AgentKind.TASK_AGENT, recon_stage='1')
@@ -180,9 +206,28 @@ class TestDescribeAgentKinds:
         assert '`orchestrator-deterministic`' in note
         assert 'except' in note or 'exclud' in note
 
+    @pytest.mark.parametrize(
+        'kinds', [set(), {AgentKind.OTHER}, {AgentKind.ABSENT}, {AgentKind.OTHER, AgentKind.ABSENT}]
+    )
+    def test_kind_set_without_prefixes_raises(self, kinds):
+        with pytest.raises(ValueError, match='no kind'):
+            describe_agent_kinds(kinds)
+
+    def test_prefixless_kinds_alongside_a_prefixed_one_are_ignored(self):
+        assert describe_agent_kinds({AgentKind.INTERACTIVE, AgentKind.OTHER}) == describe_agent_kinds(
+            {AgentKind.INTERACTIVE}
+        )
+
     def test_no_exclusion_when_nothing_shadowed(self):
         note = describe_agent_kinds({AgentKind.INTERACTIVE})
         assert 'orchestrator-deterministic' not in note
+
+
+class TestActorClassTable:
+    def test_every_kind_has_an_actor_class(self):
+        # actor_class indexes the table, so a kind without a row would raise
+        # inside the transition authority's legality gate.
+        assert set(AGENT_KIND_ACTOR_CLASS) == set(AgentKind)
 
 
 class TestPrefixTable:
