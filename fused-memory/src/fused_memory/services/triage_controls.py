@@ -151,6 +151,9 @@ class AlertRecord:
     escalation_id: str | None = None
     delivered_at: datetime | None = None
     reminded_at: datetime | None = None
+    resolved_at: datetime | None = None
+    #: Text-free facts the escalation renders (observed vs required, counts), stored at enqueue.
+    facts: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
 
 @dataclass(frozen=True, slots=True)

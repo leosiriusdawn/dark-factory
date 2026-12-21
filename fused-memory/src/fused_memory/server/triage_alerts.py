@@ -1,0 +1,199 @@
+"""The write-triage rollout's operator alerts: escalation route, delivery, back-off and reminder (PRD write-triage-shadow §5, leaf η).
+
+One escalation per incident, filed through
+``middleware/_folded_escalation.py::file_folded_escalation``, the route
+``server/write_triage.py::emit_triage_fail_open_storm_escalation`` takes, under
+an anchor of its own per (alert kind, epoch). The durable dedup key is the
+control store's outbox key (``services/triage_control_store.py``); the record
+carries the report handle, observed vs required values and the affected-op
+count, never an op id or note text. The ids stay in the owner-only control
+store, behind ``triage_rollout.py remediation <report_id>``.
+
+:func:`deliver_due_alerts` is the one home of the delivery policy: filing off
+the loop under a timeout, exponential back-off from :data:`RETRY_FLOOR_SECONDS`
+capped at ``triage_rollout.alert_retry_max_seconds``, and one reminder per
+``alert_reminder_hours`` while the incident stands. Operations: ``OPERATIONS.md``
+§"Write-triage rollout controller (PRD write-triage-shadow η)".
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from types import MappingProxyType
+from typing import Any, Final
+
+from fused_memory.config.triage_rollout import TriageRolloutConfig
+from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.services.triage_control_store import TriageControlStore, TriageControlUnavailable
+from fused_memory.services.triage_controls import AlertKind, AlertRecord
+
+logger = logging.getLogger(__name__)
+
+ANCHOR_PREFIX: Final = 'write-triage-rollout'
+AGENT_ROLE: Final = 'fused-memory/write-triage-rollout'
+CATEGORY: Final = 'write_triage_rollout_stop'
+#: The first retry of an undelivered alert waits this long; each further one doubles.
+RETRY_FLOOR_SECONDS: Final = 60.0
+#: Alerts one delivery pass files, and reminders it sends.
+DELIVERY_PAGE: Final = 16
+#: Wall-clock bound of one filing, which runs on a worker thread.
+FILING_TIMEOUT_SECONDS: Final = 30.0
+#: The error class recorded when the filer answered no escalation id.
+NO_ESCALATION_ID: Final = 'NoEscalationId'
+_RUNBOOK: Final = 'OPERATIONS.md §"Write-triage rollout controller (PRD write-triage-shadow η)"'
+
+Emit = Callable[..., str | None]
+
+
+@dataclass(frozen=True, slots=True)
+class AlertFacts:
+    """What an alert reports: a reason value, observed vs required values, and how many ops are affected."""
+
+    reason: str
+    observed: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    required: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    affected_ops: int = 0
+
+    def as_record(self) -> dict[str, Any]:
+        return {
+            'reason': self.reason, 'observed': dict(self.observed),
+            'required': dict(self.required), 'affected_ops': self.affected_ops,
+        }
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> AlertFacts:
+        return cls(
+            reason=str(record.get('reason', 'unknown')),
+            observed=MappingProxyType(dict(record.get('observed') or {})),
+            required=MappingProxyType(dict(record.get('required') or {})),
+            affected_ops=int(record.get('affected_ops') or 0),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryReport:
+    delivered: int = 0
+    failed: int = 0
+    reminded: int = 0
+    resolved: int = 0
+    store_unavailable: bool = False
+
+
+def alert_anchor(kind: AlertKind, epoch_id: str | None) -> str:
+    """The escalation anchor of *kind* for *epoch_id*: one open record per incident."""
+    return f'{ANCHOR_PREFIX}-{kind.value}-{epoch_id or "none"}'
+
+
+def _values(values: Mapping[str, Any]) -> str:
+    return ', '.join(f'{name}={value!r}' for name, value in sorted(values.items())) or '(none)'
+
+
+def emit_triage_rollout_escalation(
+    project_root: str | None, alert: AlertRecord, status_facts: AlertFacts, *, reminder: bool = False,
+) -> str | None:
+    """File (or fold into the open) escalation for *alert*; its id, or None when filing failed. Never raises."""
+    report = alert.report_id or '(none)'
+    detail = '\n'.join([
+        f'kind={alert.kind.value}',
+        f'epoch_id={alert.epoch_id}',
+        f'report_id={report}',
+        f'reason={status_facts.reason}',
+        f'observed: {_values(status_facts.observed)}',
+        f'required: {_values(status_facts.required)}',
+        f'affected_ops={status_facts.affected_ops} (ids held in the owner-only control store)',
+        f'reminder={reminder}',
+        f'dedup_key={alert.dedup_key}',
+        '',
+        'Future writes use baseline while the epoch is stopped or faulted; no prior decision is reopened '
+        'or repaired. Recovery, on the fused-memory host:',
+        '  triage_rollout.py status',
+        f'  triage_rollout.py report {report}',
+        f'  triage_rollout.py remediation {report}',
+        f'  triage_rollout.py rearm --expected-epoch {alert.epoch_id}  (a fresh epoch starts from baseline)',
+        f'Runbook: {_RUNBOOK}.',
+    ])
+    return file_folded_escalation(
+        project_root,
+        anchor_task_id=alert_anchor(alert.kind, alert.epoch_id),
+        agent_role=AGENT_ROLE,
+        category=CATEGORY,
+        severity='blocking',
+        summary=(
+            f'write-triage rollout {alert.kind.value}: epoch {alert.epoch_id} '
+            f'({status_facts.reason}, report {report})'
+        ),
+        detail=detail,
+        suggested_action=f'read triage_rollout.py report {report}; decide reattachment from its remediation list',
+        logger=logger,
+        log_label='triage_alerts',
+        context=f'rollout alert {alert.dedup_key}',
+        level=1,
+    )
+
+
+def retry_delay(attempts: int, config: TriageRolloutConfig) -> timedelta:
+    """How long after its *attempts*-th failure (0-based) an alert is retried."""
+    seconds = min(RETRY_FLOOR_SECONDS * 2 ** min(attempts, 32), config.alert_retry_max_seconds)
+    return timedelta(seconds=seconds)
+
+
+async def _file(
+    emit: Emit, alert: AlertRecord, *, reminder: bool, timeout_s: float,
+) -> tuple[str | None, str | None]:
+    """(escalation id, None) or (None, the failure's class name); filed on a worker thread."""
+    try:
+        escalation_id = await asyncio.wait_for(asyncio.to_thread(emit, alert, reminder=reminder), timeout_s)
+    except Exception as exc:
+        return None, type(exc).__name__
+    if not escalation_id:
+        return None, NO_ESCALATION_ID
+    return escalation_id, None
+
+
+async def deliver_due_alerts(
+    control: TriageControlStore,
+    emit: Emit,
+    now: datetime,
+    config: TriageRolloutConfig,
+    *,
+    standing: Callable[[AlertRecord], bool] = lambda alert: True,
+    limit: int = DELIVERY_PAGE,
+    filing_timeout_s: float = FILING_TIMEOUT_SECONDS,
+) -> DeliveryReport:
+    """File each due alert once, back off each failure, and remind each standing incident; never raises.
+
+    *emit* is ``emit(alert, *, reminder) -> escalation id | None``. *standing*
+    says whether a delivered alert's incident still stands; one that does not is
+    resolved and never reminded again.
+    """
+    counts = {'delivered': 0, 'failed': 0, 'reminded': 0, 'resolved': 0}
+    try:
+        for alert in await control.due_alerts(now, limit=limit):
+            escalation_id, error = await _file(emit, alert, reminder=False, timeout_s=filing_timeout_s)
+            if escalation_id is not None:
+                await control.record_attempt(alert.dedup_key, at=now, escalation_id=escalation_id)
+                counts['delivered'] += 1
+                continue
+            await control.record_attempt(
+                alert.dedup_key, at=now, error_class=error,
+                next_attempt_at=now + retry_delay(alert.attempts, config),
+            )
+            counts['failed'] += 1
+            logger.warning('triage_alerts: alert %s undelivered (%s)', alert.dedup_key, error)
+        cutoff = now - timedelta(hours=config.alert_reminder_hours)
+        for alert in await control.reminders_due(cutoff, limit=limit):
+            if not standing(alert):
+                await control.resolve_alert(alert.dedup_key, at=now)
+                counts['resolved'] += 1
+                continue
+            escalation_id, error = await _file(emit, alert, reminder=True, timeout_s=filing_timeout_s)
+            await control.record_reminder(alert.dedup_key, at=now, escalation_id=escalation_id, error_class=error)
+            counts['reminded' if escalation_id is not None else 'failed'] += 1
+    except TriageControlUnavailable as exc:
+        logger.warning('triage_alerts: control store unavailable (%s)', exc.reason.value)
+        return DeliveryReport(**counts, store_unavailable=True)
+    return DeliveryReport(**counts)

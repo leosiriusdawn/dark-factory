@@ -99,9 +99,12 @@ _DDL: tuple[str, ...] = (
         last_error TEXT,
         escalation_id TEXT,
         delivered_at TEXT,
-        reminded_at TEXT
+        reminded_at TEXT,
+        resolved_at TEXT,
+        facts TEXT NOT NULL DEFAULT '{}'
     )""",
     'CREATE INDEX alerts_due ON alerts (next_attempt_at) WHERE delivered_at IS NULL',
+    'CREATE INDEX alerts_standing ON alerts (delivered_at) WHERE resolved_at IS NULL',
     'CREATE TABLE freezes (epoch_id TEXT PRIMARY KEY, record TEXT NOT NULL, frozen_at TEXT NOT NULL)',
     """CREATE TABLE cuts (
         epoch_id TEXT NOT NULL,
@@ -137,7 +140,7 @@ REQUIRED_TABLES = frozenset({
 _STOP_COLUMNS = 'epoch_id, cause, reason, at, report_id'
 _ALERT_COLUMNS = (
     'dedup_key, kind, epoch_id, report_id, enqueued_at, next_attempt_at, attempts, last_error,'
-    ' escalation_id, delivered_at, reminded_at'
+    ' escalation_id, delivered_at, reminded_at, resolved_at, facts'
 )
 
 
@@ -210,6 +213,8 @@ def _alert_record(row: aiosqlite.Row) -> AlertRecord:
         escalation_id=row['escalation_id'],
         delivered_at=_instant(row['delivered_at']),
         reminded_at=_instant(row['reminded_at']),
+        resolved_at=_instant(row['resolved_at']),
+        facts=MappingProxyType(json.loads(row['facts'])),
     )
 
 
@@ -417,17 +422,54 @@ class TriageControlStore:
     # -- the alert outbox --------------------------------------------------
 
     async def enqueue_alert(
-        self, dedup_key: str, kind: AlertKind, epoch_id: str | None, report_id: str | None, *, at: datetime,
+        self,
+        dedup_key: str,
+        kind: AlertKind,
+        epoch_id: str | None,
+        report_id: str | None,
+        *,
+        at: datetime,
+        facts: Mapping[str, Any] | None = None,
     ) -> bool:
-        """Enqueue one alert; False, changing nothing, when *dedup_key* was enqueued before."""
+        """Enqueue one alert with its text-free *facts*; False, changing nothing, when *dedup_key* was enqueued before."""
         stamp = _stamp(at)
+        payload = json.dumps(require_text_free(facts or {}), sort_keys=True)
         async with self._write('enqueue_alert') as unit:
             cursor = await unit.execute(
-                'INSERT INTO alerts (dedup_key, kind, epoch_id, report_id, enqueued_at, next_attempt_at)'
-                ' VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (dedup_key) DO NOTHING',
-                (dedup_key, kind.value, epoch_id, report_id, stamp, stamp),
+                'INSERT INTO alerts (dedup_key, kind, epoch_id, report_id, enqueued_at, next_attempt_at, facts)'
+                ' VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (dedup_key) DO NOTHING',
+                (dedup_key, kind.value, epoch_id, report_id, stamp, stamp, payload),
             )
             return cursor.rowcount == 1
+
+    async def reminders_due(self, delivered_before: datetime, *, limit: int) -> tuple[AlertRecord, ...]:
+        """Delivered, unresolved alerts last filed or reminded at or before *delivered_before*, at most *limit*."""
+        async with self._write('reminders_due') as unit:
+            rows = await unit.execute_fetchall(
+                f'SELECT {_ALERT_COLUMNS} FROM alerts WHERE delivered_at IS NOT NULL AND resolved_at IS NULL'
+                ' AND COALESCE(reminded_at, delivered_at) <= ? ORDER BY delivered_at, dedup_key LIMIT ?',
+                (_stamp(delivered_before), _page(limit)),
+            )
+        return tuple(_alert_record(row) for row in rows)
+
+    async def record_reminder(
+        self, dedup_key: str, *, at: datetime, escalation_id: str | None = None, error_class: str | None = None,
+    ) -> None:
+        """Stamp one reminder attempt at *at*, filed or not, so the next waits a whole reminder period."""
+        async with self._write('record_reminder') as unit:
+            await unit.execute(
+                'UPDATE alerts SET reminded_at = ?, last_error = ?,'
+                ' escalation_id = COALESCE(?, escalation_id) WHERE dedup_key = ?',
+                (_stamp(at), error_class, escalation_id, dedup_key),
+            )
+
+    async def resolve_alert(self, dedup_key: str, *, at: datetime) -> None:
+        """The incident behind *dedup_key* no longer stands: it is never reminded again."""
+        async with self._write('resolve_alert') as unit:
+            await unit.execute(
+                'UPDATE alerts SET resolved_at = COALESCE(resolved_at, ?) WHERE dedup_key = ?',
+                (_stamp(at), dedup_key),
+            )
 
     async def due_alerts(self, now: datetime, *, limit: int) -> tuple[AlertRecord, ...]:
         """Undelivered alerts whose next attempt is due, earliest first, at most *limit*."""
