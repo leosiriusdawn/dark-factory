@@ -28,7 +28,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType, TracebackType
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import httpx
 
@@ -42,6 +42,7 @@ __all__ = [
     'McpFailureKind',
     'McpPost',
     'McpSession',
+    'McpToolCaller',
     'McpToolSession',
     'SyncMcpSession',
     'is_timeout_failure',
@@ -451,6 +452,17 @@ def _tool_reply(name: str, body: Any) -> dict:
 
 
 _OUTSIDE_BLOCK = 'McpToolSession is used only inside its async with-block'
+
+
+class McpToolCaller(Protocol):
+    """What a script calls on :class:`McpToolSession`: annotate the client, and its test doubles, with this.
+
+    ``call_tool`` returns the tool's reply dict and raises :class:`McpCallError`
+    for every failure. *timeout* bounds the call; ``None`` keeps the session's
+    default.
+    """
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], *, timeout: float | None = None) -> dict: ...
 
 
 class McpToolSession:

@@ -303,7 +303,7 @@ class _FakeClaimantServer:
         self.ack_without_write: set[int] = set()
         self.concurrent_traffic: dict[int, Callable[[], object]] = {}
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         self.calls.append((name, dict(arguments)))
         if name != 'set_task_claimant':
             raise AssertionError(f'unexpected tool call: {name}')

@@ -67,7 +67,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple
 
 # Bind `shared` to the SAME checkout as this script via a __file__-relative
 # path, never a hardcoded absolute. An editable install puts the MAIN
@@ -101,6 +101,7 @@ from shared.mcp_idempotency import maybe_inject_client_op_id  # noqa: E402  # de
 from shared.mcp_session import (  # noqa: E402  # debt: task 6759
     McpCallError,
     McpFailureKind,
+    McpToolCaller,
     McpToolSession,
 )
 
@@ -147,14 +148,8 @@ def _flatten_tasks(tasks_payload: Any) -> list[dict]:
     return out
 
 
-class ToolClient(Protocol):
-    """The slice of ``shared.mcp_session.McpToolSession`` this script and its importers call."""
-
-    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict: ...
-
-
 async def call_tool_with_retry(
-    session: ToolClient, name: str, arguments: dict, *, timeout: float | None = None,
+    session: McpToolCaller, name: str, arguments: dict, *, timeout: float | None = None,
 ) -> dict:
     """Call *name* over *session*, retrying only TRANSPORT failures. See :data:`CALL_RETRY_ATTEMPTS`.
 
@@ -330,7 +325,7 @@ def malformed_shape_reason(modules: Any, raw_files: Any) -> str | None:
 
 
 async def _migrate_one_project(
-    client: ToolClient, project_root: str, *, dry_run: bool,
+    client: McpToolCaller, project_root: str, *, dry_run: bool,
 ) -> MigrationCounts:
     """Walk one project's tasks and migrate metadata. See :class:`MigrationCounts`."""
     # A ROOT THAT WAS NEVER READ MUST NOT LOOK LIKE A CLEAN ONE. Both failure

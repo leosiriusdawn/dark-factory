@@ -57,7 +57,7 @@ from _task_db_scan import UNREADABLE_STORE_ERRORS, decode_metadata, tasks_db_pat
 from fused_memory.models.scope import Scope, build_known_projects_map, resolve_project_id_for_root
 from migrate_metadata_modules_to_files import DEFAULT_SERVER
 from shared.mcp_envelope import write_failure_reason
-from shared.mcp_session import McpCallError, McpToolSession
+from shared.mcp_session import McpCallError, McpToolCaller, McpToolSession
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 from shared.tasks_db_readonly import connect_ro
 from shared.uuid_prefix import PrefixToken, find_prefix_tokens, substitute_all
@@ -267,11 +267,7 @@ class StoreUnavailable(Exception):
 _STORE_OUTAGES = (ResolverUnavailable, StoreUnavailable)
 
 
-class TaskClient(Protocol):
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> object: ...
-
-
-TaskClientOpener = Callable[[str | None], contextlib.AbstractAsyncContextManager[TaskClient]]
+TaskClientOpener = Callable[[str | None], contextlib.AbstractAsyncContextManager[McpToolCaller]]
 
 
 class TaskClientSlot:
@@ -290,9 +286,9 @@ class TaskClientSlot:
         self._opener = opener
         self._server_url = server_url
         self._stack = stack
-        self._client: TaskClient | None = None
+        self._client: McpToolCaller | None = None
 
-    async def client(self) -> TaskClient:
+    async def client(self) -> McpToolCaller:
         if self._client is None:
             self._client = await self._stack.enter_async_context(self._opener(self._server_url))
         return self._client

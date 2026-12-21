@@ -51,7 +51,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 import _checkout as _checkout
 from _task_db_scan import UNREADABLE_STORE_ERRORS, decode_metadata, tasks_db_path
@@ -59,7 +59,7 @@ from migrate_metadata_modules_to_files import DEFAULT_SERVER, call_tool_with_ret
 from orchestrator.config import load_config
 from orchestrator.git_ops import CitationPatternInvalid, GitOps, GitQueryFailed
 from shared.mcp_envelope import write_failure_reason
-from shared.mcp_session import McpToolSession
+from shared.mcp_session import McpToolCaller, McpToolSession
 from shared.tasks_db_readonly import connect_ro
 
 CONFIG_FILENAME = 'dark-factory-orchestrator.yaml'
@@ -88,12 +88,6 @@ class BranchVerdict:
 
 # The clientInfo.name fused-memory files this script's writes under.
 CLIENT_NAME = 'restamp-degenerate-branch-bases'
-
-
-class ToolClient(Protocol):
-    """The slice of ``shared.mcp_session.McpToolSession`` a restamp uses."""
-
-    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict: ...
 
 
 async def judge_branch(
@@ -172,7 +166,7 @@ def _metadata_of(reply: Any) -> dict:
     return raw if isinstance(raw, dict) else decode_metadata(raw)
 
 
-async def _read_task(client: ToolClient, project_root: Path, task_id: int) -> dict | str:
+async def _read_task(client: McpToolCaller, project_root: Path, task_id: int) -> dict | str:
     """The task as the MCP server holds it now, or why it could not be read."""
     reply = await call_tool_with_retry(
         client, 'get_task', {'id': str(task_id), 'project_root': str(project_root)},
@@ -183,7 +177,7 @@ async def _read_task(client: ToolClient, project_root: Path, task_id: int) -> di
 
 
 async def restamp_one(
-    client: ToolClient, git_ops: GitOps, project_root: Path, prior: BranchVerdict,
+    client: McpToolCaller, git_ops: GitOps, project_root: Path, prior: BranchVerdict,
 ) -> str | None:
     """Re-check *prior*, write its tip, confirm; return why it failed, or None.
 
@@ -226,7 +220,7 @@ async def restamp_one(
 
 
 async def apply_restamps(
-    client: ToolClient,
+    client: McpToolCaller,
     git_ops: GitOps,
     project_root: Path,
     eligible: Iterable[BranchVerdict],

@@ -678,7 +678,7 @@ class FakeTaskServer:
     async def __aexit__(self, *exc):
         return None
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         assert name == 'update_task'
         self.calls.append(dict(arguments))
         task_id = arguments['id']

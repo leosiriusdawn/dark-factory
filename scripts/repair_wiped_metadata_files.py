@@ -63,7 +63,7 @@ import sqlite3
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple
 
 from _task_db_scan import UNREADABLE_STORE_ERRORS, discover_or_report_no_default_root
 from audit_wiped_metadata_files import (
@@ -89,7 +89,11 @@ if str(_SHARED_SRC) not in sys.path:
 
 from shared.locking import directory_locks  # noqa: E402
 from shared.mcp_envelope import McpErrorType, write_failure_reason  # noqa: E402  # debt: task 6759
-from shared.mcp_session import McpCallError, McpToolSession  # noqa: E402  # debt: task 6759
+from shared.mcp_session import (  # noqa: E402  # debt: task 6759
+    McpCallError,
+    McpToolCaller,
+    McpToolSession,
+)
 
 
 def select_repairable_candidates(
@@ -366,12 +370,6 @@ def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
 # ---------------------------------------------------------------------------
 
 
-class _ToolClient(Protocol):
-    """The one method this script needs from an MCP client (fake or real)."""
-
-    async def call_tool(self, name: str, arguments: dict) -> dict: ...
-
-
 class RepairOutcome(NamedTuple):
     """What happened to ONE candidate, and why.
 
@@ -462,7 +460,7 @@ def classify_reply(result: object) -> ReplyVerdict:
 
 
 async def repair_one(
-    client: _ToolClient,
+    client: McpToolCaller,
     project_root: str,
     candidate: WipeCandidate,
     *,
@@ -578,7 +576,7 @@ _MAX_CONSECUTIVE_LIVE_READ_FAILURES = 3
 
 
 async def repair_project(
-    client: _ToolClient | None,
+    client: McpToolCaller | None,
     project_root: str,
     *,
     apply: bool,
@@ -1134,7 +1132,7 @@ async def main_async(args: argparse.Namespace) -> int:
     results: list[RepairResult] = []
     unreadable: list[str] = []
 
-    async def _repair_root(root: str, client: _ToolClient | None) -> None:
+    async def _repair_root(root: str, client: McpToolCaller | None) -> None:
         try:
             results.append(
                 await repair_project(

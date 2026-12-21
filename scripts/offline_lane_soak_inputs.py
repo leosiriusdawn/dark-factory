@@ -53,7 +53,7 @@ from orchestrator.offline_lane_records import (
     records_root,
 )
 from shared.mcp_envelope import McpErrorType, write_failure_reason
-from shared.mcp_session import McpCallError, McpToolSession
+from shared.mcp_session import McpCallError, McpToolCaller, McpToolSession
 from shared.project_layout import escalation_queue_dir
 
 # The de-flake owner's metadata keys, by their PRD section 5.6 names: flake_ledger spells them
@@ -93,12 +93,6 @@ class TaskReader(Protocol):
     async def get_task(self, task_id: str) -> tuple[dict | None, Exception | None]: ...
 
     async def metadata_matches(self, key: str, value: str) -> tuple[MetadataMatches | None, Exception | None]: ...
-
-
-class ToolClient(Protocol):
-    """The slice of ``shared.mcp_session.McpToolSession`` a task read uses."""
-
-    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict: ...
 
 
 _FAILED_CALL_ERRORS = (McpCallError,)
@@ -148,7 +142,7 @@ class FusedMemoryTaskReader:
     failed reply, a reply that is not a page of task rows, or such a raise as a failed read.
     """
 
-    def __init__(self, client: ToolClient, project_root: str) -> None:
+    def __init__(self, client: McpToolCaller, project_root: str) -> None:
         self._client = client
         self._project_root = project_root
 

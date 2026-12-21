@@ -171,7 +171,7 @@ class BackendToolClient:
     def tool_names(self) -> list[str]:
         return [name for name, _ in self.calls]
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         self.calls.append((name, copy.deepcopy(arguments)))
         handlers = {
             'find_tasks_by_metadata': self.find_tasks_by_metadata,
@@ -237,7 +237,7 @@ class RaisingWriteClient(BackendToolClient):
         self.refused_id = refused_id
         self.error = error
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         if name == 'update_task' and arguments['id'] == self.refused_id:
             raise self.error
         return await super().call_tool(name, arguments)
@@ -251,7 +251,7 @@ class RaisingReadBackClient(BackendToolClient):
         self.task_id = task_id
         self.error = error
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         written = ('update_task', self.task_id) in [(n, a.get('id')) for n, a in self.calls]
         if name == 'get_task' and arguments['id'] == self.task_id and written:
             raise self.error

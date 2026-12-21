@@ -574,7 +574,7 @@ class _FakeClient:
         self._raises = raises
         self._returns = returns if returns is not None else {"success": True}
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         self.calls.append((name, arguments))
         if self._raises is not None:
             raise self._raises

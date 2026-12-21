@@ -36,11 +36,11 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.mcp_envelope import write_failure_reason
-from shared.mcp_session import McpCallError, McpFailureKind, McpToolSession
+from shared.mcp_session import McpCallError, McpFailureKind, McpToolCaller, McpToolSession
 from shared.toolcall_markup import MARKUP_OVERRIDE_KEY
 
 from fused_memory.backends.sqlite_task_backend import _RESERVED_METADATA_CONTROL_KEYS
@@ -51,18 +51,8 @@ CLIENT_NAME = 'nest-legacy-retry-ledger-counters'
 COUNTER_KEYS = ('consecutive_infra_resume_failures', 'last_infra_resume_iteration_count')
 REPLACE_STRIPPED_KEYS = _RESERVED_METADATA_CONTROL_KEYS
 #: Failures where the server answered and refused, so a write did not happen.
+#: Every other ``McpCallError`` kind leaves open whether the server acted on the call.
 REFUSED_KINDS = frozenset({McpFailureKind.TOOL_ERROR, McpFailureKind.JSON_RPC_ERROR})
-
-
-class ToolClient(Protocol):
-    async def call_tool(self, name: str, arguments: dict) -> Any:
-        """The tool's reply.
-
-        Raises ``McpCallError``, whose kind says whether the server answered:
-        TOOL_ERROR and JSON_RPC_ERROR mean it answered and refused, and every
-        other kind leaves open whether it acted on the call.
-        """
-        ...
 
 
 class MalformedRetryLedgerError(ValueError):
@@ -142,7 +132,7 @@ def _require_ok_reply(tool: str, project_root: str, reply: Any) -> dict:
     return reply
 
 
-async def _ids_carrying(client: ToolClient, project_root: str, key: str, *, page_size: int) -> set[int]:
+async def _ids_carrying(client: McpToolCaller, project_root: str, key: str, *, page_size: int) -> set[int]:
     found: set[int] = set()
     offset = 0
     while True:
@@ -159,7 +149,7 @@ async def _ids_carrying(client: ToolClient, project_root: str, key: str, *, page
         offset += pagination['returned']
 
 
-async def find_target_ids(client: ToolClient, project_root: str, *, page_size: int) -> list[str]:
+async def find_target_ids(client: McpToolCaller, project_root: str, *, page_size: int) -> list[str]:
     """Ids of every task in *project_root* carrying either counter at top level."""
     found: set[int] = set()
     for key in COUNTER_KEYS:
@@ -167,7 +157,7 @@ async def find_target_ids(client: ToolClient, project_root: str, *, page_size: i
     return [str(task_id) for task_id in sorted(found)]
 
 
-async def _read_metadata(client: ToolClient, project_root: str, task_id: str) -> dict:
+async def _read_metadata(client: McpToolCaller, project_root: str, task_id: str) -> dict:
     reply = _require_ok_reply('get_task', project_root, await client.call_tool(
         'get_task', {'id': task_id, 'project_root': project_root},
     ))
@@ -185,7 +175,7 @@ def _require_replace_writable(meta: dict) -> None:
         )
 
 
-async def _plan_target(client: ToolClient, project_root: str, task_id: str) -> Target | None:
+async def _plan_target(client: McpToolCaller, project_root: str, task_id: str) -> Target | None:
     before = await _read_metadata(client, project_root, task_id)
     plan = nest_counters(before)
     if plan is None:
@@ -195,7 +185,7 @@ async def _plan_target(client: ToolClient, project_root: str, task_id: str) -> T
 
 
 async def plan_root(
-    client: ToolClient, project_root: str, *, page_size: int,
+    client: McpToolCaller, project_root: str, *, page_size: int,
 ) -> tuple[list[Target], list[str]]:
     """Every migratable target in *project_root*, plus one problem per refused task."""
     try:
@@ -235,7 +225,7 @@ def write_backup(backup_path: Path, targets: Sequence[Target]) -> None:
         raise BackupRefusedError(f'cannot write backup {backup_path}: {exc}') from exc
 
 
-async def apply_target(client: ToolClient, target: Target, backup_path: Path) -> str | None:
+async def apply_target(client: McpToolCaller, target: Target, backup_path: Path) -> str | None:
     """Write *target*'s planned blob and read it back; the problem found, if any."""
     recover = f'the pre-write blob is in {backup_path}'
     try:
@@ -266,7 +256,7 @@ def _describe(target: Target) -> str:
 
 
 async def run(
-    client: ToolClient,
+    client: McpToolCaller,
     project_roots: Sequence[str],
     *,
     apply: bool,
