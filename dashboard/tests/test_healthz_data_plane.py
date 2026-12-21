@@ -98,15 +98,15 @@ class _NoDbPool:
 _WEDGE_AT_ONCE = dataclasses.replace(DEFAULT_HEALTH_BUDGET, mcp_outstanding_limit_seconds=0.0)
 
 
-def _build_probe(config: DashboardConfig, budget: HealthBudget) -> HealthProbe:
+def _build_probe(
+    config: DashboardConfig, budget: HealthBudget, client: httpx.AsyncClient,
+) -> HealthProbe:
     """A probe over the REAL traversal; no DB contributes to its verdict."""
     return HealthProbe(
         budget,
         pool=cast(DbPool, _NoDbPool()),
         db_targets=db_targets(config),
-        traverse=functools.partial(
-            traverse_task_read, cast(httpx.AsyncClient, None), config,
-        ),
+        traverse=functools.partial(traverse_task_read, client, config),
     )
 
 
@@ -116,12 +116,12 @@ def config(tmp_path) -> DashboardConfig:
 
 
 @pytest.fixture
-async def make_probe(config):
+async def make_probe(config, dummy_client):
     """Build probes for one test; aclose every one of them at teardown."""
     probes: list[HealthProbe] = []
 
     def _make(budget: HealthBudget = DEFAULT_HEALTH_BUDGET) -> HealthProbe:
-        probe = _build_probe(config, budget)
+        probe = _build_probe(config, budget, dummy_client)
         probes.append(probe)
         return probe
 
@@ -394,35 +394,36 @@ async def test_an_unattended_dashboard_is_never_reported_wedged(tmp_path, monkey
     budget = DEFAULT_HEALTH_BUDGET
     entered: list[str] = []
     monkeypatch.setattr(tasks_module, 'first_success', _hanging_network_leg(entered=entered))
-    probe = _build_probe(DashboardConfig(project_root=tmp_path), budget)
-    try:
-        report = await probe.check()
+    async with httpx.AsyncClient() as client:
+        probe = _build_probe(DashboardConfig(project_root=tmp_path), budget, client)
+        try:
+            report = await probe.check()
 
-        assert report.status_code == 200, report.body
-        checks = report.body['checks']
-        assert checks['mcp_fanout'] == 'probing', (
-            "a probe started moments ago has demonstrated nothing, and 'timeout' "
-            'claims it has — on an unattended dashboard that claim recurs every '
-            'time the grace lapses, for as long as the dashboard stays healthy'
-        )
-        assert checks['deadline_exceeded'] is False
+            assert report.status_code == 200, report.body
+            checks = report.body['checks']
+            assert checks['mcp_fanout'] == 'probing', (
+                "a probe started moments ago has demonstrated nothing, and 'timeout' "
+                'claims it has — on an unattended dashboard that claim recurs every '
+                'time the grace lapses, for as long as the dashboard stays healthy'
+            )
+            assert checks['deadline_exceeded'] is False
 
-        # NOT an unconditional pass: the SAME live probe, once it has been
-        # outstanding past the limit, is reported — otherwise this would
-        # reopen the 19.8h blind spot it sits inside.
-        await asyncio.sleep(budget.mcp_outstanding_limit_seconds)
-        report = await probe.check()
+            # NOT an unconditional pass: the SAME live probe, once it has been
+            # outstanding past the limit, is reported — otherwise this would
+            # reopen the 19.8h blind spot it sits inside.
+            await asyncio.sleep(budget.mcp_outstanding_limit_seconds)
+            report = await probe.check()
 
-        assert report.status_code == 503, report.body
-        checks = report.body['checks']
-        assert checks['mcp_fanout'] == 'timeout'
-        assert checks['deadline_exceeded'] is True
-        assert len(entered) == 1, (
-            f'the probe reached the network leg {len(entered)} times; both verdicts above '
-            'must describe the SAME single-flight probe, not two'
-        )
-    finally:
-        await probe.aclose()
+            assert report.status_code == 503, report.body
+            checks = report.body['checks']
+            assert checks['mcp_fanout'] == 'timeout'
+            assert checks['deadline_exceeded'] is True
+            assert len(entered) == 1, (
+                f'the probe reached the network leg {len(entered)} times; both verdicts above '
+                'must describe the SAME single-flight probe, not two'
+            )
+        finally:
+            await probe.aclose()
 
 
 # ---------------------------------------------------------------------------
