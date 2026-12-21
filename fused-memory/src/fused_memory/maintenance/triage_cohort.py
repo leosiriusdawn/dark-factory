@@ -703,9 +703,10 @@ def cohort_ops(
 
     A trial the caller steered (``measures.excluded``) or with no stored id is
     not comparable. A baseline link absent from the snapshot's sweep matches is
-    MISSING, and so is an unhashed link. A linked write with no verdict while
-    its work is pending has its verdict pending; one whose work ended without a
-    verdict is priced baseline-only, the candidate never having run. Delivery and duplicate checks
+    MISSING, and so is an unhashed link. A verdict is pending only on a hashed
+    link whose candidate work is still pending, so an unhashed link is never
+    owed one; a link whose work ended without a verdict is priced
+    baseline-only, the candidate never having run. Delivery and duplicate checks
     are left unknown for the caller to supply.
 
     *prior* maps an op id to the op this function returned at the caller's
@@ -737,12 +738,12 @@ def cohort_ops(
         link = baseline_link(trial)
         action = None if verdict is None else verdict.action
         separated = action in SEPARATIONS
-        # A verdict is owed only while the candidate can still produce one: a hashed
-        # link whose work ended without a verdict (shed, or erased) never ran, so it
-        # is priced baseline-only and its absence is left to the coverage gate.
-        candidate_due = separated or (
-            link is not None and (verdict is not None or record.work is WorkState.PENDING)
-        )
+        # A verdict is pending only on a hashed link whose candidate work is still
+        # pending, so an unhashed link is never owed one. A hashed link whose work
+        # ended without a verdict (shed, or erased) never ran, so it is priced
+        # baseline-only and its absence is left to the coverage gate.
+        pending = link is not None and verdict is None and record.work is WorkState.PENDING
+        candidate_due = separated or (link is not None and verdict is not None) or pending
         if link is not None:
             parent_id, sweep = link.parent_id, sweeps.get(link, SweepRating.MISSING)
         elif record.linked_parent_id is not None:
@@ -768,7 +769,7 @@ def cohort_ops(
             readers=readers,
             flags=flags,
             cost=write_cost(measures, verdict, candidate_due=candidate_due),
-            verdict_pending=parent_id is not None and verdict is None and record.work is WorkState.PENDING,
+            verdict_pending=pending,
         )
         if op.owes_evidence:
             op = dataclasses.replace(op, owed_since=_owed_since(op, before, now), last_resolved=kept)
