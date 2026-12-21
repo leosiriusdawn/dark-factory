@@ -148,8 +148,9 @@ class TestReconStageAgentId:
 class TestAgentIdentityInvariants:
     def test_frozen(self):
         identity = parse_agent_identity('claude-task-9')
+        field_name = 'kind'
         with pytest.raises(dataclasses.FrozenInstanceError):
-            identity.kind = AgentKind.RECON_STAGE  # type: ignore[misc]
+            setattr(identity, field_name, AgentKind.RECON_STAGE)
 
     def test_recon_stage_kind_requires_stage(self):
         with pytest.raises(ValueError) as excinfo:

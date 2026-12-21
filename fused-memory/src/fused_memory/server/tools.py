@@ -4605,8 +4605,7 @@ def create_mcp_server(
         future) dedup behaviour. Always Mem0-only: never routes to
         Graphiti, regardless of category. Gated server-side on the
         caller-supplied (or MCP-context-derived) agent_id naming a recon
-        stage in either spelling (shared/agent_identity.py::AgentIdentity.is_recon_stage,
-        'recon-stage-*' or 'reconciliation-stage*'); any other value is rejected with a
+        stage; any other value is rejected with a
         DedupExemptNotPermitted error dict (returned, not raised).
 
         Note: like the other recon-stage gates in this file, this checks

@@ -522,8 +522,9 @@ async def test_verify_reports_every_uncounted_recon_stage_spelling(journal, capl
     with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.stats_verifier'):
         await verify_and_rewrite_stats(run_id, reports, journal)
 
-    stats = reports['memory_consolidator'].stats  # type: ignore[union-attr]
-    assert stats['memories_added'] == 1
+    report = reports['memory_consolidator']
+    assert isinstance(report, StageReport)
+    assert report.stats['memories_added'] == 1
 
     diagnostics = [
         r.getMessage() for r in caplog.records
