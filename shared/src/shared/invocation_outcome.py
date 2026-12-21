@@ -23,7 +23,7 @@ reason string by :func:`auth_failure_reason`.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 
 from shared.account_state import ACCOUNT_POOL_BACKENDS
@@ -655,6 +655,12 @@ def _cap_tier_outcome(
     return None
 
 
+def _is_aware(moment: datetime | None) -> bool:
+    """Whether *moment* is a tz-aware datetime: the only reset the retry loop
+    can subtract its aware clock from (a naive one raises TypeError mid-wait)."""
+    return moment is not None and moment.tzinfo is not None and moment.utcoffset() is not None
+
+
 def classify_invocation(
     result: AgentResult,
     *,
@@ -672,7 +678,9 @@ def classify_invocation(
     precedence order is otherwise unchanged.
     A non-pool backend's structured HTTP 429 is a CapHit at the end of the
     cap tier, while a claude/pi 429 still needs banner text, because a pool
-    CapHit fails an account over.
+    CapHit fails an account over. Any CapHit takes a tz-aware
+    ``result.provider_retry_at`` as its ``resets_at``, outranking a reset
+    parsed from text.
     Reads only ``result`` (and ``backend`` / ``strict_confirm``) — no I/O,
     no gate mutation.
     """
@@ -755,6 +763,10 @@ def classify_invocation(
     cap_outcome = _cap_tier_outcome(
         result, combined, combined_lower, backend=backend, strict_confirm=strict_confirm,
     )
+    if isinstance(cap_outcome, CapHit) and _is_aware(result.provider_retry_at):
+        # The provider's own structured time is stronger evidence than a
+        # phrase scraped from prose.
+        return replace(cap_outcome, resets_at=result.provider_retry_at)
     if cap_outcome is not None:
         return cap_outcome
 

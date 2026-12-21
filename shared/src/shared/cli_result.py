@@ -19,6 +19,7 @@ import json
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, TypeGuard
 
@@ -283,6 +284,12 @@ class AgentResult:
     ``'usage_limit_reached'`` marks an account usage cap, which
     ``shared/src/shared/invocation_outcome.py::classify_invocation`` reads; it
     carries no reset time."""
+    provider_retry_at: datetime | None = None
+    """When the provider said its refusal lifts, UTC-aware: an HTTP retry-after
+    taken against the run's completion, or a plan bucket's named reset. None
+    when it named none. A CapHit from
+    ``shared/src/shared/invocation_outcome.py::classify_invocation`` takes it
+    as ``resets_at``."""
     proc_tree: str = ''
     resume_fallbacks: int = 0
     resume_fallback_session_ids: tuple[str, ...] = ()
