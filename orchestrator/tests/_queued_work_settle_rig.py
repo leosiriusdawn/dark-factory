@@ -46,7 +46,16 @@ from _poll_responsive import poll_responsive
 from _queued_work_launch_rig import LaunchRig, build_launch_rig
 from _queued_work_rig import Rig, build_rig, offer, rig_config, running
 from _scheduler_owner import Schedulers
-from _stacked_repo import add_worktree, commit_files, git, make_repo, rev_parse
+from _stacked_repo import (
+    G_FILE,
+    G_RESOLVED,
+    add_worktree,
+    commit_files,
+    git,
+    make_repo,
+    merge_main_resolving,
+    rev_parse,
+)
 from _workflow_helpers import agent_side_artifacts, built_prompt
 from escalation.queue import EscalationQueue
 
@@ -261,6 +270,20 @@ class SettleScene:
 
     def end(self, task_id: str) -> None:
         self.register.end(self.attempt(task_id))
+
+    async def n_merges_main_over_a_conflict(self) -> str:
+        """N writes g.txt, main writes it otherwise, and N merges main, resolving
+        g.txt to both lines (task 14699); returns the main N merged."""
+        await commit_files(self.n_worktree, {G_FILE: 'n\n'}, 'N: write g.txt')
+        await commit_files(self.root, {G_FILE: 'x\n'}, 'main writes g.txt')
+        return await merge_main_resolving(self.n_worktree, {G_FILE: G_RESOLVED})
+
+    async def n_merges_branch(self, task_id: str) -> str:
+        """N merges task/<task_id>, unlanded work of one commit from main; returns its tip."""
+        worktree = await add_worktree(self.git_ops, task_id, 'main')
+        tip = await commit_files(worktree, {own_file(task_id): f'{task_id}\n'}, f'{task_id}: own work')
+        await git(self.n_worktree, 'merge', '--no-edit', f'task/{task_id}')
+        return tip
 
 
 def _hold_scene_locks(rig: Rig, built_on: Iterable[tuple[str, EdgeKind]], *, origin: AttemptOrigin) -> None:
@@ -481,6 +504,8 @@ class ScriptedAgents:
     calls: list[AgentCall] = field(default_factory=list)
     #: Called with each call once it is recorded, before the role acts.
     on_call: Callable[[AgentCall], None] | None = None
+    #: Awaited with the task's worktree once the implementer has committed ``work[task]``.
+    after_work: dict[str, Callable[[Path], Awaitable[None]]] = field(default_factory=dict)
 
     def roles(self, task_id: str) -> list[str]:
         return [call.role for call in self.calls if call.task_id == task_id]
@@ -541,6 +566,9 @@ class ScriptedAgents:
         for step in pending_steps:
             sha = await commit_files(cwd, self.work[task_id], f'{task_id}: own work')
             artifacts.update_step_status(step['id'], 'done', commit=sha)
+        after = self.after_work.get(task_id)
+        if after is not None:
+            await after(cwd)
         return AgentResult(success=True, output='Implemented', cost_usd=0.1)
 
     def _review(self, role: str, cwd: Path, session_id: str) -> AgentResult:

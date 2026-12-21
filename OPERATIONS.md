@@ -3320,8 +3320,10 @@ payload):
   lists them all.
 - `early_start_waiting`: the task reached merge entry and is sealed, waiting
   for the attempts it names to land.
-- `early_start_settled`: its own commits were replayed onto main and its
-  ledger record dropped; it now submits like any task.
+- `early_start_settled`: its own work was moved onto main and its ledger
+  record dropped; it now submits like any task. `own_work` says how:
+  `replayed` (its own commits), or `carried` (see "A branch that merged main"
+  below), with `carried_from` naming the original tip.
 - `early_start_returned`: a dependency it was built on dropped out, so it went
   back to `pending` with its branch and record.
 - `early_start_paused`: the self-pause below.
@@ -3363,6 +3365,39 @@ work?" (git failed), one escalation of category `landing_detector_git_error`.
 Neither gates the task; it keeps asking every `early_start.settle_poll_secs`.
 To unstick a long wait, unstick the attempt it names: the waiting task moves
 when that one lands, is submitted again or drops out.
+
+**A branch that merged main** (PRD §5.6 step 3, task 14699). A task's agent
+may merge main into its stacked branch. The settle cannot replay such a
+branch onto main without losing the merge resolutions, so it carries the
+resolved tree instead: one commit holding the tip's tree, whose only parent is
+the main the branch merged, so the stack base never lands. The carry runs only
+on the evidence the PRD lists. Otherwise the task is blocked, and the reason
+starts "The settle at merge entry stopped: task/<id> merged main, ..." and
+names the condition that failed; that reason appears only when the settle
+found a merge of main above the base. A reason "... the own work of
+task/<id> above its recorded base could not be read ..." means the settle
+could not tell whether the branch merged main, and its tail names the read
+that failed (`orchestrator/src/orchestrator/own_work_replay.py::read_carry_evidence`).
+A branch that never merged main keeps the replay's own reasons ("the replay
+of task/<id> onto main ended ..."). When the evidence held but the carry
+itself failed, the reason is "... the carry of task/<id> onto main ended
+refused: ..." (nothing moved) or "... ended check_failed: ..." (the branch
+moved, then a read-back or the record drop failed): read the tail of a
+check_failed detail, which says whether the branch was put back on its old tip
+or that putting it back FAILED; in the FAILED case the branch may still sit on
+the carried commit and needs a look before the task is resumed. Nothing
+switches it on: it arrives with the
+normal merge-landed fleet redeploy. To check that it ran:
+
+- the task has an `early_start_settled` row with `own_work` `carried`;
+- `git for-each-ref refs/dark-factory/settle-carried/` lists
+  `refs/dark-factory/settle-carried/task/<id>/<tip>`, which keeps the original
+  tip. That ref lives only as long as its branch: a later carry prunes the
+  refs of branches that no longer exist, so once the task branch is deleted
+  after landing it may already be gone;
+- after the task lands, `git merge-base --is-ancestor <recorded base> main`
+  exits 1, because the base did not land. The recorded base is the `base` of
+  the task's `early_start_dispatched` row.
 
 **The switch.** `early_start.enabled` gates new starts on queued work only; a
 task that already has edges finishes its settle whatever it says. Check its

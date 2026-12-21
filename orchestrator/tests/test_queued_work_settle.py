@@ -32,7 +32,7 @@ from _queued_work_settle_rig import (
 )
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
-from _stacked_repo import commit_files, git
+from _stacked_repo import G_FILE, G_RESOLVED, commit_files, git
 from escalation.models import Escalation
 from escalation.pins import needs_human
 
@@ -49,8 +49,13 @@ from orchestrator.branch_stack import (
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import _run
-from orchestrator.landed_question import BuiltOnStart
+from orchestrator.landed_question import BuiltOnStart, LandedAnswer, LandedVerdict
 from orchestrator.lock_table import EdgeKind
+from orchestrator.own_work_replay import (
+    CarryOutcome,
+    carry_resolved_tree_onto_main,
+    read_carry_evidence,
+)
 from orchestrator.queued_work_settle import (
     SETTLE_AGENT_ROLE,
     SETTLE_BLOCK_REASON_PREFIX,
@@ -507,6 +512,8 @@ class TestTheReplay:
             'waited_secs': 0.0,
             'conflict_resolved': False,
             'verify_rerun': False,
+            'own_work': 'replayed',
+            'carried_from': None,
         }]
         assert scene.rig.scheduler.built_on_of(N) == ()
         assert _n_state(scene) is AttemptState.WORKING
@@ -566,6 +573,190 @@ class TestTheReplay:
         assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
         assert await _own_paths_above_main(scene) == [N_FILE]
         assert len(_settled_rows(scene)) == 1
+
+
+async def _tree(scene: SettleScene, commit: str) -> str:
+    return (await git(scene.root, 'rev-parse', '--verify', f'{commit}^{{tree}}')).strip()
+
+
+async def _parents(scene: SettleScene, commit: str) -> list[str]:
+    return (await git(scene.root, 'rev-list', '--parents', '-n1', commit)).split()[1:]
+
+
+class TestACarryOfResolvedMerges:
+    """Task 14699: a branch that merged main above its base is carried onto that main with its resolved tree."""
+
+    async def test_a_branch_that_merged_main_after_its_edge_landed_is_carried_without_a_verify(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        merged_main = await scene.n_merges_main_over_a_conflict()
+        pre_carry = await scene.tip(N)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled), verdict
+        assert verdict.carried_from == pre_carry
+        carried = await scene.tip(N)
+        assert await _tree(scene, carried) == await _tree(scene, pre_carry)
+        assert (await git(scene.root, 'show', f'{carried}:{G_FILE}')) == G_RESOLVED.rstrip('\n')
+        assert await _parents(scene, carried) == [merged_main]
+        assert await scene.git_ops.is_ancestor_checked(scene.base, carried) is False
+        assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
+        assert settling.verify.calls == 0
+        assert settling.merger.calls == []
+        [row] = _settled_rows(scene)
+        assert row['own_work'] == 'carried'
+        assert row['carried_from'] == pre_carry
+        assert row['verify_rerun'] is False
+        assert scene.rig.scheduler.built_on_of(N) == ()
+
+    async def test_a_carry_interrupted_after_the_branch_moved_settles_naming_the_preserved_tip(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        """The CARRIED arm: the row names the original tip the trailer preserved, never the carried commit."""
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        await scene.n_merges_main_over_a_conflict()
+        pre_carry = await scene.tip(N)
+        evidence = await read_carry_evidence(
+            _run, scene.n_worktree, ledger=scene.ledger, branch=N_BRANCH, main_ref='main',
+        )
+        first = await carry_resolved_tree_onto_main(_run, evidence, ledger=scene.ledger, main_ref='main')
+        assert first.outcome is CarryOutcome.COMPLETED, first.detail
+        await scene.ledger.record(N_BRANCH, scene.base)
+        carried = await scene.tip(N)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled), verdict
+        assert verdict.carried_from == pre_carry
+        assert await scene.tip(N) == carried
+        assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
+        assert settling.verify.calls == 0
+        [row] = _settled_rows(scene)
+        assert row['own_work'] == 'carried'
+        assert row['carried_from'] == pre_carry
+
+    async def test_main_merged_before_the_edge_landed_blocks_naming_its_tip(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.n_merges_main_over_a_conflict()
+        await scene.land_as_built_on('S')
+        n_tip = await scene.tip(N)
+        [s_edge] = scene.edges
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert 'merged main' in verdict.reason
+        assert s_edge.tip in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert settling.merger.calls == []
+        assert _settled_rows(scene) == []
+
+    async def test_an_edge_the_landing_rows_call_landed_changed_blocks_although_git_holds_its_tip(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        """Redundant on purpose (heuristic 10): the landed question and the git evidence are two sources.
+
+        The dotted-path patch below is accepted, and is the only one of its kind
+        here (task 14699, step 5 deviation): landed_question.py::answer_landed_question
+        answers LANDED_AS_BUILT_ON whenever the tip is on main, before it reads
+        any landing row, so with real git no public seam can make the two
+        sources disagree.  Do not add more patches of this kind.
+        """
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        await scene.n_merges_main_over_a_conflict()
+        n_tip = await scene.tip(N)
+
+        async def landed_changed(*_args, **_kwargs):
+            return LandedVerdict(LandedAnswer.LANDED_CHANGED, 'injected: landed changed')
+
+        monkeypatch.setattr(queued_work_settle, 'answer_landed_question', landed_changed)
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert 'task S' in verdict.reason
+        assert 'landed_changed' in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert _settled_rows(scene) == []
+
+    async def test_a_merged_foreign_branch_blocks_naming_its_commit(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        await scene.n_merges_main_over_a_conflict()
+        f_tip = await scene.n_merges_branch('F')
+        n_tip = await scene.tip(N)
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert f_tip in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+
+    async def test_uncommitted_tracked_work_is_committed_first_and_carried(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        merged_main = await scene.n_merges_main_over_a_conflict()
+        (scene.n_worktree / N_FILE).write_text('n, edited\n')
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled), verdict
+        carried = await scene.tip(N)
+        assert (await git(scene.root, 'show', f'{carried}:{N_FILE}')).strip() == 'n, edited'
+        assert await _parents(scene, carried) == [merged_main]
+        assert (await git(scene.n_worktree, 'status', '--porcelain', '--untracked-files=no')).strip() == ''
+
+
+class TestAReasonClaimsAMergeOfMainOnlyWhenOneWasFound:
+    """A branch that never merged main is never blocked as one that did (review:14699:0017905ae583)."""
+
+    @pytest.mark.defect('review:14699:0017905ae583')
+    async def test_a_detached_head_keeps_the_replays_own_reason(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        await git(scene.n_worktree, 'checkout', '--detach')
+        n_tip = await scene.tip(N)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert f'the replay of {N_BRANCH} onto main ended refused' in verdict.reason
+        assert 'merged main' not in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert settling.merger.calls == []
+        assert _settled_rows(scene) == []
+
+    @pytest.mark.defect('review:14699:0017905ae583')
+    async def test_a_branch_rebased_off_its_base_is_blocked_as_unreadable_not_as_merged_main(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        rc, _, err = await _run(['git', 'rebase', 'main'], cwd=scene.n_worktree)
+        assert rc == 0, err
+        n_tip = await scene.tip(N)
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert scene.base in verdict.reason
+        assert 'merged main' not in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert _settled_rows(scene) == []
 
 
 class TestKeepEdges:

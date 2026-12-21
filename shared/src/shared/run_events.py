@@ -1490,10 +1490,14 @@ class EventType(StrEnum):
     # for every attempt it is built on to land.  Payload: {attempts:
     # [{task_id, serial, kind, tip}]}, the live attempts it waits on.
     early_start_waiting = 'early_start_waiting'
-    # early_start_settled — a task's own commits were replayed onto main and
-    # its stack-base record dropped.  Payload: {edges: [{task_id, kind,
-    # outcome}], restacks: int, waited_secs: float, conflict_resolved: bool,
-    # verify_rerun: bool}; outcome is landed_as_built_on, landed_changed or cut.
+    # early_start_settled — a task's own work was moved onto main and its
+    # stack-base record dropped: its own commits replayed, or, for a branch
+    # that merged main, its resolved tree carried onto that main as one
+    # commit (task 14699).  Payload: {edges: [{task_id, kind, outcome}],
+    # restacks: int, waited_secs: float, conflict_resolved: bool,
+    # verify_rerun: bool, own_work: 'replayed' | 'carried', carried_from:
+    # sha | None}; outcome is landed_as_built_on, landed_changed or cut, and
+    # carried_from is the original tip a carry preserved.
     early_start_settled = 'early_start_settled'
     # early_start_returned — a dependency a task was built on dropped out, so
     # the task returns to pending with its branch and record (an uncounted
