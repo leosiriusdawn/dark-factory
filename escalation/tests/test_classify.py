@@ -16,11 +16,13 @@ from escalation.classify import (
     SeatTier,
     classify_resolver_tier,
     closed_by_non_sweep_resolver,
+    closing_seat,
     default_resolution_class_for_resolver,
     effective_benign,
     info_l0_mechanical_class,
     is_done_step_commit_orphan,
     is_harness_filed,
+    record_seat,
     resolver_tier,
 )
 from escalation.models import (
@@ -39,6 +41,7 @@ def _make_escalation(
     status: str = 'pending',
     resolution_class: str | None = None,
     resolved_by: str | None = None,
+    cascade_parent_id: str | None = None,
 ) -> Escalation:
     esc = Escalation(
         id=esc_id,
@@ -51,6 +54,7 @@ def _make_escalation(
     esc.status = status
     esc.resolution_class = resolution_class
     esc.resolved_by = resolved_by
+    esc.cascade_parent_id = cascade_parent_id
     return esc
 
 
@@ -156,13 +160,13 @@ def _closed(resolved_by: str | None, ruled_by_human: bool | None) -> Escalation:
     return esc
 
 
-_RULED_RECORDS = [_closed(r, True) for r in (*_HUMAN_SEATS, 'l2-cascade:esc-5-1')]
+_RULED_RECORDS = [_closed(r, True) for r in _HUMAN_SEATS]
 _SEAT_RECORDS = [_closed(r, flag) for r in _HUMAN_SEATS for flag in (None, False)]
 _NON_HUMAN_RECORDS = [_closed(r, None) for r in _NON_HUMAN_RESOLVERS]
 
 
 class TestResolverTier:
-    """resolver_tier(record) reads the human-ruling flag first (plans/instruments-honesty-prd.md decision 10)."""
+    """resolver_tier(record): a cascade first, then the human-ruling flag (S2 β1; instruments-honesty decision 10)."""
 
     @pytest.mark.parametrize('record', _RULED_RECORDS, ids=lambda r: str(r.resolved_by))
     def test_a_human_ruling_is_human_ruled_whoever_closed_it(self, record: Escalation):
@@ -177,6 +181,21 @@ class TestResolverTier:
     @pytest.mark.parametrize('record', _NON_HUMAN_RECORDS, ids=lambda r: str(r.resolved_by))
     def test_a_non_human_close_takes_the_resolved_by_tier(self, record: Escalation):
         assert resolver_tier(record) == classify_resolver_tier(record.resolved_by)
+
+    @pytest.mark.parametrize(
+        ('resolved_by', 'parent'),
+        [
+            (COORDINATOR_IDENTITY, 'esc-9-1'),  # β2-shaped member of a ruled L2
+            ('l2-cascade:esc-9-1', 'esc-9-1'),  # legacy member, backfilled
+            ('l2-cascade:esc-9-1', None),  # legacy member, not yet backfilled
+            ('l2-cascade:esc-5-1', None),
+        ],
+    )
+    def test_a_cascade_member_is_cascade_ahead_of_a_human_ruling(self, resolved_by, parent):
+        """Lead ruling S2/OQ-8: the cluster's ruling is scored once, on the L2."""
+        record = _closed(resolved_by, True)
+        record.cascade_parent_id = parent
+        assert resolver_tier(record) == 'cascade'
 
     @pytest.mark.parametrize(
         'record',
@@ -347,6 +366,33 @@ class TestClosedByNonSweepResolver:
     def test_reaper_sweep_dismissal_does_not_count(self, resolved_by):
         record = _make_escalation(status='dismissed', resolved_by=resolved_by)
         assert closed_by_non_sweep_resolver(record) is False
+
+    def test_a_member_its_cascade_dismissed_counts_whatever_the_resolver_string(self):
+        """An L2 closed by a sweep cascades under the sweep's resolver (β2 shape); its cascade closed the member."""
+        member = _make_escalation(
+            status='dismissed', resolved_by='auto-dismissed', cascade_parent_id='esc-9-1',
+        )
+        assert closed_by_non_sweep_resolver(member) is True
+
+
+class TestSeatOfACloseAndOfARecord:
+    """closing_seat is a close being made; record_seat a stored close, field first."""
+
+    def test_a_cascade_close_is_cascade_whatever_the_resolver_string(self):
+        assert closing_seat('auto-dismissed', via_cascade=True) is SeatTier.CASCADE
+
+    def test_a_non_cascade_close_takes_the_resolver_tier(self):
+        assert closing_seat('auto-dismissed', via_cascade=False) is SeatTier.REAPER_SWEEP
+
+    def test_a_record_naming_a_cascade_parent_sits_in_the_cascade_tier(self):
+        member = _make_escalation(
+            status='dismissed', resolved_by='auto-dismissed', cascade_parent_id='esc-9-1',
+        )
+        assert record_seat(member) is SeatTier.CASCADE
+
+    def test_a_cascade_close_takes_no_sweep_default(self):
+        assert default_resolution_class_for_resolver('auto-dismissed', via_cascade=True) is None
+        assert default_resolution_class_for_resolver('auto-dismissed') == 'benign'
 
 
 # ---------------------------------------------------------------------------

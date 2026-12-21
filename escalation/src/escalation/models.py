@@ -939,8 +939,9 @@ class Escalation:
     review_due: ReviewDueState | None = None
     # C1 action chosen at resolve_issue time: a ResolveAction value, parsed to
     # its member at construction.
-    # None for records resolved before α1 or for L2 cascade members (β derives theirs
-    # from the parent via resolved_by='l2-cascade:<id>' attribution).
+    # None for records resolved before α1 or for L2 cascade members (theirs is
+    # derived from their parent L2: the cascade_parent_id field names it, and
+    # until S2 β2 the harness reads the l2-cascade: resolved_by attribution).
     resolution_action: str | None = None
     # Set only at resolve time by EscalationQueue.resolve, and only with
     # resolution_action='restart': the next dispatch re-cuts the task fresh off main.
@@ -1180,6 +1181,10 @@ class Escalation:
     # human ruled on this record or its sitting docket item. Written only at
     # the resolve chokepoint. Zero migration via the from_dict filter.
     ruled_by_human: bool | None = None
+    # The L2 whose cascade closed, or whose park holds, this member (S2 β1). Written by
+    # EscalationQueue.resolve's member cascade and EscalationQueue.park; legacy records
+    # gain it in sweep.py::backfill_record_facts. Zero migration via the from_dict filter.
+    cascade_parent_id: str | None = None
     # The merge-halt release marker (task 3876). Sole writer:
     # queue.release_merge_halt. A record carrying halt_released_at never
     # re-owns a merge-queue halt:

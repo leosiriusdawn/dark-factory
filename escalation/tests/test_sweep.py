@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from _raw_records import write_raw_record
@@ -1785,3 +1787,159 @@ class TestScanLogsNameTheScanThatHitTheFile:
         assert any(
             m.startswith('sweep.archive_copy:') and str(archive_copy) in m for m in msgs
         ), f"expected the warning to name the ARCHIVE copy's read; got {msgs}"
+
+
+# --- Backfill of the cascade parent (S2 β1, boundary row 6) -----------------
+
+_BACKFILL_NOW = datetime(2026, 12, 21, tzinfo=UTC)
+_BACKFILL_RESOLVED_AT = '2026-12-20T10:00:00+00:00'
+
+
+def _write_legacy_root(queue_dir: Path, id: str, **fields: Any) -> Path:
+    """A pending record in the root, written without the cascade_parent_id key (legacy shape)."""
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    esc = Escalation(
+        id=id, task_id='9', agent_role='test', severity='info',
+        category='cleanup_needed', summary='legacy record', **fields,
+    )
+    payload = esc.to_dict()
+    del payload['cascade_parent_id']
+    path = queue_dir / f'{id}.json'
+    path.write_text(json.dumps(payload, indent=2))
+    return path
+
+
+def _write_legacy_cascade_member(queue_dir: Path, id: str, parent: str) -> Path:
+    """An archived member its parent's cascade closed, attributed only in resolved_by."""
+    return _write_archive_esc(
+        queue_dir, id, _BACKFILL_RESOLVED_AT, 'resolved', resolved_by=f'l2-cascade:{parent}',
+    )
+
+
+def _legacy_scene(queue_dir: Path) -> None:
+    """One archived cascade member, one parked L2 over two members, one unparked decoy L2."""
+    _write_legacy_cascade_member(queue_dir, 'esc-9-2', 'esc-9-1')
+    _write_legacy_root(
+        queue_dir, 'esc-9-3', level=2, resolution_action='park', resolution='held',
+        members=['esc-9-4', 'esc-9-5'],
+    )
+    _write_legacy_root(queue_dir, 'esc-9-4', level=1)
+    _write_legacy_root(queue_dir, 'esc-9-5', level=1)
+    _write_legacy_root(queue_dir, 'esc-9-6', level=2, members=['esc-9-7'])
+    _write_legacy_root(queue_dir, 'esc-9-7', level=1)
+
+
+def _stored(queue_dir: Path, esc_id: str) -> Escalation:
+    stored = EscalationQueue(queue_dir).get(esc_id)
+    assert stored is not None
+    return stored
+
+
+class TestBackfillRecordFacts:
+    """backfill_record_facts gives legacy records the cascade parent their shape implies."""
+
+    def test_legacy_cascade_and_park_shapes_gain_the_parent(self, tmp_path: Path):
+        _legacy_scene(tmp_path)
+        queue = EscalationQueue(tmp_path)
+
+        counts = sweep.backfill_record_facts(queue)
+
+        ids = ('esc-9-2', 'esc-9-4', 'esc-9-5', 'esc-9-7')
+        parents = {i: _stored(tmp_path, i).cascade_parent_id for i in ids}
+        assert parents == {
+            'esc-9-2': 'esc-9-1', 'esc-9-4': 'esc-9-3', 'esc-9-5': 'esc-9-3', 'esc-9-7': None,
+        }
+        resolvers = {i: _stored(tmp_path, i).resolved_by for i in ids[:3]}
+        assert resolvers == {'esc-9-2': 'l2-cascade:esc-9-1', 'esc-9-4': None, 'esc-9-5': None}
+        assert counts == sweep.BackfillCounts(attributed=1, held=2, failed=0)
+
+    def test_a_second_run_changes_nothing(self, tmp_path: Path):
+        _legacy_scene(tmp_path)
+        queue = EscalationQueue(tmp_path)
+        sweep.backfill_record_facts(queue)
+        before = _disk_snapshot(tmp_path)
+
+        counts = sweep.backfill_record_facts(queue)
+
+        assert counts == sweep.BackfillCounts()
+        assert _disk_snapshot(tmp_path) == before
+
+    def test_a_failed_write_is_counted_and_named_and_the_pass_continues(
+        self, tmp_path: Path, caplog,
+    ):
+        _write_legacy_cascade_member(tmp_path, 'esc-9-2', 'esc-9-1')
+        _write_legacy_cascade_member(tmp_path, 'esc-9-8', 'esc-9-1')
+        queue = EscalationQueue(tmp_path)
+        real = queue.mark_closed_by_cascade
+
+        def failing(member_id: str, parent_id: str):
+            if member_id == 'esc-9-8':
+                raise OSError('disk full')
+            return real(member_id, parent_id)
+
+        with (
+            caplog.at_level(logging.WARNING, logger='escalation.sweep'),
+            patch.object(queue, 'mark_closed_by_cascade', side_effect=failing),
+        ):
+            counts = sweep.backfill_record_facts(queue)
+
+        assert counts == sweep.BackfillCounts(attributed=1, held=0, failed=1)
+        assert _stored(tmp_path, 'esc-9-2').cascade_parent_id == 'esc-9-1'
+        assert _stored(tmp_path, 'esc-9-8').cascade_parent_id is None
+        warnings = [r.getMessage() for r in caplog.records if r.name == 'escalation.sweep']
+        assert any('esc-9-8' in m for m in warnings), warnings
+
+    def test_a_parked_member_closed_or_missing_is_skipped_and_unparseable_counts_failed(
+        self, tmp_path: Path, caplog,
+    ):
+        closed = _write_archive_esc(
+            tmp_path, 'esc-9-4', _BACKFILL_RESOLVED_AT, 'resolved', resolved_by='steward',
+        )
+        closed_before = closed.read_bytes()
+        _write_legacy_root(
+            tmp_path, 'esc-9-3', level=2, resolution_action='park', resolution='held',
+            members=['esc-9-4', 'esc-9-5', 'esc-9-6'],
+        )
+        (tmp_path / 'esc-9-5.json').write_text('{not json')
+        queue = EscalationQueue(tmp_path)
+
+        with caplog.at_level(logging.WARNING, logger='escalation.sweep'):
+            counts = sweep.backfill_record_facts(queue)
+
+        assert counts == sweep.BackfillCounts(attributed=0, held=0, failed=1)
+        warnings = [r.getMessage() for r in caplog.records if r.name == 'escalation.sweep']
+        assert any('esc-9-5' in m and 'unparseable' in m for m in warnings), warnings
+        assert not any('esc-9-4' in m or 'esc-9-6' in m for m in warnings), warnings
+        assert closed.read_bytes() == closed_before
+
+    def test_the_startup_sweep_backfills_and_reaps_the_locks_it_made(self, tmp_path: Path, caplog):
+        _write_legacy_cascade_member(tmp_path, 'esc-9-2', 'esc-9-1')
+
+        with caplog.at_level(logging.INFO, logger='escalation.sweep'):
+            report = sweep.run_startup_sweep(tmp_path, now=_BACKFILL_NOW)
+
+        assert _stored(tmp_path, 'esc-9-2').cascade_parent_id == 'esc-9-1'
+        assert report.backfill == sweep.BackfillCounts(attributed=1)
+        [info] = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'escalation.sweep' and r.levelno == logging.INFO
+        ]
+        assert 'backfill(attributed=1 held=0 failed=0)' in info, info
+        assert not (tmp_path / 'esc-9-2.json.lock').exists()
+
+    def test_a_dry_run_startup_sweep_does_not_backfill(self, tmp_path: Path):
+        path = _write_legacy_cascade_member(tmp_path, 'esc-9-2', 'esc-9-1')
+        before = path.read_bytes()
+
+        report = sweep.run_startup_sweep(tmp_path, apply=False, now=_BACKFILL_NOW)
+
+        assert path.read_bytes() == before
+        assert report.backfill == sweep.BackfillCounts()
+
+    def test_a_startup_sweep_over_a_missing_queue_creates_nothing(self, tmp_path: Path):
+        missing = tmp_path / 'never-created'
+
+        report = sweep.run_startup_sweep(missing, now=_BACKFILL_NOW)
+
+        assert not missing.exists()
+        assert report.backfill == sweep.BackfillCounts()

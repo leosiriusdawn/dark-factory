@@ -482,6 +482,24 @@ class TestAnAgentDismissalWonTheRace:
             'give-up warning is still the true one'
         )
 
+    async def test_a_cascade_carrying_a_ruling_is_a_lost_race_not_a_sweep(self, steward):
+        """An L2 closed by a sweep's resolver cascades its ruling to the member (β2 shape).
+
+        The record names its cascade parent, so its closer was the cascade,
+        whatever the resolver string says: the ruling is published.
+        """
+        esc = _make_escalation()
+        channel = await self._drive(
+            steward, esc, _arm_timeout_cap,
+            status='dismissed', resolved_by='auto-dismissed',
+            cascade_parent_id='esc-9-1', resolution='cluster ruled by a human',
+        )
+
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardResolved(resolution_text='cluster ruled by a human'),
+        )
+        assert channel.empty()
+
 
 # ---------------------------------------------------------------------------
 # Group B — integration, a REAL EscalationQueue: the esc-3902-1 reproduction

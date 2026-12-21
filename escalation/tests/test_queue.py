@@ -9045,9 +9045,9 @@ class TestCascadeForwardIsCapturedButNotReportedAsARace:
     def test_a_genuine_late_arrival_still_warns(self, tmp_path: Path, caplog):
         """(b) The race the field exists for keeps its WARNING, unchanged.
 
-        The INFO demotion is scoped to the cascade tier by
-        `classify_resolver_tier`; a direct resolve from an agent session is the
-        esc-3902-1 shape and must stay loud.
+        The INFO demotion is scoped to the explicit `via_cascade` the member
+        cascade passes (its `cascade_parent_id`); a direct resolve from an agent
+        session is the esc-3902-1 shape and must stay loud.
         """
         queue = self._l2_over_an_auto_dismissed_member(tmp_path)
 
@@ -9068,6 +9068,51 @@ class TestCascadeForwardIsCapturedButNotReportedAsARace:
             f'the line must name the race it is reporting: {message}'
         )
         assert 'CASCADE' not in message, f'nothing cascaded here: {message}'
+
+    def test_the_cascade_flag_not_the_resolver_string_makes_a_forward(
+        self, tmp_path: Path, caplog,
+    ):
+        """(c) Boundary row 7: a forward whose resolver string names no cascade (β2 shape)."""
+        queue = self._l2_over_an_auto_dismissed_member(tmp_path)
+
+        with caplog.at_level(logging.INFO, logger='escalation.queue'):
+            queue.resolve(
+                self.MEMBER, 'cluster finding',
+                resolved_by='interactive:coordinator', cascade_parent_id=self.L2,
+            )
+
+        record = queue.get(self.MEMBER)
+        assert record is not None
+        assert [e['resolution'] for e in record.late_resolutions] == ['cluster finding']
+        lines = self._capture_lines(caplog)
+        assert len(lines) == 1, f'expected exactly one capture line: {lines}'
+        level, message = lines[0]
+        assert level == logging.INFO, f'{logging.getLevelName(level)} — {message}'
+        assert 'CASCADE forward' in message, message
+
+
+class TestACascadeCloseTakesNoSweepDefault:
+    """The stamp site reads the cascade parent the close carries."""
+
+    def test_a_cascade_dismissal_is_left_unstamped(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_make_escalation('esc-9-2', task_id='9', level=1))
+
+        queue.resolve(
+            'esc-9-2', 'x', dismiss=True, resolved_by='auto-dismissed', cascade_parent_id='esc-9-1',
+        )
+
+        stored = queue.get('esc-9-2')
+        assert stored is not None and stored.resolution_class is None
+
+    def test_a_direct_sweep_dismissal_still_stamps_benign(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_make_escalation('esc-9-2', task_id='9', level=1))
+
+        queue.resolve('esc-9-2', 'x', dismiss=True, resolved_by='auto-dismissed')
+
+        stored = queue.get('esc-9-2')
+        assert stored is not None and stored.resolution_class == 'benign'
 
 
 class TestLateResolutionCorrectsResolutionClass:
