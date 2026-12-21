@@ -163,6 +163,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from shared.task_metadata import TriggerChainSkill
 
 logger = logging.getLogger(__name__)
@@ -571,6 +573,37 @@ BORN_AT_L2_SEVERITIES: frozenset[str] = frozenset({'critical', 'urgent'})
 # reviewer_comprehensive, judge, simple_task) uses either prefix.
 # A prefix check is forward-compatible: new harness sentinels are auto-exempt.
 HARNESS_SENTINEL_ROLE_PREFIXES: tuple[str, ...] = ('harness-', 'orchestrator-')
+
+# The supervised escalation watcher's wire contract (PRD
+# plans/review-all-s3-escalation-server-and-queue-boundary-prd.md, C6): the
+# connection-capability header names the harness sends and the server reads,
+# and the identity the watcher connects as.  Every client and the server read
+# these constants, so a rename cannot split them.
+LEVELS_HEADER: str = 'X-Escalation-Levels'
+IDENTITY_HEADER: str = 'X-Escalation-Identity'
+WATCHER_AUTO_IDENTITY: str = 'orchestrator-escalation-watcher-auto'
+
+
+@dataclass(frozen=True)
+class CallerHeaders:
+    """The raw capability header values of one request (``None`` = absent)."""
+
+    levels_raw: str | None
+    identity: str | None
+
+
+def read_caller_headers(headers: Mapping[str, str]) -> CallerHeaders:
+    """The only reader of the capability headers off a request's headers.
+
+    Values come back verbatim: levels unparsed, and ``''`` distinct from an
+    absent header.
+    """
+    # fastmcp's get_http_headers lower-cases header names, so look up the
+    # lower-cased forms.
+    return CallerHeaders(
+        levels_raw=headers.get(LEVELS_HEADER.lower()),
+        identity=headers.get(IDENTITY_HEADER.lower()),
+    )
 
 # All valid severity values accepted by the MCP tools (escalate_blocker /
 # escalate_info).  Used to validate caller input and return a clear error
