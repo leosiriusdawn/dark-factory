@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
@@ -386,10 +387,10 @@ def app_with_loops(loops: BackgroundLoops) -> FastAPI:
 #
 # ONE definition of each of the three envelopes a mocked MCP server returns.
 # Both consumers build from these: the cold-session response LIST below, and
-# every test module's ``_PerPortHandler`` / ``_SessionAwareHandler``, which
-# import these rather than redefining them.  That single source is the point —
+# every test module's ``_PerPortHandler`` and the shared ``SessionAwareHandler``
+# below, which use these rather than redefining them.  That single source is the point —
 # these envelopes encode what ``shared.mcp_session.McpSession`` and
-# ``shared.mcp_envelope.tool_payload`` accept, as ``dashboard.data.memory``
+# ``shared.mcp_envelope.tool_payload`` accept, as ``dashboard.data.mcp_client``
 # drives them (the negotiated ``protocolVersion``, the ``mcp-session-id``
 # header, the ``result.content[0].text`` JSON-in-text nesting), so were they
 # duplicated per module a change on the session side could be applied to some
@@ -495,6 +496,146 @@ def cold_session_responses(
     for resp in responses:
         resp.request = httpx.Request('POST', f'{url.rstrip("/")}/mcp')
     return responses
+
+
+def json_reply(body: dict) -> httpx.Response:
+    """A ``tools/call`` answer carrying *body* verbatim as its JSON-RPC body."""
+    return httpx.Response(200, json=body, headers={'mcp-session-id': 'test'})
+
+
+def sse_reply_without_a_data_line() -> httpx.Response:
+    return httpx.Response(
+        200, text='event: message\n\n', headers={'content-type': 'text/event-stream'},
+    )
+
+
+IS_ERROR_REPLY = {
+    'jsonrpc': '2.0', 'id': 1,
+    'result': {
+        'content': [{'type': 'text', 'text': "Error calling tool 'get_status': boom"}],
+        'isError': True,
+    },
+}
+
+
+class SessionAwareHandler:
+    """Mock handler that responds to initialize, notify, and tools/call.
+
+    The shared mock MCP server for the dashboard's MCP-client and memory
+    tests — every failure shape is a knob here rather than a separate handler
+    class, because each such class
+    re-implements this same initialize / notifications / tools-call dispatch
+    and a drifted copy makes a test pass for the wrong reason.
+
+    The failure knobs model three distinct server states:
+
+    - ``fail_port`` — the server is DOWN: every request to that port raises
+      ``ConnectError`` before dispatch.
+    - ``error_on_all`` / ``error_on_tool`` / ``error_status`` — the server is
+      up and answering badly (a raised transport error, or an HTTP error
+      status on the ``tools/call``).
+    - ``hang_port`` / ``hang_always`` — the server is UP and SILENT: the
+      handshake completes, then ``tools/call`` parks on a never-set
+      ``asyncio.Event`` forever. This is the shape a per-HTTP-request budget
+      cannot bound, and the one that used to wedge a cached session or park an
+      aggregating loop before it reached the remaining urls.
+
+    ``make_raw_tool_response`` is the framing knob: a factory for a finished
+    ``httpx.Response`` (an SSE-framed or malformed reply), called afresh on
+    every ``tools/call`` and returned verbatim in place of wrapping the
+    ``tool_response`` dict in the default JSON envelope.
+
+    ``__call__`` is ``async`` for the sake of that last knob:
+    ``httpx.MockTransport.handle_async_request`` awaits a handler that returns
+    an awaitable, so parking here parks the post exactly as a silent server
+    would. (It accepts sync handlers too, which is why this used to be a plain
+    ``def``; the async form is a superset for every async-client test.)
+    """
+
+    def __init__(self, tool_response: dict | None = None, *, error_status: int | None = None,
+                 error_on_tool: Exception | None = None, error_on_all: Exception | None = None,
+                 fail_port: int | None = None,
+                 hang_port: int | None = None, hang_always: bool = False,
+                 make_raw_tool_response: Callable[[], httpx.Response] | None = None):
+        self.tool_response = tool_response or {}
+        self.make_raw_tool_response = make_raw_tool_response
+        self.error_status = error_status
+        self.error_on_tool = error_on_tool
+        self.error_on_all = error_on_all
+        self.fail_port = fail_port
+        self.hang_port = hang_port
+        self.hang_always = hang_always
+        self._never = asyncio.Event()
+        self.calls: list[dict] = []
+        self.ports_seen: set[int] = set()
+
+    @property
+    def tool_calls(self) -> int:
+        """How many ``tools/call`` requests reached dispatch — hung ones included.
+
+        Derived from ``calls`` rather than counted separately so the two can
+        never disagree; the hang below parks *after* the body is recorded.
+        """
+        return sum(1 for c in self.calls if c.get('method') == 'tools/call')
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        """Dispatch a mock HTTP request.
+
+        `ports_seen` records every attempted port, including those that raise
+        ConnectError via `fail_port`. `calls` only records requests that pass
+        all pre-dispatch guards (fail_port check, error_on_all check, and body
+        parsing); it is therefore empty when an early-exit path fires.
+        """
+        port = request.url.port
+        assert port is not None, f'Request to {request.url} has no port'
+        self.ports_seen.add(port)
+
+        if self.fail_port is not None and port == self.fail_port:
+            raise httpx.ConnectError('refused')
+
+        if self.error_on_all:
+            raise self.error_on_all
+
+        body = json.loads(request.content)
+        method = body.get('method', '')
+        request_id = body.get('id', 1)
+        self.calls.append(body)
+
+        if method == 'initialize':
+            return mcp_init_response(request_id)
+
+        if method.startswith('notifications/'):
+            return mcp_notify_response()
+
+        # tools/call
+        if self.error_on_tool:
+            raise self.error_on_tool
+        if self.error_status:
+            return httpx.Response(self.error_status, text='Server Error')
+        if self.hang_always or (self.hang_port is not None and port == self.hang_port):
+            # Deliberately AFTER the handshake branches above: a silent server
+            # still completes initialize/notify, which is what makes the
+            # session cache-able — and therefore wedge-able.
+            await self._never.wait()
+            raise AssertionError('unreachable')  # pragma: no cover
+        if self.make_raw_tool_response is not None:
+            return self.make_raw_tool_response()
+        return mcp_tool_response(self.tool_response, request_id)
+
+
+def record_invalidations(mp: pytest.MonkeyPatch, module: ModuleType) -> list[str]:
+    """Spy on *module*'s ``invalidate_session`` binding; return the urls it is handed.
+
+    The binding patched decides which evictions are seen.
+    ``dashboard.data.mcp_client`` sees every fan-out eviction, because
+    ``mcp_fanout.first_success`` calls it by module attribute.
+    ``dashboard.data.memory`` sees only memory's own aggregating loops
+    (``get_queue_stats`` / ``get_wal_status``), which call their from-import
+    binding.
+    """
+    recorded: list[str] = []
+    mp.setattr(module, 'invalidate_session', recorded.append)
+    return recorded
 
 
 # ---------------------------------------------------------------------------

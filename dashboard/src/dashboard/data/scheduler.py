@@ -99,8 +99,8 @@ from dashboard.config import DashboardConfig
 from dashboard.data.active_tasks import collect_tasks_with_counts
 from dashboard.data.datum import Datum, DatumState, unknown_datum
 from dashboard.data.lock_contention import key_holders_in, lock_wanters
+from dashboard.data.mcp_client import mcp_tool_call
 from dashboard.data.mcp_fanout import TTLCache, fanout_label, first_success
-from dashboard.data.memory import mcp_tool_call
 from dashboard.data.served_read import ServedRead
 from dashboard.data.task_snapshot import SnapshotHealth, classify
 from dashboard.data.utils import resolve_now

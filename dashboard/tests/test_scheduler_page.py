@@ -1362,7 +1362,7 @@ async def test_scheduler_events_fetch_passes_explicit_limit(dummy_client, dummy_
 # step-15: POST /scheduler/override — validation → 400
 # ---------------------------------------------------------------------------
 
-_PATCH_TARGET = 'dashboard.data.memory.mcp_tool_call'
+_PATCH_TARGET = 'dashboard.data.mcp_client.mcp_tool_call'
 
 _OVERRIDE_INVALID_BODIES = [
     pytest.param(None, None, id='non-dict-body'),

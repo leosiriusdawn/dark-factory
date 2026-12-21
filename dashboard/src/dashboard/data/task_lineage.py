@@ -63,7 +63,7 @@ or while a refresh started past an old ``as_of`` is still in flight.
 
 LINEAGE_PER_CALL_TIMEOUT = 15.0
 """Budget for each phase of one HTTP request of the projected read
-(``memory.py::mcp_tool_call``).
+(``mcp_client.py::mcp_tool_call``).
 
 fused-memory answers with ``json_response`` (``fused-memory/config/config.yaml``),
 so the read phase of the tools/call waits while the server builds the whole

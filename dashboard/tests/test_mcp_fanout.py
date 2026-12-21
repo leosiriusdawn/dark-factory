@@ -22,9 +22,15 @@ import types
 
 import httpx
 import pytest
-from _dashboard_helpers import drain, never_resolving_refresh, wedge_one_bypass
+from _dashboard_helpers import (
+    drain,
+    never_resolving_refresh,
+    record_invalidations,
+    wedge_one_bypass,
+)
 from shared.testing_virtual_clock import virtual_clock_test
 
+from dashboard.data import mcp_client, mcp_fanout
 from dashboard.data.mcp_fanout import (
     TTLCache,
     first_success,
@@ -80,16 +86,17 @@ def _assert_next_failure_opens_a_streak(caplog, log_label: str, url: str, why: s
 
 
 @pytest.fixture(autouse=True)
-def _clean_sessions():
-    """Reset the memory module's session cache before and after each test.
-
-    Several tests below pre-populate a session via memory._get_session to
-    prove first_success's failure path really invalidates it end-to-end.
-    """
-    from dashboard.data.memory import reset_sessions
-    reset_sessions()
+def _clean_streaks():
+    """Reset the fan-out failure streaks before and after each test."""
+    mcp_fanout.reset_failure_streaks()
     yield
-    reset_sessions()
+    mcp_fanout.reset_failure_streaks()
+
+
+@pytest.fixture
+def invalidated(monkeypatch) -> list[str]:
+    """Every url first_success evicts, recorded by a spy on ``mcp_client.invalidate_session``."""
+    return record_invalidations(monkeypatch, mcp_client)
 
 
 # ── (a) failover order + short-circuit ──────────────────────────────
@@ -134,12 +141,7 @@ class TestFirstSuccessPerExceptionFailover:
         ],
         ids=['ConnectError', 'TimeoutException', 'HTTPStatusError', 'ValueError'],
     )
-    async def test_falls_through_and_invalidates_failing_session(self, exc):
-        from dashboard.data.memory import _get_session, _sessions
-
-        _get_session(httpx.AsyncClient(), 'http://x')
-        assert 'http://x' in _sessions
-
+    async def test_falls_through_and_invalidates_failing_session(self, exc, invalidated):
         async def call(url):
             if url == 'http://x':
                 raise exc
@@ -151,7 +153,7 @@ class TestFirstSuccessPerExceptionFailover:
         )
 
         assert result == 'ok'
-        assert 'http://x' not in _sessions, (
+        assert invalidated == ['http://x'], (
             "first_success must invalidate the failing url's session"
         )
 
@@ -173,12 +175,7 @@ class TestFirstSuccessTimeoutIsAFailure:
     it for the call sites that do not.
     """
 
-    async def test_timeout_error_falls_through_and_invalidates(self, caplog):
-        from dashboard.data.memory import _get_session, _sessions
-
-        _get_session(httpx.AsyncClient(), 'http://x')
-        assert 'http://x' in _sessions
-
+    async def test_timeout_error_falls_through_and_invalidates(self, caplog, invalidated):
         async def call(url):
             if url == 'http://x':
                 raise TimeoutError('slow')
@@ -191,7 +188,7 @@ class TestFirstSuccessTimeoutIsAFailure:
             )
 
         assert result == 'ok', 'a timed-out url must fall through to the next one'
-        assert 'http://x' not in _sessions, (
+        assert invalidated == ['http://x'], (
             "a builtin TimeoutError must invalidate the failing url's session"
         )
         warnings = [
@@ -255,12 +252,7 @@ class TestFirstSuccessWholeOperationDeadline:
     pytest-timeout with no traceback, instead of failing fast and legibly.
     """
 
-    async def test_hung_url_is_bounded_invalidated_and_fallen_through(self):
-        from dashboard.data.memory import _get_session, _sessions
-
-        _get_session(httpx.AsyncClient(), 'http://a')
-        assert 'http://a' in _sessions
-
+    async def test_hung_url_is_bounded_invalidated_and_fallen_through(self, invalidated):
         attempted: list[str] = []
         result = await asyncio.wait_for(
             first_success(
@@ -277,7 +269,7 @@ class TestFirstSuccessWholeOperationDeadline:
         assert attempted == ['http://a', 'http://b'], (
             f'B must still be attempted after A is cut off, got {attempted}'
         )
-        assert 'http://a' not in _sessions, (
+        assert invalidated == ['http://a'], (
             "a hung url's wedged session must be invalidated, not left cached"
         )
 
@@ -318,7 +310,7 @@ class TestFirstSuccessWholeOperationDeadline:
         )
 
     async def test_default_deadline_applies_with_no_argument_at_call_time(
-        self, monkeypatch,
+        self, monkeypatch, invalidated,
     ):
         """The default is read INSIDE first_success, not bound at def time.
 
@@ -326,11 +318,7 @@ class TestFirstSuccessWholeOperationDeadline:
         constant must take effect immediately, which is the only thing that
         makes the default path testable without a real 45s wait.
         """
-        from dashboard.data import mcp_fanout
-        from dashboard.data.memory import _get_session, _sessions
-
         monkeypatch.setattr(mcp_fanout, '_DEFAULT_PER_URL_DEADLINE_SECONDS', 0.05)
-        _get_session(httpx.AsyncClient(), 'http://a')
 
         attempted: list[str] = []
         result = await asyncio.wait_for(
@@ -345,7 +333,7 @@ class TestFirstSuccessWholeOperationDeadline:
 
         assert result == 'ok'
         assert attempted == ['http://a', 'http://b']
-        assert 'http://a' not in _sessions
+        assert invalidated == ['http://a']
 
 # ── (b4) a CALLER-imposed cancellation must still invalidate ─────────
 
@@ -356,7 +344,7 @@ class TestFirstSuccessInvalidatesOnCancellation:
     ``asyncio.CancelledError`` derives from ``BaseException``, so it bypasses
     first_success's ``except`` tuple entirely: a caller's enclosing
     ``asyncio.wait_for`` firing mid-attempt used to unwind first_success with
-    the hung url's ``McpSession`` still in ``memory._sessions``, so the next
+    the hung url's ``McpSession`` still cached, so the next
     poll cycle reused it and hung identically. That is the incident shape this
     class pins — for the call-site class that DOES carry its own deadline.
 
@@ -365,12 +353,7 @@ class TestFirstSuccessInvalidatesOnCancellation:
     on it, which is why each test asserts the next url was never attempted.
     """
 
-    async def test_caller_wait_for_cancels_and_session_is_invalidated(self, caplog):
-        from dashboard.data.memory import _get_session, _sessions
-
-        _get_session(httpx.AsyncClient(), 'http://a')
-        assert 'http://a' in _sessions
-
+    async def test_caller_wait_for_cancels_and_session_is_invalidated(self, caplog, invalidated):
         attempted: list[str] = []
         # per_url_timeout is deliberately LARGE so the OUTER wait_for is the
         # one that fires, isolating the cancellation path from the
@@ -401,7 +384,7 @@ class TestFirstSuccessInvalidatesOnCancellation:
             r for r in caplog.records
             if r.levelno == logging.WARNING and r.name == 'dashboard.data.mcp_fanout'
         ], 'a cancellation is not an endpoint failure and must not be reported'
-        assert 'http://a' not in _sessions, (
+        assert invalidated == ['http://a'], (
             'a cancelled in-flight url must have its wedged session '
             'invalidated, or every subsequent poll reuses it and hangs'
         )
@@ -415,10 +398,7 @@ class TestFirstSuccessInvalidatesOnCancellation:
             "next real failure's opening WARNING to DEBUG",
         )
 
-    async def test_direct_task_cancel_propagates_and_invalidates(self, caplog):
-        from dashboard.data.memory import _get_session, _sessions
-
-        _get_session(httpx.AsyncClient(), 'http://a')
+    async def test_direct_task_cancel_propagates_and_invalidates(self, caplog, invalidated):
         attempted: list[str] = []
 
         task = asyncio.create_task(
@@ -437,7 +417,7 @@ class TestFirstSuccessInvalidatesOnCancellation:
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        assert 'http://a' not in _sessions
+        assert invalidated == ['http://a']
         assert attempted == ['http://a']
         _assert_next_failure_opens_a_streak(
             caplog, 'test', 'http://a',
@@ -617,11 +597,9 @@ class TestFanoutFailureThrottling:
             f'one closing bracket per streak, naming its length, got {messages}'
         )
 
-    async def test_reset_sessions_clears_streak_state(self, caplog):
-        from dashboard.data.memory import reset_sessions
-
+    async def test_reset_failure_streaks_clears_streak_state(self, caplog):
         await self._fail_once()
-        reset_sessions()
+        mcp_fanout.reset_failure_streaks()
         caplog.clear()  # drop the opening WARNING captured above
 
         with caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'):
@@ -632,7 +610,7 @@ class TestFanoutFailureThrottling:
             if r.levelno == logging.WARNING and r.name == 'dashboard.data.mcp_fanout'
         ]
         assert len(warnings) == 1, (
-            'reset_sessions must clear throttling state so one test cannot '
+            'reset_failure_streaks must clear throttling state so one test cannot '
             "silently demote the next test's first WARNING to DEBUG"
         )
 
@@ -913,11 +891,7 @@ async def _streak_warnings(
 class TestFirstSuccessSuccessPath:
     """A first-try success must not invalidate any session and calls exactly once."""
 
-    async def test_success_does_not_invalidate_and_calls_once(self):
-        from dashboard.data.memory import _get_session, _sessions
-
-        _get_session(httpx.AsyncClient(), 'http://a')  # pre-populate — must survive a success
-
+    async def test_success_does_not_invalidate_and_calls_once(self, invalidated):
         call_count = 0
 
         async def call(url):
@@ -932,7 +906,7 @@ class TestFirstSuccessSuccessPath:
 
         assert result == 'payload'
         assert call_count == 1
-        assert 'http://a' in _sessions, 'success path must not invalidate any session'
+        assert invalidated == [], 'success path must not invalidate any session'
 
 
 # ── (e) uncaught exception types propagate ────────────────────────────
@@ -3028,9 +3002,10 @@ class TestTTLCacheReapDoesNotWaitForeverForACleanupThatWontUnwind:
         self, monkeypatch, caplog
     ):
         import dashboard.data.mcp_fanout as fanout_mod
+        from dashboard.data import shutdown_reap
 
         monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
-        monkeypatch.setattr(fanout_mod, '_REAP_UNWIND_TIMEOUT_SECONDS', 0.2)
+        monkeypatch.setattr(shutdown_reap, 'REAP_UNWIND_TIMEOUT_SECONDS', 0.2)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         stuck, stuck_caller = await wedge_one_bypass(

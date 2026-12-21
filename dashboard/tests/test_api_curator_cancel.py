@@ -18,15 +18,15 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from dashboard.data import memory as memory_data
+from dashboard.data import mcp_client
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-_PATCH_TARGET = 'dashboard.data.memory.mcp_tool_call'
-_INVALIDATE_TARGET = 'dashboard.data.memory.invalidate_session'
-_MCP_TOOL_CALL_SIGNATURE = inspect.signature(memory_data.mcp_tool_call)
+_PATCH_TARGET = 'dashboard.data.mcp_client.mcp_tool_call'
+_INVALIDATE_TARGET = 'dashboard.data.mcp_client.invalidate_session'
+_MCP_TOOL_CALL_SIGNATURE = inspect.signature(mcp_client.mcp_tool_call)
 
 
 @dataclass(frozen=True)
@@ -223,7 +223,7 @@ def test_cancel_handler_invalidates_session_on_transport_error(client):
     """Transport error → invalidate_session called once with the failing URL.
 
     Verifies that the cancel handler routes through invalidate_session (the
-    public helper) rather than reaching into memory_data._sessions directly,
+    public helper) rather than reaching into mcp_client._sessions directly,
     ensuring the module-boundary contract introduced in task-1285/step-4.
     """
     configured_url = client.app.state.config.fused_memory_urls[0]
@@ -323,7 +323,7 @@ def test_two_url_all_unreachable_invalidates_each_session_in_order(two_url_clien
     """Regression pin: per-URL invalidate_session is called once per failing URL, in order.
 
     For each URL that raises a transport error the handler must call
-    memory_data.invalidate_session(url) exactly once before moving to the
+    mcp_client.invalidate_session(url) exactly once before moving to the
     next server.  Any future refactor that batches these calls (e.g. moves
     invalidation to after the loop), removes them, or skips them for certain
     error types will fail this assertion immediately.

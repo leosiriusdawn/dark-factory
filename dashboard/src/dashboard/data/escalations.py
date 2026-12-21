@@ -34,8 +34,8 @@ from dashboard.data.escalation_corpus import (
     QueueRef,
     views_over,
 )
+from dashboard.data.mcp_client import enclosing_deadline, mcp_tool_call
 from dashboard.data.mcp_fanout import describe_exc
-from dashboard.data.memory import enclosing_deadline, mcp_tool_call
 from dashboard.data.task_lookup import FETCHED_ROW_FRESHNESS_BOUND_SECONDS, TaskRef
 
 logger = logging.getLogger(__name__)
@@ -444,7 +444,7 @@ async def fetch_pins_recovery(
 
     The default ``mcp_tool_call`` timeout is 10s — too slow for a polling loop —
     so each call is wrapped in ``asyncio.wait_for`` at
-    ``memory.py::enclosing_deadline(per_call_timeout)``: worst-case latency
+    ``mcp_client.py::enclosing_deadline(per_call_timeout)``: worst-case latency
     stays one second above *per_call_timeout* even when every orchestrator is
     down, and a saturated pool is still named.
     """

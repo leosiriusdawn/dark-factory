@@ -413,7 +413,7 @@ async def _bounded(coro: Awaitable[Any], *, label: str) -> _HalfRead[Any]:
     as an orchestrator outage.
 
     The ``wait_for`` is deliberately bounded at ``PER_CALL_TIMEOUT`` itself, NOT
-    at ``memory.py::enclosing_deadline``. The equal bound keeps every
+    at ``mcp_client.py::enclosing_deadline``. The equal bound keeps every
     client-side timeout, a saturated pool included, in ``BUDGET``; a larger one
     would let the fan-out fold it into an offline marker, reported as
     ``UNREACHABLE``. ``PER_CALL_TIMEOUT`` is also the operation term in

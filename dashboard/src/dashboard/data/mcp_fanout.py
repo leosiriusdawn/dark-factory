@@ -8,7 +8,8 @@ Two patterns recur across the dashboard's MCP data-fetchers
    each configured fused-memory URL in order, returning the first success;
    on a transport error or a "soft failure" (a malformed/errored MCP result,
    signalled by the caller raising ``ValueError``) invalidate that URL's
-   cached session and fall through to the next URL. If every URL fails,
+   cached session (``mcp_client.py::invalidate_session``) and fall through
+   to the next URL. If every URL fails,
    return a caller-defined offline sentinel built from the collected
    per-URL error strings.
 
@@ -40,7 +41,7 @@ import logging
 import os
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Generic, TypeVar
 
 import httpx
@@ -53,6 +54,8 @@ from shared.streak import KeyedStreaks
 # spelling at the same pin. Declared directly in pyproject.toml (task 5018).
 from typing_extensions import TypeVar as TypeVarD
 
+from dashboard.data import mcp_client
+from dashboard.data.shutdown_reap import cancel_and_await
 from dashboard.project_labels import ProjectLabels
 
 logger = logging.getLogger(__name__)
@@ -168,22 +171,6 @@ _LOCK_BYPASS_REWARN_EVERY = 100
 # worst case is a low tens of connections even if every key wedged at once.
 _MAX_LIVE_BYPASSES_PER_KEY = 3
 
-# How long the shutdown reap waits for a cancelled bypass to actually unwind.
-#
-# Cancellation is a REQUEST: how long the coroutine takes to honour it is the
-# coroutine's business. A refresh whose cleanup awaits — a `finally` that
-# flushes, a shielded section, an anyio cancel scope exiting in the wrong task
-# — can take arbitrarily long, or never finish at all. Unbounded, that hangs
-# `dashboard.app.lifespan`'s teardown, and a process sitting in shutdown with
-# no diagnostic is strictly worse than what this reap replaced: the old
-# abandon-don't-cancel policy could leak a task but never DELAYED anything.
-#
-# So the wait degrades to the old leak plus a journal line naming the keys.
-# 5s is generous against what the reap actually waits for — a cancelled httpx
-# request unwinds in milliseconds — while staying far below any sensible
-# process-shutdown patience (systemd's stock TimeoutStopSec is 90s).
-_REAP_UNWIND_TIMEOUT_SECONDS = 5.0
-
 # ── the one fan-out failure tuple ───────────────────────────────────
 #
 # "This URL failed; log it, record it, invalidate its session and move on."
@@ -242,7 +229,7 @@ def _delivery_ruled_out(exc: BaseException) -> bool:
 # ``get_scheduler_state`` plus two ``get_scheduler_events``. Against a COLD
 # session that is FIVE posts — ``initialize`` and
 # ``notifications/initialized``, then three ``tools/call`` — each at
-# ``memory.mcp_tool_call``'s 10s per-request default, so 50s is the worst
+# ``mcp_client.mcp_tool_call``'s 10s per-request default, so 50s is the worst
 # LEGITIMATE cost of a supported closure. 75.0 adds 50% margin for server
 # think time so a slow-but-healthy endpoint is never converted into a false
 # offline sentinel — for the scheduler that sentinel is ``(None, [], [])``,
@@ -283,7 +270,7 @@ _DEFAULT_PER_URL_DEADLINE_SECONDS = 75.0
 #    every individual ``self._network_stream.read(...)``. So the budget is
 #    re-armed per socket read, and a peer emitting one byte just inside each
 #    read window keeps the request alive indefinitely with the budget never
-#    firing. This is not exotic on this transport: ``memory.McpSession``
+#    firing. This is not exotic on this transport: ``mcp_client``'s ``McpSession``
 #    sends ``shared.mcp_post.MCP_POST_HEADERS``, whose ``Accept`` is
 #    ``application/json, text/event-stream``, and ``client.post`` reads the
 #    FULL body, so an SSE response the server never closes parks
@@ -294,7 +281,7 @@ _DEFAULT_PER_URL_DEADLINE_SECONDS = 75.0
 #    the ``_connect`` inside it is budgeted.
 #
 # Layered on top of that, a COLD session performs three posts (see
-# :func:`memory.mcp_tool_call`), each with its own budget. Hence the
+# :func:`mcp_client.mcp_tool_call`), each with its own budget. Hence the
 # whole-operation deadline above, applied per URL.
 #
 # ── why there is deliberately NO per-endpoint pool cap ──────────────
@@ -448,10 +435,9 @@ def note_fanout_success(log_label: str, url: str) -> None:
 def reset_failure_streaks() -> None:
     """Forget all open failure streaks (test/admin hook).
 
-    Called by ``dashboard.data.memory.reset_sessions`` so the one fixture that
-    every session-touching test module already uses also gives each test a
-    clean throttling state — otherwise an earlier test's failure would silently
-    demote a later test's first WARNING to DEBUG.
+    A test module that asserts fan-out log output calls this around each test:
+    otherwise an earlier test's failure would silently demote a later test's
+    first WARNING to DEBUG.
     """
     _failure_streaks.forget(_failure_streaks.tracked_keys)
 
@@ -554,7 +540,7 @@ async def first_success(
     Invariant"). Only the members of :data:`_UNDELIVERED_FAILURES` rule
     delivery out and still fail over. The whole-operation deadline counts as
     ambiguous, because the abandoned exchange keeps running
-    (``memory.py::_post``).
+    (``mcp_client.py::_post``).
 
     **Per-URL failures are surfaced at WARNING on transition only** — see
     :func:`log_fanout_failure`. The fall-through is silent to the caller (a
@@ -613,12 +599,6 @@ async def first_success(
     shutdown and ``asyncio.gather`` sibling cancellation, which ``app.py``'s
     ``safe_gather_result`` deliberately lets propagate.
     """
-    # Local import breaks the memory<->mcp_fanout import cycle: memory.py
-    # imports first_success at module top, so invalidate_session (which
-    # must stay defined in memory.py) can only be imported here lazily,
-    # deferring resolution until call time (after both modules are loaded).
-    from dashboard.data.memory import invalidate_session
-
     errors: list[str] = []
     for url in urls:
         try:
@@ -631,7 +611,7 @@ async def first_success(
             # corrupt the streak counters that gate the transition-only
             # WARNING policy above (a cancelled poll would open a streak that
             # demotes the next real failure's opening WARNING to DEBUG).
-            invalidate_session(url)
+            mcp_client.invalidate_session(url)
             raise
         except FANOUT_FAILURE_EXCEPTIONS as e:
             # A whole-operation expiry is reported even when the caller asked
@@ -640,7 +620,7 @@ async def first_success(
             if log_failures or isinstance(e, TimeoutError):
                 log_fanout_failure(log_label, url, e)
             errors.append(f'{url}: {describe_exc(e)}')
-            invalidate_session(url)
+            mcp_client.invalidate_session(url)
             if ambiguous_result is not None and not _delivery_ruled_out(e):
                 return ambiguous_result(errors)
         else:
@@ -652,34 +632,6 @@ async def first_success(
             note_fanout_success(log_label, url)
             return result
     return offline_result(errors)
-
-
-async def cancel_and_await(tasks: Mapping[asyncio.Task[Any], str], what: str) -> int:
-    """Cancel *tasks* and wait for them to end, within ``_REAP_UNWIND_TIMEOUT_SECONDS``.
-
-    The shutdown reap's one mechanism, keyed by each task's label for the
-    WARNING. Every outcome is consumed, since nobody awaits a reaped task. A task
-    still unwinding at the bound is abandoned, named in one WARNING, and not
-    counted: returns how many actually ended.
-    """
-    for task in tasks:
-        task.cancel()
-    if not tasks:  # asyncio.wait rejects an empty set
-        return 0
-    ended, abandoned = await asyncio.wait(tasks, timeout=_REAP_UNWIND_TIMEOUT_SECONDS)
-    for task in ended:
-        if not task.cancelled():
-            task.exception()
-    if abandoned:
-        logger.warning(
-            '%d %s did not unwind within %.1fs and are abandoned (%s); '
-            'shutdown continues without them',
-            len(abandoned),
-            what,
-            _REAP_UNWIND_TIMEOUT_SECONDS,
-            ', '.join(sorted({tasks[task] for task in abandoned})),
-        )
-    return len(ended)
 
 
 # Every live TTLCache, enrolled from __init__ so reap_detached_refreshes()
@@ -1476,7 +1428,7 @@ class TTLCache(Generic[V, K]):
         is AWAITED, so by the time this returns the task has actually unwound
         and released its connection rather than merely been asked to.
 
-        AWAITED FOR AT MOST ``_REAP_UNWIND_TIMEOUT_SECONDS``, because how long
+        AWAITED FOR AT MOST ``shutdown_reap.REAP_UNWIND_TIMEOUT_SECONDS``, because how long
         a coroutine takes to honour a cancellation is the coroutine's business
         and the thing being reaped is by hypothesis already wedged. A cleanup
         that never finishes would otherwise hang ``dashboard.app.lifespan``'s

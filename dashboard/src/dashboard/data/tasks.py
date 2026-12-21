@@ -51,8 +51,8 @@ from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPage, walk_statu
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, is_stranded
 
 from dashboard.config import DashboardConfig
+from dashboard.data.mcp_client import mcp_tool_call
 from dashboard.data.mcp_fanout import fanout_label, first_success
-from dashboard.data.memory import mcp_tool_call
 from dashboard.data.utils import resolve_now
 
 DEFAULT_PER_CALL_TIMEOUT = 2.0
@@ -64,7 +64,7 @@ recognisable across probe callers, and is the single source of the
 per-request term that ``active_tasks``'s whole-handler budget invariant
 reads (it must never be restated as a literal there).
 
-Strictly tighter than :func:`dashboard.data.memory.mcp_tool_call`'s own 10 s
+Strictly tighter than :func:`dashboard.data.mcp_client.mcp_tool_call`'s own 10 s
 default: this seam only ever narrows a budget, never widens one.
 """
 
@@ -75,7 +75,7 @@ COLD_SESSION_POSTS: tuple[str, ...] = (
 )
 """The JSON-RPC posts a COLD MCP session performs against ONE URL.
 
-The fact is :func:`dashboard.data.memory.mcp_tool_call`'s own — its docstring
+The fact is :func:`dashboard.data.mcp_client.mcp_tool_call`'s own — its docstring
 states that a cold session performs these three posts, which is why its
 *timeout* bounds each request and not the operation.
 
@@ -476,7 +476,7 @@ async def fetch_tasks(
     read raises ``ValueError`` before anything is sent.
 
     **Per-request budget.** *timeout* is threaded into
-    :func:`dashboard.data.memory.mcp_tool_call`, whose docstring is the
+    :func:`dashboard.data.mcp_client.mcp_tool_call`, whose docstring is the
     authority: it is a PER-HTTP-REQUEST budget bounding connect/read/write and
     pool acquisition, NOT a whole-operation bound. A cold session performs
     three posts (``initialize``, ``notifications/initialized``,
@@ -636,7 +636,7 @@ async def fetch_statuses(
     built, so a caller may mutate it freely.
 
     **Per-request budget.** *timeout* bounds ONE page request and is threaded
-    into :func:`dashboard.data.memory.mcp_tool_call` exactly as ``fetch_tasks``
+    into :func:`dashboard.data.mcp_client.mcp_tool_call` exactly as ``fetch_tasks``
     threads its own, defaulting to the same shared
     ``DEFAULT_PER_CALL_TIMEOUT``.  Left on ``mcp_tool_call``'s 10 s default a
     single page could alone exceed the per-project budget its caller's

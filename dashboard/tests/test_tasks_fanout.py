@@ -37,15 +37,17 @@ class TestFanoutStreakIsolationAcrossProjectRoots:
     def _clean_state(self):
         """Give each test clean streak state.
 
-        Without reset_sessions an earlier test's open streak would silently
-        demote this test's expected opening WARNING to DEBUG — the exact
-        failure mode reset_failure_streaks was added for.
+        Without reset_failure_streaks an earlier test's open streak would
+        silently demote this test's expected opening WARNING to DEBUG.
         """
-        from dashboard.data.memory import reset_sessions
+        from dashboard.data.mcp_client import reset_sessions
+        from dashboard.data.mcp_fanout import reset_failure_streaks
 
         reset_sessions()
+        reset_failure_streaks()
         yield
         reset_sessions()
+        reset_failure_streaks()
 
     @staticmethod
     def _per_root_side_effect(root_a: str, payload: dict):
@@ -149,11 +151,14 @@ class TestFanoutCore:
 
     @pytest.fixture(autouse=True)
     def _clean_streaks(self):
-        from dashboard.data.memory import reset_sessions
+        from dashboard.data.mcp_client import reset_sessions
+        from dashboard.data.mcp_fanout import reset_failure_streaks
 
         reset_sessions()
+        reset_failure_streaks()
         yield
         reset_sessions()
+        reset_failure_streaks()
 
     async def test_urls_are_tried_once_each_in_config_order(
         self, dummy_client, two_url_config
