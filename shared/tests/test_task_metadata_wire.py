@@ -17,11 +17,13 @@ import pytest
 from shared.mcp_envelope import McpErrorType, error_envelope, wire_error_type
 from shared.task_metadata_wire import (
     METADATA_MODES,
+    REPLACE_ONLY_FIELDS,
     TEXT_MODES,
     MetadataMode,
     TextMode,
     WriteModeError,
     coerce_task_metadata,
+    replace_only_offenders,
     resolve_wire_write_modes,
     write_modes,
 )
@@ -245,10 +247,10 @@ class TestRepairedCall:
         assert refused['repaired_call'] == {**_CALL, 'title': 't'}
 
     def test_text_append_without_text_repairs_by_dropping_it(self):
-        call = {**_CALL, 'title': 't', 'text_mode': 'append'}
+        call = {**_CALL, 'metadata': {'k': 1}, 'metadata_mode': 'merge', 'text_mode': 'append'}
         refused = _wire(call)
         assert refused['error'] == 'text_mode_without_text'
-        assert refused['repaired_call'] == {**_CALL, 'title': 't'}
+        assert refused['repaired_call'] == {**_CALL, 'metadata': {'k': 1}, 'metadata_mode': 'merge'}
 
     @pytest.mark.parametrize(('call', 'code'), [
         ({**_CALL, 'metadata': {'k': 1}, 'metadata_mode': 'append'}, 'invalid_metadata_mode'),
@@ -278,3 +280,117 @@ class TestRepairedCall:
         snapshot = dict(call)
         _wire(call)
         assert call == snapshot
+
+
+# ---------------------------------------------------------------------------
+# The replace-only rule: title, description and priority never take an append
+# ---------------------------------------------------------------------------
+
+_DEFECT = 'review:9180:4bc71be5c7f5'
+_ADDENDUM = '--- addendum ---'
+_REPLACE_ONLY_SETS = [('title',), ('description',), ('priority',), ('title', 'description', 'priority')]
+
+
+class TestReplaceOnlyRule:
+    def test_the_replace_only_columns(self):
+        assert REPLACE_ONLY_FIELDS == ('title', 'description', 'priority')
+
+    @pytest.mark.defect(_DEFECT)
+    def test_offenders_are_the_sent_replace_only_columns_in_order_under_append(self):
+        assert replace_only_offenders('append', ('priority', 'details', 'title')) == ('title', 'priority')
+        assert replace_only_offenders('append', ('description',)) == ('description',)
+        assert replace_only_offenders('append', ('details', 'prompt', 'metadata')) == ()
+
+    def test_no_offenders_under_replace(self):
+        assert replace_only_offenders('replace', REPLACE_ONLY_FIELDS) == ()
+
+
+class TestReplaceOnlyRefusal:
+    @pytest.mark.defect(_DEFECT)
+    @pytest.mark.parametrize('text_present', [True, False])
+    @pytest.mark.parametrize('columns', _REPLACE_ONLY_SETS)
+    def test_text_append_with_a_replace_only_column_is_refused(self, columns, text_present):
+        exc = _refusal_with(
+            replace_only_sent=columns, text_present=text_present, text_mode='append',
+        )
+        assert (exc.code, exc.field, exc.value) == ('text_append_to_replace_only', 'text_mode', 'append')
+        assert exc.columns == columns
+        for column in columns:
+            assert column in str(exc)
+
+    @pytest.mark.defect(_DEFECT)
+    def test_it_outranks_metadata_mode_required_and_text_mode_without_text(self):
+        exc = _refusal_with(
+            metadata_present=True, replace_only_sent=('description',), text_mode='append',
+        )
+        assert exc.code == 'text_append_to_replace_only'
+
+    def test_an_invalid_value_still_outranks_it(self):
+        exc = _refusal_with(
+            metadata_present=True, metadata_mode='append',
+            replace_only_sent=('title',), text_mode='append',
+        )
+        assert exc.code == 'invalid_metadata_mode'
+        exc = _refusal_with(replace_only_sent=('title',), text_mode='prepend')
+        assert exc.code == 'invalid_text_mode'
+
+    @pytest.mark.parametrize('columns', _REPLACE_ONLY_SETS)
+    def test_a_replace_only_column_is_legal_under_replace(self, columns):
+        assert write_modes(
+            metadata_present=False, metadata_mode=None, text_present=True,
+            text_mode='replace', replace_only_sent=columns,
+        ) == (None, 'replace')
+
+
+def _refusal_with(
+    *, metadata_present: bool = False, metadata_mode: str | None = None,
+    text_present: bool = False, text_mode: str = 'replace',
+    replace_only_sent: tuple[str, ...] = (),
+) -> WriteModeError:
+    with pytest.raises(WriteModeError) as excinfo:
+        write_modes(
+            metadata_present=metadata_present, metadata_mode=metadata_mode,
+            text_present=text_present, text_mode=text_mode,
+            replace_only_sent=replace_only_sent,
+        )
+    return excinfo.value
+
+
+_EXTRAS = [
+    {},
+    {'details': 'more'},
+    {'metadata': {'k': 1}, 'metadata_mode': 'merge'},
+    {'details': 'more', 'metadata': {'k': 1}, 'metadata_mode': 'additive'},
+]
+
+
+class TestReplaceOnlyAtTheWire:
+    @pytest.mark.defect(_DEFECT)
+    @pytest.mark.parametrize('extra', _EXTRAS)
+    @pytest.mark.parametrize('columns', _REPLACE_ONLY_SETS)
+    def test_text_append_onto_a_replace_only_column_offers_no_repair(self, columns, extra):
+        call = {**_CALL, **dict.fromkeys(columns, _ADDENDUM), **extra, 'text_mode': 'append'}
+        refused = _wire(call)
+        assert refused['error_type'] == 'WriteModeError'
+        assert refused['error'] == 'text_append_to_replace_only'
+        assert refused['field'] == 'text_mode'
+        assert list(refused['columns']) == list(columns)
+        assert 'text_mode' in refused['hint']
+        assert 'get_task' in refused['hint']
+        for column in columns:
+            assert column in str(refused)
+        assert 'repaired_call' not in refused
+
+    @pytest.mark.defect(_DEFECT)
+    @pytest.mark.parametrize('extra', [{}, {'details': 'more'}, {'metadata': {'k': 1}}])
+    @pytest.mark.parametrize('columns', _REPLACE_ONLY_SETS)
+    def test_a_retired_append_onto_a_replace_only_column_offers_no_repair(self, columns, extra):
+        call = {**_CALL, **dict.fromkeys(columns, _ADDENDUM), **extra, 'append': True}
+        refused = _wire(call)
+        assert refused['error'] == 'append_retired'
+        assert 'repaired_call' not in refused
+        assert 'get_task' in refused['hint']
+
+    def test_a_retired_append_false_onto_a_replace_only_column_still_repairs(self):
+        call = {**_CALL, 'description': 'whole new text', 'append': False}
+        assert _wire(call)['repaired_call'] == {**_CALL, 'description': 'whole new text'}

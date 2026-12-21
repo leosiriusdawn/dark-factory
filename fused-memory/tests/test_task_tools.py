@@ -1147,7 +1147,11 @@ async def test_update_task_forwards_expected_text_fp_verbatim(
     assert kwargs['expected_text_fp'] == 'tfp:abc'
 
 
-async def _real_backend_task(real_task_stack, tmp_path, details: str):
+async def _real_backend_task(
+    real_task_stack, tmp_path, details: str, *,
+    agent_id: str | None = 'recon-stage-task_knowledge_sync',
+    description: str = 'Summary.',
+):
     from _fm_git_repos import _init_git_repo
 
     server, interceptor = real_task_stack
@@ -1156,7 +1160,7 @@ async def _real_backend_task(real_task_stack, tmp_path, details: str):
     _init_git_repo(repo)
     root = str(repo)
     await interceptor.taskmaster.add_task(
-        project_root=root, title='T', description='Summary.', details=details,
+        project_root=root, title='T', description=description, details=details,
     )
 
     async def read() -> dict:
@@ -1169,7 +1173,7 @@ async def _real_backend_task(real_task_stack, tmp_path, details: str):
             'update_task',
             {
                 'id': '1', 'project_root': root,
-                'agent_id': 'recon-stage-task_knowledge_sync', **params,
+                **({} if agent_id is None else {'agent_id': agent_id}), **params,
             },
         )
 
@@ -1205,17 +1209,51 @@ async def test_two_recon_writers_on_one_read_cannot_clobber_each_other(
 
 
 @pytest.mark.asyncio
+@pytest.mark.defect('review:9180:4bc71be5c7f5')
 async def test_a_recon_text_append_onto_description_alone_is_refused_at_the_wire(
     real_task_stack, tmp_path,
 ):
-    """With no details or prompt, text_mode='append' has nothing to append to."""
+    """description is replace-only: the refusal names it and offers no repair."""
     read, write = await _real_backend_task(real_task_stack, tmp_path, 'Original body.')
 
     refused = await write(description='More summary.', text_mode='append')
 
     assert refused['error_type'] == 'WriteModeError', refused
-    assert refused['error'] == 'text_mode_without_text'
+    assert refused['error'] == 'text_append_to_replace_only'
+    assert 'repaired_call' not in refused
     assert (await read())['description'] == 'Summary.'
+
+
+_LONG_DESCRIPTION = 'Original authored description. ' * 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:9180:4bc71be5c7f5')
+@pytest.mark.parametrize(('append_arg', 'code'), [
+    ({'text_mode': 'append'}, 'text_append_to_replace_only'),
+    ({'append': True}, 'append_retired'),
+])
+async def test_an_append_onto_description_offers_no_overwriting_repair(
+    real_task_stack, tmp_path, append_arg, code,
+):
+    """Resending a refusal's repaired_call must never overwrite description.
+
+    Review defect review:9180:4bc71be5c7f5: the wire once repaired
+    ``{description, text_mode='append'}`` to ``{description}``, a call that
+    replaces the authored column with the addendum.
+    """
+    read, write = await _real_backend_task(
+        real_task_stack, tmp_path, 'Original body.',
+        agent_id=None, description=_LONG_DESCRIPTION,
+    )
+
+    refused = await write(description='--- addendum ---', **append_arg)
+
+    assert refused['error_type'] == 'WriteModeError', refused
+    assert refused['error'] == code
+    repaired = refused.get('repaired_call')
+    assert repaired is None or 'description' not in repaired, repaired
+    assert (await read())['description'] == _LONG_DESCRIPTION
 
 
 @pytest.mark.asyncio
