@@ -1,6 +1,6 @@
 """Escalation classification helpers.
 
-Single site (INV-5) for five related but distinct classification concerns.
+Single site (INV-5) for six related but distinct classification concerns.
 The first two are described in plans/escalation-lifecycle-dashboard-prd.md
 Contract Seam 1; the third in plans/info-l0-disposition-router-prd.md D8; the
 fourth in that PRD's D2; the fifth has no design doc, and its docstring is its
@@ -8,11 +8,17 @@ contract:
 
 - ``classify_resolver_tier`` — maps a ``resolved_by`` attribution string to a
   coarse resolver *tier* (human / cascade / auto-watcher / steward /
-  reaper-sweep / unknown / other-auto). Used both for analytics grouping and
-  to derive the per-path benign default (see ``default_resolution_class_for_resolver``).
-- ``resolver_tier`` — maps a closed record to its tier in ``RESOLVER_TIERS``,
-  splitting the human tier by the record's ``ruled_by_human`` flag into
-  human-ruled and attended-seat (plans/instruments-honesty-prd.md decision 10).
+  reaper-sweep / unknown / other-auto). A legacy ``l2-cascade:`` attribution
+  still reads as cascade, through ``models.cascade_parent_id``.
+- ``closing_seat`` / ``record_seat`` — the seat of a close being made (the
+  caller states whether it is a cascade) and of a stored close (the record's
+  ``cascade_parent_id`` field first). Every record-level tier question below,
+  and the per-path benign default, is expressed through these two.
+- ``resolver_tier`` — maps a closed record to its tier in ``RESOLVER_TIERS``:
+  a cascade member is ``cascade`` first, then the human tier splits by the
+  record's ``ruled_by_human`` flag into human-ruled and attended-seat
+  (plans/instruments-honesty-prd.md decision 10;
+  plans/review-all-s2-typed-escalation-record-facts-prd.md β1).
 - ``effective_benign`` — the stamp-first-with-proxy-fallback predicate that
   turns a resolved/dismissed ``Escalation`` record into a
   ``(class, provenance)`` pair, so aggregators can report the stamped-vs-
@@ -46,11 +52,13 @@ from escalation.models import (
     EscalationStatus,
     parse_status,
 )
+from escalation.models import cascade_parent_id as attributed_cascade_parent
 
 # Resolver→tier classification table (plans/escalation-lifecycle-dashboard-prd.md
 # Contract Seam 1). Exact-membership frozensets for the tiers whose
 # resolved_by values are fixed literals; 'cascade' and 'steward' are matched
-# by prefix/suffix instead since they're parameterised by escalation id / task id.
+# by their parsers/prefix-suffix instead since they're parameterised by
+# escalation id / task id.
 # The coordinator is a human sitting, so its closes count in the human tier
 # (plans/decision-stream-prd.md §3 decision 3).
 _HUMAN_RESOLVERS: frozenset[str] = frozenset({
@@ -66,7 +74,6 @@ _REAPER_SWEEP_RESOLVERS: frozenset[str] = frozenset({
     'orchestrator-starvation-watchdog',
 })
 
-_CASCADE_PREFIX = 'l2-cascade:'
 _STEWARD_PREFIX = 'claude-task-'
 _STEWARD_SUFFIX = '-steward'
 
@@ -96,7 +103,7 @@ def classify_resolver_tier(resolved_by: str | None) -> SeatTier:
         return SeatTier.UNKNOWN
     if resolved_by in _HUMAN_RESOLVERS:
         return SeatTier.HUMAN
-    if resolved_by.startswith(_CASCADE_PREFIX):
+    if attributed_cascade_parent(resolved_by) is not None:
         return SeatTier.CASCADE
     if resolved_by in _AUTO_WATCHER_RESOLVERS:
         return SeatTier.AUTO_WATCHER
@@ -105,6 +112,18 @@ def classify_resolver_tier(resolved_by: str | None) -> SeatTier:
     if resolved_by in _REAPER_SWEEP_RESOLVERS:
         return SeatTier.REAPER_SWEEP
     return SeatTier.OTHER_AUTO
+
+
+def closing_seat(resolved_by: str | None, *, via_cascade: bool) -> SeatTier:
+    """The seat of a close being made: a cascade's whatever its resolver string, else that string's tier."""
+    if via_cascade:
+        return SeatTier.CASCADE
+    return classify_resolver_tier(resolved_by)
+
+
+def record_seat(record: Escalation) -> SeatTier:
+    """The seat of *record*'s stored close: its ``cascade_parent_id`` field first, then ``resolved_by``."""
+    return closing_seat(record.resolved_by, via_cascade=record.cascade_parent_id is not None)
 
 
 # resolver_tier splits the human seat tier by the record's ruled_by_human flag.
@@ -122,14 +141,17 @@ RESOLVER_TIERS: tuple[str, ...] = (
 
 
 def resolver_tier(record: Escalation) -> str:
-    """The resolver tier of *record*: a human ruling first, then the seat that closed it.
+    """The resolver tier of *record*: its cascade first, then a human ruling, then its seat.
 
-    A cascade member that inherited ``ruled_by_human=True`` is human-ruled, not
-    cascade: a ruling on a cluster is a ruling on each member.
+    A cascade member is answered by its cascade, ahead of a human ruling it
+    inherited: the ruling is scored once, on the L2
+    (plans/review-all-s2-typed-escalation-record-facts-prd.md β1, ruling OQ-8).
     """
+    seat = record_seat(record)
+    if seat is SeatTier.CASCADE:
+        return SeatTier.CASCADE.value
     if record.ruled_by_human is True:
         return HUMAN_RULED
-    seat = classify_resolver_tier(record.resolved_by)
     if seat is SeatTier.HUMAN:
         return ATTENDED_SEAT
     return seat.value
@@ -171,7 +193,9 @@ _INFERRED_CLASS_BY_TERMINAL_STATUS: dict[EscalationStatus, str] = {
 def closed_by_non_sweep_resolver(record: Escalation) -> bool:
     """Is *record* terminal, and closed by a resolver outside the reaper-sweep tier?
 
-    An agent, a human, a cascade or another non-sweep actor decided it. Both
+    An agent, a human, a cascade or another non-sweep actor decided it; a
+    record naming its cascade parent was closed by that cascade, whatever its
+    resolver string (``record_seat``). Both
     terminal states count, because ``resolve_issue``'s ``close_only`` and
     ``abandon`` actions dismiss rather than resolve.
 
@@ -182,14 +206,17 @@ def closed_by_non_sweep_resolver(record: Escalation) -> bool:
     """
     if record.status not in TERMINAL_STATUSES:
         return False
-    return classify_resolver_tier(record.resolved_by) is not SeatTier.REAPER_SWEEP
+    return record_seat(record) is not SeatTier.REAPER_SWEEP
 
 
-def default_resolution_class_for_resolver(resolved_by: str | None) -> str | None:
+def default_resolution_class_for_resolver(
+    resolved_by: str | None, *, via_cascade: bool = False,
+) -> str | None:
     """Return the per-path benign default for *resolved_by*, or None.
 
-    Reuses ``classify_resolver_tier`` (single site, INV-5 — the reaper-sweep
-    resolver membership lives only in that function). Automated sweep closes
+    Reuses ``closing_seat`` (single site, INV-5 — the reaper-sweep resolver
+    membership lives only in ``classify_resolver_tier``); a cascade close
+    (*via_cascade*) never takes the sweep default. Automated sweep closes
     (age-out dismiss, orphan-reaper drop, starvation-watchdog self-clear,
     revalidation sweep) are definitionally benign: nothing actionable happens
     beyond closing a stale record. Every other tier — including human,
@@ -197,7 +224,8 @@ def default_resolution_class_for_resolver(resolved_by: str | None) -> str | None
     unstamped so ``effective_benign``'s read-time proxy applies unless the
     caller passes an explicit ``resolution_class``.
     """
-    return 'benign' if classify_resolver_tier(resolved_by) is SeatTier.REAPER_SWEEP else None
+    seat = closing_seat(resolved_by, via_cascade=via_cascade)
+    return 'benign' if seat is SeatTier.REAPER_SWEEP else None
 
 
 # The orchestrator filer roles whose info-severity L0s are mechanical notices,
