@@ -1288,6 +1288,26 @@ def test_an_erased_treated_change_in_the_canary_cut_neither_waits_nor_expires() 
         assert notice.op_ids == (first.op_id,) and notice.observed == 1
 
 
+def test_a_canary_names_its_erased_treated_change_before_its_cut_is_known() -> None:
+    ops = _canary_ops()
+    first = next(op for op in ops if op.changed and op.arm is Arm.TREATED)
+    erased = [_erased(op, readers={}) if op is first else op for op in ops]
+    waiting = _canary(erased, now=CANARY_CUT - timedelta(minutes=1))
+    assert waiting.outcome is GateOutcome.WAIT and waiting.reasons == {GateReason.AWAITING_CUT}
+    assert _erased_notice(waiting).op_ids == (first.op_id,)
+    # Its harm stop, before the cut and after it, covers every treated change and says what was withdrawn.
+    harmed = [
+        _erased(dataclasses.replace(op, flags=op.flags | {OpFlag.CORRECTS}), readers={}) if op is first else op
+        for op in ops
+    ]
+    for now in (START + DAY, CANARY_CUT + timedelta(hours=1)):
+        decision = _canary(harmed, now=now)
+        assert decision.outcome is GateOutcome.STOP and decision.reasons == {GateReason.SAFETY_FAILURE}, now
+        assert decision.findings[0].op_ids == (first.op_id,)
+        notice = _erased_notice(decision)
+        assert notice.op_ids == (first.op_id,) and notice.observed == 1
+
+
 def _names_apart(
     decision: RolloutDecision, lead: GateReason, *, other: CohortOp, erased: CohortOp,
 ) -> None:

@@ -30,7 +30,10 @@ pass.
   answers; only evidence never resolved defers it.
 
 In every phase that scores owed evidence, evidence an erasure took before it
-resolved is withdrawn and counted in one ERASED_EVIDENCE notice, never owed.
+resolved is withdrawn, never owed. Every decision made once a phase has scored
+its changes counts the withdrawn ones in one ERASED_EVIDENCE notice: FULL's
+live changes, CANARY's treated changes until its cut and its cut cohort after,
+and SHADOW's cut cohort (SHADOW scores no change before its cut).
 """
 
 from __future__ import annotations
@@ -1118,17 +1121,20 @@ def _canary(ctx: _Context) -> RolloutDecision:
     policy = ctx.policy
     treated = ctx.arm_ops(Arm.TREATED)
     metrics = _arm_counts('treated.', treated) | _arm_counts('control.', ctx.arm_ops(Arm.CONTROL))
+    # Harm covers every treated change, so until the cut is known every decision
+    # says what an erasure withdrew from them; from the cut on, from the cut cohort.
+    notices = _erased_evidence(treated)
     if stop := [*_harm([op for op in treated if op.changed]), *_liveness(ctx)]:
-        return ctx.decide(GateOutcome.STOP, stop, metrics)
+        return ctx.decide(GateOutcome.STOP, stop, metrics, notices=notices)
     if expired := _expired_refusals(ctx):
-        return ctx.decide(GateOutcome.STOP, expired, metrics)
+        return ctx.decide(GateOutcome.STOP, expired, metrics, notices=notices)
     health_metrics, health_findings = _timing(ctx, treated, prefix='treated.')
     metrics |= health_metrics
     if len(treated) >= policy.canary_health_from:
         ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, _rate_gates(add_latency=False))
         metrics |= ops_metrics
         if findings := [*health_findings, *ops_findings]:
-            return ctx.decide(GateOutcome.STOP, findings, metrics)
+            return ctx.decide(GateOutcome.STOP, findings, metrics, notices=notices)
     cut = ctx.inputs.frozen_cut
     if cut is None:
         search = _search_cut(
@@ -1138,8 +1144,8 @@ def _canary(ctx: _Context) -> RolloutDecision:
         metrics |= search.counts
         if search.cut is None:
             if search.exhausted:
-                return ctx.decide(GateOutcome.STOP, search.unmet, metrics)
-            return ctx.decide(GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_CUT)], metrics)
+                return ctx.decide(GateOutcome.STOP, search.unmet, metrics, notices=notices)
+            return ctx.decide(GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_CUT)], metrics, notices=notices)
         cut = search.cut
     cohort = ctx.arm_ops(Arm.TREATED, before=cut)
     changed = [op for op in cohort if op.changed]
