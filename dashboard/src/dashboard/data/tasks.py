@@ -2,13 +2,22 @@
 
 Every read fails over across ``config.fused_memory_urls`` through
 ``mcp_fanout.first_success`` (``git grep first_success
-dashboard/src/dashboard/data/tasks.py`` lists them) and answers rows or values,
-or ``{'offline': True, 'error': ...}``, which the caller turns into a
-per-project skip plus a Tasks-tab banner.
+dashboard/src/dashboard/data/tasks.py`` lists them). What a read answers
+depends on its kind:
+
+- the list and count reads answer rows or values, or
+  ``{'offline': True, 'error': ...}``, which the caller turns into a
+  per-project skip plus a Tasks-tab banner;
+- the per-id reads (``fetch_task``, ``fetch_task_prose``, both through
+  ``tasks.py::_read_task``) answer typed values instead: the task,
+  :class:`TaskNotFound` or :class:`TaskReadOffline`;
+  ``fetch_metadata_projection`` answers its projection or
+  :class:`TaskReadOffline`. Never test those with ``.get('offline')``.
 
 A structured MCP error is a soft failure: ``call`` raises ``ValueError`` and
-the read fails over to the next URL. ``fetch_task_prose`` instead RETURNS a
-missing task, because that is a definitive answer, not a soft failure.
+the read fails over to the next URL. ``_read_task`` instead RETURNS a missing
+task as :class:`TaskNotFound`, because that is a definitive answer, not a soft
+failure.
 
 Per-root reads compose their ``log_label`` through ``mcp_fanout.fanout_label``,
 so each root keeps its own failure streak.
