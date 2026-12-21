@@ -138,8 +138,15 @@ class TestFirstSuccessPerExceptionFailover:
             httpx.TimeoutException('timed out'),
             _http_status_error(),
             ValueError('bad result'),
+            httpx.ReadError('reset'),
+            httpx.WriteError('broken pipe'),
+            httpx.RemoteProtocolError('server disconnected without sending a response'),
+            ConnectionResetError('reset by peer'),
         ],
-        ids=['ConnectError', 'TimeoutException', 'HTTPStatusError', 'ValueError'],
+        ids=[
+            'ConnectError', 'TimeoutException', 'HTTPStatusError', 'ValueError',
+            'ReadError', 'WriteError', 'RemoteProtocolError', 'ConnectionResetError',
+        ],
     )
     async def test_falls_through_and_invalidates_failing_session(self, exc, invalidated):
         async def call(url):
