@@ -24,7 +24,7 @@ from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _eval_refusal import answered, refused_agent_result, server_refused_agent_result
+from _eval_refusal import REFUSAL_COST_USD, answered, refused_agent_result, server_refused_agent_result
 from _orch_helpers import build_usage_gate
 from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_result import AgentResult, CliSubtype
@@ -930,6 +930,7 @@ class TestRunnerIsolation:
         assert result.reviews['r1']['verdict'] == 'PASS'
 
     @pytest.mark.defect('followup:14766:010fbf3dfec533f3')
+    @pytest.mark.defect('review:14771:9a36af680ead')
     @pytest.mark.parametrize('gated_with_spec_token', [False, True], ids=['no-gate', 'gate-but-spec-token'])
     @pytest.mark.asyncio
     async def test_an_ungated_reviewer_waits_out_a_cap(
@@ -961,6 +962,7 @@ class TestRunnerIsolation:
             result = await run_panel(variant, _diff_in(source), stagger_secs=0, max_retries=1, usage_gate=gate)
 
         assert result.reviews['r1']['verdict'] == 'PASS'
+        assert result.total_cost_usd == pytest.approx(REFUSAL_COST_USD + 0.50)
         assert mock_invoke.await_count == 2
         sleep.assert_awaited_once()
         if gated_with_spec_token:
@@ -1181,16 +1183,12 @@ def _counted_reviewers() -> Iterator[list[str]]:
     dispatched: list[str] = []
     write_verdict = _make_verdict_writing_invoke(verdict='PASS')
 
-    async def _invoke(**kwargs):
-        dispatched.append('ungated')
-        return await write_verdict(**kwargs)
-
     async def _cap_retry(usage_gate, label, *, invoke_fn, backend, **kwargs):
         dispatched.append('gated' if usage_gate is not None else 'ungated')
-        return await write_verdict(**kwargs)
+        return await invoke_fn(**kwargs)
 
     with (
-        patch('orchestrator.evals.reviewer_trial.runner.invoke_agent', side_effect=_invoke),
+        patch('orchestrator.evals.reviewer_trial.runner.invoke_agent', side_effect=write_verdict),
         patch('orchestrator.evals.reviewer_trial.runner.invoke_with_cap_retry', side_effect=_cap_retry),
     ):
         yield dispatched
