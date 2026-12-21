@@ -331,28 +331,55 @@ class TestIsLateResolutionWorthCapturing:
         assert classify_resolver_tier(_CASCADE_RESOLVER) == 'cascade'
 
     def test_new_text_from_a_non_sweep_resolver_on_a_swept_dismissal_is_captured(self):
-        assert is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, _STEWARD_RESOLVER)
+        assert is_late_resolution_worth_capturing(
+            _swept(), _LATE_TEXT, _STEWARD_RESOLVER, via_cascade=False,
+        )
 
     def test_a_stored_resolve_is_not_captured_over(self):
         esc = _swept(status='resolved')
-        assert not is_late_resolution_worth_capturing(esc, _LATE_TEXT, _STEWARD_RESOLVER)
+        assert not is_late_resolution_worth_capturing(
+            esc, _LATE_TEXT, _STEWARD_RESOLVER, via_cascade=False,
+        )
 
     def test_a_dismissal_by_a_non_sweep_resolver_is_not_captured_over(self):
         esc = _swept(resolved_by=_STEWARD_RESOLVER)
         assert classify_resolver_tier(esc.resolved_by) != 'reaper-sweep'
-        assert not is_late_resolution_worth_capturing(esc, _LATE_TEXT, 'interactive')
+        assert not is_late_resolution_worth_capturing(
+            esc, _LATE_TEXT, 'interactive', via_cascade=False,
+        )
+
+    def test_a_dismissal_its_cascade_made_is_not_captured_over(self):
+        """Its closer was the cascade the field names, not the sweep its resolver string reads as (β2 shape)."""
+        esc = _swept(cascade_parent_id='esc-3902-9')
+        assert not is_late_resolution_worth_capturing(
+            esc, _LATE_TEXT, _STEWARD_RESOLVER, via_cascade=False,
+        )
 
     def test_a_sweep_re_closing_a_swept_record_is_not_captured(self):
-        assert not is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, _SWEEP_RESOLVER)
+        assert not is_late_resolution_worth_capturing(
+            _swept(), _LATE_TEXT, _SWEEP_RESOLVER, via_cascade=False,
+        )
 
     def test_empty_incoming_text_is_not_captured(self):
-        assert not is_late_resolution_worth_capturing(_swept(), '', _STEWARD_RESOLVER)
+        assert not is_late_resolution_worth_capturing(
+            _swept(), '', _STEWARD_RESOLVER, via_cascade=False,
+        )
 
     def test_text_identical_to_the_stored_resolution_is_not_captured(self):
-        assert not is_late_resolution_worth_capturing(_swept(), _SWEPT_TEXT, _STEWARD_RESOLVER)
+        assert not is_late_resolution_worth_capturing(
+            _swept(), _SWEPT_TEXT, _STEWARD_RESOLVER, via_cascade=False,
+        )
 
     def test_an_incoming_cascade_forward_is_captured(self):
-        assert is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, _CASCADE_RESOLVER)
+        """A forward of a sweep-closed L2's ruling is not a sweep re-close: the flag decides, not the string."""
+        assert is_late_resolution_worth_capturing(
+            _swept(), _LATE_TEXT, _SWEEP_RESOLVER, via_cascade=True,
+        )
+
+    def test_the_cascade_flag_is_required(self):
+        no_flag: dict[str, Any] = {}
+        with pytest.raises(TypeError):
+            is_late_resolution_worth_capturing(_swept(), _LATE_TEXT, 'interactive', **no_flag)
 
 
 class TestBuildLateResolution:
@@ -467,3 +494,8 @@ class TestStampedResolutionClass:
 
         with pytest.raises(ValueError, match=NOTE_TO_FILE_CLASS):
             stamped_resolution_class(esc, 'benign', _STEWARD_RESOLVER)
+
+    def test_a_cascade_close_takes_no_sweep_default(self):
+        member = _esc(level=1, cascade_parent_id='esc-9-1')
+        assert stamped_resolution_class(member, None, _SWEEP_RESOLVER) is None
+        assert stamped_resolution_class(_esc(level=1), None, _SWEEP_RESOLVER) == 'benign'
