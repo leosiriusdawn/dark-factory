@@ -708,9 +708,8 @@ def render_enumeration_guard_section() -> str:
         f'`{X_LIVENESS_EXCEPTIONS_KEY}` back as `get_task` returned it, so the '
         'gate can carry forward the records for ids this write did not '
         're-check.\n'
-        "4. Update an enumeration with `metadata_mode='merge'` (the default when "
-        "both flags are omitted) or `'replace'`, never with `append=True` or "
-        "`metadata_mode='additive'`. The additive union keeps every stored member "
+        "4. Update an enumeration with `metadata_mode='merge'` or `'replace'`, "
+        "never with `metadata_mode='additive'`. The additive union keeps every stored member "
         'and the stored stamp, so the gate could neither drop an absent id nor '
         'refresh the stamp; such an update is rejected '
         f'(`{ENUMERATION_UPDATE_NOT_OVERWRITING}`). Both allowed modes replace '
@@ -718,7 +717,7 @@ def render_enumeration_guard_section() -> str:
         'supply, so read the task with `get_task` and send the COMPLETE list, '
         "never only the ids being added; `'replace'` replaces the whole metadata "
         'blob, so send every stored key. If the same update also attaches '
-        '`memory_hints`, send the hints in a separate `append=True` update.\n'
+        "`memory_hints`, send the hints in a separate `metadata_mode='additive'` update.\n"
         '5. Filing a GATE that carries a Mem0 enumeration requires '
         f'`{X_ENUMERATION_SCOPE_KEY}`, a structured object stating what was '
         f'searched: `stores` (from {stores}), `categories` (from {categories}), '
