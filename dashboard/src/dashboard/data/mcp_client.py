@@ -109,7 +109,7 @@ class _BoundSession:
 # Session cache: one per base URL, reused across poll cycles. A session has no
 # retry schedule, so a call is never re-posted after a failure that may have
 # reached the server; that is what keeps the dashboard's own writes
-# (app.py::_mcp_write_proxy, which carry no client_op_id) from double-applying,
+# (api/write_proxy.py::_mcp_write_proxy, which carry no client_op_id) from double-applying,
 # with mcp_fanout.py::first_success's ambiguous_result.
 _sessions: dict[str, _BoundSession] = {}
 

@@ -1034,14 +1034,14 @@ def test_costs_route_threads_shared_now_to_all_aggregates(client):
     mocks['aggregate_account_events'] = AsyncMock(return_value=[])
 
     with (
-        patch('dashboard.app.aggregate_cost_summary', new=mocks['aggregate_cost_summary']),
-        patch('dashboard.app.aggregate_cost_by_project', new=mocks['aggregate_cost_by_project']),
-        patch('dashboard.app.aggregate_cost_by_account', new=mocks['aggregate_cost_by_account']),
-        patch('dashboard.app.aggregate_cost_by_role', new=mocks['aggregate_cost_by_role']),
-        patch('dashboard.app.aggregate_cost_trend', new=mocks['aggregate_cost_trend']),
-        patch('dashboard.app.aggregate_account_events', new=mocks['aggregate_account_events']),
+        patch('dashboard.api.costs.aggregate_cost_summary', new=mocks['aggregate_cost_summary']),
+        patch('dashboard.api.costs.aggregate_cost_by_project', new=mocks['aggregate_cost_by_project']),
+        patch('dashboard.api.costs.aggregate_cost_by_account', new=mocks['aggregate_cost_by_account']),
+        patch('dashboard.api.costs.aggregate_cost_by_role', new=mocks['aggregate_cost_by_role']),
+        patch('dashboard.api.costs.aggregate_cost_trend', new=mocks['aggregate_cost_trend']),
+        patch('dashboard.api.costs.aggregate_account_events', new=mocks['aggregate_account_events']),
         patch(
-            'dashboard.app.aggregate_model_role_rollup',
+            'dashboard.api.costs.aggregate_model_role_rollup',
             new=mocks['aggregate_model_role_rollup'],
         ),
     ):
@@ -1076,7 +1076,7 @@ def test_costs_route_includes_by_model_role(client):
         'turn_cap_saturation': {'simple_task': 0.5, 'architect': None},
     }
     with patch(
-        'dashboard.app.aggregate_model_role_rollup',
+        'dashboard.api.costs.aggregate_model_role_rollup',
         new=AsyncMock(return_value=fake_rollup),
     ):
         resp = client.get('/api/v2/dashboard/costs?window=7d')
@@ -1191,9 +1191,9 @@ def test_performance_route_threads_one_now_and_the_window_to_both_aggregates(cli
         'aggregate_performance_history': AsyncMock(return_value={}),
     }
     with (
-        patch('dashboard.app.aggregate_performance_cards', new=mocks['aggregate_performance_cards']),
+        patch('dashboard.api.performance.aggregate_performance_cards', new=mocks['aggregate_performance_cards']),
         patch(
-            'dashboard.app.aggregate_performance_history',
+            'dashboard.api.performance.aggregate_performance_history',
             new=mocks['aggregate_performance_history'],
         ),
     ):
@@ -1214,9 +1214,9 @@ def test_performance_route_threads_one_now_and_the_window_to_both_aggregates(cli
 def test_performance_route_serves_an_unknown_listing_when_cards_raise(client):
     """A cards read that raises is an unread listing naming the failure, never a silently empty one."""
     with (
-        patch('dashboard.app.aggregate_performance_cards',
+        patch('dashboard.api.performance.aggregate_performance_cards',
               new=AsyncMock(side_effect=RuntimeError('boom'))),
-        patch('dashboard.app.aggregate_performance_history', new=AsyncMock(return_value={})),
+        patch('dashboard.api.performance.aggregate_performance_history', new=AsyncMock(return_value={})),
     ):
         resp = client.get('/api/v2/dashboard/performance')
 

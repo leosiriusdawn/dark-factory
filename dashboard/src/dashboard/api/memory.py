@@ -31,7 +31,7 @@ router = APIRouter()
 # sibling legs honoured a real budget.
 #
 # Deliberately NOT also wrapped in asyncio.wait_for, unlike
-# ``app.py::api_curator``: this gather has no return_exceptions=True, so a
+# ``api/curator.py::api_curator``: this gather has no return_exceptions=True, so a
 # TimeoutError raised by a wrapper would escape as a 500 rather than degrading
 # one leg. The three callees swallow their own per-URL failures and return
 # offline dicts, so adding a whole-operation bound here means first giving
