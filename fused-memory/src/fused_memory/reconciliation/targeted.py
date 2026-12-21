@@ -1399,7 +1399,7 @@ class TargetedReconciler:
         The ``blocked -> pending`` transition performed here is legal per
         ``shared/task_transitions.py::_UNION`` — no FSM change is required.
         The write deliberately carries no ``agent_id``, so
-        ``shared/task_transitions.py::derive_actor_class`` classifies it
+        ``shared/agent_identity.py::AgentIdentity.actor_class`` classifies it
         ``ActorClass.HUMAN`` (the header-less default) and the FULL union is
         consulted: the narrower ``ActorClass.RECONCILIATION`` restriction,
         which subtracts every ``(in-progress, *)`` pair, is NOT applied here.

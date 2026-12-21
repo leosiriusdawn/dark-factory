@@ -41,6 +41,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from shared.agent_identity import parse_agent_identity
+
 from fused_memory.utils.canonical_labels import Referent, parse_node_name
 
 # Fail-CLOSED module defaults, used whenever a config hop is missing, None, or
@@ -121,7 +123,7 @@ def resolve_entity_mint_allowed_prefixes(memory_service: Any) -> tuple[str, ...]
     Returns :data:`_DEFAULT_ALLOWED_PREFIXES` (empty → deny everyone) unless the
     leaf is a real ``list`` of real ``str``. The ``isinstance(value, list)``
     check is load-bearing rather than defensive boilerplate: a bare STRING would
-    still satisfy the ``startswith`` call below, so accepting one would silently
+    still satisfy the prefix match below, so accepting one would silently
     treat the whole string as a single prefix — a mis-typed config value that
     reads as working while gating on something the operator never wrote.
     """
@@ -129,13 +131,6 @@ def resolve_entity_mint_allowed_prefixes(memory_service: Any) -> tuple[str, ...]
     if not isinstance(value, list):
         return _DEFAULT_ALLOWED_PREFIXES
     return tuple(p for p in value if isinstance(p, str) and p)
-
-
-def _agent_matches(agent_id: Any, prefixes: tuple[str, ...]) -> bool:
-    """True iff *agent_id* is a non-empty ``str`` matching one of *prefixes*."""
-    if not isinstance(agent_id, str) or not agent_id:
-        return False
-    return any(agent_id.startswith(prefix) for prefix in prefixes)
 
 
 def resolve_entity_mint_authorization(
@@ -165,7 +160,7 @@ def resolve_entity_mint_authorization(
         )
 
     prefixes = resolve_entity_mint_allowed_prefixes(memory_service)
-    if not _agent_matches(agent_id, prefixes):
+    if not parse_agent_identity(agent_id).matches_prefix(prefixes):
         return EntityMintAuthzDecision(
             allowed=False,
             error_type='EntityMintNotAuthorized',

@@ -2835,7 +2835,7 @@ class Scheduler:
         (``fused-memory/src/fused_memory/middleware/done_provenance_authz.py``)
         refuses the write as unidentified. The done-write journal row records
         this value. These writes now classify as ORCHESTRATOR rather than
-        HUMAN in ``shared/src/shared/task_transitions.py::derive_actor_class``.
+        HUMAN in ``shared/src/shared/agent_identity.py::AgentIdentity.actor_class``.
         Both classes map to the same ``_UNION``, so no legality verdict
         changes.
 

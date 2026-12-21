@@ -82,6 +82,7 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any
 
+from shared.agent_identity import parse_agent_identity
 from shared.task_statuses import TERMINAL
 
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
@@ -364,8 +365,8 @@ async def recurring_gate_guard_error(
     I/O.
 
     Gates run cheapest-first, so the extra task read is issued ONLY on the
-    narrow recon gate-filing path: a non-recon caller costs one string
-    ``startswith`` and nothing else. ``fetch_tasks`` is awaited at most once.
+    narrow recon gate-filing path: a non-recon caller costs one
+    ``parse_agent_identity`` and nothing else. ``fetch_tasks`` is awaited at most once.
 
     FAILS OPEN. If the lookup raises, this logs a WARNING and returns
     ``None``, letting the submission proceed — the same policy
@@ -381,7 +382,8 @@ async def recurring_gate_guard_error(
         metadata: The submission's declared metadata (dict, JSON string or
             None), read BEFORE ``inject_operational_routing`` normalizes it.
         agent_id: The resolved caller identity. Enforcement fires only when
-            this is a string starting with ``'recon-stage-'``.
+            this names a recon stage in either spelling
+            (``shared/agent_identity.py::AgentIdentity.is_recon_stage``).
         project_root: Absolute path to the project root. Unused — the check
             is metadata-only — but kept to mirror ``execution_class_error``'s
             signature so the two guards read as a matched pair, and so a
@@ -390,7 +392,7 @@ async def recurring_gate_guard_error(
             ``get_tasks`` result. The caller is responsible for narrowing it
             to non-terminal statuses; :func:`find_open_gate` re-checks anyway.
     """
-    if not (isinstance(agent_id, str) and agent_id.startswith('recon-stage-')):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return None
 
     meta = raw_metadata_dict(metadata, source='recurring_gate_guard')

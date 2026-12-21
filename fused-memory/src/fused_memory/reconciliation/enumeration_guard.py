@@ -88,6 +88,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, NamedTuple
 
+from shared.agent_identity import parse_agent_identity
+
 from fused_memory.middleware.operational_routing_guard import inject_operational_routing
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.scope import resolve_project_id
@@ -170,10 +172,6 @@ _UUID_FRAGMENT = _strict_uuid_prefix_pattern()
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
-
-
-def _is_recon_stage(agent_id: Any) -> bool:
-    return isinstance(agent_id, str) and agent_id.startswith('recon-stage-')
 
 
 def _metadata_as_dict(metadata: Any) -> dict[str, Any] | None:
@@ -808,7 +806,7 @@ async def _enumeration_gate(
     append: bool | None,
 ) -> EnumerationGateResult:
     passthrough = EnumerationGateResult(None, description, metadata, None)
-    if not _is_recon_stage(agent_id):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return passthrough
     parsed = _metadata_as_dict(metadata)
     if parsed is None:

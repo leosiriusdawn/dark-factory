@@ -55,7 +55,8 @@ answers "is old->new legal for this actor class"; this module answers "may
 this recon-stage caller touch this task at all". The two compose
 independently; this module never imports/extends ``shared.task_transitions``.
 
-The recon-stage scoping (``agent_id.startswith('recon-stage-')``) lives at
+The recon-stage scoping
+(``shared/agent_identity.py::AgentIdentity.is_recon_stage``) lives at
 the call site in ``task_interceptor.py``, not here — :func:`check` is a pure
 function that always runs its gates when called.
 """
@@ -394,7 +395,7 @@ async def check(
     """Decide whether a recon-stage caller may perform *op* on *task_id*.
 
     Pure function — always runs its gates; the recon-stage scoping
-    (``agent_id.startswith('recon-stage-')``) lives at the call site in
+    (``shared/agent_identity.py::AgentIdentity.is_recon_stage``) lives at the call site in
     ``task_interceptor.py``, not here.
 
     ASYNC, and intrinsically non-blocking (task 3778). Gate 2's

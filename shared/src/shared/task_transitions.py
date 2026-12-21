@@ -3,7 +3,7 @@
 See PRD ``plans/task-status-authority-prd.md`` (C1/D1/D5, findings 4.1 and the
 TABLE half of finding 1.2). This module is the pure, shared companion to
 ``shared.task_statuses`` (the vocabulary, shipped by task 2163): it adds the
-actor taxonomy (``ActorClass``, ``derive_actor_class``), the enumerated
+actor taxonomy (``ActorClass``), the enumerated
 (from, to, actor) -> allowed legality table (``TRANSITIONS``,
 ``is_legal_transition``), the WorkflowOutcome -> TaskStatus consistency
 map (``outcome_allows_status``), and the outcome vocabulary that map is keyed
@@ -30,7 +30,6 @@ from shared.task_statuses import TERMINAL, TaskStatus
 
 __all__ = [
     'ActorClass',
-    'derive_actor_class',
     'TRANSITIONS',
     'is_legal_transition',
     'outcome_allows_status',
@@ -50,42 +49,6 @@ class ActorClass(enum.StrEnum):
     ESCALATION = 'escalation'
     DETERMINISTIC = 'deterministic'
     HUMAN = 'human'
-
-
-def derive_actor_class(agent_id: str | None) -> ActorClass:
-    """Classify a write's ``agent_id`` into its :class:`ActorClass` (D5).
-
-    Ordering is CRITICAL — later rules would otherwise be shadowed by an
-    earlier, broader prefix:
-
-    1. ``None`` (header-less write) -> HUMAN, the safe-open default (D5).
-       Writes through ``Scheduler.set_task_status`` now carry
-       ``'orchestrator'`` (rule 4); header-less writes that remain, such as
-       direct ``dispatch_tool`` status writes, still land here.
-    2. ``recon-stage-*`` (live prefix, verified at
-       fused-memory/reconciliation/stages/task_knowledge_sync.py:2787) or the
-       defensive doc-convention variant ``reconciliation-stage*`` ->
-       RECONCILIATION.
-    3. ``orchestrator-deterministic*`` (``DETERMINISTIC_AGENT_ROLE``, verified
-       at orchestrator/deterministic_runner.py:171) -> DETERMINISTIC. This
-       MUST be checked before rule 4 — it is a more specific prefix of the
-       plain ``orchestrator*`` rule.
-    4. ``orchestrator*`` / ``harness*`` / ``steward*`` -> ORCHESTRATOR.
-    5. ``escalation*`` -> ESCALATION.
-    6. Anything else (e.g. a ``claude-task-*`` interactive/agent session) ->
-       HUMAN, the safe-open default (D5).
-    """
-    if agent_id is None:
-        return ActorClass.HUMAN
-    if agent_id.startswith(('recon-stage-', 'reconciliation-stage')):
-        return ActorClass.RECONCILIATION
-    if agent_id.startswith('orchestrator-deterministic'):
-        return ActorClass.DETERMINISTIC
-    if agent_id.startswith(('orchestrator', 'harness', 'steward')):
-        return ActorClass.ORCHESTRATOR
-    if agent_id.startswith('escalation'):
-        return ActorClass.ESCALATION
-    return ActorClass.HUMAN
 
 
 # ---------------------------------------------------------------------------
