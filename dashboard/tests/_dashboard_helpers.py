@@ -706,6 +706,9 @@ class PerPortMcpHandler:
             return self.tool_replies[(port, tool)]
         return self.replies.get(port, self.default_reply)
 
+    @pytest.mark.timing(
+        reason='slow_ports and stall_ports exist to outrun a probe deadline, the behaviour under test'
+    )
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         port = request.url.port
         assert port is not None, f'Request to {request.url} has no port'
@@ -732,7 +735,7 @@ class PerPortMcpHandler:
             )
         if port in self.hang_ports:
             await self._never.wait()
-            raise AssertionError('unreachable')  # pragma: no cover
+            raise AssertionError('unreachable')
         if port in self.raw_tool_responses:
             return self.raw_tool_responses[port]()
         tool = (body.get('params') or {}).get('name', '')
