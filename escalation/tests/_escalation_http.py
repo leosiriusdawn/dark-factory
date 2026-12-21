@@ -6,9 +6,9 @@ the SERVER-LIFECYCLE half of this harness into ``conftest.py``
 (``serve_escalation_mcp`` / ``serve_escalation_mcp_module``); task 4345 folded
 the last two copies of the CALL half — near-twin ``_call_over_http`` bodies in
 ``test_capability_guard_http.py`` and ``test_status_authority_gate.py`` — into
-this module (INV-5). That no test module spells the header names as literals
-(C6) is not a convention anyone has to remember: it is asserted by an AST scan
-in ``test_escalation_http_helper.py``.
+this module (INV-5). That no test module spells the title-case header names as
+literals (C6) is not a convention anyone has to remember: it is asserted by an
+AST scan in ``test_escalation_http_helper.py``.
 
 WHY A SIBLING MODULE AND NOT A CONFTEST FIXTURE. ``conftest.py`` is for
 FIXTURES, and a fixture is unreachable from the module-level ``async def``
@@ -46,11 +46,16 @@ from fastmcp import Client
 from fastmcp.client.client import CallToolResult
 from fastmcp.client.transports import StreamableHttpTransport
 
+from escalation.authority import watcher_connection_headers
 from escalation.models import IDENTITY_HEADER, LEVELS_HEADER
 
 
 class CapabilityKwargs(TypedDict, total=False):
-    """The ``levels=`` / ``identity=`` keywords, as a mapping a caller ``**``-unpacks.
+    """The seat keywords, as a mapping a caller ``**``-unpacks into a call.
+
+    ``levels=`` / ``identity=`` are built into headers by
+    :func:`capability_headers`; ``headers=`` is sent verbatim. Set either the
+    first two or the third, never both (:func:`escalation_http_call` raises).
 
     Annotate such a mapping with this rather than leaving it a ``dict[str, str]``:
     the type checker matches a plain dict's values against EVERY keyword of
@@ -60,6 +65,13 @@ class CapabilityKwargs(TypedDict, total=False):
 
     levels: str | None
     identity: str | None
+    headers: Mapping[str, str] | None
+
+
+# The supervised watcher's seat: the exact headers the harness puts in its
+# mcp_config, derived from the watcher's ceiling in escalation.authority, so a
+# suite impersonating the watcher follows any change to that ceiling.
+WATCHER_CAPABILITY: CapabilityKwargs = {'headers': watcher_connection_headers()}
 
 
 def capability_headers(

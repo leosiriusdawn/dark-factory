@@ -15,12 +15,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Unpack
 
-from _escalation_http import CapabilityKwargs, escalation_http_call
+from _escalation_http import WATCHER_CAPABILITY, CapabilityKwargs, escalation_http_call
 
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-WATCHER_HEADERS: CapabilityKwargs = {'levels': '0,1', 'identity': 'orchestrator-escalation-watcher-auto'}
 STALE = 'stale_task_scoped'
 
 
@@ -42,7 +41,7 @@ async def promote_l2(
 ) -> str:
     """The id of the watcher's L2 of *category* holding *members*, filed under the first one's task."""
     result = await escalation_http_call(
-        base_url, 'promote_to_l2', **WATCHER_HEADERS,
+        base_url, 'promote_to_l2', **WATCHER_CAPABILITY,
         task_id=members[0].task_id, agent_role='escalation-watcher-auto',
         member_ids=[member.id for member in members],
         root_cause=root_cause, evidence=evidence, options=options, summary=summary,
@@ -58,11 +57,11 @@ async def resolve(
     *,
     resolution: str,
     action: str = 'close_only',
-    **headers: Unpack[CapabilityKwargs],
+    **capability: Unpack[CapabilityKwargs],
 ) -> dict[str, Any]:
-    """``resolve_issue`` on *escalation_id* as the seat *headers* name, classed ``benign``."""
+    """``resolve_issue`` on *escalation_id* as the seat *capability* names, classed ``benign``."""
     return await escalation_http_call(
-        base_url, 'resolve_issue', **headers,
+        base_url, 'resolve_issue', **capability,
         escalation_id=escalation_id, action=action, resolution=resolution,
         resolution_class='benign',
     )
