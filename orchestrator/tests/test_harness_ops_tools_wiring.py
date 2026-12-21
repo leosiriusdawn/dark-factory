@@ -110,9 +110,9 @@ async def test_get_warm_lane_status_matches_the_live_pool(mock_orch_config) -> N
     assert pool is not None
     predicate_threads: list[int] = []
 
-    def is_dispatched(task: str) -> bool:
+    def is_dispatched(tid: str) -> bool:
         predicate_threads.append(threading.get_ident())
-        return task == '42'
+        return tid == '42'
 
     h.scheduler.is_dispatched = is_dispatched
     await pool.acquire_for('42')
