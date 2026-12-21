@@ -8,7 +8,9 @@ reads. It prints the figures PRD section 9 names. A section with no rows of
 its kind prints ``no <kind> rows yet``, which is not a zero count.
 
 Usage:
-    merge_evidence_readout.py [--window <N>d|<iso>..<iso>] [--project-root ROOT] [--db PATH]
+    merge_evidence_readout.py [--window SPEC] [--project-root ROOT] [--db PATH]
+
+SPEC is the shared grammar scripts/_report_stats.py::WINDOW_GRAMMAR.
 
 STRICTLY READ-ONLY: the db is opened through a ``mode=ro`` URI, so a write
 fails and a wrong path raises instead of creating a db.
@@ -30,7 +32,7 @@ from typing import Any, Generic, TypeVar
 
 import _checkout as _checkout
 import merge_lane_throughput as mlt
-from _report_stats import parse_instant, parse_window
+from _report_stats import WINDOW_GRAMMAR, parse_instant, parse_window
 from merge_lane_throughput import _series
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.batch_state import ChangeRow, RowChange, read_change_row
@@ -627,7 +629,10 @@ def render(rows: EvidenceRows, *, source: str) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument('--window', default='7d', help='<N>d or <iso>..<iso>, half-open (default 7d)')
+    parser.add_argument(
+        '--window', default='7d', metavar='SPEC',
+        help=f'{WINDOW_GRAMMAR}, half-open (default 7d)',
+    )
     parser.add_argument('--project-root', help="the project whose runs.db is read (default: this checkout's main)")
     parser.add_argument('--db', help='an events db to read instead of the project\'s runs.db')
     return parser

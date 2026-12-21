@@ -7,7 +7,9 @@ over the same recorded waiting set, and prints how far the picks would move.
 It is the readout the ι2 human gate presents before that switch is flipped.
 
 Usage:
-    merge_pool_order_readout.py --window <N>d|<iso>..<iso> [--project-root ROOT]
+    merge_pool_order_readout.py --window SPEC [--project-root ROOT]
+
+SPEC is the shared grammar scripts/_report_stats.py::WINDOW_GRAMMAR.
 
 STRICTLY READ-ONLY: runs.db is opened through a ``mode=ro`` URI, and the one
 query is a timestamp-bounded read of the pick rows.
@@ -30,7 +32,7 @@ from enum import Enum, auto
 from pathlib import Path
 
 import merge_lane_throughput as mlt
-from _report_stats import parse_window
+from _report_stats import WINDOW_GRAMMAR, parse_window
 from shared.project_layout import runs_db
 
 NO_PICK_RECORDS = 'no pick records yet'
@@ -242,7 +244,9 @@ def _figure_lines(readout: Readout) -> list[str]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument('--window', required=True, help='<N>d or <iso>..<iso>, half-open')
+    parser.add_argument(
+        '--window', required=True, metavar='SPEC', help=f'{WINDOW_GRAMMAR}, half-open',
+    )
     parser.add_argument('--project-root', help="the project whose runs.db is read (default: this checkout's main)")
     return parser
 

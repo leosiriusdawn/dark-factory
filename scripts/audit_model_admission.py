@@ -1239,13 +1239,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         '--until', default=None, type=parse_moment,
         help='ISO-8601 instant that ends sections 1-4 and 6 (half-open: a row at '
-             'it is out) and the spend window; omitted means now, open-ended. '
-             'Fix it for a report that must reproduce on a re-run.',
+             'it is out) and a relative spend window; omitted means now, '
+             'open-ended. A dated --window <iso>..<iso> sets the spend window by '
+             'itself and ignores --until. Fix it for a report that must '
+             'reproduce on a re-run.',
     )
     parser.add_argument(
         '--window', default='24h', metavar='SPEC',
         help=f'{WINDOW_GRAMMAR}: the spend-vs-ceiling window, <N>h or <N>d '
-             'trailing and ending at --until (default: 24h)',
+             'trailing and ending at --until, or a dated <iso>..<iso> that '
+             'sets it by itself (default: 24h)',
     )
     parser.add_argument(
         '--ceiling', default=None, type=float,
