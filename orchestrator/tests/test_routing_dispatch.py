@@ -74,7 +74,6 @@ def _fake_decision(*, model: str = 'haiku') -> RoutingDecision:
         max_turns=17,
         source_layer='config',
         rule_id=None,
-        rejected=(),
     )
 
 

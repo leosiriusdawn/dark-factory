@@ -35,6 +35,7 @@ import pytest
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
 from _workflow_helpers import fixed_prompt
+from shared.route_rejection import RejectionLayer, RejectionReason, RouteRejection
 
 import orchestrator.routing
 from orchestrator.agents.invoke import AgentResult
@@ -390,7 +391,6 @@ class TestInvokeAdoptsResolveRoute:
             max_turns=17,
             source_layer='policy_rule',
             rule_id='some-rule',
-            rejected=(),
         )
         with (
             patch(
@@ -462,7 +462,13 @@ class TestInvokeRoutingDecisionRejectedField:
             max_turns=_MAX_TURNS,
             source_layer='policy_rule',
             rule_id='some-rule',
-            rejected=('metadata_override:model-not-in-allowlist',),
+            rejections=(
+                RouteRejection(
+                    RejectionLayer.METADATA_OVERRIDE,
+                    RejectionReason.NOT_IN_ALLOWLIST,
+                    'claude-fable-5',
+                ),
+            ),
         )
         with (
             patch('orchestrator.workflow.resolve_route', return_value=fake_decision),
@@ -542,7 +548,6 @@ class TestInvokeThreadsScopeCapacity:
             max_turns=_MAX_TURNS,
             source_layer='config',
             rule_id=None,
-            rejected=(),
         )
         with (
             patch(
@@ -573,7 +578,6 @@ class TestInvokeThreadsScopeCapacity:
             max_turns=_MAX_TURNS,
             source_layer='config',
             rule_id=None,
-            rejected=(),
         )
         with (
             patch(

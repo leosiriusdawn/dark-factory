@@ -68,7 +68,7 @@ def _fake_decision(*, model='sonnet', effort='low', budget_usd=1.23, max_turns=1
                    source_layer='config') -> RoutingDecision:
     return RoutingDecision(
         model=model, effort=effort, budget_usd=budget_usd, max_turns=max_turns,
-        source_layer=source_layer, rule_id=None, rejected=(),
+        source_layer=source_layer, rule_id=None,
     )
 
 

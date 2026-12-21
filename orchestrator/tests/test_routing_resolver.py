@@ -1182,6 +1182,28 @@ class TestRejectionsNameTheRefusedModel:
             'metadata_override:model-not-in-allowlist',
         )
 
+    def test_a_malformed_candidate_is_refused_naming_no_model_rather_than_raising(self):
+        """Invariant 1: the resolver never raises. A hand-edited rule or
+        override can carry an empty or non-str model; it is refused like any
+        model outside the allowlist, and since it names no model the value
+        carries None."""
+        rule = RoutingRule(id='r', match=RuleMatch(role=['implementer']), set=RuleSet(model=''))
+        cfg = OrchestratorConfig(
+            models=ModelsConfig(implementer='sonnet'), routing=RoutingConfig(rules=[rule]),
+        )
+
+        decision = resolve_route(
+            self._route_inputs(task_metadata={'model_overrides': {'implementer': 42}}), cfg,
+        )
+
+        assert decision.model == 'sonnet'
+        assert decision.rejections == (
+            RouteRejection(RejectionLayer.POLICY_RULE, RejectionReason.NOT_IN_ALLOWLIST, None),
+            RouteRejection(
+                RejectionLayer.METADATA_OVERRIDE, RejectionReason.NOT_IN_ALLOWLIST, None,
+            ),
+        )
+
     def test_model_rejection_reason_returns_the_enum_member(self):
         cfg = OrchestratorConfig()
 
