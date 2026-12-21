@@ -5,7 +5,7 @@ built through ``_escalation_server_factory.py::dark_factory_server``, the way
 ``Harness._start_escalation_server`` composes it; the harness's own wiring is
 guarded by ``test_harness_ops_tools_wiring.py``.
 
-The contract tests come first: which server registers the eleven tools,
+The contract tests come first: which server registers the operator tools,
 release_workflow over the WorkflowSlots port, the interim
 PollingWorkflowSlots on a virtual clock, and the description budget. The
 per-tool suites that follow moved here from escalation/tests with the tools.
@@ -73,6 +73,7 @@ EXPECTED_OPS_TOOLS = frozenset({
     'get_task_runtime_state',
     'claim_warm_worktree',
     'release_warm_worktree',
+    'get_warm_lane_status',
 })
 
 
@@ -97,7 +98,7 @@ async def test_create_server_alone_registers_none_of_the_operator_tools(queue):
 
 
 @pytest.mark.asyncio
-async def test_the_composed_server_adds_exactly_the_eleven_operator_tools(tmp_path: Path):
+async def test_the_composed_server_adds_exactly_the_operator_tools(tmp_path: Path):
     base = await _tool_names(create_server(EscalationQueue(tmp_path / 'base')))
     composed = await _tool_names(dark_factory_server(EscalationQueue(tmp_path / 'composed')))
 
@@ -264,7 +265,7 @@ def test_polling_slots_delegate_is_active_and_cancel() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Description budget for the eleven tools
+# Description budget for the operator tools
 # ---------------------------------------------------------------------------
 
 OPS_TOOLS_BUDGET = DescriptionBudget(
@@ -273,6 +274,7 @@ OPS_TOOLS_BUDGET = DescriptionBudget(
         'clear_verify_host_quarantine': 750,
         'get_merge_halt_status': 1000,
         'get_task_runtime_state': 1250,
+        'get_warm_lane_status': 1250,
         'halt_merge_queue': 750,
         'halt_scheduler': 1000,
         'release_warm_worktree': 2000,
@@ -2049,3 +2051,44 @@ class TestReloadConfigTool:
 
         assert result == canned_report, 'must return the harness report verbatim'
         assert calls == [((), {})], 'harness.reload_config must be awaited exactly once with no arguments'
+
+
+# ---------------------------------------------------------------------------
+# get_warm_lane_status: the degraded answers (the live pool is exercised in
+# test_harness_ops_tools_wiring.py)
+# ---------------------------------------------------------------------------
+
+_WARM_LANE_STATUS_KEYS = {'enabled', 'unavailable_reason', 'census', 'lanes', 'records_error'}
+
+
+@pytest.mark.asyncio
+async def test_get_warm_lane_status_without_git_authority_answers_unavailable(queue) -> None:
+    answer = await call_tool(dark_factory_server(queue), 'get_warm_lane_status')
+
+    reason = answer['unavailable_reason']
+    assert isinstance(reason, str) and reason
+    assert answer == {
+        'enabled': False,
+        'unavailable_reason': reason,
+        'census': None,
+        'lanes': [],
+        'records_error': None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_warm_lane_status_with_the_pool_disabled_answers_unavailable(
+    tmp_path: Path, server: Any,
+) -> None:
+    no_git_server = dark_factory_server(EscalationQueue(tmp_path / 'no-git-esc'))
+    no_git = await call_tool(no_git_server, 'get_warm_lane_status')
+
+    answer = await call_tool(server, 'get_warm_lane_status')
+
+    assert set(answer) == _WARM_LANE_STATUS_KEYS
+    assert answer['enabled'] is False
+    assert answer['census'] is None
+    assert answer['lanes'] == []
+    assert answer['records_error'] is None
+    assert isinstance(answer['unavailable_reason'], str) and answer['unavailable_reason']
+    assert answer['unavailable_reason'] != no_git['unavailable_reason']

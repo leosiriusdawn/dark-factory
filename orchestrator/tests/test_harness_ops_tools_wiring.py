@@ -10,15 +10,19 @@ stops serving the tools, or stops wiring them to itself.
 
 from __future__ import annotations
 
+import dataclasses
+import threading
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from _escalation_server_capture import composed_escalation_server
+from _warm_lane_scenes import warm_pool_config
 from fastmcp import Client, FastMCP
 from shared.uuid_prefix_guard import UuidPrefixGuardMiddleware
 
 from orchestrator.harness import Harness
+from orchestrator.lane_lifecycle import LaneLifecycle
 from orchestrator.mcp.ops_tools import OPS_TOOL_NAMES
 
 pytestmark = pytest.mark.medium
@@ -93,3 +97,54 @@ async def test_the_served_servers_prefix_guard_forwards_for_every_tool_it_serves
     assert len(guards) == 1
     served = {tool.name for tool in await server.list_tools()}
     assert guards[0].forward_on_ambiguity_tools == served
+
+
+@pytest.mark.asyncio
+async def test_get_warm_lane_status_matches_the_live_pool(mock_orch_config) -> None:
+    """The served answer is the harness's own pool, read on the event-loop thread."""
+    mock_orch_config.git = warm_pool_config().model_copy(
+        update={'warm_lane_reclaim_on_exhaustion': True},
+    )
+    h = _build_harness(mock_orch_config)
+    pool = h.git_ops.warm_lane_pool
+    assert pool is not None
+    predicate_threads: list[int] = []
+
+    def is_dispatched(task: str) -> bool:
+        predicate_threads.append(threading.get_ident())
+        return task == '42'
+
+    h.scheduler.is_dispatched = is_dispatched
+    await pool.acquire_for('42')
+    await pool.acquire_for('43')
+    server = await composed_escalation_server(h)
+
+    answer = await _served_answer(server, 'get_warm_lane_status')
+
+    assert answer['enabled'] is True
+    assert answer['census'] == dataclasses.asdict(h.git_ops.warm_lane_census())
+    assert answer['census']['n_assigned_dispatched'] == 1
+    assert answer['census']['n_pinned_non_dispatched'] == 1
+    task_by_lane = {lane: task for task, lane in pool.assignments_snapshot().items()}
+    assert [(row['lane'], row['state'], row['task_id']) for row in answer['lanes']] == [
+        (lane.name, state.value, task_by_lane.get(lane))
+        for lane, state in pool.lane_states().items()
+    ]
+    records = LaneLifecycle(h.git_ops.worktree_base)
+    for row in answer['lanes']:
+        record = records.read(row['lane'])
+        assert row['record_state'] == record.state.value
+        assert row['record_task_id'] == record.task_id
+    assert predicate_threads
+    assert set(predicate_threads) == {threading.get_ident()}
+
+
+@pytest.mark.asyncio
+async def test_get_warm_lane_status_on_a_harness_without_a_pool(mock_orch_config) -> None:
+    server = await composed_escalation_server(_build_harness(mock_orch_config))
+
+    answer = await _served_answer(server, 'get_warm_lane_status')
+
+    assert answer['enabled'] is False
+    assert answer['census'] is None
+    assert answer['lanes'] == []
