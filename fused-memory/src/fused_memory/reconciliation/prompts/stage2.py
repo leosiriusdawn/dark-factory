@@ -585,7 +585,9 @@ project_root=<project_root>)` to read the FULL current text, concatenate your ad
 locally, then write the COMPLETE new `description` with `text_mode` OMITTED and \
 `expected_text_fp` set to that read's `{TASK_TEXT_FP_KEY}` (the compare-and-swap rule \
 below). The retired `append` parameter is refused whatever its value \
-(`append_retired`); resend the `repaired_call` the refusal carries. An `update_task` that supplies \
+(`append_retired`); resend the `repaired_call` when the refusal carries one. It carries none \
+for an append aimed at `description`, `title` or `priority`: do the read-modify-write above. \
+An `update_task` that supplies \
 no field to write is likewise REJECTED with a `TASKMASTER_TOOL_ERROR` (`error_type` \
 `NoFieldsToUpdateError`, whose message lists the writable fields) and writes nothing.
 

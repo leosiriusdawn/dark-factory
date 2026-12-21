@@ -3,12 +3,13 @@
 The module is named for the task-4039 append rejection; the task-4867
 no-mutating-field refusal travels the same path and is pinned at the bottom.
 
-Two agent-facing surfaces promise callers one specific reply for
-``update_task(description=..., text_mode='append')``:
-``server/tools.py::update_task``'s ``text_mode``/``description`` docstring and the
-recon Stage-2 system prompt (``reconciliation/prompts/stage2.py``) both tell
-agents the write surfaces as ``TASKMASTER_TOOL_ERROR`` with
-``error_type='AppendUnsupportedFieldError'`` naming the offending field.
+The MCP tool refuses ``update_task(description=..., text_mode='append')``
+earlier, at the wire, as a ``WriteModeError`` (``text_append_to_replace_only``)
+through the shared rule ``shared/src/shared/task_metadata_wire.py::write_modes``.
+This module pins the IN-PROCESS seam instead: a caller that reaches the
+interceptor directly gets the backend floor's ``AppendUnsupportedFieldError``,
+rendered by ``mcp_tool_errors`` as ``{'error': str(e), 'error_type':
+'AppendUnsupportedFieldError'}`` naming the offending field.
 
 That shape is NOT produced by the backend guard alone. It is the product of two
 further hops the backend tests cannot see:
@@ -16,7 +17,7 @@ further hops the backend tests cannot see:
 1. ``TaskInterceptor.update_task`` must let the exception propagate RAW. Its
    only ``except`` catches the two write-authority errors and converts them via
    ``to_error_dict()``; adding ``AppendUnsupportedFieldError`` to that clause
-   would turn the raise into a dict and silently falsify both surfaces above
+   would turn the raise into a dict and silently change that in-process reply
    with the whole backend suite still green.
 2. ``@mcp_tool_errors()`` must be the thing that converts it, yielding
    ``{'error': str(e), 'error_type': type(e).__name__}`` — the tool body itself

@@ -11920,15 +11920,16 @@ def create_mcp_server(
 
         A write states two independent axes, checked at this boundary by
         ``shared.task_metadata_wire::write_modes`` (a refusal is
-        ``error_type='WriteModeError'`` and, where one exists, carries a
-        ``repaired_call`` to resend):
+        ``error_type='WriteModeError'``, and it carries a ``repaired_call``
+        only where resending it is safe):
 
         - ``metadata_mode`` ('merge', 'additive', 'replace') is REQUIRED with
           ``metadata`` and refused without it.
         - ``text_mode`` ('replace', the default, or 'append') applies to
           ``details``/``prompt`` only. ``title``, ``description`` and
           ``priority`` are REPLACE-ONLY: with ``text_mode='append'`` they are
-          refused (task 4039). To EXTEND one, ``get_task`` first, concatenate
+          refused (``text_append_to_replace_only``, task 4039) with no
+          ``repaired_call``. To EXTEND one, ``get_task`` first, concatenate
           locally, and send back the COMPLETE new value.
 
         ``append`` is retired: any value is refused with
@@ -12014,11 +12015,15 @@ def create_mcp_server(
                   ``record_defect_outcome`` write them, and every other mode
                   refuses either key outright, echo included.
             append: RETIRED. Any value is refused (``append_retired``); resend
-                the ``repaired_call``, which states ``metadata_mode`` and
-                ``text_mode`` instead.
+                the ``repaired_call`` when one is offered, which states
+                ``metadata_mode`` and ``text_mode`` instead. None is offered
+                for an append aimed at ``title``/``description``/``priority``:
+                read-modify-write instead.
             text_mode: ``'replace'`` (default) overwrites ``details``/``prompt``;
                 ``'append'`` appends to the stored column. Refused with no
-                ``details``/``prompt`` (``text_mode_without_text``).
+                ``details``/``prompt`` (``text_mode_without_text``), and with
+                ``title``/``description``/``priority``
+                (``text_append_to_replace_only``, no ``repaired_call``).
             tag: Tag context (optional)
             title: REPLACE-ONLY. New title (overwrites).
             description: REPLACE-ONLY. New description (overwrites).

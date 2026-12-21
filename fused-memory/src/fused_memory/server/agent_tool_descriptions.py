@@ -143,12 +143,12 @@ Update an existing task's text, priority, dependencies or metadata. Prefer the s
 
 Args:
 - id: the task id. project_root: absolute path of the project root.
-- title, description, priority: REPLACE-ONLY. With text_mode='append' they are refused. To extend one, get_task, concatenate locally, and resend the complete new value.
+- title, description, priority: REPLACE-ONLY. With text_mode='append' they are refused (text_append_to_replace_only). To extend one, get_task, concatenate locally, and resend the complete new value.
 - details: replaced or appended per text_mode. prompt: legacy; written to details when details is omitted.
 - metadata: an object or a JSON string encoding one; anything else is refused (metadata_not_an_object) and nothing is written.
 - metadata_mode: REQUIRED with metadata, refused without it: 'merge' (supplied keys overwrite, omitted keys are kept), 'additive' (lists are unioned, existing scalars win) or 'replace' (the whole blob is overwritten). To retire a key, read the task, drop the key and resend the remainder with 'replace'.
 - text_mode: 'replace' (the default) or 'append'; it applies to details/prompt only, and 'append' with neither is refused.
-- append: retired, refused whatever its value (append_retired). Resend the repaired_call. Every write-mode refusal is WriteModeError.
+- append: retired, refused whatever its value (append_retired). Resend the repaired_call when offered; an append aimed at title, description or priority gets none (read-modify-write). Every write-mode refusal is WriteModeError.
 - dependencies: a REPLACEMENT list of task ids. Each must exist and not be the task itself, and the list must not close a cycle (DependencyCycle names the cycle; remove one of its edges first).
 - tag: tag context (optional). agent_id: attribution (optional; derived from the MCP context when omitted).
 - client_op_id: an idempotency key. Repeat a timed-out call with the same key and it applies once.
