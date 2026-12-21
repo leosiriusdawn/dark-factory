@@ -85,7 +85,7 @@ def _scripted_per_url(
     """Answer *tool_name* at *url* with ``outcome_for(url)`` (raised if an exception).
 
     Each URL *tool_name* is dialed at is appended to *dialed*. Each write route
-    dials only its own tool (``dashboard/src/dashboard/app.py::_mcp_write_proxy``),
+    dials only its own tool (``dashboard/src/dashboard/api/write_proxy.py::_mcp_write_proxy``),
     so a dial of any other tool fails the test.
     """
 
@@ -117,7 +117,7 @@ def _call_site_warnings(caplog: pytest.LogCaptureFixture, tool_name: str) -> lis
     return [
         r.getMessage()
         for r in caplog.records
-        if r.name == 'dashboard.app'
+        if r.name == 'dashboard.api.write_proxy'
         and r.levelno == logging.WARNING
         and r.getMessage().startswith(f'{tool_name} failed for ')
     ]
@@ -161,7 +161,7 @@ def test_failure_names_its_type_once_capped_in_the_502_detail_but_whole_in_the_w
     client, caplog, path, body, tool_name, exc, rendered_cause
 ):
     url = _only_fused_memory_url(client)
-    with caplog.at_level(logging.WARNING, logger='dashboard.app'):
+    with caplog.at_level(logging.WARNING, logger='dashboard.api.write_proxy'):
         resp = _post_with_tool_outcome(client, path, body, tool_name, exc)
 
     assert resp.status_code == 502
