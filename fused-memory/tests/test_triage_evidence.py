@@ -11,6 +11,7 @@ from fused_memory.services.triage_evidence import (
     ROUTING_BUCKETS,
     TRIAL_PHASES,
     EpochState,
+    EvaluatedTrial,
     FrozenReport,
     Phase,
     Receipt,
@@ -18,9 +19,14 @@ from fused_memory.services.triage_evidence import (
     TransitionCause,
     TransitionRequest,
     TriageLimits,
+    TrialEvidence,
+    TrialKey,
     TrialOffer,
     TrialPair,
+    TrialRecord,
+    TrialState,
     WorkPriority,
+    WorkState,
     may_record,
     may_transition,
     routing_bucket,
@@ -228,6 +234,41 @@ class TestReceiptAndOffer:
 
         assert offer.pair is pair
         assert NOTE_PARENT not in repr(offer)
+
+
+class TestEvaluatedTrial:
+    @staticmethod
+    def _evidence() -> TrialEvidence:
+        record = TrialRecord(
+            key=TrialKey('wk-1', 1),
+            epoch_id='ep-1',
+            phase_version=2,
+            write_op_id='op-1',
+            project_id='dark_factory',
+            bucket=17,
+            priority=WorkPriority.LIVE,
+            state=TrialState.SETTLED,
+            work=WorkState.DONE,
+            offered_at=T0,
+            settled_at=T0 + timedelta(seconds=1),
+            stored_id='m-1',
+            parent_id='mem-parent-1',
+            parent_sha256=_digest(NOTE_PARENT),
+            child_sha256=_digest(NOTE_CHILD),
+        )
+        return TrialEvidence(record=record, measures=None, verdict=None)
+
+    def test_a_trial_is_not_erased_unless_marked(self):
+        assert EvaluatedTrial(evidence=self._evidence(), pair=_pair()).pair_erased is False
+        assert EvaluatedTrial(evidence=self._evidence(), pair=None).pair_erased is False
+
+    def test_an_erased_trial_carries_no_pair_text(self):
+        with pytest.raises(ValueError, match='pair_erased'):
+            EvaluatedTrial(evidence=self._evidence(), pair=_pair(), pair_erased=True)
+
+        erased = EvaluatedTrial(evidence=self._evidence(), pair=None, pair_erased=True)
+
+        assert erased.pair is None and erased.pair_erased
 
 
 class TestTriageLimits:

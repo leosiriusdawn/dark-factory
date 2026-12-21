@@ -142,6 +142,7 @@ def _trial(
     work: WorkState = WorkState.DONE,
     linked_parent_id: str | None = None,
     purged: bool = False,
+    erased: bool = False,
 ) -> EvaluatedTrial:
     settled = T0 + timedelta(minutes=minute)
     record = TrialRecord(
@@ -168,7 +169,8 @@ def _trial(
             measures=_measures() if measures is None else measures,
             verdict=None if action is None else _verdict(action),
         ),
-        pair=None if purged else _pair(write_key),
+        pair=None if purged or erased else _pair(write_key),
+        pair_erased=erased,
     )
 
 
@@ -464,6 +466,16 @@ def test_owed_evidence_has_one_definition_on_the_op() -> None:
     assert answered.missing_readers == () and not answered.owes_evidence
     flagged = dataclasses.replace(answered, flags=frozenset({OpFlag.OVERDUE, OpFlag.CORRECTS}))
     assert flagged.pending_flags == {OpFlag.OVERDUE} and flagged.owes_evidence
+    # An erasure withdraws whatever the change still owed, and names it as withdrawn.
+    erased = dataclasses.replace(change, pair_erased=True)
+    assert erased.missing_readers == () and not erased.owes_evidence and erased.erased_evidence
+    erased_flagged = dataclasses.replace(flagged, pair_erased=True)
+    assert erased_flagged.pending_flags == frozenset() and not erased_flagged.owes_evidence
+    assert erased_flagged.erased_evidence
+    assert not dataclasses.replace(answered, pair_erased=True).erased_evidence
+    assert not change.erased_evidence
+    with pytest.raises(ValueError, match="'x'.*erase"):
+        _op('x', parent_id='p1', verdict_pending=True, pair_erased=True)
 
 
 @pytest.mark.defect('review:14600:cabf77c52b40')
@@ -533,6 +545,61 @@ def test_an_op_on_its_last_resolved_answers_keeps_every_fact_that_owes_nothing()
     first, = cohort_ops(owing, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
     assert first.last_resolved is None and first.on_last_resolved() == first
     assert clear.on_last_resolved() == clear
+
+
+@pytest.mark.defect('followup:14799:7c1fc3b4e4abf9b9')
+def test_a_change_erased_before_its_readers_answer_owes_nothing_and_is_counted() -> None:
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
+    matches = (SweepMatch(_link(trial), SweepRating.WRONG, examination_id=1),)
+    first, = cohort_ops(_snapshot((), matches), [trial], arm_of=lambda _: Arm.TREATED, now=T0 + timedelta(minutes=30))
+    assert first.owes_evidence  # premise: its readers have not answered yet
+    erased = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW, erased=True)
+    assert erased.pair is None and erased.pair_erased
+    # What ε reports once the pair is gone: only Opus had answered MEMBERSHIP,
+    # and UNRESOLVED is raised beside a harm fact.
+    audit = _op_audit(
+        erased, {ReaderId.OPUS: {Question.MEMBERSHIP: _answer({'verdict': 'RELATED'})}},
+        flags=frozenset({OpFlag.UNRESOLVED, OpFlag.CORRECTS}),
+    )
+    snapshot = _snapshot((audit,), matches)
+    held = first
+    for at in (T0 + timedelta(hours=1), T0 + timedelta(hours=24), T0 + timedelta(days=30)):
+        op, = cohort_ops(snapshot, [erased], arm_of=lambda _: Arm.TREATED, now=at, prior={held.op_id: held})
+        assert not op.owes_evidence
+        assert op.missing_readers == () and op.pending_flags == frozenset()
+        assert op.owed_since is None and op.last_resolved is None
+        assert op.pair_erased and op.erased_evidence
+        assert op.changed and op.preview  # it stays in W
+        assert op.readers[ReaderId.OPUS].membership is Verdict.RELATED  # the answers it had stand
+        assert OpFlag.CORRECTS in op.flags  # harm facts are kept
+        held = op
+    # A purge is not an erasure: never-resolved evidence stays owed.
+    purged = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW, purged=True)
+    still, = cohort_ops(
+        snapshot, [purged], arm_of=lambda _: Arm.TREATED, now=T0 + timedelta(days=30), prior={first.op_id: first},
+    )
+    assert still.owes_evidence and not still.erased_evidence
+
+
+def test_an_erased_change_that_once_resolved_stands_on_those_answers() -> None:
+    trial, answered, owing = _owing_preview()
+    clear, = cohort_ops(answered, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
+    stale_at = NOW + timedelta(days=2)
+    reopened, = cohort_ops(owing, [trial], arm_of=lambda _: Arm.TREATED, now=stale_at, prior={clear.op_id: clear})
+    assert reopened.owes_evidence and reopened.last_resolved is not None
+    erased = dataclasses.replace(trial, pair=None, pair_erased=True)
+    flagged = _snapshot(
+        (_op_audit(erased, {}, flags=frozenset({OpFlag.UNRESOLVED})),),
+        (SweepMatch(_link(trial), SweepRating.WRONG, examination_id=1),),
+    )
+    op, = cohort_ops(
+        flagged, [erased], arm_of=lambda _: Arm.TREATED, now=stale_at + timedelta(hours=1),
+        prior={reopened.op_id: reopened},
+    )
+    assert not op.owes_evidence and op.pair_erased
+    assert dict(op.readers) == dict(clear.readers)
+    # Its evidence was resolved in full, so nothing was withdrawn.
+    assert not op.erased_evidence
 
 
 def test_an_op_never_found_owing_nothing_still_owes_once_purged() -> None:
@@ -750,7 +817,11 @@ PENDING = _op(
     'v1', parent_id='p2', sweep=SweepRating.USEFUL, verdict_pending=True,
     owed_since=T0 + timedelta(hours=5), last_resolved=ResolvedEvidence(flags=frozenset({OpFlag.CONFLICT})),
 )
-CODEC_OPS = (OWING, PENDING, _op('k'))
+#: A change whose pair text an erasure took while its evidence was still owed.
+ERASED = _op(
+    'e1', parent_id='p3', action=ObservedAction.STANDALONE, flags=frozenset({OpFlag.UNRESOLVED}), pair_erased=True,
+)
+CODEC_OPS = (OWING, PENDING, ERASED, _op('k'))
 
 
 def _default(item: dataclasses.Field[Any]) -> Any:
@@ -846,6 +917,7 @@ def _with_last_resolved(**changes: Any) -> Any:
     pytest.param(_with(settled_at='2026-12-01T00:00:00'), 'settled_at', id='settled-at-naive'),
     pytest.param(_with(owed_since='2026-12-04T00:00:00'), 'owed_since', id='owed-since-naive'),
     pytest.param(_with(verdict_pending=1), 'verdict_pending', id='verdict-pending-int'),
+    pytest.param(_with(pair_erased=1), 'pair_erased', id='pair-erased-int'),
     pytest.param(_with(delivered='true'), 'delivered', id='delivered-str'),
     pytest.param(_with(op_id=7), 'op_id', id='op-id-int'),
     pytest.param(_with(parent_id=['p1']), 'parent_id', id='parent-id-list'),
