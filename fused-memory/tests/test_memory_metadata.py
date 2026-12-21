@@ -1582,7 +1582,7 @@ class TestChildParentId:
     """The one definition of 'is this Mem0 record a child, and of what' (D5)."""
 
     def test_the_child_kinds_are_the_two_kind_constants(self):
-        assert CHILD_KINDS == {AMENDMENT_KIND, SIGHTING_KIND}
+        assert {AMENDMENT_KIND, SIGHTING_KIND} == CHILD_KINDS
 
     @pytest.mark.parametrize('kind', sorted(CHILD_KINDS))
     def test_a_child_kind_with_a_str_parent_returns_the_parent(self, kind):
