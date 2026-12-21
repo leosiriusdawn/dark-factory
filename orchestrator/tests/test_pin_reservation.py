@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 from shared.task_priorities import PRIORITY_TIERS
 
-from orchestrator.pin_reservation import PinOrder, park_rank, rank_payload
+from orchestrator.pin_reservation import PinHeads, PinOrder, park_rank, rank_payload
 
 
 @pytest.mark.parametrize('pin_order', [0, 1, 42, 999_998])
@@ -38,3 +38,24 @@ def test_rank_payload_refuses_rank_past_last_tier():
     rank = park_rank(PRIORITY_TIERS[-1]) + 1
     with pytest.raises(ValueError, match=f'rank {rank} names no priority tier'):
         rank_payload(rank)
+
+
+def test_pin_heads_admits_reservable_candidates_up_to_the_cap():
+    heads = PinHeads(('A', 'B', 'C'), cap=2)
+    assert [heads.admit(tid) for tid in ('A', 'B', 'C')] == [True, True, False]
+
+
+def test_pin_heads_never_admits_a_candidate_that_is_not_reservable():
+    heads = PinHeads(('A',), cap=2)
+    assert heads.admit('D') is False
+    assert heads.admit('A') is True
+
+
+def test_a_kept_reservation_counts_against_the_cap():
+    heads = PinHeads(('A', 'B'), cap=1)
+    heads.keep()
+    assert heads.admit('A') is False
+
+
+def test_a_zero_cap_admits_nobody():
+    assert PinHeads(('A',), cap=0).admit('A') is False

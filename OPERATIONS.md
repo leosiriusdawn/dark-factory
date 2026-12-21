@@ -2419,9 +2419,18 @@ The payload is `{task_id, priority, episode_secs, blockers, park_owners}`:
 The lever is to pin the waiting task B:
 
 1. `set_task_priority_override(project_root, task_id=<B>, pinned=True, ttl_secs=<a few hours>)`.
-2. If other pins exist, `reorder_pin_queue` with B first. Only the first
-   `pin_reservation_max_active` (default 1) eligible lock-blocked pins
-   reserve; `get_pin_queue` shows the order.
+2. If other pins exist, `reorder_pin_queue` with B first. A pin reaches every
+   unfinished prerequisite of the pinned task, so the pinned tier holds the
+   pinned tasks and their unfinished prerequisites, each at its pin order (its
+   own, or the smallest among its pinned dependents'). Only the first
+   `pin_reservation_max_active` (default 1) eligible lock-blocked pinned-tier
+   candidates reserve, in pin order, whether a pinned task or an unfinished
+   prerequisite of one; inside one pin order the candidate already holding
+   the reservation keeps it. `get_pin_queue`, and `pin_queue` in
+   `get_scheduler_state()`, list stored pins only. In `get_scheduler_state()`,
+   `effective_priorities` shows inherited prerequisites at `pinned`, too;
+   `pin_orders` gives each pinned-tier task's order, and `base_tiers` its tier
+   with pins ignored.
 3. On the next tick B's pin reservation shadows the peer's park on the shared
    keys and B dispatches.
 
@@ -7376,8 +7385,8 @@ listed too (ruling 2026-10-06: never disabled or commented out).
   `admit_tiers`. To stop admitting reconciliation only, remove `reconciliation`
   from `admit_background_roles` and restart fused-memory: reconciliation then
   steps aside again while the reserve refuses it (PRD D13).
-- **What is admitted.** A task with an operator pin and, once task 9939 lands,
-  the unfinished prerequisites of one. A pin set by the starvation watchdog
+- **What is admitted.** A task with an operator pin, and the unfinished
+  prerequisites of one (task 9939). A pin set by the starvation watchdog
   does not admit a task, because that pin is dropped the moment the task
   starts; such a task is judged by its own tier. Reconciliation, through
   `admit_background_roles: [reconciliation]` (Leo's ruling 2026-12-17, task

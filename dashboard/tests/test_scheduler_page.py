@@ -186,6 +186,7 @@ def test_compose_rows_joins_active_tasks_with_snapshot():
         'task_id', 'title', 'declared_priority', 'effective_priority',
         'priority_differs', 'skip_count', 'park_state', 'age_seconds',
         'lock_set', 'pinned', 'reserve_now', 'boost_tier', 'ttl_until',
+        'pin_order',
     }
     for row in rows:
         assert required_fields <= set(row.keys()), (
@@ -220,6 +221,38 @@ def test_compose_rows_joins_active_tasks_with_snapshot():
     assert r2['pinned'] is False
     assert r2['reserve_now'] is False
     assert r2['boost_tier'] is None
+
+
+def test_compose_rows_shows_the_pinned_tier_and_its_order():
+    """A pin reaches its unfinished prerequisite: the row reads 'pinned' with the pin order (task 9939).
+
+    A is B's prerequisite with no override row of its own, so it is pinned-tier
+    by inheritance: ``pinned`` stays False (no own row) while ``pin_order``
+    carries B's order.  C, which no pin reaches, has no pin order.
+    """
+    from dashboard.data.scheduler import _compose_rows
+
+    active_tasks = [
+        {'id': f'proj/T-{tid}', 'task_id': tid, 'title': f'Task {tid}', 'priority': declared,
+         'status': 'pending', 'started': 1, 'meta_files': []}
+        for tid, declared in (('A', 'low'), ('B', 'medium'), ('C', 'low'))
+    ]
+    snapshot = _scheduler_snapshot(
+        effective_priorities={'A': 'pinned', 'B': 'pinned', 'C': 'low'},
+        pin_orders={'A': 2, 'B': 2},
+        base_tiers={'A': 'low', 'B': 'medium', 'C': 'low'},
+        pin_queue=[{'task_id': 'B', 'order': 2}],
+        overrides={'B': {'pinned': True}},
+    )
+
+    rows = {row['task_id']: row for row in _compose_rows(active_tasks, SchedulerStateSnapshot.from_json(snapshot))}
+
+    a, b, c = rows['A'], rows['B'], rows['C']
+    assert (a['effective_priority'], a['priority_differs'], a['pinned'], a['pin_order']) == (
+        'pinned', True, False, 2,
+    )
+    assert (b['effective_priority'], b['pinned'], b['pin_order']) == ('pinned', True, 2)
+    assert (c['effective_priority'], c['priority_differs'], c['pin_order']) == ('low', False, None)
 
 
 # ---------------------------------------------------------------------------

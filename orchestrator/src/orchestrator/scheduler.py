@@ -169,6 +169,7 @@ from orchestrator.pin_reservation import (
     BlockerKind,
     ParkPriority,
     PinBlockedLimiter,
+    PinHeads,
     PinOrder,
     ReservationSource,
     park_rank,
@@ -176,6 +177,7 @@ from orchestrator.pin_reservation import (
     priority_payload,
     rank_payload,
 )
+from orchestrator.pinned_tier import PinReach, combined_tiers, dispatch_rank, pin_reach
 from orchestrator.queued_work_claim import (
     BuiltOnPlan,
     ClaimFacts,
@@ -215,7 +217,7 @@ from orchestrator.restored_hold import RestoredHold, RestoredHoldKind, start_fir
 from orchestrator.resume_record import ResumeRecord
 from orchestrator.resume_row_faults import ResumeRowFaults
 from orchestrator.run_slots import DispatchScope
-from orchestrator.scheduler_priority_lookup import LookupPins, last_written_tiers
+from orchestrator.scheduler_priority_lookup import LookupPins, PinsInForce, read_last_written
 from orchestrator.scheduler_reads import (
     DeliveredCheckSweep,
     DepStatusRead,
@@ -1282,7 +1284,9 @@ class TickContext:
 
     ``dropped_at_confirmation`` names the claimed winners this tick's store
     re-read refused (:meth:`Scheduler._confirm_claim`), so a later phase does
-    not claim and re-read a row already known to be stale.
+    not claim and re-read a row already known to be stale.  ``refused_by_plan``
+    names the candidates whose own plan refused their claim this tick (a
+    ``QueuedWorkRefusal``), which no phase bumps as a passed-over top.
 
     ``tasks_read_at`` is the wall-clock instant just before this tick's
     ``get_tasks`` read, which the claimant heartbeats in ``tasks`` are judged
@@ -1296,6 +1300,12 @@ class TickContext:
     decides on (:meth:`Scheduler._phase_queued_work_reads`): the tasks whose
     live attempt is sealed, and each sealed dependency's checks at its branch
     tip.  Both stay empty with ``early_start.enabled`` off.
+
+    ``pin_reach`` maps each pinned-tier task to its pin order, own or
+    inherited, and names the stored pins it was walked from
+    (``orchestrator/src/orchestrator/pinned_tier.py::pin_reach``);
+    ``effective_priorities`` stays the base tiers.  ``ranking`` is the tick's
+    ranked candidates, built on first use by :meth:`Scheduler._ranking`.
     """
 
     tasks: list[dict]
@@ -1310,6 +1320,7 @@ class TickContext:
     overrides: dict[str, OverrideRow] = field(default_factory=dict)
     overrides_for_diff: dict[str, OverrideRow] = field(default_factory=dict)
     effective_priorities: dict[str, str] = field(default_factory=dict)
+    pin_reach: PinReach = field(default_factory=PinReach.empty)
     transitive_counts: dict[str, int] = field(default_factory=dict)
     candidates: list[dict] = field(default_factory=list)
     candidate_signals: dict[str, str | None] = field(default_factory=dict)
@@ -1319,10 +1330,12 @@ class TickContext:
     dispatch_deferred_emitted: bool = False
     scope: DispatchScope = DispatchScope.ANY
     dropped_at_confirmation: set[str] = field(default_factory=set)
+    refused_by_plan: set[str] = field(default_factory=set)
     tasks_read_at: datetime | None = None
     reserve_holds: dict[str, ReserveHold] = field(default_factory=dict)
     sealed_tasks: frozenset[str] = frozenset()
     tip_checks: dict[str, ChecksAtCommit] = field(default_factory=dict)
+    ranking: _Ranking | None = None
 
     def tier_of(self, task_id: str, task: dict) -> str:
         """*task_id*'s tier this tick: its effective priority, else its own ``priority`` coerced."""
@@ -1372,18 +1385,39 @@ class DispatchEligibility:
 
 
 @dataclass(frozen=True)
-class _PinCandidate:
-    """One pinned task that passed the pin queue's static filters this tick.
+class _Ranked:
+    """One candidate of the tick's ranked order.
 
-    ``tier`` is its effective priority, ``signal`` the dispatch-cooldown
-    signal :meth:`Scheduler._eligible_for_dispatch` returned with it.
+    ``tier`` is its base tier (pins ignored), ``pin_order`` its pinned-tier
+    order, own or inherited, or ``None`` when no pin reaches it.
     """
 
+    score: float
     task_id: str
     task: dict
-    pin_order: int
     tier: str
-    signal: str | None
+    pin_order: int | None
+
+
+@dataclass(frozen=True)
+class _Ranking:
+    """The tick's candidates best first by score alone, and in dispatch rank (plans/priority-at-later-gates-prd.md D6).
+
+    ``by_score`` decides fairness: its first live entry is the score-top,
+    which accrues the skip when passed over.  ``by_rank`` is the one dispatch
+    order: the pinned tier first by pin order, a pin-reservation holder first
+    inside one order, then score
+    (``orchestrator/src/orchestrator/pinned_tier.py::dispatch_rank``).
+    """
+
+    by_score: tuple[_Ranked, ...]
+    by_rank: tuple[_Ranked, ...]
+
+    def pinned_tier(self) -> tuple[_Ranked, ...]:
+        return tuple(entry for entry in self.by_rank if entry.pin_order is not None)
+
+    def unpinned(self) -> tuple[_Ranked, ...]:
+        return tuple(entry for entry in self.by_rank if entry.pin_order is None)
 
 
 @dataclass(frozen=True)
@@ -1982,8 +2016,9 @@ class Scheduler:
         # The starvation watchdog and get_state_snapshot().skip_counts read the
         # counter; no skip count installs a park (task 12326).
         self._skip_count: dict[str, int] = {}  # task_id -> consecutive top-skip count
-        # Per-pin pin_blocked cadence (task 6040): a pin's blocked episode
-        # ends when it dispatches or leaves the pin queue.
+        # Per-candidate pin_blocked cadence (task 6040): a pinned-tier
+        # candidate's blocked episode ends when it dispatches or leaves the
+        # pinned tier.
         self._pin_blocked = PinBlockedLimiter()
         # Per-candidate park_refused cadence (task 6328): an episode ends on a
         # dispatch, a refusal by anything else, or leaving candidacy.
@@ -2005,10 +2040,15 @@ class Scheduler:
         # lookup key.  Mirrors the _read_psi_sample-style constructor-vs-
         # instance-attr seam pattern used elsewhere in this class.
         self._state_snapshot_path: Path | None = state_snapshot_path
-        # Effective-priority cache: seeded from the last-written snapshot, then
-        # replaced at the end of each acquire_next tick so get_state_snapshot()
-        # can include it without re-fetching tasks.
-        self._last_effective_priorities: dict[str, str] = last_written_tiers(self._snapshot_path())
+        # Base-tier cache and pin reach (pinned_tier.py::PinReach): seeded from
+        # the last-written snapshot (PRD 6.2 start-up fill), then replaced at
+        # each acquire_next tick so get_state_snapshot() and task_priority()
+        # can read them without re-fetching tasks. Every internal reader keeps
+        # reading the base map; the reach says which tasks a pin reaches and at
+        # what order.
+        last_written = read_last_written(self._snapshot_path())
+        self._last_effective_priorities: dict[str, str] = dict(last_written.base_tiers)
+        self._last_pin_reach: PinReach = last_written.pin_reach
         # --- Priority-override state ---
         self._override_store: OverrideStore | None = override_store
         self._lookup_pins = LookupPins(
@@ -4117,8 +4157,12 @@ class Scheduler:
         delivers nothing, so the findings recur next tick.  A capped task
         waiting on a full cap is not re-delivered until a slot frees, and
         leaves the waiting cohort once it is a candidate that no longer fires
-        a pinning gate (a hot-reload) or the watchdog is disabled.  Every pass
-        ends by syncing the cap L1 with the cohort.  Called once per tick by
+        a pinning gate (a hot-reload) or the watchdog is disabled.  A
+        candidate already in the pinned tier, a prerequisite of a pin with no
+        pinned row of its own, fires no pinning gate (:meth:`_starvation_findings`),
+        and the scan never counts its lock refusals (:meth:`_scan`), so the
+        watchdog neither counts refusals for nor pins it (task 9939).  Every
+        pass ends by syncing the cap L1 with the cohort.  Called once per tick by
         ``_phase_starvation``, whose try/except keeps a watchdog failure from
         ever aborting the tick (PROPERTY 1).
         """
@@ -4136,7 +4180,7 @@ class Scheduler:
             1 for row in ctx.overrides.values()
             if row.pinned and row.source is OverrideSource.STARVATION_WATCHDOG
         )
-        all_findings = self._starvation_findings(candidates, ctx.overrides, now)
+        all_findings = self._starvation_findings(candidates, ctx.overrides, ctx.pin_reach, now)
         firing = {f.facts.task_id for f in all_findings if f.gate.pins}
         state.drop_waiting([
             tid for tid in state.waiting() if tid in candidates and tid not in firing
@@ -4207,12 +4251,21 @@ class Scheduler:
         self,
         candidates: Mapping[str, dict[str, Any]],
         overrides: Mapping[str, OverrideRow],
+        reach: PinReach,
         now: datetime,
     ) -> list[Finding]:
         """Classify every candidate not yet escalated or free to be pinned again; the predicate's firings.
 
         An escalated task free to be pinned again counts only on a pinning
-        gate: its first escalation still speaks for anything else.
+        gate: its first escalation still speaks for anything else.  A
+        pinning-gate firing is dropped for a task in the pinned tier only
+        through a pinned dependent (:meth:`PinReach.inherits_only` of the
+        tick's *reach*), an unfinished prerequisite of a pin with no stored
+        pin of its own: it is already ahead of every unpinned
+        candidate, so a watchdog pin would add nothing and take an auto-pin
+        slot (plans/priority-at-later-gates-prd.md D6).  A task with its own
+        pinned row is still reported as its owner's, and the non-pinning
+        gates still fire.
         """
         cfg = self.config.starvation_watchdog
         parks = self.lock_table.snapshot_parks()
@@ -4235,6 +4288,8 @@ class Scheduler:
             )
             gate = classify(facts, cfg)
             if gate is None or (escalated and not gate.pins):
+                continue
+            if gate.pins and reach.inherits_only(tid):
                 continue
             blockers = tuple(self.lock_table.blockers(tid, self._get_modules(task)))
             findings.append(Finding(facts, gate, blockers))
@@ -5599,8 +5654,9 @@ class Scheduler:
     ) -> None:
         """The park completion rule (task 5308): park whatever is still unparked.
 
-        Its one caller is the pin phase, for the head pin's reservation (task
-        6040), so *priority* is in practice a :class:`PinOrder`; the
+        Its one caller is the pin phase, for a head's reservation (task 6040;
+        a head is a pinned task or an unfinished prerequisite of one, task
+        9939), so *priority* is in practice a :class:`PinOrder`; the
         signature keeps the general :data:`ParkPriority`.  It alone decides the install rank, the remainder rule
         (:meth:`ModuleLockTable.unparked_modules`), each event's ``source``
         and how the events name the priority (:func:`priority_payload`).
@@ -7619,17 +7675,21 @@ class Scheduler:
         return _CONTINUE
 
     async def _phase_compute_priorities(self, ctx: TickContext) -> object:
-        """Build reverse index + compute effective priorities + CPM counts.
+        """Build reverse index + compute effective priorities, pin reach + CPM counts.
 
         Reads: ``ctx.tasks``, ``ctx.overrides``, ``ctx.tasks_by_id``,
-        ``ctx.status_map``. Writes: ``ctx.effective_priorities``,
-        ``ctx.transitive_counts``. Computed once per tick (O(N+E)).
-        Always continues.
+        ``ctx.status_map``. Writes: ``ctx.effective_priorities`` (the base
+        tiers, pins ignored, which score, parks and lock events read),
+        ``ctx.pin_reach`` (each pinned-tier task's pin order, own or
+        inherited) and ``ctx.transitive_counts``. Computed once per tick
+        (O(N+E)). Always continues.
         """
         read = self._read_priorities(ctx.tasks, ctx.tasks_by_id, ctx.status_map, ctx.overrides)
         self._last_effective_priorities = dict(read.effective_priorities)
+        self._last_pin_reach = read.pin_reach
         self._lookup_pins.adopt(ctx.overrides)
         ctx.effective_priorities = dict(read.effective_priorities)
+        ctx.pin_reach = read.pin_reach
         ctx.transitive_counts = dict(read.transitive_counts)
         return _CONTINUE
 
@@ -7640,7 +7700,7 @@ class Scheduler:
         status_map: dict[str, str],
         overrides: Mapping[str, OverrideRow],
     ) -> PriorityRead:
-        """The read part of the tier step: effective tiers (inheritance plus boosts) and CPM counts."""
+        """The read part of the tier step: base tiers (inheritance plus boosts), CPM counts and the pin reach."""
         reverse_index = self._build_reverse_index(tasks)
         override_boosts = {tid: row.boost_tier for tid, row in overrides.items() if row.boost_tier}
         return PriorityRead(
@@ -7649,6 +7709,9 @@ class Scheduler:
                 override_boosts=override_boosts or None,
             ),
             transitive_counts=self._compute_transitive_counts(tasks_by_id, reverse_index, status_map),
+            pin_reach=pin_reach(
+                tasks_by_id, reverse_index, status_map, PinsInForce.from_rows(overrides).orders,
+            ),
         )
 
     async def _phase_build_candidates(self, ctx: TickContext) -> object:
@@ -7661,10 +7724,10 @@ class Scheduler:
         Filters to pending
         tasks whose deps are all done and that aren't dispatched or in
         their post-requeue cooldown window. ``_dispatch_eligibility``
-        encapsulates all gates; the pin-dispatch loop calls it
-        too, and every other ``select_*`` phase of ``_TICK_PHASE_ORDER``
-        reads these candidates, so every dispatch path applies the same
-        gates (single source of truth). A task ``ctx.scope``
+        encapsulates all gates, and every ``select_*`` phase of
+        ``_TICK_PHASE_ORDER``, the pin phase included, reads these
+        candidates, so every dispatch path applies the same gates (single
+        source of truth). A task ``ctx.scope``
         does not admit is dropped first. Always continues.
         """
         candidates: list[dict] = []
@@ -7725,8 +7788,8 @@ class Scheduler:
         """
         # Already-landed pre-dispatch gate (task 2313) — consulted immediately
         # after the landed-outbox gate and unioned into the SAME gated_ids
-        # set, so the candidate filter below (read by the timed-gate and
-        # scored loops) and the pin loop honor a single source of truth (mirrors the _consult_landed_outbox
+        # set, so the candidate filter below (read by every select_* phase)
+        # honors a single source of truth (mirrors the _consult_landed_outbox
         # / gated_ids pattern verbatim). Catches out-of-band landings
         # (ancestry / merge-marker / content-equivalence) that never passed
         # through this orchestrator's own merge queue.
@@ -7900,110 +7963,78 @@ class Scheduler:
             self._last_dispatch_deferred_log = _now
 
     async def _phase_select_pins(self, ctx: TickContext) -> object:
-        """Pin-dispatch — try pinned tasks in pin_order ASC before scoring.
+        """Try the pinned tier: the head of the tick's one ranked order (plans/priority-at-later-gates-prd.md D6/D7).
 
-        Reads: ``ctx.overrides``, ``ctx.tasks_by_id``, ``ctx.status_map``,
-        ``ctx.external_cache``, ``ctx.external_resolver_failed``,
-        ``ctx.delivered_check_cache``, ``ctx.gated_ids``, ``ctx.psi_hold``,
-        ``ctx.effective_priorities``.
-        Writes: none on ctx (dispatch bookkeeping lives on ``self``).
-        Pinned candidates bypass scoring entirely but still respect lock
-        availability and eligibility checks (status, deps, cooldown).  A pin
-        never ACCRUES a skip count from this loop, but a pin dispatch settles
-        whatever it earned as a scored candidate
-        (``_settle_fairness_on_dispatch``).
+        Reads: ``ctx.candidates``, ``ctx.pin_reach``, ``ctx.overrides``,
+        ``ctx.psi_hold``, ``ctx.dropped_at_confirmation`` and the tick's
+        ranking (:meth:`_ranking`).  Writes: ``ctx.ranking`` on first use
+        (dispatch bookkeeping lives on ``self``).  The pinned tier is every
+        candidate a pin reaches: a pinned task, or an unfinished prerequisite
+        of one, at the smallest pin order among its pinned dependents.  It is
+        tried by pin order, a pin-reservation holder first inside one order
+        (so a score swap between ticks never moves the head), then score,
+        then the id tie-break, through the
+        same scan body as the scored phase (:meth:`_scan`), so a pinned-tier
+        candidate gets the park-borrowing retry in pin order.  A pin
+        dispatch settles whatever its task earned as a scored candidate
+        (``_settle_fairness_on_dispatch``).  Fairness is unchanged by a pin
+        (D6): the score-top, the best live candidate by score alone, is taken
+        before the scan, and a pinned-tier winner other than it bumps its
+        skip, exactly as a scored winner would.  A scan with no winner bumps
+        nobody here: the scored phase then bumps the score-top unless this
+        tick's store re-read dropped it or its own plan refused it this tick,
+        in either phase (``ctx.refused_by_plan``).
 
-        On a lock conflict the loop falls through to the next pin.  The first
-        ``pin_reservation_max_active`` lock-blocked, non-deterministic pins
-        are HEADS: each reserves its modules at its pin rank through
-        :meth:`_complete_parks` (task 6040), inline, so a later pin or scored
-        candidate this tick cannot take a module the head is waiting for.
-        This is the bounded exception described in
-        ``orchestrator/pin_reservation.py``'s module docstring.
+        On a lock conflict the scan falls through to the next entry.  The
+        first ``pin_reservation_max_active`` lock-blocked, non-deterministic
+        pinned-tier candidates are HEADS (:class:`PinHeads`): each reserves
+        its modules at its pin rank through :meth:`_complete_parks` (task
+        6040), inline, so a later candidate this tick cannot take a module
+        the head is waiting for.  This is the bounded exception described in
+        ``orchestrator/pin_reservation.py``'s module docstring; inherited
+        prerequisites compete for it by pin order and do not each get one.
         :meth:`_bound_pin_reservations` enforces that bound at phase start
         (so a PSI-held tick still applies it) and after each head reserves.
-        A pin the PSI hold defers keeps the reservation that bound left it,
-        so it still counts as a head: an exempt pin behind it then never
-        reserves only to be displaced in the same tick.
-        Every lock-blocked pin also reports ``pin_blocked``
-        (:meth:`_note_pin_blocked`).  A pin its own plan refuses (a
+        A pinned-tier candidate the PSI hold defers keeps the reservation
+        that bound left it, so it still counts as a head: an exempt one
+        behind it then never reserves only to be displaced in the same tick.
+        Every lock-blocked pinned-tier candidate also reports ``pin_blocked``
+        (:meth:`_note_pin_blocked`).  One its own plan refuses (a
         ``QueuedWorkRefusal``) is not lock-blocked, so it neither reserves
-        anew nor reports; like a PSI-deferred pin, it keeps the reservation
+        anew nor reports; like a PSI-deferred one, it keeps the reservation
         the bound left it and still counts as a head
         (:meth:`_holds_pin_reservation`).  With ``pin_reservations_enabled``
-        off, a blocked pin neither reserves nor reports, as before task 6040.
-        Returns ``TickOutcome(TaskAssignment)`` on a successful dispatch,
-        else ``_CONTINUE`` to fall through to the timed-gate and scored loops.
-        The dispatched row is the store's row re-read after the claim
-        (:meth:`_confirm_claim`): a pin the store no longer holds dispatchable
-        is skipped, not lock-blocked, and an unreadable store ends the tick.
+        off, a blocked one neither reserves nor reports, as before task 6040.
+        No pinned-tier candidate is ever counted as refused for the
+        starvation watchdog.  Returns ``TickOutcome(TaskAssignment)`` on a
+        successful dispatch, else ``_CONTINUE`` to fall through to the
+        timed-gate and scored phases, which never try a pinned-tier
+        candidate again this tick.  The dispatched row is the store's row
+        re-read after the claim (:meth:`_confirm_claim`): a candidate the
+        store no longer holds dispatchable is skipped, not lock-blocked, and
+        an unreadable store ends the tick.
 
         A tick restricted to a scope other than ANY skips this phase, so it
         neither dispatches a pin the scope does not admit nor releases pin
-        reservations; an admitted pinned task dispatches through
-        ``_phase_select_scored`` as an ordinary candidate.
+        reservations; an admitted pinned-tier task dispatches through
+        ``_phase_select_scored`` in rank order, with no pin duties.
         """
         if not self._override_store or ctx.scope is not DispatchScope.ANY:
             return _CONTINUE
-        queue = self._pin_queue(ctx)
-        reservable = tuple(
-            pin.task_id for pin in queue if not self.is_deterministic(pin.task)
-        )
-        self._pin_blocked.retain(pin.task_id for pin in queue)
+        pinned = self._ranking(ctx).pinned_tier() if self._has_pinned_tier(ctx) else ()
+        reservable = tuple(entry.task_id for entry in pinned if not self.is_deterministic(entry.task))
+        self._pin_blocked.retain(entry.task_id for entry in pinned)
         self._bound_pin_reservations(ctx, reservable)
-        heads = 0
-        for pin in queue:
-            if pin.task_id in self._dispatched:
-                # Started since the queue was built, while a pin's confirmation
-                # suspended this loop: not lock-blocked (invariant 11).
-                continue
-            if ctx.psi_hold and not self._exempt_from_psi_hold(pin.task):
-                # Dispatch-admission gate (task 2328, DA3/DA-D5): a pin
-                # doesn't reduce host load, so a pinned candidate is deferred
-                # exactly like a scored one (see `_exempt_from_psi_hold`).
-                # ctx.psi_hold and _note_heavy_deferral are the SAME
-                # once-per-tick decision/helper the timed-gate and scored
-                # loops use, so every loop shares one hold and one event.
-                self._note_heavy_deferral(ctx, ctx.psi_hold, pin.task_id)
-                if self._holds_pin_reservation(pin.task_id):
-                    heads += 1
-                continue
-            modules = self._get_modules(pin.task)
-            outcome = self._claim(pin.task_id, pin.task, modules)
-            if outcome is _ClaimOutcome.CLAIMED:
-                match await self._confirm_claim(ctx, pin.task_id, pin.task):
-                    case _DispatchRefusal.UNREADABLE:
-                        return TickOutcome(None)
-                    case _DispatchRefusal.NO_LONGER_DISPATCHABLE:
-                        continue
-                    case _ConfirmedClaim() as winner:
-                        await self._settle_dispatch(
-                            pin.task_id, modules, tier=pin.tier, signal=winner.signal,
-                        )
-                        return await self._finish_dispatch(
-                            pin.task_id, winner, modules, tier=pin.tier,
-                        )
-            if outcome is not _ClaimOutcome.LOCKS_REFUSED:
-                if self._holds_pin_reservation(pin.task_id):
-                    heads += 1
-                continue
-            if not self.config.pin_reservations_enabled:
-                continue
-            is_head = (
-                pin.task_id in reservable
-                and heads < self.config.pin_reservation_max_active
-            )
-            self._note_pin_blocked(pin, modules, head=is_head)
-            if is_head:
-                heads += 1
-                self._complete_parks(
-                    pin.task_id,
-                    modules,
-                    PinOrder(pin.pin_order),
-                    skip_count=self._skip_count.get(pin.task_id, 0),
-                )
-                self._bound_pin_reservations(ctx, reservable)
-        return _CONTINUE
+        if not pinned:
+            return _CONTINUE
+        heads = PinHeads(reservable, cap=self.config.pin_reservation_max_active)
+        outcome = await self._scan(ctx, pinned, top=self._score_top(ctx), heads=heads)
+        return outcome if isinstance(outcome, TickOutcome) else _CONTINUE
+
+    @staticmethod
+    def _has_pinned_tier(ctx: TickContext) -> bool:
+        """Whether any candidate of the tick is in the pinned tier; with none, the pin phase ranks nothing."""
+        return any(str(task.get('id', '')) in ctx.pin_reach.orders for task in ctx.candidates)
 
     def _holds_pin_reservation(self, task_id: str) -> bool:
         """A pin keeping the reservation :meth:`_bound_pin_reservations` left it still counts as a head."""
@@ -8103,9 +8134,9 @@ class Scheduler:
         return _CONTINUE
 
     def _note_pin_blocked(
-        self, pin: _PinCandidate, modules: list[str], *, head: bool
+        self, task_id: str, pin_order: int, modules: list[str], *, head: bool
     ) -> None:
-        """Emit ``pin_blocked`` for a lock-blocked *pin* when its cadence is due.
+        """Emit ``pin_blocked`` for a lock-blocked pinned-tier candidate when its cadence is due.
 
         Called before a head reserves, so ``blockers`` names exactly what
         refused this acquire (:meth:`ModuleLockTable.blockers`), never the
@@ -8113,19 +8144,19 @@ class Scheduler:
         once per ``pin_blocked_emit_interval_secs``, read at tick time.
         """
         if not self._pin_blocked.due(
-            pin.task_id,
+            task_id,
             now=self._time_source(),
             interval=self.config.pin_blocked_emit_interval_secs,
         ):
             return
-        blockers = self.lock_table.blockers(pin.task_id, modules)
+        blockers = self.lock_table.blockers(task_id, modules)
         if self.event_store:
             self.event_store.emit(
                 EventType.pin_blocked,
-                task_id=pin.task_id,
+                task_id=task_id,
                 data={
-                    'task_id': pin.task_id,
-                    'pin_order': pin.pin_order,
+                    'task_id': task_id,
+                    'pin_order': pin_order,
                     'head': head,
                     'blockers': [blocker.as_payload() for blocker in blockers],
                 },
@@ -8136,15 +8167,15 @@ class Scheduler:
     ) -> None:
         """Release every pin reservation the pin phase no longer keeps.
 
-        *reservable* lists the non-deterministic pin-queue entries in queue
-        order.  The kept owners are the first ``pin_reservation_max_active``
+        *reservable* lists the non-deterministic pinned-tier candidates in
+        rank order.  The kept owners are the first ``pin_reservation_max_active``
         reservation owners in that order — none when the kill switch is off.
         Every other pin owner loses its pin reservation through
         :meth:`_expire_parks`, with its :func:`pin_release_reason`.  Only the
         pin entries go: the owner's tier parks stay where they were.
 
         Order inside the loop is safe: when a head reserves, every reservable
-        pin ahead of it in the queue has already been tried this tick, so the
+        candidate ahead of it in rank order has already been tried this tick, so the
         cap keeps this tick's heads first, and a displaced pin is outranked by
         the head's pin rank on every key they share.  (Pins with no stored
         pin_order tie at one rank, and tied pins resolve by the park key's id
@@ -8166,40 +8197,16 @@ class Scheduler:
         def _release_reason(owner: str) -> str | None:
             if owner not in released:
                 return None
-            row = ctx.overrides.get(owner)
             task = ctx.tasks_by_id.get(owner)
             return pin_release_reason(
                 enabled=enabled,
                 reservable=owner in reservable,
-                pinned=row is not None and row.pinned,
+                pinned=owner in ctx.pin_reach.orders,
                 gated=owner in ctx.gated_ids,
                 deterministic=task is not None and self.is_deterministic(task),
             )
 
         self._expire_parks(_release_reason, source=ReservationSource.PIN)
-
-    def _dispatch_candidacy(self, ctx: TickContext, tid: str) -> tuple[bool, str | None]:
-        """Whether *tid* is a dispatch candidate this tick, with its cooldown signal.
-
-        A candidate is in ``ctx.tasks_by_id``, passes
-        :meth:`_eligible_for_dispatch` with this tick's caches (the same
-        helper as the scored loop, so a new gate reaches every path) and is
-        not landed-outbox gated.
-        """
-        task = ctx.tasks_by_id.get(tid)
-        if task is None:
-            return False, None
-        verdict = self._tick_eligibility(ctx, task, tid)
-        if not verdict.eligible:
-            return False, None
-        signal = verdict.signal
-        if tid in ctx.gated_ids:
-            # Landed-outbox gate (task 2156, SD-1/B5): this task's merge
-            # already landed on main and is being driven to done inline —
-            # skip it here too so the pin paths and the scored loop share
-            # the one gated_ids source of truth.
-            return False, None
-        return True, signal
 
     def _tick_eligibility(self, ctx: TickContext, task: dict, tid: str) -> DispatchEligibility:
         """:meth:`_dispatch_eligibility` with this tick's caches and queued-work reads; a reserve hold is recorded in ``ctx.reserve_holds``."""
@@ -8216,33 +8223,6 @@ class Scheduler:
         if verdict.reserve_hold is not None:
             ctx.reserve_holds[tid] = verdict.reserve_hold
         return verdict
-
-    def _pin_queue(self, ctx: TickContext) -> list[_PinCandidate]:
-        """Pinned tasks that may dispatch this tick, in pin_order ASC.
-
-        A pin is queued when its override row is pinned and its task is a
-        dispatch candidate (:meth:`_dispatch_candidacy`).  A row with no
-        stored pin_order counts as 0; ties keep the override store's row
-        order, as they did before task 6040.  This order is the only one the
-        pin phase uses: it picks the heads and the reservations the cap
-        keeps.
-        """
-        queue: list[_PinCandidate] = []
-        for tid, row in ctx.overrides.items():
-            if not row.pinned:
-                continue
-            candidate, signal = self._dispatch_candidacy(ctx, tid)
-            if not candidate:
-                continue
-            task = ctx.tasks_by_id[tid]
-            queue.append(_PinCandidate(
-                task_id=tid,
-                task=task,
-                pin_order=row.pin_order if row.pin_order is not None else 0,
-                tier=ctx.tier_of(tid, task),
-                signal=signal,
-            ))
-        return sorted(queue, key=lambda pin: pin.pin_order)
 
     async def _settle_dispatch(
         self, task_id: str, modules: list[str], *, tier: str, signal: str | None,
@@ -8362,24 +8342,31 @@ class Scheduler:
         return scored
 
     async def _phase_select_scored(self, ctx: TickContext) -> object:
-        """Score each candidate and dispatch the best available.
+        """Dispatch the best available unpinned candidate, in score order.
 
         First starts a continuity-probe refresh when one is due, never waiting
         on it.  Reads: ``ctx.candidates``, ``ctx.effective_priorities``,
-        ``ctx.max_id``, ``ctx.transitive_counts``, ``ctx.psi_hold``,
-        ``ctx.candidate_signals``. Writes: none on ctx (dispatch
-        bookkeeping lives on ``self``). ALWAYS terminal — returns
+        ``ctx.pin_reach``, ``ctx.max_id``, ``ctx.transitive_counts``,
+        ``ctx.psi_hold``, ``ctx.candidate_signals`` and the tick's ranking
+        (:meth:`_ranking`). Writes: ``ctx.ranking`` on first use
+        (dispatch bookkeeping lives on ``self``). On an ANY tick it scans the
+        unpinned rest of the ranked order (the pinned tier was tried by
+        ``_phase_select_pins``); a scoped tick scans the whole ranked order,
+        with no pin duties. ALWAYS terminal — returns
         ``TickOutcome(TaskAssignment)`` on a successful dispatch, or
-        ``TickOutcome(None)`` once the loop is exhausted with no acquire
-        (the top candidate's skip counter is bumped either way it is
-        passed over, unless confirmation dropped it or its own plan refused
-        it). Only a candidate refused its locks counts as refused for the
-        starvation watchdog and the park refusals. When every candidate
-        was started since the ready list was built it returns
-        ``TickOutcome(None)`` at once, bumping no skip and writing no
-        snapshot. Higher score wins; equal scores dispatch the numerically
-        smaller (older) id first, and non-numeric ids after every numeric
-        one, in string order.
+        ``TickOutcome(None)`` once the scan is exhausted with no acquire
+        (the score-top's skip counter is bumped either way it is passed
+        over, unless confirmation dropped it or its own plan refused it this
+        tick, in either phase).
+        The score-top is the best live candidate by score alone, pinned-tier
+        or not, so a pin changes nobody's fairness (D6). Only an unpinned
+        candidate refused its locks counts as refused for the starvation
+        watchdog; every candidate refused its locks feeds the park
+        refusals. When every candidate was started since the ready list was
+        built it returns ``TickOutcome(None)`` at once, bumping no skip and
+        writing no snapshot. Higher score wins; equal scores dispatch the
+        numerically smaller (older) id first, and non-numeric ids after every
+        numeric one, in string order.
 
         The dispatched row is the store's row, re-read after the claim
         (:meth:`_confirm_claim`): a winner the store no longer holds
@@ -8387,6 +8374,7 @@ class Scheduler:
         store ends the tick with nothing dispatched.
         """
         self._poll_work_product()
+        ranking = self._ranking(ctx)
         # A scoped tick's candidates are filtered (task 8480), so only an ANY
         # tick can tell that a task has left candidacy.
         if ctx.scope is DispatchScope.ANY:
@@ -8394,36 +8382,91 @@ class Scheduler:
         # A task started since the ready list was built (by a claim that ran
         # while this pass was suspended) is neither claimed, counted as
         # refused, nor passed over as the top (invariant 11).  It holds per
-        # iteration below too: confirming a winner (_confirm_claim) can
-        # suspend the scan.  A pin or timed gate the store refused earlier
-        # this tick is not claimed and re-read a second time.
-        scored = [
-            entry for entry in self._score_candidates(ctx)
-            if entry[1] not in self._dispatched and entry[1] not in ctx.dropped_at_confirmation
-        ]
-        if not scored:
+        # entry in the scan too: confirming a winner (_confirm_claim) can
+        # suspend it.  A pin or timed gate the store refused earlier this
+        # tick is not claimed and re-read a second time.
+        top = self._score_top(ctx)
+        if top is None:
             return TickOutcome(None)
 
         # DEBUG: log the top 3 so α/β tuning is post-hoc diagnosable.
         if logger.isEnabledFor(logging.DEBUG):
-            top3 = scored[:3]
+            live = [entry for entry in ranking.by_score if self._live(ctx, entry.task_id)]
             logger.debug(
                 'acquire_next top candidates: %s',
                 [
-                    {
-                        'id': e[1],
-                        'score': round(e[0], 2),
-                        'pri': e[3],
-                    }
-                    for e in top3
+                    {'id': e.task_id, 'score': round(e.score, 2), 'pri': e.tier}
+                    for e in live[:3]
                 ],
             )
 
-        # Strict top is the highest-scoring eligible candidate.  We track it
-        # for the top-skip counter.
-        top_score, top_id, top_task, top_pri = scored[0]
-        top_modules = self._get_modules(top_task)
+        entries = ranking.unpinned() if ctx.scope is DispatchScope.ANY else ranking.by_rank
+        outcome = await self._scan(ctx, entries, top=top, heads=None)
+        if isinstance(outcome, TickOutcome):
+            return outcome
+        # Scan exhausted with no dispatch — the top was also skipped.
+        self._bump_passed_over_top(ctx, top.task_id, self._get_modules(top.task), top.tier)
+        await self._write_snapshot_best_effort()
+        return TickOutcome(None)
 
+    def _live(self, ctx: TickContext, task_id: str) -> bool:
+        """Not started since the ready list was built, and not dropped by a store re-read this tick."""
+        return task_id not in self._dispatched and task_id not in ctx.dropped_at_confirmation
+
+    def _score_top(self, ctx: TickContext) -> _Ranked | None:
+        """The tick's score-top: its best live candidate by score alone, pinned-tier or not, the one a winner passes over (D6)."""
+        return next(
+            (entry for entry in self._ranking(ctx).by_score if self._live(ctx, entry.task_id)),
+            None,
+        )
+
+    def _ranking(self, ctx: TickContext) -> _Ranking:
+        """The tick's ranked candidates, scored once per tick (so the anchor-coverage gate runs at most once).
+
+        Starts no continuity-probe refresh: the scored phase does, as before
+        task 9939, so a tick a pin ends starts none.  The pin reservations it
+        ranks holders by are those standing when it is first built, before
+        the pin phase bounds them, so a holder keeps its place inside its pin
+        order.
+        """
+        if ctx.ranking is None:
+            by_score = tuple(
+                _Ranked(score, tid, task, tier, ctx.pin_reach.orders.get(tid))
+                for score, tid, task, tier in self._score_candidates(ctx)
+            )
+            holders = self.lock_table.snapshot_pin_reservations().keys()
+            ctx.ranking = _Ranking(
+                by_score=by_score,
+                by_rank=tuple(sorted(
+                    by_score,
+                    key=lambda e: dispatch_rank(
+                        e.pin_order, e.score, e.task_id, holds_pin=e.task_id in holders,
+                    ),
+                )),
+            )
+        return ctx.ranking
+
+    async def _scan(
+        self,
+        ctx: TickContext,
+        entries: Iterable[_Ranked],
+        *,
+        top: _Ranked | None,
+        heads: PinHeads | None,
+    ) -> TickOutcome | None:
+        """Try *entries* in order and dispatch the first the gates admit: the one scan body of the pin and scored phases.
+
+        Every entry is claimed through :meth:`_claim_with_backfill`, so a
+        lock-refused one gets the park-borrowing retry in its rank.  With
+        *heads* given, a lock-blocked pinned-tier entry takes the pin duties
+        (:meth:`_take_pin_duties`); a pinned-tier entry is never counted as
+        refused for the starvation watchdog. With *top* given, a winner other
+        than it bumps its skip. An entry its own plan refuses is recorded in
+        ``ctx.refused_by_plan``, which every later bump this tick consults.
+        Returns the dispatch's ``TickOutcome`` (``TickOutcome(None)`` when the
+        store re-read fails), else None: the scan dispatched nothing.
+        """
+        top_modules = self._get_modules(top.task) if top is not None else []
         # One scan, one memo for admission's read-only inputs (task 3823 /
         # PRD C7).  Park and hold state does not move between the loop's
         # awaits, so every candidate would otherwise re-derive an identical
@@ -8432,32 +8475,40 @@ class Scheduler:
         # a stale gap into the next tick — the memo must never outlive the
         # state it read.
         self._backfill_scan_cache = _BackfillScanCache()
-        # Candidates refused their locks above this scan's winner, for the
-        # starvation watchdog's lock_refused gate.  PSI-deferred candidates
-        # never tried, and a scan with no winner credits nobody.  A plan
-        # refusal is not lock contention (the plan, not the lock table,
-        # refused it), so it is neither.
+        # Unpinned candidates refused their locks above this scan's winner,
+        # for the starvation watchdog's lock_refused gate.  PSI-deferred
+        # candidates never tried, and a scan with no winner credits nobody.
+        # A plan refusal is not lock contention (the plan, not the lock
+        # table, refused it), so it is neither.
         refused: list[str] = []
-        refused_by_plan: set[str] = set()
         try:
-            for _score, task_id, task, pri in scored:
-                if task_id in self._dispatched:
+            for entry in entries:
+                task_id, task = entry.task_id, entry.task
+                if not self._live(ctx, task_id):
                     continue
+                pin_heads = heads if entry.pin_order is not None else None
                 if ctx.psi_hold and not self._exempt_from_psi_hold(task):
                     # Dispatch-admission gate (DA3): a per-candidate `continue`,
                     # so exempt candidates ranked behind this one (see
                     # `_exempt_from_psi_hold`) still get a turn.
                     self._note_heavy_deferral(ctx, ctx.psi_hold, task_id)
+                    if pin_heads is not None and self._holds_pin_reservation(task_id):
+                        pin_heads.keep()
                     continue
                 modules = self._get_modules(task)
                 outcome, grant = self._claim_with_backfill(task_id, task, modules)
                 if outcome is _ClaimOutcome.LOCKS_REFUSED:
-                    refused.append(task_id)
-                    self._note_park_refusal(ctx, task_id, modules, pri)
+                    self._note_park_refusal(ctx, task_id, modules, entry.tier)
+                    if entry.pin_order is None:
+                        refused.append(task_id)
+                    elif pin_heads is not None:
+                        self._take_pin_duties(ctx, entry, entry.pin_order, modules, pin_heads)
                     continue
-                if isinstance(outcome, QueuedWorkRefusal):
-                    refused_by_plan.add(task_id)
                 if outcome is not _ClaimOutcome.CLAIMED:
+                    if isinstance(outcome, QueuedWorkRefusal):
+                        ctx.refused_by_plan.add(task_id)
+                    if pin_heads is not None and self._holds_pin_reservation(task_id):
+                        pin_heads.keep()
                     continue
                 match await self._confirm_claim(ctx, task_id, task):
                     case _DispatchRefusal.UNREADABLE:
@@ -8470,25 +8521,39 @@ class Scheduler:
                     case _ConfirmedClaim() as winner:
                         self._watchdog_state.note_scan(refused)
                         # Settle the winner, then count the passed-over top's skip.
-                        await self._settle_dispatch(task_id, modules, tier=pri, signal=winner.signal)
-                        if task_id != top_id:
-                            self._bump_passed_over_top(
-                                top_id, top_modules, top_pri,
-                                dropped=ctx.dropped_at_confirmation, refused_by_plan=refused_by_plan,
-                            )
+                        await self._settle_dispatch(task_id, modules, tier=entry.tier, signal=winner.signal)
+                        if top is not None and task_id != top.task_id:
+                            self._bump_passed_over_top(ctx, top.task_id, top_modules, top.tier)
                         if grant is not None:
                             self._record_backfill_grant(grant)
-                        return await self._finish_dispatch(task_id, winner, modules, tier=pri)
+                        return await self._finish_dispatch(task_id, winner, modules, tier=entry.tier)
         finally:
             self._backfill_scan_cache = None
+        return None
 
-        # Loop exhausted with no dispatch — top candidate was also skipped.
-        self._bump_passed_over_top(
-            top_id, top_modules, top_pri,
-            dropped=ctx.dropped_at_confirmation, refused_by_plan=refused_by_plan,
+    def _take_pin_duties(
+        self, ctx: TickContext, entry: _Ranked, pin_order: int, modules: list[str], heads: PinHeads,
+    ) -> None:
+        """The pin duties of a lock-blocked pinned-tier candidate: report ``pin_blocked``, and reserve when it is a head.
+
+        A head reserves its modules at its pin rank (:meth:`_complete_parks`),
+        then the bound is re-applied; parks moved, so the scan's backfill memo
+        starts over.  Nothing happens with ``pin_reservations_enabled`` off.
+        """
+        if not self.config.pin_reservations_enabled:
+            return
+        is_head = heads.admit(entry.task_id)
+        self._note_pin_blocked(entry.task_id, pin_order, modules, head=is_head)
+        if not is_head:
+            return
+        self._complete_parks(
+            entry.task_id,
+            modules,
+            PinOrder(pin_order),
+            skip_count=self._skip_count.get(entry.task_id, 0),
         )
-        await self._write_snapshot_best_effort()
-        return TickOutcome(None)
+        self._bound_pin_reservations(ctx, heads.reservable)
+        self._backfill_scan_cache = _BackfillScanCache()
 
     def _claim_with_backfill(
         self, task_id: str, task: dict, modules: list[str],
@@ -8515,21 +8580,21 @@ class Scheduler:
         return outcome, grant if outcome is _ClaimOutcome.CLAIMED else None
 
     def _bump_passed_over_top(
-        self,
-        top_id: str,
-        top_modules: list[str],
-        top_pri: str,
-        *,
-        dropped: Collection[str],
-        refused_by_plan: Collection[str],
+        self, ctx: TickContext, top_id: str, top_modules: list[str], top_pri: str,
     ) -> None:
-        """Bump the scan's top as passed over, unless confirmation *dropped* it, its own plan refused it, or it was started meanwhile (invariant 11).
+        """Bump the tick's top as passed over, unless this tick's store re-read dropped it, its own plan refused it this tick, or it was started meanwhile (invariant 11).
 
         A plan refusal (a ``QueuedWorkRefusal``) is not lock contention: the
         plan, not the lock table, refused the top, so a skip would not change
-        the answer.
+        the answer.  Both records are tick-wide (``ctx.dropped_at_confirmation``,
+        ``ctx.refused_by_plan``), so a refusal the pin phase met reaches the
+        scored phase's bump.
         """
-        if top_id in dropped or top_id in refused_by_plan or top_id in self._dispatched:
+        if (
+            top_id in ctx.dropped_at_confirmation
+            or top_id in ctx.refused_by_plan
+            or top_id in self._dispatched
+        ):
             return
         self._bump_skip(top_id, top_modules, top_pri)
 
@@ -8922,10 +8987,14 @@ class Scheduler:
         The start order is the ``select_*`` phases of ``_TICK_PHASE_ORDER``:
         the main-health-fix pin goes first (``_phase_select_main_health_fix``),
         then a task whose restored hold waits for a start
-        (``_phase_select_start_first``), then the other pinned tasks, then timed gates
-        (orchestrator/timed_gates.py), then candidates in
+        (``_phase_select_start_first``), then the pinned tier
+        (``_phase_select_pins``: every pinned task and every unfinished
+        prerequisite of one, by pin order, then score), then timed gates
+        (orchestrator/timed_gates.py), then the unpinned candidates in
         ``_score_candidates()`` order: tier base is dominant, and age + CPM
-        (+ continuity) bonuses order tasks within a tier.
+        (+ continuity) bonuses order tasks within a tier.  The pin and scored
+        phases consume one ranked order (:meth:`_ranking`) through one scan
+        body (:meth:`_scan`); the score-top still accrues the skip.
 
         A *scope* other than ANY restricts this tick's dispatch to the tasks
         the scope admits (the harness passes MAIN_HEALTH_FIX when only the
@@ -9119,15 +9188,20 @@ class Scheduler:
     def task_priority(self, task_id: str) -> TaskPriority:
         """*task_id*'s effective tier, base tier and pin, read from this scheduler's memory.
 
-        The base tier is the one :meth:`get_state_snapshot` exports as
-        ``effective_priorities`` (unknown for a task no tick ranked); the pin
-        comes from the lookup's own pin map (unknown when no override store is
-        wired); the age anchor is the task's first-eligible stamp, also read
-        from memory (eligibility_clock.py::EligibilityClock.first_eligible_at).
-        A pure dict read: never touches the override store.
+        The base tier and an inherited pin (the order a pinned dependent passes
+        down) are the last tick's, as :meth:`get_state_snapshot` exports them
+        in ``base_tiers`` and ``pin_orders`` (unknown for a task no tick
+        ranked); the task's own pin comes from the lookup's own pin map, kept
+        fresh while paused (unknown when no override store is wired); the age
+        anchor is the task's first-eligible stamp, also read from memory
+        (eligibility_clock.py::EligibilityClock.first_eligible_at). A pure dict
+        read: never touches the override store.
         """
         return replace(
-            self._lookup_pins.priority(task_id, self._last_effective_priorities.get(task_id)),
+            self._lookup_pins.priority(
+                task_id, self._last_effective_priorities.get(task_id),
+                inherited=self._last_pin_reach.inherited(task_id),
+            ),
             age_anchor=self._eligibility.first_eligible_at(task_id),
         )
 
@@ -9137,6 +9211,8 @@ class Scheduler:
         Field shapes live in shared/src/shared/scheduler_state.py::SchedulerStateSnapshot.
         ``parks`` reports every active top, pin reservations included;
         ``pin_reservations`` lists the pin-ranked park entries, top or buried.
+        ``effective_priorities`` is the last tick's base tiers with every
+        pinned-tier task (own or inherited pin) read as ``'pinned'``.
         """
         pin_queue: list[PinQueueEntry] = []
         if self._override_store:
@@ -9180,7 +9256,9 @@ class Scheduler:
                 for module, entries in self.lock_table.snapshot_park_stacks().items()
             },
             pin_reservations=_park_records(self.lock_table.snapshot_pin_reservations()),
-            effective_priorities=dict(self._last_effective_priorities),
+            effective_priorities=combined_tiers(self._last_effective_priorities, self._last_pin_reach.orders),
+            pin_orders=dict(self._last_pin_reach.orders),
+            base_tiers=dict(self._last_effective_priorities),
             pin_queue=tuple(pin_queue),
             start_first_queue=self._start_first_queue(),
             overrides=overrides,

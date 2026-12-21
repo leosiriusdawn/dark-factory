@@ -18,6 +18,7 @@ Shape contract (returned by collect_scheduler_state):
         reserve_now        bool        from snapshot.overrides
         boost_tier         str | None  from snapshot.overrides
         ttl_until          str | None  from snapshot.overrides
+        pin_order          int | None  from snapshot.pin_orders: the pinned tier's order, own or inherited
         project            str | None  display label for the owning project
         project_root       str | None  absolute path to the owning project root
 
@@ -591,6 +592,7 @@ def _stranded_park_rows(
             'reserve_now': False,
             'boost_tier': None,
             'ttl_until': None,
+            'pin_order': None,
             'project': project,
             'project_root': project_root,
             # Stranded markers — consumed by the JSX alert banner + future evict button
@@ -622,7 +624,9 @@ def _compose_rows(
     the contention view — they hold no scheduler locks.
 
     Snapshot fields consumed: ``skip_counts``, ``parks``, ``effective_priorities``,
-    ``overrides``.
+    ``overrides``, ``pin_orders``.  ``effective_priorities`` reads 'pinned'
+    for every pinned-tier task, own pin or inherited from a pinned dependent;
+    ``pinned`` is the task's own override row and ``pin_order`` its tier order.
 
     *now* is the reference timestamp for park-age computation, resolved via
     :func:`dashboard.data.utils.resolve_now`; pass an explicit value to share
@@ -674,6 +678,7 @@ def _compose_rows(
             'reserve_now': ov.reserve_now,
             'boost_tier': ov.boost_tier,
             'ttl_until': ov.ttl_until,
+            'pin_order': snapshot.pin_orders.get(tid),
             # project/project_root are copied verbatim so the React drawer's
             # ActionsPanel.submit and ActivePinsStrip unpin handlers can supply
             # the correct project_root in override/clear-override POSTs.

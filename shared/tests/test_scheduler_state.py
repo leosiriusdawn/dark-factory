@@ -42,6 +42,8 @@ _SNAPSHOT_KEYS = {
     'park_stacks',
     'pin_reservations',
     'effective_priorities',
+    'pin_orders',
+    'base_tiers',
     'pin_queue',
     'start_first_queue',
     'overrides',
@@ -141,6 +143,8 @@ class TestEmpty:
             'park_stacks': {},
             'pin_reservations': {},
             'effective_priorities': {},
+            'pin_orders': {},
+            'base_tiers': {},
             'pin_queue': [],
             'start_first_queue': [],
             'overrides': {},
@@ -253,6 +257,30 @@ class TestWireShape:
             ),
         )
         assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(snap.to_json()))) == snap
+
+
+class TestPinnedTier:
+    """Each pinned-tier task's pin order and each ranked task's base tier (task 9939)."""
+
+    def test_pin_orders_and_base_tiers_round_trip(self) -> None:
+        snap = SchedulerStateSnapshot(
+            effective_priorities={'A': 'pinned', 'B': 'pinned'},
+            pin_orders={'A': 2, 'B': 2},
+            base_tiers={'A': 'low', 'B': 'medium'},
+        )
+        wire = snap.to_json()
+        assert wire['pin_orders'] == {'A': 2, 'B': 2}
+        assert wire['base_tiers'] == {'A': 'low', 'B': 'medium'}
+        assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(wire))) == snap
+
+    def test_an_older_producers_wire_form_parses_with_both_empty(self) -> None:
+        wire = SchedulerStateSnapshot(effective_priorities={'A': 'low'}).to_json()
+        del wire['pin_orders']
+        del wire['base_tiers']
+        snap = SchedulerStateSnapshot.from_json(wire)
+        assert snap.pin_orders == {}
+        assert snap.base_tiers == {}
+        assert snap.effective_priorities == {'A': 'low'}
 
 
 class TestHolderRolesAndBuiltOn:

@@ -669,6 +669,88 @@ async def test_a_main_health_fix_row_is_reported_as_its_owners(
     assert event['auto_pinned'] is False
 
 
+# ---------------------------------------------------------------------------
+# Row 24: a pinned-tier candidate is neither counted as refused nor auto-pinned
+# (task 9939, plans/priority-at-later-gates-prd.md D6)
+# ---------------------------------------------------------------------------
+
+
+def _prerequisite_of_pinned_b() -> list[dict]:
+    """A (high, hot/b.py) is the unfinished prerequisite of B (medium), so a pin on B reaches A."""
+    b = _task('B', 'medium', 'free/b.py')
+    b['dependencies'] = ['A']
+    return [_task('A', 'high', 'hot/b.py'), b]
+
+
+def _pinning_gate_events(rig: _Rig, task_id: str) -> list[dict]:
+    return [e for e in rig.detected(task_id) if e['gate'] in ('dual', 'lock_refused')]
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_tier_prerequisite_is_never_auto_pinned(schedulers: Schedulers, tmp_path: Path) -> None:
+    """A is pinned-tier through B's operator pin and the score-top, but has no row of its own.
+
+    X, pinned ahead of B and also lock-blocked, is the one pin-reservation
+    head, so A owns no park and reaches the skip gate like any candidate.
+    """
+    rig = _rig(schedulers, tmp_path)
+    rig.set_tasks([_seed(), _task('X', 'medium', 'hot/a.py'), *_prerequisite_of_pinned_b()])
+    assert await rig.tick_id() == '0'
+    for tid in ('X', 'B'):
+        rig.overrides.set_override(rig.root, tid, pinned=True)
+    rig.advance(FLOOR)
+
+    threshold = rig.scheduler.config.starvation_watchdog.skip_threshold
+    for _ in range(threshold + 2):
+        await rig.tick_with_low_winner()
+
+    assert rig.scheduler.get_state_snapshot().skip_counts['A'] > threshold, 'fairness is unchanged'
+    assert rig.watchdog_pins() == []
+    assert 'A' not in rig.override_rows()
+    assert _pinning_gate_events(rig, 'A') == []
+
+
+async def _tick_with_pinned_tier_low_winner(rig: _Rig, dependent: str) -> None:
+    """One scan in which a fresh low prerequisite of *dependent* wins the pin phase below A."""
+    low = rig.fresh_low()
+    rig.tasks.append(low)
+    for task in rig.tasks:
+        if task['id'] == dependent:
+            task['dependencies'].append(low['id'])
+    assert await rig.tick_id() == low['id']
+
+
+@pytest.mark.asyncio
+async def test_refusals_met_in_the_pinned_tier_are_never_counted(schedulers: Schedulers, tmp_path: Path) -> None:
+    """A is refused hot/b.py in pin-phase scans that a lower-ranked pinned-tier task wins.
+
+    Those refusals are never counted: once B is unpinned, A fires
+    ``lock_refused`` only after it has been refused ``skip_threshold`` times
+    outside the pinned tier.
+    """
+    rig = _rig(schedulers, tmp_path)
+    rig.set_tasks([_seed(), *_prerequisite_of_pinned_b()])
+    assert await rig.tick_id() == '0'
+    rig.overrides.set_override(rig.root, 'B', pinned=True)
+    rig.advance(FLOOR)
+    # A fresh critical task is the score-top, so A accrues no skips.
+    rig.tasks.append(_task('T', 'critical', 'hot/a.py'))
+    threshold = rig.scheduler.config.starvation_watchdog.skip_threshold
+    for _ in range(threshold):
+        await _tick_with_pinned_tier_low_winner(rig, 'B')
+    assert rig.scheduler.get_state_snapshot().skip_counts.get('A', 0) == 0
+
+    rig.overrides.clear_override(rig.root, 'B', field='pinned')
+    for _ in range(threshold):
+        await rig.tick_with_low_winner()
+    assert _pinning_gate_events(rig, 'A') == [], 'no refusal met in the pinned tier was counted'
+
+    await rig.tick_with_low_winner()
+    [event] = rig.detected('A')
+    assert event['gate'] == 'lock_refused'
+    assert event['lock_refusals'] == threshold
+
+
 class _GrantLandsBeforeTheWatchdogPin(OverrideStore):
     """A main-health grant lands between the tick's override read and the watchdog insert."""
 
