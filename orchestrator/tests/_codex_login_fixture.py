@@ -73,6 +73,13 @@ def write_symlinked_chatgpt_login(codex_home: Path) -> Path:
     return link
 
 
+def write_codex_home(root: Path) -> Path:
+    """A codex home in the symlinked ChatGPT layout with an installation_id: what a sandboxed codex dispatch is granted."""
+    write_symlinked_chatgpt_login(root)
+    (root / 'installation_id').write_text('fake-installation-id\n')
+    return root
+
+
 def write_api_key_login(codex_home: Path, key: str) -> Path:
     """An API-key-mode login (what `codex login --with-api-key` writes) in *codex_home*."""
     return _write_auth(codex_home, {'auth_mode': 'apikey', 'OPENAI_API_KEY': key})
