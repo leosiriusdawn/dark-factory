@@ -568,20 +568,6 @@ class RepairResult(NamedTuple):
     coverage: AuditCoverage
 
 
-# THE ONE error type the live re-read may answer with that asserts a task's
-# absence with CONFIDENCE, as opposed to a backend or transport condition (a
-# locked database, a timeout, a ReconciliationBacklogExceeded — all wrapped
-# into the same answered shape by @mcp_tool_errors) that merely answers but
-# says nothing about whether the task exists. Compared for EQUALITY,
-# deliberately, mirroring TERMINAL_STATUSES's allowlist reasoning above: an
-# error_type this repair does not recognise fails CLOSED (the candidate is
-# reported as unjudged) rather than being read as "task missing" on the
-# strength of a bare `answered=True`. McpErrorType.TASK_NOT_FOUND is the ONLY
-# error get_task raises for a definitive zero-row absence
-# (sqlite_task_backend.py's get_task: "the query executed successfully and
-# found nothing" — a connect/execute outage is a different exception, raised
-# earlier, by ensure_connected()).
-
 # Tolerate a one-off blip (a single candidate timing out) but not an
 # unbounded retry against a server that has already stopped answering usably:
 # McpToolSession's default timeout is 30s, so re-dialling for every remaining
@@ -792,14 +778,12 @@ async def repair_project(
             # exception into exactly that shape. A locked database, a
             # timeout, a ReconciliationBacklogExceeded all "answer" with an
             # error_type that says nothing about whether the task exists.
-            # TaskNotFoundError is the one exception get_task raises for a
-            # DEFINITIVE zero-row absence (sqlite_task_backend.py's
-            # get_task: "the query executed successfully and found nothing"
-            # — a connect/execute outage is a different exception, raised
-            # earlier, by ensure_connected()) — so only that error_type earns
-            # the benign, named SKIP_MISSING. Every other answered error, and
-            # every unanswered reply, is a candidate the run cannot claim to
-            # have examined.
+            # McpErrorType.TASK_NOT_FOUND is the one error get_task answers
+            # for a DEFINITIVE zero-row absence, so only an EQUAL error_type
+            # earns the benign, named SKIP_MISSING. Anything else, an
+            # error_type this repair does not recognise included, and every
+            # unanswered reply, fails CLOSED as FAILED_LIVE_READ: a candidate
+            # the run cannot claim to have examined.
             disposition = (
                 SKIP_MISSING
                 if verdict.answered and live.get("error_type") == McpErrorType.TASK_NOT_FOUND

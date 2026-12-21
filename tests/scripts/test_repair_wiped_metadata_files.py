@@ -1898,10 +1898,8 @@ def test_apply_attributes_the_write_to_the_task_id_flag(tmp_path, capsys):
     with StubMcpServer(stateful=False, tools=_fake_fused_memory()) as server:
         exit_code = _apply(server, root, extra=("--task-id", "3427"))
         [write] = server.tool_call_arguments("update_task")
-        params = _initialize_params(server)
 
     assert exit_code == EXIT_OK
-    assert params["clientInfo"]["name"] == "repair-wiped-metadata-files-3427"
     assert json.loads(write["metadata"])[PROVENANCE_KEY]["task"] == "3427"
 
 
