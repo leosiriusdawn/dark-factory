@@ -54,19 +54,24 @@ import functools
 import importlib
 import inspect
 import json
-import math
 import re
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NamedTuple, TypeGuard
 
 import yaml
+from _report_stats import (
+    WINDOW_GRAMMAR,
+    interpolated_percentile,
+    parse_instant,
+    parse_window,
+)
 
 # `attempt-<N>[.<infix>].summary.json` — the live worktree spelling.
 _WORKTREE_RE = re.compile(r'^attempt-(\d+)(?:\.(.+))?\.summary\.json$')
@@ -89,9 +94,6 @@ _ARCHIVE_ANCHOR = 'verify-logs'
 
 WORKTREE_GLOB = f'{_WORKTREE_ANCHOR}/*/.task/verify/*.summary.json'
 ARCHIVE_GLOB = 'data/verify-logs/*/*.summary-*.json'
-
-_RELATIVE_RE = re.compile(r'^(\d+)d$')
-_RANGE_SEP = '..'
 
 DEFAULT_PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WINDOW = '14d'
@@ -668,67 +670,15 @@ def _is_real_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-# ---------------------------------------------------------------------------
-# Numeric and temporal helpers. Shape mirrored from
-# scripts/merge_lane_throughput.py (parse_window / _percentile / _series) —
-# the same interpolation, the same None-on-empty, the same injected clock.
-# COPIED, not imported: scripts/ modules do not import one another here, and
-# that sibling is a 1899-line runs.db report whose sections are irrelevant.
-# ---------------------------------------------------------------------------
-
-
-def _percentile(values: Sequence[float], pct: float) -> float | None:
-    """Return the *pct*-th percentile of *values*, or ``None`` when empty.
-
-    Linear interpolation between the two nearest order statistics (the
-    ``numpy.percentile`` default) on the ascending sort: with
-    ``k = (n - 1) * pct / 100``, the result is
-    ``s[floor(k)] + (k - floor(k)) * (s[ceil(k)] - s[floor(k)])``.
-
-    ``None`` — never ``0.0`` — for an empty series. A ``0.0`` p50 would render
-    "no full-suite run in this window" as an INSTANTANEOUS suite, which in a
-    budget report is worse than merely wrong: it invites a reader to conclude
-    the suite got faster on evidence that says nothing at all.
-    """
-    if not values:
-        return None
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return float(ordered[0])
-    k = (len(ordered) - 1) * (pct / 100.0)
-    lo = math.floor(k)
-    hi = math.ceil(k)
-    if lo == hi:
-        return float(ordered[lo])
-    return float(ordered[lo] + (k - lo) * (ordered[hi] - ordered[lo]))
-
-
 def _series(values: Sequence[float]) -> dict[str, Any]:
     """Summarise a duration series as n/p50/p90/max, the three stats ``None``
     together when the series is empty."""
     return {
         'n': len(values),
-        'p50': _percentile(values, 50),
-        'p90': _percentile(values, 90),
+        'p50': interpolated_percentile(values, 50),
+        'p90': interpolated_percentile(values, 90),
         'max': max(values) if values else None,
     }
-
-
-def parse_instant(stamp: str) -> datetime | None:
-    """Parse an ISO-8601 *stamp* to a tz-aware UTC instant, or ``None``.
-
-    A naive stamp is read as UTC (every writer in this corpus emits UTC). An
-    unparseable one is ``None`` rather than a substituted default: defaulting
-    to the current clock would invent a run inside whatever window is being
-    reported, in the one artifact whose job is to say what actually ran.
-    """
-    try:
-        parsed = datetime.fromisoformat(stamp)
-    except (TypeError, ValueError):
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def day_bucket(stamp: str) -> date | None:
@@ -741,61 +691,6 @@ def day_bucket(stamp: str) -> date | None:
     """
     instant = parse_instant(stamp)
     return None if instant is None else instant.date()
-
-
-def parse_window(spec: str, now: datetime) -> tuple[datetime, datetime]:
-    """Resolve a ``--window`` *spec* against an injected *now* into ``(lo, hi)``.
-
-    Two forms::
-
-        <N>d          -> (now - N days, now)
-        <iso>..<iso>  -> exactly those two instants
-
-    Both endpoints are tz-aware UTC. *now* is a parameter, never read inside,
-    so every caller and every test fixes the clock explicitly — which is what
-    makes a trailing window's boundary deterministic.
-
-    The dated form is the mechanism for a report whose header carries a fixed
-    date: ``14d`` covers a different fortnight every day and so cannot
-    reproduce one.
-
-    Raises :class:`argparse.ArgumentTypeError`, echoing the offending spec, for
-    an empty, malformed, zero-length or reversed window. A reversed range is
-    rejected rather than silently swapped: it far more often means the operator
-    pasted the bounds backwards than that they wanted that window.
-    """
-    relative = _RELATIVE_RE.match(spec)
-    if relative:
-        days = int(relative.group(1))
-        if days <= 0:
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: window must span at least one day.',
-            )
-        return (now - timedelta(days=days), now)
-
-    if _RANGE_SEP in spec:
-        parts = spec.split(_RANGE_SEP)
-        if len(parts) != 2 or not all(part.strip() for part in parts):
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: the dated form takes exactly two '
-                f'ISO-8601 endpoints separated by "..".',
-            )
-        lo = parse_instant(parts[0].strip())
-        hi = parse_instant(parts[1].strip())
-        if lo is None or hi is None:
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: both endpoints must be ISO-8601 instants.',
-            )
-        if lo >= hi:
-            raise argparse.ArgumentTypeError(
-                f'bad --window {spec!r}: start {lo.isoformat()} is not before '
-                f'end {hi.isoformat()}.',
-            )
-        return (lo, hi)
-
-    raise argparse.ArgumentTypeError(
-        f'bad --window {spec!r}: expected "<N>d" or "<iso>..<iso>".',
-    )
 
 
 def within_window(
@@ -1513,7 +1408,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         '--window', default=DEFAULT_WINDOW, metavar='SPEC',
-        help=f"'<N>d' or '<iso>..<iso>' (default: {DEFAULT_WINDOW})",
+        help=f"'{WINDOW_GRAMMAR}' (default: {DEFAULT_WINDOW})",
     )
     parser.add_argument(
         '--json', action='store_true',

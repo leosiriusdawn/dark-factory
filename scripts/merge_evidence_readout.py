@@ -30,7 +30,8 @@ from typing import Any, Generic, TypeVar
 
 import _checkout as _checkout
 import merge_lane_throughput as mlt
-from merge_lane_throughput import _parse_ts, _series
+from _report_stats import parse_instant, parse_window
+from merge_lane_throughput import _series
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.batch_state import ChangeRow, RowChange, read_change_row
 from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict, ScanOutcome
@@ -120,7 +121,7 @@ def _decoded(
     """The rows of *events* that *decode* reads and that carry a timestamp, and how many it skipped."""
     rows: list[Stamped[RecordT]] = []
     for event in events:
-        at = _parse_ts(event.get('timestamp'))
+        at = parse_instant(event.get('timestamp'))
         try:
             record = decode(event.get('data'))
         except ValueError:
@@ -189,7 +190,7 @@ def per_day(events: Iterable[Event]) -> list[tuple[date, list[Event]]]:
     """*events* grouped by the UTC day of their timestamp, oldest day first; an unstamped row is left out."""
     days: dict[date, list[Event]] = defaultdict(list)
     for event in events:
-        at = _parse_ts(event.get('timestamp'))
+        at = parse_instant(event.get('timestamp'))
         if at is not None:
             days[at.date()].append(event)
     return sorted(days.items())
@@ -651,7 +652,7 @@ def _db_path(args: argparse.Namespace) -> Path:
 def main(argv: Sequence[str], now: datetime | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        window = mlt.parse_window(args.window, now or datetime.now(UTC))
+        window = parse_window(args.window, now or datetime.now(UTC))
     except argparse.ArgumentTypeError as exc:
         return _fault(exc)
     db = _db_path(args)

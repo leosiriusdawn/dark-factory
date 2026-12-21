@@ -30,6 +30,7 @@ from enum import Enum, auto
 from pathlib import Path
 
 import merge_lane_throughput as mlt
+from _report_stats import parse_window
 from shared.project_layout import runs_db
 
 NO_PICK_RECORDS = 'no pick records yet'
@@ -259,7 +260,7 @@ def _fault(message: object) -> int:
 def main(argv: Sequence[str], now: datetime | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        lo, hi = mlt.parse_window(args.window, now or datetime.now(UTC))
+        lo, hi = parse_window(args.window, now or datetime.now(UTC))
     except argparse.ArgumentTypeError as exc:
         return _fault(exc)
     root = mlt.resolve_project_roots([args.project_root] if args.project_root else None)[0]

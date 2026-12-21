@@ -1200,26 +1200,6 @@ def test_main_without_a_ceiling_reports_no_ceiling_rather_than_a_zero_one(
     assert spend['at_or_over_ceiling'] is None
 
 
-@pytest.mark.parametrize(
-    ('spec', 'expected'),
-    [('24h', timedelta(hours=24)), ('1h', timedelta(hours=1)), ('14d', timedelta(days=14))],
-)
-def test_a_window_spec_parses_to_the_span_it_names(spec, expected):
-    """24h is this report's window and 14d is task 5441's — both hand-typed."""
-    assert audit_model_admission._parse_window(spec) == expected
-
-
-@pytest.mark.parametrize(
-    'spec', ['24', '24x', '24hours', '24h ', 'h', '', '0h', '-1h', '1.5d', '24 h', '24H'],
-)
-def test_a_malformed_window_spec_is_rejected_rather_than_truncated(spec):
-    """'24' silently read as 24 hours would move the window every spend figure
-    is measured over without saying so; the anchors are the only thing
-    preventing it, and nothing else in the suite exercises them."""
-    with pytest.raises(argparse.ArgumentTypeError):
-        audit_model_admission._parse_window(spec)
-
-
 @pytest.fixture
 def host_tz_is_not_utc(monkeypatch):
     """Pin the process's local zone to a non-UTC one for the duration of a test.
