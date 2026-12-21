@@ -7751,7 +7751,7 @@ class GitOps:
             )
         except OSError:
             logger.warning(
-                'acquire_warm_lane: census could not scan durable lane '
+                'warm-lane census: could not scan durable lane '
                 'records for QUARANTINED count — reporting n_quarantined=0',
                 exc_info=True,
             )

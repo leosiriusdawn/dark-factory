@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 import logging
 from collections.abc import Callable
@@ -13,7 +12,7 @@ from typing import Any, Protocol
 
 from escalation.project_root_guard import project_root_mismatch
 from fastmcp import FastMCP
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
 from shared.git_async import run_git
 from shared.task_runtime_state import (
@@ -25,8 +24,10 @@ from shared.task_runtime_state import (
 from shared.task_statuses import TaskStatus
 
 from orchestrator.git_ops import GitOps, InteractiveWorktreeLimitError
+from orchestrator.lane_lifecycle import LaneState as DurableLaneState
 from orchestrator.queued_work_view import BuiltOnView, QueuedWorkView
 from orchestrator.task_runtime import TaskRuntimeState
+from orchestrator.warm_lane_pool import LaneState
 from orchestrator.warm_lane_status import WarmLaneStatus, read_warm_lane_status
 
 __all__ = [
@@ -34,6 +35,9 @@ __all__ = [
     'HarnessOps',
     'ParkingScheduler',
     'PollingWorkflowSlots',
+    'WarmLaneCensusAnswer',
+    'WarmLaneRowAnswer',
+    'WarmLaneStatusAnswer',
     'WorkflowSlots',
     'register_ops_tools',
 ]
@@ -209,33 +213,53 @@ _WARM_LANE_POOL_DISABLED = (
 )
 
 
+class WarmLaneCensusAnswer(BaseModel):
+    """The pool census on the wire; ``n_quarantined`` is None when it is unknown."""
+
+    size: int
+    n_free: int
+    n_assigned_dispatched: int
+    n_pinned_non_dispatched: int
+    n_unknown_dispatch: int
+    n_quarantined: int | None
+
+
+class WarmLaneRowAnswer(BaseModel):
+    """One lane on the wire; enum fields serialise as their ``.value`` strings."""
+
+    lane: str
+    state: LaneState | None
+    task_id: str | None
+    dispatched: bool | None
+    record_state: DurableLaneState | None
+    record_task_id: str | None
+
+
+class WarmLaneStatusAnswer(BaseModel):
+    """The one shape get_warm_lane_status answers; the defaults are the unavailable answer."""
+
+    enabled: bool = False
+    unavailable_reason: str | None = None
+    census: WarmLaneCensusAnswer | None = None
+    lanes: list[WarmLaneRowAnswer] = []
+    records_error: str | None = None
+
+
 def _warm_lane_status_unavailable(reason: str) -> dict[str, Any]:
-    return {
-        'enabled': False,
-        'unavailable_reason': reason,
-        'census': None,
-        'lanes': [],
-        'records_error': None,
-    }
+    return WarmLaneStatusAnswer(unavailable_reason=reason).model_dump(mode='json')
 
 
 def _project_warm_lane_status(status: WarmLaneStatus) -> dict[str, Any]:
-    return {
-        'enabled': True,
-        'unavailable_reason': None,
-        'census': dataclasses.asdict(status.census),
-        'lanes': [
-            {
-                'lane': row.lane,
-                'state': row.state.value if row.state is not None else None,
-                'task_id': row.task_id,
-                'record_state': row.record_state.value if row.record_state is not None else None,
-                'record_task_id': row.record_task_id,
-            }
-            for row in status.lanes
-        ],
-        'records_error': status.records_error,
-    }
+    census = WarmLaneCensusAnswer.model_validate(status.census, from_attributes=True)
+    if status.records_error is not None:
+        # The assembler counts an unreadable record scan as 0 quarantined.
+        census = census.model_copy(update={'n_quarantined': None})
+    return WarmLaneStatusAnswer(
+        enabled=True,
+        census=census,
+        lanes=[WarmLaneRowAnswer.model_validate(row, from_attributes=True) for row in status.lanes],
+        records_error=status.records_error,
+    ).model_dump(mode='json')
 
 
 def register_ops_tools(
@@ -461,14 +485,13 @@ def register_ops_tools(
 
         ``census``: ``{size, n_free, n_assigned_dispatched,
         n_pinned_non_dispatched, n_unknown_dispatch, n_quarantined}``.
-        ``lanes``: one row per lane, ``{lane, state, task_id, record_state,
-        record_task_id}``: the in-memory state and assigned task beside the
-        durable ``.lane-state`` record. ``state`` None marks a record-only
-        lane (a durable record, no pool membership), so ``len(lanes)`` may
-        exceed ``census.size``. ``records_error`` is set when the durable
-        records could not be read; every ``record_*`` is then None.
-        ``enabled`` False (pool off, or no GitOps) answers ``census`` None and
-        ``lanes`` [], with ``unavailable_reason`` saying why.
+        ``lanes``: one row per lane, ``{lane, state, task_id, dispatched,
+        record_state, record_task_id}``, memory beside the durable
+        ``.lane-state`` record. ``dispatched`` False marks a pinned lane;
+        None is unknown or unassigned. ``state`` None marks a record-only
+        lane. ``records_error`` set: records unreadable, every ``record_*``
+        and ``census.n_quarantined`` None. ``enabled`` False: ``census``
+        None, ``lanes`` [], ``unavailable_reason`` says why.
         """
         # async def with no await: FastMCP runs a sync tool in a worker
         # thread, and the pool's lock-free reads are safe only on the loop.

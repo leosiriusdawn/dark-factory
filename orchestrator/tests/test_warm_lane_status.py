@@ -44,7 +44,7 @@ async def _hold_two(git_ops: GitOps) -> tuple[Path, Path]:
 
 def _row_tuples(status) -> list[tuple]:
     return [
-        (row.lane, row.state, row.task_id, row.record_state, row.record_task_id)
+        (row.lane, row.state, row.task_id, row.dispatched, row.record_state, row.record_task_id)
         for row in status.lanes
     ]
 
@@ -62,11 +62,25 @@ async def test_two_held_lanes_are_reported_with_census_and_records(git_ops: GitO
     assert status.census.n_assigned_dispatched == 1
     assert status.census.n_pinned_non_dispatched == 1
     assert _row_tuples(status) == [
-        ('_lane-0', LaneState.ASSIGNED, '42', DurableLaneState.ASSIGNED, '42'),
-        ('_lane-1', LaneState.ASSIGNED, '43', DurableLaneState.ASSIGNED, '43'),
-        ('_lane-2', LaneState.FREE, None, None, None),
+        ('_lane-0', LaneState.ASSIGNED, '42', True, DurableLaneState.ASSIGNED, '42'),
+        ('_lane-1', LaneState.ASSIGNED, '43', False, DurableLaneState.ASSIGNED, '43'),
+        ('_lane-2', LaneState.FREE, None, None, None, None),
     ]
     assert status.records_error is None
+
+
+@pytest.mark.asyncio
+async def test_without_a_dispatch_predicate_assigned_rows_read_dispatched_unknown(
+    git_ops: GitOps,
+) -> None:
+    git_ops.warm_lane_dispatched_predicate = None
+    await _hold_two(git_ops)
+
+    status = read_warm_lane_status(git_ops)
+
+    assert status is not None
+    assert [row.dispatched for row in status.lanes] == [None, None, None]
+    assert status.census.n_unknown_dispatch == 2
 
 
 @pytest.mark.asyncio
@@ -113,7 +127,7 @@ async def test_a_record_only_pool_lane_gets_a_trailing_row_and_spec_lanes_none(
 
     assert status is not None
     assert len(status.lanes) == 4
-    assert _row_tuples(status)[-1] == ('_lane-5', None, None, DurableLaneState.SEED, None)
+    assert _row_tuples(status)[-1] == ('_lane-5', None, None, None, DurableLaneState.SEED, None)
     assert '_spec-0' not in [row.lane for row in status.lanes]
 
 

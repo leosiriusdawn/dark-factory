@@ -11,6 +11,7 @@ stops serving the tools, or stops wiring them to itself.
 from __future__ import annotations
 
 import dataclasses
+import os
 import threading
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -23,9 +24,11 @@ from shared.uuid_prefix_guard import UuidPrefixGuardMiddleware
 
 from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LaneLifecycle
-from orchestrator.mcp.ops_tools import OPS_TOOL_NAMES
+from orchestrator.mcp.ops_tools import OPS_TOOL_NAMES, WarmLaneStatusAnswer
 
 pytestmark = pytest.mark.medium
+
+_WARM_LANE_STATUS_KEYS = set(WarmLaneStatusAnswer.model_fields)
 
 
 def _build_harness(mock_orch_config) -> Harness:
@@ -120,8 +123,12 @@ async def test_get_warm_lane_status_matches_the_live_pool(mock_orch_config) -> N
     server = await composed_escalation_server(h)
 
     answer = await _served_answer(server, 'get_warm_lane_status')
+    served_threads = list(predicate_threads)
 
+    assert set(answer) == _WARM_LANE_STATUS_KEYS
     assert answer['enabled'] is True
+    assert answer['unavailable_reason'] is None
+    assert answer['records_error'] is None
     assert answer['census'] == dataclasses.asdict(h.git_ops.warm_lane_census())
     assert answer['census']['n_assigned_dispatched'] == 1
     assert answer['census']['n_pinned_non_dispatched'] == 1
@@ -130,14 +137,51 @@ async def test_get_warm_lane_status_matches_the_live_pool(mock_orch_config) -> N
         (lane.name, state.value, task_by_lane.get(lane))
         for lane, state in pool.lane_states().items()
     ]
+    assert [row['dispatched'] for row in answer['lanes']] == [True, False, None]
     records = LaneLifecycle(h.git_ops.worktree_base)
     for row in answer['lanes']:
         record = records.read(row['lane'])
         expected = (None, None) if record is None else (record.state.value, record.task_id)
         assert (row['record_state'], row['record_task_id']) == expected
     assert [row['record_state'] for row in answer['lanes']][:2] == ['assigned', 'assigned']
-    assert predicate_threads
-    assert set(predicate_threads) == {threading.get_ident()}
+    assert served_threads
+    assert set(served_threads) == {threading.get_ident()}
+
+
+@pytest.mark.asyncio
+async def test_get_warm_lane_status_serves_unreadable_records_as_records_error(
+    mock_orch_config,
+) -> None:
+    """An unreadable ``.lane-state`` record reaches the wire as text, not a crash."""
+    if os.geteuid() == 0:
+        pytest.skip('root reads a mode-000 file')
+    mock_orch_config.git = warm_pool_config()
+    h = _build_harness(mock_orch_config)
+
+    def is_dispatched(tid: str) -> bool:
+        return True
+
+    h.scheduler.is_dispatched = is_dispatched
+    pool = h.git_ops.warm_lane_pool
+    assert pool is not None
+    acquired = await pool.acquire_for('42')
+    assert acquired is not None
+    record_file = LaneLifecycle(h.git_ops.worktree_base).state_dir / f'{acquired[0].name}.json'
+    assert record_file.is_file()
+    server = await composed_escalation_server(h)
+    record_file.chmod(0o000)
+    try:
+        answer = await _served_answer(server, 'get_warm_lane_status')
+    finally:
+        record_file.chmod(0o600)
+
+    assert set(answer) == _WARM_LANE_STATUS_KEYS
+    assert isinstance(answer['records_error'], str) and answer['records_error']
+    assert answer['census']['n_quarantined'] is None
+    assert all(
+        row['record_state'] is None and row['record_task_id'] is None
+        for row in answer['lanes']
+    )
 
 
 @pytest.mark.asyncio
@@ -146,6 +190,7 @@ async def test_get_warm_lane_status_on_a_harness_without_a_pool(mock_orch_config
 
     answer = await _served_answer(server, 'get_warm_lane_status')
 
+    assert set(answer) == _WARM_LANE_STATUS_KEYS
     assert answer['enabled'] is False
     assert answer['census'] is None
     assert answer['lanes'] == []

@@ -50,7 +50,11 @@ from orchestrator.git_ops import GitOps, InteractiveWorktreeLimitError, _run
 from orchestrator.harness import Harness
 from orchestrator.lock_table import Edge
 from orchestrator.mcp import ops_tools
-from orchestrator.mcp.ops_tools import PollingWorkflowSlots, register_ops_tools
+from orchestrator.mcp.ops_tools import (
+    PollingWorkflowSlots,
+    WarmLaneStatusAnswer,
+    register_ops_tools,
+)
 from orchestrator.queued_work_view import QueuedWorkView, queued_work_view
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import Scheduler, TaskAssignment
@@ -2058,7 +2062,7 @@ class TestReloadConfigTool:
 # test_harness_ops_tools_wiring.py)
 # ---------------------------------------------------------------------------
 
-_WARM_LANE_STATUS_KEYS = {'enabled', 'unavailable_reason', 'census', 'lanes', 'records_error'}
+_WARM_LANE_STATUS_KEYS = set(WarmLaneStatusAnswer.model_fields)
 
 
 @pytest.mark.asyncio
