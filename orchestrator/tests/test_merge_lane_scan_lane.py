@@ -49,6 +49,7 @@ from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.scan_lane import (
     AUTO_OFF_TASK_ID,
     ESCALATION_TASK_ID,
+    UNSETTLED_STREAK,
     AbandonReason,
     CulpritScanRunner,
     EntryVerdict,
@@ -889,6 +890,17 @@ class FirstSpawnRaises:
             raise RuntimeError('spawning the main-health probe failed')
 
 
+class AlwaysSpawnRaises:
+    """A main-health probe spawner recording every probe it is handed and raising on each."""
+
+    def __init__(self) -> None:
+        self.calls: list[ScanProbe] = []
+
+    def __call__(self, probe: ScanProbe) -> None:
+        self.calls.append(probe)
+        raise RuntimeError('spawning the main-health probe failed')
+
+
 class TestASettleThatRaises:
 
     async def test_a_failing_l1_leaves_the_drain_running_and_stop_clean(
@@ -921,10 +933,33 @@ class TestASettleThatRaises:
         [l1] = [e for e in scene.escalations.filed if e.level == 1]
         assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
         assert 'obs1' in l1.summary
+        [row] = scene.scan_rows()
+        assert (row['observation_id'], row['outcome'], row['request_ids']) == ('obs1', 'applied', list(_OWN))
+        assert row['probe'] is True
+        assert read_merge_scan(row).verdict is not None
 
         await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
 
         assert len(spawner.calls) == 2
+        assert [r['observation_id'] for r in scene.scan_rows()] == ['obs1', 'obs2']
+
+    async def test_a_spawn_that_always_raises_still_writes_each_row_and_counts_the_streak(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        spawner = AlwaysSpawnRaises()
+        scene = make_scene({'root': {T: FAIL}, 'tip': {T: FAIL}}, spawn_probe=spawner)
+
+        for i in range(UNSETTLED_STREAK):
+            await scene.scanned(entry_verdict((f'a{i}', f'b{i}'), observation_id=f'obs{i}'))
+
+        rows = scene.scan_rows()
+        assert [(r['observation_id'], r['outcome'], r['probe']) for r in rows] == [
+            (f'obs{i}', 'applied', True) for i in range(UNSETTLED_STREAK)
+        ]
+        assert len(spawner.calls) == UNSETTLED_STREAK
+        assert scene.state.open_scans() == ()
+        l1s = [e for e in scene.escalations.filed if e.level == 1]
+        assert any(f'{UNSETTLED_STREAK} scans in a row' in e.summary for e in l1s)
 
     async def test_a_settle_that_raises_before_the_verdict_commits_abandons_the_scan(
         self, make_scene: Callable[..., Scene], tmp_path: Path,
