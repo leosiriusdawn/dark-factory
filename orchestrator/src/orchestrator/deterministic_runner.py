@@ -261,8 +261,8 @@ OPERATIONAL_LLM_GATE_MARKER_KEY: str = 'x_operational_llm_gate'
 # DUPLICATED — not imported — in that denylist (task 3181).  escalation is the
 # lower fleet-wide package and must not import orchestrator, so each pair of
 # literals is pinned in lockstep by the cross-layer TEST imports in
-# `escalation/tests/test_authority.py`, mirroring the `_WATCHER_AUTO_IDENTITY`
-# convention documented in authority.py's module docstring.  If any of these
+# `escalation/tests/test_authority.py`, mirroring the duplicate-and-pin rule in
+# authority.py's module docstring.  If any of these
 # strings changes, update both sides together.
 #
 # All four are named here rather than just the curator one (reviewer
