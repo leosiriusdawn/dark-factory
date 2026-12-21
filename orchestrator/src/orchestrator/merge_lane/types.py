@@ -165,6 +165,8 @@ class _InFlightEntry:
     """Stable identity of the dispatched MergeRequest (e.g. 'mr-a1b2c3d4').
     Set at acquire time from the MergeRequest.request_id; None for legacy
     callers that don't pass a request_id (back-compat)."""
+    source: str = 'mcp'
+    """The dispatcher's origin as acquire() recorded it, kept after the dispatcher detaches."""
     # ── γ1 multi-waiter substrate ─────────────────────────────────────────
     branch: str | None = None
     """Branch name (e.g. '591'), set at acquire time."""
@@ -558,6 +560,7 @@ class InFlightMergeRegistry:
             task_id=task_id,
             enqueued_monotonic=time.monotonic(),
             request_id=request_id,
+            source=source,
             branch=branch,
             snapshot_tip=snapshot_tip,
             generation=1,
