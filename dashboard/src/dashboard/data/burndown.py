@@ -41,10 +41,10 @@ from dashboard.data.census import SERIES_KEYS, TaskCensus
 from dashboard.data.datum import DatumState
 from dashboard.data.mcp_fanout import LOCK_ACQUIRE_TIMEOUT_SECONDS
 from dashboard.data.orchestrator import (
-    _read_project_root_from_config,
-    _resolve_project_root,
     find_running_orchestrators,
+    read_project_root_from_config,
     read_run_slot_capacity,
+    resolve_project_root,
 )
 from dashboard.data.retention import SqlPredicate, apply_retention
 from dashboard.data.task_snapshot import (
@@ -445,15 +445,15 @@ async def collect_snapshot(
             for proc in orchestrators:
                 try:
                     if proc.get('prd'):
-                        project_root = _resolve_project_root(proc['prd'], config.project_root)
+                        project_root = resolve_project_root(proc['prd'], config.project_root)
                     elif proc.get('config_path'):
-                        resolved = _read_project_root_from_config(proc['config_path'])
+                        resolved = read_project_root_from_config(proc['config_path'])
                         if resolved is None:
                             continue
                         project_root = resolved
                     else:
                         continue
-                    # project_root is already resolved by _resolve_project_root / _read_project_root_from_config
+                    # project_root is already resolved by resolve_project_root / read_project_root_from_config
                     root_str = str(project_root)
                     if root_str in seen_roots:
                         continue
