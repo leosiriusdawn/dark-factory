@@ -474,6 +474,9 @@ def test_owed_evidence_has_one_definition_on_the_op() -> None:
     assert erased_flagged.erased_evidence
     assert not dataclasses.replace(answered, pair_erased=True).erased_evidence
     assert not change.erased_evidence
+    # Resolved evidence owes nothing and has nothing an erasure withdrew.
+    assert answered.evidence_resolved and dataclasses.replace(answered, pair_erased=True).evidence_resolved
+    assert not change.evidence_resolved and not flagged.evidence_resolved and not erased.evidence_resolved
     with pytest.raises(ValueError, match="'x'.*erase"):
         _op('x', parent_id='p1', verdict_pending=True, pair_erased=True)
 
@@ -570,7 +573,7 @@ def test_a_change_erased_before_its_readers_answer_owes_nothing_and_is_counted()
         assert op.owed_since is None and op.last_resolved is None
         assert op.pair_erased and op.erased_evidence
         assert op.changed and op.preview  # it stays in W
-        assert op.readers[ReaderId.OPUS].membership is Verdict.RELATED  # the answers it had stand
+        assert op.readers[ReaderId.OPUS].membership is Verdict.RELATED  # ε's current answers stand
         assert OpFlag.CORRECTS in op.flags  # harm facts are kept
         held = op
     # A purge is not an erasure: never-resolved evidence stays owed.
@@ -579,6 +582,50 @@ def test_a_change_erased_before_its_readers_answer_owes_nothing_and_is_counted()
         snapshot, [purged], arm_of=lambda _: Arm.TREATED, now=T0 + timedelta(days=30), prior={first.op_id: first},
     )
     assert still.owes_evidence and not still.erased_evidence
+
+
+@pytest.mark.defect('review:14801:b33ab57b32ed')
+def test_an_erased_change_takes_the_answers_its_readers_give_at_each_evaluation() -> None:
+    def evaluate(snapshot: AuditSnapshot, trial: EvaluatedTrial, at: datetime, before: CohortOp | None = None) -> CohortOp:
+        prior = {} if before is None else {before.op_id: before}
+        op, = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.TREATED, now=at, prior=prior)
+        return op
+
+    unresolved = frozenset({OpFlag.UNRESOLVED})
+    # A preview change erased before its readers' answers reached the snapshot:
+    # ε first reports it blind (its audit ledger unreadable), then with the
+    # membership readings recorded before the erasure.
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW, erased=True)
+    matches = (SweepMatch(_link(trial), SweepRating.WRONG, examination_id=1),)
+    blind = _snapshot((_op_audit(trial, {}, flags=unresolved),), matches)
+    extends = {reader: {Question.MEMBERSHIP: _answer({'verdict': 'EXTENDS'})} for reader in ReaderId}
+    seen = _snapshot((_op_audit(trial, extends, flags=unresolved),), matches)
+    first = evaluate(blind, trial, T0 + timedelta(hours=1))
+    assert all(first.answers(reader) == ReaderAnswers() for reader in ReaderId)  # premise: no answers yet
+    assert first.erased_evidence and not first.owes_evidence
+    second = evaluate(seen, trial, T0 + timedelta(hours=2), first)
+    # Withdrawn evidence was never resolved, so it never freezes the answers ε gives now.
+    assert all(second.answers(reader).membership is Verdict.EXTENDS for reader in ReaderId)
+    assert dict(second.readers) == dict(evaluate(seen, trial, T0 + timedelta(hours=2)).readers)
+    assert second.last_resolved is None
+    assert second.erased_evidence  # the preview's clutter word is still missing
+    assert not second.owes_evidence
+    # Positive control: an erased change whose readers once answered in full
+    # stands on those answers when ε reports it blind again.
+    plain = _trial('w2', action=ObservedAction.STANDALONE, erased=True)
+    plain_matches = (SweepMatch(_link(plain), SweepRating.WRONG, examination_id=2),)
+    plain_blind = _snapshot((_op_audit(plain, {}, flags=unresolved),), plain_matches)
+    related = {reader: {Question.MEMBERSHIP: _answer({'verdict': 'RELATED'})} for reader in ReaderId}
+    plain_seen = _snapshot((_op_audit(plain, related),), plain_matches)
+    unanswered = evaluate(plain_blind, plain, T0 + timedelta(hours=1))
+    assert unanswered.erased_evidence
+    answered = evaluate(plain_seen, plain, T0 + timedelta(hours=2), unanswered)
+    assert all(answered.answers(reader).membership is Verdict.RELATED for reader in ReaderId)
+    assert not answered.erased_evidence and not answered.owes_evidence
+    again = evaluate(plain_blind, plain, T0 + timedelta(hours=3), answered)
+    assert dict(again.readers) == dict(answered.readers)
+    assert not again.erased_evidence
+    assert OpFlag.UNRESOLVED not in again.flags
 
 
 def test_an_erased_change_that_once_resolved_stands_on_those_answers() -> None:
