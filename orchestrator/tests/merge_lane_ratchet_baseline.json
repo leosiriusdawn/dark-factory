@@ -2650,6 +2650,7 @@
     "orchestrator/tests/test_harness_merge_store_wiring.py": {"patch_targets": [], "private_reads": 13},
     "orchestrator/tests/test_harness_no_landings_breaker.py": {"patch_targets": [], "private_reads": 23},
     "orchestrator/tests/test_harness_offline_lane.py": {"patch_targets": [], "private_reads": 39},
+    "orchestrator/tests/test_harness_ops_tools_wiring.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_harness_orphan_merge_reaper_wiring.py": {"patch_targets": [], "private_reads": 7},
     "orchestrator/tests/test_harness_plan_step_rederive.py": {"patch_targets": [], "private_reads": 18},
     "orchestrator/tests/test_harness_reblock_guard.py": {"patch_targets": [], "private_reads": 23},
