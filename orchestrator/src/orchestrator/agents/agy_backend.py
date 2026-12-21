@@ -12,10 +12,11 @@ import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from shared.cli_result import AgentResult, CliSubtype, SubprocessResult
+from shared.cli_result import AgentResult, CliSubtype, SubprocessResult, is_aware
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.agent_run_home import (
@@ -239,6 +240,21 @@ class AgyBucket:
     remaining_fraction: float | None
     reset_time: str | None
 
+    @property
+    def resets_at(self) -> datetime | None:
+        """``reset_time`` as a UTC-aware datetime; None when it is absent, unparseable or naive.
+
+        A naive time names no zone, so it is unknown, never guessed. Only the ISO form with an
+        offset has been seen (probe note (g) names the field, not its format).
+        """
+        if self.reset_time is None:
+            return None
+        try:
+            moment = datetime.fromisoformat(self.reset_time)
+        except ValueError:
+            return None
+        return moment.astimezone(UTC) if is_aware(moment) else None
+
 
 @dataclass(frozen=True)
 class AgyQuota:
@@ -251,6 +267,15 @@ class AgyQuota:
             if bucket.group.casefold() == GEMINI_QUOTA_GROUP.casefold()
             and bucket.remaining_fraction is not None and bucket.remaining_fraction <= 0
         )
+
+    def exhausted_until(self) -> datetime | None:
+        """The time by which every exhausted Gemini bucket with a known reset has reset: the
+        latest such reset; None when none names one.
+
+        Waiting until the latest known reset is never premature, since the plan refuses until then.
+        """
+        resets = [at for bucket in self.exhausted_buckets() if (at := bucket.resets_at) is not None]
+        return max(resets, default=None)
 
 
 def parse_agy_usage(stdout: str) -> AgyQuota | None:
@@ -448,6 +473,9 @@ def agy_agent_result(run: AgyRun, *, cost_of: CostOf, quota: AgyQuota | None) ->
     usage = run.usage
     success = run.succeeded
     refusal = None if success else _quota_refusal(run, quota)
+    # A usable read alone decides a refusal, so its reset is the refusal's; a marker-only
+    # refusal (no read) names no time.
+    retry_at = quota.exhausted_until() if refusal and quota is not None else None
     if success:
         output = run.result.response if run.result is not None else ''
     else:
@@ -467,6 +495,7 @@ def agy_agent_result(run: AgyRun, *, cost_of: CostOf, quota: AgyQuota | None) ->
         stderr=run.process.stderr,
         timed_out=run.timed_out,
         api_error_status=429 if refusal else None,
+        provider_retry_at=retry_at,
         input_tokens=usage.input,
         output_tokens=usage.output,
         cache_read_tokens=usage.cache_read,

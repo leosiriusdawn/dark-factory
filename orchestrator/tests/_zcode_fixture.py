@@ -35,15 +35,18 @@ def measured_output() -> dict[str, Any]:
     }
 
 
-def refused_stderr(status: int = 429) -> str:
+def refused_stderr(status: int = 429, *, retry_after: str | None = '9827') -> str:
     """The stderr tail of a run the provider refused (exit 1, empty stdout).
 
     An excerpt of the measured Z.ai dump in
-    /tmp/gate-8939/cell-zcode-20261113-retry.log, with its status swappable.
+    /tmp/gate-8939/cell-zcode-20261113-retry.log, with its status and its
+    ``retry-after`` header value swappable; ``retry_after=None`` drops that
+    header line.
     """
+    retry_line = '' if retry_after is None else f"    'retry-after': '{retry_after}',\n"
     return (
         "    'request-id': '2026111318183197e9e68bf57f4d46',\n"
-        "    'retry-after': '9827',\n"
+        f'{retry_line}'
         "    server: 'ESA',\n"
         "    'x-site-cache-status': 'DYNAMIC'\n"
         '  },\n'

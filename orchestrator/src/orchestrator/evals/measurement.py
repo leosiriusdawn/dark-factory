@@ -230,9 +230,9 @@ def classify_unmeasured(
     required per-invocation MCP server that never registered
     (``result.unregistered_mcp_servers``, as ``mcp_unregistered``: it explains
     every later symptom, mirroring
-    ``shared/agent_failure.py::classify_agent_failure`` rule 2); then a
-    body-less HTTP 429, ServerError, ZeroOutputWedge, then a child that exited
-    before any model turn
+    ``shared/agent_failure.py::classify_agent_failure`` rule 2); then a pool
+    backend's body-less HTTP 429 (a non-pool 429 is a CapHit), ServerError,
+    ZeroOutputWedge, then a child that exited before any model turn
     (``orchestrator/zero_work_failure.py::is_zero_work_failure``) as
     ``launch_failed``, its reason the last stderr line. Every other outcome is
     ``None``.

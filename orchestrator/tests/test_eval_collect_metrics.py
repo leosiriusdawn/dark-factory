@@ -794,7 +794,7 @@ class TestRefusalsTaintTheCell:
         record = m.to_dict()
         assert record['cap_tainted'] is True
         assert [(r['stage'], r['cause']) for r in record['invocation_errors']] == [
-            ('workflow', 'api_error'),
+            ('workflow', 'cap_hit'),
         ]
 
     async def test_an_ordinary_failure_leaves_the_cell_untainted(self, tmp_path: Path):
