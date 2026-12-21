@@ -11,6 +11,7 @@ import asyncio
 import functools
 import logging
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -19,6 +20,8 @@ from typing import Any, Generic, TypeVar
 # PEP 696 TypeVar defaults, via typing_extensions: pyright rejects
 # `typing.TypeVar(default=...)` under this package's `pythonVersion = "3.11"`.
 from typing_extensions import TypeVar as TypeVarD
+
+from dashboard.data.shutdown_reap import cancel_and_await
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +179,7 @@ class TTLCache(Generic[V, K]):
             raise TypeError(f'TTLCache takes a CachePolicy, got {type(policy).__name__}')
         self._policy = policy
         self._slots: dict[K, _Slot[V]] = {}
+        _live_caches.add(self)
 
     def get_fresh(self, key: K) -> V | None:
         """The cached value for *key* iff still within its TTL, else None."""
@@ -238,6 +242,34 @@ class TTLCache(Generic[V, K]):
             return await self._refresh_into(slot, refresh, cache_ok)
         finally:
             slot.lock.release()
+
+    async def cancel_live_bypasses(self) -> int:
+        """Cancel and await every bypass in flight on the running loop; return how many ended.
+
+        The shutdown reap, and the one place a bypass is cancelled. A bypass
+        on another, still-open loop is someone else's work in flight: it keeps
+        its place in its key's roster and is not touched. One on a closed loop
+        can never run again, so it is dropped uncounted. The rosters are
+        rebuilt before any cancellation, so the done-callbacks find nothing
+        to unpick. The wait for the unwind is bounded by
+        ``shutdown_reap.REAP_UNWIND_TIMEOUT_SECONDS``.
+        """
+        loop = asyncio.get_running_loop()
+
+        def elsewhere(task: asyncio.Task[V]) -> bool:
+            task_loop = task.get_loop()
+            return task_loop is not loop and not task_loop.is_closed()
+
+        reap: dict[asyncio.Task[Any], str] = {}
+        for key, slot in list(self._slots.items()):
+            for task in slot.live:
+                if not task.done() and task.get_loop() is loop:
+                    reap[task] = repr(key)
+            slot.live = [task for task in slot.live if not task.done() and elsewhere(task)]
+            if slot.tracked is not None and not elsewhere(slot.tracked[1]):
+                slot.tracked = None
+            self._reclaim(key)
+        return await cancel_and_await(reap, 'detached cache refresh(es)')
 
     def clear(self) -> None:
         """Forget every key; a refresh in flight lands nowhere."""
@@ -414,3 +446,25 @@ class TTLCache(Generic[V, K]):
             return True
         horizon = self._policy.resolve_ttl() * self._policy.eviction_ttl_multiple
         return time.monotonic() - slot.entry[0] >= horizon
+
+
+_live_caches: weakref.WeakSet[TTLCache[Any, Any]] = weakref.WeakSet()
+"""Every live cache, enrolled at construction, so the reap reaches each one without a list."""
+
+
+async def reap_detached_refreshes() -> int:
+    """Cancel every live cache's bypasses on the running loop; return how many ended.
+
+    Called from the dashboard app's lifespan teardown. One cache failing to
+    reap is logged and does not stop the others; a ``CancelledError`` is the
+    shutdown itself being cancelled and propagates.
+    """
+    total = 0
+    for cache in list(_live_caches):
+        try:
+            total += await cache.cancel_live_bypasses()
+        except Exception:
+            logger.exception('failed to reap detached refreshes for one cache')
+    if total:
+        logger.warning('reaped %d detached cache refresh(es) still in flight at shutdown', total)
+    return total
