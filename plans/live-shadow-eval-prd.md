@@ -1099,6 +1099,24 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     architect arms are registered, enabled in no project, pending the live re-proof of operator
     gate task 14764. The implementer arm `glm-5.4-zcode` gets the same fix. The task-14743
     paragraph above stays as history.
+
+    **Amended 2026-12-21 (task 14835).** Gate 14764's live re-proof (2026-12-21, a scratch
+    worktree at b07980dec0, the task-14748 merge) ran `orchestrator eval --task
+    orchestrator/src/orchestrator/evals/tasks/df_task_12.json --config-name
+    architect-glm-5.4-zcode` twice. Run 1, on the landed code (load 226 to 235): rc 0,
+    plan_steps 0, terminal_kind none, 13 turns, 433 s, invocation_errors [architect /
+    mcp_unregistered: "MCP server(s) ['plan-tools'] never registered"]. The cell was excluded
+    as unmeasurable, so task 14748's fail-loudly half works. The startup race was gone; the new
+    cause was ZCode's `server/discover` probe spawning the relay entry a second time, which
+    burned the relay's one connection (mechanism in `plans/zcode-harness-probe-2026-11.md`
+    §"MCP startup window"). Run 2, with every stdio entry pinned to `protocolVersion:
+    "legacy"` by a process-level monkeypatch (load 188 to 285): plan-tools connected in 495 ms
+    with 22 tools registered; rc 0, plan_steps 2, terminal_kind planned, plan_quality 0.96,
+    invocation_errors null, 25 turns, 1144 s. Task 14835 lands that pin in
+    `orchestrator/src/orchestrator/agents/zcode_backend.py::_zcode_mcp_server`.
+    `architect-glm-5.4-zcode` stays registered in `configs.py::vendor_architect_candidates` and
+    enabled in no project, pending gate 14764's re-run on the landed fix; the implementer arm
+    `glm-5.4-zcode` gets the same fix. No config changes: no project enables either arm.
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**
