@@ -13,6 +13,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,11 @@ PROMPT_FLAG = '--prompt'
 
 _PLAIN_TOOL_NAME = re.compile(r'[A-Za-z0-9_-]+')
 _RESPONSE_STATUS = re.compile(r'\bresponseStatus:\s*(\d{3})\b')
+# A delta-seconds ``retry-after`` header line of a provider error dump; an
+# HTTP-date value is deliberately not matched (only the measured form is read).
+_RETRY_AFTER = re.compile(
+    r"""['"]?retry-after['"]?\s*:\s*['"]?(\d+)['"]?\s*(?:,|$)""", re.IGNORECASE | re.MULTILINE,
+)
 
 # ZCode's own log vocabulary (zai-org/ZCode a9fe401e adapters/src/mcp), parsed at this boundary.
 LOG_GLOB = 'zcode-*.jsonl'
@@ -236,15 +242,28 @@ def _disallowed_tool_names(specs: Iterable[str] | None) -> list[str]:
     return names
 
 
-def parse_zcode_output(result: SubprocessResult, *, cost_of: CostOf) -> AgentResult:
-    """*cost_of* prices (uncached input, output, cached input) tokens in dollars."""
+def parse_zcode_output(
+    result: SubprocessResult, *, cost_of: CostOf, now: datetime | None = None,
+) -> AgentResult:
+    """*cost_of* prices (uncached input, output, cached input) tokens in dollars.
+
+    *now* is zcode's completion, which a refusal's retry-after counts from; None
+    reads ``datetime.now(UTC)`` here, because run_zcode_with_mcp parses straight
+    after the process returns.
+    """
+    if now is None:
+        now = datetime.now(UTC)
     if result.returncode != 0 or result.timed_out:
-        return _failure(result, '\n'.join(filter(None, [_exit_line(result), result.stderr.strip()])))
+        return _failure(
+            result, '\n'.join(filter(None, [_exit_line(result), result.stderr.strip()])), now=now,
+        )
     if not result.stdout.strip():
-        return _failure(result, 'Agent produced no output', subtype=CliSubtype.ERROR_EMPTY_OUTPUT)
+        return _failure(
+            result, 'Agent produced no output', subtype=CliSubtype.ERROR_EMPTY_OUTPUT, now=now,
+        )
     payload = _json_object(result.stdout)
     if payload is None:
-        return _failure(result, f'{_exit_line(result)} without a JSON result object')
+        return _failure(result, f'{_exit_line(result)} without a JSON result object', now=now)
     return _success(result, payload, cost_of)
 
 
@@ -262,6 +281,7 @@ def _json_object(stdout: str) -> dict[str, Any] | None:
 
 def _failure(
     result: SubprocessResult, output: str, subtype: CliSubtype = CliSubtype.ERROR,
+    *, now: datetime,
 ) -> AgentResult:
     return AgentResult(
         success=False,
@@ -272,6 +292,7 @@ def _failure(
         stderr=result.stderr,
         timed_out=result.timed_out,
         api_error_status=_response_status(result.stderr),
+        provider_retry_at=_retry_after_at(result.stderr, now),
     )
 
 
@@ -279,6 +300,23 @@ def _response_status(stderr: str) -> int | None:
     """The provider's HTTP status from the last error dump in *stderr*, if any."""
     statuses = _RESPONSE_STATUS.findall(stderr)
     return int(statuses[-1]) if statuses else None
+
+
+def _retry_after_at(stderr: str, now: datetime) -> datetime | None:
+    """When the provider said the refusal of the LAST error dump in *stderr* lifts.
+
+    Reads the delta-seconds ``retry-after`` header of the dump that ends at the
+    last ``responseStatus`` (its headers print before the status; the measured
+    dump is in plans/zcode-harness-probe-2026-11.md), so an earlier dump's
+    header is never lent to it. None when there is no status, or that dump
+    names no delta-seconds retry-after: an unknown reset is never fabricated.
+    """
+    statuses = list(_RESPONSE_STATUS.finditer(stderr))
+    if not statuses:
+        return None
+    start = statuses[-2].end() if len(statuses) > 1 else 0
+    headers = _RETRY_AFTER.findall(stderr, start, statuses[-1].start())
+    return now + timedelta(seconds=int(headers[-1])) if headers else None
 
 
 def _success(result: SubprocessResult, payload: dict[str, Any], cost_of: CostOf) -> AgentResult:
