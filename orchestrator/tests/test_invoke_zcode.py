@@ -522,19 +522,6 @@ class TestZCodeMcpFailsLoudly:
         assert 'boom' in result.output
         assert not fake_zcode.capture_path.exists()
 
-    async def test_the_prestart_wait_counts_against_the_wall_clock(self, fake_zcode, worktree):
-        timeouts: list[float] = []
-
-        async def recording_runner(
-            cmd: list[str], cwd: Path, env: dict[str, str], **kwargs: Any,
-        ) -> SubprocessResult:
-            timeouts.append(kwargs['timeout_seconds'])
-            return await run_cli_subprocess(cmd, cwd, env, **kwargs)
-
-        await _invoke(fake_zcode, worktree, timeout_seconds=30, runner=recording_runner)
-        [timeout] = timeouts
-        assert timeout <= 30
-
     async def test_no_server_process_outlives_a_successful_dispatch(self, fake_zcode, worktree):
         result = await _invoke(fake_zcode, worktree)
         assert result.success is True

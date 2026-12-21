@@ -43,6 +43,7 @@ from orchestrator.agents.zcode_backend import (
     mcp_not_ready_result,
     parse_zcode_output,
     required_mcp_servers,
+    run_zcode_with_mcp,
     unregistered_mcp_servers,
     with_unregistered_mcp_servers,
     zcode_argv,
@@ -803,3 +804,81 @@ class TestMcpNotReadyResult:
         assert 'no reply to a ping within 60 s' in result.output
         assert 'boom' in result.stderr
         assert classify_agent_failure(result).kind is AgentFailureKind.MCP_SERVER_UNREGISTERED
+
+
+ZCODE_ARGV = ['zcode', '--prompt=x']
+
+
+def _recording_run():
+    timeouts: list[float] = []
+
+    async def run(cmd: list[str], env: dict[str, str], timeout: float) -> SubprocessResult:
+        timeouts.append(timeout)
+        return _subprocess_result(stdout=json.dumps(measured_output()))
+
+    return run, timeouts
+
+
+def _home_relaying(tmp_path: Path, entry: dict):
+    return zcode_run_home(
+        system_prompt='SYS', model='glm-5.3', endpoint=ENDPOINT,
+        mcp_config={'mcpServers': {'plan-tools': entry}},
+        operator_home=OPERATOR_HOME, worktree=WORKTREE,
+    )
+
+
+@pytest.mark.asyncio
+class TestRunZCodeWithMcp:
+    """The prestart's wall time is charged to zcode's bound, read off an injected clock."""
+
+    async def test_the_prestart_wait_is_charged_to_zcode_s_bound(self, tmp_path, fake_clock):
+        entry = fake_server_entry('plan-tools', tmp_path)
+        run, timeouts = _recording_run()
+
+        def wrap(argv, env):
+            if argv != ZCODE_ARGV:
+                fake_clock.advance(7.0)
+            return list(argv), dict(env)
+
+        with _home_relaying(tmp_path, entry) as home:
+            await run_zcode_with_mcp(
+                home, ZCODE_ARGV, dict(os.environ), mcp_config={'mcpServers': {'plan-tools': entry}},
+                wrap=wrap, run=run, cost_of=lambda *_: 0.0, timeout_seconds=30.0,
+                clock=fake_clock,
+            )
+        assert timeouts == [23.0]
+
+    async def test_with_nothing_to_prestart_zcode_gets_the_whole_bound(self, tmp_path, fake_clock):
+        run, timeouts = _recording_run()
+
+        def wrap(argv, env):
+            fake_clock.advance(7.0)
+            return list(argv), dict(env)
+
+        await run_zcode_with_mcp(
+            _home_at(tmp_path), ZCODE_ARGV, dict(os.environ), mcp_config=None,
+            wrap=wrap, run=run, cost_of=lambda *_: 0.0, timeout_seconds=30.0,
+            clock=fake_clock,
+        )
+        assert timeouts == [30.0]
+
+    async def test_a_server_that_never_became_ready_reports_the_prestart_s_duration(
+        self, tmp_path, fake_clock,
+    ):
+        entry = {'command': sys.executable, 'args': ['-c', 'import sys; sys.exit(3)']}
+        run, timeouts = _recording_run()
+
+        def wrap(argv, env):
+            if argv != ZCODE_ARGV:
+                fake_clock.advance(4.5)
+            return list(argv), dict(env)
+
+        with _home_relaying(tmp_path, entry) as home:
+            result = await run_zcode_with_mcp(
+                home, ZCODE_ARGV, dict(os.environ), mcp_config={'mcpServers': {'plan-tools': entry}},
+                wrap=wrap, run=run, cost_of=lambda *_: 0.0, timeout_seconds=30.0,
+                clock=fake_clock,
+            )
+        assert result.duration_ms == 4500
+        assert result.success is False
+        assert timeouts == []
