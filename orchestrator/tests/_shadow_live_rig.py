@@ -435,7 +435,9 @@ class LiveAgents(AgentStub):
             return result
         return dataclasses.replace(result, **dataclasses.asdict(tokens))
 
-    async def judge_plan(self, _plan: dict, _reference_diff: str, _task: dict) -> Scored[PlanQualityVerdict]:
+    async def judge_plan(
+        self, _plan: dict, _reference_diff: str, _task: dict, *, usage_gate: UsageGate | None,
+    ) -> Scored[PlanQualityVerdict]:
         return Scored(PlanQualityVerdict(plan_quality=0.8, per_criterion={}, reasoning='rig'), cost_usd=0.25)
 
     def invocations_under(self, root: Path, role: str) -> list[Invocation]:
