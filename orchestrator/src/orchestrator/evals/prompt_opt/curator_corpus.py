@@ -31,10 +31,9 @@ from pathlib import Path
 from typing import Any
 
 from shared.cli_invoke import invoke_with_cap_retry
-from shared.cli_result import AgentResult
 
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.evals.measurement import coerce_cost_usd
+from orchestrator.evals.measurement import SpendTally
 from orchestrator.evals.paths import main_checkout
 from orchestrator.evals.reviewer_trial.adjudication import AdjudicationLog
 from orchestrator.evals.reviewer_trial.mining import assign_split
@@ -691,17 +690,10 @@ justification. Output your decision as JSON.
         '"create" when uncertain. Output ONLY valid JSON.'
     )
 
-    spent = 0.0
-
-    async def _attempt(**dispatch: Any) -> AgentResult:
-        nonlocal spent
-        attempt = await invoke_agent(**dispatch)
-        spent += coerce_cost_usd(attempt.cost_usd)
-        return attempt
-
+    spend = SpendTally()
     result = await invoke_with_cap_retry(
         None, 'Curator label proposer',
-        invoke_fn=_attempt,
+        invoke_fn=spend.counting(invoke_agent),
         resume_on_cap_hit=False,
         prompt=prompt,
         system_prompt=system_prompt,
@@ -714,7 +706,7 @@ justification. Output your decision as JSON.
         allowed_tools=[],  # no tools needed -- all context is in the prompt
         oauth_token=oauth_token,
     )
-    cost = spent
+    cost = spend.usd
 
     data = result.structured_output
     if not data:

@@ -350,17 +350,11 @@ async def measured_call(
         )
     name = label or str(stage)
     spawn_env = _eval_spawn_env(stage)
-    spent = 0.0
-
-    async def _attempt(**dispatch: Any) -> AgentResult:
-        nonlocal spent
-        attempt = await invoke(**dispatch)
-        spent += coerce_cost_usd(attempt.cost_usd)
-        return attempt
+    spend = SpendTally()
 
     try:
         result = await invoke_with_cap_retry(
-            usage_gate, name, invoke_fn=_attempt, backend=backend,
+            usage_gate, name, invoke_fn=spend.counting(invoke), backend=backend,
             spawn_env=spawn_env,
             work_class=WorkClass(
                 kind=WorkKind.BACKGROUND, project_id=_EVAL_HARNESS_PROJECT,
@@ -372,7 +366,7 @@ async def measured_call(
     except AllAccountsCappedException as e:
         logger.warning(f'{name}: unmeasured, cap patience exhausted: {e}')
         return Unmeasured(
-            stage, UnmeasuredCause.CAP_EXHAUSTED, clip_reason(str(e)), cost_usd=spent,
+            stage, UnmeasuredCause.CAP_EXHAUSTED, clip_reason(str(e)), cost_usd=spend.usd,
         )
 
     refused = classify_unmeasured(result, stage=stage, backend=backend)
@@ -381,11 +375,11 @@ async def measured_call(
             f'{name}: unmeasured, refused at the transport layer: '
             f'{refused.cause}: {refused.reason}'
         )
-        return dataclasses.replace(refused, cost_usd=spent)
+        return dataclasses.replace(refused, cost_usd=spend.usd)
     try:
         value = parse(result)
     except (ValueError, TypeError, KeyError) as e:
         reason = exception_reason(e)
         logger.warning(f'{name}: unmeasured, unparseable answer: {reason}')
-        return Unmeasured(stage, UnmeasuredCause.UNPARSEABLE, reason, cost_usd=spent)
-    return Scored(value, cost_usd=spent)
+        return Unmeasured(stage, UnmeasuredCause.UNPARSEABLE, reason, cost_usd=spend.usd)
+    return Scored(value, cost_usd=spend.usd)
