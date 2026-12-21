@@ -28,6 +28,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 from audit_wiped_metadata_files import (
     _LOCK_LEVEL_CAVEAT,
     _SOURCE_PRECEDENCE,
@@ -35,8 +36,6 @@ from audit_wiped_metadata_files import (
     CONFIRMED_NULL_SHA_DONE_PATH,
     CONTRADICTED_REAL_MERGE_SHA,
     EVENT_LOG_UNREAD,
-    FIDELITY_FILE_LEVEL,
-    FIDELITY_LOCK_LEVEL,
     NO_MERGE_EVENT,
     NO_SUCCESSFUL_MERGE_SHA,
     PLAN_EVENT_TYPES,

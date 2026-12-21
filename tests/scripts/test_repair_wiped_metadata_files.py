@@ -53,12 +53,11 @@ from _task_db_scan import (
     AUDIT_EXIT_NOTHING_AUDITED,
     AUDIT_EXIT_OK,
 )
+from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 from audit_wiped_metadata_files import (
     CLEAN_MERGE_SHA,
     CONFIRMED_NULL_SHA_DONE_PATH,
     CONTRADICTED_REAL_MERGE_SHA,
-    FIDELITY_FILE_LEVEL,
-    FIDELITY_LOCK_LEVEL,
     NO_MERGE_EVENT,
     NO_SUCCESSFUL_MERGE_SHA,
     PLAN_EVENT_TYPES,
@@ -299,8 +298,8 @@ def test_the_gate_and_the_payload_read_one_sanitised_list(tmp_path):
     on the filtered ``["a.py"]``, and a payload built from the RAW tuple would
     then ship ``["a.py", "   "]``. Nothing downstream catches that —
     ``shared.locking.directory_locks`` skips blanks, so the interceptor accepts
-    the junk entry and it lands in metadata.files verbatim. The audit's
-    ``_coerce_file_list`` KEEPS whitespace-only entries by design (see
+    the junk entry and it lands in metadata.files verbatim. The shared
+    ``coerce_file_list`` KEEPS whitespace-only entries by design (see
     test_classify_live_task_agrees_with_the_audit_on_a_whitespace_only_entry),
     so this is a real reachable input, not a hypothetical.
 
@@ -474,7 +473,7 @@ def test_classify_live_task_skips_a_missing_or_empty_live_read():
 
 
 def test_classify_live_task_still_repairs_a_corrupt_files_value():
-    """(e) the emptiness predicate is the audit's _coerce_file_list, NOT bare
+    """(e) the emptiness predicate is the shared coerce_file_list, NOT bare
     truthiness. A non-list `files`, or a list of only blanks/non-strings, is
     corrupt data carrying no scope — the audit already nominated the task on
     exactly that reading, so a divergent predicate here would make the two
@@ -489,12 +488,12 @@ def test_classify_live_task_still_repairs_a_corrupt_files_value():
 def test_classify_live_task_agrees_with_the_audit_on_a_whitespace_only_entry():
     """THE BOUNDARY OF 'byte-identical', asserted rather than left implicit.
 
-    _coerce_file_list drops empty strings and non-strings but KEEPS a
+    coerce_file_list drops empty strings and non-strings but KEEPS a
     whitespace-only entry (`"  "` is a truthy str). A task whose files is
     `["  "]` therefore has non-empty metadata_files by the audit's reading and
     is never nominated as a candidate at all. The repair must read it the same
     way — treating it as 'no scope' here would make the repair claim damage the
-    audit does not see, which is the divergence reusing _coerce_file_list
+    audit does not see, which is the divergence reusing coerce_file_list
     exists to prevent."""
     live = {"status": "done", "metadata": {"files": ["  "]}}
 
