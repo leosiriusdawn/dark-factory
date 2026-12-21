@@ -1288,6 +1288,61 @@ def test_an_erased_treated_change_in_the_canary_cut_neither_waits_nor_expires() 
         assert notice.op_ids == (first.op_id,) and notice.observed == 1
 
 
+def _names_apart(
+    decision: RolloutDecision, lead: GateReason, *, other: CohortOp, erased: CohortOp,
+) -> None:
+    """*decision*'s *lead* finding names only *other*, and its ERASED_EVIDENCE notice only *erased*."""
+    (finding,) = [f for f in decision.findings if f.reason is lead]
+    assert finding.op_ids == (other.op_id,), decision.findings
+    notice = _erased_notice(decision)
+    assert notice.op_ids == (erased.op_id,) and notice.observed == 1
+
+
+def test_a_shadow_cut_owing_other_evidence_names_its_erased_change_while_it_waits_and_when_it_expires() -> None:
+    ops = live_ops(SYNTHETIC)
+    first, second = _changed(ops)[:2]
+    erased = _erased(first)
+    owing = dataclasses.replace(second, flags=frozenset({OpFlag.UNRESOLVED}))
+    ops = [erased if op is first else owing if op is second else op for op in ops]
+    waiting = evaluate_rollout(inputs(ops, now=READY_14))
+    assert waiting.outcome is GateOutcome.WAIT and waiting.reasons == {GateReason.AWAITING_EVIDENCE}
+    _names_apart(waiting, GateReason.AWAITING_EVIDENCE, other=owing, erased=erased)
+    expired = evaluate_rollout(inputs(ops, now=EXPIRED_14, frozen_cut=CUT_14))
+    assert expired.outcome is GateOutcome.STOP and GateReason.EVIDENCE_EXPIRED in expired.reasons
+    _names_apart(expired, GateReason.EVIDENCE_EXPIRED, other=owing, erased=erased)
+
+
+def test_a_canary_cut_owing_other_evidence_names_its_erased_change_while_it_waits_and_when_it_expires() -> None:
+    ops = _canary_ops()
+    first, second = [op for op in ops if op.changed and op.arm is Arm.TREATED][:2]
+    erased = _erased(first, readers={})
+    owing = dataclasses.replace(second, readers={})
+    ops = [erased if op is first else owing if op is second else op for op in ops]
+    waiting = _canary(ops)
+    assert waiting.outcome is GateOutcome.WAIT and waiting.reasons == {GateReason.AWAITING_EVIDENCE}
+    _names_apart(waiting, GateReason.AWAITING_EVIDENCE, other=owing, erased=erased)
+    expired = _canary(ops, now=CANARY_CUT + timedelta(hours=73))
+    assert expired.outcome is GateOutcome.STOP and GateReason.EVIDENCE_EXPIRED in expired.reasons
+    _names_apart(expired, GateReason.EVIDENCE_EXPIRED, other=owing, erased=erased)
+
+
+@pytest.mark.parametrize(('change', 'lead'), [
+    # Another change's evidence, owed past its grace.
+    ({'flags': frozenset({OpFlag.UNRESOLVED})}, GateReason.EVIDENCE_EXPIRED),
+    # Another due change whose delivery was never checked.
+    ({'delivered': None}, GateReason.MISSING_MEASUREMENT),
+])
+def test_a_full_stop_on_another_change_still_names_the_erased_one(change: dict[str, object], lead: GateReason) -> None:
+    ops = live_ops(FULL_HEALTHY)
+    first, second = _changed(ops)[:2]
+    assert second.settled_at <= FULL_NOW - GATE_POLICY.evidence_grace  # premise: the other change is due
+    erased = _erased(first, readers={})
+    other = dataclasses.replace(second, **change)
+    decision = _full(ops=[erased if op is first else other if op is second else op for op in ops])
+    assert decision.outcome is GateOutcome.STOP and lead in decision.reasons
+    _names_apart(decision, lead, other=other, erased=erased)
+
+
 # ---------------------------------------------------------------------------
 # Off the serving loop.
 # ---------------------------------------------------------------------------
