@@ -467,8 +467,9 @@ DAY_7 = START + 7 * DAY
 
 def _baseline(
     now: datetime, *, liveness: frozenset[Component] = LIVE, health: OperationalHealth = HEALTHY,
+    arm: Arm = Arm.SHADOW,
 ) -> RolloutDecision:
-    ops = with_live_evidence(build_ops(BASELINE_WRITES, span=7 * DAY))
+    ops = with_live_evidence(build_ops(dataclasses.replace(BASELINE_WRITES, arm=arm), span=7 * DAY))
     return evaluate_rollout(inputs(ops, phase=Phase.BASELINE, now=now, liveness=liveness, health=health))
 
 
@@ -481,6 +482,15 @@ def test_baseline_waits_seven_complete_days_then_promotes_to_shadow() -> None:
     assert decision.metrics['writes'] == 500
     assert decision.metrics['baseline_fail_open_percent'] == pytest.approx(1.0)
 
+
+
+@pytest.mark.parametrize('arm', [Arm.SHADOW, Arm.CONTROL, Arm.TREATED])
+def test_the_baseline_window_holds_every_write_whatever_its_arm(arm: Arm) -> None:
+    # Baseline has no arms, so the caller's label on a write never hides it.
+    decision = _baseline(DAY_7, arm=arm)
+    _promoted(decision)
+    assert decision.target is Phase.SHADOW
+    assert decision.metrics['writes'] == 500
 
 @pytest.mark.parametrize(('liveness', 'health', 'reason'), [
     (LIVE - {Component.SWEEP}, HEALTHY, GateReason.MISSING_INSTRUMENTATION),
