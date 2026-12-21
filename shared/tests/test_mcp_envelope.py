@@ -9,7 +9,7 @@ the quiet envelope readers and parse_tool_result share one text-block locator
 (task 6216).
 TestMcpErrorType / TestErrorEnvelope: wire ``error_type`` codes are declared,
 not derived from class names (task 6719, PRD review-all-s14 decision 9, I6, B8).
-TestToolPayload: one payload locator for a tools/call body, wrap_result-aware
+TestToolPayload: the shared payload locator for a tools/call body, wrap_result-aware
 and open to any JSON type, which parse_tool_result builds on (task 6722).
 """
 from __future__ import annotations
@@ -667,7 +667,7 @@ class TestParseToolResultTextBlockLocation:
 
 
 # ---------------------------------------------------------------------------
-# tool_payload — the one locator of a tools/call body's payload (task 6722)
+# tool_payload — the shared locator of a tools/call body's payload (task 6722)
 # ---------------------------------------------------------------------------
 
 

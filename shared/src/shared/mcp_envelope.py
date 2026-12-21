@@ -4,7 +4,7 @@
 (family A in the remediation doc).  Every abnormal envelope shape it meets
 produces a distinct ``logger.warning`` and a non-``None`` ``EnvelopeParseError``,
 so its callers can always distinguish "got a value" from "something went wrong".
-It builds on ``tool_payload``, the one locator of a ``tools/call`` body's
+It builds on ``tool_payload``, the shared locator of a ``tools/call`` body's
 value, which reads fastmcp's ``wrap_result`` wrapper and accepts any JSON type.
 
 ``tool_text_blocks`` and ``tool_error_text`` are quiet readers: they never log.
@@ -299,7 +299,10 @@ def _tool_payload(body: Any, key: str | None) -> tuple[Any, EnvelopeParseError |
 def tool_payload(body: Any) -> tuple[Any, EnvelopeParseError | None]:
     """The tool's value in the JSON-RPC *body* of a ``tools/call``, of any JSON type.
 
-    This is the one locator of that value; ``parse_tool_result`` builds on it.
+    This is the shared locator of that value; ``parse_tool_result`` builds on it.
+    It is not yet the only one: ``orchestrator/src/orchestrator/tool_rejection.py::_decoded_payload``
+    and ``orchestrator/src/orchestrator/t3_mcp_client.py::_tool_result`` still
+    restate an older rule that ignores ``wrap_result``.
     In order:
 
     1. a *body* that is not a dict fails ``NO_TEXT_BLOCK``;
