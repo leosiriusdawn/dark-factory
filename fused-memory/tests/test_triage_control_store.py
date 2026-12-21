@@ -265,7 +265,10 @@ class TestReleases:
     @pytest.mark.asyncio
     async def test_a_release_is_first_seen_once(self, reopen):
         store = await reopen()
+        assert await store.release_first_seen('write-triage-v1') is None
+        assert await store.release_first_seen('write-triage-v1') is None
         assert await store.note_release('write-triage-v1', at=T0) == T0
+        assert await store.release_first_seen('write-triage-v1') == T0
         assert await (await reopen()).note_release('write-triage-v1', at=T0 + timedelta(days=1)) == T0
 
 

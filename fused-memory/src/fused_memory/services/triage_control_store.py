@@ -553,6 +553,12 @@ class TriageControlStore:
         assert row is not None
         return _at(row['first_seen'])
 
+    async def release_first_seen(self, release_id: str) -> datetime | None:
+        """When *release_id* was first seen, or None; reads without recording a sighting."""
+        async with self._write('release_first_seen') as unit:
+            row = await _first(unit, 'SELECT first_seen FROM releases WHERE release_id = ?', (release_id,))
+        return None if row is None else _at(row['first_seen'])
+
     async def record_remediation(self, report_id: str, op_ids: Iterable[str], *, at: datetime) -> int:
         """Keep *op_ids* behind *report_id* (access-controlled, never alerted); answers how many it holds."""
         stamp = _stamp(at)
