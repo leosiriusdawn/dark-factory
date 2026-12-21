@@ -96,6 +96,7 @@ from orchestrator.env_probe_seam import (
     usable_home,
 )
 from orchestrator.event_store import EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
@@ -246,6 +247,7 @@ __all__ = [
     # α additions (task 2306 — laptop flock-guard contention outcome)
     "FLOCK_CONTENTION_CATEGORY",
     "make_flock_contention_result",
+    "host_disk_refusal_result",
     # task 2307 additions — workstation consumer discriminant for the α outcome
     "is_flock_contention_failure",
 ]
@@ -314,6 +316,18 @@ def make_flock_contention_result(
         timed_out=False,
         category=FLOCK_CONTENTION_CATEGORY,
         contention={'host': host, 'holder_pgid': holder_pgid, 'waiter_pgid': waiter_pgid},
+    )
+
+
+def host_disk_refusal_result(reading: HostDiskReading) -> VerifyResult:
+    """The verdict-less reply a verify host prints when it is below its disk floor (task 7038)."""
+    return VerifyResult(
+        passed=False,
+        test_output='',
+        lint_output='',
+        type_output='',
+        summary=f'verify host refused: {reading.describe()}',
+        host_disk_pressure=reading,
     )
 
 
@@ -586,6 +600,10 @@ def result_from_dict(d: dict) -> VerifyResult:
     ``admission_legs``, ``units`` and ``command_resources`` are nested wire fields
     too, rebuilt typed by ``VerifyResult.__post_init__`` instead of here.
 
+    ``host_disk_pressure`` is rebuilt by ``HostDiskReading.from_wire`` and, unlike
+    the rebuilds above, raises ``TypeError`` on a malformed reading: degrading it
+    to ``None`` would turn a host's refusal into a red verdict (task 7038).
+
     The codec's strictness is otherwise UNCHANGED — an unknown top-level key is still a
     ``TypeError`` (pinned by test_verify_runner's characterization tests), the
     pre-existing behaviour shared by every optional field added before this one.
@@ -616,6 +634,9 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_build_cache = d.get('build_cache')
         if raw_build_cache is not None:
             d = {**d, 'build_cache': build_cache_from_wire(raw_build_cache)}
+        raw_disk = d.get('host_disk_pressure')
+        if raw_disk is not None:
+            d = {**d, 'host_disk_pressure': HostDiskReading.from_wire(raw_disk)}
     return VerifyResult(**d)
 
 
@@ -847,7 +868,8 @@ class RunnerUnavailable(Exception):
     local spawn error), ``gate`` (the host was reached but could not produce a
     ready, handshake-passing gate, or a command failed there), ``unparseable``
     (stdout is not JSON), ``wire_shape`` (a gate identity or a verdict of the
-    wrong shape — a contract skew between the two hosts), or ``no_verdict`` —
+    wrong shape — a contract skew between the two hosts), ``host_disk_pressure``
+    (the host refused the verify below its disk floor), or ``no_verdict`` —
     the ONE parseable outcome that raises: a result whose summary records no
     verdict (``verify.is_no_verdict_summary``), whose output (stderr, streams,
     summary and a no-verdict record) is archived before the raise when the
@@ -2500,6 +2522,12 @@ class RemoteRunner:
             await self._push(self._git_remote, f'{sha}:{ref}', cwd=self._cwd)
             try:
                 outcome = await self._run_gate_verify(sha, subcommand, spec_json, request_id)
+                reading = outcome.result.host_disk_pressure
+                if reading is not None:
+                    raise RunnerUnavailable(
+                        f'{self.name!r} is below its disk floor: {reading.describe()}',
+                        kind='host_disk_pressure',
+                    )
                 if archive is not None:
                     self._archive_case_timings(archive, outcome.result)
                 outcome = await self._recorded(outcome, outcome_run)
