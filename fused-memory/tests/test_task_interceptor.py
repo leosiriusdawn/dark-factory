@@ -742,16 +742,10 @@ async def test_curator_combine_updates_target_and_returns_id(
     # Do NOT "restore" 'replace': it was never chosen, it was inherited from a
     # legacy bare append=False by commit bc4344db10 (task 2751 step-6),
     # annotated "Behaviour-preserving".
-    #
-    # The bare append=False assertion below is separate and still load-bearing:
-    # the task-2180 metadata-wipe guard rejects that signal outright, so
-    # combine must state its intent through metadata_mode only.
     assert call.kwargs.get('metadata_mode') == 'merge', (
         f"combine must pass metadata_mode='merge'; got {call.kwargs.get('metadata_mode')!r}"
     )
-    assert call.kwargs.get('append') is not False, (
-        f'combine must not pass a bare append=False; got {call.kwargs.get("append")!r}'
-    )
+    assert 'append' not in call.kwargs, 'append is retired; combine states metadata_mode only'
     taskmaster.add_task.assert_not_called()
 
 
@@ -1865,11 +1859,7 @@ async def test_curator_combine_uses_merge_not_replace(
     assert call.kwargs.get('metadata_mode') == 'merge', (
         f"combine must pass metadata_mode='merge'; got {call.kwargs.get('metadata_mode')!r}"
     )
-    # Still not a bare append=False — the task-2180 metadata-wipe guard
-    # rejects that signal outright.
-    assert call.kwargs.get('append') is not False, (
-        f'combine must not pass a bare append=False; got {call.kwargs.get("append")!r}'
-    )
+    assert 'append' not in call.kwargs, 'append is retired; combine states metadata_mode only'
 
 
 @pytest.mark.asyncio

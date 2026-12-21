@@ -151,7 +151,7 @@ async def test_update_task_metadata_none_passed_through(
 
 
 # ------------------------------------------------------------------
-# update_task parameter forwarding (prompt, append, tag)
+# update_task parameter forwarding (prompt, the two write axes, tag)
 # ------------------------------------------------------------------
 
 
@@ -161,22 +161,27 @@ async def test_update_task_metadata_none_passed_through(
     [
         pytest.param(
             {'id': '1', 'project_root': '/project', 'prompt': 'Update the description'},
-            {'prompt': 'Update the description', 'append': None, 'metadata_mode': None, 'tag': None},
+            {'prompt': 'Update the description'},
             id='prompt-forwarded',
         ),
         pytest.param(
-            {'id': '1', 'project_root': '/project', 'prompt': 'Extra info', 'append': True},
-            {'prompt': 'Extra info', 'append': True, 'metadata_mode': None, 'tag': None},
-            id='append-true',
+            {'id': '1', 'project_root': '/project', 'prompt': 'Extra info', 'text_mode': 'append'},
+            {'prompt': 'Extra info', 'text_mode': 'append'},
+            id='text-mode-append',
+        ),
+        pytest.param(
+            {'id': '1', 'project_root': '/project', 'metadata': {'k': 1}, 'metadata_mode': 'additive'},
+            {'metadata': '{"k": 1}', 'metadata_mode': 'additive'},
+            id='metadata-mode-additive',
         ),
         pytest.param(
             {'id': '1', 'project_root': '/project', 'tag': 'v2'},
-            {'prompt': None, 'append': None, 'metadata_mode': None, 'tag': 'v2'},
+            {'tag': 'v2'},
             id='tag-forwarded',
         ),
         pytest.param(
             {'id': '1', 'project_root': '/project'},
-            {'prompt': None, 'append': None, 'metadata_mode': None, 'tag': None},
+            {},
             id='tag-none',
         ),
     ],
@@ -184,13 +189,17 @@ async def test_update_task_metadata_none_passed_through(
 async def test_update_task_param_forwarding(
     tool_args, expected_overrides, mcp_server_with_tasks, task_interceptor,
 ):
-    """update_task forwards all parameters to the interceptor with exact kwargs."""
+    """update_task forwards both write axes, never append, with exact kwargs."""
     result = await mcp_server_with_tasks._tool_manager.call_tool('update_task', tool_args)
     assert result == {'success': True}
     base_kwargs = {
         'task_id': '1',
         'project_root': '/project',
+        'prompt': None,
         'metadata': None,
+        'metadata_mode': None,
+        'text_mode': 'replace',
+        'tag': None,
         'title': None,
         'description': None,
         'details': None,
@@ -203,65 +212,99 @@ async def test_update_task_param_forwarding(
     }
     expected_kwargs = {**base_kwargs, **expected_overrides}
     task_interceptor.update_task.assert_called_once_with(**expected_kwargs)
-
-
-# ------------------------------------------------------------------
-# update_task metadata_mode wire-forwarding (step-7 RED / step-8 GREEN)
-# ------------------------------------------------------------------
+    assert 'append' not in task_interceptor.update_task.call_args.kwargs
 
 
 @pytest.mark.asyncio
 async def test_update_task_metadata_mode_replace_forwarded(
     mcp_server_with_tasks, task_interceptor,
 ):
-    """metadata_mode='replace' is forwarded raw to the interceptor."""
+    """metadata_mode='replace' reaches the interceptor as sent."""
     await mcp_server_with_tasks._tool_manager.call_tool(
         'update_task',
-        {'id': '1', 'project_root': '/project', 'metadata_mode': 'replace'},
+        {'id': '1', 'project_root': '/project', 'metadata': {'k': 1}, 'metadata_mode': 'replace'},
     )
     _, kwargs = task_interceptor.update_task.call_args
-    assert kwargs['metadata_mode'] == 'replace', (
-        f"Expected metadata_mode='replace'; got {kwargs.get('metadata_mode')!r}"
+    assert kwargs['metadata_mode'] == 'replace'
+    assert 'append' not in kwargs
+
+
+# ------------------------------------------------------------------
+# update_task write-axis boundary, through the real stack (task 9180)
+# ------------------------------------------------------------------
+
+
+async def _seeded(interceptor, root: str) -> dict:
+    await interceptor.taskmaster.add_task(
+        project_root=root, title='T', details='body',
+        metadata=json.dumps({'k': 'old', 'items': [1]}),
     )
-    assert kwargs['append'] is None, (
-        f"Expected append=None (unresolved); got {kwargs.get('append')!r}"
-    )
+    return await interceptor.get_task('1', root)
 
 
 @pytest.mark.asyncio
-async def test_update_task_append_true_forwarded_raw(
-    mcp_server_with_tasks, task_interceptor,
-):
-    """append=True is forwarded raw (unresolved) alongside metadata_mode=None."""
-    await mcp_server_with_tasks._tool_manager.call_tool(
-        'update_task',
-        {'id': '1', 'project_root': '/project', 'append': True},
-    )
-    _, kwargs = task_interceptor.update_task.call_args
-    assert kwargs['append'] is True, (
-        f"Expected append=True; got {kwargs.get('append')!r}"
-    )
-    assert kwargs['metadata_mode'] is None, (
-        f"Expected metadata_mode=None; got {kwargs.get('metadata_mode')!r}"
-    )
+async def test_metadata_without_a_mode_is_refused_with_a_repaired_call(real_task_stack, tmp_path):
+    """Boundary row 1: the refusal names the missing mode and offers the old default."""
+    server, interceptor = real_task_stack
+    before = await _seeded(interceptor, str(tmp_path))
+    sent = {'id': '1', 'project_root': str(tmp_path), 'metadata': {'k': 'new'}}
+
+    result = await server._tool_manager.call_tool('update_task', sent)
+
+    assert result['error_type'] == 'WriteModeError', result
+    assert result['error'] == 'metadata_mode_required'
+    assert result['repaired_call'] == {**sent, 'metadata_mode': 'merge'}
+    assert await interceptor.get_task('1', str(tmp_path)) == before
 
 
 @pytest.mark.asyncio
-async def test_update_task_no_arg_default_forwards_none_none(
-    mcp_server_with_tasks, task_interceptor,
+@pytest.mark.parametrize(('extra', 'repaired_extra'), [
+    ({'metadata': {'items': [2]}, 'append': True}, {'metadata': {'items': [2]}, 'metadata_mode': 'additive'}),
+    ({'details': 'more', 'append': True}, {'details': 'more', 'text_mode': 'append'}),
+    ({'metadata': {'items': [2]}, 'append': False}, {'metadata': {'items': [2]}, 'metadata_mode': 'merge'}),
+], ids=['metadata-append-true', 'details-append-true', 'metadata-append-false'])
+async def test_the_retired_append_is_refused_with_a_repaired_call(
+    real_task_stack, tmp_path, extra, repaired_extra,
 ):
-    """No-arg default: both append=None and metadata_mode=None forwarded (backend resolves)."""
-    await mcp_server_with_tasks._tool_manager.call_tool(
+    """Boundary row 2: append is refused whatever its value, and nothing is written."""
+    server, interceptor = real_task_stack
+    before = await _seeded(interceptor, str(tmp_path))
+    base = {'id': '1', 'project_root': str(tmp_path)}
+
+    result = await server._tool_manager.call_tool('update_task', {**base, **extra})
+
+    assert result['error_type'] == 'WriteModeError', result
+    assert result['error'] == 'append_retired'
+    assert result['repaired_call'] == {**base, **repaired_extra}
+    assert await interceptor.get_task('1', str(tmp_path)) == before
+
+
+@pytest.mark.asyncio
+async def test_a_details_text_append_through_the_tool_appends(real_task_stack, tmp_path):
+    server, interceptor = real_task_stack
+    await _seeded(interceptor, str(tmp_path))
+
+    result = await server._tool_manager.call_tool(
         'update_task',
-        {'id': '1', 'project_root': '/project'},
+        {'id': '1', 'project_root': str(tmp_path), 'details': 'more', 'text_mode': 'append'},
     )
-    _, kwargs = task_interceptor.update_task.call_args
-    assert kwargs['append'] is None, (
-        f"Expected append=None; got {kwargs.get('append')!r}"
-    )
-    assert kwargs['metadata_mode'] is None, (
-        f"Expected metadata_mode=None; got {kwargs.get('metadata_mode')!r}"
-    )
+
+    assert 'error' not in result, result
+    assert (await interceptor.get_task('1', str(tmp_path)))['details'] == 'body\n\nmore'
+
+
+@pytest.mark.asyncio
+async def test_the_interceptor_returns_a_write_mode_refusal_as_a_dict(real_task_stack, tmp_path):
+    """In-process callers get the refusal dict, as for the write-authority refusals."""
+    _server, interceptor = real_task_stack
+    before = await _seeded(interceptor, str(tmp_path))
+
+    result = await interceptor.update_task('1', str(tmp_path), metadata=json.dumps({'k': 'new'}))
+
+    assert result['error_type'] == 'WriteModeError'
+    assert result['error'] == 'metadata_mode_required'
+    assert result['success'] is False
+    assert await interceptor.get_task('1', str(tmp_path)) == before
 
 
 # ------------------------------------------------------------------
@@ -788,8 +831,8 @@ async def test_update_task_status_none_still_allowed(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'ignored_arguments',
-    [{}, {'append': True}, {'metadata_mode': 'merge'}, {'tag': 'master'}],
-    ids=['bare', 'append-only', 'metadata_mode-only', 'tag-only'],
+    [{}, {'tag': 'master'}, {'text_mode': 'replace'}],
+    ids=['bare', 'tag-only', 'text_mode-replace-only'],
 )
 async def test_update_task_with_no_mutating_field_returns_typed_error(
     real_task_stack, tmp_path, ignored_arguments,
@@ -813,6 +856,26 @@ async def test_update_task_with_no_mutating_field_returns_typed_error(
     assert result['error'].startswith('TASKMASTER_TOOL_ERROR: '), result
     assert 'metadata' in result['error'], result
     assert 'updated' not in result, result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('ignored_arguments', 'code'), [
+    ({'append': True}, 'append_retired'),
+    ({'metadata_mode': 'merge'}, 'metadata_mode_without_metadata'),
+], ids=['append-only', 'metadata_mode-only'])
+async def test_a_fieldless_update_with_a_write_flag_is_a_write_mode_refusal(
+    real_task_stack, tmp_path, ignored_arguments, code,
+):
+    """The wire checks the axes before the fieldless floor is reached."""
+    server, _interceptor = real_task_stack
+
+    result = await server._tool_manager.call_tool(
+        'update_task',
+        {'id': '1', 'project_root': str(tmp_path), **ignored_arguments},
+    )
+
+    assert result['error_type'] == 'WriteModeError', result
+    assert result['error'] == code
 
 
 # ------------------------------------------------------------------
@@ -1050,8 +1113,8 @@ async def test_update_task_accepts_agent_id_and_forwards_existing_kwargs_unchang
         project_root='/project',
         prompt=None,
         metadata=None,
-        append=None,
         metadata_mode=None,
+        text_mode='replace',
         tag=None,
         title='New title',
         description=None,
@@ -1141,14 +1204,16 @@ async def test_two_recon_writers_on_one_read_cannot_clobber_each_other(
 
 
 @pytest.mark.asyncio
-async def test_a_recon_append_onto_description_hears_the_backend_floor_first(
+async def test_a_recon_text_append_onto_description_alone_is_refused_at_the_wire(
     real_task_stack, tmp_path,
 ):
+    """With no details or prompt, text_mode='append' has nothing to append to."""
     read, write = await _real_backend_task(real_task_stack, tmp_path, 'Original body.')
 
-    refused = await write(description='More summary.', append=True)
+    refused = await write(description='More summary.', text_mode='append')
 
-    assert refused['error_type'] == 'AppendUnsupportedFieldError', refused
+    assert refused['error_type'] == 'WriteModeError', refused
+    assert refused['error'] == 'text_mode_without_text'
     assert (await read())['description'] == 'Summary.'
 
 
@@ -1158,7 +1223,7 @@ async def test_a_recon_details_append_reads_back_verified_on_the_real_backend(
 ):
     read, write = await _real_backend_task(real_task_stack, tmp_path, 'Original body.')
 
-    landed = await write(details='Appended section.', append=True)
+    landed = await write(details='Appended section.', text_mode='append')
 
     assert landed['text_verified'] is True, landed
     assert (await read())['details'] == 'Original body.\n\nAppended section.'

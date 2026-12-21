@@ -974,14 +974,14 @@ class TestIsTerminalAnnotationClear:
 
     # -- positive: exemption applies ---------------------------------------
 
-    def test_clear_to_none_default_mode_is_true(self):
+    def test_clear_to_none_merge_mode_is_true(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_clear_via_json_string_metadata_is_true(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': '{"possible_scope_mismatch": {"matched_paths": ["a"]}}'},
+            {'metadata': '{"possible_scope_mismatch": {"matched_paths": ["a"]}}', 'metadata_mode': 'merge'},
         ) is True
 
     def test_explicit_merge_mode_is_true(self):
@@ -1001,7 +1001,7 @@ class TestIsTerminalAnnotationClear:
                         'suggested_project': 'other_project',
                         'source': 'prose',
                     },
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -1016,7 +1016,7 @@ class TestIsTerminalAnnotationClear:
                 'metadata': {
                     'possible_scope_mismatch': None,
                     '_causation_id': 'run-1',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -1024,39 +1024,39 @@ class TestIsTerminalAnnotationClear:
         """A bare tracing co-key with no real annotation content is a pure
         trace no-op and must stay rejected on a terminal task."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'_causation_id': 'run-1'}},
+            {'metadata': {'_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is False
 
     # -- negative: task-content fields disqualify ---------------------------
 
     def test_title_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'title': 'x'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'title': 'x'},
         ) is False
 
     def test_description_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'description': 'd'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'description': 'd'},
         ) is False
 
     def test_details_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'details': 'd'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'details': 'd'},
         ) is False
 
     def test_prompt_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'prompt': 'p'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'prompt': 'p'},
         ) is False
 
     def test_priority_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'priority': 'high'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'priority': 'high'},
         ) is False
 
     def test_dependencies_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'dependencies': [1, 2]},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'dependencies': [1, 2]},
         ) is False
 
     # -- negative: unrecognized kwargs fail closed (robustness amendment) ---
@@ -1068,7 +1068,7 @@ class TestIsTerminalAnnotationClear:
         kwarg it doesn't recognize, unlike a denylist which would silently
         let an unenumerated field through."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'owner': 'alice'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'owner': 'alice'},
         ) is False
 
     def test_unrecognized_kwarg_alone_is_false(self):
@@ -1082,7 +1082,7 @@ class TestIsTerminalAnnotationClear:
         """`tag` selects the tag-scoped row (addressing); it is never itself
         written, so it is not a content mutation."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'tag': 'master'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'tag': 'master'},
         ) is True
 
     def test_status_present_is_still_true(self):
@@ -1091,29 +1091,29 @@ class TestIsTerminalAnnotationClear:
         unconditionally rejects a non-None status for every caller before
         any DB write, regardless of this predicate's verdict."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'status': 'done'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'status': 'done'},
         ) is True
 
     # -- negative: non-allowlisted metadata keys -----------------------------
 
     def test_non_allowlisted_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'arbitrary': 1}},
+            {'metadata': {'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_files_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'files': ['a/b.py']}},
+            {'metadata': {'files': ['a/b.py']}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_done_provenance_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'done_provenance': {'kind': 'merged'}}},
+            {'metadata': {'done_provenance': {'kind': 'merged'}}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_mixed_allowlisted_and_non_allowlisted_keys_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None, 'arbitrary': 1}},
+            {'metadata': {'possible_scope_mismatch': None, 'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     # -- negative: non-merge modes -------------------------------------------
@@ -1126,15 +1126,21 @@ class TestIsTerminalAnnotationClear:
             },
         ) is False
 
-    def test_append_true_additive_is_false(self):
+    def test_metadata_mode_additive_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'append': True},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'additive'},
         ) is False
 
-    def test_append_false_replace_is_false(self):
+    def test_a_missing_metadata_mode_is_false(self):
+        """Fails closed: only an explicit metadata_mode='merge' counts as merge."""
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': {'possible_scope_mismatch': None}}) is False
+
+    def test_merge_with_text_mode_replace_present_is_true(self):
+        """The tool forwards text_mode on every call; its default does not disqualify."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'append': False},
-        ) is False
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'text_mode': 'replace'},
+        ) is True
+
 
     # -- negative: absent / empty / unparseable metadata ---------------------
 
@@ -1142,19 +1148,19 @@ class TestIsTerminalAnnotationClear:
         assert recon_write_policy.is_terminal_annotation_clear({}) is False
 
     def test_metadata_none_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': None}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': None, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_empty_dict_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': {}}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': {}, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_non_dict_int_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 42}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 42, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_json_list_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': '[1,2]'}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': '[1,2]', 'metadata_mode': 'merge'}) is False
 
     def test_metadata_unparseable_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 'not json'}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 'not json', 'metadata_mode': 'merge'}) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1165,9 +1171,9 @@ class TestIsTerminalAnnotationClear:
 class TestIsTerminalAnnotationAdd:
     # -- positive: exemption applies ---------------------------------------
 
-    def test_single_x_key_default_mode_is_true(self):
+    def test_single_x_key_merge_mode_is_true(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_incident_two_key_payload_is_true(self):
@@ -1178,13 +1184,13 @@ class TestIsTerminalAnnotationAdd:
                 'metadata': {
                     'x_refile_superseded_by': 'task-2431',
                     'x_reopen_abandoned_reason': 'superseded',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
     def test_x_key_via_json_string_metadata_is_true(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': '{"x_foo": {"a": 1}}'},
+            {'metadata': '{"x_foo": {"a": 1}}', 'metadata_mode': 'merge'},
         ) is True
 
     def test_explicit_merge_mode_is_true(self):
@@ -1199,7 +1205,7 @@ class TestIsTerminalAnnotationAdd:
         """`tag` selects the tag-scoped row (addressing); it is never itself
         written, so it is not a content mutation."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'tag': 'master'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'tag': 'master'},
         ) is True
 
     # -- causation-id tracing co-key tolerance (task 2697) -------------------
@@ -1215,7 +1221,7 @@ class TestIsTerminalAnnotationAdd:
                     'x_refile_superseded_by': '2673',
                     'x_reopen_abandoned_reason': 'superseded',
                     '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -1223,7 +1229,7 @@ class TestIsTerminalAnnotationAdd:
         """A bare tracing co-key with no real annotation content is a pure
         trace no-op and must stay rejected on a terminal task."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'_causation_id': 'run-1'}},
+            {'metadata': {'_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_x_keys_plus_causation_id_plus_files_is_false(self):
@@ -1235,7 +1241,7 @@ class TestIsTerminalAnnotationAdd:
                     'x_foo': 1,
                     '_causation_id': 'run-1',
                     'files': ['a/b.py'],
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is False
 
@@ -1243,38 +1249,38 @@ class TestIsTerminalAnnotationAdd:
 
     def test_title_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'title': 'x'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'title': 'x'},
         ) is False
 
     # -- negative: unrecognized kwargs fail closed (robustness amendment) ---
 
     def test_unrecognized_future_kwarg_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'owner': 'alice'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'owner': 'alice'},
         ) is False
 
     # -- negative: non-x_ metadata keys --------------------------------------
 
     def test_mixed_with_load_bearing_files_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1, 'files': ['a/b.py']}},
+            {'metadata': {'x_foo': 1, 'files': ['a/b.py']}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_mixed_with_done_provenance_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1, 'done_provenance': {'kind': 'merged'}}},
+            {'metadata': {'x_foo': 1, 'done_provenance': {'kind': 'merged'}}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_possible_scope_mismatch_alone_is_false(self):
         """Clearable but non-x_ — the add predicate is x_-only. Clearing
         possible_scope_mismatch is is_terminal_annotation_clear's job."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'possible_scope_mismatch': None}},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_arbitrary_non_x_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'arbitrary': 1}},
+            {'metadata': {'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     # -- negative: non-merge modes -------------------------------------------
@@ -1287,15 +1293,21 @@ class TestIsTerminalAnnotationAdd:
             },
         ) is False
 
-    def test_append_true_additive_is_false(self):
+    def test_metadata_mode_additive_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'append': True},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'additive'},
         ) is False
 
-    def test_append_false_replace_is_false(self):
+    def test_a_missing_metadata_mode_is_false(self):
+        """Fails closed: only an explicit metadata_mode='merge' counts as merge."""
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': {'x_foo': 1}}) is False
+
+    def test_merge_with_text_mode_replace_present_is_true(self):
+        """The tool forwards text_mode on every call; its default does not disqualify."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'append': False},
-        ) is False
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'text_mode': 'replace'},
+        ) is True
+
 
     # -- negative: absent / empty / unparseable metadata ---------------------
 
@@ -1303,19 +1315,19 @@ class TestIsTerminalAnnotationAdd:
         assert recon_write_policy.is_terminal_annotation_add({}) is False
 
     def test_metadata_none_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': None}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': None, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_empty_dict_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': {}}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': {}, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_non_dict_int_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': 42}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': 42, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_json_list_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': '[1,2]'}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': '[1,2]', 'metadata_mode': 'merge'}) is False
 
     def test_metadata_unparseable_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': 'not json'}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': 'not json', 'metadata_mode': 'merge'}) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1334,12 +1346,12 @@ class TestIsTerminalAnnotationExempt:
 
     def test_clear_only_payload_is_true(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'possible_scope_mismatch': None}},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_add_only_payload_is_true(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'x_foo': 1}},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_mixed_clearable_and_x_keys_is_false(self):
@@ -1349,17 +1361,17 @@ class TestIsTerminalAnnotationExempt:
         this is the one case a naive "each key is clearable-or-x_" helper
         would get wrong (see review discussion, task 2695 amendment)."""
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'possible_scope_mismatch': None, 'x_foo': 1}},
+            {'metadata': {'possible_scope_mismatch': None, 'x_foo': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_neither_clearable_nor_x_is_false(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'arbitrary': 1}},
+            {'metadata': {'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_disqualifying_kwarg_is_false(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'x_foo': 1}, 'title': 'x'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'title': 'x'},
         ) is False
 
     def test_metadata_absent_is_false(self):
@@ -1369,7 +1381,7 @@ class TestIsTerminalAnnotationExempt:
 
     def test_add_plus_causation_id_is_true(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'x_foo': 1, '_causation_id': 'run-1'}},
+            {'metadata': {'x_foo': 1, '_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_clear_plus_causation_id_is_true(self):
@@ -1378,7 +1390,7 @@ class TestIsTerminalAnnotationExempt:
                 'metadata': {
                     'possible_scope_mismatch': None,
                     '_causation_id': 'run-1',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -1386,7 +1398,7 @@ class TestIsTerminalAnnotationExempt:
         """A bare tracing co-key with no real annotation content is a pure
         trace no-op and must stay rejected on a terminal task."""
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'_causation_id': 'run-1'}},
+            {'metadata': {'_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_mixed_clearable_and_x_and_causation_id_is_false(self):
@@ -1399,7 +1411,7 @@ class TestIsTerminalAnnotationExempt:
                     'possible_scope_mismatch': None,
                     'x_foo': 1,
                     '_causation_id': 'run-1',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is False
 
@@ -1411,13 +1423,13 @@ class TestIsTerminalAnnotationExempt:
         coercion, so the stripping applies identically regardless of
         whether metadata arrived as a dict or a JSON string."""
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': '{"x_foo": 1, "_causation_id": "run-1"}'},
+            {'metadata': '{"x_foo": 1, "_causation_id": "run-1"}', 'metadata_mode': 'merge'},
         ) is True
 
     def test_unreadable_metadata_is_false_and_logs_one_census_line(self, caplog):
         with caplog.at_level(logging.WARNING):
             assert recon_write_policy.is_terminal_annotation_exempt(
-                {'metadata': '{not json'},
+                {'metadata': '{not json', 'metadata_mode': 'merge'},
             ) is False
         source = 'recon_write_policy.terminal_annotation_merge'
         assert len(census_lines(caplog, source)) == 1

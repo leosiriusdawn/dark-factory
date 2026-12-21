@@ -251,7 +251,7 @@ async def test_update_task_refuses_appending_a_leaked_tail_to_clean_details(
 
     with pytest.raises(LeakedEnvelopeMarkupError) as excinfo:
         await backend.update_task(
-            task_id, project_root, details=TASK_4358_DESCRIPTION, append=True,
+            task_id, project_root, details=TASK_4358_DESCRIPTION, text_mode='append',
         )
 
     assert excinfo.value.column == 'details'
@@ -275,7 +275,7 @@ async def test_update_task_judges_an_append_on_the_value_that_would_be_stored(
 
     with pytest.raises(LeakedEnvelopeMarkupError) as excinfo:
         await backend.update_task(
-            task_id, project_root, details=swallowed_opener, append=True,
+            task_id, project_root, details=swallowed_opener, text_mode='append',
         )
 
     assert excinfo.value.column == 'details'

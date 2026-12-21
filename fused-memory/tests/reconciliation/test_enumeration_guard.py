@@ -98,11 +98,10 @@ async def run_gate(
     agent_id: str | None = RECON_AGENT,
     is_filing: bool = False,
     metadata_mode: str | None = None,
-    append: bool | None = None,
 ) -> EnumerationGateResult:
-    """*is_filing* picks the entry point; only an update takes merge flags."""
+    """*is_filing* picks the entry point; only an update takes a merge mode."""
     if is_filing:
-        assert metadata_mode is None and append is None, 'a filing has no merge'
+        assert metadata_mode is None, 'a filing has no merge'
         return await enumeration_gate_for_filing(
             agent_id=agent_id,
             description=description,
@@ -118,7 +117,6 @@ async def run_gate(
         memory_service=service,
         project_root=project_root,
         metadata_mode=metadata_mode,
-        append=append,
         now=lambda: FIXED_NOW,
     )
 
@@ -1279,25 +1277,12 @@ GATE_5537_ENUMERATION = {
     'mem0_falsified_entries': [LIVE_B3F, LIVE_21F, LIVE_23E, DELETED_0D5],
 }
 
-# (metadata_mode, append) pairs under which a stored top-level key survives the
-# incoming one: the additive union, and the combinations the backend refuses.
-NOT_OVERWRITING = [
-    ('additive', None),
-    ('additive', True),
-    ('additive', False),
-    (None, True),
-    (None, False),
-    ('bogus', None),
-]
+# metadata_mode values under which a stored top-level key survives the incoming
+# one: the additive union, and the values the backend refuses (fail closed).
+NOT_OVERWRITING = ['additive', None, 'bogus']
 
-# Pairs under which every incoming top-level key replaces the stored one.
-OVERWRITING = [
-    (None, None),
-    ('merge', None),
-    ('replace', None),
-    ('replace', True),
-    ('replace', False),
-]
+# Modes under which every incoming top-level key replaces the stored one.
+OVERWRITING = ['merge', 'replace']
 
 STAGE2_MEMORY_HINTS_ATTACH = {
     'memory_hints': {'entities': ['E1'], 'queries': ['Q1']},
@@ -1310,15 +1295,15 @@ class TestUpdateMergeMode:
     verification that would never persist."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(('metadata_mode', 'append'), NOT_OVERWRITING)
+    @pytest.mark.parametrize('metadata_mode', NOT_OVERWRITING)
     async def test_an_enumeration_under_a_non_overwriting_merge_is_rejected(
-        self, project_root, metadata_mode, append,
+        self, project_root, metadata_mode,
     ):
         metadata = {**GATE_5537_ENUMERATION, 'origin_finding_ids': list(FINDING_IDS)}
 
         result = await run_gate(
             project_root, metadata, service=gate_5537_service(),
-            metadata_mode=metadata_mode, append=append,
+            metadata_mode=metadata_mode,
         )
 
         rejection = result.rejection
@@ -1328,30 +1313,30 @@ class TestUpdateMergeMode:
         assert 'mem0_falsified_entries' in rejection['error']
         assert 'origin_finding_ids' not in rejection['error']
         assert rejection['metadata_mode'] == metadata_mode
-        assert rejection['append'] == append
+        assert 'append' not in rejection
         assert rejection['accepted_modes'] == ['merge', 'replace']
         assert result.stats is None
 
     @pytest.mark.asyncio
-    async def test_an_all_live_enumeration_under_append_is_rejected_too(
+    async def test_an_all_live_enumeration_under_additive_is_rejected_too(
         self, project_root,
     ):
         result = await run_gate(
             project_root, {'mem0_falsified_entries': [LIVE_B3F, LIVE_21F]},
-            service=fake_memory_service(live=(LIVE_B3F, LIVE_21F)), append=True,
+            service=fake_memory_service(live=(LIVE_B3F, LIVE_21F)), metadata_mode='additive',
         )
 
         assert result.rejection is not None
         assert result.rejection['error_type'] == 'EnumerationUpdateNotOverwriting'
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(('metadata_mode', 'append'), OVERWRITING)
+    @pytest.mark.parametrize('metadata_mode', OVERWRITING)
     async def test_an_overwriting_merge_is_rewritten_as_before(
-        self, project_root, metadata_mode, append,
+        self, project_root, metadata_mode,
     ):
         result = await run_gate(
             project_root, dict(GATE_5537_ENUMERATION), service=gate_5537_service(),
-            metadata_mode=metadata_mode, append=append,
+            metadata_mode=metadata_mode,
         )
 
         assert result.rejection is None
@@ -1377,7 +1362,7 @@ class TestUpdateMergeMode:
         }
 
         result = await run_gate(
-            project_root, metadata, service=fake_memory_service(), append=True,
+            project_root, metadata, service=fake_memory_service(), metadata_mode='additive',
         )
 
         assert result.rejection is None
@@ -1390,7 +1375,7 @@ class TestUpdateMergeMode:
         metadata = copy.deepcopy(STAGE2_MEMORY_HINTS_ATTACH)
         service = fake_memory_service()
 
-        result = await run_gate(project_root, metadata, service=service, append=True)
+        result = await run_gate(project_root, metadata, service=service, metadata_mode='additive')
 
         assert result.rejection is None
         assert result.metadata == STAGE2_MEMORY_HINTS_ATTACH
@@ -1403,7 +1388,7 @@ class TestUpdateMergeMode:
         metadata = {'mem0_legacy_repeat_entries': list(GATE_5533_FRAGMENTS)}
 
         result = await run_gate(
-            project_root, metadata, service=fake_memory_service(), append=True,
+            project_root, metadata, service=fake_memory_service(), metadata_mode='additive',
         )
 
         assert result.rejection is None
@@ -1422,7 +1407,7 @@ class TestUpdateMergeMode:
         }
 
         result = await run_gate(
-            project_root, metadata, service=fake_memory_service(), append=True,
+            project_root, metadata, service=fake_memory_service(), metadata_mode='additive',
         )
 
         assert result.rejection is None
@@ -1435,7 +1420,7 @@ class TestUpdateMergeMode:
         metadata = {**GATE_5537_ENUMERATION, X_ENUMERATION_SCOPE_KEY: GATE_5533_SCOPE}
         service = gate_5537_service()
 
-        result = await run_gate(project_root, metadata, service=service, append=True)
+        result = await run_gate(project_root, metadata, service=service, metadata_mode='additive')
 
         assert result.rejection is not None
         assert result.rejection['error_type'] == 'EnumerationScopeMalformed'
@@ -1449,7 +1434,7 @@ class TestUpdateMergeMode:
 
         result = await run_gate(
             project_root, metadata, service=service, description=description,
-            agent_id='claude-interactive', append=True,
+            agent_id='claude-interactive', metadata_mode='additive',
         )
 
         assert result.rejection is None
