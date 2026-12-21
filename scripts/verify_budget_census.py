@@ -40,6 +40,13 @@ side carries its stamp AFTER that word — `.summary-20260914T123016_283575Z.jso
 — so a `*.summary.json` glob selects zero archive records. D17's own text globs
 that way; this script does not.
 
+THE DERIVED BUDGET FLOOR follows the rule the budget gate applies to
+`--module`. Which rule, its derivation, D17's refusal ceiling and where the
+module's worst run is recorded all come from scripts/verify_budget_policy.py,
+a sibling module imported at module scope; this script only renders them. So
+the report and the gate cannot disagree about a floor, and the census needs
+nothing from the test tree to derive one.
+
 It also does not import orchestrator config code. It has to run read-only
 against ANY project root, including one whose `.venv` is absent or whose
 interpreter differs from the caller's, which is the normal state of a task
@@ -50,19 +57,14 @@ so.
 from __future__ import annotations
 
 import argparse
-import functools
-import importlib
-import inspect
 import json
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from enum import StrEnum
 from pathlib import Path
-from types import ModuleType
 from typing import Any, NamedTuple, TypeGuard
 
 import yaml
@@ -72,6 +74,7 @@ from _report_stats import (
     parse_instant,
     parse_window,
 )
+from verify_budget_policy import FloorRule, GateFloorRule, WorstSource, gate_floor_rule
 
 # `attempt-<N>[.<infix>].summary.json` — the live worktree spelling.
 _WORKTREE_RE = re.compile(r'^attempt-(\d+)(?:\.(.+))?\.summary\.json$')
@@ -97,57 +100,6 @@ ARCHIVE_GLOB = 'data/verify-logs/*/*.summary-*.json'
 
 DEFAULT_PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WINDOW = '14d'
-
-# The home of the budget family and of the census records. Resolved off THIS
-# FILE's location rather than imported by bare name, because a bare
-# `import module_budget_family` resolves only under pytest —
-# tests/scripts/conftest.py is what puts that directory on sys.path, and this
-# script must also run as a plain CLI.
-_FAMILY_DIR = Path(__file__).resolve().parent.parent / 'tests' / 'scripts'
-_FAMILY_MODULE = 'module_budget_family'
-_RECORDS_MODULE = 'verify_budget_census_records'
-
-# The records table naming the modules the gate holds to D17's census floor,
-# looked up AND cited through this one name.
-RULED_TABLE = 'RULED_BUDGET_CENSUS'
-# The gate's table of measured worst runs, in
-# module_budget_family.FAMILY_READER_PATH.
-GATE_WORST_TABLE = 'MEASURED_MODULE_SUITE_WORST_SECS'
-
-# D17's refusal ceiling, restated here for the REPORT only. The gate that acts
-# on it is test_module_verify_budgets.py::CENSUS_FLOOR_REFUSAL_CEILING; this
-# copy exists so an operator running the census learns that a floor above it is
-# a FINDING without having to read the guard.
-REFUSAL_CEILING = 7200
-
-
-class FloorRule(StrEnum):
-    D17_CENSUS = 'd17_census'
-    MIN_BUDGET = 'min_budget'
-
-
-@dataclass(frozen=True)
-class Citation:
-    """Where the figure a module's floor derives from lives: ``path::symbol[key]``."""
-
-    path: str
-    symbol: str
-    key: str | None
-
-    def to_record(self) -> dict[str, str | None]:
-        return {'path': self.path, 'symbol': self.symbol, 'key': self.key}
-
-
-@dataclass(frozen=True)
-class GateFloorRule:
-    """The floor rule the budget guards apply to one module, and the report's note on it."""
-
-    rule: FloorRule
-    derive: Callable[[float], int]
-    refusal_ceiling: int | None
-    feeds: Citation
-    note_for: Callable[[int], str]
-
 
 @dataclass(frozen=True)
 class RecordPath:
@@ -1267,16 +1219,13 @@ def _format_row(name: str, row: dict[str, Any]) -> str:
     )
 
 
-_RULE_HEADERS: dict[str | None, str] = {
+_RULE_HEADERS: dict[str, str] = {
     FloorRule.D17_CENSUS.value: 'ruling D17: 1.5x the measured max, rounded up to 100s',
     FloorRule.MIN_BUDGET.value: 'min_budget: ~2x the measured max, rounded down to 100s',
-    None: 'rule UNAVAILABLE',
 }
 
 
-def _format_citation(feeds: dict[str, Any] | None) -> str:
-    if feeds is None:
-        return '<unavailable>'
+def _format_citation(feeds: dict[str, Any]) -> str:
     key = '' if feeds['key'] is None else f"[{feeds['key']!r}]"
     return f"{feeds['path']}::{feeds['symbol']}{key}"
 
@@ -1460,66 +1409,6 @@ def main(argv: Sequence[str], now: datetime | None = None) -> int:
 
 
 
-def _import_from_family_dir(name: str) -> ModuleType | None:
-    """Import *name* from tests/scripts, or None. Never a local recomputation fallback."""
-    if str(_FAMILY_DIR) not in sys.path:
-        sys.path.insert(0, str(_FAMILY_DIR))
-    try:
-        return importlib.import_module(name)
-    except ImportError:
-        return None
-
-
-def _checkout_relative(path: Path) -> str:
-    resolved = path.resolve()
-    try:
-        return resolved.relative_to(DEFAULT_PROJECT_ROOT).as_posix()
-    except ValueError:
-        return str(resolved)
-
-
-def gate_floor_rule(module: str) -> GateFloorRule | None:
-    """The floor rule the budget guards hold *module* to.
-
-    tests/scripts/test_module_verify_budgets.py holds the ruled modules and the
-    rest of its table; each ``published_pairs()`` module is held by its own
-    sibling publisher, which ``feeds`` names.
-
-    ``None`` only when either tests/scripts module cannot be imported, as from a
-    partial checkout: without both, the rule is unknowable, so none is assumed.
-    A module that imports but no longer publishes a name read here is a code
-    defect, not a partial checkout, and raises.
-    """
-    family = _import_from_family_dir(_FAMILY_MODULE)
-    records = _import_from_family_dir(_RECORDS_MODULE)
-    if family is None or records is None:
-        return None
-    if module in getattr(records, RULED_TABLE):
-        return GateFloorRule(
-            rule=FloorRule.D17_CENSUS,
-            derive=family.census_budget_floor,
-            refusal_ceiling=REFUSAL_CEILING,
-            feeds=Citation(_checkout_relative(Path(inspect.getfile(records))), RULED_TABLE, module),
-            note_for=functools.partial(_refusal_ceiling_note, ceiling=REFUSAL_CEILING),
-        )
-    publisher = family.published_pairs().get(module)
-    if publisher is not None:
-        return GateFloorRule(
-            rule=FloorRule.MIN_BUDGET,
-            derive=family.min_budget,
-            refusal_ceiling=None,
-            feeds=Citation(_checkout_relative(publisher.path), family.WORST_NAME, None),
-            note_for=lambda _floor: _MIN_BUDGET_NOTE,
-        )
-    return GateFloorRule(
-        rule=FloorRule.MIN_BUDGET,
-        derive=family.min_budget,
-        refusal_ceiling=None,
-        feeds=Citation(_checkout_relative(family.FAMILY_READER_PATH), GATE_WORST_TABLE, module),
-        note_for=lambda _floor: _MIN_BUDGET_NOTE + _UNCHECKED_GATE_ROW_NOTE,
-    )
-
-
 def _refusal_ceiling_note(floor: int, ceiling: int) -> str:
     if floor > ceiling:
         return (
@@ -1554,48 +1443,45 @@ _UNCHECKED_GATE_ROW_NOTE = (
 )
 
 
-def _budget_note(
-    worst: float | None, gate_rule: GateFloorRule | None, floor: int | None,
-) -> str:
-    if worst is None:
+def _budget_note(worst: float | None, gate_rule: GateFloorRule, floor: int | None) -> str:
+    """The report's explanation of the floor, chosen by the policy's rule and source."""
+    if worst is None or floor is None:
         return (
             'No full-suite run in this window, so no floor is derived. This is '
             'NOT a floor of zero.'
         )
-    if gate_rule is None or floor is None:
-        return (
-            f'Derivation UNAVAILABLE: could not import {_FAMILY_MODULE} and '
-            f'{_RECORDS_MODULE} from {_FAMILY_DIR}, so the rule the budget gate '
-            f'applies to this module is unknown. Deliberately NOT guessed or '
-            f'recomputed locally — a second spelling would agree today and '
-            f'drift later. Run this from a full checkout to get the floor.'
-        )
-    return gate_rule.note_for(floor)
+    if gate_rule.refusal_ceiling is not None:
+        return _refusal_ceiling_note(floor, gate_rule.refusal_ceiling)
+    if gate_rule.source is WorstSource.GATE_TABLE:
+        return _MIN_BUDGET_NOTE + _UNCHECKED_GATE_ROW_NOTE
+    return _MIN_BUDGET_NOTE
 
 
 def budget_check(module: str, overall: dict[str, Any]) -> dict[str, Any]:
     """The derived-floor section: the floor the budget gate holds *module* to.
 
-    ``derived_floor`` is ``None`` when there is no max to derive from — never a
-    ``0``, which would read as a derived answer — and when the gate's rule is
-    unavailable, which is reported as its own state.
+    The rule, its derivation and its citation are
+    scripts/verify_budget_policy.py::gate_floor_rule's. ``derived_floor`` is
+    ``None`` only when there is no max to derive from — never a ``0``, which
+    would read as a derived answer.
     """
     worst = overall['durations']['max']
     gate_rule = gate_floor_rule(module)
-    floor = None if worst is None or gate_rule is None else gate_rule.derive(worst)
-    ceiling = None if gate_rule is None else gate_rule.refusal_ceiling
+    floor = None if worst is None else gate_rule.derive(worst)
+    ceiling = gate_rule.refusal_ceiling
     return {
-        'rule': None if gate_rule is None else gate_rule.rule.value,
+        'rule': gate_rule.rule.value,
         'measured_max': worst,
         'derived_floor': floor,
         'refusal_ceiling': ceiling,
         'exceeds_refusal_ceiling': (
             floor is not None and ceiling is not None and floor > ceiling
         ),
-        'feeds': None if gate_rule is None else gate_rule.feeds.to_record(),
+        'feeds': gate_rule.feeds.to_record(),
         'provenance': module_yaml_path(module).as_posix(),
         'note': _budget_note(worst, gate_rule, floor),
     }
+
 
 if __name__ == '__main__':
     sys.exit(main(sys.argv[1:]))
