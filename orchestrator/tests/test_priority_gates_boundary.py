@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import itertools
 import json
 import os
 import shlex
@@ -38,7 +39,14 @@ from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, make_merge_request
 from _orch_helpers import HermeticMcpSession, wait_responsive
 from _poll_responsive import poll_responsive
 from escalation.queue import EscalationQueue
-from shared.scheduler_overrides import OverrideStore
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
+from fused_memory.middleware.task_interceptor import TaskInterceptor
+from fused_memory.middleware.ticket_store import TicketStore
+from fused_memory.models.scope import resolve_project_id
+from fused_memory.recon_state.event_buffer import EventBuffer
+from shared.scheduler_overrides import OverrideSource, OverrideStore, OverrideValidationError
 from shared.scheduler_state import PinQueueEntry, SchedulerStateSnapshot
 
 from orchestrator.config import (
@@ -1020,3 +1028,100 @@ class TestPinTierBoundary:
         (granted,) = world.rig.events(EventType.park_backfill_granted)
         assert granted[0] == 'P1'
         assert (granted[1]['park_owners'], granted[1]['predicted_hold']) == (['Q'], 60.0)
+
+    async def test_row_20_pinned_is_refused_by_every_store_that_could_hold_it(
+        self, worlds: _Worlds, tmp_path: Path,
+    ) -> None:
+        world = worlds.open([_keeper(), _task('T', 'low')])
+        assert await world.rig.tick() == 'T'
+        root = str(world.rig.project_root)
+        with pytest.raises(OverrideValidationError, match=r'pinned=True'):
+            world.rig.overrides.set_override(root, 'T', boost_tier='pinned')
+        assert 'T' not in world.rig.overrides.get_overrides(root)
+        assert await world.rig.tick() is None
+        snapshot = world.rig.snapshot()
+        assert (snapshot.effective_priorities['T'], snapshot.base_tiers['T']) == ('low', 'low')
+
+        store_root = str(tmp_path / 'task-store')
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=store_root), task_metadata_enforce=True)
+        await backend.start()
+        event_buffer = EventBuffer(db_path=tmp_path / 'task-events.db')
+        ticket_store = TicketStore(tmp_path / 'tickets.db')
+        interceptor: TaskInterceptor | None = None
+        try:
+            await event_buffer.initialize()
+            await ticket_store.initialize()
+            interceptor = TaskInterceptor(
+                backend, None, event_buffer, ticket_store=ticket_store,
+                prefix_registry=ProjectPrefixRegistry(project_to_root={resolve_project_id(store_root): store_root}),
+            )
+            submitted = await interceptor.submit_task(
+                store_root, title='Pinned at birth', description='Stores the effective-only tier.', priority='pinned',
+            )
+            assert submitted['error'] == 'pinned_priority_refused', submitted
+            assert 'set_task_priority_override(pinned=True)' in submitted['hint']
+            assert (await backend.get_tasks(store_root))['tasks'] == []
+
+            created = await backend.add_task(
+                project_root=store_root, title='Low', description='A stored low tier.', priority='low',
+            )
+            task_id = str(created['id'])
+            updated = await interceptor.update_task(task_id, store_root, priority='pinned')
+            assert updated['error'] == 'pinned_priority_refused', updated
+            assert 'set_task_priority_override(pinned=True)' in updated['hint']
+            assert (await backend.get_task(task_id, store_root))['priority'] == 'low'
+        finally:
+            if interceptor is not None:
+                await interceptor.close()
+            await ticket_store.close()
+            await event_buffer.close()
+            await backend.close()
+
+    async def test_row_24_an_inherited_prerequisite_is_never_auto_pinned_and_its_refusals_are_not_counted(
+        self, worlds: _Worlds,
+    ) -> None:
+        world = worlds.open(
+            [
+                _task('H', 'critical', files=['x.py', 'a.py']), _task('X', 'medium', files=['x.py']),
+                _task('A', 'low', files=['a.py']), _task('B', 'low', deps=('A',), files=['b.py']),
+            ],
+            starts_hours_ago=80, watchdog=StarvationWatchdogConfig(skip_threshold=3),
+        )
+        rig = world.rig
+        rig.at(hours_ago=80)
+        assert await rig.tick() == 'H'
+        rig.at(hours_ago=0)
+        rig.pin('X', pin_order=1)
+        rig.pin('B', pin_order=2)
+        rig.store.tasks.append(_task('T', 'critical', files=['a.py']))
+        fresh = (f'L{n}' for n in itertools.count(1))
+
+        async def low_wins() -> None:
+            tid = next(fresh)
+            rig.store.tasks.append(_task(tid, 'low'))
+            assert await rig.tick() == tid
+            rig.finish(tid)
+
+        def detections_of_a() -> list[dict[str, Any]]:
+            return [data for tid, data in rig.events(EventType.starvation_detected) if tid == 'A']
+
+        threshold = rig.watchdog.skip_threshold
+        for _ in range(4 * threshold):
+            await low_wins()
+        snapshot = rig.snapshot()
+        assert snapshot.effective_priorities['A'] == 'pinned'
+        assert set(snapshot.pin_reservations) == {'X'}
+        assert detections_of_a() == []
+        assert 'A' not in rig.overrides.get_overrides(str(rig.project_root))
+        assert [
+            tid for tid, row in rig.overrides.get_pin_queue(str(rig.project_root))
+            if row.source is OverrideSource.STARVATION_WATCHDOG
+        ] == []
+
+        rig.unpin('B')
+        for _ in range(threshold):
+            await low_wins()
+        assert detections_of_a() == [], 'no refusal met in the pinned tier was counted'
+        await low_wins()
+        (detected,) = detections_of_a()
+        assert (detected['gate'], detected['lock_refusals']) == ('lock_refused', threshold)
