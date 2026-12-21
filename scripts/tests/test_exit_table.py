@@ -6,7 +6,6 @@ pinned independently of any real script's ladder.
 from enum import IntEnum
 
 import pytest
-
 from _exit_table import never_clean, render_exit_table
 
 
@@ -26,7 +25,10 @@ class Six(IntEnum):
 
 
 class Other(IntEnum):
-    X = 0
+    # A value no Three member has: IntEnum members are equal to (and hash as)
+    # their int, so an Other member valued 0 would silently REPLACE Three.A's
+    # value in a dict literal instead of adding a second-class key.
+    X = 7
 
 
 def test_render_orders_members_by_value_whatever_the_insertion_order():
