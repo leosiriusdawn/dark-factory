@@ -940,7 +940,8 @@ class Escalation:
     # C1 action chosen at resolve_issue time: a ResolveAction value, parsed to
     # its member at construction.
     # None for records resolved before α1 or for L2 cascade members (theirs is
-    # derived from the parent their cascade_parent_id field names).
+    # derived from their parent L2: the cascade_parent_id field names it, and
+    # until S2 β2 the harness reads the l2-cascade: resolved_by attribution).
     resolution_action: str | None = None
     # Set only at resolve time by EscalationQueue.resolve, and only with
     # resolution_action='restart': the next dispatch re-cuts the task fresh off main.

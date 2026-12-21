@@ -1889,6 +1889,29 @@ class TestBackfillRecordFacts:
         warnings = [r.getMessage() for r in caplog.records if r.name == 'escalation.sweep']
         assert any('esc-9-8' in m for m in warnings), warnings
 
+    def test_a_parked_member_closed_or_missing_is_skipped_and_unparseable_counts_failed(
+        self, tmp_path: Path, caplog,
+    ):
+        closed = _write_archive_esc(
+            tmp_path, 'esc-9-4', _BACKFILL_RESOLVED_AT, 'resolved', resolved_by='steward',
+        )
+        closed_before = closed.read_bytes()
+        _write_legacy_root(
+            tmp_path, 'esc-9-3', level=2, resolution_action='park', resolution='held',
+            members=['esc-9-4', 'esc-9-5', 'esc-9-6'],
+        )
+        (tmp_path / 'esc-9-5.json').write_text('{not json')
+        queue = EscalationQueue(tmp_path)
+
+        with caplog.at_level(logging.WARNING, logger='escalation.sweep'):
+            counts = sweep.backfill_record_facts(queue)
+
+        assert counts == sweep.BackfillCounts(attributed=0, held=0, failed=1)
+        warnings = [r.getMessage() for r in caplog.records if r.name == 'escalation.sweep']
+        assert any('esc-9-5' in m and 'unparseable' in m for m in warnings), warnings
+        assert not any('esc-9-4' in m or 'esc-9-6' in m for m in warnings), warnings
+        assert closed.read_bytes() == closed_before
+
     def test_the_startup_sweep_backfills_and_reaps_the_locks_it_made(self, tmp_path: Path, caplog):
         _write_legacy_cascade_member(tmp_path, 'esc-9-2', 'esc-9-1')
 

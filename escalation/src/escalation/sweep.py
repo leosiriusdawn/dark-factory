@@ -1,5 +1,8 @@
 """Sweep tool: relocate resolved/dismissed escalations from queue root to archive.
 
+``run_startup_sweep`` also runs the backfill pass (:func:`backfill_record_facts`),
+which gives legacy records the ``cascade_parent_id`` their shape implies.
+
 ``run_startup_sweep`` runs each time an escalation server is constructed
 (``escalation/src/escalation/server.py::create_server``), before that server
 binds — but other processes may be writing the same queue directory the whole
@@ -8,7 +11,10 @@ other orchestrator components, another startup sweep, a manual run of this
 CLI.  So each per-record pass (1, 2 and 4) takes ``escalation_id_lock`` on
 every id it moves or unlinks, re-checks under that lock, and treats ENOENT on
 the source as work a concurrent actor already did, not as a fault; a missing
-destination dated subdir is re-raised (see ``_source_vanished``).  Pass 3
+destination dated subdir is re-raised (see ``_source_vanished``).  The backfill
+pass locks each id it writes through the queue's own writers,
+``EscalationQueue.mark_held_by_parent`` and
+``EscalationQueue.mark_closed_by_cascade``, which re-read under the lock.  Pass 3
 (``escalation/src/escalation/archive.py::prune_archive``) removes whole dated
 subdirectories past retention and takes no per-id lock; a subdir a concurrent
 prune removed first counts as already pruned, not as a fault.
@@ -34,7 +40,7 @@ from datetime import datetime
 from pathlib import Path
 
 from escalation import archive
-from escalation.models import Escalation, ResolveAction
+from escalation.models import TERMINAL_STATUSES, Escalation, ResolveAction
 from escalation.models import cascade_parent_id as attributed_cascade_parent
 from escalation.queue import (
     SEQ_COUNTER_SUFFIX,
@@ -454,7 +460,7 @@ def backfill_record_facts(queue: EscalationQueue) -> BackfillCounts:
         )
         if record is None or reason != 'ok':
             continue
-        if record.status != 'pending':
+        if record.status in TERMINAL_STATUSES:
             parent = attributed_cascade_parent(record.resolved_by)
             if record.cascade_parent_id is None and parent is not None:
                 attributed += write(record.id, parent, queue.mark_closed_by_cascade)
@@ -477,7 +483,7 @@ class StartupSweepReport:
     # Sidecar locks unlinked by pass 4.  Under apply=False this is a LOWER
     # BOUND rather than a projection; see run_startup_sweep's ``apply`` arg.
     orphan_locks_reaped: int = 0
-    # The pass-5 cascade-parent backfill; zero under apply=False.
+    # The backfill pass (cascade parent on legacy records); zero under apply=False.
     backfill: BackfillCounts = field(default_factory=BackfillCounts)
 
 
@@ -494,13 +500,14 @@ def run_startup_sweep(
       1. sweep(queue_dir, apply=apply)       — root→archive relocation
       2. reap_loose_archive_files(…)         — archive top-level→dated subdir
       3. archive.prune_archive(…)            — drop subdirs beyond retention
-      5. backfill_record_facts(…)            — legacy records gain their
-                                               cascade parent (apply only)
+      -  backfill_record_facts(…)            — the backfill pass: legacy records
+                                               gain their cascade parent
+                                               (apply only)
       4. reap_orphan_locks(…)                — unlink sidecar locks whose record
                                                is not in the queue root
 
-    Pass 5 runs before pass 4: its per-id locks leave a sidecar for every
-    archived record it stamps, and pass 4 reaps those in the same run.
+    The backfill pass runs before pass 4: its per-id locks leave a sidecar for
+    every archived record it stamps, and pass 4 reaps those in the same run.
 
     Pass 4 runs after pass 1 on purpose: records this run relocates out of the
     root have their sidecars collected in the SAME run rather than lingering
@@ -514,7 +521,7 @@ def run_startup_sweep(
         queue_dir: Root queue directory.
         retention_days: Retention threshold forwarded to prune_archive.
         apply: If False, dry-run passes 1, 2 and 4 (no disk mutations);
-            passes 3 and 5 are skipped.
+            pass 3 and the backfill pass are skipped.
             CAVEAT — in dry-run ``orphan_locks_reaped`` is a LOWER BOUND, not a
             projection.  A dry-run pass 1 leaves the terminal records it would
             have relocated in the queue root, so when pass 4 looks their
