@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import errno
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -901,6 +901,14 @@ class AlwaysSpawnRaises:
         raise RuntimeError('spawning the main-health probe failed')
 
 
+def _settle_failure_scans(scene: Scene, scans: Sequence[str]) -> list[str]:
+    """The ids among *scans*, in filing order, that a filed settle-failure L1 names."""
+    return [
+        obs for e in scene.escalations.filed if e.level == 1 and e.task_id == ESCALATION_TASK_ID
+        for obs in scans if f'scan {obs}:' in e.summary
+    ]
+
+
 class TestASettleThatRaises:
 
     async def test_a_failing_l1_leaves_the_drain_running_and_stop_clean(
@@ -933,6 +941,8 @@ class TestASettleThatRaises:
         [l1] = [e for e in scene.escalations.filed if e.level == 1]
         assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
         assert 'obs1' in l1.summary
+        assert 'applied' in l1.detail
+        assert 'fallback' not in l1.detail
         [row] = scene.scan_rows()
         assert (row['observation_id'], row['outcome'], row['request_ids']) == ('obs1', 'applied', list(_OWN))
         assert row['probe'] is True
@@ -960,6 +970,23 @@ class TestASettleThatRaises:
         assert scene.state.open_scans() == ()
         l1s = [e for e in scene.escalations.filed if e.level == 1]
         assert any(f'{UNSETTLED_STREAK} scans in a row' in e.summary for e in l1s)
+        assert len(l1s) == 2
+        assert _settle_failure_scans(scene, [f'obs{i}' for i in range(UNSETTLED_STREAK)]) == ['obs0']
+
+    async def test_repeated_settle_failures_file_one_l1_per_start(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'root': {T: FAIL}, 'tip': {T: FAIL}}, spawn_probe=AlwaysSpawnRaises())
+        scans = [f'obs{i}' for i in range(4)]
+
+        for i in range(3):
+            await scene.scanned(entry_verdict((f'a{i}', f'b{i}'), observation_id=f'obs{i}'))
+
+        assert _settle_failure_scans(scene, scans) == ['obs0']
+
+        await scene.queue.stop()
+        scene.queue.start()
+        await scene.scanned(entry_verdict(('a3', 'b3'), observation_id='obs3'))
+
+        assert _settle_failure_scans(scene, scans) == ['obs0', 'obs3']
 
     async def test_a_settle_that_raises_before_the_verdict_commits_abandons_the_scan(
         self, make_scene: Callable[..., Scene], tmp_path: Path,
@@ -980,6 +1007,8 @@ class TestASettleThatRaises:
         [l1] = [e for e in scene.escalations.filed if e.level == 1]
         assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
         assert 'obs1' in l1.summary
+        assert 'abandoned' in l1.detail
+        assert 'fallback' in l1.detail
 
         await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
 
