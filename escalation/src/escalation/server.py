@@ -120,6 +120,7 @@ from escalation.models import (
     ResolutionClassRequired,
     max_severity,
     note_to_file_class_conflict,
+    read_caller_headers,
     recut_action_conflict,
 )
 from escalation.note_to_file import file_note_to_file, note_to_file_refusal
@@ -483,19 +484,6 @@ def _warn_if_unexpected_l1_filer(agent_role: str, task_id: str, category: str) -
         'enforced.',
         role, task_id, category, _EXPECTED_L1_FILER_ROLE,
     )
-
-
-# ---------------------------------------------------------------------------
-# Connection-capability header names — resolve_issue enforcement
-# (escalation-connection-capability-guard-prd.md, task alpha).
-# ---------------------------------------------------------------------------
-# No pre-existing house header convention was found in this codebase (a grep
-# turned up only mcp-session-id / content-type in HTTP tests), so these adopt
-# the PRD's proposed names. get_http_headers() lowercases every header key,
-# so these constants are lowercase; HTTP header names are themselves
-# case-insensitive on the wire, so a client may send any letter-casing.
-_LEVELS_HEADER = 'x-escalation-levels'
-_IDENTITY_HEADER = 'x-escalation-identity'
 
 
 def _parse_levels(raw: str) -> set[int]:
@@ -1583,7 +1571,7 @@ def create_server(
         fact_sink=_emit_markup_fact,
         # Attribution only, never a gate: the same header stamp_triage reads.
         host_attribution=lambda: HostAttribution(
-            agent_id=get_http_headers().get(_IDENTITY_HEADER),
+            agent_id=read_caller_headers(get_http_headers()).identity,
         ),
     ))
     # --- Truncated-uuid citations (PRD uuid-prefix-resolution §4-C3) ---
@@ -2870,8 +2858,8 @@ def create_server(
         # get_http_headers() returns {} outside an ASGI request context
         # (in-process tool.fn() calls, stdio transport), so this gate is a no-op for
         # those callers — default-open is preserved byte-for-byte.
-        headers = get_http_headers()
-        levels_raw = headers.get(_LEVELS_HEADER)
+        caller = read_caller_headers(get_http_headers())
+        levels_raw = caller.levels_raw
         parsed: set[int] | None = None
         if levels_raw is not None:
             try:
@@ -2884,7 +2872,7 @@ def create_server(
                     ),
                     'code': 'bad_capability_header',
                 }
-        identity = headers.get(_IDENTITY_HEADER)
+        identity = caller.identity
 
         # Single record lookup reused by the capability gate below and the Table
         # B and declared-pin gates further down. queue.get() reads from disk,
@@ -3565,7 +3553,7 @@ def create_server(
         Returns the updated record as a full dict on success, or
         ``{'error': ...}`` when *escalation_id* is not found or not pending.
         """
-        identity = get_http_headers().get(_IDENTITY_HEADER)
+        identity = read_caller_headers(get_http_headers()).identity
         if identity is not None:
             triaged_by = identity
         esc = queue.stamp_triage(escalation_id, triaged_by=triaged_by, triage_note=triage_note)
@@ -3605,7 +3593,7 @@ def create_server(
         ``resolve_issue`` refuses its close (task 12940); one reaching a pending
         merge-halt record, with ``merge_halt_record_requires_human`` (task 14655).
         """
-        identity = get_http_headers().get(_IDENTITY_HEADER)
+        identity = read_caller_headers(get_http_headers()).identity
         return _level_forbidden_audit.observe(
             perform_claim(
                 queue,
@@ -3777,7 +3765,7 @@ def create_server(
         so the reason flock'd writes elsewhere stay inline (stated beside
         ``dedupe.py::submit_or_dedupe_off_loop``) does not apply.
         """
-        identity = get_http_headers().get(_IDENTITY_HEADER)
+        identity = read_caller_headers(get_http_headers()).identity
         if identity is not None:
             agent_role = identity
 
@@ -4078,7 +4066,7 @@ def create_server(
         # FIRST, before any validation or queue mutation, so a disallowed
         # caller mints nothing. Header-less (identity is None) stays
         # allowed, unchanged.
-        identity = get_http_headers().get(_IDENTITY_HEADER)
+        identity = read_caller_headers(get_http_headers()).identity
         if identity is not None and identity not in PROMOTE_ALLOWED:
             return _level_forbidden_audit.observe(
                 {

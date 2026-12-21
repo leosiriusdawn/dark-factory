@@ -146,7 +146,7 @@ class TestHeaderReachesServer:
     so identity forwarding is observable here without entangling the level
     gate. Its ``triaged_by`` attribution makes the contract a visible PRODUCT
     OUTCOME rather than a claim about a mock's call args:
-    ``server.py::stamp_triage`` reads ``get_http_headers().get(...)`` and
+    ``server.py::stamp_triage`` reads the identity through ``read_caller_headers`` and
     overrides *triaged_by* only ``if identity is not None``.
     """
 
