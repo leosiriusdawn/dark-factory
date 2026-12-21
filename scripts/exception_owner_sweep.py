@@ -62,6 +62,7 @@ try:
         owner_from_record,
         owner_record,
     )
+    from shared.mcp_session import McpCallError, tool_records
     from shared.project_layout import default_project_root
     from shared.safe_io import atomic_write_text
     from shared.task_statuses import OwnerLiveness
@@ -458,16 +459,11 @@ def _carriers(ports: Ports, field: str) -> tuple[liveness.TaskRow, ...]:
 
 
 def _records(escalation: ToolCall, tool: str, args: dict[str, object]) -> list[object]:
-    """An escalation list read's record list.
-
-    Any other answer fails, a mapping included: the server's error refusal,
-    or the ``{'result': [...]}`` wrapper the port no longer carries, must
-    never read as an empty queue or history.
-    """
-    answer = _answer(escalation, FailureStage.ESCALATION, tool, args)
-    if not isinstance(answer, list):
-        raise SweepFailure(FailureStage.ESCALATION, f'{tool} answered {answer!r}, not a record list')
-    return answer
+    """An escalation list read's record list; ``shared.mcp_session.tool_records``'s refusal is a :class:`SweepFailure`."""
+    try:
+        return tool_records(tool, _answer(escalation, FailureStage.ESCALATION, tool, args))
+    except McpCallError as exc:
+        raise SweepFailure(FailureStage.ESCALATION, str(exc)) from exc
 
 
 def _result_strings(

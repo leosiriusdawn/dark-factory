@@ -50,6 +50,7 @@ from mcp_servers import ToolCall
 from orchestrator.config import load_config
 from orchestrator.verify_plan import FileKind, classify_file
 from shared.junit_cases import CaseOutcome, JunitCase
+from shared.mcp_session import McpCallError, tool_records
 from shared.project_layout import default_project_root
 from shared.safe_io import atomic_write_text
 from shared.testing_ceiling_anchors import (
@@ -933,11 +934,11 @@ def _call(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, ob
 
 
 def _records(port: ToolCall, tool: str, args: dict[str, object]) -> list[object]:
-    """A list-annotated tool's record list; any other answer, a mapping refusal included, fails."""
-    answer = _answer(port, tool, args)
-    if not isinstance(answer, list):
-        raise SelfcheckFailure(FailureStage.ESCALATION, f'{tool} answered {answer!r}, not a record list')
-    return answer
+    """A list-annotated tool's record list; ``shared.mcp_session.tool_records``'s refusal is a :class:`SelfcheckFailure`."""
+    try:
+        return tool_records(tool, _answer(port, tool, args))
+    except McpCallError as exc:
+        raise SelfcheckFailure(FailureStage.ESCALATION, str(exc)) from exc
 
 
 def _slot_has_history(escalation: ToolCall, slot: str) -> bool:

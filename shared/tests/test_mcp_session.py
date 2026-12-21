@@ -32,6 +32,7 @@ from shared.mcp_session import (
     SyncMcpSession,
     is_timeout_failure,
     read_tool_payload,
+    tool_records,
 )
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer, wrapped_tool_reply_body
 
@@ -701,6 +702,27 @@ class TestReadToolPayload:
         assert excinfo.value.kind is kind
         assert 'get_memory_status' in str(excinfo.value)
         assert isinstance(excinfo.value.__cause__, EnvelopeParseError)
+
+
+class TestToolRecords:
+    """``tool_records`` is the list contract's one refusal, as ``call_tool``'s is the dict contract's."""
+
+    @pytest.mark.parametrize('payload', [[{'id': 'esc-1'}], []], ids=['one-row', 'empty'])
+    def test_a_list_payload_is_returned_unchanged(self, payload):
+        assert tool_records('get_pending_escalations', payload) is payload
+
+    @pytest.mark.parametrize(
+        'payload',
+        [{'result': []}, {'error': 'no such task'}, None, 'esc-1'],
+        ids=['old-wrapper', 'error-refusal', 'null', 'str'],
+    )
+    def test_any_other_payload_is_a_reply_shape_failure_naming_the_tool(self, payload):
+        with pytest.raises(McpCallError) as excinfo:
+            tool_records('get_task_escalations', payload)
+
+        assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
+        assert 'get_task_escalations' in str(excinfo.value)
+        assert repr(payload)[:20] in str(excinfo.value)
 
 
 _EMPTY_WRAPPED_LIST_BODY = wrapped_tool_reply_body([])

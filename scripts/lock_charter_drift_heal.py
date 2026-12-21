@@ -33,6 +33,7 @@ try:
     import mcp_servers
     from mcp_servers import ToolCall
     from shared.elision import elide_at_word
+    from shared.mcp_session import McpCallError, tool_records
     from shared.project_layout import default_project_root
     from shared.task_statuses import ACTIVE, TaskStatus
 except ImportError as exc:
@@ -115,11 +116,11 @@ def _call(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, ob
 
 
 def _records(port: ToolCall, tool: str, args: dict[str, object]) -> list[object]:
-    """A list-annotated tool's record list; any other answer, a mapping refusal included, fails."""
-    answer = _answer(port, tool, args)
-    if not isinstance(answer, list):
-        raise RouteFailure(f'{tool} answered {answer!r}, not a record list')
-    return answer
+    """A list-annotated tool's record list; ``shared.mcp_session.tool_records``'s refusal is a :class:`RouteFailure`."""
+    try:
+        return tool_records(tool, _answer(port, tool, args))
+    except McpCallError as exc:
+        raise RouteFailure(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------

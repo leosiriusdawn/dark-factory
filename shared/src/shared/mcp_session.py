@@ -48,6 +48,7 @@ __all__ = [
     'SyncMcpSession',
     'is_timeout_failure',
     'read_tool_payload',
+    'tool_records',
 ]
 
 logger = logging.getLogger(__name__)
@@ -440,6 +441,21 @@ def read_tool_payload(name: str, body: Any) -> Any:
         raise McpCallError(
             kind, f'MCP tool {name} reply refused ({err.shape}): {err.payload_prefix}',
         ) from err
+    return payload
+
+
+def tool_records(name: str, payload: Any) -> list[Any]:
+    """The record list a list-annotated tool *name* answered; any other *payload* is ``REPLY_SHAPE``.
+
+    The list contract's one refusal, for a payload from :func:`read_tool_payload`
+    or :meth:`SyncMcpSession.call_tool_payload`. A mapping is refused too: an
+    error refusal, or the pre-``wrap_result`` ``{'result': [...]}`` wrapper,
+    must never read as an empty list.
+    """
+    if not isinstance(payload, list):
+        raise McpCallError(
+            McpFailureKind.REPLY_SHAPE, f'MCP tool {name} reply is not a list: {payload!r:.200}',
+        )
     return payload
 
 
