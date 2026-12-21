@@ -587,6 +587,8 @@ async def run_architect_eval(
     :meth:`ResultStore.packaged` when neither is given). The cell's one
     usage gate (*usage_gate*, or one built from *deps*' factory and torn
     down here) spans the architect and the plan judge, so both ride it.
+    Building it is outside the architect call's harness-error handling, so
+    a ``deps.gate_factory`` that raises propagates and persists no cell.
     Rationale: docs/plan-scoring-and-judge.md, "The architect cell: invoke,
     classify, assemble (task 6737)".
 

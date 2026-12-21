@@ -2017,7 +2017,11 @@ In the architect cell the gate spans the whole cell
 the plan judge's `measured_call` both ride it, so a capped judge fails over on
 the cell's cap state instead of only waiting out its login's reset (task
 14765). An owned gate is therefore built before the worktree is cut, even for
-a cell that fails before its invoke.
+a cell that fails before its invoke. Building it also sits outside the
+architect call's harness-error handling, so a gate factory that raises
+propagates out of the cell and no cell is persisted. The production factory,
+`eval_gate.py::build_eval_usage_gate`, catches its own construction failure
+and degrades to `None`, so only an injected factory can raise here.
 
 **One gate per campaign (`campaign_usage_gate`).** A campaign is any loop that
 runs several cells in one process. It builds through `owned_usage_gate`, so
