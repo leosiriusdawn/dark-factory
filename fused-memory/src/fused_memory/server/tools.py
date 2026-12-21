@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 from graphiti_core.errors import EdgeNotFoundError
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field, StrictBool
+from shared.agent_identity import AgentIdentity, parse_agent_identity
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
 from shared.delivered_check_polarity import extract_delivered_checks
 from shared.mcp_envelope import error_envelope, wire_error_type
@@ -989,8 +990,11 @@ def _validate_update_memory_arms(
     return None
 
 
-def _extract_causation(metadata: dict | None, agent_id: str | None) -> tuple[str, str, dict | None]:
+def _extract_causation(metadata: dict | None, identity: AgentIdentity) -> tuple[str, str, dict | None]:
     """Extract or generate causation_id, determine source, clean metadata.
+
+    The source is 'full_recon' for a recon-stage caller in either spelling
+    (shared/agent_identity.py::AgentIdentity.is_recon_stage).
 
     Returns (causation_id, source, cleaned_metadata).
     """
@@ -1004,7 +1008,7 @@ def _extract_causation(metadata: dict | None, agent_id: str | None) -> tuple[str
         causation_id = str(uuid_mod.uuid4())
 
     source = 'mcp_tool'
-    if agent_id and agent_id.startswith('recon-stage-'):
+    if identity.is_recon_stage:
         source = 'full_recon'
 
     return causation_id, source, cleaned
@@ -1014,7 +1018,7 @@ def _resolve_identity(
     agent_id: str | None,
     session_id: str | None,
     ctx: Context[Any, Any, Any] | None,
-) -> tuple[str | None, str | None]:
+) -> tuple[AgentIdentity, str | None]:
     """Derive agent_id/session_id from MCP Context when not explicitly set.
 
     - agent_id ← ctx.session.client_params.clientInfo.name
@@ -1022,9 +1026,13 @@ def _resolve_identity(
 
     Explicit caller values always take precedence. Gracefully returns
     originals on stdio transport, stateless HTTP, or missing context.
+
+    The agent_id comes back parsed (shared/agent_identity.py::AgentIdentity),
+    so every gate classifies the caller with one grammar; a handler forwards
+    and records ``identity.raw``, the string exactly as received.
     """
     if ctx is None:
-        return agent_id, session_id
+        return parse_agent_identity(agent_id), session_id
 
     if agent_id is None:
         client_params = getattr(ctx.session, 'client_params', None)
@@ -1042,7 +1050,7 @@ def _resolve_identity(
             if isinstance(val, str):
                 session_id = val
 
-    return agent_id, session_id
+    return parse_agent_identity(agent_id), session_id
 
 
 # ---------------------------------------------------------------------------
@@ -3441,7 +3449,8 @@ def create_mcp_server(
                 metadata['task_id'] fallback here — a declaration overrides
                 only the derived content scan.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -3531,11 +3540,7 @@ def create_mcp_server(
                     ),
                     'error_type': 'ValidationError',
                 }
-        if (
-            isinstance(agent_id, str)
-            and agent_id.startswith('recon-stage-')
-            and is_mixed_temporal_framing(content)
-        ):
+        if identity.is_recon_stage and is_mixed_temporal_framing(content):
             return {
                 'error': 'mixed_temporal_framing_write_blocked',
                 'error_type': 'ReconMixedFramingWriteRejected',
@@ -3545,12 +3550,12 @@ def create_mcp_server(
         # task 3142 / PRD leaf pi: verify completion claims naming a concrete
         # commit / ticket against the live authorities and TAG the episode when
         # one cannot be confirmed. Deliberately NOT under a
-        # recon-stage- guard like the mixed-framing gate above: this one only
+        # recon-stage guard (AgentIdentity.is_recon_stage) like the mixed-framing gate above: this one only
         # labels, so it costs a non-recon writer nothing, and a false completion
         # claim damages the corpus identically whoever writes it. Reported only
         # after the service call below; see _report_unverified_claims.
         unverified_flag = await _completion_claim_gate(content, agent_id, project_id)
-        causation_id, op_source, _ = _extract_causation(metadata, agent_id)
+        causation_id, op_source, _ = _extract_causation(metadata, identity)
         extra: dict[str, Any] = {}
         if unverified_flag is not None:
             # Ride the same channel temporal_context does — a service parameter,
@@ -3913,7 +3918,8 @@ def create_mcp_server(
                       remedy. Absence is never rejected. Recorded on every
                       write — see the note above.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -3937,7 +3943,7 @@ def create_mcp_server(
                 content=content,
                 project_id=project_id,
                 category=category,
-                agent_id=agent_id,
+                identity=identity,
                 session_id=session_id,
                 metadata=metadata,
                 dual_write=dual_write,
@@ -3951,13 +3957,14 @@ def create_mcp_server(
         content: str,
         project_id: str,
         category: str | None,
-        agent_id: str | None,
+        identity: AgentIdentity,
         session_id: str | None,
         metadata: dict | None,
         dual_write: bool,
         entities: Any,
     ) -> WriteAttempt:
         """add_memory's write past identity and project validation; run under its replay key."""
+        agent_id = identity.raw
         if err := await _backlog_gate(project_id):
             return WriteAttempt.refused(err)
         if category is not None and category not in _VALID_CATEGORIES:
@@ -4020,8 +4027,7 @@ def create_mcp_server(
         metadata = strip_uuid_prefix_override(metadata)
         if (
             category == 'temporal_facts'
-            and isinstance(agent_id, str)
-            and agent_id.startswith('recon-stage-')
+            and identity.is_recon_stage
             and is_mixed_temporal_framing(content)
         ):
             return WriteAttempt.refused(await record_rejected_write(
@@ -4275,7 +4281,7 @@ def create_mcp_server(
         claim_kwargs: dict[str, Any] = (
             {'unverified_claim': True} if unverified_flag is not None else {}
         )
-        causation_id, source, cleaned_meta = _extract_causation(metadata, agent_id)
+        causation_id, source, cleaned_meta = _extract_causation(metadata, identity)
         if isinstance(cleaned_meta, dict):
             # allow_near_duplicate is a write-time-only control flag for the
             # guard above; it must never be persisted into stored metadata.
@@ -4598,8 +4604,9 @@ def create_mcp_server(
         path — so this write is structurally exempt from Mem0's (any
         future) dedup behaviour. Always Mem0-only: never routes to
         Graphiti, regardless of category. Gated server-side on the
-        caller-supplied (or MCP-context-derived) agent_id starting with
-        'recon-stage-'; any other value is rejected with a
+        caller-supplied (or MCP-context-derived) agent_id naming a recon
+        stage in either spelling (shared/agent_identity.py::AgentIdentity.is_recon_stage,
+        'recon-stage-*' or 'reconciliation-stage*'); any other value is rejected with a
         DedupExemptNotPermitted error dict (returned, not raised).
 
         Note: like the other recon-stage gates in this file, this checks
@@ -4624,18 +4631,20 @@ def create_mcp_server(
                       preferences_and_norms, procedural_knowledge, observations_and_summaries.
                       Stamped into metadata as a tag only — this tool is always Mem0-only,
                       so category does not affect store routing.
-            agent_id: Which agent is writing. Must start with 'recon-stage-' or the
+            agent_id: Which agent is writing. Must name a recon stage
+                      ('recon-stage-*' or 'reconciliation-stage*') or the
                       write is rejected (optional, auto-derived from MCP context).
                       This is a naming-convention check, not authentication.
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Arbitrary key-value pairs (optional)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         # Recon-stage authorization gate runs first — it is the whole point
         # of this tool — so an unauthorized caller is rejected before any
         # project/backlog/category validation work (or the diagnostics those
         # gates return) happens on its behalf.
-        if not (isinstance(agent_id, str) and agent_id.startswith('recon-stage-')):
+        if not identity.is_recon_stage:
             return {
                 'error': 'dedup_exempt_write_not_permitted',
                 'error_type': 'DedupExemptNotPermitted',
@@ -4677,7 +4686,7 @@ def create_mcp_server(
         # is stripped here too.
         metadata = strip_markup_override(metadata)
         metadata = strip_uuid_prefix_override(metadata)
-        causation_id, source, cleaned_meta = _extract_causation(metadata, agent_id)
+        causation_id, source, cleaned_meta = _extract_causation(metadata, identity)
         result = await memory_service.add_system_record(
             content=content,
             project_id=project_id,
@@ -4729,7 +4738,8 @@ def create_mcp_server(
             agent_id: Must be 'recon-stage-memory_consolidator' (optional,
                       auto-derived from MCP context).
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if agent_id != PROPOSER_AGENT_ID:
             return {
                 'error': 'consolidation_proposal_not_permitted',
@@ -4952,7 +4962,8 @@ def create_mcp_server(
             'task_facts' is the live task store.  Nothing is added inside a
             result.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -5140,7 +5151,8 @@ def create_mcp_server(
             'reason', e.g. 'project not registered'). A malformed ref, or more than 100
             refs, answers a ValidationError for the whole call, never an entry.
         """
-        agent_id, session_id = _resolve_identity(None, None, ctx)
+        identity, session_id = _resolve_identity(None, None, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -5764,7 +5776,8 @@ def create_mcp_server(
         The reply also carries search's top-level 'task_facts' field (see search)
         for the tasks the nodes and their edges are about or mention.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -5843,7 +5856,8 @@ def create_mcp_server(
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -5948,7 +5962,8 @@ def create_mcp_server(
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -6013,7 +6028,8 @@ def create_mcp_server(
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -6079,7 +6095,8 @@ def create_mcp_server(
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -6274,7 +6291,8 @@ def create_mcp_server(
         fails partway is not confirmed, so the children it had already
         destroyed get no tombstone.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -6368,7 +6386,7 @@ def create_mcp_server(
             await memory_service.refuse_if_curator_retained(
                 [resolved_id], project_id=project_id, cascade=cascade,
             )
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         # Same write-time override idiom as add_memory's allow_near_duplicate
         # (see below in this module): read off the RAW envelope, and only a
         # LITERAL True counts — a truthy 'yes' must not unlock an irreversible
@@ -6679,7 +6697,8 @@ def create_mcp_server(
                 (error_type RedactionAddsText otherwise). Logged.
         """
         # (1) Identity first — nothing downstream can gate an unresolved agent_id.
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
 
         # (1b) Arm PRESENCE only — the gate below asks "is this caller
         # authorized for THESE arms", which is not a question an argument set
@@ -6765,7 +6784,7 @@ def create_mcp_server(
         ):
             return err
 
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         reply = await memory_service.update_memory(
             memory_id=memory_id,
             project_id=project_id,
@@ -7020,7 +7039,8 @@ def create_mcp_server(
             ``disabled`` covers both the global switch and a topic retired
             for this project.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         # (1) AUTHORIZE before any other work, mirroring `update_memory`'s
         # ordering and for its stated reason: an unauthorized caller is
         # turned away before anything is done on its behalf and before it
@@ -7093,7 +7113,7 @@ def create_mcp_server(
         # is stripped here too.
         metadata = strip_markup_override(metadata)
         metadata = strip_uuid_prefix_override(metadata)
-        causation_id, source, cleaned_meta = _extract_causation(metadata, agent_id)
+        causation_id, source, cleaned_meta = _extract_causation(metadata, identity)
 
         # (3) CITATION PRE-FLIGHT over the whole delete set — the same gate
         # `delete_memory` runs, in its non-mutating `scan_only` mode, reached
@@ -7824,7 +7844,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -7832,7 +7853,7 @@ def create_mcp_server(
             return err
         if err := _known_project_gate(project_id):
             return err
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.delete_episode(
             episode_id=episode_id,
             project_id=project_id,
@@ -7880,7 +7901,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -7898,7 +7920,7 @@ def create_mcp_server(
                 ),
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.redact_episode_content(
             episode_uuid=episode_uuid,
             new_content=new_content,
@@ -7956,7 +7978,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -7996,7 +8019,7 @@ def create_mcp_server(
                 'error': 'update_edge requires fact, invalid_at, or clear_invalid_at',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.update_edge(
             edge_uuid=edge_uuid,
             fact=normalised_fact,
@@ -8053,7 +8076,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8073,7 +8097,7 @@ def create_mcp_server(
                 'error': 'Either entity_uuid or entity_name must be provided',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.refresh_entity_summary(
             entity_uuid=entity_uuid or None,
             entity_name=resolved_name or None,
@@ -8121,7 +8145,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8137,7 +8162,7 @@ def create_mcp_server(
                 'error': 'Either entity_uuid or entity_name must be provided',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.set_entity_summary(
             entity_uuid=entity_uuid or None,
             entity_name=entity_name or None,
@@ -8188,7 +8213,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8204,7 +8230,7 @@ def create_mcp_server(
                 'error': 'Either entity_uuid or entity_name must be provided',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.rename_entity(
             entity_uuid=entity_uuid or None,
             entity_name=entity_name or None,
@@ -8256,7 +8282,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8277,7 +8304,7 @@ def create_mcp_server(
                 'error': 'deprecated_uuid and surviving_uuid must be different',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.merge_entities(
             deprecated_uuid=deprecated_uuid,
             surviving_uuid=surviving_uuid,
@@ -8335,7 +8362,8 @@ def create_mcp_server(
             metadata: Optional key-value pairs (may contain _causation_id for recon)
             expected_old_endpoint_uuid: Full uuid the moved end must hold (optional)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8362,7 +8390,7 @@ def create_mcp_server(
                 'error': "which_end must be 'source' or 'target'",
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.reassign_edge(
             edge_uuid=edge_uuid,
             new_endpoint_uuid=new_endpoint_uuid,
@@ -8411,7 +8439,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8422,7 +8451,7 @@ def create_mcp_server(
                 'error': 'entity_uuid must be a non-empty string',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.delete_entity(
             entity_uuid=entity_uuid,
             project_id=project_id,
@@ -8511,7 +8540,8 @@ def create_mcp_server(
             ``status == 'refused'`` is the mint-specific one.
         """
         # (1) Identity first — nothing downstream can gate an unresolved agent_id.
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
 
         # (2) The shared mint gate: authorization, the project gates, the
         # canonical name and the referent, in that order (`_entity_mint_gate`).
@@ -8519,7 +8549,7 @@ def create_mcp_server(
         if err:
             return err
 
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.ensure_entity_node(
             name=name,
             project_id=project_id,
@@ -8573,7 +8603,8 @@ def create_mcp_server(
             'new_entity_name', 'moved_edges', 'failed_edges'}, or a refusal
             {'status': 'refused', 'error', 'error_type', ...}.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = await _entity_mint_gate(agent_id, project_id, new_name)
         if err:
             return err
@@ -8587,7 +8618,7 @@ def create_mcp_server(
         for edge_uuid in edge_uuids:
             if err := validate_full_uuid(edge_uuid, field_name='edge_uuids'):
                 return err
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.split_entity(
             entity_uuid=entity_uuid,
             new_name=new_name,
@@ -8641,13 +8672,14 @@ def create_mcp_server(
             entity_uuids: When provided (non-empty), target exactly these entity
                 UUIDs, bypassing staleness detection (optional)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
         if err := validate_project_id(project_id):
             return err
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.rebuild_entity_summaries(
             project_id=project_id,
             force=force,
@@ -10102,7 +10134,8 @@ def create_mcp_server(
             tag: Tag context (optional)
             agent_id: Which agent is asking (optional, auto-derived from MCP context)
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if err := _reject_if_ticket_id('id', id):
             return err
         _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
@@ -10284,7 +10317,8 @@ def create_mcp_server(
                 as ``cancel_reason``; no echo means none was written.
                 docs/task-authoring.md §9.
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if err := _reject_if_ticket_id('id', id):
             return err
         _normalized = _normalize_project_root(project_root)
@@ -10589,7 +10623,8 @@ def create_mcp_server(
                 create with no status transition, so it is not forwarded to
                 the interceptor.
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
             return _normalized
@@ -10713,11 +10748,12 @@ def create_mcp_server(
         # operational-routing comment records for itself.
         #
         # WHY RECON-SCOPED. Enforcement fires only for
-        # agent_id.startswith('recon-stage-'), mirroring execution_class_error's
+        # a recon-stage caller (shared/agent_identity.py::AgentIdentity.is_recon_stage),
+        # mirroring execution_class_error's
         # exemption. That is also why the corpus read below costs nothing on
         # the general submit_task path: the guard's own cheap gates
         # (recon-scoped, is-a-gate, has-a-subject) all run before the lambda
-        # is ever awaited, so an exempt caller pays one string startswith.
+        # is ever awaited, so an exempt caller pays one agent_id parse.
         #
         # statuses=sorted(ACTIVE) pushes the non-terminal filter into the
         # backend's WHERE status IN (...) rather than fetching every task and
@@ -11196,7 +11232,8 @@ def create_mcp_server(
             query=query, similar_to=similar_to, limit_requested=limit, limit=limit_used,
             score_threshold=score_threshold, caller_agent_id=caller_agent_id, caller_task_id=caller_task_id,
         )
-        agent_id, session_id = _resolve_identity(None, None, ctx)
+        identity, session_id = _resolve_identity(None, None, ctx)
+        agent_id = identity.raw
         normalized = _normalize_project_root(project_root)
         project_id = None if isinstance(normalized, dict) else resolve_project_id(normalized)
         try:
@@ -11368,7 +11405,8 @@ def create_mcp_server(
             no file is a recorded landing with no path rows); both differ from
             "nothing landed on these files", so show them. Invalid input answers a ValidationError before any read.
         """
-        agent_id, session_id = _resolve_identity(None, None, ctx)
+        identity, session_id = _resolve_identity(None, None, ctx)
+        agent_id = identity.raw
         try:
             query = parse_landed_files_query(
                 paths=paths, since=since, exclude_task_ids=exclude_task_ids, limit=limit,
@@ -11434,7 +11472,8 @@ def create_mcp_server(
         (``defect_event_invalid``). Each refusal is
         ``{'success': False, 'error': <code>, 'task_id', ..., 'detail'}``.
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if err := _reject_if_ticket_id('task_id', task_id):
             return err
         normalized = await asyncio.to_thread(_normalize_project_root, project_root)
@@ -11479,7 +11518,8 @@ def create_mcp_server(
         That deny removes the tool on the claude backend only: the codex
         backend drops MCP deny specs.
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if err := _reject_if_ticket_id('task_id', task_id):
             return err
         normalized = await asyncio.to_thread(_normalize_project_root, project_root)
@@ -11754,7 +11794,8 @@ def create_mcp_server(
                 return verdict.rejection
             polarity_warnings.extend(verdict.warnings)
 
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         result = await task_interceptor.set_task_status(
             task_id=','.join(ids),
             status=target_status,
@@ -11836,7 +11877,8 @@ def create_mcp_server(
         _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
         if isinstance(_normalized, dict):
             return _normalized
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         report = await resync_sidecars(
             project_root=_normalized,
             task_interceptor=task_interceptor,
@@ -12022,7 +12064,8 @@ def create_mcp_server(
                 a fresh read under the write lock shows the stored field equal
                 to the written text or, under ``append=True``, ending with it.
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if err := _reject_if_ticket_id('id', id):
             return err
         _normalized = _normalize_project_root(project_root)
