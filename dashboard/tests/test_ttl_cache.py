@@ -714,6 +714,7 @@ class TestBypassSweepsAndLogs:
         )
 
         holder = await _hold(cache, 'k')
+        caplog.clear()
         caplog.set_level(logging.DEBUG, logger=_CACHE_LOGGER)
         await _bypass_times(cache, 'k', 1)
         [record] = _cache_records(caplog)

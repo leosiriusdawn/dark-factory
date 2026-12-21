@@ -8,6 +8,8 @@ Every wait is bounded by :attr:`CachePolicy.lock_acquire_timeout_seconds`.
 from __future__ import annotations
 
 import asyncio
+import functools
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -17,6 +19,8 @@ from typing import Any, Generic, TypeVar
 # PEP 696 TypeVar defaults, via typing_extensions: pyright rejects
 # `typing.TypeVar(default=...)` under this package's `pythonVersion = "3.11"`.
 from typing_extensions import TypeVar as TypeVarD
+
+logger = logging.getLogger(__name__)
 
 V = TypeVar('V')
 # The KEY type, defaulted to `str` and declared TRAILING so `TTLCache[V]`
@@ -42,7 +46,7 @@ class CachePolicy:
     lock_acquire_timeout_seconds: float = DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS
     max_live_bypasses_per_key: int = 3
     rewarn_every: int = DEFAULT_REWARN_EVERY
-    eviction_ttl_multiple: float = 4
+    eviction_ttl_multiple: int = 4
 
     def __post_init__(self) -> None:
         checked: dict[str, Any] = {
@@ -107,6 +111,43 @@ def _always(_value: object) -> bool:
     return True
 
 
+class _BypassReason(StrEnum):
+    LOCK_TIMEOUT = 'lock_timeout'  # the wait for the key's lock outlived the bound
+    INHERITED_BYPASS = 'inherited_bypass'  # the bypass a caller would join outlived it
+    AT_CAP = 'bypass_cap'  # the key already has its maximum of live bypasses
+
+
+# Per reason, the (opening, repeat) messages. The AT_CAP pair also names the cap.
+_BYPASS_MESSAGES: dict[_BypassReason, tuple[str, str]] = {
+    _BypassReason.LOCK_TIMEOUT: (
+        'lock acquisition for key %r timed out after %.2fs '
+        '(refresh=%s); a prior refresh for this key has been running '
+        'longer than the bound, so single-flight is being skipped '
+        'and this refresh is running WITHOUT the lock '
+        '(%d consecutive)',
+        'lock acquisition for key %r timed out after %.2fs '
+        '(refresh=%s), running without the lock (%d consecutive)',
+    ),
+    _BypassReason.INHERITED_BYPASS: (
+        'a shared bypass refresh for key %r that this caller '
+        'inherited has itself run longer than the bound (%.2fs) '
+        'without completing (refresh=%s); superseding it with a '
+        'fresh refresh (%d consecutive)',
+        'inherited bypass refresh for key %r has itself run longer '
+        'than the bound (%.2fs) without completing (refresh=%s); '
+        'superseding it (%d consecutive)',
+    ),
+    _BypassReason.AT_CAP: (
+        'key %r already has %d live bypass refreshes (bound %.2fs, '
+        'refresh=%s); declining to start another and joining the '
+        'newest instead, so a wedged key cannot exhaust the shared '
+        'HTTP connection pool for unrelated keys (%d consecutive)',
+        'key %r at the live-bypass cap (%d, bound %.2fs, refresh=%s); '
+        'joining the newest live refresh (%d consecutive)',
+    ),
+}
+
+
 class TTLCache(Generic[V, K]):
     """Single-flight, short-TTL cache keyed by any hashable.
 
@@ -115,6 +156,15 @@ class TTLCache(Generic[V, K]):
     only for cacheable results: a waiter behind a non-cacheable one runs its
     own refresh in turn. Values are returned as stored; copying is the
     caller's business.
+
+    Single flight is bounded. A caller that outwaits the lock bound bypasses
+    the lock: it joins the key's tracked bypass while that is within the
+    bound, and otherwise starts a new one, superseding the dead one. A key
+    has at most ``max_live_bypasses_per_key`` bypasses in flight; at the cap
+    a caller joins the newest without a deadline, so a wedged key cannot
+    exhaust the shared HTTP pool. Every bypass is logged, WARNING when a
+    key's streak opens and every ``rewarn_every``-th time, DEBUG otherwise.
+    A bypass is never cancelled except by :meth:`cancel_live_bypasses`.
 
     A slot leaves the cache only through :meth:`_reclaim`, so key space is
     bounded by disuse: a cold miss sweeps every key past
@@ -177,9 +227,11 @@ class TTLCache(Generic[V, K]):
         elif (entry := self._fresh_entry(slot)) is not None:
             return entry[1]
         if not await self._acquire(slot):
+            self._note_bypass(key, slot, refresh, _BypassReason.LOCK_TIMEOUT)
             if (entry := self._fresh_entry(slot)) is not None:
                 return entry[1]
-            return await self._refresh_into(slot, refresh, cache_ok)
+            return await self._bypass(key, slot, refresh, cache_ok)
+        self._note_acquired(key, slot)
         try:
             if (entry := self._fresh_entry(slot)) is not None:
                 return entry[1]
@@ -238,6 +290,112 @@ class TTLCache(Generic[V, K]):
         ):
             slot.entry = (time.monotonic(), value)
         return value
+
+    async def _bypass(
+        self,
+        key: K,
+        slot: _Slot[V],
+        refresh: Callable[[], Awaitable[V]],
+        cache_ok: Callable[[V], bool],
+    ) -> V:
+        """Join *slot*'s tracked bypass within the bound, or start one in its place.
+
+        A joiner waits only until the tracked bypass's age reaches the bound,
+        then supersedes it, unless another caller already has, in which case
+        it re-reads. Bypass ages are on the running loop's clock, the clock
+        of the deadlines they race.
+        """
+        loop = asyncio.get_running_loop()
+        while True:
+            tracked = slot.tracked
+            if tracked is None:
+                return await self._start_or_join_at_cap(key, slot, refresh, cache_ok)
+            started_at, running = tracked
+            remaining = started_at + self._policy.lock_acquire_timeout_seconds - loop.time()
+            if not running.done() and remaining > 0:
+                try:
+                    return await self._join(slot, running, remaining)
+                except TimeoutError:
+                    pass  # it outlived the bound while this caller waited
+            self._note_bypass(key, slot, refresh, _BypassReason.INHERITED_BYPASS)
+            if slot.tracked is tracked:
+                return await self._start_or_join_at_cap(key, slot, refresh, cache_ok)
+
+    async def _start_or_join_at_cap(
+        self,
+        key: K,
+        slot: _Slot[V],
+        refresh: Callable[[], Awaitable[V]],
+        cache_ok: Callable[[V], bool],
+    ) -> V:
+        """Start a bypass for *key*, or at the live cap join the newest one without a deadline.
+
+        The single place a bypass is created. The join is unbounded because
+        a bounded one would only come back round to the same cap.
+        """
+        live = [task for task in slot.live if not task.done()]
+        if len(live) >= self._policy.max_live_bypasses_per_key:
+            self._note_bypass(key, slot, refresh, _BypassReason.AT_CAP)
+            return await self._join(slot, live[-1], None)
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(self._refresh_into(slot, refresh, cache_ok))
+        slot.tracked = (loop.time(), task)
+        slot.live.append(task)
+        task.add_done_callback(functools.partial(self._bypass_done, key, slot))
+        return await self._join(slot, task, None)
+
+    async def _join(self, slot: _Slot[V], task: asyncio.Task[V], timeout: float | None) -> V:
+        """Await *task* shielded, within *timeout*, counted among *slot*'s waiters.
+
+        The shield keeps one caller's cancellation or deadline from ending a
+        refresh other callers ride on.
+        """
+        slot.waiters += 1
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout)
+        finally:
+            slot.waiters -= 1
+
+    def _bypass_done(self, key: K, slot: _Slot[V], task: asyncio.Task[V]) -> None:
+        """Forget a finished bypass, consume its outcome, and offer its key for reclaim."""
+        if slot.tracked is not None and slot.tracked[1] is task:
+            slot.tracked = None
+        slot.live = [other for other in slot.live if other is not task]
+        if not task.cancelled():
+            task.exception()  # nobody may be left to retrieve it
+        self._reclaim(key)
+
+    def _note_bypass(
+        self,
+        key: K,
+        slot: _Slot[V],
+        refresh: Callable[[], Awaitable[V]],
+        reason: _BypassReason,
+    ) -> None:
+        """Count one bypass in *key*'s streak and log it under the streak's policy."""
+        slot.streak += 1
+        streak = slot.streak
+        loud = streak == 1 or streak % self._policy.rewarn_every == 0
+        opening, repeat = _BYPASS_MESSAGES[reason]
+        name = getattr(refresh, '__qualname__', repr(refresh))
+        bound = self._policy.lock_acquire_timeout_seconds
+        args: tuple[object, ...] = (
+            (key, self._policy.max_live_bypasses_per_key, bound, name, streak)
+            if reason is _BypassReason.AT_CAP
+            else (key, bound, name, streak)
+        )
+        if loud:
+            logger.warning(opening, *args)
+        else:
+            logger.debug(repeat, *args)
+
+    def _note_acquired(self, key: K, slot: _Slot[V]) -> None:
+        """Close *key*'s open bypass streak, if any, with one recovery WARNING."""
+        if slot.streak:
+            logger.warning(
+                'lock for key %r recovered after %d consecutive bypass(es)', key, slot.streak,
+            )
+            slot.streak = 0
 
     def _reclaim(self, key: K) -> None:
         """The one removal decision for *key*'s slot."""
