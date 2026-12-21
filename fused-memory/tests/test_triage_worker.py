@@ -194,16 +194,18 @@ class TestCandidateBackoff:
             assert ControlFault.AUTH_LOST in report.faults
 
 
+#: A pending queue of two, handed to the store and the worker alike.
+TIGHT = TriageLimits(pending_capacity=2)
+
+
 class TestQueuePressure:
     @pytest.mark.asyncio
     async def test_saturation_latches_only_once_sustained_and_counts_the_gap(self, tmp_path: Path):
-        async with worker_rig(
-            tmp_path, limits=TriageLimits(pending_capacity=2), settle_grace=timedelta(hours=1),
-        ) as rig:
+        async with worker_rig(tmp_path, limits=TIGHT, settle_grace=timedelta(hours=1)) as rig:
             await rig.unreceipted('q-1', 'q-2', 'q-3')
             gaps = await rig.store.gap_counts(rig.epoch.epoch_id)
             assert gaps[GapReason.QUEUE_FULL] == 1
-            passes = _passes(rig, CandidateTransport())
+            passes = _passes(rig, CandidateTransport(), limits=TIGHT)
             start = rig.clock()
 
             for offset in (0, 150, 299):
@@ -219,11 +221,9 @@ class TestQueuePressure:
 
     @pytest.mark.asyncio
     async def test_dropping_below_capacity_resets_the_window(self, tmp_path: Path):
-        async with worker_rig(
-            tmp_path, limits=TriageLimits(pending_capacity=2), settle_grace=timedelta(hours=1),
-        ) as rig:
+        async with worker_rig(tmp_path, limits=TIGHT, settle_grace=timedelta(hours=1)) as rig:
             ops = await rig.unreceipted('r-1', 'r-2')
-            passes = _passes(rig, CandidateTransport())
+            passes = _passes(rig, CandidateTransport(), limits=TIGHT)
             start = rig.clock()
 
             assert (await passes.run_tick(start)).faults == frozenset()
