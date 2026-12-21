@@ -269,6 +269,8 @@ _BOUND_SCRIPTS = (
     'backfill_decision_queue_stamp',
     'reviewer_redundancy_diagnostic',
     'run_vllm_eval',
+    'inline_suppression_refusal',
+    'scan_plan_decision_pairing',
 )
 
 _IMPORT_THEN_PRINT_MEMBER_FILES = (
