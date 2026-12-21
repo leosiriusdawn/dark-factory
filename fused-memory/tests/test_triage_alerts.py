@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import threading
-import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -209,17 +207,22 @@ class TestNeverRaisesAndRunsOffTheLoop:
         assert emit.threads and threading.get_ident() not in emit.threads
 
     @pytest.mark.asyncio
+    @pytest.mark.timing(reason='the filing timeout cutting a hung filer is the behaviour under test')
     async def test_a_hanging_filer_is_cut_by_the_timeout(self, control: TriageControlStore):
         await control.enqueue_alert('stop:e1:r1', AlertKind.STOP, 'e1', 'r1', at=T0)
+        release = threading.Event()
 
         def _hang(alert: AlertRecord, *, reminder: bool) -> str | None:
-            time.sleep(1.0)
+            release.wait()
             return 'esc-late'
 
-        started = asyncio.get_running_loop().time()
-        report = await deliver_due_alerts(control, _hang, T0, CONFIG, filing_timeout_s=0.1)
+        try:
+            report = await deliver_due_alerts(control, _hang, T0, CONFIG, filing_timeout_s=0.1)
+            filer_still_hung = not release.is_set()
+        finally:
+            release.set()
 
-        assert asyncio.get_running_loop().time() - started < 0.9
+        assert filer_still_hung
         assert report.failed == 1
         [record] = await control.alerts(limit=4)
         assert record.last_error == 'TimeoutError'
