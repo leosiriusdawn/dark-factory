@@ -313,14 +313,17 @@ class TestTruncatedFragmentShape:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('case', sorted(TRUNCATED_PAYLOADS))
+    @pytest.mark.parametrize('agent_id', [RECON_AGENT, 'reconciliation-stage-2'])
     async def test_filing_rejects_every_fragment_with_zero_lookups(
-        self, project_root, case,
+        self, project_root, case, agent_id,
     ):
+        # Either recon-stage spelling is a recon caller (PRD S14 I5).
         metadata, offenders = TRUNCATED_PAYLOADS[case]
         service = fake_memory_service(live=(LIVE_B3F, LIVE_21F, LIVE_23E))
 
         result = await run_gate(
             project_root, metadata, service=service, is_filing=True,
+            agent_id=agent_id,
         )
 
         rejection = result.rejection

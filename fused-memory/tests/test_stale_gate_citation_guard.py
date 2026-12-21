@@ -223,9 +223,11 @@ class TestStaleGateCitationError:
     `dependencies` array? Flat ``dict | None``, mirroring
     ``premise_lint_guard.premise_lint_error``."""
 
-    def test_stale_a_is_rejected(self):
+    @pytest.mark.parametrize('agent_id', [AGENT_ID, 'reconciliation-stage-2'])
+    def test_stale_a_is_rejected(self, agent_id):
+        # Either recon-stage spelling is a recon caller (PRD S14 I5).
         err = stale_gate_citation_guard.stale_gate_citation_error(
-            STALE_A, AGENT_ID, live_dependencies=LIVE_DEPS,
+            STALE_A, agent_id, live_dependencies=LIVE_DEPS,
         )
         assert err is not None
         assert err['error_type'] == 'ReconStaleGateCitationRejected'
@@ -280,6 +282,11 @@ class TestStaleGateCitationError:
             assert stale_gate_citation_guard.stale_gate_citation_error(
                 STALE_A, agent_id, live_dependencies=LIVE_DEPS,
             ) is None
+
+    def test_alias_recon_spelling_is_policed(self):
+        assert stale_gate_citation_guard.stale_gate_citation_error(
+            STALE_A, 'reconciliation-stage-2', live_dependencies=LIVE_DEPS,
+        ) is not None
 
     def test_absent_or_non_str_details_is_a_no_op(self):
         for details in (None, '', 123, ['external deps 3660']):
