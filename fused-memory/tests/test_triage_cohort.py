@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import tracemalloc
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -633,6 +634,51 @@ def test_the_inputs_digest_is_blind_to_op_order_and_moves_with_any_fact() -> Non
     assert len({base.digest(), *(variant.digest() for variant in variants)}) == 1 + len(variants)
     record = base.as_record()
     assert record['ops'][0]['op_id'] == 'a' and record['phase'] == 'shadow'
+
+
+
+def _canonical_digest(inputs: RolloutInputs) -> str:
+    """The published definition: sha256 over the canonical JSON of the whole record."""
+    canonical = json.dumps(inputs.as_record(), sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def test_the_inputs_digest_is_the_sha256_of_the_canonical_record() -> None:
+    answered = {reader: ReaderAnswers(Verdict.RELATED, Clutter.USEFUL) for reader in ReaderId}
+    accented = dataclasses.replace(_op('é-1', parent_id='p1', readers=answered), project_id='projet-é')
+    several = _inputs(
+        (
+            accented,
+            _op('b', parent_id='p2', sweep=SweepRating.WRONG, action=ObservedAction.STANDALONE),
+            _op('c', parent_id='p3', verdict_pending=True),
+        ),
+        audit_refusals={AuditRefusal.STORE_UNAVAILABLE: T0 + timedelta(days=2)},
+        frozen_cut=T0 + timedelta(days=14),
+        liveness=frozenset({Component.PRODUCER, Component.READERS}),
+    )
+    for inputs in (_inputs(()), _inputs((_op('a', parent_id='p1'),)), several):
+        assert inputs.digest() == _canonical_digest(inputs)
+
+
+def test_the_inputs_digest_never_holds_the_whole_canonical_record() -> None:
+    answered = {reader: ReaderAnswers(Verdict.RELATED, Clutter.USEFUL) for reader in ReaderId}
+    cost = WriteCost(judge_seconds=1.25, extra_seconds=2.5, spend_usd=0.0125, spend_is_bound=False)
+    inputs = _inputs(tuple(
+        _op(f'op-{i:05d}', parent_id=f'parent-{i}', sweep=SweepRating.USEFUL, readers=answered, cost=cost)
+        for i in range(5000)
+    ))
+    size = len(json.dumps(inputs.as_record(), sort_keys=True, ensure_ascii=False, separators=(',', ':')))
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        inputs.digest()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if started:
+            tracemalloc.stop()
+    assert peak < size // 10
 
 
 def test_inputs_refuse_duplicate_ops_and_naive_times() -> None:
