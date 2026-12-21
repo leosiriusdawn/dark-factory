@@ -1,20 +1,24 @@
-"""An L2 cascade attributes each member to its parent through one wire format.
+"""An L2 cascade names each member's parent in the record field AND the attribution.
 
-``models.cascade_resolved_by`` is the writer the queue's resolve and park
-cascades stamp on a member's ``resolved_by``; ``models.cascade_parent_id`` is
-its reader. Driven through the queue's public ``resolve`` and ``park``;
-observed through the resolve callback.
+The queue's resolve and park cascades persist ``Escalation.cascade_parent_id``
+on each member, and (until S2 β2) also stamp ``models.cascade_resolved_by`` on
+the member's ``resolved_by``; ``models.cascade_parent_id`` is that
+attribution's reader. Driven through the queue's public ``resolve`` and
+``park``; observed through the resolve callback and a fresh queue on disk.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 from _escalation_seed import seed_escalation
 
+from escalation.authority import COORDINATOR_IDENTITY
 from escalation.models import Escalation, cascade_parent_id, cascade_resolved_by
 from escalation.queue import EscalationQueue
+from escalation.scan import iter_all_escalation_paths
 
 
 @pytest.fixture
@@ -66,3 +70,69 @@ class TestQueueCascadesStampTheWriter:
         queue.park(l2.id, 'held for a human', resolved_by='interactive')
 
         assert cascade_parent_id(_fired_for(fired, member.id).resolved_by) == l2.id
+
+
+def _two_member_cluster(queue: EscalationQueue) -> tuple[Escalation, list[Escalation]]:
+    members = [seed_escalation(queue, level=1, task_id=task_id) for task_id in ('44', '45')]
+    l2 = seed_escalation(queue, level=2, task_id='42', members=[m.id for m in members])
+    return l2, members
+
+
+def _raw_record(queue: EscalationQueue, esc_id: str) -> dict:
+    [path] = [p for p in iter_all_escalation_paths(queue.queue_dir) if p.stem == esc_id]
+    return json.loads(path.read_text())
+
+
+def _stored(queue: EscalationQueue, esc_id: str) -> Escalation:
+    stored = EscalationQueue(queue.queue_dir).get(esc_id)
+    assert stored is not None
+    return stored
+
+
+class TestCascadeParentIsPersisted:
+    def test_a_resolve_cascade_persists_the_parent_on_each_member(self, queue, fired):
+        l2, members = _two_member_cluster(queue)
+
+        queue.resolve(
+            l2.id, 'cluster ruled', resolved_by=COORDINATOR_IDENTITY, resolution_class='actionable',
+        )
+
+        for member in members:
+            stored = _stored(queue, member.id)
+            assert stored.status != 'pending'
+            assert stored.cascade_parent_id == l2.id
+            assert _raw_record(queue, member.id)['cascade_parent_id'] == l2.id
+            assert cascade_parent_id(stored.resolved_by) == l2.id
+        assert _stored(queue, l2.id).cascade_parent_id is None
+
+    def test_a_park_persists_the_parent_on_each_pending_member(self, queue, fired):
+        l2, members = _two_member_cluster(queue)
+
+        queue.park(l2.id, 'held for a human', resolved_by='interactive')
+
+        for member in members:
+            stored = _stored(queue, member.id)
+            assert stored.status == 'pending'
+            assert stored.cascade_parent_id == l2.id
+            assert stored.resolved_by is None
+            assert cascade_parent_id(_fired_for(fired, member.id).resolved_by) == l2.id
+
+    def test_a_second_park_keeps_the_parent_a_member_already_names(self, queue, fired):
+        member = seed_escalation(queue, level=1, task_id='43')
+        first = seed_escalation(queue, level=2, task_id='42', members=[member.id])
+        second = seed_escalation(queue, level=2, task_id='46', members=[member.id])
+
+        queue.park(first.id, 'held for a human', resolved_by='interactive')
+        queue.park(second.id, 'held again', resolved_by='interactive')
+
+        assert _stored(queue, member.id).cascade_parent_id == first.id
+
+    def test_a_direct_close_clears_a_parent_a_park_left(self, queue, fired):
+        l2, member = _cluster(queue)
+        queue.park(l2.id, 'held for a human', resolved_by='interactive')
+
+        queue.resolve(member.id, 'fixed directly', resolved_by='interactive')
+
+        stored = _stored(queue, member.id)
+        assert stored.status == 'resolved'
+        assert stored.cascade_parent_id is None
