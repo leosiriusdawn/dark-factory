@@ -23,7 +23,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _codex_login_fixture import write_codex_home
+from _codex_login_fixture import exported_codex_home, write_chatgpt_login
 from _dispatch_argv import UNCALLED_BUILTINS, assert_uncalled_builtins_denied, claude_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
@@ -431,6 +431,27 @@ def task_assignment() -> TaskAssignment:
     )
 
 
+async def _sandboxed_workflow(config, git_ops, task_assignment, mcp=None):
+    """A sandbox-enabled TaskWorkflow over a real linked worktree; returns (workflow, cwd)."""
+    wt_info = await git_ops.create_worktree(task_assignment.task_id)
+    config.sandbox.enabled = True
+    workflow = TaskWorkflow(
+        assignment=task_assignment,
+        config=config,
+        git_ops=git_ops,
+        scheduler=FakeScheduler(),  # type: ignore[arg-type]
+        briefing=FakeBriefing(),  # type: ignore[arg-type]
+        mcp=mcp if mcp is not None else FakeMcp(),
+    )
+    workflow.artifacts = None
+    return workflow, wt_info.path
+
+
+async def _dispatch(workflow, role, cwd) -> None:
+    """The one call into the workflow's dispatch seam, ``TaskWorkflow._invoke``."""
+    await workflow._invoke(role, fixed_prompt('PROMPT'), cwd)
+
+
 async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None):
     """Build a TaskWorkflow, patch invoke_with_cap_retry, invoke workflow._invoke(role, ...).
 
@@ -443,27 +464,14 @@ async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None):
     to distinguish "server added alongside an existing one" from "server is
     the only one".
     """
-    wt_info = await git_ops.create_worktree(task_assignment.task_id)
-    cwd = wt_info.path
-
-    config.sandbox.enabled = True
-
-    workflow = TaskWorkflow(
-        assignment=task_assignment,
-        config=config,
-        git_ops=git_ops,
-        scheduler=FakeScheduler(),  # type: ignore[arg-type]
-        briefing=FakeBriefing(),  # type: ignore[arg-type]
-        mcp=mcp if mcp is not None else FakeMcp(),
-    )
-    workflow.artifacts = None
+    workflow, cwd = await _sandboxed_workflow(config, git_ops, task_assignment, mcp)
 
     with patch(
         'orchestrator.workflow.invoke_with_cap_retry',
         new_callable=AsyncMock,
         return_value=AgentResult(success=True, output=''),
     ) as mock_cap_retry:
-        await workflow._invoke(role, fixed_prompt('PROMPT'), cwd)
+        await _dispatch(workflow, role, cwd)
 
     assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
     assert mock_cap_retry.await_args is not None, 'await_args must be set after one await'
@@ -725,10 +733,7 @@ class TestInvokeDerivesGatingFromRole:
 @pytest.fixture
 def codex_layout(tmp_path: Path, monkeypatch) -> Path:
     """A hermetic codex home in the symlinked ChatGPT layout, exported as CODEX_HOME."""
-    root = tmp_path / 'codex-home'
-    write_codex_home(root)
-    monkeypatch.setenv('CODEX_HOME', str(root))
-    return root
+    return exported_codex_home(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -755,6 +760,23 @@ class TestInvokeGrantsACodexRoleItsCodexHome:
         for name in ('sessions', 'thread-writer-locks', 'tmp', 'shell_snapshots'):
             assert (root / name).is_dir()
         assert (root / 'auth.lock').is_file()
+
+    async def test_a_regular_file_chatgpt_login_refuses_before_any_spawn(
+        self, config, git_ops, task_assignment, tmp_path: Path, monkeypatch,
+    ):
+        """The seam where the refresh-token burn is prevented: no dispatch reaches the CLI."""
+        write_chatgpt_login(tmp_path / 'codex-home')
+        monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'codex-home'))
+        config.backends.implementer = 'codex'
+        workflow, cwd = await _sandboxed_workflow(config, git_ops, task_assignment)
+
+        with (
+            patch('orchestrator.workflow.invoke_with_cap_retry', new_callable=AsyncMock) as mock_cap_retry,
+            pytest.raises(ValueError, match='os-sandbox-codex-home-writer-audit'),
+        ):
+            await _dispatch(workflow, ROLES['implementer'], cwd)
+
+        mock_cap_retry.assert_not_awaited()
 
     async def test_a_claude_implementer_carries_no_codex_row(
         self, config, git_ops, task_assignment, codex_layout: Path,

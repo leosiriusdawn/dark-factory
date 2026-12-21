@@ -47,7 +47,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
-from _codex_login_fixture import write_codex_home
+from _codex_login_fixture import exported_codex_home
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.roles import RoleName
@@ -193,7 +193,7 @@ class TestInvokeResolvesSimpleTaskBySubmodelField:
             timeouts=TimeoutsConfig(simple_task=123.0),
             backends=BackendsConfig(simple_task='codex'),
         )
-        monkeypatch.setenv('CODEX_HOME', str(write_codex_home(tmp_path / 'codex-home')))
+        exported_codex_home(tmp_path, monkeypatch)
 
         call_kwargs, _workflow = await _invoke_probe(
             SIMPLE_TASK, config, git_ops, task_assignment,

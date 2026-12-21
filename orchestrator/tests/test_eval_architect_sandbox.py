@@ -8,7 +8,7 @@ from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
-from _codex_login_fixture import write_codex_home
+from _codex_login_fixture import exported_codex_home, write_chatgpt_login
 from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import closer
 from _markup_records import residue_record
@@ -92,10 +92,7 @@ _CEILING_SECS = 3600.0
 @pytest.fixture
 def codex_layout(tmp_path: Path, monkeypatch) -> Path:
     """A hermetic codex home in the symlinked ChatGPT layout, exported as CODEX_HOME (task 7003)."""
-    root = tmp_path / 'codex-home'
-    write_codex_home(root)
-    monkeypatch.setenv('CODEX_HOME', str(root))
-    return root
+    return exported_codex_home(tmp_path, monkeypatch)
 
 
 @pytest.mark.usefixtures('code_default_config')
@@ -446,13 +443,40 @@ class TestArchitectCellRunsUnderItsSandbox:
     ):
         monkeypatch.setenv('HOME', str(tmp_path / 'home'))
         checkout, worktree = main_checkout_with_lane(tmp_path)
+        invoke = AsyncMock(return_value=AgentResult(success=True, output=''))
 
         await _run_sandbox_cell(
             tmp_path, _sandbox_task(checkout), worktree,
-            _sandboxed_orch(checkout, backend='none'),
-            AsyncMock(return_value=AgentResult(success=True, output='')),
+            _sandboxed_orch(checkout, backend='none'), invoke,
             candidate=EvalConfig('probe', 'codex', 'm', 'high', role=RoleUnderTest.ARCHITECT),
         )
 
         assert (codex_layout / 'thread-writer-locks').is_dir()
         assert (codex_layout / 'auth.lock').is_file()
+        extras = invoke.await_args.kwargs['sandbox_extras']
+        root = codex_layout.resolve()
+        for row in ('sessions', 'tmp', 'thread-writer-locks', 'shell_snapshots', 'auth', 'auth.lock'):
+            assert str(root / row) in extras
+
+    @pytest.mark.medium
+    async def test_a_codex_cell_with_a_regular_file_chatgpt_login_never_invokes(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """The eval seam of the refresh-burn guard: the cell ends as a harness error before any spawn."""
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        write_chatgpt_login(tmp_path / 'codex-home')
+        monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'codex-home'))
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        invoke = AsyncMock(return_value=AgentResult(success=True, output=''))
+
+        attempt = await _run_sandbox_cell(
+            tmp_path, _sandbox_task(checkout), worktree,
+            _sandboxed_orch(checkout, backend='none'), invoke,
+            candidate=EvalConfig('probe', 'codex', 'm', 'high', role=RoleUnderTest.ARCHITECT),
+        )
+
+        invoke.assert_not_called()
+        assert attempt.outcome == 'blocked'
+        assert attempt.unmeasured is not None
+        assert attempt.unmeasured.cause is UnmeasuredCause.HARNESS_ERROR
+        assert attempt.unmeasured.reason.startswith('ValueError: compute_write_set: the codex ChatGPT login')
