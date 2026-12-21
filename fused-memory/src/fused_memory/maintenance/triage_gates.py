@@ -861,12 +861,25 @@ _Judged = tuple[dict[str, MetricValue], list[GateFinding]]
 
 @dataclass(frozen=True)
 class _RateGate:
-    """One sample-rate limit: the health values it reads and how it judges them (PRD §6)."""
+    """One sample-rate limit: the health values it reads and how it judges them (PRD §6).
+
+    The judge receives exactly ``inputs(health)``, so each gate names its
+    fields once and the sparse path checks the fields the dense path judges.
+    """
 
     reason: GateReason
-    #: The OperationalHealth values the gate reads; any None means unmeasured.
+    #: The OperationalHealth values the gate reads, in the judge's argument order.
     inputs: Callable[[OperationalHealth], tuple[object, ...]]
-    judge: Callable[[_Context, OperationalHealth], _Judged]
+    #: Called as ``judge(ctx, *inputs(health))``.
+    judge: Callable[..., _Judged]
+    #: An optional measurement's absence is never a missing one; else any None input is unmeasured.
+    optional: bool = False
+
+    def judged(self, ctx: _Context, health: OperationalHealth) -> _Judged:
+        return self.judge(ctx, *self.inputs(health))
+
+    def unmeasured(self, health: OperationalHealth) -> bool:
+        return not self.optional and any(value is None for value in self.inputs(health))
 
 
 def _rate_gates(*, add_latency: bool) -> tuple[_RateGate, ...]:
@@ -875,49 +888,47 @@ def _rate_gates(*, add_latency: bool) -> tuple[_RateGate, ...]:
         _RateGate(
             GateReason.FAIL_OPEN_RISE,
             lambda health: (health.fail_open, health.baseline_fail_open),
-            lambda ctx, health: _fail_open_rise(
-                ctx, health.fail_open, health.baseline_fail_open, 'fail_open_rise_points',
-            ),
+            lambda ctx, fail_open, baseline: _fail_open_rise(ctx, fail_open, baseline, 'fail_open_rise_points'),
         ),
         _RateGate(
             GateReason.COVERAGE,
             lambda health: (health.executed_pairs, health.eligible_pairs),
-            lambda ctx, health: _share(
-                GateReason.COVERAGE, health.executed_pairs, health.eligible_pairs,
-                ctx.policy.min_coverage_percent, 'coverage_percent',
+            lambda ctx, executed, eligible: _share(
+                GateReason.COVERAGE, executed, eligible, ctx.policy.min_coverage_percent, 'coverage_percent',
             ),
         ),
         _RateGate(
             GateReason.RECONCILIATION,
             lambda health: (health.reconciled_writes, health.journal_writes),
-            lambda ctx, health: _share(
-                GateReason.RECONCILIATION, health.reconciled_writes, health.journal_writes,
+            lambda ctx, reconciled, journal: _share(
+                GateReason.RECONCILIATION, reconciled, journal,
                 ctx.policy.min_reconciliation_percent, 'reconciliation_percent',
             ),
         ),
         _RateGate(
             GateReason.READ_LATENCY,
             lambda health: (health.decorated_read_extra_p95_ms,),
-            lambda ctx, health: _ceiling(
-                GateReason.READ_LATENCY, health.decorated_read_extra_p95_ms,
-                ctx.policy.max_decorated_read_extra_ms, 'decorated_read_extra_p95_ms',
+            lambda ctx, extra_ms: _ceiling(
+                GateReason.READ_LATENCY, extra_ms, ctx.policy.max_decorated_read_extra_ms,
+                'decorated_read_extra_p95_ms',
             ),
         ),
         # The concurrent controls are optional, so their absence is never a missing measurement.
         _RateGate(
             GateReason.FAIL_OPEN_RISE,
-            lambda health: (),
-            lambda ctx, health: ({}, []) if health.control_fail_open is None else _fail_open_rise(
-                ctx, health.fail_open, health.control_fail_open, 'fail_open_rise_vs_control',
+            lambda health: (health.fail_open, health.control_fail_open),
+            lambda ctx, fail_open, control: ({}, []) if control is None else _fail_open_rise(
+                ctx, fail_open, control, 'fail_open_rise_vs_control',
             ),
+            optional=True,
         ),
     ]
     if add_latency:
         gates.append(_RateGate(
             GateReason.ADD_LATENCY,
             lambda health: (health.add_p95_extra_ms,),
-            lambda ctx, health: _ceiling(
-                GateReason.ADD_LATENCY, health.add_p95_extra_ms, ctx.policy.max_add_p95_extra_ms, 'add_p95_extra_ms',
+            lambda ctx, extra_ms: _ceiling(
+                GateReason.ADD_LATENCY, extra_ms, ctx.policy.max_add_p95_extra_ms, 'add_p95_extra_ms',
             ),
         ))
     return tuple(gates)
@@ -927,7 +938,7 @@ def _operations(
     ctx: _Context, health: OperationalHealth, gates: Sequence[_RateGate],
 ) -> tuple[dict[str, MetricValue], list[GateFinding]]:
     """The window's operational limits beyond the ops' own costs (PRD §6)."""
-    return _merge([*(gate.judge(ctx, health) for gate in gates), _health_facts(health)])
+    return _merge([*(gate.judged(ctx, health) for gate in gates), _health_facts(health)])
 
 
 def _health_facts(health: OperationalHealth) -> tuple[dict[str, MetricValue], list[GateFinding]]:
@@ -953,7 +964,7 @@ def _unmeasured_rates(health: OperationalHealth, gates: Sequence[_RateGate]) -> 
     never measured (PRD §5 Full, §6). Only presence is checked: a sparse
     window can legitimately have no attempts.
     """
-    return [_missing(gate.reason) for gate in gates if any(value is None for value in gate.inputs(health))]
+    return [_missing(gate.reason) for gate in gates if gate.unmeasured(health)]
 
 
 def _merge(
