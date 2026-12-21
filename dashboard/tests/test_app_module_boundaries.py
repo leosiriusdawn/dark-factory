@@ -17,7 +17,7 @@ parts, parsing the real tree with `ast` the way
 2. `app.py` defines none of them. This is the executable form of "no moved
    handler or loop body remains in app.py". `app.py` legitimately
    *imports* several of these names back (`lifespan` constructs the stores
-   and spawns the loops; `api_costs` still parses a window), so only
+   and spawns the loops, and installs the health probe), so only
    definition nodes count — an `Import`/`ImportFrom` is never a definition.
    Module-level control flow is descended into, because a definition
    tucked inside an `if TYPE_CHECKING:` or a `try:`/`except ImportError:`
@@ -106,6 +106,11 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
         'app_health',
         'healthz',
     ),
+    'dashboard.api.costs': ('api_costs',),
+    'dashboard.api.performance': ('_performance_resources', 'api_performance'),
+    'dashboard.api.recon': ('api_recon',),
+    'dashboard.api.memory_graphs': ('api_memory_graphs',),
+    'dashboard.api.load': ('api_load',),
 }
 
 # URL path -> (module dotted path, handler name) for every extracted route.
@@ -120,6 +125,13 @@ MOVED_ROUTES: dict[str, tuple[str, str]] = {
     '/api/v2/dashboard/orchestrators': ('dashboard.api.orchestrators', 'api_orchestrators'),
     '/api/v2/dashboard/tasks': ('dashboard.api.tasks', 'api_tasks'),
     '/healthz': ('dashboard.api.health', 'healthz'),
+    '/api/v2/dashboard/costs': ('dashboard.api.costs', 'api_costs'),
+    '/api/v2/dashboard/performance': ('dashboard.api.performance', 'api_performance'),
+    '/api/v2/dashboard/recon': ('dashboard.api.recon', 'api_recon'),
+    '/api/v2/dashboard/memory-graphs': (
+        'dashboard.api.memory_graphs', 'api_memory_graphs',
+    ),
+    '/api/load': ('dashboard.api.load', 'api_load'),
 }
 
 # Repo-relative path of every file this extraction created.
@@ -135,6 +147,11 @@ NEW_MODULES: tuple[str, ...] = (
     'dashboard/src/dashboard/loops.py',
     'dashboard/src/dashboard/api/tasks.py',
     'dashboard/src/dashboard/api/health.py',
+    'dashboard/src/dashboard/api/costs.py',
+    'dashboard/src/dashboard/api/performance.py',
+    'dashboard/src/dashboard/api/recon.py',
+    'dashboard/src/dashboard/api/memory_graphs.py',
+    'dashboard/src/dashboard/api/load.py',
 )
 
 _REACH_BACK = 'dashboard.app'
