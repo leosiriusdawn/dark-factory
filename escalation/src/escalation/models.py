@@ -160,7 +160,9 @@ import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, TypeVar
+
+from shared import escalation_layout
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -528,8 +530,8 @@ class LateResolution(TypedDict):
 # prompt's copy can be pinned against the emission site from across the package
 # boundary (orchestrator/tests/test_roles_escalation_ladder.py).
 #
-# NOT `escalation.server.RESOLVE_ACTIONS`, the handler-side `resolve_issue`
-# disposition (resume/restart/park/abandon/close_only).  That is an orthogonal
+# NOT `ResolveAction` below, the handler-side `resolve_issue` disposition
+# (resume/restart/park/abandon/close_only).  That is an orthogonal
 # vocabulary which merely shares a key name; the two must not be merged.
 ACTION_TERMINATE_CLEANLY: str = 'terminate_cleanly'   # persistence was observed
 ACTION_KEEP_DRIVING: str = 'keep_driving'             # persistence is unconfirmed
@@ -558,9 +560,94 @@ PERSIST_CHECK_UNREADABLE: str = 'unreadable'
 PERSIST_CHECKS: tuple[str, ...] = (PERSIST_CHECK_ABSENT, PERSIST_CHECK_UNREADABLE)
 
 
+# The closed vocabularies of an escalation record (S2 PRD C1).  Every set and
+# rank below is derived from these enums, never kept by hand beside them, and
+# parse_status / parse_severity / parse_action are the one parse every check
+# (construction, use site, write boundary) goes through.
+class EscalationStatus(StrEnum):
+    """An escalation record's lifecycle status."""
+
+    PENDING = 'pending'
+    RESOLVED = escalation_layout.RESOLVED
+    DISMISSED = escalation_layout.DISMISSED
+
+
+OPEN_STATUSES: frozenset[EscalationStatus] = frozenset({EscalationStatus.PENDING})
+TERMINAL_STATUSES: frozenset[EscalationStatus] = frozenset(
+    {EscalationStatus.RESOLVED, EscalationStatus.DISMISSED}
+)
+
+
+class Severity(StrEnum):
+    """An escalation's severity, declared in ascending urgency (SEVERITY_RANK's order)."""
+
+    INFO = 'info'
+    BLOCKING = 'blocking'
+    CRITICAL = 'critical'
+    URGENT = 'urgent'
+
+
+class ResolveAction(StrEnum):
+    """The handler-side `resolve_issue` disposition of a resolved escalation."""
+
+    RESUME = 'resume'
+    RESTART = 'restart'
+    PARK = 'park'
+    ABANDON = 'abandon'
+    CLOSE_ONLY = 'close_only'
+
+
+_E = TypeVar('_E', bound=StrEnum)
+
+
+class UnknownEscalationValue(ValueError):
+    """A closed escalation field holds a value outside its vocabulary.
+
+    *field* names the field (or the evidence path, e.g. ``evidence[1].ref``),
+    *value* is the raw value found, *legal* the accepted values or shape, and
+    *record_id* the record's id when known.
+    """
+
+    def __init__(
+        self, field: str, value: object, legal: tuple[str, ...], record_id: str | None,
+    ) -> None:
+        self.field = field
+        self.value = value
+        self.legal = legal
+        self.record_id = record_id
+        super().__init__(
+            f'escalation {record_id or "<unknown id>"}: {field}={value!r} is not '
+            f'one of {", ".join(legal)}'
+        )
+
+
+def _parse(enum: type[_E], field_name: str, raw: object, record_id: str | None) -> _E:
+    try:
+        return enum(raw)
+    except (ValueError, TypeError):
+        raise UnknownEscalationValue(
+            field_name, raw, tuple(member.value for member in enum), record_id,
+        ) from None
+
+
+def parse_status(raw: object, *, record_id: str | None = None) -> EscalationStatus:
+    """*raw* as an EscalationStatus member, else UnknownEscalationValue."""
+    return _parse(EscalationStatus, 'status', raw, record_id)
+
+
+def parse_severity(raw: object, *, record_id: str | None = None) -> Severity:
+    """*raw* as a Severity member, else UnknownEscalationValue."""
+    return _parse(Severity, 'severity', raw, record_id)
+
+
+def parse_action(raw: object, *, record_id: str | None = None) -> ResolveAction:
+    """*raw* as a ResolveAction member, else UnknownEscalationValue."""
+    return _parse(ResolveAction, 'resolution_action', raw, record_id)
+
+
 # Severities that cause an escalation to be created directly at L2,
 # bypassing the auto-watcher and routing straight to a human.
-BORN_AT_L2_SEVERITIES: frozenset[str] = frozenset({'critical', 'urgent'})
+BORN_AT_L2_SEVERITIES: frozenset[Severity] = frozenset({Severity.CRITICAL, Severity.URGENT})
 
 # The harness sentinel role namespace: only a role in it may file at a
 # BORN_AT_L2_SEVERITIES severity (resolves PRD Open question 2, C4/D3).
@@ -607,35 +694,33 @@ def read_caller_headers(headers: Mapping[str, str]) -> CallerHeaders:
 
 # All valid severity values accepted by the MCP tools (escalate_blocker /
 # escalate_info).  Used to validate caller input and return a clear error
-# rather than silently misrouting escalations.
-KNOWN_SEVERITIES: frozenset[str] = frozenset({'info', 'blocking'}) | BORN_AT_L2_SEVERITIES
+# rather than silently misrouting escalations.  Plain str values, not members,
+# so a sorted() render in a tool refusal shows the bare words.
+KNOWN_SEVERITIES: frozenset[str] = frozenset(severity.value for severity in Severity)
 
 
 def normalised_severity(severity: str | None) -> str:
     """The form every severity classifier compares against KNOWN_SEVERITIES.
 
-    Case- and whitespace-insensitive.  A null reads as ``''`` because an
-    ``Escalation`` rehydrated from JSON on disk can carry a null ``severity``
-    despite the ``str`` annotation.
+    Case- and whitespace-insensitive, for caller input; a null reads as ``''``.
     """
     return str(severity or '').strip().lower()
 
 # Urgency ordering over KNOWN_SEVERITIES, used by every severity FOLD in the
 # system (dedupe-child promotion, L2 member inheritance, the L2 update-path
 # floor).  Alphabetical comparison is wrong ('blocking' < 'info'), so the rank
-# is explicit.
-#
-# TOTAL over KNOWN_SEVERITIES by contract: adding a severity to the vocabulary
-# without adding it here is a bug, not a silent rank-0 — TestSeverityRank
-# (escalation/tests/test_models.py) fails on the gap.  The BORN_AT_L2
-# severities (critical/urgent) outrank 'blocking', which is what lets a
-# born-at-L2 child promote a lower-severity parent.
+# is explicit: derived from Severity's declaration order, so it is total over
+# the vocabulary by construction.  The BORN_AT_L2 severities (critical/urgent)
+# outrank 'blocking', which is what lets a born-at-L2 child promote a
+# lower-severity parent.
 #
 # The ordering mirrors the repo's only other canonical escalation-severity
 # ranking — cockpit/src/cockpit/priority.py's _ESCALATION_SEVERITIES and its
 # severity_weights (urgent 6.0 > critical 5.0 > blocking 2.5 > info 0.25) — so
 # the two are traceably one decision rather than two guesses that can drift.
-SEVERITY_RANK: dict[str, int] = {'info': 0, 'blocking': 1, 'critical': 2, 'urgent': 3}
+# Keyed by Severity members; annotated over str (PRD D2) so a caller holding a
+# plain severity string looks it up type-clean, as a member hashes equal to it.
+SEVERITY_RANK: dict[str, int] = {severity: rank for rank, severity in enumerate(Severity)}
 
 
 def max_severity(a: str, b: str) -> str:

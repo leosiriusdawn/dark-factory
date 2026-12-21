@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import Any
 
 import pytest
+from shared import escalation_layout
 from shared.cancel_dispositions import (
     ChildRelation,
     ChildRow,
@@ -20,7 +21,6 @@ from shared.cancel_dispositions import (
     rows_to_json,
     stamp_entry,
 )
-from shared import escalation_layout
 from shared.task_statuses import TaskStatus
 
 from escalation.models import (
@@ -33,18 +33,18 @@ from escalation.models import (
     Amendment,
     DeliveredCheckOwner,
     Escalation,
+    EscalationStatus,
     EvidenceEntry,
     EwaRateTripFacts,
     IndexHealthState,
     LateResolution,
     ParkStopTripFacts,
+    ResolveAction,
     RetryCapTripFacts,
     ReviewDueState,
+    Severity,
     TaskMetaGcFailureFacts,
     TrainState,
-    EscalationStatus,
-    ResolveAction,
-    Severity,
     UnknownEscalationValue,
     VerifyFailure,
     max_severity,
@@ -90,10 +90,10 @@ class TestTypedVocabulary:
         assert EscalationStatus.DISMISSED.value == escalation_layout.DISMISSED
 
     def test_open_and_terminal_partition_the_statuses(self):
-        assert OPEN_STATUSES == {EscalationStatus.PENDING}
-        assert TERMINAL_STATUSES == {EscalationStatus.RESOLVED, EscalationStatus.DISMISSED}
+        assert {EscalationStatus.PENDING} == OPEN_STATUSES
+        assert {EscalationStatus.RESOLVED, EscalationStatus.DISMISSED} == TERMINAL_STATUSES
         assert not OPEN_STATUSES & TERMINAL_STATUSES
-        assert OPEN_STATUSES | TERMINAL_STATUSES == set(EscalationStatus)
+        assert set(EscalationStatus) == OPEN_STATUSES | TERMINAL_STATUSES
         assert {s.value for s in TERMINAL_STATUSES} == escalation_layout.TERMINAL_STATUS_NAMES
 
     def test_severity_members_in_rank_order(self):
@@ -103,12 +103,12 @@ class TestTypedVocabulary:
         assert [SEVERITY_RANK[s] for s in Severity] == [0, 1, 2, 3]
 
     def test_born_at_l2_severities_are_members(self):
-        assert BORN_AT_L2_SEVERITIES == {Severity.CRITICAL, Severity.URGENT}
+        assert {Severity.CRITICAL, Severity.URGENT} == BORN_AT_L2_SEVERITIES
         assert all(isinstance(s, Severity) for s in BORN_AT_L2_SEVERITIES)
 
     def test_known_severities_are_plain_str_values(self):
         """A sorted() render of KNOWN_SEVERITIES shows plain values, no enum reprs."""
-        assert KNOWN_SEVERITIES == {s.value for s in Severity}
+        assert {s.value for s in Severity} == KNOWN_SEVERITIES
         assert all(type(s) is str for s in KNOWN_SEVERITIES)
         assert 'Severity.' not in repr(sorted(KNOWN_SEVERITIES))
 
