@@ -58,7 +58,7 @@ def reviewer_config_fingerprint(
                 _configured(config.effort, key),
                 _configured(config.max_turns, key),
             ])
-        if config.review_blocker_severity_check is True:
+        if config.review_blocker_severity_check:
             roster.append(_severity_checker_entry(overrides))
         payload = json.dumps(sorted(roster), sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]

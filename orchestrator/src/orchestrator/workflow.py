@@ -13157,10 +13157,13 @@ class TaskWorkflow:
                 data=data,
                 cost_usd=outcome.cost_usd,
             )
-        logger.info(
-            'Task %s: blocker severity check checked=%s skip=%s blocking %d->%d, '
+        # A failed check keeps every blocker but still spends: say so loudly.
+        failed = outcome.skip_reason is not None and outcome.skip_reason.failed
+        logger.log(
+            logging.WARNING if failed else logging.INFO,
+            'Task %s: blocker severity check checked=%s skip=%s (%s) blocking %d->%d, '
             'suggestions %d->%d, demoted %d',
-            self.task_id, outcome.checked, data['skip_reason'],
+            self.task_id, outcome.checked, data['skip_reason'], data['skip_detail'],
             data['blocking_in'], data['blocking_out'],
             data['suggestions_in'], data['suggestions_out'], data['demoted'],
         )

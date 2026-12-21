@@ -14,13 +14,14 @@ from unittest.mock import AsyncMock
 import pytest
 from shared.cli_result import AgentResult
 
-from orchestrator.agents.blocker_severity_checker import VERIFIER_SCHEMA
+from orchestrator.agents.blocker_severity_checker import VERIFIER_SCHEMA, parse_verdicts
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.blocker_severity_check import (
     DEMOTION_KEY,
     SeverityCheckOutcome,
     SkipReason,
     check_blocker_severity,
+    demote_blockers,
 )
 
 _BASE = 'base0sha'
@@ -130,13 +131,14 @@ class TestDemotePolicy:
         assert out.has_blocking_issues is True
         demoted = out.suggestions[2:]
         assert [i['description'] for i in demoted] == ['b0', 'b1']
-        for issue, verdict, opinion in zip(demoted, ('not_real', 'real'), ('n/a', 'suggestion'), strict=True):
+        assert [i[DEMOTION_KEY] for i in demoted] == [
+            {'from_severity': 'blocking', 'verdict': 'not_real', 'severity_opinion': 'n/a',
+             'confidence': 'high', 'evidence': 'F0 evidence at a.py:3.'},
+            {'from_severity': 'blocking', 'verdict': 'real', 'severity_opinion': 'suggestion',
+             'confidence': 'high', 'evidence': 'F1 evidence at a.py:3.'},
+        ]
+        for issue in demoted:
             assert issue['severity'] == 'suggestion'
-            assert issue[DEMOTION_KEY] == {
-                'from_severity': 'blocking', 'verdict': verdict, 'severity_opinion': opinion,
-                'confidence': 'high',
-                'evidence': f"F{'01'[('b0', 'b1').index(issue['description'])]} evidence at a.py:3.",
-            }
             original = next(i for i in reviews.blocking_issues if i['description'] == issue['description'])
             assert {k: v for k, v in issue.items() if k not in ('severity', DEMOTION_KEY)} == {
                 k: v for k, v in original.items() if k != 'severity'
@@ -180,6 +182,21 @@ class TestNeverDrop:
         descriptions = [i['description'] for i in [*out.blocking_issues, *out.suggestions]]
         for issue in [*reviews.blocking_issues, *reviews.suggestions]:
             assert descriptions.count(issue['description']) == 1
+
+
+def test_demote_refuses_fewer_verdicts_than_blockers():
+    reviews = _reviews([_issue('b0'), _issue('b1')], [])
+    verdicts = parse_verdicts({'verdicts': [_verdict('F0', 'not_real', 'n/a')]}, 1)
+
+    with pytest.raises(ValueError, match='1 verdicts for 2 blocking findings'):
+        demote_blockers(reviews, verdicts)
+
+
+@pytest.mark.parametrize('reason', list(SkipReason))
+def test_only_rule_and_admission_skips_are_not_failures(reason):
+    assert reason.failed is (
+        reason not in {SkipReason.NO_BLOCKING_FINDINGS, SkipReason.MODEL_NOT_ADMITTED}
+    )
 
 
 @pytest.mark.asyncio

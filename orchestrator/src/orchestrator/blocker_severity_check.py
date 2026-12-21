@@ -14,11 +14,19 @@ workflow.py::TaskWorkflow._suppress_resettled_suggestions.
 Trigger rule (Leo, 2026-11-29): no blocking finding means no call. Any
 admission refusal, error, timeout or invalid verdict fails safe: every
 blocker is kept.
+
+Admission is checked for the role default model (claude-fable-5-2) alone,
+before dispatch; the dispatch then resolves its model through the normal
+routing layers. So a metadata.model_overrides pin or a routing.rules rule
+for blocker_severity_checker takes effect only while Fable itself is
+admitted: when Fable is refused, the check is skipped as
+model_not_admitted even if the pinned or ruled model would be admitted.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -38,6 +46,8 @@ from orchestrator.agents.blocker_severity_checker import (
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.review_issue_contract import IssueField, IssueSeverity
 
+logger = logging.getLogger(__name__)
+
 DEMOTION_KEY = 'severity_check_demotion'
 
 
@@ -49,6 +59,11 @@ class SkipReason(StrEnum):
     NOT_SUCCESSFUL = 'not_successful'
     TIMED_OUT = 'timed_out'
     INVALID_VERDICT = 'invalid_verdict'
+
+    @property
+    def failed(self) -> bool:
+        """Whether this skip is the check failing, as opposed to a skip by rule or by admission."""
+        return self not in (SkipReason.NO_BLOCKING_FINDINGS, SkipReason.MODEL_NOT_ADMITTED)
 
 
 @dataclass(frozen=True)
@@ -139,8 +154,13 @@ def demote_blockers(
     """Move each blocker the verdicts demote to the end of suggestions; never mutate the input.
 
     *verdicts* are indexed like the prompt's findings: blockers first, then
-    suggestions. Only blocker indices are read.
+    suggestions. Only blocker indices are read. Fewer verdicts than blockers
+    raises ValueError rather than dropping the unjudged blockers.
     """
+    if len(verdicts) < len(reviews.blocking_issues):
+        raise ValueError(
+            f'{len(verdicts)} verdicts for {len(reviews.blocking_issues)} blocking findings'
+        )
     kept: list[dict] = []
     demotions: list[Demotion] = []
     for finding, verdict in zip(reviews.blocking_issues, verdicts, strict=False):
@@ -204,6 +224,7 @@ async def check_blocker_severity(
     try:
         result = await invoke(prompt, dict(VERIFIER_SCHEMA))
     except Exception as exc:
+        logger.warning('blocker severity check: the checker invocation raised', exc_info=True)
         return _skipped(reviews, SkipReason.INVOKE_RAISED, f'{type(exc).__name__}: {exc}')
     cost_usd = float(result.cost_usd or 0.0) if result is not None else 0.0
     failure = _result_failure(result)

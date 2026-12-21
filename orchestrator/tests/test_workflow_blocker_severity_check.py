@@ -19,7 +19,9 @@ from shared.run_events import EventType
 
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER, VERIFIER_SCHEMA
 from orchestrator.artifacts import ReviewAggregation
+from orchestrator.blocker_severity_check import DEMOTION_KEY
 from orchestrator.event_store import EventStore
+from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.asyncio
@@ -53,6 +55,7 @@ class _Spies:
     invoke: AsyncMock
     own_work_base: AsyncMock
     replan: AsyncMock
+    defer: AsyncMock
 
 
 def _workflow(
@@ -71,10 +74,12 @@ def _workflow(
         invoke=AsyncMock(return_value=_demoting_result()),
         own_work_base=AsyncMock(return_value='base0sha'),
         replan=AsyncMock(),
+        defer=AsyncMock(return_value=SuggestionDisposition.DEFERRED),
     )
     wf._own_work_base = spies.own_work_base
     wf._replan = spies.replan
     wf._invoke = spies.invoke
+    wf._defer_review_suggestions = spies.defer
     blockers = [review_issue('b0', 'blocking'), review_issue('b1', 'blocking')] if blocking else []
     # A blocked first review replans and re-reviews; the re-review comes back clean.
     wf._review = AsyncMock(side_effect=[
@@ -117,6 +122,25 @@ async def test_check_demotes_both_blockers_and_records_one_row(tmp_path: Path):
     assert [d['evidence'] for d in data['demotions']] == [
         'src/b0.py:2 handles it.', 'src/b1.py:2 is style.',
     ]
+
+    # Never-drop through the loop: the deferral receives all three findings,
+    # the two demoted ones as marked suggestions.
+    defer_call = spies.defer.await_args
+    assert defer_call is not None
+    [deferred] = defer_call.args
+    assert [i['description'] for i in deferred.suggestions] == [
+        'description-s0', 'description-b0', 'description-b1',
+    ]
+    assert [i['severity'] for i in deferred.suggestions] == ['suggestion'] * 3
+    assert [DEMOTION_KEY in i for i in deferred.suggestions] == [False, True, True]
+    assert deferred.blocking_issues == []
+
+    # review_completed is emitted after the check, so it records the demoted counts.
+    assert wf.event_store is not None
+    [completed] = wf.event_store.fetch_events_by_type(EventType.review_completed)
+    assert completed['data']['blocking_count'] == 0
+    assert completed['data']['has_blocking_issues'] is False
+    assert completed['data']['suggestion_count'] == 3
 
 
 async def test_switch_off_never_calls_and_records_nothing(tmp_path: Path):
