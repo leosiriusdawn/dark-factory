@@ -576,9 +576,9 @@ class RolloutInputs:
         for name in ('phase_started_at', 'now', 'frozen_cut'):
             _require_aware(name, getattr(self, name))
         ops = tuple(sorted(self.ops, key=lambda op: op.op_id))
-        seen = [op.op_id for op in ops]
-        if len(set(seen)) != len(seen):
-            duplicates = sorted({op_id for op_id in seen if seen.count(op_id) > 1})
+        op_ids = [op.op_id for op in ops]
+        if len(set(op_ids)) != len(op_ids):
+            duplicates = sorted({op_id for op_id in op_ids if op_ids.count(op_id) > 1})
             raise ValueError(f'duplicate op ids {duplicates}')
         for op in ops:
             _require_not_after(f'op {op.op_id!r} owed_since', op.owed_since, self.now)
@@ -592,12 +592,15 @@ class RolloutInputs:
         object.__setattr__(self, 'audit_refusals', MappingProxyType(refusals))
 
     def as_record(self) -> dict[str, Any]:
+        return {**self._header_record(), 'ops': [op.as_record() for op in self.ops]}
+
+    def _header_record(self) -> dict[str, Any]:
+        """Every key of :meth:`as_record` except ``ops``."""
         return {
             'epoch_id': self.epoch_id,
             'phase': self.phase.value,
             'phase_started_at': self.phase_started_at.isoformat(),
             'now': self.now.isoformat(),
-            'ops': [op.as_record() for op in self.ops],
             'health': self.health.as_record(),
             'liveness': sorted(component.value for component in self.liveness),
             'audit_refusals': {
@@ -607,9 +610,26 @@ class RolloutInputs:
         }
 
     def digest(self) -> str:
-        """sha256 over the canonical JSON of :meth:`as_record`."""
-        canonical = json.dumps(self.as_record(), sort_keys=True, ensure_ascii=False, separators=(',', ':'))
-        return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+        """sha256 over the canonical JSON of :meth:`as_record`, fed one op at a time so no evaluation holds the whole record."""
+        header = self._header_record()
+        # The ops array is spliced between the sorted header keys either side of 'ops'.
+        before = {key: value for key, value in header.items() if key < 'ops'}
+        after = {key: value for key, value in header.items() if key > 'ops'}
+        hasher = hashlib.sha256()
+        hasher.update(_canonical(before)[:-1].encode('utf-8'))
+        hasher.update(b',"ops":[')
+        for index, op in enumerate(self.ops):
+            if index:
+                hasher.update(b',')
+            hasher.update(_canonical(op.as_record()).encode('utf-8'))
+        hasher.update(b'],')
+        hasher.update(_canonical(after)[1:].encode('utf-8'))
+        return hasher.hexdigest()
+
+
+def _canonical(value: Any) -> str:
+    """The canonical JSON every published digest is taken over."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
 
 
 # ---------------------------------------------------------------------------
