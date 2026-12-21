@@ -65,13 +65,12 @@ from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
 import _checkout as _checkout
+from _plan_scope import FIDELITY_FILE_LEVEL, coerce_file_list
 from _task_db_scan import UNREADABLE_STORE_ERRORS, discover_or_report_no_default_root
 from audit_wiped_metadata_files import (
     CONTRADICTED_REAL_MERGE_SHA,
-    FIDELITY_FILE_LEVEL,
     AuditCoverage,
     WipeCandidate,
-    _coerce_file_list,
     _format_coverage,
     audit_project,
     discover_project_roots,
@@ -133,8 +132,8 @@ def writable_plan_files(candidate: WipeCandidate) -> tuple[str, ...]:
     it a candidate whose plan_files is ``("a.py", "   ")`` passes the charter
     check on the filtered ``["a.py"]`` and then writes ``["a.py", "   "]``.
 
-    The audit's ``_coerce_file_list`` deliberately KEEPS a whitespace-only
-    entry (``"  "`` is a truthy ``str``) and it is right to: for the audit's
+    The shared ``_plan_scope.coerce_file_list`` deliberately KEEPS a
+    whitespace-only entry (``"  "`` is a truthy ``str``) and it is right to: for the audit's
     purpose that entry is evidence the task HAD a scope. For a WRITE it is
     junk, and nothing downstream would catch it —
     ``shared.locking.directory_locks`` skips blanks, so the interceptor accepts
@@ -334,8 +333,8 @@ def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
     pass (task 3427's, run after 3113 landed) re-runs cheaply and touches only
     what is still empty.
 
-    The emptiness test reuses the audit's ``_coerce_file_list`` rather than
-    bare truthiness, so the predicate deciding "this task still has no scope"
+    The emptiness test reuses ``_plan_scope.coerce_file_list``, the audit's
+    own reader, rather than bare truthiness, so the predicate deciding "this task still has no scope"
     is byte-identical to the one that nominated the candidate. A divergent one
     would let the audit and the repair disagree about the same record — the
     audit reporting damage the repair silently declines to fix.
@@ -347,7 +346,7 @@ def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
 
     metadata = live_task.get("metadata")
     current_files = (
-        _coerce_file_list(metadata.get("files")) if isinstance(metadata, dict) else ()
+        coerce_file_list(metadata.get("files")) if isinstance(metadata, dict) else ()
     )
     if current_files:
         return SKIP_FILES_PRESENT

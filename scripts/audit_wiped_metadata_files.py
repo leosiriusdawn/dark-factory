@@ -32,6 +32,15 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+# The plan-scope decoders and event lens, shared with the census and the repair.
+from _plan_scope import (
+    EVENT_PLAN_SOURCES,
+    FIDELITY_FILE_LEVEL,
+    FIDELITY_LOCK_LEVEL,
+    coerce_file_list,
+    decode_files,
+)
+
 # Tier 1 (tasks.db discovery) and Tier 3 (audit-script CLI plumbing: the roots
 # loop, the warn-and-continue skip, the exit-code ladder and the two reporting
 # layout primitives), shared with audit_combine_gate_marker_loss.py as of task
@@ -78,51 +87,11 @@ class TaskRecord(NamedTuple):
     metadata_files: tuple[str, ...]
 
 
-def _coerce_file_list(value: object) -> tuple[str, ...]:
-    """Coerce a raw JSON ``files`` value into a tuple of non-empty paths.
-
-    Anything that is not a list (None, a bare string, a dict, a number)
-    degrades to an empty tuple rather than raising — a wrong-typed ``files``
-    is corrupt data to be reported as "no scope", not a reason to abort a
-    3000-row sweep. Non-string and empty entries inside an otherwise-valid
-    list are dropped so downstream string formatting can never blow up on a
-    stray ``None``.
-    """
-    if not isinstance(value, list):
-        return ()
-    return tuple(entry for entry in value if isinstance(entry, str) and entry)
-
-
-def _decode_files(raw: object, key: str = "files") -> tuple[str, ...]:
-    """Decode a JSON blob and pull *key* out of it as a file tuple.
-
-    Degrades to an empty tuple for NULL, malformed JSON, or a payload that
-    decodes to anything other than a dict.
-    """
-    if not raw or not isinstance(raw, (str, bytes)):
-        return ()
-    try:
-        payload = json.loads(raw)
-    except (ValueError, TypeError):
-        return ()
-    if not isinstance(payload, dict):
-        return ()
-    return _coerce_file_list(payload.get(key))
-
-
 # ---------------------------------------------------------------------------
-# Recovered plan scope.
-#
-# FIDELITY IS LOAD-BEARING, NOT DECORATION. A FILE_LEVEL record is a faithful
-# plan.files list and could in principle be backfilled verbatim. A LOCK_LEVEL
-# record is the lock-level MODULE set and must NEVER be presented as if it
-# were plan.files — writing a module path into metadata.files would corrupt
-# any downstream repair. The label makes that distinction machine-checkable
-# instead of relying on a reader knowing the emit-site history.
+# Recovered plan scope. The fidelity labels, the event lens and the decoders
+# live in scripts/_plan_scope.py, shared with the census and the repair; the
+# record shape, the event query and the fidelity ranking stay here.
 # ---------------------------------------------------------------------------
-
-FIDELITY_FILE_LEVEL = "file_level"
-FIDELITY_LOCK_LEVEL = "lock_level"
 
 
 class PlanFilesRecord(NamedTuple):
@@ -137,26 +106,8 @@ class PlanFilesRecord(NamedTuple):
     fidelity: str
 
 
-# Event types carrying a recoverable plan scope, mapped to
-# (payload key, source label, fidelity).
-#
-#   phase_skipped.plan_files  (workflow.py:4275, :4447) — TRUE file-level
-#       plan.files, snapshotted at the moment revalidation/SIMPLE_TASK
-#       planning skipped a phase.
-#   set_to_plan.files  (scheduler.py:6987-6994) — DELIBERATELY LOCK-LEVEL.
-#       event_store.py:77-82 and scheduler.py:6982-6984 both state that this
-#       payload carries `needed`, the lock-level module set, and NOT the
-#       file-level persist set — the emit site keeps it that way on purpose
-#       to preserve the reify zeta-gate contract. It therefore reaches more
-#       tasks than any file-level source but its paths are MODULE paths.
-#       Tagged LOCK_LEVEL so it can only ever be used as a "this task
-#       declared a non-empty scope" presence signal.
-_EVENT_PLAN_SOURCES = {
-    "phase_skipped": ("plan_files", "phase_skipped_event", FIDELITY_FILE_LEVEL),
-    "set_to_plan": ("files", "set_to_plan_event", FIDELITY_LOCK_LEVEL),
-}
-
-PLAN_EVENT_TYPES = tuple(_EVENT_PLAN_SOURCES)
+# The event types _plan_scope.EVENT_PLAN_SOURCES maps to a recoverable scope.
+PLAN_EVENT_TYPES = tuple(EVENT_PLAN_SOURCES)
 PLAN_EVENTS_SQL = (
     "SELECT id, task_id, event_type, data FROM events "
     f"WHERE event_type IN ({', '.join('?' for _ in PLAN_EVENT_TYPES)}) ORDER BY id"
@@ -385,7 +336,7 @@ def _read_plan_file(plan_path: Path, dir_name: str) -> tuple[str, tuple[str, ...
         return None
     if not isinstance(payload, dict):
         return None
-    files = _coerce_file_list(payload.get("files"))
+    files = coerce_file_list(payload.get("files"))
     if not files:
         return None
     raw_task_id = payload.get("task_id")
@@ -471,8 +422,8 @@ def load_plan_files_from_events(runs_db_path: str) -> dict[str, PlanFilesRecord]
         for _event_id, task_id, event_type, data in cursor:
             if not task_id:
                 continue
-            key, source, fidelity = _EVENT_PLAN_SOURCES[event_type]
-            files = _decode_files(data, key)
+            key, source, fidelity = EVENT_PLAN_SOURCES[event_type]
+            files = decode_files(data, key)
             if not files:
                 continue
             existing = records.get(str(task_id))
@@ -507,7 +458,7 @@ def load_task_records(tasks_db_path: str) -> dict[tuple[str, int], TaskRecord]:
                 tag=tag,
                 task_id=task_id,
                 status=status,
-                metadata_files=_decode_files(metadata),
+                metadata_files=decode_files(metadata),
             )
     finally:
         conn.close()

@@ -54,9 +54,9 @@ This module MUST stay a flat sibling in ``scripts/``, and must NEVER be invoked
 via ``python -m``. Its CLI tests drive ``main()`` by shelling out
 (``subprocess.run([sys.executable, <script path>, ...])``), and
 ``tests/scripts/conftest.py``'s sys.path insertion does not reach those child
-processes: they resolve ``import audit_wiped_metadata_files`` and
-``import _task_db_scan`` solely because a DIRECTLY-EXECUTED script places its
-own directory at ``sys.path[0]``. Either change breaks every CLI test at once.
+processes: they resolve ``import audit_wiped_metadata_files``,
+``import _plan_scope`` and ``import _task_db_scan`` solely because a
+DIRECTLY-EXECUTED script places its own directory at ``sys.path[0]``. Either change breaks every CLI test at once.
 Same contract, same reasons, as the "IMPORT-RESOLUTION CONTRACT" section of
 ``scripts/_task_db_scan.py``'s module docstring.
 """
@@ -75,6 +75,18 @@ from typing import NamedTuple
 
 import _checkout as _checkout
 
+# The defensive JSON decoders and the event lens live in ``_plan_scope``,
+# which the audit and the repair also read. They are imported rather than
+# re-implemented so the census's notion of "this record's current scope" is
+# BYTE-IDENTICAL to the audit's and the repair's — the three scripts can then
+# never disagree about the same record (INV-5).
+from _plan_scope import (
+    EVENT_PLAN_SOURCES,
+    FIDELITY_LOCK_LEVEL,
+    coerce_file_list,
+    decode_files,
+)
+
 # Tier 1 — the ONE tasks.db and runs.db locators, and the guard that turns an
 # underivable default root into the no-root exit. Tier 3 — the warn-and-continue per-root
 # loop and the shared no-root message. run_audit_cli is deliberately NOT
@@ -89,19 +101,10 @@ from _task_db_scan import (
     tasks_db_path,
 )
 
-# The audit owns the defensive JSON decoders. ``_coerce_file_list`` is
-# imported rather than re-implemented so the census's notion of "this
-# record's current scope" is BYTE-IDENTICAL to the audit's and the repair's
-# — the three scripts can then never disagree about the same record (INV-5).
-# Precedent for importing audit internals including underscore names:
-# ``scripts/repair_wiped_metadata_files.py``'s module-level
-# ``from audit_wiped_metadata_files import`` block.
+# The audit's merge_finalized wipe-signature reader, so every census row carries
+# the same verdict the audit would give that task.
 from audit_wiped_metadata_files import (
-    _EVENT_PLAN_SOURCES,
     EVENT_LOG_UNREAD,
-    FIDELITY_LOCK_LEVEL,
-    _coerce_file_list,
-    _decode_files,
     classify_wipe_signature,
     discover_project_roots,
     load_merge_signatures,
@@ -199,9 +202,10 @@ NO_PRIOR_SCOPE = "no_prior_scope"
 # ---------------------------------------------------------------------------
 # The scope-event lens.
 #
-# DERIVED from the audit's table, never re-spelled (INV-5). The LENS DEFINITION
-# — which event types carry a scope, under which payload key, at what fidelity
-# — is the audit's to own, so a future edit there is inherited here
+# DERIVED from ``_plan_scope.EVENT_PLAN_SOURCES``, never re-spelled (INV-5). The
+# LENS DEFINITION — which event types carry a scope, under which payload key, at
+# what fidelity — lives in ``_plan_scope``, the same table the audit reads, so a
+# future edit there is inherited here
 # AUTOMATICALLY. tests/scripts/test_census_tagger_debris.py holds that line by
 # OBJECT IDENTITY on each shared entry: a copied literal would build a distinct
 # tuple and fail, where a derived table shares the very objects.
@@ -210,9 +214,9 @@ NO_PRIOR_SCOPE = "no_prior_scope"
 # set_to_plan/phase_skipped{plan_files} event or real lock set" as the
 # reconciliation signal, and a lock_acquired payload is
 # {"modules": [...], "priority": ...} — module paths, so LOCK_LEVEL fidelity,
-# the audit's own label for "this is a module set, never a plan.files list".
+# the shared label for "this is a module set, never a plan.files list".
 _LOCK_ACQUIRED_SOURCE = ("modules", "lock_acquired_event", FIDELITY_LOCK_LEVEL)
-SCOPE_EVENT_SOURCES = {**_EVENT_PLAN_SOURCES, "lock_acquired": _LOCK_ACQUIRED_SOURCE}
+SCOPE_EVENT_SOURCES = {**EVENT_PLAN_SOURCES, "lock_acquired": _LOCK_ACQUIRED_SOURCE}
 
 # The conflict-with-nothing FALLBACK lock renders its module set as this single
 # sentinel. Measured in the live event log: tasks 4514 and 4521 hold
@@ -425,7 +429,7 @@ def _files_match_prior_plan(
 
     THE TEST IS DELIBERATELY NARROW, in both directions:
 
-      * Only PLAN sources count (the audit's own ``_EVENT_PLAN_SOURCES``:
+      * Only PLAN sources count (``_plan_scope.EVENT_PLAN_SOURCES``:
         set_to_plan.files / phase_skipped.plan_files). Those payloads are FILE
         paths, so the comparison is exact set containment. ``lock_acquired``
         modules are scheduler-derived TRUNCATIONS of a file list, coarse enough
@@ -443,7 +447,7 @@ def _files_match_prior_plan(
         return False
     current = set(metadata_files)
     return any(
-        event.event_type in _EVENT_PLAN_SOURCES and current <= set(event.files)
+        event.event_type in EVENT_PLAN_SOURCES and current <= set(event.files)
         for event in before
     )
 
@@ -477,7 +481,7 @@ def classify_record(
     compare is total and correct.
 
     AXIS 2 IS PARTITIONED, NOT MERELY ORDERED. Post-stamp events split into
-    PLAN-level (the audit's own ``_EVENT_PLAN_SOURCES`` — set_to_plan and
+    PLAN-level (``_plan_scope.EVENT_PLAN_SOURCES`` — set_to_plan and
     phase_skipped{plan_files}) and LOCK-level (lock_acquired). A plan event is
     a genuine plan-derived assertion and always wins, EVEN IF a lock postdates
     the stamp earlier: the stronger signal must never be masked by the weaker
@@ -500,11 +504,11 @@ def classify_record(
     after = [event for event in scope_events if event.timestamp > files_tagged_at]
     before = [event for event in scope_events if event.timestamp < files_tagged_at]
 
-    plan_after = [event for event in after if event.event_type in _EVENT_PLAN_SOURCES]
+    plan_after = [event for event in after if event.event_type in EVENT_PLAN_SOURCES]
     lock_after = [
         event
         for event in after
-        if event.event_type not in _EVENT_PLAN_SOURCES
+        if event.event_type not in EVENT_PLAN_SOURCES
         and not _lock_echoes_guess(event, metadata_files)
     ]
 
@@ -593,10 +597,10 @@ def load_stamped_records(tasks_db_path: str) -> dict[tuple[str, int], StampedRec
     A row whose ``metadata`` is NULL, malformed JSON, a non-dict payload, or
     carries no/empty ``files_tagged_at`` is SKIPPED rather than raising: one
     corrupt row must never abort a sweep over 12,000+ records. That is the same
-    defensive posture ``_decode_files`` takes on the audit side.
+    defensive posture ``_plan_scope.decode_files`` takes.
 
     Only the stamp itself is decoded here, not the scope — the scope goes
-    through the audit's imported ``_coerce_file_list`` so a wrong-typed or
+    through the shared ``_plan_scope.coerce_file_list`` so a wrong-typed or
     empty ``files`` degrades to an empty tuple exactly as it does for the audit
     and the repair.
     """
@@ -621,7 +625,7 @@ def load_stamped_records(tasks_db_path: str) -> dict[tuple[str, int], StampedRec
                 task_id=task_id,
                 status=status,
                 files_tagged_at=stamp,
-                metadata_files=_coerce_file_list(payload.get("files")),
+                metadata_files=coerce_file_list(payload.get("files")),
             )
     finally:
         conn.close()
@@ -685,7 +689,7 @@ def load_scope_events(
             if not task_id or not timestamp:
                 continue
             key, _source, fidelity = SCOPE_EVENT_SOURCES[event_type]
-            files = _decode_files(data, key)
+            files = decode_files(data, key)
             if event_type == "lock_acquired":
                 files = _real_lock_modules(files, str(task_id))
             if not files:
