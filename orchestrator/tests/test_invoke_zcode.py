@@ -5,8 +5,9 @@ run-home files) and prints the result shape measured in
 plans/zcode-harness-probe-2026-11.md. It is also a minimal MCP client: it
 lists the tools of every stdio server in the run home's cli config, records
 which servers were already serving when it launched, and writes ZCode's own
-JSONL MCP log lines (``ZCODE_FAKE_MCP_LOG=late`` writes the measured 0.17.1
-startup-window miss, ``none`` writes no log). Its environ includes the ``.env`` file
+JSONL MCP log: it copies the lines the test built with _zcode_fixture's
+builders (:meth:`FakeZCode.mcp_log`), so it holds no event vocabulary of its
+own and only names the servers its probe connected. Its environ includes the ``.env`` file
 upstream would load: zai-org/ZCode a9fe401eed
 packages/cli/src/env.ts::findDotenv and ::loadCliDotenv walk lexically up
 from ``--cwd`` to the first regular ``.env`` and merge it without override.
@@ -29,7 +30,7 @@ from _operator_home_fixture import (
     OPERATOR_IGNORED_FILE,
     write_operator_home,
 )
-from _zcode_fixture import BASE_URL, measured_output
+from _zcode_fixture import BASE_URL, measured_output, on_time_log_events, race_log_events
 from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.claude_runner import run_cli_subprocess
 from shared.cli_result import SubprocessResult
@@ -47,6 +48,8 @@ pytestmark = pytest.mark.medium
 SECRET = 'k-secret'
 ENDPOINT_OVERRIDES = {'ANTHROPIC_BASE_URL': BASE_URL, 'ANTHROPIC_AUTH_TOKEN': SECRET}
 PRICES = {'glm-5.3': {'input_per_1m': 1.0, 'output_per_1m': 2.0}}
+#: The server name in a FakeZCode.mcp_log event that the fake repeats once per server it connected.
+CONNECTED_SERVER = '<connected-server>'
 
 FAKE_ZCODE = '''#!/usr/bin/env python3
 import datetime
@@ -166,36 +169,19 @@ def list_server_tools(server, cwd):
             proc.wait()
 
 
-def log_line(event, duration_ms, **context):
-    """One line in ZCode 0.17.1's JSONL log layout (adapters/src/logging/index.ts)."""
-    return json.dumps({
-        'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        'level': 'info', 'event': event, 'module': 'mcp', 'message': event,
-        'durationMs': duration_ms, 'status': 'ok', 'context': context,
-    })
-
-
-def write_mcp_log(home, connected, tool_count):
-    mode = os.environ.get('ZCODE_FAKE_MCP_LOG') or 'ontime'
-    if mode == 'none':
+def write_mcp_log(home, connected):
+    """Copy ZCODE_FAKE_MCP_LOG_LINES into ZCode's log, repeating each placeholder-server line per connected server."""
+    lines = []
+    for line in Path(os.environ['ZCODE_FAKE_MCP_LOG_LINES']).read_text().splitlines():
+        event = json.loads(line)
+        if event.get('context', {}).get('mcpServerName') != CONNECTED_SERVER:
+            lines.append(line)
+            continue
+        for name in connected:
+            event['context']['mcpServerName'] = name
+            lines.append(json.dumps(event))
+    if not lines:
         return
-    connected_lines = [
-        log_line('mcp.server.connected', 860, mcpServerName=name) for name in connected
-    ]
-    if mode == 'late':
-        lines = [
-            log_line('mcp.startup.completed', 15015,
-                     statusCounts={'connecting': len(connected)}, toolCount=0),
-            log_line('mcp.tools.registered', 0, registeredToolCount=0),
-            *connected_lines,
-        ]
-    else:
-        lines = [
-            *connected_lines,
-            log_line('mcp.startup.completed', 900,
-                     statusCounts={'connected': len(connected)}, toolCount=tool_count),
-            log_line('mcp.tools.registered', 0, registeredToolCount=tool_count),
-        ]
     log_dir = Path(os.environ.get('ZCODE_LOG_DIR') or Path(home, '.zcode', 'cli', 'log'))
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f'zcode-{datetime.date.today().isoformat()}.jsonl'
@@ -213,7 +199,7 @@ if cli_config_path.is_file():
         if server.get('type') == 'stdio':
             mcp_tools[name] = list_server_tools(server, cwd_argument)
 connected = [name for name, tools in mcp_tools.items() if tools is not None]
-write_mcp_log(home, connected, sum(len(mcp_tools[name]) for name in connected))
+write_mcp_log(home, connected)
 dotenv_path = find_dotenv(cwd_argument)
 capture = {
     'argv': sys.argv[1:],
@@ -240,6 +226,7 @@ sys.stdout.write(MEASURED_JSON)
 class FakeZCode:
     capture_path: Path
     ready_dir: Path
+    mcp_log_lines: Path
 
     def capture(self) -> dict[str, Any]:
         return json.loads(self.capture_path.read_text())
@@ -247,6 +234,10 @@ class FakeZCode:
     def plan_tools(self, tools: tuple[str, ...] = ('mark_step_done',)) -> dict[str, Any]:
         """A Claude-format mcp_config whose 'plan-tools' is the fake stdio server."""
         return {'mcpServers': {'plan-tools': fake_server_entry('plan-tools', self.ready_dir, tools)}}
+
+    def mcp_log(self, events: list[dict[str, Any]]) -> None:
+        """The ZCode log events the fake writes; a :data:`CONNECTED_SERVER` event repeats per connected server."""
+        self.mcp_log_lines.write_text(''.join(json.dumps(event) + '\n' for event in events))
 
 
 @pytest.fixture
@@ -257,7 +248,8 @@ def fake_zcode(tmp_path, monkeypatch) -> FakeZCode:
     script.write_text(
         FAKE_ZCODE
         .replace('MEASURED_JSON', repr(json.dumps(measured_output())))
-        .replace('OPERATOR_IGNORED_FILE', repr(OPERATOR_IGNORED_FILE)),
+        .replace('OPERATOR_IGNORED_FILE', repr(OPERATOR_IGNORED_FILE))
+        .replace('CONNECTED_SERVER', repr(CONNECTED_SERVER)),
     )
     script.chmod(0o755)
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ.get("PATH", "")}')
@@ -266,7 +258,11 @@ def fake_zcode(tmp_path, monkeypatch) -> FakeZCode:
     ready_dir = tmp_path / 'mcp-ready'
     ready_dir.mkdir()
     monkeypatch.setenv('ZCODE_FAKE_READY_DIR', str(ready_dir))
-    return FakeZCode(capture_path=capture_path, ready_dir=ready_dir)
+    mcp_log_lines = tmp_path / 'mcp-log-lines.jsonl'
+    monkeypatch.setenv('ZCODE_FAKE_MCP_LOG_LINES', str(mcp_log_lines))
+    fake = FakeZCode(capture_path=capture_path, ready_dir=ready_dir, mcp_log_lines=mcp_log_lines)
+    fake.mcp_log(on_time_log_events(CONNECTED_SERVER))
+    return fake
 
 
 @pytest.fixture
@@ -496,11 +492,14 @@ class TestInvokeZCode:
 class TestZCodeMcpFailsLoudly:
     """A run whose per-invocation server never reached the model is a failure that names it."""
 
-    @pytest.mark.parametrize('mcp_log', ['late', 'none'])
+    @pytest.mark.parametrize('mcp_log', [
+        pytest.param(race_log_events(CONNECTED_SERVER), id='late'),
+        pytest.param([], id='none'),
+    ])
     async def test_a_server_missing_from_the_startup_snapshot_fails_the_run(
-        self, fake_zcode, worktree, monkeypatch, mcp_log,
+        self, fake_zcode, worktree, mcp_log,
     ):
-        monkeypatch.setenv('ZCODE_FAKE_MCP_LOG', mcp_log)
+        fake_zcode.mcp_log(mcp_log)
         result = await _invoke(fake_zcode, worktree)
         assert result.success is False
         assert result.unregistered_mcp_servers == frozenset({'plan-tools'})
