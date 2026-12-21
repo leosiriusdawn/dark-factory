@@ -1109,6 +1109,11 @@ merge_verify_breadth: full
 #   600 s (10 min) is the default — calibrated to close the 1.5-day-silent
 #   incident that motivated this task.
 #
+# verify_host_low_disk_escalate_after_secs: file one verify_host_low_disk L1
+#   once a host benched below its disk floor (the roster's min_free_disk_gib)
+#   has stayed below it this long, evaluated on the reprobe cadence; resolved
+#   when the host is readmitted.  0 = never alarm (task 7038).
+#
 # verify_host_reprobe_interval_s: the _reprobe_loop checks quarantined remote
 #   hosts for reachability (ssh BatchMode health probe) every this many
 #   seconds.  On recovery the host is immediately cleared back into the live
@@ -1128,6 +1133,7 @@ merge_verify_breadth: full
 #   guard — set that cadence deliberately before flipping this knob.
 verify_host_unreachable_escalate_after_n: 3
 verify_host_unreachable_escalate_after_secs: 600.0
+verify_host_low_disk_escalate_after_secs: 1800.0
 verify_host_policy: prefer_local
 verify_host_reprobe_interval_s: 120.0
 

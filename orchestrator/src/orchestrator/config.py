@@ -3987,6 +3987,20 @@ class VerifyRunnerConfig(BaseModel):
             'path.  None sends probe argv unmapped.'
         ),
     )
+    min_free_disk_gib: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'Free GiB this runner\'s verify host must report on its verify '
+            'worktree volume before a verify builds there (task 7038, '
+            'host_disk.py).  Below it the host refuses the verify, the '
+            'dispatcher benches it in the disk class and verifies elsewhere '
+            'until a reprobe reads at least this much.  0 = off: nothing is '
+            'measured and the verify command is unchanged.  Restart tier like '
+            'the rest of the runner.  Distinct from the roster\'s provision-time '
+            'disk_footprint_gib.'
+        ),
+    )
 
     @model_validator(mode='after')
     def _require_an_absolute_project_checkout(self) -> 'VerifyRunnerConfig':
@@ -6974,6 +6988,17 @@ class OrchestratorConfig(BaseSettings):
             'trip (streak-only).  Complements verify_host_unreachable_escalate_after_n: '
             'the time-based threshold guarantees the alarm fires within ~T seconds even '
             'when merges are sparse and RU events are infrequent.'
+        ),
+    )
+    verify_host_low_disk_escalate_after_secs: float = Field(
+        default=1800.0,
+        ge=0,
+        description=(
+            'When Lever C is on, file one verify_host_low_disk L1 once a remote host '
+            "benched in the 'disk' class (below its runner's min_free_disk_gib) has "
+            'stayed below its floor for at least this many seconds, evaluated on the '
+            'reprobe cadence (task 7038).  A benched host takes no dispatch, so there is '
+            'no streak arm.  0 disables the alarm; the bench itself is unaffected.'
         ),
     )
     verify_host_policy: VerifyHostPolicy = Field(

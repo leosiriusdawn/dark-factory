@@ -535,8 +535,10 @@ paths, so it is never tracked. It lives at
 or wherever `ORCH_VERIFY_HOSTS_FILE` points. Its shape is
 `config/verify-hosts.example.yaml`, with placeholder names: one entry per host
 (ssh alias, Dark-Factory checkout, gate root, wrapper defaults) and under it
-one entry per project (git remote, `config_path`, and `host_config`, the
-per-host YAML below). The parser,
+one entry per project (git remote, `config_path`, `host_config`, the
+per-host YAML below, and `min_free_disk_gib`, the free space each verify there
+needs, default `0` = off; see OPERATIONS.md §"Bringing up or checking a verify
+host"). The parser,
 `orchestrator/src/orchestrator/verify_host_roster_file.py`, refuses an
 unknown key, a duplicated key or an empty document rather than reading fewer
 hosts. Anchors and merge keys (`<<: *anchor`) work as in plain YAML, so hosts

@@ -32,6 +32,7 @@ hosts:
         task_slots: 2
         trust: trusted
         disk_footprint_gib: 40
+        min_free_disk_gib: 66
         host_config:
           project_root: /srv/a/p
           verify_cgroup_memory: {max_gib: 12}
@@ -113,6 +114,7 @@ class TestRunnersForProject:
                 task_slots=2,
                 trust='trusted',
                 project_checkout_path='/srv/a/p',
+                min_free_disk_gib=66,
             ),
             RosterRunner(
                 name='box-b',
@@ -125,6 +127,7 @@ class TestRunnersForProject:
                 task_slots=None,
                 trust='probation',
                 project_checkout_path='/srv/b/p',
+                min_free_disk_gib=0,
             ),
         )
 
@@ -152,6 +155,7 @@ class TestRunnersForProject:
         assert runner.gate_checkouts_path is None
         assert runner.enabled is True
         assert runner.project_checkout_path is None
+        assert runner.min_free_disk_gib == 0
 
 
 HOSTS_WITH_AND_WITHOUT_A_WATCHDOG_WINDOW = """\
@@ -286,6 +290,7 @@ class TestTheConfigSeam:
             'df_checkout_path': '/srv/a/dark-factory',
             'gate_checkouts_path': '/srv/a/gates',
             'project_checkout_path': '/srv/a/p',
+            'min_free_disk_gib': 66,
         },
         {
             'name': 'box-b',

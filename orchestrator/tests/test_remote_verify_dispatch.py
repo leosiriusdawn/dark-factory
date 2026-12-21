@@ -48,6 +48,7 @@ from orchestrator import verify
 from orchestrator.attempt_summary import AttemptSummary
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.leg_timings import LegCaseTimings
 from orchestrator.task_verify_spec import TaskVerifySpec, task_spec_from_json, task_spec_to_json
 from orchestrator.verify import (
@@ -66,6 +67,7 @@ from orchestrator.verify_runner import (
     RunnerUnavailableKind,
     UnscopedTypecheckSpec,
     VerifyCancelledByDispatcher,
+    host_disk_refusal_result,
     remote_verify_process_pattern,
     result_from_json,
     result_to_json,
@@ -249,7 +251,10 @@ class TestRunnerUnavailableKind:
     def test_bare_construction_is_transport(self):
         assert RunnerUnavailable().kind == 'transport'
 
-    @pytest.mark.parametrize('kind', ['transport', 'gate', 'unparseable', 'no_verdict', 'wire_shape'])
+    @pytest.mark.parametrize(
+        'kind',
+        ['transport', 'gate', 'unparseable', 'no_verdict', 'wire_shape', 'host_disk_pressure'],
+    )
     def test_every_vocabulary_kind_is_accepted(self, kind: RunnerUnavailableKind):
         assert RunnerUnavailable('x', kind=kind).kind == kind
 
@@ -528,6 +533,57 @@ class TestRunTaskVerifyTransport:
         assert 'other' in str(excinfo.value)
         assert '6667' in str(excinfo.value)
         assert transport.calls == []
+
+
+_LOW_DISK = HostDiskReading('/w', 5 * 2**30, 66 * 2**30)
+
+
+class TestHostDiskPressureReply:
+    """A host below its disk floor answers with a refusal, never a red verdict."""
+
+    async def _verify(self, runner: RemoteRunner, path: str) -> VerifyResult:
+        if path == 'merge':
+            return await runner.run_merge_verify('abc123', _merge_spec())
+        return await runner.run_task_verify(_task_spec(), task_id='6667', archive_root=None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', ['merge', 'task'])
+    async def test_a_refusal_is_unavailable_with_the_reading(self, path: str):
+        wire = result_to_json(host_disk_refusal_result(_LOW_DISK))
+        transport = _FakeTransport(ssh_stdout=wire)
+        runner = _remote_runner(transport)
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await self._verify(runner, path)
+
+        assert excinfo.value.kind == 'host_disk_pressure'
+        assert _LOW_DISK.describe() in str(excinfo.value)
+        assert transport.deleted_refs() == ['refs/merge-verify/fixed-id']
+        assert runner.dispatch_in_flight is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', ['merge', 'task'])
+    async def test_a_malformed_reading_is_wire_shape_never_a_red(self, path: str):
+        refusal = json.loads(result_to_json(host_disk_refusal_result(_LOW_DISK)))
+        wire = json.dumps({**refusal, 'host_disk_pressure': {'path': '/w'}})
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await self._verify(_remote_runner(_FakeTransport(ssh_stdout=wire)), path)
+
+        assert excinfo.value.kind == 'wire_shape'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', ['merge', 'task'])
+    async def test_an_old_shape_green_without_the_key_is_returned(self, path: str):
+        old_shape = json.loads(result_to_json(_green()))
+        del old_shape['host_disk_pressure']
+
+        result = await self._verify(
+            _remote_runner(_FakeTransport(ssh_stdout=json.dumps(old_shape))), path,
+        )
+
+        assert result == _green()
+        assert result.host_disk_pressure is None
 
 
 class TestRunTaskVerifyArchive:
@@ -1187,6 +1243,84 @@ class TestWatchdogHeartbeatTimeoutDispatch:
         runner = _remote_runner(_FakeTransport(), watchdog_heartbeat_timeout_secs=window)
 
         assert runner.watchdog_heartbeat_timeout_secs == window
+
+
+def _floored_runner(transport: _FakeTransport, floor: int) -> RemoteRunner:
+    return gated_remote_runner(
+        name='laptop', ssh_host='laptop.local', git_remote='origin', cwd='/repo',
+        config_path='/etc/orch.yaml', run=transport.run, id_factory=lambda: 'fixed-id',
+        min_free_disk_bytes=floor,
+    )
+
+
+async def _verify_command_of(runner: RemoteRunner, transport: _FakeTransport, subcommand: str) -> str:
+    await _VERIFY_DISPATCHES[subcommand](runner)
+    [ssh_argv] = transport.ssh_calls()
+    return ssh_argv[-1]
+
+
+_FLOOR = 66 * 2**30
+
+
+class TestDiskFloorDispatch:
+    """Task 7038: a runner's disk floor rides its verify command and its disk probe."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('subcommand', sorted(_VERIFY_DISPATCHES))
+    async def test_floor_zero_sends_todays_command_byte_for_byte(self, subcommand):
+        floored = _FakeTransport(ssh_stdout=result_to_json(_green()))
+        plain = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        sent = await _verify_command_of(_floored_runner(floored, 0), floored, subcommand)
+        today = await _verify_command_of(
+            _remote_runner(plain, config_path='/etc/orch.yaml'), plain, subcommand,
+        )
+
+        assert '--min-free-disk-bytes' not in gate_argv(sent)
+        assert sent == today
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('subcommand', sorted(_VERIFY_DISPATCHES))
+    async def test_a_floor_rides_every_verify_command(self, subcommand):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        argv = gate_argv(await _verify_command_of(_floored_runner(transport, _FLOOR), transport, subcommand))
+
+        index = argv.index('--min-free-disk-bytes')
+        assert argv[index + 1] == str(_FLOOR)
+
+    def test_a_negative_floor_is_refused_naming_the_runner(self):
+        with pytest.raises(ValueError, match="'laptop'"):
+            _floored_runner(_FakeTransport(), -1)
+
+    def test_the_runner_exposes_its_floor(self):
+        assert _floored_runner(_FakeTransport(), _FLOOR).min_free_disk_bytes == _FLOOR
+
+    @pytest.mark.asyncio
+    async def test_disk_reading_runs_host_disk_through_the_gate(self):
+        reading = HostDiskReading('/w', 70 * 2**30, _FLOOR)
+        transport = _FakeTransport(ssh_stdout=json.dumps(reading.to_wire()) + '\n')
+
+        assert await _floored_runner(transport, _FLOOR).disk_reading() == reading
+
+        [ssh_argv] = transport.ssh_calls()
+        assert ssh_argv[-2] == 'laptop.local'
+        assert gate_argv(ssh_argv[-1]) == [
+            'host-disk', '--min-free-disk-bytes', str(_FLOOR), '--config', '/etc/orch.yaml',
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'transport',
+        [
+            pytest.param(_FakeTransport(ssh_rc=1, ssh_stderr='boom'), id='nonzero-exit'),
+            pytest.param(_FakeTransport(ssh_error=OSError('no ssh')), id='spawn-error'),
+            pytest.param(_FakeTransport(ssh_stdout='not json'), id='unparseable'),
+            pytest.param(_FakeTransport(ssh_stdout='{"path": "/w"}'), id='wrong-shape'),
+        ],
+    )
+    async def test_disk_reading_is_none_and_never_raises_on_a_failed_probe(self, transport):
+        assert await _floored_runner(transport, _FLOOR).disk_reading() is None
 
 
 class TestExclusiveDispatchAcrossPaths:

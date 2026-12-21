@@ -2734,29 +2734,54 @@ BenchKind = RunnerUnavailableKind | Literal['power']
 # unreachable and come back when ``ssh true`` answers; 'skew' hosts were reached
 # but could not run the dispatcher's gate, and come back when ensure-gate passes;
 # 'power' hosts come back once their battery recharges (task 9050).
-QuarantineClass = Literal['ru', 'skew', 'power']
+# 'disk' hosts were below their disk floor and come back when `host-disk` reads it (task 7038).
+QuarantineClass = Literal['ru', 'skew', 'power', 'disk']
 
-# When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, or never.
-EscalationTiming = Literal['immediate', 'ladder', 'never']
+# When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, never,
+# or 'timed': only once the bench has lasted its after_secs (> 0).  A benched host
+# takes no dispatch, so a streak says nothing about it (task 7038, the 'disk' class).
+EscalationTiming = Literal['immediate', 'ladder', 'never', 'timed']
 
 
 def quarantine_class(kind: BenchKind) -> QuarantineClass:
     """The quarantine class of a bench *kind* (design D6)."""
     if kind == 'power':
         return 'power'
+    if kind == 'host_disk_pressure':
+        return 'disk'
     return 'ru' if kind == 'transport' else 'skew'
+
+
+def replaces_bench(kind: BenchKind, current: BenchKind) -> bool:
+    """Whether a bench of *kind* replaces an open episode's *current* kind: design D6's no-downgrade rule.
+
+    A 'transport' bench replaces only an 'ru'-class entry (it refreshes the
+    reason).  A 'host_disk_pressure' bench replaces anything but a 'skew'-class
+    entry: a skew host cannot run the gate the disk probe needs.  Every other
+    kind replaces, which is how a power refusal turns a skew entry whose probe
+    passed into 'power'.
+    """
+    if kind == 'transport':
+        return quarantine_class(current) == 'ru'
+    if kind == 'host_disk_pressure':
+        return quarantine_class(current) != 'skew'
+    return True
 
 
 def escalation_policy(kind: BenchKind, *, sticky: bool) -> EscalationTiming:
     """When a bench of *kind* files its L1 (design D6).
 
     A power bench never does: the host is healthy and recovers on its own.
-    A wire-shape skew is filed at once.  So is a sticky bench: it can no
-    longer clear itself, so the ladder's wait would buy nothing.
+    A sticky bench, skew or disk, is filed at once: it can no longer clear
+    itself, so any wait would buy nothing.  So is a wire-shape skew.  Any
+    other disk bench is 'timed': filed once the host has stayed below its
+    floor for the low-disk knob, since a benched host's streak no longer moves.
     """
     if kind == 'power':
         return 'never'
-    return 'immediate' if sticky or kind == 'wire_shape' else 'ladder'
+    if sticky or kind == 'wire_shape':
+        return 'immediate'
+    return 'timed' if kind == 'host_disk_pressure' else 'ladder'
 
 
 class RecoveryEvidence(StrEnum):
@@ -2770,6 +2795,7 @@ class RecoveryEvidence(StrEnum):
     ENSURE_GATE = 'ensure_gate'
     OPERATOR_CLEAR = 'operator_clear'
     BATTERY_RECOVERED = 'battery_recovered'
+    HOST_DISK_PROBE = 'host_disk_probe'
 
     def describe(self) -> str:
         """The clause an alarm resolution names this evidence with, led by its value."""
@@ -2787,6 +2813,8 @@ _RECOVERY_EVIDENCE_DETAIL: Mapping[RecoveryEvidence, str] = MappingProxyType({
     RecoveryEvidence.BATTERY_RECOVERED:
         'the host was reached and its battery read at the readmit level, '
         'or charging at the floor or above, or could not be read (fail-open)',
+    RecoveryEvidence.HOST_DISK_PROBE:
+        'the host reported at least its disk floor free (`orchestrator host-disk` through the gate)',
 })
 
 
@@ -2804,14 +2832,18 @@ class _HostUnavailability:
     reason              : why the host is out: str(exc) from the RunnerUnavailable
                           that set ``kind``, or a 'power' bench's latest battery
                           reading (or, once its read cannot reach it, since
-                          when it is unreachable).
+                          when it is unreachable; a 'disk' bench's reprobe
+                          says the same, and then its latest reading).
     kind                : what benched the host; a 'skew'- or 'power'-class kind
                           is never downgraded to 'transport' within the episode.
     identity            : both gate identities, when a handshake mismatched.
     sticky              : no automatic readmit until an operator clear or a
-                          restart (the second skew bench of one host and sha).
-    unreached_since     : when a 'power' bench's battery read first failed to
-                          reach the host, until a read reaches it again.
+                          restart (the second skew bench of one host and sha,
+                          or a disk bench after a floor-0 disk readmission on
+                          that sha).
+    unreached_since     : when a 'power' bench's battery read, or a 'disk'
+                          bench's reprobe, first failed to reach the host,
+                          until a read reaches it again.
     """
 
     streak: int
@@ -2826,18 +2858,22 @@ class _HostUnavailability:
         """THE definition of "this bench episode warrants an open alarm" (task 5290).
 
         The immediate :func:`escalation_policy`, the *after_n* streak ladder,
-        or *after_secs* of downtime when that gate is enabled (> 0); never for
-        a 'never' policy, so this is the one home of "a power bench files no
-        L1".  The bench site and every still-down reprobe sweep ask it, so a
-        resolve issued while it still holds is re-opened by the next sweep.
+        or *after_secs* of downtime when that gate is enabled (> 0); a 'timed'
+        policy uses that time arm alone; never for a 'never' policy, so this is
+        the one home of "a power bench files no L1".  The bench site and every
+        still-down reprobe sweep ask it, so a resolve issued while it still
+        holds is re-opened by the next sweep.
         """
         policy = escalation_policy(self.kind, sticky=self.sticky)
         if policy == 'never':
             return False
+        lasted = after_secs > 0 and now - self.first_unavailable_at >= after_secs
+        if policy == 'timed':
+            return lasted
         return (
             policy == 'immediate'
             or critical_filing_gate(streak=self.streak, threshold=after_n)
-            or (after_secs > 0 and now - self.first_unavailable_at >= after_secs)
+            or lasted
         )
 
     def to_wire(self, now: float) -> dict[str, Any]:

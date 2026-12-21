@@ -96,6 +96,7 @@ from orchestrator.env_probe_seam import (
     usable_home,
 )
 from orchestrator.event_store import EventType
+from orchestrator.host_disk import HostDiskReading, parse_host_disk_reply
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
@@ -246,6 +247,7 @@ __all__ = [
     # α additions (task 2306 — laptop flock-guard contention outcome)
     "FLOCK_CONTENTION_CATEGORY",
     "make_flock_contention_result",
+    "host_disk_refusal_result",
     # task 2307 additions — workstation consumer discriminant for the α outcome
     "is_flock_contention_failure",
 ]
@@ -314,6 +316,18 @@ def make_flock_contention_result(
         timed_out=False,
         category=FLOCK_CONTENTION_CATEGORY,
         contention={'host': host, 'holder_pgid': holder_pgid, 'waiter_pgid': waiter_pgid},
+    )
+
+
+def host_disk_refusal_result(reading: HostDiskReading) -> VerifyResult:
+    """The verdict-less reply a verify host prints when it is below its disk floor (task 7038)."""
+    return VerifyResult(
+        passed=False,
+        test_output='',
+        lint_output='',
+        type_output='',
+        summary=f'verify host refused: {reading.describe()}',
+        host_disk_pressure=reading,
     )
 
 
@@ -586,6 +600,10 @@ def result_from_dict(d: dict) -> VerifyResult:
     ``admission_legs``, ``units`` and ``command_resources`` are nested wire fields
     too, rebuilt typed by ``VerifyResult.__post_init__`` instead of here.
 
+    ``host_disk_pressure`` is rebuilt by ``HostDiskReading.from_wire`` and, unlike
+    the rebuilds above, raises ``TypeError`` on a malformed reading: degrading it
+    to ``None`` would turn a host's refusal into a red verdict (task 7038).
+
     The codec's strictness is otherwise UNCHANGED — an unknown top-level key is still a
     ``TypeError`` (pinned by test_verify_runner's characterization tests), the
     pre-existing behaviour shared by every optional field added before this one.
@@ -616,6 +634,9 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_build_cache = d.get('build_cache')
         if raw_build_cache is not None:
             d = {**d, 'build_cache': build_cache_from_wire(raw_build_cache)}
+        raw_disk = d.get('host_disk_pressure')
+        if raw_disk is not None:
+            d = {**d, 'host_disk_pressure': HostDiskReading.from_wire(raw_disk)}
     return VerifyResult(**d)
 
 
@@ -847,7 +868,8 @@ class RunnerUnavailable(Exception):
     local spawn error), ``gate`` (the host was reached but could not produce a
     ready, handshake-passing gate, or a command failed there), ``unparseable``
     (stdout is not JSON), ``wire_shape`` (a gate identity or a verdict of the
-    wrong shape — a contract skew between the two hosts), or ``no_verdict`` —
+    wrong shape — a contract skew between the two hosts), ``host_disk_pressure``
+    (the host refused the verify below its disk floor), or ``no_verdict`` —
     the ONE parseable outcome that raises: a result whose summary records no
     verdict (``verify.is_no_verdict_summary``), whose output (stderr, streams,
     summary and a no-verdict record) is archived before the raise when the
@@ -1769,7 +1791,12 @@ class RemoteRunner:
         watchdog_heartbeat_timeout_secs: float | None = None,
         outcomes_db: Path | None = None,
         project_roots: ProjectRoots | None = None,
+        min_free_disk_bytes: int = 0,
     ) -> None:
+        if min_free_disk_bytes < 0:
+            raise ValueError(
+                f'RemoteRunner {name!r}: min_free_disk_bytes must be >= 0, got {min_free_disk_bytes!r}'
+            )
         if not posixpath.isabs(gate_checkouts_path):
             raise ValueError(
                 f'RemoteRunner {name!r}: gate_checkouts_path must be absolute, '
@@ -1779,6 +1806,8 @@ class RemoteRunner:
             check_watchdog_heartbeat_timeout(f'RemoteRunner {name!r}', watchdog_heartbeat_timeout_secs)
         self.name = _undotted(name, 'runner name')
         self._watchdog_heartbeat_timeout_secs = watchdog_heartbeat_timeout_secs
+        # Task 7038: free bytes the host must report before a verify builds there; 0 sends nothing.
+        self._min_free_disk_bytes = min_free_disk_bytes
         # The per-test outcome store this runner's verdicts are recorded into (task 12335).
         self._outcomes_db = outcomes_db
         self._ssh_host = ssh_host
@@ -1848,6 +1877,11 @@ class RemoteRunner:
     def watchdog_heartbeat_timeout_secs(self) -> float | None:
         """The remote watchdog window every verify on this runner sends; None sends none."""
         return self._watchdog_heartbeat_timeout_secs
+
+    @property
+    def min_free_disk_bytes(self) -> int:
+        """The disk floor every verify on this runner sends; 0 sends none."""
+        return self._min_free_disk_bytes
 
     @property
     def health_probe(self) -> SshHealthProbe:
@@ -2097,13 +2131,46 @@ class RemoteRunner:
         """The remote command running verify *subcommand* of *sha* under *request_id* with *spec_json*.
 
         It also carries this runner's watchdog window when the runner sets one,
-        which wins over the host shim's ``:-`` default.
+        which wins over the host shim's ``:-`` default, and its disk floor when
+        that is above 0.
         """
         window = self._watchdog_heartbeat_timeout_secs
+        floor = self._min_free_disk_bytes
         return self._gate_command(
-            [subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json, *self._config_args()],
+            [
+                subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json,
+                *self._config_args(),
+                *(['--min-free-disk-bytes', str(floor)] if floor > 0 else []),
+            ],
             None if window is None else {WATCHDOG_HEARTBEAT_TIMEOUT_ENV: repr(float(window))},
         )
+
+    async def disk_reading(self) -> HostDiskReading | None:
+        """The host's own reading of its verify worktree volume against this runner's floor.
+
+        Runs ``orchestrator host-disk`` through the gate; the disk bench's reprobe
+        readmits on it (task 7038).  A failed probe (spawn error, timeout, non-zero
+        exit, a reply that does not parse) logs one warning and returns None.
+        """
+        remote_cmd = self._gate_command(
+            ['host-disk', '--min-free-disk-bytes', str(self._min_free_disk_bytes), *self._config_args()],
+        )
+        try:
+            async with asyncio.timeout(_SSH_PROBE_TIMEOUT_SECS):
+                rc, stdout, stderr = await self._run(['ssh', *_SSH_BASE_OPTS, self._ssh_host, remote_cmd])
+        except (OSError, TimeoutError) as exc:
+            logger.warning('RemoteRunner %r: host-disk probe failed: %r', self.name, exc)
+            return None
+        if rc != 0:
+            logger.warning(
+                'RemoteRunner %r: host-disk probe exited %d: %s', self.name, rc, stderr.strip() or '(empty)',
+            )
+            return None
+        try:
+            return parse_host_disk_reply(stdout)
+        except (ValueError, TypeError) as exc:
+            logger.warning('RemoteRunner %r: host-disk reply unreadable: %s', self.name, exc)
+            return None
 
     async def _shipped_view(
         self,
@@ -2471,8 +2538,9 @@ class RemoteRunner:
 
         A request :meth:`cancel_verify` signalled raises
         VerifyCancelledByDispatcher on every exit that carries no usable
-        verdict: before its verify ssh starts, on a failed verify ssh, and on a
-        no-verdict summary.  A verdict that still arrives is returned.
+        verdict: before its verify ssh starts, on a failed verify ssh, on a
+        no-verdict summary, and on a disk-floor refusal.  A verdict that still
+        arrives is returned.
 
         Every parsed verdict, of any colour, first archives its test legs'
         timings tables to *archive* (when given), before the callers stamp
@@ -2500,6 +2568,9 @@ class RemoteRunner:
             await self._push(self._git_remote, f'{sha}:{ref}', cwd=self._cwd)
             try:
                 outcome = await self._run_gate_verify(sha, subcommand, spec_json, request_id)
+                reading = outcome.result.host_disk_pressure
+                if reading is not None:
+                    raise self._disk_refusal(reading, request_id)
                 if archive is not None:
                     self._archive_case_timings(archive, outcome.result)
                 outcome = await self._recorded(outcome, outcome_run)
@@ -2603,6 +2674,26 @@ class RemoteRunner:
             outcome.result, run_key=None if run is None else run.run_key, leg_outcomes=None,
         )
         return dataclasses.replace(outcome, result=stamped)
+
+    def _disk_refusal(
+        self, reading: HostDiskReading, request_id: str,
+    ) -> VerifyCancelledByDispatcher | RunnerUnavailable:
+        """What the host's refusal below its disk floor, *reading*, raises (task 7038).
+
+        RunnerUnavailable of kind ``host_disk_pressure``, which benches the host;
+        but a request this dispatcher cancelled is its cancellation, as on a
+        no-verdict reply.  The host then refuses the next request, which benches it.
+        """
+        if self._cancelled_by_this_dispatcher(request_id):
+            return VerifyCancelledByDispatcher(
+                f'{self.name!r} refused request {request_id!r} below its disk floor after '
+                f'this dispatcher cancelled it: {reading.describe()}',
+                request_id=request_id, host=self.name, exit_code=0,
+            )
+        return RunnerUnavailable(
+            f'{self.name!r} is below its disk floor: {reading.describe()}',
+            kind='host_disk_pressure',
+        )
 
     def _cancelled_by_this_dispatcher(self, request_id: str) -> bool:
         """Whether :meth:`cancel_verify` signalled *request_id*, so its verify dies by this dispatcher's hand."""
