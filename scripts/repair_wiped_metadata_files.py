@@ -41,7 +41,7 @@ Gate 3's live re-read now fails LOUDLY. A re-read the server never usefully
 answered — a call that raised (a dead transport, an isError or unreadable
 reply), or an empty reply ``classify_reply`` cannot read as an answer — is
 reported as :data:`FAILED_LIVE_READ` and drives a
-non-zero exit (:data:`EXIT_LIVE_READ_FAILED`), instead of being filed as a
+non-zero exit (``RepairExit.LIVE_READ_FAILED``), instead of being filed as a
 benign :data:`SKIP_MISSING` indistinguishable from a task the server
 genuinely said is gone. This closes the "report a repair that never
 happened" gap for the READ path — the same gap ``classify_reply`` already
@@ -61,10 +61,14 @@ import contextlib
 import json
 import sqlite3
 import sys
+from collections.abc import Mapping
 from datetime import UTC, datetime
+from enum import IntEnum, unique
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 import _checkout as _checkout
+from _exit_table import never_clean, render_exit_table
 from _plan_scope import FIDELITY_FILE_LEVEL, coerce_file_list
 from _task_db_scan import (
     UNREADABLE_STORE_ERRORS,
@@ -994,26 +998,46 @@ def client_name_for(repair_task_id: str) -> str:
 
 CLIENT_NAME = client_name_for(REPAIR_TASK_ID)
 
-# Exit codes, named rather than spelled inline so the epilog, main()'s
-# docstring and the returns can never drift into disagreeing about what a
-# number means. Each one denotes EXACTLY ONE outcome — that is the whole
-# reason 3 and 4 exist rather than being folded into 1.
-#
 # A DELIBERATE THIRD COPY of _task_db_scan.py's Tier-3 AuditExit ladder, not
 # an un-deduplicated leftover: task 3817 decided this script does NOT adopt that
-# tier's run_audit_cli. Rationale: _task_db_scan.py's module docstring. Guard:
+# tier's run_audit_cli. Rationale: task 3817's record in
+# plans/review-all-s25-scripts-instruments-prd.md D12. Guard:
 # tests/scripts/test_repair_wiped_metadata_files.py.
 #
-# The one part a reader of THIS file needs before touching these constants:
+# The one part a reader of THIS file needs before touching these values:
 # 0-3 are numerically identical to Tier 3's codes, but 1 means "a write was
 # attempted and REJECTED" here versus "the read-only sweep found findings"
-# there, and 4 is this script's own extension with no Tier-3 counterpart.
-EXIT_OK = 0                    # ran; nothing failed to write
-EXIT_WRITE_FAILED = 1          # at least one candidate FAILED to write
-EXIT_NO_ROOT = 2               # no project root resolved to a readable tasks.db
-EXIT_NOTHING_SCANNED = 3       # roots resolved but EVERY one was unreadable
-EXIT_SERVER_UNREACHABLE = 4    # --apply, but the MCP server never handshook
-EXIT_LIVE_READ_FAILED = 5      # the live re-read died mid-batch; candidates were left UNEXAMINED
+# there, and 4 and 5 are this script's own extensions with no Tier-3
+# counterpart.
+@unique
+class RepairExit(IntEnum):
+    """What :func:`main` returns; each member denotes EXACTLY ONE outcome."""
+
+    OK = 0
+    WRITE_FAILED = 1
+    NO_ROOT = 2
+    NOTHING_SCANNED = 3
+    SERVER_UNREACHABLE = 4
+    LIVE_READ_FAILED = 5
+
+
+# What each RepairExit member means, rendered into --help.
+EXIT_MEANINGS: Mapping[RepairExit, str] = MappingProxyType({
+    RepairExit.OK: "ran, nothing failed",
+    RepairExit.WRITE_FAILED: "at least one candidate FAILED to write",
+    RepairExit.NO_ROOT: "no project root resolved to a readable tasks.db",
+    RepairExit.NOTHING_SCANNED: (
+        "roots resolved but EVERY one was unreadable, so nothing was examined"
+    ),
+    RepairExit.SERVER_UNREACHABLE: (
+        "--apply, but the fused-memory MCP server could not be reached "
+        "(nothing was written)"
+    ),
+    RepairExit.LIVE_READ_FAILED: (
+        "the fused-memory server stopped answering mid-batch, so one or more "
+        "candidates were never examined (some writes may already have landed)"
+    ),
+})
 
 
 def parse_task_id(value: str) -> str:
@@ -1040,15 +1064,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "invocation -- it never consumes a stale candidate list."
         ),
         epilog=(
-            "exit codes: 0 = ran, nothing failed; 1 = at least one candidate "
-            "FAILED to write; 2 = no project root resolved to a readable "
-            "tasks.db; 3 = roots resolved but EVERY one was unreadable, so "
-            "nothing was examined; 4 = --apply, but the fused-memory MCP "
-            "server could not be reached (nothing was written); 5 = the "
-            "fused-memory server stopped answering mid-batch, so one or more "
-            "candidates were never examined (some writes may already have "
-            "landed). Never read 2, 3, 4 or 5 as a clean run -- and note that "
-            "only 1 ever means a write was attempted and failed."
+            f"{render_exit_table(EXIT_MEANINGS)} In a script, "
+            + never_clean(
+                RepairExit.NO_ROOT,
+                RepairExit.NOTHING_SCANNED,
+                RepairExit.SERVER_UNREACHABLE,
+                RepairExit.LIVE_READ_FAILED,
+            )
+            + " -- and note that only 1 ever means a write was attempted and "
+            "failed."
         ),
     )
     parser.add_argument(
@@ -1100,7 +1124,7 @@ async def main_async(args: argparse.Namespace) -> int:
     applied to roots 1..N-1 is LOST — the reporting-honesty failure this
     module's docstring claims to prevent. Every root that completed is
     summarised, and only "EVERY root was unreadable" is an error
-    (:data:`EXIT_NOTHING_SCANNED`), so :data:`EXIT_WRITE_FAILED` keeps its one
+    (``RepairExit.NOTHING_SCANNED``), so ``RepairExit.WRITE_FAILED`` keeps its one
     documented meaning.
     """
     roots = discover_or_report_no_default_root(
@@ -1113,7 +1137,7 @@ async def main_async(args: argparse.Namespace) -> int:
             "dark-factory default); NOTHING was examined",
             file=sys.stderr,
         )
-        return EXIT_NO_ROOT
+        return RepairExit.NO_ROOT
 
     now_iso = datetime.now(UTC).isoformat()
     results: list[RepairResult] = []
@@ -1156,7 +1180,7 @@ async def main_async(args: argparse.Namespace) -> int:
                 # A down server is a NAMED outcome, not a traceback. The catch
                 # is scoped to the handshake alone — a transport failure
                 # mid-batch is already a per-task FAILED / FAILED_LIVE_READ
-                # inside repair_project (see :data:`EXIT_LIVE_READ_FAILED`)
+                # inside repair_project (see RepairExit.LIVE_READ_FAILED)
                 # — so this code can only ever mean "never connected", i.e.
                 # nothing was written.
                 print(
@@ -1165,7 +1189,7 @@ async def main_async(args: argparse.Namespace) -> int:
                     "was written",
                     file=sys.stderr,
                 )
-                return EXIT_SERVER_UNREACHABLE
+                return RepairExit.SERVER_UNREACHABLE
             for root in roots:
                 await _repair_root(root, client)
     else:
@@ -1192,7 +1216,7 @@ async def main_async(args: argparse.Namespace) -> int:
             "examined or written (this is not a clean result)",
             file=sys.stderr,
         )
-        return EXIT_NOTHING_SCANNED
+        return RepairExit.NOTHING_SCANNED
 
     failed = sum(
         1
@@ -1213,20 +1237,17 @@ async def main_async(args: argparse.Namespace) -> int:
     # more actionable signal, and 5's own meaning -- "candidates were left
     # unexamined" -- does not describe a failed write.
     if failed:
-        return EXIT_WRITE_FAILED
+        return RepairExit.WRITE_FAILED
     if unread:
-        return EXIT_LIVE_READ_FAILED
-    return EXIT_OK
+        return RepairExit.LIVE_READ_FAILED
+    return RepairExit.OK
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point.
 
-    Exit codes: 0 = ran, nothing failed; 1 = at least one candidate FAILED to
-    write; 2 = no project root resolved to a readable tasks.db; 3 = roots
-    resolved but every one was unreadable; 4 = ``--apply`` could not reach the
-    MCP server; 5 = the MCP server stopped answering mid-batch, after the
-    handshake had already succeeded.
+    Exit codes: :class:`RepairExit`, with their meanings in
+    :data:`EXIT_MEANINGS` (rendered into --help).
 
     EACH CODE DENOTES EXACTLY ONE OUTCOME. 2, 3 and 4 are distinct from 0 for
     the reason the audit distinguishes them: 0 would otherwise cover both
@@ -1253,7 +1274,7 @@ def main(argv: list[str] | None = None) -> int:
             "examined",
             file=sys.stderr,
         )
-        return EXIT_NOTHING_SCANNED
+        return RepairExit.NOTHING_SCANNED
 
 
 if __name__ == "__main__":
