@@ -584,8 +584,13 @@ class TestInjectedPost:
         assert excinfo.value.__cause__ is refused
 
 
+@pytest.mark.timing(reason="the per-post timeout a cold session's handshake hands its post is the behaviour under test")
 class TestHandshakeBudget:
-    """A cold session's handshake posts spend the call's budget, capped at today's ceilings."""
+    """A cold session's handshake posts spend the call's budget, capped at today's ceilings.
+
+    The recorder answers at once, so no post waits: each ``timeout`` is a value
+    passed through and asserted, never a wall-clock bound on the test.
+    """
 
     async def test_a_short_call_timeout_bounds_every_post_of_a_cold_session(self):
         recorder = _Recorder([*_handshake(), _response()])
