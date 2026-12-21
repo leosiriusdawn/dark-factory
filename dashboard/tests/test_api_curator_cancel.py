@@ -18,15 +18,15 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from dashboard.data import memory as memory_data
+from dashboard.data import mcp_client
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-_PATCH_TARGET = 'dashboard.data.memory.mcp_tool_call'
-_INVALIDATE_TARGET = 'dashboard.data.memory.invalidate_session'
-_MCP_TOOL_CALL_SIGNATURE = inspect.signature(memory_data.mcp_tool_call)
+_PATCH_TARGET = 'dashboard.data.mcp_client.mcp_tool_call'
+_INVALIDATE_TARGET = 'dashboard.data.mcp_client.invalidate_session'
+_MCP_TOOL_CALL_SIGNATURE = inspect.signature(mcp_client.mcp_tool_call)
 
 
 @dataclass(frozen=True)

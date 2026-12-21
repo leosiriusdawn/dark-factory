@@ -281,7 +281,7 @@ def test_dashboard_config_tickets_db_property(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_sample_curator_happy_path(tmp_path: Path, config):
     """_sample_curator returns correct pending_total, capped_now=0, and centiles."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
     from dashboard.data.stats_utils import percentile
 
@@ -383,7 +383,7 @@ async def test_sample_curator_happy_path(tmp_path: Path, config):
 @pytest.mark.asyncio
 async def test_sample_curator_cap_overlap_subtraction(tmp_path: Path, config):
     """active_ms is reduced by capped overlap time."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     # Use real current time so read_cap_intervals' 1-day internal cutoff is satisfied
@@ -456,7 +456,7 @@ async def test_sample_curator_cap_overlap_subtraction(tmp_path: Path, config):
 @pytest.mark.asyncio
 async def test_sample_curator_capped_now_true(tmp_path: Path, config):
     """capped_now=1 when merge_all_accounts_capped yields an open-ended window."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     # Use real current time so read_cap_intervals' 1-day internal cutoff is satisfied
@@ -508,7 +508,7 @@ async def test_sample_curator_capped_now_true(tmp_path: Path, config):
 @pytest.mark.asyncio
 async def test_sample_curator_capped_now_false_when_closed(tmp_path: Path, config):
     """capped_now=0 when cap_hit + resumed pair (closed interval)."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     # Use real current time so read_cap_intervals' 1-day internal cutoff is satisfied
@@ -569,7 +569,7 @@ async def test_sample_curator_capped_now_false_when_closed(tmp_path: Path, confi
 @pytest.mark.asyncio
 async def test_collect_metrics_snapshot_writes_curator_row(tmp_path: Path, config):
     """collect_metrics_snapshot writes one curator_snapshots row."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.stats_utils import percentile
 
     # collect_metrics_snapshot uses datetime.now(UTC) internally, so tickets
@@ -940,7 +940,7 @@ async def test_fan_out_list_tickets_uses_LIST_TICKETS_LIMIT_constant(
     is 2000, not 50.
     """
     import dashboard.data.metrics as _metrics_mod
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import fan_out_list_tickets
 
     monkeypatch.setattr(_metrics_mod, '_LIST_TICKETS_LIMIT', 50)
@@ -999,7 +999,7 @@ async def test_fan_out_list_tickets_timeout_logs_warning_with_root_and_url(tmp_p
     the broad except (httpx.HTTPError, TimeoutError, ValueError) block at DEBUG
     level — no WARNING record is emitted.
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import fan_out_list_tickets
 
     cfg = DashboardConfig(
@@ -1059,7 +1059,7 @@ async def test_sample_curator_delegates_to_compute_capped_now_and_windows(tmp_pa
     1 (real open-ended interval), not 7.
     """
     from dashboard.data.cap_history import CapInterval
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1144,7 +1144,7 @@ async def test_sample_curator_long_running_open_ended_cap_overlap_subtracted(
     Failing baseline: _sample_curator calls read_cap_intervals(days=1),
     so the 2-day-old cap_hit is excluded → p50_active_ms == 60_000.
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1355,7 +1355,7 @@ async def test_sample_curator_mixed_availability_returns_capped_now_zero(
 
     RED baseline: old any-account semantics; GREEN after all-accounts-capped fix.
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1488,7 +1488,7 @@ async def test_sample_curator_account_count_denominator_not_capped(tmp_path: Pat
     capped_now=1 means _sample_curator ignored the gate denominator —
     the exact wedged-interval bug the api_curator fix closes (reviewer correctness_partial_fix).
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1565,7 +1565,7 @@ async def test_sample_curator_fallback_degrades_to_zero_when_helper_raises(
     the 1-open-of-N scenario the new helper would have returned 0 for —
     reviewer stale_fallback_logic.
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1647,7 +1647,7 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(
     - mock_mcp.call_count == 2 (both URLs attempted)
     """
     from dashboard.data import mcp_client
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import fan_out_list_tickets
 
     cfg = DashboardConfig(
@@ -1752,7 +1752,7 @@ async def test_sample_curator_counts_refused_tickets_in_centiles(tmp_path: Path,
     refusals — so every deterministic refusal vanished from the curator latency
     metrics, exactly the decision an operator most wants to see the cost of.
     """
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
     from dashboard.data.stats_utils import percentile
 
@@ -1842,7 +1842,7 @@ def _write_tickets(path: Path, rows: list[tuple[str, str, datetime, datetime]]) 
 async def test_sample_curator_counts_refusals_in_the_last_hour(tmp_path: Path, config):
     """_sample_curator returns refused_last_hour — the count an operator needs
     to notice a guard entry whose refusal rate has spiked."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1894,7 +1894,7 @@ async def test_sample_curator_refusal_count_is_zero_not_none_when_sampled(
 ):
     """0 (sampled, nothing refused) must be distinguishable from None (window
     never read) — otherwise a broken sampler reads as a quiet blocklist."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     from dashboard.data.metrics import _sample_curator
 
     now = datetime.now(UTC)
@@ -1961,7 +1961,7 @@ def test_curator_refusal_snapshots_table_exists_after_schema_migration(tmp_path:
 @pytest.mark.asyncio
 async def test_collect_metrics_snapshot_persists_the_refusal_count(tmp_path: Path, config):
     """The count is durable, not just logged — an operator can chart a spike."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
 
     t_base = datetime.now(UTC) - timedelta(minutes=30)
 
@@ -2179,11 +2179,14 @@ class TestFanOutListTicketsStreakIsolation:
         fresh opening WARNING for a 'proj-a' root would then be silently demoted
         to DEBUG — the exact failure mode ``reset_failure_streaks`` exists for.
         """
-        from dashboard.data.memory import reset_sessions
+        from dashboard.data.mcp_client import reset_sessions
+        from dashboard.data.mcp_fanout import reset_failure_streaks
 
         reset_sessions()
+        reset_failure_streaks()
         yield
         reset_sessions()
+        reset_failure_streaks()
 
     @pytest.mark.asyncio
     async def test_fan_out_list_tickets_broken_root_warns_once_across_cycles(

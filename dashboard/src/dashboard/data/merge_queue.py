@@ -37,8 +37,8 @@ from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 from dashboard.data.chart_utils import ChartData
 from dashboard.data.datum import Datum, DatumState, map_datum, unknown_datum
 from dashboard.data.db import with_db
+from dashboard.data.mcp_client import enclosing_deadline, mcp_tool_call
 from dashboard.data.mcp_fanout import describe_exc
-from dashboard.data.memory import enclosing_deadline, mcp_tool_call
 from dashboard.data.merge_chains import ReplyUnreadable, VerifyingNow, project_verifying_now
 from dashboard.data.stats_utils import percentile
 from dashboard.data.task_lookup import FETCHED_ROW_FRESHNESS_BOUND_SECONDS, TaskRef

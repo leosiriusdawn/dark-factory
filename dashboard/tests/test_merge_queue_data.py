@@ -2467,7 +2467,7 @@ class _PerPortHandler:
 @pytest.fixture(autouse=False)
 def _clean_live_sessions():
     """Reset mcp_tool_call session cache before/after live-queue tests."""
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     reset_sessions()
     yield
     reset_sessions()

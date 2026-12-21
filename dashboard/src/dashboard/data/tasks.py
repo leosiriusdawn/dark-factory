@@ -51,8 +51,8 @@ from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPage, walk_statu
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, is_stranded
 
 from dashboard.config import DashboardConfig
+from dashboard.data.mcp_client import mcp_tool_call
 from dashboard.data.mcp_fanout import fanout_label, first_success
-from dashboard.data.memory import mcp_tool_call
 from dashboard.data.utils import resolve_now
 
 DEFAULT_PER_CALL_TIMEOUT = 2.0

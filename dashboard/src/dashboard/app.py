@@ -55,8 +55,8 @@ from dashboard.asset_build import (
 )
 from dashboard.background_loops import PRODUCTION_LOOPS, BackgroundLoops
 from dashboard.config import DashboardConfig
+from dashboard.data import mcp_client, redux_api
 from dashboard.data import memory as memory_data
-from dashboard.data import redux_api
 from dashboard.data.cap_history import (
     AccountsSummary,
     CapInterval,
@@ -432,8 +432,8 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
         # abandon-don't-cancel leak this reap narrows rather than abolishes.
         await reap_detached_refreshes()
         # After that reap, which cancels callers but not the exchanges they
-        # started (memory.py::_post).
-        await memory_data.cancel_inflight_exchanges()
+        # started (mcp_client.py::_post).
+        await mcp_client.cancel_inflight_exchanges()
     finally:
         await _close_each(
             burndown_store.close,
@@ -1145,7 +1145,7 @@ async def _mcp_write_proxy(
 
     async def _call(url: str) -> JSONResponse:
         try:
-            result = await memory_data.mcp_tool_call(http_client, url, tool_name, args)
+            result = await mcp_client.mcp_tool_call(http_client, url, tool_name, args)
         except FANOUT_FAILURE_EXCEPTIONS as exc:
             # Rendering rationale: the describe_exc and PreformattedFanoutError docstrings.
             detail = describe_exc(exc)
@@ -1260,13 +1260,13 @@ async def api_curator(request: Request) -> JSONResponse:
         # budget bounds each individual HTTP request (including pool
         # acquisition), wait_for bounds the whole operation because a cold
         # session is three posts across up to N urls. The outer bound is
-        # derived via memory.py::enclosing_deadline — see its docstring for
+        # derived via mcp_client.py::enclosing_deadline — see its docstring for
         # why it must exceed the per-request budget.
         asyncio.wait_for(
             memory_data.get_curator_state(
                 http_client, config, timeout=_CURATOR_ENDPOINT_TIMEOUT_SECONDS,
             ),
-            timeout=memory_data.enclosing_deadline(_CURATOR_ENDPOINT_TIMEOUT_SECONDS),
+            timeout=mcp_client.enclosing_deadline(_CURATOR_ENDPOINT_TIMEOUT_SECONDS),
         ),
         return_exceptions=True,
     )

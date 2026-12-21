@@ -34,8 +34,8 @@ from dashboard.data.escalation_corpus import (
     QueueRef,
     views_over,
 )
+from dashboard.data.mcp_client import enclosing_deadline, mcp_tool_call
 from dashboard.data.mcp_fanout import describe_exc
-from dashboard.data.memory import enclosing_deadline, mcp_tool_call
 from dashboard.data.task_lookup import FETCHED_ROW_FRESHNESS_BOUND_SECONDS, TaskRef
 
 logger = logging.getLogger(__name__)

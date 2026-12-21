@@ -37,8 +37,15 @@ from shared.testing_virtual_clock import virtual_clock_test
 
 from dashboard.app import app
 from dashboard.config import DashboardConfig
-from dashboard.data import escalations, merge_halt, merge_queue, task_runtime, task_snapshot
-from dashboard.data import memory as memory_data
+from dashboard.data import (
+    escalations,
+    mcp_client,
+    mcp_fanout,
+    merge_halt,
+    merge_queue,
+    task_runtime,
+    task_snapshot,
+)
 from dashboard.data.db import DbPool
 from dashboard.data.metrics import METRICS_SCHEMA, collect_metrics_snapshot
 
@@ -55,7 +62,7 @@ _MEMORY_BUDGET = 'dashboard.api.memory._MEMORY_ENDPOINT_TIMEOUT_SECONDS'
 _SAMPLER_BUDGET = 'dashboard.data.metrics._HTTP_SAMPLER_TIMEOUT_SECONDS'
 _SNAPSHOT_BUDGET = 'dashboard.data.task_snapshot.PER_CALL_TIMEOUT'
 _FAST_BUDGET_SECONDS = 0.05
-_HOST_STALL_SECONDS = memory_data.enclosing_deadline(_FAST_BUDGET_SECONDS)
+_HOST_STALL_SECONDS = mcp_client.enclosing_deadline(_FAST_BUDGET_SECONDS)
 
 
 class _SaturatedPoolTransport(httpx.AsyncBaseTransport):
@@ -81,12 +88,14 @@ def fresh_mcp_sessions():
 
     It is keyed by URL, so no cached session lets a test skip the saturated
     handshake, and none outlives the test. The fan-out failure streaks keyed by
-    the same URL are reset with it, so no earlier test demotes an asserted
+    the same URL are reset too, so no earlier test demotes an asserted
     WARNING to DEBUG.
     """
-    memory_data.reset_sessions()
+    mcp_client.reset_sessions()
+    mcp_fanout.reset_failure_streaks()
     yield
-    memory_data.reset_sessions()
+    mcp_client.reset_sessions()
+    mcp_fanout.reset_failure_streaks()
 
 
 @pytest.fixture()

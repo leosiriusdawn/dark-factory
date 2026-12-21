@@ -124,11 +124,14 @@ def _stall_host_before(port, seconds, handler):
 
 @pytest.fixture(autouse=True)
 def _clean_sessions():
-    """Reset session cache before each test."""
-    from dashboard.data.memory import reset_sessions
-    reset_sessions()
+    """Reset the session cache and the fan-out failure streaks around each test."""
+    from dashboard.data import mcp_client, mcp_fanout
+
+    mcp_client.reset_sessions()
+    mcp_fanout.reset_failure_streaks()
     yield
-    reset_sessions()
+    mcp_client.reset_sessions()
+    mcp_fanout.reset_failure_streaks()
 
 
 class TestAggregateTimeoutBudget:
@@ -777,10 +780,13 @@ class TestHandRolledLoopsBoundEachUrl:
 
     @virtual_clock_test
     async def test_get_queue_stats_skips_the_hung_url_and_aggregates_the_rest(
-        self, two_url_config,
+        self, two_url_config, monkeypatch,
     ):
-        from dashboard.data.memory import _get_session, _sessions, get_queue_stats
+        from dashboard.data import memory
+        from dashboard.data.memory import get_queue_stats
 
+        invalidated: list[str] = []
+        monkeypatch.setattr(memory, 'invalidate_session', invalidated.append)
         hung = 'http://localhost:9000'
         handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD, hang_port=9000)
         transport = httpx.MockTransport(
@@ -788,8 +794,6 @@ class TestHandRolledLoopsBoundEachUrl:
         )
 
         async with httpx.AsyncClient(transport=transport) as client:
-            _get_session(client, hung)
-            assert hung in _sessions
             result = await asyncio.wait_for(
                 get_queue_stats(client, two_url_config), timeout=5,
             )
@@ -801,14 +805,17 @@ class TestHandRolledLoopsBoundEachUrl:
             f"port 9001's contribution must be present, got {result}"
         )
         assert 9001 in handler.ports_seen, 'the loop must reach the second url'
-        assert hung not in _sessions, "the hung url's session must be evicted"
+        assert invalidated == [hung], "the hung url's session must be evicted"
 
     @virtual_clock_test
     async def test_get_wal_status_skips_the_hung_url_and_reports_the_rest(
-        self, two_url_config,
+        self, two_url_config, monkeypatch,
     ):
-        from dashboard.data.memory import _get_session, _sessions, get_wal_status
+        from dashboard.data import memory
+        from dashboard.data.memory import get_wal_status
 
+        invalidated: list[str] = []
+        monkeypatch.setattr(memory, 'invalidate_session', invalidated.append)
         hung = 'http://localhost:9000'
         stores = {'graphiti': {'busy': 0}}
         handler = SessionAwareHandler({'stores': stores}, hang_port=9000)
@@ -817,8 +824,6 @@ class TestHandRolledLoopsBoundEachUrl:
         )
 
         async with httpx.AsyncClient(transport=transport) as client:
-            _get_session(client, hung)
-            assert hung in _sessions
             result = await asyncio.wait_for(
                 get_wal_status(client, two_url_config), timeout=5,
             )
@@ -830,7 +835,7 @@ class TestHandRolledLoopsBoundEachUrl:
             f"only port 9001's per-url entry is expected, got {result}"
         )
         assert 9001 in handler.ports_seen, 'the loop must reach the second url'
-        assert hung not in _sessions, "the hung url's session must be evicted"
+        assert invalidated == [hung], "the hung url's session must be evicted"
 
 # ── Every reply failure is typed (task 6722, B9) ────────────────
 

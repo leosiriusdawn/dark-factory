@@ -26,7 +26,7 @@ from shared.mcp_envelope import McpErrorType, error_envelope
 from dashboard.api.task_prose import router as task_prose_router
 from dashboard.config import DashboardConfig
 from dashboard.data.active_tasks import task_uid
-from dashboard.data.memory import reset_sessions
+from dashboard.data.mcp_client import reset_sessions
 from dashboard.data.tasks import (
     DEFAULT_PER_CALL_TIMEOUT,
     TaskNotFound,

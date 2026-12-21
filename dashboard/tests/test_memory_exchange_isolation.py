@@ -32,7 +32,7 @@ from _dashboard_helpers import apply_isolated_env
 from fastapi import FastAPI
 
 from dashboard.app import lifespan
-from dashboard.data.memory import mcp_tool_call, reset_sessions
+from dashboard.data.mcp_client import mcp_tool_call, reset_sessions
 from dashboard.http_pool import PoolCensus, census
 
 pytestmark = pytest.mark.medium

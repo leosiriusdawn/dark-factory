@@ -3001,9 +3001,10 @@ class TestTTLCacheReapDoesNotWaitForeverForACleanupThatWontUnwind:
         self, monkeypatch, caplog
     ):
         import dashboard.data.mcp_fanout as fanout_mod
+        from dashboard.data import shutdown_reap
 
         monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
-        monkeypatch.setattr(fanout_mod, '_REAP_UNWIND_TIMEOUT_SECONDS', 0.2)
+        monkeypatch.setattr(shutdown_reap, 'REAP_UNWIND_TIMEOUT_SECONDS', 0.2)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         stuck, stuck_caller = await wedge_one_bypass(

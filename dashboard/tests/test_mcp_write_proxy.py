@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-_PATCH_TARGET = 'dashboard.data.memory.mcp_tool_call'
+_PATCH_TARGET = 'dashboard.data.mcp_client.mcp_tool_call'
 
 _WRITE_ROUTES = [
     pytest.param(

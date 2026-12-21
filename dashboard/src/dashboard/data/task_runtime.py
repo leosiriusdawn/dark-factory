@@ -74,8 +74,8 @@ import logging
 import httpx
 from shared.task_runtime_state import TaskRuntimeSnapshot
 
+from dashboard.data.mcp_client import enclosing_deadline, mcp_tool_call
 from dashboard.data.mcp_fanout import describe_exc
-from dashboard.data.memory import enclosing_deadline, mcp_tool_call
 
 logger = logging.getLogger(__name__)
 

@@ -29,6 +29,7 @@ from dashboard.data.cap_history import (
     compute_overlap_ms,
     read_cap_intervals,
 )
+from dashboard.data.mcp_client import enclosing_deadline, mcp_tool_call
 from dashboard.data.mcp_fanout import (
     PreformattedFanoutError,
     describe_exc,
@@ -36,11 +37,9 @@ from dashboard.data.mcp_fanout import (
     first_success,
 )
 from dashboard.data.memory import (
-    enclosing_deadline,
     get_curator_state,
     get_memory_status,
     get_queue_stats,
-    mcp_tool_call,
 )
 from dashboard.data.merge_queue import fetch_live_merge_queues
 from dashboard.data.orchestrator import (

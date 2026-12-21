@@ -79,7 +79,7 @@ from dashboard.config import DashboardConfig
 from dashboard.data import task_lookup
 from dashboard.data.datum import DatumState
 from dashboard.data.escalation_corpus import corpus_queues, reconciliation_queue
-from dashboard.data.memory import mcp_tool_call
+from dashboard.data.mcp_client import mcp_tool_call
 from dashboard.data.orchestrator import find_running_orchestrators
 from dashboard.data.quality_snapshots import BASELINE_HOME, ComputedDiff, DiffState, RootScan
 from dashboard.data.quality_store import QualitySample, write_snapshot_scan
@@ -451,6 +451,7 @@ _ESCALATION_BASE_PORT = 47000
 _TASK_TOOLS = frozenset({'get_tasks', 'get_status_counts', 'get_statuses', 'get_task'})
 
 _KNOWN_MCP_IMPORTERS = frozenset({
+    'dashboard.data.mcp_client',
     'dashboard.data.memory',
     'dashboard.data.tasks',
     'dashboard.data.scheduler',

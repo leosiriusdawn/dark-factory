@@ -352,7 +352,7 @@ class _PerPortHandler:
 
 @pytest.fixture()
 def _clean_sessions():
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     reset_sessions()
     yield
     reset_sessions()

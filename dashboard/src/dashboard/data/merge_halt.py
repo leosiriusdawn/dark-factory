@@ -38,8 +38,8 @@ from typing import Any
 
 import httpx
 
+from dashboard.data.mcp_client import enclosing_deadline, mcp_tool_call
 from dashboard.data.mcp_fanout import FANOUT_FAILURE_EXCEPTIONS, describe_exc
-from dashboard.data.memory import enclosing_deadline, mcp_tool_call
 
 logger = logging.getLogger(__name__)
 
