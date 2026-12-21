@@ -325,7 +325,10 @@ def test_the_peak_is_none_when_nothing_ran(runs_db):
     ) is None
 
 
-def _refused(reason, model=FABLE, layer=RejectionLayer.CONFIG):
+def _refused(
+    reason: RejectionReason, model: str | None = FABLE,
+    layer: RejectionLayer = RejectionLayer.CONFIG,
+) -> RouteRejection:
     return RouteRejection(layer, reason, model)
 
 

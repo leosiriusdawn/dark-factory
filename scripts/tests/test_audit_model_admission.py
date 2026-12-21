@@ -76,7 +76,10 @@ def _legacy_routing_payload(*, role, model, rejected=(), **kwargs):
     return {**payload, 'rejected': list(rejected)}
 
 
-def _refused(reason, model=FABLE, layer=RejectionLayer.CONFIG):
+def _refused(
+    reason: RejectionReason, model: str | None = FABLE,
+    layer: RejectionLayer = RejectionLayer.CONFIG,
+) -> RouteRejection:
     return RouteRejection(layer, reason, model)
 
 
