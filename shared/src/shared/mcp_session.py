@@ -7,10 +7,12 @@ tool. Each post goes through an injectable :data:`McpPost`, so a process that
 owns its egress brings it: the dashboard passes its pooled, cancel-shielded
 client (``dashboard/src/dashboard/data/memory.py::mcp_tool_call``), and the
 default opens a fresh client per post. :class:`SyncMcpSession` serves
-scripts: one handshake per ``with`` block, no retries. Both send the one
+scripts: one handshake per ``with`` block, no retries. :class:`McpToolSession`
+is its async counterpart, an ``async with`` over :class:`McpSession` whose
+``call_tool`` answers the tool's reply dict. All three send the one
 handshake :func:`_initialize_params` spells, with an injected
 ``clientInfo.name`` — the identity fused-memory records for the caller — and
-both fail with one type, :class:`McpCallError`, whose :class:`McpFailureKind`
+all fail with one type, :class:`McpCallError`, whose :class:`McpFailureKind`
 says what failed. :func:`read_tool_payload` reads a ``tools/call`` body's
 value, or refuses it with that type. Endpoint, headers and body decoding come
 from :mod:`shared.mcp_post`.
@@ -40,6 +42,7 @@ __all__ = [
     'McpFailureKind',
     'McpPost',
     'McpSession',
+    'McpToolSession',
     'SyncMcpSession',
     'is_timeout_failure',
     'read_tool_payload',
@@ -440,6 +443,48 @@ def _tool_reply(name: str, body: Any) -> dict:
             McpFailureKind.REPLY_SHAPE, f'MCP tool {name} reply is not a dict: {reply!r:.200}',
         )
     return reply
+
+
+class McpToolSession:
+    """An async MCP session for a script: entering handshakes, ``call_tool`` answers the reply dict.
+
+    The async counterpart of :class:`SyncMcpSession`'s reply contract, sharing
+    its one reply rule: every failure raises :class:`McpCallError`,
+    ``result.isError`` included, so no failure answer reads as a reply. It
+    composes :class:`McpSession` for transport and handshake, built with no
+    retry schedule, so it never retries; a caller that retries above it
+    supplies its own ``client_op_id`` (see :class:`McpSession`). Each call is
+    bounded by its own *timeout*, or the session's default when that is
+    ``None``. Exit releases nothing: :class:`McpSession` holds no connection
+    between posts.
+    """
+
+    def __init__(self, base_url: str, *, client_name: str, timeout: float = 30.0) -> None:
+        self._session = McpSession(base_url, client_name=client_name)
+        self._timeout = timeout
+
+    async def __aenter__(self) -> McpToolSession:
+        await self._session.initialize()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        return None
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict:
+        """Call the MCP tool *name* and return its reply dict."""
+        budget = self._timeout if timeout is None else timeout
+        return _tool_reply(name, await self._session.call_tool(name, arguments, timeout=budget))
 
 
 def _listed_names(result: Any) -> list[str]:
