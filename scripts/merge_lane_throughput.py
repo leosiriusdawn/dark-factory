@@ -42,6 +42,7 @@ from typing import Any
 
 import _checkout as _checkout
 from _report_stats import (
+    NOT_AVAILABLE,
     WINDOW_GRAMMAR,
     format_stat,
     interpolated_percentile,
@@ -1587,15 +1588,15 @@ def _section(title: str, window: tuple[str, str] | list[str]) -> str:
 
 
 def _count(value: int | None) -> str:
-    return 'n/a' if value is None else str(value)
+    return NOT_AVAILABLE if value is None else str(value)
 
 
 def _pct(value: float | None, digits: int = 1) -> str:
-    return 'n/a' if value is None else f'{value * 100:.{digits}f}%'
+    return NOT_AVAILABLE if value is None else f'{value * 100:.{digits}f}%'
 
 
 def _rate(value: float | None) -> str:
-    return 'n/a' if value is None else f'{value:.3f}'
+    return NOT_AVAILABLE if value is None else f'{value:.3f}'
 
 
 def _format_landings(

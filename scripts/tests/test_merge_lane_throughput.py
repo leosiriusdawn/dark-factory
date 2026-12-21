@@ -17,7 +17,6 @@ from typing import Any
 
 import merge_lane_throughput as mlt
 import pytest
-from _report_stats import format_stat
 from shared.merge_outcomes import OutcomeKind
 from shared.project_layout import default_project_root, runs_db
 
@@ -2191,17 +2190,14 @@ _NA_WINDOW = (CORPUS_LO, CORPUS_HI)
 
 
 @pytest.mark.parametrize(
-    'render', [format_stat, mlt._count, mlt._pct, mlt._rate],
-    ids=['format_stat', '_count', '_pct', '_rate'],
+    'render', [mlt._count, mlt._pct, mlt._rate],
+    ids=['_count', '_pct', '_rate'],
 )
 def test_every_renderer_turns_none_into_n_a_never_a_zero(render):
     assert render(None) == 'n/a'
 
 
 def test_the_renderers_still_format_a_real_value():
-    assert format_stat(12.34) == '12.3'
-    assert format_stat(12.34, 3) == '12.340'
-    assert format_stat(0.0) == '0.0'
     assert mlt._count(27) == '27'
     assert mlt._count(0) == '0'
     assert mlt._pct(0.222) == '22.2%'

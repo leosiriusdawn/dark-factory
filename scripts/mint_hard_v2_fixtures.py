@@ -1531,7 +1531,7 @@ def _render_distance_table(rows: list[dict], fp_rows: list[dict]) -> str:
     def cell(row: dict, fp_row: dict, side: str) -> str:
         d, fp = (row[side]['distance_from_branch_point'],
                  fp_row[side]['distance_from_branch_point'])
-        return ('n/a' if row['branch_point'] is None
+        return (NOT_AVAILABLE if row['branch_point'] is None
                 else f'{"?" if d is None else d}/{"?" if fp is None else fp}')
 
     for row, fp_row in zip(rows, fp_rows, strict=True):

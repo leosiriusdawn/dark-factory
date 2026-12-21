@@ -211,3 +211,7 @@ def test_an_absent_statistic_renders_not_available():
 
 def test_a_statistic_renders_to_the_requested_digits():
     assert _report_stats.format_stat(2.345, digits=1) == '2.3'
+
+
+def test_a_real_zero_statistic_renders_as_zero_not_as_not_available():
+    assert _report_stats.format_stat(0.0) == '0.0'

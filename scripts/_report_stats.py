@@ -5,8 +5,9 @@ The API: :func:`interpolated_percentile` and :func:`nearest_rank_percentile`
 replaces the other), :func:`parse_instant` (an ISO-8601 stamp to a tz-aware UTC
 instant, naive meaning UTC), :func:`parse_window` over the one ``--window``
 grammar :data:`WINDOW_GRAMMAR`, and :func:`format_stat`. Every percentile
-returns ``None`` on an empty series, never ``0.0``, and renderers print
-:data:`NOT_AVAILABLE` for it. Rationale: ruling D9 in
+returns ``None`` on an empty series, never ``0.0``, and the report renderers
+print :data:`NOT_AVAILABLE` for it; verify_budget_census's series lines are the
+one exception, printing ``-`` as their cost tests pin. Rationale: ruling D9 in
 plans/review-all-s25-scripts-instruments-prd.md. Stdlib only.
 """
 from __future__ import annotations
