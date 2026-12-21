@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import signal
 import sys
@@ -35,6 +36,8 @@ _WINDOW_DOC = 'plans/zcode-harness-probe-2026-11.md §"MCP startup window"'
 
 #: (argv, env) -> the (argv, env) actually spawned, e.g. a sandbox wrap.
 Wrap = Callable[[list[str], Mapping[str, str]], tuple[list[str], dict[str, str]]]
+
+logger = logging.getLogger(__name__)
 
 
 def per_invocation_mcp_servers() -> frozenset[str]:
@@ -120,6 +123,11 @@ class _PrestartedServer:
 
     async def _on_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self.connected:
+            # A reconnect or a second spawn of the entry gets no tools; leave a trace of it.
+            logger.warning(
+                'MCP relay for %s refused a second connection on %s: one is already active',
+                self.relay.name, self.relay.socket_path,
+            )
             writer.close()
             return
         self.connected = True
@@ -269,9 +277,15 @@ async def prestarted_stdio_servers(
     relays = tuple(relays)
     started: list[_PrestartedServer] = []
     try:
-        failures = await asyncio.gather(*(
+        # return_exceptions: every sibling settles (and lands in *started*) before
+        # one's exception is raised, so the cleanup below sees every server.
+        outcomes = await asyncio.gather(*(
             _prestart(relay, wrap, cwd, env, ready_timeout_secs, started) for relay in relays
-        ))
+        ), return_exceptions=True)
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        failures = [outcome for outcome in outcomes if not isinstance(outcome, BaseException)]
         reasons = {
             relay.name: failure for relay, failure in zip(relays, failures, strict=True)
             if failure is not None
