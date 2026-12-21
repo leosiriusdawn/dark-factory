@@ -19,6 +19,7 @@ from shared.project_layout import verify_outcomes_db
 
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.env_probe_seam import ProjectRoots
+from orchestrator.host_disk import floor_bytes_from_gib
 from orchestrator.verify import admission_policy
 from orchestrator.verify_admission_gate import AdmissionGate, AdmissionPolicy
 from orchestrator.verify_runner import (
@@ -157,6 +158,7 @@ def remote_runner_for(
         watchdog_heartbeat_timeout_secs=runner_config.watchdog_heartbeat_timeout_secs,
         outcomes_db=verify_outcomes_db(config.project_root),
         project_roots=project_roots,
+        min_free_disk_bytes=floor_bytes_from_gib(runner_config.min_free_disk_gib),
     )
 
 

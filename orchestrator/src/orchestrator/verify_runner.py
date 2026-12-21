@@ -96,7 +96,7 @@ from orchestrator.env_probe_seam import (
     usable_home,
 )
 from orchestrator.event_store import EventType
-from orchestrator.host_disk import HostDiskReading
+from orchestrator.host_disk import HostDiskReading, parse_host_disk_reply
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
@@ -1791,7 +1791,12 @@ class RemoteRunner:
         watchdog_heartbeat_timeout_secs: float | None = None,
         outcomes_db: Path | None = None,
         project_roots: ProjectRoots | None = None,
+        min_free_disk_bytes: int = 0,
     ) -> None:
+        if min_free_disk_bytes < 0:
+            raise ValueError(
+                f'RemoteRunner {name!r}: min_free_disk_bytes must be >= 0, got {min_free_disk_bytes!r}'
+            )
         if not posixpath.isabs(gate_checkouts_path):
             raise ValueError(
                 f'RemoteRunner {name!r}: gate_checkouts_path must be absolute, '
@@ -1801,6 +1806,8 @@ class RemoteRunner:
             check_watchdog_heartbeat_timeout(f'RemoteRunner {name!r}', watchdog_heartbeat_timeout_secs)
         self.name = _undotted(name, 'runner name')
         self._watchdog_heartbeat_timeout_secs = watchdog_heartbeat_timeout_secs
+        # Task 7038: free bytes the host must report before a verify builds there; 0 sends nothing.
+        self._min_free_disk_bytes = min_free_disk_bytes
         # The per-test outcome store this runner's verdicts are recorded into (task 12335).
         self._outcomes_db = outcomes_db
         self._ssh_host = ssh_host
@@ -1870,6 +1877,11 @@ class RemoteRunner:
     def watchdog_heartbeat_timeout_secs(self) -> float | None:
         """The remote watchdog window every verify on this runner sends; None sends none."""
         return self._watchdog_heartbeat_timeout_secs
+
+    @property
+    def min_free_disk_bytes(self) -> int:
+        """The disk floor every verify on this runner sends; 0 sends none."""
+        return self._min_free_disk_bytes
 
     @property
     def health_probe(self) -> SshHealthProbe:
@@ -2119,13 +2131,46 @@ class RemoteRunner:
         """The remote command running verify *subcommand* of *sha* under *request_id* with *spec_json*.
 
         It also carries this runner's watchdog window when the runner sets one,
-        which wins over the host shim's ``:-`` default.
+        which wins over the host shim's ``:-`` default, and its disk floor when
+        that is above 0.
         """
         window = self._watchdog_heartbeat_timeout_secs
+        floor = self._min_free_disk_bytes
         return self._gate_command(
-            [subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json, *self._config_args()],
+            [
+                subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json,
+                *self._config_args(),
+                *(['--min-free-disk-bytes', str(floor)] if floor > 0 else []),
+            ],
             None if window is None else {WATCHDOG_HEARTBEAT_TIMEOUT_ENV: repr(float(window))},
         )
+
+    async def disk_reading(self) -> HostDiskReading | None:
+        """The host's own reading of its verify worktree volume against this runner's floor.
+
+        Runs ``orchestrator host-disk`` through the gate; the disk bench's reprobe
+        readmits on it (task 7038).  A failed probe (spawn error, timeout, non-zero
+        exit, a reply that does not parse) logs one warning and returns None.
+        """
+        remote_cmd = self._gate_command(
+            ['host-disk', '--min-free-disk-bytes', str(self._min_free_disk_bytes), *self._config_args()],
+        )
+        try:
+            async with asyncio.timeout(_SSH_PROBE_TIMEOUT_SECS):
+                rc, stdout, stderr = await self._run(['ssh', *_SSH_BASE_OPTS, self._ssh_host, remote_cmd])
+        except (OSError, TimeoutError) as exc:
+            logger.warning('RemoteRunner %r: host-disk probe failed: %r', self.name, exc)
+            return None
+        if rc != 0:
+            logger.warning(
+                'RemoteRunner %r: host-disk probe exited %d: %s', self.name, rc, stderr.strip() or '(empty)',
+            )
+            return None
+        try:
+            return parse_host_disk_reply(stdout)
+        except (ValueError, TypeError) as exc:
+            logger.warning('RemoteRunner %r: host-disk reply unreadable: %s', self.name, exc)
+            return None
 
     async def _shipped_view(
         self,

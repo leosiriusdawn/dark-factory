@@ -3987,6 +3987,20 @@ class VerifyRunnerConfig(BaseModel):
             'path.  None sends probe argv unmapped.'
         ),
     )
+    min_free_disk_gib: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            'Free GiB this runner\'s verify host must report on its verify '
+            'worktree volume before a verify builds there (task 7038, '
+            'host_disk.py).  Below it the host refuses the verify, the '
+            'dispatcher benches it in the disk class and verifies elsewhere '
+            'until a reprobe reads at least this much.  0 = off: nothing is '
+            'measured and the verify command is unchanged.  Restart tier like '
+            'the rest of the runner.  Distinct from the roster\'s provision-time '
+            'disk_footprint_gib.'
+        ),
+    )
 
     @model_validator(mode='after')
     def _require_an_absolute_project_checkout(self) -> 'VerifyRunnerConfig':
