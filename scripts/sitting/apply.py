@@ -65,7 +65,7 @@ from escalation.authority import (
     audit_escape_target,
     coordinator_denied,
 )
-from escalation.models import Escalation
+from escalation.models import IDENTITY_HEADER, Escalation
 from orchestrator.decision_registry import (
     AuditVerdict,
     DecisionAuditRefused,
@@ -109,7 +109,6 @@ from escalation import policy_state
 
 EXIT_OK, EXIT_STEP_FAILED, EXIT_CONFIG, EXIT_ASK_BACK, EXIT_REFUSED = 0, 1, 2, 3, 4
 
-IDENTITY_HEADER = 'X-Escalation-Identity'
 CLIENT_NAME = 'sitting-apply'
 MEMORY_AGENT_ID = 'sitting-apply'
 REGISTRY_TIMEOUT_SECS = 120
