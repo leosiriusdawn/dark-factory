@@ -119,6 +119,7 @@ def collect_checkpoint_targets(
     known_projects: dict[str, str] | None = None,
     recon_ledger=None,
     invocations_store: CostStore | None = None,
+    triage_targets: Iterable[tuple[str, object]] = (),
 ) -> list[tuple[str, object]]:
     """Gather every live SQLite store that exposes a ``checkpoint`` method.
 
@@ -132,6 +133,11 @@ def collect_checkpoint_targets(
     no-op when the DB file is absent (preventing phantom DB creation for
     projects that have never set an override).  Passing ``None`` (the
     default) leaves existing callers unchanged.
+
+    *triage_targets* are appended verbatim, last. The write-triage rollout
+    controller (``server/triage_controller.py::TriageController``) owns which
+    of its trial stores are long-lived, so it names them; the default adds
+    nothing.
     """
     targets: list[tuple[str, object]] = []
     if taskmaster is not None and hasattr(taskmaster, 'checkpoint_all'):
@@ -166,6 +172,7 @@ def collect_checkpoint_targets(
                 f'overrides:{project_id}',
                 partial(asyncio.to_thread, checkpoint_overrides_if_exists, root),
             ))
+    targets.extend(triage_targets)
     return targets
 
 
