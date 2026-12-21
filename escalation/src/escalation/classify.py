@@ -37,7 +37,11 @@ from collections.abc import Set as AbstractSet
 from enum import StrEnum
 
 from escalation.authority import COORDINATOR_IDENTITY
-from escalation.models import HARNESS_SENTINEL_ROLE_PREFIXES, Escalation
+from escalation.models import (
+    HARNESS_SENTINEL_ROLE_PREFIXES,
+    WATCHER_AUTO_IDENTITY,
+    Escalation,
+)
 
 # Resolver→tier classification table (plans/escalation-lifecycle-dashboard-prd.md
 # Contract Seam 1). Exact-membership frozensets for the tiers whose
@@ -49,7 +53,7 @@ _HUMAN_RESOLVERS: frozenset[str] = frozenset({
     'interactive', 'escalation-watcher', COORDINATOR_IDENTITY,
 })
 _AUTO_WATCHER_RESOLVERS: frozenset[str] = frozenset(
-    {'escalation-watcher-auto', 'orchestrator-escalation-watcher-auto'}
+    {'escalation-watcher-auto', WATCHER_AUTO_IDENTITY}
 )
 _REAPER_SWEEP_RESOLVERS: frozenset[str] = frozenset({
     'harness-orphan-reaper',
