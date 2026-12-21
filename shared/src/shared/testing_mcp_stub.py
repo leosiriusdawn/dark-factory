@@ -36,7 +36,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import MappingProxyType, TracebackType
 from typing import Any
 
-__all__ = ['RecordedRequest', 'StubAnswer', 'StubMcpServer', 'ToolHandler', 'tool_reply_body']
+__all__ = [
+    'RecordedRequest',
+    'StubAnswer',
+    'StubMcpServer',
+    'ToolHandler',
+    'tool_reply_body',
+    'wrapped_tool_reply_body',
+]
 
 _ENDPOINT = '/mcp'
 _INVALID_REQUEST = -32600
@@ -116,6 +123,16 @@ def _tool_error(text: str) -> dict:
 def tool_reply_body(payload: Mapping[str, Any], *, request_id: Any = 1) -> dict:
     """The JSON-RPC body an MCP server answers an OK ``tools/call`` with when the tool replies *payload*."""
     return _rpc_body(request_id, result=_tool_ok(json.dumps(dict(payload))))
+
+
+def wrapped_tool_reply_body(value: Any, *, request_id: Any = 1) -> dict:
+    """The JSON-RPC body fastmcp answers an OK ``tools/call`` with when a non-object-annotated tool returns *value*.
+
+    The one writer of the ``wrap_result`` shape in tests: the stub serves it
+    for a handler's non-object answer, and a test needing the body by hand
+    builds it here rather than restating it.
+    """
+    return _rpc_body(request_id, result=_tool_wrapped(value))
 
 
 ToolHandler = Callable[[str, Mapping[str, Any]], object]

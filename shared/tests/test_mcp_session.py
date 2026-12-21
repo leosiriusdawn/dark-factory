@@ -33,7 +33,7 @@ from shared.mcp_session import (
     is_timeout_failure,
     read_tool_payload,
 )
-from shared.testing_mcp_stub import StubAnswer, StubMcpServer
+from shared.testing_mcp_stub import StubAnswer, StubMcpServer, wrapped_tool_reply_body
 
 pytestmark = pytest.mark.medium
 
@@ -667,12 +667,7 @@ def _tool_body(reply: dict) -> dict:
     return {'jsonrpc': '2.0', 'id': 1, 'result': reply}
 
 
-_WRAPPED_LIST_BODY = _tool_body({
-    '_meta': {'fastmcp': {'wrap_result': True}},
-    'content': [{'type': 'text', 'text': '[{"a":1}]'}],
-    'structuredContent': {'result': [{'a': 1}]},
-    'isError': False,
-})
+_WRAPPED_LIST_BODY = wrapped_tool_reply_body([{'a': 1}])
 
 
 class TestReadToolPayload:
@@ -708,12 +703,7 @@ class TestReadToolPayload:
         assert isinstance(excinfo.value.__cause__, EnvelopeParseError)
 
 
-_EMPTY_WRAPPED_LIST_BODY = _tool_body({
-    '_meta': {'fastmcp': {'wrap_result': True}},
-    'content': [],
-    'structuredContent': {'result': []},
-    'isError': False,
-})
+_EMPTY_WRAPPED_LIST_BODY = wrapped_tool_reply_body([])
 
 _DICT_BODY = _tool_body({'content': [{'type': 'text', 'text': '{"k": 1}'}], 'structuredContent': {'k': 1}})
 
