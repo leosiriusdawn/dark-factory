@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 from _escalation_server_factory import StubHarnessOps, call_tool, dark_factory_server
+from _git_fixtures import seed_repo
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp import FastMCP
@@ -955,17 +956,9 @@ async def test_orphan_park_lands_inside_real_scheduler_grace_window(
 # ---------------------------------------------------------------------------
 # claim_warm_worktree / release_warm_worktree (moved from escalation/tests):
 # real-git integration over a real GitOps. The repo helpers are copied from
-# orchestrator/tests/test_interactive_worktree.py.
+# orchestrator/tests/test_interactive_worktree.py; seeding goes through
+# _git_fixtures.seed_repo.
 # ---------------------------------------------------------------------------
-
-
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
 
 
 async def _add_seed_script(repo: Path, *, exit_code: int = 0) -> None:
@@ -1006,9 +999,7 @@ async def _commit_file(repo: Path, name: str, content: str, message: str) -> str
 @pytest.fixture
 def warm_repo(tmp_path: Path) -> Path:
     """Temp git repo with an initial commit + committed seed-warm-lane.sh stub."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_init_repo(repo))
+    repo = seed_repo(tmp_path / 'repo')
     asyncio.run(_add_seed_script(repo))
     return repo
 
@@ -1182,9 +1173,7 @@ class TestClaimWarmWorktreeGuards:
 
     async def test_f_seed_failure_is_still_a_fail_soft_success(self, tmp_path: Path) -> None:
         """warm=False (seed script exit != 0) is a SUCCESS — no 'error' key (α fail-soft contract)."""
-        repo = tmp_path / 'repo'
-        repo.mkdir()
-        await _init_repo(repo)
+        repo = seed_repo(tmp_path / 'repo')
         await _add_seed_script(repo, exit_code=1)
         git_ops = GitOps(GitConfig(), repo)
         server = dark_factory_server(EscalationQueue(tmp_path / 'esc'), git_ops=git_ops)

@@ -558,8 +558,8 @@ def register_ops_tools(
 
         *project_root* is validated exactly like claim_warm_worktree's guard.
 
-        Runs ``git worktree remove --force`` + ``git worktree prune``
-        directly (task α added no removal primitive, and
+        Runs ``git worktree remove --force`` directly, then prunes through
+        ``GitOps.prune_worktrees`` (task α added no removal primitive, and
         ``GitOps.release_warm_lane`` is unusable here — it mutates
         WarmLanePool, violating isolation invariant I1: interactive
         worktrees never touch the dispatch/speculation pools).
@@ -622,7 +622,10 @@ def register_ops_tools(
             ['git', 'worktree', 'remove', '--force', str(path)],
             cwd=git_ops.project_root, bounded=False,
         )
-        await run_git(['git', 'worktree', 'prune'], cwd=git_ops.project_root, bounded=False)
+        # The prune goes through GitOps' single prune chokepoint
+        # (git_ops.py::GitOps._prune_registrations, via prune_worktrees),
+        # which only clears registration records and touches no pool.
+        await git_ops.prune_worktrees(context='release_warm_worktree')
         removed = removal.returncode == 0
 
         # Prune-if-merged: only delete branch once its tip is confirmed an
