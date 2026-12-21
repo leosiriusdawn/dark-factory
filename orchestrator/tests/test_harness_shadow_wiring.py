@@ -157,10 +157,10 @@ def _recording_coordinator() -> MagicMock:
 
 
 class TestTaskReportFromRun:
-    def _metrics(self) -> WorkflowMetrics:
+    def _metrics(self, **steward: Any) -> WorkflowMetrics:
         return WorkflowMetrics(
             total_cost_usd=1.25, total_duration_ms=4321, agent_invocations=6,
-            execute_iterations=3, verify_attempts=2,
+            execute_iterations=3, verify_attempts=2, **steward,
         )
 
     def test_a_done_run(self):
@@ -170,7 +170,8 @@ class TestTaskReportFromRun:
         )
 
         report = task_report_from_run(
-            _assignment(), terminal, self._metrics(), 2, 0.5, 1,
+            _assignment(), terminal,
+            self._metrics(steward_invocations=1, steward_cost_usd=0.5), 2,
             block_reason='', completed_at=_COMPLETED_AT,
         )
 
@@ -192,7 +193,7 @@ class TestTaskReportFromRun:
         )
 
         report = task_report_from_run(
-            _assignment(), terminal, self._metrics(), 0, 0.0, 0,
+            _assignment(), terminal, self._metrics(), 0,
             block_reason='hard_cancel: drain', completed_at=_COMPLETED_AT,
         )
 

@@ -137,8 +137,9 @@ async def _drive_slot(
             execute_iterations=0,
             verify_attempts=0,
             review_cycles=0,
+            steward_invocations=0,
+            steward_cost_usd=0.0,
         )
-        # No steward => steward_cost / steward_invocations stay 0.
         mock_wf._steward = None
         MockWorkflow.return_value = mock_wf
         report = await harness._run_slot(assignment, SlotLease(assignment.task_id, harness.scheduler, sem))

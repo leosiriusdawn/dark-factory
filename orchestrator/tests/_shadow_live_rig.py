@@ -619,8 +619,6 @@ def report_of(workflow: TaskWorkflow, terminal: TerminalReport) -> TaskReport:
         terminal,
         workflow.metrics,
         workflow.artifacts.get_review_cycles_total(),
-        0.0,
-        0,
         block_reason=terminal.reason,
         completed_at=COMPLETED_AT,
     )
