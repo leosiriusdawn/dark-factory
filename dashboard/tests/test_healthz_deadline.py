@@ -40,6 +40,7 @@ with`` block alone does not make it hang-free (see steps 7/8 below).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import sqlite3
@@ -54,11 +55,127 @@ from fastapi.responses import JSONResponse
 
 import dashboard.app as app_module
 import dashboard.data.tasks as tasks_module
+from dashboard.api.health import (
+    DEFAULT_HEALTH_BUDGET,
+    HealthBudget,
+    ProbeVerdict,
+    db_targets,
+)
 from dashboard.app import healthz
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
 
 pytestmark = pytest.mark.medium
+
+# ---------------------------------------------------------------------------
+# HealthBudget and ProbeVerdict: the contract the probe is built from
+# ---------------------------------------------------------------------------
+
+# A budget that fits: 0.25 * 2 + 0.5 == 1.0 exactly.
+_FITTING = {
+    'total_seconds': 1.0,
+    'db_probe_seconds': 0.25,
+    'db_probe_count': 2,
+    'mcp_probe_seconds': 0.5,
+    'mcp_ok_grace_seconds': 1.0,
+    'mcp_outstanding_limit_seconds': 1.0,
+}
+
+
+def test_a_budget_whose_probes_overrun_the_total_is_refused():
+    """Boundary row 16: per-probe timeouts that exceed the total -> ValueError.
+
+    0.4 * 3 + 0.1 = 1.3 > 1.0. The message names every term and its value,
+    so the refusal says what to change without reading the source.
+    """
+    with pytest.raises(ValueError) as excinfo:
+        HealthBudget(
+            total_seconds=1.0,
+            db_probe_seconds=0.4,
+            db_probe_count=3,
+            mcp_probe_seconds=0.1,
+            mcp_ok_grace_seconds=1.0,
+            mcp_outstanding_limit_seconds=1.0,
+        )
+    message = str(excinfo.value)
+    for term in ('db_probe_seconds', 'db_probe_count', 'mcp_probe_seconds', 'total_seconds'):
+        assert term in message, f'{term} missing from {message!r}'
+    for value in ('0.4', '3', '0.1', '1.0'):
+        assert value in message, f'{value} missing from {message!r}'
+
+
+def test_a_single_probe_longer_than_the_total_is_refused():
+    with pytest.raises(ValueError, match='db_probe_seconds'):
+        HealthBudget(**{**_FITTING, 'db_probe_seconds': 2.0, 'db_probe_count': 1})
+
+
+def test_an_exact_fit_is_accepted():
+    budget = HealthBudget(**_FITTING)
+    assert budget.db_probe_seconds * budget.db_probe_count + budget.mcp_probe_seconds == (
+        budget.total_seconds
+    )
+
+
+@pytest.mark.parametrize(
+    ('field', 'value'),
+    [
+        ('total_seconds', 0.0),
+        ('total_seconds', -1.0),
+        ('db_probe_seconds', 0.0),
+        ('mcp_probe_seconds', 0.0),
+        ('db_probe_count', -1),
+        ('mcp_ok_grace_seconds', -1.0),
+        ('mcp_outstanding_limit_seconds', -1.0),
+    ],
+)
+def test_a_budget_field_out_of_range_is_refused(field, value):
+    """Probe budgets must be > 0 (a zero one makes the fit vacuous); counts,
+    grace and the outstanding limit must be >= 0 (zero is legal and used)."""
+    with pytest.raises(ValueError) as excinfo:
+        HealthBudget(**{**_FITTING, field: value})
+    message = str(excinfo.value)
+    assert field in message
+    assert str(value) in message
+
+
+def test_zero_grace_and_zero_outstanding_limit_are_legal():
+    budget = HealthBudget(
+        **{**_FITTING, 'mcp_ok_grace_seconds': 0.0, 'mcp_outstanding_limit_seconds': 0.0}
+    )
+    assert budget.mcp_ok_grace_seconds == 0.0
+    assert budget.mcp_outstanding_limit_seconds == 0.0
+
+
+def test_budget_validation_cannot_be_bypassed_after_construction():
+    with pytest.raises(ValueError):
+        dataclasses.replace(DEFAULT_HEALTH_BUDGET, db_probe_seconds=5.0)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        DEFAULT_HEALTH_BUDGET.total_seconds = 10.0  # type: ignore[misc]
+
+
+def test_the_default_budget_is_the_shipped_one():
+    assert DEFAULT_HEALTH_BUDGET == HealthBudget(
+        total_seconds=3.0,
+        db_probe_seconds=0.9,
+        db_probe_count=3,
+        mcp_probe_seconds=0.2,
+        mcp_ok_grace_seconds=30.0,
+        mcp_outstanding_limit_seconds=20.0,
+    )
+
+
+def test_probe_verdict_values_and_folds():
+    assert {v.value for v in ProbeVerdict} == {
+        'ok', 'failed', 'timeout', 'error', 'unavailable', 'probing', 'deadline_exceeded',
+    }
+    assert {v for v in ProbeVerdict if v.is_healthy} == {
+        ProbeVerdict.OK, ProbeVerdict.UNAVAILABLE, ProbeVerdict.PROBING,
+    }
+    assert {v for v in ProbeVerdict if v.is_deadline} == {
+        ProbeVerdict.TIMEOUT, ProbeVerdict.DEADLINE_EXCEEDED,
+    }
+    # The payload stays byte-identical: a verdict serialises as its string.
+    assert json.dumps({'v': ProbeVerdict.TIMEOUT}) == '{"v": "timeout"}'
 
 # ---------------------------------------------------------------------------
 # Shared harness
@@ -354,80 +471,48 @@ async def test_healthz_reports_healthy_when_all_dbs_respond(dashboard_config):
 
 
 def test_healthz_budget_is_structurally_deliverable(tmp_path):
-    """The shipped budget constants must fit under the tightest real caller.
+    """The shipped budget must fit under the tightest real caller.
 
     dark-factory-dashboard-watchdog.service:6 calls `curl -sf --max-time 5`.
-    _HEALTHZ_TOTAL_BUDGET must stay strictly below that ceiling, and the SUM
-    of per-DB budgets (_DB_PROBE_TIMEOUT * probe count) must fit inside the
-    whole-handler budget — otherwise the 15s-behind-a-5s-caller arithmetic
-    bug (measured: 503 delivered at 50.6s) can silently return. The probe
-    count is derived from _healthz_db_targets(), not hard-coded, so adding a
-    4th database without raising the budget fails here too.
+    The total must stay strictly below that ceiling, or the
+    15s-behind-a-5s-caller bug (measured: 503 delivered at 50.6s) can
+    silently return. The parts-fit-the-whole arithmetic is the constructor's
+    (HealthBudget.require_fits); this pins only that the shipped budget
+    declares as many DB probes as are actually probed, so adding a 4th
+    database without re-budgeting fails here too.
     """
-    config = DashboardConfig(project_root=tmp_path)
-    targets = app_module._healthz_db_targets(config)
+    budget = DEFAULT_HEALTH_BUDGET
 
-    assert app_module._HEALTHZ_TOTAL_BUDGET < 5.0, (
+    assert budget.total_seconds < 5.0, (
         'the whole-handler budget must stay strictly below the tightest real '
         "caller's ceiling (curl -sf --max-time 5, "
         'dark-factory-dashboard-watchdog.service:6) or its degraded verdict '
         'is undeliverable'
     )
-    assert app_module._DB_PROBE_TIMEOUT * len(targets) <= app_module._HEALTHZ_TOTAL_BUDGET, (
-        f'{app_module._DB_PROBE_TIMEOUT} * {len(targets)} probes exceeds the '
-        f'whole-handler budget of {app_module._HEALTHZ_TOTAL_BUDGET}s'
-    )
+    assert budget.db_probe_count == len(db_targets(DashboardConfig(project_root=tmp_path)))
 
 
 def test_healthz_data_plane_budget_is_structurally_deliverable(tmp_path):
     """The MCP fan-out probe must fit INSIDE the existing /healthz envelope.
 
-    Sibling of :func:`test_healthz_budget_is_structurally_deliverable`, same
-    idiom: SHIPPED constants only, no fakes, no event loop, and the DB count
-    DERIVED from ``_healthz_db_targets`` rather than hard-coded, so adding a
-    fourth database fails here too.
-
-    The point of this test is that task 4884 adds a data-plane check by FITTING
-    it into the budget that already exists, never by widening one.
+    Sibling of :func:`test_healthz_budget_is_structurally_deliverable`: the
+    SHIPPED budget only, no fakes, no event loop. Task 4884 added a
+    data-plane check by FITTING it into the budget that already existed,
+    never by widening one; these are the standing guards against widening.
     """
-    config = DashboardConfig(project_root=tmp_path)
-    targets = app_module._healthz_db_targets(config)
+    budget = DEFAULT_HEALTH_BUDGET
 
-    # (b) NON-VACUITY first: an invariant over a zero-valued or empty term is
-    # arithmetically true and checks nothing.
-    assert app_module._MCP_PROBE_TIMEOUT > 0, (
-        '_MCP_PROBE_TIMEOUT must be a real positive budget; a zero probe '
-        'budget would make the sum below trivially satisfiable while the '
-        'probe itself could never observe anything'
-    )
-    assert len(targets) > 0, (
-        '_healthz_db_targets returned nothing, so the DB term below is vacuous'
-    )
-
-    # (a) The whole arithmetic, with the data-plane term included.
-    total = app_module._DB_PROBE_TIMEOUT * len(targets) + app_module._MCP_PROBE_TIMEOUT
-    assert total <= app_module._HEALTHZ_TOTAL_BUDGET, (
-        f'{app_module._DB_PROBE_TIMEOUT} * {len(targets)} DB probes + '
-        f'{app_module._MCP_PROBE_TIMEOUT} MCP fan-out probe = {total}s exceeds '
-        f'the whole-handler budget of {app_module._HEALTHZ_TOTAL_BUDGET}s. '
-        'As shipped: 0.9*3 + 0.2 = 2.9 <= 3.0, leaving 0.1s of slack so the '
-        'total stays a real backstop for non-probe overhead (JSON '
-        'serialisation, event-loop scheduling) rather than a bound that '
-        'coincides exactly with the sum of its parts.'
-    )
-
-    # (c) STANDING GUARD: this work may not buy its headroom by widening.
-    assert app_module._HEALTHZ_TOTAL_BUDGET <= 3.0, (
-        f'_HEALTHZ_TOTAL_BUDGET was widened to '
-        f'{app_module._HEALTHZ_TOTAL_BUDGET}. The /healthz envelope is not a '
-        'free knob: the whole-handler budget exists because a degraded verdict '
-        'must be DELIVERABLE to `curl -sf --max-time 5` '
+    # STANDING GUARD: this work may not buy its headroom by widening.
+    assert budget.total_seconds <= 3.0, (
+        f'total_seconds was widened to {budget.total_seconds}. The /healthz '
+        'envelope is not a free knob: the whole-handler budget exists because '
+        'a degraded verdict must be DELIVERABLE to `curl -sf --max-time 5` '
         '(dark-factory-dashboard-watchdog.service:6), measured arriving at '
         '50.6s before it existed. Task 4884 added the MCP fan-out probe by '
         'fitting it inside this envelope; a later probe must do the same.'
     )
-    assert app_module._DB_PROBE_TIMEOUT <= 0.9, (
-        f'_DB_PROBE_TIMEOUT was widened to {app_module._DB_PROBE_TIMEOUT}. '
+    assert budget.db_probe_seconds <= 0.9, (
+        f'db_probe_seconds was widened to {budget.db_probe_seconds}. '
         'Widening a per-probe budget spends the same headroom the total '
         'guards. See the 2026-07-30 incident (192 dashboard restarts in 3 '
         'hours, ~27% downtime, from a service that was serving throughout) '
@@ -435,13 +520,11 @@ def test_healthz_data_plane_budget_is_structurally_deliverable(tmp_path):
         'diagnostic.'
     )
 
-    # (d) A probe younger than the outstanding limit reports 'probing'; it
+    # A probe younger than the outstanding limit reports 'probing'; it
     # must outlive one healthy task read, or a cold-but-healthy fetch
     # is reported as a wedge.
-    assert (
-        app_module._MCP_PROBE_OUTSTANDING_LIMIT >= tasks_module.DEFAULT_WHOLE_OPERATION_BUDGET
-    ), (
-        f'_MCP_PROBE_OUTSTANDING_LIMIT ({app_module._MCP_PROBE_OUTSTANDING_LIMIT}) '
+    assert budget.mcp_outstanding_limit_seconds >= tasks_module.DEFAULT_WHOLE_OPERATION_BUDGET, (
+        f'mcp_outstanding_limit_seconds ({budget.mcp_outstanding_limit_seconds}) '
         f'is below tasks.DEFAULT_WHOLE_OPERATION_BUDGET '
         f'({tasks_module.DEFAULT_WHOLE_OPERATION_BUDGET}), the bound on one '
         'healthy task read. The invariant is limit >= budget: a '
