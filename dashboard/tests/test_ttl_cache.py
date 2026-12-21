@@ -10,13 +10,18 @@ short lock bound or rewarn interval builds a CachePolicy with it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import logging
-from collections.abc import Callable
+import threading
+from collections.abc import Awaitable, Callable, Iterator
+from typing import Any
 
 import pytest
+from _dashboard_helpers import WedgedBypass, drain, wedge_one_bypass
 from shared.testing_virtual_clock import virtual_clock_test
 
+from dashboard.data import shutdown_reap
 from dashboard.data.ttl_cache import (
     DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS,
     DEFAULT_REWARN_EVERY,
@@ -763,3 +768,245 @@ class TestBoundaryRow5:
         assert refresh.cancelled == [1], 'the wedged bypass observed its own cancellation'
         assert cache.key_state('k').live_bypasses == 0
         await _drain(caller_1, caller_2)
+
+
+# ── the shutdown reap ────────────────────────────────────────────────────
+
+
+def _refresh_that_raises_while_unwinding() -> tuple[
+    Callable[[], Awaitable[Any]], asyncio.Event, asyncio.Event,
+]:
+    entered, cancelled, wedged = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def refresh() -> Any:
+        entered.set()
+        try:
+            await wedged.wait()  # never set
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise RuntimeError('cleanup blew up while unwinding') from None
+        raise AssertionError('unreachable: the wedged event is never set')
+
+    return refresh, entered, cancelled
+
+
+def _refresh_that_refuses_to_unwind() -> tuple[
+    Callable[[], Awaitable[Any]], asyncio.Event, asyncio.Event,
+]:
+    entered, cancelled, wedged = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def refresh() -> Any:
+        entered.set()
+        try:
+            await wedged.wait()  # never set
+        except asyncio.CancelledError:
+            cancelled.set()
+            await asyncio.Event().wait()  # a cleanup that never finishes
+        raise AssertionError('unreachable: the wedged event is never set')
+
+    return refresh, entered, cancelled
+
+
+class _ObservedCache(TTLCache[object]):
+    """A cache that counts how often the reaper reaches it."""
+
+    reached = 0
+
+    async def cancel_live_bypasses(self) -> int:
+        self.reached += 1
+        return await super().cancel_live_bypasses()
+
+
+_BOOM = 'this cache cannot be reaped'
+
+
+class _ExplodingCache(TTLCache[object]):
+    """A cache whose reap raises, enrolled through TTLCache.__init__ like any other."""
+
+    async def cancel_live_bypasses(self) -> int:
+        raise RuntimeError(_BOOM)
+
+
+class TestReapDetachedRefreshes:
+    @virtual_clock_test
+    async def test_a_new_cache_is_reached_by_the_reaper(self):
+        from dashboard.data.ttl_cache import reap_detached_refreshes
+
+        cache = _ObservedCache(_bounded())
+        await reap_detached_refreshes()
+        assert cache.reached == 1, 'every cache enrols itself, so no list can miss one'
+
+    @virtual_clock_test
+    async def test_the_reap_cancels_awaits_and_forgets_every_in_flight_bypass(self):
+        from dashboard.data.ttl_cache import reap_detached_refreshes
+
+        cache: TTLCache[object] = TTLCache(_bounded())
+        wedge = await wedge_one_bypass(cache, 'k')
+
+        assert await reap_detached_refreshes() == 1
+        assert wedge.cancelled.is_set(), (
+            'the reap must await each cancellation, so the refresh has unwound by its return'
+        )
+        assert cache.key_state('k').live_bypasses == 0
+        await drain(*wedge.callers)
+
+    @virtual_clock_test
+    async def test_a_reap_with_nothing_in_flight_returns_zero(self):
+        from dashboard.data.ttl_cache import reap_detached_refreshes
+
+        TTLCache(_bounded())
+        assert await reap_detached_refreshes() == 0
+
+    @virtual_clock_test
+    async def test_a_raising_unwind_neither_escapes_nor_strands_its_neighbour(self):
+        from dashboard.data.ttl_cache import reap_detached_refreshes
+
+        cache: TTLCache[object] = TTLCache(_bounded())
+        # Hostile first, so a reap that stopped at the first raiser would
+        # leave its neighbour cancelled but never awaited.
+        hostile = await wedge_one_bypass(cache, 'hostile', _refresh_that_raises_while_unwinding())
+        polite = await wedge_one_bypass(cache, 'polite')
+
+        assert await reap_detached_refreshes() == 2, (
+            'a task that ended by raising still ended, so it is counted'
+        )
+        assert hostile.cancelled.is_set() and polite.cancelled.is_set()
+        assert cache.key_state('hostile').live_bypasses == 0
+        assert cache.key_state('polite').live_bypasses == 0
+        await drain(*hostile.callers, *polite.callers)
+
+    @virtual_clock_test
+    async def test_a_cleanup_that_never_finishes_is_abandoned_and_not_counted(
+        self, monkeypatch, caplog,
+    ):
+        from dashboard.data.ttl_cache import reap_detached_refreshes
+
+        monkeypatch.setattr(shutdown_reap, 'REAP_UNWIND_TIMEOUT_SECONDS', 0.2)
+        cache: TTLCache[object] = TTLCache(_bounded())
+        stuck = await wedge_one_bypass(cache, 'stuck', _refresh_that_refuses_to_unwind())
+        polite = await wedge_one_bypass(cache, 'polite')
+        loop = asyncio.get_running_loop()
+        before = loop.time()
+
+        with caplog.at_level(logging.WARNING):
+            reaped = await reap_detached_refreshes()
+
+        assert loop.time() - before == pytest.approx(0.2, abs=1e-6), (
+            'the reap waits out REAP_UNWIND_TIMEOUT_SECONDS for the stuck cleanup, no longer'
+        )
+        assert reaped == 1, 'only the refresh that actually ended is counted'
+        assert stuck.cancelled.is_set(), 'precondition: the stuck refresh saw its cancellation'
+        abandoned = [r for r in caplog.records if 'did not unwind' in r.getMessage()]
+        assert len(abandoned) == 1
+        assert "'stuck'" in abandoned[0].getMessage(), 'the WARNING names the stuck key'
+        await drain(*stuck.callers, *polite.callers)
+
+    @virtual_clock_test
+    async def test_one_failing_cache_neither_aborts_nor_silences_the_sweep(self, caplog):
+        from dashboard.data.ttl_cache import reap_detached_refreshes
+
+        _exploder = _ExplodingCache(_bounded())
+        healthy: TTLCache[object] = TTLCache(_bounded())
+        wedge = await wedge_one_bypass(healthy, 'k')
+
+        with caplog.at_level(logging.WARNING, logger=_CACHE_LOGGER):
+            reaped = await reap_detached_refreshes()
+
+        assert reaped == 1, 'the healthy cache is reaped whichever side of the exploder it is'
+        assert wedge.cancelled.is_set()
+        failures = [r for r in _cache_records(caplog) if r.exc_info is not None]
+        assert len(failures) == 1, 'the cache that could not be reaped is recorded'
+        assert _BOOM in caplog.text
+        summaries = [r for r in _cache_records(caplog) if 'reaped 1 ' in r.getMessage()]
+        assert len(summaries) == 1, 'the reaped-count WARNING survives a failing cache'
+        await drain(*wedge.callers)
+        del _exploder
+
+
+def _wedge_on_a_loop_that_then_closes(cache: TTLCache[object], key: str) -> WedgedBypass:
+    """Wedge one bypass for *key* on a loop in another thread, then close that loop.
+
+    Its holder and caller are ended first, so the bypass task is the one
+    thing left pending on the closed loop, the residue a finished
+    ``TestClient`` loop leaves.
+    """
+    seeded: list[WedgedBypass] = []
+
+    async def seed() -> None:
+        wedge = await wedge_one_bypass(cache, key)
+        await drain(*wedge.callers)
+        seeded.append(wedge)
+
+    def drive() -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(seed())
+        finally:
+            loop.close()
+
+    thread = threading.Thread(target=drive)
+    thread.start()
+    thread.join()
+    return seeded[0]
+
+
+@contextlib.contextmanager
+def _a_loop_running_in_another_thread() -> Iterator[asyncio.AbstractEventLoop]:
+    """A live loop in its own thread, as a ``TestClient`` runs one; unwound on exit."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        yield loop
+    finally:
+        async def unwind() -> None:
+            others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            await drain(*others)
+
+        asyncio.run_coroutine_threadsafe(unwind(), loop).result()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+
+
+class TestReapIsScopedToTheRunningLoop:
+    async def test_a_bypass_on_a_closed_loop_is_dropped_and_not_counted(self):
+        from dashboard.data.ttl_cache import reap_detached_refreshes
+
+        cache: TTLCache[object] = TTLCache(_bounded())
+        foreign = _wedge_on_a_loop_that_then_closes(cache, 'from-a-dead-loop')
+        assert cache.key_state('from-a-dead-loop').live_bypasses == 1, (
+            'precondition: the dead loop left a pending bypass behind'
+        )
+        mine = await wedge_one_bypass(cache, 'on-this-loop')
+
+        assert await reap_detached_refreshes() == 1, 'only the task on this loop is reapable'
+        assert mine.cancelled.is_set()
+        assert not foreign.cancelled.is_set(), (
+            'cancelling a task on a closed loop only queues work onto a loop that never runs'
+        )
+        assert cache.key_state('from-a-dead-loop').live_bypasses == 0, (
+            "a dead loop's residue must not count against the key's cap forever"
+        )
+        await drain(*mine.callers)
+
+    async def test_a_bypass_on_another_live_loop_keeps_counting_and_is_not_cancelled(self):
+        from dashboard.data.ttl_cache import reap_detached_refreshes
+
+        cache: TTLCache[object] = TTLCache(_bounded())
+        with _a_loop_running_in_another_thread() as foreign_loop:
+            theirs = asyncio.run_coroutine_threadsafe(
+                wedge_one_bypass(cache, 'their-key'), foreign_loop,
+            ).result()
+            mine = await wedge_one_bypass(cache, 'my-key')
+
+            assert await reap_detached_refreshes() == 1
+            assert mine.cancelled.is_set()
+            assert not theirs.cancelled.is_set(), (
+                'one app shutting down must not end a bypass another live app is running'
+            )
+            assert cache.key_state('their-key').live_bypasses == 1, (
+                'it still holds a connection, so it still counts, and its own loop must '
+                'still find it at its own shutdown'
+            )
+            await drain(*mine.callers)

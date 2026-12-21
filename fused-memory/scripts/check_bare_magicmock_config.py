@@ -737,12 +737,12 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'dashboard/tests/test_mcp_fanout.py': 18,
     'dashboard/tests/test_durability.py': 4,
     'dashboard/tests/test_metrics_curator.py': 4,
-    'dashboard/tests/_dashboard_helpers.py': 3,
     'dashboard/tests/test_api_curator.py': 2,
     'dashboard/tests/test_memory_exchange_isolation.py': 2,
     'dashboard/tests/test_merge_queue_data.py': 2,
     'dashboard/tests/test_quality_sampler.py': 2,
     'dashboard/tests/test_quality_marker_sampler.py': 2,
+    'dashboard/tests/_dashboard_helpers.py': 1,
     'dashboard/tests/test_escalation_corpus.py': 1,
     # fused-memory/tests
     'fused-memory/tests/test_harness.py': 7,
