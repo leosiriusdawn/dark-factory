@@ -42,7 +42,6 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import cast
 
 import httpx
 import pytest
@@ -61,7 +60,6 @@ from dashboard.api.health import (
 )
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import DatumState
-from dashboard.data.db import DbPool
 from dashboard.data.utils import resolve_now
 
 # asyncio_mode = "auto" (dashboard/pyproject.toml) collects the async tests
@@ -104,7 +102,7 @@ def _build_probe(
     """A probe over the REAL traversal; no DB contributes to its verdict."""
     return HealthProbe(
         budget,
-        pool=cast(DbPool, _NoDbPool()),
+        pool=_NoDbPool(),
         db_targets=db_targets(config),
         traverse=functools.partial(traverse_task_read, client, config),
     )

@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Protocol
 
 import httpx
 from fastapi import APIRouter, FastAPI, Request
@@ -167,6 +167,29 @@ class _LiveProbe(NamedTuple):
     started_at: float
 
 
+class ProbeCursor(Protocol):
+    """The two cursor calls a DB probe makes."""
+
+    async def fetchone(self) -> object: ...
+
+    async def close(self) -> None: ...
+
+
+class ProbeConnection(Protocol):
+    """The one connection call a DB probe makes: ``await conn.execute(sql)``."""
+
+    def execute(self, sql: str, /) -> Awaitable[ProbeCursor]: ...
+
+
+class ProbePool(Protocol):
+    """What HealthProbe reads from its pool. DbPool satisfies it structurally."""
+
+    async def get(self, db_path: Path, /) -> ProbeConnection | None: ...
+
+    @property
+    def open_count(self) -> int: ...
+
+
 class HealthProbe:
     """The bounded /healthz verdict over one app's databases and MCP fan-out.
 
@@ -178,7 +201,7 @@ class HealthProbe:
         self,
         budget: HealthBudget,
         *,
-        pool: DbPool,
+        pool: ProbePool,
         db_targets: Sequence[tuple[str, Path]],
         traverse: Callable[[], Awaitable[object]],
     ) -> None:

@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, patch
 
+import aiosqlite
 import pytest
 from _dashboard_helpers import apply_isolated_env
 from fastapi import FastAPI
@@ -58,6 +59,8 @@ from dashboard.api.health import (
     HealthBudget,
     HealthProbe,
     HealthReport,
+    ProbeConnection,
+    ProbePool,
     ProbeVerdict,
     app_health,
     db_targets,
@@ -327,13 +330,14 @@ class _BlockingPool:
         self._behaviors = behaviors or {}
         self.open_count = open_count
 
-    async def get(self, db_path: Path) -> object:
+    async def get(self, db_path: Path) -> ProbeConnection | None:
         behavior = self._behaviors.get(db_path)
         if behavior is _BLOCK_IN_GET:
             await asyncio.sleep(_BLOCK_SECONDS)
             return None  # pragma: no cover — a real caller cap always fires first
         if isinstance(behavior, BaseException):
             raise behavior
+        assert behavior is None or isinstance(behavior, _FAKE_CONNECTIONS), behavior
         return behavior
 
 
@@ -382,10 +386,14 @@ class _StallingPool(_BlockingPool):
         self._stalled = stalled
         self._stall_seconds = stall_seconds
 
-    async def get(self, db_path: Path) -> object:
+    async def get(self, db_path: Path) -> ProbeConnection | None:
         if db_path == self._stalled:
             time.sleep(self._stall_seconds)
         return None
+
+
+# Every connection double _BlockingPool may hand out, plus the real thing.
+_FAKE_CONNECTIONS = (_BlockingConn, _RaisingConn, _SwallowingConn, aiosqlite.Connection)
 
 
 async def _completes() -> None:
@@ -417,13 +425,13 @@ async def make_probe():
 
     def _make(
         config: DashboardConfig,
-        pool: object,
+        pool: ProbePool,
         budget: HealthBudget = DEFAULT_HEALTH_BUDGET,
         *,
         traverse=_completes,
     ) -> HealthProbe:
         probe = HealthProbe(
-            budget, pool=cast(DbPool, pool), db_targets=db_targets(config), traverse=traverse,
+            budget, pool=pool, db_targets=db_targets(config), traverse=traverse,
         )
         probes.append(probe)
         return probe
@@ -962,7 +970,7 @@ def test_a_probe_whose_targets_overrun_its_budget_is_refused(dashboard_config):
     with pytest.raises(ValueError) as excinfo:
         HealthProbe(
             budget,
-            pool=cast(DbPool, _BlockingPool()),
+            pool=_BlockingPool(),
             db_targets=db_targets(dashboard_config),
             traverse=_completes,
         )
@@ -1017,7 +1025,7 @@ def test_get_healthz_serves_the_installed_probe(client):
         app,
         HealthProbe(
             _SMALL,
-            pool=cast(DbPool, _BlockingPool({})),
+            pool=_BlockingPool({}),
             db_targets=db_targets(app.state.config),
             traverse=_completes,
         ),
