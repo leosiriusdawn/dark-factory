@@ -102,6 +102,8 @@ import sys
 from pathlib import Path
 from typing import Literal, NamedTuple
 
+import _checkout as _checkout
+
 # Tier 1 (tasks.db discovery) and Tier 3 (audit-script CLI plumbing: the roots
 # loop, the warn-and-continue skip, the exit-code ladder and the two reporting
 # layout primitives), imported as a flat sibling and shared with
@@ -125,36 +127,8 @@ from _task_db_scan import (
     tasks_db_path,
 )
 from dashboard.data.prd_attribution import PrdKey, coalesce_prd, normalise_prd_key
-from shared.tasks_db_readonly import connect_ro
-
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute. An editable install puts the MAIN
-# checkout's shared/src on sys.path for a bare `python3`, so without this a
-# copy of this script running from a worktree would validate manifests using
-# the MAIN checkout's schema — and this script is EXPECTED to run from a
-# worktree (that is what --manifest-root is for). Same reasoning and same form
-# as audit_combine_gate_marker_loss.py (tasks 2881/2882/3329). The shared.*
-# imports below MUST stay after this insert.
-# The shared.tasks_db_readonly and dashboard.data.prd_attribution imports
-# ABOVE are sound without it: importing _task_db_scan already ran
-# `import _checkout`, which bound this checkout's member srcs.
-_SHARED_SRC = Path(__file__).resolve().parent.parent / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-# Same __file__-relative form, and for the same reason, as the `shared` bind
-# above: `resolve_project_id_for_root` must answer for the checkout this script
-# is sweeping, not whichever copy an editable install happens to put on
-# sys.path. Binding `fused_memory` from a scripts/ audit is an established
-# pattern here (scripts/check_consolidation_closure.py:78-96); the module
-# imported below pulls only yaml + pydantic + fused_memory.utils.validation,
-# no backend clients.
-_FUSED_MEMORY_SRC = Path(__file__).resolve().parent.parent / "fused-memory" / "src"
-if str(_FUSED_MEMORY_SRC) not in sys.path:
-    sys.path.insert(0, str(_FUSED_MEMORY_SRC))
-
-from fused_memory.models.scope import resolve_project_id_for_root  # noqa: E402
-from shared.capability_manifest import (  # noqa: E402
+from fused_memory.models.scope import resolve_project_id_for_root
+from shared.capability_manifest import (
     MECHANICAL_CHECK_KINDS,
     CapabilityManifestDoc,
     DeliveredCheck,
@@ -162,8 +136,9 @@ from shared.capability_manifest import (  # noqa: E402
     load_capability_manifest,
     metadata_check_entry,
 )
-from shared.task_metadata import ExternalDep  # noqa: E402
-from shared.task_statuses import TERMINAL  # noqa: E402
+from shared.task_metadata import ExternalDep
+from shared.task_statuses import TERMINAL
+from shared.tasks_db_readonly import connect_ro
 
 # The sidecar filename suffix: what the stamper appends to a task's prd_path,
 # and what `git ls-files` matches.

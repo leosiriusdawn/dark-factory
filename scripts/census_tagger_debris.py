@@ -1069,8 +1069,8 @@ def build_report(
 #
 # Resolved __file__-relatively, never as a hardcoded absolute path, so a copy
 # of this script running from a task worktree writes into ITS OWN tree rather
-# than the main checkout. Same reasoning and same form as
-# ``scripts/repair_wiped_metadata_files.py::_SHARED_SRC`` (tasks 2881/2882).
+# than the main checkout. Same reasoning as ``scripts/_checkout.py::ROOT``,
+# which binds a script's workspace members to its own checkout (tasks 2881/2882).
 # ---------------------------------------------------------------------------
 
 _PLANS_DIR = Path(__file__).resolve().parent.parent / "plans"

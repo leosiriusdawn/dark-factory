@@ -66,28 +66,13 @@ import argparse
 import asyncio
 import json
 import sys
-from pathlib import Path
 from typing import Any, NamedTuple
 
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute. An editable install puts the MAIN
-# checkout's shared/src on sys.path for a bare `python3`, so without this a
-# copy of this script running from a worktree would silently evaluate the lock
-# charter using the main checkout's predicate. Same reasoning and same form as
-# scripts/repair_wiped_metadata_files.py:80-86 (which imports this module's
-# exact inverse, `directory_locks`, for the very same gate).
-_SHARED_SRC = Path(__file__).resolve().parent.parent / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-# scripts/ is this script's own directory, so sys.path[0] when it runs.
-from _task_db_scan import resolve_project_roots  # noqa: E402  # debt: task 6759
+import _checkout as _checkout
+from _task_db_scan import resolve_project_roots
 
 # WHY `shared.locking` AND NOT `orchestrator.module_charter.
-# sanitize_files_for_persist`: `orchestrator` is not importable from this
-# script's runtime context (measured — it is not a dependency of the `shared`
-# project this script runs under, and a scripts/-rooted sys.path[0] gives no
-# namespace-package fallback), and that function's ENTIRE body is
+# sanitize_files_for_persist`: that function's ENTIRE body is
 # `return strip_directory_locks(files)`. So this IS the charter predicate, one
 # indirection lower — and it is the same module the server-side gate,
 # `_reject_directory_locks_in_update_metadata`, calls `directory_locks` from.
@@ -95,10 +80,10 @@ from _task_db_scan import resolve_project_roots  # noqa: E402  # debt: task 6759
 # that branch re-sends a task's PRE-EXISTING `files` verbatim, which the copy
 # branch's sanitizer never sees, so the gate's own predicate is what decides
 # whether that payload could ever be accepted.
-from shared.locking import directory_locks, strip_directory_locks  # noqa: E402
-from shared.mcp_envelope import write_failure_reason  # noqa: E402  # debt: task 6759
-from shared.mcp_idempotency import maybe_inject_client_op_id  # noqa: E402  # debt: task 6759
-from shared.mcp_session import (  # noqa: E402  # debt: task 6759
+from shared.locking import directory_locks, strip_directory_locks
+from shared.mcp_envelope import write_failure_reason
+from shared.mcp_idempotency import maybe_inject_client_op_id
+from shared.mcp_session import (
     McpCallError,
     McpFailureKind,
     McpToolCaller,
