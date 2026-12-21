@@ -541,6 +541,16 @@ def test_a_clean_canary_cut_promotes_to_full_and_reports_controls_apart() -> Non
     assert decision.metrics['control.writes'] == 1000 and decision.metrics['control.changes'] == 0
 
 
+
+def test_after_the_canary_cut_controls_are_counted_over_the_same_window_as_treated() -> None:
+    late = with_live_evidence(build_ops(
+        dataclasses.replace(CONTROLS, writes=50, linked=10, matched_wrong=5, matched_useful=5),
+        start=CANARY_CUT, span=timedelta(minutes=30), prefix='late-control',
+    ))
+    decision = _canary([*_canary_ops(), *late])
+    _promoted(decision)
+    assert decision.cut == CANARY_CUT and decision.metrics['treated.writes'] == 120
+    assert decision.metrics['control.writes'] == 1000 and decision.metrics['control.linked'] == 500
 def test_the_canary_waits_for_its_floors_and_stops_at_the_cap() -> None:
     ops = _canary_ops()
     early = _canary(ops, now=CANARY_CUT - timedelta(minutes=1))
