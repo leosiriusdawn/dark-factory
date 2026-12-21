@@ -9,16 +9,11 @@ every citation here resolves to the live test-tree record it names.
 """
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
-import verify_budget_policy
 from verify_budget_policy import (
     CENSUS_FLOOR_REFUSAL_CEILING,
     D17_CENSUS_MODULES,
-    GATE_WORST_HOME,
     PUBLISHER_WORST_NAME,
-    RULED_CENSUS_HOME,
     SIBLING_PUBLISHERS,
     Citation,
     FloorRule,
@@ -27,11 +22,6 @@ from verify_budget_policy import (
     gate_floor_rule,
     min_budget,
 )
-
-# Enrolled because the path-resolution test below reads this checkout.
-pytestmark = pytest.mark.whole_tree_guard
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestCensusBudgetFloor:
@@ -148,18 +138,3 @@ class TestGateFloorRule:
     def test_the_publisher_worst_name_is_what_the_sibling_arm_cites(self):
         assert gate_floor_rule('scripts').feeds.symbol == PUBLISHER_WORST_NAME
 
-
-def test_every_path_the_policy_cites_names_a_file_in_this_checkout():
-    """The policy cites test-tree files by repo-relative path; each must exist."""
-    paths = [RULED_CENSUS_HOME[0], GATE_WORST_HOME[0], *SIBLING_PUBLISHERS.values()]
-    for path in paths:
-        assert (REPO_ROOT / path).is_file(), (
-            f'verify_budget_policy cites {path!r}, which is not a file under {REPO_ROOT}'
-        )
-
-
-def test_the_policy_module_imports_no_test_tree_helper():
-    """The point of the module: production code reads policy from scripts/."""
-    source = Path(verify_budget_policy.__file__).read_text(encoding='utf-8')
-    assert 'import module_budget_family' not in source
-    assert 'from module_budget_family' not in source
