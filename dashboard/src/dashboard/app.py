@@ -45,7 +45,7 @@ from dashboard.api import referent_sources as api_referent_sources_routes
 from dashboard.api import task_prose as api_task_prose_routes
 from dashboard.api import tasks as api_tasks_routes
 from dashboard.api.clock import app_clock, install_clock, live_clock
-from dashboard.api.window import _parse_window, with_window
+from dashboard.api.window import parse_window, with_window
 from dashboard.asset_build import (
     AssetBuild,
     AssetBuildHeaders,
@@ -1044,7 +1044,7 @@ async def api_costs(request: Request) -> JSONResponse:
     """COSTS — flat summary, per-project / per-account / per-role / trend / events."""
     config: DashboardConfig = request.app.state.config
     pool: DbPool = request.app.state.db
-    window = _parse_window(request.query_params)
+    window = parse_window(request.query_params)
     dbs = await cost_sources(config, pool)
     now = app_clock(request.app)()
     summary, by_project, by_account, by_role, trend, events, by_model_role = await asyncio.gather(
@@ -1077,7 +1077,7 @@ async def api_performance(request: Request) -> JSONResponse:
     config: DashboardConfig = request.app.state.config
     pool: DbPool = request.app.state.db
     dbs, esc_dirs = await _performance_resources(config, pool)
-    window = _parse_window(request.query_params, default='7d')
+    window = parse_window(request.query_params, default='7d')
     now = app_clock(request.app)()
     cards_r, history_r = await asyncio.gather(
         aggregate_performance_cards(dbs, esc_dirs, days=window.days, now=now),

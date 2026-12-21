@@ -2,8 +2,8 @@
 
 Several ``/api/v2/dashboard/*`` routes accept a ``?window=`` parameter
 naming a trailing time range. This module owns what those labels mean
-(:data:`_WINDOW_DAYS`), the one parse that applies a vocabulary to a request
-(:func:`_parse_window`), and the echo that tells the SPA which window the
+(:data:`WINDOW_DAYS`), the one parse that applies a vocabulary to a request
+(:func:`parse_window`), and the echo that tells the SPA which window the
 payload was actually computed over (:func:`with_window`). A label the
 vocabulary does not know is declined to the caller's default, and the echo
 reports both the request and what was served, so a declined request is
@@ -18,12 +18,7 @@ is shared.
 ``dashboard.api.quality``'s ``_QUALITY_WINDOWS`` counts landings, not days,
 so :func:`parse_landing_window` serves a :class:`ServedLandingWindow` whose
 echo names ``landings`` and holds ``None`` for every landing; it shares the
-decline rule and default check with :func:`_parse_window`.
-
-``_WINDOW_DAYS`` and ``_parse_window`` carry a leading underscore from when
-they were private to ``app.py``; read it as vestigial, not as a private-use
-signal — the move that created this module was a pure extraction, with
-renaming outside its scope.
+decline rule and default check with :func:`parse_window`.
 """
 
 from __future__ import annotations
@@ -31,7 +26,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-_WINDOW_DAYS: dict[str, int] = {
+WINDOW_DAYS: dict[str, int] = {
     '24h': 1,
     '7d': 7,
     '30d': 30,
@@ -89,10 +84,10 @@ def _requested_and_served(
     return requested, requested if requested in vocabulary else default
 
 
-def _parse_window(
+def parse_window(
     query_params: Mapping[str, str],
     default: str = '30d',
-    vocabulary: Mapping[str, int] = _WINDOW_DAYS,
+    vocabulary: Mapping[str, int] = WINDOW_DAYS,
 ) -> ServedWindow:
     """Parse ``?window=`` against ``vocabulary``, declining unknown labels to ``default``."""
     requested, served = _requested_and_served(query_params, default, vocabulary)

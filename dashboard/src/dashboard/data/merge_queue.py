@@ -105,7 +105,7 @@ TRAILING_WINDOW_LADDER: tuple[tuple[int | None, int], ...] = (
 )
 """(max_window_hours | None, trailing_minutes): how far back each landing-rate point counts.
 
-Every window ``dashboard/src/dashboard/api/window.py::_WINDOW_DAYS`` offers is longer than
+Every window ``dashboard/src/dashboard/api/window.py::WINDOW_DAYS`` offers is longer than
 its tier's trailing window, so the newest point is not the window mean. The ladder alone does
 not hold this (a window of 6 h or less would count its whole span);
 ``dashboard/tests/test_merge_queue_data.py::TestTrailingLandingRates::test_every_offered_window_is_longer_than_its_trailing_window``

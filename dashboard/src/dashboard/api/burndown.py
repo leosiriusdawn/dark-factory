@@ -17,7 +17,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from dashboard.api.clock import app_clock
-from dashboard.api.window import _parse_window, with_window
+from dashboard.api.window import parse_window, with_window
 from dashboard.config import DashboardConfig
 from dashboard.data import redux_api
 from dashboard.data.burndown import (
@@ -33,7 +33,7 @@ router = APIRouter()
 
 
 # A distinct vocabulary, parsed by the shared dashboard.api.window parser:
-# the burndown chip offers 90d where dashboard.api.window._WINDOW_DAYS offers
+# the burndown chip offers 90d where dashboard.api.window.WINDOW_DAYS offers
 # `all`. api_burndown is this one's only consumer.
 _BURNDOWN_WINDOWS: dict[str, int] = {
     '24h': 1,
@@ -49,7 +49,7 @@ async def api_burndown(request: Request) -> JSONResponse:
     config: DashboardConfig = request.app.state.config
     pool: DbPool = request.app.state.db
     dbs = await burndown_dbs(config, pool)
-    window = _parse_window(request.query_params, vocabulary=_BURNDOWN_WINDOWS)
+    window = parse_window(request.query_params, vocabulary=_BURNDOWN_WINDOWS)
     now = app_clock(request.app)()
 
     try:

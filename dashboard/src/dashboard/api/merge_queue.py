@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse
 from shared.project_layout import runs_db
 
 from dashboard.api.clock import app_clock
-from dashboard.api.window import _parse_window, with_window
+from dashboard.api.window import parse_window, with_window
 from dashboard.config import DashboardConfig
 from dashboard.data import redux_api
 from dashboard.data.db import DbPool
@@ -56,7 +56,7 @@ async def api_merge_queue(request: Request) -> JSONResponse:
     config: DashboardConfig = request.app.state.config
     labels = config.project_labels
     pool: DbPool = request.app.state.db
-    window = _parse_window(request.query_params)
+    window = parse_window(request.query_params)
     clock = app_clock(request.app)
     render_at = clock()
 

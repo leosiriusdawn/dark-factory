@@ -20,7 +20,7 @@
 // The chip appears only on tabs whose endpoints actually consume ?window=, and
 // each offers only the windows its server vocabulary maps:
 //   - Overview's cost spark, Performance, Merge and Costs obey
-//     dashboard/src/dashboard/api/window.py::_WINDOW_DAYS — no 1h, no 90d.
+//     dashboard/src/dashboard/api/window.py::WINDOW_DAYS — no 1h, no 90d.
 //   - Burndown obeys dashboard/src/dashboard/api/burndown.py::_BURNDOWN_WINDOWS
 //     — 90d, no all.
 //   - The Quality tab's own landing selector (no global chip: the tab is not
