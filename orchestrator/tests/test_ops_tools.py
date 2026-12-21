@@ -1105,67 +1105,55 @@ class TestClaimWarmWorktreeGuards:
             f'no worktree should have been created on mismatch, got: {wt_list}'
         )
 
-    async def test_c_maps_interactive_worktree_limit_error(self, tmp_path: Path) -> None:
+    async def test_c_maps_interactive_worktree_limit_error(
+        self, warm_repo: Path, git_ops: GitOps, server: Any,
+    ) -> None:
         """(c) create_interactive_worktree raising the cap error → {'error', reason}."""
-        root = tmp_path / 'root'
-        root.mkdir()
+        with patch.object(
+            git_ops, 'create_interactive_worktree',
+            AsyncMock(side_effect=InteractiveWorktreeLimitError('at cap: 2/2 _iact-* worktrees')),
+        ) as create:
+            result = await call_tool(
+                server, 'claim_warm_worktree', slug='x', project_root=str(warm_repo),
+            )
 
-        async def _raise_limit(slug: str, *, start_ref: str | None = None) -> Any:
-            raise InteractiveWorktreeLimitError('at cap: 2/2 _iact-* worktrees')
-
-        fake_git_ops: Any = types.SimpleNamespace(
-            project_root=root, create_interactive_worktree=_raise_limit,
-        )
-        server = dark_factory_server(EscalationQueue(tmp_path / 'esc'), git_ops=fake_git_ops)
-
-        result = await call_tool(
-            server, 'claim_warm_worktree', slug='x', project_root=str(root),
-        )
-
+        create.assert_awaited_once_with('x', start_ref=None)
         assert 'error' in result, f'expected an error key, got: {result}'
         assert result.get('reason') == 'interactive_worktree_limit', (
             f'expected reason=interactive_worktree_limit, got: {result}'
         )
 
-    async def test_d_maps_value_error(self, tmp_path: Path) -> None:
+    async def test_d_maps_value_error(
+        self, warm_repo: Path, git_ops: GitOps, server: Any,
+    ) -> None:
         """(d) create_interactive_worktree raising ValueError (bad slug) → {'error', reason}."""
-        root = tmp_path / 'root'
-        root.mkdir()
+        with patch.object(
+            git_ops, 'create_interactive_worktree',
+            AsyncMock(side_effect=ValueError('bad slug')),
+        ) as create:
+            result = await call_tool(
+                server, 'claim_warm_worktree', slug='x', project_root=str(warm_repo),
+            )
 
-        async def _raise_value(slug: str, *, start_ref: str | None = None) -> Any:
-            raise ValueError('bad slug')
-
-        fake_git_ops: Any = types.SimpleNamespace(
-            project_root=root, create_interactive_worktree=_raise_value,
-        )
-        server = dark_factory_server(EscalationQueue(tmp_path / 'esc'), git_ops=fake_git_ops)
-
-        result = await call_tool(
-            server, 'claim_warm_worktree', slug='x', project_root=str(root),
-        )
-
+        create.assert_awaited_once_with('x', start_ref=None)
         assert 'error' in result, f'expected an error key, got: {result}'
         assert result.get('reason') == 'invalid_slug', (
             f'expected reason=invalid_slug, got: {result}'
         )
 
-    async def test_e_maps_runtime_error(self, tmp_path: Path) -> None:
+    async def test_e_maps_runtime_error(
+        self, warm_repo: Path, git_ops: GitOps, server: Any,
+    ) -> None:
         """(e) create_interactive_worktree raising RuntimeError (git failure) → {'error', reason}."""
-        root = tmp_path / 'root'
-        root.mkdir()
+        with patch.object(
+            git_ops, 'create_interactive_worktree',
+            AsyncMock(side_effect=RuntimeError('git worktree add failed')),
+        ) as create:
+            result = await call_tool(
+                server, 'claim_warm_worktree', slug='x', project_root=str(warm_repo),
+            )
 
-        async def _raise_runtime(slug: str, *, start_ref: str | None = None) -> Any:
-            raise RuntimeError('git worktree add failed')
-
-        fake_git_ops: Any = types.SimpleNamespace(
-            project_root=root, create_interactive_worktree=_raise_runtime,
-        )
-        server = dark_factory_server(EscalationQueue(tmp_path / 'esc'), git_ops=fake_git_ops)
-
-        result = await call_tool(
-            server, 'claim_warm_worktree', slug='x', project_root=str(root),
-        )
-
+        create.assert_awaited_once_with('x', start_ref=None)
         assert 'error' in result, f'expected an error key, got: {result}'
         assert result.get('reason') == 'git_failure', (
             f'expected reason=git_failure, got: {result}'
@@ -1719,7 +1707,7 @@ class TestQueuedWorkFacet:
             holder_roles={'f.py': HolderRoles(writers=('7',), sealed=('41',))},
             held_keys=('f.py',),
         )
-        entry = types.SimpleNamespace(**{**vars(_NON_POOLED_ENTRY), 'queued_work': facet})
+        entry = replace(_NON_POOLED_ENTRY, queued_work=facet)
         harness = StubHarnessOps(task_runtime_snapshot=lambda: [entry])
         server = dark_factory_server(EscalationQueue(tmp_path / 'esc'), ops=harness)
         result = await _call_get_task_runtime_state(server)
