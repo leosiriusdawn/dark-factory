@@ -85,6 +85,7 @@ from shared.mcp_session import (
     McpToolCaller,
     McpToolSession,
 )
+from shared.task_statuses import TERMINAL
 
 
 def select_repairable_candidates(
@@ -314,13 +315,6 @@ _ITEMISED_DISPOSITIONS: tuple[str, ...] = (
     SKIP_MISSING,
 )
 
-# Statuses this repair may write to. An ALLOWLIST, deliberately, not a
-# "not in {pending, in-progress, ...}" denylist: a status the system grows
-# later must fail CLOSED (skipped and reported) rather than silently becoming
-# writable underneath a workflow nobody has considered yet.
-TERMINAL_STATUSES = frozenset({"done", "cancelled"})
-
-
 def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
     """Decide what to do with *candidate* given its LIVE ``get_task`` re-read.
 
@@ -331,20 +325,22 @@ def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
     ``metadata`` snapshot back as a whole blob, which is the DF 3260 clobber
     class. Repairing underneath a live workflow is therefore not merely racy,
     it is guaranteed to be undone — hence :data:`SKIP_NOT_TERMINAL`.
+    Membership in ``shared.task_statuses.TERMINAL`` is an allowlist, so a
+    status the system grows later fails closed as :data:`SKIP_NOT_TERMINAL`.
 
     :data:`SKIP_FILES_PRESENT` is what makes this script idempotent: a second
     pass (task 3427's, run after 3113 landed) re-runs cheaply and touches only
     what is still empty.
 
     The emptiness test reuses ``_plan_scope.coerce_file_list``, the audit's
-    own reader, rather than bare truthiness, so the predicate deciding "this task still has no scope"
-    is byte-identical to the one that nominated the candidate. A divergent one
+    own reader, rather than bare truthiness, so the predicate deciding "this
+    task still has no scope" is byte-identical to the one that nominated the candidate. A divergent one
     would let the audit and the repair disagree about the same record — the
     audit reporting damage the repair silently declines to fix.
     """
     if not isinstance(live_task, dict) or not live_task.get("status"):
         return SKIP_MISSING
-    if str(live_task.get("status")) not in TERMINAL_STATUSES:
+    if str(live_task.get("status")) not in TERMINAL:
         return SKIP_NOT_TERMINAL
 
     metadata = live_task.get("metadata")

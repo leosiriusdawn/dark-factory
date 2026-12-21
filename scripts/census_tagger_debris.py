@@ -108,16 +108,14 @@ from audit_wiped_metadata_files import (
     load_merge_signatures,
 )
 
-# The terminal allowlist is IMPORTED, never re-spelled. The census exists to
-# tell the repair which non-terminal records it is currently blind to (the
-# repair skips them via SKIP_NOT_TERMINAL), so the two notions of "terminal"
-# must be the same object or the census would be answering a question the
-# repair is not asking.
-from repair_wiped_metadata_files import TERMINAL_STATUSES
-
 # The artifact keys on the id spelling its consumers already use: the one
 # project-id rule, never the directory name.
 from shared.project_id import project_id_for_root
+
+# The census and the repair both read shared.task_statuses.TERMINAL, so their
+# notions of "terminal" are the same object without the read-only census
+# importing the write script.
+from shared.task_statuses import TERMINAL
 from shared.tasks_db_readonly import connect_ro
 
 # ---------------------------------------------------------------------------
@@ -497,7 +495,7 @@ def classify_record(
     scope AND later reconciled. Collapsing them would lose exactly the
     distinction the repair pipeline needs.
     """
-    status_class = STATUS_TERMINAL if status in TERMINAL_STATUSES else STATUS_NON_TERMINAL
+    status_class = STATUS_TERMINAL if status in TERMINAL else STATUS_NON_TERMINAL
 
     after = [event for event in scope_events if event.timestamp > files_tagged_at]
     before = [event for event in scope_events if event.timestamp < files_tagged_at]
