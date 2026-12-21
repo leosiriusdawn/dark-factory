@@ -376,7 +376,8 @@ class ScanQueue:
 
     @property
     def scanning(self) -> bool:
-        """Whether a red batch is scanned now: a runner exists and the scan mode, at the fitted tree cost, says so."""
+        """Whether a red batch is scanned now: a runner exists, its drain has not ended outside ``stop``
+        (died, or cancelled by another owner), and the scan mode, at the fitted tree cost, says so."""
         return self._scanning_at(self._rates())
 
     def _scanning_at(self, rates: Rates) -> bool:
@@ -386,12 +387,15 @@ class ScanQueue:
 
     @property
     def _can_scan(self) -> bool:
-        """A runner exists and no drain has died since the last ``start``."""
+        """A runner exists and the drain has not ended outside ``stop`` since the last ``start``."""
         return self._runner is not None and not self._drain_died
 
     @property
     def _drain_died(self) -> bool:
-        """The drain ended by itself: ``stop`` drops it before cancelling, so a stop never reads as a death."""
+        """The drain task has ended without ``stop``: it died, or another owner cancelled it.
+
+        ``stop`` drops the task before cancelling it, so a stop never reads as a death.
+        """
         return self._drain_task is not None and self._drain_task.done()
 
     @property
