@@ -8463,7 +8463,7 @@ class Scheduler:
         Every entry is claimed through :meth:`_claim_with_backfill`, so a
         lock-refused one gets the park-borrowing retry in its rank.  With
         *heads* given, a lock-blocked pinned-tier entry takes the pin duties
-        (:meth:`_reserve_for_pin`); a pinned-tier entry is never counted as
+        (:meth:`_take_pin_duties`); a pinned-tier entry is never counted as
         refused for the starvation watchdog. With *top* given, a winner other
         than it bumps its skip. An entry its own plan refuses is recorded in
         ``ctx.refused_by_plan``, which every later bump this tick consults.
@@ -8506,7 +8506,7 @@ class Scheduler:
                     if entry.pin_order is None:
                         refused.append(task_id)
                     elif pin_heads is not None:
-                        self._reserve_for_pin(ctx, entry, entry.pin_order, modules, pin_heads)
+                        self._take_pin_duties(ctx, entry, entry.pin_order, modules, pin_heads)
                     continue
                 if outcome is not _ClaimOutcome.CLAIMED:
                     if isinstance(outcome, QueuedWorkRefusal):
@@ -8535,7 +8535,7 @@ class Scheduler:
             self._backfill_scan_cache = None
         return None
 
-    def _reserve_for_pin(
+    def _take_pin_duties(
         self, ctx: TickContext, entry: _Ranked, pin_order: int, modules: list[str], heads: PinHeads,
     ) -> None:
         """The pin duties of a lock-blocked pinned-tier candidate: report ``pin_blocked``, and reserve when it is a head.
