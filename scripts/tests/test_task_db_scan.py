@@ -61,13 +61,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-import audit_combine_gate_marker_loss
-import audit_delivered_checks
-import audit_manifest_descriptor_drift
-import audit_wiped_metadata_files
 import pytest
-import scan_provenance_note_log_leaks
-import scan_task_toolcall_leaks
 from _exit_table import never_clean, render_exit_table
 from _task_db_scan import (
     NO_DB_RESOLVED_MESSAGE,
@@ -1426,50 +1420,3 @@ def test_project_root_with_tasks_db_does_not_truncate_a_seeded_db(
         assert conn.execute("SELECT description FROM tasks").fetchall() == [("keep me",)]
     finally:
         conn.close()
-
-
-# ---------------------------------------------------------------------------
-# Every tier adopter's --help shows the exit table rendered from its tier.
-#
-# Driven through each adopter's public main(['--help']). COLUMNS=100000 stops
-# argparse's HelpFormatter wrapping (and hyphen-breaking 'dark-factory') the
-# epilog, and NO_COLOR=1 stops 3.14 argparse colouring it, so the rendered
-# table is a verbatim substring of the help output.
-# ---------------------------------------------------------------------------
-
-def _help_output(module, monkeypatch, capsys) -> str:
-    monkeypatch.setenv("COLUMNS", "100000")
-    monkeypatch.setenv("NO_COLOR", "1")
-    with pytest.raises(SystemExit) as excinfo:
-        module.main(["--help"])
-    assert excinfo.value.code == 0
-    return capsys.readouterr().out
-
-
-@pytest.mark.parametrize(
-    "module",
-    [scan_task_toolcall_leaks, scan_provenance_note_log_leaks],
-    ids=lambda module: module.__name__,
-)
-def test_tier_2_adopter_help_shows_the_scan_exit_table(module, monkeypatch, capsys):
-    assert SCAN_EXIT_CODE_EPILOG in _help_output(module, monkeypatch, capsys)
-
-
-@pytest.mark.parametrize(
-    "module",
-    [
-        audit_wiped_metadata_files,
-        audit_combine_gate_marker_loss,
-        audit_delivered_checks,
-        audit_manifest_descriptor_drift,
-    ],
-    ids=lambda module: module.__name__,
-)
-def test_tier_3_adopter_help_shows_its_audit_exit_table(module, monkeypatch, capsys):
-    meanings = module.EXIT_MEANINGS
-    tier = audit_exit_meanings(ok="", findings="")
-
-    assert set(meanings) == set(AuditExit)
-    for member in (AuditExit.NO_ROOT, AuditExit.NOTHING_AUDITED):
-        assert meanings[member] == tier[member]
-    assert render_exit_table(meanings) in _help_output(module, monkeypatch, capsys)

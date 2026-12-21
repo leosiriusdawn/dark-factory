@@ -33,7 +33,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from _exit_table import never_clean, render_exit_table
 from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 
 # All four modules (_plan_scope, _task_db_scan, the audit and the repair) live
@@ -1838,25 +1837,6 @@ def test_repair_exit_values_are_the_frozen_contract():
 def test_repair_exit_meanings_cover_every_member():
     assert set(EXIT_MEANINGS) == set(RepairExit)
     assert not hasattr(EXIT_MEANINGS, "__setitem__")
-
-
-def test_help_shows_the_rendered_exit_table_and_the_never_clean_note(monkeypatch, capsys):
-    # COLUMNS stops argparse wrapping the epilog; NO_COLOR stops 3.14
-    # argparse colouring it, so the table is a verbatim substring.
-    monkeypatch.setenv("COLUMNS", "100000")
-    monkeypatch.setenv("NO_COLOR", "1")
-    with pytest.raises(SystemExit) as excinfo:
-        main(["--help"])
-
-    assert excinfo.value.code == 0
-    out = capsys.readouterr().out
-    assert render_exit_table(EXIT_MEANINGS) in out
-    assert never_clean(
-        RepairExit.NO_ROOT,
-        RepairExit.NOTHING_SCANNED,
-        RepairExit.SERVER_UNREACHABLE,
-        RepairExit.LIVE_READ_FAILED,
-    ) in out
 
 
 # ---------------------------------------------------------------------------

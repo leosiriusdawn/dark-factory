@@ -57,6 +57,7 @@ from pathlib import Path
 
 import pytest
 from _exit_table import never_clean, render_exit_table
+from cli_help_output import help_output
 from scan_plan_decision_pairing import (
     _WORKTREES_DIR,
     DEFAULT_ROOT,
@@ -1238,12 +1239,6 @@ class TestExitLadder:
         assert main(['--root', str(root), '--fail-on-hit']) is PairingExit.RAN
 
     def test_help_shows_the_rendered_exit_table(self, monkeypatch, capsys):
-        # COLUMNS stops argparse wrapping the epilog; NO_COLOR stops 3.14
-        # argparse colouring it, so the table is a verbatim substring.
-        monkeypatch.setenv('COLUMNS', '100000')
-        monkeypatch.setenv('NO_COLOR', '1')
-        with pytest.raises(SystemExit) as excinfo:
-            main(['--help'])
+        out = help_output(main, monkeypatch, capsys)
 
-        assert excinfo.value.code == 0
-        assert render_exit_table(EXIT_MEANINGS) in capsys.readouterr().out
+        assert render_exit_table(EXIT_MEANINGS) in out
