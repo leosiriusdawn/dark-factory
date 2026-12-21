@@ -86,11 +86,11 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
     'dashboard.loops': (
         '_DOWNSAMPLE_INTERVAL_SECONDS',
         '_CHECKPOINT_INTERVAL_SECONDS',
-        '_BurndownStore',
-        '_MetricsStore',
+        'BurndownStore',
+        'MetricsStore',
         '_sleep_to_aligned_tick',
-        '_burndown_loop',
-        '_metrics_loop',
+        'burndown_loop',
+        'metrics_loop',
     ),
 }
 
@@ -311,11 +311,11 @@ def test_no_extracted_module_reaches_back_into_app():
 # Every one of these would sail past a walk of `tree.body` alone.
 _HIDDEN_DEFINITIONS: tuple[tuple[str, str], ...] = (
     ('if TYPE_CHECKING:\n    def api_tasks(): ...\n', 'api_tasks'),
-    ('if True:\n    pass\nelse:\n    class _MetricsStore: ...\n', '_MetricsStore'),
+    ('if True:\n    pass\nelse:\n    class MetricsStore: ...\n', 'MetricsStore'),
     ('try:\n    _SAMPLE_INTERVAL_SECONDS = 600\nexcept NameError:\n    pass\n',
      '_SAMPLE_INTERVAL_SECONDS'),
-    ('try:\n    pass\nexcept ImportError:\n    async def _metrics_loop(): ...\n',
-     '_metrics_loop'),
+    ('try:\n    pass\nexcept ImportError:\n    async def metrics_loop(): ...\n',
+     'metrics_loop'),
     ('try:\n    pass\nfinally:\n    _WINDOW_DAYS: dict[str, int] = {}\n', '_WINDOW_DAYS'),
     ('if TYPE_CHECKING:\n    if True:\n        def _load_task_cards(): ...\n',
      '_load_task_cards'),

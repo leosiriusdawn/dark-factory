@@ -51,7 +51,7 @@ from dashboard.data.quality_sampler import (
 )
 from dashboard.data.quality_snapshots import BASELINE_HOME, RootScan, SnapshotCache, scan_root
 from dashboard.data.quality_store import read_marker_state, write_snapshot_scan
-from dashboard.loops import _quality_loop, _QualityStore
+from dashboard.loops import QualityStore, quality_loop
 
 pytestmark = pytest.mark.medium
 
@@ -116,7 +116,7 @@ def factory(tmp_path: Path) -> Path:
 
 @pytest.fixture
 async def conn(tmp_path: Path) -> AsyncIterator[aiosqlite.Connection]:
-    async with _QualityStore(tmp_path / 'quality.db') as store:
+    async with QualityStore(tmp_path / 'quality.db') as store:
         yield store.connection
 
 
@@ -484,10 +484,10 @@ async def test_the_quality_loop_stores_marker_state_within_its_first_tick(
     append_events(runs_db(project.root), REVIEWER_FLIP)
     pid = project_id_for_root(project.root)
     path = tmp_path / 'quality.db'
-    store = _QualityStore(path)
+    store = QualityStore(path)
     await store.open()
     pool = DbPool()
-    loop = asyncio.create_task(_quality_loop(store, DashboardConfig(project_root=project.root)))
+    loop = asyncio.create_task(quality_loop(store, DashboardConfig(project_root=project.root)))
     try:
         reader = await pool.get(path)
         assert reader is not None

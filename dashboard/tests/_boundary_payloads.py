@@ -75,7 +75,7 @@ from dashboard.data.quality_snapshots import BASELINE_HOME
 from dashboard.data.quality_store import QualitySample
 from dashboard.data.scheduler import _scheduler_cache_clear
 from dashboard.data.served_read import join_outlived_waits, unanswered_wait_count
-from dashboard.loops import _QualityStore
+from dashboard.loops import QualityStore
 
 T0 = datetime(2026, 10, 4, 9, 0, 0, tzinfo=UTC)
 """The instant every scenario's first render is served at."""
@@ -1193,7 +1193,7 @@ def _dated_commits(root: Path, times: Iterable[datetime]) -> list[str]:
 
 async def _scan_snapshots(config: DashboardConfig, root: Path, *, markers: bool) -> None:
     """The quality loop's snapshot tick over *root*, then its marker tick when *markers*."""
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await refresh_snapshots(store.connection, [root], nightly_dir=config.quality_metrics_dir,
                                 now=QUALITY_SNAPSHOT_SCANNED_AT)
         if markers:

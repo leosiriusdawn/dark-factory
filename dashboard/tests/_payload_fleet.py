@@ -84,7 +84,7 @@ from dashboard.data.orchestrator import find_running_orchestrators
 from dashboard.data.quality_snapshots import BASELINE_HOME, ComputedDiff, DiffState, RootScan
 from dashboard.data.quality_store import QualitySample, write_snapshot_scan
 from dashboard.data.scheduler import _scheduler_cache_clear
-from dashboard.loops import _QualityStore
+from dashboard.loops import QualityStore
 from dashboard.payload_budgets import EndpointBudget
 
 
@@ -1095,7 +1095,7 @@ def _snapshot_scan(
 async def _write_snapshot_scan(
     config: DashboardConfig, project_id: str, scan: RootScan, *, now: datetime,
 ) -> None:
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await write_snapshot_scan(store.connection, project_id, scan, now)
         await store.connection.commit()
 

@@ -46,7 +46,7 @@ from fastapi import FastAPI
 
 from dashboard.app import lifespan
 from dashboard.data.mcp_fanout import TTLCache
-from dashboard.loops import _BurndownStore
+from dashboard.loops import BurndownStore
 
 pytestmark = pytest.mark.medium
 
@@ -226,7 +226,7 @@ class TestLifespanClosesTheRestWhenOneCloseFails:
             # The FIRST close in the sequence, so every other one is behind it
             # and a flat sequence would skip all three.
             patch.object(
-                _BurndownStore,
+                BurndownStore,
                 'close',
                 autospec=True,
                 side_effect=RuntimeError(self._CLOSE_BOOM),

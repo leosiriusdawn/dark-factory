@@ -27,7 +27,7 @@ from dashboard.data.quality_store import (
     upsert_landing_rows,
     write_marker_state,
 )
-from dashboard.loops import _QualityStore
+from dashboard.loops import QualityStore
 
 NO_OUTCOMES = Outcomes(
     rejected=None, rejection_events=None, reviewed=None, review_blocking=None,
@@ -139,7 +139,7 @@ async def write_quality_db(
 ) -> None:
     """Store *rows* and append *samples* in quality.db at *path*, creating it if absent."""
     stored = list(rows)
-    store = _QualityStore(path)
+    store = QualityStore(path)
     await store.open()
     try:
         sampled_at = max((row.landing.landed_at for row in stored), default=None)
@@ -165,7 +165,7 @@ async def write_marker_state_db(
                                        reason='no routing decision is folded yet'),
         refreshed_at=refreshed_at,
     )
-    async with _QualityStore(path) as store:
+    async with QualityStore(path) as store:
         await write_marker_state(store.connection, state)
         await store.connection.commit()
 

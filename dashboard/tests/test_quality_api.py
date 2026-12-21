@@ -50,7 +50,7 @@ from dashboard.data.quality_snapshots import (
     summarise,
 )
 from dashboard.data.quality_store import QualitySample, write_snapshot_scan
-from dashboard.loops import _QualityStore
+from dashboard.loops import QualityStore
 
 pytestmark = pytest.mark.medium
 
@@ -243,7 +243,7 @@ def _project(root: Path, project_id: str, events: list[EventRow]) -> list[Landin
 
 
 async def _refresh(config: DashboardConfig, at: datetime, factory: Path, curated: Path) -> None:
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await refresh_markers(store.connection, config.all_project_roots, now=at,
                               curated_path=curated, factory_repo=factory)
 
@@ -635,13 +635,13 @@ def _snapshot_files(config: DashboardConfig, monkeypatch: pytest.MonkeyPatch) ->
 
 
 async def _snapshot_tick(config: DashboardConfig) -> None:
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await refresh_snapshots(store.connection, [config.project_root],
                                 nightly_dir=config.quality_metrics_dir, now=SNAPSHOT_SCANNED_AT)
 
 
 async def _store_scan(config: DashboardConfig, scan: RootScan) -> None:
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await write_snapshot_scan(store.connection, 'dark_factory', scan, SNAPSHOT_SCANNED_AT)
         await store.connection.commit()
 
