@@ -35,6 +35,7 @@ from shared.scheduler_overrides import (
     validate_set_override_args,
 )
 from shared.task_metadata import TASK_METADATA_CAPABILITIES
+from shared.task_metadata_wire import resolve_wire_write_modes
 from shared.task_statuses import ACTIVE
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_submit import is_ticket_id, looks_like_task_id
@@ -11897,6 +11898,7 @@ def create_mcp_server(
         append: bool | None = None,
         tag: str | None = None,
         metadata_mode: str | None = None,
+        text_mode: str = 'replace',
         title: str | None = None,
         description: str | None = None,
         details: str | None = None,
@@ -11914,19 +11916,26 @@ def create_mcp_server(
         ``priority``, ``dependencies``) and ``metadata``.  Status is not
         writable here: a non-None ``status`` is refused with
         ``error == 'status_via_update_task'`` and nothing is written; change
-        status with ``set_task_status``. Each non-None text, priority or
-        dependencies field overwrites its column; ``metadata`` merges per
-        ``metadata_mode``. Only ``details``/``prompt`` can APPEND, and only
-        when ``append=True``. ``title``,
-        ``description`` and ``priority`` are REPLACE-ONLY, so combining any
-        of them with ``append=True`` is REJECTED rather than silently
-        overwriting what is already there (task 4039) — to EXTEND one of
-        them, ``get_task`` first, concatenate locally, and send back the
-        COMPLETE new value with ``append`` omitted.
+        status with ``set_task_status``.
+
+        A write states two independent axes, checked at this boundary by
+        ``shared.task_metadata_wire::write_modes`` (a refusal is
+        ``error_type='WriteModeError'`` and, where one exists, carries a
+        ``repaired_call`` to resend):
+
+        - ``metadata_mode`` ('merge', 'additive', 'replace') is REQUIRED with
+          ``metadata`` and refused without it.
+        - ``text_mode`` ('replace', the default, or 'append') applies to
+          ``details``/``prompt`` only. ``title``, ``description`` and
+          ``priority`` are REPLACE-ONLY: with ``text_mode='append'`` they are
+          refused (task 4039). To EXTEND one, ``get_task`` first, concatenate
+          locally, and send back the COMPLETE new value.
+
+        ``append`` is retired: any value is refused with
+        ``error == 'append_retired'``, and nothing is written.
 
         ``prompt`` is a deprecated alias of ``details``: when ``details`` is
-        omitted, its text is written to the details column, replacing it or,
-        with ``append=True``, appended to it.
+        omitted, its text is written to the details column under ``text_mode``.
 
         The ``metadata.delivered_checks`` entries a write introduces or changes
         pass the delivered_check polarity gate first, except on a done or
@@ -11937,8 +11946,8 @@ def create_mcp_server(
         ``description``, ``details``, ``priority`` or ``dependencies`` is
         REFUSED with ``error_type='NoFieldsToUpdateError'`` and writes nothing
         (task 4867): it used to bump ``updated_at`` and report success, hiding
-        an argument that was misnamed and dropped. ``append``, ``metadata_mode``
-        and ``tag`` alone do not make a write.
+        an argument that was misnamed and dropped. ``text_mode='replace'`` and
+        ``tag`` alone do not make a write.
 
         Any string argument carrying raw MCP envelope markup — not just
         ``title``/``description``/``details``/``prompt`` — is REJECTED outright
@@ -11968,11 +11977,9 @@ def create_mcp_server(
             id: Task ID to update
             project_root: Absolute path to project root
             prompt: DEPRECATED — pass structured fields instead.
-            metadata: JSON metadata (object or JSON string). Default behavior
-                is a shallow last-write-wins merge: ``{**existing, **incoming}``.
-                Omitted keys from ``metadata`` are preserved; every supplied key
-                (scalar or list) overwrites wholesale. Use ``metadata_mode`` to
-                change this behavior.  ``allow_mcp_markup=True`` bypasses the
+            metadata: JSON metadata (object or JSON string), landing on the
+                stored blob per ``metadata_mode``, which it requires.
+                ``allow_mcp_markup=True`` bypasses the
                 MCP-markup boundary guard for deliberately quoted markup; it is
                 write-time-only and stripped before the merge, so it is never
                 persisted. It must be a JSON object: a dict, or a JSON string
@@ -11982,9 +11989,9 @@ def create_mcp_server(
                 ``error == 'metadata_not_an_object'``; an array (or a string
                 encoding one) fails argument validation before the tool runs,
                 and ``'null'`` reads as an omitted ``metadata``.
-            metadata_mode: Controls how ``metadata`` is merged with the existing
-                blob. One of:
-                - ``'merge'`` (default when omitted) — shallow last-write-wins.
+            metadata_mode: How ``metadata`` lands on the stored blob; required
+                with ``metadata``, refused without it. One of:
+                - ``'merge'`` — shallow last-write-wins.
                   Omitted keys preserved; supplied keys overwrite wholesale.
                 - ``'additive'`` — recursive list union+dedup, scalar/type-collision
                   OLD-wins. Use for list-append callers (dry_run_proposals, etc.).
@@ -12006,39 +12013,17 @@ def create_mcp_server(
                   after creation only ``declare_defect`` and
                   ``record_defect_outcome`` write them, and every other mode
                   refuses either key outright, echo included.
-            append: DEPRECATED shim. ``True`` → ``'additive'``. A bare
-                ``append=False`` (no ``metadata_mode``) on a metadata write is
-                now **rejected** by the backend — it used to silently whole-blob
-                REPLACE the metadata and wiped a live in-progress task (the
-                task-2180 metadata-wipe incident). To overwrite, pass
-                ``metadata_mode='replace'`` to CONFIRM; to merge, pass
-                ``metadata_mode='merge'`` (or ``append=True``). This value is
-                forwarded raw to the backend, which resolves and enforces the
-                rejection (single-sourced). **Also the only knob that governs
-                ``details``/``prompt`` append** — ``metadata_mode`` does NOT
-                affect the details path, so callers that need details-append
-                must still pass ``append=True``; a bare ``append=False`` with NO
-                metadata is still fine (a details-only replace is not rejected).
-                Aiming ``append=True`` at a column that CANNOT append —
-                ``title``/``description``/``priority`` — is **rejected** by the
-                backend (single-sourced, same as the task-2180 guard above) and
-                surfaces as ``error_type='AppendUnsupportedFieldError'`` naming
-                the offending field(s). It used to be accepted silently and
-                OVERWRITE the column, destroying authored prose in four
-                recorded live repros (task 4039).
+            append: RETIRED. Any value is refused (``append_retired``); resend
+                the ``repaired_call``, which states ``metadata_mode`` and
+                ``text_mode`` instead.
+            text_mode: ``'replace'`` (default) overwrites ``details``/``prompt``;
+                ``'append'`` appends to the stored column. Refused with no
+                ``details``/``prompt`` (``text_mode_without_text``).
             tag: Tag context (optional)
-            title: REPLACE-ONLY. New title (overwrites). Passing it together
-                with ``append=True`` is REJECTED — see ``append`` above.
-            description: REPLACE-ONLY. New description (overwrites — it does
-                NOT append, and never has). Passing it together with
-                ``append=True`` is REJECTED (task 4039). To EXTEND a
-                description: ``get_task`` to read the current text,
-                concatenate locally, then resend the COMPLETE new description
-                with ``append`` omitted.
-            details: New details (overwrites, or appends when ``append=True``)
+            title: REPLACE-ONLY. New title (overwrites).
+            description: REPLACE-ONLY. New description (overwrites).
+            details: New details, replaced or appended per ``text_mode``.
             priority: REPLACE-ONLY. New priority (e.g. "high"/"medium"/"low").
-                Passing it together with ``append=True`` is REJECTED — see
-                ``append`` above.
             status: Not accepted.  Any non-None value is refused
                 (``status_via_update_task``); use ``set_task_status``.
             dependencies: Replacement list of dependency task ids (top-level only).
@@ -12053,7 +12038,7 @@ def create_mcp_server(
             expected_text_fp: The ``task_text_fp`` from the ``get_task`` read
                 taken immediately before composing this write (task 4650).
                 REQUIRED for a recon-stage write that replaces ``description``,
-                or ``details``/``prompt`` without ``append=True``; without it
+                or ``details``/``prompt`` without ``text_mode='append'``; without it
                 that write is rejected with ``ReconTaskTextBaseRequired``.
                 Optional for every other caller, and honoured whenever
                 supplied. A mismatch returns ``TaskTextBaseStale``: the text
@@ -12061,8 +12046,22 @@ def create_mcp_server(
                 returned text and resend with the fresh token. A recon-stage
                 text write's response carries ``text_verified``: True only when
                 a fresh read under the write lock shows the stored field equal
-                to the written text or, under ``append=True``, ending with it.
+                to the written text or, under ``text_mode='append'``, ending with it.
         """
+        # The complete wire argument map, as sent (an argument left at its
+        # default is omitted): a write-mode refusal's repaired_call is built from it.
+        sent_call = {
+            name: value for name, value in {
+                'id': id, 'project_root': project_root, 'prompt': prompt,
+                'metadata': metadata, 'append': append, 'tag': tag,
+                'metadata_mode': metadata_mode, 'text_mode': text_mode,
+                'title': title, 'description': description, 'details': details,
+                'priority': priority, 'status': status, 'dependencies': dependencies,
+                'agent_id': agent_id, 'client_op_id': client_op_id,
+                'expected_text_fp': expected_text_fp,
+            }.items()
+            if value is not None and not (name == 'text_mode' and value == 'replace')
+        }
         identity, _ = _resolve_identity(agent_id, None, ctx)
         agent_id = identity.raw
         if err := _reject_if_ticket_id('id', id):
@@ -12071,6 +12070,11 @@ def create_mcp_server(
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
+
+        modes = resolve_wire_write_modes(sent_call)
+        if isinstance(modes, dict):
+            return modes
+        resolved_metadata_mode, resolved_text_mode = modes
 
         # MCP-markup rejection no longer happens here: task 4458 retired this
         # tool body's in-line gate in favour of the ONE boundary guard — see the
@@ -12114,8 +12118,7 @@ def create_mcp_server(
             metadata=metadata,
             memory_service=memory_service,
             project_root=project_root,
-            metadata_mode=metadata_mode,
-            append=append,
+            metadata_mode=resolved_metadata_mode,
         )
         if _enumeration.rejection is not None:
             return _enumeration.rejection
@@ -12128,8 +12131,8 @@ def create_mcp_server(
             project_root=project_root,
             prompt=prompt,
             metadata=metadata,
-            append=append,
-            metadata_mode=metadata_mode,
+            metadata_mode=resolved_metadata_mode,
+            text_mode=resolved_text_mode,
             tag=tag,
             title=title,
             description=description,

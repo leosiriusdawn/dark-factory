@@ -605,9 +605,9 @@ async def test_update_task_null_metadata_reads_as_omitted_at_mcp_surface(
 ):
     """Through the MCP tool, a 'null' metadata payload is decoded to an
     omitted metadata argument (task 6130): the call writes no metadata, so the
-    stored blob, done_provenance included, is left untouched. With no other
-    field it is a fieldless call, which task 4867 refuses instead of
-    reporting a success that wrote nothing."""
+    stored blob, done_provenance included, is left untouched. The mode sent
+    with it then has no metadata to govern, which the wire refuses (task 9180)
+    instead of reporting a success that wrote nothing."""
     server, interceptor = real_task_stack
     root = str(tmp_path)
     before = await _seed_task_with_done_provenance(interceptor, root)
@@ -615,7 +615,8 @@ async def test_update_task_null_metadata_reads_as_omitted_at_mcp_surface(
     result = await server._tool_manager.call_tool(
         'update_task', {'id': '1', 'project_root': root, 'metadata': 'null', 'metadata_mode': 'merge'},
     )
-    assert result['error_type'] == 'NoFieldsToUpdateError', result
+    assert result['error_type'] == 'WriteModeError', result
+    assert result['error'] == 'metadata_mode_without_metadata'
     assert (await interceptor.get_task('1', root))['metadata'] == before
 
 

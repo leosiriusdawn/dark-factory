@@ -150,7 +150,8 @@ X_ANNOTATION_PREFIX = 'x_'
 # (is this key inside the ``metadata`` dict one the exemption may clear?).
 # The two compose: both must hold for the exemption to apply.
 #
-# ``metadata``/``metadata_mode``/``append`` are specially inspected below
+# ``metadata``/``metadata_mode`` are specially inspected below, and
+# ``text_mode`` alone writes nothing
 # (not merely ignored). ``tag`` selects the tag-scoped row
 # (``WHERE tag = ? AND id = ?`` in ``sqlite_task_backend.update_task``) and
 # is never itself written — addressing, not content. ``status`` is included
@@ -164,7 +165,7 @@ X_ANNOTATION_PREFIX = 'x_'
 # ``**kwargs``) — listed here only so a direct caller of this predicate is
 # not surprised.
 _ANNOTATION_CLEAR_ALLOWED_KWARGS: frozenset[str] = frozenset({
-    'metadata', 'metadata_mode', 'append', 'tag', 'status', 'agent_id',
+    'metadata', 'metadata_mode', 'text_mode', 'tag', 'status', 'agent_id',
 })
 
 # Frozen allowlist (task 2697) of non-load-bearing recon-stage
@@ -731,17 +732,8 @@ def _pure_terminal_annotation_merge(update_kwargs: dict) -> dict | None:
         (any ``update_task`` parameter not on that allowlist, including a
         content-mutating field added after this predicate was written)
         disqualifies unconditionally: fail CLOSED, not open.
-    (b) The effective metadata merge mode is ``'merge'`` — classified inline
-        (``metadata_mode == 'merge'``, or both ``metadata_mode`` and ``append``
-        omitted → the merge default) WITHOUT importing the backend (keeps this
-        module dependency-light). Anything else — an explicit non-merge
-        ``metadata_mode``, or ``append`` in any non-``None`` state (incl.
-        ``append=False``) — is treated as non-merge and disqualifies here. NB:
-        ``sqlite_task_backend._resolve_metadata_mode`` now REJECTS a bare
-        ``append=False`` metadata write outright (the task-2180 metadata-wipe
-        guard) rather than mapping it to 'replace'; that does not affect this
-        predicate, whose own conservative classification already treats
-        ``append=False`` as non-merge → disqualify. ``replace`` would clobber
+    (b) ``metadata_mode == 'merge'``. Any other value, a missing mode
+        included, disqualifies: fail closed. ``replace`` would clobber
         load-bearing keys; ``additive`` cannot overwrite/clear the target key
         (scalar-collision old-wins) — only ``merge`` both preserves other keys
         and overwrites the target.
@@ -755,10 +747,7 @@ def _pure_terminal_annotation_merge(update_kwargs: dict) -> dict | None:
     ):
         return None
 
-    metadata_mode = update_kwargs.get('metadata_mode')
-    append = update_kwargs.get('append')
-    is_merge_mode = metadata_mode == 'merge' or (metadata_mode is None and append is None)
-    if not is_merge_mode:
+    if update_kwargs.get('metadata_mode') != 'merge':
         return None
 
     parsed = raw_metadata_dict(

@@ -26,6 +26,7 @@ from shared.cancel_dispositions import (
     parse_superseded_by,
     rows_to_json,
 )
+from shared.task_metadata_wire import MetadataMode
 from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.cancel_children_gate import ExecutionOutcome
@@ -121,7 +122,7 @@ class BackstopTasks(Protocol):
         project_root: str,
         *,
         metadata: str,
-        metadata_mode: str,
+        metadata_mode: MetadataMode,
         agent_id: str | None = None,
     ) -> dict: ...
 

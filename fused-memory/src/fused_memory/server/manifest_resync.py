@@ -62,6 +62,7 @@ from shared.capability_manifest import (
     tracked_sidecar_blobs,
 )
 from shared.delivered_check_polarity import GATE_REF
+from shared.task_metadata_wire import MetadataMode
 from shared.task_statuses import TERMINAL
 
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
@@ -245,7 +246,7 @@ class ResyncTaskStore(Protocol):
 
     async def update_task(
         self, task_id: str, project_root: str, *, agent_id: str | None = None, metadata: str,
-        metadata_mode: str,
+        metadata_mode: MetadataMode,
     ) -> object: ...
 
 

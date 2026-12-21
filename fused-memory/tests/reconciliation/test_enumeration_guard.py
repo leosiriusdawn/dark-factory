@@ -97,11 +97,13 @@ async def run_gate(
     description: str | None = None,
     agent_id: str | None = RECON_AGENT,
     is_filing: bool = False,
-    metadata_mode: str | None = None,
+    metadata_mode: str | None = 'merge',
 ) -> EnumerationGateResult:
-    """*is_filing* picks the entry point; only an update takes a merge mode."""
+    """*is_filing* picks the entry point; only an update takes a merge mode.
+
+    An update defaults to 'merge', the mode the wire requires with metadata."""
     if is_filing:
-        assert metadata_mode is None, 'a filing has no merge'
+        assert metadata_mode == 'merge', 'a filing has no merge'
         return await enumeration_gate_for_filing(
             agent_id=agent_id,
             description=description,
