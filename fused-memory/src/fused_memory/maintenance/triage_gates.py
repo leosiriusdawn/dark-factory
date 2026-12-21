@@ -1053,7 +1053,7 @@ def _canary(ctx: _Context) -> RolloutDecision:
         cut = search.cut
     cohort = ctx.arm_ops(Arm.TREATED, before=cut)
     changed = [op for op in cohort if op.changed]
-    metrics |= _arm_counts('treated.', cohort)
+    metrics |= _arm_counts('treated.', cohort) | _arm_counts('control.', ctx.arm_ops(Arm.CONTROL, before=cut))
     if (owed := _await_or_expire(ctx, cohort, cut + policy.evidence_grace, metrics, cut=cut)) is not None:
         return owed
     timing_metrics, timing_findings = _timing(ctx, cohort, prefix='treated.')
