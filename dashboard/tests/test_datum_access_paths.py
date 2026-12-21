@@ -320,6 +320,13 @@ _GRANTS: tuple[AccessGrant, ...] = (
         'decision 17). It reads one row of the snapshot unit\'s row query '
         '(task 6321). The ONE named exemption.',
     ),
+    AccessGrant(
+        'api/health.py', 'traverse_task_read', frozenset({'fetch_task_page'}),
+        'the /healthz MCP fan-out liveness probe reads raw and uncached by '
+        'design: a stored value would mask the wedge it detects (PRD '
+        'decision 17). It reads one row of the snapshot unit\'s row query '
+        '(task 6321). The ONE named exemption.',
+    ),
 )
 
 
