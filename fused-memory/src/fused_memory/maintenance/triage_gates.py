@@ -44,7 +44,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from fractions import Fraction
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, Generic, TypeVarTuple
 
 from fused_memory.maintenance.triage_audit import AuditRefusal, OpFlag
 from fused_memory.maintenance.triage_cohort import (
@@ -857,10 +857,11 @@ def _ceiling(
 
 #: One gate's published metrics and findings.
 _Judged = tuple[dict[str, MetricValue], list[GateFinding]]
+_Ts = TypeVarTuple('_Ts')
 
 
 @dataclass(frozen=True)
-class _RateGate:
+class _RateGate(Generic[*_Ts]):
     """One sample-rate limit: the health values it reads and how it judges them (PRD §6).
 
     The judge receives exactly ``inputs(health)``, so each gate names its
@@ -869,9 +870,8 @@ class _RateGate:
 
     reason: GateReason
     #: The OperationalHealth values the gate reads, in the judge's argument order.
-    inputs: Callable[[OperationalHealth], tuple[object, ...]]
-    #: Called as ``judge(ctx, *inputs(health))``.
-    judge: Callable[..., _Judged]
+    inputs: Callable[[OperationalHealth], tuple[*_Ts]]
+    judge: Callable[[_Context, *_Ts], _Judged]
     #: An optional measurement's absence is never a missing one; else any None input is unmeasured.
     optional: bool = False
 
@@ -882,9 +882,14 @@ class _RateGate:
         return not self.optional and any(value is None for value in self.inputs(health))
 
 
-def _rate_gates(*, add_latency: bool) -> tuple[_RateGate, ...]:
+#: A rate gate of any input shape.
+_AnyRateGate = _RateGate[*tuple[Any, ...]]
+
+
+def _rate_gates(*, add_latency: bool) -> tuple[_AnyRateGate, ...]:
     """The window's sample-rate limits, in publishing order; add latency only where *add_latency*."""
-    gates = [
+    # Unannotated on purpose: an expected type such as _AnyRateGate solves _Ts to Any and unchecks each judge.
+    gates = (
         _RateGate(
             GateReason.FAIL_OPEN_RISE,
             lambda health: (health.fail_open, health.baseline_fail_open),
@@ -922,20 +927,21 @@ def _rate_gates(*, add_latency: bool) -> tuple[_RateGate, ...]:
             ),
             optional=True,
         ),
-    ]
-    if add_latency:
-        gates.append(_RateGate(
-            GateReason.ADD_LATENCY,
-            lambda health: (health.add_p95_extra_ms,),
-            lambda ctx, extra_ms: _ceiling(
-                GateReason.ADD_LATENCY, extra_ms, ctx.policy.max_add_p95_extra_ms, 'add_p95_extra_ms',
-            ),
-        ))
-    return tuple(gates)
+    )
+    if not add_latency:
+        return gates
+    add = _RateGate(
+        GateReason.ADD_LATENCY,
+        lambda health: (health.add_p95_extra_ms,),
+        lambda ctx, extra_ms: _ceiling(
+            GateReason.ADD_LATENCY, extra_ms, ctx.policy.max_add_p95_extra_ms, 'add_p95_extra_ms',
+        ),
+    )
+    return (*gates, add)
 
 
 def _operations(
-    ctx: _Context, health: OperationalHealth, gates: Sequence[_RateGate],
+    ctx: _Context, health: OperationalHealth, gates: Sequence[_AnyRateGate],
 ) -> tuple[dict[str, MetricValue], list[GateFinding]]:
     """The window's operational limits beyond the ops' own costs (PRD §6)."""
     return _merge([*(gate.judged(ctx, health) for gate in gates), _health_facts(health)])
@@ -957,7 +963,7 @@ def _health_facts(health: OperationalHealth) -> tuple[dict[str, MetricValue], li
     return _merge(parts)
 
 
-def _unmeasured_rates(health: OperationalHealth, gates: Sequence[_RateGate]) -> list[GateFinding]:
+def _unmeasured_rates(health: OperationalHealth, gates: Sequence[_AnyRateGate]) -> list[GateFinding]:
     """*gates* whose measurement is absent.
 
     A window too sparse to judge a rate still fails closed on a rate that was
