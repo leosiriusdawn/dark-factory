@@ -42,7 +42,14 @@ from escalation.classify import (
     effective_benign,
     resolver_tier,
 )
-from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, Escalation, ResolutionClassRequired
+from escalation.models import (
+    RESOLUTION_CLASS_REQUIRED_CODE,
+    Escalation,
+    EscalationStatus,
+    ResolutionClassRequired,
+    ResolveAction,
+    UnknownEscalationValue,
+)
 from escalation.queue import (
     _MAX_ROOT_CAUSE_VARIANTS,
     AmendmentOutcome,
@@ -9692,3 +9699,59 @@ class TestLevel2ResolutionClassRequired:
 
         assert esc.to_dict() == before
         assert queue.get('esc-2-1') is None
+
+
+class TestQueueWritersWriteMembers:
+    """The queue's writers never persist an unparseable record and write members (task 9687)."""
+
+    def test_resolve_refuses_an_unknown_action_before_writing(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+        queue.submit(esc)
+        path = queue.queue_dir / 'esc-1-1.json'
+        before = path.read_bytes()
+
+        with pytest.raises(UnknownEscalationValue) as excinfo:
+            queue.resolve(esc.id, 'r', resolution_action='bogus')
+
+        assert excinfo.value.field == 'resolution_action'
+        assert path.read_bytes() == before
+        stored = queue.get(esc.id)
+        assert stored is not None and stored.status is EscalationStatus.PENDING
+
+    def test_dismiss_writes_members(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+        queue.submit(esc)
+
+        closed = queue.resolve(esc.id, 'r', dismiss=True, resolution_action='close_only')
+
+        assert closed is not None
+        assert closed.status is EscalationStatus.DISMISSED
+        assert closed.resolution_action is ResolveAction.CLOSE_ONLY
+
+    def test_plain_resolve_writes_the_resolved_member(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+        queue.submit(esc)
+
+        closed = queue.resolve(esc.id, 'r')
+
+        assert closed is not None and closed.status is EscalationStatus.RESOLVED
+
+    def test_park_writes_the_park_member(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1', level=1)
+        queue.submit(esc)
+
+        parked = queue.park(esc.id, 'p')
+
+        assert parked is not None and parked.resolution_action is ResolveAction.PARK
+
+    def test_submit_resolved_writes_the_resolved_member(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+
+        filed = queue.submit_resolved(esc, 'closed at filing', resolved_by='interactive')
+
+        assert filed.status is EscalationStatus.RESOLVED
