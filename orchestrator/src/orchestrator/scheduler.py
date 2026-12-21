@@ -7962,7 +7962,11 @@ class Scheduler:
         same scan body as the scored phase (:meth:`_scan`), so a pinned-tier
         candidate gets the park-borrowing retry in pin order.  A pin
         dispatch settles whatever its task earned as a scored candidate
-        (``_settle_fairness_on_dispatch``) and bumps no skip.
+        (``_settle_fairness_on_dispatch``).  Fairness is unchanged by a pin
+        (D6): the score-top, the best live candidate by score alone, is taken
+        before the scan, and a pinned-tier winner other than it bumps its
+        skip, exactly as a scored winner would; a scan with no winner bumps
+        nobody here, since the scored phase still runs.
 
         On a lock conflict the scan falls through to the next entry.  The
         first ``pin_reservation_max_active`` lock-blocked, non-deterministic
@@ -8007,7 +8011,7 @@ class Scheduler:
         if not pinned:
             return _CONTINUE
         heads = PinHeads(reservable, cap=self.config.pin_reservation_max_active)
-        outcome = await self._scan(ctx, pinned, top=None, heads=heads)
+        outcome = await self._scan(ctx, pinned, top=self._score_top(ctx), heads=heads)
         return outcome if isinstance(outcome, TickOutcome) else _CONTINUE
 
     @staticmethod
@@ -8363,12 +8367,13 @@ class Scheduler:
         # entry in the scan too: confirming a winner (_confirm_claim) can
         # suspend it.  A pin or timed gate the store refused earlier this
         # tick is not claimed and re-read a second time.
-        live = [entry for entry in ranking.by_score if self._live(ctx, entry.task_id)]
-        if not live:
+        top = self._score_top(ctx)
+        if top is None:
             return TickOutcome(None)
 
         # DEBUG: log the top 3 so α/β tuning is post-hoc diagnosable.
         if logger.isEnabledFor(logging.DEBUG):
+            live = [entry for entry in ranking.by_score if self._live(ctx, entry.task_id)]
             logger.debug(
                 'acquire_next top candidates: %s',
                 [
@@ -8377,7 +8382,6 @@ class Scheduler:
                 ],
             )
 
-        top = live[0]
         entries = ranking.unpinned() if ctx.scope is DispatchScope.ANY else ranking.by_rank
         outcome = await self._scan(ctx, entries, top=top, heads=None)
         if isinstance(outcome, TickOutcome):
@@ -8393,6 +8397,13 @@ class Scheduler:
     def _live(self, ctx: TickContext, task_id: str) -> bool:
         """Not started since the ready list was built, and not dropped by a store re-read this tick."""
         return task_id not in self._dispatched and task_id not in ctx.dropped_at_confirmation
+
+    def _score_top(self, ctx: TickContext) -> _Ranked | None:
+        """The tick's score-top: its best live candidate by score alone, pinned-tier or not, the one a winner passes over (D6)."""
+        return next(
+            (entry for entry in self._ranking(ctx).by_score if self._live(ctx, entry.task_id)),
+            None,
+        )
 
     def _ranking(self, ctx: TickContext) -> _Ranking:
         """The tick's ranked candidates, scored once per tick (so the anchor-coverage gate runs at most once).

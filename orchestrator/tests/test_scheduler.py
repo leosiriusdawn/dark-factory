@@ -6370,7 +6370,10 @@ class TestPinDispatch:
 
         A is pinned pin_order=1 but its module (compiler/src) is already held by 'seed'.
         B is pinned pin_order=2 with a free module (eval/src).
-        Result: B is dispatched.  A accumulates NO skip bookkeeping.
+        Result: B is dispatched.  A, the score-top (equal score, smaller id),
+        accrues exactly one skip: a pin changes nobody's fairness, so the
+        best-scored candidate accrues a skip on a tick where a pinned-tier
+        candidate dispatches (plans/priority-at-later-gates-prd.md D6, task 9939).
         """
         from shared.scheduler_overrides import OverrideStore
 
@@ -6415,15 +6418,14 @@ class TestPinDispatch:
         assert result is not None
         assert result.task_id == 'B'
 
-        # A must have accumulated NO skip bookkeeping.
-        assert scheduler._skip_count.get('A', 0) == 0
+        # A, the passed-over score-top, accrues one skip (D6).
+        assert scheduler._skip_count == {'A': 1}
 
-        # No task_skipped event must have been emitted for A.
         skipped_for_a = [
-            e for e in event_store.events
+            e[1]['data']['skip_count'] for e in event_store.events
             if e[0] == EventType.task_skipped.value and e[1].get('task_id') == 'A'
         ]
-        assert skipped_for_a == [], f'Unexpected task_skipped events for A: {skipped_for_a}'
+        assert skipped_for_a == [1]
 
 
 class TestOverrideGCIntegration:

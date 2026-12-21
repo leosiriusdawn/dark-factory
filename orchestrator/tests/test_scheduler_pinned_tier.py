@@ -322,11 +322,13 @@ async def test_the_score_top_accrues_a_skip_when_a_pinned_tier_candidate_dispatc
     first = await w.scheduler.acquire_next()
     assert first is not None and first.task_id == 'A1'
     assert _skips(w) == {'C': 1}
+    assert [
+        (d['skip_count'], d['priority']) for d in event_data_for(w.store, 'task_skipped', 'C')
+    ] == [(1, 'critical')]
 
     second = await w.scheduler.acquire_next()
     assert second is not None and second.task_id == 'A2'
     assert _skips(w) == {'C': 2}
-    assert [d['skip_count'] for d in event_data_for(w.store, 'task_skipped', 'C')] == [1, 2]
 
 
 @pytest.mark.asyncio
