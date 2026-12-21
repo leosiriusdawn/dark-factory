@@ -67,11 +67,7 @@ from fused_memory.maintenance.link_heal_store import (
     LinkHealStore,
     text_sha256,
 )
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 
 OTHER_PARENT = '33333333-3333-4333-8333-333333333333'
 GRANDPARENT = '44444444-4444-4444-8444-444444444444'

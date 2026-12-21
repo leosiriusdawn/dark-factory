@@ -36,13 +36,13 @@ from fused_memory.maintenance.link_heal_ledger import (
     RunSource,
     UnknownRun,
 )
-from fused_memory.memory_metadata import TRIAGE_CONTESTED_METADATA_KEY
-from fused_memory.server.grouped_read import (
+from fused_memory.memory_metadata import (
     AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
     PARENT_ID_KEY,
     SIGHTING_KIND,
+    TRIAGE_CONTESTED_METADATA_KEY,
 )
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 
 @pytest_asyncio.fixture

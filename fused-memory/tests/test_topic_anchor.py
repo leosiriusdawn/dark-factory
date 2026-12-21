@@ -17,19 +17,26 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _child_rule_cases import NOT_A_CHILD
 from _topic_anchor_payloads import CANONICAL_BODY, CANONICAL_ID, TOPIC, canonical_payload
 from shared.testing_virtual_clock import virtual_clock_test
 
+from fused_memory.memory_metadata import CHILD_KINDS
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.services.topic_anchor import (
-    _CHILD_KINDS,
     _DEFAULT_TOPIC_ANCHOR_ENABLED,
     _MAX_ANCHOR_TOPICS,
     apply_topic_anchor,
     extract_anchor_topics,
     resolve_topic_anchor_enabled,
     select_canonical_payload,
+)
+
+# Only a mapping can stand as a scroll payload's metadata; the non-mapping
+# rows are pinned by memory_metadata's own TestChildParentId.
+_NOT_A_CHILD_MAPPINGS = tuple(
+    (label, meta) for label, meta in NOT_A_CHILD if isinstance(meta, dict)
 )
 
 
@@ -288,22 +295,28 @@ class TestSelectCanonicalPayload:
         different record than the one the pin selected.  Exclude at selection
         time rather than relying on well-formed writes.
         """
-        for kind in sorted(_CHILD_KINDS):
+        for kind in sorted(CHILD_KINDS):
             payloads = [_payload('c1', kind=kind, parent_id='parent-uuid-0001')]
 
             assert select_canonical_payload(
                 payloads, allowed_categories=None, include_planned=False
             ) is None, f'child-shaped {kind} must not be pinned'
 
-    def test_child_kinds_matches_the_grouped_read_registry(self):
-        """Anti-drift pin on a duplication that task 6720 removes.
+    @pytest.mark.parametrize(
+        ('label', 'meta'),
+        _NOT_A_CHILD_MAPPINGS,
+        ids=[label for label, _ in _NOT_A_CHILD_MAPPINGS],
+    )
+    def test_the_shared_not_a_child_table_is_pinnable(self, label, meta):
+        """Every mapping shape the child rule calls 'not a child' stays pinnable."""
+        payloads = [_payload('c1', **meta)]
 
-        The constant is restated locally until then; this assertion is what
-        stops the two copies drifting apart silently.
-        """
-        from fused_memory.server.grouped_read import CHILD_KINDS
+        selected = select_canonical_payload(
+            payloads, allowed_categories=None, include_planned=False
+        )
 
-        assert _CHILD_KINDS == CHILD_KINDS
+        assert selected is not None, label
+        assert selected['id'] == 'c1', label
 
     def test_child_kind_without_parent_id_is_not_child_shaped(self):
         """BOTH halves are required — a kind alone cannot be suppressed upward."""

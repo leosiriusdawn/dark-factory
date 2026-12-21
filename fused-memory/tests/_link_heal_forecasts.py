@@ -17,7 +17,7 @@ from _link_heal_harness import DEFAULT_LIMITS, FakeAdjudicator, LinkHealHarness
 
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.link_heal_executor import RunLimits
-from fused_memory.server.grouped_read import SIGHTING_KIND
+from fused_memory.memory_metadata import SIGHTING_KIND
 
 IN_WINDOW_AGE = timedelta(hours=12)
 

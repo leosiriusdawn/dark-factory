@@ -24,11 +24,10 @@ from enum import StrEnum
 from typing import Any, Protocol
 
 from fused_memory.maintenance.link_heal_store import text_sha256
-from fused_memory.memory_metadata import related_note_reference
+from fused_memory.memory_metadata import child_parent_id, related_note_reference
 from fused_memory.models.enums import SourceStore
 from fused_memory.server.grouped_read import (
     amendment_clip,
-    child_parent_id,
     nested_entry_metadata,
     represented_child_ids,
     require_positive_text_cap,

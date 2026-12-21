@@ -109,6 +109,7 @@ from fused_memory.utils.validation import is_full_uuid
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'AMENDMENT_KIND',
     'BLESSED_METADATA_KEYS',
     'CHILD_KINDS',
     'KIND_REGISTRY',
@@ -121,6 +122,7 @@ __all__ = [
     'MetadataViolation',
     'ORCHESTRATOR_COMPLETION_SOURCE',
     'PARENT_ID_DEAD_CODE',
+    'PARENT_ID_KEY',
     'PARENT_ID_UNAVAILABLE_CODE',
     'ParentHasChildrenError',
     'RECONCILIATION_COMPLETION_ECHO_MARKER',
@@ -130,6 +132,7 @@ __all__ = [
     'RESERVED_VOCABULARY_KEYS',
     'SERVER_OWNED_KEYS',
     'SERVER_STAMPED_KEYS',
+    'SIGHTING_KIND',
     'SUPERSEDED_BY_METADATA_KEY',
     'TASK_LINKS_KEY',
     'TASK_LINK_RELATIONS_KEY',
@@ -139,6 +142,7 @@ __all__ = [
     'TOPIC_SLUG_RE',
     'TRIAGE_CONTESTED_METADATA_KEY',
     'check_canonical_routing',
+    'child_parent_id',
     'classify_unknown_keys',
     'declaration',
     'is_canonical',
@@ -225,7 +229,35 @@ def normalize_supersedes(value: Any) -> list[Any]:
 #: to a parent: the V1 child kinds, triage attach outcomes only.  Both were
 #: confirmed ABSENT from the live corpus, so :data:`KIND_REGISTRY` unions them
 #: in explicitly (its BLOCK 3) rather than inheriting them from the census.
-CHILD_KINDS: frozenset[str] = frozenset({'amendment', 'sighting'})
+AMENDMENT_KIND = 'amendment'
+SIGHTING_KIND = 'sighting'
+CHILD_KINDS: frozenset[str] = frozenset({AMENDMENT_KIND, SIGHTING_KIND})
+
+#: The metadata key carrying the parent's full-UUID id: shape-validated here
+#: (``invalid_parent_id_shape``), liveness-validated at the write seam
+#: (task 3197, :func:`parent_liveness_violation`).
+PARENT_ID_KEY = 'parent_id'
+
+
+def child_parent_id(meta: Mapping[str, Any] | None) -> str | None:
+    """The parent id *meta* points at, or ``None`` when it is not a child's.
+
+    The one definition of "is this Mem0 record a child, and of what". A child
+    is identified STRICTLY by ``parent_id`` plus a child ``kind`` (D5): a
+    shared ``topic`` is not a grouping key. Callers read raw payloads, so any
+    malformed shape means "not a child": a non-mapping *meta*, a non-``str``
+    ``kind`` (hashable or not), a kind outside :data:`CHILD_KINDS`, or a
+    ``parent_id`` that is not a non-empty ``str``.
+    """
+    if not isinstance(meta, Mapping):
+        return None
+    kind = meta.get('kind')
+    if not isinstance(kind, str) or kind not in CHILD_KINDS:
+        return None
+    parent_id = meta.get(PARENT_ID_KEY)
+    if isinstance(parent_id, str) and parent_id:
+        return parent_id
+    return None
 
 
 #: The registry of Mem0 ``metadata.kind`` values (PRD D3), FROZEN BY
@@ -740,7 +772,7 @@ RESERVED_VOCABULARY_KEYS: frozenset[str] = frozenset({
     'topic',
     'canonical',
     'kind',
-    'parent_id',
+    PARENT_ID_KEY,
     'supersedes',
 })
 
@@ -1248,7 +1280,7 @@ def parent_liveness_violation(parent_id: Any, *, code: str) -> MetadataViolation
             f'{sorted(_PARENT_LIVENESS_RULES)}'
         ) from None
     return _violation(
-        'parent_id', code, rule.format(parent_id=parent_id), fatal=True
+        PARENT_ID_KEY, code, rule.format(parent_id=parent_id), fatal=True
     )
 
 
@@ -1462,11 +1494,11 @@ def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
     # `parent_liveness_violation()` above; it fires only when the shape
     # check below has PASSED, so no store round-trip is ever spent on an id
     # no store could resolve.  See the SCOPE section of the docstring.
-    if 'parent_id' in meta:
-        parent_id = meta['parent_id']
+    if PARENT_ID_KEY in meta:
+        parent_id = meta[PARENT_ID_KEY]
         if not is_full_uuid(parent_id):
             violations.append(_violation(
-                'parent_id',
+                PARENT_ID_KEY,
                 'invalid_parent_id_shape',
                 f'parent_id {parent_id!r} must be a canonical full-UUID string '
                 f'(shape only — liveness is resolved at the write seam, '

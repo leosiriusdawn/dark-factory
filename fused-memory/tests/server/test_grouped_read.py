@@ -26,25 +26,23 @@ from _mem0_record_shapes import mem0_record, raw_record
 
 from fused_memory.backends.mem0_client import MEM0_MANAGED_METADATA_KEYS
 from fused_memory.memory_metadata import (
+    AMENDMENT_KIND,
+    CHILD_KINDS,
     KIND_REGISTRY,
+    SIGHTING_KIND,
     validate_memory_metadata,
 )
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
     AMENDMENT_LIST_CAP,
-    CHILD_KINDS,
     CHILDREN_UNAVAILABLE_KEY,
     CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
     PARENT_UNAVAILABLE_KEY,
     PARENT_UNRESOLVED_KEY,
-    SIGHTING_KIND,
     _suppress_child,
     amendment_text,
     build_grouped_document,
-    child_parent_id,
     group_memory_document,
     group_search_results,
     is_contested_child,
@@ -992,33 +990,6 @@ class TestIsContestedChild:
         assert is_contested_child({CONTESTED_METADATA_KEY: False}) is False
         assert is_contested_child({CONTESTED_METADATA_KEY: None}) is False
         assert is_contested_child(None) is False
-
-
-class TestChildParentId:
-    """The definition of 'is this Mem0 record a child' (D5)."""
-
-    @pytest.mark.parametrize('kind', sorted(CHILD_KINDS))
-    def test_a_child_kind_with_a_str_parent_returns_the_parent(self, kind):
-        assert child_parent_id({'kind': kind, PARENT_ID_KEY: 'p1'}) == 'p1'
-
-    _NOT_A_CHILD = [
-        ('no metadata', None),
-        ('empty metadata', {}),
-        ('parent without kind', {PARENT_ID_KEY: 'p1'}),
-        ('kind outside CHILD_KINDS', {'kind': 'note', PARENT_ID_KEY: 'p1'}),
-        ('kind None', {'kind': None, PARENT_ID_KEY: 'p1'}),
-        ('parent absent', {'kind': SIGHTING_KIND}),
-        ('parent None', {'kind': SIGHTING_KIND, PARENT_ID_KEY: None}),
-        ('parent empty', {'kind': SIGHTING_KIND, PARENT_ID_KEY: ''}),
-        ('parent int', {'kind': SIGHTING_KIND, PARENT_ID_KEY: 7}),
-        ('parent list', {'kind': AMENDMENT_KIND, PARENT_ID_KEY: ['p1']}),
-    ]
-
-    @pytest.mark.parametrize(
-        ('label', 'meta'), _NOT_A_CHILD, ids=[label for label, _ in _NOT_A_CHILD]
-    )
-    def test_anything_else_is_not_a_child(self, label, meta):
-        assert child_parent_id(meta) is None, label
 
 
 class TestChildReadFaultContainment:

@@ -6,8 +6,8 @@ holds rows 0-5, and :data:`_VERDICT_TABLE` plus the half-link children guard in
 :func:`_verdict_row` hold the rest. Row 0 detaches an orchestrator completion
 record linked as a child. The orchestrator writes no link key, so triage
 stamped such a record's contest too, which is why row 0 outranks row 2. The
-kinds and the contested key are imported from ``server/grouped_read.py`` and
-never respelled.
+kinds are imported from ``memory_metadata.py`` and the contested key from
+``server/grouped_read.py``, never respelled.
 
 Row 2 protects a hand-declared contest only; a contest stamped by write triage
 (``TRIAGE_CONTESTED_METADATA_KEY``) is adjudicated and healed by detach only
@@ -39,16 +39,14 @@ from fused_memory.maintenance.link_heal_store import (
     StoreReadFailed,
 )
 from fused_memory.memory_metadata import (
+    AMENDMENT_KIND,
+    CHILD_KINDS,
+    PARENT_ID_KEY,
+    SIGHTING_KIND,
     TRIAGE_CONTESTED_METADATA_KEY,
     is_orchestrator_completion_record,
 )
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    CHILD_KINDS,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 KIND_KEY = 'kind'
 PEER_KIND = 'peer'
