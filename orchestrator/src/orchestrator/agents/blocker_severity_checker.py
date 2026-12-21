@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypeVar
 
 from orchestrator.agents.roles import AgentRole
 
@@ -120,17 +120,14 @@ class InvalidVerdict(ValueError):
     """The checker's output departs from the schema or does not cover exactly the findings."""
 
 
-_ENUM_FIELDS: Mapping[str, type[StrEnum]] = MappingProxyType({
-    'verdict': CheckerVerdict,
-    'introduced_by_change': IntroducedByChange,
-    'severity_opinion': SeverityOpinion,
-    'confidence': Confidence,
-})
-_ENTRY_FIELDS = ('id', *_ENUM_FIELDS, 'evidence')
+_E = TypeVar('_E', bound=StrEnum)
+
+_ENTRY_FIELDS = (
+    'id', 'verdict', 'introduced_by_change', 'severity_opinion', 'confidence', 'evidence',
+)
 
 
-def _enum_value(entry: Mapping, field: str) -> Any:
-    enum = _ENUM_FIELDS[field]
+def _enum_value(entry: Mapping[str, Any], field: str, enum: type[_E]) -> _E:
     value = entry[field]
     try:
         return enum(value)
@@ -150,10 +147,10 @@ def _parse_entry(entry: object) -> FindingVerdict:
         raise InvalidVerdict(f'verdict entry {entry["id"]!r}: id and evidence must be strings')
     return FindingVerdict(
         finding_id=entry['id'],
-        verdict=_enum_value(entry, 'verdict'),
-        introduced_by_change=_enum_value(entry, 'introduced_by_change'),
-        severity_opinion=_enum_value(entry, 'severity_opinion'),
-        confidence=_enum_value(entry, 'confidence'),
+        verdict=_enum_value(entry, 'verdict', CheckerVerdict),
+        introduced_by_change=_enum_value(entry, 'introduced_by_change', IntroducedByChange),
+        severity_opinion=_enum_value(entry, 'severity_opinion', SeverityOpinion),
+        confidence=_enum_value(entry, 'confidence', Confidence),
         evidence=entry['evidence'],
     )
 
