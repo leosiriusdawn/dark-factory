@@ -8,6 +8,11 @@ override store, age anchors from its first-eligible stamps; the lane and the
 admission gate write every row read back here. Row 5 is void (PRD §6.4, note
 of 2026-11-20): no fronted suspect list exists, and rows 1-4 cover the
 suspect-free pool order.
+
+``TestPinTierBoundary`` carries rows 15-20 and 24: a pin reaches its unfinished
+prerequisites at all three gates. Its lock contention comes only from holder
+tasks the scheduler itself dispatched, and its hold history only from their
+real dispatch-to-release spans.
 """
 from __future__ import annotations
 
@@ -34,6 +39,7 @@ from _orch_helpers import HermeticMcpSession, wait_responsive
 from _poll_responsive import poll_responsive
 from escalation.queue import EscalationQueue
 from shared.scheduler_overrides import OverrideStore
+from shared.scheduler_state import PinQueueEntry, SchedulerStateSnapshot
 
 from orchestrator.config import (
     GitConfig,
@@ -141,10 +147,12 @@ class _SchedulerRig:
 
     def __init__(
         self, root: Path, project_root: Path, tasks: list[dict[str, Any]], *, starts_hours_ago: float,
+        watchdog: StarvationWatchdogConfig | None = None,
     ) -> None:
         self.now = datetime.now(UTC)
         self.root = root
         self.project_root = project_root
+        self.watchdog = watchdog or StarvationWatchdogConfig(enabled=False)
         self.store = _TaskStore(tasks)
         self._constructed_wall = self.now - timedelta(hours=starts_hours_ago)
         self.wall = [self._constructed_wall]
@@ -158,11 +166,12 @@ class _SchedulerRig:
             project_root=self.project_root,
             max_per_module=1,
             psi_admission=PsiAdmissionConfig(enabled=False),
-            starvation_watchdog=StarvationWatchdogConfig(enabled=False),
+            starvation_watchdog=self.watchdog,
         )
+        self.event_store = EventStore(self.root / 'runs.db', 'run-9940')
         return Scheduler(
             config,
-            event_store=EventStore(self.root / 'runs.db', 'run-9940'),
+            event_store=self.event_store,
             mcp_session=self.store,
             time_source=lambda: self.mono[0],
             wall_time_source=lambda: self.wall[0],
@@ -200,8 +209,30 @@ class _SchedulerRig:
         self.scheduler.release(task_id)
         self.store.set_status(task_id, status)
 
-    def pin(self, task_id: str) -> None:
-        self.overrides.set_override(str(self.project_root), task_id, pinned=True)
+    async def hold(self, task_id: str, file: str, secs: float) -> None:
+        """Dispatch a fresh task on *file*, hold it *secs*, then finish it: one real hold span."""
+        self.store.tasks.append(_task(task_id, 'medium', files=[file]))
+        assert await self.tick() == task_id
+        self.advance(secs)
+        self.finish(task_id)
+
+    def pin(self, task_id: str, *, pin_order: int | None = None) -> None:
+        self.overrides.set_override(str(self.project_root), task_id, pinned=True, pin_order=pin_order)
+
+    def unpin(self, task_id: str) -> None:
+        self.overrides.clear_override(str(self.project_root), task_id, 'pinned')
+
+    def reserve_now(self, task_id: str) -> None:
+        self.overrides.set_override(str(self.project_root), task_id, reserve_now=True)
+
+    def pin_order_of(self, task_id: str) -> int | None:
+        return self.overrides.get_overrides(str(self.project_root))[task_id].pin_order
+
+    def snapshot(self) -> SchedulerStateSnapshot:
+        return self.scheduler.get_state_snapshot()
+
+    def events(self, event_type: EventType) -> list[tuple[str, dict[str, Any]]]:
+        return [(event['task_id'], event['data']) for event in self.event_store.fetch_events_by_type(event_type)]
 
     async def restart(self) -> Scheduler:
         """Stop this Scheduler and build a second over the same stores and state file, as a restart does."""
@@ -404,10 +435,13 @@ class _Legs:
 class _Boundary:
     """One row's world: the lane scene, a scheduler over it, and an escalation queue."""
 
-    def __init__(self, root: Path, tasks: list[dict[str, Any]], *, starts_hours_ago: float) -> None:
+    def __init__(
+        self, root: Path, tasks: list[dict[str, Any]], *, starts_hours_ago: float,
+        watchdog: StarvationWatchdogConfig | None = None,
+    ) -> None:
         self.root = root
         self.scene = _LaneScene(root)
-        self.rig = _SchedulerRig(root, self.scene.repo, tasks, starts_hours_ago=starts_hours_ago)
+        self.rig = _SchedulerRig(root, self.scene.repo, tasks, starts_hours_ago=starts_hours_ago, watchdog=watchdog)
         self.escalations = EscalationQueue(root / 'esc')
         self.merge_streak = _streak(PriorityGate.MERGE_POOL, self.escalations)
         self.verify_streak = _streak(PriorityGate.VERIFY_ADMISSION, self.escalations)
@@ -453,9 +487,12 @@ class _Worlds:
         self._root = root
         self._opened: list[_Boundary] = []
 
-    def open(self, tasks: list[dict[str, Any]], *, starts_hours_ago: float = 0.0) -> _Boundary:
+    def open(
+        self, tasks: list[dict[str, Any]], *, starts_hours_ago: float = 0.0,
+        watchdog: StarvationWatchdogConfig | None = None,
+    ) -> _Boundary:
         assert not self._opened, 'one world a row'
-        self._opened.append(_Boundary(self._root, tasks, starts_hours_ago=starts_hours_ago))
+        self._opened.append(_Boundary(self._root, tasks, starts_hours_ago=starts_hours_ago, watchdog=watchdog))
         return self._opened[-1]
 
     async def aclose(self) -> None:
@@ -828,3 +865,47 @@ class TestPriorityGatesBoundary:
         for tid in unknown:
             await legs.pass_through(tid, task_id=tid)
         assert _unknown_tier_l1s(world.escalations) == [_UNKNOWN_TIER_VERIFY_ADMISSION]
+
+
+def _ids(entries: tuple[PinQueueEntry, ...]) -> list[str]:
+    """The task ids of a snapshot's ``pin_queue``, in its order."""
+    return [entry.task_id for entry in entries]
+
+
+class TestPinTierBoundary:
+    """PRD §7 rows 15-20 and 24: a pin reaches its unfinished prerequisites at all three gates."""
+
+    async def test_row_15_a_pin_reaches_its_prerequisite_at_all_three_gates(self, worlds: _Worlds) -> None:
+        world = worlds.open([
+            _keeper(), _task('A', 'low'), _task('B', 'low', deps=('A',)), _task('C', 'critical'),
+        ])
+        world.rig.pin('B')
+        b_order = world.rig.pin_order_of('B')
+        assert b_order is not None
+
+        assert await world.rig.tick() == 'A'
+        assert await world.rig.tick() == 'C'
+        snapshot = world.rig.snapshot()
+        assert (snapshot.effective_priorities['A'], snapshot.base_tiers['A']) == ('pinned', 'low')
+        assert snapshot.pin_orders['A'] == b_order
+        assert _ids(snapshot.pin_queue) == ['B']
+        (acquired,) = [data for tid, data in world.rig.events(EventType.lock_acquired) if tid == 'A']
+        assert acquired['priority'] == 'low'
+
+        legs = world.legs('priority')
+        await legs.hold()
+        await legs.queue('C', task_id='C')
+        await legs.queue('A', task_id='A')
+        assert await legs.drain() == ['A', 'C']
+        reading = legs.grant('A').reading
+        assert reading is not None
+        priority = reading.priority
+        assert (priority.tier, priority.pinned, priority.base_tier, priority.pin_order) == (
+            'pinned', False, 'low', b_order,
+        )
+
+        reqs = [await world.scene.request('C'), await world.scene.request('A')]
+        await world.land_buffered(world.lane(_PRIORITY), reqs)
+        assert world.scene.picks()[0] == 'A'
+        queued = world.scene.queued('A')
+        assert (queued['tier'], queued['base_tier']) == ('pinned', 'low')
