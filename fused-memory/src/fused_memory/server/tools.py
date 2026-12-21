@@ -86,6 +86,15 @@ from fused_memory.mcp_tools.scheduler_state import (
     served_scheduler_state,
 )
 from fused_memory.memory_metadata import (
+    # The landed single home for the child-record wire names (task 3195/3197,
+    # PRD leaf delta). Grouping is strictly `metadata.parent_id` + the child
+    # `kind`, so write triage MUST spell them from here rather than as
+    # literals — a drift between the write side and the read side would
+    # produce children that exist but never group, which reads as content
+    # loss without being one.
+    AMENDMENT_KIND,
+    PARENT_ID_KEY,
+    SIGHTING_KIND,
     SUPERSEDED_BY_METADATA_KEY,
     TRIAGE_CONTESTED_METADATA_KEY,
 )
@@ -228,17 +237,8 @@ from fused_memory.server.finding_citation_gate import (
     validate_motivating_finding_ids,
 )
 from fused_memory.server.grouped_read import (
-    # The landed single home for the child-record wire names (task 3195/3197,
-    # PRD leaf delta). Grouping is strictly `metadata.parent_id` + the child
-    # `kind`, so write triage MUST spell them from here rather than as
-    # literals — a drift between the write side and the read side would
-    # produce children that exist but never group, which reads as content
-    # loss without being one.
-    AMENDMENT_KIND,
     CONTESTED_METADATA_KEY,
     GROUPING_SKIPPED_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
     group_memory_document,
     group_search_reply,
     matched_child_ids,
