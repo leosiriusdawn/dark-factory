@@ -1629,26 +1629,24 @@ async def test_sample_curator_fallback_degrades_to_zero_when_helper_raises(
 
 
 @pytest.mark.asyncio
-async def test_fan_out_list_tickets_invalidates_session_on_failover(tmp_path: Path):
+async def test_fan_out_list_tickets_invalidates_session_on_failover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     """A failing URL's cached MCP session must be invalidated on failover.
 
     Setup: single root (tmp_path), two fused_memory_urls ['http://bad', 'http://good'].
-    'http://bad' has a pre-populated session (memory._get_session) before the call
-    so invalidation is observable. mcp_tool_call raises httpx.HTTPError for
-    'http://bad' and returns count=3 for 'http://good'.
+    A spy on mcp_client.invalidate_session records every url the fan-out
+    evicts. mcp_tool_call raises httpx.HTTPError for 'http://bad' and returns
+    count=3 for 'http://good'.
 
     Assertions:
-    - 'http://bad' is no longer a key in memory._sessions afterwards (invalidated
-      on failover — this is the behavior mcp_fanout.first_success adds that the
-      hand-rolled loop in _fan_out_one_root never had).
+    - 'http://bad', and only it, is invalidated (on failover — this is the
+      behavior mcp_fanout.first_success adds that the hand-rolled loop in
+      _fan_out_one_root never had).
     - pending_total == 3 (counted once via failover, not double-counted)
     - mock_mcp.call_count == 2 (both URLs attempted)
-
-    RED today: _fan_out_one_root's `except (httpx.HTTPError, ValueError):` branch
-    only logs at DEBUG — it never calls invalidate_session, so 'http://bad' would
-    still be present in memory._sessions after the call.
     """
-    from dashboard.data import memory
+    from dashboard.data import mcp_client
     from dashboard.data.memory import reset_sessions
     from dashboard.data.metrics import fan_out_list_tickets
 
@@ -1657,12 +1655,11 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(tmp_path: Pa
         fused_memory_urls=['http://bad', 'http://good'],
         known_project_roots=[],
     )
+    invalidated: list[str] = []
+    monkeypatch.setattr(mcp_client, 'invalidate_session', invalidated.append)
 
     reset_sessions()
     try:
-        memory._get_session(httpx.AsyncClient(), 'http://bad')  # pre-populate so invalidation is observable
-        assert 'http://bad' in memory._sessions
-
         async def _side_effect(http_client, url, *args, **kwargs):
             if url == 'http://bad':
                 raise httpx.HTTPError('boom')
@@ -1675,7 +1672,7 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(tmp_path: Pa
             async with httpx.AsyncClient(transport=transport) as http_client:
                 tickets, pending_total = await fan_out_list_tickets(http_client, cfg)
 
-        assert 'http://bad' not in memory._sessions, (
+        assert invalidated == ['http://bad'], (
             "'http://bad' session must be invalidated on failover"
         )
         assert pending_total == 3, f'Expected pending_total=3, got {pending_total}'
