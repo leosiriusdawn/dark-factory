@@ -1074,6 +1074,23 @@ class TestADrainThatDies:
         assert scene.wakes == 1
         self._takes_the_fallback(scene)
 
+    @pytest.mark.defect('followup:11052:esc-11052-2-s1-drain')
+    async def test_a_restart_after_a_death_scans_again_and_runs_the_scan_left_open(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}}, scan='auto')
+        await _a_drain_that_dies(scene)
+        scene.runner.die = None
+
+        await scene.queue.stop()
+        scene.queue.start()
+
+        assert scene.queue.scanning is True
+        await scene.wakes_reach(2)
+        assert scene.runner.calls.count('run:obs1') == 2
+        assert scene.where('B2') == 'convicted'
+        assert len([e for e in scene.escalations.filed if e.level == 1]) == 1
+
 
 @pytest.mark.large
 class TestCulpritScanRunner:
