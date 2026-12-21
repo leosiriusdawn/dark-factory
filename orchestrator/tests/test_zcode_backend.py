@@ -173,6 +173,7 @@ class TestZCodeCliConfig:
         assert doc['mcp']['servers'] == {'plan-tools': {
             'type': 'stdio', 'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'],
             'env': {'PLAN_PATH': '/wt/.task/plan.json'}, 'enabled': True,
+            'protocolVersion': 'legacy',
         }}
 
     def test_a_relayed_server_is_written_as_its_relay_entry(self, tmp_path):
@@ -190,10 +191,11 @@ class TestZCodeCliConfig:
             'plan-tools': {
                 'type': 'stdio', 'command': sys.executable,
                 'args': ['-I', str(RELAY_SCRIPT), str(tmp_path / '0.sock')],
-                'env': {}, 'enabled': True,
+                'env': {}, 'enabled': True, 'protocolVersion': 'legacy',
             },
             'other-stdio': {
                 'type': 'stdio', 'command': 'srv', 'args': ['a'], 'env': {}, 'enabled': True,
+                'protocolVersion': 'legacy',
             },
             'fused-memory': {
                 'type': 'http', 'url': 'http://127.0.0.1:8002/mcp', 'enabled': True,
@@ -204,7 +206,16 @@ class TestZCodeCliConfig:
         doc = zcode_cli_config({'mcpServers': {'bare': {'command': 'srv'}}})
         assert doc['mcp']['servers']['bare'] == {
             'type': 'stdio', 'command': 'srv', 'args': [], 'env': {}, 'enabled': True,
+            'protocolVersion': 'legacy',
         }
+
+    def test_a_relayed_server_skips_zcode_s_discover_probe(self, tmp_path):
+        mcp_config = {'mcpServers': {'plan-tools': {
+            'type': 'stdio', 'command': '/venv/bin/python', 'args': ['-m', 'plan_tools'],
+        }}}
+        relays = stdio_relays(mcp_config, tmp_path)
+        doc = zcode_cli_config(mcp_config, relays=relays)
+        assert doc['mcp']['servers']['plan-tools']['protocolVersion'] == 'legacy'
 
     @pytest.mark.parametrize('transport', ['http', 'sse'])
     def test_a_url_server_keeps_its_transport_and_headers(self, transport):
@@ -667,7 +678,9 @@ class TestZCodeRunHome:
             )['mcp']['servers']
             [relay] = home.relays
             assert servers['plan-tools']['args'] == relay.relay_entry()['args']
+            assert servers['plan-tools']['protocolVersion'] == 'legacy'
             assert servers['fused-memory']['url'] == 'http://127.0.0.1:8002/mcp'
+            assert 'protocolVersion' not in servers['fused-memory']
 
     def test_the_home_holds_zcode_s_log_dir(self):
         with _run_home() as home:
