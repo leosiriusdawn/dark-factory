@@ -198,6 +198,31 @@ class PinReleaseReason(StrEnum):
     DISABLED = 'pin_reservations_disabled'
 
 
+class PinHeads:
+    """The heads of one pin phase: the first lock-blocked reservable pinned-tier candidates, up to the cap.
+
+    *reservable* lists the non-deterministic pinned-tier candidates in rank
+    order.  A candidate keeping the reservation the bound left it (deferred by
+    the host-load hold, or refused by its own plan) also counts as a head.
+    """
+
+    def __init__(self, reservable: Iterable[str], *, cap: int) -> None:
+        self.reservable: tuple[str, ...] = tuple(reservable)
+        self._cap = cap
+        self._count = 0
+
+    def admit(self, task_id: str) -> bool:
+        """Whether lock-blocked *task_id* is a head, counting it when it is."""
+        if task_id not in self.reservable or self._count >= self._cap:
+            return False
+        self._count += 1
+        return True
+
+    def keep(self) -> None:
+        """Count a candidate that keeps the pin reservation it already holds."""
+        self._count += 1
+
+
 def pin_release_reason(
     *,
     enabled: bool,
