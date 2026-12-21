@@ -1287,6 +1287,7 @@ def _run_plan_only(task_path: Path | None, base_config):
         from orchestrator.agents.invoke import invoke_agent
         from orchestrator.agents.roles import ARCHITECT
         from orchestrator.artifacts import TaskArtifacts
+        from orchestrator.evals.measurement import SpendTally
         from orchestrator.evals.replay_frame import (
             REPLAY_FRAME_ID,
             ReplayFramedBriefingAssembler,
@@ -1336,9 +1337,10 @@ def _run_plan_only(task_path: Path | None, base_config):
                     ),
                 ), base_config)
                 click.echo(_format_routing_decision(ARCHITECT.name, decision))
+                spend = SpendTally()
                 result = await invoke_with_cap_retry(
                     None, f'Plan-only architect {task_id}',
-                    invoke_fn=invoke_agent,
+                    invoke_fn=spend.counting(invoke_agent),
                     backend=base_config.backends.architect,
                     prompt=prompt,
                     system_prompt=ARCHITECT.system_prompt,
@@ -1371,7 +1373,7 @@ def _run_plan_only(task_path: Path | None, base_config):
                 step_count = len(plan.get('steps', []))
                 click.echo(
                     f'    OK: {step_count} steps, '
-                    f'cost=${result.cost_usd:.2f}'
+                    f'cost=${spend.usd:.2f}'
                 )
 
             finally:
