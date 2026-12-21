@@ -58,6 +58,7 @@ from pathlib import Path
 from typing import TypeGuard
 
 import pytest
+from _ast_imports import absolute_module, package_parts
 
 _SRC = Path(__file__).resolve().parent.parent / 'src'
 _APP_PY = _SRC / 'dashboard' / 'app.py'
@@ -177,32 +178,6 @@ def _parse(path: Path) -> ast.Module:
     return ast.parse(path.read_text())
 
 
-def _package_parts(path: Path) -> tuple[str, ...]:
-    """Dotted parts of the package *containing* `path`, for resolving `.` imports.
-
-    `dashboard/api/window.py` and `dashboard/api/__init__.py` both sit in
-    package `dashboard.api`, which is what dropping the file's own stem
-    gives for either spelling.
-    """
-    return path.resolve().relative_to(_SRC).with_suffix('').parts[:-1]
-
-
-def _absolute_module(node: ast.ImportFrom, pkg_parts: tuple[str, ...]) -> str:
-    """The absolute module an `ImportFrom` reads from, `.`-relative levels resolved.
-
-    `node.level` counts the leading dots: 0 is already absolute, 1 is the
-    importing file's own package, 2 its parent, and so on. A level that
-    climbs above `src/` names nothing importable, so it resolves to `''`.
-    """
-    if node.level == 0:
-        return node.module or ''
-    kept = len(pkg_parts) - node.level + 1
-    if kept <= 0:
-        return ''
-    prefix = pkg_parts[:kept]
-    return '.'.join((*prefix, node.module) if node.module else prefix)
-
-
 def _reaches_back(
     node: ast.AST, pkg_parts: tuple[str, ...]
 ) -> TypeGuard[ast.Import | ast.ImportFrom]:
@@ -218,7 +193,7 @@ def _reaches_back(
     if isinstance(node, ast.Import):
         return any(alias.name == _REACH_BACK for alias in node.names)
     if isinstance(node, ast.ImportFrom):
-        module = _absolute_module(node, pkg_parts)
+        module = absolute_module(node, pkg_parts)
         return module == _REACH_BACK or any(
             f'{module}.{alias.name}' == _REACH_BACK for alias in node.names
         )
@@ -317,7 +292,7 @@ def test_no_extracted_module_reaches_back_into_app():
     reach_backs: list[str] = []
     for rel in NEW_MODULES:
         path = repo_root / rel
-        pkg_parts = _package_parts(path)
+        pkg_parts = package_parts(path, _SRC)
         reach_backs.extend(
             f'{rel}:{node.lineno}: imports {_REACH_BACK}'
             for node in ast.walk(_parse(path))
@@ -396,9 +371,9 @@ def test_an_import_or_a_local_binding_is_not_a_definition(source: str) -> None:
 
 def test_package_parts_locate_the_file_a_relative_import_resolves_against():
     """A module and its package's `__init__` both resolve to the package they sit in."""
-    assert _package_parts(_SRC / 'dashboard' / 'api' / 'window.py') == ('dashboard', 'api')
-    assert _package_parts(_SRC / 'dashboard' / 'api' / '__init__.py') == ('dashboard', 'api')
-    assert _package_parts(_APP_PY) == ('dashboard',)
+    assert package_parts(_SRC / 'dashboard' / 'api' / 'window.py', _SRC) == ('dashboard', 'api')
+    assert package_parts(_SRC / 'dashboard' / 'api' / '__init__.py', _SRC) == ('dashboard', 'api')
+    assert package_parts(_APP_PY, _SRC) == ('dashboard',)
 
 
 @pytest.mark.parametrize(('source', 'pkg_parts', 'reaches_back'), _REACH_BACK_SPELLINGS)
