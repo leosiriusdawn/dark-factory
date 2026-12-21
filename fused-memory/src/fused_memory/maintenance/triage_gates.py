@@ -550,8 +550,25 @@ def _awaiting(owed: Sequence[GateFinding]) -> list[GateFinding]:
 
 
 def _erased_evidence(ops: Sequence[CohortOp]) -> list[GateFinding]:
-    """One ERASED_EVIDENCE notice counting and naming the *ops* whose evidence an erasure withdrew; empty when none."""
-    op_ids = tuple(sorted(op.op_id for op in ops if op.evidence_withdrawn))
+    """One ERASED_EVIDENCE notice counting and naming the *ops* whose evidence an erasure withdrew; empty when none.
+
+    Such a change stays in W, in harm and in the reader counts with whatever
+    answers it has. This notice is what exposes the bias that leaves, which is
+    an accepted risk: if users disproportionately erase harmful separations,
+    withdrawal could hide harm.
+
+    * A missing membership answer counts as neither avoided nor lost. That is
+      conservative for avoidance and optimistic for loss.
+    * A preview with no clutter word still counts as a preview, but never as
+      distracting. It dilutes each reader's distracting share
+      (CLUTTER_ABOVE_CEILING, FULL's ``distracting.*`` bound) and counts toward
+      the min_previews, canary_min_previews and look_min_previews floors
+      though nobody judged it. That is optimistic.
+
+    Bounding the erased share would be a new PRD threshold, which needs a
+    human ruling.
+    """
+    op_ids =tuple(sorted(op.op_id for op in ops if op.evidence_withdrawn))
     return [GateFinding(GateReason.ERASED_EVIDENCE, observed=len(op_ids), op_ids=op_ids)] if op_ids else []
 
 
