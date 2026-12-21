@@ -84,6 +84,23 @@ class TestSubmitCli:
             'No escalation should be written when agent_role is rejected'
         )
 
+    def test_non_l2_severity_refusal_names_plain_values(self, tmp_path: Path, capsys):
+        """argparse's refusal lists critical/urgent as plain words, never enum reprs."""
+        with pytest.raises(SystemExit) as exc:
+            submit.main([
+                'submit',
+                '--queue-dir', str(tmp_path),
+                '--task', '5',
+                '--severity', 'blocking',
+                '--category', 'infra_issue',
+                '--summary', 's',
+            ])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert 'critical' in err
+        assert 'urgent' in err
+        assert 'Severity.' not in err
+
     def test_submit_rejects_non_l2_severity(self, tmp_path: Path):
         """Non-BORN_AT_L2_SEVERITIES severity is rejected before any disk write.
 

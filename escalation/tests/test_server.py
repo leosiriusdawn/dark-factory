@@ -26,6 +26,7 @@ from _merge_tool_calls import (
     call_merge_status,
 )
 from _pending_tool_fixtures import _get_pending
+from _raw_records import write_raw_record
 from _resolve_issue_call import call_resolve_issue
 from _tool_calls import call_tool
 from shared.merge_state import MergeReason
@@ -2125,6 +2126,27 @@ _L2_DEFAULTS: dict[str, Any] = {
 }
 
 
+def _seed_raw_l1_with_severity(
+    queue: EscalationQueue, esc_id: str, task_id: str, severity: str,
+) -> None:
+    """Write a pending L1 whose severity is outside the vocabulary, as raw JSON.
+
+    No Escalation can hold such a severity (task 9687: construction parses
+    it), so a legacy or externally-written member is written straight to the
+    queue root.  Every reader then sees an unparseable record.
+    """
+    valid = Escalation(
+        id=esc_id,
+        task_id=task_id,
+        agent_role='steward',
+        severity='blocking',
+        category='design_concern',
+        summary='L1 cluster member',
+        level=1,
+    )
+    write_raw_record(queue.queue_dir, valid, severity=severity)
+
+
 def _seed_l1(
     queue: EscalationQueue,
     esc_id: str,
@@ -2708,19 +2730,16 @@ class TestPromoteToL2SeverityInheritance:
     ):
         """A corrupt member severity must not be minted onto the L2 verbatim.
 
-        Nothing validates a record's severity on write — `Escalation` is a
-        plain dataclass and `queue.submit`/`_rewrite` are field-agnostic
-        passthroughs — so a legacy or externally-written member can carry an
-        out-of-vocabulary string.  `max_severity` ranks an unknown at 0, but
-        its `>=` tie-break would let that string WIN over a genuine `'info'`
-        sibling and be reported back through the response `severity` key,
-        breaking the tool's promise that a filed severity is in
-        KNOWN_SEVERITIES (and falling through cockpit's severity_weights).
+        A legacy or externally-written member file can carry an
+        out-of-vocabulary severity.  Since task 9687 such a file is an
+        unparseable record the server reads as absent, so it is an unusable
+        member: it can never reach the fold, nor be reported back through the
+        response `severity` key outside KNOWN_SEVERITIES.
         """
         from escalation.models import KNOWN_SEVERITIES
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
-        _seed_l1(queue, 'esc-l1-warn', 'task-1', 'warn')
+        _seed_raw_l1_with_severity(queue, 'esc-l1-warn', 'task-1', 'warn')
 
         with caplog.at_level(logging.WARNING, logger='escalation.server'):
             result = await call_promote(
@@ -2756,7 +2775,7 @@ class TestPromoteToL2SeverityInheritance:
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
-        _seed_l1(queue, 'esc-l1-warn', 'task-1', 'warn')
+        _seed_raw_l1_with_severity(queue, 'esc-l1-warn', 'task-1', 'warn')
         _seed_l1(queue, 'esc-l1-info', 'task-2', 'info')
 
         for order in (['esc-l1-warn', 'esc-l1-info'], ['esc-l1-info', 'esc-l1-warn']):

@@ -33,7 +33,12 @@ from pathlib import Path
 
 import pytest
 
-from escalation.models import BORN_AT_L2_SEVERITIES, KNOWN_SEVERITIES, Escalation
+from escalation.models import (
+    BORN_AT_L2_SEVERITIES,
+    KNOWN_SEVERITIES,
+    Escalation,
+    UnknownEscalationValue,
+)
 from escalation.pins import (
     ClusterPinRecord,
     PinClass,
@@ -789,15 +794,17 @@ class TestRealEscalationRecordsClassify:
         assert report.non_pinning == ('esc-42-1',)
         assert report.pins is False
 
-    def test_escalation_rehydrated_with_null_severity_fails_safe_to_pinning(self) -> None:
-        """The `or ''` in the classifier's severity normalisation is
-        load-bearing: `Escalation.severity` is annotated `str`, but a record
-        rehydrated from a payload carrying `"severity": null` really does hold
-        None, and must fail safe to pinning rather than raising."""
+    def test_null_severity_fails_safe_to_pinning(self) -> None:
+        """A `"severity": null` payload no longer rehydrates into an Escalation
+        (task 9687: construction parses severity), so readers skip it as
+        unparseable.  The classifier's `or ''` still guards a PinRecord that
+        is not an Escalation: such a record must fail safe to pinning rather
+        than raising."""
         payload = _esc(level=0, filing_claimant_run_id=OTHER_ID).to_dict()
         payload['severity'] = None
-        record = Escalation.from_dict(payload)
-        assert record.severity is None
+        with pytest.raises(UnknownEscalationValue):
+            Escalation.from_dict(payload)
+        record = _rec(level=0, severity=None, filing=OTHER_ID)
 
         report = classify_pins('42', [record], live_claimant=False)
 
@@ -1112,13 +1119,16 @@ class TestPinnedOnlyByHumanParked:
 # is_queue_handoff — the one-record gating answer (task 5221)
 # ---------------------------------------------------------------------------
 
-#: (record, expected is_queue_handoff) over the severity x level table.
-_HANDOFF_TABLE: list[tuple[Escalation, bool]] = [
+#: (record, expected is_queue_handoff) over the severity x level table.  A real
+#: Escalation cannot hold a severity outside the vocabulary (task 9687), so the
+#: re-spelt and unknown severities ride the PinRecord stand-in ``_rec``: the
+#: chain's resolver-side records (EscalationRef) can still carry them.
+_HANDOFF_TABLE: list[tuple[Escalation | _Rec, bool]] = [
     # Link 1: info never gates, at any level, whatever its spelling.
     (_esc(id='esc-42-1', severity='info', level=0), False),
     (_esc(id='esc-42-2', severity='info', level=1), False),
     (_esc(id='esc-42-3', severity='info', level=2), False),
-    (_esc(id='esc-42-4', severity=' INFO ', level=0), False),
+    (_rec(id='esc-42-4', severity=' INFO ', level=0), False),
     # Link 3: queue-backed L1/L2 handoffs gate.
     (_esc(id='esc-42-5', severity='blocking', level=1), True),
     (_esc(id='esc-42-6', severity='blocking', level=2), True),
@@ -1129,9 +1139,13 @@ _HANDOFF_TABLE: list[tuple[Escalation, bool]] = [
     (_esc(id='esc-42-9', severity='critical', level=2), True),
     (_esc(id='esc-42-10', severity='critical', level=0), True),
     # Link 2: an unknown severity fails safe to a handoff.
-    (_esc(id='esc-42-11', severity='', level=2), True),
-    (_esc(id='esc-42-12', severity='weird', level=2), True),
+    (_rec(id='esc-42-11', severity='', level=2), True),
+    (_rec(id='esc-42-12', severity='weird', level=2), True),
 ]
+
+
+def _snapshot(record: Escalation | _Rec) -> dict:
+    return record.to_dict() if isinstance(record, Escalation) else dataclasses.asdict(record)
 
 
 class TestIsQueueHandoff:
@@ -1139,31 +1153,32 @@ class TestIsQueueHandoff:
     by delegating to the shared chain, never by a second predicate (INV-5)."""
 
     @pytest.mark.parametrize(('record', 'expected'), _HANDOFF_TABLE, ids=lambda v: getattr(v, 'id', None))
-    def test_answer_over_the_severity_level_table(self, record: Escalation, expected: bool) -> None:
+    def test_answer_over_the_severity_level_table(self, record: Escalation | _Rec, expected: bool) -> None:
         assert is_queue_handoff(record) is expected
 
     @pytest.mark.parametrize(('record', 'expected'), _HANDOFF_TABLE, ids=lambda v: getattr(v, 'id', None))
-    def test_parity_with_the_shared_chain(self, record: Escalation, expected: bool) -> None:
-        report = classify_pins(record.task_id, [record], live_claimant=True)
+    def test_parity_with_the_shared_chain(self, record: Escalation | _Rec, expected: bool) -> None:
+        report = classify_pins('42', [record], live_claimant=True)
         assert is_queue_handoff(record) == (record.id in report.queue_handoff)
 
     @pytest.mark.parametrize(('record', 'expected'), _HANDOFF_TABLE, ids=lambda v: getattr(v, 'id', None))
-    def test_is_pure(self, record: Escalation, expected: bool) -> None:
-        before = record.to_dict()
+    def test_is_pure(self, record: Escalation | _Rec, expected: bool) -> None:
+        before = _snapshot(record)
         is_queue_handoff(record)
-        assert record.to_dict() == before
+        assert _snapshot(record) == before
 
 
 # ---------------------------------------------------------------------------
 # needs_human — can only a human dispose of this ONE record? (task 6145)
 # ---------------------------------------------------------------------------
 
-#: (record, expected needs_human) over the severity x level table.
-_NEEDS_HUMAN_TABLE: list[tuple[Escalation, bool]] = [
+#: (record, expected needs_human) over the severity x level table; spellings a
+#: real Escalation cannot hold ride ``_rec``, as in ``_HANDOFF_TABLE``.
+_NEEDS_HUMAN_TABLE: list[tuple[Escalation | _Rec, bool]] = [
     # Info never needs a human, at any level, whatever its spelling.
     (_esc(id='esc-42-1', severity='info', level=0), False),
     (_esc(id='esc-42-2', severity='info', level=2), False),
-    (_esc(id='esc-42-3', severity=' INFO ', level=2), False),
+    (_rec(id='esc-42-3', severity=' INFO ', level=2), False),
     # A blocking record needs a human only once it reaches L2.
     (_esc(id='esc-42-4', severity='blocking', level=0), False),
     (_esc(id='esc-42-5', severity='blocking', level=1), False),
@@ -1175,14 +1190,14 @@ _NEEDS_HUMAN_TABLE: list[tuple[Escalation, bool]] = [
     (_esc(id='esc-42-10', severity='critical', level=2), True),
     (_esc(id='esc-42-11', severity='urgent', level=0), True),
     # An unknown severity is a handoff, so it needs a human at L2 only.
-    (_esc(id='esc-42-12', severity='weird', level=2), True),
-    (_esc(id='esc-42-13', severity='weird', level=1), False),
-    (_esc(id='esc-42-14', severity='', level=2), True),
+    (_rec(id='esc-42-12', severity='weird', level=2), True),
+    (_rec(id='esc-42-13', severity='weird', level=1), False),
+    (_rec(id='esc-42-14', severity='', level=2), True),
     # The born-at-L2 membership is raw, unlike the chain's normalised
     # severity, so a re-spelt critical below L2 needs no human.  Normalising
     # it would change what gates merge entry.
-    (_esc(id='esc-42-15', severity='CRITICAL', level=0), False),
-    (_esc(id='esc-42-16', severity=' critical ', level=1), False),
+    (_rec(id='esc-42-15', severity='CRITICAL', level=0), False),
+    (_rec(id='esc-42-16', severity=' critical ', level=1), False),
 ]
 
 _NON_BORN_AT_L2_TABLE_SEVERITIES = sorted(
@@ -1196,19 +1211,22 @@ class TestNeedsHuman:
     above, the shared chain's handoff answer."""
 
     @pytest.mark.parametrize(('record', 'expected'), _NEEDS_HUMAN_TABLE, ids=lambda v: getattr(v, 'id', None))
-    def test_answer_over_the_severity_level_table(self, record: Escalation, expected: bool) -> None:
+    def test_answer_over_the_severity_level_table(self, record: Escalation | _Rec, expected: bool) -> None:
         assert needs_human(record) is expected
 
     @pytest.mark.parametrize('record', [record for record, _ in _NEEDS_HUMAN_TABLE], ids=lambda v: v.id)
-    def test_is_pure(self, record: Escalation) -> None:
-        before = record.to_dict()
+    def test_is_pure(self, record: Escalation | _Rec) -> None:
+        before = _snapshot(record)
         needs_human(record)
-        assert record.to_dict() == before
+        assert _snapshot(record) == before
 
     @pytest.mark.parametrize('level', [2, 3])
     @pytest.mark.parametrize('severity', _NON_BORN_AT_L2_TABLE_SEVERITIES)
     def test_a_human_level_record_needs_a_human_iff_it_is_a_queue_handoff(
         self, severity: str, level: int,
     ) -> None:
-        record = _esc(severity=severity, level=level)
+        record = (
+            _esc(severity=severity, level=level) if severity in KNOWN_SEVERITIES
+            else _rec(severity=severity, level=level)
+        )
         assert needs_human(record) is is_queue_handoff(record)

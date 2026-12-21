@@ -14,7 +14,7 @@ from _filing_tools import call_info
 from _resolve_issue_call import call_resolve_issue
 from fastmcp import FastMCP
 
-from escalation.action_effects import WORKFLOW_NONE, TaskEffect, effect_for
+from escalation.action_effects import WORKFLOW_NONE, effect_for
 from escalation.archive import archive_dir_for_date
 from escalation.models import KNOWN_SEVERITIES, NOTE_TO_FILE_CLASS, Escalation
 from escalation.queue import EscalationQueue, ResolveOutcome
@@ -278,7 +278,10 @@ class TestNoTaskEffect:
         assert len(seen) == 1
         (rec,) = seen
         assert rec.resolution_action == 'close_only'
-        assert effect_for(rec.resolution_action, rec.level, rec.category) == TaskEffect(None, WORKFLOW_NONE)
+        effect = effect_for(rec.resolution_action, rec.level, rec.category)
+        assert effect is not None
+        assert effect.target_status is None
+        assert effect.workflow_disposition == WORKFLOW_NONE
 
 
 class TestIdentityKept:

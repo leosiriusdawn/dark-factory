@@ -155,12 +155,17 @@ Declared-dependency marker (default-empty; task 4377):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, TypeVar
+
+from shared import escalation_layout
+
+from escalation.categories import EscalationCategory
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -401,8 +406,10 @@ class EvidenceEntry(TypedDict):
 
     Shape mirrors the TrainState TypedDict.  TypedDict at runtime is a plain
     dict; existing from_dict / to_dict / asdict() paths are unaffected —
-    round-trip fidelity is unchanged.  The server stores and returns it
-    verbatim (no shape validation), so partial evidence is accepted.
+    round-trip fidelity is unchanged.  ``Escalation.__post_init__`` checks the
+    shape: each entry must carry str ``observation``, ``measured_at`` and
+    ``ref``, else construction raises UnknownEscalationValue.  Extra keys are
+    kept untouched.
     """
 
     observation: str   # what was measured, e.g. "main red at abc123 (exit 134)"
@@ -528,8 +535,8 @@ class LateResolution(TypedDict):
 # prompt's copy can be pinned against the emission site from across the package
 # boundary (orchestrator/tests/test_roles_escalation_ladder.py).
 #
-# NOT `escalation.server.RESOLVE_ACTIONS`, the handler-side `resolve_issue`
-# disposition (resume/restart/park/abandon/close_only).  That is an orthogonal
+# NOT `ResolveAction` below, the handler-side `resolve_issue` disposition
+# (resume/restart/park/abandon/close_only).  That is an orthogonal
 # vocabulary which merely shares a key name; the two must not be merged.
 ACTION_TERMINATE_CLEANLY: str = 'terminate_cleanly'   # persistence was observed
 ACTION_KEEP_DRIVING: str = 'keep_driving'             # persistence is unconfirmed
@@ -558,9 +565,125 @@ PERSIST_CHECK_UNREADABLE: str = 'unreadable'
 PERSIST_CHECKS: tuple[str, ...] = (PERSIST_CHECK_ABSENT, PERSIST_CHECK_UNREADABLE)
 
 
+# The closed vocabularies of an escalation record (S2 PRD C1).  Every set and
+# rank below is derived from these enums, never kept by hand beside them, and
+# parse_status / parse_severity / parse_action are the one parse every check
+# (construction, use site, write boundary) goes through.
+class EscalationStatus(StrEnum):
+    """An escalation record's lifecycle status."""
+
+    PENDING = 'pending'
+    RESOLVED = escalation_layout.RESOLVED
+    DISMISSED = escalation_layout.DISMISSED
+
+
+OPEN_STATUSES: frozenset[EscalationStatus] = frozenset({EscalationStatus.PENDING})
+TERMINAL_STATUSES: frozenset[EscalationStatus] = frozenset(
+    {EscalationStatus.RESOLVED, EscalationStatus.DISMISSED}
+)
+
+
+class Severity(StrEnum):
+    """An escalation's severity, declared in ascending urgency (SEVERITY_RANK's order)."""
+
+    INFO = 'info'
+    BLOCKING = 'blocking'
+    CRITICAL = 'critical'
+    URGENT = 'urgent'
+
+
+class ResolveAction(StrEnum):
+    """The handler-side `resolve_issue` disposition of a resolved escalation."""
+
+    RESUME = 'resume'
+    RESTART = 'restart'
+    PARK = 'park'
+    ABANDON = 'abandon'
+    CLOSE_ONLY = 'close_only'
+
+
+_E = TypeVar('_E', bound=StrEnum)
+
+
+class _Absent:
+    """The type of ABSENT; one instance, compared by identity."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return '<absent>'
+
+
+#: UnknownEscalationValue.value for a required key that is missing outright,
+#: distinct from any value the key could hold (a literal '<absent>' included).
+ABSENT = _Absent()
+
+
+class UnknownEscalationValue(ValueError):
+    """A closed escalation field holds a value outside its vocabulary, or an
+    evidence entry has the wrong shape.
+
+    *field* names the field (or the evidence path, e.g. ``evidence[1].ref``),
+    *value* is the raw value found (``ABSENT`` for a missing key), and
+    *record_id* the record's id when known.  A vocabulary failure carries the
+    accepted values in *legal*; a shape failure carries an empty *legal* and
+    describes the expected shape in *expected* instead.  The attributes hold
+    the raw values; the message caps the record id and the value's repr,
+    because both come from the file being read and readers (the dashboard's
+    issue details) quote the message as a bounded string.
+    """
+
+    def __init__(
+        self, field: str, value: object, legal: tuple[str, ...], record_id: str | None,
+        *, expected: str | None = None,
+    ) -> None:
+        self.field = field
+        self.value = value
+        self.legal = legal
+        self.expected = expected
+        self.record_id = record_id
+        shown_id = _capped(str(record_id)) if record_id is not None else '<unknown id>'
+        found = f'escalation {shown_id}: {field}={_capped(repr(value))}'
+        if expected is not None:
+            super().__init__(f'{found}: expected {expected}')
+        else:
+            super().__init__(f'{found} is not one of {", ".join(legal)}')
+
+
+_MESSAGE_VALUE_CAP = 120
+
+
+def _capped(text: str) -> str:
+    return text if len(text) <= _MESSAGE_VALUE_CAP else f'{text[:_MESSAGE_VALUE_CAP]}…'
+
+
+def _parse(enum: type[_E], field_name: str, raw: object, record_id: str | None) -> _E:
+    try:
+        return enum(raw)
+    except (ValueError, TypeError):
+        raise UnknownEscalationValue(
+            field_name, raw, tuple(member.value for member in enum), record_id,
+        ) from None
+
+
+def parse_status(raw: object, *, record_id: str | None = None) -> EscalationStatus:
+    """*raw* as an EscalationStatus member, else UnknownEscalationValue."""
+    return _parse(EscalationStatus, 'status', raw, record_id)
+
+
+def parse_severity(raw: object, *, record_id: str | None = None) -> Severity:
+    """*raw* as a Severity member, else UnknownEscalationValue."""
+    return _parse(Severity, 'severity', raw, record_id)
+
+
+def parse_action(raw: object, *, record_id: str | None = None) -> ResolveAction:
+    """*raw* as a ResolveAction member, else UnknownEscalationValue."""
+    return _parse(ResolveAction, 'resolution_action', raw, record_id)
+
+
 # Severities that cause an escalation to be created directly at L2,
 # bypassing the auto-watcher and routing straight to a human.
-BORN_AT_L2_SEVERITIES: frozenset[str] = frozenset({'critical', 'urgent'})
+BORN_AT_L2_SEVERITIES: frozenset[Severity] = frozenset({Severity.CRITICAL, Severity.URGENT})
 
 # The harness sentinel role namespace: only a role in it may file at a
 # BORN_AT_L2_SEVERITIES severity (resolves PRD Open question 2, C4/D3).
@@ -607,35 +730,33 @@ def read_caller_headers(headers: Mapping[str, str]) -> CallerHeaders:
 
 # All valid severity values accepted by the MCP tools (escalate_blocker /
 # escalate_info).  Used to validate caller input and return a clear error
-# rather than silently misrouting escalations.
-KNOWN_SEVERITIES: frozenset[str] = frozenset({'info', 'blocking'}) | BORN_AT_L2_SEVERITIES
+# rather than silently misrouting escalations.  Plain str values, not members,
+# so a sorted() render in a tool refusal shows the bare words.
+KNOWN_SEVERITIES: frozenset[str] = frozenset(severity.value for severity in Severity)
 
 
 def normalised_severity(severity: str | None) -> str:
     """The form every severity classifier compares against KNOWN_SEVERITIES.
 
-    Case- and whitespace-insensitive.  A null reads as ``''`` because an
-    ``Escalation`` rehydrated from JSON on disk can carry a null ``severity``
-    despite the ``str`` annotation.
+    Case- and whitespace-insensitive, for caller input; a null reads as ``''``.
     """
     return str(severity or '').strip().lower()
 
 # Urgency ordering over KNOWN_SEVERITIES, used by every severity FOLD in the
 # system (dedupe-child promotion, L2 member inheritance, the L2 update-path
 # floor).  Alphabetical comparison is wrong ('blocking' < 'info'), so the rank
-# is explicit.
-#
-# TOTAL over KNOWN_SEVERITIES by contract: adding a severity to the vocabulary
-# without adding it here is a bug, not a silent rank-0 — TestSeverityRank
-# (escalation/tests/test_models.py) fails on the gap.  The BORN_AT_L2
-# severities (critical/urgent) outrank 'blocking', which is what lets a
-# born-at-L2 child promote a lower-severity parent.
+# is explicit: derived from Severity's declaration order, so it is total over
+# the vocabulary by construction.  The BORN_AT_L2 severities (critical/urgent)
+# outrank 'blocking', which is what lets a born-at-L2 child promote a
+# lower-severity parent.
 #
 # The ordering mirrors the repo's only other canonical escalation-severity
 # ranking — cockpit/src/cockpit/priority.py's _ESCALATION_SEVERITIES and its
 # severity_weights (urgent 6.0 > critical 5.0 > blocking 2.5 > info 0.25) — so
 # the two are traceably one decision rather than two guesses that can drift.
-SEVERITY_RANK: dict[str, int] = {'info': 0, 'blocking': 1, 'critical': 2, 'urgent': 3}
+# Keyed by Severity members; annotated over str (PRD D2) so a caller holding a
+# plain severity string looks it up type-clean, as a member hashes equal to it.
+SEVERITY_RANK: dict[str, int] = {severity: rank for rank, severity in enumerate(Severity)}
 
 
 def max_severity(a: str, b: str) -> str:
@@ -732,13 +853,13 @@ class Escalation:
     id: str  # "esc-{task_id}-{seq}"
     task_id: str
     agent_role: str
-    severity: str  # "blocking" | "info" | "critical" | "urgent"
-    category: str  # a registered escalation.categories.EscalationCategory value — enforced at queue submit, never on rehydration
+    severity: str  # a Severity value, parsed to its member at construction
+    category: str  # a registered EscalationCategory becomes its member at construction; registration is enforced at queue submit, never on rehydration
     summary: str  # one-line
     detail: str = ''  # full context
     suggested_action: str = ''  # expand_scope, create_followup_task, abort_task, etc.
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
-    status: str = 'pending'  # pending, resolved, dismissed
+    status: str = 'pending'  # an EscalationStatus value, parsed to its member at construction
     resolution: str | None = None  # filled by handler
     worktree: str | None = None  # path to worktree
     workflow_state: str | None = None  # what state the agent was in
@@ -789,7 +910,8 @@ class Escalation:
     # Empty default keeps existing free-form escalations bit-identical on disk;
     # legacy JSON without the key deserialises to [] via the from_dict
     # __dataclass_fields__ filter — zero migration, same pattern as members /
-    # train_state above.  Stored/returned verbatim (no shape validation).
+    # train_state above.  The entry shape is checked at construction
+    # (__post_init__); an entry's extra keys are kept untouched.
     evidence: list[EvidenceEntry] = field(default_factory=list)
     # PRD § 9.8 — per-train context for park-prefix derail L2 escalations.
     # None for all non-train escalations; legacy JSON (pre-field) deserialises to None
@@ -815,7 +937,8 @@ class Escalation:
     # Born-at-L2 human-gate payload, filed only by orchestrator/src/orchestrator/
     # deterministic_runner.py::build_gate_escalation_fields; zero migration via the from_dict filter.
     review_due: ReviewDueState | None = None
-    # C1 action chosen at resolve_issue time (resume/restart/park/abandon/close_only).
+    # C1 action chosen at resolve_issue time: a ResolveAction value, parsed to
+    # its member at construction.
     # None for records resolved before α1 or for L2 cascade members (β derives theirs
     # from the parent via resolved_by='l2-cascade:<id>' attribution).
     resolution_action: str | None = None
@@ -1071,6 +1194,20 @@ class Escalation:
     # via the from_dict filter.
     target_task_id: str | None = None
 
+    def __post_init__(self) -> None:
+        # The closed fields are parsed here, so a record holding a value
+        # outside its vocabulary cannot be constructed: every reader skips
+        # such a file as unparseable (S2 PRD D3).
+        self.status = parse_status(self.status, record_id=self.id)
+        self.severity = parse_severity(self.severity, record_id=self.id)
+        if self.resolution_action is not None:
+            self.resolution_action = parse_action(self.resolution_action, record_id=self.id)
+        # An unregistered category rehydrates verbatim (task 5257): registration
+        # is enforced at queue submit, never on rehydration.
+        with contextlib.suppress(ValueError):
+            self.category = EscalationCategory(self.category)
+        _check_evidence(self.evidence, self.id)
+
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -1084,6 +1221,32 @@ class Escalation:
     @classmethod
     def from_json(cls, text: str) -> Escalation:
         return cls.from_dict(json.loads(text))
+
+
+_EVIDENCE_KEYS: tuple[str, ...] = ('observation', 'measured_at', 'ref')
+
+
+def _shape_error(field: str, value: object, expected: str, record_id: str) -> UnknownEscalationValue:
+    return UnknownEscalationValue(field, value, (), record_id, expected=expected)
+
+
+def _check_evidence(evidence: object, record_id: str) -> None:
+    """Raise UnknownEscalationValue unless *evidence* is a list of EvidenceEntry dicts."""
+    if not isinstance(evidence, list):
+        raise _shape_error(
+            'evidence', evidence, 'a list of dicts with str observation, measured_at and ref',
+            record_id,
+        )
+    for index, entry in enumerate(evidence):
+        if not isinstance(entry, dict):
+            raise _shape_error(
+                f'evidence[{index}]', entry,
+                'a dict with str observation, measured_at and ref', record_id,
+            )
+        for key in _EVIDENCE_KEYS:
+            value = entry.get(key, ABSENT)
+            if not isinstance(value, str):
+                raise _shape_error(f'evidence[{index}].{key}', value, 'a str', record_id)
 
 
 _L2_CASCADE_RESOLVER_PREFIX = 'l2-cascade:'

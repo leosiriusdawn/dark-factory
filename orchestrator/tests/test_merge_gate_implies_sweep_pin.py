@@ -27,7 +27,9 @@ from orchestrator.workflow import _is_gating_escalation
 
 _TID = '6145'
 
-_SEVERITIES = ('info', 'INFO', ' info ', 'blocking', 'critical', 'urgent', 'warn', '')
+# The severity vocabulary: a real Escalation cannot hold any other spelling
+# (task 9687 parses severity at construction), so no record of the grid can.
+_SEVERITIES = ('info', 'blocking', 'critical', 'urgent')
 _LEVELS = (0, 1, 2, 3)
 _CATEGORIES = ('stranded_blocked', 'preexisting_main_break', 'task_failure', 'design_concern')
 _FILERS = (None, 'run-a/sess-a/pid=101')

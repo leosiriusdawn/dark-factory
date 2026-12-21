@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 import pytest
+from shared import escalation_layout
 from shared.cancel_dispositions import (
     ChildRelation,
     ChildRow,
@@ -21,26 +24,37 @@ from shared.cancel_dispositions import (
 )
 from shared.task_statuses import TaskStatus
 
+from escalation.categories import EscalationCategory
 from escalation.models import (
+    ABSENT,
     BORN_AT_L2_SEVERITIES,
     KNOWN_SEVERITIES,
+    OPEN_STATUSES,
     RESOLUTION_CLASSES,
     SEVERITY_RANK,
+    TERMINAL_STATUSES,
     Amendment,
     DeliveredCheckOwner,
     Escalation,
+    EscalationStatus,
     EvidenceEntry,
     EwaRateTripFacts,
     IndexHealthState,
     LateResolution,
     ParkStopTripFacts,
+    ResolveAction,
     RetryCapTripFacts,
     ReviewDueState,
+    Severity,
     TaskMetaGcFailureFacts,
     TrainState,
+    UnknownEscalationValue,
     VerifyFailure,
     max_severity,
     normalised_severity,
+    parse_action,
+    parse_severity,
+    parse_status,
 )
 
 
@@ -62,6 +76,230 @@ class TestBornAtL2Severities:
     def test_constant_contains_exactly_critical_and_urgent(self):
         """BORN_AT_L2_SEVERITIES contains exactly {'critical', 'urgent'} — no extras."""
         assert frozenset({'critical', 'urgent'}) == BORN_AT_L2_SEVERITIES
+
+
+class TestTypedVocabulary:
+    """The closed escalation vocabularies are enums (S2 PRD C1, task 9687).
+
+    status, severity and resolution_action are each one StrEnum, and the sets
+    and the rank every classifier reads are derived from them, never kept by
+    hand beside them.
+    """
+
+    def test_status_members(self):
+        assert issubclass(EscalationStatus, StrEnum)
+        assert [s.value for s in EscalationStatus] == ['pending', 'resolved', 'dismissed']
+        assert EscalationStatus.RESOLVED.value == escalation_layout.RESOLVED
+        assert EscalationStatus.DISMISSED.value == escalation_layout.DISMISSED
+
+    def test_open_and_terminal_partition_the_statuses(self):
+        assert {EscalationStatus.PENDING} == OPEN_STATUSES
+        assert {EscalationStatus.RESOLVED, EscalationStatus.DISMISSED} == TERMINAL_STATUSES
+        assert not OPEN_STATUSES & TERMINAL_STATUSES
+        assert set(EscalationStatus) == OPEN_STATUSES | TERMINAL_STATUSES
+        assert {s.value for s in TERMINAL_STATUSES} == escalation_layout.TERMINAL_STATUS_NAMES
+
+    def test_severity_members_in_rank_order(self):
+        assert issubclass(Severity, StrEnum)
+        assert [s.value for s in Severity] == ['info', 'blocking', 'critical', 'urgent']
+        assert list(SEVERITY_RANK) == list(Severity)
+        assert [SEVERITY_RANK[s] for s in Severity] == [0, 1, 2, 3]
+
+    def test_born_at_l2_severities_are_members(self):
+        assert {Severity.CRITICAL, Severity.URGENT} == BORN_AT_L2_SEVERITIES
+        assert all(isinstance(s, Severity) for s in BORN_AT_L2_SEVERITIES)
+
+    def test_known_severities_are_plain_str_values(self):
+        """A sorted() render of KNOWN_SEVERITIES shows plain values, no enum reprs."""
+        assert {s.value for s in Severity} == KNOWN_SEVERITIES
+        assert all(type(s) is str for s in KNOWN_SEVERITIES)
+        assert 'Severity.' not in repr(sorted(KNOWN_SEVERITIES))
+
+    def test_resolve_action_members(self):
+        assert issubclass(ResolveAction, StrEnum)
+        assert {a.value for a in ResolveAction} == {
+            'resume', 'restart', 'park', 'abandon', 'close_only',
+        }
+        assert len(ResolveAction) == 5
+
+
+_PARSERS = [
+    pytest.param(parse_status, EscalationStatus, 'status', id='status'),
+    pytest.param(parse_severity, Severity, 'severity', id='severity'),
+    pytest.param(parse_action, ResolveAction, 'resolution_action', id='resolution_action'),
+]
+
+_ILLEGAL_RAW: list[object] = ['resolvd', '', None, 'Pending', ' info ', ['pending']]
+
+
+class TestParseFunctions:
+    """parse_status / parse_severity / parse_action: the one parse every check uses."""
+
+    @pytest.mark.parametrize(('parse', 'enum', 'field_name'), _PARSERS)
+    def test_every_legal_value_parses_to_its_member(self, parse, enum, field_name):
+        for member in enum:
+            assert parse(member.value) is member
+            assert parse(member) is member
+
+    @pytest.mark.parametrize('raw', _ILLEGAL_RAW, ids=repr)
+    @pytest.mark.parametrize(('parse', 'enum', 'field_name'), _PARSERS)
+    def test_illegal_value_raises_unknown_escalation_value(self, parse, enum, field_name, raw):
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse(raw, record_id='esc-9-1')
+        exc = info.value
+        assert isinstance(exc, ValueError)
+        assert exc.field == field_name
+        assert exc.value == raw
+        assert exc.legal == tuple(m.value for m in enum)
+        assert exc.record_id == 'esc-9-1'
+        message = str(exc)
+        assert field_name in message
+        assert repr(raw) in message
+        for legal in exc.legal:
+            assert legal in message
+        assert 'esc-9-1' in message
+
+    def test_message_caps_a_huge_record_id_and_value(self):
+        """Both come from the file being read; readers quote the message."""
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse_status('x' * 5000, record_id='h' * 5000)
+        assert info.value.value == 'x' * 5000
+        assert info.value.record_id == 'h' * 5000
+        assert len(str(info.value)) < 400
+        assert str(info.value).count('…') == 2
+
+    @pytest.mark.parametrize(('parse', 'enum', 'field_name'), _PARSERS)
+    def test_record_id_defaults_to_none(self, parse, enum, field_name):
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse('nonsense')
+        assert info.value.record_id is None
+
+
+
+def _record(**overrides: Any) -> Escalation:
+    fields: dict[str, Any] = {
+        'id': 'esc-9687-1', 'task_id': '9687', 'agent_role': 'implementer',
+        'severity': 'blocking', 'category': 'design_concern', 'summary': 's',
+    }
+    fields.update(overrides)
+    return Escalation(**fields)
+
+
+# One closed field varied at a time, the other two held at _record()'s legal
+# defaults: the three parses are independent, so N axes cost N cases, not
+# their product.
+_LEGAL_FIELD_VALUES = [
+    *(pytest.param('status', m, id=f'status-{m}') for m in EscalationStatus),
+    *(pytest.param('severity', m, id=f'severity-{m}') for m in Severity),
+    *(pytest.param('resolution_action', m, id=f'resolution_action-{m}') for m in [None, *ResolveAction]),
+]
+
+
+class TestConstructionParsesTheClosedFields:
+    """`Escalation.__post_init__` parses status, severity and resolution_action
+    (S2 PRD boundary rows 1-2, task 9687)."""
+
+    @pytest.mark.parametrize(
+        ('field_name', 'raw'),
+        [('status', 'resolvd'), ('severity', 'Blocking'), ('resolution_action', 'resumee')],
+    )
+    def test_out_of_vocabulary_value_raises(self, field_name: str, raw: str):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(**{field_name: raw})
+        exc = info.value
+        assert exc.field == field_name
+        assert exc.value == raw
+        assert exc.record_id == 'esc-9687-1'
+        message = str(exc)
+        assert field_name in message
+        assert repr(raw) in message
+        assert 'esc-9687-1' in message
+        for legal in exc.legal:
+            assert legal in message
+
+    def test_resolution_action_none_stays_none(self):
+        assert _record().resolution_action is None
+
+    @pytest.mark.parametrize(('field_name', 'member'), _LEGAL_FIELD_VALUES)
+    def test_every_legal_value_rehydrates_to_its_member(self, field_name, member):
+        raw = None if member is None else member.value
+        payload = _record().to_dict()
+        payload[field_name] = raw
+
+        record = Escalation.from_json(json.dumps(payload))
+
+        assert getattr(record, field_name) is member
+        text = record.to_json()
+        assert json.loads(text)[field_name] == raw
+        # The on-disk spelling is the bare value, never an enum repr.
+        assert f'"{field_name}": {json.dumps(raw)}' in text
+
+    def test_dataclasses_replace_reparses(self):
+        replaced = dataclasses.replace(_record(), status='dismissed')
+        assert replaced.status is EscalationStatus.DISMISSED
+
+
+class TestConstructionCoercesCategory:
+    def test_registered_category_becomes_its_member(self):
+        record = Escalation.from_json(_record(category='design_concern').to_json())
+        assert type(record.category) is EscalationCategory
+        assert record.category is EscalationCategory.DESIGN_CONCERN
+
+    def test_unregistered_category_rehydrates_verbatim(self):
+        """Kept verbatim so a retired category's records stay readable; the
+        submit refusal is queue behaviour, pinned in test_queue.py."""
+        payload = _record().to_dict()
+        payload['category'] = 'retired_category_x'
+        record = Escalation.from_dict(payload)
+
+        assert record.category == 'retired_category_x'
+        assert type(record.category) is str
+
+
+def _entry(**overrides: Any) -> dict[str, Any]:
+    return {'observation': 'main red', 'measured_at': 'HEAD=abc', 'ref': 'rerun#1', **overrides}
+
+
+class TestConstructionChecksEvidence:
+    def test_missing_key_names_the_index_and_the_key(self):
+        partial = _entry()
+        del partial['observation']
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence=[_entry(), partial])
+        assert info.value.field == 'evidence[1].observation'
+        assert info.value.value is ABSENT
+        assert 'evidence[1].observation=<absent>: expected a str' in str(info.value)
+        assert info.value.record_id == 'esc-9687-1'
+
+    def test_a_literal_absent_string_is_a_value_not_a_missing_key(self):
+        """The sentinel keeps a missing key apart from any value a key holds."""
+        record = _record(evidence=[_entry(ref='<absent>')])
+        assert record.evidence[0]['ref'] == '<absent>'
+
+    def test_non_str_measured_at_raises(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence=[_entry(measured_at=1234)])
+        assert info.value.field == 'evidence[0].measured_at'
+        assert info.value.value == 1234
+        # A shape failure says what shape it expected; it lists no vocabulary.
+        assert info.value.legal == ()
+        assert info.value.expected == 'a str'
+        assert str(info.value).endswith('evidence[0].measured_at=1234: expected a str')
+
+    def test_non_dict_entry_raises(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence=['main red'])
+        assert info.value.field == 'evidence[0]'
+
+    def test_non_list_evidence_raises(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence={'observation': 'x'})
+        assert info.value.field == 'evidence'
+
+    def test_extra_keys_survive_a_round_trip(self):
+        record = _record(evidence=[_entry(rerun_count=3)])
+        again = Escalation.from_json(record.to_json())
+        assert again.evidence == [_entry(rerun_count=3)]
 
 
 class TestNormalisedSeverity:

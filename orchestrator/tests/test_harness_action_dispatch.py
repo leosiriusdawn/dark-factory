@@ -14,6 +14,7 @@ Step-1 (Pair A) — legacy mapping + close_only no-op + dispatch skeleton:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 from collections import Counter, defaultdict
@@ -24,8 +25,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import wire_scheduler_liveness_mock
 from escalation.abandon_children import ABANDON_REASON_NOTE, child_row_evidence
-from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE, TaskEffect
-from escalation.models import Escalation
+from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE
+from escalation.models import Escalation, ResolveAction
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
@@ -1175,7 +1176,7 @@ class TestActionEffectsTableCoupling:
         from a hardcoded local copy (_ACTION_TARGETS). The sentinel is a real
         status no action targets, since the write parses it as a TaskStatus.
         """
-        orig = ACTION_EFFECTS[(action, ANY, ANY)]
+        orig = ACTION_EFFECTS[(ResolveAction(action), ANY, ANY)]
         task_id = f'task-table-{action}'
         esc = _make_esc(
             task_id=task_id,
@@ -1190,7 +1191,7 @@ class TestActionEffectsTableCoupling:
 
         with patch.dict(
             ACTION_EFFECTS,
-            {(action, ANY, ANY): TaskEffect(TABLE_SENTINEL_TARGET, orig.workflow_disposition)},
+            {(ResolveAction(action), ANY, ANY): dataclasses.replace(orig, target_status=TABLE_SENTINEL_TARGET)},
         ):
             harness._on_escalation_resolved(esc)
             await asyncio.gather(*list(harness._background_tasks))
@@ -1216,7 +1217,12 @@ class TestActionEffectsTableCoupling:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
         with patch.dict(
-            ACTION_EFFECTS, {('resume', ANY, ANY): TaskEffect('pending', WORKFLOW_NONE)},
+            ACTION_EFFECTS,
+            {
+                (ResolveAction.RESUME, ANY, ANY): dataclasses.replace(
+                    ACTION_EFFECTS[(ResolveAction.RESUME, ANY, ANY)], workflow_disposition=WORKFLOW_NONE,
+                ),
+            },
         ):
             harness._on_escalation_resolved(esc)
             await asyncio.gather(*list(harness._background_tasks))
@@ -1231,11 +1237,14 @@ class TestActionEffectsTableCoupling:
         task_id = 'task-table-bogus'
         esc = _make_esc(
             task_id=task_id,
-            resolution_action='bogus',
             status='resolved',
             resolved_by='interactive',
             level=1,
         )
+        # No record can be constructed with an unrecognised action (task 9687),
+        # but the record is mutable (PRD D2), so assign one after construction
+        # to keep the harness's defensive no-write branch covered.
+        esc.resolution_action = 'bogus'
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
         harness._on_escalation_resolved(esc)
@@ -1249,7 +1258,7 @@ class TestActionEffectsTableCoupling:
         resume→pending mapping (the first two, _ACTION_TARGETS and the
         dispatch action-string routing, were closed in step-2).
         """
-        orig = ACTION_EFFECTS[('resume', ANY, ANY)]
+        orig = ACTION_EFFECTS[(ResolveAction.RESUME, ANY, ANY)]
         task_id = 'task-table-resume-flip'
         esc = _make_esc(
             task_id=task_id,
@@ -1272,7 +1281,7 @@ class TestActionEffectsTableCoupling:
 
         with patch.dict(
             ACTION_EFFECTS,
-            {('resume', ANY, ANY): TaskEffect(TABLE_SENTINEL_TARGET, orig.workflow_disposition)},
+            {(ResolveAction.RESUME, ANY, ANY): dataclasses.replace(orig, target_status=TABLE_SENTINEL_TARGET)},
         ):
             harness._on_escalation_resolved(esc)
             await asyncio.gather(*list(harness._background_tasks))

@@ -789,17 +789,31 @@ class TestBuildEscalationQueuesSummary:
         assert top['by_level'] == {0: 1, 1: 1, 2: 1}
         assert top['by_status'] == {'pending': 1, 'resolved': 1, 'dismissed': 1}
 
-    def test_unknown_level_and_status_excluded_from_buckets_but_in_list(self, tmp_path):
+    def test_unknown_level_excluded_from_buckets_but_in_list(self, tmp_path):
         primary = tmp_path / 'primary'
         config = _config(primary)
         _put(_queues_dir(primary), _record('esc-1-1', level=0, status='pending'))
-        _put(_queues_dir(primary), _record('esc-1-2', level=3, status='weird'))
+        _put(_queues_dir(primary), _record('esc-1-2', level=3, status='pending'))
 
         sub = _sub(_build(config), str(primary.resolve()))
 
         assert {e['id'] for e in sub['escalations']} == {'esc-1-1', 'esc-1-2'}
         assert sum(sub['summary']['by_level'].values()) == 1
+        assert sum(sub['summary']['by_status'].values()) == 2
+
+    def test_unknown_status_record_is_skipped_not_listed(self, tmp_path):
+        """A status outside the vocabulary makes the record unparseable (task
+        9687), so the corpus walk counts it as skipped instead of listing it."""
+        primary = tmp_path / 'primary'
+        config = _config(primary)
+        _put(_queues_dir(primary), _record('esc-1-1', level=0, status='pending'))
+        _put(_queues_dir(primary), {**_record('esc-1-2', level=0), 'status': 'weird'})
+
+        sub = _sub(_build(config), str(primary.resolve()))
+
+        assert {e['id'] for e in sub['escalations']} == {'esc-1-1'}
         assert sum(sub['summary']['by_status'].values()) == 1
+        assert sub['summary']['skipped_count'] == 1
 
     def test_skipped_count_sits_beside_the_counts_without_inflating_them(self, tmp_path):
         primary = tmp_path / 'primary'

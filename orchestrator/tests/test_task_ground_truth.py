@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1061,26 +1062,38 @@ class TestDeriveTruthRemainingFields:
             ),
         ]
 
-    async def test_null_severity_on_disk_normalises_to_empty_string(
-        self, tmp_path: Path,
+    async def test_null_severity_on_disk_is_an_unparseable_record_not_read(
+        self, tmp_path: Path, caplog,
     ) -> None:
-        """A null severity resolves to '' — the classifier's fail-safe branch,
-        not an exception, governs."""
+        """A null severity is outside the vocabulary, so the record is
+        unparseable (task 9687): the queue's scan skips it with a WARNING, and
+        derive_truth neither raises nor reports it as open.
+
+        Before task 9687 such a record failed safe to pinning (severity '');
+        now the WARNING is its only trace, so the test pins the WARNING and a
+        valid sibling that proves the queue was actually read."""
         queue = self._real_queue(tmp_path)
         (queue.queue_dir / 'esc-32-1.json').write_text(json.dumps({
             'id': 'esc-32-1', 'task_id': '32', 'agent_role': 'implementer',
             'severity': None, 'category': 'infra_issue', 'summary': 'null severity',
             'status': 'pending', 'level': 0,
         }))
+        queue.submit(Escalation(
+            id='esc-32-2', task_id='32', agent_role='implementer',
+            severity='blocking', category='infra_issue', summary='valid sibling', level=0,
+        ))
         resolver = _make_ground_truth(escalation_queue=queue)
 
-        report = await resolver.derive_truth('32')
+        with caplog.at_level(logging.WARNING):
+            report = await resolver.derive_truth('32')
 
-        assert [
-            dataclasses.replace(ref, created_at=None) for ref in report.open_escalations
-        ] == [
-            EscalationRef(id='esc-32-1', level=0, category='infra_issue', severity=''),
-        ]
+        assert [ref.id for ref in report.open_escalations] == ['esc-32-2']
+        assert any(
+            r.levelno >= logging.WARNING
+            and 'esc-32-1.json' in r.getMessage()
+            and 'severity' in r.getMessage()
+            for r in caplog.records
+        ), [(r.levelname, r.getMessage()) for r in caplog.records]
 
     async def test_end_to_end_real_queue_refs_classify_through_classify_pins(
         self, tmp_path: Path,
@@ -1408,8 +1421,6 @@ class TestResolveOpenEscalationsThirdState:
 
         Same degradation shape as the deploy-state resolver in this class, and logged at WARNING so the outage is visible.
         """
-        import logging
-
         queue = MagicMock()
         queue.get_by_task = MagicMock(side_effect=exc)
         resolver = _make_ground_truth(escalation_queue=queue)

@@ -77,9 +77,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_argument(
         '--severity',
         required=True,
-        choices=sorted(BORN_AT_L2_SEVERITIES),
+        choices=sorted(severity.value for severity in BORN_AT_L2_SEVERITIES),
         help=(
-            f'Severity — must be one of {sorted(BORN_AT_L2_SEVERITIES)}. '
+            f'Severity — must be one of {sorted(s.value for s in BORN_AT_L2_SEVERITIES)}. '
             'Only BORN_AT_L2_SEVERITIES values are accepted; the CLI exists '
             'to produce L2 records, and a non-L2 severity would silently '
             'write an L0 record defeating the purpose.'

@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _raw_records import write_raw_record
 from _scan_race_helpers import (
     deleting_read_text,
     pruning_read_text,
@@ -37,12 +38,20 @@ from escalation.amendments import (
     MAX_LATE_RESOLUTIONS,
     amendment_room,
 )
+from escalation.categories import UnregisteredEscalationCategory
 from escalation.classify import (
     default_resolution_class_for_resolver,
     effective_benign,
     resolver_tier,
 )
-from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, Escalation, ResolutionClassRequired
+from escalation.models import (
+    RESOLUTION_CLASS_REQUIRED_CODE,
+    Escalation,
+    EscalationStatus,
+    ResolutionClassRequired,
+    ResolveAction,
+    UnknownEscalationValue,
+)
 from escalation.queue import (
     _MAX_ROOT_CAUSE_VARIANTS,
     AmendmentOutcome,
@@ -1994,6 +2003,90 @@ class TestGetPendingParseFailure:
             f"Expected a WARNING containing 'Failed to parse'; "
             f"got: {[r.message for r in warning_records]}"
         )
+
+
+def _warned_about(caplog, name: str) -> bool:
+    return any(
+        r.levelno >= logging.WARNING and name in r.getMessage() and 'status' in r.getMessage()
+        for r in caplog.records
+    )
+
+
+class TestUnknownStatusRecordIsSkippedByEveryListing:
+    """A record whose status is outside the vocabulary is unparseable (task 9687).
+
+    Every listing skips it per record with a WARNING naming the file and the
+    field; a single-record read answers None rather than raising.
+    """
+
+    @pytest.fixture
+    def seeded(self, tmp_path: Path) -> tuple[EscalationQueue, Path]:
+        queue = EscalationQueue(tmp_path / 'queue')
+        valid = _make_escalation('esc-1-1')
+        _submit_escalation(queue, valid)
+        bad = write_raw_record(queue.queue_dir, valid, id='esc-1-2', status='superseded')
+        return queue, bad
+
+    def test_get_pending_skips_it(self, seeded, caplog):
+        queue, _bad = seeded
+        with caplog.at_level(logging.WARNING):
+            results = queue.get_pending()
+        assert [esc.id for esc in results] == ['esc-1-1']
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.parametrize('status', [None, 'pending'])
+    def test_get_by_task_skips_it(self, seeded, caplog, status):
+        queue, _bad = seeded
+        with caplog.at_level(logging.WARNING):
+            results = queue.get_by_task('1', status=status)
+        assert [esc.id for esc in results] == ['esc-1-1']
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+    def test_dismiss_all_pending_skips_it(self, seeded, caplog):
+        queue, bad = seeded
+        before = bad.read_bytes()
+        with caplog.at_level(logging.WARNING):
+            dismissed = queue.dismiss_all_pending('restart sweep')
+        assert dismissed == 1
+        assert bad.read_bytes() == before
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+    def test_get_answers_none(self, seeded):
+        queue, _bad = seeded
+        assert queue.get('esc-1-2') is None
+        assert queue.get('esc-1-1') is not None
+
+    def test_find_terminal_by_citation_reads_past_it(self, tmp_path: Path, caplog):
+        queue = EscalationQueue(tmp_path / 'queue')
+        valid = _make_escalation('esc-1-1', level=1)
+        valid.category = 'provenance_unattributed'
+        valid.citation_sha = 'b' * 40
+        _submit_escalation(queue, valid)
+        queue.resolve('esc-1-1', 'confirmed benign', resolved_by='escalation-watcher-auto')
+        write_raw_record(queue.queue_dir, valid, id='esc-1-2', status='resolvd')
+
+        with caplog.at_level(logging.WARNING):
+            found = queue.find_terminal_by_citation('1', 'provenance_unattributed', 'b' * 40)
+
+        assert found is not None and found.id == 'esc-1-1'
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+
+class TestSubmitRefusesARehydratedRetiredCategory:
+    """A record read back with an unregistered category keeps it verbatim
+    (escalation/tests/test_models.py pins that), but submit still refuses it
+    before writing anything (task 9687)."""
+
+    def test_submit_refuses_and_writes_nothing(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        payload = _make_escalation('esc-1-1').to_dict()
+        payload['category'] = 'retired_category_x'
+        record = Escalation.from_dict(payload)
+
+        with pytest.raises(UnregisteredEscalationCategory):
+            queue.submit(record)
+
+        assert list(queue.queue_dir.glob('esc-*.json')) == []
 
 
 class TestScanSurvivesRecordArchivedMidScan:
@@ -9612,3 +9705,59 @@ class TestLevel2ResolutionClassRequired:
 
         assert esc.to_dict() == before
         assert queue.get('esc-2-1') is None
+
+
+class TestQueueWritersWriteMembers:
+    """The queue's writers never persist an unparseable record and write members (task 9687)."""
+
+    def test_resolve_refuses_an_unknown_action_before_writing(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+        queue.submit(esc)
+        path = queue.queue_dir / 'esc-1-1.json'
+        before = path.read_bytes()
+
+        with pytest.raises(UnknownEscalationValue) as excinfo:
+            queue.resolve(esc.id, 'r', resolution_action='bogus')
+
+        assert excinfo.value.field == 'resolution_action'
+        assert path.read_bytes() == before
+        stored = queue.get(esc.id)
+        assert stored is not None and stored.status is EscalationStatus.PENDING
+
+    def test_dismiss_writes_members(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+        queue.submit(esc)
+
+        closed = queue.resolve(esc.id, 'r', dismiss=True, resolution_action='close_only')
+
+        assert closed is not None
+        assert closed.status is EscalationStatus.DISMISSED
+        assert closed.resolution_action is ResolveAction.CLOSE_ONLY
+
+    def test_plain_resolve_writes_the_resolved_member(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+        queue.submit(esc)
+
+        closed = queue.resolve(esc.id, 'r')
+
+        assert closed is not None and closed.status is EscalationStatus.RESOLVED
+
+    def test_park_writes_the_park_member(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1', level=1)
+        queue.submit(esc)
+
+        parked = queue.park(esc.id, 'p')
+
+        assert parked is not None and parked.resolution_action is ResolveAction.PARK
+
+    def test_submit_resolved_writes_the_resolved_member(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'q')
+        esc = _make_escalation('esc-1-1')
+
+        filed = queue.submit_resolved(esc, 'closed at filing', resolved_by='interactive')
+
+        assert filed.status is EscalationStatus.RESOLVED

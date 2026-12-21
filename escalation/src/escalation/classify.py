@@ -39,8 +39,12 @@ from enum import StrEnum
 from escalation.authority import COORDINATOR_IDENTITY
 from escalation.models import (
     HARNESS_SENTINEL_ROLE_PREFIXES,
+    OPEN_STATUSES,
+    TERMINAL_STATUSES,
     WATCHER_AUTO_IDENTITY,
     Escalation,
+    EscalationStatus,
+    parse_status,
 )
 
 # Resolver→tier classification table (plans/escalation-lifecycle-dashboard-prd.md
@@ -143,24 +147,25 @@ def effective_benign(record: Escalation) -> tuple[str | None, str]:
     - Unstamped and ``status == 'pending'`` -> ``(None, 'excluded')`` — an open
       escalation has no resolution to classify yet.
 
-    Raises ``ValueError`` for any other ``status`` value. Only ``'pending'``,
-    ``'resolved'``, and ``'dismissed'`` are modeled (models.Escalation.status);
-    an unrecognised status must be surfaced loudly rather than silently folded
-    into ``'excluded'`` (no-silent-fail-soft) — a future terminal status would
-    otherwise vanish from benign/actionable aggregation with no signal.
+    The status is re-parsed here (construction already parsed it, but the
+    record is mutable): a value outside EscalationStatus raises
+    ``UnknownEscalationValue`` rather than being silently folded into
+    ``'excluded'`` (no-silent-fail-soft).
     """
     if record.resolution_class is not None:
         return record.resolution_class, 'stamped'
-    if record.status == 'dismissed':
-        return 'benign', 'inferred'
-    if record.status == 'resolved':
-        return 'actionable', 'inferred'
-    if record.status == 'pending':
+    status = parse_status(record.status, record_id=record.id)
+    if status in OPEN_STATUSES:
         return None, 'excluded'
-    raise ValueError(
-        f'effective_benign: unrecognized status {record.status!r} on escalation '
-        f'{record.id!r}; expected one of (pending, resolved, dismissed)'
-    )
+    return _INFERRED_CLASS_BY_TERMINAL_STATUS[status], 'inferred'
+
+
+# The read-time proxy class of an unstamped terminal record, keyed over
+# TERMINAL_STATUSES: a dismissal reads as benign, a resolution as actionable.
+_INFERRED_CLASS_BY_TERMINAL_STATUS: dict[EscalationStatus, str] = {
+    EscalationStatus.DISMISSED: 'benign',
+    EscalationStatus.RESOLVED: 'actionable',
+}
 
 
 def closed_by_non_sweep_resolver(record: Escalation) -> bool:
@@ -175,7 +180,7 @@ def closed_by_non_sweep_resolver(record: Escalation) -> bool:
     resolving it: the stamp is shared with the back-fill of an unattributed
     agent close, so the predicate cannot tell the two apart.
     """
-    if record.status not in ('resolved', 'dismissed'):
+    if record.status not in TERMINAL_STATUSES:
         return False
     return classify_resolver_tier(record.resolved_by) is not SeatTier.REAPER_SWEEP
 
