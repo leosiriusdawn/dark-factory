@@ -106,12 +106,12 @@ def test_parse_legacy_returns_none_for_an_unparseable_entry(entry: str):
 
 def test_model_rejections_are_the_four_candidate_refusals():
     assert isinstance(MODEL_REJECTIONS, frozenset)
-    assert MODEL_REJECTIONS == {
+    assert {
         RejectionReason.NOT_IN_ALLOWLIST,
         RejectionReason.CEILING_EXHAUSTED,
         RejectionReason.CEILING_UNEVALUATED,
         RejectionReason.CAPACITY_EXHAUSTED,
-    }
+    } == MODEL_REJECTIONS
     assert RejectionReason.NOT_IN_LADDER not in MODEL_REJECTIONS
 
 
