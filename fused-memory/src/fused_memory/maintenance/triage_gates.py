@@ -20,8 +20,8 @@ pass.
   the caller persisted is never re-selected. The frozen cohort is scored
   once, after its evidence is complete or the 72 h grace has run out.
 * CANARY tests delivery and safety on the treated arm only. Controls are
-  reported, never scored. A treated harm stops at once, and cumulative
-  treated health is enforced from the twentieth treated write.
+  reported, never scored. A treated harm or lost instrumentation stops at
+  once, and cumulative treated health is enforced from the twentieth treated write.
 * FULL stops at once on harm, lost instrumentation or a lost per-write cost
   measurement, and on evidence or an unreadable audit still owed after 72 h.
   Look j covers exactly the first 1000·2^(j−1) treated writes, and stops on a
@@ -1028,8 +1028,8 @@ def _canary(ctx: _Context) -> RolloutDecision:
     policy = ctx.policy
     treated = ctx.arm_ops(Arm.TREATED)
     metrics = _arm_counts('treated.', treated) | _arm_counts('control.', ctx.arm_ops(Arm.CONTROL))
-    if harm := _harm([op for op in treated if op.changed]):
-        return ctx.decide(GateOutcome.STOP, harm, metrics)
+    if stop := [*_harm([op for op in treated if op.changed]), *_liveness(ctx)]:
+        return ctx.decide(GateOutcome.STOP, stop, metrics)
     if expired := _expired_refusals(ctx):
         return ctx.decide(GateOutcome.STOP, expired, metrics)
     health_metrics, health_findings = _timing(ctx, treated, prefix='treated.')
@@ -1060,7 +1060,7 @@ def _canary(ctx: _Context) -> RolloutDecision:
     ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
     findings = [
         *_unchecked(changed, delivery=True), *_clutter(ctx, changed, min_previews=policy.canary_min_previews),
-        *timing_findings, *ops_findings, *_liveness(ctx),
+        *timing_findings, *ops_findings,
     ]
     metrics |= timing_metrics | ops_metrics | _readers(ctx, cohort, changed)[0]
     outcome = GateOutcome.STOP if findings else GateOutcome.PROMOTE
