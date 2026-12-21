@@ -13,11 +13,15 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from _dashboard_helpers import (
+    IS_ERROR_REPLY,
+    SessionAwareHandler,
     cold_session_responses,
+    json_reply,
     mcp_init_response,
     mcp_notify_response,
     mcp_sse_tool_response,
     mcp_tool_response,
+    sse_reply_without_a_data_line,
 )
 from shared.mcp_post import MCP_POST_HEADERS, mcp_endpoint_url
 from shared.mcp_session import McpFailureKind
@@ -30,112 +34,8 @@ from dashboard.data.memory import get_curator_state
 pytestmark = pytest.mark.medium
 
 
-class _SessionAwareHandler:
-    """Mock handler that responds to initialize, notify, and tools/call.
-
-    The one mock MCP server for this module — every failure shape is a knob
-    here rather than a separate handler class, because each such class
-    re-implements this same initialize / notifications / tools-call dispatch
-    and a drifted copy makes a test pass for the wrong reason.
-
-    The failure knobs model three distinct server states:
-
-    - ``fail_port`` — the server is DOWN: every request to that port raises
-      ``ConnectError`` before dispatch.
-    - ``error_on_all`` / ``error_on_tool`` / ``error_status`` — the server is
-      up and answering badly (a raised transport error, or an HTTP error
-      status on the ``tools/call``).
-    - ``hang_port`` / ``hang_always`` — the server is UP and SILENT: the
-      handshake completes, then ``tools/call`` parks on a never-set
-      ``asyncio.Event`` forever. This is the shape a per-HTTP-request budget
-      cannot bound, and the one that used to wedge a cached session or park an
-      aggregating loop before it reached the remaining urls.
-
-    ``make_raw_tool_response`` is the framing knob: a factory for a finished
-    ``httpx.Response`` (an SSE-framed or malformed reply), called afresh on
-    every ``tools/call`` and returned verbatim in place of wrapping the
-    ``tool_response`` dict in the default JSON envelope.
-
-    ``__call__`` is ``async`` for the sake of that last knob:
-    ``httpx.MockTransport.handle_async_request`` awaits a handler that returns
-    an awaitable, so parking here parks the post exactly as a silent server
-    would. (It accepts sync handlers too, which is why this used to be a plain
-    ``def``; the async form is a superset for every async-client test here.)
-    """
-
-    def __init__(self, tool_response: dict | None = None, *, error_status: int | None = None,
-                 error_on_tool: Exception | None = None, error_on_all: Exception | None = None,
-                 fail_port: int | None = None,
-                 hang_port: int | None = None, hang_always: bool = False,
-                 make_raw_tool_response: Callable[[], httpx.Response] | None = None):
-        self.tool_response = tool_response or {}
-        self.make_raw_tool_response = make_raw_tool_response
-        self.error_status = error_status
-        self.error_on_tool = error_on_tool
-        self.error_on_all = error_on_all
-        self.fail_port = fail_port
-        self.hang_port = hang_port
-        self.hang_always = hang_always
-        self._never = asyncio.Event()
-        self.calls: list[dict] = []
-        self.ports_seen: set[int] = set()
-
-    @property
-    def tool_calls(self) -> int:
-        """How many ``tools/call`` requests reached dispatch — hung ones included.
-
-        Derived from ``calls`` rather than counted separately so the two can
-        never disagree; the hang below parks *after* the body is recorded.
-        """
-        return sum(1 for c in self.calls if c.get('method') == 'tools/call')
-
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
-        """Dispatch a mock HTTP request.
-
-        `ports_seen` records every attempted port, including those that raise
-        ConnectError via `fail_port`. `calls` only records requests that pass
-        all pre-dispatch guards (fail_port check, error_on_all check, and body
-        parsing); it is therefore empty when an early-exit path fires.
-        """
-        port = request.url.port
-        assert port is not None, f'Request to {request.url} has no port'
-        self.ports_seen.add(port)
-
-        if self.fail_port is not None and port == self.fail_port:
-            raise httpx.ConnectError('refused')
-
-        if self.error_on_all:
-            raise self.error_on_all
-
-        body = json.loads(request.content)
-        method = body.get('method', '')
-        request_id = body.get('id', 1)
-        self.calls.append(body)
-
-        if method == 'initialize':
-            return mcp_init_response(request_id)
-
-        if method.startswith('notifications/'):
-            return mcp_notify_response()
-
-        # tools/call
-        if self.error_on_tool:
-            raise self.error_on_tool
-        if self.error_status:
-            return httpx.Response(self.error_status, text='Server Error')
-        if self.hang_always or (self.hang_port is not None and port == self.hang_port):
-            # Deliberately AFTER the handshake branches above: a silent server
-            # still completes initialize/notify, which is what makes the
-            # session cache-able — and therefore wedge-able.
-            await self._never.wait()
-            raise AssertionError('unreachable')  # pragma: no cover
-        if self.make_raw_tool_response is not None:
-            return self.make_raw_tool_response()
-        return mcp_tool_response(self.tool_response, request_id)
-
-
 class TestSessionAwareHandler:
-    """Unit tests for _SessionAwareHandler port-tracking behaviour.
+    """Unit tests for SessionAwareHandler port-tracking behaviour.
 
     These drive ``__call__`` directly rather than through a transport, so each
     is ``async`` and awaits it — the handler is a coroutine function so that
@@ -151,31 +51,31 @@ class TestSessionAwareHandler:
 
     def test_ports_seen_initializes_empty(self):
         """Handler initializes with an empty ports_seen set."""
-        handler = _SessionAwareHandler({'ok': True})
+        handler = SessionAwareHandler({'ok': True})
         assert handler.ports_seen == set()
 
     async def test_ports_seen_after_request(self):
         """After a request to port 9001, ports_seen contains 9001."""
-        handler = _SessionAwareHandler({'ok': True})
+        handler = SessionAwareHandler({'ok': True})
         await handler(self._init_request(9001))
         assert 9001 in handler.ports_seen
 
     async def test_calls_populated_for_successful_request(self):
         """handler.calls is populated after a successful request."""
-        handler = _SessionAwareHandler({'ok': True})
+        handler = SessionAwareHandler({'ok': True})
         await handler(self._init_request(9001))
         assert len(handler.calls) == 1
         assert handler.calls[0]['method'] == 'initialize'
 
     async def test_fail_port_raises_connect_error(self):
         """Request to fail_port raises httpx.ConnectError."""
-        handler = _SessionAwareHandler({'ok': True}, fail_port=9000)
+        handler = SessionAwareHandler({'ok': True}, fail_port=9000)
         with pytest.raises(httpx.ConnectError):
             await handler(self._init_request(9000))
 
     async def test_fail_port_records_port_before_error(self):
         """Port is recorded in ports_seen even when ConnectError is raised."""
-        handler = _SessionAwareHandler({'ok': True}, fail_port=9000)
+        handler = SessionAwareHandler({'ok': True}, fail_port=9000)
         with pytest.raises(httpx.ConnectError):
             await handler(self._init_request(9000))
         assert 9000 in handler.ports_seen
@@ -183,7 +83,7 @@ class TestSessionAwareHandler:
 
     async def test_fail_port_does_not_affect_other_ports(self):
         """Requests to ports other than fail_port succeed normally."""
-        handler = _SessionAwareHandler({'ok': True}, fail_port=9000)
+        handler = SessionAwareHandler({'ok': True}, fail_port=9000)
         response = await handler(self._init_request(9001))
         assert response.status_code == 200
         assert 9001 in handler.ports_seen
@@ -191,7 +91,7 @@ class TestSessionAwareHandler:
 
     async def test_portless_url_raises_assertion_error(self):
         """Request to a URL without an explicit port raises AssertionError."""
-        handler = _SessionAwareHandler({'ok': True})
+        handler = SessionAwareHandler({'ok': True})
         body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'}).encode()
         request = httpx.Request('POST', 'http://localhost/mcp', content=body)
         with pytest.raises(AssertionError):
@@ -207,7 +107,7 @@ class TestSessionAwareHandler:
         ``tools/call``, and would still "pass" by timing out for the wrong
         reason.
         """
-        handler = _SessionAwareHandler({'ok': True}, hang_port=9000)
+        handler = SessionAwareHandler({'ok': True}, hang_port=9000)
         response = await asyncio.wait_for(
             handler(self._init_request(9000)), timeout=5,
         )
@@ -215,16 +115,11 @@ class TestSessionAwareHandler:
         assert handler.tool_calls == 0, 'no tools/call was issued'
 
 
-def _json_reply(body: dict) -> httpx.Response:
-    """A ``tools/call`` answer carrying *body* verbatim as its JSON-RPC body."""
-    return httpx.Response(200, json=body, headers={'mcp-session-id': 'test'})
-
-
 async def _call_answered_with(make_reply: Callable[[], httpx.Response]):
     """``mcp_tool_call`` over a MockTransport whose handshake succeeds and whose ``tools/call`` gets *make_reply*."""
     from dashboard.data.memory import mcp_tool_call
 
-    handler = _SessionAwareHandler(make_raw_tool_response=make_reply)
+    handler = SessionAwareHandler(make_raw_tool_response=make_reply)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         return await mcp_tool_call(client, 'http://localhost:8000', 'get_status', {})
 
@@ -263,7 +158,7 @@ class TestMcpToolCall:
         from dashboard.data.memory import mcp_tool_call
 
         expected = {'graphiti': {'connected': True}, 'mem0': {'connected': True}}
-        handler = _SessionAwareHandler(expected)
+        handler = SessionAwareHandler(expected)
 
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
@@ -277,7 +172,7 @@ class TestMcpToolCall:
         """mcp_tool_call performs initialize + initialized notification before tool call."""
         from dashboard.data.memory import mcp_tool_call
 
-        handler = _SessionAwareHandler({'ok': True})
+        handler = SessionAwareHandler({'ok': True})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             await mcp_tool_call(client, 'http://localhost:9999', 'get_status', {})
@@ -289,7 +184,7 @@ class TestMcpToolCall:
         """Second call on same URL reuses session (no re-init)."""
         from dashboard.data.memory import mcp_tool_call
 
-        handler = _SessionAwareHandler({'ok': True})
+        handler = SessionAwareHandler({'ok': True})
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             await mcp_tool_call(client, 'http://localhost:9998', 'get_status', {})
@@ -305,7 +200,7 @@ class TestMcpToolCall:
         """httpx.TimeoutException from the transport propagates to caller."""
         from dashboard.data.memory import mcp_tool_call
 
-        handler = _SessionAwareHandler(error_on_all=httpx.TimeoutException('timed out'))
+        handler = SessionAwareHandler(error_on_all=httpx.TimeoutException('timed out'))
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             with pytest.raises(httpx.TimeoutException):
@@ -315,7 +210,7 @@ class TestMcpToolCall:
         """Non-200 HTTP status raises httpx.HTTPStatusError."""
         from dashboard.data.memory import mcp_tool_call
 
-        handler = _SessionAwareHandler(error_status=500)
+        handler = SessionAwareHandler(error_status=500)
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             with pytest.raises(httpx.HTTPStatusError):
@@ -370,7 +265,7 @@ class TestMcpToolCallInvalidatesOnHang:
         deadline_seconds = 0.05
         host_stall_seconds = 2 * deadline_seconds
         url = 'http://localhost:8000'
-        handler = _SessionAwareHandler(hang_always=True)
+        handler = SessionAwareHandler(hang_always=True)
         transport = httpx.MockTransport(
             _stall_host_before(8000, host_stall_seconds, handler),
         )
@@ -393,7 +288,7 @@ class TestMcpToolCallInvalidatesOnHang:
         from dashboard.data.memory import _get_session, _sessions, mcp_tool_call
 
         url = 'http://localhost:8000'
-        handler = _SessionAwareHandler(error_on_tool=TimeoutError('slow'))
+        handler = SessionAwareHandler(error_on_tool=TimeoutError('slow'))
         transport = httpx.MockTransport(handler)
 
         async with httpx.AsyncClient(transport=transport) as client:
@@ -414,7 +309,7 @@ class TestMcpToolCallInvalidatesOnHang:
         from dashboard.data.memory import mcp_tool_call
 
         url = 'http://localhost:8000'
-        handler = _SessionAwareHandler(error_on_tool=httpx.ReadTimeout(''))
+        handler = SessionAwareHandler(error_on_tool=httpx.ReadTimeout(''))
         transport = httpx.MockTransport(handler)
 
         async with httpx.AsyncClient(transport=transport) as client:
@@ -440,7 +335,7 @@ class TestMcpToolCallInvalidatesOnHang:
         from dashboard.data.memory import _get_session, _sessions, mcp_tool_call
 
         url = 'http://localhost:8000'
-        handler = _SessionAwareHandler(error_status=500)
+        handler = SessionAwareHandler(error_status=500)
         transport = httpx.MockTransport(handler)
 
         async with httpx.AsyncClient(transport=transport) as client:
@@ -691,12 +586,6 @@ class TestRemainingHelpersThreadTheirBudget:
 # ── SSE response parsing ───────────────────────────────────────
 
 
-def _sse_reply_without_a_data_line() -> httpx.Response:
-    return httpx.Response(
-        200, text='event: message\n\n', headers={'content-type': 'text/event-stream'},
-    )
-
-
 class TestSseResponseParsing:
     """A Streamable-HTTP SSE answer is decoded through the public seam.
 
@@ -708,7 +597,7 @@ class TestSseResponseParsing:
     async def test_sse_framed_tool_reply_is_decoded(self):
         from dashboard.data.memory import mcp_tool_call
 
-        handler = _SessionAwareHandler(
+        handler = SessionAwareHandler(
             make_raw_tool_response=lambda: mcp_sse_tool_response({'ok': True}),
         )
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -719,7 +608,7 @@ class TestSseResponseParsing:
     async def test_sse_reply_without_a_data_line_raises_value_error(self):
         from dashboard.data.memory import mcp_tool_call
 
-        handler = _SessionAwareHandler(make_raw_tool_response=_sse_reply_without_a_data_line)
+        handler = SessionAwareHandler(make_raw_tool_response=sse_reply_without_a_data_line)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             with pytest.raises(ValueError):
                 await mcp_tool_call(client, 'http://localhost:8000', 'get_status', {})
@@ -728,7 +617,7 @@ class TestSseResponseParsing:
         """ValueError is a per-URL soft failure (``FANOUT_FAILURE_EXCEPTIONS``)."""
         from dashboard.data.memory import get_memory_status
 
-        handler = _SessionAwareHandler(make_raw_tool_response=_sse_reply_without_a_data_line)
+        handler = SessionAwareHandler(make_raw_tool_response=sse_reply_without_a_data_line)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             result = await get_memory_status(client, dashboard_config)
 
@@ -750,7 +639,7 @@ class TestMcpHeaders:
         from dashboard.data.memory import mcp_tool_call
 
         base_url = 'http://localhost:8000/'
-        server = _SessionAwareHandler({'ok': True})
+        server = SessionAwareHandler({'ok': True})
         posts: list[httpx.Request] = []
 
         async def recording_server(request: httpx.Request) -> httpx.Response:
@@ -816,7 +705,7 @@ class TestGetMemoryStatus:
         """Returns the parsed status dict from a successful MCP response."""
         from dashboard.data.memory import get_memory_status
 
-        handler = _SessionAwareHandler(_STATUS_PAYLOAD)
+        handler = SessionAwareHandler(_STATUS_PAYLOAD)
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await get_memory_status(client, dashboard_config)
@@ -828,7 +717,7 @@ class TestGetMemoryStatus:
         """When all URLs fail, returns offline with combined error."""
         from dashboard.data.memory import get_memory_status
 
-        handler = _SessionAwareHandler(error_on_all=httpx.ConnectError('refused'))
+        handler = SessionAwareHandler(error_on_all=httpx.ConnectError('refused'))
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await get_memory_status(client, dashboard_config)
@@ -845,7 +734,7 @@ class TestGetMemoryStatus:
         """
         from dashboard.data.memory import get_memory_status
 
-        handler = _SessionAwareHandler(_STATUS_PAYLOAD, fail_port=9000)
+        handler = SessionAwareHandler(_STATUS_PAYLOAD, fail_port=9000)
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await get_memory_status(client, two_url_config)
@@ -874,7 +763,7 @@ class TestGetQueueStats:
         """Returns aggregated queue stats from all reachable servers."""
         from dashboard.data.memory import get_queue_stats
 
-        handler = _SessionAwareHandler(_QUEUE_STATS_PAYLOAD)
+        handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD)
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await get_queue_stats(client, dashboard_config)
@@ -887,7 +776,7 @@ class TestGetQueueStats:
         """When all servers are unreachable, returns offline naming each failure."""
         from dashboard.data.memory import get_queue_stats
 
-        handler = _SessionAwareHandler(error_on_all=httpx.ConnectError('refused'))
+        handler = SessionAwareHandler(error_on_all=httpx.ConnectError('refused'))
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await get_queue_stats(client, two_url_config)
@@ -905,7 +794,7 @@ class TestGetQueueStats:
         """
         from dashboard.data.memory import get_queue_stats
 
-        handler = _SessionAwareHandler(_QUEUE_STATS_PAYLOAD, fail_port=9000)
+        handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD, fail_port=9000)
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await get_queue_stats(client, two_url_config)
@@ -1151,7 +1040,7 @@ class TestAggregatingLoopsLogFailuresAtWarning:
     ):
         from dashboard.data.memory import get_queue_stats
 
-        handler = _SessionAwareHandler(_QUEUE_STATS_PAYLOAD, fail_port=9000)
+        handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD, fail_port=9000)
         transport = httpx.MockTransport(handler)
         with caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'):
             async with httpx.AsyncClient(transport=transport) as client:
@@ -1174,7 +1063,7 @@ class TestAggregatingLoopsLogFailuresAtWarning:
     ):
         from dashboard.data.memory import get_wal_status
 
-        handler = _SessionAwareHandler({'stores': {}}, fail_port=9000)
+        handler = SessionAwareHandler({'stores': {}}, fail_port=9000)
         transport = httpx.MockTransport(handler)
         with caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'):
             async with httpx.AsyncClient(transport=transport) as client:
@@ -1196,7 +1085,7 @@ class TestAggregatingLoopsLogFailuresAtWarning:
         """A sustained partial outage warns once, not once per 2s poll."""
         from dashboard.data.memory import get_queue_stats
 
-        handler = _SessionAwareHandler(_QUEUE_STATS_PAYLOAD, fail_port=9000)
+        handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD, fail_port=9000)
         transport = httpx.MockTransport(handler)
         with caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'):
             async with httpx.AsyncClient(transport=transport) as client:
@@ -1249,7 +1138,7 @@ class TestHandRolledLoopsBoundEachUrl:
         from dashboard.data.memory import _get_session, _sessions, get_queue_stats
 
         hung = 'http://localhost:9000'
-        handler = _SessionAwareHandler(_QUEUE_STATS_PAYLOAD, hang_port=9000)
+        handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD, hang_port=9000)
         transport = httpx.MockTransport(
             _stall_host_before(9001, self.HOST_STALL_SECONDS, handler),
         )
@@ -1278,7 +1167,7 @@ class TestHandRolledLoopsBoundEachUrl:
 
         hung = 'http://localhost:9000'
         stores = {'graphiti': {'busy': 0}}
-        handler = _SessionAwareHandler({'stores': stores}, hang_port=9000)
+        handler = SessionAwareHandler({'stores': stores}, hang_port=9000)
         transport = httpx.MockTransport(
             _stall_host_before(9001, self.HOST_STALL_SECONDS, handler),
         )
@@ -1311,7 +1200,7 @@ class TestMalformedResponse:
 
         reply = {'jsonrpc': '2.0', 'id': 1, 'result': {}}
         with pytest.raises(McpReplyError) as excinfo:
-            await _call_answered_with(lambda: _json_reply(reply))
+            await _call_answered_with(lambda: json_reply(reply))
 
         assert isinstance(excinfo.value, ValueError)
         assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
@@ -1322,7 +1211,7 @@ class TestMalformedResponse:
 
         reply = {'jsonrpc': '2.0', 'id': 1, 'result': {'content': []}}
         with pytest.raises(McpReplyError) as excinfo:
-            await _call_answered_with(lambda: _json_reply(reply))
+            await _call_answered_with(lambda: json_reply(reply))
 
         assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
 
@@ -1345,7 +1234,7 @@ class TestMcpToolCallLogging:
             caplog.at_level(logging.WARNING, logger='shared.mcp_envelope'),
             pytest.raises(McpReplyError) as excinfo,
         ):
-            await _call_answered_with(lambda: _json_reply(reply))
+            await _call_answered_with(lambda: json_reply(reply))
 
         assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
         assert any(
@@ -1355,15 +1244,6 @@ class TestMcpToolCallLogging:
 
 
 # ── Every reply failure is typed (task 6722, B9) ────────────────
-
-
-_IS_ERROR_REPLY = {
-    'jsonrpc': '2.0', 'id': 1,
-    'result': {
-        'content': [{'type': 'text', 'text': "Error calling tool 'get_status': boom"}],
-        'isError': True,
-    },
-}
 
 
 def _wrap_result_reply(value: list) -> dict:
@@ -1396,7 +1276,7 @@ class TestReplyFailuresAreTyped:
         from dashboard.data.memory import McpReplyError
 
         with pytest.raises(McpReplyError) as excinfo:
-            await _call_answered_with(lambda: _json_reply(_IS_ERROR_REPLY))
+            await _call_answered_with(lambda: json_reply(IS_ERROR_REPLY))
 
         assert excinfo.value.kind is McpFailureKind.TOOL_ERROR
 
@@ -1405,7 +1285,7 @@ class TestReplyFailuresAreTyped:
 
         reply = {'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32602, 'message': 'Invalid params'}}
         with pytest.raises(McpReplyError) as excinfo:
-            await _call_answered_with(lambda: _json_reply(reply))
+            await _call_answered_with(lambda: json_reply(reply))
 
         assert excinfo.value.kind is McpFailureKind.JSON_RPC_ERROR
 
@@ -1427,7 +1307,7 @@ class TestReplyFailuresAreTyped:
 
     @pytest.mark.parametrize('value', [[{'a': 1}], []], ids=['list', 'empty-list'])
     async def test_a_wrap_result_list_reply_returns_the_list(self, value):
-        result = await _call_answered_with(lambda: _json_reply(_wrap_result_reply(value)))
+        result = await _call_answered_with(lambda: json_reply(_wrap_result_reply(value)))
 
         assert result == value
 
@@ -1435,7 +1315,7 @@ class TestReplyFailuresAreTyped:
         """The Memory panel shows an outage naming the failure, never an empty ``{}`` status."""
         from dashboard.data.memory import get_memory_status
 
-        handler = _SessionAwareHandler(make_raw_tool_response=lambda: _json_reply(_IS_ERROR_REPLY))
+        handler = SessionAwareHandler(make_raw_tool_response=lambda: json_reply(IS_ERROR_REPLY))
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             result = await get_memory_status(client, dashboard_config)
 
