@@ -363,6 +363,10 @@ class _SwallowingCursorCtx:
         return self._open().__await__()
 
 
+@pytest.mark.timing(
+    reason='a synchronous loop stall spends the whole check deadline; '
+    'the remaining<=0 backstop is the behaviour under test'
+)
 class _StallingPool(_BlockingPool):
     """A pool whose get() for *stalled* blocks the LOOP synchronously, the
     honest model of overhead that spends the total before any await."""
