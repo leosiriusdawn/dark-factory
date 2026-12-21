@@ -17,13 +17,14 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _child_rule_cases import NOT_A_CHILD
 from _topic_anchor_payloads import CANONICAL_BODY, CANONICAL_ID, TOPIC, canonical_payload
 from shared.testing_virtual_clock import virtual_clock_test
 
+from fused_memory.memory_metadata import CHILD_KINDS
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.services.topic_anchor import (
-    _CHILD_KINDS,
     _DEFAULT_TOPIC_ANCHOR_ENABLED,
     _MAX_ANCHOR_TOPICS,
     apply_topic_anchor,
@@ -288,12 +289,31 @@ class TestSelectCanonicalPayload:
         different record than the one the pin selected.  Exclude at selection
         time rather than relying on well-formed writes.
         """
-        for kind in sorted(_CHILD_KINDS):
+        for kind in sorted(CHILD_KINDS):
             payloads = [_payload('c1', kind=kind, parent_id='parent-uuid-0001')]
 
             assert select_canonical_payload(
                 payloads, allowed_categories=None, include_planned=False
             ) is None, f'child-shaped {kind} must not be pinned'
+
+    @pytest.mark.parametrize(
+        ('label', 'meta'), NOT_A_CHILD, ids=[label for label, _ in NOT_A_CHILD]
+    )
+    def test_the_shared_not_a_child_table_is_pinnable(self, label, meta):
+        """Every shape the child rule calls 'not a child' stays pinnable.
+
+        A non-mapping row cannot stand as a scroll payload's metadata here, so
+        it pins the bare canonical: the selector must not raise on any row.
+        """
+        overrides = dict(meta) if isinstance(meta, dict) else {}
+        payloads = [_payload('c1', **overrides)]
+
+        selected = select_canonical_payload(
+            payloads, allowed_categories=None, include_planned=False
+        )
+
+        assert selected is not None, label
+        assert selected['id'] == 'c1', label
 
     def test_child_kind_without_parent_id_is_not_child_shaped(self):
         """BOTH halves are required — a kind alone cannot be suppressed upward."""
