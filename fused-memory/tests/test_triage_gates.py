@@ -8,6 +8,7 @@ reasons and published values.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import math
 from collections.abc import Mapping
@@ -1188,6 +1189,19 @@ async def test_the_off_loop_evaluation_returns_the_same_decision() -> None:
 async def test_an_expired_off_loop_deadline_raises_instead_of_deciding() -> None:
     with pytest.raises(TimeoutError):
         await evaluate_rollout_off_loop(inputs(live_ops(SYNTHETIC)), timeout=0)
+
+
+
+@pytest.mark.timing(reason='the off-loop deadline expiring and its worker stopping is the behaviour under test')
+@pytest.mark.asyncio
+async def test_an_expired_off_loop_deadline_stops_its_worker() -> None:
+    # The default executor's shutdown returns only once every worker has
+    # finished, which 10**12 draws make impossible unless the cancel reached it.
+    endless = dataclasses.replace(GATE_POLICY, decision_draws=10**12)
+    with pytest.raises(TimeoutError):
+        await evaluate_rollout_off_loop(inputs(live_ops(SYNTHETIC)), policy=endless, timeout=0.2)
+    async with asyncio.timeout(60):
+        await asyncio.get_running_loop().shutdown_default_executor()
 
 
 def test_cancellation_reaches_the_resampler() -> None:
