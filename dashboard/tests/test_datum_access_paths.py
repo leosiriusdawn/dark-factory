@@ -5,7 +5,7 @@ greps with one executed check: ``fetch_tasks``, ``fetch_task_page``,
 ``fetch_statuses``, ``fetch_status_counts``, ``fetch_task`` and
 ``fetch_metadata_projection`` are used
 only where an :class:`AccessGrant` below says so, and the one named exemption
-is ``app.py::_fanout_probe_completion``. The apparatus — a finder, fixture tests
+is ``api/health.py::traverse_task_read``. The apparatus — a finder, fixture tests
 of its matcher, then acceptance tests over a scan set that fails loudly — is
 ``test_clock_discipline.py``'s. A second vocabulary, runs.db's per-landing quality
 sources named in SQL text plus the shared producer's reads, is guarded the same way
@@ -312,13 +312,6 @@ _GRANTS: tuple[AccessGrant, ...] = (
         'data/task_lookup.py', None, frozenset({'fetch_task'}),
         'the per-id miss path for a task the snapshot does not hold (PRD '
         'decision 12)',
-    ),
-    AccessGrant(
-        'app.py', '_fanout_probe_completion', frozenset({'fetch_task_page'}),
-        'the /healthz MCP fan-out liveness probe reads raw and uncached by '
-        'design: a stored value would mask the wedge it detects (PRD '
-        'decision 17). It reads one row of the snapshot unit\'s row query '
-        '(task 6321). The ONE named exemption.',
     ),
     AccessGrant(
         'api/health.py', 'traverse_task_read', frozenset({'fetch_task_page'}),

@@ -46,8 +46,11 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import cast
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from _dashboard_helpers import apply_isolated_env
+from fastapi import FastAPI
 
 import dashboard.data.tasks as tasks_module
 from dashboard.api.health import (
@@ -56,8 +59,11 @@ from dashboard.api.health import (
     HealthProbe,
     HealthReport,
     ProbeVerdict,
+    app_health,
     db_targets,
+    install_health,
 )
+from dashboard.app import lifespan
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
 
@@ -965,3 +971,50 @@ async def test_aclose_cancels_a_live_fanout_probe(dashboard_config, make_probe):
 
     assert all(task.cancelled() for task in live)
     assert probe.pending_tasks == frozenset()
+
+
+# ---------------------------------------------------------------------------
+# Wiring: the lifespan installs the probe the route serves
+# ---------------------------------------------------------------------------
+
+
+async def test_the_lifespan_installs_a_probe_on_the_default_budget(tmp_path, monkeypatch):
+    apply_isolated_env(monkeypatch, tmp_path)
+    app = FastAPI(lifespan=lifespan)
+
+    with (
+        patch('dashboard.loops.collect_snapshot', new=AsyncMock(return_value=None)),
+        patch('dashboard.loops.collect_metrics_snapshot', new=AsyncMock(return_value=None)),
+    ):
+        async with lifespan(app):
+            probe = app_health(app)
+            assert isinstance(probe, HealthProbe)
+            assert probe.budget == DEFAULT_HEALTH_BUDGET
+
+
+def test_get_healthz_serves_the_installed_probe(client):
+    """The route reads app.state.health rather than building its own probe."""
+    app = cast(FastAPI, client.app)
+    install_health(
+        app,
+        HealthProbe(
+            _SMALL,
+            pool=cast(DbPool, _BlockingPool({})),
+            db_targets=db_targets(app.state.config),
+            traverse=_completes,
+        ),
+    )
+
+    resp = client.get('/healthz')
+
+    assert resp.status_code == 200, resp.text
+    checks = resp.json()['checks']
+    assert checks['budget_seconds'] == _SMALL.total_seconds
+    assert checks['db_reconciliation'] == 'unavailable'
+    assert checks['db_write_journal'] == 'unavailable'
+    assert checks['db_runs'] == 'unavailable'
+    assert checks['mcp_fanout'] == 'ok'
+    assert set(checks) == {
+        'threads', 'connections', 'db_reconciliation', 'db_write_journal', 'db_runs',
+        'mcp_fanout', 'uptime_seconds', 'budget_seconds', 'deadline_exceeded',
+    }
