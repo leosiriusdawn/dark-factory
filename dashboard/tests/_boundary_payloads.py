@@ -510,7 +510,6 @@ def _window_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             app.state.config, escalation_urls={'dark-factory': _UNSERVED_ESCALATION_URL},
         )
         with (
-            patch('dashboard.data.merge_queue.mcp_tool_call', new=_live_merge_reply),
             patch('dashboard.data.mcp_client.mcp_tool_call', new=_live_merge_reply),
             installed_clock(app, fixed_clock(T0)),
         ):
