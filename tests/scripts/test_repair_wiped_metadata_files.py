@@ -33,8 +33,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 
-# All three modules live in <repo>/scripts, which tests/scripts/conftest.py puts
+# All four modules (_plan_scope, _task_db_scan, the audit and the repair) live
+# in <repo>/scripts, which tests/scripts/conftest.py puts
 # on sys.path at collection time. As of task 3456, scripts/ is ALSO listed in
 # [tool.pyright] extraPaths in the root pyproject.toml — a precondition for the
 # `scripts` module's own declared type gate — so these imports resolve
@@ -44,8 +46,9 @@ import pytest
 # tests/scripts/test_migrate_metadata_modules_to_files.py.
 #
 # The AUDIT_EXIT_* ladder is imported by the TEST only, never by
-# repair_wiped_metadata_files.py itself (whose one _task_db_scan import is
-# UNREADABLE_STORE_ERRORS) — see the lockstep guard at the bottom of this file
+# repair_wiped_metadata_files.py itself (whose three _task_db_scan imports are
+# discover_project_roots, UNREADABLE_STORE_ERRORS and
+# discover_or_report_no_default_root) — see the lockstep guard at the bottom of this file
 # for why that asymmetry is deliberate.
 from _task_db_scan import (
     AUDIT_EXIT_FINDINGS,
@@ -57,14 +60,13 @@ from audit_wiped_metadata_files import (
     CLEAN_MERGE_SHA,
     CONFIRMED_NULL_SHA_DONE_PATH,
     CONTRADICTED_REAL_MERGE_SHA,
-    FIDELITY_FILE_LEVEL,
-    FIDELITY_LOCK_LEVEL,
     NO_MERGE_EVENT,
     NO_SUCCESSFUL_MERGE_SHA,
     PLAN_EVENT_TYPES,
     PLAN_EVENTS_SQL,
     AuditCoverage,
     WipeCandidate,
+    format_coverage,
 )
 from repair_wiped_metadata_files import (
     _MAX_CONSECUTIVE_LIVE_READ_FAILURES,
@@ -102,6 +104,7 @@ from repair_wiped_metadata_files import (
 )
 from shared.mcp_envelope import McpErrorType, write_failure_reason
 from shared.mcp_session import MCP_PROTOCOL_VERSION
+from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer
@@ -299,8 +302,8 @@ def test_the_gate_and_the_payload_read_one_sanitised_list(tmp_path):
     on the filtered ``["a.py"]``, and a payload built from the RAW tuple would
     then ship ``["a.py", "   "]``. Nothing downstream catches that —
     ``shared.locking.directory_locks`` skips blanks, so the interceptor accepts
-    the junk entry and it lands in metadata.files verbatim. The audit's
-    ``_coerce_file_list`` KEEPS whitespace-only entries by design (see
+    the junk entry and it lands in metadata.files verbatim. The shared
+    ``coerce_file_list`` KEEPS whitespace-only entries by design (see
     test_classify_live_task_agrees_with_the_audit_on_a_whitespace_only_entry),
     so this is a real reachable input, not a hypothetical.
 
@@ -458,6 +461,17 @@ def test_classify_live_task_terminal_set_is_an_allowlist_so_new_statuses_fail_cl
     assert classify_live_task(live, _candidate(22)) == SKIP_NOT_TERMINAL
 
 
+@pytest.mark.parametrize("status", list(TaskStatus), ids=str)
+def test_classify_live_task_partitions_every_shared_status_by_terminal(status):
+    """Over the WHOLE shared vocabulary — infra-hold, merge-deferred and review
+    included, which the hand-listed tests above omit: an empty-files live task
+    is repaired exactly when shared.task_statuses.TERMINAL holds its status."""
+    live = {"status": str(status), "metadata": {"files": []}}
+
+    expected = REPAIR if status in TERMINAL else SKIP_NOT_TERMINAL
+    assert classify_live_task(live, _candidate(28)) == expected
+
+
 def test_classify_live_task_skips_a_task_whose_files_are_already_present():
     """(c) someone else repaired it, or this is a re-run. This arm is what
     makes the script idempotent and makes the post-3113 second pass a cheap
@@ -474,7 +488,7 @@ def test_classify_live_task_skips_a_missing_or_empty_live_read():
 
 
 def test_classify_live_task_still_repairs_a_corrupt_files_value():
-    """(e) the emptiness predicate is the audit's _coerce_file_list, NOT bare
+    """(e) the emptiness predicate is the shared coerce_file_list, NOT bare
     truthiness. A non-list `files`, or a list of only blanks/non-strings, is
     corrupt data carrying no scope — the audit already nominated the task on
     exactly that reading, so a divergent predicate here would make the two
@@ -489,12 +503,12 @@ def test_classify_live_task_still_repairs_a_corrupt_files_value():
 def test_classify_live_task_agrees_with_the_audit_on_a_whitespace_only_entry():
     """THE BOUNDARY OF 'byte-identical', asserted rather than left implicit.
 
-    _coerce_file_list drops empty strings and non-strings but KEEPS a
+    coerce_file_list drops empty strings and non-strings but KEEPS a
     whitespace-only entry (`"  "` is a truthy str). A task whose files is
     `["  "]` therefore has non-empty metadata_files by the audit's reading and
     is never nominated as a candidate at all. The repair must read it the same
     way — treating it as 'no scope' here would make the repair claim damage the
-    audit does not see, which is the divergence reusing _coerce_file_list
+    audit does not see, which is the divergence reusing coerce_file_list
     exists to prevent."""
     live = {"status": "done", "metadata": {"files": ["  "]}}
 
@@ -894,11 +908,14 @@ def test_failed_live_read_is_a_registered_disposition():
 
 
 def test_format_summary_echoes_the_audit_coverage_block():
-    """(c) the coverage counts travel with the result, verbatim."""
+    """(c) the summary carries the audit's own coverage block, verbatim and
+    contiguous."""
     summary = format_summary(_result([_outcome(1, REPAIR)]))
 
-    for count in ("3363", "951", "135", "2277"):
-        assert count in summary, count
+    block = format_coverage(_COVERAGE)
+    lines = summary.splitlines()
+    start = lines.index(block[0])
+    assert lines[start:start + len(block)] == block
 
 
 def test_format_summary_states_the_observable_subset_caveat_even_with_zero_repairs():
@@ -1500,7 +1517,7 @@ def test_main_exit_0_on_a_clean_project_and_still_prints_coverage(tmp_path):
 
 def test_main_exit_2_when_no_project_root_resolves(tmp_path):
     """(d) 2 = no project root resolved to a readable tasks.db. Reusing the
-    audit's discover_project_roots, which already drops roots with none."""
+    _task_db_scan's discover_project_roots, which already drops roots with none."""
     result = _run_cli("--project-root", str(tmp_path / "no-such-project"))
 
     assert result.returncode == EXIT_NO_ROOT

@@ -65,16 +65,18 @@ from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
 import _checkout as _checkout
-from _task_db_scan import UNREADABLE_STORE_ERRORS, discover_or_report_no_default_root
+from _plan_scope import FIDELITY_FILE_LEVEL, coerce_file_list
+from _task_db_scan import (
+    UNREADABLE_STORE_ERRORS,
+    discover_or_report_no_default_root,
+    discover_project_roots,
+)
 from audit_wiped_metadata_files import (
     CONTRADICTED_REAL_MERGE_SHA,
-    FIDELITY_FILE_LEVEL,
     AuditCoverage,
     WipeCandidate,
-    _coerce_file_list,
-    _format_coverage,
     audit_project,
-    discover_project_roots,
+    format_coverage,
 )
 from shared.locking import directory_locks
 from shared.mcp_envelope import McpErrorType, write_failure_reason
@@ -83,6 +85,7 @@ from shared.mcp_session import (
     McpToolCaller,
     McpToolSession,
 )
+from shared.task_statuses import TERMINAL
 
 
 def select_repairable_candidates(
@@ -133,8 +136,8 @@ def writable_plan_files(candidate: WipeCandidate) -> tuple[str, ...]:
     it a candidate whose plan_files is ``("a.py", "   ")`` passes the charter
     check on the filtered ``["a.py"]`` and then writes ``["a.py", "   "]``.
 
-    The audit's ``_coerce_file_list`` deliberately KEEPS a whitespace-only
-    entry (``"  "`` is a truthy ``str``) and it is right to: for the audit's
+    The shared ``_plan_scope.coerce_file_list`` deliberately KEEPS a
+    whitespace-only entry (``"  "`` is a truthy ``str``) and it is right to: for the audit's
     purpose that entry is evidence the task HAD a scope. For a WRITE it is
     junk, and nothing downstream would catch it —
     ``shared.locking.directory_locks`` skips blanks, so the interceptor accepts
@@ -312,13 +315,6 @@ _ITEMISED_DISPOSITIONS: tuple[str, ...] = (
     SKIP_MISSING,
 )
 
-# Statuses this repair may write to. An ALLOWLIST, deliberately, not a
-# "not in {pending, in-progress, ...}" denylist: a status the system grows
-# later must fail CLOSED (skipped and reported) rather than silently becoming
-# writable underneath a workflow nobody has considered yet.
-TERMINAL_STATUSES = frozenset({"done", "cancelled"})
-
-
 def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
     """Decide what to do with *candidate* given its LIVE ``get_task`` re-read.
 
@@ -329,25 +325,27 @@ def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
     ``metadata`` snapshot back as a whole blob, which is the DF 3260 clobber
     class. Repairing underneath a live workflow is therefore not merely racy,
     it is guaranteed to be undone — hence :data:`SKIP_NOT_TERMINAL`.
+    Membership in ``shared.task_statuses.TERMINAL`` is an allowlist, so a
+    status the system grows later fails closed as :data:`SKIP_NOT_TERMINAL`.
 
     :data:`SKIP_FILES_PRESENT` is what makes this script idempotent: a second
     pass (task 3427's, run after 3113 landed) re-runs cheaply and touches only
     what is still empty.
 
-    The emptiness test reuses the audit's ``_coerce_file_list`` rather than
-    bare truthiness, so the predicate deciding "this task still has no scope"
-    is byte-identical to the one that nominated the candidate. A divergent one
+    The emptiness test reuses ``_plan_scope.coerce_file_list``, the audit's
+    own reader, rather than bare truthiness, so the predicate deciding "this
+    task still has no scope" is byte-identical to the one that nominated the candidate. A divergent one
     would let the audit and the repair disagree about the same record — the
     audit reporting damage the repair silently declines to fix.
     """
     if not isinstance(live_task, dict) or not live_task.get("status"):
         return SKIP_MISSING
-    if str(live_task.get("status")) not in TERMINAL_STATUSES:
+    if str(live_task.get("status")) not in TERMINAL:
         return SKIP_NOT_TERMINAL
 
     metadata = live_task.get("metadata")
     current_files = (
-        _coerce_file_list(metadata.get("files")) if isinstance(metadata, dict) else ()
+        coerce_file_list(metadata.get("files")) if isinstance(metadata, dict) else ()
     )
     if current_files:
         return SKIP_FILES_PRESENT
@@ -939,7 +937,7 @@ def format_summary(result: RepairResult) -> str:
     # Reuse the audit's own coverage phrasing rather than paraphrasing it —
     # one wording for one claim, so the two reports can never drift into
     # describing the same counts differently.
-    lines.extend(_format_coverage(result.coverage))
+    lines.extend(format_coverage(result.coverage))
     lines.extend(_OBSERVABLE_SUBSET_CAVEAT)
     return "\n".join(lines)
 

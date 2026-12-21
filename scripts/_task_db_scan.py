@@ -76,12 +76,11 @@ THE THIRD COPY OF THE TIER-3 SKELETON, AND WHY IT STAYS OUT (task 3817).
 ``repair_wiped_metadata_files.py`` — the WRITE counterpart to
 ``audit_wiped_metadata_files.py`` — keeps its own ``EXIT_*`` ladder and its own
 per-root skip loop inside ``main_async`` instead of adopting
-:func:`run_audit_cli`. That is a decision, not an oversight. It reaches Tier 1
-discovery second-hand, through the ``discover_project_roots`` re-export in
-``audit_wiped_metadata_files.py``. Its TWO direct imports from this module are
-:data:`UNREADABLE_STORE_ERRORS`, so its per-root loop skips exactly what this
-tier skips, and :func:`discover_or_report_no_default_root`, so an underivable
-default root takes its no-root exit as it does here. Four things Tier 3 cannot
+:func:`run_audit_cli`. That is a decision, not an oversight. Its THREE direct
+imports from this module are :func:`discover_project_roots`, its Tier 1
+discovery; :data:`UNREADABLE_STORE_ERRORS`, so its per-root loop skips exactly
+what this tier skips; and :func:`discover_or_report_no_default_root`, so an
+underivable default root takes its no-root exit as it does here. Four things Tier 3 cannot
 express, each measured in the source:
 
 1. ``main_async`` is ``async`` and awaits ``repair_project`` (itself

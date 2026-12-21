@@ -297,7 +297,7 @@ def malformed_shape_reason(modules: Any, raw_files: Any) -> str | None:
     ``failed`` is zero. A dict behaves identically (it iterates as keys).
 
     The house convention for this coercion is
-    ``scripts/audit_wiped_metadata_files.py:_coerce_file_list``, which degrades
+    ``scripts/_plan_scope.py::coerce_file_list``, which degrades
     a non-list to empty rather than raising. That is right for the AUDIT, which
     only reports; this script WRITES, so the same degradation would be the
     silent-destruction path above. Hence: name the record, refuse to write it.
