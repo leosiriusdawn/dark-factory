@@ -184,6 +184,10 @@ _NON_CHILD_METADATA = [
         {'category': 'procedural_knowledge', PARENT_ID_KEY: 42, 'kind': min(CHILD_KINDS)},
         id='child-kind-with-non-string-parent-id',
     ),
+    pytest.param(
+        {'category': 'procedural_knowledge', PARENT_ID_KEY: _PARENT_ID, 'kind': ['amendment']},
+        id='unhashable-kind',
+    ),
 ]
 
 _METADATA_LESS_CASES = [

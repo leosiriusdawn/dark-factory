@@ -642,6 +642,7 @@ class TestDecideBand:
             ('parent_id without kind', {PARENT_ID_KEY: 'm1'}),
             ('kind outside CHILD_KINDS', {'kind': 'note', PARENT_ID_KEY: 'm1'}),
             ('kind is None', {'kind': None, PARENT_ID_KEY: 'm1'}),
+            ('kind is unhashable', {'kind': ['sighting'], PARENT_ID_KEY: 'm1'}),
         ],
     )
     def test_a_non_child_candidate_is_never_hoisted(self, label, extra) -> None:

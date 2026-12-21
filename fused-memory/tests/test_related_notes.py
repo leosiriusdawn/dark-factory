@@ -421,6 +421,21 @@ class TestSearchDecoration:
         assert RELATED_NOTES_UNAVAILABLE_KEY not in reply
 
     @pytest.mark.asyncio
+    async def test_a_source_with_a_non_str_kind_keeps_its_preview(self, service, notes, decorated):
+        # A non-str kind is not a child (memory_metadata.child_parent_id); an
+        # unrelated parent id keeps the earlier record's own grouping out of it.
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(
+            service, earlier_id, metadata={'kind': ['amendment'], 'parent_id': new_id()},
+        )
+
+        reply = await _search_earlier_alone(decorated)
+
+        entry = _entry(reply, earlier_id)
+        assert [preview['id'] for preview in entry.get(RELATED_NOTES_KEY, [])] == [source_id]
+        assert RELATED_NOTES_UNAVAILABLE_KEY not in reply
+
+    @pytest.mark.asyncio
     async def test_a_missing_source_counts_and_opens_an_incident(self, service, notes, index_store, decorated, related):
         earlier_id = seed_earlier(notes)
         source_id = await write_source(service, earlier_id)

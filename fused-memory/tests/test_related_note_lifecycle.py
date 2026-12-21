@@ -46,11 +46,11 @@ from fused_memory.memory_metadata import (
     SERVER_STAMPED_KEYS,
     MemoryMetadataValidationError,
     RelatedNoteReference,
+    child_parent_id,
     classify_unknown_keys,
     related_note_reference,
     stamp_related_note,
 )
-from fused_memory.server.grouped_read import child_parent_id
 from fused_memory.server.related_notes import RelatedNotes
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.related_note_index import (
@@ -227,6 +227,7 @@ class TestProtectedAtEveryEntryPoint:
         )
 
         assert notes.points[memory_id][RELATED_NOTE] == _ref(earlier_id).to_payload()
+        assert child_parent_id(notes.points[memory_id]) is None
 
     @pytest.mark.asyncio
     async def test_add_system_record_discards_a_caller_reference(self, service, notes):
