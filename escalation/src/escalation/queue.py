@@ -41,7 +41,6 @@ from escalation.callback_delivery import Subscription, deliver
 # so queue.py can never import dedupe.py, where the transform used to live.
 from escalation.canonical import canonical_root_cause
 from escalation.categories import require_registered_category
-from escalation.classify import classify_resolver_tier
 
 # The declared-pin field's normalisation (strip / drop blanks / order-preserving
 # de-dup) is ONE contract with two sides — this writer and the read-side
@@ -1298,6 +1297,7 @@ class EscalationQueue:
                 dismiss=dismiss,
                 resolution_class=resolution_class,
                 ruled_by_human=ruled_by_human,
+                via_cascade=cascade_parent_id is not None,
                 outcome=outcome,
             )
         esc = result.record
@@ -1347,9 +1347,12 @@ class EscalationQueue:
         self, escalation_id: str, *, seen_terminal: bool,
         resolution: str, resolved_by: str | None, dismiss: bool,
         resolution_class: str | None, ruled_by_human: bool | None,
-        outcome: ResolveOutcome | None,
+        via_cascade: bool, outcome: ResolveOutcome | None,
     ) -> Escalation | None:
         """Preserve one late resolution on an already-terminal record; return the record.
+
+        *via_cascade* is whether the incoming close is an L2 member cascade, as
+        :meth:`resolve`'s ``cascade_parent_id`` states it.
 
         THE one caller is :meth:`resolve`, after its pending mutation found the
         record not pending, or found no file in the queue root.  Terminal is absorbing, so that stays true; the
@@ -1382,7 +1385,9 @@ class EscalationQueue:
                 outcome['prior_status'] = esc.status
                 outcome['prior_resolved_by'] = esc.resolved_by
             logger.info(f'Escalation {escalation_id} already {esc.status}; resolve() is a no-op')
-            if not is_late_resolution_worth_capturing(esc, resolution, resolved_by):
+            if not is_late_resolution_worth_capturing(
+                esc, resolution, resolved_by, via_cascade=via_cascade,
+            ):
                 return False
 
             prior_class = esc.resolution_class
@@ -1466,15 +1471,15 @@ class EscalationQueue:
             outcome['resolution_class_corrected'] = corrected
 
         # An L2 member cascade is an ORDINARY close path, not a race: resolving
-        # an L2 re-resolves every member under `l2-cascade:<id>`, and a member a
-        # sweep had already auto-dismissed captures that forwarded text.  The
+        # an L2 re-resolves every member, stating the cascade explicitly
+        # (`cascade_parent_id`, hence *via_cascade*), and a member a sweep had
+        # already auto-dismissed captures that forwarded text.  The
         # capture itself is still wanted (the L2's resolution can be a human's
         # substantive finding — see is_late_resolution_worth_capturing), but
         # calling it a late arrival "after that automated dismissal" would
         # describe a race that did not happen, and at WARNING it would dilute
         # the signal the real thing is supposed to carry.  Same facts, honest
         # framing, routine level.
-        via_cascade = classify_resolver_tier(resolved_by) == 'cascade'
         logger.log(
             logging.INFO if via_cascade else logging.WARNING,
             'Escalation %s was already dismissed by %r; %s from %r has been '

@@ -12,7 +12,12 @@ import logging
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from escalation.classify import classify_resolver_tier, default_resolution_class_for_resolver
+from escalation.classify import (
+    SeatTier,
+    closed_by_non_sweep_resolver,
+    closing_seat,
+    default_resolution_class_for_resolver,
+)
 from escalation.models import (
     Amendment,
     Escalation,
@@ -362,6 +367,9 @@ def stamped_resolution_class(
 ) -> str | None:
     """The class a terminal write stamps: *resolution_class*, else the resolver default.
 
+    The default reads *escalation*'s ``cascade_parent_id``: a cascade close
+    never takes the sweep default.
+
     ``ResolutionClassRequired`` when *escalation*'s level requires a class and
     neither supplies one (``models.resolution_class_missing``); ``ValueError``
     with ``models.note_to_file_class_conflict``'s message when *escalation*
@@ -369,7 +377,9 @@ def stamped_resolution_class(
     """
     stamped = (
         resolution_class if resolution_class is not None
-        else default_resolution_class_for_resolver(resolved_by)
+        else default_resolution_class_for_resolver(
+            resolved_by, via_cascade=escalation.cascade_parent_id is not None,
+        )
     )
     missing = resolution_class_missing(escalation, stamped)
     if missing is not None:
@@ -381,26 +391,28 @@ def stamped_resolution_class(
 
 
 def is_late_resolution_worth_capturing(
-    esc: Escalation, resolution: str, resolved_by: str | None,
+    esc: Escalation, resolution: str, resolved_by: str | None, *, via_cascade: bool,
 ) -> bool:
     """Should an already-terminal ``resolve()`` preserve its incoming text?
 
     True only when all four hold:
 
     - the stored status is ``'dismissed'`` (a stored resolve has its own finding);
-    - the stored resolver's tier is ``'reaper-sweep'`` (an automated close);
-    - the incoming resolver's tier is not ``'reaper-sweep'`` (no sweep re-close);
+    - the stored close was an automated sweep (``classify.closed_by_non_sweep_resolver``
+      is False, read from the record, its cascade parent first);
+    - the incoming close is not a sweep re-close (``classify.closing_seat`` of
+      *resolved_by* and the caller's *via_cascade*);
     - the incoming text is non-empty and differs from the stored resolution.
 
-    An incoming ``'cascade'`` resolver is not excluded: it forwards an L2's
-    own resolution, which can be a substantive finding.  Both tier tests go
-    through ``escalation.classify.classify_resolver_tier`` (INV-5).  Pure.
+    A cascade forward (*via_cascade*) is never a sweep re-close: it forwards
+    an L2's own resolution, which can be a substantive finding.  The caller
+    states the flag; it is never inferred from the resolver string.  Pure.
     """
     if esc.status != 'dismissed':
         return False
-    if classify_resolver_tier(esc.resolved_by) != 'reaper-sweep':
+    if closed_by_non_sweep_resolver(esc):
         return False
-    if classify_resolver_tier(resolved_by) == 'reaper-sweep':
+    if closing_seat(resolved_by, via_cascade=via_cascade) is SeatTier.REAPER_SWEEP:
         return False
     return bool(resolution) and resolution != esc.resolution
 
