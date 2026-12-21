@@ -1524,6 +1524,9 @@ class WorkflowMetrics:
     judge_invocations: int = 0
     judge_cost_usd: float = 0.0
     judge_early_exits: int = 0
+    # Every steward this dispatch ran, folded at TaskWorkflow._stop_and_clear_steward; read by harness.py::task_report_from_run.
+    steward_invocations: int = 0
+    steward_cost_usd: float = 0.0
     # One entry per returned invocation; read by evals/runner.py::collect_metrics.
     invocation_usages: tuple[InvocationUsage, ...] = ()
     bridge_settings: BridgeSettings | None = None
@@ -4092,8 +4095,7 @@ class TaskWorkflow:
         redundant ``cleanup_worktree``/``git branch -D`` retry).
         """
         async def _stop_steward(_kind: Literal['hard', 'soft'] | None) -> None:
-            if self._steward:
-                await self._steward.stop()
+            await self._stop_and_clear_steward()
 
         async def _disposition(kind: Literal['hard', 'soft'] | None) -> None:
             await self._disposition_info_l0s(
@@ -21680,15 +21682,32 @@ class TaskWorkflow:
         ``stop()`` cancels the loop, and on the stock ``claude`` backend that
         terminates the agent's process group.  Clearing the reference makes a
         later :meth:`_ensure_steward_started` build a fresh steward rather than
-        await a cancelled loop that can never publish; it also drops this
-        steward's cost from the report ``harness.py::_run_slot`` reads off
-        ``workflow._steward``.  A failing ``stop()`` is suppressed: it must not
+        await a cancelled loop that can never publish.  Before it is cleared,
+        the steward's invocations and cost are folded into ``self.metrics``,
+        so the dispatch's report keeps every steward it ran, including one
+        retired mid-run.  A failing ``stop()`` is suppressed: it must not
         turn a park, a cleared gate or an L1 block into a workflow crash.
         """
         if self._steward is not None:
             with contextlib.suppress(Exception):
                 await self._steward.stop()
+            self._fold_steward_metrics(self._steward)
             self._steward = None
+
+    def _fold_steward_metrics(self, steward: Any) -> None:
+        """Add *steward*'s invocation count and cost to ``self.metrics``.
+
+        Read defensively, as :meth:`_steward_progress_counter` reads: a steward
+        double with no ``metrics``, or a counter that is not a number (``bool``
+        excluded), contributes 0 and never raises.
+        """
+        metrics = getattr(steward, 'metrics', None)
+        invocations = getattr(metrics, 'invocations', None)
+        if isinstance(invocations, int) and not isinstance(invocations, bool):
+            self.metrics.steward_invocations += invocations
+        cost = getattr(metrics, 'total_cost_usd', None)
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            self.metrics.steward_cost_usd += cost
 
     async def _await_cancellable(self, awaitable, *, on_soft_cancel=None):
         """Race ``awaitable`` against ``self._cancel_event``.
