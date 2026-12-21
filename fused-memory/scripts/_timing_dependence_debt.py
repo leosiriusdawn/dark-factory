@@ -51,6 +51,8 @@
 # Task 9167 moved the escalation release_workflow tests into
 # orchestrator/tests/test_ops_tools.py, where their six sites run on
 # virtual_clock_test; that entry left.
+# Task 9783 moved the mcp_tool_call budget test into dashboard/tests/test_mcp_client.py
+# under a timing mark, so dashboard/tests/test_memory.py dropped from 7 to 6.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -400,7 +402,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/test_db.py': 20,
     'dashboard/tests/test_healthz_deadline.py': 9,
     'dashboard/tests/test_task_lineage.py': 8,
-    'dashboard/tests/test_memory.py': 7,
+    'dashboard/tests/test_memory.py': 6,
     'dashboard/tests/test_active_tasks.py': 6,
     'dashboard/tests/test_merge_queue_data.py': 6,
     'dashboard/tests/test_healthz_data_plane.py': 5,
