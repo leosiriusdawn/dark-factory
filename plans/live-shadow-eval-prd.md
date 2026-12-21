@@ -1085,6 +1085,20 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     implementer arm `glm-5.4-zcode` (`configs.py::zcode_candidates`), but that arm shares the
     defect: an implementer records each step with `mark_step_done`, which is a plan-tools call
     too. That arm is not enabled in any project.
+
+    **Amended 2026-12-20 (task 14748, Leo's ruling): the ZCode architect route was not
+    unable, and its arm is restored.** ZCode's own run-home log from the same cell showed
+    plan-tools missing ZCode 0.17.1's fixed 15 s MCP startup window: it connected at 15.86 s,
+    against the tool snapshot taken at 15.015 s, which registered `registeredToolCount` 0. That
+    refutes the CDN built-in hypothesis above. Task 14748 makes plan-tools connect in time
+    (each per-invocation stdio server is prestarted and handed to ZCode over a socket relay)
+    and makes a miss read as the unmeasured cause `mcp_unregistered`, never as a candidate
+    no-plan; the mechanism is in `plans/zcode-harness-probe-2026-11.md` §"MCP startup window".
+    `architect-glm-5.4-zcode` is restored to
+    `orchestrator/src/orchestrator/evals/configs.py::vendor_architect_candidates`, so four
+    architect arms are registered, enabled in no project, pending the live re-proof of operator
+    gate task 14764. The implementer arm `glm-5.4-zcode` gets the same fix. The task-14743
+    paragraph above stays as history.
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**

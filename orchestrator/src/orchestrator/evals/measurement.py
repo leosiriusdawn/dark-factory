@@ -89,6 +89,7 @@ class UnmeasuredCause(StrEnum):
     RAISED = 'raised'
     UNPARSEABLE = 'unparseable'
     LEGACY_UNCLASSIFIED = 'legacy_unclassified'
+    MCP_UNREGISTERED = 'mcp_unregistered'
 
 
 class UnmeasuredRecord(TypedDict):
@@ -207,6 +208,10 @@ def classify_unmeasured(
 
     Built on ``classify_invocation(strict_confirm=True)``. Precedence: CapHit,
     AuthFailed, ModelNotFound; an OK result is never a refusal; then a
+    required per-invocation MCP server that never registered
+    (``result.unregistered_mcp_servers``, as ``mcp_unregistered``: it explains
+    every later symptom, mirroring
+    ``shared/agent_failure.py::classify_agent_failure`` rule 2); then a
     body-less HTTP 429, ServerError, ZeroOutputWedge, then a child that exited
     before any model turn
     (``orchestrator/zero_work_failure.py::is_zero_work_failure``) as
@@ -249,6 +254,10 @@ def _transport_refusal(
         return UnmeasuredCause.MODEL_NOT_FOUND, clip_reason(outcome.reason)
     if isinstance(outcome, OK):
         return None
+    if result.unregistered_mcp_servers:
+        return UnmeasuredCause.MCP_UNREGISTERED, clip_reason(
+            f'MCP server(s) {sorted(result.unregistered_mcp_servers)} never registered',
+        )
     if result.api_error_status == 429:
         return UnmeasuredCause.API_ERROR, 'HTTP 429'
     if isinstance(outcome, ServerError):

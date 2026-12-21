@@ -435,3 +435,56 @@ a paired comparison.
   The amend briefing told the agent "This task was paused because an agent
   escalated a blocking issue … No resolution text was recorded", because
   `_wait_for_resolution` returns immediately without an escalation queue.
+
+## MCP startup window (task 14748)
+
+The tracked home of the rationale `orchestrator/src/orchestrator/agents/mcp_prestart.py`,
+`orchestrator/src/orchestrator/agents/mcp_socket_relay.py` and
+`orchestrator/src/orchestrator/agents/zcode_backend.py` point at. Upstream source is
+zai-org/ZCode a9fe401e, `apps/zcode-cli/packages`.
+
+**The window.** `core/src/runtime/methods/mcp.ts::startMcpStartup` passes
+`MCP_SESSION_OAUTH_AUTHORIZATION_TIMEOUT_MS = 15_000` as `oauthAuthorizationTimeoutMs`.
+`adapters/src/mcp/index.ts::waitForSharedConnection` races every configured server's
+connect against it. `initializeMcp` registers tools from that one snapshot, and
+`refreshMcpToolsIfChanged` re-lists only at a turn boundary after a server sends
+`tools/list_changed`, which plan-tools never does. No env var or config key sets the 15 s.
+A stdio server ZCode spawns itself therefore reaches the model only if it starts in under
+15 s, and plan-tools measured 6 to 41 s to start under host load.
+
+**The measured miss (2026-12-20, gate 14609, architect-glm-5.4-zcode).** ZCode's run-home
+log showed `mcp.server.connect.started` for plan-tools, then `mcp.startup.completed` at
+15.015 s with `statusCounts {connecting: 1}` and `toolCount 0`, then `mcp.tools.registered`
+with `registeredToolCount 0`, then `mcp.server.connected` for plan-tools at 15.86 s, 0.86 s
+late. Its 22 tools never registered, so the model answered that the plan tools were not
+callable. This is the whole fault: the CDN built-in update hypothesis in
+`plans/live-shadow-eval-prd.md` decision 12 is refuted.
+
+**The fix.** For every per-invocation stdio server
+(`orchestrator/src/orchestrator/session_mcp_registration.py::PER_INVOCATION_MCP_SERVERS`),
+`mcp_prestart.py::prestarted_stdio_servers` starts the real server before zcode, under the
+same sandbox wrap, cwd and env ZCode would have given it. It waits for the server's reply to a
+JSON-RPC `ping` (the MCP python SDK answers a ping before `initialize`), bounded by
+`min(DEFAULT_MCP_CONNECT_LIMIT_MS / 1000, timeout_seconds)` seconds, which counts against the run's wall
+clock. It then serves one connection on a unix socket under `<run home>/mcp/`. ZCode's cli
+config names, in the server's place, `sys.executable -I mcp_socket_relay.py <socket>`, a
+stdlib-only byte relay that starts in milliseconds. ZCode's own `initialize` therefore reaches
+an already-warm server inside the window. The server's argv and grants are unchanged and its
+only transport is still stdio. Connecting to an existing pathname socket needs no new
+landlock grant.
+
+**The witness.** ZCode's `--output-format json` reports no MCP status, so its JSONL log is
+read instead. `zcode_backend.py::zcode_spawn_env` sets `ZCODE_LOG_DIR` into the run home
+(`adapters/src/logging/index.ts` reads it), and `zcode_backend.py::unregistered_mcp_servers`
+reads it before the home is removed. A required server registered only if
+`mcp.server.connected` names it before the first `mcp.tools.registered`. A successful run with
+no registration event flags every required server, in case the log vocabulary drifts; a
+failed run without one flags none, so it keeps its own cause.
+
+**How a miss is reported.** A server that never answers its ping fails the invocation before
+zcode is spawned, at zero cost (`zcode_backend.py::mcp_not_ready_result`). A server that
+missed the snapshot fails the run with its usage kept
+(`zcode_backend.py::with_unregistered_mcp_servers`). Both stamp
+`AgentResult.unregistered_mcp_servers`, which `shared/agent_failure.py::classify_agent_failure`
+reads as `MCP_SERVER_UNREGISTERED` and `orchestrator/src/orchestrator/evals/measurement.py::classify_unmeasured`
+reads as the unmeasured cause `mcp_unregistered`, never as the candidate's no-plan.

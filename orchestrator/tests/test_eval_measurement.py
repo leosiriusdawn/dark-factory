@@ -27,7 +27,7 @@ from _eval_refusal import (
     codex_launch_failure,
 )
 from _orch_helpers import build_usage_gate
-from _zcode_fixture import refused_stderr
+from _zcode_fixture import measured_output, refused_stderr
 from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult, SubprocessResult, parse_claude_output
@@ -40,7 +40,7 @@ from shared.invocation_outcome import (
 from shared.testing import make_gate_mock
 from shared.testing_retry_clock import fake_retry_clock
 
-from orchestrator.agents.zcode_backend import parse_zcode_output
+from orchestrator.agents.zcode_backend import parse_zcode_output, with_unregistered_mcp_servers
 from orchestrator.evals.measurement import (
     MeasurementStage,
     Scored,
@@ -112,6 +112,23 @@ def _server_error_result(status: int = 529) -> AgentResult:
     )
 
 
+def _mcp_unregistered_zcode_run() -> AgentResult:
+    """The value zcode_backend returns for a measured run whose plan-tools missed the tool snapshot."""
+    ran = parse_zcode_output(
+        SubprocessResult(
+            stdout=json.dumps(measured_output()), stderr='', returncode=0, duration_ms=90_000,
+        ),
+        cost_of=lambda uncached, output, cached: 0.4,
+    )
+    return dataclasses.replace(
+        with_unregistered_mcp_servers(ran, frozenset({'plan-tools'})), turns=35,
+    )
+
+
+def _stamped(result: AgentResult) -> AgentResult:
+    return dataclasses.replace(result, unregistered_mcp_servers=frozenset({'plan-tools'}))
+
+
 def _classify(result: AgentResult, *, backend: str = 'claude') -> Unmeasured | None:
     return classify_unmeasured(result, stage=MeasurementStage.ARCHITECT, backend=backend)
 
@@ -124,7 +141,7 @@ class TestVocabulary:
             'cap_hit', 'auth_failed', 'model_not_found', 'api_error',
             'server_error', 'wedge', 'timeout', 'cap_exhausted',
             'harness_error', 'raised', 'unparseable', 'legacy_unclassified',
-            'launch_failed',
+            'launch_failed', 'mcp_unregistered',
         }
 
     def test_measurement_stage_values(self):
@@ -257,6 +274,18 @@ class TestWorkflowInvocationErrors:
         assert [r['reason'] for r in records] == [
             'implementer: HTTP 429', 'debugger: HTTP 429',
         ]
+
+    def test_an_implementer_without_its_plan_tools_is_mcp_unregistered(self):
+        failures = (FailedInvocation(
+            'implementer', 'zcode', _mcp_unregistered_zcode_run(), invocation_index=0,
+        ),)
+
+        [record] = workflow_invocation_errors(failures)
+
+        assert record['stage'] == 'workflow'
+        assert record['cause'] == 'mcp_unregistered'
+        assert record['reason'].startswith('implementer:')
+        assert 'plan-tools' in record['reason']
 
     def test_a_workflow_role_that_died_at_init_is_a_launch_failure(self):
         failures = (FailedInvocation('implementer', 'codex', codex_launch_failure(), invocation_index=0),)
@@ -403,6 +432,59 @@ class TestClassifyUnmeasured:
             cost_usd=0.9, duration_ms=30_000, turns=6, api_error_status=529,
         )
         assert _classify(near_with_5xx) is None
+
+
+class TestMcpUnregistered:
+    """A run whose per-invocation server never registered is unmeasured, never the candidate's no-plan."""
+
+    @pytest.mark.parametrize('backend', ['claude', 'zcode'])
+    def test_a_stamped_run_is_mcp_unregistered_naming_the_server(self, backend):
+        result = _mcp_unregistered_zcode_run()
+        assert result.turns == 35
+
+        u = _classify(result, backend=backend)
+
+        assert u is not None
+        assert u.stage is MeasurementStage.ARCHITECT
+        assert u.cause is UnmeasuredCause.MCP_UNREGISTERED
+        assert 'plan-tools' in u.reason
+        assert u.cost_usd == 0.4
+
+    def test_the_stamp_outranks_a_zero_work_shape(self):
+        zero_work = _stamped(AgentResult(
+            success=False, output='', stderr='', cost_usd=0.0, duration_ms=300, turns=0,
+        ))
+
+        u = _classify(zero_work, backend='zcode')
+
+        assert u is not None and u.cause is UnmeasuredCause.MCP_UNREGISTERED
+
+    @pytest.mark.parametrize('status', [429, 529])
+    def test_the_stamp_outranks_a_429_and_a_5xx(self, status):
+        u = _classify(_stamped(_server_error_result(status)))
+
+        assert u is not None and u.cause is UnmeasuredCause.MCP_UNREGISTERED
+
+    @pytest.mark.parametrize(('result', 'cause'), [
+        pytest.param(_cap_agent_result(), UnmeasuredCause.CAP_HIT, id='cap_hit'),
+        pytest.param(
+            AgentResult(success=False, output='', api_error_status=401),
+            UnmeasuredCause.AUTH_FAILED, id='auth_failed',
+        ),
+        pytest.param(
+            AgentResult(success=False, output='', api_error_status=404),
+            UnmeasuredCause.MODEL_NOT_FOUND, id='model_not_found',
+        ),
+    ])
+    def test_cap_auth_and_model_not_found_keep_their_own_causes(self, result, cause):
+        u = _classify(_stamped(result))
+
+        assert u is not None and u.cause is cause
+
+    def test_a_successful_stamped_run_is_still_answered(self):
+        ok = _stamped(AgentResult(success=True, output='planned', cost_usd=1.0, turns=9))
+
+        assert _classify(ok) is None
 
 
 class TestLaunchFailure:
