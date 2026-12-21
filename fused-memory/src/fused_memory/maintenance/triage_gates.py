@@ -20,8 +20,8 @@ pass.
   the caller persisted is never re-selected. The frozen cohort is scored
   once, after its evidence is complete or the 72 h grace has run out.
 * CANARY tests delivery and safety on the treated arm only. Controls are
-  reported, never scored. A treated harm stops at once, and cumulative
-  treated health is enforced from the twentieth treated write.
+  reported, never scored. A treated harm or lost instrumentation stops at
+  once, and cumulative treated health is enforced from the twentieth treated write.
 * FULL stops at once on harm, lost instrumentation or a lost per-write cost
   measurement, and on evidence or an unreadable audit still owed after 72 h.
   Look j covers exactly the first 1000·2^(j−1) treated writes, and stops on a
@@ -44,7 +44,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from fractions import Fraction
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, Generic, TypeVarTuple
 
 from fused_memory.maintenance.triage_audit import AuditRefusal, OpFlag
 from fused_memory.maintenance.triage_cohort import (
@@ -89,7 +89,7 @@ __all__ = [
 ]
 
 #: Bump whenever a threshold, a definition or the evaluation's order changes.
-GATE_POLICY_VERSION: Final = 5
+GATE_POLICY_VERSION: Final = 6
 
 _DAY: Final = timedelta(days=1)
 _P95: Final = Fraction(19, 20)
@@ -378,13 +378,17 @@ class _Context:
             notices=tuple(notices),
         )
 
-    def arm_ops(self, arm: Arm, *, before: datetime | None = None) -> list[CohortOp]:
-        """The ops of *arm* settled since the phase started, and before *before* when given."""
+    def phase_ops(self, *, before: datetime | None = None) -> list[CohortOp]:
+        """The ops settled since the phase started, and before *before* when given."""
         start = self.inputs.phase_started_at
         return [
             op for op in self.inputs.ops
-            if op.arm is arm and op.settled_at >= start and (before is None or op.settled_at < before)
+            if op.settled_at >= start and (before is None or op.settled_at < before)
         ]
+
+    def arm_ops(self, arm: Arm, *, before: datetime | None = None) -> list[CohortOp]:
+        """The ops of *arm* settled since the phase started, and before *before* when given."""
+        return [op for op in self.phase_ops(before=before) if op.arm is arm]
 
     def epoch_ops(self, arm: Arm) -> list[CohortOp]:
         """Every op of *arm* the inputs carry, whichever phase it settled in."""
@@ -519,9 +523,26 @@ def _unreadable(ctx: _Context) -> _Unreadable:
     return _Unreadable(tuple(expired), tuple(young))
 
 
+def _op_ids(findings: Sequence[GateFinding]) -> tuple[str, ...]:
+    """Every op *findings* name, sorted and once each."""
+    return tuple(sorted({op_id for finding in findings for op_id in finding.op_ids}))
+
+
+def _awaiting(owed: Sequence[GateFinding]) -> list[GateFinding]:
+    """What a decision still waits for, in every phase.
+
+    One AWAITING_EVIDENCE finding counts and names the ops *owed* covers. An
+    unreadable audit names no op, so each such finding follows it unchanged:
+    without it a wait on a refusal alone would read as awaiting nothing.
+    """
+    op_ids = _op_ids(owed)
+    refusals = [finding for finding in owed if finding.reason is GateReason.AUDIT_UNAVAILABLE]
+    return [GateFinding(GateReason.AWAITING_EVIDENCE, observed=len(op_ids), op_ids=op_ids), *refusals]
+
+
 def _expired(owed: Sequence[GateFinding]) -> list[GateFinding]:
     """*owed* evidence past its deadline, led by one EVIDENCE_EXPIRED finding naming every op it covers."""
-    op_ids = tuple(sorted({op_id for finding in owed for op_id in finding.op_ids}))
+    op_ids = _op_ids(owed)
     return [GateFinding(GateReason.EVIDENCE_EXPIRED, len(op_ids), op_ids=op_ids), *owed]
 
 
@@ -551,11 +572,7 @@ def _await_or_expire(
     if not pending:
         return None
     if not unreadable.expired and not (owed_findings and ctx.inputs.now >= deadline):
-        owed = tuple(sorted({op_id for finding in pending for op_id in finding.op_ids}))
-        return ctx.decide(
-            GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_EVIDENCE, observed=len(owed), op_ids=owed)],
-            metrics, cut=cut,
-        )
+        return ctx.decide(GateOutcome.WAIT, _awaiting(pending), metrics, cut=cut)
     return ctx.decide(GateOutcome.STOP, _expired(pending), metrics, cut=cut)
 
 
@@ -838,27 +855,96 @@ def _ceiling(
     return {metric: observed}, [GateFinding(reason, observed, limit, metric)] if observed > limit else []
 
 
+#: One gate's published metrics and findings.
+_Judged = tuple[dict[str, MetricValue], list[GateFinding]]
+_Ts = TypeVarTuple('_Ts')
+
+
+@dataclass(frozen=True)
+class _RateGate(Generic[*_Ts]):
+    """One sample-rate limit: the health values it reads and how it judges them (PRD §6).
+
+    The judge receives exactly ``inputs(health)``, so each gate names its
+    fields once and the sparse path checks the fields the dense path judges.
+    """
+
+    reason: GateReason
+    #: The OperationalHealth values the gate reads, in the judge's argument order.
+    inputs: Callable[[OperationalHealth], tuple[*_Ts]]
+    judge: Callable[[_Context, *_Ts], _Judged]
+    #: An optional measurement's absence is never a missing one; else any None input is unmeasured.
+    optional: bool = False
+
+    def judged(self, ctx: _Context, health: OperationalHealth) -> _Judged:
+        return self.judge(ctx, *self.inputs(health))
+
+    def unmeasured(self, health: OperationalHealth) -> bool:
+        return not self.optional and any(value is None for value in self.inputs(health))
+
+
+#: A rate gate of any input shape.
+_AnyRateGate = _RateGate[*tuple[Any, ...]]
+
+
+def _rate_gates(*, add_latency: bool) -> tuple[_AnyRateGate, ...]:
+    """The window's sample-rate limits, in publishing order; add latency only where *add_latency*."""
+    # Unannotated on purpose: an expected type such as _AnyRateGate solves _Ts to Any and unchecks each judge.
+    gates = (
+        _RateGate(
+            GateReason.FAIL_OPEN_RISE,
+            lambda health: (health.fail_open, health.baseline_fail_open),
+            lambda ctx, fail_open, baseline: _fail_open_rise(ctx, fail_open, baseline, 'fail_open_rise_points'),
+        ),
+        _RateGate(
+            GateReason.COVERAGE,
+            lambda health: (health.executed_pairs, health.eligible_pairs),
+            lambda ctx, executed, eligible: _share(
+                GateReason.COVERAGE, executed, eligible, ctx.policy.min_coverage_percent, 'coverage_percent',
+            ),
+        ),
+        _RateGate(
+            GateReason.RECONCILIATION,
+            lambda health: (health.reconciled_writes, health.journal_writes),
+            lambda ctx, reconciled, journal: _share(
+                GateReason.RECONCILIATION, reconciled, journal,
+                ctx.policy.min_reconciliation_percent, 'reconciliation_percent',
+            ),
+        ),
+        _RateGate(
+            GateReason.READ_LATENCY,
+            lambda health: (health.decorated_read_extra_p95_ms,),
+            lambda ctx, extra_ms: _ceiling(
+                GateReason.READ_LATENCY, extra_ms, ctx.policy.max_decorated_read_extra_ms,
+                'decorated_read_extra_p95_ms',
+            ),
+        ),
+        # The concurrent controls are optional, so their absence is never a missing measurement.
+        _RateGate(
+            GateReason.FAIL_OPEN_RISE,
+            lambda health: (health.fail_open, health.control_fail_open),
+            lambda ctx, fail_open, control: ({}, []) if control is None else _fail_open_rise(
+                ctx, fail_open, control, 'fail_open_rise_vs_control',
+            ),
+            optional=True,
+        ),
+    )
+    if not add_latency:
+        return gates
+    add = _RateGate(
+        GateReason.ADD_LATENCY,
+        lambda health: (health.add_p95_extra_ms,),
+        lambda ctx, extra_ms: _ceiling(
+            GateReason.ADD_LATENCY, extra_ms, ctx.policy.max_add_p95_extra_ms, 'add_p95_extra_ms',
+        ),
+    )
+    return (*gates, add)
+
+
 def _operations(
-    ctx: _Context, health: OperationalHealth, *, add_latency: bool,
+    ctx: _Context, health: OperationalHealth, gates: Sequence[_AnyRateGate],
 ) -> tuple[dict[str, MetricValue], list[GateFinding]]:
     """The window's operational limits beyond the ops' own costs (PRD §6)."""
-    policy = ctx.policy
-    parts = [
-        _fail_open_rise(ctx, health.fail_open, health.baseline_fail_open, 'fail_open_rise_points'),
-        _share(GateReason.COVERAGE, health.executed_pairs, health.eligible_pairs,
-               policy.min_coverage_percent, 'coverage_percent'),
-        _share(GateReason.RECONCILIATION, health.reconciled_writes, health.journal_writes,
-               policy.min_reconciliation_percent, 'reconciliation_percent'),
-        _ceiling(GateReason.READ_LATENCY, health.decorated_read_extra_p95_ms,
-                 policy.max_decorated_read_extra_ms, 'decorated_read_extra_p95_ms'),
-    ]
-    if health.control_fail_open is not None:
-        parts.append(_fail_open_rise(ctx, health.fail_open, health.control_fail_open, 'fail_open_rise_vs_control'))
-    if add_latency:
-        parts.append(_ceiling(GateReason.ADD_LATENCY, health.add_p95_extra_ms,
-                              policy.max_add_p95_extra_ms, 'add_p95_extra_ms'))
-    parts.append(_health_facts(health))
-    return _merge(parts)
+    return _merge([*(gate.judged(ctx, health) for gate in gates), _health_facts(health)])
 
 
 def _health_facts(health: OperationalHealth) -> tuple[dict[str, MetricValue], list[GateFinding]]:
@@ -877,19 +963,14 @@ def _health_facts(health: OperationalHealth) -> tuple[dict[str, MetricValue], li
     return _merge(parts)
 
 
-def _unmeasured_rates(health: OperationalHealth) -> list[GateFinding]:
-    """FULL's sample-rate limits whose measurement is absent.
+def _unmeasured_rates(health: OperationalHealth, gates: Sequence[_AnyRateGate]) -> list[GateFinding]:
+    """*gates* whose measurement is absent.
 
     A window too sparse to judge a rate still fails closed on a rate that was
-    never measured (PRD §5 Full, §6).
+    never measured (PRD §5 Full, §6). Only presence is checked: a sparse
+    window can legitimately have no attempts.
     """
-    measured: dict[GateReason, tuple[object, ...]] = {
-        GateReason.FAIL_OPEN_RISE: (health.fail_open, health.baseline_fail_open),
-        GateReason.COVERAGE: (health.executed_pairs, health.eligible_pairs),
-        GateReason.RECONCILIATION: (health.reconciled_writes, health.journal_writes),
-        GateReason.READ_LATENCY: (health.decorated_read_extra_p95_ms,),
-    }
-    return [_missing(reason) for reason, values in measured.items() if any(value is None for value in values)]
+    return [_missing(gate.reason) for gate in gates if gate.unmeasured(health)]
 
 
 def _merge(
@@ -942,7 +1023,7 @@ def _shadow(ctx: _Context) -> RolloutDecision:
     reader_metrics, reader_findings = _readers(ctx, cohort, changed)
     project_metrics, project_findings = _projects(ctx, cohort)
     timing_metrics, timing_findings = _timing(ctx, cohort)
-    ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=True)
+    ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, _rate_gates(add_latency=True))
     findings = [
         *drop_findings, *reader_findings, *project_findings,
         *_clutter(ctx, changed, min_previews=policy.min_previews),
@@ -964,12 +1045,16 @@ def _arm_counts(prefix: str, ops: Sequence[CohortOp]) -> dict[str, MetricValue]:
 
 
 def _baseline(ctx: _Context) -> RolloutDecision:
-    """Promote after seven complete healthy days with every component proven live (PRD §5 Off → baseline)."""
+    """Promote after seven complete healthy days with every component proven live (PRD §5 Off → baseline).
+
+    Baseline has no arms, so every write settled in the seven days counts,
+    whatever arm the caller labelled it.
+    """
     if drift := _drift(ctx):
         return ctx.decide(GateOutcome.STOP, drift)
     policy, health = ctx.policy, ctx.inputs.health
     (end,) = _complete_day_ends(ctx.inputs.phase_started_at, policy.baseline_days, policy.baseline_days)
-    window = ctx.arm_ops(Arm.SHADOW, before=end)
+    window = ctx.phase_ops(before=end)
     metrics: dict[str, MetricValue] = {'writes': len(window)}
     if ctx.inputs.now < end:
         return ctx.decide(GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_DAYS)], metrics)
@@ -1020,14 +1105,14 @@ def _canary(ctx: _Context) -> RolloutDecision:
     policy = ctx.policy
     treated = ctx.arm_ops(Arm.TREATED)
     metrics = _arm_counts('treated.', treated) | _arm_counts('control.', ctx.arm_ops(Arm.CONTROL))
-    if harm := _harm([op for op in treated if op.changed]):
-        return ctx.decide(GateOutcome.STOP, harm, metrics)
+    if stop := [*_harm([op for op in treated if op.changed]), *_liveness(ctx)]:
+        return ctx.decide(GateOutcome.STOP, stop, metrics)
     if expired := _expired_refusals(ctx):
         return ctx.decide(GateOutcome.STOP, expired, metrics)
     health_metrics, health_findings = _timing(ctx, treated, prefix='treated.')
     metrics |= health_metrics
     if len(treated) >= policy.canary_health_from:
-        ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
+        ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, _rate_gates(add_latency=False))
         metrics |= ops_metrics
         if findings := [*health_findings, *ops_findings]:
             return ctx.decide(GateOutcome.STOP, findings, metrics)
@@ -1045,14 +1130,14 @@ def _canary(ctx: _Context) -> RolloutDecision:
         cut = search.cut
     cohort = ctx.arm_ops(Arm.TREATED, before=cut)
     changed = [op for op in cohort if op.changed]
-    metrics |= _arm_counts('treated.', cohort)
+    metrics |= _arm_counts('treated.', cohort) | _arm_counts('control.', ctx.arm_ops(Arm.CONTROL, before=cut))
     if (owed := _await_or_expire(ctx, cohort, cut + policy.evidence_grace, metrics, cut=cut)) is not None:
         return owed
     timing_metrics, timing_findings = _timing(ctx, cohort, prefix='treated.')
-    ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
+    ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, _rate_gates(add_latency=False))
     findings = [
         *_unchecked(changed, delivery=True), *_clutter(ctx, changed, min_previews=policy.canary_min_previews),
-        *timing_findings, *ops_findings, *_liveness(ctx),
+        *timing_findings, *ops_findings,
     ]
     metrics |= timing_metrics | ops_metrics | _readers(ctx, cohort, changed)[0]
     outcome = GateOutcome.STOP if findings else GateOutcome.PROMOTE
@@ -1186,9 +1271,11 @@ def _full(ctx: _Context) -> RolloutDecision:
         return ctx.decide(GateOutcome.STOP, unchecked, metrics)
     window = [op for op in treated if op.settled_at > now - policy.health_window]
     notices: list[GateFinding] = []
+    # One decision, read by both paths: FULL never judges add latency.
+    gates = _rate_gates(add_latency=False)
     if len(window) >= policy.health_min_observations:
         timing_metrics, timing_findings = _timing(ctx, window, prefix='window.')
-        ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, add_latency=False)
+        ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, gates)
         metrics |= timing_metrics | ops_metrics
         if findings := [*timing_findings, *ops_findings]:
             return ctx.decide(GateOutcome.STOP, findings, metrics)
@@ -1197,7 +1284,7 @@ def _full(ctx: _Context) -> RolloutDecision:
         # notice a measurement that is missing or a fact that needs no sample.
         facts_metrics, facts = _health_facts(ctx.inputs.health)
         metrics |= facts_metrics
-        if findings := [*_unmeasured_rates(ctx.inputs.health), *facts]:
+        if findings := [*_unmeasured_rates(ctx.inputs.health, gates), *facts]:
             return ctx.decide(GateOutcome.STOP, findings, metrics)
         notices.append(GateFinding(
             GateReason.SPARSE_DATA, len(window), policy.health_min_observations, 'window.writes',
@@ -1216,11 +1303,12 @@ def _full(ctx: _Context) -> RolloutDecision:
     cohort = [op.on_last_resolved() for op in look_ops]
     look_changed = [op for op in cohort if op.changed]
     metrics |= _arm_counts('look.', cohort)
-    metrics |= _readers(ctx, cohort, look_changed)[0] | _projects(ctx, cohort)[0]
+    reader_metrics, reader_findings = _readers(ctx, cohort, look_changed)
+    metrics |= reader_metrics | _projects(ctx, cohort)[0]
     if reopened := tuple(op.op_id for op in look_ops if op.last_resolved is not None):
         notices.append(GateFinding(GateReason.REOPENED_EVIDENCE, len(reopened), op_ids=reopened))
     if owed := [*_owed(cohort), *unreadable.young]:
-        notices.append(GateFinding(GateReason.AWAITING_EVIDENCE, len(owed)))
+        notices += _awaiting(owed)
         return ctx.decide(GateOutcome.CONTINUE, (), metrics, notices=notices)
     previews = sum(1 for op in look_changed if op.preview)
     if len(look_changed) < policy.look_min_changes or previews < policy.look_min_previews:
@@ -1231,10 +1319,8 @@ def _full(ctx: _Context) -> RolloutDecision:
     monitors = _monitors(policy)
     bounds = _look_bounds(ctx, cohort, look, monitors)
     metrics |= {f'look.{name}.bound': bound.bound for name, bound in bounds.items()}
-    findings = [
-        GateFinding(GateReason.READER_NOT_POSITIVE, 0, 1, f'reader.{reader.value}.avoided', reader=reader)
-        for reader in ReaderId if not metrics[f'reader.{reader.value}.avoided']
-    ]
+    # The look bounds replace the shadow-only loss ceiling and avoidance floor.
+    findings = [finding for finding in reader_findings if finding.reason is GateReason.READER_NOT_POSITIVE]
     findings += _deterioration(monitors, bounds)
     outcome = GateOutcome.STOP if findings else GateOutcome.CONTINUE
     return ctx.decide(outcome, findings, metrics, bounds=bounds, notices=notices)

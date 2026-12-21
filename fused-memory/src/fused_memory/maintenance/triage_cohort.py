@@ -576,9 +576,9 @@ class RolloutInputs:
         for name in ('phase_started_at', 'now', 'frozen_cut'):
             _require_aware(name, getattr(self, name))
         ops = tuple(sorted(self.ops, key=lambda op: op.op_id))
-        seen = [op.op_id for op in ops]
-        if len(set(seen)) != len(seen):
-            duplicates = sorted({op_id for op_id in seen if seen.count(op_id) > 1})
+        op_ids = [op.op_id for op in ops]
+        if len(set(op_ids)) != len(op_ids):
+            duplicates = sorted({op_id for op_id in op_ids if op_ids.count(op_id) > 1})
             raise ValueError(f'duplicate op ids {duplicates}')
         for op in ops:
             _require_not_after(f'op {op.op_id!r} owed_since', op.owed_since, self.now)
@@ -592,12 +592,15 @@ class RolloutInputs:
         object.__setattr__(self, 'audit_refusals', MappingProxyType(refusals))
 
     def as_record(self) -> dict[str, Any]:
+        return {**self._header_record(), 'ops': [op.as_record() for op in self.ops]}
+
+    def _header_record(self) -> dict[str, Any]:
+        """Every key of :meth:`as_record` except ``ops``."""
         return {
             'epoch_id': self.epoch_id,
             'phase': self.phase.value,
             'phase_started_at': self.phase_started_at.isoformat(),
             'now': self.now.isoformat(),
-            'ops': [op.as_record() for op in self.ops],
             'health': self.health.as_record(),
             'liveness': sorted(component.value for component in self.liveness),
             'audit_refusals': {
@@ -607,9 +610,26 @@ class RolloutInputs:
         }
 
     def digest(self) -> str:
-        """sha256 over the canonical JSON of :meth:`as_record`."""
-        canonical = json.dumps(self.as_record(), sort_keys=True, ensure_ascii=False, separators=(',', ':'))
-        return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+        """sha256 over the canonical JSON of :meth:`as_record`, fed one op at a time so no evaluation holds the whole record."""
+        header = self._header_record()
+        # The ops array is spliced between the sorted header keys either side of 'ops'.
+        before = {key: value for key, value in header.items() if key < 'ops'}
+        after = {key: value for key, value in header.items() if key > 'ops'}
+        hasher = hashlib.sha256()
+        hasher.update(_canonical(before)[:-1].encode('utf-8'))
+        hasher.update(b',"ops":[')
+        for index, op in enumerate(self.ops):
+            if index:
+                hasher.update(b',')
+            hasher.update(_canonical(op.as_record()).encode('utf-8'))
+        hasher.update(b'],')
+        hasher.update(_canonical(after)[1:].encode('utf-8'))
+        return hasher.hexdigest()
+
+
+def _canonical(value: Any) -> str:
+    """The canonical JSON every published digest is taken over."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
 
 
 # ---------------------------------------------------------------------------
@@ -703,9 +723,10 @@ def cohort_ops(
 
     A trial the caller steered (``measures.excluded``) or with no stored id is
     not comparable. A baseline link absent from the snapshot's sweep matches is
-    MISSING, and so is an unhashed link. A linked write with no verdict while
-    its work is pending has its verdict pending; one whose work ended without a
-    verdict is priced baseline-only, the candidate never having run. Delivery and duplicate checks
+    MISSING, and so is an unhashed link. A verdict is pending only on a hashed
+    link whose candidate work is still pending, so an unhashed link is never
+    owed one; a link whose work ended without a verdict is priced
+    baseline-only, the candidate never having run. Delivery and duplicate checks
     are left unknown for the caller to supply.
 
     *prior* maps an op id to the op this function returned at the caller's
@@ -737,12 +758,12 @@ def cohort_ops(
         link = baseline_link(trial)
         action = None if verdict is None else verdict.action
         separated = action in SEPARATIONS
-        # A verdict is owed only while the candidate can still produce one: a hashed
-        # link whose work ended without a verdict (shed, or erased) never ran, so it
-        # is priced baseline-only and its absence is left to the coverage gate.
-        candidate_due = separated or (
-            link is not None and (verdict is not None or record.work is WorkState.PENDING)
-        )
+        # A verdict is pending only on a hashed link whose candidate work is still
+        # pending, so an unhashed link is never owed one. A hashed link whose work
+        # ended without a verdict (shed, or erased) never ran, so it is priced
+        # baseline-only and its absence is left to the coverage gate.
+        pending = link is not None and verdict is None and record.work is WorkState.PENDING
+        candidate_due = separated or (link is not None and verdict is not None) or pending
         if link is not None:
             parent_id, sweep = link.parent_id, sweeps.get(link, SweepRating.MISSING)
         elif record.linked_parent_id is not None:
@@ -768,7 +789,7 @@ def cohort_ops(
             readers=readers,
             flags=flags,
             cost=write_cost(measures, verdict, candidate_due=candidate_due),
-            verdict_pending=parent_id is not None and verdict is None and record.work is WorkState.PENDING,
+            verdict_pending=pending,
         )
         if op.owes_evidence:
             op = dataclasses.replace(op, owed_since=_owed_since(op, before, now), last_resolved=kept)

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import sys
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 from _triage_gate_fixtures import (
@@ -34,6 +36,8 @@ from _triage_gate_fixtures import (
     live_ops,
     with_live_evidence,
 )
+from df_pytest_child_env import workspace_child_env
+from shared.testing_own_time import OwnTimeExceeded, WallLimitExceeded, run_on_own_time
 
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.triage_audit import AuditRefusal, OpFlag
@@ -308,9 +312,19 @@ def test_a_late_rating_inside_the_grace_is_scored_and_writes_after_the_cut_are_n
         start=CUT_14, span=DAY, prefix='late',
     )
     late = [dataclasses.replace(op, flags=frozenset({OpFlag.CORRECTS})) if op.changed else op for op in late]
-    decision = evaluate_rollout(inputs([*ops, *late], now=EXPIRED_14 - timedelta(hours=2)))
-    _promoted(decision)
-    assert decision.metrics['writes'] == 1000
+    # Astra has not rated the first change yet at the cut's first evaluation.
+    first = _changed(ops)[0]
+    # Its rating is an avoided one, so the avoided count below witnesses that it was scored.
+    assert first.answers(ReaderId.ASTRA).avoided
+    unrated = _replace_first_change(ops, readers={ReaderId.OPUS: first.answers(ReaderId.OPUS)})
+    waiting = evaluate_rollout(inputs([*unrated, *late]))
+    assert waiting.outcome is GateOutcome.WAIT and waiting.reasons == {GateReason.AWAITING_EVIDENCE}
+    assert waiting.cut == CUT_14
+    # Its rating arrives inside the grace and is scored; the writes after the cut are not.
+    rated = evaluate_rollout(inputs([*ops, *late], now=EXPIRED_14 - timedelta(hours=2), frozen_cut=CUT_14))
+    _promoted(rated)
+    assert rated.metrics['writes'] == 1000
+    assert rated.metrics['reader.astra.avoided'] == SYNTHETIC.avoided[1]
 
 
 @pytest.mark.parametrize('refusal', [AuditRefusal.DRIFT_POLICY, AuditRefusal.RENDERER_DRIFT,
@@ -324,7 +338,10 @@ def test_drift_stops_at_once(refusal: AuditRefusal) -> None:
 def test_an_unreadable_audit_waits_then_blocks() -> None:
     refused = {AuditRefusal.STORE_UNAVAILABLE: READY_14 - timedelta(hours=1)}
     waiting = evaluate_rollout(inputs(live_ops(SYNTHETIC), audit_refusals=refused))
-    assert waiting.outcome is GateOutcome.WAIT and waiting.reasons == {GateReason.AWAITING_EVIDENCE}
+    assert waiting.outcome is GateOutcome.WAIT
+    assert waiting.reasons == {GateReason.AWAITING_EVIDENCE, GateReason.AUDIT_UNAVAILABLE}
+    (unavailable,) = [f for f in waiting.findings if f.reason is GateReason.AUDIT_UNAVAILABLE]
+    assert unavailable.refusal is AuditRefusal.STORE_UNAVAILABLE
     expired = evaluate_rollout(inputs(live_ops(SYNTHETIC), audit_refusals=refused, now=EXPIRED_14))
     assert expired.outcome is GateOutcome.STOP
     assert {GateReason.AUDIT_UNAVAILABLE, GateReason.EVIDENCE_EXPIRED} <= expired.reasons
@@ -467,8 +484,9 @@ DAY_7 = START + 7 * DAY
 
 def _baseline(
     now: datetime, *, liveness: frozenset[Component] = LIVE, health: OperationalHealth = HEALTHY,
+    arm: Arm = Arm.SHADOW,
 ) -> RolloutDecision:
-    ops = with_live_evidence(build_ops(BASELINE_WRITES, span=7 * DAY))
+    ops = with_live_evidence(build_ops(dataclasses.replace(BASELINE_WRITES, arm=arm), span=7 * DAY))
     return evaluate_rollout(inputs(ops, phase=Phase.BASELINE, now=now, liveness=liveness, health=health))
 
 
@@ -481,6 +499,15 @@ def test_baseline_waits_seven_complete_days_then_promotes_to_shadow() -> None:
     assert decision.metrics['writes'] == 500
     assert decision.metrics['baseline_fail_open_percent'] == pytest.approx(1.0)
 
+
+
+@pytest.mark.parametrize('arm', [Arm.SHADOW, Arm.CONTROL, Arm.TREATED])
+def test_the_baseline_window_holds_every_write_whatever_its_arm(arm: Arm) -> None:
+    # Baseline has no arms, so the caller's label on a write never hides it.
+    decision = _baseline(DAY_7, arm=arm)
+    _promoted(decision)
+    assert decision.target is Phase.SHADOW
+    assert decision.metrics['writes'] == 500
 
 @pytest.mark.parametrize(('liveness', 'health', 'reason'), [
     (LIVE - {Component.SWEEP}, HEALTHY, GateReason.MISSING_INSTRUMENTATION),
@@ -529,6 +556,34 @@ def test_a_clean_canary_cut_promotes_to_full_and_reports_controls_apart() -> Non
     assert (decision.metrics['treated.writes'], decision.metrics['treated.changes']) == (120, 6)
     assert decision.metrics['treated.previews'] == 3
     assert decision.metrics['control.writes'] == 1000 and decision.metrics['control.changes'] == 0
+
+
+
+def test_after_the_canary_cut_controls_are_counted_over_the_same_window_as_treated() -> None:
+    late = with_live_evidence(build_ops(
+        dataclasses.replace(CONTROLS, writes=50, linked=10, matched_wrong=5, matched_useful=5),
+        start=CANARY_CUT, span=timedelta(minutes=30), prefix='late-control',
+    ))
+    decision = _canary([*_canary_ops(), *late])
+    _promoted(decision)
+    assert decision.cut == CANARY_CUT and decision.metrics['treated.writes'] == 120
+    assert decision.metrics['control.writes'] == 1000 and decision.metrics['control.linked'] == 500
+
+
+def test_lost_liveness_stops_the_canary_at_once_even_before_its_cut() -> None:
+    blind = LIVE - {Component.READERS}
+    few = _canary_ops(dataclasses.replace(TREATED, writes=99))
+    cases = [
+        *((few, now) for now in (START + 10 * DAY, START + 27 * DAY)),
+        (_canary_ops(), CANARY_CUT + timedelta(hours=1)),
+    ]
+    for ops, now in cases:
+        decision = evaluate_rollout(inputs(ops, phase=Phase.CANARY, now=now, liveness=blind))
+        assert decision.outcome is GateOutcome.STOP
+        assert decision.reasons == {GateReason.MISSING_INSTRUMENTATION}
+        assert decision.findings[0].component is Component.READERS
+        if ops is few:
+            assert decision.cut is None
 
 
 def test_the_canary_waits_for_its_floors_and_stops_at_the_cap() -> None:
@@ -1090,6 +1145,40 @@ def test_a_young_reowed_op_never_defers_a_deteriorated_look() -> None:
     assert old.findings[0].op_ids == (first.op_id,)
 
 
+
+def test_a_deferred_full_look_names_the_ops_it_awaits() -> None:
+    ops = live_ops(FULL_HEALTHY)
+    late, prev = ops[-1], ops[-2]
+    for op in (late, prev):
+        assert not op.linked and not op.changed
+        assert FULL_NOW - op.settled_at < GATE_POLICY.evidence_grace
+    # Both readers are missing, so this one op owes two findings.
+    unanswered = dataclasses.replace(
+        late, action=ObservedAction.STANDALONE, parent_id=f'parent-{late.op_id}', readers={},
+        delivered=True, duplicate=False,
+    )
+    kept = _pending_verdict(dataclasses.replace(prev, parent_id=f'parent-{prev.op_id}'))
+    assert unanswered.last_resolved is None and kept.last_resolved is None
+    decision = _full(ops=[unanswered if op is late else kept if op is prev else op for op in ops])
+    assert decision.outcome is GateOutcome.CONTINUE
+    assert decision.reasons == frozenset() and decision.bounds == {}
+    (notice,) = [n for n in decision.notices if n.reason is GateReason.AWAITING_EVIDENCE]
+    assert notice.op_ids == tuple(sorted({late.op_id, prev.op_id})) and notice.observed == 2
+    assert GateReason.REOPENED_EVIDENCE not in {n.reason for n in decision.notices}
+
+
+def test_a_full_look_deferred_by_a_young_refusal_names_the_refusal() -> None:
+    assert _full().bounds, 'premise: without the refusal the look is taken'
+    refusal = AuditRefusal.RENDER_UNAVAILABLE
+    decision = _full(audit_refusals={refusal: FULL_NOW - timedelta(hours=1)})
+    assert decision.outcome is GateOutcome.CONTINUE
+    assert decision.reasons == frozenset() and decision.bounds == {}
+    notices = {n.reason: n for n in decision.notices}
+    # No op is owed, so only the refusal says why the look waits.
+    assert notices[GateReason.AWAITING_EVIDENCE].observed == 0
+    assert notices[GateReason.AUDIT_UNAVAILABLE].refusal is refusal
+
+
 def test_a_look_scores_reowed_ops_on_the_answers_they_last_resolved() -> None:
     ops = live_ops(FULL_HEALTHY)
     clean = _full(ops=ops)
@@ -1120,6 +1209,50 @@ async def test_the_off_loop_evaluation_returns_the_same_decision() -> None:
 async def test_an_expired_off_loop_deadline_raises_instead_of_deciding() -> None:
     with pytest.raises(TimeoutError):
         await evaluate_rollout_off_loop(inputs(live_ops(SYNTHETIC)), timeout=0)
+
+
+
+#: Run in a child interpreter: awaits an expired off-loop evaluation of 10**12
+#: draws, then the default executor's shutdown, which returns only once every
+#: worker has finished. argv[1] is this tests directory.
+_ABANDONED_WORKER_SCRIPT = """
+import asyncio, dataclasses, sys
+sys.path.insert(0, sys.argv[1])
+from _triage_gate_fixtures import SYNTHETIC, inputs, live_ops
+from fused_memory.maintenance.triage_gates import GATE_POLICY, evaluate_rollout_off_loop
+
+async def main():
+    endless = dataclasses.replace(GATE_POLICY, decision_draws=10**12)
+    try:
+        await evaluate_rollout_off_loop(inputs(live_ops(SYNTHETIC)), policy=endless, timeout=0)
+    except TimeoutError:
+        pass
+    else:
+        sys.exit('the expired evaluation decided')
+    await asyncio.get_running_loop().shutdown_default_executor()
+
+asyncio.run(main())
+"""
+
+#: The child's own-time bound: the green path takes about 5 s, and a worker the
+#: cancel never reached keeps the child computing until this bound kills it.
+_ABANDONED_WORKER_BUDGET_S = 60.0
+
+
+@pytest.mark.medium
+@pytest.mark.timing(reason='the off-loop deadline expiring and its worker stopping is the behaviour under test')
+def test_an_expired_off_loop_deadline_stops_its_worker() -> None:
+    # A worker the cancel never reached is a non-daemon thread that the
+    # interpreter joins at exit, so the scenario runs in a child process that
+    # the bound below kills, leaving a prompt failure rather than a hung run.
+    try:
+        child = run_on_own_time(
+            [sys.executable, '-c', _ABANDONED_WORKER_SCRIPT, str(Path(__file__).parent)],
+            budget=_ABANDONED_WORKER_BUDGET_S, env=workspace_child_env(),
+        )
+    except (OwnTimeExceeded, WallLimitExceeded):
+        pytest.fail('the abandoned off-loop worker kept computing after its deadline')
+    assert child.returncode == 0, child.stderr
 
 
 def test_cancellation_reaches_the_resampler() -> None:

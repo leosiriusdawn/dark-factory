@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import tracemalloc
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -125,6 +126,12 @@ def _verdict(action: ObservedAction, *, seconds: float = 2.5, spend: float = 0.0
     )
 
 
+def _pair(write_key: str) -> TrialPair:
+    return TrialPair(
+        f'parent-{write_key}', _sha(f'parent text {write_key}'), _sha(f'child text {write_key}'), 'parent', 'child',
+    )
+
+
 def _trial(
     write_key: str,
     *,
@@ -134,7 +141,7 @@ def _trial(
     measures: TrialMeasures | None = None,
     work: WorkState = WorkState.DONE,
     linked_parent_id: str | None = None,
-    pair: TrialPair | None = None,
+    purged: bool = False,
 ) -> EvaluatedTrial:
     settled = T0 + timedelta(minutes=minute)
     record = TrialRecord(
@@ -161,7 +168,7 @@ def _trial(
             measures=_measures() if measures is None else measures,
             verdict=None if action is None else _verdict(action),
         ),
-        pair=pair,
+        pair=None if purged else _pair(write_key),
     )
 
 
@@ -377,6 +384,16 @@ def test_an_unhashed_link_counts_in_l_but_never_in_m() -> None:
     assert op.cost is not None and op.cost.extra_seconds == 0.0
 
 
+def test_an_unhashed_link_with_pending_work_owes_no_verdict() -> None:
+    # The candidate is due only on a hashed link, so an unhashed one is never owed a verdict.
+    trial = _trial('unhashed', action=None, work=WorkState.PENDING, linked_parent_id='parent-elsewhere')
+    snapshot = _snapshot((), ())
+    (op,) = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.SHADOW, now=NOW)
+    assert op.linked and op.parent_id == 'parent-elsewhere' and op.sweep is SweepRating.MISSING
+    assert not op.verdict_pending and not op.owes_evidence
+    assert op.cost is not None and op.cost.extra_seconds == 0.0
+
+
 # ---------------------------------------------------------------------------
 # CohortOp and RolloutInputs
 # ---------------------------------------------------------------------------
@@ -386,7 +403,7 @@ def test_an_unhashed_link_counts_in_l_but_never_in_m() -> None:
 def test_a_purged_op_keeps_the_answers_it_had_resolved_instead_of_owing_them_forever() -> None:
     # What ε reports once a preview change's pair text is purged: its RENDERED
     # answer is stale for good, and UNRESOLVED is raised on it.
-    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW, purged=True)
     assert trial.pair is None
     stale = _answer({'missing_detail': 'NO', 'previews': [{'source_id': 'mem-w1', 'clutter': 'USEFUL'}]}, stale=True)
     readings = {
@@ -406,17 +423,8 @@ def test_a_purged_op_keeps_the_answers_it_had_resolved_instead_of_owing_them_for
     assert op.flags == {OpFlag.CORRECTS}
 
 
-def _pair(write_key: str) -> TrialPair:
-    return TrialPair(
-        f'parent-{write_key}', _sha(f'parent text {write_key}'), _sha(f'child text {write_key}'), 'parent', 'child',
-    )
-
-
 def test_while_the_pair_text_exists_the_current_answers_stand_over_a_prior_ones() -> None:
-    trial = _trial(
-        'w1', action=ObservedAction.STANDALONE_WITH_PREVIEW,
-        pair=_pair('w1'),
-    )
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
     fresh = {
         reader: {
             Question.MEMBERSHIP: _answer({'verdict': 'SAME'}),
@@ -434,7 +442,7 @@ def test_while_the_pair_text_exists_the_current_answers_stand_over_a_prior_ones(
 
 def _owing_preview() -> tuple[EvaluatedTrial, AuditSnapshot, AuditSnapshot]:
     """A preview change whose pair text exists, with the snapshot where its readers answered and the one where they still owe."""
-    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW, pair=_pair('w1'))
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
     answered = {
         reader: {
             Question.MEMBERSHIP: _answer({'verdict': 'RELATED'}),
@@ -626,6 +634,54 @@ def test_the_inputs_digest_is_blind_to_op_order_and_moves_with_any_fact() -> Non
     assert len({base.digest(), *(variant.digest() for variant in variants)}) == 1 + len(variants)
     record = base.as_record()
     assert record['ops'][0]['op_id'] == 'a' and record['phase'] == 'shadow'
+
+
+
+def _canonical_digest(inputs: RolloutInputs) -> str:
+    """The published definition: sha256 over the canonical JSON of the whole record."""
+    canonical = json.dumps(inputs.as_record(), sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def test_the_inputs_digest_is_the_sha256_of_the_canonical_record() -> None:
+    answered = {reader: ReaderAnswers(Verdict.RELATED, Clutter.USEFUL) for reader in ReaderId}
+    accented = dataclasses.replace(_op('é-1', parent_id='p1', readers=answered), project_id='projet-é')
+    several = _inputs(
+        (
+            accented,
+            _op('b', parent_id='p2', sweep=SweepRating.WRONG, action=ObservedAction.STANDALONE),
+            _op('c', parent_id='p3', verdict_pending=True),
+        ),
+        audit_refusals={AuditRefusal.STORE_UNAVAILABLE: T0 + timedelta(days=2)},
+        frozen_cut=T0 + timedelta(days=14),
+        liveness=frozenset({Component.PRODUCER, Component.READERS}),
+    )
+    for inputs in (_inputs(()), _inputs((_op('a', parent_id='p1'),)), several):
+        assert inputs.digest() == _canonical_digest(inputs)
+
+
+def test_the_inputs_digest_never_holds_the_whole_canonical_record() -> None:
+    answered = {reader: ReaderAnswers(Verdict.RELATED, Clutter.USEFUL) for reader in ReaderId}
+    cost = WriteCost(judge_seconds=1.25, extra_seconds=2.5, spend_usd=0.0125, spend_is_bound=False)
+    inputs = _inputs(tuple(
+        _op(f'op-{i:05d}', parent_id=f'parent-{i}', sweep=SweepRating.USEFUL, readers=answered, cost=cost)
+        for i in range(5000)
+    ))
+    size = len(json.dumps(inputs.as_record(), sort_keys=True, ensure_ascii=False, separators=(',', ':')))
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        # Tracing may already be on, holding everything alive (this inputs
+        # included), so bound only what digest() allocates above that.
+        baseline, _ = tracemalloc.get_traced_memory()
+        inputs.digest()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if started:
+            tracemalloc.stop()
+    assert peak - baseline < size // 10
 
 
 def test_inputs_refuse_duplicate_ops_and_naive_times() -> None:
