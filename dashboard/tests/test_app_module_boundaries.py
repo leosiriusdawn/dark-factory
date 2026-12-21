@@ -111,6 +111,14 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
     'dashboard.api.recon': ('api_recon',),
     'dashboard.api.memory_graphs': ('api_memory_graphs',),
     'dashboard.api.load': ('api_load',),
+    'dashboard.api.curator': ('_CURATOR_ENDPOINT_TIMEOUT_SECONDS', 'api_curator'),
+    'dashboard.api.scheduler': ('api_scheduler',),
+    'dashboard.api.memory_evals': (
+        '_MEMORY_EVALS_TTL_SECONDS',
+        '_memory_evals_cache',
+        '_memory_evals_cache_clear',
+        'api_memory_evals',
+    ),
 }
 
 # URL path -> (module dotted path, handler name) for every extracted route.
@@ -132,6 +140,11 @@ MOVED_ROUTES: dict[str, tuple[str, str]] = {
         'dashboard.api.memory_graphs', 'api_memory_graphs',
     ),
     '/api/load': ('dashboard.api.load', 'api_load'),
+    '/api/v2/dashboard/curator': ('dashboard.api.curator', 'api_curator'),
+    '/api/v2/dashboard/scheduler': ('dashboard.api.scheduler', 'api_scheduler'),
+    '/api/v2/dashboard/memory-evals': (
+        'dashboard.api.memory_evals', 'api_memory_evals',
+    ),
 }
 
 # Repo-relative path of every file this extraction created.
@@ -152,6 +165,9 @@ NEW_MODULES: tuple[str, ...] = (
     'dashboard/src/dashboard/api/recon.py',
     'dashboard/src/dashboard/api/memory_graphs.py',
     'dashboard/src/dashboard/api/load.py',
+    'dashboard/src/dashboard/api/curator.py',
+    'dashboard/src/dashboard/api/scheduler.py',
+    'dashboard/src/dashboard/api/memory_evals.py',
 )
 
 _REACH_BACK = 'dashboard.app'
