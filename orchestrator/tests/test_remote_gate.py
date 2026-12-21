@@ -46,6 +46,7 @@ from shared.proc_group import (
 
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.remote_gate import (
     GATE_ROOT_MARKER,
     REAP_STAMP,
@@ -81,6 +82,7 @@ from orchestrator.verify_runner import (
     UnscopedTypecheckSpec,
     VerifyCancelledByDispatcher,
     VerifyRunnerPool,
+    host_disk_refusal_result,
     result_to_json,
 )
 
@@ -1509,6 +1511,19 @@ async def test_a_no_verdict_after_this_dispatchers_cancel_is_its_cancellation():
 
     with pytest.raises(VerifyCancelledByDispatcher) as excinfo:
         await _cancelled_mid_verify((0, result_to_json(_SIGNAL_KILLED), ''))
+
+    assert not isinstance(excinfo.value, RunnerUnavailable)
+    assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (
+        'rid', 'laptop', 0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_disk_refusal_after_this_dispatchers_cancel_is_its_cancellation():
+    refusal = host_disk_refusal_result(HostDiskReading('/w', 5 * 2**30, 66 * 2**30))
+
+    with pytest.raises(VerifyCancelledByDispatcher) as excinfo:
+        await _cancelled_mid_verify((0, result_to_json(refusal), ''))
 
     assert not isinstance(excinfo.value, RunnerUnavailable)
     assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (

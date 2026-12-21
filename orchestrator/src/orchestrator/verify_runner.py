@@ -2538,8 +2538,9 @@ class RemoteRunner:
 
         A request :meth:`cancel_verify` signalled raises
         VerifyCancelledByDispatcher on every exit that carries no usable
-        verdict: before its verify ssh starts, on a failed verify ssh, and on a
-        no-verdict summary.  A verdict that still arrives is returned.
+        verdict: before its verify ssh starts, on a failed verify ssh, on a
+        no-verdict summary, and on a disk-floor refusal.  A verdict that still
+        arrives is returned.
 
         Every parsed verdict, of any colour, first archives its test legs'
         timings tables to *archive* (when given), before the callers stamp
@@ -2569,10 +2570,7 @@ class RemoteRunner:
                 outcome = await self._run_gate_verify(sha, subcommand, spec_json, request_id)
                 reading = outcome.result.host_disk_pressure
                 if reading is not None:
-                    raise RunnerUnavailable(
-                        f'{self.name!r} is below its disk floor: {reading.describe()}',
-                        kind='host_disk_pressure',
-                    )
+                    raise self._disk_refusal(reading, request_id)
                 if archive is not None:
                     self._archive_case_timings(archive, outcome.result)
                 outcome = await self._recorded(outcome, outcome_run)
@@ -2676,6 +2674,26 @@ class RemoteRunner:
             outcome.result, run_key=None if run is None else run.run_key, leg_outcomes=None,
         )
         return dataclasses.replace(outcome, result=stamped)
+
+    def _disk_refusal(
+        self, reading: HostDiskReading, request_id: str,
+    ) -> VerifyCancelledByDispatcher | RunnerUnavailable:
+        """What the host's refusal below its disk floor, *reading*, raises (task 7038).
+
+        RunnerUnavailable of kind ``host_disk_pressure``, which benches the host;
+        but a request this dispatcher cancelled is its cancellation, as on a
+        no-verdict reply.  The host then refuses the next request, which benches it.
+        """
+        if self._cancelled_by_this_dispatcher(request_id):
+            return VerifyCancelledByDispatcher(
+                f'{self.name!r} refused request {request_id!r} below its disk floor after '
+                f'this dispatcher cancelled it: {reading.describe()}',
+                request_id=request_id, host=self.name, exit_code=0,
+            )
+        return RunnerUnavailable(
+            f'{self.name!r} is below its disk floor: {reading.describe()}',
+            kind='host_disk_pressure',
+        )
 
     def _cancelled_by_this_dispatcher(self, request_id: str) -> bool:
         """Whether :meth:`cancel_verify` signalled *request_id*, so its verify dies by this dispatcher's hand."""
