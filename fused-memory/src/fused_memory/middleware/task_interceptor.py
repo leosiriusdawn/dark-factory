@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
 
 import shared.deploy_state  # noqa: F401  # populate W3 metadata registry with the deploy_state sub-model (DS shared-visible registration; §5.2)
 from shared import process_identity
+from shared.agent_identity import parse_agent_identity
 from shared.cancel_dispositions import (
     CancelChildrenInvalid,
     CancelChildrenInvalidReason,
@@ -44,7 +45,7 @@ from shared.task_metadata import DoneProvenance, ExternalDep
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
-from shared.task_transitions import derive_actor_class, is_legal_transition
+from shared.task_transitions import is_legal_transition
 
 from fused_memory.backends import defect_ref_lookup
 from fused_memory.backends.defect_records import (
@@ -1908,8 +1909,11 @@ class TaskInterceptor:
         # Task 2624: computed once and reused both by the recon_write_policy
         # gate below and by the lifecycle-reset guard around the write
         # further down, so the two stay in agreement on what counts as a
-        # recon-stage caller.
-        is_recon_stage_write = isinstance(agent_id, str) and agent_id.startswith('recon-stage-')
+        # recon-stage caller. Both spellings count, and the transition actor
+        # below comes from the same parse
+        # (shared/agent_identity.py::AgentIdentity).
+        identity = parse_agent_identity(agent_id)
+        is_recon_stage_write = identity.is_recon_stage
         async with self._write_lock(project_id):
             # 1. Get before-state
             before = await tm.get_task(task_id, project_root, tag)
@@ -2002,8 +2006,8 @@ class TaskInterceptor:
             # only for op == 'set_task_status', so the kwarg would be inert
             # there and would only buy that path two pointless disk reads.
             if is_recon_stage_write:
-                # is_recon_stage_write already guarantees this (it's defined
-                # as `isinstance(agent_id, str) and ...`); re-asserted here
+                # is_recon_stage_write already guarantees this (a RECON_STAGE
+                # identity is only ever parsed from a str); re-asserted here
                 # only to keep pyright's narrowing in sync with the hoisted
                 # boolean, matching the recon_write_policy.check(agent_id: str)
                 # signature below.
@@ -2348,7 +2352,7 @@ class TaskInterceptor:
             # illegal verdict logs a grep-stable WARNING and the write still
             # proceeds. Set True only after the Gamma soak: a typed
             # illegal_transition rejection short-circuits before the write.
-            actor = derive_actor_class(agent_id)
+            actor = identity.actor_class
             try:
                 _legal_transition = is_legal_transition(
                     old_status,
@@ -6800,7 +6804,8 @@ class TaskInterceptor:
         project_id = resolve_project_id(project_root)
         # WP-E: serialise the write; re-embed below reads only and stays
         # outside the lock.
-        is_recon_stage_write = isinstance(agent_id, str) and agent_id.startswith('recon-stage-')
+        # One parse classifies the caller (shared/agent_identity.py::AgentIdentity).
+        is_recon_stage_write = parse_agent_identity(agent_id).is_recon_stage
         text_write = task_text_write_guard.plan_text_write(kwargs)
         tag = kwargs.get('tag')
         before: dict[str, Any] | None = None
@@ -6821,8 +6826,8 @@ class TaskInterceptor:
             # `dependencies` array (task 4919) immediately after the verdict
             # check, and the task-text compare-and-swap (task 4650) after it.
             if is_recon_stage_write:
-                # is_recon_stage_write already guarantees this (it's defined
-                # as `isinstance(agent_id, str) and ...`); re-asserted here
+                # is_recon_stage_write already guarantees this (a RECON_STAGE
+                # identity is only ever parsed from a str); re-asserted here
                 # only to keep pyright's narrowing in sync with the hoisted
                 # boolean, matching the recon_write_policy.check(agent_id: str)
                 # signature below.
