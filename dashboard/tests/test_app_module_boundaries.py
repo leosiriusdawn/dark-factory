@@ -119,6 +119,15 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
         '_memory_evals_cache_clear',
         'api_memory_evals',
     ),
+    'dashboard.api.write_proxy': (
+        '_MCP_WRITE_DETAIL_CHAR_LIMIT',
+        '_mcp_write_proxy',
+        'api_curator_cancel',
+        'api_scheduler_override',
+        'api_scheduler_clear_override',
+        'api_scheduler_reorder_pin_queue',
+        'api_scheduler_evict_park',
+    ),
 }
 
 # URL path -> (module dotted path, handler name) for every extracted route.
@@ -145,7 +154,24 @@ MOVED_ROUTES: dict[str, tuple[str, str]] = {
     '/api/v2/dashboard/memory-evals': (
         'dashboard.api.memory_evals', 'api_memory_evals',
     ),
+    '/api/v2/dashboard/curator/cancel': ('dashboard.api.write_proxy', 'api_curator_cancel'),
+    '/api/v2/dashboard/scheduler/override': (
+        'dashboard.api.write_proxy', 'api_scheduler_override',
+    ),
+    '/api/v2/dashboard/scheduler/clear-override': (
+        'dashboard.api.write_proxy', 'api_scheduler_clear_override',
+    ),
+    '/api/v2/dashboard/scheduler/reorder-pin-queue': (
+        'dashboard.api.write_proxy', 'api_scheduler_reorder_pin_queue',
+    ),
+    '/api/v2/dashboard/scheduler/evict-park': (
+        'dashboard.api.write_proxy', 'api_scheduler_evict_park',
+    ),
 }
+
+# The only routes app.py may register from its own module: the SPA shell and
+# the liveness ping. Every other route lives in a dashboard.api.* router.
+APP_SHELL_ROUTES: frozenset[str] = frozenset({'/', '/api/health'})
 
 # Repo-relative path of every file this extraction created.
 NEW_MODULES: tuple[str, ...] = (
@@ -168,6 +194,7 @@ NEW_MODULES: tuple[str, ...] = (
     'dashboard/src/dashboard/api/curator.py',
     'dashboard/src/dashboard/api/scheduler.py',
     'dashboard/src/dashboard/api/memory_evals.py',
+    'dashboard/src/dashboard/api/write_proxy.py',
 )
 
 _REACH_BACK = 'dashboard.app'
@@ -330,6 +357,33 @@ def test_every_extracted_route_is_registered_from_its_own_module():
     assert not problems, (
         'Extracted routes are not registered from the modules that own them:\n'
         + '\n'.join(problems)
+    )
+
+
+def test_app_py_serves_only_the_shell_routes_itself():
+    """The only routes whose handler is defined in `app.py` are `/` and `/api/health`.
+
+    Equality, not a subset check: a set that shrank to nothing would pass a
+    subset check vacuously, and a route quietly re-added under an
+    `@app.<verb>` decorator is exactly what this exists to catch.
+    """
+    from dashboard.app import app
+
+    served_by_app = {
+        getattr(route, 'path', None): getattr(route.endpoint, '__name__', repr(route.endpoint))
+        for route in app.routes
+        if getattr(getattr(route, 'endpoint', None), '__module__', None) == 'dashboard.app'
+    }
+    extra = sorted(
+        f'{path} (handler {name})'
+        for path, name in served_by_app.items()
+        if path not in APP_SHELL_ROUTES
+    )
+    assert set(served_by_app) == APP_SHELL_ROUTES, (
+        'app.py serves routes other than its shell routes; move each into a '
+        'dashboard.api.* router:\n'
+        + '\n'.join(extra)
+        + f'\nmissing shell routes: {sorted(APP_SHELL_ROUTES - set(served_by_app))}'
     )
 
 
