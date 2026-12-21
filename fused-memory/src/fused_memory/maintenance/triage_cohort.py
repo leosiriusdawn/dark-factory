@@ -350,6 +350,8 @@ class CohortOp:
     near_duplicate: bool | None = None
     #: The candidate's verdict on this linked write is still being computed: evidence still owed.
     verdict_pending: bool = False
+    #: An erasure took the pair text ε asks on, so no reader can answer again: nothing more is owed.
+    pair_erased: bool = False
     #: When the evidence this op still owes (:attr:`owes_evidence`) first became
     #: owed, in an unbroken run of evaluations that found it owed; :func:`cohort_ops`
     #: derives it from the op the caller's previous evaluation returned. ``None``
@@ -377,6 +379,10 @@ class CohortOp:
             raise ValueError(
                 f'op {self.op_id!r} has a verdict pending, so it needs a baseline link and no action yet; '
                 f'got action={self.action} parent_id={self.parent_id!r}'
+            )
+        if self.verdict_pending and self.pair_erased:
+            raise ValueError(
+                f'op {self.op_id!r} has its pair erased with a verdict still pending; an erasure ends pending work'
             )
         if self.action in SEPARATIONS and self.parent_id is None:
             raise ValueError(f'op {self.op_id!r} separates ({self.action}) but names no parent it separates from')
@@ -414,9 +420,8 @@ class CohortOp:
         """The whole-parent resampling unit: (project, parent), or the op alone when it links nothing."""
         return (self.project_id, self.parent_id if self.parent_id is not None else self.op_id)
 
-    @property
-    def missing_readers(self) -> tuple[ReaderId, ...]:
-        """The readers that still owe a membership answer, or a clutter word on a preview, about this change."""
+    def _unanswered_readers(self) -> tuple[ReaderId, ...]:
+        """The readers with no membership answer, or no clutter word on a preview, about this change."""
         if not self.changed:
             return ()
         return tuple(
@@ -424,10 +429,25 @@ class CohortOp:
             if (answers := self.answers(reader)).membership is None or (self.preview and answers.clutter is None)
         )
 
+    def _unresolved_flags(self) -> frozenset[OpFlag]:
+        """The audit facts on this change that say its evidence is not resolved."""
+        return self.flags & PENDING_FLAGS if self.changed else frozenset()
+
+    @property
+    def missing_readers(self) -> tuple[ReaderId, ...]:
+        """The readers that still owe an answer about this change; none once an erasure took its pair."""
+        return () if self.pair_erased else self._unanswered_readers()
+
     @property
     def pending_flags(self) -> frozenset[OpFlag]:
-        """The audit facts on this change that say evidence is still owed."""
-        return self.flags & PENDING_FLAGS if self.changed else frozenset()
+        """The audit facts on this change that say evidence is still owed; none once an erasure took its pair."""
+        return frozenset() if self.pair_erased else self._unresolved_flags()
+
+    @property
+    def erased_evidence(self) -> bool:
+        """An erasure took this change's pair while it still lacked a reader answer or had a pending flag,
+        so that evidence is withdrawn rather than owed."""
+        return self.pair_erased and bool(self._unanswered_readers() or self._unresolved_flags())
 
     @property
     def owes_evidence(self) -> bool:
@@ -468,6 +488,7 @@ class CohortOp:
             'duplicate': self.duplicate,
             'near_duplicate': self.near_duplicate,
             'verdict_pending': self.verdict_pending,
+            'pair_erased': self.pair_erased,
             'owed_since': None if self.owed_since is None else self.owed_since.isoformat(),
             'last_resolved': None if self.last_resolved is None else self.last_resolved.as_record(),
         }
@@ -491,6 +512,7 @@ class CohortOp:
             duplicate=_optional_bool('duplicate', values['duplicate']),
             near_duplicate=_optional_bool('near_duplicate', values['near_duplicate']),
             verdict_pending=_bool('verdict_pending', values['verdict_pending']),
+            pair_erased=_bool('pair_erased', values['pair_erased']),
             owed_since=_optional_instant('owed_since', values['owed_since']),
             last_resolved=(
                 None if values['last_resolved'] is None else ResolvedEvidence.from_record(values['last_resolved'], path='last_resolved')
@@ -745,7 +767,10 @@ def cohort_ops(
       longer re-render it, so its answers go stale for good; an op that was
       ever found owing nothing keeps those last resolved answers instead of
       owing evidence nobody can ever supply, whatever it owed in between.
-      While the pair text exists ε's current answers stand.
+      While the pair text exists ε's current answers stand. Otherwise an
+      erasure withdraws whatever reader evidence was still owed (the op stays
+      in W and in harm, :attr:`CohortOp.erased_evidence` names it), whereas a
+      purge of never-resolved evidence keeps it owed.
     """
     _require_aware('now', now)
     audits = {audit.key: audit for audit in snapshot.ops}
@@ -790,6 +815,7 @@ def cohort_ops(
             flags=flags,
             cost=write_cost(measures, verdict, candidate_due=candidate_due),
             verdict_pending=pending,
+            pair_erased=trial.pair_erased,
         )
         if op.owes_evidence:
             op = dataclasses.replace(op, owed_since=_owed_since(op, before, now), last_resolved=kept)
