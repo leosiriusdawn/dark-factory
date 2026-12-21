@@ -48,7 +48,7 @@ from escalation.action_effects import ACTION_EFFECTS, ANY, RESOLVE_ACTIONS, Task
 # and TestAuthorityTablesMatchDrivenIdentities below asserts the tables
 # directly so this import is genuine coupling, not documentation-only.
 from escalation.authority import PROMOTE_ALLOWED, ROLE_LEVEL_ALLOWLIST
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolveAction
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
@@ -632,7 +632,7 @@ class TestCompositionTableBSubsetOfTableA:
     def test_close_only_has_no_target_status_but_is_still_a_recognised_action(
         self,
     ) -> None:
-        effect = ACTION_EFFECTS[('close_only', ANY, ANY)]
+        effect = ACTION_EFFECTS[(ResolveAction.CLOSE_ONLY, ANY, ANY)]
         assert effect.target_status is None, (
             f'close_only must have no task-status effect; got {effect.target_status!r}'
         )

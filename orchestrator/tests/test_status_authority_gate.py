@@ -48,7 +48,7 @@ from _orch_helpers import (
 )
 from escalation.abandon_children import ABANDON_REASON_NOTE
 from escalation.action_effects import ACTION_EFFECTS, ANY, effect_for
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolveAction
 
 from orchestrator.harness import Harness
 
@@ -252,7 +252,7 @@ class TestB3HarnessParkSetsBlocked:
     """B3, harness-side face: resolution_action='park' ->
     scheduler.set_task_status(task_id, <Table B's park target>) via
     _action_teardown_and_set_status (harness.py:8970-8985). Asserted against
-    ``ACTION_EFFECTS[('park', ANY, ANY)].target_status`` rather than a
+    ``ACTION_EFFECTS[(ResolveAction.PARK, ANY, ANY)].target_status`` rather than a
     hardcoded 'blocked' literal, so this test and the escalation-side
     ``TestB3ServerParkKeepsL2Open``
     (escalation/tests/test_status_authority_gate.py) stay coupled to the
@@ -269,7 +269,7 @@ class TestB3HarnessParkSetsBlocked:
         )
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness.is_workflow_active = MagicMock(return_value=False)
-        park_target = ACTION_EFFECTS[('park', ANY, ANY)].target_status
+        park_target = ACTION_EFFECTS[(ResolveAction.PARK, ANY, ANY)].target_status
 
         harness._on_escalation_resolved(esc)
         await asyncio.gather(*list(harness._background_tasks))

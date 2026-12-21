@@ -26,7 +26,7 @@ import pytest
 from _orch_helpers import wire_scheduler_liveness_mock
 from escalation.abandon_children import ABANDON_REASON_NOTE, child_row_evidence
 from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolveAction
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
@@ -1176,7 +1176,7 @@ class TestActionEffectsTableCoupling:
         from a hardcoded local copy (_ACTION_TARGETS). The sentinel is a real
         status no action targets, since the write parses it as a TaskStatus.
         """
-        orig = ACTION_EFFECTS[(action, ANY, ANY)]
+        orig = ACTION_EFFECTS[(ResolveAction(action), ANY, ANY)]
         task_id = f'task-table-{action}'
         esc = _make_esc(
             task_id=task_id,
@@ -1191,7 +1191,7 @@ class TestActionEffectsTableCoupling:
 
         with patch.dict(
             ACTION_EFFECTS,
-            {(action, ANY, ANY): dataclasses.replace(orig, target_status=TABLE_SENTINEL_TARGET)},
+            {(ResolveAction(action), ANY, ANY): dataclasses.replace(orig, target_status=TABLE_SENTINEL_TARGET)},
         ):
             harness._on_escalation_resolved(esc)
             await asyncio.gather(*list(harness._background_tasks))
@@ -1219,8 +1219,8 @@ class TestActionEffectsTableCoupling:
         with patch.dict(
             ACTION_EFFECTS,
             {
-                ('resume', ANY, ANY): dataclasses.replace(
-                    ACTION_EFFECTS[('resume', ANY, ANY)], workflow_disposition=WORKFLOW_NONE,
+                (ResolveAction.RESUME, ANY, ANY): dataclasses.replace(
+                    ACTION_EFFECTS[(ResolveAction.RESUME, ANY, ANY)], workflow_disposition=WORKFLOW_NONE,
                 ),
             },
         ):
@@ -1258,7 +1258,7 @@ class TestActionEffectsTableCoupling:
         resume→pending mapping (the first two, _ACTION_TARGETS and the
         dispatch action-string routing, were closed in step-2).
         """
-        orig = ACTION_EFFECTS[('resume', ANY, ANY)]
+        orig = ACTION_EFFECTS[(ResolveAction.RESUME, ANY, ANY)]
         task_id = 'task-table-resume-flip'
         esc = _make_esc(
             task_id=task_id,
@@ -1281,7 +1281,7 @@ class TestActionEffectsTableCoupling:
 
         with patch.dict(
             ACTION_EFFECTS,
-            {('resume', ANY, ANY): dataclasses.replace(orig, target_status=TABLE_SENTINEL_TARGET)},
+            {(ResolveAction.RESUME, ANY, ANY): dataclasses.replace(orig, target_status=TABLE_SENTINEL_TARGET)},
         ):
             harness._on_escalation_resolved(esc)
             await asyncio.gather(*list(harness._background_tasks))
