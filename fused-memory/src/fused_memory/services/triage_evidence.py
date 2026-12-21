@@ -454,11 +454,20 @@ class EvaluatedTrial:
     """One settled trial of an epoch for the audit: its evidence, and its frozen pair while the text is kept.
 
     ``evidence.verdict`` is ``None`` while the evaluation is pending; ``pair``
-    is ``None`` once retention purged, or an erasure dropped, the pair text.
+    is ``None`` once retention purged, or an erasure dropped, the pair text,
+    and ``pair_erased`` says which.
     """
 
     evidence: TrialEvidence
     pair: TrialPair | None
+    #: An erasure dropped this trial's pair text, at offer, at settle or after; never set for a purge.
+    pair_erased: bool = False
+
+    def __post_init__(self) -> None:
+        if self.pair_erased and self.pair is not None:
+            raise ValueError(
+                f'trial {self.evidence.record.key} has pair_erased set, so it carries no pair text',
+            )
 
     @property
     def cursor(self) -> EvaluatedCursor:

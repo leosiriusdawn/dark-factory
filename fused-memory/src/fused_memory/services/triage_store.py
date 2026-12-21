@@ -85,12 +85,13 @@ from fused_memory.utils.private_file import (
 )
 
 STORE_FILENAME = 'write_triage.db'
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 #: The most rows any one list read materialises.
 MAX_PAGE = 256
 
-#: The v2 schema (v1 plus the shadow's evidence, task 14596), one statement each, so creating it runs inside one transaction.
+#: The v3 schema (v1 plus the shadow's evidence, task 14596, as v2; v2 plus erased_pairs, task 14801), one
+#: statement each, so creating it runs inside one transaction.
 _DDL: tuple[str, ...] = (
     # A consumed release never re-arms: kept apart from everything purge or erase touches.
     """CREATE TABLE consumed_releases (
@@ -205,6 +206,13 @@ _DDL: tuple[str, ...] = (
         erased_at TEXT NOT NULL
     )""",
     'CREATE INDEX erased_ids_by_time ON erased_ids (erased_at)',
+    # Text-free: a trial whose pair text an erasure dropped or withheld, kept as long as the trial,
+    # so an audit tells an erasure from a purge after the erased_ids tombstone is forgotten.
+    """CREATE TABLE erased_pairs (
+        write_key TEXT NOT NULL,
+        lifetime INTEGER NOT NULL,
+        PRIMARY KEY (write_key, lifetime)
+    )""",
     # Text-free: a write that never became a trial (dropped, refused, or never offered at all),
     # so it is counted once, under its own reason.
     """CREATE TABLE unenrolled_offers (
@@ -380,7 +388,11 @@ def _evaluated_trial(row: aiosqlite.Row) -> EvaluatedTrial:
         measures=None if measures is None else TrialMeasures.from_json(measures),
         verdict=None if verdict is None else ShadowVerdict.from_json(verdict),
     )
-    return EvaluatedTrial(evidence=evidence, pair=_pending_trial(row).pair if row['has_pair'] else None)
+    return EvaluatedTrial(
+        evidence=evidence,
+        pair=_pending_trial(row).pair if row['has_pair'] else None,
+        pair_erased=bool(row['pair_erased']),
+    )
 
 
 def require_page(limit: int) -> int:
@@ -495,6 +507,16 @@ async def _unenrolled(unit: aiosqlite.Connection, write_op_id: str) -> bool:
     ) is not None
 
 
+async def _mark_pairs_erased(unit: aiosqlite.Connection, rows: str, params: tuple) -> None:
+    """Mark the trials *rows* names as ones whose pair text an erasure dropped or withheld.
+
+    *rows* is ``VALUES (?, ?)`` for one trial key or a ``SELECT write_key,
+    lifetime ...``. The one spelling of the mark, used wherever an erasure
+    touches a pair: at offer, at settle and at :meth:`TriageStore.erase_memory`.
+    """
+    await unit.execute(f'INSERT OR IGNORE INTO erased_pairs (write_key, lifetime) {rows}', params)
+
+
 async def _drop_pairs(
     unit: aiosqlite.Connection, selection: str, params: tuple, reason: GapReason,
 ) -> int:
@@ -603,6 +625,8 @@ async def _settle_pair(
         return trial.work, False
     if has_pair:
         await unit.execute('DELETE FROM trial_pairs WHERE write_key = ? AND lifetime = ?', key)
+    if erased:
+        await _mark_pairs_erased(unit, 'VALUES (?, ?)', key)
     if trial.work is not WorkState.PENDING:
         return trial.work, erased
     if ending.state is TrialState.SETTLED and erased:
@@ -729,7 +753,7 @@ def _prepare_private_file(path: Path) -> None:
 
 
 async def _ensure_schema(unit: aiosqlite.Connection) -> None:
-    """Create the v1 schema in a fresh file, accept a complete v1 file, refuse anything else."""
+    """Create the current schema in a fresh file, accept a complete file of that version, refuse anything else."""
     await unit.execute('BEGIN IMMEDIATE')
     version_rows = await unit.execute_fetchall('PRAGMA user_version')
     version = next(iter(version_rows))[0]
@@ -1088,6 +1112,7 @@ class TriageStore:
                 )
             if pair is not None and await _erased(unit, (pair.parent_id,)):
                 await _count_gap(unit, epoch.epoch_id, GapReason.SOURCE_ERASED)
+                await _mark_pairs_erased(unit, 'VALUES (?, ?)', _key_values(trial.key))
             elif pair is not None:
                 await unit.execute(
                     'INSERT INTO trial_pairs'
@@ -1218,8 +1243,9 @@ class TriageStore:
         """*epoch_id*'s SETTLED trials after *after*, in (settled_at, write_key, lifetime) order.
 
         Each comes with its measures, its verdict (``None`` while its evaluation
-        is pending) and its frozen pair (``None`` once purged or erased), so an
-        audit sees every member and never drops one silently. Pass the last
+        is pending) and its frozen pair (``None`` once purged or erased, with
+        ``pair_erased`` set for an erasure), so an audit sees every member and
+        never drops one silently. Pass the last
         row's :attr:`EvaluatedTrial.cursor` as *after* to read the next page.
         """
         page = require_page(limit)
@@ -1230,10 +1256,12 @@ class TriageStore:
         async with self._read('evaluated_trials') as access:
             rows = await access.read_all(
                 f'SELECT {_TRIAL_JOIN_COLUMNS}, m.measures_json, v.verdict_json,'
-                ' p.parent_text, p.child_text, p.write_key IS NOT NULL AS has_pair FROM trials t'
+                ' p.parent_text, p.child_text, p.write_key IS NOT NULL AS has_pair,'
+                ' e.write_key IS NOT NULL AS pair_erased FROM trials t'
                 ' LEFT JOIN trial_measures m ON m.write_key = t.write_key AND m.lifetime = t.lifetime'
                 ' LEFT JOIN trial_verdicts v ON v.write_key = t.write_key AND v.lifetime = t.lifetime'
                 ' LEFT JOIN trial_pairs p ON p.write_key = t.write_key AND p.lifetime = t.lifetime'
+                ' LEFT JOIN erased_pairs e ON e.write_key = t.write_key AND e.lifetime = t.lifetime'
                 f' WHERE t.epoch_id = ? AND t.state = ?{resume}'
                 ' ORDER BY t.settled_at, t.write_key, t.lifetime LIMIT ?',
                 (epoch_id, TrialState.SETTLED.value, *resume_params, page),
@@ -1414,18 +1442,16 @@ class TriageStore:
         keeps the later erasure time, and truncates again.
         """
         stamp = _stamp(at)
+        bound = 'SELECT write_key, lifetime FROM trial_pairs WHERE parent_id = ? OR child_id = ?'
         async with self._write('erase_memory') as unit:
             await unit.execute(
                 'INSERT INTO erased_ids (memory_id, erased_at) VALUES (?, ?)'
                 ' ON CONFLICT (memory_id) DO UPDATE SET erased_at = max(erased_at, excluded.erased_at)',
                 (memory_id, stamp),
             )
-            deleted = await _drop_pairs(
-                unit,
-                'SELECT write_key, lifetime FROM trial_pairs WHERE parent_id = ? OR child_id = ?',
-                (memory_id, memory_id),
-                GapReason.SOURCE_ERASED,
-            )
+            # Marked first: the selection reads the pair rows the drop deletes.
+            await _mark_pairs_erased(unit, bound, (memory_id, memory_id))
+            deleted = await _drop_pairs(unit, bound, (memory_id, memory_id), GapReason.SOURCE_ERASED)
         return PurgeReport(
             pair_texts_deleted=deleted,
             receipts_expired=0,

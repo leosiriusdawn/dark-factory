@@ -28,6 +28,12 @@ pass.
   one-sided whole-parent bound at tail 0.01/(j(j+1)) once it holds 30 changes
   and 10 previews. A look scores re-owed evidence on the op's last resolved
   answers; only evidence never resolved defers it.
+
+In every phase that scores owed evidence, evidence an erasure took before it
+resolved is withdrawn, never owed. Every decision made once a phase has scored
+its changes counts the withdrawn ones in one ERASED_EVIDENCE notice: FULL's
+live changes, CANARY's treated changes until its cut and its cut cohort after,
+and SHADOW's cut cohort (SHADOW scores no change before its cut).
 """
 
 from __future__ import annotations
@@ -89,7 +95,7 @@ __all__ = [
 ]
 
 #: Bump whenever a threshold, a definition or the evaluation's order changes.
-GATE_POLICY_VERSION: Final = 6
+GATE_POLICY_VERSION: Final = 7
 
 _DAY: Final = timedelta(days=1)
 _P95: Final = Fraction(19, 20)
@@ -236,6 +242,9 @@ class GateReason(StrEnum):
     #: whether or not it went on to compute bounds; their re-opened evidence is
     #: still within its grace.
     REOPENED_EVIDENCE = 'reopened_evidence'
+    #: A notice: an erasure took these changes' pair text before their evidence
+    #: resolved, so that evidence is withdrawn, never owed; they stay in W and in harm.
+    ERASED_EVIDENCE = 'erased_evidence'
 
 
 #: Refusals that mean the evidence was produced under other rules: a fresh shadow is required (PRD §5).
@@ -540,6 +549,29 @@ def _awaiting(owed: Sequence[GateFinding]) -> list[GateFinding]:
     return [GateFinding(GateReason.AWAITING_EVIDENCE, observed=len(op_ids), op_ids=op_ids), *refusals]
 
 
+def _erased_evidence(ops: Sequence[CohortOp]) -> list[GateFinding]:
+    """One ERASED_EVIDENCE notice counting and naming the *ops* whose evidence an erasure withdrew; empty when none.
+
+    Such a change stays in W, in harm and in the reader counts with whatever
+    answers it has. This notice is what exposes the bias that leaves, which is
+    an accepted risk: if users disproportionately erase harmful separations,
+    withdrawal could hide harm.
+
+    * A missing membership answer counts as neither avoided nor lost. That is
+      conservative for avoidance and optimistic for loss.
+    * A preview with no clutter word still counts as a preview, but never as
+      distracting. It dilutes each reader's distracting share
+      (CLUTTER_ABOVE_CEILING, FULL's ``distracting.*`` bound) and counts toward
+      the min_previews, canary_min_previews and look_min_previews floors
+      though nobody judged it. That is optimistic.
+
+    Bounding the erased share would be a new PRD threshold, which needs a
+    human ruling.
+    """
+    op_ids =tuple(sorted(op.op_id for op in ops if op.evidence_withdrawn))
+    return [GateFinding(GateReason.ERASED_EVIDENCE, observed=len(op_ids), op_ids=op_ids)] if op_ids else []
+
+
 def _expired(owed: Sequence[GateFinding]) -> list[GateFinding]:
     """*owed* evidence past its deadline, led by one EVIDENCE_EXPIRED finding naming every op it covers."""
     op_ids = _op_ids(owed)
@@ -558,13 +590,13 @@ def _expired_refusals(ctx: _Context) -> list[GateFinding]:
 
 def _await_or_expire(
     ctx: _Context, cohort: Sequence[CohortOp], deadline: datetime, metrics: Mapping[str, MetricValue],
-    *, cut: datetime | None,
+    *, cut: datetime | None, notices: Sequence[GateFinding] = (),
 ) -> RolloutDecision | None:
     """``None`` when nothing is owed; else WAIT while every item is before its own deadline, or STOP.
 
     Evidence owed about *cohort* falls due at *deadline*; an unreadable audit at
     its refusal's first-seen time plus the grace. Past any deadline the decision
-    STOPs with everything still owed.
+    STOPs with everything still owed. Either decision carries *notices*.
     """
     owed_findings = _owed(cohort)
     unreadable = _unreadable(ctx)
@@ -572,8 +604,8 @@ def _await_or_expire(
     if not pending:
         return None
     if not unreadable.expired and not (owed_findings and ctx.inputs.now >= deadline):
-        return ctx.decide(GateOutcome.WAIT, _awaiting(pending), metrics, cut=cut)
-    return ctx.decide(GateOutcome.STOP, _expired(pending), metrics, cut=cut)
+        return ctx.decide(GateOutcome.WAIT, _awaiting(pending), metrics, cut=cut, notices=notices)
+    return ctx.decide(GateOutcome.STOP, _expired(pending), metrics, cut=cut, notices=notices)
 
 
 def _liveness(ctx: _Context) -> list[GateFinding]:
@@ -1014,10 +1046,11 @@ def _shadow(ctx: _Context) -> RolloutDecision:
         cut = search.cut
     cohort = ctx.arm_ops(Arm.SHADOW, before=cut)
     changed = [op for op in cohort if op.changed]
+    notices = _erased_evidence(cohort)
     metrics, _ = _sample_floors(cohort, policy)
     metrics['previews'] = sum(1 for op in changed if op.preview)
     deadline = cut + policy.sweep_allowance + policy.evidence_grace
-    if (owed := _await_or_expire(ctx, cohort, deadline, metrics, cut=cut)) is not None:
+    if (owed := _await_or_expire(ctx, cohort, deadline, metrics, cut=cut, notices=notices)) is not None:
         return owed
     drop_metrics, drop_findings, interval = _drop(ctx, cohort)
     reader_metrics, reader_findings = _readers(ctx, cohort, changed)
@@ -1032,7 +1065,7 @@ def _shadow(ctx: _Context) -> RolloutDecision:
     ]
     metrics |= drop_metrics | reader_metrics | project_metrics | timing_metrics | ops_metrics
     outcome = GateOutcome.STOP if findings else GateOutcome.PROMOTE
-    return ctx.decide(outcome, findings, metrics, target=Phase.CANARY, cut=cut, interval=interval)
+    return ctx.decide(outcome, findings, metrics, target=Phase.CANARY, cut=cut, interval=interval, notices=notices)
 
 
 def _arm_counts(prefix: str, ops: Sequence[CohortOp]) -> dict[str, MetricValue]:
@@ -1105,17 +1138,20 @@ def _canary(ctx: _Context) -> RolloutDecision:
     policy = ctx.policy
     treated = ctx.arm_ops(Arm.TREATED)
     metrics = _arm_counts('treated.', treated) | _arm_counts('control.', ctx.arm_ops(Arm.CONTROL))
+    # Harm covers every treated change, so until the cut is known every decision
+    # says what an erasure withdrew from them; from the cut on, from the cut cohort.
+    notices = _erased_evidence(treated)
     if stop := [*_harm([op for op in treated if op.changed]), *_liveness(ctx)]:
-        return ctx.decide(GateOutcome.STOP, stop, metrics)
+        return ctx.decide(GateOutcome.STOP, stop, metrics, notices=notices)
     if expired := _expired_refusals(ctx):
-        return ctx.decide(GateOutcome.STOP, expired, metrics)
+        return ctx.decide(GateOutcome.STOP, expired, metrics, notices=notices)
     health_metrics, health_findings = _timing(ctx, treated, prefix='treated.')
     metrics |= health_metrics
     if len(treated) >= policy.canary_health_from:
         ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, _rate_gates(add_latency=False))
         metrics |= ops_metrics
         if findings := [*health_findings, *ops_findings]:
-            return ctx.decide(GateOutcome.STOP, findings, metrics)
+            return ctx.decide(GateOutcome.STOP, findings, metrics, notices=notices)
     cut = ctx.inputs.frozen_cut
     if cut is None:
         search = _search_cut(
@@ -1125,13 +1161,15 @@ def _canary(ctx: _Context) -> RolloutDecision:
         metrics |= search.counts
         if search.cut is None:
             if search.exhausted:
-                return ctx.decide(GateOutcome.STOP, search.unmet, metrics)
-            return ctx.decide(GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_CUT)], metrics)
+                return ctx.decide(GateOutcome.STOP, search.unmet, metrics, notices=notices)
+            return ctx.decide(GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_CUT)], metrics, notices=notices)
         cut = search.cut
     cohort = ctx.arm_ops(Arm.TREATED, before=cut)
     changed = [op for op in cohort if op.changed]
+    notices = _erased_evidence(cohort)
     metrics |= _arm_counts('treated.', cohort) | _arm_counts('control.', ctx.arm_ops(Arm.CONTROL, before=cut))
-    if (owed := _await_or_expire(ctx, cohort, cut + policy.evidence_grace, metrics, cut=cut)) is not None:
+    deadline = cut + policy.evidence_grace
+    if (owed := _await_or_expire(ctx, cohort, deadline, metrics, cut=cut, notices=notices)) is not None:
         return owed
     timing_metrics, timing_findings = _timing(ctx, cohort, prefix='treated.')
     ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, _rate_gates(add_latency=False))
@@ -1141,7 +1179,7 @@ def _canary(ctx: _Context) -> RolloutDecision:
     ]
     metrics |= timing_metrics | ops_metrics | _readers(ctx, cohort, changed)[0]
     outcome = GateOutcome.STOP if findings else GateOutcome.PROMOTE
-    return ctx.decide(outcome, findings, metrics, target=Phase.FULL, cut=cut)
+    return ctx.decide(outcome, findings, metrics, target=Phase.FULL, cut=cut, notices=notices)
 
 
 #: A look profile's layout: writes, avoided per reader, lost per reader, previews, distracting per reader.
@@ -1254,23 +1292,24 @@ def _full(ctx: _Context) -> RolloutDecision:
     # a change applied after the canary cut is promoted over and audited here.
     # Only the counts, the trailing window and the looks are phase-scoped.
     live = ctx.epoch_ops(Arm.TREATED)
+    # Every decision from here on says what an erasure withdrew from the live changes.
+    notices = _erased_evidence(live)
     # A lost cost measurement is an integrity failure, not late evidence: it
     # stops the epoch at once, whatever the window's size or the write's age.
     if stop := [*_harm([op for op in live if op.changed]), *_uncosted(live), *_liveness(ctx)]:
-        return ctx.decide(GateOutcome.STOP, stop, metrics)
+        return ctx.decide(GateOutcome.STOP, stop, metrics, notices=notices)
     unreadable = _unreadable(ctx)
     # Owed evidence falls due a grace after it became owed, which for an answer
     # that went stale long after its op settled is later than settled_at.
     overdue = [op for op in live if op.owed_from <= now - policy.evidence_grace]
     due = [op for op in live if op.settled_at <= now - policy.evidence_grace]
     if expired := [*_owed(overdue), *unreadable.expired]:
-        return ctx.decide(GateOutcome.STOP, _expired(expired), metrics)
+        return ctx.decide(GateOutcome.STOP, _expired(expired), metrics, notices=notices)
     # Every due change's own duplicate and delivery checks fail closed whatever the window's size;
     # only the sample-rate limits below wait for enough recent writes.
     if unchecked := _unchecked([op for op in due if op.changed], delivery=True):
-        return ctx.decide(GateOutcome.STOP, unchecked, metrics)
+        return ctx.decide(GateOutcome.STOP, unchecked, metrics, notices=notices)
     window = [op for op in treated if op.settled_at > now - policy.health_window]
-    notices: list[GateFinding] = []
     # One decision, read by both paths: FULL never judges add latency.
     gates = _rate_gates(add_latency=False)
     if len(window) >= policy.health_min_observations:
@@ -1278,14 +1317,14 @@ def _full(ctx: _Context) -> RolloutDecision:
         ops_metrics, ops_findings = _operations(ctx, ctx.inputs.health, gates)
         metrics |= timing_metrics | ops_metrics
         if findings := [*timing_findings, *ops_findings]:
-            return ctx.decide(GateOutcome.STOP, findings, metrics)
+            return ctx.decide(GateOutcome.STOP, findings, metrics, notices=notices)
     else:
         # Too few writes to judge the window's rates, but never too few to
         # notice a measurement that is missing or a fact that needs no sample.
         facts_metrics, facts = _health_facts(ctx.inputs.health)
         metrics |= facts_metrics
         if findings := [*_unmeasured_rates(ctx.inputs.health, gates), *facts]:
-            return ctx.decide(GateOutcome.STOP, findings, metrics)
+            return ctx.decide(GateOutcome.STOP, findings, metrics, notices=notices)
         notices.append(GateFinding(
             GateReason.SPARSE_DATA, len(window), policy.health_min_observations, 'window.writes',
         ))
