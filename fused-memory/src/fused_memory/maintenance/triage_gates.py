@@ -523,9 +523,20 @@ def _unreadable(ctx: _Context) -> _Unreadable:
     return _Unreadable(tuple(expired), tuple(young))
 
 
+def _op_ids(findings: Sequence[GateFinding]) -> tuple[str, ...]:
+    """Every op *findings* name, sorted and once each."""
+    return tuple(sorted({op_id for finding in findings for op_id in finding.op_ids}))
+
+
+def _awaiting(owed: Sequence[GateFinding]) -> GateFinding:
+    """One AWAITING_EVIDENCE finding counting and naming the ops *owed* covers, in every phase."""
+    op_ids = _op_ids(owed)
+    return GateFinding(GateReason.AWAITING_EVIDENCE, observed=len(op_ids), op_ids=op_ids)
+
+
 def _expired(owed: Sequence[GateFinding]) -> list[GateFinding]:
     """*owed* evidence past its deadline, led by one EVIDENCE_EXPIRED finding naming every op it covers."""
-    op_ids = tuple(sorted({op_id for finding in owed for op_id in finding.op_ids}))
+    op_ids = _op_ids(owed)
     return [GateFinding(GateReason.EVIDENCE_EXPIRED, len(op_ids), op_ids=op_ids), *owed]
 
 
@@ -555,11 +566,7 @@ def _await_or_expire(
     if not pending:
         return None
     if not unreadable.expired and not (owed_findings and ctx.inputs.now >= deadline):
-        owed = tuple(sorted({op_id for finding in pending for op_id in finding.op_ids}))
-        return ctx.decide(
-            GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_EVIDENCE, observed=len(owed), op_ids=owed)],
-            metrics, cut=cut,
-        )
+        return ctx.decide(GateOutcome.WAIT, [_awaiting(pending)], metrics, cut=cut)
     return ctx.decide(GateOutcome.STOP, _expired(pending), metrics, cut=cut)
 
 
@@ -1228,7 +1235,7 @@ def _full(ctx: _Context) -> RolloutDecision:
     if reopened := tuple(op.op_id for op in look_ops if op.last_resolved is not None):
         notices.append(GateFinding(GateReason.REOPENED_EVIDENCE, len(reopened), op_ids=reopened))
     if owed := [*_owed(cohort), *unreadable.young]:
-        notices.append(GateFinding(GateReason.AWAITING_EVIDENCE, len(owed)))
+        notices.append(_awaiting(owed))
         return ctx.decide(GateOutcome.CONTINUE, (), metrics, notices=notices)
     previews = sum(1 for op in look_changed if op.preview)
     if len(look_changed) < policy.look_min_changes or previews < policy.look_min_previews:
