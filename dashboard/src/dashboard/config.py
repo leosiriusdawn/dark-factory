@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import yaml
-from shared.project_layout import escalation_queue_dir, known_project_roots, runs_db
+from shared import project_layout
 
 from dashboard.project_labels import ProjectLabels
 
@@ -274,11 +274,11 @@ class DashboardConfig:
 
     @property
     def runs_db(self) -> Path:
-        return runs_db(self.project_root)
+        return project_layout.runs_db(self.project_root)
 
     @property
     def escalations_dir(self) -> Path:
-        return escalation_queue_dir(self.project_root)
+        return project_layout.escalation_queue_dir(self.project_root)
 
     @property
     def reconciliation_escalations_dir(self) -> Path:
@@ -357,7 +357,7 @@ class DashboardConfig:
             kwargs['project_root'] = Path(root)
         if (urls := os.environ.get('DASHBOARD_FUSED_MEMORY_URLS')) is not None:
             kwargs['fused_memory_urls'] = [u.strip() for u in urls.split(',') if u.strip()]
-        kwargs['known_project_roots'] = list(known_project_roots(os.environ))
+        kwargs['known_project_roots'] = list(project_layout.known_project_roots(os.environ))
         if (samplers := os.environ.get('DASHBOARD_SAMPLERS')) is not None:
             kwargs['samplers_enabled'] = _parse_on_off('DASHBOARD_SAMPLERS', samplers)
 

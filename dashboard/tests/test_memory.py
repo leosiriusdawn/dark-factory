@@ -374,10 +374,9 @@ class TestMcpToolCallInvalidatesOnHang:
         transport = httpx.MockTransport(
             _stall_host_before(8000, host_stall_seconds, handler),
         )
-        _get_session(httpx.AsyncClient(), url)
-        assert url in _sessions
-
         async with httpx.AsyncClient(transport=transport) as client:
+            _get_session(client, url)
+            assert url in _sessions
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(
                     mcp_tool_call(client, url, 'get_status', {}),
@@ -396,9 +395,10 @@ class TestMcpToolCallInvalidatesOnHang:
         url = 'http://localhost:8000'
         handler = _SessionAwareHandler(error_on_tool=TimeoutError('slow'))
         transport = httpx.MockTransport(handler)
-        _get_session(httpx.AsyncClient(), url)
 
         async with httpx.AsyncClient(transport=transport) as client:
+            _get_session(client, url)
+            assert url in _sessions
             with pytest.raises(TimeoutError):
                 await mcp_tool_call(client, url, 'get_status', {})
 
@@ -442,13 +442,13 @@ class TestMcpToolCallInvalidatesOnHang:
         url = 'http://localhost:8000'
         handler = _SessionAwareHandler(error_status=500)
         transport = httpx.MockTransport(handler)
-        _get_session(httpx.AsyncClient(), url)
 
         async with httpx.AsyncClient(transport=transport) as client:
+            cached = _get_session(client, url)
             with pytest.raises(httpx.HTTPStatusError):
                 await mcp_tool_call(client, url, 'get_status', {})
 
-        assert url in _sessions, (
+        assert url in _sessions and _sessions[url].session is cached, (
             'mcp_tool_call must NOT invalidate on an HTTP status error — that '
             "remains the caller's decision"
         )
@@ -1249,13 +1249,14 @@ class TestHandRolledLoopsBoundEachUrl:
         from dashboard.data.memory import _get_session, _sessions, get_queue_stats
 
         hung = 'http://localhost:9000'
-        _get_session(httpx.AsyncClient(), hung)
         handler = _SessionAwareHandler(_QUEUE_STATS_PAYLOAD, hang_port=9000)
         transport = httpx.MockTransport(
             _stall_host_before(9001, self.HOST_STALL_SECONDS, handler),
         )
 
         async with httpx.AsyncClient(transport=transport) as client:
+            _get_session(client, hung)
+            assert hung in _sessions
             result = await asyncio.wait_for(
                 get_queue_stats(client, two_url_config), timeout=5,
             )
@@ -1276,7 +1277,6 @@ class TestHandRolledLoopsBoundEachUrl:
         from dashboard.data.memory import _get_session, _sessions, get_wal_status
 
         hung = 'http://localhost:9000'
-        _get_session(httpx.AsyncClient(), hung)
         stores = {'graphiti': {'busy': 0}}
         handler = _SessionAwareHandler({'stores': stores}, hang_port=9000)
         transport = httpx.MockTransport(
@@ -1284,6 +1284,8 @@ class TestHandRolledLoopsBoundEachUrl:
         )
 
         async with httpx.AsyncClient(transport=transport) as client:
+            _get_session(client, hung)
+            assert hung in _sessions
             result = await asyncio.wait_for(
                 get_wal_status(client, two_url_config), timeout=5,
             )

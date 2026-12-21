@@ -632,19 +632,22 @@ class TestAttemptWarnings:
 
         assert _session_warnings(caplog) == []
 
-    async def test_each_retried_attempt_warns_and_the_raised_one_does_not(self):
+    async def test_each_retried_attempt_warns_and_the_raised_one_does_not(self, caplog):
         recorder = _Recorder([httpx.ConnectError('refused')] * 3)
         session = McpSession(BASE_URL, client_name='x', post=recorder, retry_backoffs=(0, 0))
         with (
-            patch.object(logging.getLogger('shared.mcp_session'), 'warning') as warning,
+            caplog.at_level(logging.WARNING, logger='shared.mcp_session'),
             pytest.raises(McpCallError) as excinfo,
         ):
             await session.call_tool('t', {})
 
         assert '3 attempts' in str(excinfo.value)
         assert len(recorder.posts) == 3
-        attempts = [c.args[2:4] for c in warning.call_args_list]
-        assert attempts == [(1, 3), (2, 3)]
+        messages = [r.getMessage() for r in _session_warnings(caplog)]
+        assert len(messages) == 2, messages
+        assert 'attempt 1/3' in messages[0]
+        assert 'attempt 2/3' in messages[1]
+        assert not any('attempt 3/3' in m for m in messages)
 
     async def test_a_recovered_retry_warned_once(self, caplog):
         recorder = _Recorder([httpx.ConnectError('refused'), *_handshake(), _response()])
