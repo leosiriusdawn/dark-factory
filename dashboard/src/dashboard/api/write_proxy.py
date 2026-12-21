@@ -64,9 +64,18 @@ NonEmptyStr = Annotated[StrictStr, Field(min_length=1)]
 
 
 class _WriteBody(BaseModel):
-    """A write route's body: an undeclared field is refused, and a parsed body is immutable."""
+    """A write route's body: an undeclared field is refused, and a parsed body is immutable.
+
+    Every route sends its tool ``body.tool_arguments()``. By default that is the
+    body's supplied fields, spelled as the tool spells them; a body whose
+    spelling differs from the tool's overrides it and owns that translation.
+    """
 
     model_config = ConfigDict(extra='forbid', frozen=True)
+
+    def tool_arguments(self) -> dict[str, object]:
+        """The route's tool arguments: every field supplied, under its own name."""
+        return self.model_dump(mode='json', exclude_none=True)
 
 
 class _ProjectScoped(_WriteBody):
@@ -140,6 +149,14 @@ class ClearOverrideBody(_TaskTarget):
     """POST /scheduler/clear-override: the fields to clear, or the whole row when omitted."""
 
     fields: Annotated[tuple[ClearableField, ...], Field(min_length=1)] | None = None
+
+    def tool_arguments(self) -> dict[str, object]:
+        """clear_task_priority_override's arguments for the row, without ``fields``.
+
+        The tool clears one ``field`` per call, so the route adds each named
+        field's :attr:`ClearableField.tool_field` to these, one call per field.
+        """
+        return self.model_dump(mode='json', exclude_none=True, exclude={'fields'})
 
 
 class ReorderPinQueueBody(_ProjectScoped):
@@ -228,7 +245,8 @@ async def _mcp_write_proxy(
     """The single MCP-write proxy behind the curator-cancel and scheduler write routes.
 
     Validation is done before this is reached, by the route's body model and
-    ``_require_configured_root``; the route builds *args*. This calls *tool_name* on fused_memory_urls in order, rendering transport
+    ``_require_configured_root``; *args* is the body's ``tool_arguments()``.
+    This calls *tool_name* on fused_memory_urls in order, rendering transport
     errors and mapping not_found to 404 when *treat_not_found_as_404*. It fails
     over to the next URL only when the failure proves the request never reached
     the server, answering 502 ``fused_memory_unreachable`` when every URL fails
@@ -293,7 +311,7 @@ async def api_curator_cancel(body: CancelTicketBody, request: Request) -> JSONRe
         http_client,
         config,
         'cancel_ticket',
-        {'ticket_id': body.ticket_id},
+        body.tool_arguments(),
         treat_not_found_as_404=True,
     )
 
@@ -323,7 +341,7 @@ async def api_scheduler_clear_override(
     config: DashboardConfig = request.app.state.config
     http_client: httpx.AsyncClient = request.app.state.http_client
     _require_configured_root(config, body.project_root)
-    row = {'task_id': body.task_id, 'project_root': body.project_root}
+    row = body.tool_arguments()
 
     async def clear(args: dict) -> JSONResponse:
         return await _mcp_write_proxy(http_client, config, 'clear_task_priority_override', args)
@@ -369,6 +387,6 @@ async def api_scheduler_evict_park(body: EvictParkBody, request: Request) -> JSO
         http_client,
         config,
         'request_park_eviction',
-        {'task_id': body.task_id, 'project_root': body.project_root},
+        body.tool_arguments(),
         treat_not_found_as_404=False,
     )
