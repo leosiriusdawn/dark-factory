@@ -135,14 +135,20 @@ def _require_amount(name: str, value: object) -> None:
 _E = TypeVar('_E', bound=StrEnum)
 
 
-def _record_fields(cls: type, record: object) -> Mapping[str, Any]:
+def _at(path: str, name: str) -> str:
+    """*name* qualified by the *path* of the record it sits in, so a nested refusal says where it is."""
+    return f'{path}.{name}' if path else name
+
+
+def _record_fields(cls: type, record: object, path: str = '') -> Mapping[str, Any]:
     """*record* when it is a mapping with exactly *cls*'s dataclass field names as keys."""
+    where = f' at {path}' if path else ''
     if not isinstance(record, Mapping):
-        raise ValueError(f'a {cls.__name__} record is a mapping; got {record!r}')
+        raise ValueError(f'a {cls.__name__} record{where} is a mapping; got {record!r}')
     expected = {item.name for item in fields(cls)}
     missing, unknown = sorted(expected - set(record)), sorted(set(record) - expected)
     if missing or unknown:
-        raise ValueError(f'a {cls.__name__} record has missing keys {missing} and unknown keys {unknown}')
+        raise ValueError(f'a {cls.__name__} record{where} has missing keys {missing} and unknown keys {unknown}')
     return record
 
 
@@ -162,7 +168,7 @@ def _optional_member(enum: type[_E], name: str, value: object) -> _E | None:
 def _members(enum: type[_E], name: str, value: object) -> frozenset[_E]:
     if not isinstance(value, list | tuple):
         raise ValueError(f'{name} is a list of {enum.__name__}; got {value!r}')
-    return frozenset(_member(enum, name, item) for item in value)
+    return frozenset(_member(enum, f'{name}[{index}]', item) for index, item in enumerate(value))
 
 
 def _instant(name: str, value: object) -> datetime:
@@ -189,21 +195,32 @@ def _optional_text(name: str, value: object) -> str | None:
     return None if value is None else _text(name, value)
 
 
-def _flag(name: str, value: object) -> bool:
+def _bool(name: str, value: object) -> bool:
     """Exactly a bool: 0, 1 and 'true' are refused."""
     if isinstance(value, bool):
         return value
     raise ValueError(f'{name} is a bool; got {value!r}')
 
 
-def _optional_flag(name: str, value: object) -> bool | None:
-    return None if value is None else _flag(name, value)
+def _optional_bool(name: str, value: object) -> bool | None:
+    return None if value is None else _bool(name, value)
 
 
-def _readers_of(value: object) -> dict[ReaderId, ReaderAnswers]:
+def _require_cost(path: str, values: Mapping[str, object]) -> None:
+    """WriteCost's invariant, its one home: finite non-negative amounts and an exactly-bool bound."""
+    for name in ('judge_seconds', 'extra_seconds', 'spend_usd'):
+        _require_amount(_at(path, name), values[name])
+    _bool(_at(path, 'spend_is_bound'), values['spend_is_bound'])
+
+
+def _readers_of(path: str, value: object) -> dict[ReaderId, ReaderAnswers]:
+    """The reader-keyed answers map at *path*; a refusal names the reader it is about."""
     if not isinstance(value, Mapping):
-        raise ValueError(f'readers is a mapping of reader id to answers; got {value!r}')
-    return {_member(ReaderId, 'readers', key): ReaderAnswers.from_record(item) for key, item in value.items()}
+        raise ValueError(f'{path} is a mapping of reader id to answers; got {value!r}')
+    return {
+        _member(ReaderId, f'{path} key', key): ReaderAnswers.from_record(item, path=f'{path}[{key}]')
+        for key, item in value.items()
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,11 +257,12 @@ class ReaderAnswers:
         }
 
     @classmethod
-    def from_record(cls, record: Mapping[str, Any]) -> ReaderAnswers:
-        values = _record_fields(cls, record)
+    def from_record(cls, record: Mapping[str, Any], *, path: str = '') -> ReaderAnswers:
+        """*path* is where the record sits in its container, and prefixes every refusal."""
+        values = _record_fields(cls, record, path)
         return cls(
-            membership=_optional_member(Verdict, 'membership', values['membership']),
-            clutter=_optional_member(Clutter, 'clutter', values['clutter']),
+            membership=_optional_member(Verdict, _at(path, 'membership'), values['membership']),
+            clutter=_optional_member(Clutter, _at(path, 'clutter'), values['clutter']),
         )
 
 
@@ -270,9 +288,13 @@ class ResolvedEvidence:
         }
 
     @classmethod
-    def from_record(cls, record: Mapping[str, Any]) -> ResolvedEvidence:
-        values = _record_fields(cls, record)
-        return cls(readers=_readers_of(values['readers']), flags=_members(OpFlag, 'flags', values['flags']))
+    def from_record(cls, record: Mapping[str, Any], *, path: str = '') -> ResolvedEvidence:
+        """*path* is where the record sits in its container, and prefixes every refusal."""
+        values = _record_fields(cls, record, path)
+        return cls(
+            readers=_readers_of(_at(path, 'readers'), values['readers']),
+            flags=_members(OpFlag, _at(path, 'flags'), values['flags']),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,10 +307,7 @@ class WriteCost:
     spend_is_bound: bool
 
     def __post_init__(self) -> None:
-        for name in ('judge_seconds', 'extra_seconds', 'spend_usd'):
-            _require_amount(name, getattr(self, name))
-        if not isinstance(self.spend_is_bound, bool):
-            raise ValueError(f'spend_is_bound is a bool; got {self.spend_is_bound!r}')
+        _require_cost('', {item.name: getattr(self, item.name) for item in fields(self)})
 
     @property
     def total_seconds(self) -> float:
@@ -301,8 +320,11 @@ class WriteCost:
         }
 
     @classmethod
-    def from_record(cls, record: Mapping[str, Any]) -> WriteCost:
-        return cls(**_record_fields(cls, record))
+    def from_record(cls, record: Mapping[str, Any], *, path: str = '') -> WriteCost:
+        """*path* is where the record sits in its container, and prefixes every refusal."""
+        values = _record_fields(cls, record, path)
+        _require_cost(path, values)
+        return cls(**values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,16 +484,16 @@ class CohortOp:
             parent_id=_optional_text('parent_id', values['parent_id']),
             sweep=_optional_member(SweepRating, 'sweep', values['sweep']),
             action=_optional_member(ObservedAction, 'action', values['action']),
-            readers=_readers_of(values['readers']),
+            readers=_readers_of('readers', values['readers']),
             flags=_members(OpFlag, 'flags', values['flags']),
-            cost=None if values['cost'] is None else WriteCost.from_record(values['cost']),
-            delivered=_optional_flag('delivered', values['delivered']),
-            duplicate=_optional_flag('duplicate', values['duplicate']),
-            near_duplicate=_optional_flag('near_duplicate', values['near_duplicate']),
-            verdict_pending=_flag('verdict_pending', values['verdict_pending']),
+            cost=None if values['cost'] is None else WriteCost.from_record(values['cost'], path='cost'),
+            delivered=_optional_bool('delivered', values['delivered']),
+            duplicate=_optional_bool('duplicate', values['duplicate']),
+            near_duplicate=_optional_bool('near_duplicate', values['near_duplicate']),
+            verdict_pending=_bool('verdict_pending', values['verdict_pending']),
             owed_since=_optional_instant('owed_since', values['owed_since']),
             last_resolved=(
-                None if values['last_resolved'] is None else ResolvedEvidence.from_record(values['last_resolved'])
+                None if values['last_resolved'] is None else ResolvedEvidence.from_record(values['last_resolved'], path='last_resolved')
             ),
         )
 

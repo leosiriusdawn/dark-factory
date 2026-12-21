@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -703,16 +704,31 @@ def _default(item: dataclasses.Field[Any]) -> Any:
     return item.default_factory()
 
 
-def test_every_cohort_op_field_survives_a_json_round_trip() -> None:
-    defaultable = [
-        item for item in dataclasses.fields(CohortOp)
-        if item.default is not dataclasses.MISSING or item.default_factory is not dataclasses.MISSING
-    ]
+#: Every record class the CohortOp codec decodes, nested ones included.
+CODEC_RECORDS = (CohortOp, ReaderAnswers, ResolvedEvidence, WriteCost)
+
+
+def _reachable(value: Any) -> list[Any]:
+    """*value* and every record instance nested in it, through fields and mapping values."""
+    if isinstance(value, Mapping):
+        return [found for item in value.values() for found in _reachable(item)]
+    if not dataclasses.is_dataclass(value):
+        return []
+    nested = [found for item in dataclasses.fields(value) for found in _reachable(getattr(value, item.name))]
+    return [value, *nested]
+
+
+def test_every_codec_record_field_survives_a_json_round_trip() -> None:
+    instances = [found for op in CODEC_OPS for found in _reachable(op)]
     left_at_default = [
-        item.name for item in defaultable
-        if all(getattr(op, item.name) == _default(item) for op in CODEC_OPS)
+        f'{cls.__name__}.{item.name}'
+        for cls in CODEC_RECORDS
+        for item in dataclasses.fields(cls)
+        if item.default is not dataclasses.MISSING or item.default_factory is not dataclasses.MISSING
+        if all(getattr(found, item.name) == _default(item) for found in instances if type(found) is cls)
     ]
-    assert left_at_default == [], 'a fixture op must set every defaultable field away from its default'
+    assert left_at_default == [], 'a fixture must set every defaultable record field away from its default'
+    assert {type(found) for found in instances} == set(CODEC_RECORDS)
     for op in CODEC_OPS:
         record = op.as_record()
         assert CohortOp.from_record(json.loads(json.dumps(record))) == op
@@ -760,10 +776,15 @@ def _with_last_resolved(**changes: Any) -> Any:
     pytest.param(_with(action='bogus'), 'action', id='action'),
     pytest.param(_with(flags='overdue'), 'flags', id='flags-bare-string'),
     pytest.param(_with(flags=['bogus']), 'flags', id='flags-unknown'),
-    pytest.param(_with(readers={'gpt': {'membership': None, 'clutter': None}}), 'gpt', id='unknown-reader'),
-    pytest.param(_with_opus(membership='MAYBE'), 'membership', id='membership'),
-    pytest.param(_with_opus(clutter='LOUD'), 'clutter', id='clutter'),
-    pytest.param(_with_opus(confidence=0.9), 'confidence', id='reader-extra-key'),
+    pytest.param(_with(flags=['corrects', 'bogus']), r'^flags\[1\] is a OpFlag', id='flags-item-indexed'),
+    pytest.param(
+        _with(readers={'gpt': {'membership': None, 'clutter': None}}), r"^readers key is a ReaderId; got 'gpt'",
+        id='unknown-reader',
+    ),
+    pytest.param(_with(readers=[]), r'^readers is a mapping', id='readers-not-a-mapping'),
+    pytest.param(_with_opus(membership='MAYBE'), r'^readers\[opus\]\.membership is a Verdict', id='membership'),
+    pytest.param(_with_opus(clutter='LOUD'), r'^readers\[opus\]\.clutter', id='clutter'),
+    pytest.param(_with_opus(confidence=0.9), r'record at readers\[opus\] .*confidence', id='reader-extra-key'),
     pytest.param(_with(settled_at=5), 'settled_at', id='settled-at-number'),
     pytest.param(_with(settled_at='yesterday'), 'settled_at', id='settled-at-unparseable'),
     pytest.param(_with(settled_at='2026-12-01T00:00:00'), 'settled_at', id='settled-at-naive'),
@@ -772,7 +793,12 @@ def _with_last_resolved(**changes: Any) -> Any:
     pytest.param(_with(delivered='true'), 'delivered', id='delivered-str'),
     pytest.param(_with(op_id=7), 'op_id', id='op-id-int'),
     pytest.param(_with(parent_id=['p1']), 'parent_id', id='parent-id-list'),
-    pytest.param(_with_last_resolved(stale=True), 'stale', id='last-resolved-extra-key'),
+    pytest.param(_with_last_resolved(stale=True), r'record at last_resolved .*stale', id='last-resolved-extra-key'),
+    pytest.param(_with_last_resolved(flags=['bogus']), r'^last_resolved\.flags\[0\] is a OpFlag', id='lr-flags'),
+    pytest.param(
+        lambda record: record['last_resolved']['readers']['astra'].update(membership='MAYBE') or record,
+        r'^last_resolved\.readers\[astra\]\.membership is a Verdict', id='lr-reader-membership',
+    ),
     pytest.param(_with(last_resolved=None), 'last_resolved', id='broken-invariant'),
 ])
 def test_a_malformed_cohort_op_record_is_refused_naming_the_field(mutate: Any, match: str) -> None:
@@ -796,12 +822,12 @@ def test_a_write_cost_refuses_a_malformed_amount_at_construction_and_on_decode(n
         WriteCost(**{**VALID_COST, name: bad})
     record = _owing_record()
     record['cost'][name] = bad
-    with pytest.raises(ValueError, match=name):
+    with pytest.raises(ValueError, match=rf'^cost\.{name} is a'):
         CohortOp.from_record(record)
 
 
 def test_a_write_cost_record_with_an_unknown_key_is_refused() -> None:
     record = _owing_record()
     record['cost']['currency'] = 'usd'
-    with pytest.raises(ValueError, match='currency'):
+    with pytest.raises(ValueError, match=r'record at cost .*currency'):
         CohortOp.from_record(record)
