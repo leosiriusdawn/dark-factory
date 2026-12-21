@@ -1788,6 +1788,8 @@ verify_cache:
 # task 6106) is the field that replaces the host's per-scope systemd drop-ins; moving
 # the host onto it, with the ruled values, and removing the drop-ins is task 8384.
 # A memory-killed leg is a no-verdict that falls back to local (task 6667).
+# The per-runner disk floor (min_free_disk_gib) lives in the roster's project entry, not
+# here; a host below it is benched as 'disk' (OPERATIONS.md §"Reading a verify-host bench").
 # TRUST-ANCHOR TRADE-OFF, EYES OPEN: prefer-local existed because local is the trust
 # anchor (a laptop false green landed a red commit, #5120). Under prefer_remote nearly
 # every verdict is a REMOTE verdict, so verify_drift_check_every_n_lands is the

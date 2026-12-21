@@ -3644,9 +3644,22 @@ but the host's roster entry records a ruled exception for it (SETUP.md §12);
 it prints the reason and does not fail the check. A `not observed` row is
 never waived. Re-read the reason when its `observed` value changes.
 
+**The disk floor** (task 7038). `min_free_disk_gib` on a roster project
+entry, or on an inline `verify_runners` entry, is the free space a host must
+keep for that project's verifies. `0`, the default, turns it off: nothing is
+measured and the verify command line is unchanged. It is restart-tier. The
+host measures its own `worktree_base` volume as the verify user, which gives
+the non-root figure. The ext4 reserve makes that smaller than root's `df`.
+It is distinct from `disk_footprint_gib`, the provision-time check that sums
+every project's footprint. Below the floor a host refuses each verify before
+building and is benched in the `disk` class (see "Reading a verify-host
+bench" below). While it is benched, every verify runs on the workstation.
+Example values: reify on leo-laptop at least one `Cargo.lock` generation of
+test binaries, about 66 GiB; DF about 10 GiB.
+
 ### Reading a verify-host bench (`quarantine_class`, task 6565)
 
-A remote verify host leaves the pool in one of four classes, shown per host
+A remote verify host leaves the pool in one of five classes, shown per host
 as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
 `sticky` and `identity`):
 
@@ -3675,8 +3688,8 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   (default 40), checked on every reprobe sweep. It takes no new task or merge
   verify, and work falls back to local; a verify already running there is
   not cancelled. It is readmitted at `readmit_percent` (default 60), or once
-  Charging/Full at the floor or above. Every automatic readmission, `ru` and
-  `skew` included, passes the same check, so a host back on ssh but still low
+  Charging/Full at the floor or above. Every automatic readmission, `ru`,
+  `skew` and `disk` included, passes the same check, so a host back on ssh but still low
   stays out as `power` with its current reading in `reason`. It files no L1,
   even when the host then goes dark: a draining laptop that stops answering
   is the expected end of the 9051 guard's poweroff. Its `reason` then reads
@@ -3688,6 +3701,18 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   whose battery cannot be read, is unaffected. `0`/`0` turns the gate off;
   both knobs are restart-only. The hard floor is the laptop's own low-battery
   guard (task 9051, below).
+- **`disk`** (task 7038): below its disk floor (`kind` `host_disk_pressure`).
+  Raised when the host's verify CLI refuses to start below its runner's
+  `min_free_disk_gib` floor, when a remote merge verify's red bears a
+  disk-full OS error, or when a remote task verify's red is classed
+  `disk_full`. It takes no new verify, and work falls back to local. Re-probed
+  by `orchestrator host-disk` through the gate; it is readmitted once free
+  space is at least the runner's floor, then through the battery check like
+  every automatic readmission. It is never sticky, and a skew bench is never
+  downgraded to it. Its L1 is category `verify_host_low_disk`, sentinel
+  `__verify_host_low_disk__<host>`, filed only after the host has been below
+  its floor for `verify_host_low_disk_escalate_after_secs` (default 1800 s,
+  `0` = never), and resolved on re-admission or at a restart.
 - **`divergence`**: held after the land-time cross-check found a local/remote
   verdict divergence (the drift check never benches a host). Its `reason`
   names the cross-check that benched it (merge commit, task, and both arms'
@@ -3698,12 +3723,12 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   earlier merge worker of the same process. Only an operator clears it.
 
 A restart clears every bench. So when a restarted orchestrator's merge worker
-starts, it resolves the unreachability and skew L1s, and any L2 promoted from
-them, that its predecessor left open for every host in its `verify_runners`
+starts, it resolves the unreachability, skew and low-disk L1s, and any L2
+promoted from them, that its predecessor left open for every host in its `verify_runners`
 config (task 7275). The resolution names the restart, and no
 `verify_host_recovered` event is emitted, since nothing observed the host
-recover. If the host is still unreachable or skewed, this process benches it
-again and files a fresh L1 on the usual ladder. A host no longer in this
+recover. If the host is still unreachable, skewed or below its disk floor,
+this process benches it again and files a fresh L1 on the usual ladder. A host no longer in this
 project's runner list is not covered, whether the host was dropped from the
 roster or only this project's entry under it was removed.
 
@@ -3715,8 +3740,8 @@ makes a bench sticky and never downgrades a skew bench.
 
 The operator clear is the escalation MCP tool
 `clear_verify_host_quarantine(host)`. It frees the host without probing it
-(use it once the cause is fixed), resolves the open unreachability and skew
-L1s, and returns `{host, cleared, quarantine_class, was_sticky, bench_reason,
+(use it once the cause is fixed), resolves the open unreachability, skew and
+low-disk L1s, and returns `{host, cleared, quarantine_class, was_sticky, bench_reason,
 benched_since}`, plus `reason` only when nothing was cleared. `bench_reason`
 and `benched_since` describe the bench the clear found, even when it did not
 clear it (None when the host was not benched), and a clear drops a divergence bench's stored reason. A PARKED
