@@ -9,7 +9,7 @@ route unregistered, or make a new module reach back into `app.py` for a
 symbol — and every behavioural test would still pass, because the
 behaviour is what the move deliberately did not change.
 
-So this module asserts the *structure* rather than the behaviour, in four
+So this module asserts the *structure* rather than the behaviour, in five
 parts, parsing the real tree with `ast` the way
 `test_clock_discipline.py` does:
 
@@ -27,7 +27,11 @@ parts, parsing the real tree with `ast` the way
    its `endpoint` is the function object from the module that owns it — so
    a route dropped during registration, or served by a stale copy left
    behind in `app.py`, fails loudly.
-4. No extracted module imports `dashboard.app` (code-quality heuristic 13:
+4. The only routes `app.py` serves from its own module are its shell routes,
+   `/` and `/api/health` (`APP_SHELL_ROUTES`). Checks 1 to 3 catch a moved
+   name coming back; this one catches a new route added under an
+   `@app.<verb>` decorator, which none of those tables names.
+5. No extracted module imports `dashboard.app` (code-quality heuristic 13:
    a file makes sense in isolation, and a reach-back here would also be a
    circular import). Matched on `Import`/`ImportFrom` nodes, not on source
    substrings, so a mention of `app.py` inside a docstring is not a false

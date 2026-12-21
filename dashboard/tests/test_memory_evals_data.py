@@ -4392,16 +4392,6 @@ class TestMemoryEvalsEndpoint:
         assert r2.json()['MEMORY_EVALS']['issue_count'] == 1
         assert build.call_count == 1, f'expected 1 build call, got {build.call_count}'
 
-    def test_cache_clear_hook_is_exported(self) -> None:
-        """The test hook is part of the module's published surface, like the analytics one.
-
-        The route module publishes it by module-level name, as
-        api/escalations.py::_analytics_memo_clear is published.
-        """
-        import dashboard.api.memory_evals as route_module
-
-        assert callable(route_module._memory_evals_cache_clear)
-
     def test_missing_root_is_a_200_not_a_500(self, client, tmp_path: Path) -> None:
         """A project that has never run an eval renders an empty section, not an error."""
         from dashboard.api.memory_evals import _memory_evals_cache_clear

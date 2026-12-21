@@ -398,7 +398,8 @@ app.mount('/static', StaticFiles(directory=str(_pkg_dir / 'static')), name='stat
 
 # Route table for the handlers extracted out of this file (task 5586). Each
 # module owns its own router and declares its own literal path, so a path
-# and the handler serving it stay in one file.
+# and the handler serving it stay in one file. No request path matches two
+# routes in this table, so the order of these calls decides nothing.
 app.include_router(api_tasks_routes.router)
 app.include_router(api_health_routes.router)
 app.include_router(api_merge_queue_routes.router)
@@ -411,8 +412,6 @@ app.include_router(api_task_prose_routes.router)
 app.include_router(api_invariants_routes.router)
 app.include_router(api_prds_routes.router)
 app.include_router(api_quality_routes.router)
-# The routes moved by task 9868. No two routes in this table share a path,
-# so the order of these calls does not decide which handler serves a request.
 app.include_router(api_memory_graphs_routes.router)
 app.include_router(api_recon_routes.router)
 app.include_router(api_costs_routes.router)
