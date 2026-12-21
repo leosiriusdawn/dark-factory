@@ -2612,6 +2612,22 @@ def test_main_stamps_the_window_it_actually_resolved_not_the_spec(
     assert '--window' not in out
 
 
+def test_main_accepts_an_hours_window_resolved_against_the_injected_clock(
+    capsys, corpus_roots
+):
+    """The shared `<N>h | <N>d | <iso>..<iso>` grammar of scripts/_report_stats.py."""
+    root_a, _ = corpus_roots
+    now = datetime(2026, 8, 15, 12, 0, tzinfo=UTC)
+    code = mlt.main(
+        ['--project-root', str(root_a), '--window', '6h', '--json'], now=now,
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert json.loads(out)['window'] == [
+        mlt._iso(now - timedelta(hours=6)), mlt._iso(now),
+    ]
+
+
 def test_main_occupancy_prints_all_three_estimators(capsys, corpus_roots):
     _, out, _ = _run(capsys, *_both(corpus_roots))
     lowered = out.lower()

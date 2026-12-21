@@ -1510,6 +1510,54 @@ def test_main_until_ends_the_spend_window_and_is_carried_in_meta(
     assert [r['role'] for r in payload['invocations']] == ['merger']
 
 
+def test_main_takes_a_dated_spend_window(runs_db_path, live_shaped_db, capsys):
+    """The shared `<N>h | <N>d | <iso>..<iso>` grammar of scripts/_report_stats.py."""
+    lo = datetime(2026, 9, 12, 0, 0, tzinfo=UTC)
+    hi = datetime(2026, 9, 13, 0, 0, tzinfo=UTC)
+
+    audit_model_admission.main([
+        '--model', FABLE, '--expect-roles', 'merger,steward',
+        '--since', APPLY.isoformat(),
+        '--window', f'{lo.isoformat()}..{hi.isoformat()}',
+        '--runs-db', str(runs_db_path), '--format', 'json',
+    ])
+
+    spend = json.loads(capsys.readouterr().out)['spend']
+    assert spend['window_start'] == lo.isoformat()
+    assert spend['window_end'] == hi.isoformat()
+
+
+def test_main_takes_an_hours_spend_window_ending_at_until(
+    runs_db_path, live_shaped_db, capsys
+):
+    until = APPLY + timedelta(hours=10)
+
+    audit_model_admission.main([
+        '--model', FABLE, '--expect-roles', 'merger,steward',
+        '--since', APPLY.isoformat(), '--until', until.isoformat(), '--window', '6h',
+        '--runs-db', str(runs_db_path), '--format', 'json',
+    ])
+
+    spend = json.loads(capsys.readouterr().out)['spend']
+    assert spend['window_start'] == (until - timedelta(hours=6)).isoformat()
+    assert spend['window_end'] == until.isoformat()
+
+
+def test_main_rejects_a_malformed_window_with_a_usage_error(
+    runs_db_path, live_shaped_db, capsys
+):
+    """'24' silently read as 24 hours would move the spend window without saying so."""
+    with pytest.raises(SystemExit) as caught:
+        audit_model_admission.main([
+            '--model', FABLE, '--expect-roles', 'merger,steward',
+            '--since', APPLY.isoformat(), '--window', '24',
+            '--runs-db', str(runs_db_path), '--format', 'json',
+        ])
+
+    assert caught.value.code == 2
+    assert "'24'" in capsys.readouterr().err
+
+
 def test_main_without_until_still_ends_the_spend_window_now(
     runs_db_path, live_shaped_db, capsys
 ):

@@ -126,6 +126,20 @@ class TestTheCliContract:
 
         assert json.loads(out)['overall']['durations']['max'] == 3300.0
 
+    def test_an_hours_window_is_accepted(self, tmp_path, capsys):
+        """The shared `<N>h | <N>d | <iso>..<iso>` grammar of scripts/_report_stats.py."""
+        write_corpus(tmp_path, command_entry(duration_secs=3300.0))
+
+        rc, out, _err = run_main(
+            capsys, '--root', str(tmp_path), '--module', 'orchestrator',
+            '--window', '6h', '--json',
+        )
+
+        assert rc == 0
+        lo, hi = json.loads(out)['window']
+        assert hi.startswith('2026-09-14T12:00:00')
+        assert lo.startswith('2026-09-14T06:00:00')
+
     def test_the_role_filter_reaches_the_selector(self, tmp_path, capsys):
         write_corpus(tmp_path, command_entry(duration_secs=3300.0))
         merge = write_worktree_record(
