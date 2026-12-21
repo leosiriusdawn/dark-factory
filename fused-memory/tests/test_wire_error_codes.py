@@ -21,6 +21,7 @@ from shared.followup_hold_records import PromotionCause
 from shared.followup_items import BundleViolation, FollowupBundleInvalid
 from shared.legacy_cancel_reason import LegacyRestampRefusal
 from shared.mcp_envelope import McpErrorType, error_envelope, wire_error_type
+from shared.task_metadata_wire import WriteModeError
 
 import fused_memory
 from fused_memory.backends.defect_records import (
@@ -103,6 +104,8 @@ WIRE_CODES: dict[type[BaseException], str] = {
     PromotionDeferredError: 'PromotionDeferredError',
     # middleware/path_hold.py
     PathHoldUnavailableError: 'PathHoldUnavailableError',
+    # shared/task_metadata_wire.py
+    WriteModeError: 'WriteModeError',
 }
 
 _SUBCLASSES = [cls for cls in WIRE_CODES if cls is not TaskmasterError]
@@ -192,7 +195,7 @@ def test_every_fused_memory_subclass_is_in_the_contract() -> None:
     assert first_party - set(WIRE_CODES) == set()
 
 
-_ERROR_DICT_CASES: list[tuple[type[TaskmasterError], Callable[[type[Any]], Any]]] = [
+_ERROR_DICT_CASES: list[tuple[type[TaskmasterError | WriteModeError], Callable[[type[Any]], Any]]] = [
     (
         LegacyCancelReasonRefusedError,
         lambda cls: cls('42', LegacyRestampRefusal.NOT_CANCELLED, status='pending'),
@@ -241,6 +244,10 @@ _ERROR_DICT_CASES: list[tuple[type[TaskmasterError], Callable[[type[Any]], Any]]
         PathHoldUnavailableError,
         lambda cls: cls(project_id='proj', paths_file='held-paths.txt', reason='it is missing'),
     ),
+    (
+        WriteModeError,
+        lambda cls: cls('metadata_mode_required', value=None),
+    ),
 ]
 
 
@@ -248,7 +255,7 @@ _ERROR_DICT_CASES: list[tuple[type[TaskmasterError], Callable[[type[Any]], Any]]
     ('cls', 'build'), _ERROR_DICT_CASES, ids=[cls.__name__ for cls, _ in _ERROR_DICT_CASES],
 )
 def test_to_error_dict_reports_the_declared_code(
-    cls: type[TaskmasterError], build: Callable[[type[Any]], Any],
+    cls: type[TaskmasterError | WriteModeError], build: Callable[[type[Any]], Any],
 ) -> None:
     error = build(_renamed(cls))
 
