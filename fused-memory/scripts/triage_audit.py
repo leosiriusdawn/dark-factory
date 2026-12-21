@@ -60,7 +60,6 @@ from pydantic import ValidationError
 from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores, override_config_path
-from fused_memory.maintenance.link_adjudicator import RATER_BRIEF_PATH, prompt_sha256
 from fused_memory.maintenance.link_heal_ledger import (
     LEDGER_FILENAME,
     LedgerOutdated,
@@ -72,7 +71,6 @@ from fused_memory.maintenance.triage_audit import (
     AUDITED_PHASES,
     AuditDeps,
     AuditExpectations,
-    ControlSampler,
     SiblingSource,
     run_audit,
     survey_epoch,
@@ -84,7 +82,6 @@ from fused_memory.maintenance.triage_audit_ledger import (
     ledger_path,
 )
 from fused_memory.maintenance.triage_audit_render import (
-    RECORDED_RECALL_MODULE,
     EarlierRecord,
     RendererCommand,
     Rendering,
@@ -93,8 +90,18 @@ from fused_memory.maintenance.triage_audit_render import (
     counterfactual_renderings,
     worst_rendering,
 )
+from fused_memory.maintenance.triage_audit_setup import (
+    GroupedSiblings,
+    deployed_renderer,
+    expectations,
+)
+
+# Re-exported: callers of this script read the audit's expectations by these names.
+from fused_memory.maintenance.triage_audit_setup import expected_adjudicator as expected_adjudicator
+from fused_memory.maintenance.triage_audit_setup import (
+    expected_policy_digest as expected_policy_digest,
+)
 from fused_memory.maintenance.triage_readers import (
-    QUESTIONS_DIGEST,
     Question,
     ReaderCall,
     ReaderId,
@@ -105,9 +112,7 @@ from fused_memory.maintenance.triage_readers import (
     build_routes,
     reader_call,
 )
-from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint
-from fused_memory.server.grouped_read import DEFAULT_AMENDMENT_TEXT_CHARS, build_grouped_document
-from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
+from fused_memory.server.grouped_read import DEFAULT_AMENDMENT_TEXT_CHARS
 from fused_memory.services.triage_evidence import EpochState
 from fused_memory.services.triage_store import TriageStore, TriageStoreUnavailable
 
@@ -132,52 +137,6 @@ def load_config(config_path: str | None) -> FusedMemoryConfig:
     """The config as its file reads now; ``$CONFIG_PATH`` when *config_path* is None."""
     with override_config_path(config_path):
         return FusedMemoryConfig()
-
-
-def expected_policy_digest() -> str:
-    return CANDIDATE_POLICY_DIGEST
-
-
-def expected_adjudicator(config: FusedMemoryConfig) -> AdjudicatorFingerprint:
-    """The sweep adjudicator a matching examination was judged by: its model and prompt version."""
-    brief = RATER_BRIEF_PATH.read_text(encoding='utf-8')
-    return AdjudicatorFingerprint(
-        model=config.link_heal.adjudicator_model,
-        prompt_sha256=prompt_sha256(brief, config.link_heal.field_chars),
-    )
-
-
-def expectations(config: FusedMemoryConfig) -> AuditExpectations:
-    audit = config.triage_audit
-    return AuditExpectations(
-        policy_digest=expected_policy_digest(),
-        adjudicator=expected_adjudicator(config),
-        renderer_version=audit.renderer_version,
-        questions_digest=QUESTIONS_DIGEST,
-        sampler=ControlSampler(seed=audit.control_seed),
-    )
-
-
-def deployed_renderer(config: FusedMemoryConfig) -> RendererCommand:
-    """The δ2 renderer as deployed: this interpreter's workspace runs ``recorded_recall``."""
-    return RendererCommand(
-        argv=(sys.executable, '-m', RECORDED_RECALL_MODULE),
-        timeout=config.triage_audit.renderer_timeout_seconds,
-        renderer_version=config.triage_audit.renderer_version,
-    )
-
-
-@dataclass(frozen=True)
-class GroupedSiblings:
-    """An earlier record's existing children, read as the live grouped reads read them."""
-
-    service: Any
-    text_cap: int = DEFAULT_AMENDMENT_TEXT_CHARS
-
-    async def grouped_block(self, project_id: str, earlier_id: str) -> Mapping[str, Any] | None:
-        return await build_grouped_document(
-            self.service, project_id, earlier_id, amendment_text_chars=self.text_cap,
-        )
 
 
 @dataclass(frozen=True)
