@@ -64,6 +64,7 @@ from audit_wiped_metadata_files import (
     PLAN_EVENTS_SQL,
     AuditCoverage,
     WipeCandidate,
+    format_coverage,
 )
 from repair_wiped_metadata_files import (
     _MAX_CONSECUTIVE_LIVE_READ_FAILURES,
@@ -893,11 +894,14 @@ def test_failed_live_read_is_a_registered_disposition():
 
 
 def test_format_summary_echoes_the_audit_coverage_block():
-    """(c) the coverage counts travel with the result, verbatim."""
+    """(c) the summary carries the audit's own coverage block, verbatim and
+    contiguous."""
     summary = format_summary(_result([_outcome(1, REPAIR)]))
 
-    for count in ("3363", "951", "135", "2277"):
-        assert count in summary, count
+    block = format_coverage(_COVERAGE)
+    lines = summary.splitlines()
+    start = lines.index(block[0])
+    assert lines[start:start + len(block)] == block
 
 
 def test_format_summary_states_the_observable_subset_caveat_even_with_zero_repairs():

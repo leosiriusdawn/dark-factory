@@ -48,6 +48,7 @@ from audit_wiped_metadata_files import (
     audit_project,
     classify_wipe_signature,
     discover_project_roots,
+    format_coverage,
     format_json,
     format_report,
     load_merge_signatures,
@@ -1143,6 +1144,22 @@ def test_format_report_renders_every_coverage_line_verbatim():
         "    event log (runs.db):                present",
     ]
 
+
+
+def test_format_coverage_is_the_block_format_report_prints():
+    """The public renderer IS the block the report embeds: the same caveat
+    first, then every row, contiguous — so a consumer printing
+    format_coverage (the repair) prints exactly what the audit prints."""
+    block = format_coverage(_coverage())
+
+    assert block[:3] == [
+        "  COVERAGE (the candidate list above is an OBSERVABLE SUBSET, not the",
+        "  full damaged population — tasks with no recoverable plan scope are",
+        "  UNKNOWN, neither clean nor damaged):",
+    ]
+    lines = format_report([_audit([])]).splitlines()
+    start = lines.index(block[0])
+    assert lines[start:start + len(block)] == block
 
 def test_format_report_renders_an_absent_event_log_row_verbatim():
     report = format_report([_audit([], event_log_read=False)])
