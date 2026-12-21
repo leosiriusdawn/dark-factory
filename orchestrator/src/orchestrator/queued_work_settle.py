@@ -1038,7 +1038,8 @@ class QueuedWorkSettle:
         """PRD 5.6 steps 3 and 4: commit what is uncommitted, move the own work onto main, verify once more unless nothing changed.
 
         A branch that merged main above its base is carried onto that main
-        with its resolved tree; any other is replayed (task 14699).
+        with its resolved tree; any other is replayed (task 14699).  A branch
+        whose merge of main cannot be read is blocked, not replayed.
         """
         self._register.work(attempt)
         await self._git_ops.commit(self._worktree, f'WIP of task {self._task_id} before its settle onto main')
@@ -1053,6 +1054,12 @@ class QueuedWorkSettle:
                 return Blocked(
                     f'{SETTLE_BLOCK_REASON_PREFIX}: {self._full_branch} merged main, and its resolved tree '
                     f'cannot be carried onto main: {evidence.detail}',
+                )
+            case CarryEvidenceKind.UNDETERMINED:
+                return Blocked(
+                    f'{SETTLE_BLOCK_REASON_PREFIX}: the own work of {self._full_branch} above its recorded '
+                    f'base could not be read, so it was neither replayed nor carried onto main: '
+                    f'{evidence.detail}',
                 )
             case CarryEvidenceKind.CARRIABLE | CarryEvidenceKind.CARRIED:
                 return await self._carry_onto_main(evidence, answers)

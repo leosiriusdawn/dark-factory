@@ -14,7 +14,7 @@ and lose those resolutions (task 14699).  :func:`read_carry_evidence` reads,
 without moving anything, whether such a branch may instead be carried onto the
 main it merged as one commit of its own tree: every merge base, borrowed tip
 and off-main commit must be accounted for, or the answer is REJECTED naming
-the first that is not.  :func:`carry_resolved_tree_onto_main` then makes that
+the first that is not; UNDETERMINED when whether it merged main cannot be read.  :func:`carry_resolved_tree_onto_main` then makes that
 one commit, preserves the original tip under :data:`CARRIED_TIP_REF_NAMESPACE`,
 moves the branch and drops the record each by compare-and-swap, and rolls the
 branch back when a read-back fails.  A carry interrupted after its branch moved
@@ -332,8 +332,13 @@ class CarryEvidenceKind(StrEnum):
     CARRIABLE = 'carriable'
     #: The branch was already carried and only its record is left to drop.
     CARRIED = 'carried'
-    #: The branch merged main, or could not be read, and may not be carried; the detail says why.
+    #: The branch merged main above its base, or was already carried, and a
+    #: carry condition fails; the detail names it.
     REJECTED = 'rejected'
+    #: Whether the branch merged main above its base could not be read: no
+    #: readable record, a recorded base that is not below the tip and is no
+    #: carried tip, or a failed git read; the detail says why.
+    UNDETERMINED = 'undetermined'
 
 
 @dataclass(frozen=True)
@@ -341,7 +346,8 @@ class CarryEvidence:
     """What git says of carrying *branch*'s resolved tree onto *main*, the
     merge base it already holds.  CARRIABLE names base, old tip and main;
     CARRIED names base, old tip and the preserved tip it was carried from;
-    REJECTED names why."""
+    REJECTED, which means a merge of main was found, names base, old tip and
+    the failed condition; UNDETERMINED names why the merge could not be read."""
 
     kind: CarryEvidenceKind
     branch: str
@@ -356,7 +362,8 @@ class CarryEvidence:
         needs: dict[CarryEvidenceKind, tuple[str, ...]] = {
             CarryEvidenceKind.CARRIABLE: ('base', 'old_tip', 'main'),
             CarryEvidenceKind.CARRIED: ('base', 'old_tip', 'carried_from'),
-            CarryEvidenceKind.REJECTED: ('detail',),
+            CarryEvidenceKind.REJECTED: ('base', 'old_tip', 'detail'),
+            CarryEvidenceKind.UNDETERMINED: ('detail',),
         }
         missing = [name for name in needs.get(self.kind, ()) if not getattr(self, name)]
         if missing:
@@ -370,50 +377,93 @@ async def read_carry_evidence(
 ) -> CarryEvidence:
     """Whether *branch*, checked out in *worktree*, merged main above its
     recorded base and, if so, whether its resolved tree may be carried onto
-    the main it merged.  Read-only: never moves a ref.  A git read that fails
-    answers REJECTED with its text."""
+    the main it merged.  Read-only: never moves a ref.  Detection reads the
+    record, the branch and main only, so a branch that never merged main
+    answers NO_MAIN_MERGE whatever its worktree, and the replay refuses it
+    with its own reason; a detection that cannot read answers UNDETERMINED.
+    Only a branch found to have merged main, or already carried, is checked
+    against the carry conditions, and a failed one answers REJECTED."""
     record = await ledger.read(branch)
     if record.base is None:
         return CarryEvidence(
-            CarryEvidenceKind.REJECTED, branch, worktree,
+            CarryEvidenceKind.UNDETERMINED, branch, worktree,
             detail=(
                 f'the stack-base record of {branch} reads {record.state}'
                 f'{": " + record.detail if record.detail else ""}'
             ),
         )
+    base = record.base
     try:
-        return await _evidence_above(run, worktree, ledger, branch, main_ref, record.base)
+        found = await _detect_main_merge(run, worktree, ledger, branch, main_ref, base)
     except (GitReadError, _Unmet) as exc:
         return CarryEvidence(
-            CarryEvidenceKind.REJECTED, branch, worktree, base=record.base, detail=str(exc),
+            CarryEvidenceKind.UNDETERMINED, branch, worktree, base=base, detail=str(exc),
+        )
+    if isinstance(found, CarryEvidence):
+        return found
+    try:
+        return await _carry_conditions(run, worktree, ledger, branch, base, found)
+    except (GitReadError, _Unmet) as exc:
+        return CarryEvidence(
+            CarryEvidenceKind.REJECTED, branch, worktree, base=base, old_tip=found.tip,
+            detail=str(exc),
         )
 
 
-async def _evidence_above(
+@dataclass(frozen=True)
+class _MainMerge:
+    """A branch found to have merged main above its base (*merge_bases*), or
+    already carried (*carried*)."""
+
+    tip: str
+    main: str
+    merge_bases: tuple[str, ...] = ()
+    carried: CarryEvidence | None = None
+
+
+async def _detect_main_merge(
     run: GitRunner, worktree: Path, ledger: StackBaseLedger, branch: str, main_ref: str,
     base: str,
-) -> CarryEvidence:
-    await _require_clean_on_branch(run, worktree, branch)
-    tip = await _head(run, worktree)
+) -> CarryEvidence | _MainMerge:
+    """NO_MAIN_MERGE evidence, or the merge of main found.  Reads the branch
+    ref, not HEAD, so neither a detached HEAD nor an operation in progress
+    changes the answer; raises when the merge cannot be read."""
+    tip = (await git_out(run, worktree, 'rev-parse', '--verify', f'refs/heads/{branch}^{{commit}}')).strip()
     main = (await git_out(run, worktree, 'rev-parse', '--verify', f'{main_ref}^{{commit}}')).strip()
     if not await _is_ancestor(run, worktree, base, tip):
-        return await _carried_evidence(run, worktree, ledger, branch, base=base, tip=tip, main=main)
-    merge_bases = (await git_out(run, worktree, 'merge-base', '--all', main, tip)).split()
+        carried = await _carried_evidence(run, worktree, ledger, branch, base=base, tip=tip, main=main)
+        return _MainMerge(tip, main, carried=carried)
+    merge_bases = tuple((await git_out(run, worktree, 'merge-base', '--all', main, tip)).split())
     below_base = [await _is_ancestor(run, worktree, sha, base) for sha in merge_bases]
     if all(below_base):
         return CarryEvidence(
             CarryEvidenceKind.NO_MAIN_MERGE, branch, worktree, base=base, old_tip=tip, main=main,
         )
-    if len(merge_bases) != 1:
+    return _MainMerge(tip, main, merge_bases=merge_bases)
+
+
+async def _carry_conditions(
+    run: GitRunner, worktree: Path, ledger: StackBaseLedger, branch: str, base: str,
+    found: _MainMerge,
+) -> CarryEvidence:
+    """CARRIED or CARRIABLE for a branch that merged main; raises naming the
+    first carry condition that fails."""
+    await _require_clean_on_branch(run, worktree, branch)
+    head = await _head(run, worktree)
+    if head != found.tip:
+        raise _Unmet(f'HEAD of {worktree} is {head}, not {branch} at {found.tip}: the branch moved')
+    if found.carried is not None:
+        return found.carried
+    if len(found.merge_bases) != 1:
         raise _Unmet(
-            f'{branch} at {tip} and main {main} have {len(merge_bases)} merge bases '
-            f'({", ".join(merge_bases)}); a carry needs exactly one',
+            f'{branch} at {found.tip} and main {found.main} have {len(found.merge_bases)} merge '
+            f'bases ({", ".join(found.merge_bases)}); a carry needs exactly one',
         )
-    merged = merge_bases[0]
+    [merged] = found.merge_bases
     await _require_borrowed_tips_on(run, ledger, base, merged)
-    await _require_own_line(run, worktree, branch, tip=tip, base=base, merged=merged)
+    await _require_own_line(run, worktree, branch, tip=found.tip, base=base, merged=merged)
     return CarryEvidence(
-        CarryEvidenceKind.CARRIABLE, branch, worktree, base=base, old_tip=tip, main=merged,
+        CarryEvidenceKind.CARRIABLE, branch, worktree, base=base, old_tip=found.tip, main=merged,
     )
 
 
