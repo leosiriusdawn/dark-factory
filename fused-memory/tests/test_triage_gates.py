@@ -8,11 +8,13 @@ reasons and published values.
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import math
+import subprocess
+import sys
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 from _triage_gate_fixtures import (
@@ -311,6 +313,8 @@ def test_a_late_rating_inside_the_grace_is_scored_and_writes_after_the_cut_are_n
     late = [dataclasses.replace(op, flags=frozenset({OpFlag.CORRECTS})) if op.changed else op for op in late]
     # Astra has not rated the first change yet at the cut's first evaluation.
     first = _changed(ops)[0]
+    # Its rating is an avoided one, so the avoided count below witnesses that it was scored.
+    assert first.answers(ReaderId.ASTRA).avoided
     unrated = _replace_first_change(ops, readers={ReaderId.OPUS: first.answers(ReaderId.OPUS)})
     waiting = evaluate_rollout(inputs([*unrated, *late]))
     assert waiting.outcome is GateOutcome.WAIT and waiting.reasons == {GateReason.AWAITING_EVIDENCE}
@@ -1192,16 +1196,43 @@ async def test_an_expired_off_loop_deadline_raises_instead_of_deciding() -> None
 
 
 
-@pytest.mark.timing(reason='the off-loop deadline expiring and its worker stopping is the behaviour under test')
-@pytest.mark.asyncio
-async def test_an_expired_off_loop_deadline_stops_its_worker() -> None:
-    # The default executor's shutdown returns only once every worker has
-    # finished, which 10**12 draws make impossible unless the cancel reached it.
+#: Run in a child interpreter: awaits an expired off-loop evaluation of 10**12
+#: draws, then the default executor's shutdown, which returns only once every
+#: worker has finished. argv[1] is this tests directory.
+_ABANDONED_WORKER_SCRIPT = """
+import asyncio, dataclasses, sys
+sys.path.insert(0, sys.argv[1])
+from _triage_gate_fixtures import SYNTHETIC, inputs, live_ops
+from fused_memory.maintenance.triage_gates import GATE_POLICY, evaluate_rollout_off_loop
+
+async def main():
     endless = dataclasses.replace(GATE_POLICY, decision_draws=10**12)
-    with pytest.raises(TimeoutError):
-        await evaluate_rollout_off_loop(inputs(live_ops(SYNTHETIC)), policy=endless, timeout=0.2)
-    async with asyncio.timeout(60):
-        await asyncio.get_running_loop().shutdown_default_executor()
+    try:
+        await evaluate_rollout_off_loop(inputs(live_ops(SYNTHETIC)), policy=endless, timeout=0)
+    except TimeoutError:
+        pass
+    else:
+        sys.exit('the expired evaluation decided')
+    await asyncio.get_running_loop().shutdown_default_executor()
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.medium
+@pytest.mark.timing(reason='the off-loop deadline expiring and its worker stopping is the behaviour under test')
+def test_an_expired_off_loop_deadline_stops_its_worker() -> None:
+    # A worker the cancel never reached is a non-daemon thread that the
+    # interpreter joins at exit, so the scenario runs in a child process that
+    # the bound below kills, leaving a prompt failure rather than a hung run.
+    try:
+        child = subprocess.run(
+            [sys.executable, '-c', _ABANDONED_WORKER_SCRIPT, str(Path(__file__).parent)],
+            capture_output=True, text=True, timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail('the abandoned off-loop worker kept computing after its deadline')
+    assert child.returncode == 0, child.stderr
 
 
 def test_cancellation_reaches_the_resampler() -> None:
