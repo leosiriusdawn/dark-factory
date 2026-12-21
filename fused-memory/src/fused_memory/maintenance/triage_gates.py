@@ -1231,7 +1231,8 @@ def _full(ctx: _Context) -> RolloutDecision:
     cohort = [op.on_last_resolved() for op in look_ops]
     look_changed = [op for op in cohort if op.changed]
     metrics |= _arm_counts('look.', cohort)
-    metrics |= _readers(ctx, cohort, look_changed)[0] | _projects(ctx, cohort)[0]
+    reader_metrics, reader_findings = _readers(ctx, cohort, look_changed)
+    metrics |= reader_metrics | _projects(ctx, cohort)[0]
     if reopened := tuple(op.op_id for op in look_ops if op.last_resolved is not None):
         notices.append(GateFinding(GateReason.REOPENED_EVIDENCE, len(reopened), op_ids=reopened))
     if owed := [*_owed(cohort), *unreadable.young]:
@@ -1246,10 +1247,8 @@ def _full(ctx: _Context) -> RolloutDecision:
     monitors = _monitors(policy)
     bounds = _look_bounds(ctx, cohort, look, monitors)
     metrics |= {f'look.{name}.bound': bound.bound for name, bound in bounds.items()}
-    findings = [
-        GateFinding(GateReason.READER_NOT_POSITIVE, 0, 1, f'reader.{reader.value}.avoided', reader=reader)
-        for reader in ReaderId if not metrics[f'reader.{reader.value}.avoided']
-    ]
+    # The look bounds replace the shadow-only loss ceiling and avoidance floor.
+    findings = [finding for finding in reader_findings if finding.reason is GateReason.READER_NOT_POSITIVE]
     findings += _deterioration(monitors, bounds)
     outcome = GateOutcome.STOP if findings else GateOutcome.CONTINUE
     return ctx.decide(outcome, findings, metrics, bounds=bounds, notices=notices)
