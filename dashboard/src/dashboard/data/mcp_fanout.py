@@ -42,6 +42,7 @@ import os
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
+from enum import StrEnum
 from typing import Any, Generic, TypeVar
 
 import httpx
@@ -207,9 +208,45 @@ _UNDELIVERED_FAILURES: tuple[type[Exception], ...] = (
 )
 
 
+def _real_failure(exc: BaseException) -> BaseException:
+    """The failure *exc* stands for: a PreformattedFanoutError's cause, else *exc*."""
+    if isinstance(exc, PreformattedFanoutError) and exc.__cause__ is not None:
+        return exc.__cause__
+    return exc
+
+
 def _delivery_ruled_out(exc: BaseException) -> bool:
-    subject = exc.__cause__ if isinstance(exc, PreformattedFanoutError) else exc
-    return isinstance(subject, _UNDELIVERED_FAILURES)
+    return isinstance(_real_failure(exc), _UNDELIVERED_FAILURES)
+
+
+class FanoutFailureKind(StrEnum):
+    """What kind of fan-out failure one URL's attempt was."""
+
+    DEADLINE = 'deadline'
+    UNREACHABLE = 'unreachable'
+    BAD_REPLY = 'bad_reply'
+
+
+def classify_fanout_failure(exc: BaseException) -> FanoutFailureKind:
+    """Name the kind of *exc*, a member of :data:`FANOUT_FAILURE_EXCEPTIONS`.
+
+    A :class:`PreformattedFanoutError` is classified by its cause. The kind is
+    decided deadline first, because the builtin ``TimeoutError`` is an
+    ``OSError`` and ``httpx.TimeoutException`` is a ``TransportError``; then a
+    ``ValueError`` is a bad reply, and every other member is unreachable. An
+    exception outside the tuple is not a fan-out failure and raises
+    ``TypeError``.
+    """
+    subject = _real_failure(exc)
+    if not isinstance(subject, FANOUT_FAILURE_EXCEPTIONS):
+        raise TypeError(
+            f'{type(subject).__name__} is not a fan-out failure: {subject!r}',
+        )
+    if isinstance(subject, (TimeoutError, httpx.TimeoutException)):
+        return FanoutFailureKind.DEADLINE
+    if isinstance(subject, ValueError):
+        return FanoutFailureKind.BAD_REPLY
+    return FanoutFailureKind.UNREACHABLE
 
 
 # ── per-URL whole-operation deadline (task 4958) ────────────────────
