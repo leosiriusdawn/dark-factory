@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from shared.cli_result import AgentResult, CliSubtype, SubprocessResult
+from shared.cli_result import AgentResult, CliSubtype, SubprocessResult, is_aware
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.agent_run_home import (
@@ -249,10 +249,13 @@ def parse_zcode_output(
 
     *now* is zcode's completion, which a refusal's retry-after counts from; None
     reads ``datetime.now(UTC)`` here, because run_zcode_with_mcp parses straight
-    after the process returns.
+    after the process returns. A naive *now* raises ValueError: the retry-after
+    taken from it is ``AgentResult.provider_retry_at``, which must be tz-aware.
     """
     if now is None:
         now = datetime.now(UTC)
+    elif not is_aware(now):
+        raise ValueError(f'parse_zcode_output needs a tz-aware now, got naive {now!r}')
     if result.returncode != 0 or result.timed_out:
         return _failure(
             result, '\n'.join(filter(None, [_exit_line(result), result.stderr.strip()])), now=now,
@@ -283,6 +286,7 @@ def _failure(
     result: SubprocessResult, output: str, subtype: CliSubtype = CliSubtype.ERROR,
     *, now: datetime,
 ) -> AgentResult:
+    status, retry_after_secs = _last_error_dump(result.stderr)
     return AgentResult(
         success=False,
         output=output,
@@ -291,32 +295,44 @@ def _failure(
         duration_ms=result.duration_ms,
         stderr=result.stderr,
         timed_out=result.timed_out,
-        api_error_status=_response_status(result.stderr),
-        provider_retry_at=_retry_after_at(result.stderr, now),
+        api_error_status=status,
+        provider_retry_at=_retry_at(now, retry_after_secs),
     )
 
 
-def _response_status(stderr: str) -> int | None:
-    """The provider's HTTP status from the last error dump in *stderr*, if any."""
-    statuses = _RESPONSE_STATUS.findall(stderr)
-    return int(statuses[-1]) if statuses else None
+def _last_error_dump(stderr: str) -> tuple[int | None, int | None]:
+    """The provider's HTTP status and delta-seconds ``retry-after`` of the LAST
+    error dump in *stderr*: (None, None) when it holds no dump.
 
-
-def _retry_after_at(stderr: str, now: datetime) -> datetime | None:
-    """When the provider said the refusal of the LAST error dump in *stderr* lifts.
-
-    Reads the delta-seconds ``retry-after`` header of the dump that ends at the
-    last ``responseStatus`` (its headers print before the status; the measured
-    dump is in plans/zcode-harness-probe-2026-11.md), so an earlier dump's
-    header is never lent to it. None when there is no status, or that dump
-    names no delta-seconds retry-after: an unknown reset is never fabricated.
+    A dump's headers print before its ``responseStatus`` (the measured dump is
+    in plans/zcode-harness-probe-2026-11.md), so the last dump spans from the
+    previous status to the last one, and an earlier dump's header is never
+    lent to it. The retry-after is None when that dump names no delta-seconds
+    one: an unknown reset is never fabricated.
     """
     statuses = list(_RESPONSE_STATUS.finditer(stderr))
     if not statuses:
-        return None
+        return None, None
+    last = statuses[-1]
     start = statuses[-2].end() if len(statuses) > 1 else 0
-    headers = _RETRY_AFTER.findall(stderr, start, statuses[-1].start())
-    return now + timedelta(seconds=int(headers[-1])) if headers else None
+    headers = _RETRY_AFTER.findall(stderr, start, last.start())
+    return int(last.group(1)), (int(headers[-1]) if headers else None)
+
+
+def _retry_at(now: datetime, retry_after_secs: int | None) -> datetime | None:
+    """*now* plus the provider's retry-after; None when it named none, or named
+    one past what a datetime can hold (an unknown reset, never a crash on
+    untrusted stderr)."""
+    if retry_after_secs is None:
+        return None
+    try:
+        return now + timedelta(seconds=retry_after_secs)
+    except OverflowError:
+        logger.warning(
+            'zcode retry-after %d s overflows a datetime from %s; its reset is unknown',
+            retry_after_secs, now,
+        )
+        return None
 
 
 def _success(result: SubprocessResult, payload: dict[str, Any], cost_of: CostOf) -> AgentResult:

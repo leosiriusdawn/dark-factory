@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from shared.cli_result import AgentResult, CliSubtype, SubprocessResult
+from shared.cli_result import AgentResult, CliSubtype, SubprocessResult, is_aware
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.agent_run_home import (
@@ -253,9 +253,7 @@ class AgyBucket:
             moment = datetime.fromisoformat(self.reset_time)
         except ValueError:
             return None
-        if moment.tzinfo is None or moment.utcoffset() is None:
-            return None
-        return moment.astimezone(UTC)
+        return moment.astimezone(UTC) if is_aware(moment) else None
 
 
 @dataclass(frozen=True)

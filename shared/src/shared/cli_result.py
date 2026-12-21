@@ -38,6 +38,7 @@ __all__ = [
     'AgentResult',
     'CliSubtype',
     'classify_cap_kill',
+    'is_aware',
     'is_cli_invocation_rejected',
     'is_server_error_status',
     'is_timed_out_with_progress',
@@ -149,6 +150,14 @@ CLI_INPUT_REQUIRED_MARKERS = [
 RESUME_REJECTED_MARKERS = [
     'no conversation found with session id',
 ]
+
+
+def is_aware(moment: datetime | None) -> bool:
+    """Whether *moment* is a tz-aware datetime: the invariant of
+    ``AgentResult.provider_retry_at``, and the only reset the retry loop can
+    subtract its aware clock from (a naive one raises TypeError mid-wait)."""
+    return moment is not None and moment.tzinfo is not None and moment.utcoffset() is not None
+
 
 @dataclass
 class AgentResult:
@@ -285,7 +294,7 @@ class AgentResult:
     ``shared/src/shared/invocation_outcome.py::classify_invocation`` reads; it
     carries no reset time."""
     provider_retry_at: datetime | None = None
-    """When the provider said its refusal lifts, UTC-aware: an HTTP retry-after
+    """When the provider said its refusal lifts, UTC-aware (``is_aware``): an HTTP retry-after
     taken against the run's completion, or a plan bucket's named reset. None
     when it named none. A CapHit from
     ``shared/src/shared/invocation_outcome.py::classify_invocation`` takes it

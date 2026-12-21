@@ -31,6 +31,7 @@ from shared.cli_result import (
     CLI_INPUT_REQUIRED_MARKERS,
     RESUME_REJECTED_MARKERS,
     AgentResult,
+    is_aware,
     is_server_error_status,
     is_zero_output_timeout,
 )
@@ -625,7 +626,7 @@ def _cap_tier_outcome(
     a bare 429 is no evidence that account is capped.
     """
     # Backend-specific cap patterns checked first, ahead of the claude prefix
-    # logic below (mirrors usage_gate.py:386-397). codex's ChatGPT usage
+    # logic below. codex's ChatGPT usage
     # window names its reset ("try again at 1:07 PM"), read by _parse_resets_at.
     if backend == 'codex':
         pattern = _backend_cap_match(combined_lower, CODEX_CAP_PATTERNS, strict_confirm)
@@ -653,12 +654,6 @@ def _cap_tier_outcome(
     if result.api_error_status == 429 and backend not in ACCOUNT_POOL_BACKENDS:
         return CapHit(resets_at=None, reason=f'{backend} cap hit: HTTP 429')
     return None
-
-
-def _is_aware(moment: datetime | None) -> bool:
-    """Whether *moment* is a tz-aware datetime: the only reset the retry loop
-    can subtract its aware clock from (a naive one raises TypeError mid-wait)."""
-    return moment is not None and moment.tzinfo is not None and moment.utcoffset() is not None
 
 
 def classify_invocation(
@@ -689,7 +684,7 @@ def classify_invocation(
     # cap-message body ("You're out of extra usage · resets ..."), for any
     # other backend by the status itself — so routing 429 here would skip
     # cap detection entirely and never trip AllAccountsCappedException
-    # (mirrors cli_invoke.py:799-805).
+    # (the retry loop's cap rows: shared/src/shared/cli_invoke.py::decide).
     if result.api_error_status in (401, 403):
         # Capture the response-body snippet: the numeric status alone cannot
         # distinguish OAuth revocation from expiry from an org-policy block.
@@ -763,7 +758,7 @@ def classify_invocation(
     cap_outcome = _cap_tier_outcome(
         result, combined, combined_lower, backend=backend, strict_confirm=strict_confirm,
     )
-    if isinstance(cap_outcome, CapHit) and _is_aware(result.provider_retry_at):
+    if isinstance(cap_outcome, CapHit) and is_aware(result.provider_retry_at):
         # The provider's own structured time is stronger evidence than a
         # phrase scraped from prose.
         return replace(cap_outcome, resets_at=result.provider_retry_at)
