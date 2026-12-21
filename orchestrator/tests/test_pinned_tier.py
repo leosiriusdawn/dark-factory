@@ -147,3 +147,17 @@ class TestDispatchRank:
 
     def test_a_pin_order_of_zero_is_pinned(self) -> None:
         assert dispatch_rank(0, 0.0, '1') < dispatch_rank(None, 1000.0, '1')
+
+    def test_a_pin_reservation_holder_goes_first_inside_its_pin_order_only(self) -> None:
+        entries = [
+            # (task_id, pin_order, score, holds_pin)
+            ('1', 2, 9.0, False),
+            ('2', 2, 1.0, True),
+            ('3', 1, 0.0, False),
+            ('4', 3, 50.0, True),
+        ]
+        ranked = sorted(entries, key=lambda e: dispatch_rank(e[1], e[2], e[0], holds_pin=e[3]))
+        assert [e[0] for e in ranked] == ['3', '2', '1', '4']
+
+    def test_holding_a_pin_reservation_does_not_reorder_the_unpinned_rest(self) -> None:
+        assert dispatch_rank(None, 5.0, '1', holds_pin=True) == dispatch_rank(None, 5.0, '1')

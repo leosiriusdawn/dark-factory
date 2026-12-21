@@ -647,8 +647,8 @@ never preempts a held lock, so the preemption row above stands unchanged. See
 
 **Delta (2026-12-21, task 9939, `plans/priority-at-later-gates-prd.md` D6/D7).** The pin
 pass is no longer a separate dispatch order. One ranked order sorts the candidates by
-(pinned tier first, `pin_order`, score, id)
-(`orchestrator/src/orchestrator/pinned_tier.py::dispatch_rank`). A pin reaches every
+(pinned tier first, `pin_order`, a pin-reservation holder before its same-order peers,
+score, id) (`orchestrator/src/orchestrator/pinned_tier.py::dispatch_rank`). A pin reaches every
 unfinished prerequisite of the pinned task, direct or not, at the smallest pin order
 among its pinned dependents (`orchestrator/src/orchestrator/pinned_tier.py::pin_reach`).
 The pin phase scans the pinned-tier head of that order, and the scored phase scans the
@@ -657,7 +657,8 @@ unpinned rest. Both use one scan body
 candidate gets C7's park-borrowing retry in pin order. The bounded pin-reservation
 exception above is KEPT unchanged. At most `pin_reservation_max_active` owners hold a pin
 reservation, and inherited prerequisites compete for it by `pin_order` rather than each
-getting one. Score, park rank, `reserve_now` and `lock_acquired.priority` still read the
+getting one. Inside one `pin_order` the holder keeps it, so a score swap between ticks
+does not move it to a peer. Score, park rank, `reserve_now` and `lock_acquired.priority` still read the
 base tier. Fairness is unchanged: the score-top, the best candidate by score alone,
 still accrues skips, including on a tick when a pinned-tier candidate dispatches. The
 starvation watchdog neither counts lock refusals for, nor auto-pins, a pinned-tier

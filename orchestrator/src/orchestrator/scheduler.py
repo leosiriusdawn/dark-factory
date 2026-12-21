@@ -1404,7 +1404,8 @@ class _Ranking:
 
     ``by_score`` decides fairness: its first live entry is the score-top,
     which accrues the skip when passed over.  ``by_rank`` is the one dispatch
-    order: the pinned tier first by pin order, then score
+    order: the pinned tier first by pin order, a pin-reservation holder first
+    inside one order, then score
     (``orchestrator/src/orchestrator/pinned_tier.py::dispatch_rank``).
     """
 
@@ -7974,7 +7975,9 @@ class Scheduler:
         (dispatch bookkeeping lives on ``self``).  The pinned tier is every
         candidate a pin reaches: a pinned task, or an unfinished prerequisite
         of one, at the smallest pin order among its pinned dependents.  It is
-        tried by pin order, then score, then the id tie-break, through the
+        tried by pin order, a pin-reservation holder first inside one order
+        (so a score swap between ticks never moves the head), then score,
+        then the id tie-break, through the
         same scan body as the scored phase (:meth:`_scan`), so a pinned-tier
         candidate gets the park-borrowing retry in pin order.  A pin
         dispatch settles whatever its task earned as a scored candidate
@@ -8425,17 +8428,24 @@ class Scheduler:
         """The tick's ranked candidates, scored once per tick (so the anchor-coverage gate runs at most once).
 
         Starts no continuity-probe refresh: the scored phase does, as before
-        task 9939, so a tick a pin ends starts none.
+        task 9939, so a tick a pin ends starts none.  The pin reservations it
+        ranks holders by are those standing when it is first built, before
+        the pin phase bounds them, so a holder keeps its place inside its pin
+        order.
         """
         if ctx.ranking is None:
             by_score = tuple(
                 _Ranked(score, tid, task, tier, ctx.pin_orders.get(tid))
                 for score, tid, task, tier in self._score_candidates(ctx)
             )
+            holders = self.lock_table.snapshot_pin_reservations().keys()
             ctx.ranking = _Ranking(
                 by_score=by_score,
                 by_rank=tuple(sorted(
-                    by_score, key=lambda e: dispatch_rank(e.pin_order, e.score, e.task_id),
+                    by_score,
+                    key=lambda e: dispatch_rank(
+                        e.pin_order, e.score, e.task_id, holds_pin=e.task_id in holders,
+                    ),
                 )),
             )
         return ctx.ranking

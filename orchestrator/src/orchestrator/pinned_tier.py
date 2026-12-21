@@ -2,8 +2,9 @@
 
 A pin reaches the pinned task and every unfinished prerequisite of it, direct
 or not, and the smallest pin order among them wins; the dispatch scan tries
-the pinned tier first by pin order, then everything else by score
-(plans/priority-at-later-gates-prd.md D6/D7).
+the pinned tier first by pin order, a pin-reservation holder first inside one
+order, then everything else by score (plans/priority-at-later-gates-prd.md
+D6/D7).
 """
 
 from __future__ import annotations
@@ -88,8 +89,17 @@ def combined_tiers(base_tiers: Mapping[str, str], pin_orders: Mapping[str, int])
     return combined
 
 
-def dispatch_rank(pin_order: int | None, score: float, task_id: str) -> tuple[int, int, float, float, str]:
-    """The dispatch scan's sort key: the pinned tier first by pin order, then score descending, then the id tie-break."""
+def dispatch_rank(
+    pin_order: int | None, score: float, task_id: str, *, holds_pin: bool = False,
+) -> tuple[int, int, int, float, float, str]:
+    """The dispatch scan's sort key: the pinned tier first by pin order, then score descending, then the id tie-break.
+
+    Inside one pin order a holder of a pin reservation (*holds_pin*) goes
+    first.  Prerequisites share their pinned dependent's order, and score
+    moves between ticks, so without it the head would follow the score and
+    release the keys its reservation had gathered.  *holds_pin* is ignored
+    outside the pinned tier.
+    """
     if pin_order is None:
-        return (1, 0, -score, *id_tie_break(task_id))
-    return (0, pin_order, -score, *id_tie_break(task_id))
+        return (1, 0, 0, -score, *id_tie_break(task_id))
+    return (0, pin_order, 0 if holds_pin else 1, -score, *id_tie_break(task_id))

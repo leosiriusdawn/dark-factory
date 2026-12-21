@@ -976,3 +976,71 @@ async def test_row_17_inherited_prerequisites_share_one_bounded_reservation(sche
         {'reason': 'unpinned', 'source': 'pin'},
     ]
     assert w.scheduler.lock_table.snapshot_pin_reservations() == {}
+
+
+def _two_blocked_prerequisites_world(schedulers: Schedulers, tmp_path) -> ParkWorld:
+    """B pinned, with two unfinished prerequisites A1 and A2 that share B's pin order, each lock-blocked by a holder."""
+    w = park_world(schedulers, tmp_path, pinned=('B',))
+    for n in (1, 2):
+        assert w.scheduler.lock_table.try_acquire(f'H{n}', [f'h{n}.py'])
+    _offer_prerequisites(w, a1='high', a2='medium')
+    return w
+
+
+def _offer_prerequisites(w: ParkWorld, *, a1: str, a2: str) -> None:
+    """Offer B's holders, B and its prerequisites A1 (tier *a1*) and A2 (tier *a2*)."""
+    b = make_task('B', 'polish', ['b.py'])
+    b['dependencies'] = ['A1', 'A2']
+    w.scheduler.get_tasks = AsyncMock(return_value=[
+        *[make_task(f'H{n}', 'low', [f'h{n}.py'], status='in-progress') for n in (1, 2)],
+        make_task('A1', a1, ['h1.py']),
+        make_task('A2', a2, ['h2.py']),
+        b,
+    ])
+
+
+@pytest.mark.asyncio
+async def test_the_head_stays_put_when_same_order_prerequisites_swap_score(schedulers: Schedulers, tmp_path):
+    """Inside one pin order the holder keeps the reservation: a score swap between ticks does not move the head.
+
+    A1 and A2 inherit B's pin order, so only score orders them.  Score is not
+    stable between ticks; were the head to follow it, A2 would displace A1
+    and every key A1's reservation had gathered would be lost.
+    """
+    w = _two_blocked_prerequisites_world(schedulers, tmp_path)
+    assert await w.scheduler.acquire_next() is None
+    assert list(w.scheduler.lock_table.snapshot_pin_reservations()) == ['A1'], (
+        'premise: A1 outscores A2, so A1 is the first head'
+    )
+
+    _offer_prerequisites(w, a1='medium', a2='high')
+    assert await w.scheduler.acquire_next() is None
+
+    assert list(w.scheduler.lock_table.snapshot_pin_reservations()) == ['A1'], (
+        'A2 now outscores A1, but A1 holds the reservation and shares its pin order'
+    )
+    assert event_data_for(w.store, 'reservation_expired', 'A1') == []
+    assert event_data_for(w.store, 'reservation_installed', 'A2') == []
+
+
+@pytest.mark.asyncio
+async def test_a_lower_order_prerequisite_still_displaces_a_sticky_head(schedulers: Schedulers, tmp_path):
+    """Stickiness holds only inside one pin order: a better pin order still takes the reservation."""
+    w = _two_blocked_prerequisites_world(schedulers, tmp_path)
+    assert await w.scheduler.acquire_next() is None
+    assert list(w.scheduler.lock_table.snapshot_pin_reservations()) == ['A1'], 'premise: A1 is the head'
+
+    assert w.scheduler.lock_table.try_acquire('H3', ['h3.py'])
+    p = make_task('P', 'low', ['h3.py'])
+    w.overrides.set_override(w.root, 'P', pinned=True, pin_order=0)
+    w.scheduler.get_tasks = AsyncMock(return_value=[
+        *w.scheduler.get_tasks.return_value,  # type: ignore[attr-defined]
+        make_task('H3', 'low', ['h3.py'], status='in-progress'),
+        p,
+    ])
+    assert await w.scheduler.acquire_next() is None
+
+    assert list(w.scheduler.lock_table.snapshot_pin_reservations()) == ['P']
+    assert event_data_for(w.store, 'reservation_expired', 'A1') == [
+        {'reason': 'pin_displaced', 'source': 'pin'},
+    ]

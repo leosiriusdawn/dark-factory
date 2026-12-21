@@ -2425,7 +2425,8 @@ The lever is to pin the waiting task B:
    own, or the smallest among its pinned dependents'). Only the first
    `pin_reservation_max_active` (default 1) eligible lock-blocked pinned-tier
    candidates reserve, in pin order, whether a pinned task or an unfinished
-   prerequisite of one. `get_pin_queue`, and `pin_queue` in
+   prerequisite of one; inside one pin order the candidate already holding
+   the reservation keeps it. `get_pin_queue`, and `pin_queue` in
    `get_scheduler_state()`, list stored pins only. In `get_scheduler_state()`,
    `effective_priorities` shows inherited prerequisites at `pinned`, too;
    `pin_orders` gives each pinned-tier task's order, and `base_tiers` its tier
