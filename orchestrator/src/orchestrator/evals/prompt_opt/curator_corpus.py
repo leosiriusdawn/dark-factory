@@ -30,7 +30,11 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
+
 from orchestrator.agents.invoke import invoke_agent
+from orchestrator.evals.measurement import coerce_cost_usd
 from orchestrator.evals.paths import main_checkout
 from orchestrator.evals.reviewer_trial.adjudication import AdjudicationLog
 from orchestrator.evals.reviewer_trial.mining import assign_split
@@ -652,11 +656,15 @@ async def propose_curator_label_frontier(
     *cwd* is the repo checkout ``invoke_agent`` runs its harness in; it
     defaults to the main checkout (``orchestrator.evals.paths.main_checkout``).
 
-    Never raises: an unparseable/malformed response degrades to
-    ``action='create'`` -- the live curator's own best-effort fallback
-    semantics (a spurious "create" is far cheaper to have in a corpus than
-    silently losing the candidate) -- but ``cost_usd`` is still populated on
-    that fallback label, since the tokens were billed regardless.
+    An unparseable/malformed response degrades to ``action='create'`` -- the
+    live curator's own best-effort fallback semantics (a spurious "create" is
+    far cheaper to have in a corpus than silently losing the candidate) -- but
+    ``cost_usd`` is still populated on that fallback label, since the tokens
+    were billed regardless. The call goes through ``invoke_with_cap_retry``,
+    so a cap is waited out and retried fresh (the proposal is a stateless
+    one-shot), and ``cost_usd`` sums every attempt's spend.
+    ``AllAccountsCappedException`` propagates once the loop's patience is
+    spent, rather than being recorded as a label.
     """
     candidate_json = json.dumps(candidate, indent=2)
     prompt = f"""\
@@ -683,7 +691,18 @@ justification. Output your decision as JSON.
         '"create" when uncertain. Output ONLY valid JSON.'
     )
 
-    result = await invoke_agent(
+    spent = 0.0
+
+    async def _attempt(**dispatch: Any) -> AgentResult:
+        nonlocal spent
+        attempt = await invoke_agent(**dispatch)
+        spent += coerce_cost_usd(attempt.cost_usd)
+        return attempt
+
+    result = await invoke_with_cap_retry(
+        None, 'Curator label proposer',
+        invoke_fn=_attempt,
+        resume_on_cap_hit=False,
         prompt=prompt,
         system_prompt=system_prompt,
         cwd=cwd if cwd is not None else main_checkout(),
@@ -695,7 +714,7 @@ justification. Output your decision as JSON.
         allowed_tools=[],  # no tools needed -- all context is in the prompt
         oauth_token=oauth_token,
     )
-    cost = result.cost_usd
+    cost = spent
 
     data = result.structured_output
     if not data:
