@@ -297,3 +297,86 @@ async def test_row_19_stored_pins_dispatch_in_pin_order(
     ], pinned=('P1', 'P2', 'P3'))
 
     assert await _dispatch_order(w, 3) == ['P1', 'P2', 'P3']
+
+
+# ---------------------------------------------------------------------------
+# Fairness is unchanged by a pin: the score-top accrues the skip (row 18)
+# ---------------------------------------------------------------------------
+
+
+def _skips(w: ParkWorld) -> dict[str, int]:
+    return dict(w.scheduler.get_state_snapshot().skip_counts)
+
+
+@pytest.mark.asyncio
+async def test_the_score_top_accrues_a_skip_when_a_pinned_tier_candidate_dispatches(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    w = _world(schedulers, tmp_path, [
+        _task('A1', 'low', ['a1.py']),
+        _task('A2', 'low', ['a2.py']),
+        _task('B', 'polish', ['b.py'], 'A1', 'A2'),
+        _task('C', 'critical', ['c.py']),
+    ], pinned=('B',))
+
+    first = await w.scheduler.acquire_next()
+    assert first is not None and first.task_id == 'A1'
+    assert _skips(w) == {'C': 1}
+
+    second = await w.scheduler.acquire_next()
+    assert second is not None and second.task_id == 'A2'
+    assert _skips(w) == {'C': 2}
+    assert [d['skip_count'] for d in event_data_for(w.store, 'task_skipped', 'C')] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_a_lock_blocked_score_top_still_accrues_a_skip_on_a_pinned_tier_dispatch(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    w = _world(schedulers, tmp_path, [
+        _task('H', 'low', ['c.py'], status='in-progress'),
+        _task('A', 'low', ['a.py']),
+        _task('B', 'polish', ['b.py'], 'A'),
+        _task('C', 'critical', ['c.py']),
+    ], pinned=('B',))
+    assert w.scheduler.lock_table.try_acquire('H', ['c.py'])
+
+    result = await w.scheduler.acquire_next()
+
+    assert result is not None and result.task_id == 'A'
+    assert _skips(w) == {'C': 1}
+
+
+@pytest.mark.asyncio
+async def test_no_skip_when_the_pinned_tier_winner_is_the_score_top(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    w = _world(schedulers, tmp_path, [
+        _task('A', 'critical', ['a.py']),
+        _task('B', 'polish', ['b.py'], 'A'),
+        _task('L', 'low', ['l.py']),
+    ], pinned=('B',))
+
+    result = await w.scheduler.acquire_next()
+
+    assert result is not None and result.task_id == 'A'
+    assert _skips(w) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_pin_does_not_stop_the_score_top_earning_its_skip(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    w = _world(schedulers, tmp_path, [
+        _task('H', 'low', ['a.py', 'c.py'], status='in-progress'),
+        _task('A', 'low', ['a.py']),
+        _task('B', 'polish', ['b.py'], 'A'),
+        _task('C', 'critical', ['c.py']),
+        _task('L', 'low', ['l.py']),
+    ], pinned=('B',))
+    assert w.scheduler.lock_table.try_acquire('H', ['a.py', 'c.py'])
+
+    result = await w.scheduler.acquire_next()
+
+    assert result is not None and result.task_id == 'L'
+    assert _skips(w) == {'C': 1}, 'the score-top accrues the skip, not the waiting pinned-tier candidate'
