@@ -168,7 +168,11 @@ class _LiveProbe(NamedTuple):
 
 
 class HealthProbe:
-    """The bounded /healthz verdict over one app's databases and MCP fan-out."""
+    """The bounded /healthz verdict over one app's databases and MCP fan-out.
+
+    One probe per lifespan, so every task it holds belongs to the loop that
+    built it; aclose() runs before that loop ends.
+    """
 
     def __init__(
         self,
@@ -379,13 +383,6 @@ class HealthProbe:
             return ProbeVerdict.OK
 
         live = self._live
-        if live is not None and live.task.get_loop() is not loop:
-            # A Task is bound to the loop that CREATED it, and asyncio.wait()
-            # raises on one belonging to another (typically closed) loop instead
-            # of returning -- which would 500 the one check whose entire
-            # contract is that it always delivers a verdict. Forget it (its own
-            # loop is gone, so nothing here can await it) and probe afresh.
-            live = None
         if live is None:
             task = asyncio.create_task(self._completion())
             live = _LiveProbe(task=task, started_at=loop.time())
