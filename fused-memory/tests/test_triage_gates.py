@@ -1128,6 +1128,28 @@ def test_a_young_reowed_op_never_defers_a_deteriorated_look() -> None:
     assert old.findings[0].op_ids == (first.op_id,)
 
 
+
+def test_a_deferred_full_look_names_the_ops_it_awaits() -> None:
+    ops = live_ops(FULL_HEALTHY)
+    late, prev = ops[-1], ops[-2]
+    for op in (late, prev):
+        assert not op.linked and not op.changed
+        assert FULL_NOW - op.settled_at < GATE_POLICY.evidence_grace
+    # Both readers are missing, so this one op owes two findings.
+    unanswered = dataclasses.replace(
+        late, action=ObservedAction.STANDALONE, parent_id=f'parent-{late.op_id}', readers={},
+        delivered=True, duplicate=False,
+    )
+    kept = _pending_verdict(dataclasses.replace(prev, parent_id=f'parent-{prev.op_id}'))
+    assert unanswered.last_resolved is None and kept.last_resolved is None
+    decision = _full(ops=[unanswered if op is late else kept if op is prev else op for op in ops])
+    assert decision.outcome is GateOutcome.CONTINUE
+    assert decision.reasons == frozenset() and decision.bounds == {}
+    (notice,) = [n for n in decision.notices if n.reason is GateReason.AWAITING_EVIDENCE]
+    assert notice.op_ids == tuple(sorted({late.op_id, prev.op_id})) and notice.observed == 2
+    assert GateReason.REOPENED_EVIDENCE not in {n.reason for n in decision.notices}
+
+
 def test_a_look_scores_reowed_ops_on_the_answers_they_last_resolved() -> None:
     ops = live_ops(FULL_HEALTHY)
     clean = _full(ops=ops)
