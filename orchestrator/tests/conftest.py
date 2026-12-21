@@ -543,6 +543,24 @@ def _isolate_t3_home(monkeypatch):
     monkeypatch.setenv("T3CODE_HOME", _ABSENT_T3_HOME)
 
 
+# Fixed and uncreatable, like ``_ABSENT_T3_HOME`` above.
+_ABSENT_CODEX_HOME = "/nonexistent/df-codex-home"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_codex_home(monkeypatch):
+    """Pin CODEX_HOME ABSENT so no test reaches the operator's real ``~/.codex``.
+
+    A codex-backed sandboxed role derives its codex rows from CODEX_HOME, else
+    ``~/.codex``: ``orchestrator/src/orchestrator/agents/write_set.py::ensure_codex_home``
+    writes there and ``_codex_auth_grant`` reads the login.  With the home pinned
+    absent a read sees no login and a write fails loudly.  A test needing a codex
+    home sets its own with ``monkeypatch.setenv``, which wins (for example via
+    ``_codex_login_fixture.write_symlinked_chatgpt_login``).
+    """
+    monkeypatch.setenv("CODEX_HOME", _ABSENT_CODEX_HOME)
+
+
 #: The repr of every unittest.mock class, plus its sqlite -wal/-shm/-journal sidecars.
 _MOCK_REPR_ENTRY_GLOB = '<*Mock *'
 
