@@ -963,3 +963,60 @@ class TestPinTierBoundary:
         assert {tid: snapshot.effective_priorities[tid] for tid in prerequisites} == dict.fromkeys(
             prerequisites, 'pinned',
         )
+
+    async def test_row_18_a_waiting_pin_does_not_stop_the_score_top_accruing_its_skips(
+        self, worlds: _Worlds,
+    ) -> None:
+        world = worlds.open([
+            _keeper(), _task('HA', 'medium', files=['a.py']), _task('HC', 'medium', files=['c.py']),
+        ])
+        assert {await world.rig.tick(), await world.rig.tick()} == {'HA', 'HC'}
+        b = _task('B', 'low', deps=('A',), files=['b.py'])
+        world.rig.store.tasks.extend([
+            _task('A', 'low', files=['a.py']), b, _task('C', 'critical', files=['c.py']), _task('L1', 'low'),
+        ])
+        world.rig.pin('B')
+
+        assert await world.rig.tick() == 'L1', 'a fresh low wins while the pinned-tier A waits for a.py'
+        world.rig.store.tasks.append(_task('A2', 'low'))
+        b['dependencies'].append('A2')
+        assert await world.rig.tick() == 'A2', 'a pinned-tier candidate wins'
+
+        snapshot = world.rig.snapshot()
+        assert snapshot.effective_priorities['A'] == 'pinned'
+        assert dict(snapshot.skip_counts) == {'C': 2}
+
+    async def test_row_19_a_recorded_pin_queue_is_tried_in_that_order(self, worlds: _Worlds) -> None:
+        tiers = {'P1': 'low', 'P2': 'critical', 'P3': 'polish', 'P4': 'high'}
+        world = worlds.open([_keeper(), *(_task(tid, tier) for tid, tier in tiers.items())])
+        for tid in tiers:
+            world.rig.pin(tid)
+        world.rig.overrides.reorder_pin_queue(str(world.rig.project_root), ['P3', 'P1', 'P4', 'P2'])
+        recorded = _ids(world.rig.snapshot().pin_queue)
+        assert recorded == ['P3', 'P1', 'P4', 'P2']
+
+        assert [await world.rig.tick() for _ in tiers] == recorded
+
+    async def test_row_19b_park_blocked_pins_borrow_in_pin_order(self, worlds: _Worlds) -> None:
+        world = worlds.open([_keeper()], starts_hours_ago=30)
+        for n in range(3):
+            await world.rig.hold(f'M{n}', 'm.py', 60)
+        for n in range(3):
+            await world.rig.hold(f'G{n}', 'g.py', _HOUR)
+        world.rig.store.tasks.append(_task('G', 'medium', files=['g.py']))
+        assert await world.rig.tick() == 'G'
+        world.rig.store.tasks.append(_task('Q', 'high', files=['m.py', 'g.py']))
+        world.rig.reserve_now('Q')
+        assert await world.rig.tick() is None
+        assert set(world.rig.snapshot().parks) == {'Q'}
+        world.rig.store.tasks.extend([
+            _task('P1', 'low', files=['m.py']), _task('P2', 'critical', files=['m.py']),
+        ])
+        world.rig.pin('P1', pin_order=1)
+        world.rig.pin('P2', pin_order=2)
+        world.rig.advance(30)
+
+        assert await world.rig.tick() == 'P1', 'pin order, not score order, decides which pin borrows'
+        (granted,) = world.rig.events(EventType.park_backfill_granted)
+        assert granted[0] == 'P1'
+        assert (granted[1]['park_owners'], granted[1]['predicted_hold']) == (['Q'], 60.0)
