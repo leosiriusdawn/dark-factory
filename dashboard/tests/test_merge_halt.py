@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -224,6 +226,10 @@ class TestProjectHaltStatus:
 
 
 _HEALTHY_PORT, _RESET_PORT, _LIST_PORT = 8631, 8632, 8633
+_LIVE_QUEUE_REPLY = json.loads(
+    (Path(__file__).resolve().parents[2] / 'shared' / 'tests' / 'fixtures'
+     / 'merge_queue_snapshot_chain.json').read_text(),
+)
 
 
 def test_one_bad_orchestrator_cannot_500_the_merge_queue_route(client, tmp_path, monkeypatch):
@@ -243,7 +249,7 @@ def test_one_bad_orchestrator_cannot_500_the_merge_queue_route(client, tmp_path,
     handler = PerPortMcpHandler(
         tool_replies={
             (_HEALTHY_PORT, 'get_merge_halt_status'): {'wired': True, 'halted': False},
-            (_HEALTHY_PORT, 'get_merge_queue'): {'entries': []},
+            (_HEALTHY_PORT, 'get_merge_queue'): _LIVE_QUEUE_REPLY,
         },
         replies={_LIST_PORT: []},
         raise_ports={_RESET_PORT: httpx.ReadError('connection reset by peer')},

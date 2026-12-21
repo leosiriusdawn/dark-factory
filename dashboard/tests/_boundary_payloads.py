@@ -478,6 +478,19 @@ def _write_merge_history(root: Path) -> None:
         conn.commit()
 
 
+_LIVE_MERGE_REPLIES: Mapping[str, Any] = {
+    'get_merge_queue': MERGE_QUEUE_CHAIN_REPLY,
+    'get_merge_halt_status': {'wired': True, 'halted': False},
+}
+
+
+async def _live_merge_reply(
+    _client: object, _base_url: str, tool: str, _arguments: dict, timeout: float = 10,
+) -> Any:
+    """The escalation MCP's answer to the /merge-queue route's two tools."""
+    return _LIVE_MERGE_REPLIES[tool]
+
+
 def _window_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     """Sketch #8 and #9: windowed routes, and the window each says it served."""
     bodies: dict[str, Any] = {}
@@ -497,10 +510,8 @@ def _window_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             app.state.config, escalation_urls={'dark-factory': _UNSERVED_ESCALATION_URL},
         )
         with (
-            patch('dashboard.data.merge_queue.mcp_tool_call',
-                  new=AsyncMock(return_value=MERGE_QUEUE_CHAIN_REPLY)),
-            patch('dashboard.data.merge_halt.mcp_tool_call',
-                  new=AsyncMock(return_value={'wired': True, 'halted': False})),
+            patch('dashboard.data.merge_queue.mcp_tool_call', new=_live_merge_reply),
+            patch('dashboard.data.mcp_client.mcp_tool_call', new=_live_merge_reply),
             installed_clock(app, fixed_clock(T0)),
         ):
             bodies['merge_live_chain'] = _get(client, MERGE_QUEUE)
