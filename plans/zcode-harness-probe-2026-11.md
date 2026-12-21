@@ -465,7 +465,7 @@ callable. This is the whole fault: the CDN built-in update hypothesis in
 `mcp_prestart.py::prestarted_stdio_servers` starts the real server before zcode, under the
 same sandbox wrap, cwd and env ZCode would have given it. It waits for the server's reply to a
 JSON-RPC `ping` (the MCP python SDK answers a ping before `initialize`), bounded by
-`min(DEFAULT_MCP_CONNECT_LIMIT_MS, timeout_seconds)`, which counts against the run's wall
+`min(DEFAULT_MCP_CONNECT_LIMIT_MS / 1000, timeout_seconds)` seconds, which counts against the run's wall
 clock. It then serves one connection on a unix socket under `<run home>/mcp/`. ZCode's cli
 config names, in the server's place, `sys.executable -I mcp_socket_relay.py <socket>`, a
 stdlib-only byte relay that starts in milliseconds. ZCode's own `initialize` therefore reaches

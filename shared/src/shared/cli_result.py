@@ -319,9 +319,12 @@ class AgentResult:
     it was rejected as implausible, so ``cost_usd`` fell back."""
     unregistered_mcp_servers: frozenset[str] = frozenset()
     """Per-invocation MCP servers the caller required that never registered.
-    Two witnesses stamp it: the session transcript for the Claude CLI, and
+    Three sources stamp it: the session transcript for the Claude CLI;
     ZCode's run-home log for the zcode backend
-    (``orchestrator/src/orchestrator/agents/zcode_backend.py::unregistered_mcp_servers``).
+    (``orchestrator/src/orchestrator/agents/zcode_backend.py::unregistered_mcp_servers``);
+    and, with no log at all because zcode was never launched, a prestarted
+    server that never answered its readiness ping
+    (``orchestrator/src/orchestrator/agents/zcode_backend.py::mcp_not_ready_result``).
     Empty means none missing or not checked."""
     failed_mcp_servers: tuple[FailedMcpServer, ...] = ()
     """The required MCP servers this process's transcript reported failed to
