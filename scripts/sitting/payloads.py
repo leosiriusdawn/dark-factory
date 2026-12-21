@@ -230,7 +230,7 @@ def append_details_payload(task_id: str, project_root: str, finding: Finding) ->
         'id': task_id,
         'project_root': project_root,
         'details': f'\n\nSitting finding ({finding.escalation_id}): {finding.summary}\n{finding.detail}',
-        'append': True,
+        'text_mode': 'append',
     })
 
 
