@@ -1774,7 +1774,8 @@ architect is invoked and its attempt recorded as a frozen `ArchitectAttempt`:
 outcome, plan, declines, usage, resolved architect cost and, when something
 went wrong, one architect `Unmeasured`. The reference diff is read
 (`read_reference_diff`). `classify_attempt` decides how the plan is scored.
-The plan judge is asked (`judge_plan`) only when that decision is `JUDGE`.
+The plan judge is asked (`judge_plan`) only when that decision is `JUDGE`,
+and it is handed the cell's usage gate, the one the architect rode (task 14765).
 `assemble_metrics` builds the persisted `EvalMetrics`, and
 `log_architect_cell` writes the route's warning and the completion line.
 `classify_attempt` and `assemble_metrics` are pure. Every effect boundary of a
@@ -2011,9 +2012,12 @@ touches nothing.
   complete by then, so a failing `shutdown()` logs and never turns a finished
   result into a raise.
 
-In the architect cell the owned gate wraps only the `invoke_with_cap_retry`
-call, the one call that uses it. A harness error before the invoke therefore
-builds no gate at all.
+In the architect cell the gate spans the whole cell
+(`runner.py::run_architect_eval`). The architect's `invoke_with_cap_retry` and
+the plan judge's `measured_call` both ride it, so a capped judge fails over on
+the cell's cap state instead of only waiting out its login's reset (task
+14765). An owned gate is therefore built before the worktree is cut, even for
+a cell that fails before its invoke.
 
 **One gate per campaign (`campaign_usage_gate`).** A campaign is any loop that
 runs several cells in one process. It builds through `owned_usage_gate`, so
