@@ -688,6 +688,49 @@ class TestRunSingleCatchHardCancel:
         assert last_status == 'in-progress'
         assert not outcome_allows_status(report.outcome, last_status)
 
+    async def _cancel_mid_verify(
+        self, config, git_ops, task_assignment, monkeypatch, *, hard: bool,
+    ) -> TerminalReport:
+        """Wedge ``run()`` in VERIFY, cancel it (``task.cancel()`` or the soft event), return its report."""
+        stub = AgentStub()
+        workflow, _scheduler = _build_workflow(config, git_ops, task_assignment, stub)
+        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+        wedged = asyncio.Event()
+        workflow._verify_debugfix_loop = _make_wedge(wedged)  # type: ignore[method-assign]
+
+        run_task = asyncio.create_task(workflow.run())
+        await asyncio.wait_for(wedged.wait(), timeout=CANCEL_SCOPE_BARRIER_TIMEOUT)
+        assert workflow.machine.state == WorkflowState.VERIFY
+        if hard:
+            run_task.cancel()
+        else:
+            workflow._cancel_event.set()
+        return await _assert_cancel_report(
+            run_task, workflow,
+            WorkflowOutcome.CANCELLED if hard else WorkflowOutcome.SOFT_CANCELLED,
+        )
+
+    async def test_hard_cancel_mid_verify_reports_the_interrupted_phase(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        report = await self._cancel_mid_verify(
+            config, git_ops, task_assignment, monkeypatch, hard=True,
+        )
+
+        assert report.blocked_from_phase == WorkflowState.VERIFY, (
+            'a cancel exit must name the working phase it interrupted, as the '
+            "harness's own except-CancelledError path does"
+        )
+
+    async def test_soft_cancel_mid_verify_reports_the_interrupted_phase(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        report = await self._cancel_mid_verify(
+            config, git_ops, task_assignment, monkeypatch, hard=False,
+        )
+
+        assert report.blocked_from_phase == WorkflowState.VERIFY
+
 
 @pytest.mark.asyncio
 class TestCancelFromMergeDeferred:

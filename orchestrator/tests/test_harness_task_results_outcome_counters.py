@@ -142,3 +142,17 @@ async def test_steward_totals_on_the_metrics_reach_the_row(
     assert data['steward_cost_usd'] == pytest.approx(1.5)
     assert row.steward_invocations == 2
     assert row.steward_cost_usd == pytest.approx(1.5)
+
+
+async def test_a_cancelled_run_persists_its_interrupted_phase(
+    tmp_path: Path, mock_orch_config: MagicMock,
+) -> None:
+    rig = _rig(tmp_path, mock_orch_config)
+    cancelled = TerminalReport(
+        outcome=WorkflowOutcome.CANCELLED, reason='', phase=WorkflowState.CANCELLED, detail='',
+        category=None, blocked_from_phase=WorkflowState.VERIFY, hard_cancelled=True,
+    )
+
+    await _run_and_persist(rig, cancelled, WorkflowMetrics())
+
+    assert _persisted_row(rig.db_path).block_phase == 'verify'
