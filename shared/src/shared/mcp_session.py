@@ -279,6 +279,11 @@ class McpSession:
         self._initialized = False
         self._request_id = 0
 
+    @property
+    def session_id(self) -> str | None:
+        """The ``mcp-session-id`` the server minted, or ``None``: a stateless server mints none."""
+        return self._session_id
+
     async def initialize(self) -> None:
         """Run the ``initialize`` + ``notifications/initialized`` handshake, once."""
 
@@ -445,6 +450,9 @@ def _tool_reply(name: str, body: Any) -> dict:
     return reply
 
 
+_OUTSIDE_BLOCK = 'McpToolSession is used only inside its async with-block'
+
+
 class McpToolSession:
     """An async MCP session for a script: entering handshakes, ``call_tool`` answers the reply dict.
 
@@ -455,16 +463,32 @@ class McpToolSession:
     retry schedule, so it never retries; a caller that retries above it
     supplies its own ``client_op_id`` (see :class:`McpSession`). Each call is
     bounded by its own *timeout*, or the session's default when that is
-    ``None``. Exit releases nothing: :class:`McpSession` holds no connection
-    between posts.
+    ``None``.
+
+    Its lifetime is :class:`SyncMcpSession`'s too: ``call_tool`` works only
+    inside the ``async with`` block, and each entry runs a fresh handshake.
+    Every post of the block rides one pooled ``httpx.AsyncClient``, so a
+    script making thousands of calls opens one client, not one per call. Exit
+    DELETEs a server-minted ``mcp-session-id``, best-effort, so a stateful
+    server is not left holding the session until it expires it; a failed
+    release never raises. Then the client closes.
     """
 
     def __init__(self, base_url: str, *, client_name: str, timeout: float = 30.0) -> None:
-        self._session = McpSession(base_url, client_name=client_name)
+        self._base_url = base_url
+        self._client_name = client_name
         self._timeout = timeout
+        self._client: httpx.AsyncClient | None = None
+        self._session: McpSession | None = None
 
     async def __aenter__(self) -> McpToolSession:
-        await self._session.initialize()
+        self._client = httpx.AsyncClient(follow_redirects=True, timeout=self._timeout)
+        self._session = McpSession(self._base_url, client_name=self._client_name, post=self._pooled_post)
+        try:
+            await self._session.initialize()
+        except BaseException:
+            await self._release()
+            raise
         return self
 
     async def __aexit__(
@@ -473,7 +497,7 @@ class McpToolSession:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        return None
+        await self._release()
 
     async def call_tool(
         self,
@@ -483,8 +507,31 @@ class McpToolSession:
         timeout: float | None = None,
     ) -> dict:
         """Call the MCP tool *name* and return its reply dict."""
+        if self._session is None:
+            raise RuntimeError(_OUTSIDE_BLOCK)
         budget = self._timeout if timeout is None else timeout
         return _tool_reply(name, await self._session.call_tool(name, arguments, timeout=budget))
+
+    async def _pooled_post(
+        self, endpoint: str, message: dict[str, Any], headers: dict[str, str], timeout: float,
+    ) -> httpx.Response:
+        if self._client is None:
+            raise RuntimeError(_OUTSIDE_BLOCK)
+        return await self._client.post(endpoint, json=message, headers=headers, timeout=timeout)
+
+    async def _release(self) -> None:
+        client, self._client = self._client, None
+        session, self._session = self._session, None
+        if client is None:
+            return
+        session_id = None if session is None else session.session_id
+        try:
+            if session is not None and session_id is not None:
+                await client.delete(session.mcp_endpoint, headers=_request_headers(session_id))
+        except Exception as exc:  # a release must never mask the call's outcome
+            logger.debug('MCP session %s release to %s failed: %s', session_id, self._base_url, exc)
+        finally:
+            await client.aclose()
 
 
 def _listed_names(result: Any) -> list[str]:
