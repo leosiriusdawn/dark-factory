@@ -27,6 +27,7 @@ import pytest
 import yaml
 from _escalation_server_factory import StubHarnessOps, call_tool, dark_factory_server
 from _git_fixtures import seed_repo
+from _orch_helpers import wait_responsive
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp import FastMCP
@@ -850,7 +851,7 @@ async def test_release_workflow_real_slot_exit_parks_blocked(
         slot_task = asyncio.create_task(h._run_slot(assignment, SlotLease(assignment.task_id, h.scheduler, sem)))
 
         # Wait for _run_slot to register the cancel_event in _workflow_cancel_events.
-        await asyncio.wait_for(workflow_built.wait(), timeout=1.0)
+        await wait_responsive(workflow_built.wait(), label='_run_slot built the workflow')
         assert tid in h._workflow_cancel_events, (
             '_run_slot did not register cancel_event before building the workflow'
         )
