@@ -7,23 +7,28 @@ TDD pair 4: resolver_failed truth table (GREEN on impl step-8).
 TestToolErrorText / TestToolTextBlocks / TestParseToolResultTextBlockLocation:
 the quiet envelope readers and parse_tool_result share one text-block locator
 (task 6216).
+TestMcpErrorType / TestErrorEnvelope: wire ``error_type`` codes are declared,
+not derived from class names (task 6719, PRD review-all-s14 decision 9, I6, B8).
 """
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
 from shared.mcp_envelope import (
     EnvelopeParseError,
     EnvelopeShape,
+    McpErrorType,
+    error_envelope,
     parse_tool_result,
     resolver_failed,
     tool_error_text,
     tool_text_blocks,
     tool_write_failure,
+    wire_error_type,
     write_failure_reason,
 )
 
@@ -745,3 +750,86 @@ class TestToolWriteFailure:
 
     def test_an_empty_reply_is_never_success(self):
         assert tool_write_failure(_env({})) is not None
+
+
+# ---------------------------------------------------------------------------
+# McpErrorType / wire_error_type / error_envelope — declared wire error codes
+# ---------------------------------------------------------------------------
+
+
+class Declared(Exception):
+    error_type: ClassVar[McpErrorType] = McpErrorType.TASK_NOT_FOUND
+
+
+class RenamedAbsence(Declared):
+    """A different class name and no declaration of its own."""
+
+
+class PlainStrAttribute(Exception):
+    """A plain-str class attribute, as in recon_state/backlog_policy.py."""
+
+    error_type = 'ReconciliationBacklogExceeded'
+
+
+class PropertyAttribute(Exception):
+    @property
+    def error_type(self) -> McpErrorType:
+        return McpErrorType.TASK_NOT_FOUND
+
+
+class InstanceAttribute(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.error_type = McpErrorType.TASK_NOT_FOUND
+
+
+class TestMcpErrorType:
+    def test_task_not_found_is_the_routed_wire_string(self):
+        assert McpErrorType.TASK_NOT_FOUND == 'TaskNotFoundError'
+
+    def test_taskmaster_is_the_routed_wire_string(self):
+        assert McpErrorType.TASKMASTER == 'TaskmasterError'
+
+    def test_lookup_by_wire_string_returns_the_member(self):
+        assert McpErrorType('TaskNotFoundError') is McpErrorType.TASK_NOT_FOUND
+
+
+class TestErrorEnvelope:
+    def test_a_declared_class_renders_its_declared_code(self):
+        assert error_envelope(Declared('gone')) == {
+            'error': 'gone',
+            'error_type': 'TaskNotFoundError',
+        }
+
+    def test_a_renamed_subclass_keeps_its_parents_declared_code(self):
+        exc = RenamedAbsence('gone')
+        assert error_envelope(exc) == {'error': 'gone', 'error_type': 'TaskNotFoundError'}
+        assert wire_error_type(exc) == 'TaskNotFoundError'
+
+    def test_an_undeclared_exception_keeps_its_class_name(self):
+        assert error_envelope(ValueError('x')) == {'error': 'x', 'error_type': 'ValueError'}
+        assert wire_error_type(ValueError('x')) == 'ValueError'
+
+    @pytest.mark.parametrize(
+        'cls', [PlainStrAttribute, PropertyAttribute], ids=['plain_str', 'property']
+    )
+    def test_a_non_member_error_type_attribute_falls_back_to_the_class_name(self, cls):
+        exc = cls('why')
+        assert wire_error_type(exc) == cls.__name__
+        assert error_envelope(exc) == {'error': 'why', 'error_type': cls.__name__}
+
+    def test_an_instance_attribute_is_not_a_declaration(self):
+        assert wire_error_type(InstanceAttribute('x')) == 'InstanceAttribute'
+
+    def test_a_base_exception_that_is_not_an_exception_is_accepted(self):
+        assert error_envelope(SystemExit('bye')) == {'error': 'bye', 'error_type': 'SystemExit'}
+
+    @pytest.mark.parametrize(
+        'exc', [Declared('gone'), RenamedAbsence('gone'), ValueError('x')], ids=repr
+    )
+    def test_the_rendered_code_is_a_plain_str_not_the_enum_member(self, exc):
+        env = error_envelope(exc)
+        assert type(env['error_type']) is str
+        assert type(env['error']) is str
+        assert type(wire_error_type(exc)) is str
+        assert json.loads(json.dumps(env)) == env

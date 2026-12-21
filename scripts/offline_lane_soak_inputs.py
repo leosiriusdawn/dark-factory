@@ -54,6 +54,7 @@ from orchestrator.offline_lane_records import (
     command_key,
     records_root,
 )
+from shared.mcp_envelope import McpErrorType
 from shared.project_layout import escalation_queue_dir
 
 # The de-flake owner's metadata keys, by their PRD section 5.6 names: flake_ledger spells them
@@ -101,7 +102,6 @@ class ToolClient(Protocol):
     async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict: ...
 
 
-_TASK_NOT_FOUND = 'TaskNotFoundError'
 _FAILED_CALL_ERRORS = (httpx.HTTPError, RuntimeError, ValueError, AttributeError, KeyError, TypeError)
 # The server's cap on one lookup page (fused-memory/src/fused_memory/server/tools.py::find_tasks_by_metadata).
 _LOOKUP_PAGE = 100
@@ -156,7 +156,7 @@ class FusedMemoryTaskReader:
             reply: Any = await self._client.call_tool('get_task', {'id': task_id, 'project_root': self._project_root})
         except _FAILED_CALL_ERRORS as exc:
             return None, exc
-        if isinstance(reply, dict) and reply.get('error') and reply.get('error_type') == _TASK_NOT_FOUND:
+        if isinstance(reply, dict) and reply.get('error') and reply.get('error_type') == McpErrorType.TASK_NOT_FOUND:
             return None, None
         problem = write_failure_reason(reply)
         if problem is not None:

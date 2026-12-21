@@ -38,7 +38,7 @@ from shared.followup_items import (
     with_derived_bundle_keys,
 )
 from shared.git_async import run_git
-from shared.mcp_envelope import write_failure_reason
+from shared.mcp_envelope import error_envelope, write_failure_reason
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
 from shared.task_metadata import DoneProvenance, ExternalDep
 from shared.task_metadata_wire import coerce_task_metadata
@@ -5170,7 +5170,7 @@ class TaskInterceptor:
                     'submit_task[planning_mode]: the parent read, the hold or tm.add_task failed for project=%s',
                     project_id,
                 )
-                return {'error': str(exc), 'error_type': type(exc).__name__}
+                return error_envelope(exc)
 
             task_id_str = str(add_result['id'])
             await record_followup_on_parent(tm, project_root, held_metadata, task_id_str)

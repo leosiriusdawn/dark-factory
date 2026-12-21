@@ -21,6 +21,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field, StrictBool
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
 from shared.delivered_check_polarity import extract_delivered_checks
+from shared.mcp_envelope import error_envelope, wire_error_type
 from shared.project_layout import park_eviction_requests_db, scheduler_overrides_db
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.scheduler_overrides import (
@@ -627,7 +628,7 @@ def _canonicalize_project_id_arg(project_id: str) -> tuple[str, dict[str, str] |
     try:
         return canonicalize_project_id(project_id), None
     except PathShapedProjectIdError as e:
-        return project_id, {'error': str(e), 'error_type': type(e).__name__}
+        return project_id, error_envelope(e)
 
 
 #: The refusal a read tool gives a prefix that names several ids; the uuid
@@ -2728,7 +2729,7 @@ def create_mcp_server(
                     'replacement_memory_id': replacement_memory_id,
                     'citing_tasks': citing_tasks,
                     'check_error': str(exc),
-                    'check_error_type': type(exc).__name__,
+                    'check_error_type': wire_error_type(exc),
                     'hint': _CITATION_REPLACEMENT_CHECK_FAILED_HINT,
                 }, None
             if replacement_cache is not None:
@@ -2789,7 +2790,7 @@ def create_mcp_server(
                 'replacement_memory_id': replacement_memory_id,
                 'unrepointed': [],
                 'repoint_error': str(exc),
-                'repoint_error_type': type(exc).__name__,
+                'repoint_error_type': wire_error_type(exc),
                 'hint': _CITATION_SCAN_FAILED_HINT,
             }, None
 
@@ -2824,7 +2825,7 @@ def create_mcp_server(
             'error_type': 'CitationScanFailed',
             'memory_id': memory_id,
             'scan_error': str(scan_error),
-            'scan_error_type': type(scan_error).__name__,
+            'scan_error_type': wire_error_type(scan_error),
             'hint': _CITATION_SCAN_FAILED_HINT,
         }
 
@@ -2881,7 +2882,7 @@ def create_mcp_server(
                 'error_type': 'CascadeCitationScanIncomplete',
                 'memory_id': memory_id,
                 'scan_error': str(exc),
-                'scan_error_type': type(exc).__name__,
+                'scan_error_type': wire_error_type(exc),
                 'hint': _CASCADE_SCAN_INCOMPLETE_HINT,
             }, []
 
@@ -5903,7 +5904,7 @@ def create_mcp_server(
                 params={'entity_uuid': entity_uuid},
                 result_summary={'found': False},
             )
-            miss = {'error': str(e), 'error_type': type(e).__name__}
+            miss = error_envelope(e)
             if resolved_from_prefix is not None:
                 miss |= {'entity_uuid': entity_uuid, 'resolved_from_prefix': resolved_from_prefix}
             return miss
@@ -5967,7 +5968,7 @@ def create_mcp_server(
                 params=params,
                 result_summary={'found': False},
             )
-            return {'error': str(e), 'error_type': type(e).__name__}
+            return error_envelope(e)
         except Exception as e:
             await _log_read(
                 operation='get_edge_by_uuid',
@@ -6098,7 +6099,7 @@ def create_mcp_server(
                 params=params,
                 result_summary={'found': False},
             )
-            return {'error': str(e), 'error_type': type(e).__name__}
+            return error_envelope(e)
         except Exception as e:
             await _log_read(
                 operation='get_episode_by_uuid',
@@ -7519,11 +7520,7 @@ def create_mcp_server(
                 # refusal costs one id: the loop runs on, because the ids that
                 # CAN fold should, and re-running to fold them later would
                 # re-write the canonical — the +1-per-pass ratchet.
-                failed_deletes.append({
-                    'id': supersede_id,
-                    'error': str(exc),
-                    'error_type': type(exc).__name__,
-                })
+                failed_deletes.append({'id': supersede_id, **error_envelope(exc)})
                 continue
             deleted.append(supersede_id)
 
@@ -7556,11 +7553,7 @@ def create_mcp_server(
                     project_id=project_id, memory_id=supersede_id
                 )
             except Exception as exc:
-                survivor_check_failed.append({
-                    'id': supersede_id,
-                    'error': str(exc),
-                    'error_type': type(exc).__name__,
-                })
+                survivor_check_failed.append({'id': supersede_id, **error_envelope(exc)})
                 continue
             if still_there:
                 survivors.append(supersede_id)

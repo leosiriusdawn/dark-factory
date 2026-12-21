@@ -40,6 +40,8 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from shared.mcp_envelope import wire_error_type
+
 # ``split_managed_metadata`` / ``MEM0_MANAGED_METADATA_KEYS`` — the DECIDED
 # HOME (INV-5 / PRD D12) for "which payload keys are mem0's own".  A raw
 # ``get_memory_by_id`` payload is partitioned with it rather than forwarded
@@ -368,7 +370,7 @@ async def build_grouped_document(
             exc_info=True,
             extra={'project_id': project_id, 'canonical_id': canonical_id},
         )
-        return {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': type(exc).__name__}
+        return {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': wire_error_type(exc)}
 
 
 async def _read_grouped_document(
@@ -538,7 +540,7 @@ def _parent_pointer_markers(
             exc_info=outcome,
             extra={'project_id': project_id, 'parent_id': parent_id},
         )
-        return {PARENT_UNAVAILABLE_KEY: True, 'error_type': type(outcome).__name__}
+        return {PARENT_UNAVAILABLE_KEY: True, 'error_type': wire_error_type(outcome)}
     if not outcome:
         return {PARENT_UNRESOLVED_KEY: True}
     return {}
@@ -901,7 +903,7 @@ async def _group_hits(
                 exc_info=block,
                 extra={'project_id': project_id, 'canonical_id': target_id},
             )
-            block = {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': type(block).__name__}
+            block = {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': wire_error_type(block)}
         block_by_id[target_id] = block
 
     # PIN every child that is about to be swallowed into its parent's block,
@@ -1023,7 +1025,7 @@ async def group_memory_document(
     parent: dict[str, Any] = {'id': parent_id}
     if isinstance(block, Exception):
         # build_grouped_document contains its own faults; belt-and-braces.
-        block = {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': type(block).__name__}
+        block = {CHILDREN_UNAVAILABLE_KEY: True, 'error_type': wire_error_type(block)}
     if block:
         parent.update(block)
     grouped: dict[str, Any] = {'parent': parent}

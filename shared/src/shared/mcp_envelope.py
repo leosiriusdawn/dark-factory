@@ -12,17 +12,26 @@ its text blocks by the same locator ``parse_tool_result`` applies to
 ``result['result']``, so the readers and the parser cannot disagree on which
 blocks hold text.
 
+``McpErrorType`` declares the wire ``error_type`` codes that MCP replies carry
+for exceptions, so a code is never derived from a Python class name a refactor
+may rename (PRD ``plans/review-all-s14-shared-leaves-prd.md`` decision 9).
+``wire_error_type`` resolves an exception's code and ``error_envelope`` renders
+the ``{error, error_type}`` reply every MCP boundary answers with.
+
 Public API::
 
     from shared.mcp_envelope import (
+        error_envelope,
         parse_tool_result,
         resolver_failed,
         tool_error_text,
         tool_text_blocks,
         tool_write_failure,
+        wire_error_type,
         write_failure_reason,
         EnvelopeParseError,
         EnvelopeShape,
+        McpErrorType,
     )
 
 The module is intentionally NOT re-exported from ``shared/__init__.py``.
@@ -39,14 +48,17 @@ from collections.abc import Mapping
 from typing import Any
 
 __all__ = [
+    'error_envelope',
     'parse_tool_result',
     'resolver_failed',
     'tool_error_text',
     'tool_text_blocks',
     'tool_write_failure',
+    'wire_error_type',
     'write_failure_reason',
     'EnvelopeParseError',
     'EnvelopeShape',
+    'McpErrorType',
 ]
 
 logger = logging.getLogger(__name__)
@@ -85,6 +97,75 @@ class EnvelopeShape(enum.StrEnum):
 
     JSON_RPC_ERROR = 'JSON_RPC_ERROR'
     """The JSON-RPC body carries an ``error`` member, so there is no tool result."""
+
+
+# ---------------------------------------------------------------------------
+# McpErrorType — declared wire error codes
+# ---------------------------------------------------------------------------
+
+
+class McpErrorType(enum.StrEnum):
+    """Closed set of the wire ``error_type`` codes an exception class declares.
+
+    A class declares its code as ``error_type: ClassVar[McpErrorType]``, and
+    ``wire_error_type`` reads it. Each value is the string already on the wire,
+    which clients route on, so a value is never renamed: a renamed or
+    subclassed exception keeps its code (PRD review-all-s14 I6, B8).
+    """
+
+    TASKMASTER = 'TaskmasterError'
+    TASK_NOT_FOUND = 'TaskNotFoundError'
+    DUPLICATE_CANDIDATE_KEY = 'DuplicateCandidateKeyError'
+    LEAKED_ENVELOPE_MARKUP = 'LeakedEnvelopeMarkupError'
+    STATUS_WRITE_AUTHORITY = 'StatusWriteAuthorityError'
+    DONE_PROVENANCE_WRITE_AUTHORITY = 'DoneProvenanceWriteAuthorityError'
+    DEFECT_RECORDS_WRITE_AUTHORITY = 'DefectRecordsWriteAuthorityError'
+    DEFERRAL_WRITE_AUTHORITY = 'DeferralWriteAuthorityError'
+    CANCEL_REASON_WRITE_AUTHORITY = 'CancelReasonWriteAuthorityError'
+    LEGACY_CANCEL_REASON_REFUSED = 'LegacyCancelReasonRefusedError'
+    DECLARED_SCOPE_WRITE_AUTHORITY = 'DeclaredScopeWriteAuthorityError'
+    PINNED_PRIORITY_REFUSED = 'PinnedPriorityRefusedError'
+    FOLLOWUP_ITEMS_REFUSED = 'FollowupItemsRefusedError'
+    DEPENDENCY_CYCLE = 'DependencyCycle'
+    METADATA_NOT_AN_OBJECT = 'MetadataNotAnObjectError'
+    METADATA_TOO_DEEP = 'MetadataTooDeepError'
+    APPEND_UNSUPPORTED_FIELD = 'AppendUnsupportedFieldError'
+    NO_FIELDS_TO_UPDATE = 'NoFieldsToUpdateError'
+    DEFECT_WRITE_REFUSED = 'DefectWriteRefused'
+    DEFECT_EVENT_INVALID = 'DefectEventInvalid'
+    DEFECT_REF_MISMATCH = 'DefectRefMismatch'
+    DEFECT_TRANSITION_REFUSED = 'DefectTransitionRefused'
+    DEFECT_REFS_NOT_UNIQUE = 'DefectRefsNotUnique'
+    STORED_DEFECT_RECORDS_MALFORMED = 'StoredDefectRecordsMalformed'
+    DEFECT_TASK_TERMINAL = 'DefectTaskTerminal'
+    DEFECT_REF_NOT_LIVE = 'DefectRefNotLive'
+    DEFECT_CREATION_REFUSED = 'DefectCreationRefused'
+    DUPLICATE_FOLLOWUP_HOLDER = 'DuplicateFollowupHolderError'
+    HOLDER_EDGE_STRIP_REFUSED = 'HolderEdgeStripRefusedError'
+    FOLLOWUP_HOLDER_PROTECTED = 'FollowupHolderProtectedError'
+    HOLDER_PROTECTED = 'HolderProtectedError'
+    PROMOTION_DEFERRED = 'PromotionDeferredError'
+    PATH_HOLD_UNAVAILABLE = 'PathHoldUnavailableError'
+
+
+def wire_error_type(exc: BaseException) -> str:
+    """The wire ``error_type`` code of *exc*.
+
+    The code is the ``McpErrorType`` member that ``type(exc)`` declares as its
+    ``error_type`` class attribute, found by normal inheritance, so a subclass
+    with no declaration of its own keeps its parent's code. Anything else (no
+    attribute, a plain ``str``, a property, an instance attribute) falls back
+    to the class name. That fallback is an open set no client may route on.
+    """
+    declared = getattr(type(exc), 'error_type', None)
+    if isinstance(declared, McpErrorType):
+        return declared.value
+    return type(exc).__name__
+
+
+def error_envelope(exc: BaseException) -> dict[str, str]:
+    """The ``{error, error_type}`` reply an MCP boundary answers for *exc*; both values are plain ``str``."""
+    return {'error': str(exc), 'error_type': wire_error_type(exc)}
 
 
 # ---------------------------------------------------------------------------
