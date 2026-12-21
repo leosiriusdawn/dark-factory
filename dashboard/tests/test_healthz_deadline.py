@@ -154,7 +154,7 @@ def test_budget_validation_cannot_be_bypassed_after_construction():
 
 
 def test_the_default_budget_is_the_shipped_one():
-    assert DEFAULT_HEALTH_BUDGET == HealthBudget(
+    shipped = HealthBudget(
         total_seconds=3.0,
         db_probe_seconds=0.9,
         db_probe_count=3,
@@ -162,6 +162,7 @@ def test_the_default_budget_is_the_shipped_one():
         mcp_ok_grace_seconds=30.0,
         mcp_outstanding_limit_seconds=20.0,
     )
+    assert shipped == DEFAULT_HEALTH_BUDGET
 
 
 def test_probe_verdict_values_and_folds():
