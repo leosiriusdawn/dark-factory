@@ -149,6 +149,7 @@ from orchestrator.lane_lifecycle import (
     AcquireRoute,
     LaneLifecycle,
     LaneLiveness,
+    LaneRecord,
     LaneState,
 )
 from orchestrator.lane_task_dir import archive_root_for, evict_previous_occupant
@@ -7699,6 +7700,17 @@ class GitOps:
             lane, victim_branch, branch_name,
         )
         return lane
+
+    def warm_lane_census(self) -> WarmLanePoolCensus:
+        """Public seam onto :meth:`_assemble_warm_lane_census`, the one census source."""
+        return self._assemble_warm_lane_census()
+
+    def lane_records(self) -> dict[str, LaneRecord]:
+        """Every durable ``.lane-state`` record, keyed by lane name.
+
+        May raise ``OSError`` when a record file cannot be read.
+        """
+        return self._lane_lifecycle.all_records()
 
     def _assemble_warm_lane_census(self) -> WarmLanePoolCensus:
         """Assemble the typed warm-lane pool census (PRD α / W2a).

@@ -22,6 +22,9 @@ from orchestrator.lane_lifecycle import LaneState as DurableLaneState
 from orchestrator.warm_lane_pool import LaneState
 from orchestrator.warm_lane_status import read_warm_lane_status
 
+# Every test builds a real repo (git spawns).
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def git_ops(tmp_path: Path) -> GitOps:
