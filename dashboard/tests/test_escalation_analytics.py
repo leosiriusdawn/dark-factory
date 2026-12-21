@@ -313,7 +313,7 @@ def build_golden_archive(esc_dir: Path, now: datetime) -> dict:
         'status': 'resolved', 'level': 0,
         'resolved_at': _iso(now - timedelta(days=7)),
         'resolved_by': 'interactive',  # tier=human; unstamped -> actionable inferred
-        'resolution_action': 'fix_forward',
+        'resolution_action': 'resume',
         # row-10 field: 18h after filing (timestamp=-8d), 6h before
         # resolution (resolved_at=-7d) -> filed_to_triaged=64800s,
         # triaged_to_resolved=21600s.
@@ -358,7 +358,7 @@ def build_golden_archive(esc_dir: Path, now: datetime) -> dict:
         'status': 'resolved', 'level': 2,
         'resolved_at': _iso(now - timedelta(days=5) + timedelta(hours=3)),
         'resolved_by': 'interactive',  # tier=human; unstamped -> actionable inferred
-        'resolution_action': 'design_ruling',
+        'resolution_action': 'close_only',
         'members': ['esc-104-0'],
     }
     # L1->L2 cluster #2: esc-105-0 (pending L1 member) under esc-105-1 (L2).
@@ -754,11 +754,11 @@ class TestAggregateProjectWorkflow:
 
         # action_mix: terminal resolution_action, None -> 'unspecified'.
         # 101-1 & 103-1 carry no resolution_action key -> unspecified;
-        # 102-1 -> fix_forward; 104-1 -> design_ruling; 105-1 -> restart.
+        # 102-1 -> resume; 104-1 -> close_only; 105-1 -> restart.
         assert workflow['action_mix'] == {
             'unspecified': 2,
-            'fix_forward': 1,
-            'design_ruling': 1,
+            'resume': 1,
+            'close_only': 1,
             'restart': 1,
         }
 
