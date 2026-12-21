@@ -41,7 +41,7 @@ from _resolve_issue_call import call_resolve_issue
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import ActorClass, is_legal_transition
 
-from escalation.action_effects import ACTION_EFFECTS, ANY, TaskEffect, effect_for
+from escalation.action_effects import ACTION_EFFECTS, ANY, RESOLVE_ACTIONS, TaskEffect, effect_for
 
 # PROMOTE_ALLOWED/ROLE_LEVEL_ALLOWLIST are the C2-C4 authority tables under
 # test; C2-C4 mostly drive them indirectly over HTTP (by identity string),
@@ -655,14 +655,13 @@ class TestCompositionSharedEffectForTable:
     escalation server's resolve_issue (B5) and the orchestrator harness's
     _on_escalation_resolved (comp-2 harness face, step-11)."""
 
-    _RESOLVE_ACTIONS = ('resume', 'restart', 'park', 'abandon', 'close_only')
     _LEVELS = (0, 1, 2)
     # Includes 'milestone_gate', a category outside the original agent set
     # (G6 archive verification) — proves category never narrows legality.
     _CATEGORIES = ('scope_violation', 'milestone_gate')
 
     def test_all_five_actions_resolve_across_level_and_category(self) -> None:
-        for action in self._RESOLVE_ACTIONS:
+        for action in RESOLVE_ACTIONS:
             for level in self._LEVELS:
                 for category in self._CATEGORIES:
                     effect = effect_for(action, level, category)

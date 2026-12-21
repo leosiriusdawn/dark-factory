@@ -14,6 +14,7 @@ Step-1 (Pair A) — legacy mapping + close_only no-op + dispatch skeleton:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 from collections import Counter, defaultdict
@@ -24,7 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import wire_scheduler_liveness_mock
 from escalation.abandon_children import ABANDON_REASON_NOTE, child_row_evidence
-from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE, TaskEffect
+from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
@@ -1190,7 +1191,7 @@ class TestActionEffectsTableCoupling:
 
         with patch.dict(
             ACTION_EFFECTS,
-            {(action, ANY, ANY): TaskEffect(TABLE_SENTINEL_TARGET, orig.workflow_disposition)},
+            {(action, ANY, ANY): dataclasses.replace(orig, target_status=TABLE_SENTINEL_TARGET)},
         ):
             harness._on_escalation_resolved(esc)
             await asyncio.gather(*list(harness._background_tasks))
@@ -1216,7 +1217,12 @@ class TestActionEffectsTableCoupling:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
         with patch.dict(
-            ACTION_EFFECTS, {('resume', ANY, ANY): TaskEffect('pending', WORKFLOW_NONE)},
+            ACTION_EFFECTS,
+            {
+                ('resume', ANY, ANY): dataclasses.replace(
+                    ACTION_EFFECTS[('resume', ANY, ANY)], workflow_disposition=WORKFLOW_NONE,
+                ),
+            },
         ):
             harness._on_escalation_resolved(esc)
             await asyncio.gather(*list(harness._background_tasks))
@@ -1275,7 +1281,7 @@ class TestActionEffectsTableCoupling:
 
         with patch.dict(
             ACTION_EFFECTS,
-            {('resume', ANY, ANY): TaskEffect(TABLE_SENTINEL_TARGET, orig.workflow_disposition)},
+            {('resume', ANY, ANY): dataclasses.replace(orig, target_status=TABLE_SENTINEL_TARGET)},
         ):
             harness._on_escalation_resolved(esc)
             await asyncio.gather(*list(harness._background_tasks))
