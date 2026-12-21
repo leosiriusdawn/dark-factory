@@ -111,9 +111,10 @@ def zcode_cli_config(
     See plans/zcode-harness-probe-2026-11.md §"MCP startup window".
     """
     relay_entries = {relay.name: relay.relay_entry() for relay in relays}
+    configured: Mapping[str, Mapping[str, Any]] = (mcp_config or {}).get('mcpServers', {})
     servers = {
         name: _zcode_mcp_server(name, relay_entries.get(name, server))
-        for name, server in (mcp_config or {}).get('mcpServers', {}).items()
+        for name, server in configured.items()
     }
     return {'features': {'mcp': bool(servers)}, 'mcp': {'servers': servers}}
 
