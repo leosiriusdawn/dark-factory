@@ -532,37 +532,31 @@ class TestReplyFailuresAreTyped:
 
 
 class TestInvalidateSession:
-    """Unit tests for the public invalidate_session helper.
+    """``invalidate_session`` evicts one url's cached session.
 
-    Each test relies on the module-scoped _clean_sessions autouse fixture
-    (defined above) to guarantee a clean _sessions dict before and after.
+    Observed at the public seam, as in :class:`TestEvictionMatrix`: once the
+    session is evicted, the next call on the same client re-runs the handshake,
+    so the stub sees a second ``initialize`` post.
     """
 
-    def test_removes_cached_entry(self):
-        """invalidate_session removes an existing entry keyed to the base URL."""
-        from dashboard.data.mcp_client import _get_session, _sessions, invalidate_session
+    URL = 'http://x:8000'
 
-        _get_session(httpx.AsyncClient(), 'http://x:8000')
-        assert 'http://x:8000' in _sessions
+    @pytest.mark.parametrize(
+        'evicted_as', [URL, f'{URL}/'], ids=['same-url', 'trailing-slash'],
+    )
+    async def test_the_next_call_reopens_the_session(self, evicted_as):
+        handler = SessionAwareHandler({'ok': True})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await mcp_tool_call(client, self.URL, 'get_status', {})
+            mcp_client.invalidate_session(evicted_as)
+            await mcp_tool_call(client, self.URL, 'get_status', {})
 
-        invalidate_session('http://x:8000')
-        assert 'http://x:8000' not in _sessions
-
-    def test_trailing_slash_normalized(self):
-        """invalidate_session with trailing slash removes entry keyed without slash."""
-        from dashboard.data.mcp_client import _get_session, _sessions, invalidate_session
-
-        # _get_session strips trailing slashes, so the key has none.
-        _get_session(httpx.AsyncClient(), 'http://x:8000')
-        assert 'http://x:8000' in _sessions
-
-        # Caller passes URL with trailing slash — should still work.
-        invalidate_session('http://x:8000/')
-        assert 'http://x:8000' not in _sessions
+        assert _initialize_posts(handler) == 2, (
+            f'invalidate_session({evicted_as!r}) must evict the session opened '
+            f'for {self.URL!r}, so the next call re-runs the handshake'
+        )
 
     def test_unknown_url_is_no_op(self):
         """invalidate_session with a URL not in the cache does not raise."""
-        from dashboard.data.mcp_client import invalidate_session
-
         # Must not raise — idempotent by design.
-        invalidate_session('http://unknown:9999')
+        mcp_client.invalidate_session('http://unknown:9999')
