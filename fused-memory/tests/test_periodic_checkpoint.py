@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -32,10 +34,18 @@ from shared.cost_store import CostStore
 from shared.project_layout import scheduler_overrides_db
 from shared.scheduler_overrides import OverrideStore
 
+from fused_memory.config.triage_audit import TriageAuditConfig
+from fused_memory.maintenance.triage_audit_ledger import (
+    AuditLedger,
+    AuditLedgerFault,
+    AuditLedgerUnavailable,
+    ledger_path,
+)
 from fused_memory.server import background_loops
 from fused_memory.server.background_loops import checkpoint_overrides_if_exists
 from fused_memory.server.wal_status import CHECKPOINT_STATUS
 from fused_memory.services.overreach_shadow import SIDECAR_FILENAME, OverreachShadowStore
+from fused_memory.services.triage_store import TriageStore
 
 
 @pytest.fixture(autouse=True)
@@ -609,3 +619,82 @@ async def test_loop_without_a_growth_alarm_still_checkpoints():
     )
 
     assert set(events) == {'checkpoint'}
+
+
+# ---------------------------------------------------------------------------
+# The write-triage stores (review finding c15dde281e3e91de)
+# ---------------------------------------------------------------------------
+
+
+def _triage_store(data_dir: Path) -> TriageStore:
+    return TriageStore.in_data_dir(data_dir, replay_window=timedelta(days=1))
+
+
+@pytest.mark.asyncio
+async def test_an_open_triage_store_checkpoints_and_a_closed_one_answers_unavailable(
+    tmp_path: Path,
+) -> None:
+    store = _triage_store(tmp_path)
+    assert await store.checkpoint() == CheckpointResult.unavailable()
+
+    await store.open()
+    try:
+        result = await store.checkpoint()
+        assert isinstance(result, CheckpointResult)
+        assert result.busy == 0
+    finally:
+        await store.close()
+
+    assert await store.checkpoint() == CheckpointResult.unavailable()
+
+
+def test_the_audit_ledger_checkpoints_and_refuses_once_closed(tmp_path: Path) -> None:
+    ledger = AuditLedger(ledger_path(tmp_path), config=TriageAuditConfig())
+    try:
+        result = ledger.checkpoint()
+        assert isinstance(result, CheckpointResult)
+        assert result.busy == 0
+    finally:
+        ledger.close()
+
+    with pytest.raises(AuditLedgerUnavailable) as refused:
+        ledger.checkpoint()
+    assert refused.value.reason is AuditLedgerFault.STORAGE
+
+
+def test_collect_targets_without_triage_targets_is_unchanged() -> None:
+    def names(targets: list[tuple[str, object]]) -> list[str]:
+        return [name for name, _ in targets]
+
+    omitted = _collect_targets(known_projects={'p': '/p'})
+    assert names(omitted) == ['overrides:p']
+    assert names(_collect_targets(known_projects={'p': '/p'}, triage_targets=())) == names(omitted)
+
+
+@pytest.mark.asyncio
+async def test_collect_targets_appends_the_triage_stores_and_the_cycle_checkpoints_them(
+    tmp_path: Path,
+) -> None:
+    store = _triage_store(tmp_path)
+    await store.open()
+    ledger = AuditLedger(ledger_path(tmp_path), config=TriageAuditConfig())
+    try:
+        baseline = _collect_targets(known_projects={'p': str(tmp_path / 'p')})
+        targets = _collect_targets(
+            known_projects={'p': str(tmp_path / 'p')},
+            triage_targets=[
+                ('write_triage', store.checkpoint),
+                ('write_triage_audit', functools.partial(asyncio.to_thread, ledger.checkpoint)),
+            ],
+        )
+        assert [name for name, _ in targets] == [
+            *(name for name, _ in baseline), 'write_triage', 'write_triage_audit',
+        ]
+
+        await background_loops._run_checkpoint_cycle(targets)
+
+        for name in ('write_triage', 'write_triage_audit'):
+            assert CHECKPOINT_STATUS[name]['busy'] >= 0, CHECKPOINT_STATUS[name]
+    finally:
+        ledger.close()
+        await store.close()
