@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from shared.invocation_outcome import CapHit, classify_invocation
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.agy_backend import (
+    AgyBucket,
     AgyQuota,
     AgyRunHome,
     AgySignin,
@@ -428,6 +430,9 @@ RESULT_USAGE = {
     'cache_read_tokens': 7059, 'total_tokens': 2387,
 }
 RESET = '2026-12-18T21:41:08Z'
+RESET_AT = datetime(2026, 12, 18, 21, 41, 8, tzinfo=UTC)
+WEEKLY_RESET = '2026-12-22T00:00:00Z'
+WEEKLY_RESET_AT = datetime(2026, 12, 22, tzinfo=UTC)
 
 
 def _cost_of(uncached_input: int, output: int, cached_input: int) -> float:
@@ -509,21 +514,24 @@ def _parsed_usage(document: dict) -> AgyQuota:
     return quota
 
 
-def _bucket(bucket_id: str, window: str, remaining: float | None) -> dict:
-    bucket: dict[str, object] = {'id': bucket_id, 'name': bucket_id, 'description': '', 'window': window,
-              'reset_time': RESET}
+def _bucket(bucket_id: str, window: str, remaining: float | None, reset: str | None = RESET) -> dict:
+    """One usage bucket; *reset* None leaves its reset_time out."""
+    bucket: dict[str, object] = {'id': bucket_id, 'name': bucket_id, 'description': '', 'window': window}
+    if reset is not None:
+        bucket['reset_time'] = reset
     if remaining is not None:
         bucket['remaining_fraction'] = remaining
     return bucket
 
 
 def _usage_document(*, gemini_5h: float | None = 0.66, gemini_weekly: float | None = 0.66,
-                    third_party_5h: float | None = 1.0) -> dict:
+                    third_party_5h: float | None = 1.0, gemini_5h_reset: str | None = RESET,
+                    gemini_weekly_reset: str | None = RESET) -> dict:
     return {'command': {'data': {'groups': [
         {'name': 'Gemini Models',
          'description': 'Quota is consumed proportionally to the cost of the tokens.',
-         'buckets': [_bucket('gemini-weekly', 'weekly', gemini_weekly),
-                     _bucket('gemini-5h', '5h', gemini_5h)]},
+         'buckets': [_bucket('gemini-weekly', 'weekly', gemini_weekly, gemini_weekly_reset),
+                     _bucket('gemini-5h', '5h', gemini_5h, gemini_5h_reset)]},
         {'name': 'Claude and GPT models', 'description': '',
          'buckets': [_bucket('3p-weekly', 'weekly', 1.0),
                      _bucket('3p-5h', '5h', third_party_5h)]},
@@ -688,7 +696,28 @@ class TestParseAgyStreamQuota:
         assert 'gemini-5h' in result.output
         assert RESET in result.output
         assert 'model request failed' in result.output
-        assert isinstance(classify_invocation(result, strict_confirm=True, backend='gemini'), CapHit)
+        assert result.provider_retry_at == RESET_AT
+        outcome = classify_invocation(result, strict_confirm=True, backend='gemini')
+        assert isinstance(outcome, CapHit)
+        assert outcome.resets_at == RESET_AT
+
+    def test_a_marker_only_refusal_names_no_reset(self):
+        result = _parse(self._failed_run(error='request failed: RESOURCE_EXHAUSTED'), quota=None)
+        assert result.api_error_status == 429
+        assert result.provider_retry_at is None
+        outcome = classify_invocation(result, strict_confirm=True, backend='gemini')
+        assert isinstance(outcome, CapHit)
+        assert outcome.resets_at is None
+
+    def test_a_failure_with_headroom_names_no_reset(self):
+        assert _parse(self._failed_run(), quota=_quota()).provider_retry_at is None
+
+    def test_a_success_names_no_reset(self):
+        result = _parse(
+            _run(_stream(_init_event(), *_steps(), _result_event())), quota=_quota(gemini_5h=0),
+        )
+        assert result.success is True
+        assert result.provider_retry_at is None
 
     def test_an_exhausted_third_party_bucket_is_not_a_gemini_refusal(self):
         result = _parse(self._failed_run(), quota=_quota(third_party_5h=0))
@@ -763,6 +792,50 @@ class TestParseAgyUsage:
         quota = _parsed_usage(_usage_document(gemini_5h=0.0, third_party_5h=0.0))
         assert [(bucket.id, bucket.remaining_fraction, bucket.reset_time)
                 for bucket in quota.exhausted_buckets()] == [('gemini-5h', 0.0, RESET)]
+
+    def test_an_exhausted_bucket_s_reset_is_its_resets_at(self):
+        quota = _parsed_usage(_usage_document(gemini_5h=0.0))
+        assert quota.exhausted_buckets()[0].resets_at == RESET_AT
+
+    @pytest.mark.parametrize('reset_time', ['2026-12-18T21:41:08', 'soon', None])
+    def test_a_naive_unparseable_or_absent_reset_is_unknown(self, reset_time):
+        bucket = AgyBucket(
+            group='Gemini Models', id='gemini-5h', window='5h', remaining_fraction=0.0,
+            reset_time=reset_time,
+        )
+        assert bucket.resets_at is None
+
+    def test_an_absent_reset_in_the_document_is_unknown(self):
+        quota = _parsed_usage(_usage_document(gemini_5h=0.0, gemini_5h_reset=None))
+        assert quota.exhausted_buckets()[0].resets_at is None
+
+    def test_every_exhausted_bucket_resets_by_the_latest_reset(self):
+        quota = _parsed_usage(_usage_document(
+            gemini_5h=0.0, gemini_weekly=0.0, gemini_weekly_reset=WEEKLY_RESET,
+        ))
+        assert quota.exhausted_until() == WEEKLY_RESET_AT
+
+    def test_only_the_exhausted_buckets_count(self):
+        quota = _parsed_usage(_usage_document(gemini_5h=0.0, gemini_weekly_reset=WEEKLY_RESET))
+        assert quota.exhausted_until() == RESET_AT
+
+    @pytest.mark.parametrize('unknown', [None, 'soon'])
+    def test_an_unknown_reset_beside_a_known_one_yields_the_known_one(self, unknown):
+        quota = _parsed_usage(_usage_document(
+            gemini_5h=0.0, gemini_weekly=0.0, gemini_weekly_reset=unknown,
+        ))
+        assert quota.exhausted_until() == RESET_AT
+
+    def test_no_exhausted_bucket_names_no_reset(self):
+        assert _parsed_usage(_usage_document()).exhausted_until() is None
+
+    def test_no_known_reset_names_none(self):
+        quota = _parsed_usage(_usage_document(gemini_5h=0.0, gemini_5h_reset='soon'))
+        assert quota.exhausted_until() is None
+
+    def test_an_exhausted_third_party_bucket_is_ignored(self):
+        quota = _parsed_usage(_usage_document(third_party_5h=0.0))
+        assert quota.exhausted_until() is None
 
     def test_a_bucket_without_a_remaining_fraction_is_not_exhausted(self):
         quota = _parsed_usage(_usage_document(gemini_5h=None))
