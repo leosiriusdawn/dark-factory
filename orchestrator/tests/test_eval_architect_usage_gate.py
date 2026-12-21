@@ -20,7 +20,7 @@ from _architect_eval_harness import (
 )
 from _architect_plan_shapes import well_formed_plan
 from _campaign_gate_helpers import eval_base_config
-from _eval_refusal import REFUSAL_TEXT, refused_agent_result
+from _eval_refusal import REFUSAL_TEXT, answered, refused_agent_result
 
 from orchestrator.evals.metrics import RoleUnderTest
 
@@ -228,6 +228,37 @@ class TestArchitectEvalCapFailover:
         assert 'disallowed_tools' in kw
         assert 'env_overrides' in kw
         assert kw['mcp_config'] is not None
+
+    async def test_a_capped_plan_judge_fails_over_on_the_cells_gate(self):
+        """The plan judge rides the cell's gate, so its cap costs a retry on another account.
+
+        Since task 14766 an ungated judge also waits a cap out and re-dispatches,
+        but it carries no account token. Two attempts on two different accounts
+        of the cell's own gate is what only riding that gate produces (task 14765).
+        """
+        from orchestrator.evals.judge import judge_plan_quality
+
+        judge_invoke = AsyncMock(side_effect=[
+            refused_agent_result(cost_usd=0.0),
+            answered({'plan_quality': 0.6, 'per_criterion': {}, 'reasoning': 'ok'}, cost_usd=0.5),
+        ])
+        with patch('orchestrator.evals.judge.invoke_agent', judge_invoke):
+            result, _mocks = await run_architect_eval_hermetic(
+                self._cfg(),
+                produced_plan=well_formed_plan(),
+                usage_gate=_two_account_gate(),
+                arch_result=_healthy_agent_result(),
+                judge_side_effect=judge_plan_quality,
+            )
+
+        assert judge_invoke.await_count == 2
+        tokens = [call.kwargs.get('oauth_token') for call in judge_invoke.call_args_list]
+        assert tokens == ['tok-a', 'tok-b']
+        assert result.metrics['plan_quality'] == 0.6
+        assert result.metrics['invocation_errors'] is None
+        assert result.metrics['judge_invocations'] == 1
+        assert result.metrics['judge_cost_usd'] == pytest.approx(0.5)
+        assert result.metrics['cap_tainted'] is False
 
 
 def _one_account_gate():

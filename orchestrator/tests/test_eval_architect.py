@@ -62,7 +62,6 @@ from orchestrator.evals.architect_eval import (
 )
 from orchestrator.evals.cell_run_limit import WallClockLimit
 from orchestrator.evals.configs import EvalConfig
-from orchestrator.evals.eval_gate import GATE_UNSET
 from orchestrator.evals.fixture_gate import fixture_final_gate, fixture_task_gate
 from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import (
@@ -1777,7 +1776,6 @@ def _sandbox_cell_deps(tmp_path: Path, worktree: Path, invoke: AsyncMock) -> Arc
         cleanup_worktree=AsyncMock(),
         build_prompt=AsyncMock(return_value='ARCH PROMPT'),
         invoke=invoke,
-        gate_factory=AsyncMock(return_value=None),
     )
 
 
@@ -1788,7 +1786,7 @@ async def _run_sandbox_cell(
         task, EvalConfig('probe', 'claude', 'sonnet', 'high'),
         _sandbox_cell_deps(tmp_path, worktree, invoke),
         build_orch_config=lambda: orch,
-        usage_gate=GATE_UNSET,
+        usage_gate=None,
         timeout_minutes=60,
     )
 

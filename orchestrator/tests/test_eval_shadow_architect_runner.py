@@ -25,6 +25,8 @@ from _workflow_helpers import PLAN
 from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult, CliSubtype
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
+from shared.testing import make_gate_mock
+from shared.usage_gate import UsageGate
 
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.token_pricing import TokenUsage
@@ -163,11 +165,11 @@ class _Rig:
 
     def runner(
         self, architect: _Architect, *, clock: Callable[[], datetime] | None = None,
-        chatgpt_login: Callable[[], bool] | None = None,
+        chatgpt_login: Callable[[], bool] | None = None, usage_gate: UsageGate | None = None,
     ) -> ArchitectShadowRunner:
         return ArchitectShadowRunner(
             self.base,
-            usage_gate=None,
+            usage_gate=usage_gate,
             results=self.results,
             verify_commands=lambda _project: dict(_GATES),
             invoke=architect,
@@ -235,6 +237,23 @@ async def test_run_asks_the_architect_once_in_the_prepared_worktree_and_carries_
     assert outcome.served_model == _SERVED_MODEL
     assert consequence_leg_warranted(outcome.metrics)
     assert worktree.is_dir()
+
+
+@pytest.mark.asyncio
+async def test_the_runners_gate_is_the_plan_judges_gate(rig: _Rig) -> None:
+    """The architect and the plan judge ride the runner's one borrowed gate (task 14765)."""
+    gate = make_gate_mock()
+    architect = _Architect(plan=_planned())
+    shadow = rig.runner(architect, usage_gate=gate)
+    request = rig.request()
+    worktree = await shadow.prepare(request)
+
+    await shadow.run(request, worktree)
+
+    rig.judge.assert_awaited_once()
+    assert rig.judge.call_args.kwargs['usage_gate'] is gate
+    assert [call['oauth_token'] for call in architect.calls] == ['tok']
+    gate.shutdown.assert_not_awaited()
 
 
 @pytest.mark.asyncio
