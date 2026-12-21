@@ -40,13 +40,26 @@ stamps ``triaged_by == ''``. Both halves are pinned in
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, TypedDict
 
 from fastmcp import Client
 from fastmcp.client.client import CallToolResult
 from fastmcp.client.transports import StreamableHttpTransport
 
 from escalation.models import IDENTITY_HEADER, LEVELS_HEADER
+
+
+class CapabilityKwargs(TypedDict, total=False):
+    """The ``levels=`` / ``identity=`` keywords, as a mapping a caller ``**``-unpacks.
+
+    Annotate such a mapping with this rather than leaving it a ``dict[str, str]``:
+    the type checker matches a plain dict's values against EVERY keyword of
+    :func:`escalation_http_call`, ``headers: Mapping[str, str]`` included, and
+    rejects a ``str``, while a TypedDict names only the keys it carries.
+    """
+
+    levels: str | None
+    identity: str | None
 
 
 def capability_headers(

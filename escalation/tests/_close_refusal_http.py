@@ -13,14 +13,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Unpack
 
-from _escalation_http import escalation_http_call
+from _escalation_http import CapabilityKwargs, escalation_http_call
 
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-WATCHER_HEADERS = {'levels': '0,1', 'identity': 'orchestrator-escalation-watcher-auto'}
+WATCHER_HEADERS: CapabilityKwargs = {'levels': '0,1', 'identity': 'orchestrator-escalation-watcher-auto'}
 STALE = 'stale_task_scoped'
 
 
@@ -58,7 +58,7 @@ async def resolve(
     *,
     resolution: str,
     action: str = 'close_only',
-    **headers: str | None,
+    **headers: Unpack[CapabilityKwargs],
 ) -> dict[str, Any]:
     """``resolve_issue`` on *escalation_id* as the seat *headers* name, classed ``benign``."""
     return await escalation_http_call(

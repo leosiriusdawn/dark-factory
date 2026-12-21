@@ -9,7 +9,7 @@ the record itself, used to archive it and unhalt the queue with no human ruling.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Unpack
 
 import pytest
 from _close_refusal_http import (
@@ -20,7 +20,7 @@ from _close_refusal_http import (
     resolve,
     served_queue,
 )
-from _escalation_http import escalation_http_call
+from _escalation_http import CapabilityKwargs, escalation_http_call
 from _escalation_seed import seed_cancel_children_residue, seed_escalation
 
 from escalation.authority import COORDINATOR_IDENTITY, EXECUTOR_IDENTITY, ClassSwitch
@@ -56,7 +56,7 @@ async def _promote_alone(base_url: str, member: Escalation, category: str) -> st
 
 
 async def _resolve(
-    base_url: str, escalation_id: str, *, action: str = 'close_only', **headers: str | None,
+    base_url: str, escalation_id: str, *, action: str = 'close_only', **headers: Unpack[CapabilityKwargs],
 ) -> dict[str, Any]:
     return await resolve(base_url, escalation_id, resolution=_DONE, action=action, **headers)
 

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, TypeGuard
 
 import pytest
-from _escalation_http import escalation_http_call, escalation_http_rows
+from _escalation_http import CapabilityKwargs, escalation_http_call, escalation_http_rows
 from _escalation_seed import seed_cancel_children_residue, seed_escalation
 from shared.testing_skill_fences import fenced_blocks
 
@@ -31,7 +31,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 _SKILL = Path(__file__).resolve().parents[2] / 'skills' / 'escalation-watcher-auto' / 'SKILL.md'
 _PREDICATE = 'is_residue'
 _PROMOTE = 'mcp__escalation__promote_to_l2'
-_WATCHER_HEADERS = {'levels': '0,1', 'identity': 'orchestrator-escalation-watcher-auto'}
+_WATCHER_HEADERS: CapabilityKwargs = {'levels': '0,1', 'identity': 'orchestrator-escalation-watcher-auto'}
 _EVAL_BUILTINS = {'str': str, 'len': len, 'bool': bool, 'sorted': sorted}
 _PARENT = '91001'
 _OTHER_PARENT = '91002'

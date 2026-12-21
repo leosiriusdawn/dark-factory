@@ -10,10 +10,10 @@ holding it used to cascade-close the record with its children undecided.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Unpack
 
 import pytest
-from _escalation_http import escalation_http_call
+from _escalation_http import CapabilityKwargs, escalation_http_call
 from _escalation_seed import seed_cancel_children_residue, seed_escalation
 
 from escalation.authority import COORDINATOR_IDENTITY, EXECUTOR_IDENTITY, ClassSwitch
@@ -24,7 +24,7 @@ from escalation.queue import EscalationQueue
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _REFUSED = 'cancel_children_residue_requires_late_disposition'
-_WATCHER_HEADERS = {'levels': '0,1', 'identity': 'orchestrator-escalation-watcher-auto'}
+_WATCHER_HEADERS: CapabilityKwargs = {'levels': '0,1', 'identity': 'orchestrator-escalation-watcher-auto'}
 _STALE = 'stale_task_scoped'
 _PARENT = '91001'
 _CANCELLED = f'get_task {_PARENT}: status=cancelled'
@@ -52,7 +52,7 @@ async def _promote_alone(base_url: str, member: Escalation) -> str:
 
 
 async def _resolve(
-    base_url: str, escalation_id: str, *, action: str = 'close_only', **headers: str | None,
+    base_url: str, escalation_id: str, *, action: str = 'close_only', **headers: Unpack[CapabilityKwargs],
 ) -> dict[str, Any]:
     return await escalation_http_call(
         base_url, 'resolve_issue', **headers,
