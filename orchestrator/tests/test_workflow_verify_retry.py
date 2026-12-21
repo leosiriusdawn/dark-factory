@@ -245,6 +245,49 @@ class TestOpaqueTimeoutFastFail:
         assert verify_mock.await_count == config.max_verify_attempts
 
 
+@pytest.mark.asyncio
+class TestVerifyAttemptsCountsEveryFailedAttempt:
+    """``metrics.verify_attempts`` counts every failed verify that consumed
+    verify budget, including the one that ends the loop BLOCKED (task 5353).
+
+    It is the source of ``task_results.verify_attempts``; a task blocked on
+    its last allowed failure must not read one short, and a task blocked on
+    its first failure must not read like a task whose verify never failed.
+    """
+
+    async def _blocked_workflow(
+        self, config, git_ops, task_assignment, monkeypatch, results: list[VerifyResult],
+    ) -> TaskWorkflow:
+        wt_info = await git_ops.create_worktree(task_assignment.task_id)
+        workflow, _artifacts = _make_workflow(config, git_ops, task_assignment, wt_info.path)
+        workflow._inter_iteration_rebase = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        monkeypatch.setattr(
+            'orchestrator.workflow.run_scoped_verification', AsyncMock(side_effect=results),
+        )
+        assert await _run_verify_loop(workflow) == WorkflowOutcome.BLOCKED
+        return workflow
+
+    async def test_a_task_blocked_at_the_verify_cap_counts_every_failed_attempt(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow = await self._blocked_workflow(
+            config, git_ops, task_assignment, monkeypatch,
+            [_actionable_test_failure_result() for _ in range(config.max_verify_attempts)],
+        )
+
+        assert workflow.metrics.verify_attempts == config.max_verify_attempts
+
+    async def test_an_opaque_timeout_block_counts_its_failed_attempts(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        workflow = await self._blocked_workflow(
+            config, git_ops, task_assignment, monkeypatch,
+            [_opaque_timeout_result() for _ in range(3)],
+        )
+
+        assert workflow.metrics.verify_attempts == 2
+
+
 def _passing_result() -> VerifyResult:
     return VerifyResult(
         passed=True,

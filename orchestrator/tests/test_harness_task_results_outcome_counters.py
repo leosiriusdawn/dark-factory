@@ -156,3 +156,19 @@ async def test_a_cancelled_run_persists_its_interrupted_phase(
     await _run_and_persist(rig, cancelled, WorkflowMetrics())
 
     assert _persisted_row(rig.db_path).block_phase == 'verify'
+
+
+async def test_verify_attempts_on_the_metrics_reach_the_row(
+    tmp_path: Path, mock_orch_config: MagicMock,
+) -> None:
+    rig = _rig(tmp_path, mock_orch_config)
+    blocked = TerminalReport(
+        outcome=WorkflowOutcome.BLOCKED, reason='verify failed', phase=WorkflowState.BLOCKED,
+        detail='', category=None, blocked_from_phase=WorkflowState.VERIFY,
+    )
+
+    await _run_and_persist(rig, blocked, WorkflowMetrics(verify_attempts=5))
+
+    row = _persisted_row(rig.db_path)
+    assert row.verify_attempts == 5
+    assert row.block_phase == 'verify'
