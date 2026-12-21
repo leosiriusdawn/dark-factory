@@ -22,12 +22,12 @@ pass.
 * CANARY tests delivery and safety on the treated arm only. Controls are
   reported, never scored. A treated harm stops at once, and cumulative
   treated health is enforced from the twentieth treated write.
-* FULL stops at once on harm or lost instrumentation, and on evidence or an
-  unreadable audit still owed after 72 h. Look j covers exactly the first 1000·2^(j−1)
-  treated writes, and stops on a one-sided whole-parent bound at tail
-  0.01/(j(j+1)) once it holds 30 changes and 10 previews. A look scores
-  re-owed evidence on the op's last resolved answers; only evidence never
-  resolved defers it.
+* FULL stops at once on harm, lost instrumentation or a lost per-write cost
+  measurement, and on evidence or an unreadable audit still owed after 72 h.
+  Look j covers exactly the first 1000·2^(j−1) treated writes, and stops on a
+  one-sided whole-parent bound at tail 0.01/(j(j+1)) once it holds 30 changes
+  and 10 previews. A look scores re-owed evidence on the op's last resolved
+  answers; only evidence never resolved defers it.
 """
 
 from __future__ import annotations
@@ -1180,7 +1180,7 @@ def _full(ctx: _Context) -> RolloutDecision:
     due = [op for op in live if op.settled_at <= now - policy.evidence_grace]
     if expired := [*_owed(overdue), *unreadable.expired]:
         return ctx.decide(GateOutcome.STOP, _expired(expired), metrics)
-    # Every due write's own delivery check fails closed whatever the window's size;
+    # Every due change's own duplicate and delivery checks fail closed whatever the window's size;
     # only the sample-rate limits below wait for enough recent writes.
     if unchecked := _unchecked([op for op in due if op.changed], delivery=True):
         return ctx.decide(GateOutcome.STOP, unchecked, metrics)
