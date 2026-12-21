@@ -19,7 +19,7 @@ from _mem0_intent_fixtures import (
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
 from fused_memory.config.schema import WriteJournalConfig
-from fused_memory.server.grouped_read import PARENT_ID_KEY
+from fused_memory.memory_metadata import PARENT_ID_KEY
 from fused_memory.services.write_journal import (
     OPERATOR_TELEMETRY_QUERY,
     JournaledAdd,

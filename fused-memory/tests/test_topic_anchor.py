@@ -295,16 +295,6 @@ class TestSelectCanonicalPayload:
                 payloads, allowed_categories=None, include_planned=False
             ) is None, f'child-shaped {kind} must not be pinned'
 
-    def test_child_kinds_matches_the_grouped_read_registry(self):
-        """Anti-drift pin on a duplication that task 6720 removes.
-
-        The constant is restated locally until then; this assertion is what
-        stops the two copies drifting apart silently.
-        """
-        from fused_memory.server.grouped_read import CHILD_KINDS
-
-        assert _CHILD_KINDS == CHILD_KINDS
-
     def test_child_kind_without_parent_id_is_not_child_shaped(self):
         """BOTH halves are required — a kind alone cannot be suppressed upward."""
         for parent_id in (..., '', None, 7, []):

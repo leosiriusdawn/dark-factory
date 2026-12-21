@@ -35,7 +35,7 @@ from fused_memory.config.schema import FusedMemoryConfig, LinkHealConfig
 from fused_memory.maintenance.link_adjudicator import AdjudicationFailure, LinkVerdict
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.link_heal_store import text_sha256
-from fused_memory.server.grouped_read import SIGHTING_KIND
+from fused_memory.memory_metadata import SIGHTING_KIND
 
 pytestmark = pytest.mark.medium
 

@@ -63,13 +63,9 @@ from fused_memory.maintenance.link_heal_ledger import (
     RunSource,
 )
 from fused_memory.maintenance.link_heal_store import LinkHealStore, ToolCaller
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.middleware import _folded_escalation
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 OTHER_PARENT = '33333333-3333-4333-8333-333333333333'
 GRANDCHILD = '55555555-5555-4555-8555-555555555555'

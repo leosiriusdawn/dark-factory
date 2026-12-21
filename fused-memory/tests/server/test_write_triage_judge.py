@@ -58,11 +58,11 @@ from fused_memory.config.schema import (
     RoutingConfig,
     WriteTriageConfig,
 )
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.routing.classifier import WriteClassifier
 from fused_memory.server import write_triage_judge as judge_module
-from fused_memory.server.grouped_read import AMENDMENT_KIND, PARENT_ID_KEY
 from fused_memory.server.write_triage import (
     OUTCOME_AMENDED,
     OUTCOME_CONTESTED,

@@ -23,11 +23,11 @@ import pytest
 from orchestrator.completion_record import completion_record_metadata
 
 from fused_memory import memory_metadata
-from fused_memory.memory_metadata import CHILD_KINDS, ORCHESTRATOR_COMPLETION_SOURCE
+from fused_memory.memory_metadata import CHILD_KINDS, ORCHESTRATOR_COMPLETION_SOURCE, PARENT_ID_KEY
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server import write_triage
-from fused_memory.server.grouped_read import PARENT_ID_KEY, is_contested_child
+from fused_memory.server.grouped_read import is_contested_child
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,

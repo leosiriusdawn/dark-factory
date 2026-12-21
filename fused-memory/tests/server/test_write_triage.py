@@ -25,15 +25,11 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from _fm_helpers import make_insufficient_quota_error, make_usage_limit_reached_error
 
+from fused_memory.memory_metadata import CHILD_KINDS, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.models.enums import MEM0_PRIMARY, MemoryCategory, SourceStore
 from fused_memory.models.memory import AddMemoryResponse, MemoryResult
 from fused_memory.server import write_triage
-from fused_memory.server.grouped_read import (
-    CHILD_KINDS,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 from fused_memory.server.write_triage import (
     _DEFAULT_CANDIDATE_K,
     _DEFAULT_WRITE_TRIAGE_ENABLED,

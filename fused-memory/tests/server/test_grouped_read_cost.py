@@ -7,12 +7,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from fused_memory.memory_metadata import AMENDMENT_KIND, SIGHTING_KIND
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.grouped_read import (
     _MAX_CONCURRENT_GROUP_READS,
-    AMENDMENT_KIND,
     GROUPED_SEARCH_HIT_CEILING,
-    SIGHTING_KIND,
     build_grouped_document,
     group_search_reply,
     group_search_results,
