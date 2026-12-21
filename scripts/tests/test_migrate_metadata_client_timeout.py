@@ -1,107 +1,76 @@
-"""FusedMemoryClient.call_tool: the timeout each request reaches the transport with."""
+"""call_tool_with_retry: the per-call timeout each attempt reaches the shared session with.
+
+Driven over a real-socket StubMcpServer whose tools handler blocks until the
+test releases it, so a timeout is observed as the call failing, never by
+patching the client. The session's own default and per-call override are
+shared/tests/test_mcp_tool_session.py's subject.
+"""
 
 import asyncio
-import json
-from collections.abc import Awaitable, Callable
+import threading
+from collections.abc import Mapping
 from typing import Any
 
-import httpx
 import migrate_metadata_modules_to_files as migrate_mod
-from migrate_metadata_modules_to_files import (
-    DEFAULT_CALL_TIMEOUT_S,
-    FusedMemoryClient,
-    call_tool_with_retry,
-)
+import pytest
+from migrate_metadata_modules_to_files import call_tool_with_retry
+from shared.mcp_session import McpCallError, McpFailureKind, McpToolSession, is_timeout_failure
+from shared.testing_mcp_stub import StubMcpServer
 
-
-def _recording_transport(seen: list, *, read_timeouts: int = 0) -> httpx.MockTransport:
-    """Record each tool call's name and timeout; the first *read_timeouts* tool calls then time out."""
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        if body.get('method') == 'tools/call':
-            seen.append((body['params']['name'], request.extensions['timeout']))
-            if len(seen) <= read_timeouts:
-                raise httpx.ReadTimeout('', request=request)
-        if 'id' not in body:
-            return httpx.Response(202)
-        return httpx.Response(
-            200,
-            json={'jsonrpc': '2.0', 'id': body['id'], 'result': {'structuredContent': {'success': True}}},
-        )
-
-    return httpx.MockTransport(handle)
-
+pytestmark = [
+    pytest.mark.medium,
+    pytest.mark.timing(reason='a per-call timeout that expires on every attempt is the behaviour under test'),
+]
 
 _RESOLVE_TICKET_ARGUMENTS = {'ticket': 'tkt_test', 'project_root': '/p'}
+# The handler's own cap: had the per-call timeout been lost, the call waits
+# this long and then answers, which the test reports as a failure.
+_HANDLER_WAIT_CAP_SECONDS = 5.0
 
 
-def _drive(transport: httpx.MockTransport, use: Callable[[FusedMemoryClient], Awaitable[Any]]) -> Any:
-    async def run() -> Any:
-        async with FusedMemoryClient('http://fused-memory.test', transport=transport) as client:
-            return await use(client)
+def _blocking_tools(release: threading.Event):
+    def tools(name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+        release.wait(_HANDLER_WAIT_CAP_SECONDS)
+        return {'success': True}
 
-    return asyncio.run(run())
-
-
-def _call_in_order(*calls: tuple[str, dict, dict]) -> tuple[list[dict], list]:
-    seen: list = []
-
-    async def call_each(client: FusedMemoryClient) -> list[dict]:
-        return [await client.call_tool(name, arguments, **kwargs) for name, arguments, kwargs in calls]
-
-    return _drive(_recording_transport(seen), call_each), seen
+    return tools
 
 
-def _resolve_ticket_once(**call_kwargs) -> tuple[dict, list]:
-    (reply,), seen = _call_in_order(('resolve_ticket', _RESOLVE_TICKET_ARGUMENTS, call_kwargs))
-    return reply, seen
+def _retry_against_a_blocked_server(*, session_timeout: float, call_timeout: float | None) -> McpCallError:
+    """Run call_tool_with_retry against a handler that never answers in time; return what it raised."""
+
+    async def run(url: str) -> dict:
+        async with McpToolSession(url, client_name='migrate-metadata', timeout=session_timeout) as session:
+            return await call_tool_with_retry(session, 'resolve_ticket', _RESOLVE_TICKET_ARGUMENTS, timeout=call_timeout)
+
+    release = threading.Event()
+    try:
+        with StubMcpServer(stateful=False, tools=_blocking_tools(release)) as server:
+            with pytest.raises(McpCallError) as excinfo:
+                asyncio.run(run(server.url))
+            release.set()
+    finally:
+        release.set()
+    return excinfo.value
 
 
-def _on_every_phase(seconds: float) -> dict:
-    return {'connect': seconds, 'read': seconds, 'write': seconds, 'pool': seconds}
-
-
-def test_a_call_without_a_timeout_reaches_the_transport_with_the_client_default():
-    reply, seen = _resolve_ticket_once()
-
-    assert seen == [('resolve_ticket', _on_every_phase(DEFAULT_CALL_TIMEOUT_S))]
-    assert reply == {'success': True}
-
-
-def test_a_per_call_timeout_reaches_the_transport_request():
-    reply, seen = _resolve_ticket_once(timeout=180)
-
-    assert seen == [('resolve_ticket', _on_every_phase(180))]
-    assert reply == {'success': True}
-
-
-def test_an_explicit_none_timeout_keeps_the_client_default_rather_than_disabling_it():
-    _, seen = _resolve_ticket_once(timeout=None)
-
-    assert seen == [('resolve_ticket', _on_every_phase(DEFAULT_CALL_TIMEOUT_S))]
-
-
-def test_a_per_call_timeout_applies_to_its_own_call_only():
-    _, seen = _call_in_order(
-        ('resolve_ticket', _RESOLVE_TICKET_ARGUMENTS, {'timeout': 180}),
-        ('get_task', {'id': '1', 'project_root': '/p'}, {}),
-    )
-
-    assert seen == [
-        ('resolve_ticket', _on_every_phase(180)),
-        ('get_task', _on_every_phase(DEFAULT_CALL_TIMEOUT_S)),
-    ]
-
-
-def test_a_retried_call_keeps_its_per_call_timeout_on_every_attempt(monkeypatch):
+def test_a_retried_call_keeps_its_per_call_timeout_on_every_attempt(monkeypatch, capsys):
     monkeypatch.setattr(migrate_mod, 'CALL_RETRY_BACKOFF_S', 0)
-    seen: list = []
 
-    reply = _drive(
-        _recording_transport(seen, read_timeouts=1),
-        lambda client: call_tool_with_retry(client, 'resolve_ticket', _RESOLVE_TICKET_ARGUMENTS, timeout=180),
-    )
+    raised = _retry_against_a_blocked_server(session_timeout=30, call_timeout=0.1)
 
-    assert seen == [('resolve_ticket', _on_every_phase(180))] * 2
-    assert reply == {'success': True}
+    assert raised.kind is McpFailureKind.TRANSPORT
+    assert is_timeout_failure(raised)
+    retries = [line for line in capsys.readouterr().err.splitlines() if '[retry] resolve_ticket attempt' in line]
+    assert len(retries) == migrate_mod.CALL_RETRY_ATTEMPTS - 1
+
+
+def test_an_explicit_none_timeout_keeps_the_session_default(monkeypatch, capsys):
+    monkeypatch.setattr(migrate_mod, 'CALL_RETRY_BACKOFF_S', 0)
+
+    raised = _retry_against_a_blocked_server(session_timeout=0.1, call_timeout=None)
+
+    assert raised.kind is McpFailureKind.TRANSPORT
+    assert is_timeout_failure(raised)
+    retries = [line for line in capsys.readouterr().err.splitlines() if '[retry] resolve_ticket attempt' in line]
+    assert len(retries) == migrate_mod.CALL_RETRY_ATTEMPTS - 1
