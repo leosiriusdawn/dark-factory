@@ -1912,3 +1912,11 @@ class TestBackfillRecordFacts:
 
         assert path.read_bytes() == before
         assert report.backfill == sweep.BackfillCounts()
+
+    def test_a_startup_sweep_over_a_missing_queue_creates_nothing(self, tmp_path: Path):
+        missing = tmp_path / 'never-created'
+
+        report = sweep.run_startup_sweep(missing, now=_BACKFILL_NOW)
+
+        assert not missing.exists()
+        assert report.backfill == sweep.BackfillCounts()

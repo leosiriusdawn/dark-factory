@@ -534,8 +534,13 @@ def run_startup_sweep(
     loose_reaped = reap_loose_archive_files(queue_dir, apply=apply)
     pruned_dirs = archive.prune_archive(queue_dir, retention_days, now=now) if apply else 0
     # BEFORE reap_orphan_locks: the sidecars the backfill's per-id locks leave
-    # for archived ids are reaped in this same run.
-    backfill = backfill_record_facts(EscalationQueue(queue_dir)) if apply else BackfillCounts()
+    # for archived ids are reaped in this same run.  Only over an existing
+    # directory: constructing the queue creates its directory, and a sweep
+    # creates nothing.
+    backfill = (
+        backfill_record_facts(EscalationQueue(queue_dir))
+        if apply and queue_dir.is_dir() else BackfillCounts()
+    )
     # AFTER sweep(): a record relocated out of the root just above loses its
     # sidecar in this run, not one restart later.
     orphan_locks_reaped = reap_orphan_locks(queue_dir, apply=apply)
