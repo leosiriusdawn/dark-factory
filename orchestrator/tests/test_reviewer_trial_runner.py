@@ -1184,7 +1184,7 @@ _GATE = cast(UsageGate, object())
 
 @contextlib.contextmanager
 def _counted_reviewers() -> Iterator[list[str]]:
-    """Patch both reviewer dispatch paths with a PASS-verdict writer; yield every dispatch, in order."""
+    """Patch the reviewer's cap-retry dispatch with a PASS-verdict writer; yield 'gated'/'ungated' per dispatch, in order."""
     dispatched: list[str] = []
     write_verdict = _make_verdict_writing_invoke(verdict='PASS')
 
