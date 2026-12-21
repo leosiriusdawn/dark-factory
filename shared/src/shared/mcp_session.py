@@ -7,7 +7,8 @@ tool. Each post goes through an injectable :data:`McpPost`, so a process that
 owns its egress brings it: the dashboard passes its pooled, cancel-shielded
 client (``dashboard/src/dashboard/data/memory.py::mcp_tool_call``), and the
 default opens a fresh client per post. :class:`SyncMcpSession` serves
-scripts: one handshake per ``with`` block, no retries. :class:`McpToolSession`
+scripts: one handshake per ``with`` block, no retries; its ``call_tool``
+answers the tool's reply dict and its ``call_tool_payload`` any JSON value. :class:`McpToolSession`
 is its async counterpart, an ``async with`` over :class:`McpSession` whose
 ``call_tool`` answers the tool's reply dict. All three send the one
 handshake :func:`_initialize_params` spells, with an injected
@@ -47,6 +48,7 @@ __all__ = [
     'SyncMcpSession',
     'is_timeout_failure',
     'read_tool_payload',
+    'tool_records',
 ]
 
 logger = logging.getLogger(__name__)
@@ -442,8 +444,27 @@ def read_tool_payload(name: str, body: Any) -> Any:
     return payload
 
 
+def tool_records(name: str, payload: Any) -> list[Any]:
+    """The record list a list-annotated tool *name* answered; any other *payload* is ``REPLY_SHAPE``.
+
+    The list contract's one refusal, for a payload from :func:`read_tool_payload`
+    or :meth:`SyncMcpSession.call_tool_payload`. A mapping is refused too: an
+    error refusal, or the pre-``wrap_result`` ``{'result': [...]}`` wrapper,
+    must never read as an empty list.
+    """
+    if not isinstance(payload, list):
+        raise McpCallError(
+            McpFailureKind.REPLY_SHAPE, f'MCP tool {name} reply is not a list: {payload!r:.200}',
+        )
+    return payload
+
+
 def _tool_reply(name: str, body: Any) -> dict:
-    reply = read_tool_payload(name, body)
+    return _reply_dict(name, read_tool_payload(name, body))
+
+
+def _reply_dict(name: str, reply: Any) -> dict:
+    """The dict contract's one refusal: a tool payload that is not a dict is ``REPLY_SHAPE``."""
     if not isinstance(reply, dict):
         raise McpCallError(
             McpFailureKind.REPLY_SHAPE, f'MCP tool {name} reply is not a dict: {reply!r:.200}',
@@ -568,8 +589,10 @@ class SyncMcpSession:
     every later request; the client never mints one, so a stateless server
     sees none. Exit DELETEs a captured id, best-effort: a failed release must
     never turn a delivered call into a failure. No transport retry, and so no
-    ``client_op_id``. ``call_tool`` returns the tool's reply dict and raises
-    :class:`McpCallError` for every failure, ``result.isError`` included.
+    ``client_op_id``. ``call_tool`` returns the tool's reply dict, refusing
+    any other payload as ``REPLY_SHAPE``; ``call_tool_payload`` returns the
+    tool's payload of any JSON type, a list-valued tool's list included. Both
+    raise :class:`McpCallError` for every failure, ``result.isError`` included.
     Caller *headers* ride every request (the escalation server reads
     ``X-Escalation-Identity`` from them) and may not name a protocol header.
     An injected *http_client* carries every request and stays the caller's to
@@ -615,9 +638,18 @@ class SyncMcpSession:
         self._release()
 
     def call_tool(self, name: str, arguments: Mapping[str, Any]) -> dict:
-        """Call the MCP tool *name* and return its reply dict."""
+        """Call the MCP tool *name* and return its reply dict; any other payload is ``REPLY_SHAPE``."""
+        return _reply_dict(name, self.call_tool_payload(name, arguments))
+
+    def call_tool_payload(self, name: str, arguments: Mapping[str, Any]) -> object:
+        """Call the MCP tool *name* and return its payload, of any JSON type.
+
+        A tool whose return annotation is not a plain object, such as the
+        escalation server's ``list[dict] | dict`` list reads, yields its value
+        unwrapped: a list comes back as the list.
+        """
         payload = self._request('tools/call', {'name': name, 'arguments': dict(arguments)})
-        return _tool_reply(name, _decoded('tools/call', self._post('tools/call', payload)))
+        return read_tool_payload(name, _decoded('tools/call', self._post('tools/call', payload)))
 
     def list_tools(self) -> tuple[str, ...]:
         """The name of every tool the server lists, in its order, following ``nextCursor`` to the last page."""

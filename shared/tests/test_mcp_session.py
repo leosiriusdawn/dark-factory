@@ -32,8 +32,9 @@ from shared.mcp_session import (
     SyncMcpSession,
     is_timeout_failure,
     read_tool_payload,
+    tool_records,
 )
-from shared.testing_mcp_stub import StubAnswer, StubMcpServer
+from shared.testing_mcp_stub import StubAnswer, StubMcpServer, wrapped_tool_reply_body
 
 pytestmark = pytest.mark.medium
 
@@ -667,12 +668,7 @@ def _tool_body(reply: dict) -> dict:
     return {'jsonrpc': '2.0', 'id': 1, 'result': reply}
 
 
-_WRAPPED_LIST_BODY = _tool_body({
-    '_meta': {'fastmcp': {'wrap_result': True}},
-    'content': [{'type': 'text', 'text': '[{"a":1}]'}],
-    'structuredContent': {'result': [{'a': 1}]},
-    'isError': False,
-})
+_WRAPPED_LIST_BODY = wrapped_tool_reply_body([{'a': 1}])
 
 
 class TestReadToolPayload:
@@ -708,27 +704,81 @@ class TestReadToolPayload:
         assert isinstance(excinfo.value.__cause__, EnvelopeParseError)
 
 
-class TestSyncSessionKeepsItsDictContract:
-    """SyncMcpSession.call_tool still refuses a list reply once built on read_tool_payload.
+class TestToolRecords:
+    """``tool_records`` is the list contract's one refusal, as ``call_tool``'s is the dict contract's."""
 
-    StubMcpServer answers only dict payloads, so the list arrives through an
+    @pytest.mark.parametrize('payload', [[{'id': 'esc-1'}], []], ids=['one-row', 'empty'])
+    def test_a_list_payload_is_returned_unchanged(self, payload):
+        assert tool_records('get_pending_escalations', payload) is payload
+
+    @pytest.mark.parametrize(
+        'payload',
+        [{'result': []}, {'error': 'no such task'}, None, 'esc-1'],
+        ids=['old-wrapper', 'error-refusal', 'null', 'str'],
+    )
+    def test_any_other_payload_is_a_reply_shape_failure_naming_the_tool(self, payload):
+        with pytest.raises(McpCallError) as excinfo:
+            tool_records('get_task_escalations', payload)
+
+        assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
+        assert 'get_task_escalations' in str(excinfo.value)
+        assert repr(payload)[:20] in str(excinfo.value)
+
+
+_EMPTY_WRAPPED_LIST_BODY = wrapped_tool_reply_body([])
+
+_DICT_BODY = _tool_body({'content': [{'type': 'text', 'text': '{"k": 1}'}], 'structuredContent': {'k': 1}})
+
+_IS_ERROR_BODY = _tool_body({'isError': True, 'content': [{'type': 'text', 'text': 'Error calling tool'}]})
+
+
+@contextmanager
+def _serving(tools_call_body: dict) -> Iterator[SyncMcpSession]:
+    """A SyncMcpSession whose every tools/call is answered *tools_call_body*, after a stub handshake.
+
+    StubMcpServer cannot serve an arbitrary body, so it arrives through an
     injected ``httpx.Client`` over a ``MockTransport``.
     """
 
-    def test_a_list_reply_is_a_reply_shape_failure(self):
-        def answer(request: httpx.Request) -> httpx.Response:
-            message = json.loads(request.content)
-            if 'id' not in message:
-                return httpx.Response(202)
-            if message['method'] == 'initialize':
-                return httpx.Response(200, json={'jsonrpc': '2.0', 'id': message['id'], 'result': {}})
-            return httpx.Response(200, json={**_WRAPPED_LIST_BODY, 'id': message['id']})
+    def answer(request: httpx.Request) -> httpx.Response:
+        message = json.loads(request.content)
+        if 'id' not in message:
+            return httpx.Response(202)
+        if message['method'] == 'initialize':
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': message['id'], 'result': {}})
+        return httpx.Response(200, json={**tools_call_body, 'id': message['id']})
 
-        with (
-            httpx.Client(transport=httpx.MockTransport(answer)) as client,
-            SyncMcpSession(BASE_URL, client_name='x', http_client=client) as session,
-            pytest.raises(McpCallError) as excinfo,
-        ):
+    with (
+        httpx.Client(transport=httpx.MockTransport(answer)) as client,
+        SyncMcpSession(BASE_URL, client_name='x', http_client=client) as session,
+    ):
+        yield session
+
+
+class TestSyncSessionReads:
+    """SyncMcpSession's two reads: ``call_tool_payload`` answers any JSON value, ``call_tool`` only a dict."""
+
+    def test_call_tool_refuses_a_list_reply_as_a_reply_shape_failure(self):
+        with _serving(_WRAPPED_LIST_BODY) as session, pytest.raises(McpCallError) as excinfo:
             session.call_tool('get_pending_escalations', {})
 
         assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
+
+    def test_call_tool_payload_returns_a_wrap_result_list(self):
+        with _serving(_WRAPPED_LIST_BODY) as session:
+            assert session.call_tool_payload('get_pending_escalations', {}) == [{'a': 1}]
+
+    def test_call_tool_payload_returns_an_empty_wrap_result_list(self):
+        with _serving(_EMPTY_WRAPPED_LIST_BODY) as session:
+            assert session.call_tool_payload('get_pending_escalations', {}) == []
+
+    def test_call_tool_payload_returns_a_dict_payload_unchanged(self):
+        with _serving(_DICT_BODY) as session:
+            assert session.call_tool_payload('get_status', {}) == {'k': 1}
+
+    def test_call_tool_payload_raises_a_tool_error_naming_the_tool(self):
+        with _serving(_IS_ERROR_BODY) as session, pytest.raises(McpCallError) as excinfo:
+            session.call_tool_payload('get_pending_escalations', {})
+
+        assert excinfo.value.kind is McpFailureKind.TOOL_ERROR
+        assert 'get_pending_escalations' in str(excinfo.value)
