@@ -97,7 +97,7 @@ from typing import Any, Protocol
 
 from fused_memory.backends.mem0_client import split_managed_metadata
 from fused_memory.canonical_marker import is_canonical
-from fused_memory.memory_metadata import declaration
+from fused_memory.memory_metadata import child_parent_id, declaration
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult, mem0_category, mem0_hit_attribution
 from fused_memory.utils.async_utils import gather_collect
@@ -119,13 +119,6 @@ _MAX_ANCHOR_TOPICS = 3
 # canonical (3198's per-(project, topic) uniqueness), so this is headroom for
 # the warn-mode duplicate case, not an expected working-set size.
 _ANCHOR_SCROLL_LIMIT = 25
-
-#: The two ``KIND_REGISTRY`` members that attach to a parent (task 3195).
-#: Restated rather than imported from ``server/grouped_read.py`` until task 6720
-#: moves the child rule into ``memory_metadata.py`` and deletes this copy.
-#: ``test_child_kinds_matches_the_grouped_read_registry`` pins the two copies
-#: equal so the duplication cannot drift silently (INV-5).
-_CHILD_KINDS = frozenset({'amendment', 'sighting'})
 
 #: Sorts ahead of every real ISO-8601 timestamp, so a payload with a missing or
 #: non-``str`` ``created_at`` loses the recency tie-break instead of winning it
@@ -211,26 +204,6 @@ def _canonical_meta(payload: object) -> dict | None:
     return meta
 
 
-def _is_child_shaped(meta: dict) -> bool:
-    """True when this payload would be folded into its PARENT downstream.
-
-    ``grouped_read._suppress_child`` runs at the MCP boundary, AFTER
-    ``MemoryService.search``, and replaces a child hit with its parent.  A
-    child-shaped record pinned at index 0 would therefore be silently swapped
-    for a DIFFERENT record than the one selected here.  Requires BOTH halves of
-    the link — a child ``kind`` and a non-empty ``str`` ``parent_id`` — matching
-    the condition grouped_read itself applies.
-
-    A well-formed canonical is never a child, so this excludes only malformed
-    stamped records; it is a defence against the silent swap, not a normal path.
-    """
-    kind = meta.get('kind')
-    if not isinstance(kind, str) or kind not in _CHILD_KINDS:
-        return False
-    parent_id = meta.get('parent_id')
-    return isinstance(parent_id, str) and bool(parent_id)
-
-
 def select_canonical_payload(
     payloads: list[dict],
     *,
@@ -291,9 +264,9 @@ def select_canonical_payload(
         # pre-check opts out of anchoring and never reaches this selector.)
         # Read the value BEFORE testing membership; ``isinstance(...,
         # str)`` also excludes bool/int/None without a separate clause, the same
-        # way ``_is_child_shaped`` guards ``kind``.  EXCLUDE on an unreadable
-        # category, never admit: anchoring may change WHICH member of the
-        # permitted set is returned, never widen it.
+        # way ``memory_metadata.child_parent_id`` guards ``kind``.  EXCLUDE on
+        # an unreadable category, never admit: anchoring may change WHICH member
+        # of the permitted set is returned, never widen it.
         category = meta.get('category')
         if allowed_categories is not None and (
             not isinstance(category, str) or category not in allowed_categories
@@ -301,7 +274,8 @@ def select_canonical_payload(
             continue
         if not include_planned and meta.get('planned') is True:
             continue
-        if _is_child_shaped(meta):
+        # grouped_read folds a child into its parent at the MCP boundary.
+        if child_parent_id(meta) is not None:
             continue
         if not is_canonical(meta):
             continue

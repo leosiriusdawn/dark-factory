@@ -37,6 +37,7 @@ from shared.async_sqlite_base import (
 from shared.sqlite_column_migration import add_column_if_missing
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
+from fused_memory.memory_metadata import PARENT_ID_KEY
 from fused_memory.services import related_note_index
 from fused_memory.services.read_rollup import (
     COUNT_READ_SQL,
@@ -532,11 +533,6 @@ def decode_mem0_intent_write_method(intent: Mapping[str, Any]) -> Mem0WriteMetho
     return Mem0WriteMethod(intent.get('write_method'))
 
 
-#: The journaled-metadata key naming an attach's parent; the same spelling as
-#: ``server/grouped_read.py::PARENT_ID_KEY``, which a services module cannot import.
-_INTENT_PARENT_ID_KEY = 'parent_id'
-
-
 @dataclass(frozen=True, slots=True)
 class JournaledIntent:
     """One ``mem0_intents`` row as a receipt reads it: ids, never text.
@@ -602,7 +598,7 @@ class UndecodableJournalRow(ValueError):
 def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledIntent:
     try:
         raw_ids = row['memory_ids']
-        parent = decode_mem0_intent_metadata(row).get(_INTENT_PARENT_ID_KEY)
+        parent = decode_mem0_intent_metadata(row).get(PARENT_ID_KEY)
         ids = None if raw_ids is None else json.loads(raw_ids)
         if ids is not None and (
             not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)
