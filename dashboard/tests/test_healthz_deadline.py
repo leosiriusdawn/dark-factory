@@ -339,24 +339,30 @@ class _BlockingPool:
 
 class _SwallowingConn:
     """Fake aiosqlite.Connection whose execute waits on *gate* and absorbs the
-    FIRST cancellation, so an abandoned probe outlives abandon_task's cancel."""
+    FIRST cancellation, so an abandoned probe outlives abandon_task's cancel.
+
+    ``absorbed_cancel`` records that the cancel ARRIVED: the task finishing
+    normally afterwards would otherwise hide whether expiry cancelled it at all.
+    """
 
     def __init__(self, gate: asyncio.Event) -> None:
-        self._gate = gate
+        self.gate = gate
+        self.absorbed_cancel = False
 
     def execute(self, sql: str, parameters: object = None) -> _SwallowingCursorCtx:
-        return _SwallowingCursorCtx(self._gate)
+        return _SwallowingCursorCtx(self)
 
 
 class _SwallowingCursorCtx:
-    def __init__(self, gate: asyncio.Event) -> None:
-        self._gate = gate
+    def __init__(self, conn: _SwallowingConn) -> None:
+        self._conn = conn
 
     async def _open(self) -> _BlockingCursor:
         try:
-            await self._gate.wait()
+            await self._conn.gate.wait()
         except asyncio.CancelledError:
-            await self._gate.wait()
+            self._conn.absorbed_cancel = True
+            await self._conn.gate.wait()
         return _BlockingCursor(None)
 
     def __await__(self):
@@ -872,15 +878,22 @@ async def test_a_db_probe_abandoned_at_expiry_is_tracked_until_it_ends(
 
     The event loop holds only a WEAK reference to a Task, so an abandoned
     probe that nothing references can be garbage-collected mid-flight. This
-    fake absorbs abandon_task's cancel, so the task outlives the check.
+    fake absorbs abandon_task's cancel, so the task outlives the check, and
+    records that the cancel arrived, so expiry is proven to cancel, not only track.
     """
     config = dashboard_config
     gate = asyncio.Event()
-    pool = _BlockingPool({config.reconciliation_db: _SwallowingConn(gate)})
+    conn = _SwallowingConn(gate)
+    pool = _BlockingPool({config.reconciliation_db: conn})
     probe = make_probe(config, pool, _SMALL)
 
     report, _elapsed = await _call_check(probe, hard_cap=8.0)
     assert report.body['checks']['db_reconciliation'] == 'timeout'
+    assert conn.absorbed_cancel, (
+        'budget expiry must CANCEL the abandoned probe (abandon_task), not '
+        'merely track it: an uncancelled probe stays live per /healthz call '
+        'against a wedged connection (tasks 3466 and 4089)'
+    )
 
     pending = probe.pending_tasks
     assert len(pending) == 1, f'expected the one abandoned DB probe, got {pending}'
