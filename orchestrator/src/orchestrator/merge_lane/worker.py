@@ -10572,7 +10572,10 @@ class SpeculativeMergeWorker:
         terminal-halt path (so the healthy sibling of a cap-exceeded loop does
         not leak).  On either exit it then ends the verifies the loops left in
         flight (:meth:`_end_inflight_verifies`), since no loop is left to own
-        them (task 12348), before the heartbeat/reprobe cleanup.
+        them (task 12348), before the heartbeat/reprobe cleanup.  The scan
+        queue is stopped last, after the loops and in-flight verifies are
+        ended: a scan's cancellation can wait on its worktree removal, so it
+        holds nothing else up (task 13663).
 
         Both arms' raw ``cancel()`` + ``gather()`` shutdown is safe against a
         ``_verifier_loop`` parked on its reused persistent getter as of task 4306:
@@ -10613,7 +10616,6 @@ class SpeculativeMergeWorker:
             )
             raise
         finally:
-            await self._scan_queue.stop()
             # Cancel any still-live loop tasks (terminal-halt path has healthy sibling).
             # On the exception path the except block already cleaned them up.
             for t in (self._merger_task, self._verifier_task):
@@ -10627,6 +10629,7 @@ class SpeculativeMergeWorker:
             if self._reprobe_task and not self._reprobe_task.done():
                 self._reprobe_task.cancel()
                 await asyncio.gather(self._reprobe_task, return_exceptions=True)
+            await self._scan_queue.stop()
 
     async def _end_inflight_verifies(self) -> None:
         """End every in-flight entry's still-running verify, the way stop()'s
