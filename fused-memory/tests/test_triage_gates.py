@@ -1242,7 +1242,8 @@ def test_a_change_erased_before_its_readers_answer_never_latches_a_full_stop() -
     )
     # It stays in harm, and the stop still says what was withdrawn.
     harmed = _full(ops=[
-        dataclasses.replace(op, flags=op.flags | {OpFlag.CORRECTS}) if op is first else op for op in erased
+        _erased(dataclasses.replace(op, flags=op.flags | {OpFlag.CORRECTS}), readers={}) if op is first else op
+        for op in ops
     ])
     assert harmed.outcome is GateOutcome.STOP and harmed.reasons == {GateReason.SAFETY_FAILURE}
     assert harmed.findings[0].op_ids == (first.op_id,)
