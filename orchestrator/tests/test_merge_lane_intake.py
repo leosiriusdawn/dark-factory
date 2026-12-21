@@ -1019,3 +1019,95 @@ async def test_the_mcp_door_forwards_the_provider_on_dispatch(
     assert result.dispatched is True
     [queued] = queued_rows(stored)
     assert queued['queue_depth'] == 12
+
+
+# ---------------------------------------------------------------------------
+# (H) A request enqueued beside a live holder is recorded as a twin
+# (task 10116)
+# ---------------------------------------------------------------------------
+
+OLD_TIP = 'a' * 40
+NEW_TIP = 'b' * 40
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_enqueue_beside_a_live_holder_is_recorded_as_one_twin(
+    config: OrchestratorConfig,
+    stored: EventStore,
+    registry: InFlightMergeRegistry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    holder = merge_request(config, request_id='mr-holder')
+    registry.acquire(
+        '900', holder.task_id, holder.result,
+        request_id='mr-holder', source='recovery', snapshot_tip=OLD_TIP,
+    )
+    twin = merge_request(config, request_id='mr-twin', snapshot_tip=NEW_TIP)
+    queue: asyncio.Queue = asyncio.Queue()
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+        acquired = await register_and_enqueue_merge_request(queue, twin, stored, registry)
+
+    assert acquired is False
+    assert queue.get_nowait() is twin
+    entry = registry.entry('900')
+    assert entry is not None and entry.request_id == 'mr-holder', 'the decision is unchanged'
+    [row] = stored.fetch_events_after([EventType.merge_twin_enqueued], 0, 10)
+    assert row['task_id'] == twin.task_id
+    assert row['phase'] == 'merge'
+    assert row['data'] == {
+        'branch': '900',
+        'request_id': 'mr-twin',
+        'snapshot_tip': NEW_TIP,
+        'holder_request_id': 'mr-holder',
+        'holder_task_id': holder.task_id,
+        'holder_source': 'recovery',
+        'holder_snapshot_tip': OLD_TIP,
+    }
+    warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING
+        and 'mr-twin' in r.getMessage() and 'mr-holder' in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    holder.result.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['free-slot', 'no-registry', 'same-request'])
+async def test_no_twin_is_recorded_unless_another_request_holds_the_slot(
+    config: OrchestratorConfig,
+    events: RecordingEvents,
+    registry: InFlightMergeRegistry,
+    case: str,
+) -> None:
+    req = merge_request(config, request_id='mr-self')
+    other = asyncio.get_running_loop().create_future()
+    if case == 'same-request':
+        registry.acquire('900', req.task_id, other, request_id='mr-self')
+    queue: asyncio.Queue = asyncio.Queue()
+
+    await register_and_enqueue_merge_request(
+        queue, req, events, None if case == 'no-registry' else registry,
+    )
+
+    assert queue.qsize() == 1
+    assert events.data_of(EventType.merge_twin_enqueued) == []
+    other.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_twin_whose_enqueue_fails_is_not_recorded(
+    config: OrchestratorConfig, events: RecordingEvents, registry: InFlightMergeRegistry,
+) -> None:
+    holder = merge_request(config, request_id='mr-holder')
+    registry.acquire('900', holder.task_id, holder.result, request_id='mr-holder')
+    twin = merge_request(config, request_id='mr-twin')
+
+    with pytest.raises(RuntimeError, match='queue closed'):
+        await register_and_enqueue_merge_request(ClosedQueue(), twin, events, registry)
+
+    assert events.data_of(EventType.merge_twin_enqueued) == []
+    entry = registry.entry('900')
+    assert entry is not None and entry.request_id == 'mr-holder'
+    holder.result.cancel()
