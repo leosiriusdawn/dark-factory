@@ -1448,7 +1448,7 @@ class TestProjectScopedDbsLabeled:
 
     async def test_returns_pid_db_pairs(self, tmp_path):
         """Returns (str(root), connection|None) pairs, main project first."""
-        from pathlib import Path
+        from shared.project_layout import runs_db
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
@@ -1465,8 +1465,7 @@ class TestProjectScopedDbsLabeled:
         )
         pool = DbPool()
         try:
-            rel = Path('data/orchestrator/runs.db')
-            result = await _project_scoped_dbs_labeled(config, pool, rel)
+            result = await _project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
 
@@ -1485,7 +1484,7 @@ class TestProjectScopedDbsLabeled:
 
     async def test_deduplicates_duplicate_roots(self, tmp_path):
         """When known_project_roots contains the same path as project_root, only one entry."""
-        from pathlib import Path
+        from shared.project_layout import runs_db
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
@@ -1500,8 +1499,7 @@ class TestProjectScopedDbsLabeled:
         )
         pool = DbPool()
         try:
-            rel = Path('data/orchestrator/runs.db')
-            result = await _project_scoped_dbs_labeled(config, pool, rel)
+            result = await _project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
 
@@ -1509,8 +1507,8 @@ class TestProjectScopedDbsLabeled:
         assert result[0][0] == str(config.project_root)
 
     async def test_db_is_none_when_file_missing(self, tmp_path):
-        """Returns None connection when the DB file does not exist."""
-        from pathlib import Path
+        """Returns None connection when the DB file does not exist (no runs.db is created)."""
+        from shared.project_layout import runs_db
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
@@ -1521,8 +1519,7 @@ class TestProjectScopedDbsLabeled:
         config = DashboardConfig(project_root=root_a)
         pool = DbPool()
         try:
-            rel = Path('data/orchestrator/runs.db')  # file not created
-            result = await _project_scoped_dbs_labeled(config, pool, rel)
+            result = await _project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
 
