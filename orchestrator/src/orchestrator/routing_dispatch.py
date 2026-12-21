@@ -45,9 +45,12 @@ dedupe it onto this helper.
 The module also holds ``plan_shape_fields``, the ``PlanShape`` -> recorded
 fields derivation that both recorders (``resolve_and_record_route`` and
 ``workflow.py::TaskWorkflow._record_routing_decision``) splat into
-``RoutingDecisionMirror``. It shapes the routing record, not the resolution,
-so it lives here with the record rather than beside ``PlanShape`` in
-``routing.py``.
+``RoutingDecisionMirror``, and ``routing_decision_event_data``, the one home of
+the ``routing_decision`` event payload both recorders emit: the mirror's fields
+plus the event-only structured ``rejections`` and digests
+(plans/review-all-s25-scripts-instruments-prd.md C4/D7). Both shape the routing
+record, not the resolution, so they live here with the record rather than
+beside ``PlanShape`` in ``routing.py``.
 """
 
 from __future__ import annotations
@@ -65,7 +68,9 @@ from orchestrator.event_store import EventType
 from orchestrator.routing import RouteInputs, resolve_route
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
+
+    from shared.route_rejection import RouteRejection
 
     from orchestrator.config import OrchestratorConfig
     from orchestrator.routing import PlanShape, RoleDefaults, RoutingDecision
@@ -139,6 +144,37 @@ def plan_shape_fields(plan_shape: PlanShape | None) -> PlanShapeFields:
     return {
         'plan_steps': plan_shape.step_count,
         'plan_modules': len(plan_shape.module_paths),
+    }
+
+
+def routing_decision_event_data(
+    mirror: RoutingDecisionMirror,
+    rejections: Sequence[RouteRejection],
+    *,
+    inputs_digest: str,
+    system_prompt: str,
+) -> dict[str, Any]:
+    """The ``routing_decision`` event payload for *mirror*'s decision.
+
+    The mirror's fields, so the event and the ``metadata.routing`` mirror are
+    two serializations of the one record, plus the event-only ``rejections``
+    values, ``inputs_digest`` and ``prompt_digest`` (D7). Raises ValueError
+    when *rejections* do not render to ``mirror.rejected`` entry for entry, in
+    order (C4); both recorders call this inside their record-build guard, so a
+    breach drops the record and never the invocation.
+    """
+    rendered = [rejection.render() for rejection in rejections]
+    if rendered != mirror.rejected:
+        raise ValueError(
+            'routing_decision rejections must render to the mirror\'s rejected, one '
+            f'entry each in the same order: rejected={mirror.rejected!r}, '
+            f'rendered rejections={rendered!r}'
+        )
+    return {
+        **mirror.model_dump(),
+        'rejections': [rejection.to_dict() for rejection in rejections],
+        'inputs_digest': inputs_digest,
+        'prompt_digest': digest_for_role_or_none(mirror.role, system_prompt),
     }
 
 
@@ -303,6 +339,9 @@ async def resolve_and_record_route(
             decided_at=datetime.now(UTC).isoformat(),
             **plan_shape_fields(plan_shape),
         )
+        event_data = routing_decision_event_data(
+            mirror, decision.rejections, inputs_digest=digest, system_prompt=system_prompt,
+        )
     except Exception:
         logger.warning(
             'routing_dispatch: failed to build routing decision record (role=%s)',
@@ -311,14 +350,6 @@ async def resolve_and_record_route(
         return decision
 
     if event_store is not None:
-        # Derived from `mirror` (not hand-duplicated) so the event payload and
-        # the metadata.routing mirror below are two serializations of the one
-        # record + the event-only `inputs_digest` and `prompt_digest`.
-        event_data = {
-            **mirror.model_dump(),
-            'inputs_digest': digest,
-            'prompt_digest': digest_for_role_or_none(role_name, system_prompt),
-        }
         if applied_budget_usd is not None:
             # This site enforces a per-invocation cap distinct in kind from the
             # resolver's advisory budget_usd (see the `applied_budget_usd`
