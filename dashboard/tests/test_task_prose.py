@@ -13,6 +13,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
@@ -20,6 +21,7 @@ import httpx
 import pytest
 from _dashboard_helpers import mcp_init_response, mcp_notify_response, mcp_tool_response
 from fastapi import FastAPI
+from shared.mcp_envelope import McpErrorType, error_envelope
 
 from dashboard.api.task_prose import router as task_prose_router
 from dashboard.config import DashboardConfig
@@ -214,6 +216,32 @@ class TestFetchTaskProse:
             'a missing task is a definitive answer; asking the next URL treats '
             'it as a soft failure and reports an absent task as an outage'
         )
+
+    async def test_not_found_routes_on_the_declared_wire_code_not_the_class_name(self, tmp_path):
+        """A renamed exception that declares TASK_NOT_FOUND still stops the fan-out.
+
+        fused-memory renders its reply with ``shared.mcp_envelope.error_envelope``,
+        so the dashboard must route on the declared ``McpErrorType`` code, never on
+        an exception class name.
+        """
+
+        class RenamedMissingTask(Exception):
+            error_type: ClassVar[McpErrorType] = McpErrorType.TASK_NOT_FOUND
+
+        root, config = _project(tmp_path, _URL_1, _URL_2)
+        message = 'No tasks found for ID(s): 19'
+        envelope = error_envelope(RenamedMissingTask(message))
+        assert envelope['error_type'] != RenamedMissingTask.__name__
+        fused_memory = _FusedMemory({
+            9101: envelope,
+            9102: {'id': '19', 'description': 'd', 'details': 't'},
+        })
+
+        read = await _read(fused_memory, config, root, 19)
+
+        assert isinstance(read, TaskNotFound)
+        assert message in read.detail
+        assert 9102 not in fused_memory.ports_contacted()
 
     async def test_a_generic_tool_error_falls_through_to_the_next_url(self, tmp_path):
         root, config = _project(tmp_path, _URL_1, _URL_2)
