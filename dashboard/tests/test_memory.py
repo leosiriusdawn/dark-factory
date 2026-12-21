@@ -20,6 +20,7 @@ from _dashboard_helpers import (
     mcp_tool_response,
 )
 from shared.mcp_post import MCP_POST_HEADERS, mcp_endpoint_url
+from shared.mcp_session import McpFailureKind
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.write_queue_statuses import CLAIMABLE, WriteQueueStatus
 
@@ -214,6 +215,20 @@ class TestSessionAwareHandler:
         assert handler.tool_calls == 0, 'no tools/call was issued'
 
 
+def _json_reply(body: dict) -> httpx.Response:
+    """A ``tools/call`` answer carrying *body* verbatim as its JSON-RPC body."""
+    return httpx.Response(200, json=body, headers={'mcp-session-id': 'test'})
+
+
+async def _call_answered_with(make_reply: Callable[[], httpx.Response]):
+    """``mcp_tool_call`` over a MockTransport whose handshake succeeds and whose ``tools/call`` gets *make_reply*."""
+    from dashboard.data.memory import mcp_tool_call
+
+    handler = _SessionAwareHandler(make_raw_tool_response=make_reply)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        return await mcp_tool_call(client, 'http://localhost:8000', 'get_status', {})
+
+
 def _stall_host_before(port, seconds, handler):
     """Wrap *handler* so a request to *port* first blocks the loop THREAD for *seconds*.
 
@@ -359,10 +374,9 @@ class TestMcpToolCallInvalidatesOnHang:
         transport = httpx.MockTransport(
             _stall_host_before(8000, host_stall_seconds, handler),
         )
-        _get_session(url)
-        assert url in _sessions
-
         async with httpx.AsyncClient(transport=transport) as client:
+            _get_session(client, url)
+            assert url in _sessions
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(
                     mcp_tool_call(client, url, 'get_status', {}),
@@ -381,9 +395,10 @@ class TestMcpToolCallInvalidatesOnHang:
         url = 'http://localhost:8000'
         handler = _SessionAwareHandler(error_on_tool=TimeoutError('slow'))
         transport = httpx.MockTransport(handler)
-        _get_session(url)
 
         async with httpx.AsyncClient(transport=transport) as client:
+            _get_session(client, url)
+            assert url in _sessions
             with pytest.raises(TimeoutError):
                 await mcp_tool_call(client, url, 'get_status', {})
 
@@ -427,68 +442,16 @@ class TestMcpToolCallInvalidatesOnHang:
         url = 'http://localhost:8000'
         handler = _SessionAwareHandler(error_status=500)
         transport = httpx.MockTransport(handler)
-        _get_session(url)
 
         async with httpx.AsyncClient(transport=transport) as client:
+            cached = _get_session(client, url)
             with pytest.raises(httpx.HTTPStatusError):
                 await mcp_tool_call(client, url, 'get_status', {})
 
-        assert url in _sessions, (
+        assert url in _sessions and _sessions[url].session is cached, (
             'mcp_tool_call must NOT invalidate on an HTTP status error — that '
             "remains the caller's decision"
         )
-
-# ── client_op_id injection (twin of orchestrator McpSession) ────
-
-
-class TestDashboardClientOpIdInjection:
-    """The dashboard McpSession twin injects a client_op_id for mutating task
-    tools, mirroring the orchestrator (task 2712). Inert today (the dashboard
-    issues only reads) but keeps the two twins from diverging and is write-safe
-    by construction if the dashboard ever gains a mutating call.
-    """
-
-    async def test_injects_client_op_id_for_mutating_tool(self):
-        from dashboard.data.memory import McpSession
-
-        session = McpSession('http://localhost:8000')
-        resp = mcp_tool_response({'ok': True})
-        # MockTransport normally attaches the request; set it here since we
-        # bypass the transport and return the response from a mocked client.
-        resp.request = httpx.Request('POST', 'http://localhost:8000/mcp')
-        mock_client = AsyncMock()
-        mock_client.post.return_value = resp
-
-        await session._raw_call(
-            mock_client, 'tools/call',
-            {'name': 'update_task', 'arguments': {'id': '1'}},
-        )
-
-        posted = mock_client.post.call_args.kwargs['json']
-        op_id = posted['params']['arguments'].get('client_op_id')
-        assert isinstance(op_id, str) and op_id, (
-            'a mutating tool call must get a non-empty client_op_id injected'
-        )
-
-    async def test_no_injection_for_read_tool(self):
-        from dashboard.data.memory import McpSession
-
-        session = McpSession('http://localhost:8000')
-        resp = mcp_tool_response({'ok': True})
-        resp.request = httpx.Request('POST', 'http://localhost:8000/mcp')
-        mock_client = AsyncMock()
-        mock_client.post.return_value = resp
-
-        await session._raw_call(
-            mock_client, 'tools/call',
-            {'name': 'get_status', 'arguments': {}},
-        )
-
-        posted = mock_client.post.call_args.kwargs['json']
-        assert 'client_op_id' not in posted['params']['arguments'], (
-            'read tools must not get a client_op_id injected'
-        )
-
 
 # ── per-call timeout budget threading ──────────────────────────
 
@@ -1286,13 +1249,14 @@ class TestHandRolledLoopsBoundEachUrl:
         from dashboard.data.memory import _get_session, _sessions, get_queue_stats
 
         hung = 'http://localhost:9000'
-        _get_session(hung)
         handler = _SessionAwareHandler(_QUEUE_STATS_PAYLOAD, hang_port=9000)
         transport = httpx.MockTransport(
             _stall_host_before(9001, self.HOST_STALL_SECONDS, handler),
         )
 
         async with httpx.AsyncClient(transport=transport) as client:
+            _get_session(client, hung)
+            assert hung in _sessions
             result = await asyncio.wait_for(
                 get_queue_stats(client, two_url_config), timeout=5,
             )
@@ -1313,7 +1277,6 @@ class TestHandRolledLoopsBoundEachUrl:
         from dashboard.data.memory import _get_session, _sessions, get_wal_status
 
         hung = 'http://localhost:9000'
-        _get_session(hung)
         stores = {'graphiti': {'busy': 0}}
         handler = _SessionAwareHandler({'stores': stores}, hang_port=9000)
         transport = httpx.MockTransport(
@@ -1321,6 +1284,8 @@ class TestHandRolledLoopsBoundEachUrl:
         )
 
         async with httpx.AsyncClient(transport=transport) as client:
+            _get_session(client, hung)
+            assert hung in _sessions
             result = await asyncio.wait_for(
                 get_wal_status(client, two_url_config), timeout=5,
             )
@@ -1338,94 +1303,145 @@ class TestHandRolledLoopsBoundEachUrl:
 
 
 class TestMalformedResponse:
-    """Tests for mcp_tool_call with malformed MCP responses."""
+    """A reply that carries no tool value raises; it is never served as ``{}``."""
 
     async def test_missing_content_key(self):
-        """Response with no result.content path returns empty dict."""
-        from dashboard.data.memory import mcp_tool_call
+        """Response with no result.content path is a REPLY_SHAPE failure."""
+        from dashboard.data.memory import McpReplyError
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            body = json.loads(request.content)
-            method = body.get('method', '')
-            rid = body.get('id', 1)
-            if method == 'initialize':
-                return mcp_init_response(rid)
-            if method.startswith('notifications/'):
-                return mcp_notify_response()
-            return httpx.Response(
-                200,
-                json={'jsonrpc': '2.0', 'id': rid, 'result': {}},
-                headers={'mcp-session-id': 'test'},
-            )
+        reply = {'jsonrpc': '2.0', 'id': 1, 'result': {}}
+        with pytest.raises(McpReplyError) as excinfo:
+            await _call_answered_with(lambda: _json_reply(reply))
 
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await mcp_tool_call(client, 'http://localhost:8000', 'get_status', {})
-
-        assert result == {}
+        assert isinstance(excinfo.value, ValueError)
+        assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
 
     async def test_empty_content_array(self):
-        """Response with empty content array returns empty dict."""
-        from dashboard.data.memory import mcp_tool_call
+        """Response with an empty content array and no structuredContent is REPLY_SHAPE."""
+        from dashboard.data.memory import McpReplyError
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            body = json.loads(request.content)
-            method = body.get('method', '')
-            rid = body.get('id', 1)
-            if method == 'initialize':
-                return mcp_init_response(rid)
-            if method.startswith('notifications/'):
-                return mcp_notify_response()
-            return httpx.Response(
-                200,
-                json={'jsonrpc': '2.0', 'id': rid, 'result': {'content': []}},
-                headers={'mcp-session-id': 'test'},
-            )
+        reply = {'jsonrpc': '2.0', 'id': 1, 'result': {'content': []}}
+        with pytest.raises(McpReplyError) as excinfo:
+            await _call_answered_with(lambda: _json_reply(reply))
 
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await mcp_tool_call(client, 'http://localhost:8000', 'get_status', {})
-
-        assert result == {}
+        assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
 
 
 # ── Logging ─────────────────────────────────────────────────────
 
 
 class TestMcpToolCallLogging:
-    """Tests that mcp_tool_call emits WARNING-level logs on parse failures."""
+    """A reply that fails to decode is logged once, by the shared envelope reader."""
 
     async def test_invalid_inner_json_logs_warning(self, caplog):
-        """Inner text is not JSON → logs a WARNING and returns empty dict."""
-        from dashboard.data.memory import mcp_tool_call
+        """Inner text is not JSON → one WARNING, then a REPLY_SHAPE McpReplyError."""
+        from dashboard.data.memory import McpReplyError
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            body = json.loads(request.content)
-            method = body.get('method', '')
-            rid = body.get('id', 1)
-            if method == 'initialize':
-                return mcp_init_response(rid)
-            if method.startswith('notifications/'):
-                return mcp_notify_response()
-            return httpx.Response(
-                200,
-                json={
-                    'jsonrpc': '2.0', 'id': rid,
-                    'result': {'content': [{'type': 'text', 'text': 'not json!!!'}]},
-                },
-                headers={'mcp-session-id': 'test'},
-            )
+        reply = {
+            'jsonrpc': '2.0', 'id': 1,
+            'result': {'content': [{'type': 'text', 'text': 'not json!!!'}]},
+        }
+        with (
+            caplog.at_level(logging.WARNING, logger='shared.mcp_envelope'),
+            pytest.raises(McpReplyError) as excinfo,
+        ):
+            await _call_answered_with(lambda: _json_reply(reply))
 
-        transport = httpx.MockTransport(handler)
-        with caplog.at_level(logging.WARNING, logger='dashboard.data.memory'):
-            async with httpx.AsyncClient(transport=transport) as client:
-                result = await mcp_tool_call(client, 'http://localhost:8000', 'get_status', {})
-
-        assert result == {}
+        assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
         assert any(
-            r.levelno == logging.WARNING and 'dashboard.data.memory' in r.name
+            r.levelno == logging.WARNING and r.name == 'shared.mcp_envelope'
             for r in caplog.records
         )
+
+
+# ── Every reply failure is typed (task 6722, B9) ────────────────
+
+
+_IS_ERROR_REPLY = {
+    'jsonrpc': '2.0', 'id': 1,
+    'result': {
+        'content': [{'type': 'text', 'text': "Error calling tool 'get_status': boom"}],
+        'isError': True,
+    },
+}
+
+
+def _wrap_result_reply(value: list) -> dict:
+    """fastmcp 3.2.2's reply for a tool whose return annotation is not a plain object.
+
+    The value rides in ``structuredContent['result']``, flagged by
+    ``_meta.fastmcp.wrap_result``; an empty list carries no content blocks.
+    """
+    content = [{'type': 'text', 'text': json.dumps(value)}] if value else []
+    return {
+        'jsonrpc': '2.0', 'id': 1,
+        'result': {
+            '_meta': {'fastmcp': {'wrap_result': True}},
+            'content': content,
+            'structuredContent': {'result': value},
+            'isError': False,
+        },
+    }
+
+
+class TestReplyFailuresAreTyped:
+    """mcp_tool_call returns the tool's value or raises a typed failure.
+
+    A transport failure keeps today's transport exception type; a reply with
+    no value raises ``McpReplyError``, a ``ValueError`` whose ``kind`` is the
+    shared ``McpFailureKind``.
+    """
+
+    async def test_is_error_reply_is_a_tool_error(self):
+        from dashboard.data.memory import McpReplyError
+
+        with pytest.raises(McpReplyError) as excinfo:
+            await _call_answered_with(lambda: _json_reply(_IS_ERROR_REPLY))
+
+        assert excinfo.value.kind is McpFailureKind.TOOL_ERROR
+
+    async def test_json_rpc_error_member_is_a_json_rpc_error(self):
+        from dashboard.data.memory import McpReplyError
+
+        reply = {'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32602, 'message': 'Invalid params'}}
+        with pytest.raises(McpReplyError) as excinfo:
+            await _call_answered_with(lambda: _json_reply(reply))
+
+        assert excinfo.value.kind is McpFailureKind.JSON_RPC_ERROR
+
+    async def test_an_empty_202_answering_the_call_is_undecodable(self):
+        from dashboard.data.memory import McpReplyError
+
+        with pytest.raises(McpReplyError) as excinfo:
+            await _call_answered_with(lambda: httpx.Response(202))
+
+        assert excinfo.value.kind is McpFailureKind.UNDECODABLE
+
+    async def test_a_307_answering_the_call_is_the_transports_status_error(self):
+        with pytest.raises(httpx.HTTPStatusError) as excinfo:
+            await _call_answered_with(
+                lambda: httpx.Response(307, headers={'location': 'http://localhost:8000/mcp/'}),
+            )
+
+        assert excinfo.value.response.status_code == 307
+
+    @pytest.mark.parametrize('value', [[{'a': 1}], []], ids=['list', 'empty-list'])
+    async def test_a_wrap_result_list_reply_returns_the_list(self, value):
+        result = await _call_answered_with(lambda: _json_reply(_wrap_result_reply(value)))
+
+        assert result == value
+
+    async def test_memory_status_answered_with_is_error_is_the_offline_state(self, dashboard_config):
+        """The Memory panel shows an outage naming the failure, never an empty ``{}`` status."""
+        from dashboard.data.memory import get_memory_status
+
+        handler = _SessionAwareHandler(make_raw_tool_response=lambda: _json_reply(_IS_ERROR_REPLY))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await get_memory_status(client, dashboard_config)
+
+        assert result['offline'] is True
+        assert 'McpReplyError' in result['error']
+        assert 'IS_ERROR' in result['error']
 
 
 # ── invalidate_session ──────────────────────────────────────────
@@ -1442,7 +1458,7 @@ class TestInvalidateSession:
         """invalidate_session removes an existing entry keyed to the base URL."""
         from dashboard.data.memory import _get_session, _sessions, invalidate_session
 
-        _get_session('http://x:8000')
+        _get_session(httpx.AsyncClient(), 'http://x:8000')
         assert 'http://x:8000' in _sessions
 
         invalidate_session('http://x:8000')
@@ -1453,7 +1469,7 @@ class TestInvalidateSession:
         from dashboard.data.memory import _get_session, _sessions, invalidate_session
 
         # _get_session strips trailing slashes, so the key has none.
-        _get_session('http://x:8000')
+        _get_session(httpx.AsyncClient(), 'http://x:8000')
         assert 'http://x:8000' in _sessions
 
         # Caller passes URL with trailing slash — should still work.

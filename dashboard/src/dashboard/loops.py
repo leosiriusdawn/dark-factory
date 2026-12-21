@@ -31,12 +31,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from pathlib import Path
 
 import aiosqlite
 import httpx
 from fastapi import FastAPI
 from shared.async_sqlite_base import AsyncSqliteBase
+from shared.project_layout import runs_db
 
 from dashboard.config import DashboardConfig
 from dashboard.data.burndown import (
@@ -245,11 +245,7 @@ async def _metrics_loop(
         config: DashboardConfig = app.state.config
         recon_db = await pool.get(config.reconciliation_db)
         tickets_db = await pool.get(config.tickets_db)
-        merge_dbs = await _project_scoped_dbs_labeled(
-            config,
-            pool,
-            Path('data/orchestrator/runs.db'),
-        )
+        merge_dbs = await _project_scoped_dbs_labeled(config, pool, runs_db)
         await collect_metrics_snapshot(
             conn=conn,
             config=config,

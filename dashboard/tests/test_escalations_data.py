@@ -965,28 +965,35 @@ def _init_response(request_id: int = 1) -> httpx.Response:
 
 
 def _tool_response(inner, request_id: int = 1) -> httpx.Response:
-    """Encode *inner* the way FastMCP encodes a list-returning tool's result.
+    """Encode *inner* the way fastmcp 3.2.2 answers ``get_pending_escalations``.
 
-    Verified against the installed fastmcp 3.2.2
-    (``fastmcp/tools/base.py::_convert_to_content``): a non-empty ``list`` of
-    plain dicts is aggregated into a SINGLE TextContent block holding the
+    That tool's return annotation is ``list[dict] | dict``, not a plain object,
+    so fastmcp wraps whatever it returns as ``structuredContent {'result':
+    inner}`` and flags it with ``_meta.fastmcp.wrap_result``. Its content
+    blocks follow ``fastmcp/tools/base.py::_convert_to_content``: a non-empty
+    ``list`` of plain dicts becomes a SINGLE TextContent block holding the
     JSON-serialised list, while an EMPTY list short-circuits to an empty
     ``content`` array (the ``all(isinstance(...))`` guard is vacuously true for
     ``[]``, so the list itself is returned as the content blocks).
 
-    That asymmetry is load-bearing for this fan-out: the dashboard's
-    ``_extract_tool_result`` maps empty content to ``{}``, so an authoritative
-    "no pending escalations" arrives as a dict, not as a list.  A fixture that
-    always emitted a text block would test a wire shape the real server never
-    produces and would leave that branch unexercised.
+    So an authoritative "no pending escalations" carries no text at all: only
+    ``shared.mcp_envelope.tool_payload``'s wrap_result read recovers it as
+    ``[]``. A fixture without ``structuredContent`` would test a wire shape the
+    real server never produces.
     """
     if isinstance(inner, list) and not inner:
         content = []
     else:
         content = [{'type': 'text', 'text': json.dumps(inner)}]
+    result = {
+        '_meta': {'fastmcp': {'wrap_result': True}},
+        'content': content,
+        'structuredContent': {'result': inner},
+        'isError': False,
+    }
     return httpx.Response(
         200,
-        json={'jsonrpc': '2.0', 'id': request_id, 'result': {'content': content}},
+        json={'jsonrpc': '2.0', 'id': request_id, 'result': result},
         headers={'mcp-session-id': 'test-session-id'},
     )
 
@@ -1205,10 +1212,10 @@ class TestFetchPinsRecovery:
     async def test_authoritative_empty_queue_maps_to_empty_dict(self):
         """Zero pending escalations is a SUCCESSFUL read → `{}`, never None.
 
-        FastMCP encodes an empty list as empty `content`, which the shared
-        `_extract_tool_result` collapses to `{}` — so this arrives as a dict
-        even though the tool returns a list.  It must still be distinguishable
-        from an unreachable project.
+        FastMCP encodes an empty list as empty `content` plus the wrap_result
+        `structuredContent {'result': []}`, which `shared.mcp_envelope.tool_payload`
+        reads back as `[]`.  It must still be distinguishable from an
+        unreachable project.
         """
         from dashboard.data.escalations import fetch_pins_recovery
 
@@ -1260,9 +1267,8 @@ class TestFetchPinsRecovery:
         """A tool result that is a dict (error envelope) is UNKNOWN, not empty.
 
         The tool's contract is `list[dict]`; anything else means the call did
-        not deliver the annotation.  The one exception — an EMPTY dict, which
-        is how FastMCP+`_extract_tool_result` render an authoritative empty
-        list — is covered by its own test above.
+        not deliver the annotation.  An authoritative empty list arrives as
+        `[]`, not as a dict, and is covered by its own test above.
         """
         from dashboard.data.escalations import fetch_pins_recovery
 

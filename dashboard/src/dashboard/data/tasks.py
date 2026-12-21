@@ -46,6 +46,7 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 import httpx
+from shared.mcp_envelope import McpErrorType
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPage, walk_status_pages
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, is_stranded
 
@@ -731,8 +732,9 @@ async def _read_task(
 
     The single place the ``get_task`` wire answer is classified:
 
-    - fused-memory's ``TaskNotFoundError``, matched on its structured
-      ``error_type``, is RETURNED as :class:`TaskNotFound` from the per-URL
+    - fused-memory's not-found reply, matched on its declared wire code
+      ``McpErrorType.TASK_NOT_FOUND`` (``shared.mcp_envelope``) rather than an
+      exception class name, is RETURNED as :class:`TaskNotFound` from the per-URL
       call, not raised: ``first_success`` would treat a raised ``ValueError``
       as a soft failure and ask the next URL, reporting an absent task as an
       outage;
@@ -749,7 +751,7 @@ async def _read_task(
             client, url, 'get_task', {'id': str(task_id), 'project_root': root},
             timeout=timeout,
         )
-        if result.get('error_type') == 'TaskNotFoundError':
+        if result.get('error_type') == McpErrorType.TASK_NOT_FOUND:
             return TaskNotFound(str(result['error']))
         if 'error' in result or not result:
             raise ValueError(str(result.get('error', 'empty result')))

@@ -20,15 +20,13 @@ from pathlib import Path
 from types import MappingProxyType
 
 import aiosqlite
+from shared.project_layout import runs_db
 from shared.timestamps import parse_timestamp_or_warn
 
 from dashboard.data.datum import Datum, DatumState, unknown_datum
 from dashboard.data.prd_view import MOVING_WINDOW_DAYS, TaskActivity
 from dashboard.data.served_read import ServedRead
 from dashboard.data.task_ids import parse_task_id
-
-RUNS_DB = Path('data') / 'orchestrator' / 'runs.db'
-"""Where a project keeps its run ledger, relative to its root."""
 
 ACTIVITY_TTL_SECONDS = 60.0
 """Age below which a project's activity is served without reading its runs.db again."""
@@ -84,7 +82,7 @@ async def acquire_activity(
     from ``task_completed`` events alone. *absent_reason* says why *conn* is
     None when the caller knows better than a missing file.
     """
-    store = Path(project_root) / RUNS_DB
+    store = runs_db(project_root)
 
     async def read() -> Datum[TaskActivity]:
         if conn is None:

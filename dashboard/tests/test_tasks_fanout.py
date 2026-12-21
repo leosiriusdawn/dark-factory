@@ -8,12 +8,14 @@ per-root failure-streak isolation. The streak class also covers
 
 from __future__ import annotations
 
+import json
 import logging
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from _canned_mcp import canned_get_tasks_result
+from _dashboard_helpers import mcp_init_response, mcp_notify_response
 
 import dashboard.data.tasks as tasks_mod
 
@@ -255,6 +257,34 @@ class TestFanoutCore:
         ]
         assert any(m.startswith('fetch_tasks[labelled]') for m in warnings), warnings
         assert any(m.startswith('fetch_task_page[labelled]') for m in warnings), warnings
+
+    async def test_an_is_error_reply_is_the_offline_marker_not_an_empty_tree(
+        self, dummy_config
+    ):
+        """A get_tasks answered with ``isError`` is an outage, not an empty Tasks panel.
+
+        Driven over a real MockTransport so the reply passes through
+        ``mcp_tool_call``'s decoder (task 6722, B9).
+        """
+        def server(request: httpx.Request) -> httpx.Response:
+            message = json.loads(request.content)
+            if message['method'] == 'initialize':
+                return mcp_init_response(message['id'])
+            if 'id' not in message:
+                return mcp_notify_response()
+            return httpx.Response(200, json={
+                'jsonrpc': '2.0', 'id': message['id'],
+                'result': {
+                    'content': [{'type': 'text', 'text': "Error calling tool 'get_tasks': boom"}],
+                    'isError': True,
+                },
+            })
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
+            result = await tasks_mod.fetch_tasks(client, dummy_config, '/proj/is-error')
+
+        assert isinstance(result, dict) and result.get('offline') is True, result
+        assert 'McpReplyError' in result['error'], result
 
 
 # ---------------------------------------------------------------------------

@@ -1,23 +1,24 @@
 """Async functions for memory health metrics via fused-memory MCP HTTP endpoint.
 
-Each function talks to one or more fused-memory MCP Streamable HTTP servers,
-handling session initialization and SSE response parsing transparently.
+Each function talks to one or more fused-memory MCP Streamable HTTP servers
+through ``shared.mcp_session.McpSession``, which runs the handshake and decodes
+JSON and SSE bodies; every post goes through this module's ``_post``.
 Network errors are caught at the get_* level and returned as offline dicts.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 import anyio
 import httpx
-from shared.mcp_idempotency import maybe_inject_client_op_id
-from shared.mcp_post import MCP_POST_HEADERS, decode_mcp_response_body, mcp_endpoint_url
+from shared.mcp_session import McpCallError, McpFailureKind, McpSession, read_tool_payload
 from shared.write_queue_statuses import AWAITING_OPERATOR, CLAIMABLE, WriteQueueStatus
 
 from dashboard.config import DashboardConfig
@@ -34,23 +35,6 @@ from dashboard.data.mcp_fanout import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Twin of orchestrator.mcp_lifecycle's use of shared.mcp_idempotency (task
-# 2712; hoisted into the shared module by task 2766 so the two McpSession
-# twins share one frozenset + injection helper instead of drifting copies):
-# the tools in shared.mcp_idempotency.MUTATING_TASK_TOOLS get a
-# client-supplied idempotency key so a retried write dedupes server-side.
-# This dashboard never calls any of them, so the injection is inert here.
-#
-# The dashboard's own writes, the tools behind app.py::_mcp_write_proxy, carry
-# no key, because the server has no dedupe for them. They are kept from
-# double-applying by never being repeated after a failure that may have
-# reached the server (mcp_fanout.py::first_success's ambiguous_result).
-#
-# CAVEAT: this _raw_call has no retry loop, so the injection mints a FRESH key
-# per invocation. A future caller that retries a MUTATING_TASK_TOOLS call by
-# re-invoking _raw_call must thread one stable client_op_id across attempts.
-
 
 _exchanges: set[asyncio.Task[httpx.Response]] = set()
 
@@ -112,124 +96,52 @@ async def cancel_inflight_exchanges() -> None:
     await cancel_and_await(running_here, 'MCP exchange(s)')
 
 
-def _extract_tool_result(rpc_response: dict) -> dict:
-    """Pull the inner dict out of a JSON-RPC tools/call result."""
-    content = rpc_response.get('result', {}).get('content', [])
-    if not content:
-        return {}
-    first = content[0]
-    text = first.get('text', '') if isinstance(first, dict) else ''
-    if not text:
-        return {}
-    try:
-        return json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        logger.warning('MCP inner-text parse error', exc_info=True)
-        return {}
+class McpReplyError(ValueError):
+    """A ``tools/call`` reply that carries no tool value; ``kind`` says why.
+
+    ``kind`` is the shared ``McpFailureKind``: ``TOOL_ERROR`` for an
+    ``isError`` reply, ``JSON_RPC_ERROR``, ``UNDECODABLE`` for a body that is
+    not JSON, or ``REPLY_SHAPE`` for one with no decodable value. A
+    ``ValueError``, so the fan-out takes it as the soft failure it is
+    (``mcp_fanout.py::FANOUT_FAILURE_EXCEPTIONS``) and reports an outage
+    instead of serving an empty value.
+    """
+
+    def __init__(self, kind: McpFailureKind, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
-class McpSession:
-    """Lightweight MCP Streamable HTTP session with automatic initialization."""
+@dataclass(frozen=True)
+class _BoundSession:
+    """A cached session and the client its posts go through."""
 
-    def __init__(self, base_url: str):
-        self.base_url = base_url.rstrip('/')
-        self.mcp_endpoint = mcp_endpoint_url(self.base_url)
-        self._session_id: str | None = None
-        self._initialized = False
-        self._request_id = 0
-
-    def _next_id(self) -> int:
-        self._request_id += 1
-        return self._request_id
-
-    async def _ensure_initialized(
-        self, client: httpx.AsyncClient, timeout: float = 10,
-    ) -> None:
-        """Perform the initialize handshake once, under the caller's budget.
-
-        *timeout* is threaded into both handshake posts so a caller working
-        to a tight budget is not silently held to the 10s default while the
-        session warms up.
-        """
-        if self._initialized:
-            return
-        await self._raw_call(client, 'initialize', {
-            'protocolVersion': '2025-03-26',
-            'capabilities': {},
-            'clientInfo': {'name': 'dashboard', 'version': '0.1'},
-        }, timeout=timeout)
-        await self._raw_notify(client, 'notifications/initialized', timeout=timeout)
-        self._initialized = True
-
-    async def call_tool(
-        self,
-        client: httpx.AsyncClient,
-        tool_name: str,
-        arguments: dict,
-        timeout: float = 10,
-    ) -> dict:
-        """Initialize (if needed), call a tool, return the inner result dict.
-
-        *timeout* is a PER-HTTP-REQUEST budget applied to every post this
-        performs — up to three on a cold session (see :func:`mcp_tool_call`).
-        """
-        await self._ensure_initialized(client, timeout=timeout)
-        rpc = await self._raw_call(
-            client, 'tools/call',
-            {'name': tool_name, 'arguments': arguments},
-            timeout=timeout,
-        )
-        return _extract_tool_result(rpc)
-
-    async def _raw_call(
-        self,
-        client: httpx.AsyncClient,
-        method: str,
-        params: dict | None = None,
-        timeout: float = 10,
-    ) -> dict:
-        payload: dict = {'jsonrpc': '2.0', 'id': self._next_id(), 'method': method}
-        if params is not None:
-            payload['params'] = params
-
-        maybe_inject_client_op_id(method, params)
-
-        headers = dict(MCP_POST_HEADERS)
-        if self._session_id:
-            headers['Mcp-Session-Id'] = self._session_id
-
-        resp = await _post(client, self.mcp_endpoint, payload, headers, timeout)
-        resp.raise_for_status()
-
-        if sid := resp.headers.get('mcp-session-id'):
-            self._session_id = sid
-
-        return decode_mcp_response_body(resp)
-
-    async def _raw_notify(
-        self,
-        client: httpx.AsyncClient,
-        method: str,
-        timeout: float = 10,
-    ) -> None:
-        payload: dict = {'jsonrpc': '2.0', 'method': method}
-        headers = dict(MCP_POST_HEADERS)
-        if self._session_id:
-            headers['Mcp-Session-Id'] = self._session_id
-        resp = await _post(client, self.mcp_endpoint, payload, headers, timeout)
-        if resp.status_code not in (200, 202, 204):
-            logger.warning('MCP notify %s returned %s', method, resp.status_code)
+    client: httpx.AsyncClient
+    session: McpSession
 
 
-# Session cache — one per base URL, reused across poll cycles.
-_sessions: dict[str, McpSession] = {}
+# Session cache: one per base URL, reused across poll cycles. A session has no
+# retry schedule, so a call is never re-posted after a failure that may have
+# reached the server; that is what keeps the dashboard's own writes
+# (app.py::_mcp_write_proxy, which carry no client_op_id) from double-applying,
+# with mcp_fanout.py::first_success's ambiguous_result.
+_sessions: dict[str, _BoundSession] = {}
 
 
-def _get_session(base_url: str) -> McpSession:
-    base_url = base_url.rstrip('/')
-    if base_url not in _sessions:
-        _sessions[base_url] = McpSession(base_url)
-    return _sessions[base_url]
+def _get_session(client: httpx.AsyncClient, base_url: str) -> McpSession:
+    """The cached session for *base_url*, posting through *client*.
+
+    A session posts through the client it was opened with, so a call made with
+    another client (a restarted lifespan's) rebinds the URL to a fresh session
+    rather than post through a client that may since have closed.
+    """
+    url = base_url.rstrip('/')
+    bound = _sessions.get(url)
+    if bound is None or bound.client is not client:
+        session = McpSession(url, client_name='dashboard', post=partial(_post, client))
+        bound = _BoundSession(client, session)
+        _sessions[url] = bound
+    return bound.session
 
 
 def reset_sessions() -> None:
@@ -254,6 +166,20 @@ def invalidate_session(url: str) -> None:
     _sessions.pop(url.rstrip('/'), None)
 
 
+# A failure of these kinds carries the transport's own exception as its cause.
+_TRANSPORT_KINDS = frozenset({McpFailureKind.TRANSPORT, McpFailureKind.HTTP_STATUS})
+
+
+def _raised_for(failure: McpCallError) -> Exception:
+    """What :func:`mcp_tool_call` raises for *failure*: its transport cause, else a :class:`McpReplyError`."""
+    cause = failure.__cause__
+    if failure.kind in _TRANSPORT_KINDS and isinstance(cause, Exception):
+        return cause
+    reply_error = McpReplyError(failure.kind, str(failure))
+    reply_error.__cause__ = failure
+    return reply_error
+
+
 # ── Public API (backward-compatible return types) ──────────────────
 
 
@@ -263,10 +189,15 @@ async def mcp_tool_call(
     tool_name: str,
     arguments: dict,
     timeout: float = 10,
-) -> dict:
-    """Make a JSON-RPC tools/call request via a cached MCP session.
+) -> Any:
+    """Make a JSON-RPC tools/call request via a cached MCP session; return the tool's value.
 
-    Raises on HTTP or connection errors (caller is expected to catch).
+    The value is whatever JSON the tool answered, a list included
+    (``shared.mcp_session.read_tool_payload``). Raises on HTTP or connection
+    errors with the transport's own exception (``httpx`` errors, ``OSError``,
+    ``TimeoutError``), and with :class:`McpReplyError` (a ``ValueError``) for a
+    reply that carries no value: ``isError``, a JSON-RPC error, an undecodable
+    body or no content. The caller is expected to catch both.
 
     *timeout* is a **per-HTTP-request** budget, not a whole-operation one. It
     is handed to ``client.post``, so it bounds connect/read/write **and pool
@@ -286,8 +217,9 @@ async def mcp_tool_call(
     ``wait_for`` fires — or the caller is cancelled for any other reason — the
     cached ``McpSession`` is invalidated before the exception propagates, so
     the next call re-initialises instead of reusing a wedged one. This is the
-    cache-aware layer: ``McpSession.call_tool`` is an instance method with no
-    knowledge of ``_sessions``, so it cannot evict itself, while every MCP
+    cache-aware layer: ``shared.mcp_session.McpSession.call_tool`` is an
+    instance method with no knowledge of ``_sessions``, so it cannot evict
+    itself, while every MCP
     caller passes through here — which means callers in other modules are
     covered too, notably ``task_runtime.py::_probe_one``, whose own ``wait_for``
     cancels this call and which previously did not invalidate at all.
@@ -305,9 +237,16 @@ async def mcp_tool_call(
     blanket handler would force a cold three-post handshake on every 500 while
     silently changing a policy those callers implement.
     """
-    session = _get_session(base_url)
+    session = _get_session(client, base_url)
     try:
-        return await session.call_tool(client, tool_name, arguments, timeout=timeout)
+        try:
+            body = await session.call_tool(tool_name, arguments, timeout=timeout)
+            return read_tool_payload(tool_name, body)
+        except McpCallError as failure:
+            raised = _raised_for(failure)
+        # Raised outside the except block, so a re-raised transport cause keeps
+        # its own exception chain rather than gaining the wrapper as context.
+        raise raised
     except (asyncio.CancelledError, TimeoutError, httpx.TimeoutException):
         invalidate_session(base_url)
         raise
@@ -657,8 +596,8 @@ def referent_source_datum(
 ) -> Datum[dict[str, Any]]:
     """The referent-source window as one Datum: the one normaliser of that answer.
 
-    An offline fan-out, a tool error, an older server without the tool (whose
-    'Unknown tool' text ``_extract_tool_result`` reads as ``{}``) or any answer
+    An offline fan-out (an older server without the tool answers 'Unknown
+    tool' as an ``isError`` reply, which arrives as one), a tool error, or any answer
     whose projects do not each carry an int ``writes`` count per served source
     plus ``unrecorded`` and ``recorded`` is ``unknown``: the client readers
     (``static/redux/memory_readings.js::referentSourceRows``) render every one

@@ -393,23 +393,12 @@ async def _fetch_pins_one(
         )
         return None
 
+    # An empty pending list arrives as ``[]`` too: fastmcp sends it with no
+    # content blocks, and ``shared.mcp_envelope.tool_payload`` reads it from
+    # the wrap_result ``structuredContent``.
     if isinstance(result, list):
         return _pins_map_from_records(result, base_url)
 
-    # Not a list.  The one benign case is an EMPTY dict: fastmcp encodes an
-    # empty list return as an empty ``content`` array (tools/base.py
-    # ``_convert_to_content`` — the ``all(isinstance(...))`` guard is vacuously
-    # true for ``[]``), and the shared ``_extract_tool_result`` collapses empty
-    # content to ``{}``.  So a project with zero pending escalations arrives
-    # here as ``{}`` and is an authoritative empty read, not an unknown one.
-    #
-    # Caveat, recorded rather than papered over: ``_extract_tool_result`` also
-    # returns ``{}`` when the inner text fails to parse.  That path logs its own
-    # WARNING from dashboard.data.memory, so the loss is visible; disambiguating
-    # it would mean widening that shared helper's return contract, which is out
-    # of scope here.
-    if isinstance(result, dict) and not result:
-        return {}
     logger.debug(
         'get_pending_escalations from %s returned %s, not a list — treating as '
         'unknown', base_url, type(result).__name__,

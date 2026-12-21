@@ -1660,7 +1660,7 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(tmp_path: Pa
 
     reset_sessions()
     try:
-        memory._get_session('http://bad')  # pre-populate so invalidation is observable
+        memory._get_session(httpx.AsyncClient(), 'http://bad')  # pre-populate so invalidation is observable
         assert 'http://bad' in memory._sessions
 
         async def _side_effect(http_client, url, *args, **kwargs):

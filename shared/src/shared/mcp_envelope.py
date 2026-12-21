@@ -4,6 +4,8 @@
 (family A in the remediation doc).  Every abnormal envelope shape it meets
 produces a distinct ``logger.warning`` and a non-``None`` ``EnvelopeParseError``,
 so its callers can always distinguish "got a value" from "something went wrong".
+It builds on ``tool_payload``, the shared locator of a ``tools/call`` body's
+value, which reads fastmcp's ``wrap_result`` wrapper and accepts any JSON type.
 
 ``tool_text_blocks`` and ``tool_error_text`` are quiet readers: they never log.
 They take one level less than ``parse_tool_result`` does: the CallToolResult,
@@ -25,6 +27,7 @@ Public API::
         parse_tool_result,
         resolver_failed,
         tool_error_text,
+        tool_payload,
         tool_text_blocks,
         tool_write_failure,
         wire_error_type,
@@ -52,6 +55,7 @@ __all__ = [
     'parse_tool_result',
     'resolver_failed',
     'tool_error_text',
+    'tool_payload',
     'tool_text_blocks',
     'tool_write_failure',
     'wire_error_type',
@@ -257,28 +261,71 @@ def tool_error_text(reply: Mapping[str, Any]) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def _payload_of(result: dict, key: str | None) -> tuple[Any, EnvelopeParseError | None]:
-    """The tool's decoded payload: a dict ``structuredContent``, else the first text block."""
-    if result.get('error') is not None:
-        return _fail(EnvelopeShape.JSON_RPC_ERROR, key, result)
-    inner_result = result.get('result')
-    if not isinstance(inner_result, dict):
-        return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, result)
-    if inner_result.get('isError'):
-        return _fail(EnvelopeShape.IS_ERROR, key, inner_result)
+def _wraps_result(reply: Mapping[str, Any]) -> bool:
+    """Whether fastmcp flagged *reply*'s ``structuredContent`` as a ``{'result': value}`` wrapper."""
+    meta = reply.get('_meta')
+    fastmcp_meta = meta.get('fastmcp') if isinstance(meta, dict) else None
+    return isinstance(fastmcp_meta, dict) and bool(fastmcp_meta.get('wrap_result'))
 
-    structured = inner_result.get('structuredContent')
+
+def _tool_payload(body: Any, key: str | None) -> tuple[Any, EnvelopeParseError | None]:
+    """``tool_payload``, naming *key* in any failure it reports."""
+    if not isinstance(body, dict):
+        return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, body)
+    if body.get('error') is not None:
+        return _fail(EnvelopeShape.JSON_RPC_ERROR, key, body)
+    reply = body.get('result')
+    if not isinstance(reply, dict):
+        return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, body)
+    if reply.get('isError'):
+        return _fail(EnvelopeShape.IS_ERROR, key, reply)
+
+    structured = reply.get('structuredContent')
     if isinstance(structured, dict):
+        if 'result' in structured and _wraps_result(reply):
+            return structured['result'], None
         return structured, None
 
-    blocks = _text_content_blocks(inner_result)
+    blocks = _text_content_blocks(reply)
     if not blocks:
-        return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, result)
+        return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, body)
     raw_text = blocks[0].get('text', '')
     try:
         return json.loads(raw_text), None
     except (ValueError, TypeError):
         return _fail(EnvelopeShape.JSON_DECODE_ERROR, key, raw_text)
+
+
+def tool_payload(body: Any) -> tuple[Any, EnvelopeParseError | None]:
+    """The tool's value in the JSON-RPC *body* of a ``tools/call``, of any JSON type.
+
+    This is the shared locator of that value; ``parse_tool_result`` builds on it.
+    It is not yet the only one: ``orchestrator/src/orchestrator/tool_rejection.py::_decoded_payload``
+    and ``orchestrator/src/orchestrator/t3_mcp_client.py::_tool_result`` still
+    restate an older rule that ignores ``wrap_result``.
+    In order:
+
+    1. a *body* that is not a dict fails ``NO_TEXT_BLOCK``;
+    2. a JSON-RPC ``error`` member fails ``JSON_RPC_ERROR``;
+    3. a ``result`` member that is not a dict fails ``NO_TEXT_BLOCK``;
+    4. ``result.isError`` fails ``IS_ERROR``, whatever the reply's text says;
+    5. a dict ``result.structuredContent`` is the value. When fastmcp flags it
+       with ``result._meta.fastmcp.wrap_result``, as it does for a tool whose
+       return annotation is not a plain object, the value is its ``'result'``
+       member; a list, an empty one included, arrives that way;
+    6. otherwise the value is ``json.loads`` of the first ``type=='text'``
+       block: ``NO_TEXT_BLOCK`` when there is none, ``JSON_DECODE_ERROR`` when
+       it does not parse.
+
+    Unlike ``parse_tool_result``, it does not unwrap a top-level
+    ``{data: {...}}`` and does not require a dict.
+
+    Each failure logs exactly one WARNING and returns
+    ``(None, EnvelopeParseError)``. A JSON ``null`` value returns
+    ``(None, None)``, so the ``value is None`` iff ``err is not None``
+    invariant of ``parse_tool_result`` does NOT hold here: branch on *err*.
+    """
+    return _tool_payload(body, None)
 
 
 def parse_tool_result(
@@ -291,11 +338,13 @@ def parse_tool_result(
     **Standard mode** (``key`` is a non-``None`` string):
 
     Returns ``(value, None)`` **only** when:
-    - *result* is a dict with no JSON-RPC ``error`` member (``JSON_RPC_ERROR``)
-      and whose ``result.isError`` is not set (``IS_ERROR``) — both are
-      checked before anything else, so an error reply is never a value,
-    - the payload is ``result.structuredContent`` when that is a dict, or
-      otherwise ``json.loads`` of the first ``type=='text'`` block's ``text``,
+    - ``tool_payload(result)`` locates the payload: *result* is a dict with no
+      JSON-RPC ``error`` member (``JSON_RPC_ERROR``) and whose
+      ``result.isError`` is not set (``IS_ERROR``) — both are checked before
+      anything else, so an error reply is never a value — and the payload is
+      ``result.structuredContent`` when that is a dict (its ``'result'``
+      member when fastmcp flags ``_meta.fastmcp.wrap_result``), or otherwise
+      ``json.loads`` of the first ``type=='text'`` block's ``text``,
     - the payload (after optional ``{data:{…}}`` unwrap) is a dict,
     - *key* is present in that dict, and
     - ``isinstance(inner[key], expected_type)`` holds.
@@ -321,10 +370,7 @@ def parse_tool_result(
     block is read.
     """
     try:
-        if not isinstance(result, dict):
-            return _fail(EnvelopeShape.NO_TEXT_BLOCK, key, result)
-
-        data, err = _payload_of(result, key)
+        data, err = _tool_payload(result, key)
         if err is not None:
             return None, err
 

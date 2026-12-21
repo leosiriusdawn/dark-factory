@@ -39,6 +39,7 @@ from typing import TypeVar
 
 from escalation.models import Escalation
 from escalation.scan import iter_all_escalation_paths
+from shared.project_layout import escalation_queue_dir, runs_db
 from shared.task_tags import DEFAULT_TAG
 
 from dashboard.config import DashboardConfig
@@ -149,10 +150,9 @@ class EscalationCorpus:
 
 def _orchestrator_queue(root: Path, label: str) -> QueueRef:
     """The escalation queue of the project at *root*, beside that project's run ledger."""
-    data = root / 'data'
     return QueueRef(
         id=str(root), label=label, kind=QueueKind.ORCHESTRATOR,
-        directory=data / 'escalations', runs_db=data / 'orchestrator' / 'runs.db',
+        directory=escalation_queue_dir(root), runs_db=runs_db(root),
     )
 
 

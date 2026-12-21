@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from shared.project_layout import runs_db
 
 from dashboard.config import DashboardConfig
 from dashboard.data import escalation_corpus
@@ -112,9 +113,7 @@ class TestEveryConsumerWalksTheOneEnumerator:
         config = self._reversed(tmp_path)
         pool = DbPool()
         try:
-            labeled = await _project_scoped_dbs_labeled(
-                config, pool, Path('data/orchestrator/runs.db'),
-            )
+            labeled = await _project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
         assert [label for label, _ in labeled] == [str(r) for r in config.all_project_roots], (

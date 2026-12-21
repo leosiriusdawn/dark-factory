@@ -9,6 +9,8 @@ the quiet envelope readers and parse_tool_result share one text-block locator
 (task 6216).
 TestMcpErrorType / TestErrorEnvelope: wire ``error_type`` codes are declared,
 not derived from class names (task 6719, PRD review-all-s14 decision 9, I6, B8).
+TestToolPayload: the shared payload locator for a tools/call body, wrap_result-aware
+and open to any JSON type, which parse_tool_result builds on (task 6722).
 """
 from __future__ import annotations
 
@@ -26,6 +28,7 @@ from shared.mcp_envelope import (
     parse_tool_result,
     resolver_failed,
     tool_error_text,
+    tool_payload,
     tool_text_blocks,
     tool_write_failure,
     wire_error_type,
@@ -661,6 +664,94 @@ class TestParseToolResultTextBlockLocation:
             }
         }
         assert parse_tool_result(env, "k", int) == (1, None)
+
+
+# ---------------------------------------------------------------------------
+# tool_payload — the shared locator of a tools/call body's payload (task 6722)
+# ---------------------------------------------------------------------------
+
+
+def _wrap_result_body(value, text: str | None = None) -> dict[str, Any]:
+    """A fastmcp 3.2.2 tools/call body for a tool whose return annotation is not a plain object.
+
+    fastmcp wraps such a value as ``structuredContent {'result': value}`` and
+    flags it with ``_meta.fastmcp.wrap_result``. An empty list carries no
+    content blocks at all.
+    """
+    if text is None:
+        text = json.dumps(value)
+    content = [] if value == [] else [{'type': 'text', 'text': text}]
+    return {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'result': {
+            '_meta': {'fastmcp': {'wrap_result': True}},
+            'content': content,
+            'structuredContent': {'result': value},
+            'isError': False,
+        },
+    }
+
+
+class TestToolPayload:
+    """tool_payload(body) returns the tool's value as fastmcp 3.2.2 puts it on the wire."""
+
+    def test_wrap_result_list_returns_the_list(self, caplog):
+        body = _wrap_result_body([{'a': 1}], text='[{"a":1}]')
+        with caplog.at_level(logging.WARNING, logger="shared.mcp_envelope"):
+            assert tool_payload(body) == ([{'a': 1}], None)
+        assert _envelope_warnings(caplog) == []
+
+    def test_wrap_result_empty_list_returns_empty_list(self):
+        body = _wrap_result_body([])
+        assert body['result']['content'] == []
+        assert tool_payload(body) == ([], None)
+
+    def test_wrap_result_dict_returns_the_inner_dict(self):
+        body = _wrap_result_body({'k': 1})
+        assert tool_payload(body) == ({'k': 1}, None)
+
+    @pytest.mark.parametrize(
+        'structured',
+        [{'k': 1}, {'data': {'k': 1}}, {'result': [1]}],
+        ids=['plain', 'data-key-not-unwrapped', 'result-key-without-meta'],
+    )
+    def test_plain_structured_content_is_returned_as_is(self, structured):
+        body = {'jsonrpc': '2.0', 'id': 1, 'result': {'content': [], 'structuredContent': structured}}
+        assert tool_payload(body) == (structured, None)
+
+    @pytest.mark.parametrize('payload', [{'k': 1}, [1, 2], 'text', 7], ids=repr)
+    def test_text_only_reply_decodes_the_first_text_block(self, payload):
+        assert tool_payload(_env(payload)) == (payload, None)
+
+    def test_json_null_payload_is_none_without_error(self):
+        assert tool_payload(_env(None)) == (None, None)
+
+    @pytest.mark.parametrize(
+        'body,shape',
+        [
+            (_is_error_env(), EnvelopeShape.IS_ERROR),
+            ({'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32602, 'message': 'bad'}}, EnvelopeShape.JSON_RPC_ERROR),
+            ({'result': {'content': []}}, EnvelopeShape.NO_TEXT_BLOCK),
+            ({'result': {'content': [{'type': 'text', 'text': 'not json'}]}}, EnvelopeShape.JSON_DECODE_ERROR),
+            ('not a dict', EnvelopeShape.NO_TEXT_BLOCK),
+            ({'result': 'not a dict'}, EnvelopeShape.NO_TEXT_BLOCK),
+        ],
+        ids=['is-error', 'json-rpc-error', 'empty-content', 'non-json-text', 'non-dict-body', 'non-dict-result'],
+    )
+    def test_refusals_name_the_shape_with_one_warning(self, body, shape, caplog):
+        with caplog.at_level(logging.WARNING, logger="shared.mcp_envelope"):
+            value, err = tool_payload(body)
+        assert value is None
+        assert isinstance(err, EnvelopeParseError)
+        assert err.shape == shape
+        assert err.key is None
+        assert len(_envelope_warnings(caplog)) == 1
+
+    def test_parse_tool_result_reads_a_wrap_result_dict_as_its_inner_dict(self):
+        body = _wrap_result_body({'k': 1})
+        assert parse_tool_result(body, None, dict) == ({'k': 1}, None)
+        assert parse_tool_result(body, 'k', int) == (1, None)
 
 
 # ---------------------------------------------------------------------------

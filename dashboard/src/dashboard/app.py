@@ -30,6 +30,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from shared.asyncio_tasks import abandon_task, track_task
+from shared.project_layout import escalation_queue_dir, runs_db
 from shared.task_priorities import PRIORITY_TIERS, pinned_storage_refusal
 
 from dashboard.api import burndown as api_burndown_routes
@@ -960,9 +961,8 @@ async def _performance_resources(
 ) -> tuple[list[aiosqlite.Connection | None], list[Path]]:
     """Return ``(dbs, esc_dirs)`` for the performance API."""
     roots = config.all_project_roots
-    run_paths = [root / 'data' / 'orchestrator' / 'runs.db' for root in roots]
-    esc_dirs = [root / 'data' / 'escalations' for root in roots]
-    dbs = [await pool.get(p) for p in run_paths]
+    dbs = [await pool.get(runs_db(root)) for root in roots]
+    esc_dirs = [escalation_queue_dir(root) for root in roots]
     return dbs, esc_dirs
 
 
