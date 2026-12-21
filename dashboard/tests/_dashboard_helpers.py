@@ -109,8 +109,8 @@ def apply_isolated_env(mp: pytest.MonkeyPatch, root: Path) -> None:
 
     Also DELETES ``DASHBOARD_KNOWN_PROJECT_ROOTS``.  ``project_root`` is not the
     only root the app fans out over: ``from_env()`` reads that var into
-    ``known_project_roots``, and ``project_scoped_dbs`` / ``cost_dbs`` /
-    ``_performance_resources`` (dashboard/src/dashboard/app.py) plus
+    ``known_project_roots``, and ``project_dbs.py::project_scoped_dbs`` /
+    ``project_dbs.py::cost_dbs`` / ``app.py::_performance_resources`` plus
     ``data/burndown.py`` then ``DbPool.get(root / 'data/orchestrator/runs.db')``
     for EVERY entry.  Left ambient, that reopens live WAL databases in whatever
     checkouts the operator registered — the same task-3466

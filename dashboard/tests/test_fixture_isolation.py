@@ -96,7 +96,8 @@ def _assert_lifespan_config_is_isolated(basetemp: Path) -> None:
         assert db_path.is_relative_to(root), f'{label} {db_path} escapes project_root {root}'
 
     # project_root is not the only root the app opens databases under:
-    # project_scoped_dbs / cost_dbs / _performance_resources (app.py) and
+    # project_dbs.py::project_scoped_dbs / project_dbs.py::cost_dbs /
+    # app.py::_performance_resources and
     # data/burndown.py fan out DbPool.get(root / 'data/orchestrator/runs.db')
     # over every known_project_roots entry too.  Any entry outside pytest's
     # basetemp is another live WAL database opened by the suite.
@@ -183,8 +184,8 @@ class TestApplyIsolatedEnvNeutralizesAmbientKnownRoots:
     """Redirecting ``project_root`` is not sufficient isolation either.
 
     ``from_env()`` reads ``DASHBOARD_KNOWN_PROJECT_ROOTS`` into
-    ``known_project_roots``, and ``project_scoped_dbs`` / ``cost_dbs`` /
-    ``_performance_resources`` (dashboard/src/dashboard/app.py) plus
+    ``known_project_roots``, and ``project_dbs.py::project_scoped_dbs`` /
+    ``project_dbs.py::cost_dbs`` / ``app.py::_performance_resources`` plus
     ``data/burndown.py`` fan out ``DbPool.get(root / 'data/orchestrator/runs.db')``
     over EVERY entry — so an ambient value read-only-opens live WAL databases in
     whatever checkouts the operator registered, the same task-3466

@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 from _ast_imports import absolute_module, package_parts
 
+pytestmark = pytest.mark.medium
+
 _SRC = Path(__file__).resolve().parent.parent / 'src'
 _PACKAGE = _SRC / 'dashboard'
 _REPO_ROOT = _SRC.parent.parent
@@ -82,7 +84,6 @@ def test_a_public_or_foreign_import_is_not_flagged(
     assert private_dashboard_imports(ast.parse(source), pkg_parts) == []
 
 
-@pytest.mark.medium
 def test_no_dashboard_module_imports_another_modules_private_name():
     """Every `*.py` under `dashboard/src/dashboard` imports only public dashboard names."""
     visited: set[str] = set()

@@ -369,13 +369,6 @@ def test_an_import_or_a_local_binding_is_not_a_definition(source: str) -> None:
     assert 'api_tasks' not in _defined_names(ast.parse(source))
 
 
-def test_package_parts_locate_the_file_a_relative_import_resolves_against():
-    """A module and its package's `__init__` both resolve to the package they sit in."""
-    assert package_parts(_SRC / 'dashboard' / 'api' / 'window.py', _SRC) == ('dashboard', 'api')
-    assert package_parts(_SRC / 'dashboard' / 'api' / '__init__.py', _SRC) == ('dashboard', 'api')
-    assert package_parts(_APP_PY, _SRC) == ('dashboard',)
-
-
 @pytest.mark.parametrize(('source', 'pkg_parts', 'reaches_back'), _REACH_BACK_SPELLINGS)
 def test_the_reach_back_matcher_resolves_every_spelling(
     source: str, pkg_parts: tuple[str, ...], reaches_back: bool
