@@ -673,12 +673,15 @@ def test_the_inputs_digest_never_holds_the_whole_canonical_record() -> None:
         tracemalloc.start()
     try:
         tracemalloc.reset_peak()
+        # Tracing may already be on, holding everything alive (this inputs
+        # included), so bound only what digest() allocates above that.
+        baseline, _ = tracemalloc.get_traced_memory()
         inputs.digest()
         _, peak = tracemalloc.get_traced_memory()
     finally:
         if started:
             tracemalloc.stop()
-    assert peak < size // 10
+    assert peak - baseline < size // 10
 
 
 def test_inputs_refuse_duplicate_ops_and_naive_times() -> None:

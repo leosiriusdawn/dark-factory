@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import dataclasses
 import math
-import subprocess
 import sys
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -37,6 +36,8 @@ from _triage_gate_fixtures import (
     live_ops,
     with_live_evidence,
 )
+from df_pytest_child_env import workspace_child_env
+from shared.testing_own_time import OwnTimeExceeded, WallLimitExceeded, run_on_own_time
 
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.triage_audit import AuditRefusal, OpFlag
@@ -1233,6 +1234,10 @@ async def main():
 asyncio.run(main())
 """
 
+#: The child's own-time bound: the green path takes about 5 s, and a worker the
+#: cancel never reached keeps the child computing until this bound kills it.
+_ABANDONED_WORKER_BUDGET_S = 60.0
+
 
 @pytest.mark.medium
 @pytest.mark.timing(reason='the off-loop deadline expiring and its worker stopping is the behaviour under test')
@@ -1241,11 +1246,11 @@ def test_an_expired_off_loop_deadline_stops_its_worker() -> None:
     # interpreter joins at exit, so the scenario runs in a child process that
     # the bound below kills, leaving a prompt failure rather than a hung run.
     try:
-        child = subprocess.run(
+        child = run_on_own_time(
             [sys.executable, '-c', _ABANDONED_WORKER_SCRIPT, str(Path(__file__).parent)],
-            capture_output=True, text=True, timeout=60,
+            budget=_ABANDONED_WORKER_BUDGET_S, env=workspace_child_env(),
         )
-    except subprocess.TimeoutExpired:
+    except (OwnTimeExceeded, WallLimitExceeded):
         pytest.fail('the abandoned off-loop worker kept computing after its deadline')
     assert child.returncode == 0, child.stderr
 
