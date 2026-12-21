@@ -1099,6 +1099,7 @@ class EscalationQueue:
         ruled_by_human: bool | None = None,
         children: dict[str, dict] | None = None,
         superseded_by: list[int] | None = None,
+        cascade_parent_id: str | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1188,11 +1189,17 @@ class EscalationQueue:
 
         Cascade: if the escalation is an L2 with a non-empty ``members`` list,
         after archiving the L2 each member id is resolved recursively with the
-        same *resolution* text.  The cascade stamps
+        same *resolution* text.  The cascade persists
+        ``cascade_parent_id=escalation_id`` on each member and, beside it, stamps
         ``resolved_by=models.cascade_resolved_by(escalation_id)`` (read back by
         ``models.cascade_parent_id``) so the audit trail distinguishes direct
         resolves from cascades.  *dismiss* is propagated
         so a dismissed L2 dismisses its members too.
+
+        ``cascade_parent_id`` (S2 β1): the L2 whose cascade makes this close,
+        passed only by the member cascade below.  The applied path writes it
+        unconditionally, so a direct close (``None``) clears a parent a park
+        left on a pending member: only a cascade-closed record names a parent.
 
         Cascade contract:
         - Recursion terminates because L1 members carry empty ``members`` lists.
@@ -1252,6 +1259,7 @@ class EscalationQueue:
             outcome.update(blank_resolve_outcome())
 
         def apply(esc: Escalation) -> bool:
+            esc.cascade_parent_id = cascade_parent_id
             stamped_class = stamped_resolution_class(esc, resolution_class, resolved_by)
             if outcome is not None:
                 outcome['applied'] = True
@@ -1325,6 +1333,7 @@ class EscalationQueue:
                         resolved_by=member_resolved_by,
                         resolution_class=esc.resolution_class,
                         ruled_by_human=esc.ruled_by_human,
+                        cascade_parent_id=escalation_id,
                     )
                 except Exception as e:
                     logger.warning(
@@ -1525,9 +1534,11 @@ class EscalationQueue:
         After releasing the per-id lock, fires the resolve callback to trigger the harness
         teardown (kill workflow + set task 'blocked') — same callback, different escalation state.
 
-        For cluster L2s: fires the resolve callback per member L1 with an in-memory
-        resolved_by='l2-cascade:<L2-id>' stamp (does NOT persist/archive member records —
-        members stay pending L1s covering their tasks).
+        For cluster L2s: persists ``cascade_parent_id=<L2-id>`` on each pending
+        member (:meth:`mark_held_by_parent`, which keeps a parent already named),
+        then fires the resolve callback per member with an in-memory
+        resolved_by='l2-cascade:<L2-id>' stamp.  Members are never resolved or
+        archived — they stay pending L1s covering their tasks.
 
         Idempotent: returns existing record unchanged if either (a) status != 'pending'
         (already resolved/dismissed) or (b) resolution_action == 'park' AND resolution
@@ -1571,19 +1582,32 @@ class EscalationQueue:
         # Fire resolve callback for the L2 itself to trigger harness teardown.
         self._deliver(self._resolve_subscription, esc)
 
-        # Cluster L2: fire per-member callback with in-memory l2-cascade stamp.
-        # Do NOT persist or resolve member records — members stay pending L1s.
+        # Cluster L2: persist the parent on each pending member, then fire the
+        # per-member callback with the in-memory l2-cascade stamp. Members are
+        # never resolved — they stay pending L1s.
         if esc.members:
             for member_id in esc.members:
                 try:
-                    member = self.get(member_id)
-                    if member is None:
+                    held = self.mark_held_by_parent(member_id, escalation_id)
+                    member = held.record
+                    if held.outcome in ('mutated', 'unchanged') and member is not None:
+                        # The attribution stays in memory only (until S2 β2).
+                        member.resolved_by = cascade_resolved_by(escalation_id)
+                        self._deliver(self._resolve_subscription, member)
+                        continue
+                    if held.outcome == 'not_in_root':
+                        member = self.get(member_id)
+                    if held.outcome == 'unparseable':
+                        logger.warning(
+                            'park cascade: member %s of L2 %s is unparseable — skipping',
+                            member_id, escalation_id,
+                        )
+                    elif member is None:
                         logger.warning(
                             'park cascade: member %s of L2 %s not found — skipping',
                             member_id, escalation_id,
                         )
-                        continue
-                    if member.status != 'pending':
+                    else:
                         # Mirror resolve()'s idempotent-member contract: skip members
                         # that are already resolved/dismissed so that a terminal member
                         # does not have its task driven to 'blocked' after closure.
@@ -1591,10 +1615,6 @@ class EscalationQueue:
                             'park cascade: member %s of L2 %s already %s — skipping',
                             member_id, escalation_id, member.status,
                         )
-                        continue
-                    # In-memory cascade signal only; no disk write.
-                    member.resolved_by = cascade_resolved_by(escalation_id)
-                    self._deliver(self._resolve_subscription, member)
                 except Exception as e:
                     logger.warning(
                         'park cascade: error processing member %s of L2 %s: %s',
@@ -1602,6 +1622,16 @@ class EscalationQueue:
                     )
 
         return esc
+
+    def mark_held_by_parent(self, member_id: str, parent_id: str) -> MutationResult:
+        """Persist that pending *member_id* is held by parked L2 *parent_id*; a parent already named is kept."""
+        def hold(esc: Escalation) -> bool:
+            if esc.cascade_parent_id is not None:
+                return False
+            esc.cascade_parent_id = parent_id
+            return True
+
+        return self._mutate_pending(member_id, hold)
 
     def submit_resolved(
         self,
