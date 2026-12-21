@@ -6419,7 +6419,7 @@ class TestPinDispatch:
         assert result.task_id == 'B'
 
         # A, the passed-over score-top, accrues one skip (D6).
-        assert scheduler._skip_count == {'A': 1}
+        assert dict(scheduler.get_state_snapshot().skip_counts) == {'A': 1}
 
         skipped_for_a = [
             e[1]['data']['skip_count'] for e in event_store.events
