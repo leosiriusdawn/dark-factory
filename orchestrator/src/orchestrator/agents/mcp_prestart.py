@@ -22,8 +22,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from orchestrator.session_mcp_registration import PER_INVOCATION_MCP_SERVERS
-
 RELAY_SCRIPT = Path(__file__).resolve().with_name('mcp_socket_relay.py')
 #: The JSON-RPC id of the readiness ping; ours alone, sent before the CLI connects.
 PRESTART_PING_ID = 'dark-factory-prestart-ping'
@@ -37,6 +35,16 @@ _WINDOW_DOC = 'plans/zcode-harness-probe-2026-11.md §"MCP startup window"'
 
 #: (argv, env) -> the (argv, env) actually spawned, e.g. a sandbox wrap.
 Wrap = Callable[[list[str], Mapping[str, str]], tuple[list[str], dict[str, str]]]
+
+
+def per_invocation_mcp_servers() -> frozenset[str]:
+    """session_mcp_registration.py::PER_INVOCATION_MCP_SERVERS, read at call time.
+
+    That module loads agents.roles and orchestrator.config, which agents/invoke.py
+    keeps off its import path (invoke.py::_estimate_cost defers config on purpose).
+    """
+    from orchestrator.session_mcp_registration import PER_INVOCATION_MCP_SERVERS
+    return PER_INVOCATION_MCP_SERVERS
 
 
 @dataclass(frozen=True)
@@ -60,8 +68,9 @@ class StdioRelay:
 def stdio_relays(mcp_config: Mapping[str, Any] | None, socket_dir: Path) -> tuple[StdioRelay, ...]:
     """One relay per per-invocation server in *mcp_config* that has a stdio command, socketed under *socket_dir*."""
     relays: list[StdioRelay] = []
+    per_invocation = per_invocation_mcp_servers()
     for name, server in (mcp_config or {}).get('mcpServers', {}).items():
-        if name not in PER_INVOCATION_MCP_SERVERS or not server.get('command'):
+        if name not in per_invocation or not server.get('command'):
             continue
         if server.get('type') not in (None, 'stdio'):
             continue

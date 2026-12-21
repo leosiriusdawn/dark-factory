@@ -28,11 +28,11 @@ from orchestrator.agents.mcp_prestart import (
     McpServersNotReady,
     StdioRelay,
     Wrap,
+    per_invocation_mcp_servers,
     prestarted_stdio_servers,
     stdio_relays,
 )
 from orchestrator.mcp_connect_limit import DEFAULT_MCP_CONNECT_LIMIT_MS
-from orchestrator.session_mcp_registration import PER_INVOCATION_MCP_SERVERS
 
 logger = logging.getLogger(__name__)
 
@@ -316,7 +316,7 @@ def _success(result: SubprocessResult, payload: dict[str, Any], cost_of: CostOf)
 
 def required_mcp_servers(mcp_config: Mapping[str, Any] | None) -> frozenset[str]:
     """The configured per-invocation servers, whose tools are the role's contract, whatever their transport."""
-    return frozenset((mcp_config or {}).get('mcpServers', {})) & PER_INVOCATION_MCP_SERVERS
+    return frozenset((mcp_config or {}).get('mcpServers', {})) & per_invocation_mcp_servers()
 
 
 def unregistered_mcp_servers(
@@ -404,8 +404,9 @@ async def run_zcode_with_mcp(
 ) -> AgentResult:
     """Prestart *home*'s relayed servers, run zcode under *wrap*, and fail a run whose servers never registered.
 
-    The prestart wait counts against *timeout_seconds*; the log is read while
-    *home* still exists. See MCP_STARTUP_WINDOW_DOC.
+    A prestart wait counts against *timeout_seconds*; with nothing to prestart,
+    zcode gets the whole bound. The log is read while *home* still exists.
+    See MCP_STARTUP_WINDOW_DOC.
     """
     started = time.monotonic()
     try:
@@ -414,7 +415,10 @@ async def run_zcode_with_mcp(
             ready_timeout_secs=min(DEFAULT_MCP_CONNECT_LIMIT_MS / 1000, timeout_seconds),
         ):
             cmd, env = wrap(argv, spawn_env)
-            remaining = max(timeout_seconds - (time.monotonic() - started), 0.0)
+            remaining = (
+                max(timeout_seconds - (time.monotonic() - started), 0.0) if home.relays
+                else timeout_seconds
+            )
             parsed = parse_zcode_output(await run(cmd, env, remaining), cost_of=cost_of)
             unregistered = unregistered_mcp_servers(
                 home.log_dir, required_mcp_servers(mcp_config), run_succeeded=parsed.success,

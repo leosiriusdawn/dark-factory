@@ -17,6 +17,8 @@ from typing import Any
 
 import pytest
 from _fake_stdio_mcp_server import fake_server_entry
+from _orch_helpers import wait_responsive
+from _poll_responsive import poll_responsive
 
 from orchestrator.agents.mcp_prestart import (
     RELAY_SCRIPT,
@@ -88,7 +90,9 @@ class _RelaySession:
     async def close(self) -> int:
         assert self.proc.stdin is not None
         self.proc.stdin.close()
-        return await asyncio.wait_for(self.proc.wait(), SESSION_TIMEOUT_SECS)
+        return await wait_responsive(
+            self.proc.wait(), timeout=SESSION_TIMEOUT_SECS, label='relay client exits',
+        )
 
 
 def _alive(pid: int) -> bool:
@@ -99,14 +103,8 @@ def _alive(pid: int) -> bool:
     return True
 
 
-async def _gone(pid: int, within_secs: float = 10.0) -> bool:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + within_secs
-    while _alive(pid):
-        if loop.time() > deadline:
-            return False
-        await asyncio.sleep(0.05)
-    return True
+async def _wait_gone(pid: int) -> None:
+    await poll_responsive(lambda: not _alive(pid), label=f'server pid {pid} exits')
 
 
 @pytest.mark.asyncio
@@ -161,7 +159,7 @@ class TestPrestartedStdioServers:
             ):
                 pytest.fail('the context was entered without a ready server')
         assert '0.5' in excinfo.value.reasons['plan-tools']
-        assert await _gone(int(pid_file.read_text()))
+        await _wait_gone(int(pid_file.read_text()))
         assert not relay.socket_path.exists()
 
     async def test_every_server_ends_and_its_socket_goes_when_the_context_exits(
@@ -178,7 +176,7 @@ class TestPrestartedStdioServers:
             pids = [int((ready / relay.name).read_text()) for relay in relays]
             assert all(relay.socket_path.exists() for relay in relays)
         for pid in pids:
-            assert await _gone(pid)
+            await _wait_gone(pid)
         assert not any(relay.socket_path.exists() for relay in relays)
 
     async def test_a_second_connection_is_closed_without_reaching_the_server(
