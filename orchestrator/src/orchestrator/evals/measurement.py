@@ -201,6 +201,25 @@ def coerce_cost_usd(value: object) -> float:
     return v
 
 
+@dataclass
+class SpendTally:
+    """A running sum of the spend of every attempt a retry loop dispatches through ``counting``.
+
+    A resumed attempt reports only its own delta, so the sum is the true total.
+    """
+
+    usd: float = 0.0
+
+    def counting(self, invoke: Callable[..., Awaitable[AgentResult]]) -> Callable[..., Awaitable[AgentResult]]:
+        """*invoke*, wrapped to add each attempt's ``coerce_cost_usd(cost_usd)`` to ``usd``."""
+        async def _attempt(**dispatch: Any) -> AgentResult:
+            result = await invoke(**dispatch)
+            self.usd += coerce_cost_usd(result.cost_usd)
+            return result
+
+        return _attempt
+
+
 def classify_unmeasured(
     result: AgentResult, *, stage: MeasurementStage, backend: str,
 ) -> Unmeasured | None:

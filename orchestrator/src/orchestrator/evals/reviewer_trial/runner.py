@@ -39,6 +39,7 @@ from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.agents.roles import AgentRole
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, project_review_config
+from orchestrator.evals.measurement import SpendTally
 from orchestrator.evals.reviewer_trial.checkout import (
     FixtureCheckout,
     FixtureEnrichmentMissing,
@@ -236,7 +237,7 @@ async def _review_subject(diff: CorpusDiff, checkout: FixtureCheckout) -> Review
     )
 
 
-async def _dispatch_reviewer(usage_gate: UsageGate | None, label: str, **kwargs):
+async def _dispatch_reviewer(usage_gate: UsageGate | None, label: str, *, spend: SpendTally, **kwargs):
     """Invoke one reviewer through ``invoke_with_cap_retry``, which waits out a cap.
 
     A gate adds pool failover: the loop leases a pool account per attempt,
@@ -244,14 +245,15 @@ async def _dispatch_reviewer(usage_gate: UsageGate | None, label: str, **kwargs)
     pool. Without a gate the CLI's own default credentials are used. A
     spec-supplied ``oauth_token`` names an account outside the pool, so that
     dispatch is ungated and the token rides in kwargs (an ungated dispatch
-    injects no token of its own).
+    injects no token of its own). Every attempt the loop dispatches is
+    counted into *spend*.
     """
     backend = kwargs.pop('backend', 'claude')
     gate = None if kwargs.get('oauth_token') else usage_gate
     if gate is not None:
         kwargs.pop('oauth_token', None)
     return await invoke_with_cap_retry(
-        gate, label, invoke_fn=invoke_agent, backend=backend,
+        gate, label, invoke_fn=spend.counting(invoke_agent), backend=backend,
         work_class=_RESERVE_CLASS, **kwargs,
     )
 
@@ -332,7 +334,8 @@ async def _review(
     caller to inspect.
 
     Returns a _ReviewerRun whose cost_usd is the summed spend across every
-    invocation attempt (not just the last): a verdict-less attempt that
+    invocation attempt (not just the last), including each attempt the cap
+    loop waited out: a verdict-less attempt that
     triggers a retry still costs money, so run_panel's total_cost_usd rollup
     would under-report multi-attempt trial spend if only the final attempt's
     cost were returned (task 2493 amendment). Its ceiling_kills holds, in
@@ -354,18 +357,13 @@ async def _review(
     """
     owns_root = meta_root is None
     root = meta_root if meta_root is not None else Path(tempfile.mkdtemp(prefix='reviewer_trial_'))
-    # Sum spend across ALL invocation attempts, not just the last one: an
-    # attempt that invokes successfully but produces no valid verdict still
-    # costs money and triggers a retry, so overwriting (rather than
-    # accumulating) would silently drop that attempt's real spend from the
-    # returned cost (task 2493 amendment). The live-transport path makes such
-    # verdict-less retries more likely (a reviewer that never calls
-    # submit_review_verdict), so accumulate a running total.
-    total_cost = 0.0
+    # The tally counts every attempt's spend, including those the cap loop
+    # waited out and retried, and verdict-less retries (task 2493 amendment).
+    spend = SpendTally()
     ceilings: list[CapReason] = []
 
     def _outcome(review: ReviewPayload | None) -> _ReviewerRun:
-        return _ReviewerRun(spec.name, review, total_cost, tuple(ceilings))
+        return _ReviewerRun(spec.name, review, spend.usd, tuple(ceilings))
 
     try:
         artifacts = TaskArtifacts(cwd, meta_root=root)
@@ -398,6 +396,7 @@ async def _review(
                 result = await _dispatch_reviewer(
                     usage_gate,
                     f'reviewer_trial {spec.name} x {diff_id}',
+                    spend=spend,
                     prompt=prompt,
                     system_prompt=role.system_prompt,
                     cwd=cwd,
@@ -428,7 +427,6 @@ async def _review(
                 logger.error('Reviewer %s failed after %d attempts: %s', spec.name, max_retries, exc)
                 return _outcome(None)
 
-            total_cost += result.cost_usd
             ceiling = classify_cap_kill(
                 result, budget_usd=role.default_budget, max_turns=role.default_max_turns, backend=spec.backend,
             )
