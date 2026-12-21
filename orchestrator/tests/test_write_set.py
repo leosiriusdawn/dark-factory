@@ -991,6 +991,17 @@ class TestCodexHomeGrants:
         with pytest.raises(ValueError, match='os-sandbox-codex-home-writer-audit'):
             _codex_ws(worktree, tmp_home)
 
+    @pytest.mark.parametrize('subdir', ['skills', 'rules', 'plugins/x', 'auth/nested'])
+    def test_a_chatgpt_login_linked_into_any_subdir_but_auth_refuses(
+        self, worktree: Path, tmp_home: Path, subdir: str,
+    ):
+        root = tmp_home / '.codex'
+        real = write_chatgpt_login(root / subdir)
+        (root / 'auth.json').symlink_to(real)
+
+        with pytest.raises(ValueError, match='os-sandbox-codex-home-writer-audit'):
+            _codex_ws(worktree, tmp_home)
+
     def test_a_chatgpt_login_linked_outside_the_codex_home_refuses(
         self, worktree: Path, tmp_home: Path,
     ):

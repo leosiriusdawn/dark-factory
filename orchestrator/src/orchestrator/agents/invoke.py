@@ -60,6 +60,7 @@ from orchestrator.agents.codex_login import (
     codex_child_credentials,
     codex_home,
 )
+from orchestrator.agents.codex_sandbox_env import codex_sandbox_env
 from orchestrator.agents.mimo_backend import (
     SESSION_READ_TIMEOUT_SECS,
     MimoEndpoint,
@@ -748,9 +749,6 @@ async def _invoke_codex(
         cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
     )
     if sandbox_modules is not None:
-        # Lazy: write_set loads orchestrator.config (via artifacts), which this
-        # low-level module keeps off its import-time path (see _estimate_cost).
-        from orchestrator.agents.write_set import codex_sandbox_env
         env.update(codex_sandbox_env(cwd))
 
     result = await runner(

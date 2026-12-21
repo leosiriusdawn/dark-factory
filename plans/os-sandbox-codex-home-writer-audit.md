@@ -4,7 +4,7 @@
 contract). **Consumer**:
 `orchestrator/src/orchestrator/agents/write_set.py::compute_write_set`
 (`backend=Backend.CODEX`), `write_set.py::ensure_codex_home` and
-`write_set.py::codex_sandbox_env`. This file is the single home of the codex
+`orchestrator/src/orchestrator/agents/codex_sandbox_env.py::codex_sandbox_env`. This file is the single home of the codex
 write-surface rationale; the code points here rather than restating it.
 
 The codex home is `$CODEX_HOME`, else `~/.codex`
@@ -90,16 +90,28 @@ This host was migrated under gate 10798.
 
 **The rule `compute_write_set` enforces** for `backend=Backend.CODEX`:
 
-- `auth.json` resolves into a strict subdirectory of the codex home: grant that
-  directory and `<home>/auth.lock`;
+- `auth.json` resolves into `<home>/auth/` itself, the directory the migration
+  above creates: grant that directory and `<home>/auth.lock`;
 - otherwise, if it holds a refreshable ChatGPT login: refuse the dispatch with
-  `ValueError` citing this section;
+  `ValueError` citing this section. That includes a link into any other
+  subdirectory: `skills/`, `rules/` or `plugins/` are denied surfaces above,
+  and granting one as the credential dir would make it writable;
 - otherwise (absent, or an API-key login, which never refreshes): no auth grant.
 
 ## Residuals
 
 - The `<home>/tmp/arg0-*` alias dirs are shared with concurrent codex processes
-  on the host.
+  on the host: other tasks' sandboxed codex roles and the operator's interactive
+  codex. A codex prepends its alias dir to `PATH`, so a sandboxed agent that
+  replaces another process's `apply_patch` alias runs code in that process's
+  context. Same class as the wholesale `/tmp` grant every sandboxed role
+  already has; the containment PRD guards against incidents, not an
+  adversarial agent.
+- `<home>/sessions/` is a prompt surface too: `codex resume` loads a rollout
+  back into a model's context, the class of the denied `rules/` and
+  `AGENTS.md`. It is granted because denial emits an `error` item into the
+  JSON stream (0.170.0). Whether it can be denied or relocated, as the sqlite
+  state is, is unmeasured.
 - A granted credential dir lets an agent replace the credential. It could
   already read it, since `/` is readable.
 - The sqlite state is per task, so orchestrator-sandboxed threads do not appear

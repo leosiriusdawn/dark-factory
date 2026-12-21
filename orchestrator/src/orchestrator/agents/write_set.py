@@ -27,7 +27,8 @@ Contract (PRD Sec Contract) — derived per-invocation from the worktree path:
       granted (``plans/toolcall-markup-containment-prd.md`` D14)
   9c. conditional, codex backend only: enumerated codex-home subpaths
       (``CodexHomeGrants``), never the codex home itself — see
-      ``plans/os-sandbox-codex-home-writer-audit.md``
+      ``plans/os-sandbox-codex-home-writer-audit.md``. Codex's sqlite state
+      goes into row 1 instead, via ``codex_sandbox_env.py::codex_sandbox_env``
   10-11. ``/tmp/``, ``/dev/``
   12-13. conditional: ``<project_root>/.git/`` plus the narrowest grant per
          declared docs path (a directory grant only inside a top-level docs
@@ -52,7 +53,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from shared.backends import Backend
@@ -66,6 +67,11 @@ logger = logging.getLogger(__name__)
 
 
 _CODEX_AUDIT_DOC = 'plans/os-sandbox-codex-home-writer-audit.md'
+
+
+def _strictly_inside(path: Path, root: Path) -> bool:
+    """Whether *path* lies beneath *root* and is not *root* itself: the one containment predicate here."""
+    return path != root and path.is_relative_to(root)
 
 
 @dataclass(frozen=True)
@@ -93,25 +99,27 @@ class CodexHomeGrants:
     auth: CodexAuthGrant | None = None
 
     def __post_init__(self) -> None:
-        rows = [(f.name, getattr(self, f.name)) for f in fields(self) if f.name not in ('root', 'auth')]
-        if self.auth is not None:
-            rows += [('auth.credential_dir', self.auth.credential_dir), ('auth.lock', self.auth.lock)]
-        for name, path in rows:
-            if path == self.root or not path.is_relative_to(self.root):
+        for name, path in self._named_rows():
+            if not _strictly_inside(path, self.root):
                 raise ValueError(
                     f'CodexHomeGrants: row {name}={path} does not lie strictly inside '
                     f'the codex home {self.root}'
                 )
 
-    def paths(self) -> list[Path]:
-        """The granted rows in contract order, the auth pair last when present."""
-        paths = [
-            self.sessions, self.tmp, self.thread_writer_locks, self.shell_snapshots,
-            self.installation_id,
+    def _named_rows(self) -> list[tuple[str, Path]]:
+        """The one enumeration of the granted rows, which both validation and ``paths()`` read."""
+        rows = [
+            ('sessions', self.sessions), ('tmp', self.tmp),
+            ('thread_writer_locks', self.thread_writer_locks),
+            ('shell_snapshots', self.shell_snapshots), ('installation_id', self.installation_id),
         ]
         if self.auth is not None:
-            paths += [self.auth.credential_dir, self.auth.lock]
-        return paths
+            rows += [('auth.credential_dir', self.auth.credential_dir), ('auth.lock', self.auth.lock)]
+        return rows
+
+    def paths(self) -> list[Path]:
+        """The granted rows in contract order, the auth pair last when present."""
+        return [path for _, path in self._named_rows()]
 
 
 @dataclass(frozen=True)
@@ -361,17 +369,23 @@ def _codex_home_grants(codex_root: Path) -> CodexHomeGrants:
 
 
 def _codex_auth_grant(root: Path) -> CodexAuthGrant | None:
-    """The one auth rule (``plans/os-sandbox-codex-home-writer-audit.md`` §Auth layout)."""
+    """The one auth rule (``plans/os-sandbox-codex-home-writer-audit.md`` §Auth layout).
+
+    Only ``<root>/auth`` is ever granted as the credential dir: any other
+    subdirectory may be a prompt or code surface the audit denies (``skills/``,
+    ``rules/``, ``plugins/``), so a login resolving there is refused like a
+    regular-file one."""
     auth_json = root / 'auth.json'
     resolved = auth_json.resolve()
-    if auth_json.exists() and resolved.parent != root and resolved.parent.is_relative_to(root):
-        return CodexAuthGrant(credential_dir=resolved.parent, lock=root / 'auth.lock')
+    credential_dir = root / 'auth'
+    if auth_json.exists() and resolved.parent == credential_dir:
+        return CodexAuthGrant(credential_dir=credential_dir, lock=root / 'auth.lock')
     if chatgpt_login_present({'CODEX_HOME': str(root)}):
         raise ValueError(
             f'compute_write_set: the codex ChatGPT login at {auth_json} (resolving to '
-            f'{resolved}) does not lie in a dedicated subdirectory of the codex home {root}. '
-            'A sandboxed codex can commit an OAuth refresh only beside a credential in such '
-            'a subdirectory, and a refresh it cannot commit spends the rotating refresh '
+            f'{resolved}) does not lie in the dedicated credential dir {credential_dir}. '
+            'A sandboxed codex can commit an OAuth refresh only beside a credential in that '
+            'directory, and a refresh it cannot commit spends the rotating refresh '
             f'token. Migrate the layout: see {_CODEX_AUDIT_DOC} §Auth layout'
         )
     return None
@@ -386,13 +400,13 @@ def _docs_refused_roots(main_git: Path, worktree: Path, task_meta: Path) -> tupl
     lane in it already lies outside the root."""
     root = main_git.parent
     candidates = (main_git, (root / '.taskmaster').resolve(), worktree.parent, task_meta.parent)
-    return tuple(r for r in candidates if r == root or not root.is_relative_to(r))
+    return tuple(r for r in candidates if not _strictly_inside(root, r))
 
 
 def _docs_containment_refusal(
     root: Path, grant: Path, refused_roots: tuple[Path, ...],
 ) -> str | None:
-    if grant == root or not grant.is_relative_to(root):
+    if not _strictly_inside(grant, root):
         return f'it resolves to {grant}, not strictly inside {root}'
     for refused in refused_roots:
         if grant.is_relative_to(refused) or refused.is_relative_to(grant):
@@ -474,8 +488,9 @@ def ensure_codex_home(grants: CodexHomeGrants) -> None:
 
 
 def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
-    """Best-effort, side-effecting pre-creation of every carve-out that must
-    exist before the sandbox is built. The tuple below is the one list of them.
+    """Side-effecting pre-creation of every carve-out that must exist before
+    the sandbox is built. The claude carve-outs are best-effort, and the tuple
+    below is the one list of them; the codex rows are fail-loud (last paragraph).
 
     ``compute_write_set`` is intentionally PURE (no makedirs — pinned by
     ``test_purity_no_makedirs_side_effect``), yet neither backend can grant a
@@ -515,13 +530,6 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
         except OSError:
             failed.append(path)
     return failed
-
-
-def codex_sandbox_env(worktree: Path) -> dict[str, str]:
-    """Where a sandboxed codex keeps its sqlite state and temp files: the worktree's granted ``.task``
-    dir, since no enumerated grant covers the codex-home root (``plans/os-sandbox-codex-home-writer-audit.md``)."""
-    sqlite_dir = str(worktree / '.task' / 'codex-sqlite')
-    return {'CODEX_SQLITE_HOME': sqlite_dir, 'SQLITE_TMPDIR': sqlite_dir}
 
 
 _TOOL_CACHE_REDIRECTS: tuple[tuple[str, str], ...] = (
