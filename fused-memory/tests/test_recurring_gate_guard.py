@@ -610,6 +610,20 @@ class TestRecurringGateGuardError:
         assert fetch.await_count == 0
 
     @pytest.mark.asyncio
+    async def test_alias_recon_spelling_is_not_exempt(self):
+        # 'reconciliation-stage-2' is a recon stage, so it is refused like one.
+        from fused_memory.middleware.recurring_gate_guard import (
+            recurring_gate_guard_error,
+        )
+
+        fetch = self._corpus(_row(task_id='5902'))
+        err = await recurring_gate_guard_error(
+            _gate_meta(), 'reconciliation-stage-2', '/p', fetch_tasks=fetch
+        )
+        assert err is not None
+        assert err['error_type'] == 'RecurringGateViolation'
+
+    @pytest.mark.asyncio
     async def test_non_gate_submission_does_no_io(self):
         from fused_memory.middleware.recurring_gate_guard import (
             recurring_gate_guard_error,
@@ -662,14 +676,16 @@ class TestRecurringGateGuardError:
         assert fetch.await_count == 1
 
     @pytest.mark.asyncio
-    async def test_matching_open_carrier_is_rejected_naming_its_id(self):
+    @pytest.mark.parametrize('agent_id', ['recon-stage-memory_consolidator', 'reconciliation-stage-2'])
+    async def test_matching_open_carrier_is_rejected_naming_its_id(self, agent_id):
+        # Either recon-stage spelling is a recon caller (PRD S14 I5).
         from fused_memory.middleware.recurring_gate_guard import (
             recurring_gate_guard_error,
         )
 
         fetch = self._corpus(_row(task_id='5902'))
         err = await recurring_gate_guard_error(
-            _gate_meta(), 'recon-stage-task_knowledge_sync', '/p', fetch_tasks=fetch
+            _gate_meta(), agent_id, '/p', fetch_tasks=fetch
         )
         assert err is not None
         assert err['error_type'] == 'RecurringGateViolation'
