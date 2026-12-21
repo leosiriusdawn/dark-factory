@@ -118,6 +118,9 @@ const SchedulerHeatmap = React.memo(function SchedulerHeatmap({ rows, modules, o
         <tbody>
           {bounded.rows.map(row => {
             const isSelected = row.task_id === selectedTaskId;
+            // The pinned tier (task 9939): a pinned task or an unfinished
+            // prerequisite of one, with its pin order, own or inherited.
+            const pinnedTier = row.effective_priority === 'pinned' && row.pin_order != null;
             return (
               <tr
                 key={`${row.project || ''}/${row.task_id}`}
@@ -133,9 +136,11 @@ const SchedulerHeatmap = React.memo(function SchedulerHeatmap({ rows, modules, o
                     {row.priority_differs && (
                       <span
                         className="badge warn sched-badge"
-                        title={`Priority override: declared=${row.declared_priority} effective=${row.effective_priority}`}
+                        title={pinnedTier && !row.pinned
+                          ? 'Pinned tier, inherited from a pinned dependent'
+                          : `Priority override: declared=${row.declared_priority} effective=${row.effective_priority}`}
                       >
-                        ↑{row.effective_priority}
+                        {pinnedTier ? `pinned #${row.pin_order}` : `↑${row.effective_priority}`}
                       </span>
                     )}
                     {row.pinned && (

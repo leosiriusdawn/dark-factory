@@ -259,8 +259,16 @@ function SchedulerDrawer({ task, modules, eventsForTask, allRows, onClose, onSub
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
             <span className="mono" style={{ fontSize: 11, color: 'var(--fg-3)' }}>T-{task.task_id}</span>
             {task.priority_differs && (
-              <span className="badge warn" style={{ fontSize: 9, padding: '1px 5px' }}>
-                {task.effective_priority}
+              <span
+                className="badge warn"
+                style={{ fontSize: 9, padding: '1px 5px' }}
+                title={task.effective_priority === 'pinned' && task.pin_order != null && !task.pinned
+                  ? 'Pinned tier, inherited from a pinned dependent'
+                  : undefined}
+              >
+                {task.effective_priority === 'pinned' && task.pin_order != null
+                  ? `pinned #${task.pin_order}`
+                  : task.effective_priority}
               </span>
             )}
             {task.pinned && <span className="badge ok" style={{ fontSize: 9, padding: '1px 5px' }}>pinned</span>}
