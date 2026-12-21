@@ -828,31 +828,31 @@ def test_a_pending_canary_verdict_before_the_cut_is_not_a_missing_measurement() 
 
 @pytest.mark.defect('review:14600:2b98aae539ac')
 @pytest.mark.defect('review:14600:593d81da1c62')
-def test_an_unmeasured_due_write_stops_full_even_on_a_sparse_window() -> None:
-    ops = live_ops(FULL_HEALTHY)
-    first = ops[0]
-    ops = [dataclasses.replace(op, cost=None) if op is first else op for op in ops]
+@pytest.mark.defect('review:14760:7b2edad0afad')
+@pytest.mark.parametrize(('dense', 'due'), [
+    pytest.param(False, True, id='sparse-due'),
+    pytest.param(False, False, id='sparse-young'),
+    pytest.param(True, False, id='dense-young'),
+])
+def test_an_unmeasured_write_stops_full_at_once_whatever_its_age_or_window(dense: bool, due: bool) -> None:
+    # A lost cost measurement is an integrity failure, not late evidence: it
+    # stops the epoch at once, before the write falls due and before the
+    # trailing window is judged, however many writes that window holds.
+    ops = _recent_full_ops(150) if dense else live_ops(FULL_HEALTHY)
+    lost = ops[0] if due else ops[-1]
+    ops = [dataclasses.replace(op, cost=None) if op is lost else op for op in ops]
+    window = [op for op in ops if op.settled_at > FULL_NOW - GATE_POLICY.health_window]
+    assert (len(window) >= GATE_POLICY.health_min_observations) is dense
+    assert (lost.settled_at <= FULL_NOW - GATE_POLICY.evidence_grace) is due
     decision = _full(ops=ops)
     assert decision.outcome is GateOutcome.STOP and decision.reasons == {GateReason.MISSING_MEASUREMENT}
     assert {f.check for f in decision.findings} == {GateReason.JUDGE_P95, GateReason.SPEND}
-    assert all(f.op_ids == (first.op_id,) for f in decision.findings)
-    # A lost measurement is an integrity failure, not late evidence: it stops
-    # the epoch at once, as it does on a dense window, grace or no grace.
-    not_due = _full(ops=ops, now=first.settled_at + timedelta(hours=71))
-    assert not_due.outcome is GateOutcome.STOP and GateReason.MISSING_MEASUREMENT in not_due.reasons
-    assert all(f.op_ids == (first.op_id,) for f in not_due.findings)
-
-
-@pytest.mark.defect('review:14760:7b2edad0afad')
-def test_a_young_unmeasured_write_stopping_a_sparse_full_window_is_published_under_a_newer_policy() -> None:
-    # Under policy version 4 this exact input (a sparse window, an uncosted
-    # write younger than evidence_grace) got CONTINUE. Its decision now differs,
-    # so the persisted (inputs_digest, policy version) pair must name newer rules.
-    ops = live_ops(FULL_HEALTHY)
-    first = ops[0]
-    ops = [dataclasses.replace(op, cost=None) if op is first else op for op in ops]
-    decision = _full(ops=ops, now=first.settled_at + timedelta(hours=71))
-    assert decision.outcome is GateOutcome.STOP and GateReason.MISSING_MEASUREMENT in decision.reasons
+    assert all(f.op_ids == (lost.op_id,) for f in decision.findings)
+    # Both health paths, dense and sparse, report the repair backlog and the
+    # sweep's lateness; the stop comes before either runs.
+    assert not {'overdue_repair', 'sweep_overdue'} & decision.metrics.keys()
+    # Version 4 let the sparse window's young write CONTINUE, so the decision
+    # that now stops it must be published under newer rules.
     assert decision.as_record()['policy']['version'] > 4
 
 
