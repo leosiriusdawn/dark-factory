@@ -258,6 +258,20 @@ class RaisingReadBackClient(BackendToolClient):
         return await super().call_tool(name, arguments)
 
 
+class ErrorReplyReadBackClient(BackendToolClient):
+    """Writes one task, then answers that write's read-back with an error reply."""
+
+    def __init__(self, backend: SqliteTaskBackend, task_id: str):
+        super().__init__(backend)
+        self.task_id = task_id
+
+    async def get_task(self, arguments: dict) -> dict:
+        written = ('update_task', self.task_id) in [(n, a.get('id')) for n, a in self.calls]
+        if arguments['id'] == self.task_id and written:
+            return {'error': 'store unavailable', 'error_type': 'TaskBackendUnavailable'}
+        return await super().get_task(arguments)
+
+
 class SilentlyDroppedWriteClient(BackendToolClient):
     async def update_task(self, arguments: dict) -> dict:
         return {'id': arguments['id'], 'message': 'updated'}
@@ -582,6 +596,22 @@ async def test_raised_read_back_is_a_problem_naming_the_backup_and_the_rest_stil
     await _assert_migrated(backend, root, seeded['conflicting'])
     err = capsys.readouterr().err
     assert f"#{seeded['both']}: read-back failed" in err
+    assert str(backup_path) in err
+
+
+@pytest.mark.asyncio
+async def test_an_error_reply_to_the_read_back_is_a_problem_naming_the_backup(
+    backend, root, seeded, tmp_path, capsys,
+):
+    client = ErrorReplyReadBackClient(backend, seeded['both'])
+    backup_path = tmp_path / 'backup.json'
+
+    assert await run(client, [root], apply=True, backup_path=backup_path) != 0
+
+    await _assert_migrated(backend, root, seeded['conflicting'])
+    err = capsys.readouterr().err
+    assert f"#{seeded['both']}: read-back failed" in err
+    assert 'TaskBackendUnavailable' in err
     assert str(backup_path) in err
 
 
