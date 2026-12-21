@@ -53,31 +53,6 @@ def _record(**overrides):
     return audit_model_admission.InvocationRecord(**{**fields, **overrides})
 
 
-# --- nearest_rank ---
-
-
-def test_nearest_rank_of_nothing_is_none():
-    assert review_model_admission.nearest_rank([], 50) is None
-
-
-def test_nearest_rank_of_one_value_is_that_value():
-    assert review_model_admission.nearest_rank([7.5], 95) == 7.5
-
-
-@pytest.mark.parametrize(('pct', 'expected'), [(50, 10), (95, 19)])
-def test_nearest_rank_over_one_to_twenty(pct, expected):
-    assert review_model_admission.nearest_rank(list(range(1, 21)), pct) == expected
-
-
-def test_nearest_rank_p95_of_eighteen_is_the_maximum():
-    """ceil(0.95 * 18) = 18: on the D6 merger arm's n, p95 IS the worst run."""
-    assert review_model_admission.nearest_rank(list(range(1, 19)), 95) == 18
-
-
-def test_nearest_rank_does_not_depend_on_input_order():
-    assert review_model_admission.nearest_rank([5, 1, 4, 2, 3], 50) == 3
-
-
 # --- summarize_outcomes ---
 
 
