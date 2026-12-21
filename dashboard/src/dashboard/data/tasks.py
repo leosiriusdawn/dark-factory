@@ -1,38 +1,30 @@
-"""Async fetchers for task state via fused-memory MCP HTTP endpoint.
+"""Async readers of task state over fused-memory MCP.
 
-Replaces the legacy ``.taskmaster/tasks/tasks.json`` readers after the
-2026-05-02 SQLite cutover made fused-memory the sole owner of task state.
+Every read fails over across ``config.fused_memory_urls`` through
+``mcp_fanout.first_success`` (``git grep first_success
+dashboard/src/dashboard/data/tasks.py`` lists them). What a read answers
+depends on its kind:
 
-The dashboard's per-task wire shape is preserved here so consumers
-(``active_tasks``, ``orchestrator``, ``burndown``, ``merge_queue``)
-do not need to be re-keyed.
+- the list and count reads answer rows or values, or
+  ``{'offline': True, 'error': ...}``, which the caller turns into a
+  per-project skip plus a Tasks-tab banner;
+- the per-id reads (``fetch_task``, ``fetch_task_prose``, both through
+  ``tasks.py::_read_task``) answer typed values instead: the task,
+  :class:`TaskNotFound` or :class:`TaskReadOffline`;
+  ``fetch_metadata_projection`` answers its projection or
+  :class:`TaskReadOffline`. Never test those with ``.get('offline')``.
 
-Network errors are caught and surfaced as ``{'offline': True, 'error': ...}``;
-the caller turns that into a per-project skip plus a Tasks-tab banner.
+A structured MCP error is a soft failure: ``call`` raises ``ValueError`` and
+the read fails over to the next URL. ``_read_task`` instead RETURNS a missing
+task as :class:`TaskNotFound`, because that is a definitive answer, not a soft
+failure.
 
-Note: the six failover loops below raise ``ValueError`` from within their
-``_call`` closures on a "soft failure" (malformed/errored MCP result), which
-``mcp_fanout.first_success`` treats the same as a transport error — including
-invalidating that URL's cached session. Previously a soft failure here fell
-through with a bare ``continue`` and no session teardown; see
-``mcp_fanout``'s module docstring for why this normalization is intentional.
-``fetch_task_prose`` RETURNS one structured error instead of raising it: a
-missing task is a definitive answer, not a soft failure.
+Per-root reads compose their ``log_label`` through ``mcp_fanout.fanout_label``,
+so each root keeps its own failure streak.
 
-Five of those six loops (``fetch_tasks``, ``fetch_statuses``,
-``fetch_status_counts``, ``fetch_task_prose``, ``fetch_metadata_projection``)
-are parameterized by ``project_root``, so they compose
-their ``log_label`` through ``mcp_fanout.fanout_label`` to keep each root's
-failure streak on its own throttle key — one fused-memory URL serves every
-root, so a fixed literal label would let a healthy root's success clear a
-broken root's streak and re-arm its opening WARNING every poll cycle.
-``fetch_external_statuses`` is parameterized by a ``deps`` list rather than a
-root, so its fixed label is already a correct single key.
-
-Caching: none. Every read here is live; staleness is owned by
-``task_snapshot``'s unit TTL, the one cache a task datum has
-(one-datum-one-path PRD decision 20). ``fetch_task``'s caller owns its cache
-(``task_lookup``), because only the caller knows which answers may be held.
+Caching: none. Staleness is owned by ``task_snapshot``'s unit TTL, the one
+cache a task datum has; ``fetch_task``'s cache is owned by its caller,
+``task_lookup``.
 """
 
 from __future__ import annotations

@@ -21,6 +21,7 @@ from _curator_sampler_fixture import (
     ListTicketsHandler,
 )
 from _dashboard_helpers import drive_metrics_loop, record_invalidations
+from shared.testing_virtual_clock import virtual_clock_test
 
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
@@ -820,10 +821,10 @@ async def test_sample_curator_http_timeout_partial_pending_total(
 
 @pytest.mark.asyncio
 async def test_fan_out_list_tickets_failover_first_url_http_error(tmp_path: Path):
-    """fan_out_list_tickets falls back to the second URL when the first raises HTTPError.
+    """fan_out_list_tickets falls back to the second URL when the first raises ConnectError.
 
     Setup: single root (tmp_path), two fused_memory_urls ['http://bad', 'http://good'].
-    The mock raises httpx.HTTPError for 'http://bad' and returns count=3 for 'http://good'.
+    The mock raises httpx.ConnectError for 'http://bad' and returns count=3 for 'http://good'.
 
     Assertions:
     - pending_total == 3 (counted ONCE via failover, not 6 — proves the per-url
@@ -841,7 +842,7 @@ async def test_fan_out_list_tickets_failover_first_url_http_error(tmp_path: Path
 
     async def _side_effect(http_client, url, *args, **kwargs):
         if url == 'http://bad':
-            raise httpx.HTTPError('boom')
+            raise httpx.ConnectError('boom')
         return {'count': 3, 'tickets': [], 'project_id': 'p'}
 
     mock_mcp = AsyncMock(side_effect=_side_effect)
@@ -1641,7 +1642,7 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(
 
     Setup: single root (tmp_path), two fused_memory_urls ['http://bad', 'http://good'].
     A spy on mcp_client.invalidate_session records every url the fan-out
-    evicts. mcp_tool_call raises httpx.HTTPError for 'http://bad' and returns
+    evicts. mcp_tool_call raises httpx.ConnectError for 'http://bad' and returns
     count=3 for 'http://good'.
 
     Assertions:
@@ -1666,7 +1667,7 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(
     try:
         async def _side_effect(http_client, url, *args, **kwargs):
             if url == 'http://bad':
-                raise httpx.HTTPError('boom')
+                raise httpx.ConnectError('boom')
             return {'count': 3, 'tickets': [], 'project_id': 'p'}
 
         mock_mcp = AsyncMock(side_effect=_side_effect)
@@ -1689,6 +1690,62 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(
 
 
 # ---------------------------------------------------------------------------
+# task-9791: a hung path is a deadline, not a bad reply.
+# ---------------------------------------------------------------------------
+
+
+@virtual_clock_test
+async def test_fan_out_list_tickets_reports_a_hung_path_as_a_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog,
+):
+    """A path that never answers fails over and is reported as a TimeoutError.
+
+    The per-URL bound is first_success's whole-operation deadline, so the
+    WARNING names the deadline rather than a ValueError standing in for it.
+    """
+    from dashboard.data import mcp_client
+    from dashboard.data.mcp_client import reset_sessions
+    from dashboard.data.mcp_fanout import reset_failure_streaks
+    from dashboard.data.metrics import fan_out_list_tickets
+
+    cfg = DashboardConfig(
+        project_root=tmp_path,
+        fused_memory_urls=['http://bad', 'http://good'],
+        known_project_roots=[],
+    )
+    invalidated = record_invalidations(monkeypatch, mcp_client)
+    never = asyncio.Event()
+
+    async def _side_effect(http_client, url, *args, **kwargs):
+        if url == 'http://bad':
+            await never.wait()
+        return {'count': 3, 'tickets': [], 'project_id': 'p'}
+
+    reset_sessions()
+    reset_failure_streaks()
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
+    with (
+        caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'),
+        patch('dashboard.data.metrics.mcp_tool_call', AsyncMock(side_effect=_side_effect)),
+    ):
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            _, pending_total = await asyncio.wait_for(
+                fan_out_list_tickets(http_client, cfg, timeout=0.05), timeout=5,
+            )
+
+    assert pending_total == 3
+    assert invalidated == ['http://bad']
+    warnings = [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING and r.name == 'dashboard.data.mcp_fanout'
+        and 'http://bad' in r.getMessage()
+    ]
+    assert len(warnings) == 1, f'expected one WARNING for http://bad, got {warnings}'
+    assert 'TimeoutError' in warnings[0], warnings[0]
+    assert 'ValueError' not in warnings[0], warnings[0]
+
+
+# ---------------------------------------------------------------------------
 # task-2218 amendment: a malformed (non-dict) result from the first URL must
 # fail over to the second URL, not abort the whole root.
 # ---------------------------------------------------------------------------
@@ -1707,10 +1764,9 @@ async def test_fan_out_list_tickets_failover_on_malformed_result(tmp_path: Path)
     - mock_mcp.call_count == 2 (both URLs attempted — failover happened)
     - tickets == [] (url[1]'s empty tickets list)
 
-    Regression guard: _call's result-processing (`result.get(...)`) must live
-    INSIDE the try/except so an AttributeError from a non-dict result is
-    normalized to ValueError and caught by first_success's narrow catch tuple,
-    instead of escaping uncaught and aborting the entire root to (0, []).
+    Regression guard: a non-object reply is a bad reply. ``_call`` raises it
+    as a ``ValueError``, a fan-out failure, so the root fails over to the next
+    URL instead of escaping first_success and losing the whole root to (0, []).
     """
     from dashboard.data.metrics import fan_out_list_tickets
 
@@ -1739,6 +1795,51 @@ async def test_fan_out_list_tickets_failover_on_malformed_result(tmp_path: Path)
         f'Expected 2 mcp_tool_call invocations (both URLs tried), got {mock_mcp.call_count}'
     )
     assert tickets == [], f'Expected empty tickets list, got {tickets}'
+
+
+@pytest.mark.asyncio
+async def test_fan_out_list_tickets_decoding_error_loses_the_root_without_failover(
+    tmp_path: Path, caplog,
+):
+    """An httpx error outside FANOUT_FAILURE_EXCEPTIONS is not a fan-out failure.
+
+    ``httpx.DecodingError`` is a ``RequestError`` but not a ``TransportError``,
+    so it is outside C2a's tuple: url[1] is never tried, the root falls to
+    ``safe_gather_result``'s ``(0, [])``, and that is reported once, as a
+    ``curator/fan_out_root`` WARNING. Pinned so a later widening (or
+    narrowing) of the tuple is a visible decision, not a silent one.
+    """
+    from dashboard.data.metrics import fan_out_list_tickets
+
+    cfg = DashboardConfig(
+        project_root=tmp_path,
+        fused_memory_urls=['http://bad', 'http://good'],
+        known_project_roots=[],
+    )
+
+    async def _side_effect(http_client, url, *args, **kwargs):
+        if url == 'http://bad':
+            raise httpx.DecodingError('garbled body')
+        return {'count': 3, 'tickets': [], 'project_id': 'p'}
+
+    mock_mcp = AsyncMock(side_effect=_side_effect)
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
+
+    with (
+        patch('dashboard.data.metrics.mcp_tool_call', mock_mcp),
+        caplog.at_level(logging.WARNING),
+    ):
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            tickets, pending_total = await fan_out_list_tickets(http_client, cfg)
+
+    assert (tickets, pending_total) == ([], 0)
+    assert mock_mcp.call_count == 1
+    root_lost = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and 'curator/fan_out_root' in r.getMessage()
+    ]
+    assert len(root_lost) == 1, [(r.name, r.getMessage()) for r in caplog.records]
+    assert 'DecodingError' in root_lost[0].getMessage()
 
 
 # ---------------------------------------------------------------------------

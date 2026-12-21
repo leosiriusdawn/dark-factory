@@ -60,8 +60,15 @@ def invalidated(monkeypatch) -> list[str]:
         _http_status_error(),
         ValueError('bad'),
         TimeoutError('slow'),
+        httpx.ReadError('reset'),
+        httpx.WriteError('broken pipe'),
+        httpx.RemoteProtocolError('server disconnected without sending a response'),
+        ConnectionResetError('reset by peer'),
     ],
-    ids=['ReadTimeout', 'WriteTimeout', 'HTTPStatusError', 'ValueError', 'TimeoutError'],
+    ids=[
+        'ReadTimeout', 'WriteTimeout', 'HTTPStatusError', 'ValueError', 'TimeoutError',
+        'ReadError', 'WriteError', 'RemoteProtocolError', 'ConnectionResetError',
+    ],
 )
 async def test_possibly_delivered_failure_stops_at_the_failing_url(exc, invalidated):
     attempted: list[str] = []

@@ -42,6 +42,7 @@ import os
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
+from enum import StrEnum
 from typing import Any, Generic, TypeVar
 
 import httpx
@@ -173,36 +174,28 @@ _MAX_LIVE_BYPASSES_PER_KEY = 3
 
 # ── the one fan-out failure tuple ───────────────────────────────────
 #
-# "This URL failed; log it, record it, invalidate its session and move on."
-# Exported rather than re-spelled per site: this tuple previously existed
-# verbatim in three places (:func:`first_success` plus ``memory``'s two
-# hand-rolled aggregating loops), and adding the builtin ``TimeoutError``
-# under task 4958 had to edit all three in lockstep — exactly the drift a
-# triple copy invites. One definition means the next addition cannot
-# half-land.
+# Membership means "this URL failed: record it, drop its session, move on".
+# Every fan-out site catches exactly this tuple, so it is the one definition
+# of a fan-out failure.
 #
 # Members:
-#   ``httpx.ConnectError`` / ``httpx.TimeoutException`` /
-#   ``httpx.HTTPStatusError`` — transport-level failures.
-#   ``TimeoutError`` (the BUILTIN) — a whole-operation expiry. Listed IN
-#     ADDITION to ``httpx.TimeoutException`` because the two are unrelated
-#     types: ``httpx.TimeoutException`` derives from ``httpx.HTTPError``, NOT
-#     from the builtin, so catching one does not catch the other.
-#   ``ValueError`` — a caller-detected "soft failure" (a structured MCP error
-#     dict, an empty/malformed result) that ``call`` raises to signal
-#     fall-through. :class:`PreformattedFanoutError` subclasses it.
-#
-# ``merge_halt`` extends this tuple with ``OSError`` at its own site
-# (merge_halt.py::_PROBE_FAILURE_EXCEPTIONS) rather than widening it here.
-# task_runtime.py::_probe_one deliberately does not use it: its ordered
-# deadline/unreachable split (task 3517) is a fault-domain taxonomy that one
-# flat tuple cannot express.
+#   ``httpx.TransportError`` — the request never completed on the wire:
+#     connect, read, write and protocol failures, and every
+#     ``httpx.TimeoutException``.
+#   ``httpx.HTTPStatusError`` — the server answered with an error status.
+#   ``TimeoutError`` (the BUILTIN) — a whole-operation expiry
+#     (:func:`call_with_deadline`). It is not an ``httpx.TimeoutException``.
+#   ``ValueError`` — a caller-detected bad reply (a structured MCP error, an
+#     empty or malformed result) that ``call`` raises to signal fall-through.
+#     :class:`PreformattedFanoutError` subclasses it.
+#   ``OSError`` — a socket-level failure that reached us outside httpx's
+#     wrapping, e.g. ``ConnectionResetError``.
 FANOUT_FAILURE_EXCEPTIONS: tuple[type[Exception], ...] = (
-    httpx.ConnectError,
-    httpx.TimeoutException,
+    httpx.TransportError,
     httpx.HTTPStatusError,
     TimeoutError,
     ValueError,
+    OSError,
 )
 
 # The transport failures raised before a request byte leaves the client: no
@@ -215,9 +208,55 @@ _UNDELIVERED_FAILURES: tuple[type[Exception], ...] = (
 )
 
 
+def _real_failure(exc: BaseException) -> BaseException:
+    """The failure *exc* stands for.
+
+    A :class:`PreformattedFanoutError` stands for its cause, but only when that
+    cause is itself a :data:`FANOUT_FAILURE_EXCEPTIONS` member. A wrapper with
+    no cause, or raised ``from`` a non-member, stands for itself: it is a
+    ``ValueError``, so :func:`first_success` already treated it as a bad reply,
+    and the classification must agree with that.
+    """
+    if isinstance(exc, PreformattedFanoutError) and isinstance(
+        exc.__cause__, FANOUT_FAILURE_EXCEPTIONS,
+    ):
+        return exc.__cause__
+    return exc
+
+
 def _delivery_ruled_out(exc: BaseException) -> bool:
-    subject = exc.__cause__ if isinstance(exc, PreformattedFanoutError) else exc
-    return isinstance(subject, _UNDELIVERED_FAILURES)
+    return isinstance(_real_failure(exc), _UNDELIVERED_FAILURES)
+
+
+class FanoutFailureKind(StrEnum):
+    """What kind of fan-out failure one URL's attempt was."""
+
+    DEADLINE = 'deadline'
+    UNREACHABLE = 'unreachable'
+    BAD_REPLY = 'bad_reply'
+
+
+def classify_fanout_failure(exc: BaseException) -> FanoutFailureKind:
+    """Name the kind of *exc*, a member of :data:`FANOUT_FAILURE_EXCEPTIONS`.
+
+    A :class:`PreformattedFanoutError` is classified by its cause when that
+    cause is a member, else as the bad reply it is. The kind is
+    decided deadline first, because the builtin ``TimeoutError`` is an
+    ``OSError`` and ``httpx.TimeoutException`` is a ``TransportError``; then a
+    ``ValueError`` is a bad reply, and every other member is unreachable. An
+    exception outside the tuple is not a fan-out failure and raises
+    ``TypeError``.
+    """
+    subject = _real_failure(exc)
+    if not isinstance(subject, FANOUT_FAILURE_EXCEPTIONS):
+        raise TypeError(
+            f'{type(subject).__name__} is not a fan-out failure: {subject!r}',
+        )
+    if isinstance(subject, (TimeoutError, httpx.TimeoutException)):
+        return FanoutFailureKind.DEADLINE
+    if isinstance(subject, ValueError):
+        return FanoutFailureKind.BAD_REPLY
+    return FanoutFailureKind.UNREACHABLE
 
 
 # ── per-URL whole-operation deadline (task 4958) ────────────────────
@@ -251,8 +290,8 @@ def _delivery_ruled_out(exc: BaseException) -> bool:
 # that forgot to.
 #
 # This is a BACKSTOP, not a latency target: it is ~950x below the 19.8h hang
-# that motivated it, and callers needing tight latency keep their own enclosing
-# ``asyncio.wait_for`` (metrics.py does, at 2-5s).
+# that motivated it, and callers needing tight latency pass a tighter
+# ``per_url_timeout`` (metrics.py does, at ``enclosing_deadline`` of 5s).
 _DEFAULT_PER_URL_DEADLINE_SECONDS = 75.0
 
 # ── why a per-HTTP-request budget cannot bound the operation ────────
@@ -303,9 +342,7 @@ _DEFAULT_PER_URL_DEADLINE_SECONDS = 75.0
 # Most live :func:`first_success` call sites carry no enclosing deadline of
 # their own — measured under task 4958: ``app::_mcp_write_proxy`` (the
 # ``cancel_ticket`` and scheduler write proxy), the three ``tasks`` sites, and
-# ``scheduler``'s. Only ``metrics`` wraps its own inner call, and it
-# had to hand-convert ``TimeoutError`` into ``ValueError`` to do so. Those
-# unwrapped sites are precisely the ones that could park forever, and they are
+# ``scheduler``'s. Those unwrapped sites are precisely the ones that could park forever, and they are
 # outside this module — so an opt-in parameter would have left the hole open
 # for exactly the population it exists to protect.
 
@@ -394,10 +431,9 @@ def log_fanout_failure(log_label: str, url: str, exc: BaseException) -> None:
     """Record one per-URL fan-out failure under the transition-only policy.
 
     WARNING for the first failure of a streak (and every
-    ``_FANOUT_REWARN_EVERY``-th thereafter), DEBUG for the repeats. Shared by
-    :func:`first_success` and by the hand-rolled per-URL loops in
-    ``dashboard.data.memory`` so the whole invisible-failure class is closed
-    with one policy rather than three divergent ones.
+    ``_FANOUT_REWARN_EVERY``-th thereafter), DEBUG for the repeats.
+    :func:`first_success` reports through it, so every fan-out path shares one
+    policy.
     """
     step = _failure_streaks.failure((log_label, url))
     detail = describe_exc(exc)
@@ -452,18 +488,14 @@ async def call_with_deadline(
     The shared layering primitive for this cluster: an MCP ``timeout`` is a
     per-HTTP-request budget and cannot bound an operation (see the note beside
     :data:`_DEFAULT_PER_URL_DEADLINE_SECONDS`), so a hard bound has to come
-    from an enclosing deadline. ``task_runtime``, ``metrics`` and
-    ``merge_halt`` each hand-rolled that pairing; this is the one copy the
-    fan-out helpers use.
+    from an enclosing deadline. This is the one copy the fan-out helpers use.
 
     ``deadline=None`` means :data:`_DEFAULT_PER_URL_DEADLINE_SECONDS`, resolved
     HERE at *call* time rather than captured as a def-time default argument, so
     a monkeypatched module constant takes effect immediately — the same idiom
     :class:`TTLCache` documents for ``ttl_seconds``. Resolving it in this one
-    place is what lets :func:`first_success` and ``memory``'s two hand-rolled
-    aggregating loops share one policy instead of each re-implementing the
-    fallback, and keeps the constant private to this module rather than reached
-    into across a module boundary.
+    place keeps the constant private to this module rather than reached into
+    across a module boundary.
 
     On expiry the ``TimeoutError`` ``asyncio.timeout`` raises carries an EMPTY
     message, which :func:`describe_exc` degrades to the content-free string
@@ -520,12 +552,6 @@ async def first_success(
     to the next URL, unless ``ambiguous_result`` is given (see below). Any
     other exception type propagates uncaught.
 
-    Before the builtin ``TimeoutError`` was listed there, it propagated
-    uncaught (it is not a ``httpx.TimeoutException``), which is why
-    ``metrics.py`` hand-converts ``TimeoutError`` into ``ValueError`` before
-    calling in. That conversion is still correct — it happens before this
-    frame sees the exception — and is deliberately left in place.
-
     If every URL fails, returns ``offline_result(errors)`` where *errors*
     is the list of collected ``f'{url}: {e}'`` strings — letting each
     caller reproduce its own existing offline shape (e.g.
@@ -563,8 +589,7 @@ async def first_success(
     always reported. It cannot be a duplicate of a call-site line, by
     construction: a whole-operation expiry cancels ``call`` mid-flight, so what
     the call site sees is a ``CancelledError`` — a ``BaseException``, outside
-    its own ``except (ConnectError, TimeoutException, HTTPStatusError,
-    ValueError)`` — and it logs nothing. Suppressing here too would make a hang
+    its own ``except FANOUT_FAILURE_EXCEPTIONS`` — and it logs nothing. Suppressing here too would make a hang
     the ONE failure at that site that leaves no journal trace at all,
     which is the task-1814 shape this module's log policy exists to prevent.
 
@@ -578,10 +603,8 @@ async def first_success(
     call sites (``app.py``'s MCP-write proxy, the three ``tasks.py`` sites,
     ``scheduler.py``'s) have no enclosing deadline of their own and are the
     ones that can park forever; a default-on bound closes that for them without
-    editing any of them, and is non-binding for the callers that already wrap
-    in their own 2-5s ``asyncio.wait_for``. A caller wanting a looser bound
-    passes a larger float; a caller wanting a tighter one keeps its own
-    enclosing ``wait_for``. Expiry is an ordinary per-URL failure: it is logged,
+    editing any of them. A caller wanting a different bound passes its own
+    float, as ``metrics.py`` does. Expiry is an ordinary per-URL failure: it is logged,
     collected, invalidated and fallen through like any other, except under
     ``ambiguous_result``, where it counts as ambiguous and ends the fan-out.
 

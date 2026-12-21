@@ -28,11 +28,15 @@ from _dashboard_helpers import (
     record_invalidations,
     wedge_one_bypass,
 )
+from shared.mcp_session import McpFailureKind
 from shared.testing_virtual_clock import virtual_clock_test
 
 from dashboard.data import mcp_client, mcp_fanout
 from dashboard.data.mcp_fanout import (
+    FanoutFailureKind,
     TTLCache,
+    classify_fanout_failure,
+    describe_exc,
     first_success,
     log_fanout_failure,
     note_fanout_success,
@@ -138,8 +142,15 @@ class TestFirstSuccessPerExceptionFailover:
             httpx.TimeoutException('timed out'),
             _http_status_error(),
             ValueError('bad result'),
+            httpx.ReadError('reset'),
+            httpx.WriteError('broken pipe'),
+            httpx.RemoteProtocolError('server disconnected without sending a response'),
+            ConnectionResetError('reset by peer'),
         ],
-        ids=['ConnectError', 'TimeoutException', 'HTTPStatusError', 'ValueError'],
+        ids=[
+            'ConnectError', 'TimeoutException', 'HTTPStatusError', 'ValueError',
+            'ReadError', 'WriteError', 'RemoteProtocolError', 'ConnectionResetError',
+        ],
     )
     async def test_falls_through_and_invalidates_failing_session(self, exc, invalidated):
         async def call(url):
@@ -159,6 +170,87 @@ class TestFirstSuccessPerExceptionFailover:
 
 
 
+# ── (b1) one classification of a fan-out failure ───────────────────
+
+
+def _preformatted_from(cause: BaseException | None) -> mcp_fanout.PreformattedFanoutError:
+    """A PreformattedFanoutError raised ``from`` *cause*, as call sites raise it."""
+    try:
+        if cause is None:
+            raise mcp_fanout.PreformattedFanoutError('ConnectError: refused (project_root=/r)')
+        raise mcp_fanout.PreformattedFanoutError(describe_exc(cause)) from cause
+    except mcp_fanout.PreformattedFanoutError as wrapped:
+        return wrapped
+
+
+def _member_instance(member: type[Exception]) -> Exception:
+    """An instance of *member*, one of FANOUT_FAILURE_EXCEPTIONS' types."""
+    if issubclass(member, httpx.HTTPStatusError):
+        return _http_status_error()
+    return member('x')
+
+
+class TestClassifyFanoutFailure:
+    """classify_fanout_failure names the kind of any fan-out failure, deadline first."""
+
+    @pytest.mark.parametrize(
+        ('exc', 'kind'),
+        [
+            (TimeoutError('x'), FanoutFailureKind.DEADLINE),
+            (httpx.ReadTimeout('x'), FanoutFailureKind.DEADLINE),
+            (httpx.ConnectTimeout('x'), FanoutFailureKind.DEADLINE),
+            (httpx.PoolTimeout('x'), FanoutFailureKind.DEADLINE),
+            (httpx.ConnectError('x'), FanoutFailureKind.UNREACHABLE),
+            (httpx.ReadError('x'), FanoutFailureKind.UNREACHABLE),
+            (httpx.RemoteProtocolError('x'), FanoutFailureKind.UNREACHABLE),
+            (_http_status_error(), FanoutFailureKind.UNREACHABLE),
+            (ConnectionRefusedError('x'), FanoutFailureKind.UNREACHABLE),
+            (OSError('x'), FanoutFailureKind.UNREACHABLE),
+            (ValueError('x'), FanoutFailureKind.BAD_REPLY),
+            (
+                mcp_client.McpReplyError(McpFailureKind.TOOL_ERROR, 'x'),
+                FanoutFailureKind.BAD_REPLY,
+            ),
+        ],
+        ids=[
+            'TimeoutError', 'ReadTimeout', 'ConnectTimeout', 'PoolTimeout',
+            'ConnectError', 'ReadError', 'RemoteProtocolError', 'HTTPStatusError',
+            'ConnectionRefusedError', 'OSError', 'ValueError', 'McpReplyError',
+        ],
+    )
+    def test_kind_of_each_failure(self, exc, kind):
+        assert classify_fanout_failure(exc) is kind
+
+    @pytest.mark.parametrize(
+        ('cause', 'kind'),
+        [
+            (httpx.ConnectError('refused'), FanoutFailureKind.UNREACHABLE),
+            (TimeoutError(), FanoutFailureKind.DEADLINE),
+            (None, FanoutFailureKind.BAD_REPLY),
+            (KeyError('boom'), FanoutFailureKind.BAD_REPLY),
+        ],
+        ids=['from-ConnectError', 'from-TimeoutError', 'no-cause', 'from-non-member'],
+    )
+    def test_a_preformatted_failure_is_classified_by_its_cause(self, cause, kind):
+        assert classify_fanout_failure(_preformatted_from(cause)) is kind
+
+    @pytest.mark.parametrize(
+        'member', mcp_fanout.FANOUT_FAILURE_EXCEPTIONS,
+        ids=lambda member: member.__name__,
+    )
+    def test_every_member_of_the_tuple_classifies(self, member):
+        assert isinstance(classify_fanout_failure(_member_instance(member)), FanoutFailureKind)
+
+    def test_a_non_member_is_refused_by_name(self):
+        with pytest.raises(TypeError, match='KeyError'):
+            classify_fanout_failure(KeyError('boom'))
+
+    def test_wire_values(self):
+        assert {kind.value for kind in FanoutFailureKind} == {
+            'deadline', 'unreachable', 'bad_reply',
+        }
+
+
 # ── (b2) a builtin TimeoutError is a per-URL failure, not a propagating error ─
 
 
@@ -170,9 +262,7 @@ class TestFirstSuccessTimeoutIsAFailure:
     raising the builtin (the type ``asyncio.wait_for`` raises on expiry)
     escaped first_success's catch tuple entirely and propagated to the caller,
     skipping the WARNING, the collected error string and the session teardown.
-    ``metrics.py`` hand-converts ``TimeoutError`` into ``ValueError`` before it
-    can reach here precisely because of that gap; catching it directly closes
-    it for the call sites that do not.
+    Catching it directly closes that gap for every call site.
     """
 
     async def test_timeout_error_falls_through_and_invalidates(self, caplog, invalidated):
