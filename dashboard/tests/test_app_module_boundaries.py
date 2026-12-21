@@ -67,10 +67,10 @@ _APP_PY = _SRC / 'dashboard' / 'app.py'
 MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
     'dashboard.api.window': ('_WINDOW_DAYS', '_parse_window'),
     'dashboard.project_dbs': (
-        '_project_scoped_dbs',
-        '_project_scoped_dbs_labeled',
-        '_cost_dbs',
-        '_burndown_dbs',
+        'project_scoped_dbs',
+        'project_scoped_dbs_labeled',
+        'cost_dbs',
+        'burndown_dbs',
     ),
     'dashboard.api.tasks': ('api_tasks',),
     'dashboard.api.orchestrators': ('api_orchestrators',),
@@ -349,7 +349,7 @@ _REACH_BACK_SPELLINGS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     ('from dashboard.api.window import _parse_window', ('dashboard', 'api'), False),
     ('import dashboard.loops', ('dashboard', 'api'), False),
     ('from . import window', ('dashboard', 'api'), False),
-    ('from ..project_dbs import _cost_dbs', ('dashboard', 'api'), False),
+    ('from ..project_dbs import cost_dbs', ('dashboard', 'api'), False),
     ('from ... import app', ('dashboard', 'api'), False),
     ('"""Prose naming dashboard.app is not an import."""', ('dashboard', 'api'), False),
 )

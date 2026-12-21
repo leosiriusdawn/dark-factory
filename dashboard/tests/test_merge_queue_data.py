@@ -1444,7 +1444,7 @@ class TestNowThreadingToCutoffIso:
 
 
 class TestProjectScopedDbsLabeled:
-    """Tests for app._project_scoped_dbs_labeled."""
+    """Tests for project_dbs.project_scoped_dbs_labeled."""
 
     async def test_returns_pid_db_pairs(self, tmp_path):
         """Returns (str(root), connection|None) pairs, main project first."""
@@ -1452,7 +1452,7 @@ class TestProjectScopedDbsLabeled:
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
-        from dashboard.project_dbs import _project_scoped_dbs_labeled
+        from dashboard.project_dbs import project_scoped_dbs_labeled
 
         root_a = tmp_path / 'A'
         root_b = tmp_path / 'B'
@@ -1465,7 +1465,7 @@ class TestProjectScopedDbsLabeled:
         )
         pool = DbPool()
         try:
-            result = await _project_scoped_dbs_labeled(config, pool, runs_db)
+            result = await project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
 
@@ -1488,7 +1488,7 @@ class TestProjectScopedDbsLabeled:
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
-        from dashboard.project_dbs import _project_scoped_dbs_labeled
+        from dashboard.project_dbs import project_scoped_dbs_labeled
 
         root_a = tmp_path / 'A'
         root_a.mkdir()
@@ -1499,7 +1499,7 @@ class TestProjectScopedDbsLabeled:
         )
         pool = DbPool()
         try:
-            result = await _project_scoped_dbs_labeled(config, pool, runs_db)
+            result = await project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
 
@@ -1512,14 +1512,14 @@ class TestProjectScopedDbsLabeled:
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
-        from dashboard.project_dbs import _project_scoped_dbs_labeled
+        from dashboard.project_dbs import project_scoped_dbs_labeled
 
         root_a = tmp_path / 'A'
         root_a.mkdir()
         config = DashboardConfig(project_root=root_a)
         pool = DbPool()
         try:
-            result = await _project_scoped_dbs_labeled(config, pool, runs_db)
+            result = await project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
 

@@ -20,7 +20,7 @@ from shared.project_layout import escalation_queue_dir, known_project_roots, run
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
 from dashboard.data.escalation_corpus import QueueKind, corpus_queues
-from dashboard.project_dbs import _project_scoped_dbs_labeled, roots_without_file
+from dashboard.project_dbs import project_scoped_dbs_labeled, roots_without_file
 
 
 @pytest.fixture()
@@ -62,7 +62,7 @@ async def test_project_dbs_helpers_take_a_layout_locator(roots):
 
     pool = DbPool()
     try:
-        labeled = dict(await _project_scoped_dbs_labeled(config, pool, runs_db))
+        labeled = dict(await project_scoped_dbs_labeled(config, pool, runs_db))
     finally:
         await pool.close_all()
     assert set(labeled) == {str(a), str(b)}

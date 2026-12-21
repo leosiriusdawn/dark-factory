@@ -647,7 +647,7 @@ def test_api_curator_db_resolution_failure_degrades_per_leg(tmp_path: Path):
     """DB resolution failure must degrade only sparks/intervals legs, not 500.
 
     RED baseline: `metrics_db = await pool.get(...)` and
-    `cost_dbs_raw = await _cost_dbs(...)` run BEFORE asyncio.gather with no
+    `cost_dbs_raw = await cost_dbs(...)` run BEFORE asyncio.gather with no
     error handling.  An OSError from pool.get propagates out of api_curator
     → 500.  The fix moves these resolutions into per-leg wrapper coroutines
     inside the gather so safe_gather_result absorbs the failure per-leg.
@@ -662,7 +662,7 @@ def test_api_curator_db_resolution_failure_degrades_per_leg(tmp_path: Path):
 
     DbPool.get is patched at the class (dashboard.data.db.DbPool.get) because
     api_curator resolves pool.get on the app.state.db instance — patching the
-    class method covers metrics_db AND _cost_dbs→_project_scoped_dbs in one shot.
+    class method covers metrics_db AND cost_dbs→project_scoped_dbs in one shot.
 
     Expected post-fix behaviour:
     - status 200 (no 500)

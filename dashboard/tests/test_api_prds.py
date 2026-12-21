@@ -437,7 +437,7 @@ def test_a_run_ledger_walk_that_raises_after_its_wait_is_still_logged_as_a_bug(
         await asyncio.to_thread(answered.wait, _SETTLE_DEADLINE)
         raise _LatePoolBug('pool bug')
 
-    monkeypatch.setattr(prds, '_project_scoped_dbs_labeled', _raises_after_the_response)
+    monkeypatch.setattr(prds, 'project_scoped_dbs_labeled', _raises_after_the_response)
     with (
         canned_prd_roots(client, tmp_path, {ROOT: prd_tree()}) as render,
         caplog.at_level(logging.WARNING, logger=served_read.__name__),
@@ -456,11 +456,11 @@ def test_a_run_ledger_walk_that_raises_after_its_wait_is_still_logged_as_a_bug(
 def test_a_run_ledger_walk_that_raises_degrades_the_activity_input_not_the_response(
     client, tmp_path, monkeypatch,
 ):
-    """project_dbs.py's docstring declares its helpers' underscore vestigial, so this patches a public name."""
+    """Patches the public run-ledger walk where api.prds binds it."""
     async def _raises(config, pool, relative):
         raise RuntimeError('pool bug')
 
-    monkeypatch.setattr(prds, '_project_scoped_dbs_labeled', _raises)
+    monkeypatch.setattr(prds, 'project_scoped_dbs_labeled', _raises)
     with canned_prd_roots(client, tmp_path, {ROOT: prd_tree()}) as render:
         body = render(T0)
     for datum in (body['PRD_VIEW'][ROOT], body['PRD_CONTENTION'][ROOT]):
@@ -580,7 +580,7 @@ def test_a_cold_run_ledger_walk_past_its_wait_never_shapes_a_lanes_family_body(
     """Every walk waits for one shared warm-up the first walk starts, so a render issued before
     that walk is joined still finds the pool cold."""
     monkeypatch.setattr(prds, 'REQUEST_READS_WAIT_SECONDS', _REQUEST_READS_WAIT)
-    walk = prds._project_scoped_dbs_labeled
+    walk = prds.project_scoped_dbs_labeled
     warm_up: list[asyncio.Future[None]] = []
 
     async def _walk_once_the_pool_is_warm(config, pool, relative):
@@ -589,7 +589,7 @@ def test_a_cold_run_ledger_walk_past_its_wait_never_shapes_a_lanes_family_body(
         await asyncio.shield(warm_up[0])
         return await walk(config, pool, relative)
 
-    monkeypatch.setattr(prds, '_project_scoped_dbs_labeled', _walk_once_the_pool_is_warm)
+    monkeypatch.setattr(prds, 'project_scoped_dbs_labeled', _walk_once_the_pool_is_warm)
     family = prd_lanes_family(client, tmp_path)
 
     view = family['prd_lanes']['PRD_VIEW'][LANES_ROOT]
