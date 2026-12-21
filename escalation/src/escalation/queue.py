@@ -62,10 +62,13 @@ from escalation.models import (
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
+    EscalationStatus,
     LateResolution,
+    ResolveAction,
     UnknownEscalationValue,
     cascade_resolved_by,
     max_severity,
+    parse_action,
     recut_action_conflict,
 )
 from escalation.scan import read_escalation_for_scan
@@ -1110,9 +1113,12 @@ class EscalationQueue:
         ``None``, inside the locked critical section, so it lands atomically
         with the status flip — in the archived JSON and on the
         resolve callback's argument.  Never written on the already-terminal
-        path, and not propagated through the member cascade.  Legality is the
-        caller's job: ``escalation/action_effects.py::effect_for`` is the
-        authority ``escalation/server.py::resolve_issue`` consults first.
+        path, and not propagated through the member cascade.  It is parsed
+        through ``models.parse_action`` before the lock (task 9687), so a value
+        outside ``ResolveAction`` raises ``UnknownEscalationValue`` and nothing
+        is written; the write boundary never persists an unparseable record.
+        Per-row legality stays the caller's: ``escalation/action_effects.py::effect_for``
+        is the authority ``escalation/server.py::resolve_issue`` consults first.
 
         ``children`` / ``superseded_by`` (task 8145): an abandon's
         cancel-with-children decisions, in their wire form, stamped like
@@ -1225,12 +1231,16 @@ class EscalationQueue:
         into an invisible one and potentially wedging a sentinel auto-clearing
         a record it filed itself.
         """
+        parsed_action = (
+            None if resolution_action is None
+            else parse_action(resolution_action, record_id=escalation_id)
+        )
         if resolution_class is not None and resolution_class not in RESOLUTION_CLASSES:
             raise ValueError(
                 f'invalid resolution_class {resolution_class!r}; '
                 f'expected one of {sorted(RESOLUTION_CLASSES)} or None'
             )
-        if (conflict := recut_action_conflict(resolution_action, recut)) is not None:
+        if (conflict := recut_action_conflict(parsed_action, recut)) is not None:
             raise ValueError(conflict)
 
         # Seed BEFORE the lock so the early returns below leave a complete dict
@@ -1246,7 +1256,7 @@ class EscalationQueue:
             if outcome is not None:
                 outcome['applied'] = True
                 outcome['prior_status'] = esc.status
-            esc.status = 'dismissed' if dismiss else 'resolved'
+            esc.status = EscalationStatus.DISMISSED if dismiss else EscalationStatus.RESOLVED
             esc.resolution = resolution
             esc.resolved_at = datetime.now(UTC).isoformat()
             if resolved_by is not None:
@@ -1262,8 +1272,8 @@ class EscalationQueue:
                 esc.children = children
             if superseded_by is not None:
                 esc.superseded_by = superseded_by
-            if resolution_action is not None:
-                esc.resolution_action = resolution_action
+            if parsed_action is not None:
+                esc.resolution_action = parsed_action
             esc.recut = recut
             return True
 
@@ -1532,7 +1542,7 @@ class EscalationQueue:
                 return False
             # Promote to L2, stamp park metadata, keep status='pending'.
             esc.level = 2
-            esc.resolution_action = 'park'
+            esc.resolution_action = ResolveAction.PARK
             esc.resolution = resolution
             if resolved_by is not None:
                 esc.resolved_by = resolved_by
@@ -1645,7 +1655,7 @@ class EscalationQueue:
         stamped_class = stamped_resolution_class(escalation, resolution_class, resolved_by)
 
         # Step 1: mutate in memory
-        escalation.status = 'resolved'
+        escalation.status = EscalationStatus.RESOLVED
         escalation.resolution = resolution
         escalation.resolved_at = datetime.now(UTC).isoformat()
         if resolved_by is not None:
