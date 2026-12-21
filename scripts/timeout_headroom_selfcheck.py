@@ -918,22 +918,30 @@ def _git(root: Path, *args: str) -> str:
     return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True, text=True).stdout
 
 
-def _call(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+def _answer(port: ToolCall, tool: str, args: dict[str, object]) -> object:
     try:
-        answer = port(tool, args)
+        return port(tool, args)
     except Exception as exc:
         raise SelfcheckFailure(FailureStage.ESCALATION, f'{tool} failed: {type(exc).__name__}: {exc}') from exc
+
+
+def _call(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+    answer = _answer(port, tool, args)
     if not isinstance(answer, Mapping) or 'error' in answer:
         raise SelfcheckFailure(FailureStage.ESCALATION, f'{tool} answered {answer!r}')
     return answer
 
 
+def _records(port: ToolCall, tool: str, args: dict[str, object]) -> list[object]:
+    """A list-annotated tool's record list; any other answer, a mapping refusal included, fails."""
+    answer = _answer(port, tool, args)
+    if not isinstance(answer, list):
+        raise SelfcheckFailure(FailureStage.ESCALATION, f'{tool} answered {answer!r}, not a record list')
+    return answer
+
+
 def _slot_has_history(escalation: ToolCall, slot: str) -> bool:
-    answer = _call(escalation, 'get_task_escalations', {'task_id': slot, 'compact': True})
-    records = answer.get('result')
-    if not isinstance(records, list):
-        raise SelfcheckFailure(FailureStage.ESCALATION, f'get_task_escalations answered {answer!r}')
-    return bool(records)
+    return bool(_records(escalation, 'get_task_escalations', {'task_id': slot, 'compact': True}))
 
 
 @dataclass(frozen=True)
