@@ -722,6 +722,28 @@ class TestCarryResolvedTreeOntoMain:
         assert 'back' in carry.detail
         assert await _worktree_clean(scene.n_worktree)
 
+    async def test_a_roll_back_whose_branch_moved_again_says_it_failed(
+        self, merged_scene: MergedMainScene,
+    ) -> None:
+        scene = merged_scene
+        evidence = await _evidence(scene)
+        ref = scene.ledger.ref_for(_N_BRANCH)
+
+        async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+            if cmd[:3] == ['git', 'update-ref', '-d']:
+                await git(scene.root, 'update-ref', ref, scene.s_tip)
+            if 'settle: roll back a carry' in cmd:
+                await git(scene.root, 'update-ref', f'refs/heads/{_N_BRANCH}', scene.merged_main)
+            return await _run(cmd, cwd=cwd)
+
+        carry = await carry_resolved_tree_onto_main(
+            run, evidence, ledger=StackBaseLedger(repo_root=scene.root, run=run), main_ref='main',
+        )
+
+        assert carry.outcome is CarryOutcome.CHECK_FAILED
+        assert f'putting the branch back on {scene.n_tip} FAILED' in carry.detail
+        assert await rev_parse(scene.root, _N_BRANCH) == scene.merged_main
+
     async def test_a_main_that_does_not_hold_the_merged_main_is_refused(
         self, merged_scene: MergedMainScene,
     ) -> None:

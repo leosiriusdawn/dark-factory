@@ -51,6 +51,11 @@ from orchestrator.event_store import EventType
 from orchestrator.git_ops import _run
 from orchestrator.landed_question import BuiltOnStart, LandedAnswer, LandedVerdict
 from orchestrator.lock_table import EdgeKind
+from orchestrator.own_work_replay import (
+    CarryOutcome,
+    carry_resolved_tree_onto_main,
+    read_carry_evidence,
+)
 from orchestrator.queued_work_settle import (
     SETTLE_AGENT_ROLE,
     SETTLE_BLOCK_REASON_PREFIX,
@@ -607,6 +612,33 @@ class TestACarryOfResolvedMerges:
         assert row['verify_rerun'] is False
         assert scene.rig.scheduler.built_on_of(N) == ()
 
+    async def test_a_carry_interrupted_after_the_branch_moved_settles_naming_the_preserved_tip(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        """The CARRIED arm: the row names the original tip the trailer preserved, never the carried commit."""
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        await scene.n_merges_main_over_a_conflict()
+        pre_carry = await scene.tip(N)
+        evidence = await read_carry_evidence(
+            _run, scene.n_worktree, ledger=scene.ledger, branch=N_BRANCH, main_ref='main',
+        )
+        first = await carry_resolved_tree_onto_main(_run, evidence, ledger=scene.ledger, main_ref='main')
+        assert first.outcome is CarryOutcome.COMPLETED, first.detail
+        await scene.ledger.record(N_BRANCH, scene.base)
+        carried = await scene.tip(N)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled), verdict
+        assert verdict.carried_from == pre_carry
+        assert await scene.tip(N) == carried
+        assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
+        assert settling.verify.calls == 0
+        [row] = _settled_rows(scene)
+        assert row['own_work'] == 'carried'
+        assert row['carried_from'] == pre_carry
+
     async def test_main_merged_before_the_edge_landed_blocks_naming_its_tip(self, schedulers, tmp_path, monkeypatch):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await scene.n_merges_main_over_a_conflict()
@@ -628,7 +660,14 @@ class TestACarryOfResolvedMerges:
     async def test_an_edge_the_landing_rows_call_landed_changed_blocks_although_git_holds_its_tip(
         self, schedulers, tmp_path, monkeypatch,
     ):
-        """Redundant on purpose (heuristic 10): the landed question and the git evidence are two sources."""
+        """Redundant on purpose (heuristic 10): the landed question and the git evidence are two sources.
+
+        The dotted-path patch below is accepted, and is the only one of its kind
+        here (task 14699, step 5 deviation): landed_question.py::answer_landed_question
+        answers LANDED_AS_BUILT_ON whenever the tip is on main, before it reads
+        any landing row, so with real git no public seam can make the two
+        sources disagree.  Do not add more patches of this kind.
+        """
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
         await scene.land_as_built_on('S')
         await scene.n_merges_main_over_a_conflict()

@@ -264,7 +264,6 @@ class MergedMainScene:
     s_tip: str
     merged_main: str
     n_tip: str
-    resolution: str = G_RESOLVED
 
     @property
     def root(self) -> Path:
