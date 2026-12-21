@@ -583,14 +583,15 @@ class ScanQueue:
     def _apply(self, scan: ScanInput, runs: Sequence[TreeRun], waited: float | None) -> None:
         verdict, evidence = _evidenced(attribute(scan, runs), runs)
         self._batch_state.apply_scan(scan.observation_id, verdict, evidence)
-        probe = self._probe_for.pop(scan.observation_id, None)
-        if probe is not None and verdict.main_failed:
-            self._spawn_probe(probe)
+        kept = self._probe_for.pop(scan.observation_id, None)
+        probe = kept if verdict.main_failed else None
         self._write(merge_scan_data(
             scan, outcome=ScanEnd.APPLIED, reason=None, runs=runs, verdict=verdict, waited_secs=waited,
-            probe=probe is not None and bool(verdict.main_failed),
+            probe=probe is not None,
         ))
         self._note_streak(settled=_settles(verdict))
+        if probe is not None:
+            self._spawn_probe(probe)
         self._wake()
 
     def _abandon(self, scan: ScanInput, reason: AbandonReason, waited: float | None) -> None:
