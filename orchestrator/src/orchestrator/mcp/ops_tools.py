@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 from collections.abc import Callable
@@ -26,6 +27,7 @@ from shared.task_statuses import TaskStatus
 from orchestrator.git_ops import GitOps, InteractiveWorktreeLimitError
 from orchestrator.queued_work_view import BuiltOnView, QueuedWorkView
 from orchestrator.task_runtime import TaskRuntimeState
+from orchestrator.warm_lane_status import WarmLaneStatus, read_warm_lane_status
 
 __all__ = [
     'OPS_TOOL_NAMES',
@@ -43,6 +45,7 @@ OPS_TOOL_NAMES: frozenset[str] = frozenset({
     'clear_verify_host_quarantine',
     'get_merge_halt_status',
     'get_task_runtime_state',
+    'get_warm_lane_status',
     'halt_merge_queue',
     'halt_scheduler',
     'release_warm_worktree',
@@ -201,6 +204,38 @@ def _project_task_runtime_entry(s: TaskRuntimeState) -> TaskRuntimeEntry:
 
 
 _NO_GIT_AUTHORITY = 'no git authority wired: this orchestrator has no GitOps'
+_WARM_LANE_POOL_DISABLED = (
+    'warm-lane pool disabled: git.warm_lane_pool is off or the pool size is 0'
+)
+
+
+def _warm_lane_status_unavailable(reason: str) -> dict[str, Any]:
+    return {
+        'enabled': False,
+        'unavailable_reason': reason,
+        'census': None,
+        'lanes': [],
+        'records_error': None,
+    }
+
+
+def _project_warm_lane_status(status: WarmLaneStatus) -> dict[str, Any]:
+    return {
+        'enabled': True,
+        'unavailable_reason': None,
+        'census': dataclasses.asdict(status.census),
+        'lanes': [
+            {
+                'lane': row.lane,
+                'state': row.state.value if row.state is not None else None,
+                'task_id': row.task_id,
+                'record_state': row.record_state.value if row.record_state is not None else None,
+                'record_task_id': row.record_task_id,
+            }
+            for row in status.lanes
+        ],
+        'records_error': status.records_error,
+    }
 
 
 def register_ops_tools(
@@ -211,7 +246,7 @@ def register_ops_tools(
     scheduler: ParkingScheduler,
     git_ops: GitOps | None,
 ) -> None:
-    """Register the eleven operator tools on *mcp*, each delegating to the port it names."""
+    """Register the twelve operator tools on *mcp*, each delegating to the port it names."""
 
     @mcp.tool()
     async def clear_verify_host_quarantine(host: str) -> dict[str, Any]:
@@ -419,6 +454,30 @@ def register_ops_tools(
         """
         entries = [_project_task_runtime_entry(s) for s in ops.task_runtime_snapshot()]
         return TaskRuntimeSnapshot(offline=False, tasks=entries).model_dump(mode='json')
+
+    @mcp.tool()
+    async def get_warm_lane_status() -> dict[str, Any]:
+        """Read-only snapshot of the task-dispatch warm-lane pool.
+
+        ``census``: ``{size, n_free, n_assigned_dispatched,
+        n_pinned_non_dispatched, n_unknown_dispatch, n_quarantined}``.
+        ``lanes``: one row per lane, ``{lane, state, task_id, record_state,
+        record_task_id}``: the in-memory state and assigned task beside the
+        durable ``.lane-state`` record. ``state`` None marks a record-only
+        lane (a durable record, no pool membership), so ``len(lanes)`` may
+        exceed ``census.size``. ``records_error`` is set when the durable
+        records could not be read; every ``record_*`` is then None.
+        ``enabled`` False (pool off, or no GitOps) answers ``census`` None and
+        ``lanes`` [], with ``unavailable_reason`` saying why.
+        """
+        # async def with no await: FastMCP runs a sync tool in a worker
+        # thread, and the pool's lock-free reads are safe only on the loop.
+        if git_ops is None:
+            return _warm_lane_status_unavailable(_NO_GIT_AUTHORITY)
+        status = read_warm_lane_status(git_ops)
+        if status is None:
+            return _warm_lane_status_unavailable(_WARM_LANE_POOL_DISABLED)
+        return _project_warm_lane_status(status)
 
     @mcp.tool()
     async def resume_scheduler(reason: str, pause_class: str = 'operator') -> dict[str, Any]:

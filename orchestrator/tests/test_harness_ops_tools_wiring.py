@@ -133,8 +133,9 @@ async def test_get_warm_lane_status_matches_the_live_pool(mock_orch_config) -> N
     records = LaneLifecycle(h.git_ops.worktree_base)
     for row in answer['lanes']:
         record = records.read(row['lane'])
-        assert row['record_state'] == record.state.value
-        assert row['record_task_id'] == record.task_id
+        expected = (None, None) if record is None else (record.state.value, record.task_id)
+        assert (row['record_state'], row['record_task_id']) == expected
+    assert [row['record_state'] for row in answer['lanes']][:2] == ['assigned', 'assigned']
     assert predicate_threads
     assert set(predicate_threads) == {threading.get_ident()}
 

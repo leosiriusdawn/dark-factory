@@ -274,7 +274,7 @@ OPS_TOOLS_BUDGET = DescriptionBudget(
         'clear_verify_host_quarantine': 750,
         'get_merge_halt_status': 1000,
         'get_task_runtime_state': 1250,
-        'get_warm_lane_status': 1250,
+        'get_warm_lane_status': 750,
         'halt_merge_queue': 750,
         'halt_scheduler': 1000,
         'release_warm_worktree': 2000,
