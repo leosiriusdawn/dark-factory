@@ -946,6 +946,51 @@ class TestReviewDueField:
         restored = Escalation.from_json(json.dumps(payload))
         assert restored.review_due is None
 
+
+class TestReviewDueWithheldField:
+    """Escalation carries why a human gate filed milestone_gate rather than
+    review_due (task 9458).  Same additive zero-migration contract as
+    `review_due`."""
+
+    _REASON = 'trigger_chain is invalid: skill: must be the bare skill name'
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-42-1',
+            'task_id': '42',
+            'agent_role': 'orchestrator-deterministic',
+            'severity': 'critical',
+            'category': 'milestone_gate',
+            'summary': 'Human gate 42 is due',
+            'level': 2,
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_default_is_none_and_surfaces_in_to_dict(self):
+        esc = self._make_base_esc()
+        assert esc.review_due_withheld is None
+        d = esc.to_dict()
+        assert 'review_due_withheld' in d
+        assert d['review_due_withheld'] is None
+
+    def test_round_trip_via_to_dict_from_dict(self):
+        esc = self._make_base_esc(review_due_withheld=self._REASON)
+        restored = Escalation.from_dict(esc.to_dict())
+        assert restored.review_due_withheld == self._REASON
+
+    def test_round_trip_via_to_json_from_json(self):
+        esc = self._make_base_esc(review_due_withheld=self._REASON)
+        restored = Escalation.from_json(esc.to_json())
+        assert restored.review_due_withheld == self._REASON
+        assert restored.to_json() == esc.to_json()
+
+    def test_legacy_json_without_the_key_deserialises_to_none(self):
+        payload = self._make_base_esc().to_dict()
+        del payload['review_due_withheld']
+        restored = Escalation.from_json(json.dumps(payload))
+        assert restored.review_due_withheld is None
+
 _EWA_RATE_TRIP: EwaRateTripFacts = {
     'ewa': 73.59,
     'threshold': 24.6,
