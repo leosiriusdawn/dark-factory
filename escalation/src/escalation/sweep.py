@@ -28,14 +28,21 @@ import logging
 import os
 import shutil
 import sys
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 from escalation import archive
-from escalation.models import Escalation
-from escalation.queue import SEQ_COUNTER_SUFFIX, escalation_id_lock
-from escalation.scan import read_escalation_for_scan
+from escalation.models import Escalation, ResolveAction
+from escalation.models import cascade_parent_id as attributed_cascade_parent
+from escalation.queue import (
+    SEQ_COUNTER_SUFFIX,
+    EscalationQueue,
+    MutationResult,
+    escalation_id_lock,
+)
+from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 
 logger = logging.getLogger(__name__)
 
@@ -398,6 +405,69 @@ def sweep(queue_dir: Path, *, apply: bool = False) -> SweepReport:
     return report
 
 
+@dataclass(frozen=True)
+class BackfillCounts:
+    """What one :func:`backfill_record_facts` pass changed, and what it failed to."""
+
+    # Terminal records given the parent their ``l2-cascade:`` attribution names.
+    attributed: int = 0
+    # Pending members of a parked L2 given that L2.
+    held: int = 0
+    # Writes that raised or met an unparseable record; each is logged by id.
+    failed: int = 0
+
+
+def backfill_record_facts(queue: EscalationQueue) -> BackfillCounts:
+    """Give legacy records the ``cascade_parent_id`` their shape implies (S2 β1).
+
+    One unlocked pass over root and archive reads two legacy shapes: a
+    terminal record whose ``resolved_by`` is an ``l2-cascade:<id>``
+    attribution, and a pending parked L2 whose members were held only in
+    memory.  Each write goes through the queue's tier-gated, set-if-unset
+    writers, so the pass is idempotent and a member closed since the scan is
+    refused rather than mis-stamped.  A record a not-yet-restarted writer
+    leaves in the legacy format is picked up at the next start.
+    """
+    attributed = held = failed = 0
+
+    def write(esc_id: str, parent: str, writer: Callable[[str, str], MutationResult]) -> bool:
+        nonlocal failed
+        try:
+            result = writer(esc_id, parent)
+        except Exception as exc:
+            failed += 1
+            logger.warning(
+                'backfill_record_facts: could not record parent %s on %s: %s', parent, esc_id, exc,
+            )
+            return False
+        if result.outcome == 'unparseable':
+            failed += 1
+            logger.warning(
+                'backfill_record_facts: could not record parent %s on %s: record is unparseable',
+                parent, esc_id,
+            )
+        return result.outcome == 'mutated'
+
+    for path in iter_all_escalation_paths(queue.queue_dir):
+        record, reason = read_escalation_for_scan(
+            path, context='backfill_record_facts', parse_errors=_SWEEP_PARSE_ERRORS,
+        )
+        if record is None or reason != 'ok':
+            continue
+        if record.status != 'pending':
+            parent = attributed_cascade_parent(record.resolved_by)
+            if record.cascade_parent_id is None and parent is not None:
+                attributed += write(record.id, parent, queue.mark_closed_by_cascade)
+        elif (
+            record.resolution_action is ResolveAction.PARK
+            and record.resolution is not None
+            and record.members
+        ):
+            for member_id in record.members:
+                held += write(member_id, record.id, queue.mark_held_by_parent)
+    return BackfillCounts(attributed=attributed, held=held, failed=failed)
+
+
 @dataclass
 class StartupSweepReport:
     """Aggregated report from a single run_startup_sweep call."""
@@ -407,6 +477,8 @@ class StartupSweepReport:
     # Sidecar locks unlinked by pass 4.  Under apply=False this is a LOWER
     # BOUND rather than a projection; see run_startup_sweep's ``apply`` arg.
     orphan_locks_reaped: int = 0
+    # The pass-5 cascade-parent backfill; zero under apply=False.
+    backfill: BackfillCounts = field(default_factory=BackfillCounts)
 
 
 def run_startup_sweep(
@@ -418,12 +490,17 @@ def run_startup_sweep(
 ) -> StartupSweepReport:
     """Orchestrate sweep + loose-reap + prune + lock-reap at escalation server start.
 
-    Runs four passes in sequence:
+    Runs five passes, in this order:
       1. sweep(queue_dir, apply=apply)       — root→archive relocation
       2. reap_loose_archive_files(…)         — archive top-level→dated subdir
       3. archive.prune_archive(…)            — drop subdirs beyond retention
+      5. backfill_record_facts(…)            — legacy records gain their
+                                               cascade parent (apply only)
       4. reap_orphan_locks(…)                — unlink sidecar locks whose record
                                                is not in the queue root
+
+    Pass 5 runs before pass 4: its per-id locks leave a sidecar for every
+    archived record it stamps, and pass 4 reaps those in the same run.
 
     Pass 4 runs after pass 1 on purpose: records this run relocates out of the
     root have their sidecars collected in the SAME run rather than lingering
@@ -436,7 +513,8 @@ def run_startup_sweep(
     Args:
         queue_dir: Root queue directory.
         retention_days: Retention threshold forwarded to prune_archive.
-        apply: If False, dry-run all four passes (no disk mutations).
+        apply: If False, dry-run passes 1, 2 and 4 (no disk mutations);
+            passes 3 and 5 are skipped.
             CAVEAT — in dry-run ``orphan_locks_reaped`` is a LOWER BOUND, not a
             projection.  A dry-run pass 1 leaves the terminal records it would
             have relocated in the queue root, so when pass 4 looks their
@@ -455,6 +533,9 @@ def run_startup_sweep(
     sweep_report = sweep(queue_dir, apply=apply)
     loose_reaped = reap_loose_archive_files(queue_dir, apply=apply)
     pruned_dirs = archive.prune_archive(queue_dir, retention_days, now=now) if apply else 0
+    # BEFORE reap_orphan_locks: the sidecars the backfill's per-id locks leave
+    # for archived ids are reaped in this same run.
+    backfill = backfill_record_facts(EscalationQueue(queue_dir)) if apply else BackfillCounts()
     # AFTER sweep(): a record relocated out of the root just above loses its
     # sidecar in this run, not one restart later.
     orphan_locks_reaped = reap_orphan_locks(queue_dir, apply=apply)
@@ -464,11 +545,12 @@ def run_startup_sweep(
         loose_reaped=loose_reaped,
         pruned_dirs=pruned_dirs,
         orphan_locks_reaped=orphan_locks_reaped,
+        backfill=backfill,
     )
     logger.info(
         'Startup sweep %s: archived=%d reconciled(root=%d archive=%d) '
         'loose_reaped=%d pruned_dirs=%d orphan_locks=%d pending=%d skipped=%d '
-        'vanished=%d; root: %d → %d',
+        'vanished=%d backfill(attributed=%d held=%d failed=%d); root: %d → %d',
         'APPLIED' if apply else 'DRY-RUN',
         sweep_report.archived,
         sweep_report.reconciled_root_wins,
@@ -479,6 +561,9 @@ def run_startup_sweep(
         sweep_report.untouched_pending,
         sweep_report.skipped_unparsable,
         sweep_report.skipped_vanished,
+        backfill.attributed,
+        backfill.held,
+        backfill.failed,
         sweep_report.root_before,
         sweep_report.root_after,
     )

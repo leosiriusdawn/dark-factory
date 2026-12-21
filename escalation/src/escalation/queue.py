@@ -1638,6 +1638,16 @@ class EscalationQueue:
 
         return self._mutate_pending(member_id, hold)
 
+    def mark_closed_by_cascade(self, member_id: str, parent_id: str) -> MutationResult:
+        """Persist that terminal *member_id* was closed by *parent_id*'s cascade; a parent already named is kept."""
+        def attribute(esc: Escalation) -> bool:
+            if esc.cascade_parent_id is not None:
+                return False
+            esc.cascade_parent_id = parent_id
+            return True
+
+        return self._mutate_terminal(member_id, attribute)
+
     def submit_resolved(
         self,
         escalation: Escalation,
