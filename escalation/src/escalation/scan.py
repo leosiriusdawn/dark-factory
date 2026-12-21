@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from escalation import archive
-from escalation.models import Escalation
+from escalation.models import Escalation, UnknownEscalationValue
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +40,15 @@ def iter_all_escalation_paths(escalations_dir: Path) -> Iterator[Path]:
                 yield path
 
 
-#: Default parse-failure tuple for :func:`read_escalation_for_scan`.  Deliberately
-#: NOT widened to bare ``ValueError``: a validation ``ValueError`` raised by
-#: ``Escalation.from_json`` must still surface to a queue caller.  Callers that
-#: must survive any malformed file pass their own wider tuple.
-_SCAN_PARSE_ERRORS: tuple[type[BaseException], ...] = (json.JSONDecodeError, KeyError, TypeError)
+#: Default parse-failure tuple for :func:`read_escalation_for_scan`.
+#: UnknownEscalationValue (a closed field outside its vocabulary, or malformed
+#: evidence) is a per-record content fault, so a scan skips that one file.  Still
+#: deliberately NOT widened to bare ``ValueError``: any other validation
+#: ``ValueError`` raised by ``Escalation.from_json`` must surface to a queue
+#: caller.  Callers that must survive any malformed file pass their own wider tuple.
+_SCAN_PARSE_ERRORS: tuple[type[BaseException], ...] = (
+    json.JSONDecodeError, KeyError, TypeError, UnknownEscalationValue,
+)
 
 
 #: The closed set of outcomes :func:`read_escalation_for_scan` reports.  A

@@ -63,6 +63,7 @@ from escalation.models import (
     STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
     LateResolution,
+    UnknownEscalationValue,
     cascade_resolved_by,
     max_severity,
     recut_action_conflict,
@@ -337,7 +338,7 @@ def _parse_record(escalation_id: str, text: str) -> Escalation | None:
     """Parse one record's JSON text, or ``None`` with a WARNING naming the id."""
     try:
         return Escalation.from_json(text)
-    except (json.JSONDecodeError, KeyError, TypeError) as e:
+    except (json.JSONDecodeError, KeyError, TypeError, UnknownEscalationValue) as e:
         logger.warning(f'Failed to parse escalation {escalation_id}: {e}')
         return None
 

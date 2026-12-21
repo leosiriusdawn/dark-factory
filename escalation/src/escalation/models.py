@@ -155,6 +155,7 @@ Declared-dependency marker (default-empty; task 4377):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from dataclasses import asdict, dataclass, field
@@ -163,6 +164,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, TypeVar
 
 from shared import escalation_layout
+
+from escalation.categories import EscalationCategory
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -403,8 +406,10 @@ class EvidenceEntry(TypedDict):
 
     Shape mirrors the TrainState TypedDict.  TypedDict at runtime is a plain
     dict; existing from_dict / to_dict / asdict() paths are unaffected —
-    round-trip fidelity is unchanged.  The server stores and returns it
-    verbatim (no shape validation), so partial evidence is accepted.
+    round-trip fidelity is unchanged.  ``Escalation.__post_init__`` checks the
+    shape: each entry must carry str ``observation``, ``measured_at`` and
+    ``ref``, else construction raises UnknownEscalationValue.  Extra keys are
+    kept untouched.
     """
 
     observation: str   # what was measured, e.g. "main red at abc123 (exit 134)"
@@ -605,7 +610,10 @@ class UnknownEscalationValue(ValueError):
 
     *field* names the field (or the evidence path, e.g. ``evidence[1].ref``),
     *value* is the raw value found, *legal* the accepted values or shape, and
-    *record_id* the record's id when known.
+    *record_id* the record's id when known.  The attributes hold the raw
+    values; the message caps the record id and the value's repr, because both
+    come from the file being read and readers (the dashboard's issue details)
+    quote the message as a bounded string.
     """
 
     def __init__(
@@ -615,10 +623,18 @@ class UnknownEscalationValue(ValueError):
         self.value = value
         self.legal = legal
         self.record_id = record_id
+        shown_id = _capped(str(record_id)) if record_id is not None else '<unknown id>'
         super().__init__(
-            f'escalation {record_id or "<unknown id>"}: {field}={value!r} is not '
+            f'escalation {shown_id}: {field}={_capped(repr(value))} is not '
             f'one of {", ".join(legal)}'
         )
+
+
+_MESSAGE_VALUE_CAP = 120
+
+
+def _capped(text: str) -> str:
+    return text if len(text) <= _MESSAGE_VALUE_CAP else f'{text[:_MESSAGE_VALUE_CAP]}…'
 
 
 def _parse(enum: type[_E], field_name: str, raw: object, record_id: str | None) -> _E:
@@ -817,13 +833,13 @@ class Escalation:
     id: str  # "esc-{task_id}-{seq}"
     task_id: str
     agent_role: str
-    severity: str  # "blocking" | "info" | "critical" | "urgent"
-    category: str  # a registered escalation.categories.EscalationCategory value — enforced at queue submit, never on rehydration
+    severity: str  # a Severity value, parsed to its member at construction
+    category: str  # a registered EscalationCategory becomes its member at construction; registration is enforced at queue submit, never on rehydration
     summary: str  # one-line
     detail: str = ''  # full context
     suggested_action: str = ''  # expand_scope, create_followup_task, abort_task, etc.
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
-    status: str = 'pending'  # pending, resolved, dismissed
+    status: str = 'pending'  # an EscalationStatus value, parsed to its member at construction
     resolution: str | None = None  # filled by handler
     worktree: str | None = None  # path to worktree
     workflow_state: str | None = None  # what state the agent was in
@@ -874,7 +890,8 @@ class Escalation:
     # Empty default keeps existing free-form escalations bit-identical on disk;
     # legacy JSON without the key deserialises to [] via the from_dict
     # __dataclass_fields__ filter — zero migration, same pattern as members /
-    # train_state above.  Stored/returned verbatim (no shape validation).
+    # train_state above.  The entry shape is checked at construction
+    # (__post_init__); an entry's extra keys are kept untouched.
     evidence: list[EvidenceEntry] = field(default_factory=list)
     # PRD § 9.8 — per-train context for park-prefix derail L2 escalations.
     # None for all non-train escalations; legacy JSON (pre-field) deserialises to None
@@ -900,7 +917,8 @@ class Escalation:
     # Born-at-L2 human-gate payload, filed only by orchestrator/src/orchestrator/
     # deterministic_runner.py::build_gate_escalation_fields; zero migration via the from_dict filter.
     review_due: ReviewDueState | None = None
-    # C1 action chosen at resolve_issue time (resume/restart/park/abandon/close_only).
+    # C1 action chosen at resolve_issue time: a ResolveAction value, parsed to
+    # its member at construction.
     # None for records resolved before α1 or for L2 cascade members (β derives theirs
     # from the parent via resolved_by='l2-cascade:<id>' attribution).
     resolution_action: str | None = None
@@ -1156,6 +1174,20 @@ class Escalation:
     # via the from_dict filter.
     target_task_id: str | None = None
 
+    def __post_init__(self) -> None:
+        # The closed fields are parsed here, so a record holding a value
+        # outside its vocabulary cannot be constructed: every reader skips
+        # such a file as unparseable (S2 PRD D3).
+        self.status = parse_status(self.status, record_id=self.id)
+        self.severity = parse_severity(self.severity, record_id=self.id)
+        if self.resolution_action is not None:
+            self.resolution_action = parse_action(self.resolution_action, record_id=self.id)
+        # An unregistered category rehydrates verbatim (task 5257): registration
+        # is enforced at queue submit, never on rehydration.
+        with contextlib.suppress(ValueError):
+            self.category = EscalationCategory(self.category)
+        _check_evidence(self.evidence, self.id)
+
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -1169,6 +1201,33 @@ class Escalation:
     @classmethod
     def from_json(cls, text: str) -> Escalation:
         return cls.from_dict(json.loads(text))
+
+
+_EVIDENCE_KEYS: tuple[str, ...] = ('observation', 'measured_at', 'ref')
+_ABSENT = '<absent>'
+
+
+def _check_evidence(evidence: object, record_id: str) -> None:
+    """Raise UnknownEscalationValue unless *evidence* is a list of EvidenceEntry dicts."""
+    if not isinstance(evidence, list):
+        raise UnknownEscalationValue(
+            'evidence', evidence, ('a list of {observation, measured_at, ref} dicts',), record_id,
+        )
+    for index, entry in enumerate(evidence):
+        if not isinstance(entry, dict):
+            raise UnknownEscalationValue(
+                f'evidence[{index}]', entry,
+                ('a dict with str observation, measured_at and ref',), record_id,
+            )
+        for key in _EVIDENCE_KEYS:
+            if key not in entry:
+                raise UnknownEscalationValue(
+                    f'evidence[{index}].{key}', _ABSENT, ('a str',), record_id,
+                )
+            if not isinstance(entry[key], str):
+                raise UnknownEscalationValue(
+                    f'evidence[{index}].{key}', entry[key], ('a str',), record_id,
+                )
 
 
 _L2_CASCADE_RESOLVER_PREFIX = 'l2-cascade:'
