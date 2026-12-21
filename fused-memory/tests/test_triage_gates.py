@@ -337,7 +337,10 @@ def test_drift_stops_at_once(refusal: AuditRefusal) -> None:
 def test_an_unreadable_audit_waits_then_blocks() -> None:
     refused = {AuditRefusal.STORE_UNAVAILABLE: READY_14 - timedelta(hours=1)}
     waiting = evaluate_rollout(inputs(live_ops(SYNTHETIC), audit_refusals=refused))
-    assert waiting.outcome is GateOutcome.WAIT and waiting.reasons == {GateReason.AWAITING_EVIDENCE}
+    assert waiting.outcome is GateOutcome.WAIT
+    assert waiting.reasons == {GateReason.AWAITING_EVIDENCE, GateReason.AUDIT_UNAVAILABLE}
+    (unavailable,) = [f for f in waiting.findings if f.reason is GateReason.AUDIT_UNAVAILABLE]
+    assert unavailable.refusal is AuditRefusal.STORE_UNAVAILABLE
     expired = evaluate_rollout(inputs(live_ops(SYNTHETIC), audit_refusals=refused, now=EXPIRED_14))
     assert expired.outcome is GateOutcome.STOP
     assert {GateReason.AUDIT_UNAVAILABLE, GateReason.EVIDENCE_EXPIRED} <= expired.reasons
@@ -1161,6 +1164,18 @@ def test_a_deferred_full_look_names_the_ops_it_awaits() -> None:
     (notice,) = [n for n in decision.notices if n.reason is GateReason.AWAITING_EVIDENCE]
     assert notice.op_ids == tuple(sorted({late.op_id, prev.op_id})) and notice.observed == 2
     assert GateReason.REOPENED_EVIDENCE not in {n.reason for n in decision.notices}
+
+
+def test_a_full_look_deferred_by_a_young_refusal_names_the_refusal() -> None:
+    assert _full().bounds, 'premise: without the refusal the look is taken'
+    refusal = AuditRefusal.RENDER_UNAVAILABLE
+    decision = _full(audit_refusals={refusal: FULL_NOW - timedelta(hours=1)})
+    assert decision.outcome is GateOutcome.CONTINUE
+    assert decision.reasons == frozenset() and decision.bounds == {}
+    notices = {n.reason: n for n in decision.notices}
+    # No op is owed, so only the refusal says why the look waits.
+    assert notices[GateReason.AWAITING_EVIDENCE].observed == 0
+    assert notices[GateReason.AUDIT_UNAVAILABLE].refusal is refusal
 
 
 def test_a_look_scores_reowed_ops_on_the_answers_they_last_resolved() -> None:
