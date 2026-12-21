@@ -94,11 +94,14 @@ signal leaves to check never reads as one whose leaves all agreed.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import re
 import subprocess
 import sys
+from collections import Counter
+from enum import StrEnum, auto
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -424,6 +427,29 @@ def _expected_meta(capability_name: str, check: DeliveredCheck) -> dict:
     return metadata_check_entry(capability_name, check)
 
 
+class CoverageCount(StrEnum):
+    """Every counted coverage category, valued by its :class:`AuditCoverage`
+    field name."""
+
+    MANIFESTS_SWEPT = auto()
+    MECHANICAL_CAPABILITIES_COMPARED = auto()
+    CAPABILITIES_WITHOUT_TASK_ENTRY = auto()
+    MANIFEST_TASKS_WITHOUT_DB_ROW = auto()
+    MALFORMED_TASK_ENTRIES = auto()
+    MANIFEST_PARSE_FAILURES = auto()
+    MECHANICAL_CAPABILITIES_SEEN = auto()
+    UNCONVERTIBLE_SIDECAR_DESCRIPTORS = auto()
+    TASK_ENTRIES_WITH_NO_SIDECAR_CAPABILITY = auto()
+    EXTERNAL_REGISTRY_TASK_BLOCKS = auto()
+    SELF_BOUND_EXTERNAL_TASK_BLOCKS = auto()
+    MANIFEST_BEARING_TASKS = auto()
+    TASKS_BOUND_TO_A_DECLARED_LABEL = auto()
+    TASKS_WITHOUT_A_TRACKED_SIDECAR = auto()
+    TASKS_ON_AN_UNPARSEABLE_SIDECAR = auto()
+    SIGNAL_LEAVES_NAMED = auto()
+    SIGNAL_LEAVES_CHECKED = auto()
+
+
 class AuditCoverage(NamedTuple):
     """How much of the corpus the sweep could actually compare.
 
@@ -501,8 +527,8 @@ class AuditCoverage(NamedTuple):
 
     ``git_discovery_failed`` marks a run whose manifest corpus could not be
     enumerated at all — the one case where a zero finding count means nothing.
-    Every field after the counts is defaulted so it is purely additive to
-    positional construction.
+    AuditCoverage is built only by :meth:`CoverageTally.to_coverage` and has no
+    defaults, so a count field missing from :class:`CoverageCount` fails loudly.
 
     THE LABEL-BINDING DIRECTION CLOSES ITS OWN IDENTITY, for the same reason:
     ``ProjectAudit.unbound_labels`` must never read as the whole population it
@@ -536,20 +562,58 @@ class AuditCoverage(NamedTuple):
     manifest_tasks_without_db_row: int
     malformed_task_entries: int
     manifest_parse_failures: int
-    mechanical_capabilities_seen: int = 0
-    unconvertible_sidecar_descriptors: int = 0
-    task_entries_with_no_sidecar_capability: int = 0
-    external_registry_task_blocks: int = 0
-    self_bound_external_task_blocks: int = 0
-    manifest_parse_failure_details: tuple[str, ...] = ()
+    mechanical_capabilities_seen: int
+    unconvertible_sidecar_descriptors: int
+    task_entries_with_no_sidecar_capability: int
+    external_registry_task_blocks: int
+    self_bound_external_task_blocks: int
+    manifest_parse_failure_details: tuple[str, ...]
+    uncomparable_details: tuple[str, ...]
+    git_discovery_failed: bool
+    manifest_bearing_tasks: int
+    tasks_bound_to_a_declared_label: int
+    tasks_without_a_tracked_sidecar: int
+    tasks_on_an_unparseable_sidecar: int
+    signal_leaves_named: int
+    signal_leaves_checked: int
+
+
+@dataclasses.dataclass(frozen=True)
+class CoverageTally:
+    """A slice of an audit's coverage, combined with ``+`` and built into
+    :class:`AuditCoverage` only by :meth:`to_coverage`."""
+
+    counts: Counter[CoverageCount] = dataclasses.field(default_factory=Counter)
+    parse_failure_details: tuple[str, ...] = ()
     uncomparable_details: tuple[str, ...] = ()
     git_discovery_failed: bool = False
-    manifest_bearing_tasks: int = 0
-    tasks_bound_to_a_declared_label: int = 0
-    tasks_without_a_tracked_sidecar: int = 0
-    tasks_on_an_unparseable_sidecar: int = 0
-    signal_leaves_named: int = 0
-    signal_leaves_checked: int = 0
+
+    @classmethod
+    def of(
+        cls, category: CoverageCount, count: int = 1, *,
+        uncomparable_details: tuple[str, ...] = (),
+        parse_failure_details: tuple[str, ...] = (),
+    ) -> CoverageTally:
+        """A slice counting *count* of one *category*, with its details."""
+        return cls(Counter({category: count}), parse_failure_details,
+                   uncomparable_details)
+
+    def __add__(self, other: CoverageTally) -> CoverageTally:
+        return CoverageTally(
+            self.counts + other.counts,
+            self.parse_failure_details + other.parse_failure_details,
+            self.uncomparable_details + other.uncomparable_details,
+            self.git_discovery_failed or other.git_discovery_failed,
+        )
+
+    def to_coverage(self) -> AuditCoverage:
+        """The one builder of :class:`AuditCoverage`."""
+        return AuditCoverage(
+            **{c.value: self.counts[c] for c in CoverageCount},
+            manifest_parse_failure_details=self.parse_failure_details,
+            uncomparable_details=self.uncomparable_details,
+            git_discovery_failed=self.git_discovery_failed,
+        )
 
 
 class UnboundLabel(NamedTuple):
@@ -821,46 +885,19 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
             findings=[],
             unbound_labels=[],
             stale_signal_bindings=[],
-            coverage=AuditCoverage(
-                manifests_swept=0,
-                mechanical_capabilities_compared=0,
-                capabilities_without_task_entry=0,
-                manifest_tasks_without_db_row=0,
-                malformed_task_entries=0,
-                manifest_parse_failures=0,
-                mechanical_capabilities_seen=0,
-                unconvertible_sidecar_descriptors=0,
-                task_entries_with_no_sidecar_capability=0,
-                external_registry_task_blocks=0,
-                self_bound_external_task_blocks=0,
-                uncomparable_details=(str(exc),),
-                git_discovery_failed=True,
-                manifest_bearing_tasks=0,
-                tasks_bound_to_a_declared_label=0,
-                tasks_without_a_tracked_sidecar=0,
-                tasks_on_an_unparseable_sidecar=0,
-            ),
+            coverage=CoverageTally(
+                uncomparable_details=(str(exc),), git_discovery_failed=True,
+            ).to_coverage(),
         )
 
     findings: list[DescriptorDrift] = []
-    manifests_swept = 0
-    seen = 0
-    compared = 0
-    without_entry = 0
-    without_db_row = 0
-    malformed = 0
-    unconvertible = 0
-    orphaned_entries = 0
-    external_blocks = 0
-    self_bound_blocks = 0
+    counts: Counter[CoverageCount] = Counter()
     parse_failure_details: list[str] = []
     uncomparable_details: list[str] = []
     # Gathered here so the label-binding direction parses no sidecar twice.
     declared_by_manifest: dict[str, tuple[str, ...]] = {}
     unparseable_manifests: set[str] = set()
     stale_signal_bindings: list[StaleSignalBinding] = []
-    signal_leaves_named = 0
-    signal_leaves_checked = 0
 
     # Resolved ONCE per root, ahead of the sweep: this is what makes
     # "external" checkable rather than taken on the block's word. Guarded and
@@ -883,15 +920,16 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
         except Exception as exc:  # recorded, never swallowed
             # NAMED, not merely counted: a sweep that could not read half the
             # corpus must never read as complete (no-silent-fail-soft).
+            counts[CoverageCount.MANIFEST_PARSE_FAILURES] += 1
             parse_failure_details.append(f"{relpath}: {exc}")
             unparseable_manifests.add(relpath)
             continue
 
-        manifests_swept += 1
+        counts[CoverageCount.MANIFESTS_SWEPT] += 1
         declared_by_manifest[relpath] = tuple(task.label for task in doc.tasks)
         bound_signal_leaves = _locally_bound_signal_leaves(doc)
-        signal_leaves_named += len(doc.signal_leaves or ())
-        signal_leaves_checked += len(bound_signal_leaves)
+        counts[CoverageCount.SIGNAL_LEAVES_NAMED] += len(doc.signal_leaves or ())
+        counts[CoverageCount.SIGNAL_LEAVES_CHECKED] += len(bound_signal_leaves)
         stale_signal_bindings.extend(
             _stale_signal_bindings(
                 relpath, doc.prd, bound_signal_leaves, scan,
@@ -921,7 +959,7 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
                     audited_project_id is not None
                     and external_project == audited_project_id
                 ):
-                    self_bound_blocks += 1
+                    counts[CoverageCount.SELF_BOUND_EXTERNAL_TASK_BLOCKS] += 1
                     uncomparable_details.append(
                         f"{relpath} label {task.label!r}: external_task_id "
                         f"{task.external_task_id!r} names the project being "
@@ -931,7 +969,7 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
                         f"is wrong; a local producer belongs in task_id"
                     )
                     continue
-                external_blocks += 1
+                counts[CoverageCount.EXTERNAL_REGISTRY_TASK_BLOCKS] += 1
                 continue
             if task.task_id is None:
                 # Authoring time, before commit_planning stamps the id. It
@@ -943,7 +981,7 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
                 continue
 
             if task_id not in scan.row_ids:
-                without_db_row += 1
+                counts[CoverageCount.MANIFEST_TASKS_WITHOUT_DB_ROW] += 1
                 continue
             entries = scan.delivered_checks.get(task_id, {})
 
@@ -956,11 +994,11 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
                 # SEEN, not compared: this capability is merely ELIGIBLE for a
                 # comparison. `compared` is incremented below, only once both
                 # sides have actually normalized. See AuditCoverage.
-                seen += 1
+                counts[CoverageCount.MECHANICAL_CAPABILITIES_SEEN] += 1
 
                 entry = entries.get(capability.name)
                 if entry is None:
-                    without_entry += 1
+                    counts[CoverageCount.CAPABILITIES_WITHOUT_TASK_ENTRY] += 1
                     continue
 
                 try:
@@ -971,7 +1009,7 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
                     # row, never a finding and never an abort. See
                     # _expected_meta for why this cannot fire today and why it
                     # is guarded anyway.
-                    unconvertible += 1
+                    counts[CoverageCount.UNCONVERTIBLE_SIDECAR_DESCRIPTORS] += 1
                     uncomparable_details.append(
                         f"{relpath} task {task_id} capability {capability.name!r}: "
                         f"unconvertible sidecar descriptor: {exc}"
@@ -985,14 +1023,14 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
                     # that will not validate cannot be compared, and is a
                     # different defect from a drifted one — it goes to the
                     # coverage details, not the finding list.
-                    malformed += 1
+                    counts[CoverageCount.MALFORMED_TASK_ENTRIES] += 1
                     uncomparable_details.append(
                         f"task {task_id} capability {capability.name!r}: "
                         f"unvalidatable task-record entry: {exc}"
                     )
                     continue
 
-                compared += 1
+                counts[CoverageCount.MECHANICAL_CAPABILITIES_COMPARED] += 1
                 if expected == actual:
                     continue
 
@@ -1022,7 +1060,7 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
             # finding because a finding here means two spellings DISAGREE, and
             # an orphaned entry is an absence, not a disagreement.
             for orphan in sorted(set(entries) - mechanical_names):
-                orphaned_entries += 1
+                counts[CoverageCount.TASK_ENTRIES_WITH_NO_SIDECAR_CAPABILITY] += 1
                 uncomparable_details.append(
                     f"task {task_id} capability {orphan!r}: task-record entry "
                     f"with no same-named mechanical capability in {relpath} "
@@ -1033,33 +1071,22 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
     findings.sort(key=_drift_sort_key)
     label_bindings = _sweep_label_bindings(
         scan.manifest_bindings, root, declared_by_manifest, unparseable_manifests)
+    counts[CoverageCount.MANIFEST_BEARING_TASKS] += label_bindings.manifest_bearing_tasks
+    counts[CoverageCount.TASKS_BOUND_TO_A_DECLARED_LABEL] += (
+        label_bindings.tasks_bound_to_a_declared_label)
+    counts[CoverageCount.TASKS_WITHOUT_A_TRACKED_SIDECAR] += (
+        label_bindings.tasks_without_a_tracked_sidecar)
+    counts[CoverageCount.TASKS_ON_AN_UNPARSEABLE_SIDECAR] += (
+        label_bindings.tasks_on_an_unparseable_sidecar)
     return ProjectAudit(
         project_root=root,
         manifest_root=manifests_root,
         findings=findings,
         unbound_labels=label_bindings.unbound_labels,
         stale_signal_bindings=stale_signal_bindings,
-        coverage=AuditCoverage(
-            manifests_swept=manifests_swept,
-            mechanical_capabilities_compared=compared,
-            capabilities_without_task_entry=without_entry,
-            manifest_tasks_without_db_row=without_db_row,
-            malformed_task_entries=malformed,
-            manifest_parse_failures=len(parse_failure_details),
-            mechanical_capabilities_seen=seen,
-            unconvertible_sidecar_descriptors=unconvertible,
-            task_entries_with_no_sidecar_capability=orphaned_entries,
-            external_registry_task_blocks=external_blocks,
-            self_bound_external_task_blocks=self_bound_blocks,
-            manifest_parse_failure_details=tuple(parse_failure_details),
-            uncomparable_details=tuple(uncomparable_details),
-            manifest_bearing_tasks=label_bindings.manifest_bearing_tasks,
-            tasks_bound_to_a_declared_label=label_bindings.tasks_bound_to_a_declared_label,
-            tasks_without_a_tracked_sidecar=label_bindings.tasks_without_a_tracked_sidecar,
-            tasks_on_an_unparseable_sidecar=label_bindings.tasks_on_an_unparseable_sidecar,
-            signal_leaves_named=signal_leaves_named,
-            signal_leaves_checked=signal_leaves_checked,
-        ),
+        coverage=CoverageTally(
+            counts, tuple(parse_failure_details), tuple(uncomparable_details),
+        ).to_coverage(),
     )
 
 
