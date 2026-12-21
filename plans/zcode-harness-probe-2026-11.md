@@ -473,6 +473,29 @@ an already-warm server inside the window. The server's argv and grants are uncha
 only transport is still stdio. Connecting to an existing pathname socket needs no new
 landlock grant.
 
+**The discover probe (task 14835).** `adapters/src/mcp/index.ts::resolveVersionNegotiationMode`
+returns "auto" for a stdio server unless that server's config sets `protocolVersion`. In auto
+mode the MCP SDK 2.0 stdio transport spawns a one-shot sibling process of the server command
+for a `server/discover` probe, then spawns the command again for the real session (the comment
+on `ProcessTreeStdioClientTransport` in `adapters/src/mcp/stdio-transport.ts`).
+`adapters/src/config/schema.ts` accepts `protocolVersion: auto | legacy | 2026-07-28` per
+server; "legacy" skips the probe, and an sse server is always legacy. The measured failure
+(gate 14764, 2026-12-21, run 1 on the task-14748 code): the probe sibling took the relay's only
+connection, and its EOF closed plan-tools' stdin through `mcp_prestart.py::_pump`. The real
+session was then refused by `mcp_prestart.py::_PrestartedServer._on_connection` (orchestrator
+log "refused a second connection"), ZCode logged `mcp.server.failed` "Connection closed" and
+`registeredToolCount` 0, and plan-tools' stderr held `Failed to validate request` for
+`server/discover`. The relay's refusal of a second connection is pinned by
+`orchestrator/tests/test_mcp_prestart.py::TestPrestartedStdioServers::test_a_second_connection_is_closed_without_reaching_the_server`.
+The fix: `zcode_backend.py::_zcode_mcp_server` writes `protocolVersion: "legacy"` on EVERY
+stdio entry, relayed or direct. Every stdio server the factory configures is FastMCP and speaks
+only the legacy era, so the probe can never succeed against any of them; a direct entry would
+otherwise pay a second cold start inside the 15 s window; and one rule needs no "relayed" flag
+threaded through `zcode_cli_config`. A future stdio server that speaks only the 2026-07-28 era
+would need its own entry shape (a required one would surface as `mcp_unregistered`). Run 2 of
+the same gate, with the pin: plan-tools logged `mcp.server.connected` in 495 ms
+(`mcpProtocolEra` legacy) and `registeredToolCount` 22.
+
 **The witness.** ZCode's `--output-format json` reports no MCP status, so its JSONL log is
 read instead. `zcode_backend.py::zcode_spawn_env` sets `ZCODE_LOG_DIR` into the run home
 (`adapters/src/logging/index.ts` reads it), and `zcode_backend.py::unregistered_mcp_servers`
