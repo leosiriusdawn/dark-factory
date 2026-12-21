@@ -1333,9 +1333,10 @@ def write_artifacts(report: dict, json_path: Path, md_path: Path) -> tuple[Path,
 # FINDS RECORDS — 507 measured across the six corpora at plan time — so routing
 # through it would make task 4525's mandated user-observable signal,
 # "re-running the script reproduces the counts (exit 0)", structurally
-# unreachable. That is the identical exit-1 SEMANTIC collision
-# ``scripts/_task_db_scan.py``'s module docstring (reason 3) already records as
-# one of the four reasons repair_wiped_metadata_files.py keeps its own ladder.
+# unreachable. That is the identical exit-1 SEMANTIC collision task 3817's
+# record (plans/review-all-s25-scripts-instruments-prd.md D12, blocker 3)
+# names as one of the four reasons repair_wiped_metadata_files.py keeps its own
+# ladder.
 # run_audit_cli additionally prints its rendered report unconditionally and has
 # nowhere to write artifacts.
 #

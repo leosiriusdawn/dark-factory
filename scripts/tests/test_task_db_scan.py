@@ -382,7 +382,7 @@ def test_decode_metadata_accepts_bytes():
 # Tier 2 — leak-scanner CLI plumbing (the two leak scanners only).
 #
 # audit_wiped_metadata_files.py deliberately does NOT adopt this tier; see the
-# module docstring of scripts/_task_db_scan.py for why.
+# Tier 2 section comment in scripts/_task_db_scan.py for why.
 # ---------------------------------------------------------------------------
 
 class _Match(NamedTuple):
@@ -707,10 +707,10 @@ def test_run_scan_cli_prints_exactly_the_render_output(tmp_path, capsys):
 
 # --- AuditExit / ScanExit -----------------------------------------------
 #
-# Numerically frozen in lockstep with repair_wiped_metadata_files.py's EXIT_*
-# ladder; guard: tests/scripts/test_repair_wiped_metadata_files.py::
+# AuditExit is numerically frozen in lockstep with repair_wiped_metadata_files.py's
+# RepairExit; guard: tests/scripts/test_repair_wiped_metadata_files.py::
 # test_exit_codes_stay_in_lockstep_with_the_shared_audit_ladder (task 3817,
-# rationale in _task_db_scan.py's module docstring).
+# rationale in its record, plans/review-all-s25-scripts-instruments-prd.md D12).
 
 def test_scan_exit_values_and_names_are_the_frozen_contract():
     """These numbers are the operator/cron contract; a renumber breaks consumers."""
