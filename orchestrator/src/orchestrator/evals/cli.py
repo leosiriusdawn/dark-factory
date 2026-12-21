@@ -1267,7 +1267,8 @@ def _run_plan_only(task_path: Path | None, base_config):
     Runs the architect against the pre-task commit for each task, on the
     route ``resolve_route`` gives role 'architect' under *base_config* and on
     that config's architect backend, and saves the resulting plan into the
-    task JSON file.
+    task JSON file. The architect's call goes through ``invoke_with_cap_retry``,
+    so a cap is waited out rather than ending the fixture as FAILED.
     """
     from orchestrator.evals.runner import load_task
     from orchestrator.evals.snapshots import cleanup_eval_worktree, create_eval_worktree
@@ -1281,6 +1282,8 @@ def _run_plan_only(task_path: Path | None, base_config):
         sys.exit(1)
 
     async def _run():
+        from shared.cli_invoke import invoke_with_cap_retry
+
         from orchestrator.agents.invoke import invoke_agent
         from orchestrator.agents.roles import ARCHITECT
         from orchestrator.artifacts import TaskArtifacts
@@ -1333,7 +1336,10 @@ def _run_plan_only(task_path: Path | None, base_config):
                     ),
                 ), base_config)
                 click.echo(_format_routing_decision(ARCHITECT.name, decision))
-                result = await invoke_agent(
+                result = await invoke_with_cap_retry(
+                    None, f'Plan-only architect {task_id}',
+                    invoke_fn=invoke_agent,
+                    backend=base_config.backends.architect,
                     prompt=prompt,
                     system_prompt=ARCHITECT.system_prompt,
                     cwd=worktree,
@@ -1343,7 +1349,6 @@ def _run_plan_only(task_path: Path | None, base_config):
                     allowed_tools=ARCHITECT.allowed_tools or None,
                     disallowed_tools=ARCHITECT.disallowed_tools or None,
                     effort=decision.effort,
-                    backend=base_config.backends.architect,
                 )
 
                 if not result.success:
