@@ -811,6 +811,51 @@ class TestRecoverStrandedDeterministicGate:
         assert filed.category == 'review_due'
         assert without_ids(recovered) == without_ids(filed)
 
+    @pytest.mark.asyncio
+    async def test_recovered_withheld_gate_matches_the_runner_filing_apart_from_ids(
+        self, tmp_path: Path,
+    ) -> None:
+        """Task 9458: a strand-recovered withheld gate carries the same typed
+        review_due_withheld reason the runner files, so the watcher never
+        mistakes it for an interim gate."""
+        from orchestrator.deterministic_runner import DeterministicRunner
+
+        task = _human_gate_task(skill='/review')
+        queue_a = EscalationQueue(tmp_path / 'a')
+        scheduler = _chain_scheduler(task, {})
+        runner = DeterministicRunner(
+            scheduler=scheduler, escalation_queue=queue_a, clock=lambda: FIXED_NOW,
+        )
+        await runner.run(_make_assignment(task))
+        stamped = [
+            call.args[1]['gate_escalated_at']
+            for call in scheduler.update_task.await_args_list
+            if 'gate_escalated_at' in call.args[1]
+        ]
+        assert len(stamped) == 1
+
+        stranded = _human_gate_task(skill='/review')
+        stranded['metadata']['gate_escalated_at'] = stamped[0]
+        h = _make_recon_harness()
+        h.event_store = MagicMock()
+        h.scheduler = _chain_scheduler(stranded, {})
+        queue_b = EscalationQueue(tmp_path / 'b')
+        h._escalation_queue = queue_b
+        await h._recover_stranded_deterministic_gate('42', stranded, stranded['metadata'])
+
+        def without_ids(esc: Escalation) -> dict:
+            record = esc.to_dict()
+            for key in ('id', 'timestamp', 'filing_claimant_run_id'):
+                record.pop(key)
+            return record
+
+        (filed,) = queue_a.get_by_task('42', status='pending')
+        (recovered,) = queue_b.get_by_task('42', status='pending')
+        assert filed.category == 'milestone_gate'
+        assert filed.review_due is None
+        assert filed.review_due_withheld is not None
+        assert without_ids(recovered) == without_ids(filed)
+
 
 # ---------------------------------------------------------------------------
 # step-9: Harness._revalidate_open_deterministic_escalation (Source B)

@@ -120,6 +120,7 @@ class TestPlainPureGate:
         assert fields.detail == 'Leo signs off on the feature.\n\nLanded dependencies: 7, 8'
         assert fields.options == ('A: ship', 'B: hold')
         assert fields.review_due is None
+        assert fields.review_due_withheld is None
         assert fields.pin == GatePin()
 
     def test_fields_are_frozen(self):
@@ -141,6 +142,7 @@ class TestPlainPureGate:
         assert fields.category == 'milestone_gate'
         assert fields.summary == task['title'][:200]
         assert fields.review_due is None
+        assert fields.review_due_withheld == 'the config is unusable'
         plain = _plain_detail(task)
         assert fields.detail.startswith(plain)
         extra = [line for line in fields.detail[len(plain):].splitlines() if line]
@@ -167,6 +169,7 @@ class TestHumanGate:
         }
         assert fields.review_due is not None
         assert not fields.review_due['skill'].startswith('/')
+        assert fields.review_due_withheld is None
         assert fields.detail == _plain_detail(task)
         assert fields.options == ('A: ship', 'B: hold')
 
@@ -295,6 +298,7 @@ class TestReadHumanGateFacts:
         assert fields.review_due is None
         assert "must be the bare skill name 'review'" in fields.detail
         assert fields.detail.startswith(_plain_detail(task))
+        assert fields.review_due_withheld == human_gate.reason
         scheduler.read_task.assert_not_awaited()
 
     @pytest.mark.parametrize('config, unusable', [
@@ -380,6 +384,7 @@ class TestRunnerFilesTheHumanGate:
         assert esc.review_due['completion_gate_task_id'] == '41'
         assert esc.review_due['launched_from'] == esc.id
         assert esc.review_due['fired_at'] == FIXED_NOW.isoformat()
+        assert esc.review_due_withheld is None
         [stamp_write] = [
             call for call in scheduler.update_task.await_args_list
             if call.args[0] == '42' and 'gate_escalated_at' in call.args[1]
@@ -483,6 +488,21 @@ class TestRunnerFilesTheHumanGate:
         esc = _only_pending(queue, '42')
         assert esc.category == 'milestone_gate'
         assert esc.review_due is None
+        assert esc.review_due_withheld is None
+        scheduler.read_task.assert_not_awaited()
+
+    async def test_withheld_gate_files_milestone_gate_carrying_its_reason(self, tmp_path: Path):
+        task = _human_gate_task(skill='/review')
+        outcome, queue, scheduler = await _fire(tmp_path, task, {})
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        esc = _only_pending(queue, '42')
+        assert esc.category == 'milestone_gate'
+        assert esc.review_due is None
+        withheld = esc.review_due_withheld
+        assert isinstance(withheld, str)
+        assert withheld.startswith('trigger_chain is invalid: ')
+        assert "must be the bare skill name 'review'" in withheld
         scheduler.read_task.assert_not_awaited()
 
 
