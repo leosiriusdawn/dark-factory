@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 import pytest
@@ -19,13 +20,16 @@ from shared.cancel_dispositions import (
     rows_to_json,
     stamp_entry,
 )
+from shared import escalation_layout
 from shared.task_statuses import TaskStatus
 
 from escalation.models import (
     BORN_AT_L2_SEVERITIES,
     KNOWN_SEVERITIES,
+    OPEN_STATUSES,
     RESOLUTION_CLASSES,
     SEVERITY_RANK,
+    TERMINAL_STATUSES,
     Amendment,
     DeliveredCheckOwner,
     Escalation,
@@ -38,9 +42,16 @@ from escalation.models import (
     ReviewDueState,
     TaskMetaGcFailureFacts,
     TrainState,
+    EscalationStatus,
+    ResolveAction,
+    Severity,
+    UnknownEscalationValue,
     VerifyFailure,
     max_severity,
     normalised_severity,
+    parse_action,
+    parse_severity,
+    parse_status,
 )
 
 
@@ -62,6 +73,94 @@ class TestBornAtL2Severities:
     def test_constant_contains_exactly_critical_and_urgent(self):
         """BORN_AT_L2_SEVERITIES contains exactly {'critical', 'urgent'} — no extras."""
         assert frozenset({'critical', 'urgent'}) == BORN_AT_L2_SEVERITIES
+
+
+class TestTypedVocabulary:
+    """The closed escalation vocabularies are enums (S2 PRD C1, task 9687).
+
+    status, severity and resolution_action are each one StrEnum, and the sets
+    and the rank every classifier reads are derived from them, never kept by
+    hand beside them.
+    """
+
+    def test_status_members(self):
+        assert issubclass(EscalationStatus, StrEnum)
+        assert [s.value for s in EscalationStatus] == ['pending', 'resolved', 'dismissed']
+        assert EscalationStatus.RESOLVED.value == escalation_layout.RESOLVED
+        assert EscalationStatus.DISMISSED.value == escalation_layout.DISMISSED
+
+    def test_open_and_terminal_partition_the_statuses(self):
+        assert OPEN_STATUSES == {EscalationStatus.PENDING}
+        assert TERMINAL_STATUSES == {EscalationStatus.RESOLVED, EscalationStatus.DISMISSED}
+        assert not OPEN_STATUSES & TERMINAL_STATUSES
+        assert OPEN_STATUSES | TERMINAL_STATUSES == set(EscalationStatus)
+        assert {s.value for s in TERMINAL_STATUSES} == escalation_layout.TERMINAL_STATUS_NAMES
+
+    def test_severity_members_in_rank_order(self):
+        assert issubclass(Severity, StrEnum)
+        assert [s.value for s in Severity] == ['info', 'blocking', 'critical', 'urgent']
+        assert list(SEVERITY_RANK) == list(Severity)
+        assert [SEVERITY_RANK[s] for s in Severity] == [0, 1, 2, 3]
+
+    def test_born_at_l2_severities_are_members(self):
+        assert BORN_AT_L2_SEVERITIES == {Severity.CRITICAL, Severity.URGENT}
+        assert all(isinstance(s, Severity) for s in BORN_AT_L2_SEVERITIES)
+
+    def test_known_severities_are_plain_str_values(self):
+        """A sorted() render of KNOWN_SEVERITIES shows plain values, no enum reprs."""
+        assert KNOWN_SEVERITIES == {s.value for s in Severity}
+        assert all(type(s) is str for s in KNOWN_SEVERITIES)
+        assert 'Severity.' not in repr(sorted(KNOWN_SEVERITIES))
+
+    def test_resolve_action_members(self):
+        assert issubclass(ResolveAction, StrEnum)
+        assert {a.value for a in ResolveAction} == {
+            'resume', 'restart', 'park', 'abandon', 'close_only',
+        }
+        assert len(ResolveAction) == 5
+
+
+_PARSERS = [
+    pytest.param(parse_status, EscalationStatus, 'status', id='status'),
+    pytest.param(parse_severity, Severity, 'severity', id='severity'),
+    pytest.param(parse_action, ResolveAction, 'resolution_action', id='resolution_action'),
+]
+
+_ILLEGAL_RAW: list[object] = ['resolvd', '', None, 'Pending', ' info ', ['pending']]
+
+
+class TestParseFunctions:
+    """parse_status / parse_severity / parse_action: the one parse every check uses."""
+
+    @pytest.mark.parametrize(('parse', 'enum', 'field_name'), _PARSERS)
+    def test_every_legal_value_parses_to_its_member(self, parse, enum, field_name):
+        for member in enum:
+            assert parse(member.value) is member
+            assert parse(member) is member
+
+    @pytest.mark.parametrize('raw', _ILLEGAL_RAW, ids=repr)
+    @pytest.mark.parametrize(('parse', 'enum', 'field_name'), _PARSERS)
+    def test_illegal_value_raises_unknown_escalation_value(self, parse, enum, field_name, raw):
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse(raw, record_id='esc-9-1')
+        exc = info.value
+        assert isinstance(exc, ValueError)
+        assert exc.field == field_name
+        assert exc.value == raw
+        assert exc.legal == tuple(m.value for m in enum)
+        assert exc.record_id == 'esc-9-1'
+        message = str(exc)
+        assert field_name in message
+        assert repr(raw) in message
+        for legal in exc.legal:
+            assert legal in message
+        assert 'esc-9-1' in message
+
+    @pytest.mark.parametrize(('parse', 'enum', 'field_name'), _PARSERS)
+    def test_record_id_defaults_to_none(self, parse, enum, field_name):
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse('nonsense')
+        assert info.value.record_id is None
 
 
 class TestNormalisedSeverity:
