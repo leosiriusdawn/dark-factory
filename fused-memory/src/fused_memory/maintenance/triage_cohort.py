@@ -268,7 +268,8 @@ class ReaderAnswers:
 
 @dataclass(frozen=True, slots=True)
 class ResolvedEvidence:
-    """An op's reader answers and audit facts at an evaluation that found it owing nothing."""
+    """An op's reader answers and audit facts at an evaluation that found its evidence resolved
+    (:attr:`CohortOp.evidence_resolved`)."""
 
     readers: Mapping[ReaderId, ReaderAnswers] = field(default_factory=lambda: MappingProxyType({}))
     flags: frozenset[OpFlag] = frozenset()
@@ -359,9 +360,9 @@ class CohortOp:
     #: and CANARY hold a cut cohort to the cut's own deadline.
     owed_since: datetime | None = None
     #: While this op owes evidence, its answers and facts at the latest evaluation
-    #: that found it owing nothing, carried through every owing evaluation since;
+    #: that found its evidence resolved, carried through every owing evaluation since;
     #: :func:`cohort_ops` derives it and falls back on it once the pair text is
-    #: gone. ``None`` when the op owes nothing or has never owed nothing.
+    #: gone. ``None`` when the op owes nothing or its evidence was never found resolved.
     #: An op carries ``owed_since`` exactly when it carries ``last_resolved``: only
     #: evidence it once resolved can be re-owed from a later time, so evidence it
     #: never resolved is always owed from *settled_at*, on a clock nothing resets.
@@ -453,6 +454,11 @@ class CohortOp:
     def owes_evidence(self) -> bool:
         """The one definition of owed evidence: a pending verdict, a missing reader answer or a pending flag."""
         return self.verdict_pending or bool(self.missing_readers) or bool(self.pending_flags)
+
+    @property
+    def evidence_resolved(self) -> bool:
+        """The one definition of resolved evidence: owing nothing, and with nothing an erasure withdrew."""
+        return not self.owes_evidence and not self.erased_evidence
 
     @property
     def owed_from(self) -> datetime:
@@ -757,15 +763,15 @@ def cohort_ops(
 
     * ``owed_since``: an op that owes evidence (:attr:`CohortOp.owes_evidence`)
       keeps its prior ``owed_since`` while it stayed owed, owes since *now* when
-      it owed nothing before, and owes since it settled when it was never seen.
-      An op that owes nothing has none.
+      its evidence was resolved before, and owes since it settled when it was
+      never seen. An op that owes nothing has none.
     * ``last_resolved``: an op that owes evidence carries the answers and facts
-      of the latest evaluation that found it owing nothing, through any number
-      of owing evaluations (a sibling landing on the parent re-opens a preview's
-      answer until ε re-asks it).
+      of the latest evaluation that found its evidence resolved, through any
+      number of owing evaluations (a sibling landing on the parent re-opens a
+      preview's answer until ε re-asks it).
     * Answers: once a trial's pair text is gone (purged or erased) ε can no
       longer re-render it, so its answers go stale for good; an op that was
-      ever found owing nothing keeps those last resolved answers instead of
+      ever found with its evidence resolved keeps those last resolved answers instead of
       owing evidence nobody can ever supply, whatever it owed in between.
       While the pair text exists ε's current answers stand. Otherwise an
       erasure withdraws whatever reader evidence was still owed (the op stays
@@ -824,18 +830,19 @@ def cohort_ops(
 
 
 def _last_resolved(before: CohortOp | None) -> ResolvedEvidence | None:
-    """The answers and facts of the latest evaluation, up to *before*, that found the op owing nothing."""
+    """The answers and facts of the latest evaluation, up to *before*, that found the op's evidence resolved."""
     if before is None:
         return None
-    if before.owes_evidence:
+    if not before.evidence_resolved:
         return before.last_resolved
     return ResolvedEvidence(readers=before.readers, flags=before.flags)
 
 
 def _owed_since(op: CohortOp, before: CohortOp | None, now: datetime) -> datetime | None:
-    """When *op*, which owes evidence, first owed it: None (since settling) when it was never seen."""
+    """When *op*, which owes evidence, first owed it: None (since settling) when it was never seen
+    or its evidence was never resolved."""
     if before is None:
         return None
-    if before.owes_evidence:
+    if not before.evidence_resolved:
         return before.owed_since
     return max(now, op.settled_at)

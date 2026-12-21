@@ -628,6 +628,24 @@ def test_an_erased_change_takes_the_answers_its_readers_give_at_each_evaluation(
     assert OpFlag.UNRESOLVED not in again.flags
 
 
+@pytest.mark.defect('review:14801:b33ab57b32ed')
+def test_evidence_an_erasure_withdrew_never_restarts_the_owed_clock() -> None:
+    # A prior evaluation that found the change's evidence withdrawn never
+    # resolved it, so an op that owes evidence after it owes from settling,
+    # with no last resolved answers, just as if that evaluation never ran.
+    erased = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW, erased=True)
+    matches = (SweepMatch(_link(erased), SweepRating.WRONG, examination_id=1),)
+    withdrawn, = cohort_ops(_snapshot((), matches), [erased], arm_of=lambda _: Arm.TREATED, now=T0 + timedelta(hours=1))
+    assert withdrawn.erased_evidence and not withdrawn.evidence_resolved  # premise
+    owing = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
+    op, = cohort_ops(
+        _snapshot((), matches), [owing], arm_of=lambda _: Arm.TREATED, now=T0 + timedelta(hours=2),
+        prior={withdrawn.op_id: withdrawn},
+    )
+    assert op.owes_evidence and op.owed_since is None and op.last_resolved is None
+    assert op.owed_from == op.settled_at
+
+
 def test_an_erased_change_that_once_resolved_stands_on_those_answers() -> None:
     trial, answered, owing = _owing_preview()
     clear, = cohort_ops(answered, [trial], arm_of=lambda _: Arm.TREATED, now=NOW)
