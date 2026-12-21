@@ -173,36 +173,28 @@ _MAX_LIVE_BYPASSES_PER_KEY = 3
 
 # ── the one fan-out failure tuple ───────────────────────────────────
 #
-# "This URL failed; log it, record it, invalidate its session and move on."
-# Exported rather than re-spelled per site: this tuple previously existed
-# verbatim in three places (:func:`first_success` plus ``memory``'s two
-# hand-rolled aggregating loops), and adding the builtin ``TimeoutError``
-# under task 4958 had to edit all three in lockstep — exactly the drift a
-# triple copy invites. One definition means the next addition cannot
-# half-land.
+# Membership means "this URL failed: record it, drop its session, move on".
+# Every fan-out site catches exactly this tuple, so it is the one definition
+# of a fan-out failure.
 #
 # Members:
-#   ``httpx.ConnectError`` / ``httpx.TimeoutException`` /
-#   ``httpx.HTTPStatusError`` — transport-level failures.
-#   ``TimeoutError`` (the BUILTIN) — a whole-operation expiry. Listed IN
-#     ADDITION to ``httpx.TimeoutException`` because the two are unrelated
-#     types: ``httpx.TimeoutException`` derives from ``httpx.HTTPError``, NOT
-#     from the builtin, so catching one does not catch the other.
-#   ``ValueError`` — a caller-detected "soft failure" (a structured MCP error
-#     dict, an empty/malformed result) that ``call`` raises to signal
-#     fall-through. :class:`PreformattedFanoutError` subclasses it.
-#
-# ``merge_halt`` extends this tuple with ``OSError`` at its own site
-# (merge_halt.py::_PROBE_FAILURE_EXCEPTIONS) rather than widening it here.
-# task_runtime.py::_probe_one deliberately does not use it: its ordered
-# deadline/unreachable split (task 3517) is a fault-domain taxonomy that one
-# flat tuple cannot express.
+#   ``httpx.TransportError`` — the request never completed on the wire:
+#     connect, read, write and protocol failures, and every
+#     ``httpx.TimeoutException``.
+#   ``httpx.HTTPStatusError`` — the server answered with an error status.
+#   ``TimeoutError`` (the BUILTIN) — a whole-operation expiry
+#     (:func:`call_with_deadline`). It is not an ``httpx.TimeoutException``.
+#   ``ValueError`` — a caller-detected bad reply (a structured MCP error, an
+#     empty or malformed result) that ``call`` raises to signal fall-through.
+#     :class:`PreformattedFanoutError` subclasses it.
+#   ``OSError`` — a socket-level failure that reached us outside httpx's
+#     wrapping, e.g. ``ConnectionResetError``.
 FANOUT_FAILURE_EXCEPTIONS: tuple[type[Exception], ...] = (
-    httpx.ConnectError,
-    httpx.TimeoutException,
+    httpx.TransportError,
     httpx.HTTPStatusError,
     TimeoutError,
     ValueError,
+    OSError,
 )
 
 # The transport failures raised before a request byte leaves the client: no
