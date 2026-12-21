@@ -551,6 +551,24 @@ def test_after_the_canary_cut_controls_are_counted_over_the_same_window_as_treat
     _promoted(decision)
     assert decision.cut == CANARY_CUT and decision.metrics['treated.writes'] == 120
     assert decision.metrics['control.writes'] == 1000 and decision.metrics['control.linked'] == 500
+
+
+def test_lost_liveness_stops_the_canary_at_once_even_before_its_cut() -> None:
+    blind = LIVE - {Component.READERS}
+    few = _canary_ops(dataclasses.replace(TREATED, writes=99))
+    cases = [
+        *((few, now) for now in (START + 10 * DAY, START + 27 * DAY)),
+        (_canary_ops(), CANARY_CUT + timedelta(hours=1)),
+    ]
+    for ops, now in cases:
+        decision = evaluate_rollout(inputs(ops, phase=Phase.CANARY, now=now, liveness=blind))
+        assert decision.outcome is GateOutcome.STOP
+        assert decision.reasons == {GateReason.MISSING_INSTRUMENTATION}
+        assert decision.findings[0].component is Component.READERS
+        if ops is few:
+            assert decision.cut is None
+
+
 def test_the_canary_waits_for_its_floors_and_stops_at_the_cap() -> None:
     ops = _canary_ops()
     early = _canary(ops, now=CANARY_CUT - timedelta(minutes=1))
