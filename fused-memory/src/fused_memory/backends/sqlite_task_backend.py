@@ -56,7 +56,7 @@ from shared.task_metadata import (
     apply_migrations,
     parse_metadata,
 )
-from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_metadata_wire import MetadataMode, TextMode, coerce_task_metadata, write_modes
 from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.task_tags import DEFAULT_TAG
@@ -3635,10 +3635,10 @@ class SqliteTaskBackend:
         project_root: str,
         prompt: str | None = None,
         metadata: str | None = None,
-        append: bool | None = None,
         tag: str | None = None,
         *,
-        metadata_mode: str | None = None,
+        metadata_mode: MetadataMode | None = None,
+        text_mode: TextMode = 'replace',
         title: str | None = None,
         description: str | None = None,
         details: str | None = None,
@@ -3648,7 +3648,7 @@ class SqliteTaskBackend:
     ) -> UpdateTaskResult:
         arguments_as_received = dict(
             task_id=task_id, project_root=project_root, prompt=prompt,
-            metadata=metadata, append=append, tag=tag, metadata_mode=metadata_mode,
+            metadata=metadata, tag=tag, metadata_mode=metadata_mode, text_mode=text_mode,
             title=title, description=description, details=details,
             priority=priority, status=status, dependencies=dependencies,
         )
@@ -3671,8 +3671,7 @@ class SqliteTaskBackend:
         # checks it inside the transaction below. The same floor, from the
         # same table (_PASSTHROUGH_ONLY_REFUSALS), covers the two defect
         # keys, whose only writers are declare_defect / record_defect_outcome. The gate reads the RAW
-        # metadata_mode because _resolve_metadata_mode can itself raise, and
-        # resolving first would change which error a bad call surfaces.
+        # metadata_mode: write_modes runs later, so a floor refusal outranks a mode refusal.
         # The status-owned keys (metadata.deferral, metadata.cancel_reason;
         # _STATUS_OWNED_REFUSALS) have their own floor,
         # _assert_status_owned_keys_unchanged, judged in-transaction against
@@ -3714,60 +3713,24 @@ class SqliteTaskBackend:
                 _metadata_object_or_raise(metadata, task_id), task_id,
                 project_root=project_root, replace=metadata_mode == 'replace',
             )
-        # Third pre-connection floor: reject an append=True
-        # write aimed at a REPLACE-ONLY column. Placed here deliberately —
-        # after the two write-authority floors and BEFORE _resolve_metadata_mode
-        # and ensure_connected() — so the rejection precedes existence and
-        # connection errors, and so a call tripping BOTH this guard and
-        # _resolve_metadata_mode's merge+append carve-out surfaces the
-        # content-loss message rather than the metadata one (the description
-        # wipe is the hazard that was silent). Under metadata_mode='replace'
-        # the done_provenance half of the floors is the in-transaction
-        # passthrough check, which runs after this guard: a replace call
-        # tripping both surfaces AppendUnsupportedFieldError, and either way
-        # nothing is written. See
-        # sqlite_task_backend.py::_reject_append_on_replace_only_fields.
-        _reject_append_on_replace_only_fields(
-            append, title=title, description=description, priority=priority,
+        # Third pre-connection floor (task 4039): text_mode='append' aimed at a
+        # REPLACE-ONLY column. It precedes write_modes, the existence lookup
+        # and ensure_connected(), so the content-loss refusal is the one a
+        # caller sees; see _refuse_text_append_on_replace_only_fields.
+        _refuse_text_append_on_replace_only_fields(
+            text_mode, title=title, description=description, priority=priority,
             task_id=task_id,
         )
-        # How each field resolves against the current row:
-        # - ``title``/``description``/``priority`` are REPLACE-ONLY — a non-None
-        #   value overwrites the current row, and combining any of them with
-        #   ``append=True`` is REJECTED outright by the floor above (task 4039;
-        #   the pair used to be accepted silently and destroy authored prose,
-        #   four recorded live repros).
-        # - ``details`` honors ``append`` (concatenate) and otherwise replaces.
-        #   ``prompt`` is kept for backward compatibility: when no explicit
-        #   ``details`` is passed it feeds the details path with the same
-        #   append-or-replace semantics.
-        # - ``metadata`` keys off ``append``/``metadata_mode`` via
-        #   _resolve_metadata_mode.
-        # - ``dependencies`` is also replace-only but is deliberately NOT
-        #   covered by the task-4039 guard: the list is short, structurally
-        #   visible in ``get_task`` and cheap to re-derive, unlike the multi-KB
-        #   authored prose the repros destroyed. That is a decision, not an
-        #   oversight — widening the guard to a list-valued parameter with
-        #   different merge semantics is a separate call. Each new entry must
-        #   exist, must not be the task itself, and must not close a local
-        #   cycle (DependencyCycle, path named; qualified deps are not walked).
-        # Validate the metadata_mode VALUE unconditionally — a bad value should
-        # always raise immediately, even if no metadata is supplied in this
-        # call. But scope the bare-append=False rejection (the task-2180
-        # metadata-wipe guard inside _resolve_metadata_mode) to metadata-present
-        # writes via metadata_present: ``append`` ALSO independently drives the
-        # details/prompt-append path below, so a details-only
-        # update_task(details=..., append=False) with no metadata must NOT be
-        # rejected. Resolution is stored so the metadata block can reuse it
-        # without a second call (and to keep the single call-site clear).
-        resolved_mode = _resolve_metadata_mode(
-            metadata_mode, append, metadata_present=metadata is not None,
+        # Both write axes, resolved once: shared.task_metadata_wire::write_modes.
+        resolved_mode, resolved_text_mode = write_modes(
+            metadata_present=metadata is not None, metadata_mode=metadata_mode,
+            text_present=details is not None or prompt is not None, text_mode=text_mode,
         )
 
         # Last pre-connection floor (task 4867), after every refusal of a
         # supplied-but-wrong argument: with no mutating argument there is
-        # nothing to be wrong, and a bad ``status`` or ``metadata_mode`` is
-        # the more specific mistake to report. Before ensure_connected() so a
+        # nothing to be wrong, and a bad ``status`` or write mode is the more
+        # specific mistake to report. Before ensure_connected() so a
         # fieldless call never reaches the row, never bumps ``updated_at``.
         _refuse_update_with_no_mutating_field(task_id, arguments_as_received)
 
@@ -3806,42 +3769,20 @@ class SqliteTaskBackend:
             # NOTE: status is intentionally absent — the guard at the top of
             # this method unconditionally raises before reaching this point.
 
-            # details: explicit param wins over prompt. Both honor ``append``.
-            #
-            # ``append`` IS NOT SCOPED TO METADATA (task 4216). The same flag
-            # that selects the additive metadata merge also drives the
-            # ``details`` and ``prompt`` TEXT columns here: when the row
-            # already has a non-empty body, the write becomes
-            # ``existing + '\n\n' + new`` rather than a replacement.
-            #
-            # So a SINGLE update_task carrying BOTH a details rewrite and a
-            # metadata attach under ``append=True`` splits in two: the
-            # metadata half unions exactly as advertised while the details
-            # half is silently DUPLICATED, and the response still reads as a
-            # clean success. Callers wanting a details rewrite alongside a
-            # hints attach must SPLIT the call — a metadata-only write with
-            # ``append=True``, then a details-only write with ``append``
-            # OMITTED. Every clause above is pinned in
-            # tests/test_sqlite_task_backend.py — the ``details=`` spelling of
-            # the hazard by
-            # test_update_task_details_and_metadata_append_true_concatenates_details,
-            # the ``prompt=`` spelling by
-            # test_update_task_prompt_and_metadata_append_true_concatenates_details,
-            # and the split-call remedy by
-            # test_update_task_split_call_details_rewrite_leaves_one_body_and_unions_hints.
+            # details: explicit param wins over prompt; text_mode governs both.
             existing_details = row['details'] or ''
             new_details: str | None = None
             if details is not None:
                 new_details = (
                     f'{existing_details}\n\n{details}'
-                    if (append and existing_details) else details
+                    if (resolved_text_mode == 'append' and existing_details) else details
                 )
                 set_columns.append('details = ?')
                 set_values.append(new_details)
             elif prompt is not None:
                 new_details = (
                     f'{existing_details}\n\n{prompt}'
-                    if (append and existing_details) else prompt
+                    if (resolved_text_mode == 'append' and existing_details) else prompt
                 )
                 set_columns.append('details = ?')
                 set_values.append(new_details)
@@ -3855,7 +3796,7 @@ class SqliteTaskBackend:
             )
 
             new_metadata: str | None = None
-            if parsed_metadata is not None:
+            if parsed_metadata is not None and resolved_mode is not None:
                 new_metadata = await self._metadata_past_write_floors(
                     row['metadata'], parsed_metadata, resolved_mode,
                     project_root=project_root, tag=tag, task_id=tid, task_ref=task_id,
@@ -4009,8 +3950,8 @@ class SqliteTaskBackend:
         *mode* is the resolved metadata mode. Runs on the caller's open write
         unit, so a refusal rolls the whole write back.
         """
-        # Strip reserved update_task call-flag key names (append,
-        # metadata_mode) from the INCOMING payload before merging —
+        # Strip reserved update_task call-flag key names
+        # (_RESERVED_METADATA_CONTROL_KEYS) from the INCOMING payload before merging —
         # a caller that conflates the call-flag with a metadata field
         # (task 2682) must not have the literal key persisted.
         incoming = _strip_reserved_control_keys(
@@ -4713,117 +4654,12 @@ def _parse_dependency_list(raw: str | None) -> list[int]:
     return out
 
 
-_METADATA_MODES: frozenset[str] = frozenset({'merge', 'additive', 'replace'})
-
-
-def _resolve_metadata_mode(
-    metadata_mode: str | None,
-    append: bool | None,
-    *,
-    metadata_present: bool = True,
-) -> str:
-    """Resolve the effective metadata merge mode from the two input signals.
-
-    Precedence (high → low):
-    1. ``metadata_mode`` — explicit tri-state wins, with ONE carve-out:
-       ``metadata_mode='merge'`` alongside ``append=True`` is **rejected**
-       as a contradiction (the task-3581 nested-metadata clobber,
-       2026-08-11). ``append=True`` means exactly one thing — 'additive' —
-       so the pair asks for two incompatible resolutions of the same
-       write, and silently picking 'merge' shallow-overwrote nested keys
-       (a whole ``memory_hints`` blob, authored ``entities``/``queries``
-       and all, replaced by an incoming stub). Like the rule-2 rejection
-       below this is scoped to ``metadata_present`` writes — with no
-       metadata there is nothing to clobber and ``append`` is driving the
-       details-append path instead. The other explicit/append combinations
-       are unchanged: ``('replace', True)`` stays honored (the sanctioned
-       destructive co-signal rule 2 points callers at) and
-       ``('additive', False)`` stays 'additive'.
-    2. ``append`` legacy shim — True → 'additive'. A bare ``append=False``
-       (no explicit ``metadata_mode``) is **rejected** when
-       ``metadata_present`` is True: it used to resolve to a silent
-       whole-blob 'replace' that wiped a live in-progress task's metadata
-       (the task-2180 metadata-wipe incident, 2026-07-18). Callers who
-       genuinely want a destructive overwrite must pass the explicit
-       ``metadata_mode='replace'`` co-signal (honored via rule 1 above);
-       callers who want a safe merge pass ``metadata_mode='merge'`` or
-       ``append=True``. When ``metadata_present`` is False (a details/
-       prompt-only write with no metadata) the rejection is inert and
-       'replace' is returned unused — ``append`` still independently drives
-       the details-append path in the backend.
-    3. Default — 'merge' (shallow last-write-wins) when both are None.
-
-    Raises :class:`TaskmasterError` (``TASKMASTER_TOOL_ERROR``) in three
-    cases, all loud over silent: an unrecognised ``metadata_mode`` value; the
-    contradictory ``metadata_mode='merge'`` + ``append=True`` pair (rule 1);
-    and a bare ``append=False`` metadata write (rule 2). ``metadata_present``
-    defaults to True (fail-safe strict) so any future 2-arg caller gets the
-    guards.
-    """
-    if metadata_mode is not None:
-        if metadata_mode not in _METADATA_MODES:
-            raise TaskmasterError(
-                'TASKMASTER_TOOL_ERROR',
-                f"Invalid metadata_mode {metadata_mode!r}; "
-                f"must be one of {sorted(_METADATA_MODES)}.",
-            )
-        if metadata_mode == 'merge' and append is True and metadata_present:
-            # Contradiction: 'merge' is shallow last-write-wins while
-            # append=True means 'additive' (recursive union). Silently
-            # honoring 'merge' clobbered nested metadata wholesale — the
-            # task-3581 / DF-3260 memory_hints clobber.
-            #
-            # Scoped to metadata-present writes, exactly like the task-2180
-            # guard below: with no metadata there is nothing to merge, so
-            # metadata_mode is inert and ``append`` means something else
-            # entirely (it independently drives the details/prompt-append
-            # path). A details-only update_task(details=..., append=True)
-            # that happens to also carry metadata_mode='merge' is not
-            # contradictory and must NOT be rejected.
-            raise TaskmasterError(
-                'TASKMASTER_TOOL_ERROR',
-                "Refusing a contradictory metadata_mode='merge' + append=True "
-                "write: append=True asks for the ADDITIVE union merge while "
-                "metadata_mode='merge' asks for a SHALLOW last-write-wins "
-                "overwrite, and there is no coherent way to do both. Resolving "
-                "it silently to 'merge' overwrote nested keys wholesale — a "
-                "task's whole memory_hints blob (authored entities/queries and "
-                "all) replaced by the incoming stub instead of unioned with it "
-                "(the task-3581 nested-metadata clobber). State intent "
-                "explicitly: pass metadata_mode='additive' (or append=True "
-                "alone) to UNION nested list/dict fields like memory_hints into "
-                "the existing blob, or drop append and keep "
-                "metadata_mode='merge' to CONFIRM a shallow top-level "
-                "last-write-wins overwrite.",
-            )
-        return metadata_mode
-    if append is True:
-        return 'additive'
-    if append is False:
-        # Bare append=False (no explicit metadata_mode): the old destructive
-        # 'replace' default wiped a live task's whole metadata blob. Reject
-        # loudly and make the caller state intent explicitly.
-        if metadata_present:
-            raise TaskmasterError(
-                'TASKMASTER_TOOL_ERROR',
-                "Refusing a bare append=False metadata write: with no explicit "
-                "metadata_mode this used to silently REPLACE the whole metadata "
-                "blob, wiping a live in-progress task's metadata "
-                "(substrate_confirmed/files/branch_base_sha/prd_path/routing) — "
-                "the task-2180 metadata-wipe incident (2026-07-18). State intent "
-                "explicitly: pass metadata_mode='replace' to CONFIRM a whole-blob "
-                "overwrite, or metadata_mode='merge' (or append=True) to merge "
-                "into the existing blob.",
-            )
-        return 'replace'
-    return 'merge'
-
-
 _REPLACE_ONLY_FIELDS: tuple[str, ...] = ('title', 'description', 'priority')
 
 # The update_task parameters that make a call a write. ``status`` is absent
 # because it is refused unconditionally; ``task_id``, ``project_root``,
-# ``tag``, ``append`` and ``metadata_mode`` only steer how a write is applied.
+# ``tag`` and the two write axes (``metadata_mode``, ``text_mode``) only
+# steer how a write is applied.
 _MUTATING_UPDATE_FIELDS: tuple[str, ...] = (
     'prompt', 'metadata', 'title', 'description', 'details', 'priority',
     'dependencies',
@@ -4845,82 +4681,40 @@ def _refuse_update_with_no_mutating_field(
         raise NoFieldsToUpdateError('update_task', task_id, _MUTATING_UPDATE_FIELDS)
 
 
-def _reject_append_on_replace_only_fields(
-    append: bool | None,
+def _refuse_text_append_on_replace_only_fields(
+    text_mode: str,
     *,
     title: str | None = None,
     description: str | None = None,
     priority: str | None = None,
     task_id: str | None = None,
 ) -> None:
-    """Reject ``append=True`` combined with a REPLACE-ONLY text column.
+    """Refuse ``text_mode='append'`` combined with a REPLACE-ONLY text column.
 
     INVARIANT: ``title``, ``description`` and ``priority`` can only ever be
-    REPLACED. ``append`` governs exactly two things — the ``details`` /
-    ``prompt`` concatenation and the metadata merge mode (see
-    ``sqlite_task_backend.py::_resolve_metadata_mode``) — and has never
-    applied to these three columns. Before task 4039 the combination was
-    accepted silently and the incoming value OVERWROTE the column: a caller
-    who wrote ``update_task(description='\\n\\n--- addendum ---',
-    append=True)`` believing they were extending the field instead destroyed
-    the whole original, with no error and no warning. Four live repros are on
-    record; the worst wiped ~17KB of a human-ratified decomposition record.
+    REPLACED; ``text_mode`` governs only ``details``/``prompt``. Before task
+    4039 an append aimed at ``description`` was accepted silently and the
+    incoming value OVERWROTE the column, destroying authored prose (four live
+    repros; the worst wiped ~17KB of a human-ratified decomposition record).
+    Rejecting, rather than making ``description`` concatenate, changes no
+    successful call's result.
 
-    Task 4039 took the REJECT arm rather than making ``description``
-    concatenate like ``details``: the append-it arm would silently CHANGE the
-    meaning of an existing call shape (every historical
-    ``description=…, append=True`` caller wrote a replace and got a replace),
-    whereas rejecting changes no successful call's result — no in-repo caller
-    combines the two. This is the same loud-over-silent trade
-    ``_resolve_metadata_mode`` makes for the task-2180 metadata-wipe and the
-    task-3581 nested-metadata clobber; the two guards are twins on the same
-    method and should be read together.
+    PURE — a function of the call's arguments only. It never reads the stored
+    row, so it fires even when the column is empty (a rule that depended on
+    stored state would teach a caller "it worked" on an empty column), and it
+    can sit before ``ensure_connected()`` and the row SELECT.
 
-    PURE — a function of the call flags only. It never reads the stored row,
-    so it fires even when the existing column is empty. Making the rejection
-    depend on invisible stored state is precisely the recurrence mechanism
-    task 4039 documents: a caller whose first ``append=True`` description
-    write happens to land on an empty column learns "it worked", then gets
-    bitten later on the multi-KB record. Purity also lets the call sit before
-    ``ensure_connected()`` and the row SELECT, so the rejection precedes any
-    existence or connection error.
-
-    ``dependencies`` is also replace-only and is deliberately NOT covered —
-    the list is short, structurally visible in ``get_task``, and cheap to
-    re-derive, unlike the authored prose the recorded repros destroyed.
-
-    Args:
-        append: The call's ``append`` flag. Checked with ``is True`` (not
-            truthiness), matching ``_resolve_metadata_mode``, whose
-            merge+append carve-out and legacy shim both key on identity.
-            One cell is KNOWINGLY left uncovered by that choice: a truthy
-            NON-bool, which the details/prompt concatenation below does
-            treat as an append (``if (append and existing_details)``) while
-            a co-passed ``description`` would still be overwritten. It is
-            left to the details path deliberately, not overlooked — the wire
-            caller ``server/tools.py::update_task`` declares
-            ``append: bool | None`` and pydantic coerces there (measured:
-            ``1`` and ``'yes'`` arrive as ``True`` and DO trip this guard,
-            ``2`` is rejected outright), so the cell is reachable only from
-            an in-process caller that bypasses the annotation, and keeping
-            the two sibling guards on this method agreeing about what counts
-            as ``append=True`` was preferred to covering it.
-        title / description / priority: The call's replace-only field values;
-            non-``None`` means the write would touch that column.
-        task_id: Recorded on the raised error for structural branching.
+    ``dependencies`` is also replace-only and is deliberately NOT covered: the
+    list is short, visible in ``get_task`` and cheap to re-derive.
 
     Raises:
-        AppendUnsupportedFieldError: When ``append is True`` and at least one
-            replace-only field is non-``None``. ``.fields`` lists the
-            offenders in ``_REPLACE_ONLY_FIELDS`` order (deterministic, not
-            set-iteration order) and the message names them.
-        KeyError: If ``_REPLACE_ONLY_FIELDS`` ever names a field with no
-            matching keyword parameter. The ``candidates`` lookup below is
-            the single place the constant and the signature must agree, so
-            a half-done widening fails loudly at that one site instead of
-            silently skipping the new field.
+        AppendUnsupportedFieldError: When ``text_mode == 'append'`` and at
+            least one replace-only field is non-``None``. ``.fields`` lists
+            the offenders in ``_REPLACE_ONLY_FIELDS`` order.
+        KeyError: If ``_REPLACE_ONLY_FIELDS`` names a field with no matching
+            keyword parameter, so a half-done widening fails loudly here.
     """
-    if append is not True:
+    if text_mode != 'append':
         return
     candidates = {'title': title, 'description': description, 'priority': priority}
     offending = tuple(
@@ -5219,8 +5013,7 @@ def _merge_metadata(
 ) -> str:
     """Merge ``incoming`` metadata JSON into ``existing_raw`` using ``mode``.
 
-    ``mode`` must be one of the three values produced by
-    :func:`_resolve_metadata_mode`:
+    ``mode`` must be one of the three ``shared.task_metadata_wire.METADATA_MODES``:
 
     * ``'replace'`` — return ``incoming`` verbatim; bypasses the corrupt-blob
       guard (the sanctioned path to repair a corrupt row). One restriction
@@ -5295,15 +5088,14 @@ def _merge_metadata(
 
 # ── reserved control-flag key stripping (task 2735) ────────────────────
 #
-# ``append`` and ``metadata_mode`` are update_task CALL-FLAGS consumed by
-# _resolve_metadata_mode above — not metadata fields. A caller that
-# conflates the two (e.g. update_task(metadata={..., "append": True},
-# append=True), as the Stage-2 recon LLM did — task 2682) must not have the
-# literal key persisted: _merge_metadata treats every key in the incoming
-# payload as data, so an unstripped "append"/"metadata_mode" key would be
+# ``metadata_mode`` and ``text_mode`` are update_task CALL-FLAGS, and
+# ``append`` is the retired one — not metadata fields. A caller that put a
+# call-flag inside the payload (as the Stage-2 recon LLM did — task 2682)
+# must not have the literal key persisted: _merge_metadata treats every key
+# in the incoming payload as data, so an unstripped flag key would be
 # faithfully written into the stored blob.
 
-_RESERVED_METADATA_CONTROL_KEYS: frozenset[str] = frozenset({'append', 'metadata_mode'})
+_RESERVED_METADATA_CONTROL_KEYS: frozenset[str] = frozenset({'append', 'metadata_mode', 'text_mode'})
 
 
 def _drop_reserved_control_keys(meta: dict) -> tuple[dict, set[str]]:

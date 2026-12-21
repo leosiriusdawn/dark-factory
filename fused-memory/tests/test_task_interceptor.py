@@ -29,9 +29,10 @@ from _provenance_stamp_clock import FIXED_STAMP, fixed_stamp_clock
 from shared.async_sqlite_base import CheckpointResult
 from shared.git_async import GitResult, run_git
 from shared.task_metadata import DoneProvenance
+from shared.task_metadata_wire import write_modes
 from shared.task_statuses import TaskStatus
 
-from fused_memory.backends.sqlite_task_backend import _merge_metadata, _resolve_metadata_mode
+from fused_memory.backends.sqlite_task_backend import _merge_metadata
 from fused_memory.backends.task_backend_errors import DependencyCycle, TaskmasterError
 from fused_memory.config.schema import (
     CuratorConfig,
@@ -1761,16 +1762,17 @@ def _record_merged_metadata(taskmaster, existing_raw: str | None) -> dict:
 
     async def _update(**kwargs):
         incoming = kwargs.get('metadata')
-        recorded['mode'] = _resolve_metadata_mode(
-            kwargs.get('metadata_mode'),
-            kwargs.get('append'),
+        recorded['mode'], _ = write_modes(
             metadata_present=incoming is not None,
+            metadata_mode=kwargs.get('metadata_mode'),
+            text_present=kwargs.get('details') is not None or kwargs.get('prompt') is not None,
+            text_mode=kwargs.get('text_mode', 'replace'),
         )
-        # Narrow for _merge_metadata's `incoming: str`. The None case is
-        # already meaningful ABOVE — it is what metadata_present resolves the
-        # mode from — but combine always passes a blob, so reaching here with
-        # None is a regression in the caller, not a shape this helper models.
+        # Narrow for _merge_metadata's `incoming: str` and `mode: str`:
+        # combine always passes a blob, so reaching here with None is a
+        # regression in the caller, not a shape this helper models.
         assert incoming is not None, 'combine called update_task without metadata'
+        assert recorded['mode'] is not None
         recorded['stored'] = json.loads(
             _merge_metadata(existing_raw, incoming, mode=recorded['mode'])
         )
@@ -1895,10 +1897,11 @@ async def test_curator_combine_corrupt_target_metadata_aborts(
     )
 
     async def _update(**kwargs):
-        mode = _resolve_metadata_mode(
-            kwargs.get('metadata_mode'),
-            kwargs.get('append'),
+        mode, _ = write_modes(
             metadata_present=kwargs.get('metadata') is not None,
+            metadata_mode=kwargs.get('metadata_mode'),
+            text_present=kwargs.get('details') is not None or kwargs.get('prompt') is not None,
+            text_mode=kwargs.get('text_mode', 'replace'),
         )
         if mode != 'replace':
             # Mirrors _merge_metadata's refusal for merge/additive.

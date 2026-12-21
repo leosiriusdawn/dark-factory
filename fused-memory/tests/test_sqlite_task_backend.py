@@ -7513,7 +7513,7 @@ async def test_update_task_empty_metadata_object_is_a_real_write(
 @pytest.mark.parametrize(
     'field',
     [
-        {'prompt': 'p'}, {'metadata': '{"k": "v"}'}, {'title': 'new'},
+        {'prompt': 'p'}, {'metadata': '{"k": "v"}', 'metadata_mode': 'merge'}, {'title': 'new'},
         {'description': 'd'}, {'details': 'x'}, {'priority': 'high'},
         {'dependencies': []},
     ],

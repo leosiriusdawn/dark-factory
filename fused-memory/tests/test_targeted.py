@@ -1348,17 +1348,19 @@ _DF3260_AUTHORED_METADATA = {
 def _resolved_mode_of(call_kwargs: dict) -> str:
     """Resolve the merge mode the captured update_task call actually requests.
 
-    Goes through the REAL backend resolver rather than string-matching a
-    kwarg, so the assertion is spelling-agnostic: metadata_mode='additive'
-    and a bare append=True both resolve to 'additive', while the pre-fix
-    no-mode-argument call resolves to 'merge'.
+    Goes through the REAL axis check the backend runs
+    (shared.task_metadata_wire::write_modes) rather than string-matching a
+    kwarg, so a call that omits the mode with metadata fails loudly here.
     """
-    from fused_memory.backends.sqlite_task_backend import _resolve_metadata_mode
-    return _resolve_metadata_mode(
-        call_kwargs.get('metadata_mode'),
-        call_kwargs.get('append'),
+    from shared.task_metadata_wire import write_modes
+    mode, _ = write_modes(
         metadata_present=call_kwargs.get('metadata') is not None,
+        metadata_mode=call_kwargs.get('metadata_mode'),
+        text_present=call_kwargs.get('details') is not None or call_kwargs.get('prompt') is not None,
+        text_mode=call_kwargs.get('text_mode', 'replace'),
     )
+    assert mode is not None
+    return mode
 
 
 async def _capture_blocked_hints_write(reconciler, mock_memory_service, *, via_interceptor):

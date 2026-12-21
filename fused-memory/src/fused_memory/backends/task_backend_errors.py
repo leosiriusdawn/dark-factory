@@ -669,26 +669,19 @@ class MetadataTooDeepError(TaskmasterError):
             'to merge recursively (beyond the interpreter recursion limit). '
             'Nothing was written; the stored metadata, done_provenance included, '
             'is unchanged. Flatten the payload, or pass metadata_mode=\'merge\' '
-            '(without append=True) to overwrite each supplied top-level key '
+            'to overwrite each supplied top-level key '
             'wholesale.',
         )
 
 
 class AppendUnsupportedFieldError(TaskmasterError):
-    """Raised when ``update_task`` combines ``append=True`` with a REPLACE-ONLY column.
+    """Raised when ``update_task`` combines ``text_mode='append'`` with a REPLACE-ONLY column.
 
-    ``title``, ``description`` and ``priority`` can only ever be REPLACED —
-    ``append`` has never governed them; it governs only the ``details`` /
-    ``prompt`` concatenation and the metadata merge mode. Before task 4039
-    the pair was accepted silently and the incoming text OVERWROTE the
-    column, destroying multi-KB authored prose with no error and no warning.
-
-    This mirrors the loud-over-silent guards
-    ``sqlite_task_backend.py::_resolve_metadata_mode`` already applies to the
-    two destructive metadata flag combinations (the task-2180 metadata-wipe
-    and the task-3581 nested-metadata clobber) — same method, same shape of
-    destructive combination, same principle — for the text columns that
-    cannot append at all.
+    ``title``, ``description`` and ``priority`` can only ever be REPLACED;
+    ``text_mode`` governs only the ``details`` / ``prompt`` concatenation.
+    Before task 4039 the pair was accepted silently and the incoming text
+    OVERWROTE the column, destroying multi-KB authored prose with no error
+    and no warning.
 
     Keeps ``code='TASKMASTER_TOOL_ERROR'`` so every existing ``except
     TaskmasterError`` site and ``err.code == 'TASKMASTER_TOOL_ERROR'`` branch
@@ -715,18 +708,17 @@ class AppendUnsupportedFieldError(TaskmasterError):
         plural = 's' if len(fields) > 1 else ''
         super().__init__(
             'TASKMASTER_TOOL_ERROR',
-            f'Refusing an append=True write to {named}: append has NEVER applied '
-            f'to the {named} column{plural} and never will — these columns are '
-            'REPLACE-ONLY, so this write would OVERWRITE the current value, not '
-            'concatenate onto it. Accepting it silently destroyed authored prose '
-            'in four recorded live repros, including reify task 6586 and reify '
-            'task 5791, the latter wiping ~17KB of a human-ratified decomposition '
-            'record that existed nowhere else. To EXTEND the field, read-modify-'
-            'write: call get_task to read the current text, concatenate locally, '
-            f'then resend the COMPLETE new {named} with append omitted. To '
-            'REPLACE it deliberately, drop append (or pass append=False) to '
-            'confirm the overwrite. If the append=True was meant for details/'
-            'prompt/metadata, split it into a separate update_task call.',
+            f"Refusing a text_mode='append' write to {named}: text_mode='append' "
+            f'applies only to details/prompt; the {named} column{plural} '
+            f"{'are' if plural else 'is'} REPLACE-ONLY, so this write would "
+            'OVERWRITE the current value, not concatenate onto it. Accepting it '
+            'silently destroyed authored prose in four recorded live repros, '
+            'including reify task 6586 and reify task 5791, the latter wiping '
+            '~17KB of a human-ratified decomposition record that existed nowhere '
+            'else. To EXTEND the field, read-modify-write: call get_task to read '
+            'the current text, concatenate locally, then resend the COMPLETE new '
+            f"{named} with text_mode left at 'replace'. If the append was meant "
+            'for details/prompt, send it in a separate update_task call.',
         )
 
 
