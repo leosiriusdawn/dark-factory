@@ -951,6 +951,66 @@ class TestASettleThatRaises:
         assert scene.where('C2') == 'convicted'
 
 
+class AbandonRaises(BatchState):
+    """A batch state whose abandon raises a full disk, as ``BatchState._write``'s unguarded L1 filing does at the write-failure streak."""
+
+    def abandon_scan(self, observation_id: str) -> None:
+        raise OSError(errno.ENOSPC, 'No space left on device')
+
+
+async def _a_drain_that_dies(scene: Scene) -> asyncio.Task[Any]:
+    """Rebuild *scene*'s queue over an ``AbandonRaises`` state, begin a scan whose run dies, and return the drain."""
+    await scene.queue.stop()
+    scene.state = AbandonRaises(
+        store=scene.store, escalations=escalation_port(scene.escalations), settings=scene.settings,
+        now=lambda: _NOW,
+    )
+    scene.queue = scene.make_queue(scene.state, scene.runner)
+    scene.queue.start()
+    [drain] = scene.background
+    scene.runner.die = RuntimeError('scan worktree exploded')
+    scene.queue.note_verdict(entry_verdict(observation_id='obs1'))
+    await wait_responsive(asyncio.wait([drain]), label='the scan drain to die')
+    return drain
+
+
+class TestADrainThatDies:
+
+    def _takes_the_fallback(self, scene: Scene) -> None:
+        began = scene.queue.note_verdict(entry_verdict(('C1', 'C2'), observation_id='obs2'))
+
+        assert began is False
+        assert (scene.where('C1'), scene.where('C2')) == ('alone:unscannable', 'alone:unscannable')
+        assert [e for e in scene.escalations.filed if e.task_id == AUTO_OFF_TASK_ID] == []
+
+    @pytest.mark.defect('followup:11052:esc-11052-2-s1-drain')
+    async def test_a_raising_abandon_turns_scanning_off_and_the_next_red_batch_takes_the_fallback(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}}, scan='auto')
+
+        await _a_drain_that_dies(scene)
+
+        assert scene.queue.scanning is False
+        [l1] = [e for e in scene.escalations.filed if e.level == 1]
+        assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
+        assert 'OSError' in l1.detail
+        self._takes_the_fallback(scene)
+
+    @pytest.mark.defect('followup:11052:esc-11052-2-s1-drain')
+    async def test_a_death_l1_that_cannot_be_filed_still_turns_scanning_off(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}}, scan='auto')
+        scene.escalations = FullDiskEscalations()
+
+        await _a_drain_that_dies(scene)
+
+        assert scene.queue.scanning is False
+        assert scene.wakes == 1
+        self._takes_the_fallback(scene)
+
+
 @pytest.mark.large
 class TestCulpritScanRunner:
     """The production runner: ``run_scan`` over the project's modules, and the reclaim of leaked scan trees."""
