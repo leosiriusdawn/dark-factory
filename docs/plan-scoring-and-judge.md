@@ -1004,6 +1004,14 @@ tainted. The ladder, in order:
 
 - `cap_hit`, `auth_failed`, `model_not_found`: refused before the model answered.
 - An `OK` outcome is never a refusal.
+- `mcp_unregistered`: a required per-invocation MCP server (plan-tools,
+  verdict-tools) never registered, so the candidate lacked its contract tools
+  from turn one. Two witnesses stamp `AgentResult.unregistered_mcp_servers`:
+  the Claude session transcript (`session_mcp_registration.py`) and ZCode's
+  run-home log (`zcode_backend.py::unregistered_mcp_servers`). It ranks above
+  `api_error`, `server_error`, `wedge` and `launch_failed` for the reason
+  `shared/agent_failure.py::classify_agent_failure` ranks it second: the
+  missing server explains every later symptom of the run.
 - `api_error`: a body-less HTTP 429. 429 is excluded from `AuthFailed` because it
   normally carries a cap body; without this arm a body-less one would go
   unmarked. It precedes the wedge tier, so a 429 that also timed out with zero
