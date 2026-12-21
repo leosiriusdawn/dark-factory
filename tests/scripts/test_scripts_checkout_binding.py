@@ -24,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _REAL_PYPROJECT = (REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8')
 _STUB_MEMBERS: Mapping[str, str] = MappingProxyType({'shared': 'shared', 'sampler': 'sampler'})
-_DECOY_PACKAGES = ('shared', 'sampler')
+_DECOY_PACKAGES = ('shared', 'sampler', 'fused_memory')
 _DECOY = 'decoy'
 _BIND = 'import _checkout as _checkout\n'
 _PRINT_MEMBER_FILES = 'import sampler, shared\nprint(shared.__file__)\nprint(sampler.__file__)\n'
@@ -59,21 +59,26 @@ def _layout(
     return checkout
 
 
-def _env(decoy: Path) -> dict[str, str]:
+def _env(decoy: Path, overrides: Mapping[str, str]) -> dict[str, str]:
     dropped = {'PYTHONPATH', 'PYTHONSAFEPATH', 'VIRTUAL_ENV'}
     env = {key: value for key, value in os.environ.items() if key not in dropped}
     env['PYTHONPATH'] = str(decoy)
     env['PYTHONNOUSERSITE'] = '1'
+    env.update(overrides)
     return env
 
 
 def _python(
-    args: list[str], *, decoy: Path, cwd: Path | None = None
+    args: list[str],
+    *,
+    decoy: Path,
+    cwd: Path | None = None,
+    env: Mapping[str, str] = MappingProxyType({}),
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, '-s', *args],
         cwd=cwd,
-        env=_env(decoy),
+        env=_env(decoy, env),
         capture_output=True,
         text=True,
         timeout=120,
@@ -249,12 +254,39 @@ _BOUND_SCRIPTS = (
     'inline_suppressions',
     'gen_dashboard_task_vocab',
     'suite_census',
+    'audit_combine_gate_marker_loss',
+    'audit_delivered_checks',
+    'audit_manifest_descriptor_drift',
+    'check_consolidation_closure',
+    'migrate_metadata_modules_to_files',
+    'mint_hard_v2_fixtures',
+    'repair_wiped_metadata_files',
+    'scan_task_toolcall_leaks',
+    'sweep_toolcall_markup',
+    '_eval_results_io',
+    'run_fable_trial_v2_campaign',
+    'run_judge_ofat_pilot',
 )
 
 _IMPORT_THEN_PRINT_MEMBER_FILES = (
     'import importlib, sys; importlib.import_module(sys.argv[1]); '
-    'import sampler, shared; print(shared.__file__); print(sampler.__file__)'
+    'import fused_memory, sampler, shared; '
+    'print(shared.__file__); print(sampler.__file__); print(fused_memory.__file__)'
 )
+
+_STUB_RUNPOD_TOOLKIT: Mapping[str, str] = MappingProxyType({
+    '__init__.py': '',
+    'compute.py': 'class PodStatus:\n    pass\n\n\nclass RunPodClient:\n    pass\n',
+    'config.py': 'class RunPodConfig:\n    pass\n',
+})
+
+
+def _stub_runpod_toolkit(tmp_path: Path) -> Path:
+    toolkit = tmp_path / 'runpod-toolkit'
+    (toolkit / 'runpod_toolkit').mkdir(parents=True)
+    for name, source in _STUB_RUNPOD_TOOLKIT.items():
+        (toolkit / 'runpod_toolkit' / name).write_text(source, encoding='utf-8')
+    return toolkit
 
 
 @pytest.mark.parametrize('module', _BOUND_SCRIPTS)
@@ -263,12 +295,14 @@ def test_a_script_imports_the_members_of_its_own_checkout(tmp_path: Path, module
         ['-c', _IMPORT_THEN_PRINT_MEMBER_FILES, module],
         decoy=_decoy(tmp_path),
         cwd=REPO_ROOT / 'scripts',
+        env={'RUNPOD_TOOLKIT_PATH': str(_stub_runpod_toolkit(tmp_path))},
     )
 
     assert proc.returncode == 0, proc.stderr
-    shared_file, sampler_file = proc.stdout.splitlines()[-2:]
+    shared_file, sampler_file, fused_memory_file = proc.stdout.splitlines()[-3:]
     assert _lies_under(shared_file, REPO_ROOT / 'shared' / 'src'), shared_file
     assert _lies_under(sampler_file, REPO_ROOT / 'sampler' / 'src'), sampler_file
+    assert _lies_under(fused_memory_file, REPO_ROOT / 'fused-memory' / 'src'), fused_memory_file
 
 
 _SAFE_IO_REPORTS_ITS_FILE = "import sys\nprint('safe_io:' + __file__, file=sys.stderr)\n"
