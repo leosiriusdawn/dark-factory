@@ -220,18 +220,25 @@ class TestEffectiveBenign:
         record = _make_escalation(status='pending', resolution_class=None)
         assert effective_benign(record) == (None, 'excluded')
 
+    # The unstamped answer for each status member (task 9687).
+    _UNSTAMPED_ANSWER = {
+        EscalationStatus.PENDING: (None, 'excluded'),
+        EscalationStatus.DISMISSED: ('benign', 'inferred'),
+        EscalationStatus.RESOLVED: ('actionable', 'inferred'),
+    }
+
+    def test_answer_table_covers_the_status_sets(self):
+        """The table names every status member, and its excluded rows are
+        exactly OPEN_STATUSES, so a new member cannot go unanswered."""
+        assert set(self._UNSTAMPED_ANSWER) == set(EscalationStatus)
+        excluded = {s for s, answer in self._UNSTAMPED_ANSWER.items() if answer == (None, 'excluded')}
+        assert excluded == set(OPEN_STATUSES)
+
     @pytest.mark.parametrize('status', list(EscalationStatus))
     def test_every_status_member_is_answered(self, status):
         """Each status member is answered from the status sets (task 9687)."""
         record = _make_escalation(status=status, resolution_class=None)
-        expected = {
-            EscalationStatus.PENDING: (None, 'excluded'),
-            EscalationStatus.DISMISSED: ('benign', 'inferred'),
-            EscalationStatus.RESOLVED: ('actionable', 'inferred'),
-        }[status]
-        if status in OPEN_STATUSES:
-            assert expected == (None, 'excluded')
-        assert effective_benign(record) == expected
+        assert effective_benign(record) == self._UNSTAMPED_ANSWER[status]
 
     def test_unmodeled_status_raises_unknown_escalation_value(self):
         """A status assigned after construction bypassed the parse; the use-site

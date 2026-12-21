@@ -605,29 +605,49 @@ class ResolveAction(StrEnum):
 _E = TypeVar('_E', bound=StrEnum)
 
 
+class _Absent:
+    """The type of ABSENT; one instance, compared by identity."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return '<absent>'
+
+
+#: UnknownEscalationValue.value for a required key that is missing outright,
+#: distinct from any value the key could hold (a literal '<absent>' included).
+ABSENT = _Absent()
+
+
 class UnknownEscalationValue(ValueError):
-    """A closed escalation field holds a value outside its vocabulary.
+    """A closed escalation field holds a value outside its vocabulary, or an
+    evidence entry has the wrong shape.
 
     *field* names the field (or the evidence path, e.g. ``evidence[1].ref``),
-    *value* is the raw value found, *legal* the accepted values or shape, and
-    *record_id* the record's id when known.  The attributes hold the raw
-    values; the message caps the record id and the value's repr, because both
-    come from the file being read and readers (the dashboard's issue details)
-    quote the message as a bounded string.
+    *value* is the raw value found (``ABSENT`` for a missing key), and
+    *record_id* the record's id when known.  A vocabulary failure carries the
+    accepted values in *legal*; a shape failure carries an empty *legal* and
+    describes the expected shape in *expected* instead.  The attributes hold
+    the raw values; the message caps the record id and the value's repr,
+    because both come from the file being read and readers (the dashboard's
+    issue details) quote the message as a bounded string.
     """
 
     def __init__(
         self, field: str, value: object, legal: tuple[str, ...], record_id: str | None,
+        *, expected: str | None = None,
     ) -> None:
         self.field = field
         self.value = value
         self.legal = legal
+        self.expected = expected
         self.record_id = record_id
         shown_id = _capped(str(record_id)) if record_id is not None else '<unknown id>'
-        super().__init__(
-            f'escalation {shown_id}: {field}={_capped(repr(value))} is not '
-            f'one of {", ".join(legal)}'
-        )
+        found = f'escalation {shown_id}: {field}={_capped(repr(value))}'
+        if expected is not None:
+            super().__init__(f'{found}: expected {expected}')
+        else:
+            super().__init__(f'{found} is not one of {", ".join(legal)}')
 
 
 _MESSAGE_VALUE_CAP = 120
@@ -1204,30 +1224,29 @@ class Escalation:
 
 
 _EVIDENCE_KEYS: tuple[str, ...] = ('observation', 'measured_at', 'ref')
-_ABSENT = '<absent>'
+
+
+def _shape_error(field: str, value: object, expected: str, record_id: str) -> UnknownEscalationValue:
+    return UnknownEscalationValue(field, value, (), record_id, expected=expected)
 
 
 def _check_evidence(evidence: object, record_id: str) -> None:
     """Raise UnknownEscalationValue unless *evidence* is a list of EvidenceEntry dicts."""
     if not isinstance(evidence, list):
-        raise UnknownEscalationValue(
-            'evidence', evidence, ('a list of {observation, measured_at, ref} dicts',), record_id,
+        raise _shape_error(
+            'evidence', evidence, 'a list of dicts with str observation, measured_at and ref',
+            record_id,
         )
     for index, entry in enumerate(evidence):
         if not isinstance(entry, dict):
-            raise UnknownEscalationValue(
+            raise _shape_error(
                 f'evidence[{index}]', entry,
-                ('a dict with str observation, measured_at and ref',), record_id,
+                'a dict with str observation, measured_at and ref', record_id,
             )
         for key in _EVIDENCE_KEYS:
-            if key not in entry:
-                raise UnknownEscalationValue(
-                    f'evidence[{index}].{key}', _ABSENT, ('a str',), record_id,
-                )
-            if not isinstance(entry[key], str):
-                raise UnknownEscalationValue(
-                    f'evidence[{index}].{key}', entry[key], ('a str',), record_id,
-                )
+            value = entry.get(key, ABSENT)
+            if not isinstance(value, str):
+                raise _shape_error(f'evidence[{index}].{key}', value, 'a str', record_id)
 
 
 _L2_CASCADE_RESOLVER_PREFIX = 'l2-cascade:'

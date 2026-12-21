@@ -24,8 +24,9 @@ from shared.cancel_dispositions import (
 )
 from shared.task_statuses import TaskStatus
 
-from escalation.categories import EscalationCategory, UnregisteredEscalationCategory
+from escalation.categories import EscalationCategory
 from escalation.models import (
+    ABSENT,
     BORN_AT_L2_SEVERITIES,
     KNOWN_SEVERITIES,
     OPEN_STATUSES,
@@ -184,11 +185,13 @@ def _record(**overrides: Any) -> Escalation:
     return Escalation(**fields)
 
 
-_LEGAL_RECORD_VALUES = [
-    pytest.param(status, severity, action, id=f'{status}-{severity}-{action}')
-    for status in EscalationStatus
-    for severity in Severity
-    for action in [None, *ResolveAction]
+# One closed field varied at a time, the other two held at _record()'s legal
+# defaults: the three parses are independent, so N axes cost N cases, not
+# their product.
+_LEGAL_FIELD_VALUES = [
+    *(pytest.param('status', m, id=f'status-{m}') for m in EscalationStatus),
+    *(pytest.param('severity', m, id=f'severity-{m}') for m in Severity),
+    *(pytest.param('resolution_action', m, id=f'resolution_action-{m}') for m in [None, *ResolveAction]),
 ]
 
 
@@ -217,25 +220,19 @@ class TestConstructionParsesTheClosedFields:
     def test_resolution_action_none_stays_none(self):
         assert _record().resolution_action is None
 
-    @pytest.mark.parametrize(('status', 'severity', 'action'), _LEGAL_RECORD_VALUES)
-    def test_every_legal_value_rehydrates_to_its_member(self, status, severity, action):
+    @pytest.mark.parametrize(('field_name', 'member'), _LEGAL_FIELD_VALUES)
+    def test_every_legal_value_rehydrates_to_its_member(self, field_name, member):
+        raw = None if member is None else member.value
         payload = _record().to_dict()
-        payload.update({
-            'status': status.value,
-            'severity': severity.value,
-            'resolution_action': None if action is None else action.value,
-        })
+        payload[field_name] = raw
 
         record = Escalation.from_json(json.dumps(payload))
 
-        assert record.status is status
-        assert record.severity is severity
-        assert record.resolution_action is action
-        emitted = json.loads(record.to_json())
-        assert emitted['status'] == status.value
-        assert emitted['severity'] == severity.value
-        assert emitted['resolution_action'] == (None if action is None else action.value)
-        assert type(emitted['status']) is str
+        assert getattr(record, field_name) is member
+        text = record.to_json()
+        assert json.loads(text)[field_name] == raw
+        # The on-disk spelling is the bare value, never an enum repr.
+        assert f'"{field_name}": {json.dumps(raw)}' in text
 
     def test_dataclasses_replace_reparses(self):
         replaced = dataclasses.replace(_record(), status='dismissed')
@@ -248,17 +245,15 @@ class TestConstructionCoercesCategory:
         assert type(record.category) is EscalationCategory
         assert record.category is EscalationCategory.DESIGN_CONCERN
 
-    def test_unregistered_category_rehydrates_verbatim_but_is_refused_at_submit(self, tmp_path):
-        from escalation.queue import EscalationQueue
-
+    def test_unregistered_category_rehydrates_verbatim(self):
+        """Kept verbatim so a retired category's records stay readable; the
+        submit refusal is queue behaviour, pinned in test_queue.py."""
         payload = _record().to_dict()
         payload['category'] = 'retired_category_x'
         record = Escalation.from_dict(payload)
 
         assert record.category == 'retired_category_x'
         assert type(record.category) is str
-        with pytest.raises(UnregisteredEscalationCategory):
-            EscalationQueue(tmp_path / 'q').submit(record)
 
 
 def _entry(**overrides: Any) -> dict[str, Any]:
@@ -272,14 +267,24 @@ class TestConstructionChecksEvidence:
         with pytest.raises(UnknownEscalationValue) as info:
             _record(evidence=[_entry(), partial])
         assert info.value.field == 'evidence[1].observation'
-        assert 'evidence[1].observation' in str(info.value)
+        assert info.value.value is ABSENT
+        assert 'evidence[1].observation=<absent>: expected a str' in str(info.value)
         assert info.value.record_id == 'esc-9687-1'
+
+    def test_a_literal_absent_string_is_a_value_not_a_missing_key(self):
+        """The sentinel keeps a missing key apart from any value a key holds."""
+        record = _record(evidence=[_entry(ref='<absent>')])
+        assert record.evidence[0]['ref'] == '<absent>'
 
     def test_non_str_measured_at_raises(self):
         with pytest.raises(UnknownEscalationValue) as info:
             _record(evidence=[_entry(measured_at=1234)])
         assert info.value.field == 'evidence[0].measured_at'
         assert info.value.value == 1234
+        # A shape failure says what shape it expected; it lists no vocabulary.
+        assert info.value.legal == ()
+        assert info.value.expected == 'a str'
+        assert str(info.value).endswith('evidence[0].measured_at=1234: expected a str')
 
     def test_non_dict_entry_raises(self):
         with pytest.raises(UnknownEscalationValue) as info:
