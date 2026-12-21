@@ -1714,6 +1714,13 @@ entries:
     manifested_phase: implement
     note: The dispatched task text named event_store.py as the home for these events, but that premise was stale. The session agent caught it mid-run and recorded a correction for later dispatches. The stale premise reached an orchestrated-task worktree session, which matches the entry's mechanism of tasks dispatched on unverified code-location premises. The agent's own correction mitigated it for later dispatches, and the session has zero signal counts. Origin phase is unknown because the digest does not show when the task was filed.
     evidence_quote: '**Premise correction:** the task text names `event_store.py` as the place for these events. I recorded that this is no longer true so later dispatches are told.'
+  - date: '2026-12-20'
+    project: dark_factory
+    session: 326ea715-246b-40a0-8432-eb70611cd53d
+    origin_phase: unknown
+    manifested_phase: implement
+    note: The task's premise named a function that no longer exists in the tree. The agent caught it mid-implementation, but the stale premise was not verified when the task was filed or dispatched. The digest does not show where the premise was written, so origin_phase is unknown.
+    evidence_quote: '**Premise correction:** `_clique_minimal_visible` no longer exists; task 9935 moved it. The filter to change is now `MergeIntake._pickable`, with `pool_order.py::pick_next` doing the ordering; this is recorded on the task.'
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261210
@@ -3454,6 +3461,13 @@ entries:
     evidence_quote: 'Blocked: sleep 45 followed by: cd /home/leo/src/dark-factory python3 -c "
 
       import sqlite3;c=sqlite3.connect(''file:/home/leo/src/dark-factory/.taskmaster/tasks/tasks.db?mode=ro'',uri=True);print(c.execute(''select status,claimant_run_id from tasks where id=12803'').fetchone())". To wait for a condition, use Monitor with an until-loop'
+  - date: '2026-12-20'
+    project: dark_factory
+    session: bb35fe75-825d-4515-8b37-4cda12ffd412
+    origin_phase: ops
+    manifested_phase: ops
+    note: The watcher's liveness check on background work used task IDs the harness no longer tracks, so the wait returned task_not_found and gave no finished-or-reaped signal. This matches the entry's 'liveness checks against reaped task-ids false-negative' mechanism, though it occurs on the T3 Code background-wait tool rather than the escalation watcher's own loop.
+    evidence_quote: 'mcp__t3-code__t3_background_wait({"taskIds": ["b0l8cnbt5"], "waiting": true}) -> {"_tag":"OrchestratorMcpFailure","code":"task_not_found","message":"None of these IDs is running background work on this thread, so this request registers no wait for them. If the task already finished, read its output now.'
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261031
@@ -25946,6 +25960,13 @@ entries:
     manifested_phase: implement
     note: Orchestrated worktree task (cwd .worktrees/8423) shows 'no such file or directory' failures with no accompanying diagnostic. The digest's own text marks the bare message as departing from the designed exit-2 diagnostic. Phase inferred from the task text's new-module and test-seam work. The digest does not state the phase outright.
     evidence_quote: bare "No such file or directory" instead of the designed exit-2 diagnostic.
+  - date: '2026-12-20'
+    project: dark_factory
+    session: 38a3be83-d751-4e04-980d-2adad7ae4a2f
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session in a worktree cwd shows repeated 'no such file or directory' not_found signals, with all other signal counters at zero (tool_error 0, self_correct 0, df_guard 0). Phase cannot be determined from the digest.
+    evidence_quote: '(record 285) [no such file or directory] grep: orchestrator/tests/test_shadow_open_policy*.py: No such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -31812,6 +31833,13 @@ entries:
     manifested_phase: recon
     note: 'The df_guard guard-trip detector counted a DarkFactoryPathScopeViolation token that appears inside quoted stage3.py source prose as a guard trip. This is the same mechanism the entry names: source text is counted as a trip.'
     evidence_quote: '- (record 52) [darkfactorypathscopeviolation] ...conciliation/prompts/stage3.py:152:**structural** — per-project isolation, the `DarkFactoryPathScopeViolation` \'
+  - date: '2026-12-20'
+    project: dark_factory
+    session: c23c4c3d-664d-42aa-995b-64c713e88ed0
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The digest's guard-trip detector counts source text that merely names the guard error as a trip. The trigger token here is DarkFactoryPathScopeViolation rather than 'blocked:', so the match rests on the same mechanism, not the identical token. The session's own text says it was not a refusal, and df_guard is 16 despite no real refusal.
+    evidence_quote: The sighting was not a refusal.** The session it cites (task 10416) never got a `DarkFactoryPathScopeViolation` reply. It grepped the source of `agent_tool_descriptions.py`, which contains that error name, and the census detector in `scripts/legibility/detectors.py` counted the grep output as a guard trip.
   filed_tickets:
   - ticket: tkt_0RXZ3MRRATKSWGCCHMAWYBMKKQ
     project_root: /home/leo/src/dark-factory
@@ -32710,6 +32738,13 @@ entries:
     manifested_phase: unknown
     note: Two of the three not_found hits are text quoted from a grep result and a test docstring, not failed commands. Only record 138 (an ls on a bare filename) is a real failure.
     evidence_quote: 'orchestrator/tests/test_ephemeral_worktree.py:72:    RED today: WorktreeKind does not exist yet, so every test here fails on'
+  - date: '2026-12-20'
+    project: dark_factory
+    session: a06a02ca-3cdc-4388-ab28-93af189a3559
+    origin_phase: unknown
+    manifested_phase: recon
+    note: 'The not_found signal fired on a record whose text contains ''does not exist'' inside a quoted verification claim in a task description, not on a failed lookup. This is the same mechanism the entry names: the signal matches text quoted from prose rather than an actual failed command.'
+    evidence_quote: (record 51) [does not exist] ...ng, deps=[], READY and unstarted) exists because the producer step 3 verifies "does not exist today"
 - id: entry-cand-20261214-4
   title: Offline-lane pass detector files a missing-dependency import failure as an unconfirmable test verdict
   severity: low
@@ -32790,6 +32825,13 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: The guard reply packs three conditional remedies (resubmit to suggested_project, correct metadata.files, or the audited routing_override_reason) into one prose line, leaving the refused agent to choose its own recovery. The phase cannot be determined from the digest.
+    evidence_quote: 'A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply''s suggested_project, or follow the reply''s hint, which says when to correct metadata.files instead and when the audited TOP-LEVEL routing_override_reason applies.'
+  - date: '2026-12-20'
+    project: dark_factory
+    session: 66f03641-e8a0-4be3-9e58-60b84b72a5f4
+    origin_phase: unknown
+    manifested_phase: implement
+    note: The path-scope guard refusal packs its recovery options into one prose line (resubmit to suggested_project, or follow a hint that says when to correct metadata.files versus when routing_override_reason applies), leaving the refused agent to choose the remedy. The digest truncates the reply, so origin phase is not supported by the evidence.
     evidence_quote: 'A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply''s suggested_project, or follow the reply''s hint, which says when to correct metadata.files instead and when the audited TOP-LEVEL routing_override_reason applies.'
   filed_tickets:
   - ticket: tkt_0RYBD5H2VGV5J95NDSX2236PQK
@@ -52256,6 +52298,45 @@ candidates:
     origin_phase: ops
     manifested_phase: ops
     evidence_quote: Permission denied for read_file(/home/leo/src/dark-factory/skills/prd/SKILL.md). Matches hardcoded system protection boundary rule.
+- id: cand-20261220-1
+  title: Merge lane double-prefixes docs task branch names and silently falls back to worktree HEAD, writing a wrong merge subject
+  cause: A branch name such as 'docs/x' is namespaced to 'task/docs/x' and then prefixed again. The ref does not exist, so merge_to_main resolves nothing and falls back to the worktree HEAD without error. The intake already_merged fast path and snapshot_tip also miss, and the merge subject is written for the doubled name.
+  area: merge-lane branch resolution
+  first_seen: '2026-12-20'
+  disposition: pending
+  sightings:
+  - date: '2026-12-20'
+    project: dark_factory
+    session: c23c4c3d-664d-42aa-995b-64c713e88ed0
+    origin_phase: merge
+    manifested_phase: merge
+    evidence_quote: a ref that does not exist. merge_to_main then resolves nothing, falls back to the worktree HEAD, and writes the merge subject for 'task/task/docs/x'.
+- id: cand-20261220-2
+  title: Implementer's test imports reference a new package's submodules that don't exist yet, so each missing module surfaces as a separate ModuleNotFoundError in a serial sequence
+  cause: A new package (orchestrator/landing_probe) was created with only __init__.py, while tests and modules import several not-yet-written submodules (function_shapes, landing_diff, outcomes, store, scratch, pytest_run, probe). Each run reveals only the next missing import, so the agent learns the required module layout one failure at a time instead of from a single upfront list of the package's expected modules.
+  area: implementer-workflow
+  first_seen: '2026-12-20'
+  disposition: pending
+  sightings:
+  - date: '2026-12-20'
+    project: dark_factory
+    session: b795372c-09df-473e-8b0e-f8162d5d464c
+    origin_phase: implement
+    manifested_phase: implement
+    evidence_quote: 'E   ModuleNotFoundError: No module named ''orchestrator.landing_probe.landing_diff'''
+- id: cand-20261220-3
+  title: Manifest resync silently skips legacy records lacking delivered_checks_stamp, and no pipeline role may repair them
+  cause: _legacy_kind treats a changed delivered check on a record without delivered_checks_stamp as 'diverged' and does not write it, so the fix never reaches that record. Only an explicit update_task call can fix it, and no architect, implementer, debugger, or steward role is permitted to make that call.
+  area: manifest-resync
+  first_seen: '2026-12-20'
+  disposition: pending
+  sightings:
+  - date: '2026-12-20'
+    project: dark_factory
+    session: deca5146-c987-45f7-b52f-cbb5d8da2754
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 9156 has no `delivered_checks_stamp`, so the resync code (`_legacy_kind`) treats a changed check as "diverged" and doesn't write it. Only an explicit `update_task` call can fix the record. No role in this task's pipeline (architect, implementer, debugger, steward) is allowed to make that call.
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
