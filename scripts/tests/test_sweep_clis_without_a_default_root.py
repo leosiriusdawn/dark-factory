@@ -36,7 +36,7 @@ ROWS = [
     ('audit_wiped_metadata_files', AuditExit.NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
     ('audit_combine_gate_marker_loss', AuditExit.NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
     ('census_tagger_debris', census_tagger_debris.EXIT_NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
-    ('repair_wiped_metadata_files', repair_wiped_metadata_files.EXIT_NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
+    ('repair_wiped_metadata_files', repair_wiped_metadata_files.RepairExit.NO_ROOT, NO_PROJECT_ROOT_RESOLVED_MESSAGE),
 ]
 
 
