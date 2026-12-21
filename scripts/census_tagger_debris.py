@@ -91,11 +91,10 @@ from _plan_scope import (
 # underivable default root into the no-root exit. Tier 3 — the warn-and-continue per-root
 # loop and the shared no-root message. run_audit_cli is deliberately NOT
 # adopted; the exit-ladder block near main() records why.
-# discover_project_roots comes second-hand through the audit's documented
-# re-export, the same route repair_wiped_metadata_files.py takes.
 from _task_db_scan import (
     NO_PROJECT_ROOT_RESOLVED_MESSAGE,
     discover_or_report_no_default_root,
+    discover_project_roots,
     runs_db_path,
     sweep_project_roots,
     tasks_db_path,
@@ -106,7 +105,6 @@ from _task_db_scan import (
 from audit_wiped_metadata_files import (
     EVENT_LOG_UNREAD,
     classify_wipe_signature,
-    discover_project_roots,
     load_merge_signatures,
 )
 

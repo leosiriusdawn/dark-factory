@@ -66,13 +66,16 @@ from typing import Any, NamedTuple
 
 import _checkout as _checkout
 from _plan_scope import FIDELITY_FILE_LEVEL, coerce_file_list
-from _task_db_scan import UNREADABLE_STORE_ERRORS, discover_or_report_no_default_root
+from _task_db_scan import (
+    UNREADABLE_STORE_ERRORS,
+    discover_or_report_no_default_root,
+    discover_project_roots,
+)
 from audit_wiped_metadata_files import (
     CONTRADICTED_REAL_MERGE_SHA,
     AuditCoverage,
     WipeCandidate,
     audit_project,
-    discover_project_roots,
     format_coverage,
 )
 from shared.locking import directory_locks

@@ -44,8 +44,9 @@ import pytest
 # tests/scripts/test_migrate_metadata_modules_to_files.py.
 #
 # The AUDIT_EXIT_* ladder is imported by the TEST only, never by
-# repair_wiped_metadata_files.py itself (whose one _task_db_scan import is
-# UNREADABLE_STORE_ERRORS) — see the lockstep guard at the bottom of this file
+# repair_wiped_metadata_files.py itself (whose three _task_db_scan imports are
+# discover_project_roots, UNREADABLE_STORE_ERRORS and
+# discover_or_report_no_default_root) — see the lockstep guard at the bottom of this file
 # for why that asymmetry is deliberate.
 from _task_db_scan import (
     AUDIT_EXIT_FINDINGS,
@@ -1503,7 +1504,7 @@ def test_main_exit_0_on_a_clean_project_and_still_prints_coverage(tmp_path):
 
 def test_main_exit_2_when_no_project_root_resolves(tmp_path):
     """(d) 2 = no project root resolved to a readable tasks.db. Reusing the
-    audit's discover_project_roots, which already drops roots with none."""
+    _task_db_scan's discover_project_roots, which already drops roots with none."""
     result = _run_cli("--project-root", str(tmp_path / "no-such-project"))
 
     assert result.returncode == EXIT_NO_ROOT

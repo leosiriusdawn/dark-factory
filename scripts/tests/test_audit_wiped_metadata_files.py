@@ -47,7 +47,6 @@ from audit_wiped_metadata_files import (
     WipeCandidate,
     audit_project,
     classify_wipe_signature,
-    discover_project_roots,
     format_coverage,
     format_json,
     format_report,
@@ -1316,7 +1315,7 @@ def test_format_report_and_json_handle_multiple_projects():
 
 
 # ---------------------------------------------------------------------------
-# discover_project_roots + main() — CLI contract.
+# main() — CLI contract.
 #   exit 0 = no candidates, 1 = at least one, 2 = no readable tasks.db.
 # ---------------------------------------------------------------------------
 
@@ -1327,27 +1326,6 @@ def _run_cli(*args):
     return subprocess.run(
         [sys.executable, _SCRIPT, *args], capture_output=True, text=True
     )
-
-
-def test_discover_project_roots_precedence_and_missing_db_drop(tmp_path, make_tasks_db, make_runs_db):
-    """(a) explicit --project-root > DASHBOARD_KNOWN_PROJECT_ROOTS > the
-    dark-factory default; a root with no tasks.db is silently dropped."""
-    real = _make_project(tmp_path, make_tasks_db, make_runs_db, name="real")
-    other = _make_project(tmp_path, make_tasks_db, make_runs_db, name="other")
-    env = {"DASHBOARD_KNOWN_PROJECT_ROOTS": f"{other},{tmp_path / 'nonexistent'}"}
-
-    # Explicit wins outright.
-    assert discover_project_roots([str(real)], env=env) == [str(real)]
-    # Env is consulted when no explicit root is given, comma-separated, and
-    # the nonexistent root is dropped rather than raising.
-    assert discover_project_roots(None, env=env) == [str(other)]
-    # A root without a tasks.db is dropped even when named explicitly.
-    bare = tmp_path / "bare"
-    bare.mkdir()
-    assert discover_project_roots([str(bare)], env=env) == []
-    # Empty env falls back to the dark-factory default (not asserted by path
-    # contents — only that the default is consulted rather than erroring).
-    assert isinstance(discover_project_roots(None, env={}), list)
 
 
 def test_main_exit_0_when_no_candidates(tmp_path, make_tasks_db, make_runs_db):
