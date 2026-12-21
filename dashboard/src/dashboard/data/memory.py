@@ -25,6 +25,11 @@ from dashboard.data.mcp_fanout import first_success
 logger = logging.getLogger(__name__)
 
 
+def _offline(errors: list[str]) -> dict[str, Any]:
+    """This module's one offline answer: every path failed, each failure named."""
+    return {'offline': True, 'error': '; '.join(errors)}
+
+
 async def _first_success(
     client: httpx.AsyncClient,
     config: DashboardConfig,
@@ -35,7 +40,7 @@ async def _first_success(
 ) -> dict:
     """Call an MCP tool on each configured URL; return the first success.
 
-    On all-fail returns ``{'offline': True, 'error': '; '.join(errors)}``.
+    On all-fail returns :func:`_offline`'s ``{'offline': True, 'error': ...}``.
     The queue and WAL reads, which also need the answering path, go through
     :func:`_read_via_first_path` instead.
 
@@ -48,7 +53,7 @@ async def _first_success(
         config.fused_memory_urls,
         lambda url: mcp_tool_call(client, url, tool_name, args, timeout=timeout),
         log_label=log_label,
-        offline_result=lambda errs: {'offline': True, 'error': '; '.join(errs)},
+        offline_result=_offline,
     )
 
 
@@ -81,8 +86,8 @@ class _PathReading:
 
 async def _read_via_first_path(
     client: httpx.AsyncClient, config: DashboardConfig, tool_name: str, *, timeout: float,
-) -> _PathReading | dict:
-    """Read *tool_name* through ``first_success``; a :class:`_PathReading` or the offline dict.
+) -> _PathReading | dict[str, Any]:
+    """Read *tool_name* through ``first_success``; a :class:`_PathReading` or :func:`_offline`'s dict.
 
     ``first_success`` tries the paths in order and returns the first answer,
     so every path before the answering one failed: ``failed_paths`` is read
@@ -101,7 +106,7 @@ async def _read_via_first_path(
         urls,
         call,
         log_label=tool_name,
-        offline_result=lambda errs: {'offline': True, 'error': '; '.join(errs)},
+        offline_result=_offline,
     )
 
 

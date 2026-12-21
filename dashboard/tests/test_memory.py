@@ -135,7 +135,7 @@ def _clean_sessions():
     mcp_fanout.reset_failure_streaks()
 
 
-class TestAggregateTimeoutBudget:
+class TestReadsThreadTheirBudget:
     """The status and queue reads must thread a budget to every post.
 
     ``metrics.py`` wraps ``get_memory_status`` and ``get_queue_stats`` in
@@ -785,7 +785,7 @@ class TestPlanRouteDatum:
 # ── the queue and WAL reads obey the fan-out log policy ─────────
 
 
-class TestAggregatingLoopsLogFailuresAtWarning:
+class TestQueueAndWalFailuresLogAtWarning:
     """A failed path under get_queue_stats / get_wal_status leaves one WARNING.
 
     The next path answers, so a partial outage is otherwise invisible to the
@@ -793,7 +793,7 @@ class TestAggregatingLoopsLogFailuresAtWarning:
     journal trace naming the read and the failed path without flooding.
     """
 
-    async def test_get_queue_stats_partial_failure_warns_once_per_url(
+    async def test_get_queue_stats_failed_path_warns_once(
         self, two_url_config, caplog,
     ):
         from dashboard.data.memory import get_queue_stats
@@ -816,7 +816,7 @@ class TestAggregatingLoopsLogFailuresAtWarning:
             f'the warning must name the path and the failing url, got {warnings[0]}'
         )
 
-    async def test_get_wal_status_partial_failure_warns_once_per_url(
+    async def test_get_wal_status_failed_path_warns_once(
         self, two_url_config, caplog,
     ):
         from dashboard.data.memory import get_wal_status
