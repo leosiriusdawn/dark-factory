@@ -670,9 +670,11 @@ class TestTheFloorSectionFollowsTheRuleTheGateApplies:
         assert str(policy.derive(worst)) in self._section(tmp_path, capsys, module)
 
     def test_only_the_unverified_gate_row_citation_says_it_is_unchecked(self, tmp_path, capsys):
-        """The ruled and sibling citations are resolved from what the census
-        imports; the gate-table row is not, so a module outside every table
-        (here an unregistered one with measured runs) cites a row that does not exist."""
+        """The ruled and sibling citations are static strings in
+        verify_budget_policy, pinned by the gate (the D17 key-set test) and by
+        module_budget_family's derivation of the publisher paths; the gate-table
+        row is pinned by neither, so a module outside every table (here an
+        unregistered one with measured runs) cites a row that does not exist."""
         write_corpus(tmp_path, command_entry(duration_secs=900.0), prefix='unregistered')
         write_corpus(tmp_path, command_entry(duration_secs=4626.166946739017))
         self._write_sibling_corpus(tmp_path, 'scripts', 500.0)

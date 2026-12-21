@@ -28,8 +28,10 @@ def min_budget(worst: float) -> int:
     ``MIN_MODULE_BUDGET_SECS`` must be ``min_budget(MEASURED_SUITE_WORST_SECS)``,
     not a re-spelling that agrees and not a literal. It degenerates to zero for
     a suite under 50s (``min_budget(22.49) == 0``), where a ``budget >= floor``
-    assertion becomes vacuous. History (tasks 3458, 3703, 4320, 5280):
-    plans/review-all-s25-scripts-instruments-prd.md D12.
+    assertion becomes vacuous. History: tasks 3458, 3703, 4320 and 5280; the
+    longer docstring that told it is in the git history of
+    tests/scripts/module_budget_family.py::min_budget, which task 6765 (step-12)
+    deleted when the helper moved here.
     """
     return (int(2 * worst) // 100) * 100
 
@@ -41,8 +43,8 @@ def census_budget_floor(worst: float) -> int:
     :func:`min_budget` over a shorter, regime-scoped window. It rounds up
     because it is derived from a measured tail, so ``census_budget_floor(w) > w``
     for every positive w. It is deliberately kept out of the publisher guard's
-    evaluation namespace. History: plans/review-all-s25-scripts-instruments-prd.md
-    D12.
+    evaluation namespace. History: ruling D17 and task 6765, which moved it
+    here from tests/scripts/module_budget_family.py::census_budget_floor.
     """
     return math.ceil(1.5 * worst / 100) * 100
 

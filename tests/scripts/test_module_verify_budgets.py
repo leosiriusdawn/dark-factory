@@ -1222,14 +1222,17 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
     assert not absent, (
         f'module_budget_family.FAMILY_PUBLISHER_PATHS names {absent} which do '
         f'not exist (task 4320). Either a publisher was renamed — in which case '
-        f'update FAMILY_PUBLISHER_PATHS — or it was deleted, in which case the '
+        f'update scripts/verify_budget_policy.py::SIBLING_PUBLISHERS, which '
+        f'FAMILY_PUBLISHER_PATHS is derived from — or it was deleted, in which case the '
         f'family has lost a member and every assertion below would go quiet '
         f'about it rather than failing'
     )
 
     assert FAMILY_READER_PATH.is_file(), (
         f'module_budget_family.FAMILY_READER_PATH names {FAMILY_READER_PATH}, '
-        f'which does not exist (task 4320). That constant records WHERE the '
+        f'which does not exist (task 4320); it is derived from '
+        f'scripts/verify_budget_policy.py::GATE_WORST_HOME, so update the path '
+        f'there. That constant records WHERE the '
         f'family\'s sole cross-file enforcement lives, so that a reader which '
         f'is renamed or deleted is visible from the shared module every '
         f'publisher already depends on rather than only from the file that '
@@ -1238,7 +1241,9 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
     assert FAMILY_READER_PATH.resolve() == pathlib.Path(__file__).resolve(), (
         f'module_budget_family.FAMILY_READER_PATH names {FAMILY_READER_PATH}, '
         f'but the guard that actually reads the published pairs is '
-        f'{pathlib.Path(__file__)} (task 4320). The constant exists to be true, '
+        f'{pathlib.Path(__file__)} (task 4320); repoint '
+        f'scripts/verify_budget_policy.py::GATE_WORST_HOME, which it is derived '
+        f'from. The constant exists to be true, '
         f'not to be decorative: a pointer nothing checks reads as authoritative '
         f'while naming the wrong file, which is the same stale-pointer failure '
         f'assertion (7) below closes for MEASURED_BY_SIBLING_GUARD'
@@ -1259,7 +1264,8 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
         f'exists so the per-pair assertions below cannot pass VACUOUSLY on a '
         f'shrunken set — the same hole KNOWN_MODULE_CONFIG_PREFIXES closes for '
         f'the coverage guard. If a module genuinely joined or left the family, '
-        f'update FAMILY_PUBLISHED_PREFIXES and FAMILY_PUBLISHER_PATHS together'
+        f'update FAMILY_PUBLISHED_PREFIXES and '
+        f'scripts/verify_budget_policy.py::SIBLING_PUBLISHERS together'
     )
 
     discovered = discover_module_configs()

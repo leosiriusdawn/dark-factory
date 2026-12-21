@@ -394,10 +394,10 @@ def test_executed_for_touched_is_hermetic_against_the_ambient_orch_config_path(
 # tests/scripts/orchestrator.yaml. Read them there rather than copying them here.
 MEASURED_SUITE_WORST_SECS = 735.0351408086717
 # DERIVED from the measurement above, never hand-set beside it, so the two
-# cannot silently diverge again — see verify_budget_policy.min_budget's docstring
-# for the rot that motivated this and
-# test_min_module_budget_is_derived_from_the_measured_worst_run for the guard
-# that makes it a property here.
+# cannot silently diverge again — see the docstring of
+# test_min_module_budget_is_derived_from_the_measured_worst_run below for the
+# rot that motivated this (task 3703) and for the guard that makes it a
+# property here.
 #
 # CORRECTED IN PLACE (task 4320): this used to call a LOCAL `_min_budget` copy
 # defined a few lines above, one of three spellings of a single derivation
@@ -417,10 +417,10 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
     had since recorded a 233.50s worst run of the VERBATIM command this module
     declares — so the yaml's own worst figure was gated by NOTHING, and the two
     sibling guards could only NAME the staleness in their comment blocks
-    (``test_scripts_module_config.py``'s ``MIN_MODULE_BUDGET_SECS`` comment and
-    ``verify_budget_policy.min_budget``'s docstring (by its history pointer), which inherited it from
-    ``test_module_verify_budgets.py``, both call it
-    out verbatim) rather than fail on it. Deriving the floor is what turns that
+    (``test_scripts_module_config.py``'s ``MIN_MODULE_BUDGET_SECS`` comment and,
+    at the time, the shared ``min_budget`` helper's docstring, which inherited
+    it from ``test_module_verify_budgets.py``, both called it out verbatim)
+    rather than fail on it. Deriving the floor is what turns that
     from a documented observation into a property.
 
     SCOPE (task 3703 amendment pass, CORRECTED IN PLACE by task 4320). This
