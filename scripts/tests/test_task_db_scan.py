@@ -1,15 +1,12 @@
-"""Tests for scripts/_task_db_scan.py — the shared plumbing extracted out of
-the four READ-ONLY tasks.db sweep scripts (tasks 3336 and 3616, following task
-3286's "~134 identical lines" finding).
+"""Tests for scripts/_task_db_scan.py — the shared plumbing of the READ-ONLY
+tasks.db sweep scripts (tasks 3336 and 3616, following task 3286's "~134
+identical lines" finding).
 
-Tier 1 (discovery: tasks_db_path / runs_db_path / decode_metadata /
-resolve_project_roots / discover_project_roots / discover_db_paths) is adopted
-by ALL FOUR sweep scripts — except decode_metadata, which is Tier 1 by SHAPE
-(pure, no per-script semantics) rather than by adoption count, and is used only
-by the two AUDIT scripts (task 4782). Tier 2 (leak-scanner CLI plumbing) is
-adopted by the two LEAK SCANNERS only; Tier 3 (audit-script CLI plumbing:
-run_audit_cli / sweep_project_roots / AuditExit / format_kv_line /
-format_coverage_block) by the two AUDIT scripts only. The split is
+Tier 1 is discovery: tasks_db_path / runs_db_path / decode_metadata /
+resolve_project_roots / discover_project_roots / discover_db_paths. Tier 2 is
+the leak-scanner CLI plumbing (run_scan_cli / sweep_databases / ScanExit).
+Tier 3 is the audit-script CLI plumbing (run_audit_cli / sweep_project_roots /
+AuditExit / format_kv_line / format_coverage_block). The Tier-2/Tier-3 split is
 load-bearing rather than cosmetic: Tier 2 sweeps db PATHS and accumulates
 MATCHES, Tier 3 sweeps project ROOTS and collects exactly one audit per root,
 which is why their exit-3 gates are spelled differently (see
@@ -19,13 +16,13 @@ Tier-2 sibling).
 connect_ro's own contract is pinned in shared/tests/test_tasks_db_readonly.py;
 this file keeps only the sweep tiers' handling of its refusal.
 
-Both audit scripts keep their own format_report/format_json/_build_parser,
-whose --min-fidelity filter, --project-id handling, object-shaped JSON, epilog
-wording and COVERAGE caveat/labels are genuinely different behaviour rather
-than duplication. Exit 3 is NOT one of those differences: task 3474 gave
-run_scan_cli the same "nothing was scanned, so this is not a clean run"
-semantics (see test_run_scan_cli_exits_3_when_every_db_is_unreadable below), so
-that exit code is shared by every tier rather than a differentiator.
+Each audit script keeps its own format_report/format_json/_build_parser, whose
+filters, JSON shape, epilog note and COVERAGE caveat/labels are genuinely
+different behaviour rather than duplication. Exit 3 is NOT one of those
+differences: task 3474 gave run_scan_cli the same "nothing was scanned, so
+this is not a clean run" semantics (see
+test_run_scan_cli_exits_3_when_every_db_is_unreadable below), so that exit
+code is shared by every tier rather than a differentiator.
 
 The precedence cases below are the consolidated single home for assertions
 that previously lived duplicated across test_scan_task_toolcall_leaks.py,
@@ -379,10 +376,11 @@ def test_decode_metadata_accepts_bytes():
 
 
 # ---------------------------------------------------------------------------
-# Tier 2 — leak-scanner CLI plumbing (the two leak scanners only).
+# Tier 2 — leak-scanner CLI plumbing.
 #
-# audit_wiped_metadata_files.py deliberately does NOT adopt this tier; see the
-# Tier 2 section comment in scripts/_task_db_scan.py for why.
+# Sweeps db PATHS into MATCHES. The audit scripts sweep ROOTS into one audit
+# each, so they use Tier 3 instead; see the Tier 2 section comment in
+# scripts/_task_db_scan.py.
 # ---------------------------------------------------------------------------
 
 class _Match(NamedTuple):
