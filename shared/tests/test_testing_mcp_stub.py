@@ -388,6 +388,20 @@ class TestToolsHandler:
         assert excinfo.value.kind is McpFailureKind.TOOL_ERROR
         assert "KeyError" in str(excinfo.value)
 
+    @pytest.mark.parametrize("answer", [[{"id": "esc-1"}], []], ids=["one-row", "empty"])
+    @pytest.mark.parametrize("stateful", [False, True], ids=["stateless", "stateful"])
+    def test_a_list_answer_is_the_payload_and_not_a_reply_dict(self, stateful, answer):
+        """A list is served as fastmcp serves a list-annotated tool, so the dict read refuses it."""
+        with (
+            StubMcpServer(stateful=stateful, tools=lambda name, arguments: answer) as server,
+            SyncMcpSession(server.url, client_name="stub-fidelity") as session,
+        ):
+            assert session.call_tool_payload("get_pending_escalations", {}) == answer
+            with pytest.raises(McpCallError) as excinfo:
+                session.call_tool("get_pending_escalations", {})
+
+        assert excinfo.value.kind is McpFailureKind.REPLY_SHAPE
+
 
 class TestListedTools:
     """``listed_tools=`` is what tools/list answers, as fused-memory lists its tools."""
