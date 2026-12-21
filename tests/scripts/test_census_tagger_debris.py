@@ -920,8 +920,8 @@ def test_the_censuss_own_opener_cannot_write(tmp_path):
 # record and never selects ``timestamp``, and every census classification is a
 # comparison against that timestamp. The LENS DEFINITION — which event types
 # carry a scope, under which payload key, at what fidelity — nonetheless stays
-# single-sourced in the audit; only the query differs. The first test below is
-# what holds that line.
+# single-sourced in _plan_scope.EVENT_PLAN_SOURCES (the table the audit also
+# reads); only the query differs. The first test below is what holds that line.
 # ---------------------------------------------------------------------------
 
 

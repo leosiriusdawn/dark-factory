@@ -1146,16 +1146,12 @@ def test_format_report_renders_every_coverage_line_verbatim():
 
 
 def test_format_coverage_is_the_block_format_report_prints():
-    """The public renderer IS the block the report embeds: the same caveat
-    first, then every row, contiguous — so a consumer printing
-    format_coverage (the repair) prints exactly what the audit prints."""
+    """The public renderer IS the block the report embeds, contiguous — so a
+    consumer printing format_coverage (the repair) prints exactly what the
+    audit prints. The caveat's wording is pinned once, by
+    test_format_report_renders_every_coverage_line_verbatim above."""
     block = format_coverage(_coverage())
 
-    assert block[:3] == [
-        "  COVERAGE (the candidate list above is an OBSERVABLE SUBSET, not the",
-        "  full damaged population — tasks with no recoverable plan scope are",
-        "  UNKNOWN, neither clean nor damaged):",
-    ]
     lines = format_report([_audit([])]).splitlines()
     start = lines.index(block[0])
     assert lines[start:start + len(block)] == block

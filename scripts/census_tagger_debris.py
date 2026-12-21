@@ -226,8 +226,8 @@ _SYNTHETIC_LOCK_PREFIX = "task-"
 class ScopeEvent(NamedTuple):
     """One timestamped event asserting a real file/module scope for a task.
 
-    ``fidelity`` carries the audit's own FIDELITY_* label, which stays
-    load-bearing here for the same reason it is there: a lock-level scope is a
+    ``fidelity`` carries the shared _plan_scope FIDELITY_* label, which stays
+    load-bearing here for the same reason it is in the audit: a lock-level scope is a
     MODULE set, not a plan.files list, and the two must never be conflated by a
     downstream repair.
 

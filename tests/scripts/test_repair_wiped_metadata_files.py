@@ -35,7 +35,8 @@ from pathlib import Path
 import pytest
 from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 
-# All three modules live in <repo>/scripts, which tests/scripts/conftest.py puts
+# All four modules (_plan_scope, _task_db_scan, the audit and the repair) live
+# in <repo>/scripts, which tests/scripts/conftest.py puts
 # on sys.path at collection time. As of task 3456, scripts/ is ALSO listed in
 # [tool.pyright] extraPaths in the root pyproject.toml — a precondition for the
 # `scripts` module's own declared type gate — so these imports resolve
