@@ -10,21 +10,11 @@ from __future__ import annotations
 import json
 
 import pytest
-from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
-    format_kv_line,
-)
+from _task_db_scan import format_kv_line
 from audit_manifest_descriptor_drift import (
     _COVERAGE_CAVEAT,
     _DISCOVERY_FAILED_NOTICE,
     _UNBOUND_CAVEAT,
-    EXIT_DRIFT,
-    EXIT_NO_ROOT,
-    EXIT_NOTHING_AUDITED,
-    EXIT_OK,
     _is_dirty,
     audit_project,
     format_json,
@@ -565,16 +555,6 @@ def test_main_json_carries_unbound_labels_with_their_liveness(tmp_path, make_tas
     (project,) = json.loads(result.stdout)["projects"]
     assert [(row["task_id"], row["label"], row["is_live"])
             for row in project["unbound_labels"]] == [(7, "omega", False), (8, "psi", True)]
-
-
-def test_exit_constants_alias_the_shared_tier_3_codes():
-    """The per-script NAMES survive; the VALUES have ONE home.
-
-    Keeps the aliases honest, exactly as the sibling audit's counterpart does:
-    a local re-spelling would drift from what run_audit_cli actually returns.
-    """
-    assert (EXIT_OK, EXIT_DRIFT, EXIT_NO_ROOT, EXIT_NOTHING_AUDITED) == (
-        AUDIT_EXIT_OK, AUDIT_EXIT_FINDINGS, AUDIT_EXIT_NO_ROOT, AUDIT_EXIT_NOTHING_AUDITED)
 
 
 # ---------------------------------------------------------------------------

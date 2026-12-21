@@ -32,6 +32,8 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+from _exit_table import render_exit_table
+
 # The plan-scope decoders and event lens, shared with the census and the repair.
 from _plan_scope import (
     EVENT_PLAN_SOURCES,
@@ -42,7 +44,7 @@ from _plan_scope import (
 )
 
 # Tier 1 (tasks.db discovery) and Tier 3 (audit-script CLI plumbing: the roots
-# loop, the warn-and-continue skip, the exit-code ladder and the two reporting
+# loop, the warn-and-continue skip, the AuditExit ladder and the two reporting
 # layout primitives), shared with audit_combine_gate_marker_loss.py as of task
 # 3616. Tier 2 is the LEAK-SCANNER skeleton and does not apply here — it sweeps
 # db paths and accumulates matches, not one audit per project root.
@@ -50,8 +52,11 @@ from _plan_scope import (
 # This module deliberately keeps its own format_report/format_json/_build_parser:
 # its --min-fidelity filter, its object-shaped JSON, its epilog wording and its
 # COVERAGE caveat/labels are genuinely different behaviour, not duplication.
-# Exit 3 is NOT among those differences any more — it is Tier 3's, shared.
+# What exit 0 and 1 mean is this script's (EXIT_MEANINGS); 2 and 3 are
+# AuditExit's, shared.
 from _task_db_scan import (
+    AuditExit,
+    audit_exit_meanings,
     format_coverage_block,
     format_kv_line,
     run_audit_cli,
@@ -800,6 +805,13 @@ _MIN_FIDELITY_CHOICES = {
 }
 
 
+# This script's AuditExit meanings, rendered into --help.
+EXIT_MEANINGS = audit_exit_meanings(
+    ok="audited, no candidates",
+    findings="at least one candidate found",
+)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -809,12 +821,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "task, event, or plan record. Remediation is a separate, "
             "individually-reviewed follow-up."
         ),
-        epilog=(
-            "exit codes: 0 = audited, no candidates; 1 = at least one "
-            "candidate found; 2 = no project root resolved to a readable "
-            "tasks.db; 3 = roots resolved but every one failed to audit, so "
-            "NOTHING was scanned (never treat 3 as a clean run)."
-        ),
+        epilog=render_exit_table(EXIT_MEANINGS),
     )
     parser.add_argument(
         "--project-root", dest="project_roots", action="append",
@@ -871,18 +878,11 @@ def _is_dirty(audits: list[ProjectAudit]) -> bool:
     return any(a.candidates for a in audits)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> AuditExit:
     """CLI entry point.
 
-    Exit codes: 0 = audited, no candidates; 1 = at least one candidate found;
-    2 = no project root resolved to a readable tasks.db; 3 = roots resolved
-    but EVERY one of them failed to audit, so NOTHING was scanned.
-
-    3 exists because 0 would otherwise be returned for two opposite outcomes —
-    "audited everything, found nothing" and "audited nothing at all" — and a
-    CI/cron consumer reading only the exit code would take a total failure for
-    a clean run. That is exactly the silent fail-soft this module refuses to do
-    (see the module docstring).
+    Exit codes: :class:`_task_db_scan.AuditExit`, with this script's meanings
+    in :data:`EXIT_MEANINGS` (rendered into --help).
 
     A single unreadable project (a corrupt/locked tasks.db) does NOT abort the
     sweep: it is logged to stderr and skipped so every other project is still

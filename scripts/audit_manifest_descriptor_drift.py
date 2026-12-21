@@ -103,9 +103,10 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 
 import _checkout as _checkout
+from _exit_table import render_exit_table
 
 # Tier 1 (tasks.db discovery) and Tier 3 (audit-script CLI plumbing: the roots
-# loop, the warn-and-continue skip, the exit-code ladder and the two reporting
+# loop, the warn-and-continue skip, the AuditExit ladder and the two reporting
 # layout primitives), imported as a flat sibling and shared with
 # audit_combine_gate_marker_loss.py / audit_wiped_metadata_files.py. Tier 2 is
 # the LEAK-SCANNER skeleton and does not apply here — it sweeps db paths and
@@ -116,10 +117,8 @@ import _checkout as _checkout
 # tests shell out to the script path and resolve this import solely because a
 # DIRECTLY-EXECUTED script puts its own directory at sys.path[0].
 from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
+    AuditExit,
+    audit_exit_meanings,
     decode_metadata,
     format_coverage_block,
     format_kv_line,
@@ -1354,22 +1353,20 @@ def _is_dirty(audits: list[ProjectAudit]) -> bool:
     )
 
 
-# The per-script NAMES survive because this script's epilog wording is its own,
-# but the VALUES have ONE home: the returns live in _task_db_scan.run_audit_cli,
-# so a local re-spelling would drift from what actually gets returned. The
-# label-binding direction changed what makes a run dirty (_is_dirty), not these
-# values. test_exit_constants_alias_the_shared_tier_3_codes keeps them honest.
-EXIT_OK = AUDIT_EXIT_OK                            # swept; no drift, no LIVE
-                                                   # unbound label and no stale
-                                                   # signal binding
-EXIT_DRIFT = AUDIT_EXIT_FINDINGS                   # a drifted descriptor, a
-                                                   # LIVE unbound label, a stale
-                                                   # signal binding, or a
-                                                   # failed manifest discovery
-EXIT_NO_ROOT = AUDIT_EXIT_NO_ROOT                  # no project root resolved to
-                                                   # a readable tasks.db
-EXIT_NOTHING_AUDITED = AUDIT_EXIT_NOTHING_AUDITED  # roots resolved but EVERY
-                                                   # one failed to audit
+# This script's AuditExit meanings, rendered into --help.
+EXIT_MEANINGS = audit_exit_meanings(
+    ok=(
+        "swept, every compared descriptor agrees, no unbound label is live "
+        "and no signal binding is stale"
+    ),
+    findings=(
+        "at least one drifted descriptor, OR a LIVE unbound label (its task "
+        "not yet done or cancelled; a historical one is reported but does not "
+        "count), OR a stale signal binding, OR the manifest corpus could not "
+        "be enumerated (an empty corpus and a clean corpus are "
+        "indistinguishable in the finding count, and only one is good news)"
+    ),
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1392,16 +1389,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "separate, individually-reviewed edit."
         ),
         epilog=(
-            "exit codes: 0 = swept, every compared descriptor agrees, no "
-            "unbound label is live and no signal binding is stale; 1 = at "
-            "least one drifted descriptor, OR a LIVE unbound label (its task "
-            "not yet done or cancelled; a historical one is reported but does "
-            "not count), OR a stale signal binding, OR the manifest "
-            "corpus could not be enumerated (an empty corpus and a clean "
-            "corpus are indistinguishable in the finding count, and only one "
-            "is good news); 2 = no project root resolved to a readable "
-            "tasks.db; 3 = roots resolved but every one failed to audit, so "
-            "NOTHING was swept (never treat 3 as a clean run). A drift row "
+            f"{render_exit_table(EXIT_MEANINGS)} A drift row "
             "means the two spellings DISAGREE -- it is not a claim that either "
             "one passes. An unbound label is not by itself a defect -- a "
             "sidecar may deliberately omit one."
@@ -1473,24 +1461,14 @@ def _warn_manifest_root_across_roots(
         )
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> AuditExit:
     """CLI entry point: sweep both directions, descriptor drift (sidecar -> task)
     and label binding (task -> sidecar), for every resolved project root.
 
-    Exit codes: 0 = swept, every compared descriptor agrees, no unbound label
-    is live and no signal binding is stale; 1 = a drifted descriptor, a LIVE
-    unbound label, a stale signal binding, OR a manifest corpus that could not
-    be enumerated; 2 = no project root resolved
-    to a readable tasks.db; 3 = roots resolved but EVERY one failed to audit,
-    so NOTHING was swept. A historical unbound label (its task done or
-    cancelled) is reported but never makes the run dirty — see
-    :func:`_is_dirty`.
-
-    3 exists because 0 would otherwise be returned for two opposite outcomes —
-    "swept everything, found nothing" and "swept nothing at all" — and a
-    CI/cron consumer reading only the exit code would take a total failure for
-    a clean run. That is exactly the silent fail-soft this module refuses to do
-    (see the module docstring).
+    Exit codes: :class:`_task_db_scan.AuditExit`, with this script's meanings
+    in :data:`EXIT_MEANINGS` (rendered into --help). A historical unbound label
+    (its task done or cancelled) is reported but never makes the run dirty —
+    see :func:`_is_dirty`.
 
     1 covers the failed-discovery case for the SAME reason, one level down: a
     root whose `git ls-files` failed produces zero findings, and zero findings

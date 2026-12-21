@@ -87,6 +87,7 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 import _checkout as _checkout
+from _exit_table import render_exit_table
 
 # Tier 1 (tasks.db discovery). The flat-sibling import contract the exemplar
 # records applies verbatim: _task_db_scan.py must stay a flat sibling in
@@ -94,10 +95,8 @@ import _checkout as _checkout
 # tests shell out to the script path and resolve this import solely because a
 # DIRECTLY-EXECUTED script puts its own directory at sys.path[0].
 from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
+    AuditExit,
+    audit_exit_meanings,
     decode_metadata,
     format_coverage_block,
     format_kv_line,
@@ -1240,20 +1239,15 @@ def format_json(audits: list[ProjectAudit]) -> str:
 # CLI
 # ---------------------------------------------------------------------------
 
-# ALIASES, never re-spellings. The returns live in _task_db_scan.run_audit_cli,
-# so a local `EXIT_OK = 0` could drift from what actually gets returned while
-# the epilog below kept promising 0 — exactly the drift
-# test_exit_constants_alias_the_shared_tier_3_codes exists to catch, here and
-# in audit_combine_gate_marker_loss.py.
-EXIT_OK = AUDIT_EXIT_OK                        # audited; no ACTIONABLE defect
-EXIT_DEFECTS = AUDIT_EXIT_FINDINGS             # a broken, vacuous-live-gate or
-                                               # unwired-live-gate descriptor,
-                                               # or an actionable stale path,
-                                               # was found
-EXIT_NO_ROOT = AUDIT_EXIT_NO_ROOT              # no project root resolved to a
-                                               # readable tasks.db
-EXIT_NOTHING_AUDITED = AUDIT_EXIT_NOTHING_AUDITED  # roots resolved but EVERY
-                                                   # one failed to audit
+# This script's AuditExit meanings, rendered into --help.
+EXIT_MEANINGS = audit_exit_meanings(
+    ok="audited, no ACTIONABLE defect",
+    findings=(
+        "at least one actionable defect (broken, a vacuous live gate, an "
+        "unwired live gate, or a stale path on a live producer or on a done "
+        "one with open dependents)"
+    ),
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1272,12 +1266,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Remediation is a separate, individually-reviewed follow-up."
         ),
         epilog=(
-            "exit codes: 0 = audited, no ACTIONABLE defect; 1 = at least one "
-            "actionable defect (broken, a vacuous live gate, an unwired live "
-            "gate, or a stale path on a live producer or on a done one with "
-            "open dependents); 2 = no project root resolved to a readable tasks.db; "
-            "3 = roots resolved but every one failed to audit, so NOTHING was "
-            "swept (never treat 3 as a clean run). Superseded, unevaluable, "
+            f"{render_exit_table(EXIT_MEANINGS)} Superseded, unevaluable, "
             "delivered, inert and stamped forward-looking rows, and report-only "
             "stale paths, are reported in full but never affect the exit code."
         ),
@@ -1339,14 +1328,11 @@ def _is_dirty(audits: list[ProjectAudit]) -> bool:
     ) or any(f.actionable for a in audits for f in a.stale_paths)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> AuditExit:
     """CLI entry point.
 
-    Exit codes: 0 = audited, no actionable defect; 1 = at least one
-    ``broken``, ``vacuous_live_gate`` or ``unwired_live_gate`` descriptor, or
-    an actionable stale path; 2 = no project root resolved to a readable tasks.db; 3 = roots resolved
-    but every one failed to audit, so NOTHING was swept (never treat 3 as a
-    clean run).
+    Exit codes: :class:`_task_db_scan.AuditExit`, with this script's meanings
+    in :data:`EXIT_MEANINGS` (rendered into --help).
 
     A thin delegation to :func:`_task_db_scan.run_audit_cli` (Tier 3), shared
     with audit_combine_gate_marker_loss.py and audit_wiped_metadata_files.py.

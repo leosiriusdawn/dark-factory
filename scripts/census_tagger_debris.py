@@ -1328,14 +1328,15 @@ def write_artifacts(report: dict, json_path: Path, md_path: Path) -> tuple[Path,
 # WHY THIS SCRIPT KEEPS ITS OWN EXIT LADDER instead of routing through
 # _task_db_scan.run_audit_cli, whose Tier-3 skeleton it otherwise adopts.
 #
-# run_audit_cli returns AUDIT_EXIT_FINDINGS=1 whenever its is_dirty predicate
+# run_audit_cli returns AuditExit.FINDINGS (1) whenever its is_dirty predicate
 # fires, meaning "the read-only sweep found something dirty". THE CENSUS ALWAYS
 # FINDS RECORDS — 507 measured across the six corpora at plan time — so routing
 # through it would make task 4525's mandated user-observable signal,
 # "re-running the script reproduces the counts (exit 0)", structurally
-# unreachable. That is the identical exit-1 SEMANTIC collision
-# ``scripts/_task_db_scan.py``'s module docstring (reason 3) already records as
-# one of the four reasons repair_wiped_metadata_files.py keeps its own ladder.
+# unreachable. That is the identical exit-1 SEMANTIC collision task 3817's
+# record (plans/review-all-s25-scripts-instruments-prd.md D12, blocker 3)
+# names as one of the four reasons repair_wiped_metadata_files.py keeps its own
+# ladder.
 # run_audit_cli additionally prints its rendered report unconditionally and has
 # nowhere to write artifacts.
 #
@@ -1343,8 +1344,8 @@ def write_artifacts(report: dict, json_path: Path, md_path: Path) -> tuple[Path,
 # synchronous warn-and-continue loop whose one-result-per-root-or-raise
 # contract census_project satisfies exactly.
 #
-# 0/2/3 stay in NUMERIC LOCKSTEP with AUDIT_EXIT_*, enforced by a test that
-# imports those constants, so renumbering either copy fails CI instead of
+# 0/2/3 stay in NUMERIC LOCKSTEP with _task_db_scan.AuditExit, enforced by a
+# test that imports that enum, so renumbering either copy fails CI instead of
 # drifting silently. 1 deliberately diverges in MEANING, as described above.
 #
 # ONE CODE IS SHARED WITH argparse, KNOWINGLY: a usage error (an unknown flag,

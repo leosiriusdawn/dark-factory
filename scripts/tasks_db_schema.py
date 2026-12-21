@@ -57,7 +57,7 @@ from shared.tasks_db_readonly import TABLE_NAMES_SQL, TaskDbUnreadable, connect_
 _GIT_TIMEOUT_SECS = 30
 
 EXIT_OK = 0
-# "I could not read a store" — 3, matching _task_db_scan.AUDIT_EXIT_NOTHING_AUDITED,
+# "I could not read a store" — 3, matching _task_db_scan.AuditExit.NOTHING_AUDITED,
 # whose semantics are the same "nothing was read, so this is not a clean run".
 # NOT 2: argparse spends that code on its own usage errors (measured), so a
 # scripted caller reading 2 could not tell a mistyped flag from an unreadable
