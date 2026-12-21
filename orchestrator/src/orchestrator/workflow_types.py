@@ -127,12 +127,16 @@ class TerminalReport:
     report was built (BLOCKED for a ``_mark_blocked`` exit; the still-current
     working phase for a REQUEUED exit that never transitions) — this is the
     field SM-2's ``report.phase == machine.state`` invariant is checked
-    against. ``blocked_from_phase`` is a DISTINCT field: the PRE-block
-    WORKING phase (e.g. ``VERIFY``/``REVIEW``) snapshotted immediately before
-    ``_mark_blocked`` calls ``_enter_phase(BLOCKED)``. It defaults to
-    ``None`` (clean DONE/CANCELLED exits, and every pre-existing
-    construction site) and is what the harness maps ``TaskReport.block_phase``
-    from, so the optimistic-path auto-eval phase gate
+    against. ``blocked_from_phase`` is a DISTINCT field: the WORKING phase
+    the exit left. For BLOCKED that is the pre-block phase (e.g.
+    ``VERIFY``/``REVIEW``) snapshotted immediately before ``_mark_blocked``
+    calls ``_enter_phase(BLOCKED)``; for REQUEUED it is the current phase;
+    for a hard or soft cancel caught by ``TaskWorkflow.run``'s
+    ``WorkflowCancelled`` catch it is the phase the cancel interrupted, read
+    before the machine is driven to CANCELLED. It is ``None`` on a clean DONE
+    exit, including a soft cancel that observed a done row. It is what the
+    harness maps ``TaskReport.block_phase`` from, so the optimistic-path
+    auto-eval phase gate
     (``config.auto_eval_phases``) keeps matching plan/execute/verify/review
     blocks instead of seeing the terminal ``'blocked'`` state (REVIEW-CYCLE-1
     fix — see that design decision).
