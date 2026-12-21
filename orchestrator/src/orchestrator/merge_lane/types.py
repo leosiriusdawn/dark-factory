@@ -2772,16 +2772,16 @@ def escalation_policy(kind: BenchKind, *, sticky: bool) -> EscalationTiming:
     """When a bench of *kind* files its L1 (design D6).
 
     A power bench never does: the host is healthy and recovers on its own.
-    A disk bench is 'timed': filed once the host has stayed below its floor
-    for the low-disk knob, since a benched host's streak no longer moves.
-    A wire-shape skew is filed at once.  So is a sticky bench: it can no
-    longer clear itself, so the ladder's wait would buy nothing.
+    A sticky bench, skew or disk, is filed at once: it can no longer clear
+    itself, so any wait would buy nothing.  So is a wire-shape skew.  Any
+    other disk bench is 'timed': filed once the host has stayed below its
+    floor for the low-disk knob, since a benched host's streak no longer moves.
     """
     if kind == 'power':
         return 'never'
-    if kind == 'host_disk_pressure':
-        return 'timed'
-    return 'immediate' if sticky or kind == 'wire_shape' else 'ladder'
+    if sticky or kind == 'wire_shape':
+        return 'immediate'
+    return 'timed' if kind == 'host_disk_pressure' else 'ladder'
 
 
 class RecoveryEvidence(StrEnum):
@@ -2832,14 +2832,18 @@ class _HostUnavailability:
     reason              : why the host is out: str(exc) from the RunnerUnavailable
                           that set ``kind``, or a 'power' bench's latest battery
                           reading (or, once its read cannot reach it, since
-                          when it is unreachable).
+                          when it is unreachable; a 'disk' bench's reprobe
+                          says the same, and then its latest reading).
     kind                : what benched the host; a 'skew'- or 'power'-class kind
                           is never downgraded to 'transport' within the episode.
     identity            : both gate identities, when a handshake mismatched.
     sticky              : no automatic readmit until an operator clear or a
-                          restart (the second skew bench of one host and sha).
-    unreached_since     : when a 'power' bench's battery read first failed to
-                          reach the host, until a read reaches it again.
+                          restart (the second skew bench of one host and sha,
+                          or a disk bench after a floor-0 disk readmission on
+                          that sha).
+    unreached_since     : when a 'power' bench's battery read, or a 'disk'
+                          bench's reprobe, first failed to reach the host,
+                          until a read reaches it again.
     """
 
     streak: int

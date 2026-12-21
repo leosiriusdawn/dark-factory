@@ -3646,8 +3646,12 @@ never waived. Re-read the reason when its `observed` value changes.
 
 **The disk floor** (task 7038). `min_free_disk_gib` on a roster project
 entry, or on an inline `verify_runners` entry, is the free space a host must
-keep for that project's verifies. `0`, the default, turns it off: nothing is
-measured and the verify command line is unchanged. It is restart-tier. The
+keep for that project's verifies. `0`, the default, turns the refusal off:
+the verify command line is unchanged and no verify is refused. A host benched
+`disk` for a disk-full red is still re-probed with `host-disk`, but against
+a floor of 0 that reading measures nothing and readmits it at the next sweep;
+so its next disk bench on the same deployed code is sticky (see the `disk`
+bullet below). Task 13252 sets the real floors. It is restart-tier. The
 host measures its own `worktree_base` volume as the verify user, which gives
 the non-root figure. The ext4 reserve makes that smaller than root's `df`.
 It is distinct from `disk_footprint_gib`, the provision-time check that sums
@@ -3708,11 +3712,19 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   `disk_full`. It takes no new verify, and work falls back to local. Re-probed
   by `orchestrator host-disk` through the gate; it is readmitted once free
   space is at least the runner's floor, then through the battery check like
-  every automatic readmission. It is never sticky, and a skew bench is never
-  downgraded to it. Its L1 is category `verify_host_low_disk`, sentinel
-  `__verify_host_low_disk__<host>`, filed only after the host has been below
-  its floor for `verify_host_low_disk_escalate_after_secs` (default 1800 s,
-  `0` = never), and resolved on re-admission or at a restart.
+  every automatic readmission. A skew bench is never downgraded to it. A disk
+  bench is sticky when the host was last readmitted on a floor-0 reading on
+  the same deployed sha: that probe measured nothing, so a host that really
+  is full would otherwise come back every sweep, fail one more remote verify
+  and never alarm. A sticky disk bench is not re-probed and files its L1 at
+  once, like a second skew bench. With a floor a repeat bench is not sticky.
+  If the reprobe gets no reading and `ssh true` fails too, the bench stays
+  `disk` (the host must still read its floor to come back), but its `reason`
+  says since when the host is unreachable, and so does its L1. Its L1 is
+  category `verify_host_low_disk`, sentinel `__verify_host_low_disk__<host>`,
+  filed only after the host has been below its floor for
+  `verify_host_low_disk_escalate_after_secs` (default 1800 s, `0` = never),
+  or at once when sticky, and resolved on re-admission or at a restart.
 - **`divergence`**: held after the land-time cross-check found a local/remote
   verdict divergence (the drift check never benches a host). Its `reason`
   names the cross-check that benched it (merge commit, task, and both arms'
@@ -3728,7 +3740,9 @@ promoted from them, that its predecessor left open for every host in its `verify
 config (task 7275). The resolution names the restart, and no
 `verify_host_recovered` event is emitted, since nothing observed the host
 recover. If the host is still unreachable, skewed or below its disk floor,
-this process benches it again and files a fresh L1 on the usual ladder. A host no longer in this
+this process benches it again and files a fresh L1 on that class's own
+timing: the ladder for unreachability and skew, the low-disk knob for a disk
+bench. A host no longer in this
 project's runner list is not covered, whether the host was dropped from the
 roster or only this project's entry under it was removed.
 

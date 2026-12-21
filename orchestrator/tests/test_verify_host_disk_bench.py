@@ -22,13 +22,14 @@ from typing import Any, ClassVar
 import pytest
 from _gate_fixtures import TEST_DEPLOYED_SHA, TEST_DF_REMOTE, TEST_GATE_ROOT, gated_remote_runner
 from _merge_lane_fakes import FakeClock
+from _verify_host_fakes import HostBenchEvents
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.env_probe_seam import EnvProbeSeam
-from orchestrator.event_store import EventStore, EventType
+from orchestrator.event_store import EventType
 from orchestrator.host_disk import HostDiskReading
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.types import escalation_policy
@@ -47,6 +48,8 @@ _HOST = 'laptop'
 _GIB = 2**30
 _LOW = HostDiskReading('/w', 5 * _GIB, 66 * _GIB)
 _ENOUGH = HostDiskReading('/w', 66 * _GIB, 66 * _GIB)
+# A runner with no floor: its reading is never below it, so it measures nothing.
+_UNFLOORED = HostDiskReading('/w', 5 * _GIB, 0)
 
 
 class _Remote:
@@ -58,6 +61,7 @@ class _Remote:
         self.name = name
         self.probes: list[str] = []
         self.disk: HostDiskReading | None = _LOW
+        self.reachable = True
         self.power_supply = ''
 
     async def disk_reading(self) -> HostDiskReading | None:
@@ -72,7 +76,7 @@ class _Remote:
 
     async def health(self) -> bool:
         self.probes.append('health')
-        return True
+        return self.reachable
 
     async def ensure_gate(self, *, event_store: Any = None, task_id: str | None = None) -> None:
         self.probes.append('ensure')
@@ -104,25 +108,11 @@ class _SshRemote(RemoteRunner):
         return None
 
 
-class _Events(EventStore):
-    """An EventStore that keeps what is emitted instead of writing it."""
-
-    def __init__(self) -> None:
-        object.__init__(self)
-        self.events: list[tuple[Any, dict[str, Any]]] = []
-
-    def emit(self, event_type: Any, *, data: dict[str, Any] | None = None, **_: Any) -> None:
-        self.events.append((event_type, dict(data or {})))
-
-    def of(self, event_type: Any) -> list[dict[str, Any]]:
-        return [data for kind, data in self.events if kind == event_type]
-
-
 class _Scene:
     def __init__(self, tmp_path: Path, *, remote: Any = None, **knobs: Any) -> None:
         self.tmp_path = tmp_path
         self.clock = FakeClock()
-        self.events = _Events()
+        self.events = HostBenchEvents()
         self.escalations = EscalationQueue(tmp_path / 'escalations')
         self.remote = _Remote(_HOST) if remote is None else remote
         self.config = OrchestratorConfig.model_validate({
@@ -267,6 +257,70 @@ async def test_a_second_disk_bench_after_a_readmit_is_not_sticky(scene: _Scene) 
     assert scene.row()['sticky'] is False
 
 
+async def _readmitted_on_a_floor_zero_reading(scene: _Scene) -> None:
+    scene.bench()
+    scene.remote.disk = _UNFLOORED
+    await scene.sweep()
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_a_disk_bench_after_a_floor_zero_readmit_is_sticky_and_never_reprobed(
+    scene: _Scene,
+) -> None:
+    await _readmitted_on_a_floor_zero_reading(scene)
+
+    scene.bench()
+    for _ in range(3):
+        await scene.sweep()
+
+    assert scene.row()['sticky'] is True
+    assert scene.handed_out() is None
+    assert scene.remote.probes == ['disk']
+
+
+@pytest.mark.asyncio
+async def test_an_operator_clear_forgets_the_floor_zero_readmit(scene: _Scene) -> None:
+    await _readmitted_on_a_floor_zero_reading(scene)
+    scene.bench()
+
+    await scene.quarantine.clear(_HOST)
+    scene.bench()
+
+    assert scene.row()['sticky'] is False
+
+
+@pytest.mark.asyncio
+async def test_a_disk_probe_that_cannot_reach_the_host_says_so_and_stays_in_the_disk_class(
+    scene: _Scene,
+) -> None:
+    scene.bench()
+    scene.remote.disk, scene.remote.reachable = None, False
+
+    await scene.sweep()
+
+    row = scene.row()
+    assert row['quarantine_class'] == 'disk'
+    assert row['reason'].startswith('unreachable since ')
+    assert 'host_disk_pressure bench' in row['reason']
+    assert scene.remote.probes == ['disk', 'health']
+
+    scene.remote.disk, scene.remote.reachable = _LOW, True
+    await scene.sweep()
+
+    assert scene.row()['reason'] == f'{_HOST!r} is below its disk floor: {_LOW.describe()}'
+
+
+@pytest.mark.asyncio
+async def test_a_reachable_host_with_no_disk_reading_keeps_its_reason(scene: _Scene) -> None:
+    scene.bench()
+    scene.remote.disk = None
+
+    await scene.sweep()
+
+    assert scene.row()['reason'] == 'host_disk_pressure bench'
+
+
 # ---------------------------------------------------------------------------
 # Design D6's no-downgrade rule (types.py::replaces_bench), driven through bench
 # ---------------------------------------------------------------------------
@@ -376,6 +430,10 @@ def _disk_bench(scene: _Scene) -> None:
 
 def test_a_disk_bench_files_its_l1_on_time_alone() -> None:
     assert escalation_policy('host_disk_pressure', sticky=False) == 'timed'
+
+
+def test_a_sticky_disk_bench_files_its_l1_at_once() -> None:
+    assert escalation_policy('host_disk_pressure', sticky=True) == 'immediate'
 
 
 def test_a_disk_episode_is_due_only_once_it_has_lasted_the_knob(alarm_scene: _Scene) -> None:
@@ -531,3 +589,36 @@ async def test_a_zero_knob_never_files_a_low_disk_l1(tmp_path: Path) -> None:
 
     assert scene.pending(_LOW_DISK) == []
     assert scene.escalations.get_pending() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('knob', [1800, 0])
+async def test_a_sticky_disk_bench_files_its_l1_at_once_whatever_the_knob(
+    tmp_path: Path, knob: int,
+) -> None:
+    scene = _Scene(tmp_path, **{**_ALARM_KNOBS, 'verify_host_low_disk_escalate_after_secs': knob})
+    await _readmitted_on_a_floor_zero_reading(scene)
+
+    _disk_bench(scene)
+
+    [alarm] = scene.pending(_LOW_DISK)
+    assert 'sticky' in alarm.summary
+    assert 'NOT re-admitted automatically' in alarm.detail
+    assert f'clear_verify_host_quarantine(host={_HOST!r})' in alarm.suggested_action
+
+
+@pytest.mark.asyncio
+async def test_a_low_disk_l1_says_when_the_disk_reprobe_could_not_reach_the_host(
+    alarm_scene: _Scene,
+) -> None:
+    start = alarm_scene.clock.now()
+    _disk_bench(alarm_scene)
+    alarm_scene.remote.disk, alarm_scene.remote.reachable = None, False
+
+    await alarm_scene.sweep_at(start + 1800)
+
+    [alarm] = alarm_scene.pending(_LOW_DISK)
+    assert alarm.summary.startswith(f'Remote verify host {_HOST!r} below its disk floor')
+    assert 'unreachable since' in alarm.summary
+    assert 'could not reach the host' in alarm.detail
+    assert alarm_scene.pending(_UNREACHABLE) == []

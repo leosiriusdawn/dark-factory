@@ -32,6 +32,7 @@ from typing import Any, TypeVar
 from orchestrator.config import OrchestratorConfig
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.merge_lane.gate_reaper_watch import GateReaperWatch
 from orchestrator.merge_lane.liveness import (
     _alarm_verify_host_skew,
@@ -203,6 +204,11 @@ class HostQuarantine:
         # (task 6565, design D6).  A readmit pops the tracker entry, so the
         # count that makes a host's second skew bench sticky lives here.
         self._skew_benches: dict[tuple[str, str | None], int] = {}
+        # The (host, deployed sha) pairs whose disk bench passed its reprobe on
+        # a floor-0 reading, which measures nothing (task 7038): the host's next
+        # disk bench on that sha is sticky (_open_disk_bench).  Kept across
+        # tracker episodes like the skew count.
+        self._disk_probes_without_a_floor: set[tuple[str, str | None]] = set()
         # When _reap_idle_gates last launched the remote gate and worktree reapers.
         self._last_gate_reap_at: float | None = None
         # Task 8520: judges each launch's reap-stamp reading per host.
@@ -309,7 +315,9 @@ class HostQuarantine:
         A 'skew'-class *kind* (:func:`quarantine_class`) that opens a skew bench
         counts toward the host's sticky bound (:meth:`_open_skew_bench`).  The
         entry's kind, reason and identity are then set iff :func:`replaces_bench`
-        says *kind* replaces the entry's kind (design D6's no-downgrade rule).
+        says *kind* replaces the entry's kind (design D6's no-downgrade rule);
+        a 'disk' *kind* that so opens a disk bench may make it sticky
+        (:meth:`_open_disk_bench`).
 
         Returns whether the caller should alarm (:meth:`_alarm_due`): the entry's
         :meth:`_HostUnavailability.alarm_due` against this lane's streak and
@@ -324,6 +332,8 @@ class HostQuarantine:
         if quarantine_class(kind) == 'skew' and quarantine_class(entry.kind) != 'skew':
             self._open_skew_bench(host, entry)
         if replaces_bench(kind, entry.kind):
+            if quarantine_class(kind) == 'disk' and quarantine_class(entry.kind) != 'disk':
+                self._open_disk_bench(host, entry)
             entry.kind, entry.reason, entry.identity = kind, reason, identity
         return self._alarm_due(entry, now)
 
@@ -352,6 +362,20 @@ class HostQuarantine:
         key = (host, self._deployed_code_sha())
         self._skew_benches[key] = self._skew_benches.get(key, 0) + 1
         entry.sticky = self._skew_benches[key] >= 2
+
+    def _open_disk_bench(self, host: str, entry: _HostUnavailability) -> None:
+        """Make a new disk bench of *host* sticky if it passed a floor-0 disk probe on this deployed sha.
+
+        With no floor the disk reprobe measures nothing and re-admits on its
+        first reading, so a host whose disk really is full, benched for a
+        disk-full red, would come back at the next sweep, spend one more
+        remote verify and be benched again, with no L1 ever due (task 7038).
+        The disk bench that follows such a readmission means the cause
+        survived it: like the second skew bench (design D6) it is not re-probed,
+        files its L1 at once, and waits for an operator clear or a restart.
+        With a floor the reprobe is a measurement, so a repeat bench is not sticky.
+        """
+        entry.sticky = (host, self._deployed_code_sha()) in self._disk_probes_without_a_floor
 
     def _record_runner_recovered(self, host: str) -> None:
         """Clear the unavailability tracker entry for *host* (idempotent).
@@ -969,16 +993,50 @@ class HostQuarantine:
     async def _ssh_health_evidence(runner: Any) -> RecoveryEvidence | None:
         return RecoveryEvidence.SSH_HEALTH_PROBE if await runner.health() else None
 
-    @staticmethod
-    async def _disk_evidence(name: str, runner: Any) -> RecoveryEvidence | None:
+    async def _disk_evidence(self, name: str, runner: Any) -> RecoveryEvidence | None:
+        """``HOST_DISK_PROBE`` once *name* reads at least its floor free, else None.
+
+        A pass on a floor-0 reading is remembered for :meth:`_open_disk_bench`.
+        A probe that gets no reading asks ``runner.health()`` (``ssh true``)
+        whether the host is reachable at all; when it is not, the bench's
+        reason says since when (:func:`_note_probe_unreached`), so its L1 does
+        not blame the disk alone.  A later reading puts that reading in the
+        reason instead.  The bench stays in the 'disk' class either way: the
+        host must still read its floor to come back.
+        """
         reading = await runner.disk_reading()
         if reading is not None and not reading.below_floor:
+            if reading.floor_bytes == 0:
+                self._disk_probes_without_a_floor.add((name, self._deployed_code_sha()))
             return RecoveryEvidence.HOST_DISK_PROBE
+        if reading is None and not await runner.health():
+            self._note_disk_probe_unreached(name)
+        elif reading is not None:
+            self._note_disk_probe_reached(name, reading)
         logger.info(
             'reprobe: disk-benched host %r is still below its floor: %s',
             name, 'no reading' if reading is None else reading.describe(),
         )
         return None
+
+    def _disk_entry(self, name: str) -> _HostUnavailability | None:
+        """*name*'s tracker entry if it is still a disk bench after the probe's awaits, else None."""
+        entry = self._runner_unavailable.get(name)
+        return entry if entry is not None and quarantine_class(entry.kind) == 'disk' else None
+
+    def _note_disk_probe_unreached(self, name: str) -> None:
+        entry = self._disk_entry(name)
+        if entry is not None:
+            _note_probe_unreached(
+                entry, 'the disk probe got no reading and `ssh true` failed', self._clock.now(),
+                last='before that',
+            )
+
+    def _note_disk_probe_reached(self, name: str, reading: HostDiskReading) -> None:
+        entry = self._disk_entry(name)
+        if entry is not None and entry.unreached_since is not None:
+            entry.reason = f'{name!r} is below its disk floor: {reading.describe()}'
+            entry.unreached_since = None
 
     async def _readmit_benched_host(
         self, allocator: HostAllocator, name: str, runner: Any, now: float, *,
@@ -1159,6 +1217,7 @@ class HostQuarantine:
                 'reason': 'its slot is PARKED and a stale verify may still be running there',
             }
         self._skew_benches.pop((name, self._deployed_code_sha()), None)
+        self._disk_probes_without_a_floor.discard((name, self._deployed_code_sha()))
         return {**result, 'cleared': True}
 
     def clear_bench_alarms_of_an_earlier_process(self) -> None:
@@ -1223,8 +1282,19 @@ async def _admission_refusal_if_reached(gate: HostPowerGate, name: str, runner: 
 
 def _note_power_read_unreached(entry: _HostUnavailability, exc: RunnerUnavailable, now: float) -> None:
     """Make a power bench's reason say the host is unreachable, and since when; other kinds keep theirs."""
-    if quarantine_class(entry.kind) != 'power' or entry.unreached_since is not None:
+    if quarantine_class(entry.kind) == 'power':
+        _note_probe_unreached(entry, str(exc), now, last='last reading')
+
+
+def _note_probe_unreached(entry: _HostUnavailability, cause: str, now: float, *, last: str) -> None:
+    """Make a bench's reason say the host is unreachable (for *cause*), and since when.
+
+    Once per spell: the reason keeps its earlier text after *last*, and
+    ``unreached_since`` stays at the first failure until a read reaches the
+    host again.  The power read's caller and the disk reprobe's (task 7038) use it.
+    """
+    if entry.unreached_since is not None:
         return
     entry.unreached_since = now
     since = datetime.fromtimestamp(now, UTC).isoformat(timespec='seconds')
-    entry.reason = f'unreachable since {since} ({exc}); last reading: {entry.reason}'
+    entry.reason = f'unreachable since {since} ({cause}); {last}: {entry.reason}'
