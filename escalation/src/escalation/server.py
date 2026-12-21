@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Annotated, Any, TypeVar, assert_never, cast
 
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers
-from pydantic import Field, ValidationError
-from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
+from pydantic import Field
+from shared.branch_names import bare_queued_branch_id
 from shared.escalation_project_scope import escalation_project_for
 from shared.eval_lane import eval_lane_provenance
 
@@ -40,12 +40,6 @@ from shared.mcp_markup_middleware import (
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 from shared.merge_state import CANCEL_STATES, MergeReason, MergeState
 from shared.storm_counter import StormCounter
-from shared.task_runtime_state import (
-    BuiltOnAttempt,
-    QueuedWorkEntry,
-    TaskRuntimeEntry,
-    TaskRuntimeSnapshot,
-)
 from shared.uuid_prefix_guard import (
     FACT_UUID_PREFIX_DETECTED,
     STORM_COUNTED_OUTCOMES,
@@ -137,7 +131,7 @@ from escalation.policy_gate import (
     perform_claim,
     queue_kind_of,
 )
-from escalation.project_root_guard import ProjectRootGuard
+from escalation.project_root_guard import ProjectRootGuard, project_root_mismatch
 from escalation.queue import (
     AmendmentOutcome,
     EscalationQueue,
@@ -774,32 +768,6 @@ class _HistoryRead:
         return LastOutcome.from_row(self.history.row) if self.history is not None else None
 
 
-def _require_matching_project_root(wired_root: Path, project_root: str) -> str | None:
-    """Return an error message if *project_root* doesn't match *wired_root*.
-
-    The escalation server closes over exactly one project, so *project_root*
-    can never be used to route a call — it is a defensive validation guard.
-    Resolved-path equality (not string equality) so trailing slashes /
-    relative segments / symlink differences don't produce false-positive
-    mismatches.  Returns None when they match.
-
-    Shared by claim_warm_worktree and release_warm_worktree (PRD β, task
-    2011), which pass their harness's git_ops root, and by
-    ``_project_root_refusal``, which passes the store identity's root, so a
-    caller that mis-targets an escalation MCP endpoint gets one clean,
-    testable failure wording.
-    """
-    wired_resolved = wired_root.resolve()
-    given_root = Path(project_root).resolve()
-    if given_root != wired_resolved:
-        return (
-            f'project_root mismatch: {project_root!r} does not match this '
-            f"server's wired project ({wired_root!s}, "
-            f'resolved {wired_resolved!s}).'
-        )
-    return None
-
-
 def _project_root_refusal(identity: StoreIdentity, project_root: str) -> str | None:
     """The PRD §6.3 verdict on an asserted *project_root*: a refusal message, or None to proceed.
 
@@ -812,90 +780,13 @@ def _project_root_refusal(identity: StoreIdentity, project_root: str) -> str | N
             f'(asserted project_root={project_root!r}).'
         )
     assert identity.project_root is not None
-    mismatch = _require_matching_project_root(identity.project_root, project_root)
+    mismatch = project_root_mismatch(identity.project_root, project_root)
     if mismatch is None:
         return None
     return (
         f'{mismatch} This endpoint serves project {identity.project_id!r} '
         f'(escalation store {identity.queue_dir}).'
     )
-
-
-def _project_queued_work(facet: Any) -> QueuedWorkEntry | None:
-    """Project a duck-typed ``orchestrator.queued_work_view.QueuedWorkView`` (or None) onto the wire.
-
-    Raises ``ValidationError`` for an edge outside the wire vocabulary; the
-    caller's per-task degrade path takes it.
-    """
-    if facet is None:
-        return None
-
-    def edges(views: Any) -> tuple[BuiltOnAttempt, ...]:
-        return tuple(
-            BuiltOnAttempt.model_validate(
-                {'task_id': e.task_id, 'attempt': e.attempt, 'kind': e.kind, 'state': str(e.state)}
-            )
-            for e in views
-        )
-
-    return QueuedWorkEntry(
-        built_on=edges(facet.built_on),
-        sealed_holders={key: tuple(holders) for key, holders in facet.sealed_holders.items()},
-        merge_entry_wait=edges(facet.merge_entry_wait),
-    )
-
-
-def _project_task_runtime_entry(s: Any) -> TaskRuntimeEntry:
-    """Project one duck-typed ``TaskRuntimeState``-shaped object into the
-    wire-checked ``TaskRuntimeEntry`` (used by ``get_task_runtime_state``).
-
-    ``phase``/``lane_state`` are machine-checked ``Literal`` vocabularies on
-    the wire (INV-1) but free-form ``str`` on the orchestrator source
-    (``orchestrator.task_runtime.TaskRuntimeState``, produced by that
-    module's ``_derive_phase``/``_LANE_STATE_MAP``). Both currently only
-    ever emit values inside today's vocab, but that is a cross-package
-    coupling, not an enforced invariant: if a future orchestrator change
-    ever emits a value outside it, this degrades ONLY that one task to an
-    honest per-task error entry (loud, but isolated) rather than letting a
-    single bad task's ``ValidationError`` take down the entire snapshot —
-    every other task must still render on the dashboard.
-    ``TaskRuntimeEntry.model_construct`` (bypasses validation) is used for
-    the fallback so a pathological double-fault (e.g. ``task_id`` itself
-    also being malformed) still cannot raise. The ``queued_work`` facet
-    (task 12593, read with ``getattr`` so older stand-ins without it still
-    project) degrades the same way.
-    """
-    try:
-        return TaskRuntimeEntry(
-            task_id=s.task_id,
-            has_worktree=s.has_worktree,
-            loops=s.loops,
-            attempts=s.attempts,
-            started=s.started,
-            lane=s.lane,
-            phase=s.phase,
-            lane_state=s.lane_state,
-            error=getattr(s, 'error', None),
-            queued_work=_project_queued_work(getattr(s, 'queued_work', None)),
-        )
-    except ValidationError as exc:
-        logger.warning(
-            'get_task_runtime_state: task %r failed wire-contract validation, '
-            'degrading to an honest error entry: %s',
-            getattr(s, 'task_id', '<unknown>'), exc,
-        )
-        return TaskRuntimeEntry.model_construct(
-            task_id=s.task_id,
-            has_worktree=s.has_worktree,
-            loops=None,
-            attempts=None,
-            started=None,
-            lane=None,
-            phase=None,
-            lane_state=None,
-            error=f'wire-contract violation: {exc}'[:200],
-            queued_work=None,
-        )
 
 
 # C1 action enum for resolve_issue — five valid values, two disposition buckets.
@@ -1151,39 +1042,29 @@ _MARKUP_RESIDUE_SEVERITY = 'critical'
 
 # The uuid-prefix guard's forward_on_ambiguity declaration: PRD C3 rules that
 # every tool on this server forwards, and the registration test pins this set
-# to the live list_tools().
+# to the live list_tools().  Tools a caller registers on the returned server
+# are declared through create_server's *composed_tool_names*.
 _ESCALATION_SERVER_TOOL_NAMES: frozenset[str] = frozenset({
     'amend_escalation',
     'claim_policy_class',
-    'claim_warm_worktree',
-    'clear_verify_host_quarantine',
     'declare_pin',
     'ensure_main_fix_task',
     'escalate_blocker',
     'escalate_info',
     'evict_workflow',
     'get_escalation',
-    'get_merge_halt_status',
     'get_merge_queue',
     'get_pending_escalations',
     'get_task_escalation_history',
     'get_task_escalations',
-    'get_task_runtime_state',
-    'halt_merge_queue',
-    'halt_scheduler',
     'merge_cancel',
     'merge_relane',
     'merge_request',
     'merge_status',
     'promote_to_l2',
-    'release_warm_worktree',
-    'release_workflow',
-    'reload_config',
     'resolve_escalation_shas',
     'resolve_issue',
-    'resume_scheduler',
     'stamp_triage',
-    'unhalt_merge_queue',
 })
 
 # The uuid-prefix guard's burst alarm: a synthetic anchor for the same reason as
@@ -1500,16 +1381,16 @@ def create_server(
     prefix_resolver: PrefixResolver | None = None,
     per_call_projects: Collection[str] = (),
     mismatch_streak_threshold: int = DEFAULT_MISMATCH_STREAK_THRESHOLD,
+    composed_tool_names: Collection[str] = (),
 ) -> FastMCP:
     """Create the escalation MCP server with all tools registered.
 
     *harness* is the running ``orchestrator.harness.Harness``.  When passed,
-    it enables the ``release_workflow`` tool which lets external callers
-    (humans via /unblock, automation) ask the orchestrator to soft-cancel a
-    workflow whose task has been completed out-of-band, and the
-    ``clear_verify_host_quarantine`` operator clear.  When omitted (e.g. in
-    tests with no orchestrator), both tools report that no orchestrator is
-    attached.
+    the tools that reach the orchestrator use it; when omitted they report
+    that no orchestrator is attached.  The
+    orchestrator's operator tools are not registered here: the harness
+    composes them onto the returned server
+    (``orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools``).
 
     *dedupe_config* controls infra_issue deduplication.  When omitted,
     ``DedupeConfig()`` is used (enabled, 600 s window, infra_issue category).
@@ -1596,6 +1477,10 @@ def create_server(
     one ``project_root`` within the streak's window file (or fold) ONE
     ``infra_issue`` L1 into this server's own queue
     (``escalation.mismatch_streak::MismatchStreak``).
+
+    *composed_tool_names* names the tools the caller will register on the
+    returned server.  They are declared to the uuid-prefix guard like this
+    server's own tools: every tool on the server forwards on ambiguity.
     """
     mcp = FastMCP('escalation', instructions=ESCALATION_SERVER_INSTRUCTIONS)
     if store_identity is not None:
@@ -1715,7 +1600,7 @@ def create_server(
             prefix_resolver,
             prefix_project_for,
             exempt_tools=frozenset(),
-            forward_on_ambiguity_tools=_ESCALATION_SERVER_TOOL_NAMES,
+            forward_on_ambiguity_tools=_ESCALATION_SERVER_TOOL_NAMES | frozenset(composed_tool_names),
             escalation_sink=lambda record: file_storm_once(
                 queue, _UUID_PREFIX_STORM_ALARM, record
             ),
@@ -5372,29 +5257,6 @@ def create_server(
         return result
 
     @mcp.tool()
-    async def clear_verify_host_quarantine(host: str) -> dict[str, Any]:
-        """Return a benched remote verify host to this orchestrator's verify pool.
-
-        The operator clear for a host the merge worker benched (task 6565,
-        design D6): an unreachable ('ru'), gate-skew ('skew', even STICKY) or
-        verdict-divergence bench.  It does not probe the host first; use it
-        once the cause is fixed.  A PARKED slot is still freed only after a
-        clean probe that no stale verify runs there.  The open unreachability
-        and skew L1s for the host are resolved.
-
-        Returns ``{host, cleared, quarantine_class, was_sticky, bench_reason,
-        benched_since}`` (the bench the clear found, None if none) plus ``reason``
-        when nothing was cleared (no orchestrator, no merge worker,
-        an unknown or un-benched host, or a PARKED slot not yet clean).
-        """
-        if harness is None:
-            return {
-                'host': host, 'cleared': False,
-                'reason': 'No orchestrator harness wired in — running in standalone mode',
-            }
-        return await harness.clear_verify_host_quarantine(host)
-
-    @mcp.tool()
     async def ensure_main_fix_task(escalation_id: str) -> dict[str, Any]:
         """Give a confirmed main break its one fix-main task, for the steward.
 
@@ -5415,143 +5277,6 @@ def create_server(
                 f'No escalation {escalation_id} in this store',
             )
         return await harness.ensure_main_fix_task(esc)
-
-    @mcp.tool()
-    async def release_workflow(
-        task_id: str,
-        timeout_secs: int = 30,
-    ) -> dict[str, Any]:
-        """Soft-cancel an active workflow for ``task_id``.
-
-        Use this when you have completed a task out-of-band (typical: marked
-        it ``done`` via a manual merge in /unblock) and want the orchestrator
-        to stop processing it.  The workflow re-reads task status and exits
-        ``DONE`` if terminal, ``REQUEUED`` otherwise — never creates new
-        escalations as a result of this call.
-
-        Once no workflow slot is live, if the task is still ``in-progress``
-        (the typical /unblock shape: an escalated task whose agent was paused)
-        it is parked as ``blocked``.  This applies **whether or not a slot was
-        registered when the call started**: an orphaned ``in-progress`` task
-        whose lane was already reaped — ``was_active`` False — is parked too,
-        and is in fact the shape most in need of the hold, since nothing else
-        is stopping the scheduler from re-dispatching it.  ``blocked`` is the
-        reaper-immune holding state — it stops the orchestrator from
-        re-dispatching the task AND protects the worktree from the stranded-
-        in-progress reconciliation sweep while the human finishes the work.
-        From ``blocked`` the final ``set_task_status('done')`` after merge is
-        the normal blocked→done transition.
-
-        Returns:
-            ``{released, was_active, slot_cleared, parked}``
-            - ``was_active``: True if a workflow slot was registered when
-              the call started.  False does NOT mean "nothing happened" — the
-              park below still applies.
-            - ``released``: True if ``cancel_workflow`` accepted the request.
-            - ``slot_cleared``: True if no slot is live by the end of the call
-              (either it finished within ``timeout_secs``, or there was never
-              one to begin with).  False also covers a slot the scheduler
-              dispatched while this call was in flight.
-            - ``parked``: the status the task was parked into (``'blocked'``),
-              or ``None`` if no park occurred.  ``None`` means exactly one of:
-              a slot was still active at the deadline, the task was not at
-              ``in-progress`` (already terminal, parked elsewhere, or the
-              status read failed), or the scheduler dispatched a fresh
-              workflow while the status was being read (``slot_cleared`` comes
-              back False in that case too).  Callers should CONFIRM the park by
-              reading this field rather than assuming it.
-        """
-        if harness is None:
-            return {
-                'released': False, 'was_active': False, 'slot_cleared': False,
-                # Every return path must satisfy the documented shape — callers
-                # are told to read `parked` unconditionally, so a standalone
-                # server must hand back an explicit None, not a missing key.
-                'parked': None,
-                'error': 'No orchestrator harness wired in — running in standalone mode',
-            }
-        was_active = harness.is_workflow_active(task_id)
-        released = harness.cancel_workflow(task_id)
-        # No early-return on `not was_active`: an orphaned task (lane already
-        # reaped, no slot registered, row still 'in-progress') is exactly the
-        # shape that most needs the park below.  Falling through costs nothing
-        # — with no slot the wait loop's condition is false on its first
-        # evaluation, so it never sleeps, `slot_cleared` computes True and
-        # `released` stays False: the same values the old early-return
-        # hardcoded, minus the skipped park.
-        # Wait up to timeout_secs for the slot to clear
-        loop = asyncio.get_event_loop()
-        deadline = loop.time() + max(0, int(timeout_secs))
-        while harness.is_workflow_active(task_id):
-            if loop.time() >= deadline:
-                break
-            await asyncio.sleep(0.5)
-        slot_cleared = not harness.is_workflow_active(task_id)
-
-        # Park the task in a reaper-immune status once the slot has cleared.
-        # Only when the slot is gone (a still-live slot is already reaper-safe
-        # via dispatch-table membership; parking it would race the workflow).
-        # An escalated /unblock task sits at 'in-progress' with an open L1
-        # while the human works; without this, release_workflow clears the
-        # only sweep protection (dispatch-table membership via scheduler.release)
-        # without changing the persisted status, leaving the worktree exposed
-        # to the stranded-in-progress reaper.  'blocked' is the existing
-        # sweep-immune state (symmetric with the already-safe blocked-task path)
-        # and won't trip park-stop (threshold is 15 blocked-transitions/hour).
-        parked = None
-        if not harness.is_workflow_active(task_id):
-            cur = await harness.scheduler.get_status(task_id)
-            if cur == 'in-progress':
-                if harness.is_workflow_active(task_id):
-                    # Re-check liveness AFTER the status read.  `get_status` is
-                    # an MCP round-trip that yields the event loop, and the
-                    # Harness runs on that same loop, so the scheduler is free
-                    # to dispatch task_id behind the guard above: _run_slot
-                    # registers a cancel event (and calls
-                    # scheduler.clear_workflow_cancel, which would wipe the
-                    # grace stamp below).  The no-slot arm makes this
-                    # materially more likely than before — a task with no slot
-                    # is precisely the one the scheduler may pick up on its
-                    # next tick.  Parking here would write 'blocked' out from
-                    # under a live agent while still reporting
-                    # slot_cleared/parked as though the caller owned the task,
-                    # which is exactly how both /unblock skills read this
-                    # result.  Report the live slot instead and park nothing.
-                    slot_cleared = False
-                else:
-                    if not released:
-                        # No slot existed, so Harness.cancel_workflow returned False on its
-                        # `event is None` arm without reaching note_workflow_cancelled — this
-                        # park would land with ZERO grace and the scheduler's
-                        # _phase_redispatch_stranded_blocked phase would flip it back to
-                        # 'pending' within one 15 s idle tick.  Stamp it here so the orphan
-                        # park gets the same _RECONCILE_CANCEL_GRACE_S window a slot-cancel
-                        # park gets.  Sync call — note_workflow_cancelled is a plain `def`.
-                        # Guarded on `not released`: on the slot-cancel arm cancel_workflow
-                        # already stamped, and re-stamping would re-anchor that window.
-                        # Must precede the write below — the scheduler tick can observe the
-                        # 'blocked' row the instant it is persisted.
-                        #
-                        # Known asymmetry, deliberately left alone (out of scope): the
-                        # slot-cancel arm's stamp is anchored at cancel_workflow time and
-                        # never re-anchored, so a slot that takes ~25 s to exit parks with
-                        # only ~5 s of _RECONCILE_CANCEL_GRACE_S left.  Extending it here
-                        # would silently change the slot-cancel path's timing.  The durable
-                        # protection for a long human /unblock session is the
-                        # pending-escalation gate in
-                        # Scheduler._phase_redispatch_stranded_blocked, NOT this 30 s
-                        # stamp — a caller that resolves the escalation before finishing
-                        # the merge loses the hold on BOTH arms.
-                        harness.scheduler.note_workflow_cancelled(task_id)
-                    await harness.scheduler.set_task_status(task_id, 'blocked')
-                    parked = 'blocked'
-
-        return {
-            'released': released,
-            'was_active': was_active,
-            'slot_cleared': slot_cleared,
-            'parked': parked,
-        }
 
     @mcp.tool()
     async def evict_workflow(task_id: str, reason: str, target: str = 'pending') -> dict[str, Any]:
@@ -5588,98 +5313,6 @@ def create_server(
         if not reason:
             return {'task_id': task_id, 'evicted': False, 'error': 'reason is required'}
         return await harness.operator_evict_workflow(task_id, target=target, reason=reason)
-
-    @mcp.tool()
-    async def unhalt_merge_queue(reason: str) -> dict[str, Any]:
-        """Force-unhalt the orchestrator merge queue when a lane halt was orphaned.
-
-        REFUSES while an active escalation owns the halt (lane_halt_kind
-        escalation) — resolve_issue that one.  It lifts an orphan
-        (lane_halt_kind unowned, or a gone/resolved owner) and the sanctioned
-        operator halt (lane_halt_kind operator).
-
-        It lifts the lane halt only.  A non-null admission_halt is the restart
-        drain's: named in the answer (holder, since_ts, reason), never lifted;
-        it lifts when its holder withdraws it (OPERATIONS.md §"Reading a
-        drain").
-        """
-        if harness is None:
-            return {
-                'unhalted': False,
-                'error': 'escalation server running standalone — no harness wired',
-            }
-        if not reason or not reason.strip():
-            return {'unhalted': False, 'error': 'reason is required for audit'}
-        return harness.force_unhalt_merge_queue(reason.strip())
-
-    @mcp.tool()
-    async def halt_merge_queue(reason: str) -> dict[str, Any]:
-        """Operator-initiated halt of the orchestrator merge queue.
-
-        Pauses the merger (no new merge requests are taken) AND terminates the
-        post-merge verify currently running, re-queuing that merge so it
-        re-verifies once the queue is un-halted.  Reversed by unhalt_merge_queue.
-
-        Operator-only: this tool appears in no agent role's allow-list, so
-        autonomous orchestrator agents cannot call it.  The halt is in-memory and
-        transient — a process restart clears it (a fresh process starts
-        un-halted).  ``reason`` is required for audit.
-        """
-        if harness is None:
-            return {
-                'halted': False,
-                'error': 'escalation server running standalone — no harness wired',
-            }
-        if not reason or not reason.strip():
-            return {'halted': False, 'error': 'reason is required for audit'}
-        return harness.halt_merge_queue(reason.strip())
-
-    @mcp.tool()
-    def get_merge_halt_status() -> dict[str, Any]:
-        """Report whether this orchestrator's merge queue is halted.
-
-        Wired: ``{wired: True, halted, lane_halted, owner_esc_id,
-        admission_halt, lane_halt_kind, operator_halt}``.  ``halted``: any halt
-        holds new merges; ``lane_halted``: the lane halt alone;
-        ``owner_esc_id``: the escalation owning it, or null;
-        ``lane_halt_kind``: ``escalation`` (resolve that owner), ``operator``
-        (a sanctioned halt, not an orphan; lifted by unhalt_merge_queue),
-        ``unowned`` (the orphan) or null; ``operator_halt`` and
-        ``admission_halt`` (the restart drain's): {reason, holder, since_ts}
-        (epoch seconds) or null.  The admission halt lifts only when its holder
-        withdraws it.  ``{wired: False}``: no merge worker or no orchestrator.
-        """
-        if harness is None:
-            return {'wired': False, 'error': 'escalation server running standalone'}
-        return harness.get_merge_halt_status()
-
-    @mcp.tool()
-    def get_task_runtime_state() -> dict[str, Any]:
-        """Live per-task runtime snapshot, projected to the shared wire contract.
-
-        Delegates to ``harness.task_runtime_snapshot()`` (task alpha, task
-        2634) and projects each duck-typed entry into
-        ``shared.task_runtime_state.TaskRuntimeEntry`` — read as attributes
-        (no static ``orchestrator`` import, matching ``merge_request``'s
-        reverse-dep discipline) so this works against both the real
-        ``orchestrator.task_runtime.TaskRuntimeState`` and a test stub alike.
-        A per-task artifact read failure is carried through unmodified
-        (``loops``/``attempts``/``phase``/``started`` stay ``None`` plus a
-        non-empty ``error`` — never coerced to a fabricated honest-looking
-        value). A task whose ``phase``/``lane_state`` falls outside the wire
-        model's ``Literal`` vocabulary (see ``_project_task_runtime_entry``)
-        degrades the same way — that one task reports an honest error entry
-        instead of a ``ValidationError`` failing the whole snapshot.
-        Standalone (no harness wired) returns the model's legible empty
-        envelope, never raises. This server always emits ``offline: False``;
-        the dashboard synthesizes ``True`` client-side when this server
-        itself is unreachable.
-        """
-        if harness is None:
-            return TaskRuntimeSnapshot().model_dump(mode='json')
-        states = harness.task_runtime_snapshot()
-        entries = [_project_task_runtime_entry(s) for s in states]
-        return TaskRuntimeSnapshot(offline=False, tasks=entries).model_dump(mode='json')
 
     @mcp.tool()
     def get_merge_queue() -> dict[str, Any]:
@@ -5722,89 +5355,6 @@ def create_server(
         if worker is None or not hasattr(worker, 'snapshot'):
             return {'error': 'Merge worker not available'}
         return worker.snapshot()
-
-    @mcp.tool()
-    async def resume_scheduler(reason: str, pause_class: str = 'operator') -> dict[str, Any]:
-        """Release ONE pause class's hold on the orchestrator scheduler in-process.
-
-        Each hold persists to runs.db and survives restarts; this clears
-        *pause_class*'s hold in memory and on disk.  Dispatch resumes (on the
-        next idle tick, ~15s, no restart) only when no hold of any class
-        remains.  The default is the operator class that halt_scheduler sets;
-        name an automatic hold by its class (cost_ceiling, no_landings).
-        Resolving the scheduler-pause L1 releases the automatic holds but never
-        an operator hold.  ``reason`` is required for audit.
-
-        Returns ``{resumed, cleared, was_paused, pause_class, prior_reason,
-        active_holds, reason}``, or an ``error`` (unknown class, or the server
-        running standalone with no harness wired).
-        """
-        if harness is None:
-            return {
-                'resumed': False,
-                'error': 'escalation server running standalone — no harness wired',
-            }
-        if not reason or not reason.strip():
-            return {'resumed': False, 'error': 'reason is required for audit'}
-        return await harness.force_resume_scheduler(
-            reason.strip(), pause_class=pause_class.strip(),
-        )
-
-    @mcp.tool()
-    async def halt_scheduler(reason: str) -> dict[str, Any]:
-        """Operator-initiated halt of the orchestrator scheduler.
-
-        Stops the scheduler from dispatching new tasks (acquire_next() returns
-        None) and persists the pause to runs.db, so the halt survives a restart.
-
-        Unlike an automatic park-stop / cost-ceiling / EWA trip, this does NOT
-        file a scheduler-pause L1: notifying the operator of their own
-        deliberate halt is noise.  Reversed by resume_scheduler.
-
-        Operator-only: this tool appears in no agent role's allow-list, so
-        autonomous orchestrator agents cannot call it.  ``reason`` is required for
-        audit.  Returns ``{halted, was_paused, prior_reason, prior_pause_class,
-        reason, requested_pause_class, active_holds}`` (or an ``error`` when the
-        server is running standalone with no harness wired).
-        """
-        if harness is None:
-            return {
-                'halted': False,
-                'error': 'escalation server running standalone — no harness wired',
-            }
-        if not reason or not reason.strip():
-            return {'halted': False, 'error': 'reason is required for audit'}
-        return await harness.force_halt_scheduler(reason.strip())
-
-    @mcp.tool()
-    async def reload_config() -> dict[str, Any]:
-        """Operator-initiated hot-reload of the orchestrator's config file.
-
-        Operator-only: this tool appears in no agent role's allow-list, so
-        autonomous orchestrator agents cannot call it (I8).
-
-        Takes NO arguments — always re-reads the orchestrator process's own
-        ORCH_CONFIG_PATH, so a reload can never retarget the orchestrator at a
-        different project (extends the cross-project-execution safeguard).
-
-        What actually hot-applies is limited to the green-tier config allowlist
-        (plans/config-hot-reload-prd.md §Allowlist); fields outside it are
-        reported under ``restart_required`` — the edit was accepted but takes no
-        effect until the orchestrator restarts.  A truthy ``reloaded`` does NOT
-        mean every change took effect: always inspect the returned ``applied``
-        and ``restart_required`` dispositions rather than just the top-level
-        flag (I6).
-
-        Returns the harness's report verbatim: ``{reloaded, config_path,
-        applied, restart_required, unchanged, error}`` (or a standalone ``error``
-        when the server is running with no harness wired).
-        """
-        if harness is None:
-            return {
-                'reloaded': False,
-                'error': 'escalation server running standalone — no harness wired',
-            }
-        return await harness.reload_config()
 
     # --- Cited-SHA resolution (task 5751) ---
 
@@ -5852,182 +5402,6 @@ def create_server(
             'failed_shas': list(citations.failed),
             'skipped_shas': list(citations.skipped),
         }
-
-    # --- Interactive warm-worktree tools (PRD β / task 2011) ---
-
-    @mcp.tool()
-    async def claim_warm_worktree(
-        slug: str, project_root: str, *, start_ref: str | None = None,
-    ) -> dict[str, Any]:
-        """Claim an isolated interactive warm-worktree (PRD β, task 2011).
-
-        Thin closure over :meth:`GitOps.create_interactive_worktree` (task α,
-        2010) for out-of-process interactive callers (/do, /warm, the
-        integration gate) that cannot reach ``harness.git_ops`` directly.
-        Mints a fresh worktree in the ``_iact-*`` band on branch
-        ``task/<slug>``, CoW-seeding its build cache when possible.
-
-        *project_root* is validated against this server's wired
-        ``harness.git_ops.project_root`` (resolved-path equality) — it is a
-        defensive guard, NOT a routing key: this server always serves exactly
-        one project, so a mismatch means the caller is talking to the wrong
-        escalation MCP endpoint.
-
-        Returns ``{path, branch, warm, base_ref}`` on success. ``path`` is an
-        absolute string (not a ``Path``). ``warm=False`` is a fail-soft
-        SUCCESS — the CoW seed faulted but the worktree is still usable; it
-        is never surfaced as an error.
-
-        On failure returns ``{error, reason}`` instead of raising — callers
-        should surface ``error`` and, for ``reason='interactive_worktree_limit'``,
-        fall back to a cold worktree/clone rather than retrying immediately.
-        ``reason`` is one of: ``'interactive_worktree_limit'`` (the _iact-*
-        cap is reached — free a slot and retry), ``'invalid_slug'`` (slug
-        fails the safe-charset validation), ``'git_failure'`` (start_ref/main
-        failed to resolve, or ``git worktree add`` failed).  A standalone
-        server (no harness wired) or a ``project_root`` mismatch returns
-        ``{error}`` with no ``reason`` key.
-        """
-        if harness is None or getattr(harness, 'git_ops', None) is None:
-            return {'error': 'escalation server running standalone — no harness wired'}
-        mismatch = _require_matching_project_root(
-            Path(harness.git_ops.project_root), project_root,
-        )
-        if mismatch is not None:
-            return {'error': mismatch}
-
-        # Runtime-only reverse import: orchestrator depends on escalation, not
-        # vice versa (mirrors merge_request's lazy orchestrator.merge_lane
-        # import above).
-        from orchestrator.git_ops import (
-            InteractiveWorktreeLimitError,
-        )
-
-        try:
-            info = await harness.git_ops.create_interactive_worktree(
-                slug, start_ref=start_ref,
-            )
-        except InteractiveWorktreeLimitError as e:
-            return {'error': str(e), 'reason': 'interactive_worktree_limit'}
-        except ValueError as e:
-            return {'error': str(e), 'reason': 'invalid_slug'}
-        except RuntimeError as e:
-            return {'error': str(e), 'reason': 'git_failure'}
-
-        return {
-            'path': str(info.path),
-            'branch': info.branch,
-            'warm': info.warm,
-            'base_ref': info.base_ref,
-        }
-
-    @mcp.tool()
-    async def release_warm_worktree(path_or_branch: str, project_root: str) -> dict[str, Any]:
-        """Release an interactive warm-worktree claimed via claim_warm_worktree.
-
-        *path_or_branch* accepts either shape claim_warm_worktree returned: an
-        absolute worktree ``path``, or the ``task/<slug>`` ``branch`` name
-        (bare ``<slug>`` is also accepted). An existing directory, or any
-        absolute path (even one already removed — the idempotent second-call
-        case), is treated as path-mode; anything else is treated as
-        branch-mode. In path-mode, the branch is read from the worktree's
-        ``.task/interactive.json`` stamp when present and parseable, else
-        derived from the path's basename — a truncated/corrupt stamp never
-        raises, it just falls back to the basename derivation.
-
-        *project_root* is validated exactly like claim_warm_worktree's guard.
-
-        Runs ``git worktree remove --force`` + ``git worktree prune``
-        directly (task α added no removal primitive, and
-        ``GitOps.release_warm_lane`` is unusable here — it mutates
-        WarmLanePool, violating isolation invariant I1: interactive
-        worktrees never touch the dispatch/speculation pools).
-
-        Returns ``{removed, path, branch, branch_pruned}``, plus an optional
-        ``detail`` key holding the ``git worktree remove`` stderr whenever
-        ``removed`` is False and git reported something — lets a caller
-        distinguish an idempotent already-gone target from a genuine removal
-        failure (locked worktree, permission, ...).  ``removed`` is False
-        (not an error) when the target was already gone — idempotent, safe
-        to call from a session-end hook after the δ reaper already cleaned
-        up.  A standalone server or a ``project_root`` mismatch returns
-        ``{error}`` instead, and removes nothing.
-
-        After removal, ``branch`` is deleted (``git branch -D``) — and
-        ``branch_pruned`` set True — only when its tip is an ancestor of
-        (already merged into) ``main``; an unmerged branch is left in place
-        so its commits are never lost.  ``branch_pruned`` is False whenever
-        the branch is unmerged, already gone, or removal itself did nothing.
-        """
-        if harness is None or getattr(harness, 'git_ops', None) is None:
-            return {'error': 'escalation server running standalone — no harness wired'}
-        mismatch = _require_matching_project_root(
-            Path(harness.git_ops.project_root), project_root,
-        )
-        if mismatch is not None:
-            return {'error': mismatch}
-
-        gops = harness.git_ops
-        candidate = Path(path_or_branch)
-        # Path-mode covers both a still-live worktree directory AND an
-        # already-removed one referenced by its (necessarily absolute)
-        # claimed path — the idempotent second-release case. Keying off
-        # shape (absolute / exists) rather than is_dir() alone keeps the
-        # returned path/branch meaningful instead of silently falling
-        # through to branch-mode and treating the whole path string as a
-        # branch slug.
-        if candidate.is_absolute() or candidate.exists():
-            path = candidate.resolve()
-            branch = None
-            stamp_path = path / '.task' / 'interactive.json'
-            if stamp_path.exists():
-                try:
-                    branch = json.loads(stamp_path.read_text())['branch']
-                except (json.JSONDecodeError, KeyError, OSError):
-                    # Truncated/corrupt stamp (e.g. a crash mid-write) — fall
-                    # back to the basename derivation below rather than
-                    # raising out of a documented never-raise verb.
-                    branch = None
-            if branch is None:
-                branch = (
-                    f'{gops.config.branch_prefix}'
-                    f'{path.name.removeprefix(gops.config.iact_prefix)}'
-                )
-        else:
-            branch = canonical_queued_branch_name(path_or_branch, gops.config.branch_prefix)
-            slug = bare_queued_branch_id(path_or_branch, gops.config.branch_prefix)
-            path = gops.worktree_base / f'{gops.config.iact_prefix}{slug}'
-
-        # Runtime-only reverse import — mirrors claim_warm_worktree above.
-        from orchestrator.git_ops import _run
-
-        rc, _, remove_stderr = await _run(
-            ['git', 'worktree', 'remove', '--force', str(path)], cwd=gops.project_root,
-        )
-        await _run(['git', 'worktree', 'prune'], cwd=gops.project_root)
-        removed = rc == 0
-
-        # Prune-if-merged: only delete branch once its tip is confirmed an
-        # ancestor of main — an unmerged branch's commits must never be lost.
-        branch_pruned = False
-        sha = await gops.resolve_branch_sha(branch)
-        if sha is not None and await gops.is_ancestor(sha, gops.config.main_branch):
-            rc_del, _, _ = await _run(['git', 'branch', '-D', branch], cwd=gops.project_root)
-            branch_pruned = rc_del == 0
-
-        result: dict[str, Any] = {
-            'removed': removed,
-            'path': str(path),
-            'branch': branch,
-            'branch_pruned': branch_pruned,
-        }
-        if not removed and remove_stderr.strip():
-            # Present only on removal failure — its text is what lets a
-            # caller tell an idempotent already-gone target apart from a
-            # genuine failure (locked worktree, permission, ...); the
-            # removed=False contract itself is unchanged.
-            result['detail'] = remove_stderr.strip()
-        return result
 
     # ── merge_status — read-only lifecycle probe (PRD α3 / task 1630) ──────────
 

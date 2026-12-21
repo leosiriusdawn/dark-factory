@@ -217,6 +217,7 @@ from orchestrator.lane_record_divergence import (
 )
 from orchestrator.main_health_fix_owner import ensure_fix_owner_for_escalation
 from orchestrator.main_tip_sweep_cadence import MainSweepColdControl, SweepSeedMode
+from orchestrator.mcp.ops_tools import OPS_TOOL_NAMES, PollingWorkflowSlots, register_ops_tools
 from orchestrator.mcp_lifecycle import McpLifecycle
 from orchestrator.merge_deferred_recovery import AbandonedMemberSweep
 from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
@@ -14159,6 +14160,16 @@ class Harness:
                 project_root=self.config.project_root,
             ),
             prefix_resolver=self._build_prefix_resolver(),
+            composed_tool_names=OPS_TOOL_NAMES,
+        )
+        register_ops_tools(
+            mcp_server,
+            ops=self,
+            slots=PollingWorkflowSlots(
+                is_active=self.is_workflow_active, cancel=self.cancel_workflow,
+            ),
+            scheduler=self.scheduler,
+            git_ops=self.git_ops,
         )
         host = self.config.escalation.host
         port = self.config.escalation.port

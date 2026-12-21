@@ -309,7 +309,7 @@ _CORE_UNION_PAIRS = [
         TaskStatus.IN_PROGRESS,
         TaskStatus.BLOCKED,
         'block: workflow.py::TaskWorkflow._mark_blocked, CONVERT_TO_BLOCKED harness.py::Harness._reconcile_one_stranded, '
-        'Table B park harness.py::Harness._action_teardown_and_set_status / escalation/src/escalation/server.py::release_workflow',
+        'Table B park harness.py::Harness._action_teardown_and_set_status / orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools',
     ),
     (TaskStatus.MERGE_DEFERRED, TaskStatus.BLOCKED, 'block: train failer workflow.py::TaskWorkflow._attribute_train_failure'),
     (TaskStatus.DEFERRED, TaskStatus.BLOCKED, 'block: recon block cancel_backstop.py::CancelBackstop._block'),
