@@ -93,11 +93,15 @@ class Ports:
     escalation: ToolCall
 
 
-def _reply(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+def _answer(port: ToolCall, tool: str, args: dict[str, object]) -> object:
     try:
-        result = port(tool, args)
+        return port(tool, args)
     except Exception as exc:
         raise RouteFailure(f'{tool} failed: {type(exc).__name__}: {exc}') from exc
+
+
+def _reply(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+    result = _answer(port, tool, args)
     if not isinstance(result, Mapping):
         raise RouteFailure(f'{tool} answered {result!r}, not a mapping')
     return result
@@ -108,6 +112,14 @@ def _call(port: ToolCall, tool: str, args: dict[str, object]) -> Mapping[str, ob
     if 'error' in result:
         raise RouteFailure(f'{tool} answered an error: {result!r}')
     return result
+
+
+def _records(port: ToolCall, tool: str, args: dict[str, object]) -> list[object]:
+    """A list-annotated tool's record list; any other answer, a mapping refusal included, fails."""
+    answer = _answer(port, tool, args)
+    if not isinstance(answer, list):
+        raise RouteFailure(f'{tool} answered {answer!r}, not a record list')
+    return answer
 
 
 # ---------------------------------------------------------------------------
@@ -222,10 +234,7 @@ def ensure_heal_task(report: drift.Report, ports: Ports, *, project_root: Path) 
 
 def _unavailable_is_pending(escalation: ToolCall) -> bool:
     args: dict[str, object] = {'task_id': UNAVAILABLE_SLOT, 'compact': True}
-    records = _call(escalation, 'get_pending_escalations', args).get('result')
-    if not isinstance(records, list):
-        raise RouteFailure(f'get_pending_escalations answered {records!r}, not a result list')
-    return bool(records)
+    return bool(_records(escalation, 'get_pending_escalations', args))
 
 
 def _unavailable_summary() -> str:
