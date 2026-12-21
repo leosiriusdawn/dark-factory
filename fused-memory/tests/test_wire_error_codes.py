@@ -49,6 +49,7 @@ from fused_memory.backends.task_backend_errors import (
     MetadataNotAnObjectError,
     MetadataTooDeepError,
     NoFieldsToUpdateError,
+    PinnedPriorityRefusedError,
     StatusWriteAuthorityError,
     TaskmasterError,
     TaskNotFoundError,
@@ -77,6 +78,7 @@ WIRE_CODES: dict[type[BaseException], str] = {
     CancelReasonWriteAuthorityError: 'CancelReasonWriteAuthorityError',
     LegacyCancelReasonRefusedError: 'LegacyCancelReasonRefusedError',
     DeclaredScopeWriteAuthorityError: 'DeclaredScopeWriteAuthorityError',
+    PinnedPriorityRefusedError: 'PinnedPriorityRefusedError',
     FollowupItemsRefusedError: 'FollowupItemsRefusedError',
     DependencyCycle: 'DependencyCycle',
     MetadataNotAnObjectError: 'MetadataNotAnObjectError',
@@ -198,6 +200,10 @@ _ERROR_DICT_CASES: list[tuple[type[TaskmasterError], Callable[[type[Any]], Any]]
     (
         DeclaredScopeWriteAuthorityError,
         lambda cls: cls('42', StampViolation.ALTERED, stored={'files': ['a.py']}),
+    ),
+    (
+        PinnedPriorityRefusedError,
+        lambda cls: cls('42', "priority='pinned' is effective-only"),
     ),
     (
         FollowupItemsRefusedError,

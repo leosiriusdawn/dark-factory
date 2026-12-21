@@ -476,6 +476,7 @@ class PinnedPriorityRefusedError(TaskmasterError):
     :meth:`to_error_dict` for the wire shape; callers branch on ``error == ERROR``.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.PINNED_PRIORITY_REFUSED
     ERROR: ClassVar[str] = 'pinned_priority_refused'
 
     def __init__(self, task_id: str | None, hint: str) -> None:
@@ -487,7 +488,7 @@ class PinnedPriorityRefusedError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             'task_id': self.task_id,
             'path': 'priority',
             'hint': self.hint,
