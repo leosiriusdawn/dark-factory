@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.agents.blocker_severity_checker import VERIFIER_SCHEMA
 from orchestrator.artifacts import ReviewAggregation

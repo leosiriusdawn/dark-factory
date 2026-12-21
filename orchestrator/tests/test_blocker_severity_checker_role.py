@@ -8,6 +8,7 @@ and the typed parse of the agent's structured output.
 from __future__ import annotations
 
 import json
+import operator
 
 import pytest
 
@@ -152,8 +153,7 @@ class TestSchema:
         ]
 
     def test_schema_is_frozen_at_the_top_level(self):
-        with pytest.raises(TypeError):
-            VERIFIER_SCHEMA['type'] = 'array'  # type: ignore[index]
+        pytest.raises(TypeError, operator.setitem, VERIFIER_SCHEMA, 'type', 'array')
 
     @pytest.mark.parametrize(('enum', 'field'), [
         (CheckerVerdict, 'verdict'),
@@ -193,8 +193,7 @@ class TestParse:
 
     def test_verdict_is_frozen(self):
         (verdict,) = parse_verdicts({'verdicts': [_verdict('F0')]}, 1)
-        with pytest.raises(AttributeError):
-            verdict.verdict = CheckerVerdict.NOT_REAL  # type: ignore[misc]
+        pytest.raises(AttributeError, setattr, verdict, 'verdict', CheckerVerdict.NOT_REAL)
 
     @pytest.mark.parametrize('payload', [None, [], 'x', {'other': []}, {'verdicts': 'x'}])
     def test_malformed_payload_is_invalid(self, payload):

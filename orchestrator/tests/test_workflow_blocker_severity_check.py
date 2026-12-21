@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _review_fixtures import review_issue
 from _review_loop_harness import review_loop_workflow
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.run_events import EventType
 
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER, VERIFIER_SCHEMA

@@ -26,7 +26,7 @@ import pytest
 from _dispatch_argv import UNCALLED_BUILTINS, assert_uncalled_builtins_denied, claude_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
-from shared.cli_invoke import no_mcp_servers_config
+from shared.claude_argv import no_mcp_servers_config
 
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.codex_login import CodexAuth
