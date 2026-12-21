@@ -53,6 +53,9 @@ class TestScanModuleIsALeaf:
     def test_importing_scan_pulls_in_only_archive_and_models(self):
         """Fresh-interpreter probe: the sys.modules delta is scan, archive and models.
 
+        models brings the category vocabulary, escalation.categories, which
+        imports nothing from the package (task 9687).
+
         Leaf-ness is a runtime property, so it is probed at runtime: a source
         scan is defeated by relative imports and ``importlib.import_module``,
         and falsely tripped by prose.
@@ -78,10 +81,13 @@ class TestScanModuleIsALeaf:
             f'stdout: {proc.stdout}\nstderr: {proc.stderr}'
         )
         delta = json.loads(proc.stdout)
-        expected = ['escalation.archive', 'escalation.models', 'escalation.scan']
+        expected = [
+            'escalation.archive', 'escalation.categories', 'escalation.models', 'escalation.scan',
+        ]
         assert delta == expected, (
             'escalation.scan must import nothing from the escalation package but '
-            'escalation.archive and escalation.models — never queue — so a reader '
+            'escalation.archive and escalation.models (with its leaf vocabulary '
+            'escalation.categories) — never queue — so a reader '
             f'of record files does not load the queue. Delta differs: {delta}'
         )
 

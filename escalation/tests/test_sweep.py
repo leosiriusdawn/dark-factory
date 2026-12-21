@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import shutil
@@ -414,20 +415,30 @@ class TestSweepSafety:
         assert report.skipped_unparsable == 1
         assert report.archived == 0
 
-    def test_unknown_status_value_skipped(self, tmp_path: Path):
-        """File with unknown status does not get archived and is counted as skipped."""
-        esc = Escalation(
+    def test_unknown_status_value_skipped(self, tmp_path: Path, caplog):
+        """File with unknown status does not get archived and is counted as skipped.
+
+        No Escalation can hold the status (task 9687), so the file is written
+        as raw JSON; the sweep's WARNING names the file and the field.
+        """
+        payload = Escalation(
             id='esc-1-1', task_id='1', agent_role='test',
             severity='info', category='cleanup_needed', summary='test',
-            status='weird',
-        )
+        ).to_dict()
+        payload['status'] = 'weird'
         path = tmp_path / 'esc-1-1.json'
-        path.write_text(esc.to_json())
-        report = sweep.sweep(tmp_path, apply=True)
+        path.write_text(json.dumps(payload, indent=2))
+        with caplog.at_level(logging.WARNING):
+            report = sweep.sweep(tmp_path, apply=True)
         assert path.exists()
         assert report.archived == 0
         assert report.skipped_unparsable == 1
         assert not (tmp_path / 'archive').exists()
+        assert any(
+            'esc-1-1.json' in r.getMessage() and 'status' in r.getMessage()
+            and r.levelno >= logging.WARNING
+            for r in caplog.records
+        ), [r.getMessage() for r in caplog.records]
 
 
 class TestSweepIdempotency:

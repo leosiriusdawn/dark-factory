@@ -72,18 +72,6 @@ class TestParkOnInfoRefused:
         assert 'deferred' in result['hint']
         assert 'close_only' in result['hint']
 
-    @pytest.mark.parametrize('severity', ['INFO', ' Info '])
-    async def test_unnormalised_info_severity_is_refused(
-        self, queue, server, fired, severity,
-    ):
-        rec = _seed(queue, level=2, task_id='6578-b', severity=severity)
-
-        result = await call_resolve_issue(
-            server, escalation_id=rec.id, resolution='hold it', action='park',
-        )
-
-        _assert_park_on_info_refusal(result, rec)
-
     async def test_info_l1_park_is_refused_and_not_promoted(self, queue, server, fired):
         rec = _seed(queue, level=1, task_id='6578-c', severity='info')
 
@@ -154,12 +142,8 @@ class TestParkOnInfoRefused:
 
 
 class TestGateDoesNotOverReach:
-    @pytest.mark.parametrize(
-        'severity', ['blocking', 'critical', 'urgent', 'not-a-severity'],
-    )
+    @pytest.mark.parametrize('severity', ['blocking', 'critical', 'urgent'])
     async def test_non_info_l2_still_parks(self, queue, server, fired, severity):
-        """'not-a-severity' pins the predicate as ``== 'info'``: pins.py link 2
-        fails an unknown severity safe to pinning, so that park does hold."""
         rec = _seed(queue, level=2, task_id='6578-g', severity=severity)
 
         result = await call_resolve_issue(

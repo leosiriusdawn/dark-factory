@@ -16,6 +16,7 @@ write. These tests pin that contract's boundary rows from the outside:
 from __future__ import annotations
 
 import ast
+import json
 import os
 import subprocess
 import sys
@@ -254,18 +255,33 @@ _ALL_MUTATOR_CALLS: dict[str, tuple[Callable[[EscalationQueue, str], Any], Any]]
 }
 
 
+def _not_json(valid: bytes) -> bytes:
+    return b'{not json at all'
+
+
+def _unknown_status(valid: bytes) -> bytes:
+    """Valid JSON whose status is outside the vocabulary (task 9687)."""
+    payload = json.loads(valid)
+    payload['status'] = 'superseded'
+    return json.dumps(payload, indent=2).encode()
+
+
 class TestUnparseableRecord:
+    @pytest.mark.parametrize('corrupt', [_not_json, _unknown_status], ids=['not-json', 'unknown-status'])
     @pytest.mark.parametrize('name', sorted(_ALL_MUTATOR_CALLS))
-    def test_mutator_answers_nothing_and_writes_nothing(self, tmp_path: Path, name: str):
+    def test_mutator_answers_nothing_and_writes_nothing(
+        self, tmp_path: Path, name: str, corrupt: Callable[[bytes], bytes],
+    ):
         queue = EscalationQueue(tmp_path / 'queue')
         esc = _seed(queue)
         root = _root_file(queue, esc.id)
-        root.write_bytes(b'{not json at all')
+        bad = corrupt(root.read_bytes())
+        root.write_bytes(bad)
         call, nothing = _ALL_MUTATOR_CALLS[name]
 
         assert call(queue, esc.id) == nothing
 
-        assert root.read_bytes() == b'{not json at all'
+        assert root.read_bytes() == bad
         assert _tmp_files(queue) == []
 
 

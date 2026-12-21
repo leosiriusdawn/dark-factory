@@ -20,6 +20,7 @@ judges the cluster collectively blocking.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -64,12 +65,24 @@ def _seed_member(
     return member
 
 
+def _seed_raw_member(queue: EscalationQueue, esc_id: str, *, severity: str) -> None:
+    """Write a pending L1 member whose severity is outside the vocabulary.
+
+    No Escalation can hold one (task 9687), so it is written as raw JSON: the
+    server reads it as an unparseable, unusable member.
+    """
+    payload = Escalation(
+        id=esc_id, task_id='5222', agent_role='harness-orphan-reaper',
+        severity='blocking', category='design_concern',
+        summary=f'cluster member {esc_id}', level=1,
+    ).to_dict()
+    payload['severity'] = severity
+    (queue.queue_dir / f'{esc_id}.json').write_text(json.dumps(payload, indent=2))
+
+
 def _level_two_records(queue: EscalationQueue) -> list[Escalation]:
-    records = (
-        Escalation.from_json(path.read_text())
-        for path in queue.queue_dir.rglob('esc-*.json')
-    )
-    return [record for record in records if record.level == 2]
+    payloads = (json.loads(path.read_text()) for path in queue.queue_dir.rglob('esc-*.json'))
+    return [Escalation.from_dict(payload) for payload in payloads if payload['level'] == 2]
 
 
 @pytest.fixture
@@ -133,7 +146,7 @@ async def test_the_refusal_names_both_ways_forward(queue, server):
 @pytest.mark.asyncio
 async def test_refusal_lists_only_the_info_members_it_derived_from(queue, server):
     _seed_member(queue, 'esc-info-1', severity='info')
-    _seed_member(queue, 'esc-corrupt-2', severity='warn')
+    _seed_raw_member(queue, 'esc-corrupt-2', severity='warn')
 
     result = await call_promote(
         server, **_promote_args(['esc-phantom-1', 'esc-info-1', 'esc-corrupt-2']),

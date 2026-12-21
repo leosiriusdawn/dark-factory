@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from shared.cancel_dispositions import (
 )
 from shared.task_statuses import TaskStatus
 
+from escalation.categories import EscalationCategory, UnregisteredEscalationCategory
 from escalation.models import (
     BORN_AT_L2_SEVERITIES,
     KNOWN_SEVERITIES,
@@ -156,11 +158,143 @@ class TestParseFunctions:
             assert legal in message
         assert 'esc-9-1' in message
 
+    def test_message_caps_a_huge_record_id_and_value(self):
+        """Both come from the file being read; readers quote the message."""
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse_status('x' * 5000, record_id='h' * 5000)
+        assert info.value.value == 'x' * 5000
+        assert info.value.record_id == 'h' * 5000
+        assert len(str(info.value)) < 400
+        assert str(info.value).count('…') == 2
+
     @pytest.mark.parametrize(('parse', 'enum', 'field_name'), _PARSERS)
     def test_record_id_defaults_to_none(self, parse, enum, field_name):
         with pytest.raises(UnknownEscalationValue) as info:
             parse('nonsense')
         assert info.value.record_id is None
+
+
+
+def _record(**overrides: Any) -> Escalation:
+    fields: dict[str, Any] = {
+        'id': 'esc-9687-1', 'task_id': '9687', 'agent_role': 'implementer',
+        'severity': 'blocking', 'category': 'design_concern', 'summary': 's',
+    }
+    fields.update(overrides)
+    return Escalation(**fields)
+
+
+_LEGAL_RECORD_VALUES = [
+    pytest.param(status, severity, action, id=f'{status}-{severity}-{action}')
+    for status in EscalationStatus
+    for severity in Severity
+    for action in [None, *ResolveAction]
+]
+
+
+class TestConstructionParsesTheClosedFields:
+    """`Escalation.__post_init__` parses status, severity and resolution_action
+    (S2 PRD boundary rows 1-2, task 9687)."""
+
+    @pytest.mark.parametrize(
+        ('field_name', 'raw'),
+        [('status', 'resolvd'), ('severity', 'Blocking'), ('resolution_action', 'resumee')],
+    )
+    def test_out_of_vocabulary_value_raises(self, field_name: str, raw: str):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(**{field_name: raw})
+        exc = info.value
+        assert exc.field == field_name
+        assert exc.value == raw
+        assert exc.record_id == 'esc-9687-1'
+        message = str(exc)
+        assert field_name in message
+        assert repr(raw) in message
+        assert 'esc-9687-1' in message
+        for legal in exc.legal:
+            assert legal in message
+
+    def test_resolution_action_none_stays_none(self):
+        assert _record().resolution_action is None
+
+    @pytest.mark.parametrize(('status', 'severity', 'action'), _LEGAL_RECORD_VALUES)
+    def test_every_legal_value_rehydrates_to_its_member(self, status, severity, action):
+        payload = _record().to_dict()
+        payload.update({
+            'status': status.value,
+            'severity': severity.value,
+            'resolution_action': None if action is None else action.value,
+        })
+
+        record = Escalation.from_json(json.dumps(payload))
+
+        assert record.status is status
+        assert record.severity is severity
+        assert record.resolution_action is action
+        emitted = json.loads(record.to_json())
+        assert emitted['status'] == status.value
+        assert emitted['severity'] == severity.value
+        assert emitted['resolution_action'] == (None if action is None else action.value)
+        assert type(emitted['status']) is str
+
+    def test_dataclasses_replace_reparses(self):
+        replaced = dataclasses.replace(_record(), status='dismissed')
+        assert replaced.status is EscalationStatus.DISMISSED
+
+
+class TestConstructionCoercesCategory:
+    def test_registered_category_becomes_its_member(self):
+        record = Escalation.from_json(_record(category='design_concern').to_json())
+        assert type(record.category) is EscalationCategory
+        assert record.category is EscalationCategory.DESIGN_CONCERN
+
+    def test_unregistered_category_rehydrates_verbatim_but_is_refused_at_submit(self, tmp_path):
+        from escalation.queue import EscalationQueue
+
+        payload = _record().to_dict()
+        payload['category'] = 'retired_category_x'
+        record = Escalation.from_dict(payload)
+
+        assert record.category == 'retired_category_x'
+        assert type(record.category) is str
+        with pytest.raises(UnregisteredEscalationCategory):
+            EscalationQueue(tmp_path / 'q').submit(record)
+
+
+def _entry(**overrides: Any) -> dict[str, Any]:
+    return {'observation': 'main red', 'measured_at': 'HEAD=abc', 'ref': 'rerun#1', **overrides}
+
+
+class TestConstructionChecksEvidence:
+    def test_missing_key_names_the_index_and_the_key(self):
+        partial = _entry()
+        del partial['observation']
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence=[_entry(), partial])
+        assert info.value.field == 'evidence[1].observation'
+        assert 'evidence[1].observation' in str(info.value)
+        assert info.value.record_id == 'esc-9687-1'
+
+    def test_non_str_measured_at_raises(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence=[_entry(measured_at=1234)])
+        assert info.value.field == 'evidence[0].measured_at'
+        assert info.value.value == 1234
+
+    def test_non_dict_entry_raises(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence=['main red'])
+        assert info.value.field == 'evidence[0]'
+
+    def test_non_list_evidence_raises(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence={'observation': 'x'})
+        assert info.value.field == 'evidence'
+
+    def test_extra_keys_survive_a_round_trip(self):
+        record = _record(evidence=[_entry(rerun_count=3)])
+        again = Escalation.from_json(record.to_json())
+        assert again.evidence == [_entry(rerun_count=3)]
 
 
 class TestNormalisedSeverity:

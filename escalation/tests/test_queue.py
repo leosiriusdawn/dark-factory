@@ -1996,6 +1996,86 @@ class TestGetPendingParseFailure:
         )
 
 
+def _write_with_status(queue: EscalationQueue, valid: Escalation, esc_id: str, status: str) -> Path:
+    """Write *valid*'s JSON under *esc_id* with an out-of-vocabulary *status*.
+
+    No Escalation can hold such a status (task 9687), so it is raw JSON.
+    """
+    payload = valid.to_dict()
+    payload['id'] = esc_id
+    payload['status'] = status
+    path = queue.queue_dir / f'{esc_id}.json'
+    path.write_text(json.dumps(payload, indent=2))
+    return path
+
+
+def _warned_about(caplog, name: str) -> bool:
+    return any(
+        r.levelno >= logging.WARNING and name in r.getMessage() and 'status' in r.getMessage()
+        for r in caplog.records
+    )
+
+
+class TestUnknownStatusRecordIsSkippedByEveryListing:
+    """A record whose status is outside the vocabulary is unparseable (task 9687).
+
+    Every listing skips it per record with a WARNING naming the file and the
+    field; a single-record read answers None rather than raising.
+    """
+
+    @pytest.fixture
+    def seeded(self, tmp_path: Path) -> tuple[EscalationQueue, Path]:
+        queue = EscalationQueue(tmp_path / 'queue')
+        valid = _make_escalation('esc-1-1')
+        _submit_escalation(queue, valid)
+        bad = _write_with_status(queue, valid, 'esc-1-2', 'superseded')
+        return queue, bad
+
+    def test_get_pending_skips_it(self, seeded, caplog):
+        queue, _bad = seeded
+        with caplog.at_level(logging.WARNING):
+            results = queue.get_pending()
+        assert [esc.id for esc in results] == ['esc-1-1']
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.parametrize('status', [None, 'pending'])
+    def test_get_by_task_skips_it(self, seeded, caplog, status):
+        queue, _bad = seeded
+        with caplog.at_level(logging.WARNING):
+            results = queue.get_by_task('1', status=status)
+        assert [esc.id for esc in results] == ['esc-1-1']
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+    def test_dismiss_all_pending_skips_it(self, seeded, caplog):
+        queue, bad = seeded
+        before = bad.read_bytes()
+        with caplog.at_level(logging.WARNING):
+            dismissed = queue.dismiss_all_pending('restart sweep')
+        assert dismissed == 1
+        assert bad.read_bytes() == before
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+    def test_get_answers_none(self, seeded):
+        queue, _bad = seeded
+        assert queue.get('esc-1-2') is None
+        assert queue.get('esc-1-1') is not None
+
+    def test_find_terminal_by_citation_reads_past_it(self, tmp_path: Path, caplog):
+        queue = EscalationQueue(tmp_path / 'queue')
+        valid = _make_escalation('esc-1-1', level=1)
+        valid.category = 'provenance_unattributed'
+        valid.citation_sha = 'b' * 40
+        _submit_escalation(queue, valid)
+        queue.resolve('esc-1-1', 'confirmed benign', resolved_by='escalation-watcher-auto')
+        _write_with_status(queue, valid, 'esc-1-2', 'resolvd')
+
+        with caplog.at_level(logging.WARNING):
+            found = queue.find_terminal_by_citation('1', 'provenance_unattributed', 'b' * 40)
+
+        assert found is not None and found.id == 'esc-1-1'
+        assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+
 class TestScanSurvivesRecordArchivedMidScan:
     """An unlocked glob-then-read scan must survive a record relocated by a
     concurrent archive sweep between the directory listing and the read.

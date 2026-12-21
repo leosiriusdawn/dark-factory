@@ -40,7 +40,6 @@ from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum
 from dashboard.data.escalation_corpus import (
     EscalationCorpus,
-    EscalationView,
     Location,
     measure_corpus,
     reconciliation_queue,
@@ -1527,93 +1526,34 @@ class TestEscalationJoin:
         assert row['escalation']['id'] == 'esc-alarmed-open'
         assert payload['issue_count'] == 0
 
-    def test_explicit_null_status_is_named_and_not_open_on_either_surface(
-        self, tmp_path: Path,
+    @pytest.mark.parametrize(
+        'status',
+        [None, 'quarantined', ['weird']],
+        ids=['explicit-null', 'unrecognised', 'unhashable'],
+    )
+    def test_out_of_vocabulary_status_file_is_named_and_not_open(
+        self, tmp_path: Path, status: Any,
     ) -> None:
-        """``"status": null`` survives ``Escalation.from_dict``, which supplies its
-        default only for an ABSENT key.  The corpus' live-pending view does not
-        admit it, so the join names it rather than rendering it as an open alarm
-        the Escalations tab does not count as pending.
+        """A status outside the vocabulary makes the file unparseable (task 9687).
+
+        ``Escalation`` parses status at construction, so the corpus walk cannot
+        read such a file: it reaches the join only as an
+        ``unreadable_escalation_file`` issue naming the FILE, and is never
+        rendered as an open alarm.  A ``"status": null``, an unrecognised
+        string and an unhashable value all take that one path, and none raises
+        out of ``build_memory_evals`` (documented "never raises").
         """
         from dashboard.data.memory_evals import build_memory_evals
 
         root, esc_dir = _join_tree(tmp_path)
-        body = json.loads((esc_dir / 'esc-alarmed-open.json').read_text())
-        body['status'] = None
-        (esc_dir / 'esc-alarmed-open.json').write_text(json.dumps(body))
-        corpus = _corpus(esc_dir)
-        assert corpus.value is not None
-        (record,) = [
-            r for r in corpus.value.scan(_RECON_QUEUE).records
-            if r.escalation.id == 'esc-alarmed-open'
-        ]
-        assert not EscalationView.QUEUE_PENDING.admits(record)
-
-        payload = build_memory_evals(root, corpus, _RECON_QUEUE)
-        row = _verdict_entry(payload['evals'][0]['metrics'], 'alarmed-open')
-
-        assert row['escalation'] is None
-        assert row['parity'] == 'alarmed_unlinked'
-        assert [issue['kind'] for issue in payload['issues']] == ['unknown_escalation_status']
-        assert 'esc-alarmed-open' in payload['issues'][0]['detail']
-        assert 'None' in payload['issues'][0]['detail']
-
-    def test_unrecognised_status_is_skipped_and_named(self, tmp_path: Path) -> None:
-        """The openness test is POSITIVE, and the resulting skip is a real discard.
-
-        A status vocabulary that grows a new terminal state must not silently
-        start rendering as open — hence the positive ``pending`` test rather
-        than a blocklist of closed values.  But unlike ``resolved`` /
-        ``dismissed``, an unrecognised value drops a record the reader cannot
-        classify, so it is NAMED (the module's no-silent-discard invariant).
-        """
-        from dashboard.data.memory_evals import build_memory_evals
-
-        root, esc_dir = _join_tree(tmp_path)
-        _write_escalation(
-            esc_dir, 'esc-alarmed-open',
-            dedupe_fingerprint=_FP_ALARMED_OPEN,
-            summary='canonical-in-top-5 regressed', severity='blocking', level=1,
-            timestamp=_JOIN_ESC_TIMESTAMP,
-            status='quarantined',
-        )
-
-        payload = build_memory_evals(root, _corpus(esc_dir), _RECON_QUEUE)
-        row = _verdict_entry(payload['evals'][0]['metrics'], 'alarmed-open')
-
-        # Not joined: unknown openness must not be rendered as open.
-        assert row['escalation'] is None
-        assert row['parity'] == 'alarmed_unlinked'
-
-        assert payload['issue_count'] == len(payload['issues']) == 1
-        issue = payload['issues'][0]
-        assert issue['kind'] == 'unknown_escalation_status'
-        # Both the id and the offending value, so an operator can find the
-        # record without re-deriving which one was dropped.
-        assert 'esc-alarmed-open' in issue['detail']
-        assert 'quarantined' in issue['detail']
-
-    def test_unhashable_status_is_named_not_raised(self, tmp_path: Path) -> None:
-        """A non-string ``status`` is a classification failure, not a crash.
-
-        ``status`` arrives from an unvalidated JSON artifact, so it can be any
-        JSON type.  An unhashable one (``[]``, ``{}``) reaching the closed-set
-        membership test raises ``TypeError`` — which escapes ``build_memory_evals``
-        (documented "never raises") and 500s the whole section.  It takes the
-        same named-discard path as an unrecognised string: a status this reader
-        cannot classify must never render as open.
-        """
-        from dashboard.data.memory_evals import build_memory_evals
-
-        root, esc_dir = _join_tree(tmp_path)
-        _write_escalation(
+        path = _write_escalation(
             esc_dir, 'esc-alarmed-open',
             dedupe_fingerprint=_FP_ALARMED_OPEN,
             summary='canonical-in-top-5 regressed', severity='blocking', level=1,
             timestamp=_JOIN_ESC_TIMESTAMP,
             # Deliberately the artifact shape the model forbids — the point of
             # the test is that the reader survives a producer that violates it.
-            status=cast(Any, ['weird']),
+            status=cast(Any, status),
         )
 
         payload = build_memory_evals(root, _corpus(esc_dir), _RECON_QUEUE)
@@ -1623,8 +1563,9 @@ class TestEscalationJoin:
         assert row['parity'] == 'alarmed_unlinked'
         assert payload['issue_count'] == len(payload['issues']) == 1
         issue = payload['issues'][0]
-        assert issue['kind'] == 'unknown_escalation_status'
-        assert 'esc-alarmed-open' in issue['detail']
+        assert issue['kind'] == 'unreadable_escalation_file'
+        assert issue['path'] == str(path)
+        assert 'status' in issue['detail']
         assert set(payload) == _PAYLOAD_KEYS
 
     def test_open_escalation_with_no_fingerprint_is_named_and_surfaced(self, tmp_path: Path) -> None:
@@ -1792,25 +1733,27 @@ class TestEscalationJoin:
 
     def test_oversized_escalation_id_is_capped_in_every_join_issue_detail(self, tmp_path: Path) -> None:
         """An escalation's ``id`` is unvalidated JSON, exactly like ``status`` and
-        ``dedupe_fingerprint`` on these same three details -- both of which task
+        ``dedupe_fingerprint`` on these same details -- both of which task
         4168 already bounded here.  ``id`` is the one field left unbounded: this
-        pins ``unknown_escalation_status``, ``unfingerprinted_escalation`` and
-        ``duplicate_escalation_fingerprint`` (BOTH id interpolations) so a huge
-        id cannot blow up the payload the way a huge queue record already cannot.
+        pins ``unfingerprinted_escalation`` and ``duplicate_escalation_fingerprint``
+        (BOTH id interpolations) so a huge id cannot blow up the payload the way
+        a huge queue record already cannot.  A record with an unrecognised
+        status is unparseable since task 9687, so it reaches the join as an
+        ``unreadable_escalation_file``, whose detail quotes the parse error:
+        that error caps the id it names.
         """
         from dashboard.data.memory_evals import build_memory_evals
 
         huge_id = 'h' * 5000
 
         root, esc_dir = _join_tree(tmp_path)
-        # Unrecognised status, oversized id -> unknown_escalation_status.
-        _write_escalation(
+        # Unrecognised status, oversized id -> unreadable_escalation_file.
+        huge_status_path = _write_escalation(
             esc_dir, 'esc-huge-status',
             timestamp=_JOIN_ESC_TIMESTAMP, status='quarantined', id=huge_id,
         )
-        # Unrecognised status, SHORT id -> the strict-drop-in control: proves
-        # `_short_repr` matches today's `!r` wording byte-for-byte under the cap.
-        _write_escalation(
+        # Unrecognised status, SHORT id -> the control: the id is quoted whole.
+        short_status_path = _write_escalation(
             esc_dir, 'esc-short',
             timestamp=_JOIN_ESC_TIMESTAMP, status='quarantined',
         )
@@ -1838,18 +1781,17 @@ class TestEscalationJoin:
         # (the duplicate pair contributes one issue between the two of them).
         assert payload['issue_count'] == len(payload['issues']) == 4
 
-        status_issues = [i for i in payload['issues'] if i['kind'] == 'unknown_escalation_status']
-        assert len(status_issues) == 2
-        truncated = [i for i in status_issues if '…' in i['detail']]
-        not_truncated = [i for i in status_issues if '…' not in i['detail']]
-        assert len(truncated) == 1
-        assert len(not_truncated) == 1
-        _assert_capped(truncated[0]['detail'])
-        assert 'has unrecognised status' in truncated[0]['detail']
-        # The strict-drop-in control -- `_short_repr` on a short id must read
-        # exactly like the raw `!r` it replaces.
-        assert "'esc-short'" in not_truncated[0]['detail']
-        assert 'has unrecognised status' in not_truncated[0]['detail']
+        status_issues = {
+            i['path']: i['detail'] for i in payload['issues']
+            if i['kind'] == 'unreadable_escalation_file'
+        }
+        assert set(status_issues) == {str(huge_status_path), str(short_status_path)}
+        huge_detail = status_issues[str(huge_status_path)]
+        assert huge_detail.count('…') == 1
+        assert len(huge_detail) < 1000
+        assert "status='quarantined'" in huge_detail
+        assert 'esc-short' in status_issues[str(short_status_path)]
+        assert '…' not in status_issues[str(short_status_path)]
 
         unfingerprinted = [i for i in payload['issues'] if i['kind'] == 'unfingerprinted_escalation']
         assert len(unfingerprinted) == 1
@@ -3509,11 +3451,12 @@ class TestAllIssueFieldsAreBounded:
             _verdict(huge_dup_eval, oversized_eval_dup_metric, 'no_alarm', fingerprint='fp-dup-eval-b'),
         ], run_stamp='20260701T031500Z')
 
-        # Two unreadable queue files — an oversized non-object and a corrupt
-        # one (the one `path=` site that is not a `Path` this module builds
-        # directly — see `unreadable_escalation_file` in `required_kinds`
-        # below) — plus three escalation records hitting the remaining
-        # named-not-dropped kinds.
+        # Three unreadable queue files — an oversized non-object, a corrupt
+        # one, and one whose unrecognised status makes it unparseable (task
+        # 9687) with an oversized id its parse error names (the one `path=`
+        # site that is not a `Path` this module builds directly — see
+        # `unreadable_escalation_file` in `required_kinds` below) — plus three
+        # escalation records hitting the remaining named-not-dropped kinds.
         _dump(esc_dir / 'esc-malformed.json', ['x'] * 2000)
         _corrupt(_write_escalation(esc_dir, 'esc-corrupt'))
         _write_escalation(
@@ -3533,7 +3476,7 @@ class TestAllIssueFieldsAreBounded:
 
         required_kinds = {
             'duplicate_limits_verdict', 'duplicate_metric_id', 'duplicate_verdict_entry',
-            'unknown_escalation_status', 'unfingerprinted_escalation',
+            'unfingerprinted_escalation',
             'duplicate_escalation_fingerprint', 'unparseable_run_stamp', 'missing_kind',
             'unknown_kind', 'unknown_verdict', 'orphan_verdict',
             'unidentified_verdicts', 'unreadable_escalation_file',

@@ -822,6 +822,29 @@ class TestWatch:
             for r in caplog.records
         ), [(r.levelname, r.getMessage()) for r in caplog.records]
 
+    def test_unknown_status_record_at_scan_is_warned_and_sibling_returned(
+        self, queue_dir: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        """A record whose status is outside the vocabulary (task 9687) is
+        skipped by the scan with a WARNING naming the file and the field; the
+        watch loop survives and returns the valid sibling."""
+        payload = _esc('esc-57-9').to_dict()
+        payload['status'] = 'superseded'
+        (queue_dir / 'esc-57-9.json').write_text(json.dumps(payload, indent=2))
+        esc = _esc('esc-57-1')
+        _arrive(queue_dir, esc)
+
+        with caplog.at_level(logging.WARNING):
+            result = _watch(queue_dir, ScriptedSource([]))
+
+        assert result is not None and result.id == esc.id
+        assert any(
+            r.levelno == logging.WARNING
+            and 'esc-57-9.json' in r.getMessage()
+            and 'status' in r.getMessage()
+            for r in caplog.records
+        ), [(r.levelname, r.getMessage()) for r in caplog.records]
+
     def test_returns_none_when_nothing_arrives_before_timeout(self, queue_dir: Path):
         source = ScriptedSource([])
 

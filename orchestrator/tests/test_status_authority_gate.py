@@ -350,11 +350,13 @@ class TestComp2HarnessFaceUnknownActionNoWrite:
         task_id = 'zeta-comp2-bogus'
         esc = _make_esc(
             task_id=task_id,
-            resolution_action='bogus',
             status='resolved',
             resolved_by='interactive',
             level=1,
         )
+        # Construction refuses an unrecognised action (task 9687); the record
+        # is mutable (PRD D2), so assign it after construction.
+        esc.resolution_action = 'bogus'
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
         harness._on_escalation_resolved(esc)

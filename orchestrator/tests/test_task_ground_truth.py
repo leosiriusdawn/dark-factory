@@ -1061,11 +1061,12 @@ class TestDeriveTruthRemainingFields:
             ),
         ]
 
-    async def test_null_severity_on_disk_normalises_to_empty_string(
+    async def test_null_severity_on_disk_is_an_unparseable_record_not_read(
         self, tmp_path: Path,
     ) -> None:
-        """A null severity resolves to '' — the classifier's fail-safe branch,
-        not an exception, governs."""
+        """A null severity is outside the vocabulary, so the record is
+        unparseable (task 9687): the queue's scan skips it with a WARNING, and
+        derive_truth neither raises nor reports it as open."""
         queue = self._real_queue(tmp_path)
         (queue.queue_dir / 'esc-32-1.json').write_text(json.dumps({
             'id': 'esc-32-1', 'task_id': '32', 'agent_role': 'implementer',
@@ -1076,11 +1077,7 @@ class TestDeriveTruthRemainingFields:
 
         report = await resolver.derive_truth('32')
 
-        assert [
-            dataclasses.replace(ref, created_at=None) for ref in report.open_escalations
-        ] == [
-            EscalationRef(id='esc-32-1', level=0, category='infra_issue', severity=''),
-        ]
+        assert report.open_escalations == []
 
     async def test_end_to_end_real_queue_refs_classify_through_classify_pins(
         self, tmp_path: Path,
