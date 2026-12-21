@@ -983,7 +983,7 @@ def test_scheduler_endpoint_returns_envelope_shape(client):
 
     empty_state_tuple = ([], [], [], {}, [], [], {}, [])
     with patch(
-        'dashboard.app.get_scheduler_snapshot',
+        'dashboard.api.scheduler.get_scheduler_snapshot',
         new=AsyncMock(return_value=(empty_state_tuple, None)),
     ):
         resp = client.get('/api/v2/dashboard/scheduler')
@@ -1021,7 +1021,7 @@ def test_scheduler_endpoint_keeps_offline_and_degraded_apart(client):
 
     state = ([], [], [], {}, ['down'], [], {}, ['slow'])
     with patch(
-        'dashboard.app.get_scheduler_snapshot',
+        'dashboard.api.scheduler.get_scheduler_snapshot',
         new=AsyncMock(return_value=(state, None)),
     ):
         inner = client.get('/api/v2/dashboard/scheduler').json()['SCHEDULER']
@@ -1042,7 +1042,7 @@ def test_scheduler_endpoint_serves_each_path_and_root_once(client):
         {}, [], [], {}, [],
     )
     with patch(
-        'dashboard.app.get_scheduler_snapshot',
+        'dashboard.api.scheduler.get_scheduler_snapshot',
         new=AsyncMock(return_value=(state, None)),
     ):
         inner = client.get('/api/v2/dashboard/scheduler').json()['SCHEDULER']
@@ -1273,7 +1273,7 @@ def test_scheduler_endpoint_threads_snapshot_at_through_envelope(client):
     empty_state_tuple = ([], [], [], {}, [], [], {}, [])
 
     with patch(
-        'dashboard.app.get_scheduler_snapshot',
+        'dashboard.api.scheduler.get_scheduler_snapshot',
         new=AsyncMock(return_value=(empty_state_tuple, known_snapshot_at)),
     ):
         resp = client.get('/api/v2/dashboard/scheduler')

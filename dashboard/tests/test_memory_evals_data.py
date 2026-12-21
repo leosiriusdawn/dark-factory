@@ -4055,7 +4055,7 @@ class TestMemoryEvalsEndpoint:
     """
 
     def test_full_payload_reaches_the_client(self, client, tmp_path: Path) -> None:
-        from dashboard.app import _memory_evals_cache_clear
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
 
         config = _route_tree(tmp_path)
         client.app.state.config = config
@@ -4110,7 +4110,7 @@ class TestMemoryEvalsEndpoint:
         (``escalation_focus.js::findEscalationRow``), so this pins the contract
         that lookup relies on across the two payloads, not a literal.
         """
-        from dashboard.app import _memory_evals_cache_clear
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
         from dashboard.data import escalation_corpus
 
         config = _route_tree(tmp_path)
@@ -4136,7 +4136,7 @@ class TestMemoryEvalsEndpoint:
         Mirrors ``test_row9_malformed_regime_markers_never_500s`` — a corrupt
         artifact must raise ``issue_count``, not the status code.
         """
-        from dashboard.app import _memory_evals_cache_clear
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
 
         config = _route_tree(tmp_path)
         client.app.state.config = config
@@ -4168,7 +4168,7 @@ class TestMemoryEvalsEndpoint:
         rising from 0 with an ``unreadable_escalation_file`` is what keeps that
         loss visible where the operator actually sees it.
         """
-        from dashboard.app import _memory_evals_cache_clear
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
         from dashboard.data import escalation_corpus
 
         config = _route_tree(tmp_path)
@@ -4207,7 +4207,7 @@ class TestMemoryEvalsEndpoint:
         cached corpus walk, so a queue change that walk predates is invisible
         to both surfaces alike, and the next walk shows it to both.
         """
-        from dashboard.app import _memory_evals_cache_clear
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
         from dashboard.data import escalation_corpus
 
         config = _route_tree(tmp_path)
@@ -4245,11 +4245,11 @@ class TestMemoryEvalsEndpoint:
         A walk failure still reaches the payload as the builder's unknown-corpus
         issue, every eval row intact and the alarm degraded to unlinked.
         """
-        import dashboard.app as app_module
-        from dashboard.app import _memory_evals_cache_clear
+        import dashboard.api.memory_evals as route_module
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
 
         client.app.state.config = _route_tree(tmp_path)
-        monkeypatch.setattr(app_module, 'acquire_corpus', _raiser(OSError('queue volume went away')))
+        monkeypatch.setattr(route_module, 'acquire_corpus', _raiser(OSError('queue volume went away')))
         _memory_evals_cache_clear()
 
         resp = client.get(_ROUTE_URL)
@@ -4269,7 +4269,7 @@ class TestMemoryEvalsEndpoint:
         only observable proof that the ~60s single-flight cache is actually in
         the path, and the reason a cold artifact scan cannot be re-run per poll.
         """
-        from dashboard.app import _memory_evals_cache_clear
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
 
         config = _route_tree(tmp_path)
         client.app.state.config = config
@@ -4300,15 +4300,15 @@ class TestMemoryEvalsEndpoint:
         call count rather than silently turning every dashboard poll into a
         full artifact walk.
         """
-        import dashboard.app as app_module
-        from dashboard.app import _memory_evals_cache_clear
+        import dashboard.api.memory_evals as route_module
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
 
         client.app.state.config = _make_config(tmp_path)
         _memory_evals_cache_clear()
         # SYNC, not AsyncMock: the route calls the builder through
         # asyncio.to_thread, which hands it a plain callable.
         build = MagicMock(return_value=_payload())
-        monkeypatch.setattr(app_module, 'build_memory_evals', build)
+        monkeypatch.setattr(route_module, 'build_memory_evals', build)
 
         assert client.get(_ROUTE_URL).status_code == 200
         assert client.get(_ROUTE_URL).status_code == 200
@@ -4325,13 +4325,13 @@ class TestMemoryEvalsEndpoint:
         means the dashboard keeps reporting "no evals have ever run" for a full
         TTL window after the tree lands.  Re-checking costs one ``is_dir()``.
         """
-        import dashboard.app as app_module
-        from dashboard.app import _memory_evals_cache_clear
+        import dashboard.api.memory_evals as route_module
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
 
         client.app.state.config = _make_config(tmp_path)
         _memory_evals_cache_clear()
         build = MagicMock(return_value=_payload(root_present=False))
-        monkeypatch.setattr(app_module, 'build_memory_evals', build)
+        monkeypatch.setattr(route_module, 'build_memory_evals', build)
 
         r1 = client.get(_ROUTE_URL)
         r2 = client.get(_ROUTE_URL)
@@ -4349,8 +4349,8 @@ class TestMemoryEvalsEndpoint:
         signal is the ``unreadable_root`` issue, which is why the predicate
         reads both and not just the flag.
         """
-        import dashboard.app as app_module
-        from dashboard.app import _memory_evals_cache_clear
+        import dashboard.api.memory_evals as route_module
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
 
         client.app.state.config = _make_config(tmp_path)
         _memory_evals_cache_clear()
@@ -4359,7 +4359,7 @@ class TestMemoryEvalsEndpoint:
             'path': str(tmp_path),
             'detail': '[Errno 13] Permission denied',
         }]))
-        monkeypatch.setattr(app_module, 'build_memory_evals', build)
+        monkeypatch.setattr(route_module, 'build_memory_evals', build)
 
         r1 = client.get(_ROUTE_URL)
         r2 = client.get(_ROUTE_URL)
@@ -4376,15 +4376,15 @@ class TestMemoryEvalsEndpoint:
         cache on ``issue_count`` instead of on the root and one permanently
         broken artifact re-runs the full scan on every poll, forever.
         """
-        import dashboard.app as app_module
-        from dashboard.app import _memory_evals_cache_clear
+        import dashboard.api.memory_evals as route_module
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
 
         client.app.state.config = _make_config(tmp_path)
         _memory_evals_cache_clear()
         build = MagicMock(return_value=_payload(issues=[
             {'kind': 'unreadable_metrics', 'path': str(tmp_path), 'detail': 'boom'},
         ]))
-        monkeypatch.setattr(app_module, 'build_memory_evals', build)
+        monkeypatch.setattr(route_module, 'build_memory_evals', build)
 
         assert client.get(_ROUTE_URL).status_code == 200
         r2 = client.get(_ROUTE_URL)
@@ -4393,15 +4393,18 @@ class TestMemoryEvalsEndpoint:
         assert build.call_count == 1, f'expected 1 build call, got {build.call_count}'
 
     def test_cache_clear_hook_is_exported(self) -> None:
-        """The test hook is part of the module's published surface, like the analytics one."""
-        import dashboard.app as app_module
+        """The test hook is part of the module's published surface, like the analytics one.
 
-        assert callable(app_module._memory_evals_cache_clear)
-        assert '_memory_evals_cache_clear' in app_module.__all__
+        The route module publishes it by module-level name, as
+        api/escalations.py::_analytics_memo_clear is published.
+        """
+        import dashboard.api.memory_evals as route_module
+
+        assert callable(route_module._memory_evals_cache_clear)
 
     def test_missing_root_is_a_200_not_a_500(self, client, tmp_path: Path) -> None:
         """A project that has never run an eval renders an empty section, not an error."""
-        from dashboard.app import _memory_evals_cache_clear
+        from dashboard.api.memory_evals import _memory_evals_cache_clear
 
         client.app.state.config = _make_config(tmp_path)
         _memory_evals_cache_clear()

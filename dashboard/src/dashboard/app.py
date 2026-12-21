@@ -18,9 +18,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
 
 import httpx
 from fastapi import FastAPI, Request
@@ -30,11 +28,13 @@ from shared.task_priorities import PRIORITY_TIERS, pinned_storage_refusal
 
 from dashboard.api import burndown as api_burndown_routes
 from dashboard.api import costs as api_costs_routes
+from dashboard.api import curator as api_curator_routes
 from dashboard.api import escalations as api_escalations_routes
 from dashboard.api import health as api_health_routes
 from dashboard.api import invariants as api_invariants_routes
 from dashboard.api import load as api_load_routes
 from dashboard.api import memory as api_memory_routes
+from dashboard.api import memory_evals as api_memory_evals_routes
 from dashboard.api import memory_graphs as api_memory_graphs_routes
 from dashboard.api import merge_queue as api_merge_queue_routes
 from dashboard.api import orchestrators as api_orchestrators_routes
@@ -43,9 +43,10 @@ from dashboard.api import prds as api_prds_routes
 from dashboard.api import quality as api_quality_routes
 from dashboard.api import recon as api_recon_routes
 from dashboard.api import referent_sources as api_referent_sources_routes
+from dashboard.api import scheduler as api_scheduler_routes
 from dashboard.api import task_prose as api_task_prose_routes
 from dashboard.api import tasks as api_tasks_routes
-from dashboard.api.clock import app_clock, install_clock, live_clock
+from dashboard.api.clock import install_clock, live_clock
 from dashboard.api.health import build_health_probe, install_health
 from dashboard.asset_build import (
     AssetBuild,
@@ -56,39 +57,16 @@ from dashboard.asset_build import (
 )
 from dashboard.background_loops import PRODUCTION_LOOPS, BackgroundLoops
 from dashboard.config import DashboardConfig
-from dashboard.data import mcp_client, redux_api
-from dashboard.data import memory as memory_data
-from dashboard.data.cap_history import (
-    AccountsSummary,
-    CapInterval,
-    bucketise_cap_sparkline,
-    compute_capped_now_and_windows,
-    read_cap_intervals,
-    summarize_accounts,
-)
-from dashboard.data.chart_utils import ChartData
-from dashboard.data.datum import unknown_datum
+from dashboard.data import mcp_client
 from dashboard.data.db import DbPool
-from dashboard.data.escalation_corpus import (
-    CORPUS_FRESHNESS_BOUND_SECONDS,
-    acquire_corpus,
-    corpus_queues,
-    reconciliation_queue,
-)
 from dashboard.data.mcp_fanout import (
     FANOUT_FAILURE_EXCEPTIONS,
     PreformattedFanoutError,
-    TTLCache,
     describe_exc,
     first_success,
     reap_detached_refreshes,
 )
-from dashboard.data.memory_evals import build_memory_evals, root_scan_succeeded
-from dashboard.data.metrics import fan_out_list_tickets, get_curator_sparks
-from dashboard.data.scheduler import get_scheduler_snapshot
-from dashboard.data.utils import safe_gather_result
 from dashboard.loops import BurndownStore, MetricsStore, QualityStore
-from dashboard.project_dbs import cost_dbs
 
 _pkg_dir = Path(__file__).parent
 _redux_dir = _pkg_dir / 'static' / 'redux'
@@ -443,7 +421,10 @@ app.include_router(api_memory_graphs_routes.router)
 app.include_router(api_recon_routes.router)
 app.include_router(api_costs_routes.router)
 app.include_router(api_performance_routes.router)
+app.include_router(api_curator_routes.router)
+app.include_router(api_scheduler_routes.router)
 app.include_router(api_load_routes.router)
+app.include_router(api_memory_evals_routes.router)
 
 
 # ---------------------------------------------------------------------------
@@ -575,185 +556,6 @@ async def api_curator_cancel(request: Request) -> JSONResponse:
         'cancel_ticket',
         {'ticket_id': ticket_id},
         treat_not_found_as_404=True,
-    )
-
-
-_CURATOR_ENDPOINT_TIMEOUT_SECONDS = 5.0
-
-
-@app.get('/api/v2/dashboard/curator')
-async def api_curator(request: Request) -> JSONResponse:
-    """CURATOR_STATE — pending tickets, latency centiles, capped sparkline."""
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    http_client: httpx.AsyncClient = request.app.state.http_client
-    now = app_clock(request.app)()
-
-    # 1 + 2 + 3. Fan-out list_tickets, latency sparks, and cap intervals all
-    #              run concurrently — the fan-out dominates latency under slow
-    #              MCP, so overlapping it with DB queries cuts p95 materially.
-    _empty_sparks: dict[str, dict[str, list]] = {
-        'pending': {'labels': [], 'values': []},
-        'p50': {'labels': [], 'values': []},
-        'p90': {'labels': [], 'values': []},
-        'p99': {'labels': [], 'values': []},
-    }
-
-    # Each leg resolves its own DB connection inside the gather so that a
-    # transient pool.get failure (OSError, etc.) degrades only that leg —
-    # safe_gather_result (applied below) absorbs the failure per-leg rather
-    # than propagating out of api_curator and producing a 500.  The fan-out
-    # leg uses mcp_tool_call (not pool.get) and is therefore unaffected.
-    async def _sparks_leg() -> dict[str, dict[str, list]]:
-        md = await pool.get(config.metrics_db)
-        return await get_curator_sparks(md, days=1, now=now)
-
-    async def _intervals_leg() -> list[CapInterval]:
-        cd = await cost_dbs(config, pool)
-        # days=7 matches _sample_curator look-back so caps older than 1 day are
-        # not misreported as uncapped (consistent with metrics.py:323).
-        return await read_cap_intervals(cd, days=7, now=now)
-
-    fanout_r, sparks_r, intervals_r, state_r = await asyncio.gather(
-        fan_out_list_tickets(
-            http_client,
-            config,
-            timeout=_CURATOR_ENDPOINT_TIMEOUT_SECONDS,
-        ),
-        _sparks_leg(),
-        _intervals_leg(),
-        # Bounded on BOTH layers, like every other probe in task 3871: the
-        # budget bounds each individual HTTP request (including pool
-        # acquisition), wait_for bounds the whole operation because a cold
-        # session is three posts across up to N urls. The outer bound is
-        # derived via mcp_client.py::enclosing_deadline — see its docstring for
-        # why it must exceed the per-request budget.
-        asyncio.wait_for(
-            memory_data.get_curator_state(
-                http_client, config, timeout=_CURATOR_ENDPOINT_TIMEOUT_SECONDS,
-            ),
-            timeout=mcp_client.enclosing_deadline(_CURATOR_ENDPOINT_TIMEOUT_SECONDS),
-        ),
-        return_exceptions=True,
-    )
-    # fan_out_list_tickets never raises a normal Exception (per-root failures are
-    # swallowed internally), but non-Exception BaseExceptions (CancelledError,
-    # KeyboardInterrupt, SystemExit) intentionally propagate via safe_gather_result
-    # so asyncio cancellation and process signals are not silenced during shutdown.
-    raw_tickets, pending_total = safe_gather_result(fanout_r, ([], 0), 'curator/fan_out')
-    curator_sparks = safe_gather_result(sparks_r, _empty_sparks, 'curator/sparks')
-    intervals: list[CapInterval] = safe_gather_result(intervals_r, [], 'curator/intervals')
-    curator_state: dict = safe_gather_result(state_r, {'offline': True}, 'curator/state')
-
-    # Map raw MCP rows to the dashboard display shape (age_seconds, title, etc.).
-    # Pure CPU — runs after the gather with no latency penalty.
-    pending: list[dict] = []
-    for r in raw_tickets:
-        created_at_str = r.get('created_at', '')
-        age_seconds: int | None = None
-        if created_at_str:
-            try:
-                created_dt = datetime.fromisoformat(created_at_str)
-                if created_dt.tzinfo is None:
-                    created_dt = created_dt.replace(tzinfo=UTC)
-                age_seconds = int((now - created_dt).total_seconds())
-            except (ValueError, TypeError):
-                age_seconds = None
-        pending.append(
-            {
-                'ticket_id': r.get('ticket_id', ''),
-                'project_id': r.get('project_id', ''),
-                'title': r.get('candidate_title') or '',
-                'files': r.get('files', []),
-                'created_at': created_at_str,
-                'age_seconds': age_seconds,
-            }
-        )
-
-    # Extract account_count from the already-fetched gate dict so healthy accounts
-    # with no recent cap events are counted as available (the denominator fix).
-    account_count: int = (
-        curator_state.get('account_count', 0) if isinstance(curator_state, dict) else 0
-    )
-
-    # capped_now (all-accounts-capped semantics via summarize_accounts) + capped_windows
-    # (all-accounts simultaneously capped merge) come from one helper — single source
-    # of truth shared with _sample_curator.  Pass account_count so healthy accounts
-    # without recent cap events are NOT counted as capped (fixes the reported bug where
-    # 1 wedged interval among N accounts showed "Capped").
-    # See dashboard.data.cap_history for the semantics rationale.
-    # The sparkline downstream (bucketise_cap_sparkline) renders the strict
-    # all-accounts-capped window — a 1 in the sparkline means EVERY account was
-    # blocked at that bucket.
-    _empty_capped: ChartData = {'labels': [], 'values': []}
-    try:
-        capped_now, capped_windows = compute_capped_now_and_windows(intervals, account_count)
-        capped_spark: ChartData = bucketise_cap_sparkline(capped_windows, now=now)
-    except Exception:
-        # Raise to WARNING so the silent capped_now=0 degrade is always visible in logs.
-        # The prior code returned capped_now=1 when any interval was open-ended; that
-        # conservative fallback would now give a false positive because the helper
-        # no longer uses any-account semantics.  WARNING is the right visibility level.
-        logger.warning('curator/capped_now_and_spark computation failed — degrading capped_now to 0', exc_info=True)
-        capped_now = 0
-        capped_spark = _empty_capped
-
-    # Compute per-account availability summary in its own try/except so a failure
-    # here does not affect capped_now / capped_spark (or vice versa).
-    _empty_summary: AccountsSummary = {'total': 0, 'capped': 0, 'available': 0, 'capped_accounts': [], 'account_names': []}
-    try:
-        accounts_summary: AccountsSummary = summarize_accounts(intervals, total_accounts=account_count)
-    except Exception:
-        logger.warning('curator/accounts_summary computation failed', exc_info=True)
-        accounts_summary = _empty_summary
-
-    if 'paused' in curator_state:
-        paused_reason: str | None = curator_state.get('paused_reason')
-    else:
-        if curator_state:
-            logger.debug('curator/state: unexpected response shape %r', curator_state)
-        paused_reason = None
-
-    return JSONResponse(
-        redux_api.shape_curator(
-            pending=pending,
-            curator_sparks=curator_sparks,
-            capped_spark=cast(dict, capped_spark),
-            capped_now=capped_now,
-            paused_reason=paused_reason,
-            pending_total=pending_total,
-            accounts_summary=accounts_summary,
-        )
-    )
-
-
-@app.get('/api/v2/dashboard/scheduler')
-async def api_scheduler(request: Request) -> JSONResponse:
-    """SCHEDULER — task contention, parks, overrides, and event sparklines."""
-    config: DashboardConfig = request.app.state.config
-    http_client: httpx.AsyncClient = request.app.state.http_client
-    (
-        rows,
-        modules,
-        pin_queue,
-        events_by_task,
-        offline_projects,
-        paused_projects,
-        recovery_events,
-        degraded_projects,
-    ), snapshot_at = await get_scheduler_snapshot(http_client, config)
-    return JSONResponse(
-        redux_api.shape_scheduler(
-            rows=rows,
-            modules=modules,
-            pin_queue=pin_queue,
-            events_by_task=events_by_task,
-            offline_projects=offline_projects,
-            degraded_projects=degraded_projects,
-            paused_projects=paused_projects,
-            recovery_events=recovery_events,
-            snapshot_at=snapshot_at,
-        )
     )
 
 
@@ -1004,89 +806,8 @@ async def api_scheduler_evict_park(request: Request) -> JSONResponse:
     )
 
 
-# ---------------------------------------------------------------------------
-# Memory-evals TTL cache
-# ---------------------------------------------------------------------------
-
-_MEMORY_EVALS_TTL_SECONDS = 60.0
-_memory_evals_cache: TTLCache[dict] = TTLCache(ttl_seconds=lambda: _MEMORY_EVALS_TTL_SECONDS)
-
-
-def _memory_evals_cache_clear() -> None:
-    """Clear the memory-evals TTL cache (test hook)."""
-    _memory_evals_cache.clear()
-
-
-@app.get('/api/v2/dashboard/memory-evals')
-async def api_memory_evals(request: Request) -> JSONResponse:
-    """MEMORY_EVALS — metric trends, verdicts, limits provenance and escalation parity.
-
-    The artifact scan (every metrics-*.json across every eval dir, plus the
-    limits/verdicts artifacts) runs in a worker thread via asyncio.to_thread
-    behind a ~60s single-flight TTL cache, so a cold scan never blocks the
-    event loop and repeated polls within the window are free. Each rebuild
-    reads `now` once from the app's clock (dashboard.api.clock); it stamps
-    the payload, and stamps the escalation corpus walk only if this rebuild
-    triggers one.
-
-    A scan that never REACHED the tree is served but NOT cached (cache_ok=
-    root_scan_succeeded): an absent root and an unwalkable one are both O(1) to
-    re-derive, so re-checking each poll costs nothing, while caching them
-    would keep reporting "no evals have ever run" for a full TTL window after
-    the tree lands. A build-ABORTING bug (a top-level internal_error, carrying
-    no eval_id) is likewise not cached: how much of the tree is missing from
-    that payload is unknown, and a bug is never a steady state. A degraded ROW
-    (a corrupt metrics file, an unknown kind, or a per-eval internal_error that
-    cost exactly one eval row) IS still cached — the walk happened, re-running
-    it would not fix it, and that walk is the expensive thing this cache exists
-    to prevent. The issue rides the payload either way, so which side of that
-    line a degradation falls on costs the operator no visibility.
-
-    Same idiom as the escalation corpus cache
-    (dashboard/src/dashboard/data/escalation_corpus.py::acquire_corpus): both
-    decline to cache only a scan that reached NOTHING. The asymmetry is that
-    memory-evals has ONE root, so "reached nothing" and "reached not
-    everything" coincide here; the corpus has N queues and must distinguish
-    them.
-
-    The escalation source is the reconciliation queue
-    (escalation_corpus.py::reconciliation_queue): memory-eval regressions are
-    filed onto the 8103 recon queue (memory-eval-program.md M3). It is read
-    through the escalation corpus' one walk and cache, the same the Escalations
-    tab reads, so a linked alarm and its escalation row cannot disagree. The
-    queue joined and the queue id the payload names (MEMORY_EVALS.
-    escalation_queue, the key the client's links resolve under) both come from
-    that one QueueRef, so they cannot disagree either. A corpus walk that
-    raises is joined as an unknown corpus, an unreadable_escalations issue on a
-    payload cached like any degraded row, never a 500.
-    """
-    config: DashboardConfig = request.app.state.config
-    memory_evals_dir = config.memory_evals_dir
-    queue = reconciliation_queue(config)
-    key = f'{memory_evals_dir}|{queue.directory}'
-    clock = app_clock(request.app)
-
-    async def _refresh() -> dict:
-        now = clock()
-        try:
-            corpus = await acquire_corpus(corpus_queues(config), now=now)
-        except Exception as exc:
-            logger.exception('memory-evals: escalation corpus walk failed; joining no escalations')
-            corpus = unknown_datum(
-                f'the escalation corpus walk failed: {type(exc).__name__}: {exc}',
-                CORPUS_FRESHNESS_BOUND_SECONDS,
-            )
-        return await asyncio.to_thread(
-            build_memory_evals, memory_evals_dir, corpus, queue.id, now=now,
-        )
-
-    result = await _memory_evals_cache.get_or_refresh(key, _refresh, cache_ok=root_scan_succeeded)
-    return JSONResponse(redux_api.shape_memory_evals(**result, escalation_queue=queue.id))
-
-
 # Tests import these helpers directly.
 __all__: Sequence[str] = (
     'app',
     'lifespan',
-    '_memory_evals_cache_clear',
 )
