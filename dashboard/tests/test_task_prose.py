@@ -115,12 +115,15 @@ async def _read(fused_memory: _FusedMemory, config: DashboardConfig, root: Path,
         return await fetch_task_prose(client, config, root, task_id)
 
 
-async def _open_session(config: DashboardConfig, root: Path) -> None:
-    """Open the MCP session for config's FIRST fused-memory URL, reused by later reads of it."""
-    port = httpx.URL(config.fused_memory_urls[0]).port
-    assert port is not None, 'the mock keys its answers by explicit port'
-    answered = _FusedMemory({port: {'id': '19', 'description': 'd', 'details': 't'}})
-    assert await _read(answered, config, root, 19) == TaskProse(description='d', details='t')
+async def _open_session(client: httpx.AsyncClient, config: DashboardConfig, root: Path) -> None:
+    """Open the MCP session for config's FIRST fused-memory URL through *client*.
+
+    Only a later read through the same *client* reuses it: the session cache
+    binds a session to the client it was opened through
+    (``dashboard/src/dashboard/data/memory.py::_get_session``). *client*'s
+    fused-memory must answer task 19's prose as ``d`` / ``t``.
+    """
+    assert await fetch_task_prose(client, config, root, 19) == TaskProse(description='d', details='t')
 
 
 def _prose_path(uid: str) -> str:
@@ -134,15 +137,22 @@ async def _get_prose(
     config: DashboardConfig, fused_memory: _FusedMemory, path: str,
 ) -> httpx.Response:
     """GET *path* from an app serving ONLY the prose router, fused-memory mocked."""
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fused_memory)) as mcp_client:
+        return await _get_prose_through(config, mcp_client, path)
+
+
+async def _get_prose_through(
+    config: DashboardConfig, mcp_client: httpx.AsyncClient, path: str,
+) -> httpx.Response:
+    """GET *path* from an app serving ONLY the prose router, its MCP egress on *mcp_client*."""
     app = FastAPI()
     app.include_router(task_prose_router)
     app.state.config = config
-    async with httpx.AsyncClient(transport=httpx.MockTransport(fused_memory)) as mcp_client:
-        app.state.http_client = mcp_client
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url='http://test',
-        ) as client:
-            return await client.get(path)
+    app.state.http_client = mcp_client
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test',
+    ) as client:
+        return await client.get(path)
 
 
 class TestRowIdentity:
@@ -447,12 +457,17 @@ class TestTaskProseRoute:
         """
         monkeypatch.setattr('dashboard.api.task_prose._TASK_PROSE_BUDGET', 0.05)
         root, config = _project(tmp_path, _URL_1)
-        await _open_session(config, root)
-        fused_memory = _FusedMemory({9101: asyncio.Event()})
+        fused_memory = _FusedMemory({9101: {'id': '19', 'description': 'd', 'details': 't'}})
 
-        with caplog.at_level(logging.WARNING, logger='dashboard.api.task_prose'):
-            async with asyncio.timeout(5):
-                response = await _get_prose(config, fused_memory, _prose_path('proj/T-19'))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fused_memory)) as mcp_client:
+            await _open_session(mcp_client, config, root)
+            fused_memory.answers[9101] = asyncio.Event()
+            fused_memory.posts.clear()
+            with caplog.at_level(logging.WARNING, logger='dashboard.api.task_prose'):
+                async with asyncio.timeout(5):
+                    response = await _get_prose_through(
+                        config, mcp_client, _prose_path('proj/T-19'),
+                    )
 
         assert response.status_code == 504
         body = response.json()

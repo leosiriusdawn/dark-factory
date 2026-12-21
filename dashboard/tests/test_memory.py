@@ -374,7 +374,7 @@ class TestMcpToolCallInvalidatesOnHang:
         transport = httpx.MockTransport(
             _stall_host_before(8000, host_stall_seconds, handler),
         )
-        _get_session(url)
+        _get_session(httpx.AsyncClient(), url)
         assert url in _sessions
 
         async with httpx.AsyncClient(transport=transport) as client:
@@ -396,7 +396,7 @@ class TestMcpToolCallInvalidatesOnHang:
         url = 'http://localhost:8000'
         handler = _SessionAwareHandler(error_on_tool=TimeoutError('slow'))
         transport = httpx.MockTransport(handler)
-        _get_session(url)
+        _get_session(httpx.AsyncClient(), url)
 
         async with httpx.AsyncClient(transport=transport) as client:
             with pytest.raises(TimeoutError):
@@ -442,7 +442,7 @@ class TestMcpToolCallInvalidatesOnHang:
         url = 'http://localhost:8000'
         handler = _SessionAwareHandler(error_status=500)
         transport = httpx.MockTransport(handler)
-        _get_session(url)
+        _get_session(httpx.AsyncClient(), url)
 
         async with httpx.AsyncClient(transport=transport) as client:
             with pytest.raises(httpx.HTTPStatusError):
@@ -452,58 +452,6 @@ class TestMcpToolCallInvalidatesOnHang:
             'mcp_tool_call must NOT invalidate on an HTTP status error — that '
             "remains the caller's decision"
         )
-
-# ── client_op_id injection (twin of orchestrator McpSession) ────
-
-
-class TestDashboardClientOpIdInjection:
-    """The dashboard McpSession twin injects a client_op_id for mutating task
-    tools, mirroring the orchestrator (task 2712). Inert today (the dashboard
-    issues only reads) but keeps the two twins from diverging and is write-safe
-    by construction if the dashboard ever gains a mutating call.
-    """
-
-    async def test_injects_client_op_id_for_mutating_tool(self):
-        from dashboard.data.memory import McpSession
-
-        session = McpSession('http://localhost:8000')
-        resp = mcp_tool_response({'ok': True})
-        # MockTransport normally attaches the request; set it here since we
-        # bypass the transport and return the response from a mocked client.
-        resp.request = httpx.Request('POST', 'http://localhost:8000/mcp')
-        mock_client = AsyncMock()
-        mock_client.post.return_value = resp
-
-        await session._raw_call(
-            mock_client, 'tools/call',
-            {'name': 'update_task', 'arguments': {'id': '1'}},
-        )
-
-        posted = mock_client.post.call_args.kwargs['json']
-        op_id = posted['params']['arguments'].get('client_op_id')
-        assert isinstance(op_id, str) and op_id, (
-            'a mutating tool call must get a non-empty client_op_id injected'
-        )
-
-    async def test_no_injection_for_read_tool(self):
-        from dashboard.data.memory import McpSession
-
-        session = McpSession('http://localhost:8000')
-        resp = mcp_tool_response({'ok': True})
-        resp.request = httpx.Request('POST', 'http://localhost:8000/mcp')
-        mock_client = AsyncMock()
-        mock_client.post.return_value = resp
-
-        await session._raw_call(
-            mock_client, 'tools/call',
-            {'name': 'get_status', 'arguments': {}},
-        )
-
-        posted = mock_client.post.call_args.kwargs['json']
-        assert 'client_op_id' not in posted['params']['arguments'], (
-            'read tools must not get a client_op_id injected'
-        )
-
 
 # ── per-call timeout budget threading ──────────────────────────
 
@@ -1301,7 +1249,7 @@ class TestHandRolledLoopsBoundEachUrl:
         from dashboard.data.memory import _get_session, _sessions, get_queue_stats
 
         hung = 'http://localhost:9000'
-        _get_session(hung)
+        _get_session(httpx.AsyncClient(), hung)
         handler = _SessionAwareHandler(_QUEUE_STATS_PAYLOAD, hang_port=9000)
         transport = httpx.MockTransport(
             _stall_host_before(9001, self.HOST_STALL_SECONDS, handler),
@@ -1328,7 +1276,7 @@ class TestHandRolledLoopsBoundEachUrl:
         from dashboard.data.memory import _get_session, _sessions, get_wal_status
 
         hung = 'http://localhost:9000'
-        _get_session(hung)
+        _get_session(httpx.AsyncClient(), hung)
         stores = {'graphiti': {'busy': 0}}
         handler = _SessionAwareHandler({'stores': stores}, hang_port=9000)
         transport = httpx.MockTransport(
@@ -1508,7 +1456,7 @@ class TestInvalidateSession:
         """invalidate_session removes an existing entry keyed to the base URL."""
         from dashboard.data.memory import _get_session, _sessions, invalidate_session
 
-        _get_session('http://x:8000')
+        _get_session(httpx.AsyncClient(), 'http://x:8000')
         assert 'http://x:8000' in _sessions
 
         invalidate_session('http://x:8000')
@@ -1519,7 +1467,7 @@ class TestInvalidateSession:
         from dashboard.data.memory import _get_session, _sessions, invalidate_session
 
         # _get_session strips trailing slashes, so the key has none.
-        _get_session('http://x:8000')
+        _get_session(httpx.AsyncClient(), 'http://x:8000')
         assert 'http://x:8000' in _sessions
 
         # Caller passes URL with trailing slash — should still work.

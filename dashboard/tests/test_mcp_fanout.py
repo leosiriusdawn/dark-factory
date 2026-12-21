@@ -137,7 +137,7 @@ class TestFirstSuccessPerExceptionFailover:
     async def test_falls_through_and_invalidates_failing_session(self, exc):
         from dashboard.data.memory import _get_session, _sessions
 
-        _get_session('http://x')
+        _get_session(httpx.AsyncClient(), 'http://x')
         assert 'http://x' in _sessions
 
         async def call(url):
@@ -176,7 +176,7 @@ class TestFirstSuccessTimeoutIsAFailure:
     async def test_timeout_error_falls_through_and_invalidates(self, caplog):
         from dashboard.data.memory import _get_session, _sessions
 
-        _get_session('http://x')
+        _get_session(httpx.AsyncClient(), 'http://x')
         assert 'http://x' in _sessions
 
         async def call(url):
@@ -258,7 +258,7 @@ class TestFirstSuccessWholeOperationDeadline:
     async def test_hung_url_is_bounded_invalidated_and_fallen_through(self):
         from dashboard.data.memory import _get_session, _sessions
 
-        _get_session('http://a')
+        _get_session(httpx.AsyncClient(), 'http://a')
         assert 'http://a' in _sessions
 
         attempted: list[str] = []
@@ -330,7 +330,7 @@ class TestFirstSuccessWholeOperationDeadline:
         from dashboard.data.memory import _get_session, _sessions
 
         monkeypatch.setattr(mcp_fanout, '_DEFAULT_PER_URL_DEADLINE_SECONDS', 0.05)
-        _get_session('http://a')
+        _get_session(httpx.AsyncClient(), 'http://a')
 
         attempted: list[str] = []
         result = await asyncio.wait_for(
@@ -368,7 +368,7 @@ class TestFirstSuccessInvalidatesOnCancellation:
     async def test_caller_wait_for_cancels_and_session_is_invalidated(self, caplog):
         from dashboard.data.memory import _get_session, _sessions
 
-        _get_session('http://a')
+        _get_session(httpx.AsyncClient(), 'http://a')
         assert 'http://a' in _sessions
 
         attempted: list[str] = []
@@ -418,7 +418,7 @@ class TestFirstSuccessInvalidatesOnCancellation:
     async def test_direct_task_cancel_propagates_and_invalidates(self, caplog):
         from dashboard.data.memory import _get_session, _sessions
 
-        _get_session('http://a')
+        _get_session(httpx.AsyncClient(), 'http://a')
         attempted: list[str] = []
 
         task = asyncio.create_task(
@@ -916,7 +916,7 @@ class TestFirstSuccessSuccessPath:
     async def test_success_does_not_invalidate_and_calls_once(self):
         from dashboard.data.memory import _get_session, _sessions
 
-        _get_session('http://a')  # pre-populate — must survive a success
+        _get_session(httpx.AsyncClient(), 'http://a')  # pre-populate — must survive a success
 
         call_count = 0
 
