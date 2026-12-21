@@ -1748,17 +1748,18 @@ class TestObservationEvidence:
             assert await second.trial_evidence('op-wk-s') == before
 
     @pytest.mark.asyncio
-    async def test_a_version_1_file_is_refused(self, tmp_path: Path):
+    @pytest.mark.parametrize('older', [1, 2])
+    async def test_an_older_version_file_is_refused(self, tmp_path: Path, older: int):
         first = _store(tmp_path)
         await first.open()
         await first.close()
         with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
-            raw.execute('PRAGMA user_version = 1')
+            raw.execute(f'PRAGMA user_version = {older}')
             raw.commit()
 
         refusal = await _refused(_store(tmp_path))
 
-        assert SCHEMA_VERSION == 2
+        assert SCHEMA_VERSION == 3
         assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
 
     @pytest.mark.asyncio
@@ -1982,6 +1983,45 @@ class TestEvaluatedTrials:
         assert pairs['wk-erased'] is None
         assert pairs['wk-kept'] is not None
         assert all(row.evidence.verdict == _verdict() for row in rows)
+
+    @pytest.mark.asyncio
+    async def test_an_erasure_that_dropped_the_pair_text_is_marked_and_a_purge_is_not(
+        self, roomy_store: TriageStore,
+    ):
+        store = roomy_store
+        epoch = await _shadow(store)
+        # Erased after it settled with a verdict: the pair goes when its stored id is erased.
+        await _settled_with(store, epoch, 'wk-after', 0, verdict=_verdict())
+        await store.erase_memory('m-wk-after', at=_minutes(1))
+        # Erased before its receipt: the settle that names the erased id drops the pair.
+        before = _pair('mem-before-parent', tag=' [wk-before]')
+        await _enrolled(store, _measured_offer(epoch, 'wk-before', _minutes(2), pair=before))
+        await store.erase_memory('m-wk-before', at=_minutes(3))
+        settled = await store.settle(
+            _linked('op-wk-before', _minutes(4), before.parent_id, ids=('m-wk-before',)),
+        )
+        assert settled.outcome is SettleOutcome.SETTLED
+        # The parent erased before the offer: the pair text is never stored.
+        await store.erase_memory('mem-gone', at=_minutes(5))
+        gone = _pair('mem-gone', tag=' [wk-gone]')
+        await _enrolled(store, _measured_offer(epoch, 'wk-gone', _minutes(6), pair=gone))
+        settled = await store.settle(_linked('op-wk-gone', _minutes(7), gone.parent_id, ids=('m-wk-gone',)))
+        assert settled.outcome is SettleOutcome.SETTLED
+        # Purged at retention, which also forgets the erasures' tombstones, and kept.
+        await _settled_with(store, epoch, 'wk-purged', 8, verdict=_verdict())
+        await _settled_with(store, epoch, 'wk-kept', 60 * 24 * 40, verdict=_verdict())
+        await store.purge_expired(_minutes(60 * 24 * 36), limit=10)
+        expected = {'wk-after': True, 'wk-before': True, 'wk-gone': True, 'wk-purged': False, 'wk-kept': False}
+
+        rows = await store.evaluated_trials(epoch.epoch_id, limit=10)
+
+        assert {row.evidence.record.key.write_key: row.pair_erased for row in rows} == expected
+        pairs = {row.evidence.record.key.write_key: row.pair for row in rows}
+        assert [key for key, erased in expected.items() if erased and pairs[key] is not None] == []
+        assert pairs['wk-purged'] is None and pairs['wk-kept'] is not None
+        async with _restarted(store) as second:
+            again = await second.evaluated_trials(epoch.epoch_id, limit=10)
+            assert {row.evidence.record.key.write_key: row.pair_erased for row in again} == expected
 
     @pytest.mark.asyncio
     async def test_the_cursor_resumes_without_repeats_or_gaps_across_a_restart(
