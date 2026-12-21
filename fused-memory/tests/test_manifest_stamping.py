@@ -262,7 +262,7 @@ async def test_happy_path_stamps_file_and_copies_mechanical_checks(tmp_path):
     assert call.args[0] == '101'
     assert call.args[1] == str(tmp_path)
     assert call.kwargs['agent_id'] == 'claude-test'
-    assert 'metadata_mode' not in call.kwargs
+    assert call.kwargs['metadata_mode'] == 'merge'
     assert 'append' not in call.kwargs
 
     payload = json.loads(call.kwargs['metadata'])

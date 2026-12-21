@@ -245,6 +245,7 @@ class ResyncTaskStore(Protocol):
 
     async def update_task(
         self, task_id: str, project_root: str, *, agent_id: str | None = None, metadata: str,
+        metadata_mode: str,
     ) -> object: ...
 
 
@@ -651,6 +652,7 @@ async def _write(
         entry.task_id,
         run.project_root,
         metadata=json.dumps({'delivered_checks': written, 'delivered_checks_stamp': stamp.model_dump()}),
+        metadata_mode='merge',
         agent_id=run.agent_id,
     )
     if not interceptor_write_succeeded(resp):

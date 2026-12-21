@@ -121,7 +121,7 @@ class BackstopTasks(Protocol):
         project_root: str,
         *,
         metadata: str,
-        append: bool,
+        metadata_mode: str,
         agent_id: str | None = None,
     ) -> dict: ...
 
@@ -480,7 +480,7 @@ class CancelBackstop:
             target='taskmaster', operation='update_task', detail=detail,
             write=lambda: self._tasks.update_task(
                 row.key, project_root,
-                metadata=json.dumps(metadata), append=True, agent_id=BACKSTOP_AGENT_ID,
+                metadata=json.dumps(metadata), metadata_mode='additive', agent_id=BACKSTOP_AGENT_ID,
             ),
             describe=f'cancel_backstop: block stamp of {row.key} (parent {parent_id})',
         )

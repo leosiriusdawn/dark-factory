@@ -5915,6 +5915,7 @@ class TaskInterceptor:
                     await tm.update_task(
                         task_id=task_id_str,
                         metadata=metadata_json,
+                        metadata_mode='merge',
                         project_root=project_root,
                     )
                 except Exception as e:
