@@ -699,7 +699,7 @@ def test_load_manifest_checks_carries_sidecar_path_capabilities(tmp_path):
 #
 # Subprocess rather than in-process for the same reason the exemplar
 # (scripts/tests/test_audit_combine_gate_marker_loss.py::_run_cli) does it: the flat-sibling
-# `from _task_db_scan import ...` contract and the `_SHARED_SRC` sys.path bind
+# `from _task_db_scan import ...` contract and the `_checkout` binding
 # are only genuinely exercised when sys.path[0] is scripts/ because the
 # interpreter put it there, not because a conftest did.
 # ---------------------------------------------------------------------------

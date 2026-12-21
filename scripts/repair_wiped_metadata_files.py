@@ -62,9 +62,9 @@ import json
 import sqlite3
 import sys
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, NamedTuple
 
+import _checkout as _checkout
 from _task_db_scan import UNREADABLE_STORE_ERRORS, discover_or_report_no_default_root
 from audit_wiped_metadata_files import (
     CONTRADICTED_REAL_MERGE_SHA,
@@ -76,20 +76,9 @@ from audit_wiped_metadata_files import (
     audit_project,
     discover_project_roots,
 )
-
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute. An editable install puts the MAIN
-# checkout's shared/src on sys.path for a bare `python3`, so without this a
-# copy of this script running from a worktree would silently evaluate the lock
-# charter using the main checkout's predicate. Same reasoning and same form as
-# scripts/reviewer_redundancy_diagnostic.py:35-38 (tasks 2881/2882).
-_SHARED_SRC = Path(__file__).resolve().parent.parent / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from shared.locking import directory_locks  # noqa: E402
-from shared.mcp_envelope import McpErrorType, write_failure_reason  # noqa: E402  # debt: task 6759
-from shared.mcp_session import (  # noqa: E402  # debt: task 6759
+from shared.locking import directory_locks
+from shared.mcp_envelope import McpErrorType, write_failure_reason
+from shared.mcp_session import (
     McpCallError,
     McpToolCaller,
     McpToolSession,

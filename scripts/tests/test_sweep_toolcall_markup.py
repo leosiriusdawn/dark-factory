@@ -37,9 +37,9 @@ from pathlib import Path
 import pytest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-# shared/src bootstrap, same idiom and same precedence argument as
-# scripts/scan_task_toolcall_leaks.py:113-115. Needed HERE, independently of
-# the script under test, so the sentinel-bridge test below pins this file's
+# shared/src bootstrap: resolved from __file__ and inserted at sys.path[0], so
+# sys.path ORDER makes this checkout's `shared` win. Needed HERE, independently
+# of the script under test, so the sentinel-bridge test below pins this file's
 # spellings against the enumeration's OWNER rather than against the script's
 # re-export of it. conftest.py appends the repo root, which only makes `shared`
 # resolve as a namespace package — `shared.toolcall_markup` lives one level

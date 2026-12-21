@@ -43,7 +43,7 @@ from shared.mcp_session import McpCallError, McpToolCaller, McpToolSession
 from shared.tasks_db_readonly import connect_ro
 
 # Bind shared/ and fused-memory/ to THIS checkout rather than whichever copy an
-# editable install put on sys.path (scripts/audit_manifest_descriptor_drift.py::_SHARED_SRC).
+# editable install put on sys.path.
 # Bare sys.path.insert statements, which ruff's E402 exempts, so the imports below need no noqa.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'fused-memory' / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'shared' / 'src'))

@@ -61,9 +61,9 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 from typing import NamedTuple
 
+import _checkout as _checkout
 from _task_db_scan import (
     SCAN_EXIT_CODE_EPILOG,
     add_db_discovery_args,
@@ -72,7 +72,6 @@ from _task_db_scan import (
     run_scan_cli,
     truncate,
 )
-from shared.tasks_db_readonly import connect_ro
 
 # THE detector lives in fused_memory.utils.toolcall_xml_leak and is re-exported
 # here (task 3083). It is deliberately NOT redefined locally: a second copy of
@@ -80,49 +79,12 @@ from shared.tasks_db_readonly import connect_ro
 # ambiguity the promotion closed. See that module's docstring for the
 # discriminator's rationale and the root-cause finding. Fix any import problem
 # here rather than re-inlining the pattern.
-#
-# This is a standalone CLI: it must import cleanly when run by a bare
-# interpreter with no fused-memory venv active (the documented read-only sweep
-# is invoked straight from a shell), and it must resolve `fused_memory` to THIS
-# checkout rather than to whatever editable install happens to be on the path —
-# otherwise a worktree run silently tests the main checkout's copy of the
-# detector. Prepending our own src/ satisfies both: the fused-memory editable
-# install is an ordinary .pth path entry, so sys.path order decides the winner.
-# Mirrors the bootstrap convention in scripts/reviewer_redundancy_diagnostic.py.
-_FM_SRC = Path(__file__).resolve().parent.parent / "fused-memory" / "src"
-if str(_FM_SRC) not in sys.path:
-    sys.path.insert(0, str(_FM_SRC))
-
-# ...and shared/src alongside it, same idiom and same precedence argument:
-# toolcall_xml_leak now imports the envelope-literal enumeration from
-# shared.toolcall_markup (INV-5, task 3688), so without this entry the import
-# below fails outright, and with a hardcoded or install-provided one a worktree
-# run would resolve `shared` to the MAIN checkout's copy of the literals.
-#
-# NOTE the cost, so the "bare interpreter" claim above is not read too strongly:
-# shared/__init__.py imports the whole package eagerly, so
-# `import shared.toolcall_markup` drags in shared's third-party dependencies
-# (aiosqlite and friends) even though toolcall_markup is itself pure and
-# stdlib-only. A dependency-free system python can therefore no longer run this
-# script; an interpreter that has the project's dependencies — the repo venv,
-# `uv run` — still can. That is not a new class of constraint here:
-# scripts/repair_wiped_metadata_files.py and
-# scripts/audit_combine_gate_marker_loss.py already import `shared` through this
-# identical bootstrap and already pay it. Making a leaf importable without the
-# package init would be a shared-wide change and is deliberately not one this
-# task takes on.
-# The shared.tasks_db_readonly import ABOVE is sound without it: importing
-# _task_db_scan already ran `import _checkout`, which bound this checkout's
-# shared/src.
-_SHARED_SRC = Path(__file__).resolve().parent.parent / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from fused_memory.utils.toolcall_xml_leak import (  # noqa: E402
+from fused_memory.utils.toolcall_xml_leak import (
     LEAK_TAIL,
     SCANNED_COLUMNS,
     detect_leak,
 )
+from shared.tasks_db_readonly import connect_ro
 
 # LEAK_TAIL, SCANNED_COLUMNS and detect_leak are re-exported deliberately: this
 # module's public surface predates their promotion into fused_memory, and

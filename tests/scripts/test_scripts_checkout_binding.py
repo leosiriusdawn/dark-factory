@@ -1,9 +1,11 @@
 """``scripts/_checkout.py`` binds the importing script's own checkout.
 
 Contract: ``plans/review-all-s25-scripts-instruments-prd.md`` C1/D2. Every test
-runs a real interpreter against a COPY of the module laid out as a checkout under
-``tmp_path``, with a decoy ``shared``/``sampler`` on ``PYTHONPATH`` outside it;
-nothing here imports ``_checkout`` in-process.
+runs a real interpreter with a decoy ``shared``/``sampler``/``fused_memory`` on
+``PYTHONPATH`` outside the checkout; nothing here imports ``_checkout``
+in-process. Most tests run a COPY of the module laid out as a checkout under
+``tmp_path``; the per-script probe imports each script from this checkout's own
+``scripts/``.
 """
 from __future__ import annotations
 
@@ -24,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _REAL_PYPROJECT = (REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8')
 _STUB_MEMBERS: Mapping[str, str] = MappingProxyType({'shared': 'shared', 'sampler': 'sampler'})
-_DECOY_PACKAGES = ('shared', 'sampler')
+_DECOY_PACKAGES = ('shared', 'sampler', 'fused_memory')
 _DECOY = 'decoy'
 _BIND = 'import _checkout as _checkout\n'
 _PRINT_MEMBER_FILES = 'import sampler, shared\nprint(shared.__file__)\nprint(sampler.__file__)\n'
@@ -59,21 +61,26 @@ def _layout(
     return checkout
 
 
-def _env(decoy: Path) -> dict[str, str]:
+def _env(decoy: Path, overrides: Mapping[str, str]) -> dict[str, str]:
     dropped = {'PYTHONPATH', 'PYTHONSAFEPATH', 'VIRTUAL_ENV'}
     env = {key: value for key, value in os.environ.items() if key not in dropped}
     env['PYTHONPATH'] = str(decoy)
     env['PYTHONNOUSERSITE'] = '1'
+    env.update(overrides)
     return env
 
 
 def _python(
-    args: list[str], *, decoy: Path, cwd: Path | None = None
+    args: list[str],
+    *,
+    decoy: Path,
+    cwd: Path | None = None,
+    env: Mapping[str, str] = MappingProxyType({}),
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, '-s', *args],
         cwd=cwd,
-        env=_env(decoy),
+        env=_env(decoy, env),
         capture_output=True,
         text=True,
         timeout=120,
@@ -249,12 +256,48 @@ _BOUND_SCRIPTS = (
     'inline_suppressions',
     'gen_dashboard_task_vocab',
     'suite_census',
+    'audit_combine_gate_marker_loss',
+    'audit_delivered_checks',
+    'audit_manifest_descriptor_drift',
+    'check_consolidation_closure',
+    'migrate_metadata_modules_to_files',
+    'mint_hard_v2_fixtures',
+    'repair_wiped_metadata_files',
+    'scan_task_toolcall_leaks',
+    'sweep_toolcall_markup',
+    '_eval_results_io',
+    'run_fable_trial_v2_campaign',
+    'run_judge_ofat_pilot',
+    'backfill_decision_queue_stamp',
+    'reviewer_redundancy_diagnostic',
+    'run_vllm_eval',
+    'inline_suppression_refusal',
+    'scan_plan_decision_pairing',
 )
 
 _IMPORT_THEN_PRINT_MEMBER_FILES = (
     'import importlib, sys; importlib.import_module(sys.argv[1]); '
-    'import sampler, shared; print(shared.__file__); print(sampler.__file__)'
+    'import fused_memory, sampler, shared; '
+    'print(shared.__file__); print(sampler.__file__); print(fused_memory.__file__)'
 )
+
+# The ``shared`` entry is a decoy member on the toolkit path: run_vllm_eval puts
+# RUNPOD_TOOLKIT_PATH on sys.path BEFORE ``import _checkout``, so the member srcs
+# stay ahead of the toolkit, and reversing that order makes its probe resolve it.
+_STUB_RUNPOD_TOOLKIT: Mapping[str, str] = MappingProxyType({
+    'runpod_toolkit/__init__.py': '',
+    'runpod_toolkit/compute.py': 'class PodStatus:\n    pass\n\n\nclass RunPodClient:\n    pass\n',
+    'runpod_toolkit/config.py': 'class RunPodConfig:\n    pass\n',
+    'shared/__init__.py': '',
+})
+
+
+def _stub_runpod_toolkit(tmp_path: Path) -> Path:
+    toolkit = tmp_path / 'runpod-toolkit'
+    for relative, source in _STUB_RUNPOD_TOOLKIT.items():
+        (toolkit / relative).parent.mkdir(parents=True, exist_ok=True)
+        (toolkit / relative).write_text(source, encoding='utf-8')
+    return toolkit
 
 
 @pytest.mark.parametrize('module', _BOUND_SCRIPTS)
@@ -263,12 +306,14 @@ def test_a_script_imports_the_members_of_its_own_checkout(tmp_path: Path, module
         ['-c', _IMPORT_THEN_PRINT_MEMBER_FILES, module],
         decoy=_decoy(tmp_path),
         cwd=REPO_ROOT / 'scripts',
+        env={'RUNPOD_TOOLKIT_PATH': str(_stub_runpod_toolkit(tmp_path))},
     )
 
     assert proc.returncode == 0, proc.stderr
-    shared_file, sampler_file = proc.stdout.splitlines()[-2:]
+    shared_file, sampler_file, fused_memory_file = proc.stdout.splitlines()[-3:]
     assert _lies_under(shared_file, REPO_ROOT / 'shared' / 'src'), shared_file
     assert _lies_under(sampler_file, REPO_ROOT / 'sampler' / 'src'), sampler_file
+    assert _lies_under(fused_memory_file, REPO_ROOT / 'fused-memory' / 'src'), fused_memory_file
 
 
 _SAFE_IO_REPORTS_ITS_FILE = "import sys\nprint('safe_io:' + __file__, file=sys.stderr)\n"

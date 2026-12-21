@@ -71,9 +71,9 @@ from scan_plan_decision_pairing import (
 )
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-# Resolvable only AFTER the import above: the scanner module carries the
-# shared/src bootstrap (its lines 94-101), and this file deliberately reaches
-# through it rather than re-spelling that path. ``detect`` is imported for ONE
+# Resolvable only AFTER the import above: importing the scanner binds this
+# checkout through ``_checkout``, and this file deliberately reaches through
+# that binding rather than re-spelling the path. ``detect`` is imported for ONE
 # purpose — the non-circular control asserting the self-name specimen is
 # invisible to the BLANKET predicate — never as the thing under test.
 from shared.toolcall_markup import detect

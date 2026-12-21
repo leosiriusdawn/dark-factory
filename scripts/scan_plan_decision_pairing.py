@@ -91,24 +91,13 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-# shared/src bootstrap. Same idiom and same precedence argument as
-# scripts/sweep_toolcall_markup.py:75-77 and
-# scripts/scan_task_toolcall_leaks.py:113-115: resolve it from __file__ and
-# insert at sys.path[0], so a run inside a task worktree resolves `shared` to
-# THIS checkout's copy of the marker enumeration rather than to whatever
-# editable install happens to be on the path. The shared editable install is an
-# ordinary .pth entry, so sys.path ORDER decides the winner and a hardcoded or
-# install-provided path would silently scan with the main checkout's literals.
-_SHARED_SRC = Path(__file__).resolve().parent.parent / 'shared' / 'src'
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from shared.decision_pairing import (  # noqa: E402
+import _checkout as _checkout
+from shared.decision_pairing import (
     DESIGN_DECISIONS_KEY,
     PAIRING_FIELDS,
     scan_design_decisions,
 )
-from shared.toolcall_markup import detect_for  # noqa: E402
+from shared.toolcall_markup import detect_for
 
 __all__ = [
     'DEFAULT_ROOT',
@@ -140,9 +129,10 @@ _WORKTREES_DIR = '.worktrees'
 def _default_root(checkout: Path) -> Path:
     """Where task plans live, as seen from *checkout*.
 
-    Resolved from ``__file__`` rather than hardcoded, for the same reason the
-    sys.path bootstrap above is: a scanner run should sweep the lane tree of
-    the checkout it was invoked from.
+    Resolved from ``__file__`` rather than hardcoded, for the same reason
+    ``import _checkout`` binds the workspace members of this script's own
+    checkout: a scanner run should sweep the lane tree of the checkout it was
+    invoked from.
 
     The worktree case is NOT the same path as the main-checkout case, and
     getting that wrong is silent. A task worktree lives at
