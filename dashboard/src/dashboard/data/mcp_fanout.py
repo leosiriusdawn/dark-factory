@@ -209,8 +209,17 @@ _UNDELIVERED_FAILURES: tuple[type[Exception], ...] = (
 
 
 def _real_failure(exc: BaseException) -> BaseException:
-    """The failure *exc* stands for: a PreformattedFanoutError's cause, else *exc*."""
-    if isinstance(exc, PreformattedFanoutError) and exc.__cause__ is not None:
+    """The failure *exc* stands for.
+
+    A :class:`PreformattedFanoutError` stands for its cause, but only when that
+    cause is itself a :data:`FANOUT_FAILURE_EXCEPTIONS` member. A wrapper with
+    no cause, or raised ``from`` a non-member, stands for itself: it is a
+    ``ValueError``, so :func:`first_success` already treated it as a bad reply,
+    and the classification must agree with that.
+    """
+    if isinstance(exc, PreformattedFanoutError) and isinstance(
+        exc.__cause__, FANOUT_FAILURE_EXCEPTIONS,
+    ):
         return exc.__cause__
     return exc
 
@@ -230,7 +239,8 @@ class FanoutFailureKind(StrEnum):
 def classify_fanout_failure(exc: BaseException) -> FanoutFailureKind:
     """Name the kind of *exc*, a member of :data:`FANOUT_FAILURE_EXCEPTIONS`.
 
-    A :class:`PreformattedFanoutError` is classified by its cause. The kind is
+    A :class:`PreformattedFanoutError` is classified by its cause when that
+    cause is a member, else as the bad reply it is. The kind is
     decided deadline first, because the builtin ``TimeoutError`` is an
     ``OSError`` and ``httpx.TimeoutException`` is a ``TransportError``; then a
     ``ValueError`` is a bad reply, and every other member is unreachable. An
@@ -579,8 +589,7 @@ async def first_success(
     always reported. It cannot be a duplicate of a call-site line, by
     construction: a whole-operation expiry cancels ``call`` mid-flight, so what
     the call site sees is a ``CancelledError`` — a ``BaseException``, outside
-    its own ``except (ConnectError, TimeoutException, HTTPStatusError,
-    ValueError)`` — and it logs nothing. Suppressing here too would make a hang
+    its own ``except FANOUT_FAILURE_EXCEPTIONS`` — and it logs nothing. Suppressing here too would make a hang
     the ONE failure at that site that leaves no journal trace at all,
     which is the task-1814 shape this module's log policy exists to prevent.
 

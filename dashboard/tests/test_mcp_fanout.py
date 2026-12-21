@@ -227,8 +227,9 @@ class TestClassifyFanoutFailure:
             (httpx.ConnectError('refused'), FanoutFailureKind.UNREACHABLE),
             (TimeoutError(), FanoutFailureKind.DEADLINE),
             (None, FanoutFailureKind.BAD_REPLY),
+            (KeyError('boom'), FanoutFailureKind.BAD_REPLY),
         ],
-        ids=['from-ConnectError', 'from-TimeoutError', 'no-cause'],
+        ids=['from-ConnectError', 'from-TimeoutError', 'no-cause', 'from-non-member'],
     )
     def test_a_preformatted_failure_is_classified_by_its_cause(self, cause, kind):
         assert classify_fanout_failure(_preformatted_from(cause)) is kind
