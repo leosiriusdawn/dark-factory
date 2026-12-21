@@ -387,6 +387,14 @@ class TestResultInvariants:
                 onto=None, base='b' * 40, old_tip='c' * 40,
             )
 
+    def test_rejected_evidence_needs_base_and_old_tip(self) -> None:
+        with pytest.raises(ValueError, match='rejected'):
+            CarryEvidence(CarryEvidenceKind.REJECTED, _N_BRANCH, Path('/wt'), detail='x')
+
+    def test_undetermined_evidence_needs_a_detail(self) -> None:
+        with pytest.raises(ValueError, match='undetermined'):
+            CarryEvidence(CarryEvidenceKind.UNDETERMINED, _N_BRANCH, Path('/wt'))
+
 
 @pytest_asyncio.fixture
 async def merged_scene(tmp_path: Path) -> MergedMainScene:
@@ -448,6 +456,67 @@ class TestABranchThatMergedMain:
         assert await _d_tip(scene) == scene.d_tip
 
 
+
+async def _d_evidence(scene: RestackScene, *, main_ref: str = 'main') -> CarryEvidence:
+    return await read_carry_evidence(
+        _run, scene.d_worktree, ledger=scene.ledger, branch=_D_BRANCH, main_ref=main_ref,
+    )
+
+
+@pytest.mark.asyncio
+class TestCarryEvidenceOfABranchThatNeverMergedMain:
+    """Detection reads the record, the branch and main only, so the worktree's
+    state never makes an ordinary branch read as one that merged main
+    (review:14699:0017905ae583)."""
+
+    async def test_a_detached_head_answers_no_main_merge(self, scene: RestackScene) -> None:
+        await git(scene.d_worktree, 'checkout', '--detach')
+
+        evidence = await _d_evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.NO_MAIN_MERGE, evidence.detail
+        assert await _d_tip(scene) == scene.d_tip
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
+
+    async def test_an_operation_in_progress_answers_no_main_merge(self, scene: RestackScene) -> None:
+        rc, _, _ = await _run(['git', 'cherry-pick', scene.p_new], cwd=scene.d_worktree)
+        assert rc != 0, 'the cherry-pick of P\'s new tip onto D was expected to conflict'
+
+        evidence = await _d_evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.NO_MAIN_MERGE, evidence.detail
+        assert await _d_tip(scene) == scene.d_tip
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
+
+    async def test_a_modified_tracked_file_answers_no_main_merge(self, scene: RestackScene) -> None:
+        (scene.d_worktree / D_FILE).write_text('uncommitted\n')
+
+        evidence = await _d_evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.NO_MAIN_MERGE, evidence.detail
+        assert (scene.d_worktree / D_FILE).read_text() == 'uncommitted\n'
+        assert await _d_tip(scene) == scene.d_tip
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
+
+    async def test_a_record_not_below_the_tip_is_undetermined(self, scene: RestackScene) -> None:
+        await scene.ledger.record(_D_BRANCH, scene.p_new)
+
+        evidence = await _d_evidence(scene)
+
+        assert evidence.kind is CarryEvidenceKind.UNDETERMINED
+        assert scene.p_new in evidence.detail
+        assert await _d_tip(scene) == scene.d_tip
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_new)
+
+    async def test_a_main_that_does_not_resolve_is_undetermined(self, scene: RestackScene) -> None:
+        evidence = await _d_evidence(scene, main_ref='refs/heads/no-such-main')
+
+        assert evidence.kind is CarryEvidenceKind.UNDETERMINED
+        assert evidence.detail
+        assert await _d_tip(scene) == scene.d_tip
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
+
+
 @pytest.mark.asyncio
 class TestCarryEvidenceRejects:
     async def test_main_merged_before_the_edge_landed(self, tmp_path: Path) -> None:
@@ -483,6 +552,8 @@ class TestCarryEvidenceRejects:
 
         assert evidence.kind is CarryEvidenceKind.REJECTED
         assert 'tracked' in evidence.detail
+        assert evidence.base == scene.base
+        assert evidence.old_tip == scene.n_tip
         assert (scene.n_worktree / G_FILE).read_text() == 'uncommitted\n'
         await _assert_nothing_moved(scene)
 
@@ -497,6 +568,8 @@ class TestCarryEvidenceRejects:
 
         assert evidence.kind is CarryEvidenceKind.REJECTED
         assert 'in progress' in evidence.detail
+        assert evidence.base == scene.base
+        assert evidence.old_tip == scene.n_tip
         assert operation_still_in_progress(scene.n_worktree)
         await _assert_nothing_moved(scene)
 
@@ -508,7 +581,14 @@ class TestCarryEvidenceRejects:
 
         assert evidence.kind is CarryEvidenceKind.REJECTED
         assert _N_BRANCH in evidence.detail
+        assert evidence.base == scene.base
+        assert evidence.old_tip == scene.n_tip
         await _assert_nothing_moved(scene)
+
+
+@pytest.mark.asyncio
+class TestCarryEvidenceUndetermined:
+    """Whether the branch merged main could not be read: not REJECTED, which claims it did."""
 
     async def test_an_absent_record(self, merged_scene: MergedMainScene) -> None:
         scene = merged_scene
@@ -516,7 +596,7 @@ class TestCarryEvidenceRejects:
 
         evidence = await _evidence(scene)
 
-        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert evidence.kind is CarryEvidenceKind.UNDETERMINED
         assert 'absent' in evidence.detail
         assert await rev_parse(scene.root, _N_BRANCH) == scene.n_tip
         assert (await scene.ledger.read(_N_BRANCH)).state is StackRecordState.ABSENT
@@ -529,7 +609,7 @@ class TestCarryEvidenceRejects:
 
         evidence = await _evidence(scene)
 
-        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert evidence.kind is CarryEvidenceKind.UNDETERMINED
         assert 'unreadable' in evidence.detail
         monkeypatch.undo()
         await _assert_nothing_moved(scene)
@@ -685,18 +765,18 @@ class TestCarryResolvedTreeOntoMain:
 
         evidence = await _evidence(scene)
 
-        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert evidence.kind is CarryEvidenceKind.UNDETERMINED
 
     async def test_evidence_that_is_not_carriable_raises(
         self, merged_scene: MergedMainScene,
     ) -> None:
         scene = merged_scene
         await scene.ledger.forget(_N_BRANCH)
-        rejected = await _evidence(scene)
-        assert rejected.kind is CarryEvidenceKind.REJECTED
+        undetermined = await _evidence(scene)
+        assert undetermined.kind is CarryEvidenceKind.UNDETERMINED
 
-        with pytest.raises(ValueError, match='rejected'):
-            await _carry(scene, rejected)
+        with pytest.raises(ValueError, match='undetermined'):
+            await _carry(scene, undetermined)
         no_merge = CarryEvidence(
             CarryEvidenceKind.NO_MAIN_MERGE, _N_BRANCH, scene.n_worktree,
         )

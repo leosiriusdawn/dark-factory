@@ -678,6 +678,48 @@ class TestACarryOfResolvedMerges:
         assert (await git(scene.n_worktree, 'status', '--porcelain', '--untracked-files=no')).strip() == ''
 
 
+class TestAReasonClaimsAMergeOfMainOnlyWhenOneWasFound:
+    """A branch that never merged main is never blocked as one that did (review:14699:0017905ae583)."""
+
+    @pytest.mark.defect('review:14699:0017905ae583')
+    async def test_a_detached_head_keeps_the_replays_own_reason(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        await git(scene.n_worktree, 'checkout', '--detach')
+        n_tip = await scene.tip(N)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert f'the replay of {N_BRANCH} onto main ended refused' in verdict.reason
+        assert 'merged main' not in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert settling.merger.calls == []
+        assert _settled_rows(scene) == []
+
+    @pytest.mark.defect('review:14699:0017905ae583')
+    async def test_a_branch_rebased_off_its_base_is_blocked_as_unreadable_not_as_merged_main(
+        self, schedulers, tmp_path, monkeypatch,
+    ):
+        scene = await build_settle_scene(schedulers, tmp_path, monkeypatch)
+        await scene.land_as_built_on('S')
+        rc, _, err = await _run(['git', 'rebase', 'main'], cwd=scene.n_worktree)
+        assert rc == 0, err
+        n_tip = await scene.tip(N)
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert scene.base in verdict.reason
+        assert 'merged main' not in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert _settled_rows(scene) == []
+
+
 class TestKeepEdges:
     async def test_keep_edges_drops_the_others_and_never_adds(self, schedulers, tmp_path, monkeypatch):
         scene = await build_settle_scene(schedulers, tmp_path, monkeypatch, built_on=(('S1', LOCK), ('S2', LOCK)))
