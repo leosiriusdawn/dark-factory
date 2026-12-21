@@ -13,7 +13,6 @@ from shared.task_priorities import PINNED
 
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.pinned_tier import PinReach, combined_tiers, dispatch_rank, pin_reach
-from orchestrator.scheduler import Scheduler
 
 
 def _task(tid: str, *deps: str, status: str = 'pending') -> dict:
@@ -25,7 +24,16 @@ def _reach(tasks: list[dict], own: dict[str, int], **statuses: str) -> PinReach:
     tasks_by_id = {str(t['id']): t for t in tasks}
     status_map = {tid: str(t['status']) for tid, t in tasks_by_id.items()}
     status_map.update(statuses)
-    return pin_reach(tasks_by_id, Scheduler._build_reverse_index(tasks), status_map, own)
+    return pin_reach(tasks_by_id, _dependents(tasks), status_map, own)
+
+
+def _dependents(tasks: list[dict]) -> dict[str, set[str]]:
+    """Each task's dependents: the reverse of every task's ``dependencies``."""
+    rev: dict[str, set[str]] = {}
+    for task in tasks:
+        for dep in task['dependencies']:
+            rev.setdefault(dep, set()).add(task['id'])
+    return rev
 
 
 class TestPinReach:
@@ -67,7 +75,7 @@ class TestPinReach:
     def test_a_dependent_absent_from_the_status_map_passes_its_order(self) -> None:
         tasks = [_task('A'), _task('B', 'A')]
         tasks_by_id = {str(t['id']): t for t in tasks}
-        reach = pin_reach(tasks_by_id, Scheduler._build_reverse_index(tasks), {'A': 'pending'}, {'B': 2})
+        reach = pin_reach(tasks_by_id, _dependents(tasks), {'A': 'pending'}, {'B': 2})
         assert reach.orders['A'] == 2
 
     def test_a_dependency_cycle_terminates_and_keeps_each_own_pin(
