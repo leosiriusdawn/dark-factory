@@ -400,7 +400,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # dashboard/tests
     'dashboard/tests/test_mcp_fanout.py': 33,
     'dashboard/tests/test_db.py': 20,
-    'dashboard/tests/test_healthz_deadline.py': 9,
+    'dashboard/tests/test_healthz_deadline.py': 8,
     'dashboard/tests/test_task_lineage.py': 8,
     'dashboard/tests/test_memory.py': 6,
     'dashboard/tests/test_active_tasks.py': 6,

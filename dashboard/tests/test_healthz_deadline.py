@@ -151,8 +151,9 @@ def test_zero_grace_and_zero_outstanding_limit_are_legal():
 def test_budget_validation_cannot_be_bypassed_after_construction():
     with pytest.raises(ValueError):
         dataclasses.replace(DEFAULT_HEALTH_BUDGET, db_probe_seconds=5.0)
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        DEFAULT_HEALTH_BUDGET.total_seconds = 10.0  # type: ignore[misc]
+    pytest.raises(
+        dataclasses.FrozenInstanceError, setattr, DEFAULT_HEALTH_BUDGET, 'total_seconds', 10.0,
+    )
 
 
 def test_the_default_budget_is_the_shipped_one():
