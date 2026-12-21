@@ -1592,6 +1592,17 @@ _SYNTHETIC_PUBLISHERS: dict[str, str] = {
         MEASURED_SUITE_WORST_SECS = 397.47
         MIN_MODULE_BUDGET_SECS = min_budget(MEASURED_SUITE_WORST_SECS)
     """,
+    # The OTHER derivation the policy module exports: ruling D17's census
+    # floor, imported from the same canonical home. Only the evaluation
+    # namespace, which holds `min_budget` alone, keeps a publisher from
+    # silently switching derivations this way.
+    'census_floor_helper': """
+        from verify_budget_policy import census_budget_floor
+
+        MODULE_PREFIX = 'synthetic'
+        MEASURED_SUITE_WORST_SECS = 397.47
+        MIN_MODULE_BUDGET_SECS = census_budget_floor(MEASURED_SUITE_WORST_SECS)
+    """,
     # A measurement that gates nothing.
     'no_floor': """
         MODULE_PREFIX = 'synthetic'
@@ -1827,7 +1838,9 @@ def test_the_ruled_census_table_and_the_ruled_exceptions_name_the_same_modules()
     )
 
 
-def test_census_budget_floor_is_not_in_the_canonical_expression_namespace() -> None:
+def test_census_budget_floor_is_not_in_the_canonical_expression_namespace(
+    tmp_path: pathlib.Path,
+) -> None:
     """`census_budget_floor` is deliberately NOT wired into the family's publisher guard.
 
     That guard evaluates each publisher's floor expression in a namespace
@@ -1835,11 +1848,27 @@ def test_census_budget_floor_is_not_in_the_canonical_expression_namespace() -> N
     `__builtins__`, so a re-spelled derivation raises NameError. Adding a
     second callable to it would let a publisher's MIN_MODULE_BUDGET_SECS
     silently switch derivations and still evaluate green — which is the
-    exact drift that namespace exists to catch.
+    exact drift that namespace exists to catch. Observed through the reader
+    itself on a synthetic publisher that makes that switch.
     """
-    import module_budget_family as family
-
-    assert family.HELPER_NAME == 'min_budget'
+    path = tmp_path / 'census_floor_helper.py'
+    path.write_text(
+        textwrap.dedent(_SYNTHETIC_PUBLISHERS['census_floor_helper']).lstrip('\n'),
+        encoding='utf-8',
+    )
+    switched = published_pairs(paths=(path,))['synthetic']
+    assert switched.floor is None and switched.error is not None, (
+        f'a publisher deriving MIN_MODULE_BUDGET_SECS through '
+        f'verify_budget_policy.census_budget_floor was accepted '
+        f'(floor={switched.floor}) (task 6765). census_budget_floor is now in '
+        f'the evaluation namespace, so a publisher can switch from the 2x floor '
+        f'to the D17 1.5x floor and still read green'
+    )
+    assert 'NameError' in switched.error and 'census_budget_floor' in switched.error, (
+        f'the census-floor publisher was rejected for the wrong reason: '
+        f'{switched.error!r}. It must fail as a NameError on '
+        f'`census_budget_floor`, which is what shows the namespace is doing the work'
+    )
 
 
 #: The repo-root fallback chain and the merge gate's history leg: legs that are
