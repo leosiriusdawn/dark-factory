@@ -60,7 +60,7 @@ from orchestrator.workflow_types import WorkflowState
 
 pytestmark = pytest.mark.medium
 
-OPS_TOOL_NAMES = frozenset({
+EXPECTED_OPS_TOOLS = frozenset({
     'release_workflow',
     'halt_merge_queue',
     'unhalt_merge_queue',
@@ -92,7 +92,7 @@ async def _tool_names(server: FastMCP) -> set[str]:
 @pytest.mark.asyncio
 async def test_create_server_alone_registers_none_of_the_operator_tools(queue):
     """A harness-less escalation server (fused-memory's reconciliation one) never serves them."""
-    assert await _tool_names(create_server(queue)) & OPS_TOOL_NAMES == set()
+    assert await _tool_names(create_server(queue)) & EXPECTED_OPS_TOOLS == set()
 
 
 @pytest.mark.asyncio
@@ -100,7 +100,7 @@ async def test_the_composed_server_adds_exactly_the_eleven_operator_tools(tmp_pa
     base = await _tool_names(create_server(EscalationQueue(tmp_path / 'base')))
     composed = await _tool_names(dark_factory_server(EscalationQueue(tmp_path / 'composed')))
 
-    assert composed - base == OPS_TOOL_NAMES == ops_tools.OPS_TOOL_NAMES
+    assert composed - base == EXPECTED_OPS_TOOLS == ops_tools.OPS_TOOL_NAMES
     assert base <= composed
 
 
@@ -423,7 +423,7 @@ async def test_active_task_clears_after_event_set(queue):
     assert result['slot_cleared'] is True
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_active_task_times_out_when_slot_does_not_clear(queue):
     """If the workflow doesn't exit within ``timeout_secs``, ``slot_cleared``
     is reported False — the caller should investigate.
@@ -627,13 +627,14 @@ async def test_no_slot_non_in_progress_status_not_parked(queue, status):
     harness.scheduler.note_workflow_cancelled.assert_not_called()
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_live_slot_in_progress_not_parked(queue):
     """A still-live slot is never parked, even at 'in-progress'.
 
-    Pins the ``if not harness.is_workflow_active(task_id):`` guard that fences
-    the park block: parking a task whose workflow is still running would race
-    that workflow's own status writes.
+    Pins the ``if slot_cleared:`` fence over ``WorkflowSlots.wait_cleared`` in
+    ``orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools``
+    that guards the park block: parking a task whose workflow is still
+    running would race that workflow's own status writes.
 
     Strictly stronger than ``test_active_task_times_out_when_slot_does_not_clear``
     above, which builds ``_FakeHarness()`` with the default ``status=None`` and
@@ -811,11 +812,15 @@ async def test_release_workflow_real_slot_exit_parks_blocked(
 
     # ── Patch build_workflow to await the real cancel_event then return SOFT_CANCELLED ──
     cancel_event_holder: list[asyncio.Event] = []
+    # _run_slot registers its cancel event before it builds the workflow, so
+    # a built workflow means the event is registered.
+    workflow_built = asyncio.Event()
 
     def _make_mock_workflow(*args, **kwargs):
         ce = kwargs.get('cancel_event')
         if ce is not None:
             cancel_event_holder.append(ce)
+        workflow_built.set()
         mock_wf = MagicMock()
         mock_wf._steward = None
 
@@ -845,12 +850,9 @@ async def test_release_workflow_real_slot_exit_parks_blocked(
         slot_task = asyncio.create_task(h._run_slot(assignment, SlotLease(assignment.task_id, h.scheduler, sem)))
 
         # Wait for _run_slot to register the cancel_event in _workflow_cancel_events.
-        for _ in range(100):
-            if tid in h._workflow_cancel_events:
-                break
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(workflow_built.wait(), timeout=1.0)
         assert tid in h._workflow_cancel_events, (
-            '_run_slot did not register cancel_event within 1 s'
+            '_run_slot did not register cancel_event before building the workflow'
         )
 
         # Call the real release_workflow tool.
@@ -1492,7 +1494,7 @@ _HONEST_FAILURE_EXPECTED = {
 
 # An entry that omits `error` entirely (every other fixture in this suite
 # sets it explicitly) -- served through TaskRuntimeState's `error=None` default.
-_NO_ERROR_ATTR_ENTRY = TaskRuntimeState(
+_NO_ERROR_ENTRY = TaskRuntimeState(
     task_id=21,
     has_worktree=False,
     loops=0,
@@ -1565,11 +1567,11 @@ class TestGetTaskRuntimeStateTool:
         assert entry['started'] is None
         assert entry['error'] == 'RuntimeError: boom'
 
-    async def test_missing_error_attribute_defaults_to_none(self, tmp_path: Path):
+    async def test_an_entry_built_without_error_serves_null(self, tmp_path: Path):
         """An entry built without `error` serves null: TaskRuntimeState's
         default, never a fabricated diagnostic."""
         harness = StubHarnessOps(
-            task_runtime_snapshot=lambda: [_NO_ERROR_ATTR_ENTRY],
+            task_runtime_snapshot=lambda: [_NO_ERROR_ENTRY],
         )
         server = dark_factory_server(EscalationQueue(tmp_path / 'esc'), ops=harness)
         result = await _call_get_task_runtime_state(server)
@@ -1666,7 +1668,7 @@ class TestQueuedWorkFacet:
             },
         }]
 
-    async def test_entry_without_the_attribute_serves_null(self, tmp_path: Path):
+    async def test_an_entry_without_queued_work_serves_null(self, tmp_path: Path):
         harness = StubHarnessOps(task_runtime_snapshot=lambda: [_NON_POOLED_ENTRY])
         server = dark_factory_server(EscalationQueue(tmp_path / 'esc'), ops=harness)
         result = await _call_get_task_runtime_state(server)
@@ -1867,6 +1869,41 @@ class TestOperatorHaltTools:
 
         assert result['halted'] is False
         assert 'reason' in result['error']
+        assert called == [], 'harness must NOT be invoked on an empty reason'
+
+    # ── unhalt_merge_queue ────────────────────────────────────────────────
+
+    async def test_unhalt_merge_queue_forwards_stripped_reason(
+        self, tmp_path: Path,
+    ) -> None:
+        queue = EscalationQueue(tmp_path / 'esc')
+        calls: list[str] = []
+
+        def _unhalt(reason: str) -> dict[str, Any]:
+            calls.append(reason)
+            return {'unhalted': True, 'reason': reason}
+
+        stub_harness = StubHarnessOps(force_unhalt_merge_queue=_unhalt)
+        server = dark_factory_server(queue, ops=stub_harness)
+
+        result = await call_tool(server, 'unhalt_merge_queue', reason='  orphaned halt  ')
+
+        assert calls == ['orphaned halt'], 'reason must be forwarded stripped'
+        assert result == {'unhalted': True, 'reason': 'orphaned halt'}
+
+    async def test_unhalt_merge_queue_rejects_empty_reason(
+        self, tmp_path: Path,
+    ) -> None:
+        queue = EscalationQueue(tmp_path / 'esc')
+        called: list[str] = []
+        stub_harness = StubHarnessOps(
+            force_unhalt_merge_queue=lambda r: called.append(r),
+        )
+        server = dark_factory_server(queue, ops=stub_harness)
+
+        result = await call_tool(server, 'unhalt_merge_queue', reason='   ')
+
+        assert result == {'unhalted': False, 'error': 'reason is required for audit'}
         assert called == [], 'harness must NOT be invoked on an empty reason'
 
     # ── halt_scheduler ────────────────────────────────────────────────────

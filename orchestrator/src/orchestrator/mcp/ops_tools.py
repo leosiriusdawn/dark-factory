@@ -616,8 +616,6 @@ def register_ops_tools(
             slug = bare_queued_branch_id(path_or_branch, git_ops.config.branch_prefix)
             path = git_ops.worktree_base / f'{git_ops.config.iact_prefix}{slug}'
 
-        # Every command runs at project_root, which always exists, so
-        # git_ops._run's missing-worktree pre-flight never applies here.
         removal = await run_git(
             ['git', 'worktree', 'remove', '--force', str(path)],
             cwd=git_ops.project_root, bounded=False,

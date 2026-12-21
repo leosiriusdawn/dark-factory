@@ -14,26 +14,14 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _escalation_server_capture import composed_escalation_server, create_server_kwargs
+from _escalation_server_capture import composed_escalation_server
 from fastmcp import Client, FastMCP
+from shared.uuid_prefix_guard import UuidPrefixGuardMiddleware
 
 from orchestrator.harness import Harness
+from orchestrator.mcp.ops_tools import OPS_TOOL_NAMES
 
 pytestmark = pytest.mark.medium
-
-_OPS_TOOL_NAMES = frozenset({
-    'release_workflow',
-    'halt_merge_queue',
-    'unhalt_merge_queue',
-    'get_merge_halt_status',
-    'halt_scheduler',
-    'resume_scheduler',
-    'reload_config',
-    'clear_verify_host_quarantine',
-    'get_task_runtime_state',
-    'claim_warm_worktree',
-    'release_warm_worktree',
-})
 
 
 def _build_harness(mock_orch_config) -> Harness:
@@ -63,7 +51,7 @@ async def test_the_served_server_lists_the_operator_tools(mock_orch_config) -> N
 
     names = {tool.name for tool in await server.list_tools()}
 
-    assert names >= _OPS_TOOL_NAMES, f'missing: {sorted(_OPS_TOOL_NAMES - names)}'
+    assert names >= OPS_TOOL_NAMES, f'missing: {sorted(OPS_TOOL_NAMES - names)}'
 
 
 @pytest.mark.asyncio
@@ -90,8 +78,18 @@ async def test_get_merge_halt_status_answers_from_the_harness(
 
 
 @pytest.mark.asyncio
-async def test_the_operator_tools_are_declared_to_create_server(mock_orch_config) -> None:
-    """So the server's uuid-prefix guard forwards on ambiguity for them, as for its own tools."""
-    kwargs = await create_server_kwargs(_build_harness(mock_orch_config))
+async def test_the_served_servers_prefix_guard_forwards_for_every_tool_it_serves(
+    mock_orch_config,
+) -> None:
+    """PRD uuid-prefix-resolution C3, on the server the harness composes.
 
-    assert kwargs.get('composed_tool_names') == _OPS_TOOL_NAMES
+    Every tool the harness serves forwards on ambiguity, including those a
+    registrar composes after ``create_server`` returns. A tool moved out of
+    ``create_server`` without being declared to it fails here.
+    """
+    server = await composed_escalation_server(_build_harness(mock_orch_config))
+    guards = [m for m in server.middleware if isinstance(m, UuidPrefixGuardMiddleware)]
+
+    assert len(guards) == 1
+    served = {tool.name for tool in await server.list_tools()}
+    assert guards[0].forward_on_ambiguity_tools == served
