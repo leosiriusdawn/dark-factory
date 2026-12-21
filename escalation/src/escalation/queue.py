@@ -2548,7 +2548,7 @@ class EscalationQueue:
             if archive_after and (esc.status == 'pending' or resolved_at is None):
                 raise ValueError(
                     f'refusing to archive {escalation_id}: the mutation left it '
-                    f'{esc.status!r} with resolved_at={resolved_at!r}, and an '
+                    f'{str(esc.status)!r} with resolved_at={resolved_at!r}, and an '
                     'archived open record leaves the root scan'
                 )
             self._atomic_write_path(path, esc.to_json(), durable=durable)
