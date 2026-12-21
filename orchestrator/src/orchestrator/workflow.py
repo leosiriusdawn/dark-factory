@@ -1505,6 +1505,7 @@ class WorkflowMetrics:
     # (_amend) — see _execute_verify_review_loop's `continue` statements
     # (task 2360, reify comprehensive review finding #1).
     progress_resume_total: int = 0
+    # Failed verify attempts that consumed verify budget, summed across loop entries; infra-retry and stale-base re-verifies excluded.
     verify_attempts: int = 0
     # Replans completed in this dispatch only; task_results.review_cycles is the lifetime count read by harness.py::Harness._run_slot.
     review_cycles: int = 0
@@ -13111,6 +13112,9 @@ class TaskWorkflow:
                 continue
 
             verify_attempt += 1
+            # Counted before the guards below, so the failed attempt that ends
+            # the loop BLOCKED is counted too (task 5353).
+            self.metrics.verify_attempts += 1
 
             # Broken-main contagion guard: detect whether this failure was
             # inherited from main (preexisting break) rather than introduced by
@@ -13198,7 +13202,6 @@ class TaskWorkflow:
             if verify_attempt >= self.config.max_verify_attempts:
                 return WorkflowOutcome.BLOCKED
 
-            self.metrics.verify_attempts += 1
             logger.info(
                 f'Task {self.task_id}: verify attempt {verify_attempt} failed: {result.summary}'
             )

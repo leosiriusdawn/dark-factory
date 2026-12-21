@@ -270,8 +270,12 @@ class TestVerifyAttemptsCountsEveryFailedAttempt:
     async def test_a_task_blocked_at_the_verify_cap_counts_every_failed_attempt(
         self, config, git_ops, task_assignment, monkeypatch,
     ):
+        # The main-break probe would re-run the real verify commands on main
+        # for an actionable failure; switched off, the loop reaches its cap
+        # without spawning, so this stays a gate (medium) test.
+        no_main_probe = config.model_copy(update={'escalate_preexisting_main_break': False})
         workflow = await self._blocked_workflow(
-            config, git_ops, task_assignment, monkeypatch,
+            no_main_probe, git_ops, task_assignment, monkeypatch,
             [_actionable_test_failure_result() for _ in range(config.max_verify_attempts)],
         )
 
