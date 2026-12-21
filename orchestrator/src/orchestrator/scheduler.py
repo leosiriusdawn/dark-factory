@@ -1301,8 +1301,9 @@ class TickContext:
     live attempt is sealed, and each sealed dependency's checks at its branch
     tip.  Both stay empty with ``early_start.enabled`` off.
 
-    ``pin_orders`` maps each pinned-tier task to its pin order, own or
-    inherited (``orchestrator/src/orchestrator/pinned_tier.py::pin_reach``);
+    ``pin_reach`` maps each pinned-tier task to its pin order, own or
+    inherited, and names the stored pins it was walked from
+    (``orchestrator/src/orchestrator/pinned_tier.py::pin_reach``);
     ``effective_priorities`` stays the base tiers.  ``ranking`` is the tick's
     ranked candidates, built on first use by :meth:`Scheduler._ranking`.
     """
@@ -1319,7 +1320,7 @@ class TickContext:
     overrides: dict[str, OverrideRow] = field(default_factory=dict)
     overrides_for_diff: dict[str, OverrideRow] = field(default_factory=dict)
     effective_priorities: dict[str, str] = field(default_factory=dict)
-    pin_orders: dict[str, int] = field(default_factory=dict)
+    pin_reach: PinReach = field(default_factory=PinReach.empty)
     transitive_counts: dict[str, int] = field(default_factory=dict)
     candidates: list[dict] = field(default_factory=list)
     candidate_signals: dict[str, str | None] = field(default_factory=dict)
@@ -4179,7 +4180,7 @@ class Scheduler:
             1 for row in ctx.overrides.values()
             if row.pinned and row.source is OverrideSource.STARVATION_WATCHDOG
         )
-        all_findings = self._starvation_findings(candidates, ctx.overrides, ctx.pin_orders, now)
+        all_findings = self._starvation_findings(candidates, ctx.overrides, ctx.pin_reach, now)
         firing = {f.facts.task_id for f in all_findings if f.gate.pins}
         state.drop_waiting([
             tid for tid in state.waiting() if tid in candidates and tid not in firing
@@ -4250,16 +4251,17 @@ class Scheduler:
         self,
         candidates: Mapping[str, dict[str, Any]],
         overrides: Mapping[str, OverrideRow],
-        pin_orders: Mapping[str, int],
+        reach: PinReach,
         now: datetime,
     ) -> list[Finding]:
         """Classify every candidate not yet escalated or free to be pinned again; the predicate's firings.
 
         An escalated task free to be pinned again counts only on a pinning
         gate: its first escalation still speaks for anything else.  A
-        pinning-gate firing is dropped for a task in the pinned tier
-        (*pin_orders*) with no pinned row of its own, an unfinished
-        prerequisite of a pin: it is already ahead of every unpinned
+        pinning-gate firing is dropped for a task in the pinned tier only
+        through a pinned dependent (:meth:`PinReach.inherits_only` of the
+        tick's *reach*), an unfinished prerequisite of a pin with no stored
+        pin of its own: it is already ahead of every unpinned
         candidate, so a watchdog pin would add nothing and take an auto-pin
         slot (plans/priority-at-later-gates-prd.md D6).  A task with its own
         pinned row is still reported as its owner's, and the non-pinning
@@ -4287,17 +4289,11 @@ class Scheduler:
             gate = classify(facts, cfg)
             if gate is None or (escalated and not gate.pins):
                 continue
-            if gate.pins and tid in pin_orders and not self._has_own_pin(tid, overrides):
+            if gate.pins and reach.inherits_only(tid):
                 continue
             blockers = tuple(self.lock_table.blockers(tid, self._get_modules(task)))
             findings.append(Finding(facts, gate, blockers))
         return findings
-
-    @staticmethod
-    def _has_own_pin(task_id: str, overrides: Mapping[str, OverrideRow]) -> bool:
-        """Whether *task_id* has a pinned override row of its own, rather than a pin it inherits."""
-        row = overrides.get(task_id)
-        return row is not None and row.pinned
 
     def _may_pin_again(self, task_id: str, overrides: Mapping[str, OverrideRow]) -> bool:
         """Whether *task_id*'s last watchdog pin lapsed unstarted and no override row stands for it."""
@@ -7684,7 +7680,7 @@ class Scheduler:
         Reads: ``ctx.tasks``, ``ctx.overrides``, ``ctx.tasks_by_id``,
         ``ctx.status_map``. Writes: ``ctx.effective_priorities`` (the base
         tiers, pins ignored, which score, parks and lock events read),
-        ``ctx.pin_orders`` (each pinned-tier task's pin order, own or
+        ``ctx.pin_reach`` (each pinned-tier task's pin order, own or
         inherited) and ``ctx.transitive_counts``. Computed once per tick
         (O(N+E)). Always continues.
         """
@@ -7693,7 +7689,7 @@ class Scheduler:
         self._last_pin_reach = read.pin_reach
         self._lookup_pins.adopt(ctx.overrides)
         ctx.effective_priorities = dict(read.effective_priorities)
-        ctx.pin_orders = dict(read.pin_reach.orders)
+        ctx.pin_reach = read.pin_reach
         ctx.transitive_counts = dict(read.transitive_counts)
         return _CONTINUE
 
@@ -7969,7 +7965,7 @@ class Scheduler:
     async def _phase_select_pins(self, ctx: TickContext) -> object:
         """Try the pinned tier: the head of the tick's one ranked order (plans/priority-at-later-gates-prd.md D6/D7).
 
-        Reads: ``ctx.candidates``, ``ctx.pin_orders``, ``ctx.overrides``,
+        Reads: ``ctx.candidates``, ``ctx.pin_reach``, ``ctx.overrides``,
         ``ctx.psi_hold``, ``ctx.dropped_at_confirmation`` and the tick's
         ranking (:meth:`_ranking`).  Writes: ``ctx.ranking`` on first use
         (dispatch bookkeeping lives on ``self``).  The pinned tier is every
@@ -8038,7 +8034,7 @@ class Scheduler:
     @staticmethod
     def _has_pinned_tier(ctx: TickContext) -> bool:
         """Whether any candidate of the tick is in the pinned tier; with none, the pin phase ranks nothing."""
-        return any(str(task.get('id', '')) in ctx.pin_orders for task in ctx.candidates)
+        return any(str(task.get('id', '')) in ctx.pin_reach.orders for task in ctx.candidates)
 
     def _holds_pin_reservation(self, task_id: str) -> bool:
         """A pin keeping the reservation :meth:`_bound_pin_reservations` left it still counts as a head."""
@@ -8205,7 +8201,7 @@ class Scheduler:
             return pin_release_reason(
                 enabled=enabled,
                 reservable=owner in reservable,
-                pinned=owner in ctx.pin_orders,
+                pinned=owner in ctx.pin_reach.orders,
                 gated=owner in ctx.gated_ids,
                 deterministic=task is not None and self.is_deterministic(task),
             )
@@ -8350,7 +8346,7 @@ class Scheduler:
 
         First starts a continuity-probe refresh when one is due, never waiting
         on it.  Reads: ``ctx.candidates``, ``ctx.effective_priorities``,
-        ``ctx.pin_orders``, ``ctx.max_id``, ``ctx.transitive_counts``,
+        ``ctx.pin_reach``, ``ctx.max_id``, ``ctx.transitive_counts``,
         ``ctx.psi_hold``, ``ctx.candidate_signals`` and the tick's ranking
         (:meth:`_ranking`). Writes: ``ctx.ranking`` on first use
         (dispatch bookkeeping lives on ``self``). On an ANY tick it scans the
@@ -8435,7 +8431,7 @@ class Scheduler:
         """
         if ctx.ranking is None:
             by_score = tuple(
-                _Ranked(score, tid, task, tier, ctx.pin_orders.get(tid))
+                _Ranked(score, tid, task, tier, ctx.pin_reach.orders.get(tid))
                 for score, tid, task, tier in self._score_candidates(ctx)
             )
             holders = self.lock_table.snapshot_pin_reservations().keys()

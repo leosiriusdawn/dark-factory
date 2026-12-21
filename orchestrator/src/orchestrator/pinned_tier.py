@@ -39,6 +39,10 @@ class PinReach:
             return None
         return order
 
+    def inherits_only(self, task_id: str) -> bool:
+        """Whether *task_id* is in the pinned tier only through a pinned dependent, with no stored pin of its own."""
+        return task_id in self.orders and task_id not in self.own
+
 
 def pin_reach(
     tasks_by_id: Mapping[str, dict],

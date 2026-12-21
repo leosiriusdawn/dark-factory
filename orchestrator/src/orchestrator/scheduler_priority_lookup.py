@@ -23,6 +23,11 @@ logger = logging.getLogger(__name__)
 PAUSED_PIN_REFRESH_SECS = 60.0
 
 
+def stored_pin_order(order: int | None) -> int:
+    """A stored pin's order: a pin with no stored order counts as 0."""
+    return 0 if order is None else order
+
+
 @dataclasses.dataclass(frozen=True)
 class LastWritten:
     """The base tiers and pin reach the last-written scheduler_state.json recorded."""
@@ -35,7 +40,7 @@ def read_last_written(path: Path | None) -> LastWritten:
     """The base tiers and pin reach in the scheduler_state.json at *path*; empty when there are none. Never raises.
 
     The pin reach's own orders come from the snapshot's stored pins
-    (``pin_queue``, an entry with no order counting as 0), so the restored
+    (``pin_queue``, each at its :func:`stored_pin_order`), so the restored
     reach tells an inherited pin from the task's own. A snapshot an older
     producer wrote has no ``base_tiers``: its ``effective_priorities`` minus
     the ``PINNED`` entries, which name no base tier, stand in.
@@ -56,7 +61,7 @@ def read_last_written(path: Path | None) -> LastWritten:
         base_tiers=base_tiers,
         pin_reach=PinReach(
             orders=dict(snapshot.pin_orders),
-            own={entry.task_id: entry.order or 0 for entry in snapshot.pin_queue},
+            own={entry.task_id: stored_pin_order(entry.order) for entry in snapshot.pin_queue},
         ),
     )
 
@@ -70,10 +75,10 @@ class PinsInForce:
 
     @classmethod
     def from_rows(cls, rows: Mapping[str, OverrideRow]) -> PinsInForce:
-        """The pins in *rows*; a pinned row with no stored order counts as 0."""
+        """The pins in *rows*, each at its :func:`stored_pin_order`."""
         pinned = {task_id: row for task_id, row in rows.items() if row.pinned}
         return cls(
-            orders={task_id: row.pin_order or 0 for task_id, row in pinned.items()},
+            orders={task_id: stored_pin_order(row.pin_order) for task_id, row in pinned.items()},
             automatic=frozenset(
                 task_id for task_id, row in pinned.items()
                 if row.source is not OverrideSource.OPERATOR

@@ -114,6 +114,13 @@ class TestInherited:
         assert PinReach.empty().orders == {}
         assert PinReach.empty().inherited('A') is None
 
+    def test_inherits_only_names_a_pinned_tier_task_with_no_stored_pin(self) -> None:
+        reach = _reach([_task('A'), _task('B', 'A'), _task('C', 'B'), _task('X')], {'C': 2, 'B': 5})
+        assert reach.inherits_only('A')
+        assert not reach.inherits_only('B'), 'B has its own stored pin, though C gives it a smaller order'
+        assert not reach.inherits_only('C')
+        assert not reach.inherits_only('X'), 'no pin reaches X'
+
 
 class TestCombinedTiers:
     def test_every_pinned_tier_task_reads_pinned_and_every_other_its_base_tier(self) -> None:
