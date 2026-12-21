@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from _code_writer_links import assert_writes_c5
+from shared.agent_identity import AgentKind
 
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.recon_state.recon_ledger import ReconLedgerStore
@@ -27,6 +28,7 @@ from fused_memory.recon_state.standing_decision_constants import (
     STATE_EXPIRED,
 )
 from fused_memory.reconciliation.standing_decision_writer import (
+    HUMAN_AUTHORED_KINDS,
     EvidenceGateRejected,
     LedgerUnavailable,
     evaluate_evidence_gate,
@@ -120,10 +122,6 @@ class TestEvidenceGateArm1:
         """Arm 1's human-authored population is the INTERACTIVE kind alone,
         parsed by shared.agent_identity (PRD decision 10's under-suppression
         bias)."""
-        from shared.agent_identity import AgentKind
-
-        from fused_memory.reconciliation.standing_decision_writer import HUMAN_AUTHORED_KINDS
-
         assert frozenset({AgentKind.INTERACTIVE}) == HUMAN_AUTHORED_KINDS
 
     @pytest.mark.asyncio

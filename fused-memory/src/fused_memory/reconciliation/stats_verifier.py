@@ -98,10 +98,11 @@ async def verify_and_rewrite_stats(
     ``StageId`` values (e.g. the harness's ``'_error'`` entry) are skipped so
     error entries aren't polluted with spurious zero counters.
 
-    Write ops whose ``agent_id`` looks like a stage tag (``recon-stage-*``)
-    but matches no known ``StageId`` are logged at INFO — a mis-tagged or
-    stale agent_id would otherwise silently zero out that stage's counters
-    with no diagnostic trail.
+    Write ops whose ``agent_id`` parses as a recon stage
+    (``AgentIdentity.is_recon_stage``) but is outside
+    ``_KNOWN_STAGE_AGENT_IDS``, so no stage's tally counts them, are logged
+    at INFO as one count. Which ids that covers is stated in that constant's
+    comment.
     """
     if write_journal is None:
         return {}

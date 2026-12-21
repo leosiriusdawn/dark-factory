@@ -52,6 +52,7 @@ def _memory_service() -> AsyncMock:
     stored.model_dump.return_value = {'id': 'stored'}
     service.add_memory.return_value = stored
     service.add_system_record.return_value = stored
+    service.add_episode.return_value = stored
     return service
 
 
@@ -91,6 +92,36 @@ class TestMemoryToolAgreement:
         )
         refused = isinstance(result, dict) and result.get('error_type') == 'DedupExemptNotPermitted'
         assert refused is (agent_id not in _RECON_SPELLINGS), result
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('agent_id', _B7_INPUTS)
+    async def test_add_episode_mixed_framing_refused_for_recon_spellings_only(self, agent_id):
+        server = create_mcp_server(_memory_service())
+        result = await server._tool_manager.call_tool(
+            'add_episode',
+            _with_agent({'content': _MIXED_FRAMING_CONTENT, 'project_id': _PROJECT_ID}, agent_id),
+        )
+        refused = isinstance(result, dict) and result.get('error_type') == 'ReconMixedFramingWriteRejected'
+        assert refused is (agent_id in _RECON_SPELLINGS), result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('agent_id', _B7_INPUTS)
+    async def test_write_journal_source_is_full_recon_for_recon_spellings_only(self, agent_id):
+        # The source a write tool hands the service is what the write journal
+        # records the op under; the stats verifier and recon replay read it.
+        service = _memory_service()
+        server = create_mcp_server(service)
+        await server._tool_manager.call_tool(
+            'add_episode',
+            _with_agent(
+                {'content': 'cycle summary: 3 entries consolidated', 'project_id': _PROJECT_ID},
+                agent_id,
+            ),
+        )
+        service.add_episode.assert_awaited_once()
+        source = service.add_episode.await_args.kwargs['_source']
+        assert source == ('full_recon' if agent_id in _RECON_SPELLINGS else 'mcp_tool')
 
 
 async def _task_in(stack: HermeticTaskStack, status: str) -> str:
