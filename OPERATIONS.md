@@ -3379,13 +3379,22 @@ task/<id> above its recorded base could not be read ..." means the settle
 could not tell whether the branch merged main, and its tail names the read
 that failed (`orchestrator/src/orchestrator/own_work_replay.py::read_carry_evidence`).
 A branch that never merged main keeps the replay's own reasons ("the replay
-of task/<id> onto main ended ..."). Nothing switches it on: it arrives with the
+of task/<id> onto main ended ..."). When the evidence held but the carry
+itself failed, the reason is "... the carry of task/<id> onto main ended
+refused: ..." (nothing moved) or "... ended check_failed: ..." (the branch
+moved, then a read-back or the record drop failed): read the tail of a
+check_failed detail, which says whether the branch was put back on its old tip
+or that putting it back FAILED; in the FAILED case the branch may still sit on
+the carried commit and needs a look before the task is resumed. Nothing
+switches it on: it arrives with the
 normal merge-landed fleet redeploy. To check that it ran:
 
 - the task has an `early_start_settled` row with `own_work` `carried`;
 - `git for-each-ref refs/dark-factory/settle-carried/` lists
   `refs/dark-factory/settle-carried/task/<id>/<tip>`, which keeps the original
-  tip;
+  tip. That ref lives only as long as its branch: a later carry prunes the
+  refs of branches that no longer exist, so once the task branch is deleted
+  after landing it may already be gone;
 - after the task lands, `git merge-base --is-ancestor <recorded base> main`
   exits 1, because the base did not land. The recorded base is the `base` of
   the task's `early_start_dispatched` row.

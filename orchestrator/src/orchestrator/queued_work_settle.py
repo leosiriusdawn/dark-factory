@@ -2,8 +2,9 @@
 
 A task whose stack-base ledger record names an edge settles in its merge phase
 before it may submit: it asks of each edge where that work is, waits,
-re-stacks or cuts as the answers say, replays its own commits onto main once
-nothing it was built on is live, and verifies once more.  This module holds
+re-stacks or cuts as the answers say, moves its own work onto main (replay, or
+a carry for a branch that merged main) once nothing it was built on is live,
+and verifies once more.  This module holds
 that logic; ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow`` and
 the harness only call into it.
 
