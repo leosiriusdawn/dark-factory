@@ -56,7 +56,13 @@ from shared.task_metadata import (
     apply_migrations,
     parse_metadata,
 )
-from shared.task_metadata_wire import MetadataMode, TextMode, coerce_task_metadata, write_modes
+from shared.task_metadata_wire import (
+    MetadataMode,
+    TextMode,
+    coerce_task_metadata,
+    replace_only_offenders,
+    write_modes,
+)
 from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.task_tags import DEFAULT_TAG
@@ -4654,8 +4660,6 @@ def _parse_dependency_list(raw: str | None) -> list[int]:
     return out
 
 
-_REPLACE_ONLY_FIELDS: tuple[str, ...] = ('title', 'description', 'priority')
-
 # The update_task parameters that make a call a write. ``status`` is absent
 # because it is refused unconditionally; ``task_id``, ``project_root``,
 # ``tag`` and the two write axes (``metadata_mode``, ``text_mode``) only
@@ -4692,33 +4696,20 @@ def _refuse_text_append_on_replace_only_fields(
     """Refuse ``text_mode='append'`` combined with a REPLACE-ONLY text column.
 
     INVARIANT: ``title``, ``description`` and ``priority`` can only ever be
-    REPLACED; ``text_mode`` governs only ``details``/``prompt``. Before task
-    4039 an append aimed at ``description`` was accepted silently and the
-    incoming value OVERWROTE the column, destroying authored prose (four live
-    repros; the worst wiped ~17KB of a human-ratified decomposition record).
-    Rejecting, rather than making ``description`` concatenate, changes no
-    successful call's result.
-
-    PURE — a function of the call's arguments only. It never reads the stored
-    row, so it fires even when the column is empty (a rule that depended on
-    stored state would teach a caller "it worked" on an empty column), and it
-    can sit before ``ensure_connected()`` and the row SELECT.
-
-    ``dependencies`` is also replace-only and is deliberately NOT covered: the
-    list is short, visible in ``get_task`` and cheap to re-derive.
+    REPLACED (``shared.task_metadata_wire::REPLACE_ONLY_FIELDS``, the rule's
+    one home, which the MCP tool also enforces through ``write_modes``). Before
+    task 4039 an append aimed at ``description`` overwrote the column. PURE:
+    it reads no stored row, so it fires on an empty column and sits before
+    ``ensure_connected()``.
 
     Raises:
         AppendUnsupportedFieldError: When ``text_mode == 'append'`` and at
-            least one replace-only field is non-``None``. ``.fields`` lists
-            the offenders in ``_REPLACE_ONLY_FIELDS`` order.
-        KeyError: If ``_REPLACE_ONLY_FIELDS`` names a field with no matching
-            keyword parameter, so a half-done widening fails loudly here.
+            least one replace-only field is non-``None``; ``.fields`` lists
+            the offenders in ``REPLACE_ONLY_FIELDS`` order.
     """
-    if text_mode != 'append':
-        return
     candidates = {'title': title, 'description': description, 'priority': priority}
-    offending = tuple(
-        name for name in _REPLACE_ONLY_FIELDS if candidates[name] is not None
+    offending = replace_only_offenders(
+        text_mode, [name for name, value in candidates.items() if value is not None],
     )
     if offending:
         raise AppendUnsupportedFieldError(offending, task_id)

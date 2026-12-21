@@ -695,7 +695,7 @@ class AppendUnsupportedFieldError(TaskmasterError):
 
     Attributes:
         fields: The offending replace-only field name(s), in
-            ``sqlite_task_backend.py::_REPLACE_ONLY_FIELDS`` order.
+            ``shared/src/shared/task_metadata_wire.py::REPLACE_ONLY_FIELDS`` order.
         task_id: The task the rejected write targeted (``None`` if not supplied).
     """
 
