@@ -694,7 +694,7 @@ async def test_collect_targets_appends_the_triage_stores_and_the_cycle_checkpoin
         await background_loops._run_checkpoint_cycle(targets)
 
         for name in ('write_triage', 'write_triage_audit'):
-            assert CHECKPOINT_STATUS[name]['busy'] >= 0, CHECKPOINT_STATUS[name]
+            assert CHECKPOINT_STATUS[name]['busy'] == 0, CHECKPOINT_STATUS[name]
     finally:
         ledger.close()
         await store.close()
