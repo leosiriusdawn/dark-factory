@@ -808,7 +808,7 @@ class TestReaperLoop:
     ) -> None:
         """The house pattern for a background task that must outlive its errors.
 
-        ``_burndown_loop`` and ``_metrics_loop`` both wrap each cycle in
+        ``burndown_loop`` and ``metrics_loop`` both wrap each cycle in
         ``try/except Exception: logger.warning(..., exc_info=True)`` for the
         same reason: a loop that dies on its first bad cycle is a loop that
         silently stopped doing its job.
@@ -836,7 +836,7 @@ class TestReaperLoop:
         assert len(failures) == 1, f'expected one WARNING for the failed sweep, got {failures}'
         assert failures[0].exc_info is not None, (
             'the traceback is the whole diagnostic value of this line; log it with '
-            'exc_info=True as _burndown_loop and _metrics_loop do'
+            'exc_info=True as burndown_loop and metrics_loop do'
         )
 
     async def test_a_broken_pool_warns_once_across_the_loops_sweeps(
@@ -1272,7 +1272,7 @@ class TestLifespanWiresTheReaper:
     ) -> None:
         """Task 3771's split-binding invariant: handles bind to ARGUMENTS.
 
-        Stated in full in ``_metrics_loop``'s docstring and pinned for the
+        Stated in full in ``metrics_loop``'s docstring and pinned for the
         other two loops by ``tests/test_lifespan_resource_binding.py``. An
         ``app.state`` read-back would hand the reaper an overlapping
         lifespan's client — closed, in this suite — and the sweep would fail

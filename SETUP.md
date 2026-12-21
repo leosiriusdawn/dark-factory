@@ -281,8 +281,8 @@ start it explicitly the first time. Once running:
   unit, `on` or `off` (case-insensitive, surrounding whitespace ignored).
   Unset means `on`; any other value fails dashboard startup with a
   `ValueError` naming the variable. `off` stops the three background samplers
-  (`dashboard/src/dashboard/loops.py::_burndown_loop`, `::_metrics_loop` and
-  `::_quality_loop`), the only writers of the history the charts read
+  (`dashboard/src/dashboard/loops.py::burndown_loop`, `::metrics_loop` and
+  `::quality_loop`), the only writers of the history the charts read
   (`data/burndown/burndown.db`, `metrics.db`, `quality.db`): every page still
   serves, but that history stops accruing while the switch is off. Leave it
   unset in production; the test suite is what runs with it off. The committed

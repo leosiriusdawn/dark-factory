@@ -58,18 +58,19 @@ from pathlib import Path
 from typing import TypeGuard
 
 import pytest
+from _ast_imports import absolute_module, package_parts
 
 _SRC = Path(__file__).resolve().parent.parent / 'src'
 _APP_PY = _SRC / 'dashboard' / 'app.py'
 
 # New module dotted path -> the top-level names it must define.
 MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
-    'dashboard.api.window': ('_WINDOW_DAYS', '_parse_window'),
+    'dashboard.api.window': ('WINDOW_DAYS', 'parse_window'),
     'dashboard.project_dbs': (
-        '_project_scoped_dbs',
-        '_project_scoped_dbs_labeled',
-        '_cost_dbs',
-        '_burndown_dbs',
+        'project_scoped_dbs',
+        'project_scoped_dbs_labeled',
+        'cost_dbs',
+        'burndown_dbs',
     ),
     'dashboard.api.tasks': ('api_tasks',),
     'dashboard.api.orchestrators': ('api_orchestrators',),
@@ -85,11 +86,11 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
     'dashboard.loops': (
         '_DOWNSAMPLE_INTERVAL_SECONDS',
         '_CHECKPOINT_INTERVAL_SECONDS',
-        '_BurndownStore',
-        '_MetricsStore',
+        'BurndownStore',
+        'MetricsStore',
         '_sleep_to_aligned_tick',
-        '_burndown_loop',
-        '_metrics_loop',
+        'burndown_loop',
+        'metrics_loop',
     ),
 }
 
@@ -177,32 +178,6 @@ def _parse(path: Path) -> ast.Module:
     return ast.parse(path.read_text())
 
 
-def _package_parts(path: Path) -> tuple[str, ...]:
-    """Dotted parts of the package *containing* `path`, for resolving `.` imports.
-
-    `dashboard/api/window.py` and `dashboard/api/__init__.py` both sit in
-    package `dashboard.api`, which is what dropping the file's own stem
-    gives for either spelling.
-    """
-    return path.resolve().relative_to(_SRC).with_suffix('').parts[:-1]
-
-
-def _absolute_module(node: ast.ImportFrom, pkg_parts: tuple[str, ...]) -> str:
-    """The absolute module an `ImportFrom` reads from, `.`-relative levels resolved.
-
-    `node.level` counts the leading dots: 0 is already absolute, 1 is the
-    importing file's own package, 2 its parent, and so on. A level that
-    climbs above `src/` names nothing importable, so it resolves to `''`.
-    """
-    if node.level == 0:
-        return node.module or ''
-    kept = len(pkg_parts) - node.level + 1
-    if kept <= 0:
-        return ''
-    prefix = pkg_parts[:kept]
-    return '.'.join((*prefix, node.module) if node.module else prefix)
-
-
 def _reaches_back(
     node: ast.AST, pkg_parts: tuple[str, ...]
 ) -> TypeGuard[ast.Import | ast.ImportFrom]:
@@ -218,7 +193,7 @@ def _reaches_back(
     if isinstance(node, ast.Import):
         return any(alias.name == _REACH_BACK for alias in node.names)
     if isinstance(node, ast.ImportFrom):
-        module = _absolute_module(node, pkg_parts)
+        module = absolute_module(node, pkg_parts)
         return module == _REACH_BACK or any(
             f'{module}.{alias.name}' == _REACH_BACK for alias in node.names
         )
@@ -317,7 +292,7 @@ def test_no_extracted_module_reaches_back_into_app():
     reach_backs: list[str] = []
     for rel in NEW_MODULES:
         path = repo_root / rel
-        pkg_parts = _package_parts(path)
+        pkg_parts = package_parts(path, _SRC)
         reach_backs.extend(
             f'{rel}:{node.lineno}: imports {_REACH_BACK}'
             for node in ast.walk(_parse(path))
@@ -336,12 +311,12 @@ def test_no_extracted_module_reaches_back_into_app():
 # Every one of these would sail past a walk of `tree.body` alone.
 _HIDDEN_DEFINITIONS: tuple[tuple[str, str], ...] = (
     ('if TYPE_CHECKING:\n    def api_tasks(): ...\n', 'api_tasks'),
-    ('if True:\n    pass\nelse:\n    class _MetricsStore: ...\n', '_MetricsStore'),
+    ('if True:\n    pass\nelse:\n    class MetricsStore: ...\n', 'MetricsStore'),
     ('try:\n    _SAMPLE_INTERVAL_SECONDS = 600\nexcept NameError:\n    pass\n',
      '_SAMPLE_INTERVAL_SECONDS'),
-    ('try:\n    pass\nexcept ImportError:\n    async def _metrics_loop(): ...\n',
-     '_metrics_loop'),
-    ('try:\n    pass\nfinally:\n    _WINDOW_DAYS: dict[str, int] = {}\n', '_WINDOW_DAYS'),
+    ('try:\n    pass\nexcept ImportError:\n    async def metrics_loop(): ...\n',
+     'metrics_loop'),
+    ('try:\n    pass\nfinally:\n    WINDOW_DAYS: dict[str, int] = {}\n', 'WINDOW_DAYS'),
     ('if TYPE_CHECKING:\n    if True:\n        def _load_task_cards(): ...\n',
      '_load_task_cards'),
 )
@@ -371,10 +346,10 @@ _REACH_BACK_SPELLINGS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     ('from .. import app', ('dashboard', 'api'), True),
     ('from ..app import lifespan', ('dashboard', 'api'), True),
     ('from dashboard import config', ('dashboard', 'api'), False),
-    ('from dashboard.api.window import _parse_window', ('dashboard', 'api'), False),
+    ('from dashboard.api.window import parse_window', ('dashboard', 'api'), False),
     ('import dashboard.loops', ('dashboard', 'api'), False),
     ('from . import window', ('dashboard', 'api'), False),
-    ('from ..project_dbs import _cost_dbs', ('dashboard', 'api'), False),
+    ('from ..project_dbs import cost_dbs', ('dashboard', 'api'), False),
     ('from ... import app', ('dashboard', 'api'), False),
     ('"""Prose naming dashboard.app is not an import."""', ('dashboard', 'api'), False),
 )
@@ -392,13 +367,6 @@ def test_a_definition_inside_module_level_control_flow_still_counts(
 def test_an_import_or_a_local_binding_is_not_a_definition(source: str) -> None:
     """Importing a moved name back, or reusing it as a local, is not a resurrection."""
     assert 'api_tasks' not in _defined_names(ast.parse(source))
-
-
-def test_package_parts_locate_the_file_a_relative_import_resolves_against():
-    """A module and its package's `__init__` both resolve to the package they sit in."""
-    assert _package_parts(_SRC / 'dashboard' / 'api' / 'window.py') == ('dashboard', 'api')
-    assert _package_parts(_SRC / 'dashboard' / 'api' / '__init__.py') == ('dashboard', 'api')
-    assert _package_parts(_APP_PY) == ('dashboard',)
 
 
 @pytest.mark.parametrize(('source', 'pkg_parts', 'reaches_back'), _REACH_BACK_SPELLINGS)

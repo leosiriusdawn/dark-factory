@@ -29,7 +29,7 @@ from dashboard.data.metrics import (
     collect_metrics_snapshot,
     downsample_metrics,
 )
-from dashboard.loops import _MetricsStore
+from dashboard.loops import MetricsStore
 
 pytestmark = pytest.mark.medium
 
@@ -652,11 +652,11 @@ async def test_collect_metrics_snapshot_writes_curator_row(tmp_path: Path, confi
 
 @pytest.mark.asyncio
 async def test_metrics_loop_passes_tickets_db_kwarg(tmp_path: Path):
-    """_metrics_loop._run_once passes tickets_db kwarg to collect_metrics_snapshot.
+    """metrics_loop._run_once passes tickets_db kwarg to collect_metrics_snapshot.
 
-    Calls _metrics_loop directly against a hand-built app-state stub so the
-    real lifespan — and its _burndown_loop side task — are never started.
-    Only _metrics_loop is exercised, via
+    Calls metrics_loop directly against a hand-built app-state stub so the
+    real lifespan — and its burndown_loop side task — are never started.
+    Only metrics_loop is exercised, via
     dashboard/tests/_dashboard_helpers.py::drive_metrics_loop, which records
     each collect_metrics_snapshot call and stops after the first.
 
@@ -686,7 +686,7 @@ async def test_metrics_loop_passes_tickets_db_kwarg(tmp_path: Path):
     )  # collect_metrics_snapshot is patched; client never used
 
     try:
-        async with _MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as metrics_store:
+        async with MetricsStore(tmp_path / 'metrics.db', busy_timeout_ms=5000) as metrics_store:
             calls = await drive_metrics_loop(
                 metrics_store,
                 mock_app,
@@ -694,7 +694,7 @@ async def test_metrics_loop_passes_tickets_db_kwarg(tmp_path: Path):
                 http_client=mock_app.state.http_client,
             )
         # Verify the loop opened the connection BEFORE calling pool.get() ourselves.
-        # pool.open_count > 0 means _metrics_loop._run_once() actually called pool.get();
+        # pool.open_count > 0 means metrics_loop._run_once() actually called pool.get();
         # without this check, pool.get() below would lazily open the connection and mask
         # a regression where the loop stops using the pool.
         loop_opened = pool.open_count > 0
@@ -710,12 +710,12 @@ async def test_metrics_loop_passes_tickets_db_kwarg(tmp_path: Path):
         f'tickets_db not in kwargs: {call_kwargs}. All calls: {calls}'
     )
     assert loop_opened, (
-        f'_metrics_loop._run_once() never called pool.get(); '
+        f'metrics_loop._run_once() never called pool.get(); '
         f'pool.open_count was 0 after the task ran — '
         f'check that _run_once() uses the pool for {fixed_config.tickets_db}'
     )
     # tickets.db exists on disk so DbPool.get() returns the real connection it
-    # cached during _metrics_loop._run_once().  We assert object identity to pin
+    # cached during metrics_loop._run_once().  We assert object identity to pin
     # path-to-connection wiring: a wrong-but-existing path yields a different
     # connection object; a wrong-but-missing path leaves expected_conn as None.
     assert expected_conn is not None, (

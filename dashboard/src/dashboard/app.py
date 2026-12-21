@@ -45,7 +45,7 @@ from dashboard.api import referent_sources as api_referent_sources_routes
 from dashboard.api import task_prose as api_task_prose_routes
 from dashboard.api import tasks as api_tasks_routes
 from dashboard.api.clock import app_clock, install_clock, live_clock
-from dashboard.api.window import _parse_window, with_window
+from dashboard.api.window import parse_window, with_window
 from dashboard.asset_build import (
     AssetBuild,
     AssetBuildHeaders,
@@ -116,8 +116,8 @@ from dashboard.data.task_snapshot import ROW_READ_FIELDS, ROW_READ_STATUSES
 from dashboard.data.tasks import fetch_task_page
 from dashboard.data.utils import safe_gather_result
 from dashboard.data.write_journal import MEMORY_OPS_FRESHNESS_BOUND_SECONDS, get_memory_ops
-from dashboard.loops import _BurndownStore, _MetricsStore, _QualityStore
-from dashboard.project_dbs import _cost_dbs, _cost_sources
+from dashboard.loops import BurndownStore, MetricsStore, QualityStore
+from dashboard.project_dbs import cost_dbs, cost_sources
 
 _pkg_dir = Path(__file__).parent
 _redux_dir = _pkg_dir / 'static' / 'redux'
@@ -327,7 +327,7 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     this lifespan would wire its stores and loops to a config it never built.
     ``app.state`` assignment is retained purely for request handlers (which
     read ``request.app.state.config``) and for the tests that swap it.
-    ``dashboard/src/dashboard/loops.py::_metrics_loop``'s docstring states the
+    ``dashboard/src/dashboard/loops.py::metrics_loop``'s docstring states the
     resulting invariant in full;
     ``dashboard/tests/test_lifespan_resource_binding.py`` pins it.
 
@@ -372,20 +372,20 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
 
     # Burndown snapshot collector (writable WAL connection with full durability triad).
     burndown_path = config.burndown_db
-    burndown_store = _BurndownStore(burndown_path, busy_timeout_ms=5000)
+    burndown_store = BurndownStore(burndown_path, busy_timeout_ms=5000)
     await burndown_store.open()
     app.state.burndown_store = burndown_store
 
     # Metrics snapshot collector (separate WAL writer with full durability triad).
     metrics_path = config.metrics_db
-    metrics_store = _MetricsStore(metrics_path, busy_timeout_ms=5000)
+    metrics_store = MetricsStore(metrics_path, busy_timeout_ms=5000)
     await metrics_store.open()
     app.state.metrics_store = metrics_store
     app.state.metrics_db_path = metrics_path  # preserved for healthz / other callers
 
     # Quality sampler store (third WAL writer). Bound to the LOCAL config only:
     # its loop is its one user, so app.state gets no handle.
-    quality_store = _QualityStore(config.quality_db, busy_timeout_ms=5000)
+    quality_store = QualityStore(config.quality_db, busy_timeout_ms=5000)
     await quality_store.open()
 
     # Every background task is created here, LAST, with nothing awaited between
@@ -399,7 +399,7 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     # The reaper reclaims pool connections a cancelled request orphaned, which
     # httpcore itself cannot: dashboard/src/dashboard/http_pool.py states the
     # mechanism. It takes the LOCAL http_client — never app.state.http_client —
-    # for the reason dashboard/src/dashboard/loops.py::_metrics_loop's docstring
+    # for the reason dashboard/src/dashboard/loops.py::metrics_loop's docstring
     # gives in full (task 3771).
     samplers = (
         (
@@ -1044,8 +1044,8 @@ async def api_costs(request: Request) -> JSONResponse:
     """COSTS — flat summary, per-project / per-account / per-role / trend / events."""
     config: DashboardConfig = request.app.state.config
     pool: DbPool = request.app.state.db
-    window = _parse_window(request.query_params)
-    dbs = await _cost_sources(config, pool)
+    window = parse_window(request.query_params)
+    dbs = await cost_sources(config, pool)
     now = app_clock(request.app)()
     summary, by_project, by_account, by_role, trend, events, by_model_role = await asyncio.gather(
         aggregate_cost_summary(dbs, days=window.days, now=now),
@@ -1077,7 +1077,7 @@ async def api_performance(request: Request) -> JSONResponse:
     config: DashboardConfig = request.app.state.config
     pool: DbPool = request.app.state.db
     dbs, esc_dirs = await _performance_resources(config, pool)
-    window = _parse_window(request.query_params, default='7d')
+    window = parse_window(request.query_params, default='7d')
     now = app_clock(request.app)()
     cards_r, history_r = await asyncio.gather(
         aggregate_performance_cards(dbs, esc_dirs, days=window.days, now=now),
@@ -1243,7 +1243,7 @@ async def api_curator(request: Request) -> JSONResponse:
         return await get_curator_sparks(md, days=1, now=now)
 
     async def _intervals_leg() -> list[CapInterval]:
-        cd = await _cost_dbs(config, pool)
+        cd = await cost_dbs(config, pool)
         # days=7 matches _sample_curator look-back so caps older than 1 day are
         # not misreported as uncapped (consistent with metrics.py:323).
         return await read_cap_intervals(cd, days=7, now=now)

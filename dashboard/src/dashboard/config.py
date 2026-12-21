@@ -28,7 +28,7 @@ DEFAULT_FUSED_MEMORY_URLS: Final = ('http://localhost:8002',)
 # 97f0bd9f85). Every onboarded project's top-level orchestrator config MUST
 # live at ``<project_root>/dark-factory-orchestrator.yaml`` — this is the
 # name dashboard discovery reads.
-_CANONICAL_CONFIG_NAME: Final = 'dark-factory-orchestrator.yaml'
+CANONICAL_CONFIG_NAME: Final = 'dark-factory-orchestrator.yaml'
 
 _ON_OFF: Final = {'on': True, 'off': False}
 
@@ -116,7 +116,7 @@ def discover_root_escalation_url(root: Path) -> str | None:
     That is the only file read. Returns None when it is absent, malformed or
     has no ``escalation.port`` (see ``_read_escalation_url``).
     """
-    return _read_escalation_url(root / _CANONICAL_CONFIG_NAME)
+    return _read_escalation_url(root / CANONICAL_CONFIG_NAME)
 
 
 def _discover_escalation_urls(roots: Iterable[Path]) -> dict[str, str]:
@@ -143,7 +143,7 @@ def _discover_escalation_urls(roots: Iterable[Path]) -> dict[str, str]:
             logger.warning(
                 'No escalation URL discovered for project root %s (checked %s)',
                 root,
-                _CANONICAL_CONFIG_NAME,
+                CANONICAL_CONFIG_NAME,
             )
             continue
         out[labels.of(root)] = url
@@ -186,8 +186,8 @@ class DashboardConfig:
     known_project_roots: list[Path] = field(default_factory=list)
     escalation_urls: dict[str, str] = field(default_factory=dict)
     # Whether lifespan starts the three background samplers
-    # (dashboard/src/dashboard/loops.py::_burndown_loop / ::_metrics_loop /
-    # ::_quality_loop), the only writers of the history the charts read.
+    # (dashboard/src/dashboard/loops.py::burndown_loop / ::metrics_loop /
+    # ::quality_loop), the only writers of the history the charts read.
     # Env DASHBOARD_SAMPLERS=on|off, default on. What off means for an operator:
     # SETUP.md §"7. Dashboard + watchdog units", the DASHBOARD_SAMPLERS entry.
     # The whole test suite runs with it off

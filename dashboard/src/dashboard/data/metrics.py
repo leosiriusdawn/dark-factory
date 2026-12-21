@@ -43,9 +43,9 @@ from dashboard.data.memory import (
 )
 from dashboard.data.merge_queue import fetch_live_merge_queues
 from dashboard.data.orchestrator import (
-    _read_project_root_from_config,
-    _resolve_project_root,
     find_running_orchestrators,
+    read_project_root_from_config,
+    resolve_project_root,
 )
 from dashboard.data.reconciliation import get_buffer_stats, get_burst_state, partition_burst_state
 from dashboard.data.retention import apply_retention
@@ -302,9 +302,9 @@ def _sample_orchestrators(config: DashboardConfig) -> list[tuple[str, int]]:
     for proc in procs:
         try:
             if proc.get('prd'):
-                root = _resolve_project_root(proc['prd'], config.project_root)
+                root = resolve_project_root(proc['prd'], config.project_root)
             elif proc.get('config_path'):
-                resolved = _read_project_root_from_config(proc['config_path'])
+                resolved = read_project_root_from_config(proc['config_path'])
                 if resolved is None:
                     continue
                 root = resolved

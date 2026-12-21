@@ -37,7 +37,7 @@ from dashboard.app import lifespan
 from dashboard.background_loops import BackgroundLoops
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
-from dashboard.loops import _metrics_loop, _MetricsStore
+from dashboard.loops import MetricsStore, metrics_loop
 
 
 def live_aiosqlite_worker_threads() -> list[threading.Thread]:
@@ -109,8 +109,8 @@ def apply_isolated_env(mp: pytest.MonkeyPatch, root: Path) -> None:
 
     Also DELETES ``DASHBOARD_KNOWN_PROJECT_ROOTS``.  ``project_root`` is not the
     only root the app fans out over: ``from_env()`` reads that var into
-    ``known_project_roots``, and ``_project_scoped_dbs`` / ``_cost_dbs`` /
-    ``_performance_resources`` (dashboard/src/dashboard/app.py) plus
+    ``known_project_roots``, and ``project_dbs.py::project_scoped_dbs`` /
+    ``project_dbs.py::cost_dbs`` / ``app.py::_performance_resources`` plus
     ``data/burndown.py`` then ``DbPool.get(root / 'data/orchestrator/runs.db')``
     for EVERY entry.  Left ambient, that reopens live WAL databases in whatever
     checkouts the operator registered — the same task-3466
@@ -125,7 +125,7 @@ def apply_isolated_env(mp: pytest.MonkeyPatch, root: Path) -> None:
     ``reconciliation_escalations_dir`` — so setting only
     ``DASHBOARD_PROJECT_ROOT`` would leave them pointed wherever the ambient
     environment says.  ``reconciliation_db`` and ``tickets_db`` are exactly the
-    two read-only ``DbPool.get()`` opens in ``_metrics_loop`` that produced the
+    two read-only ``DbPool.get()`` opens in ``metrics_loop`` that produced the
     task-3466 ``SQLITE_READONLY_RECOVERY``, so that gap would leave the
     incident's own trigger path un-isolated.  Ambient presence is live, not
     hypothetical: the orchestrator's managed fused-memory spawn
@@ -152,10 +152,10 @@ def apply_isolated_env(mp: pytest.MonkeyPatch, root: Path) -> None:
     in 1.29ms on 2026-09-14.  For this variable, deleting is the OPPOSITE of
     isolation, and unset is the state the whole suite ran in until task 5185.
 
-    The traffic that stops: ``lifespan()`` spawns ``_burndown_loop``, which
+    The traffic that stops: ``lifespan()`` spawns ``burndown_loop``, which
     immediately ``await collect_snapshot(...)`` -> ``data/tasks.py::fetch_tasks``
     -> ``TTLCache.get_or_refresh`` + ``mcp_fanout.first_success`` against that
-    URL, and ``_metrics_loop`` does the same — twice per ``TestClient(app)``
+    URL, and ``metrics_loop`` does the same — twice per ``TestClient(app)``
     lifespan, of which this suite runs many.  A slow real response there keeps
     that work alive past ``TestClient.__exit__``, which then blocks in
     ``wait_shutdown`` until pytest-timeout fires, blaming whichever test
@@ -278,7 +278,7 @@ async def drain(*tasks: asyncio.Task[Any]) -> None:
 #
 # ONE definition of "run a real dashboard loop until the caller has seen
 # enough, then cancel it": drive_loop_until for any loop, drive_metrics_loop
-# for _metrics_loop against a recorded collect_metrics_snapshot.  Their
+# for metrics_loop against a recorded collect_metrics_snapshot.  Their
 # contract is pinned by test_metrics_loop_harness.py.  IDLE_BACKGROUND_LOOPS
 # and app_with_loops are the other direction: a whole lifespan, with the loops
 # it starts chosen by the test.  Tests choose a lifespan's background loops
@@ -321,7 +321,7 @@ async def drive_loop_until(
 
 
 async def drive_metrics_loop(
-    store: _MetricsStore,
+    store: MetricsStore,
     app: FastAPI,
     *,
     pool: DbPool,
@@ -330,7 +330,7 @@ async def drive_metrics_loop(
     on_collect: Callable[[dict[str, Any]], None] | None = None,
     timeout: float = 2.0,
 ) -> list[dict[str, Any]]:
-    """Run ``_metrics_loop`` until *until* is set; return each collect call's kwargs.
+    """Run ``metrics_loop`` until *until* is set; return each collect call's kwargs.
 
     *pool* and *http_client* are passed to the loop explicitly, and
     ``app.state`` is never read or written here -- the binding tests depend on
@@ -357,7 +357,7 @@ async def drive_metrics_loop(
         patch('dashboard.loops._sleep_to_aligned_tick', new=yielding_noop_sleep),
     ):
         await drive_loop_until(
-            _metrics_loop(store, app, pool=pool, http_client=http_client),
+            metrics_loop(store, app, pool=pool, http_client=http_client),
             first_collect if until is None else until,
             timeout=timeout,
         )

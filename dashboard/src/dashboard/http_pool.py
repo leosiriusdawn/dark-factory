@@ -422,7 +422,7 @@ async def reaper_loop(
 ) -> None:
     """Sweep *client*'s pool for orphans forever, at *interval*.
 
-    Shaped like ``app.py``'s ``_burndown_loop`` and ``_metrics_loop``, and for
+    Shaped like ``loops.py``'s ``burndown_loop`` and ``metrics_loop``, and for
     the same reason: a background task that dies on its first bad cycle is a
     background task that silently stopped doing its job. Each cycle's
     ``Exception`` is logged with its traceback and the next tick still runs.

@@ -79,7 +79,7 @@ from dashboard.data.task_activity import (
 )
 from dashboard.data.task_lineage import acquire_lineage
 from dashboard.data.task_snapshot import acquire_snapshot
-from dashboard.project_dbs import _project_scoped_dbs_labeled
+from dashboard.project_dbs import project_scoped_dbs_labeled
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +159,7 @@ async def _open_run_ledgers(
     wait = REQUEST_READS_WAIT_SECONDS
     try:
         labeled = await wait_shielded(
-            _project_scoped_dbs_labeled(config, pool, runs_db), wait, what='the run-ledger walk',
+            project_scoped_dbs_labeled(config, pool, runs_db), wait, what='the run-ledger walk',
         )
     except TimeoutError:
         logger.warning(

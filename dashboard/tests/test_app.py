@@ -19,12 +19,12 @@ from _dashboard_helpers import bug_warnings
 from _task_units import measured_unit
 
 from dashboard.api.burndown import _BURNDOWN_WINDOWS
-from dashboard.api.window import ServedWindow, _parse_window, with_window
+from dashboard.api.window import ServedWindow, parse_window, with_window
 from dashboard.config import DashboardConfig
 from dashboard.data import redux_api
 
 # ---------------------------------------------------------------------------
-# _parse_window: the served-window record, for both vocabularies
+# parse_window: the served-window record, for both vocabularies
 # ---------------------------------------------------------------------------
 
 
@@ -39,7 +39,7 @@ from dashboard.data import redux_api
     ({'window': ''}, ServedWindow(requested='30d', served='30d', days=30)),
 ])
 def test_parse_window_standard_vocabulary(params, expected):
-    assert _parse_window(params) == expected
+    assert parse_window(params) == expected
 
 
 @pytest.mark.parametrize('params, expected', [
@@ -47,7 +47,7 @@ def test_parse_window_standard_vocabulary(params, expected):
     ({'window': '90d'}, ServedWindow(requested='90d', served='7d', days=7)),
 ])
 def test_parse_window_caller_default(params, expected):
-    assert _parse_window(params, default='7d') == expected
+    assert parse_window(params, default='7d') == expected
 
 
 @pytest.mark.parametrize('params, expected', [
@@ -55,12 +55,12 @@ def test_parse_window_caller_default(params, expected):
     ({'window': 'all'}, ServedWindow(requested='all', served='30d', days=30)),
 ])
 def test_parse_window_burndown_vocabulary(params, expected):
-    assert _parse_window(params, vocabulary=_BURNDOWN_WINDOWS) == expected
+    assert parse_window(params, vocabulary=_BURNDOWN_WINDOWS) == expected
 
 
 def test_parse_window_refuses_a_default_the_vocabulary_cannot_serve():
     with pytest.raises(ValueError, match='90d'):
-        _parse_window({'window': '7d'}, default='90d')
+        parse_window({'window': '7d'}, default='90d')
 
 
 def test_served_window_wire_shape_and_immutability():
