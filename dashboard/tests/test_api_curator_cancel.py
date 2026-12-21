@@ -76,7 +76,7 @@ def _dials(mock_mcp: AsyncMock) -> list[tuple[object, object]]:
 
 
 # ---------------------------------------------------------------------------
-# step-1: invalid ticket_id → 400, no MCP call
+# step-1: invalid ticket_id → 422, no MCP call
 # ---------------------------------------------------------------------------
 
 _INVALID_BODIES = [
@@ -89,8 +89,12 @@ _INVALID_BODIES = [
 
 
 @pytest.mark.parametrize('body', _INVALID_BODIES)
-def test_invalid_ticket_id_returns_400(client, body):
-    """Invalid / missing ticket_id must return 400 without calling mcp_tool_call."""
+def test_invalid_ticket_id_returns_422(client, body):
+    """Invalid / missing ticket_id is refused with 422 without calling mcp_tool_call.
+
+    A JSON body is refused at ``('body', 'ticket_id')``; a body that is not
+    JSON at all is refused before any field is read.
+    """
     with patch(_PATCH_TARGET, new=AsyncMock()) as mock_mcp:
         if body is None:
             # Simulate non-JSON / non-dict body
@@ -102,9 +106,9 @@ def test_invalid_ticket_id_returns_400(client, body):
         else:
             resp = client.post('/api/v2/dashboard/curator/cancel', json=body)
 
-    assert resp.status_code == 400
-    data = resp.json()
-    assert data.get('error') == 'invalid_ticket_id'
+    assert resp.status_code == 422, resp.text
+    if body is not None:
+        assert ('body', 'ticket_id') in {tuple(err['loc']) for err in resp.json()['detail']}
     mock_mcp.assert_not_called()
 
 
