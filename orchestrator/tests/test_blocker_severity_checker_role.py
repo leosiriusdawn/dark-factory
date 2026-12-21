@@ -71,8 +71,11 @@ class TestRole:
         assert role.allowed_tools == []
         assert role.mcp_families == frozenset()
         assert role.strict_mcp_scope is True
-        assert role.sandboxed is False
         assert role.edits_files is False
+
+    def test_is_sandboxed_like_the_reviewers(self):
+        # It runs Bash in the live task worktree on agent-authored input.
+        assert BLOCKER_SEVERITY_CHECKER.sandboxed is True
 
     def test_system_prompt_is_the_pilots(self):
         assert BLOCKER_SEVERITY_CHECKER.system_prompt == _PILOT_SYSTEM

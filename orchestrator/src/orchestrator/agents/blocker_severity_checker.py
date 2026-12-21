@@ -8,6 +8,11 @@ assumed a one-commit clone ("HEAD^ its base, so `git show HEAD` is the diff");
 it reads "{base} its base, so `git diff {base}...HEAD` is the diff", where
 {base} is the sha workflow.py::TaskWorkflow._own_work_base returns. Authority:
 Leo's ruling of 2026-12-06 (esc-12916-2, option B).
+
+One unruled difference in the filling: the aggregated review cannot recover
+the reviewer's own interleaved order of its findings, so
+blocker_severity_check.py::check_blocker_severity lists them blockers first,
+then suggestions. The pilot listed each review's issues as written.
 """
 
 from __future__ import annotations
@@ -46,6 +51,10 @@ BLOCKER_SEVERITY_CHECKER = AgentRole(
     default_budget=8.0,
     default_max_turns=60,
     mcp_families=frozenset(),
+    # Sandboxed like the reviewers and the judge, which run the same
+    # read-only, Bash-capable analysis of the same live worktree: the pilot ran
+    # in a throwaway clone, and this role reads agent-authored text.
+    sandboxed=True,
 )
 
 FINDING_FIELDS: tuple[str, ...] = ('severity', 'category', 'location', 'description', 'suggested_fix')
