@@ -909,3 +909,57 @@ class TestPinTierBoundary:
         assert world.scene.picks()[0] == 'A'
         queued = world.scene.queued('A')
         assert (queued['tier'], queued['base_tier']) == ('pinned', 'low')
+
+    async def test_row_16_pin_order_inside_the_tier_holds_at_the_scheduler_and_both_later_gates(
+        self, worlds: _Worlds,
+    ) -> None:
+        world = worlds.open(
+            [_keeper(), _task('X', 'medium'), _task('AB', 'low'), _task('B', 'low', deps=('AB',))],
+            starts_hours_ago=2,
+        )
+        world.rig.at(hours_ago=2)
+        assert await world.rig.tick() == 'X', 'AB is first eligible here, two hours before AC'
+        world.rig.store.tasks.extend([_task('AC', 'low'), _task('C', 'low', deps=('AC',))])
+        world.rig.at(hours_ago=0)
+        world.rig.pin('C', pin_order=1)
+        world.rig.pin('B', pin_order=2)
+
+        assert [await world.rig.tick(), await world.rig.tick()] == ['AC', 'AB']
+        assert {tid: world.rig.snapshot().pin_orders[tid] for tid in ('AC', 'AB')} == {'AC': 1, 'AB': 2}
+
+        legs = world.legs('priority')
+        await legs.hold()
+        await legs.queue('AB', task_id='AB')
+        await legs.queue('AC', task_id='AC')
+        assert await legs.drain() == ['AC', 'AB']
+
+        reqs = [await world.scene.request('AB'), await world.scene.request('AC')]
+        await world.land_buffered(world.lane(_PRIORITY), reqs)
+        assert world.scene.picks() == ['AC', 'AB']
+        ab, ac = world.scene.queued('AB'), world.scene.queued('AC')
+        assert (ab['tier'], ac['tier']) == ('pinned', 'pinned')
+        assert ab['age_secs'] > ac['age_secs'] + _HOUR, 'age alone would put AB first'
+
+    async def test_row_17_three_lock_blocked_prerequisites_share_one_pin_reservation(
+        self, worlds: _Worlds,
+    ) -> None:
+        holders = {f'H{n}': f'h{n}.py' for n in (1, 2, 3)}
+        world = worlds.open([_keeper(), *(_task(tid, 'medium', files=[f]) for tid, f in holders.items())])
+        assert {await world.rig.tick() for _ in holders} == set(holders)
+        prerequisites = ('A1', 'A2', 'A3')
+        world.rig.store.tasks.extend([
+            _task('A1', 'high', files=['h1.py']), _task('A2', 'medium', files=['h2.py']),
+            _task('A3', 'low', files=['h3.py']), _task('B', 'low', deps=prerequisites),
+        ])
+        world.rig.pin('B')
+
+        assert await world.rig.tick() is None
+        snapshot = world.rig.snapshot()
+        assert len(snapshot.pin_reservations) == 1, snapshot.pin_reservations
+        assert set(snapshot.pin_reservations) <= set(prerequisites)
+        assert {tid: snapshot.pin_orders[tid] for tid in prerequisites} == dict.fromkeys(
+            prerequisites, world.rig.pin_order_of('B'),
+        )
+        assert {tid: snapshot.effective_priorities[tid] for tid in prerequisites} == dict.fromkeys(
+            prerequisites, 'pinned',
+        )
