@@ -125,6 +125,12 @@ def _verdict(action: ObservedAction, *, seconds: float = 2.5, spend: float = 0.0
     )
 
 
+def _pair(write_key: str) -> TrialPair:
+    return TrialPair(
+        f'parent-{write_key}', _sha(f'parent text {write_key}'), _sha(f'child text {write_key}'), 'parent', 'child',
+    )
+
+
 def _trial(
     write_key: str,
     *,
@@ -134,7 +140,7 @@ def _trial(
     measures: TrialMeasures | None = None,
     work: WorkState = WorkState.DONE,
     linked_parent_id: str | None = None,
-    pair: TrialPair | None = None,
+    purged: bool = False,
 ) -> EvaluatedTrial:
     settled = T0 + timedelta(minutes=minute)
     record = TrialRecord(
@@ -161,7 +167,7 @@ def _trial(
             measures=_measures() if measures is None else measures,
             verdict=None if action is None else _verdict(action),
         ),
-        pair=pair,
+        pair=None if purged else _pair(write_key),
     )
 
 
@@ -377,6 +383,16 @@ def test_an_unhashed_link_counts_in_l_but_never_in_m() -> None:
     assert op.cost is not None and op.cost.extra_seconds == 0.0
 
 
+def test_an_unhashed_link_with_pending_work_owes_no_verdict() -> None:
+    # The candidate is due only on a hashed link, so an unhashed one is never owed a verdict.
+    trial = _trial('unhashed', action=None, work=WorkState.PENDING, linked_parent_id='parent-elsewhere')
+    snapshot = _snapshot((), ())
+    (op,) = cohort_ops(snapshot, [trial], arm_of=lambda _: Arm.SHADOW, now=NOW)
+    assert op.linked and op.parent_id == 'parent-elsewhere' and op.sweep is SweepRating.MISSING
+    assert not op.verdict_pending and not op.owes_evidence
+    assert op.cost is not None and op.cost.extra_seconds == 0.0
+
+
 # ---------------------------------------------------------------------------
 # CohortOp and RolloutInputs
 # ---------------------------------------------------------------------------
@@ -386,7 +402,7 @@ def test_an_unhashed_link_counts_in_l_but_never_in_m() -> None:
 def test_a_purged_op_keeps_the_answers_it_had_resolved_instead_of_owing_them_forever() -> None:
     # What ε reports once a preview change's pair text is purged: its RENDERED
     # answer is stale for good, and UNRESOLVED is raised on it.
-    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW, purged=True)
     assert trial.pair is None
     stale = _answer({'missing_detail': 'NO', 'previews': [{'source_id': 'mem-w1', 'clutter': 'USEFUL'}]}, stale=True)
     readings = {
@@ -406,17 +422,8 @@ def test_a_purged_op_keeps_the_answers_it_had_resolved_instead_of_owing_them_for
     assert op.flags == {OpFlag.CORRECTS}
 
 
-def _pair(write_key: str) -> TrialPair:
-    return TrialPair(
-        f'parent-{write_key}', _sha(f'parent text {write_key}'), _sha(f'child text {write_key}'), 'parent', 'child',
-    )
-
-
 def test_while_the_pair_text_exists_the_current_answers_stand_over_a_prior_ones() -> None:
-    trial = _trial(
-        'w1', action=ObservedAction.STANDALONE_WITH_PREVIEW,
-        pair=_pair('w1'),
-    )
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
     fresh = {
         reader: {
             Question.MEMBERSHIP: _answer({'verdict': 'SAME'}),
@@ -434,7 +441,7 @@ def test_while_the_pair_text_exists_the_current_answers_stand_over_a_prior_ones(
 
 def _owing_preview() -> tuple[EvaluatedTrial, AuditSnapshot, AuditSnapshot]:
     """A preview change whose pair text exists, with the snapshot where its readers answered and the one where they still owe."""
-    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW, pair=_pair('w1'))
+    trial = _trial('w1', action=ObservedAction.STANDALONE_WITH_PREVIEW)
     answered = {
         reader: {
             Question.MEMBERSHIP: _answer({'verdict': 'RELATED'}),
