@@ -12,7 +12,7 @@ from typing import Any, Protocol
 
 from escalation.project_root_guard import project_root_mismatch
 from fastmcp import FastMCP
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
 from shared.git_async import run_git
 from shared.task_runtime_state import (
@@ -24,14 +24,20 @@ from shared.task_runtime_state import (
 from shared.task_statuses import TaskStatus
 
 from orchestrator.git_ops import GitOps, InteractiveWorktreeLimitError
+from orchestrator.lane_lifecycle import LaneState as DurableLaneState
 from orchestrator.queued_work_view import BuiltOnView, QueuedWorkView
 from orchestrator.task_runtime import TaskRuntimeState
+from orchestrator.warm_lane_pool import LaneState
+from orchestrator.warm_lane_status import WarmLaneStatus, read_warm_lane_status
 
 __all__ = [
     'OPS_TOOL_NAMES',
     'HarnessOps',
     'ParkingScheduler',
     'PollingWorkflowSlots',
+    'WarmLaneCensusAnswer',
+    'WarmLaneRowAnswer',
+    'WarmLaneStatusAnswer',
     'WorkflowSlots',
     'register_ops_tools',
 ]
@@ -43,6 +49,7 @@ OPS_TOOL_NAMES: frozenset[str] = frozenset({
     'clear_verify_host_quarantine',
     'get_merge_halt_status',
     'get_task_runtime_state',
+    'get_warm_lane_status',
     'halt_merge_queue',
     'halt_scheduler',
     'release_warm_worktree',
@@ -201,6 +208,58 @@ def _project_task_runtime_entry(s: TaskRuntimeState) -> TaskRuntimeEntry:
 
 
 _NO_GIT_AUTHORITY = 'no git authority wired: this orchestrator has no GitOps'
+_WARM_LANE_POOL_DISABLED = (
+    'warm-lane pool disabled: git.warm_lane_pool is off or the pool size is 0'
+)
+
+
+class WarmLaneCensusAnswer(BaseModel):
+    """The pool census on the wire; ``n_quarantined`` is None when it is unknown."""
+
+    size: int
+    n_free: int
+    n_assigned_dispatched: int
+    n_pinned_non_dispatched: int
+    n_unknown_dispatch: int
+    n_quarantined: int | None
+
+
+class WarmLaneRowAnswer(BaseModel):
+    """One lane on the wire; enum fields serialise as their ``.value`` strings."""
+
+    lane: str
+    state: LaneState | None
+    task_id: str | None
+    dispatched: bool | None
+    record_state: DurableLaneState | None
+    record_task_id: str | None
+
+
+class WarmLaneStatusAnswer(BaseModel):
+    """The one shape get_warm_lane_status answers; the defaults are the unavailable answer."""
+
+    enabled: bool = False
+    unavailable_reason: str | None = None
+    census: WarmLaneCensusAnswer | None = None
+    lanes: list[WarmLaneRowAnswer] = []
+    records_error: str | None = None
+
+
+def _warm_lane_status_unavailable(reason: str) -> dict[str, Any]:
+    return WarmLaneStatusAnswer(unavailable_reason=reason).model_dump(mode='json')
+
+
+def _project_warm_lane_status(status: WarmLaneStatus) -> dict[str, Any]:
+    census = WarmLaneCensusAnswer.model_validate(status.census, from_attributes=True)
+    if status.records_error is not None:
+        # The assembler counts an unreadable record scan as 0 quarantined.
+        census = census.model_copy(update={'n_quarantined': None})
+    return WarmLaneStatusAnswer(
+        enabled=True,
+        census=census,
+        lanes=[WarmLaneRowAnswer.model_validate(row, from_attributes=True) for row in status.lanes],
+        records_error=status.records_error,
+    ).model_dump(mode='json')
 
 
 def register_ops_tools(
@@ -211,7 +270,7 @@ def register_ops_tools(
     scheduler: ParkingScheduler,
     git_ops: GitOps | None,
 ) -> None:
-    """Register the eleven operator tools on *mcp*, each delegating to the port it names."""
+    """Register the twelve operator tools on *mcp*, each delegating to the port it names."""
 
     @mcp.tool()
     async def clear_verify_host_quarantine(host: str) -> dict[str, Any]:
@@ -419,6 +478,29 @@ def register_ops_tools(
         """
         entries = [_project_task_runtime_entry(s) for s in ops.task_runtime_snapshot()]
         return TaskRuntimeSnapshot(offline=False, tasks=entries).model_dump(mode='json')
+
+    @mcp.tool()
+    async def get_warm_lane_status() -> dict[str, Any]:
+        """Read-only snapshot of the task-dispatch warm-lane pool.
+
+        ``census``: ``{size, n_free, n_assigned_dispatched,
+        n_pinned_non_dispatched, n_unknown_dispatch, n_quarantined}``.
+        ``lanes``: one row per lane, ``{lane, state, task_id, dispatched,
+        record_state, record_task_id}``, memory beside the durable
+        ``.lane-state`` record. ``dispatched`` False marks a pinned lane;
+        None is unknown or unassigned. ``state`` None marks a record-only
+        lane. ``records_error`` set: records unreadable, every ``record_*``
+        and ``census.n_quarantined`` None. ``enabled`` False: ``census``
+        None, ``lanes`` [], ``unavailable_reason`` says why.
+        """
+        # async def with no await: FastMCP runs a sync tool in a worker
+        # thread, and the pool's lock-free reads are safe only on the loop.
+        if git_ops is None:
+            return _warm_lane_status_unavailable(_NO_GIT_AUTHORITY)
+        status = read_warm_lane_status(git_ops)
+        if status is None:
+            return _warm_lane_status_unavailable(_WARM_LANE_POOL_DISABLED)
+        return _project_warm_lane_status(status)
 
     @mcp.tool()
     async def resume_scheduler(reason: str, pause_class: str = 'operator') -> dict[str, Any]:
