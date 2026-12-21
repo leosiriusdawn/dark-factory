@@ -423,10 +423,9 @@ def log_fanout_failure(log_label: str, url: str, exc: BaseException) -> None:
     """Record one per-URL fan-out failure under the transition-only policy.
 
     WARNING for the first failure of a streak (and every
-    ``_FANOUT_REWARN_EVERY``-th thereafter), DEBUG for the repeats. Shared by
-    :func:`first_success` and by the hand-rolled per-URL loops in
-    ``dashboard.data.memory`` so the whole invisible-failure class is closed
-    with one policy rather than three divergent ones.
+    ``_FANOUT_REWARN_EVERY``-th thereafter), DEBUG for the repeats.
+    :func:`first_success` reports through it, so every fan-out path shares one
+    policy.
     """
     step = _failure_streaks.failure((log_label, url))
     detail = describe_exc(exc)
@@ -489,10 +488,8 @@ async def call_with_deadline(
     HERE at *call* time rather than captured as a def-time default argument, so
     a monkeypatched module constant takes effect immediately — the same idiom
     :class:`TTLCache` documents for ``ttl_seconds``. Resolving it in this one
-    place is what lets :func:`first_success` and ``memory``'s two hand-rolled
-    aggregating loops share one policy instead of each re-implementing the
-    fallback, and keeps the constant private to this module rather than reached
-    into across a module boundary.
+    place keeps the constant private to this module rather than reached into
+    across a module boundary.
 
     On expiry the ``TimeoutError`` ``asyncio.timeout`` raises carries an EMPTY
     message, which :func:`describe_exc` degrades to the content-free string

@@ -628,10 +628,9 @@ def record_invalidations(mp: pytest.MonkeyPatch, module: ModuleType) -> list[str
 
     The binding patched decides which evictions are seen.
     ``dashboard.data.mcp_client`` sees every fan-out eviction, because
-    ``mcp_fanout.first_success`` calls it by module attribute.
-    ``dashboard.data.memory`` sees only memory's own aggregating loops
-    (``get_queue_stats`` / ``get_wal_status``), which call their from-import
-    binding.
+    ``mcp_fanout.first_success`` calls it by module attribute, and every
+    eviction ``mcp_client.mcp_tool_call`` makes on a cancelled or timed-out
+    call.
     """
     recorded: list[str] = []
     mp.setattr(module, 'invalidate_session', recorded.append)

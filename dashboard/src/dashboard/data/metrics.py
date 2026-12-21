@@ -593,10 +593,9 @@ async def collect_metrics_snapshot(
             await conn.rollback()
 
     # Write queue (HTTP, separate call; tolerate either source failing).
-    # Same two-layer bound as the memory sampler above, and here the outer
-    # wait_for matters even more: get_queue_stats visits ALL N
-    # fused_memory_urls (it sums across them rather than short-circuiting),
-    # so the per-call budget alone would scale with N.
+    # Same two-layer bound as the memory sampler above: get_queue_stats fails
+    # over across the N fused_memory_urls, so the per-call budget alone would
+    # scale with N.
     try:
         qstats = await asyncio.wait_for(
             get_queue_stats(

@@ -207,9 +207,8 @@ async def mcp_tool_call(
     the task-4958 guarantee for ``task_runtime.py::_probe_one`` and the other
     escalation-URL probes. It deliberately does
     not catch ``httpx.HTTPStatusError`` / ``ValueError``: teardown policy for
-    those already belongs to the callers (``first_success``,
-    ``get_queue_stats``, ``get_wal_status`` each invalidate themselves), and a
-    blanket handler would force a cold three-post handshake on every 500 while
+    those already belongs to the callers (``mcp_fanout.first_success``
+    invalidates a failed path), and a blanket handler would force a cold three-post handshake on every 500 while
     silently changing a policy those callers implement.
     """
     session = _get_session(client, base_url)
