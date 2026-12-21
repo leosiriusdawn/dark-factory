@@ -308,9 +308,17 @@ def test_a_late_rating_inside_the_grace_is_scored_and_writes_after_the_cut_are_n
         start=CUT_14, span=DAY, prefix='late',
     )
     late = [dataclasses.replace(op, flags=frozenset({OpFlag.CORRECTS})) if op.changed else op for op in late]
-    decision = evaluate_rollout(inputs([*ops, *late], now=EXPIRED_14 - timedelta(hours=2)))
-    _promoted(decision)
-    assert decision.metrics['writes'] == 1000
+    # Astra has not rated the first change yet at the cut's first evaluation.
+    first = _changed(ops)[0]
+    unrated = _replace_first_change(ops, readers={ReaderId.OPUS: first.answers(ReaderId.OPUS)})
+    waiting = evaluate_rollout(inputs([*unrated, *late]))
+    assert waiting.outcome is GateOutcome.WAIT and waiting.reasons == {GateReason.AWAITING_EVIDENCE}
+    assert waiting.cut == CUT_14
+    # Its rating arrives inside the grace and is scored; the writes after the cut are not.
+    rated = evaluate_rollout(inputs([*ops, *late], now=EXPIRED_14 - timedelta(hours=2), frozen_cut=CUT_14))
+    _promoted(rated)
+    assert rated.metrics['writes'] == 1000
+    assert rated.metrics['reader.astra.avoided'] == SYNTHETIC.avoided[1]
 
 
 @pytest.mark.parametrize('refusal', [AuditRefusal.DRIFT_POLICY, AuditRefusal.RENDERER_DRIFT,
