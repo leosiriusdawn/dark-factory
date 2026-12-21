@@ -8,6 +8,7 @@ coverage; ``main()`` gets subprocess coverage.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 from _task_db_scan import format_kv_line
@@ -15,6 +16,7 @@ from audit_manifest_descriptor_drift import (
     _COVERAGE_CAVEAT,
     _DISCOVERY_FAILED_NOTICE,
     _UNBOUND_CAVEAT,
+    CoverageCount,
     _is_dirty,
     audit_project,
     format_json,
@@ -212,6 +214,49 @@ def test_report_says_so_prominently_when_git_discovery_failed(
     lines = report.splitlines()
     assert lines.index(_DISCOVERY_FAILED_NOTICE) < next(
         i for i, ln in enumerate(lines) if "drifted descriptors" in ln)
+
+
+_COVERAGE_COUNT_ROW = re.compile(r"    ([a-z][a-z -]*:) +\d+")
+
+
+def _coverage_row_labels(report: str) -> list[str]:
+    """The label of every coverage COUNT row in *report*, in order.
+
+    Rows render as ``f"    {label:<36}{value}"``
+    (scripts/_task_db_scan.py::format_coverage_block); finding lines, detail
+    lines and section headers do not match.
+    """
+    return [
+        m.group(1) for line in report.splitlines()
+        if (m := _COVERAGE_COUNT_ROW.fullmatch(line))
+    ]
+
+
+def test_a_git_failure_report_carries_every_coverage_category_a_success_report_does(
+        tmp_path, make_tasks_db):
+    """The git-failure branch builds its coverage from the same accumulator as
+    the success branch, and this test enumerates the categories from that
+    accumulator, so a newly counted category is covered here automatically."""
+    root = one_project(tmp_path, make_tasks_db,
+                        sidecar_check=GREP_CHECK,
+                        task_entry=check_entry("gate", GREP_CHECK))
+    not_a_checkout = tmp_path / "bare"
+    not_a_checkout.mkdir()
+
+    success = audit_project(str(root))
+    failure = audit_project(str(root), str(not_a_checkout))
+    assert failure.coverage.git_discovery_failed is True
+
+    success_cov = json.loads(format_json([success]))["projects"][0]["coverage"]
+    failure_cov = json.loads(format_json([failure]))["projects"][0]["coverage"]
+    for category in CoverageCount:
+        assert category.value in success_cov, category
+        assert failure_cov[category.value] == 0, category
+    assert failure_cov.keys() == success_cov.keys()
+
+    success_rows = _coverage_row_labels(format_report([success]))
+    assert _coverage_row_labels(format_report([failure])) == success_rows
+    assert len(success_rows) == len(CoverageCount)
 
 
 def test_format_json_emits_an_object_with_projects_coverage_and_findings(
