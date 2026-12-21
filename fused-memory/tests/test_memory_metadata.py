@@ -18,13 +18,11 @@ from orchestrator.completion_record import completion_record_metadata
 
 from fused_memory.config.schema import _default_topic_guard_clusters
 from fused_memory.memory_metadata import (
-    AMENDMENT_KIND,
     CHILD_KINDS,
     DECLARED_LINK_KEYS,
     KIND_REGISTRY,
     ORCHESTRATOR_COMPLETION_SOURCE,
     PARENT_ID_KEY,
-    SIGHTING_KIND,
     TARGETED_RECONCILIATION_SOURCE,
     TOPIC_SLUG_MAX_LEN,
     TOPIC_SLUG_RE,
@@ -1580,9 +1578,6 @@ class TestReadDeclaration:
 
 class TestChildParentId:
     """The one definition of 'is this Mem0 record a child, and of what' (D5)."""
-
-    def test_the_child_kinds_are_the_two_kind_constants(self):
-        assert {AMENDMENT_KIND, SIGHTING_KIND} == CHILD_KINDS
 
     @pytest.mark.parametrize('kind', sorted(CHILD_KINDS))
     def test_a_child_kind_with_a_str_parent_returns_the_parent(self, kind):

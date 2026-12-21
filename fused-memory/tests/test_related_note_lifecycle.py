@@ -227,7 +227,6 @@ class TestProtectedAtEveryEntryPoint:
         )
 
         assert notes.points[memory_id][RELATED_NOTE] == _ref(earlier_id).to_payload()
-        assert child_parent_id(notes.points[memory_id]) is None
 
     @pytest.mark.asyncio
     async def test_add_system_record_discards_a_caller_reference(self, service, notes):

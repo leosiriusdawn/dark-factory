@@ -6,7 +6,7 @@ from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING
 
 #: ``(label, meta)`` rows that ``memory_metadata.child_parent_id`` must answer
 #: with ``None``.  A row's ``meta`` may be ``None`` or not a mapping at all.
-NOT_A_CHILD: list[tuple[str, object]] = [
+NOT_A_CHILD: tuple[tuple[str, object], ...] = (
     ('no metadata', None),
     ('empty metadata', {}),
     ('parent without kind', {PARENT_ID_KEY: 'p1'}),
@@ -20,4 +20,4 @@ NOT_A_CHILD: list[tuple[str, object]] = [
     ('kind unhashable', {'kind': ['sighting'], PARENT_ID_KEY: 'p1'}),
     ('kind a dict', {'kind': {'amendment': 1}, PARENT_ID_KEY: 'p1'}),
     ('metadata not a mapping', ['kind']),
-]
+)

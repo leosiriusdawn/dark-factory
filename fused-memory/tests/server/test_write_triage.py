@@ -666,7 +666,7 @@ class TestDecideBand:
     def test_a_child_with_a_malformed_parent_id_does_not_hoist(
         self, label, extra,
     ) -> None:
-        """The rule is grouped_read's `child_parent_id`: a malformed link is no child.
+        """The rule is `memory_metadata.child_parent_id`: a malformed link is no child.
 
         A child kind whose parent link is unusable is treated as an ordinary
         candidate rather than hoisted to a nonsense target: `parent_id` must

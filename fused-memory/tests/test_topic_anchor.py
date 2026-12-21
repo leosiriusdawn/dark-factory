@@ -33,6 +33,12 @@ from fused_memory.services.topic_anchor import (
     select_canonical_payload,
 )
 
+# Only a mapping can stand as a scroll payload's metadata; the non-mapping
+# rows are pinned by memory_metadata's own TestChildParentId.
+_NOT_A_CHILD_MAPPINGS = tuple(
+    (label, meta) for label, meta in NOT_A_CHILD if isinstance(meta, dict)
+)
+
 
 def _result(
     id_: str = 'm1',
@@ -297,16 +303,13 @@ class TestSelectCanonicalPayload:
             ) is None, f'child-shaped {kind} must not be pinned'
 
     @pytest.mark.parametrize(
-        ('label', 'meta'), NOT_A_CHILD, ids=[label for label, _ in NOT_A_CHILD]
+        ('label', 'meta'),
+        _NOT_A_CHILD_MAPPINGS,
+        ids=[label for label, _ in _NOT_A_CHILD_MAPPINGS],
     )
     def test_the_shared_not_a_child_table_is_pinnable(self, label, meta):
-        """Every shape the child rule calls 'not a child' stays pinnable.
-
-        A non-mapping row cannot stand as a scroll payload's metadata here, so
-        it pins the bare canonical: the selector must not raise on any row.
-        """
-        overrides = dict(meta) if isinstance(meta, dict) else {}
-        payloads = [_payload('c1', **overrides)]
+        """Every mapping shape the child rule calls 'not a child' stays pinnable."""
+        payloads = [_payload('c1', **meta)]
 
         selected = select_canonical_payload(
             payloads, allowed_categories=None, include_planned=False
