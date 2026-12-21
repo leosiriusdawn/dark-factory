@@ -151,6 +151,14 @@ async def test_a_project_type_error_is_a_bad_reply():
     assert reading.detail == 'TypeError: unhashable thing'
 
 
+async def test_a_projection_to_none_is_a_bad_reply():
+    handler = PerPortMcpHandler(replies={_FAILING: {'x': 1}})
+    result = await _probe(handler, escalation_urls(_FAILING), project=lambda _reply: None)
+    reading = result[f'proj{_FAILING}']
+    assert reading.failure is FanoutFailureKind.BAD_REPLY
+    assert reading.detail == f'ValueError: {_TOOL} projected no value'
+
+
 @virtual_clock_test
 async def test_a_slow_port_beyond_the_budget_is_a_deadline():
     handler = PerPortMcpHandler(
@@ -263,7 +271,11 @@ class TestProbeReadingInvariant:
         (None, FanoutFailureKind.UNREACHABLE, None),
         (None, None, 'ConnectError: refused'),
         ({'x': 1}, FanoutFailureKind.BAD_REPLY, 'ValueError: no'),
-    ], ids=['failure-without-detail', 'detail-without-failure', 'failure-with-value'])
+        (None, None, None),
+    ], ids=[
+        'failure-without-detail', 'detail-without-failure', 'failure-with-value',
+        'neither-value-nor-failure',
+    ])
     def test_an_inconsistent_reading_is_refused(self, value, failure, detail):
         with pytest.raises(ValueError) as caught:
             ProbeReading('p', value, failure, detail)
