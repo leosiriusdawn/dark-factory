@@ -820,10 +820,13 @@ def _recording_run():
 
 
 def _home_relaying(tmp_path: Path, entry: dict):
+    # The prestarted server runs in the home's workspace link, so it must name a real dir.
+    worktree = tmp_path / 'worktree'
+    worktree.mkdir()
     return zcode_run_home(
         system_prompt='SYS', model='glm-5.3', endpoint=ENDPOINT,
         mcp_config={'mcpServers': {'plan-tools': entry}},
-        operator_home=OPERATOR_HOME, worktree=WORKTREE,
+        operator_home=OPERATOR_HOME, worktree=worktree,
     )
 
 

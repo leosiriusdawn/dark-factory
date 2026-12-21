@@ -401,6 +401,7 @@ async def run_zcode_with_mcp(
     run: RunZCode,
     cost_of: CostOf,
     timeout_seconds: float,
+    clock: Callable[[], float] = time.monotonic,
 ) -> AgentResult:
     """Prestart *home*'s relayed servers, run zcode under *wrap*, and fail a run whose servers never registered.
 
@@ -408,7 +409,7 @@ async def run_zcode_with_mcp(
     zcode gets the whole bound. The log is read while *home* still exists.
     See MCP_STARTUP_WINDOW_DOC.
     """
-    started = time.monotonic()
+    started = clock()
     try:
         async with prestarted_stdio_servers(
             home.relays, wrap=wrap, cwd=home.workspace, env=spawn_env,
@@ -416,7 +417,7 @@ async def run_zcode_with_mcp(
         ):
             cmd, env = wrap(argv, spawn_env)
             remaining = (
-                max(timeout_seconds - (time.monotonic() - started), 0.0) if home.relays
+                max(timeout_seconds - (clock() - started), 0.0) if home.relays
                 else timeout_seconds
             )
             parsed = parse_zcode_output(await run(cmd, env, remaining), cost_of=cost_of)
@@ -425,5 +426,5 @@ async def run_zcode_with_mcp(
             )
     except McpServersNotReady as exc:
         logger.warning('zcode backend: not launching zcode: %s', exc)
-        return mcp_not_ready_result(exc, duration_ms=int((time.monotonic() - started) * 1000))
+        return mcp_not_ready_result(exc, duration_ms=int((clock() - started) * 1000))
     return with_unregistered_mcp_servers(parsed, unregistered)
