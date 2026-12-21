@@ -34,6 +34,7 @@ from shared.defects import (
     mint_human_ref,
 )
 from shared.project_layout import tasks_db
+from shared.task_metadata_wire import MetadataMode
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import (
@@ -99,7 +100,7 @@ class FloorStack:
         return row[0]
 
     async def update(
-        self, metadata: dict[str, Any], *, metadata_mode: str = 'merge', **kwargs: Any,
+        self, metadata: dict[str, Any], *, metadata_mode: MetadataMode = 'merge', **kwargs: Any,
     ) -> Any:
         return await self.backend.update_task(
             self.task_id, self.root, metadata=json.dumps(metadata), metadata_mode=metadata_mode, **kwargs
