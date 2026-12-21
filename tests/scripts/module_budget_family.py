@@ -95,7 +95,7 @@ FAMILY_PUBLISHER_PATHS: tuple[pathlib.Path, ...] = tuple(
 # assertion (7) exists to close for ``MEASURED_BY_SIBLING_GUARD``, and an
 # unused constant making a strong claim is precisely the authoritative-but-
 # untrue text this family removes rather than writes.
-FAMILY_READER_PATH = REPO_ROOT / GATE_WORST_HOME[0]
+FAMILY_READER_PATH = REPO_ROOT / GATE_WORST_HOME.path
 
 # The module-level names a publisher must bind. Spelled once, as constants, so
 # the reader below and any future publisher agree on them by construction.

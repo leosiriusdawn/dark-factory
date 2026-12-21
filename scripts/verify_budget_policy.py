@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
+from typing import NamedTuple
 
 
 def min_budget(worst: float) -> int:
@@ -72,12 +73,24 @@ SIBLING_PUBLISHERS = MappingProxyType({
 # The name each sibling publisher binds its measured worst run to.
 PUBLISHER_WORST_NAME = 'MEASURED_SUITE_WORST_SECS'
 
-# (repo-relative path, symbol) of the census record for each D17 module.
-RULED_CENSUS_HOME = ('tests/scripts/verify_budget_census_records.py', 'RULED_BUDGET_CENSUS')
 
-# (repo-relative path, symbol) of the gate's measured-worst table, which holds
-# every other module.
-GATE_WORST_HOME = ('tests/scripts/test_module_verify_budgets.py', 'MEASURED_MODULE_SUITE_WORST_SECS')
+class RecordHome(NamedTuple):
+    """Where a per-module record table lives: a repo-relative path and its symbol."""
+
+    path: str
+    symbol: str
+
+
+# The census record for each D17 module.
+RULED_CENSUS_HOME = RecordHome(
+    path='tests/scripts/verify_budget_census_records.py', symbol='RULED_BUDGET_CENSUS',
+)
+
+# The gate's measured-worst table, which holds every other module.
+GATE_WORST_HOME = RecordHome(
+    path='tests/scripts/test_module_verify_budgets.py',
+    symbol='MEASURED_MODULE_SUITE_WORST_SECS',
+)
 
 
 class FloorRule(StrEnum):
@@ -130,7 +143,7 @@ def gate_floor_rule(module: str) -> GateFloorRule:
             rule=FloorRule.D17_CENSUS,
             derive=census_budget_floor,
             refusal_ceiling=CENSUS_FLOOR_REFUSAL_CEILING,
-            feeds=Citation(*RULED_CENSUS_HOME, module),
+            feeds=Citation(RULED_CENSUS_HOME.path, RULED_CENSUS_HOME.symbol, module),
             source=WorstSource.RULED_CENSUS,
         )
     publisher = SIBLING_PUBLISHERS.get(module)
@@ -146,6 +159,6 @@ def gate_floor_rule(module: str) -> GateFloorRule:
         rule=FloorRule.MIN_BUDGET,
         derive=min_budget,
         refusal_ceiling=None,
-        feeds=Citation(*GATE_WORST_HOME, module),
+        feeds=Citation(GATE_WORST_HOME.path, GATE_WORST_HOME.symbol, module),
         source=WorstSource.GATE_TABLE,
     )
