@@ -6990,6 +6990,17 @@ class OrchestratorConfig(BaseSettings):
             'when merges are sparse and RU events are infrequent.'
         ),
     )
+    verify_host_low_disk_escalate_after_secs: float = Field(
+        default=1800.0,
+        ge=0,
+        description=(
+            'When Lever C is on, file one verify_host_low_disk L1 once a remote host '
+            "benched in the 'disk' class (below its runner's min_free_disk_gib) has "
+            'stayed below its floor for at least this many seconds, evaluated on the '
+            'reprobe cadence (task 7038).  A benched host takes no dispatch, so there is '
+            'no streak arm.  0 disables the alarm; the bench itself is unaffected.'
+        ),
+    )
     verify_host_policy: VerifyHostPolicy = Field(
         default='prefer_local',
         description=(

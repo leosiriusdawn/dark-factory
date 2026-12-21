@@ -2737,8 +2737,10 @@ BenchKind = RunnerUnavailableKind | Literal['power']
 # 'disk' hosts were below their disk floor and come back when `host-disk` reads it (task 7038).
 QuarantineClass = Literal['ru', 'skew', 'power', 'disk']
 
-# When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, or never.
-EscalationTiming = Literal['immediate', 'ladder', 'never']
+# When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, never,
+# or 'timed': only once the bench has lasted its after_secs (> 0).  A benched host
+# takes no dispatch, so a streak says nothing about it (task 7038, the 'disk' class).
+EscalationTiming = Literal['immediate', 'ladder', 'never', 'timed']
 
 
 def quarantine_class(kind: BenchKind) -> QuarantineClass:
@@ -2770,11 +2772,15 @@ def escalation_policy(kind: BenchKind, *, sticky: bool) -> EscalationTiming:
     """When a bench of *kind* files its L1 (design D6).
 
     A power bench never does: the host is healthy and recovers on its own.
+    A disk bench is 'timed': filed once the host has stayed below its floor
+    for the low-disk knob, since a benched host's streak no longer moves.
     A wire-shape skew is filed at once.  So is a sticky bench: it can no
     longer clear itself, so the ladder's wait would buy nothing.
     """
     if kind == 'power':
         return 'never'
+    if kind == 'host_disk_pressure':
+        return 'timed'
     return 'immediate' if sticky or kind == 'wire_shape' else 'ladder'
 
 
@@ -2848,18 +2854,22 @@ class _HostUnavailability:
         """THE definition of "this bench episode warrants an open alarm" (task 5290).
 
         The immediate :func:`escalation_policy`, the *after_n* streak ladder,
-        or *after_secs* of downtime when that gate is enabled (> 0); never for
-        a 'never' policy, so this is the one home of "a power bench files no
-        L1".  The bench site and every still-down reprobe sweep ask it, so a
-        resolve issued while it still holds is re-opened by the next sweep.
+        or *after_secs* of downtime when that gate is enabled (> 0); a 'timed'
+        policy uses that time arm alone; never for a 'never' policy, so this is
+        the one home of "a power bench files no L1".  The bench site and every
+        still-down reprobe sweep ask it, so a resolve issued while it still
+        holds is re-opened by the next sweep.
         """
         policy = escalation_policy(self.kind, sticky=self.sticky)
         if policy == 'never':
             return False
+        lasted = after_secs > 0 and now - self.first_unavailable_at >= after_secs
+        if policy == 'timed':
+            return lasted
         return (
             policy == 'immediate'
             or critical_filing_gate(streak=self.streak, threshold=after_n)
-            or (after_secs > 0 and now - self.first_unavailable_at >= after_secs)
+            or lasted
         )
 
     def to_wire(self, now: float) -> dict[str, Any]:

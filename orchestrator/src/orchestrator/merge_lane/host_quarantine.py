@@ -49,6 +49,11 @@ from orchestrator.merge_lane.types import (
     quarantine_class,
     replaces_bench,
 )
+from orchestrator.merge_lane.verify_host_low_disk import (
+    alarm_verify_host_low_disk,
+    clear_verify_host_low_disk,
+    clear_verify_host_low_disk_of_an_earlier_process,
+)
 from orchestrator.remote_gate import GateIdentityPair
 from orchestrator.verify_host_power import BatteryPolicy, HostPowerGate
 from orchestrator.verify_hosts import build_remote_runners
@@ -180,6 +185,7 @@ class HostQuarantine:
         # defaults keep bare-worker tests green).
         self._unreachable_escalate_after_n: int = 3
         self._unreachable_escalate_after_secs: float = 600.0
+        self._low_disk_escalate_after_secs: float = 1800.0
         # Task 9050: the battery admission gate, set by adopt_config; None
         # reads no battery, so bare-worker tests keep today's behaviour.
         self._power_gate: HostPowerGate | None = None
@@ -248,6 +254,7 @@ class HostQuarantine:
         self._unreachable_escalate_after_secs = (
             config.verify_host_unreachable_escalate_after_secs
         )
+        self._low_disk_escalate_after_secs = config.verify_host_low_disk_escalate_after_secs
         self._power_gate = HostPowerGate(BatteryPolicy.of(config.verify_host_battery))
 
     # ── reads ────────────────────────────────────────────────────────────
@@ -304,7 +311,7 @@ class HostQuarantine:
         entry's kind, reason and identity are then set iff :func:`replaces_bench`
         says *kind* replaces the entry's kind (design D6's no-downgrade rule).
 
-        Returns whether the caller should alarm: the entry's
+        Returns whether the caller should alarm (:meth:`_alarm_due`): the entry's
         :meth:`_HostUnavailability.alarm_due` against this lane's streak and
         time thresholds, the same predicate the reprobe sweep re-asserts
         (task 5290).  The alarm helpers' ``has_open_l1`` dedup prevents
@@ -318,10 +325,20 @@ class HostQuarantine:
             self._open_skew_bench(host, entry)
         if replaces_bench(kind, entry.kind):
             entry.kind, entry.reason, entry.identity = kind, reason, identity
+        return self._alarm_due(entry, now)
+
+    def _alarm_due(self, entry: _HostUnavailability, now: float) -> bool:
+        """Whether *entry*'s bench warrants an open L1 now, on this lane's thresholds.
+
+        The streak ladder is the unreachable one; the time threshold is the
+        low-disk knob for a 'disk' bench and the unreachable seconds otherwise.
+        """
+        after_secs = (
+            self._low_disk_escalate_after_secs if quarantine_class(entry.kind) == 'disk'
+            else self._unreachable_escalate_after_secs
+        )
         return entry.alarm_due(
-            now,
-            after_n=self._unreachable_escalate_after_n,
-            after_secs=self._unreachable_escalate_after_secs,
+            now, after_n=self._unreachable_escalate_after_n, after_secs=after_secs,
         )
 
     def _open_skew_bench(self, host: str, entry: _HostUnavailability) -> None:
@@ -485,10 +502,17 @@ class HostQuarantine:
 
     def _alarm_host(self, host: str, entry: _HostUnavailability, duration_s: float) -> None:
         """File the dedup'd L1 for *host*'s bench, in its quarantine class's category."""
-        if quarantine_class(entry.kind) == 'skew':
+        bench_class = quarantine_class(entry.kind)
+        if bench_class == 'skew':
             _alarm_verify_host_skew(
                 self._escalation_queue(), host, entry,
                 code_sha=self._deployed_code_sha(), duration_s=duration_s,
+            )
+            return
+        if bench_class == 'disk':
+            alarm_verify_host_low_disk(
+                self._escalation_queue(), host, entry,
+                probe=self._health_probe(host), duration_s=duration_s,
             )
             return
         _alarm_verify_host_unreachable(
@@ -1028,11 +1052,7 @@ class HostQuarantine:
             entry.streak,
             _sweeps + 1,
         )
-        if entry.alarm_due(
-            now,
-            after_n=self._unreachable_escalate_after_n,
-            after_secs=self._unreachable_escalate_after_secs,
-        ):
+        if self._alarm_due(entry, now):
             self._alarm_host(name, entry, downtime_s)
 
     def readmit_host(
@@ -1043,8 +1063,8 @@ class HostQuarantine:
 
         Un-quarantines and un-PARKs it (``allocator.readmit``, refused when the
         park episode moved past *expect_epoch*), drops its tracker entry, and
-        resolves its pending unreachability and skew alarms on the named
-        *evidence* (task 5290).  The reprobe sweep calls
+        resolves its pending unreachability, skew and low-disk alarms on the
+        named *evidence* (task 5290).  The reprobe sweep calls
         it after a passing :meth:`probe_host`, and keeps the per-(host, sha)
         skew count that makes the next skew bench sticky;
         :meth:`clear` (the operator clear) calls it without a
@@ -1073,6 +1093,10 @@ class HostQuarantine:
             downtime_s=downtime_s, evidence=evidence,
         )
         _clear_verify_host_skew(
+            self._escalation_queue(), self._event_store(), name,
+            downtime_s=downtime_s, evidence=evidence,
+        )
+        clear_verify_host_low_disk(
             self._escalation_queue(), self._event_store(), name,
             downtime_s=downtime_s, evidence=evidence,
         )
@@ -1138,7 +1162,7 @@ class HostQuarantine:
         return {**result, 'cleared': True}
 
     def clear_bench_alarms_of_an_earlier_process(self) -> None:
-        """Resolve the unreachability and skew L1s an earlier process left open on this lane's hosts.
+        """Resolve the unreachability, skew and low-disk L1s an earlier process left open on this lane's hosts.
 
         A restart clears every bench (design D6), so at start no bench of
         this process exists yet and any open bench L1 is its predecessor's.
@@ -1148,6 +1172,9 @@ class HostQuarantine:
         for host in self._verify_hosts:
             try:
                 _clear_bench_alarms_of_an_earlier_process(
+                    self._escalation_queue(), host, code_sha=self._deployed_code_sha(),
+                )
+                clear_verify_host_low_disk_of_an_earlier_process(
                     self._escalation_queue(), host, code_sha=self._deployed_code_sha(),
                 )
             except Exception:
