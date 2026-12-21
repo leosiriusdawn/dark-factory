@@ -1,8 +1,9 @@
 """Every MCP-write route validates a typed body, then proxies one tool call identically.
 
-Driven through the public HTTP seam only: each route is posted a body while
-``mcp_client.mcp_tool_call`` is scripted to answer that route's tool. Two
-halves:
+Driven through the public HTTP seam: each route is posted a body while
+``mcp_client.mcp_tool_call`` is scripted to answer that route's tool. The one
+exception reads no route: it ties ``ClearableField`` to the override store's
+own clearable-field vocabulary. Two halves:
 
 * The typed-body contract. Each route's body is a pydantic model, so every
   refusal is FastAPI's one 422 shape, ``{'detail': [{'loc': ..., 'msg': ...}]}``,
@@ -15,13 +16,18 @@ halves:
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+from shared.scheduler_overrides import VALID_CLEAR_FIELDS
 from shared.task_priorities import PRIORITY_TIERS
+
+from dashboard.api.write_proxy import ClearableField
 
 _PATCH_TARGET = 'dashboard.data.mcp_client.mcp_tool_call'
 
@@ -338,6 +344,41 @@ def test_a_project_root_the_dashboard_does_not_serve_is_refused(
     assert any(_UNCONFIGURED_ROOT in msg for msg in messages), resp.json()
 
 
+def _serve_a_second_project(client, tmp_path: Path) -> str:
+    """Make the client's dashboard also serve a project beside its primary one; return its root."""
+    config = client.app.state.config
+    client.app.state.config = dataclasses.replace(
+        config, known_project_roots=[tmp_path / 'second-project'],
+    )
+    (second,) = client.app.state.config.known_project_roots
+    assert second != config.project_root
+    return str(second)
+
+
+@pytest.mark.parametrize(('path', 'make_body', 'tool_name'), _SCHEDULER_ROUTES)
+def test_a_known_project_root_beside_the_primary_one_is_proxied(
+    client, tmp_path, path, make_body, tool_name
+):
+    """Every root in ``all_project_roots`` is served, not only ``project_root``.
+
+    The scheduler tab shows every known project's rows, and a write from one
+    of them names that project's own root.
+    """
+    second = _serve_a_second_project(client, tmp_path)
+    resp, dialed = _proxied(client, path, make_body(second))
+
+    assert resp.status_code == 200, resp.text
+    assert [(tool, args['project_root']) for tool, args in dialed] == [(tool_name, second)]
+
+
+@pytest.mark.parametrize(('path', 'make_body', 'tool_name'), _SCHEDULER_ROUTES)
+def test_a_configured_root_with_a_trailing_slash_is_accepted(client, path, make_body, tool_name):
+    resp, dialed = _proxied(client, path, make_body(f'{_configured_root(client)}/'))
+
+    assert resp.status_code == 200, resp.text
+    assert [tool for tool, _args in dialed] == [tool_name]
+
+
 @pytest.mark.parametrize(('path', 'make_body', 'tool_name'), _SCHEDULER_ROUTES)
 def test_an_empty_project_root_is_refused(client, path, make_body, tool_name):
     resp = _refused(client, path, make_body(''))
@@ -464,6 +505,11 @@ def test_clear_override_rejects_invalid_body(client, make_body, loc):
     resp = _refused(client, _CLEAR, make_body(_configured_root(client)))
 
     assert loc in _field_errors(resp)
+
+
+def test_clear_override_offers_exactly_the_fields_the_override_store_clears():
+    """The dashboard spells the store's ``ttl`` as the row's ``ttl_until``; every other name is the store's."""
+    assert {field.tool_field for field in ClearableField} == VALID_CLEAR_FIELDS
 
 
 def test_clear_override_translates_ttl_until_to_mcp_ttl(client):
