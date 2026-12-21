@@ -3373,7 +3373,13 @@ resolved tree instead: one commit holding the tip's tree, whose only parent is
 the main the branch merged, so the stack base never lands. The carry runs only
 on the evidence the PRD lists. Otherwise the task is blocked, and the reason
 starts "The settle at merge entry stopped: task/<id> merged main, ..." and
-names the condition that failed. Nothing switches it on: it arrives with the
+names the condition that failed; that reason appears only when the settle
+found a merge of main above the base. A reason "... the own work of
+task/<id> above its recorded base could not be read ..." means the settle
+could not tell whether the branch merged main, and its tail names the read
+that failed (`orchestrator/src/orchestrator/own_work_replay.py::read_carry_evidence`).
+A branch that never merged main keeps the replay's own reasons ("the replay
+of task/<id> onto main ended ..."). Nothing switches it on: it arrives with the
 normal merge-landed fleet redeploy. To check that it ran:
 
 - the task has an `early_start_settled` row with `own_work` `carried`;

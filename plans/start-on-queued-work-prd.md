@@ -392,8 +392,15 @@ merge", the recovery and unmergeable-branch steps, and the rebase onto main.
    - Every edge answered "landed as built on" in this round.
    - The worktree has no uncommitted tracked change and no git operation in progress, and HEAD is on the branch.
 
-   Otherwise the task is blocked, with an escalation naming the condition that failed; it does not fall back to the
-   replay. The carry (`orchestrator/src/orchestrator/own_work_replay.py::carry_resolved_tree_onto_main`) first keeps
+   Whether the branch merged main is read first, from its record, its branch ref and main alone, before any worktree
+   condition. A branch that never merged main is replayed as above whatever its worktree, so the replay's own reason
+   names any refusal. When that first read fails, the task is blocked with a reason saying its own work could not be
+   read, not that it merged main. The read fails on a record that is absent or unreadable, a recorded base that is
+   not below the tip and is no carried tip, or a failed git read
+   (`orchestrator/src/orchestrator/own_work_replay.py::read_carry_evidence`).
+
+   Otherwise, for a branch found to have merged main, the task is blocked, with an escalation naming the condition
+   that failed; it does not fall back to the replay. The carry (`orchestrator/src/orchestrator/own_work_replay.py::carry_resolved_tree_onto_main`) first keeps
    the original tip under `refs/dark-factory/settle-carried/<branch>/<tip>`. It moves the branch, and then drops the
    record, each by compare-and-swap with a read-back, and it puts the branch back if either fails. A carry interrupted
    after the branch moved is completed at the next settle: the carried commit names the kept tip, so the settle only
