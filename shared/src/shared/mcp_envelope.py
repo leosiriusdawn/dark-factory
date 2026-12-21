@@ -149,6 +149,7 @@ class McpErrorType(enum.StrEnum):
     FOLLOWUP_HOLDER_PROTECTED = 'FollowupHolderProtectedError'
     HOLDER_PROTECTED = 'HolderProtectedError'
     PROMOTION_DEFERRED = 'PromotionDeferredError'
+    WRITE_MODE = 'WriteModeError'
     PATH_HOLD_UNAVAILABLE = 'PathHoldUnavailableError'
 
 
