@@ -92,6 +92,20 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
         'burndown_loop',
         'metrics_loop',
     ),
+    'dashboard.api.health': (
+        'THREAD_LIMIT',
+        'ProbeVerdict',
+        'HealthBudget',
+        'DEFAULT_HEALTH_BUDGET',
+        'HealthReport',
+        'HealthProbe',
+        'db_targets',
+        'traverse_task_read',
+        'build_health_probe',
+        'install_health',
+        'app_health',
+        'healthz',
+    ),
 }
 
 # URL path -> (module dotted path, handler name) for every extracted route.
@@ -105,6 +119,7 @@ MOVED_ROUTES: dict[str, tuple[str, str]] = {
     '/api/v2/dashboard/memory': ('dashboard.api.memory', 'api_memory'),
     '/api/v2/dashboard/orchestrators': ('dashboard.api.orchestrators', 'api_orchestrators'),
     '/api/v2/dashboard/tasks': ('dashboard.api.tasks', 'api_tasks'),
+    '/healthz': ('dashboard.api.health', 'healthz'),
 }
 
 # Repo-relative path of every file this extraction created.
@@ -119,6 +134,7 @@ NEW_MODULES: tuple[str, ...] = (
     'dashboard/src/dashboard/project_dbs.py',
     'dashboard/src/dashboard/loops.py',
     'dashboard/src/dashboard/api/tasks.py',
+    'dashboard/src/dashboard/api/health.py',
 )
 
 _REACH_BACK = 'dashboard.app'

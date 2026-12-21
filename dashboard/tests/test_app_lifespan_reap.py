@@ -44,6 +44,7 @@ import pytest
 from _dashboard_helpers import apply_isolated_env, drain, wedge_one_bypass
 from fastapi import FastAPI
 
+from dashboard.api.health import app_health
 from dashboard.app import lifespan
 from dashboard.data.mcp_fanout import TTLCache
 from dashboard.loops import BurndownStore
@@ -254,3 +255,42 @@ class TestLifespanClosesTheRestWhenOneCloseFails:
         # the suite.
         await app.state.burndown_store.close()
 
+
+
+class TestLifespanReapsALiveHealthProbe:
+    """A /healthz fan-out probe still in flight must not outlive the app.
+
+    The same hazard as a detached bypass: a live probe pins a connection on
+    the shared client, and its loop does not outlive the lifespan.
+    """
+
+    async def test_a_live_health_probe_does_not_outlive_the_app(self, tmp_path, monkeypatch):
+        import dashboard.data.tasks as tasks_module
+
+        apply_isolated_env(monkeypatch, tmp_path)
+        gate = asyncio.Event()
+
+        async def _hang(*_args, **_kwargs):
+            await gate.wait()
+            return []
+
+        monkeypatch.setattr(tasks_module, 'first_success', _hang)
+        app = FastAPI(lifespan=lifespan)
+
+        with (
+            patch('dashboard.loops.collect_snapshot', new=AsyncMock(return_value=None)),
+            patch(
+                'dashboard.loops.collect_metrics_snapshot',
+                new=AsyncMock(return_value=None),
+            ),
+        ):
+            async with lifespan(app):
+                report = await app_health(app).check()
+                assert report.body['checks']['mcp_fanout'] == 'probing', report.body
+                live = set(app_health(app).pending_tasks)
+                assert live, 'precondition: the fan-out probe is in flight at shutdown'
+
+        assert all(task.done() and task.cancelled() for task in live), (
+            'a /healthz probe still in flight at shutdown must be cancelled by '
+            f'the lifespan that installed it; left: {live}'
+        )
