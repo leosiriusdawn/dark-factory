@@ -300,7 +300,7 @@ async def test_assemble_refuses_a_subset_that_narrows_nothing(
 async def test_assemble_refuses_a_subset_at_the_reify_ceiling(
     tmp_path: Path,
 ) -> None:
-    """A subset at/over reify's REIFY_VERIFY_RETRY_MAX_SUBSET is refused wholesale.
+    """A subset over reify's REIFY_VERIFY_RETRY_MAX_SUBSET is refused wholesale.
 
     reify's storm escape (scripts/reify_verify/knobs.py::RETRY_MAX_SUBSET,
     default 5000, enforced in scripts/reify_verify/retry.py::subset) rejects such a subset

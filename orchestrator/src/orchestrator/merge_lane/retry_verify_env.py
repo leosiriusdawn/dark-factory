@@ -115,7 +115,7 @@ def _materially_narrows(planned: Sequence[str], subset: Sequence[str]) -> bool:
       line is emitted (compile-gate red, ``env_transient``,
       ``semaphore_timeout``): ``parse_per_test_results`` returns ``{}``, so
       every planned test is ``'not-started'``;
-    * **at/over the ceiling** — reify rejects it wholesale
+    * **over the ceiling** — reify rejects it wholesale
       (:data:`_REIFY_VERIFY_RETRY_MAX_SUBSET`).
 
     Each is SAFE (the retry runs everything), but calling any of them

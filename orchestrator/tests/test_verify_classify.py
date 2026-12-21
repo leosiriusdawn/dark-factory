@@ -1315,10 +1315,12 @@ class TestGroundedSlotTimeoutMarkersAreDetected:
 # The plan-preamble line that carries BOTH incidental tokens, as captured from
 # reify's pre-cutover verify.sh plan. Present in essentially every reify verify
 # log. Today the gui/sidecar NodeProject of reify's
-# scripts/reify_verify/build.py::NodeLane.compose renders it through
-# scripts/reify_verify/render.py::_subshell, with render.py::KILL_AFTER
-# supplying `timeout --kill-after=60`; its current text still carries both
-# incidental tokens, `package-lock.json` and the bare noun `timeout`.
+# scripts/reify_verify/build.py::NodeLane.compose renders it through the
+# NodeProject arm of scripts/reify_verify/render.py::render_command: that arm
+# wraps the `if test -f gui/sidecar/package-lock.json` guard around
+# render.py::_subshell, which adds render.py::KILL_AFTER
+# (`timeout --kill-after=60`). Its current text still carries both incidental
+# tokens, `package-lock.json` and the bare noun `timeout`.
 _REIFY_VERIFY_PLAN_PREAMBLE = (
     "+ timeout --kill-after=60 45m bash -c 'if test -f gui/sidecar/package-lock.json; "
     "then cd gui/sidecar && npm ci; fi'\n"
