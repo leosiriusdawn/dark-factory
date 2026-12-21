@@ -266,6 +266,9 @@ _BOUND_SCRIPTS = (
     '_eval_results_io',
     'run_fable_trial_v2_campaign',
     'run_judge_ofat_pilot',
+    'backfill_decision_queue_stamp',
+    'reviewer_redundancy_diagnostic',
+    'run_vllm_eval',
 )
 
 _IMPORT_THEN_PRINT_MEMBER_FILES = (
