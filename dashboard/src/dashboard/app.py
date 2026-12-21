@@ -22,29 +22,31 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-import aiosqlite
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from shared.project_layout import escalation_queue_dir, runs_db
 from shared.task_priorities import PRIORITY_TIERS, pinned_storage_refusal
 
 from dashboard.api import burndown as api_burndown_routes
+from dashboard.api import costs as api_costs_routes
 from dashboard.api import escalations as api_escalations_routes
 from dashboard.api import health as api_health_routes
 from dashboard.api import invariants as api_invariants_routes
+from dashboard.api import load as api_load_routes
 from dashboard.api import memory as api_memory_routes
+from dashboard.api import memory_graphs as api_memory_graphs_routes
 from dashboard.api import merge_queue as api_merge_queue_routes
 from dashboard.api import orchestrators as api_orchestrators_routes
+from dashboard.api import performance as api_performance_routes
 from dashboard.api import prds as api_prds_routes
 from dashboard.api import quality as api_quality_routes
+from dashboard.api import recon as api_recon_routes
 from dashboard.api import referent_sources as api_referent_sources_routes
 from dashboard.api import task_prose as api_task_prose_routes
 from dashboard.api import tasks as api_tasks_routes
 from dashboard.api.clock import app_clock, install_clock, live_clock
 from dashboard.api.health import build_health_probe, install_health
-from dashboard.api.window import parse_window, with_window
 from dashboard.asset_build import (
     AssetBuild,
     AssetBuildHeaders,
@@ -65,14 +67,6 @@ from dashboard.data.cap_history import (
     summarize_accounts,
 )
 from dashboard.data.chart_utils import ChartData
-from dashboard.data.costs import (
-    aggregate_account_events,
-    aggregate_cost_by_account,
-    aggregate_cost_by_project,
-    aggregate_cost_by_role,
-    aggregate_cost_summary,
-    aggregate_cost_trend,
-)
 from dashboard.data.datum import unknown_datum
 from dashboard.data.db import DbPool
 from dashboard.data.escalation_corpus import (
@@ -81,7 +75,6 @@ from dashboard.data.escalation_corpus import (
     corpus_queues,
     reconciliation_queue,
 )
-from dashboard.data.load import get_load_metrics
 from dashboard.data.mcp_fanout import (
     FANOUT_FAILURE_EXCEPTIONS,
     PreformattedFanoutError,
@@ -91,30 +84,11 @@ from dashboard.data.mcp_fanout import (
     reap_detached_refreshes,
 )
 from dashboard.data.memory_evals import build_memory_evals, root_scan_succeeded
-from dashboard.data.metrics import (
-    fan_out_list_tickets,
-    get_curator_sparks,
-    get_recon_sparks,
-)
-from dashboard.data.model_role import aggregate_model_role_rollup
-from dashboard.data.performance import (
-    aggregate_performance_cards,
-    aggregate_performance_history,
-    unread_listing,
-)
-from dashboard.data.reconciliation import (
-    get_buffer_stats,
-    get_burst_state,
-    get_latest_verdict,
-    get_recent_runs,
-    get_watermarks,
-    partition_burst_state,
-)
+from dashboard.data.metrics import fan_out_list_tickets, get_curator_sparks
 from dashboard.data.scheduler import get_scheduler_snapshot
 from dashboard.data.utils import safe_gather_result
-from dashboard.data.write_journal import MEMORY_OPS_FRESHNESS_BOUND_SECONDS, get_memory_ops
 from dashboard.loops import BurndownStore, MetricsStore, QualityStore
-from dashboard.project_dbs import cost_dbs, cost_sources
+from dashboard.project_dbs import cost_dbs
 
 _pkg_dir = Path(__file__).parent
 _redux_dir = _pkg_dir / 'static' / 'redux'
@@ -464,6 +438,12 @@ app.include_router(api_task_prose_routes.router)
 app.include_router(api_invariants_routes.router)
 app.include_router(api_prds_routes.router)
 app.include_router(api_quality_routes.router)
+# The routes moved by task 9868, in the order app.py used to define them.
+app.include_router(api_memory_graphs_routes.router)
+app.include_router(api_recon_routes.router)
+app.include_router(api_costs_routes.router)
+app.include_router(api_performance_routes.router)
+app.include_router(api_load_routes.router)
 
 
 # ---------------------------------------------------------------------------
@@ -485,156 +465,8 @@ async def health() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Multi-project DB helpers
-# ---------------------------------------------------------------------------
-
-
-async def _performance_resources(
-    config: DashboardConfig,
-    pool: DbPool,
-) -> tuple[list[aiosqlite.Connection | None], list[Path]]:
-    """Return ``(dbs, esc_dirs)`` for the performance API."""
-    roots = config.all_project_roots
-    dbs = [await pool.get(runs_db(root)) for root in roots]
-    esc_dirs = [escalation_queue_dir(root) for root in roots]
-    return dbs, esc_dirs
-
-
-# ---------------------------------------------------------------------------
 # JSON API: /api/v2/dashboard/*
 # ---------------------------------------------------------------------------
-
-
-@app.get('/api/v2/dashboard/memory-graphs')
-async def api_memory_graphs(request: Request) -> JSONResponse:
-    """MEMORY_OPS from the write journal; a failed read is an unknown reading, never a 500."""
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    clock = app_clock(request.app)
-    db = await pool.get(config.write_journal_db)
-    render_at = clock()
-    try:
-        ops = await get_memory_ops(db, now=render_at)
-    except Exception as exc:
-        logger.warning('memory-graphs: memory ops read failed', exc_info=True)
-        ops = unknown_datum(
-            f'memory ops read failed: {type(exc).__name__}: {exc}',
-            MEMORY_OPS_FRESHNESS_BOUND_SECONDS,
-        )
-    served_at = clock()
-    return JSONResponse(redux_api.shape_memory_graphs(ops, served_at=served_at))
-
-
-@app.get('/api/v2/dashboard/recon')
-async def api_recon(request: Request) -> JSONResponse:
-    """RECON_STATE + AGENTS — latest reconciliation buffer/burst/runs/verdict."""
-    now = app_clock(request.app)()
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    db = await pool.get(config.reconciliation_db)
-
-    metrics_db = await pool.get(config.metrics_db)
-    bs_r, burst_r, wm_r, verdict_r, runs_r, sparks_r = await asyncio.gather(
-        get_buffer_stats(db, now=now),
-        get_burst_state(db, now=now),
-        get_watermarks(db),
-        get_latest_verdict(db),
-        get_recent_runs(db),
-        get_recon_sparks(metrics_db, days=1, now=now),
-        return_exceptions=True,
-    )
-    buffer_stats = safe_gather_result(
-        bs_r,
-        {'buffered_count': 0, 'oldest_event_age_seconds': None},
-        'recon/buffer',
-    )
-    burst_state_raw = safe_gather_result(burst_r, [], 'recon/burst')
-    active_burst, _ = partition_burst_state(burst_state_raw, now=now)
-    watermarks = safe_gather_result(wm_r, [], 'recon/watermarks')
-    verdict = safe_gather_result(verdict_r, None, 'recon/verdict')
-    runs = safe_gather_result(runs_r, [], 'recon/runs')
-    sparks = safe_gather_result(
-        sparks_r,
-        {
-            'buffered_count': {'labels': [], 'values': []},
-            'active_agents': {'labels': [], 'values': []},
-        },
-        'recon/sparks',
-    )
-    return JSONResponse(
-        redux_api.shape_recon(
-            buffer_stats=buffer_stats,
-            burst_state=active_burst,
-            watermarks=watermarks,
-            verdict=verdict,
-            runs=runs,
-            sparks=sparks,
-        )
-    )
-
-
-@app.get('/api/v2/dashboard/costs')
-async def api_costs(request: Request) -> JSONResponse:
-    """COSTS — flat summary, per-project / per-account / per-role / trend / events."""
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    window = parse_window(request.query_params)
-    dbs = await cost_sources(config, pool)
-    now = app_clock(request.app)()
-    summary, by_project, by_account, by_role, trend, events, by_model_role = await asyncio.gather(
-        aggregate_cost_summary(dbs, days=window.days, now=now),
-        aggregate_cost_by_project(dbs, days=window.days, now=now),
-        aggregate_cost_by_account(dbs, days=window.days, now=now),
-        aggregate_cost_by_role(dbs, days=window.days, now=now),
-        aggregate_cost_trend(dbs, days=window.days, now=now),
-        aggregate_account_events(dbs, days=window.days, now=now),
-        aggregate_model_role_rollup(dbs, days=window.days, now=now),
-        return_exceptions=True,
-    )
-    shaped = redux_api.shape_costs(
-        summary=safe_gather_result(summary, {}, 'costs/summary'),
-        by_project=safe_gather_result(by_project, {}, 'costs/by_project'),
-        by_account=safe_gather_result(by_account, {}, 'costs/by_account'),
-        by_role=safe_gather_result(by_role, {}, 'costs/by_role'),
-        trend=safe_gather_result(trend, {}, 'costs/trend'),
-        events=safe_gather_result(events, [], 'costs/events'),
-        by_model_role=safe_gather_result(
-            by_model_role, {'rows': [], 'turn_cap_saturation': {}}, 'costs/by_model_role',
-        ),
-    )
-    return JSONResponse(with_window(shaped, window))
-
-
-@app.get('/api/v2/dashboard/performance')
-async def api_performance(request: Request) -> JSONResponse:
-    """PERFORMANCE + PERFORMANCE_LISTING + served_at — per-project cards Datum, sparkline histories, and the listing's provenance."""
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    dbs, esc_dirs = await _performance_resources(config, pool)
-    window = parse_window(request.query_params, default='7d')
-    now = app_clock(request.app)()
-    cards_r, history_r = await asyncio.gather(
-        aggregate_performance_cards(dbs, esc_dirs, days=window.days, now=now),
-        aggregate_performance_history(dbs, days=window.days, now=now),
-        return_exceptions=True,
-    )
-    if isinstance(cards_r, BaseException):
-        listing = safe_gather_result(
-            cards_r,
-            unread_listing(
-                f'the performance cards could not be read: {describe_exc(cards_r)}',
-                days=window.days,
-            ),
-            'perf/cards',
-        )
-    else:
-        listing = cards_r
-    shaped = redux_api.shape_performance(
-        listing=listing,
-        history=safe_gather_result(history_r, {}, 'perf/history'),
-        served_at=now,
-    )
-    return JSONResponse(with_window(shaped, window))
 
 
 # Bounds each URL's rendered 'Type: message' cause in the 502 detail; the
@@ -1172,16 +1004,6 @@ async def api_scheduler_evict_park(request: Request) -> JSONResponse:
     )
 
 
-@app.get('/api/load')
-async def api_load(request: Request) -> JSONResponse:
-    """Host load metrics — latest value + 60-sample sparkline for each of the 9 known metrics."""
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    db = await pool.get(config.load_samples_db)
-    result = await get_load_metrics(db)
-    return JSONResponse(result)
-
-
 # ---------------------------------------------------------------------------
 # Memory-evals TTL cache
 # ---------------------------------------------------------------------------
@@ -1266,6 +1088,5 @@ async def api_memory_evals(request: Request) -> JSONResponse:
 __all__: Sequence[str] = (
     'app',
     'lifespan',
-    '_performance_resources',
     '_memory_evals_cache_clear',
 )
