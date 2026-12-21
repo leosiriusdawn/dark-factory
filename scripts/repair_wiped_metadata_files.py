@@ -1111,7 +1111,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def main_async(args: argparse.Namespace) -> int:
+async def main_async(args: argparse.Namespace) -> RepairExit:
     """Repair every resolved root, and never let one bad root eat the run.
 
     ONE UNREADABLE ROOT IS NOT A FAILED RUN. Mirroring the audit's main()
@@ -1243,7 +1243,7 @@ async def main_async(args: argparse.Namespace) -> int:
     return RepairExit.OK
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> RepairExit:
     """CLI entry point.
 
     Exit codes: :class:`RepairExit`, with their meanings in

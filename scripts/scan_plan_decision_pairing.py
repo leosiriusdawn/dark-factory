@@ -587,7 +587,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> PairingExit:
     """CLI entry point — a thin shell over the pure functions above.
 
     Exit codes: :class:`PairingExit`, with their meanings in

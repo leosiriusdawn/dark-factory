@@ -55,6 +55,7 @@ from _plan_scope import (
 # What exit 0 and 1 mean is this script's (EXIT_MEANINGS); 2 and 3 are
 # AuditExit's, shared.
 from _task_db_scan import (
+    AuditExit,
     audit_exit_meanings,
     format_coverage_block,
     format_kv_line,
@@ -877,7 +878,7 @@ def _is_dirty(audits: list[ProjectAudit]) -> bool:
     return any(a.candidates for a in audits)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> AuditExit:
     """CLI entry point.
 
     Exit codes: :class:`_task_db_scan.AuditExit`, with this script's meanings

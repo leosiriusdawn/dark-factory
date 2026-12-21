@@ -550,7 +550,7 @@ def test_sweep_databases_does_not_swallow_non_sqlite_errors():
     raise AssertionError("a non-sqlite3 error must propagate, not be skipped")
 
 
-# --- run_scan_cli(argv, parser=, scan_fn=, render=) -> int ------------------
+# --- run_scan_cli(argv, parser=, scan_fn=, render=) -> ScanExit -------------
 
 def _cli(argv, scan_fn, render=lambda matches, args: f"rendered:{len(matches)}"):
     parser = argparse.ArgumentParser()

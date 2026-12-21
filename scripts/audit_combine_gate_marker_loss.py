@@ -82,6 +82,7 @@ from _exit_table import render_exit_table
 # tests shell out to the script path and resolve this import solely because a
 # DIRECTLY-EXECUTED script puts its own directory at sys.path[0].
 from _task_db_scan import (
+    AuditExit,
     audit_exit_meanings,
     decode_metadata,
     format_coverage_block,
@@ -1167,7 +1168,7 @@ def _warn_project_id_across_roots(roots: list[str], args: argparse.Namespace) ->
         )
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> AuditExit:
     """CLI entry point.
 
     Exit codes: :class:`_task_db_scan.AuditExit`, with this script's meanings

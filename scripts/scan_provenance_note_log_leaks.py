@@ -65,6 +65,7 @@ from typing import NamedTuple
 
 from _task_db_scan import (
     SCAN_EXIT_CODE_EPILOG,
+    ScanExit,
     add_db_discovery_args,
     format_json,
     group_matches_by_db,
@@ -216,7 +217,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> ScanExit:
     """CLI entry point.
 
     Exit codes: :class:`_task_db_scan.ScanExit`, with their meanings in
