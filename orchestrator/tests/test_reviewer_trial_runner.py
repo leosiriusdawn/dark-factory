@@ -24,7 +24,12 @@ from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _eval_refusal import REFUSAL_COST_USD, answered, refused_agent_result, server_refused_agent_result
+from _eval_refusal import (
+    REFUSAL_COST_USD,
+    answered,
+    refused_agent_result,
+    server_refused_agent_result,
+)
 from _orch_helpers import build_usage_gate
 from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_result import AgentResult, CliSubtype
