@@ -142,11 +142,14 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from enum import IntEnum, unique
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 import _checkout as _checkout
+from _exit_table import never_clean, render_exit_table
 from shared.project_layout import (
     CheckoutRootError,
     StrPath,
@@ -304,20 +307,6 @@ def discover_or_report_no_default_root(discover: Callable[[], list[str]]) -> lis
 # docs/legibility/design-invariants.md's no-silent-fail-soft rule) is common
 # to both tiers as of task 3474, which is what makes this shared plumbing
 # consistent with the invariant rather than an exception to it.
-#
-# WHY THIS TIER RETURNS BARE 0/1/2/3 while Tier 3 returns named AUDIT_EXIT_*
-# constants: the two tiers' NUMBERS are identical and must stay in lockstep
-# (0 clean / 1 found something / 2 nothing resolved / 3 resolved but nothing
-# scanned-or-audited), but each number's SENTENCE is per-tier -- here 2 is "no
-# tasks.db resolvable" and 3 is "every resolved DATABASE was unreadable",
-# where Tier 3 speaks of project ROOTS. run_scan_cli's four returns all sit
-# inside one ~30-line body next to the comment that names each outcome, so the
-# literals stay readable in place; Tier 3 needed names because
-# audit_combine_gate_marker_loss.py ALIASES them into its own EXIT_* vocabulary
-# across a module boundary, where a re-spelled literal could silently drift
-# from what is actually returned. Left inline deliberately, not overlooked --
-# a shared tier-neutral set would have to be vague enough to cover both
-# wordings, losing exactly the precision AUDIT_EXIT_* carries.
 # ---------------------------------------------------------------------------
 
 # The exit-2 signal, emitted verbatim by both leak scanners.
@@ -326,28 +315,36 @@ NO_DB_RESOLVED_MESSAGE = (
     "DASHBOARD_KNOWN_PROJECT_ROOTS / the dark-factory default)"
 )
 
-# The shared --help epilog for both leak scanners' argparse parsers, spelling
-# out the same 0/1/2/3 contract run_scan_cli() actually returns (see its
-# docstring below). Hoisted here (task 3744, a follow-up to 3547's in-scope
-# mitigation) so the two scanners' _build_parser() import one copy instead of
-# each carrying its own byte-parallel prose that nothing kept in lockstep.
-#
-# THE HOIST DEDUPLICATED THE EPILOGS, NOT THE WHOLE CONTRACT. This constant is
-# the only --help-visible copy, but the same 0/1/2/3 numbers are still restated
-# in prose in THREE other places, and nothing enforces the lockstep -- edit
-# them together: run_scan_cli()'s docstring below, and each scanner's main()
-# docstring (scan_task_toolcall_leaks.py, scan_provenance_note_log_leaks.py).
-#
-# Preserve the wording verbatim if this ever needs editing: exit 3 is "EVERY
-# resolved tasks.db was unreadable" -- a single unreadable db among several is
-# NOT exit 3, it is a warn-and-continue skip (see run_scan_cli below).
-SCAN_EXIT_CODE_EPILOG = (
-    "exit codes: 0 = clean, no leaks found; 1 = at least one leak found; "
-    "2 = no tasks.db could be resolved from --db / --project-root / "
-    "DASHBOARD_KNOWN_PROJECT_ROOTS / the dark-factory default; 3 = every "
-    "resolved tasks.db was unreadable, so NOTHING was scanned (never treat "
-    "3 as a clean run)."
-)
+
+@unique
+class ScanExit(IntEnum):
+    """What :func:`run_scan_cli` returns: the leak scanners' exit codes."""
+
+    CLEAN = 0
+    MATCHES = 1
+    NO_DB = 2
+    NOTHING_SCANNED = 3
+
+
+# What each ScanExit member means, as both leak scanners' --help states it.
+# Exit 3 is "EVERY resolved tasks.db was unreadable" -- a single unreadable db
+# among several is NOT exit 3, it is a warn-and-continue skip (see
+# run_scan_cli below).
+SCAN_EXIT_MEANINGS: Mapping[ScanExit, str] = MappingProxyType({
+    ScanExit.CLEAN: "clean, no leaks found",
+    ScanExit.MATCHES: "at least one leak found",
+    ScanExit.NO_DB: (
+        "no tasks.db could be resolved from --db / --project-root / "
+        "DASHBOARD_KNOWN_PROJECT_ROOTS / the dark-factory default"
+    ),
+    ScanExit.NOTHING_SCANNED: (
+        "every resolved tasks.db was unreadable, so NOTHING was scanned "
+        f"({never_clean(ScanExit.NOTHING_SCANNED)})"
+    ),
+})
+
+# The shared --help epilog for both leak scanners' argparse parsers.
+SCAN_EXIT_CODE_EPILOG = render_exit_table(SCAN_EXIT_MEANINGS)
 
 
 def format_json(matches: Sequence[NamedTuple]) -> str:
@@ -442,13 +439,11 @@ def run_scan_cli(
     parser: argparse.ArgumentParser,
     scan_fn: Callable[[str], list[Any]],
     render: Callable[[list[Any], argparse.Namespace], str],
-) -> int:
+) -> ScanExit:
     """Shared leak-scanner ``main()`` body.
 
-    Exit codes: 0 = clean, 1 = at least one match found, 2 = no tasks.db could
-    be resolved from --db / --project-root / DASHBOARD_KNOWN_PROJECT_ROOTS /
-    the dark-factory default, 3 = every resolved database was unreadable, so
-    NOTHING was scanned (never treat 3 as a clean run).
+    Returns a :class:`ScanExit` member; :data:`SCAN_EXIT_MEANINGS` says what
+    each one means.
 
     A SINGLE unreadable database among several is not exit 3: it stays a
     warn-and-continue skip, and the readable remainder decides 0 vs 1.
@@ -475,7 +470,7 @@ def run_scan_cli(
     )
     if not db_paths:
         print(NO_DB_RESOLVED_MESSAGE, file=sys.stderr)
-        return 2
+        return ScanExit.NO_DB
 
     matches, unreadable = sweep_databases(db_paths, scan_fn)
 
@@ -496,9 +491,9 @@ def run_scan_cli(
             "scanned (this is not a clean result)",
             file=sys.stderr,
         )
-        return 3
+        return ScanExit.NOTHING_SCANNED
 
-    return 1 if matches else 0
+    return ScanExit.MATCHES if matches else ScanExit.CLEAN
 
 
 # ---------------------------------------------------------------------------
@@ -523,16 +518,44 @@ NO_PROJECT_ROOT_RESOLVED_MESSAGE = (
     "dark-factory default)"
 )
 
-# Named rather than spelled inline so each script's epilog, its main()
-# docstring and run_audit_cli's returns can never drift into disagreeing about
-# what a number means — the property audit_combine_gate_marker_loss.py's
-# per-script EXIT_* names were introduced for, preserved here now that the
-# returns live behind a module boundary. Each denotes EXACTLY ONE outcome;
-# that is the whole reason 3 exists rather than being folded into 0.
-AUDIT_EXIT_OK = 0                # audited; nothing dirty found
-AUDIT_EXIT_FINDINGS = 1          # at least one dirty result (is_dirty fired)
-AUDIT_EXIT_NO_ROOT = 2           # no project root resolved to a readable tasks.db
-AUDIT_EXIT_NOTHING_AUDITED = 3   # roots resolved but EVERY one failed to audit
+@unique
+class AuditExit(IntEnum):
+    """What :func:`run_audit_cli` returns: the audit scripts' exit codes.
+
+    An adopter states what OK and FINDINGS mean for it through
+    :func:`audit_exit_meanings`; NO_ROOT and NOTHING_AUDITED mean the same for
+    every adopter. Each member denotes EXACTLY ONE outcome, which is the whole
+    reason NOTHING_AUDITED exists rather than being folded into OK.
+    """
+
+    OK = 0
+    FINDINGS = 1
+    NO_ROOT = 2
+    NOTHING_AUDITED = 3
+
+
+def audit_exit_meanings(*, ok: str, findings: str) -> Mapping[AuditExit, str]:
+    """An adopter's read-only :class:`AuditExit` meanings for its --help.
+
+    *ok* and *findings* are the adopter's own sentences; the NO_ROOT and
+    NOTHING_AUDITED sentences are this tier's.
+    """
+    return MappingProxyType({
+        AuditExit.OK: ok,
+        AuditExit.FINDINGS: findings,
+        AuditExit.NO_ROOT: "no project root resolved to a readable tasks.db",
+        AuditExit.NOTHING_AUDITED: (
+            "roots resolved but every one failed to audit, so NOTHING was "
+            f"audited ({never_clean(AuditExit.NOTHING_AUDITED)})"
+        ),
+    })
+
+
+# Retired in favour of AuditExit; kept until their importers migrate.
+AUDIT_EXIT_OK = int(AuditExit.OK)
+AUDIT_EXIT_FINDINGS = int(AuditExit.FINDINGS)
+AUDIT_EXIT_NO_ROOT = int(AuditExit.NO_ROOT)
+AUDIT_EXIT_NOTHING_AUDITED = int(AuditExit.NOTHING_AUDITED)
 
 
 def sweep_project_roots(
@@ -592,14 +615,12 @@ def run_audit_cli(
     render: Callable[[list[Any], argparse.Namespace], str],
     is_dirty: Callable[[list[Any]], bool],
     on_roots: Callable[[list[str], argparse.Namespace], None] | None = None,
-) -> int:
+) -> AuditExit:
     """Shared audit-script ``main()`` body.
 
-    Exit codes: :data:`AUDIT_EXIT_OK` (0) = audited, nothing dirty;
-    :data:`AUDIT_EXIT_FINDINGS` (1) = *is_dirty* fired;
-    :data:`AUDIT_EXIT_NO_ROOT` (2) = no project root resolved to a readable
-    tasks.db; :data:`AUDIT_EXIT_NOTHING_AUDITED` (3) = roots resolved but EVERY
-    one failed to audit, so NOTHING was audited (never treat 3 as a clean run).
+    Returns an :class:`AuditExit` member: FINDINGS when *is_dirty* fires, and
+    see :func:`audit_exit_meanings` for the tier-owned NO_ROOT and
+    NOTHING_AUDITED.
 
     A SINGLE unreadable project among several is not exit 3: it stays a
     warn-and-continue skip, and the readable remainder decides 0 vs 1.
@@ -661,7 +682,7 @@ def run_audit_cli(
 
     if not roots:
         print(NO_PROJECT_ROOT_RESOLVED_MESSAGE, file=sys.stderr)
-        return AUDIT_EXIT_NO_ROOT
+        return AuditExit.NO_ROOT
 
     audits, unreadable = sweep_project_roots(roots, lambda root: audit_fn(root, args))
 
@@ -674,9 +695,9 @@ def run_audit_cli(
             "audited (this is not a clean result)",
             file=sys.stderr,
         )
-        return AUDIT_EXIT_NOTHING_AUDITED
+        return AuditExit.NOTHING_AUDITED
 
-    return AUDIT_EXIT_FINDINGS if is_dirty(audits) else AUDIT_EXIT_OK
+    return AuditExit.FINDINGS if is_dirty(audits) else AuditExit.OK
 
 
 # --- Tier 3 reporting primitives (LAYOUT only, never the prose) -------------
