@@ -57,7 +57,7 @@ def default_runs_db() -> Path:
 # $0.00 of spend, which reads as a measurement rather than as a typo.
 _WINDOW_RE = re.compile(r'^([1-9]\d*)([hd])$')
 
-# orchestrator/src/orchestrator/routing.py::_model_rejection_reason returns
+# orchestrator/src/orchestrator/routing.py::model_rejection_reason returns
 # exactly these four; resolve_route namespaces each as "<layer>:<reason>"
 # before appending it to the decision's `rejected` list.  Kept here as the one
 # place the vocabulary is written down.
@@ -825,7 +825,7 @@ def spend_in_window(
     compared against.
 
     ``at_or_over_ceiling`` is at-or-ABOVE — spend exactly equal to the ceiling
-    counts as exhausted, matching ``routing.py::_model_rejection_reason``, which
+    counts as exhausted, matching ``routing.py::model_rejection_reason``, which
     rejects on ``spend >= ceiling``.  That comparison IS the resolver's rule.
 
     With no ceiling supplied, ``ceiling_usd``, ``headroom_usd`` and

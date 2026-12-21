@@ -455,6 +455,8 @@ class TimeoutsConfig(BaseModel):
     # Per-invocation ceiling of the classification-only adjudicator
     # dispatched through workflow.py::TaskWorkflow._invoke.
     resettled_adjudicator: float = Field(default=1200.0)
+    # Per-invocation ceiling of the read-only blocker severity checker (task 12182).
+    blocker_severity_checker: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
         ge=0,
@@ -4883,6 +4885,11 @@ class OrchestratorConfig(BaseSettings):
     # to disable the temporal suppression entirely (the spatial task-2750
     # amendment-delta scope is unaffected).
     suppress_resettled_review_suggestions: bool = Field(default=True)
+    # The blocker severity check (task 12182): after the review is aggregated,
+    # one claude-fable-5-2 call demotes the blocking findings it judges
+    # needless to suggestions (never drops one). Fleet default off; on in
+    # dark-factory-orchestrator.yaml, the one project that admits the model.
+    review_blocker_severity_check: bool = Field(default=False)
     # Circuit-breaker threshold for consecutive fresh-invocation zero-output
     # timeouts (timed_out=True, turns=0, cost_usd=0.0).  After this many
     # consecutive such timeouts the orchestrator fast-fails to BLOCKED with an
@@ -6655,7 +6662,7 @@ class OrchestratorConfig(BaseSettings):
     # derivation), so this only engages for a role whose full name has no
     # matching TimeoutsConfig field — every role _invoke currently routes
     # (architect/implementer/debugger/judge/merger/reviewer_*/simple_task/
-    # resettled_adjudicator) has one, so today this is a defensive
+    # resettled_adjudicator/blocker_severity_checker) has one, so today this is a defensive
     # catch-all for a future role added without a submodel field, not a
     # live fallback, and _invoke logs a WARNING whenever it engages.
     # deep_reviewer never reaches this path at all — it is dispatched
@@ -8672,6 +8679,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # leaf compared by equality, so widening/narrowing the allowlist reloads
         # cleanly (order-independent, no spurious diffs) with no new reload code.
         'escalation_revalidation_allowlist',
+        # Read per review off the shared live config
+        # (workflow.py::TaskWorkflow._check_blocker_severity), so a reload is a
+        # live kill switch for the blocker severity check (task 12182).
+        'review_blocker_severity_check',
     },
 )
 

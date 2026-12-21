@@ -1009,6 +1009,9 @@ class TestModelOverridesShapeAuthority:
     def test_resettled_adjudicator_model_is_pinnable(self):
         assert validate_model_overrides({'resettled_adjudicator': 'sonnet'}) is None
 
+    def test_blocker_severity_checker_model_is_pinnable(self):
+        assert validate_model_overrides({'blocker_severity_checker': 'claude-fable-5-2'}) is None
+
     def test_leaf_owner_model_is_pinnable(self):
         assert 'leaf_owner' in KNOWN_ROLE_NAMES
         assert validate_model_overrides({'leaf_owner': 'opus'}) is None

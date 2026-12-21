@@ -95,6 +95,7 @@ from shared.vllm_bridge_route import BridgeSettings, combine_bridge_settings
 
 from orchestrator import premise_correction
 from orchestrator.agents.amendment_findings import AmendmentFindings
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import AgentResult, invoke_agent
@@ -156,6 +157,7 @@ from orchestrator.artifacts import (
     verdict_minted_under,
 )
 from orchestrator.base_staleness import BaseStaleness, measure_base_staleness
+from orchestrator.blocker_severity_check import check_blocker_severity
 from orchestrator.branch_base import own_work_base
 from orchestrator.branch_mergeability import Mergeability, read_branch_state
 from orchestrator.branch_stack import (
@@ -438,6 +440,7 @@ from orchestrator.routing import (
     RoleDefaults,
     RouteInputs,
     _config_key,
+    model_rejection_reason,
     resolve_route,
 )
 from orchestrator.routing_dispatch import ceiling_spend_by_model, plan_shape_fields
@@ -10624,6 +10627,7 @@ class TaskWorkflow:
                         requeue_cause=triage.requeue_cause,
                     )
                 return await self._mark_blocked(triage.reason, detail=triage.detail)
+            reviews = await self._check_blocker_severity(reviews)
             self.metrics.review_rounds += (ReviewRoundCounts.of(reviews, review_tree_hash),)
             await self._apply_review_defect_rulings(reviews, verdict_cycle=review_cycle + 1)
             if not reviews.has_blocking_issues:
@@ -13104,6 +13108,72 @@ class TaskWorkflow:
 
             if not debug_result.success:
                 logger.warning(f'Task {self.task_id}: debugger failed')
+
+    async def _check_blocker_severity(self, reviews: ReviewAggregation) -> ReviewAggregation:
+        """The blocker severity check (task 12182), while review_blocker_severity_check is on.
+
+        The ONE review post-processor that moves blocking findings: one
+        BLOCKER_SEVERITY_CHECKER call demotes the blockers it judges needless
+        to suggestions and never drops one; every other post-processor keeps
+        blocking findings unfiltered. The policy and its fail-safe flow live in
+        orchestrator/blocker_severity_check.py::check_blocker_severity; this
+        step wires it, emits one review_severity_check event and logs.
+        """
+        if not self.config.review_blocker_severity_check:
+            return reviews
+        assert self.worktree is not None
+        worktree = self.worktree
+
+        async def admission() -> str | None:
+            return model_rejection_reason(
+                str(BLOCKER_SEVERITY_CHECKER.default_model),
+                self.config,
+                await ceiling_spend_by_model(self.config, self.cost_store),
+                self._scope_capacity_snapshot(),
+            )
+
+        async def invoke(prompt: str, schema: dict) -> AgentResult:
+            async def build_prompt() -> str:
+                return prompt
+            return await self._invoke(
+                BLOCKER_SEVERITY_CHECKER, build_prompt, worktree, output_schema=schema,
+            )
+
+        outcome = await check_blocker_severity(
+            reviews,
+            task=self.task,
+            plan=(self.artifacts.read_plan() if self.artifacts is not None else None) or None,
+            own_work_base=self._own_work_base,
+            admission=admission,
+            invoke=invoke,
+        )
+        data = outcome.event_data()
+        if self.event_store is not None:
+            self.event_store.emit(
+                EventType.review_severity_check,
+                task_id=self.task_id,
+                phase='review',
+                role=BLOCKER_SEVERITY_CHECKER.name,
+                data=data,
+                cost_usd=outcome.cost_usd,
+            )
+        # A failed check keeps every blocker but still spends: say so loudly.
+        failed = outcome.skip_reason is not None and outcome.skip_reason.failed
+        logger.log(
+            logging.WARNING if failed else logging.INFO,
+            'Task %s: blocker severity check checked=%s skip=%s (%s) blocking %d->%d, '
+            'suggestions %d->%d, demoted %d',
+            self.task_id, outcome.checked, data['skip_reason'], data['skip_detail'],
+            data['blocking_in'], data['blocking_out'],
+            data['suggestions_in'], data['suggestions_out'], data['demoted'],
+        )
+        for demotion in data['demotions']:
+            logger.info(
+                'Task %s: severity check demoted %s finding at %s (%s/%s): %s',
+                self.task_id, demotion['reviewer'], demotion['location'],
+                demotion['verdict'], demotion['severity_opinion'], demotion['evidence'],
+            )
+        return outcome.reviews_out
 
     async def _scope_review_suggestions(
         self,

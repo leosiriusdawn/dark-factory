@@ -2347,10 +2347,11 @@ effort/budget_usd/max_turns).
 **Role-name caveat:** keys must be the full dispatch role name from
 `orchestrator.agents.roles.ROLES` (e.g. `implementer`,
 `reviewer_comprehensive`), not a collapsed config key.
-`resettled_adjudicator` is also a pinnable full dispatch name, though it is
-outside `ROLES`. `reviewer` and `module_tagger` are accepted by
+`resettled_adjudicator` and `blocker_severity_checker` are also pinnable full
+dispatch names, though they are outside `ROLES`. `reviewer` and `module_tagger` are accepted by
 the shape guard (`KNOWN_ROLE_NAMES` is a superset covering `ROLES`, the
-dispatch identities outside it such as `resettled_adjudicator`,
+dispatch identities outside it such as `resettled_adjudicator` and
+`blocker_severity_checker`,
 `ModelsConfig`'s collapsed key `reviewer`, and the retired names in
 `shared.task_metadata.RETIRED_ROLE_NAMES`) but are accepted-but-**inert**
 as override keys — the resolver's layer-1 reader keys strictly on the
@@ -2363,7 +2364,7 @@ The full known-role set today (`shared.task_metadata.KNOWN_ROLE_NAMES`):
 ```
 architect, implementer, debugger, reviewer, reviewer_comprehensive,
 merger, steward, module_tagger, deep_reviewer, judge, simple_task,
-resettled_adjudicator
+leaf_owner, resettled_adjudicator, blocker_severity_checker
 ```
 
 Of these, `reviewer` is the accepted-but-inert collapsed config key, and
