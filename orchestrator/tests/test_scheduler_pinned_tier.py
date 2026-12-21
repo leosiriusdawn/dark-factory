@@ -23,7 +23,9 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from shared.task_priorities import PINNED
 
+from orchestrator.main_health_fix_owner import SIGNATURE_KEY
 from orchestrator.pause_policy import PauseClass
+from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler import Scheduler
 from orchestrator.scheduler_priority_lookup import PAUSED_PIN_REFRESH_SECS
 
@@ -297,6 +299,45 @@ async def test_row_19_stored_pins_dispatch_in_pin_order(
     ], pinned=('P1', 'P2', 'P3'))
 
     assert await _dispatch_order(w, 3) == ['P1', 'P2', 'P3']
+
+
+def _fix(tid: str, priority: str, files: list[str]) -> dict:
+    """A main-health fix: the one kind of task a MAIN_HEALTH_FIX-scoped tick admits."""
+    task = _task(tid, priority, files)
+    task['metadata'].update({SIGNATURE_KEY: f'sig-{tid}', 'merge_lane': 'high'})
+    return task
+
+
+@pytest.mark.parametrize(('pinned', 'expected'), [
+    pytest.param(('B',), 'FL', id='pinned-tier-first'),
+    pytest.param((), 'FT', id='contrast-score-order'),
+])
+@pytest.mark.asyncio
+async def test_a_scoped_tick_tries_the_pinned_tier_first_with_no_pin_duties(
+    schedulers: Schedulers, tmp_path: Path, pinned: tuple[str, ...], expected: str,
+) -> None:
+    """A tick restricted to a scope scans the whole ranked order, pinned tier first, but takes no pin duties.
+
+    FB and FL are fixes and unfinished prerequisites of B; FB is lock-blocked
+    by H.  FT, an unpinned fix, outscores FL.  With B pinned, FL dispatches
+    ahead of FT, and the blocked FB neither reports ``pin_blocked`` nor
+    reserves.  Unpinned, the same tick dispatches FT by score.
+    """
+    w = _world(schedulers, tmp_path, [
+        _task('H', 'low', ['h.py'], status='in-progress'),
+        _fix('FB', 'high', ['h.py']),
+        _fix('FL', 'low', ['l.py']),
+        _fix('FT', 'critical', ['t.py']),
+        _task('B', 'polish', ['b.py'], 'FB', 'FL'),
+    ], pinned=pinned)
+    assert w.scheduler.lock_table.try_acquire('H', ['h.py'])
+
+    result = await w.scheduler.acquire_next(DispatchScope.MAIN_HEALTH_FIX)
+
+    assert result is not None and result.task_id == expected
+    assert _ticks(w)[-1]['terminal_phase'] == 'select_scored'
+    assert event_payloads(w.store, 'pin_blocked') == []
+    assert dict(w.scheduler.get_state_snapshot().pin_reservations) == {}
 
 
 # ---------------------------------------------------------------------------
