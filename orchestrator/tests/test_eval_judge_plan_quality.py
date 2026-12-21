@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _architect_plan_shapes import create_plan_stub, stub_with_steps, well_formed_plan
-from _eval_refusal import SERVER_REFUSAL_REASON, server_refused_agent_result
+from _eval_refusal import SERVER_REFUSAL_REASON, answered, server_refused_agent_result
+from shared.testing import make_gate_mock
 
 from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import (
@@ -894,3 +895,35 @@ class TestJudgePlanQualityRefusesAnUnjudgeableArtifact:
         assert len(warnings) == 1
         assert 'the widget task' in warnings[0]
         assert 'unknown' not in warnings[0]
+
+
+# ---------------------------------------------------------------------------
+# The plan judge rides a usage gate it is handed (task 14765)
+#
+# The architect cell hands the judge its own gate so a capped judge fails over
+# on the cell's cap state, as ClaudeJudge/CodexJudge already do. The failover
+# itself is pinned at the cell level (test_eval_architect_usage_gate.py),
+# where the cap cooldown is virtualised; here only the ride is pinned.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+class TestPlanJudgeRidesTheGateItIsHanded:
+    async def test_a_handed_gate_leases_the_judges_invoke(self):
+        from orchestrator.evals.judge import judge_plan_quality
+
+        gate = make_gate_mock()
+        payload = {'plan_quality': 0.6, 'per_criterion': {}, 'reasoning': 'ok'}
+        with patch(
+            'orchestrator.evals.judge.invoke_agent',
+            AsyncMock(return_value=answered(payload, cost_usd=0.5)),
+        ) as mock_invoke:
+            outcome = await judge_plan_quality(
+                well_formed_plan(), 'diff', _judge_task(), usage_gate=gate,
+            )
+
+        assert isinstance(outcome, Scored), outcome
+        assert outcome.value.plan_quality == 0.6
+        assert outcome.cost_usd == pytest.approx(0.5)
+        gate.before_invoke.assert_awaited()
+        mock_invoke.assert_awaited_once()
+        assert mock_invoke.call_args.kwargs['oauth_token'] == 'tok'

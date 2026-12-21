@@ -671,6 +671,8 @@ async def judge_plan_quality(
     reference_diff: str,
     task: dict,
     rubric: dict[str, Any] = PLAN_QUALITY_RUBRIC,
+    *,
+    usage_gate: UsageGate | None = None,
 ) -> Scored[PlanQualityVerdict] | Unmeasured:
     """LLM plan judge: score a produced *plan* against the real landed diff.
 
@@ -680,7 +682,9 @@ async def judge_plan_quality(
     (stage ``judge``) when the judge's call was refused or its answer was
     unparseable, null or non-finite; a finite out-of-range answer is clamped
     with a WARNING. ``cost_usd`` is the judge invocation's own spend on every
-    path that reached it. Rationale: docs/plan-scoring-and-judge.md.
+    path that reached it. A handed *usage_gate* gives the judge account
+    failover; a cap is waited out either way (:func:`measured_call`'s
+    contract). Rationale: docs/plan-scoring-and-judge.md.
     """
     # Name WHICH cell to go look at, whichever key the caller populated.
     cell = task.get('id') or task.get('name') or 'unknown'
@@ -711,6 +715,7 @@ async def judge_plan_quality(
         functools.partial(_parse_plan_verdict, cell=cell),
         stage=MeasurementStage.JUDGE,
         backend='claude',
+        usage_gate=usage_gate,
         label=f'Plan judge for {cell}',
         prompt=_plan_judge_prompt(plan, reference_diff, task, rubric),
         system_prompt=(
