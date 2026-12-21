@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _raw_records import write_raw_record
 from inotify_simple import Event, flags
 
 from escalation.models import Escalation
@@ -828,9 +829,7 @@ class TestWatch:
         """A record whose status is outside the vocabulary (task 9687) is
         skipped by the scan with a WARNING naming the file and the field; the
         watch loop survives and returns the valid sibling."""
-        payload = _esc('esc-57-9').to_dict()
-        payload['status'] = 'superseded'
-        (queue_dir / 'esc-57-9.json').write_text(json.dumps(payload, indent=2))
+        write_raw_record(queue_dir, _esc('esc-57-9'), status='superseded')
         esc = _esc('esc-57-1')
         _arrive(queue_dir, esc)
 

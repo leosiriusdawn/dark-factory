@@ -26,6 +26,7 @@ from _merge_tool_calls import (
     call_merge_status,
 )
 from _pending_tool_fixtures import _get_pending
+from _raw_records import write_raw_record
 from _resolve_issue_call import call_resolve_issue
 from _tool_calls import call_tool
 from shared.merge_state import MergeReason
@@ -2134,13 +2135,7 @@ def _seed_raw_l1_with_severity(
     it), so a legacy or externally-written member is written straight to the
     queue root.  Every reader then sees an unparseable record.
     """
-    payload = _seed_l1_payload(esc_id, task_id)
-    payload['severity'] = severity
-    (queue.queue_dir / f'{esc_id}.json').write_text(json.dumps(payload, indent=2))
-
-
-def _seed_l1_payload(esc_id: str, task_id: str) -> dict:
-    return Escalation(
+    valid = Escalation(
         id=esc_id,
         task_id=task_id,
         agent_role='steward',
@@ -2148,7 +2143,8 @@ def _seed_l1_payload(esc_id: str, task_id: str) -> dict:
         category='design_concern',
         summary='L1 cluster member',
         level=1,
-    ).to_dict()
+    )
+    write_raw_record(queue.queue_dir, valid, severity=severity)
 
 
 def _seed_l1(

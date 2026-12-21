@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import shutil
@@ -11,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from _raw_records import write_raw_record
 from _scan_race_helpers import (
     concurrently_pruned_rmtree,
     pruning_read_text,
@@ -421,13 +421,11 @@ class TestSweepSafety:
         No Escalation can hold the status (task 9687), so the file is written
         as raw JSON; the sweep's WARNING names the file and the field.
         """
-        payload = Escalation(
+        valid = Escalation(
             id='esc-1-1', task_id='1', agent_role='test',
             severity='info', category='cleanup_needed', summary='test',
-        ).to_dict()
-        payload['status'] = 'weird'
-        path = tmp_path / 'esc-1-1.json'
-        path.write_text(json.dumps(payload, indent=2))
+        )
+        path = write_raw_record(tmp_path, valid, status='weird')
         with caplog.at_level(logging.WARNING):
             report = sweep.sweep(tmp_path, apply=True)
         assert path.exists()

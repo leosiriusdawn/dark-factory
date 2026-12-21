@@ -16,7 +16,6 @@ write. These tests pin that contract's boundary rows from the outside:
 from __future__ import annotations
 
 import ast
-import json
 import os
 import subprocess
 import sys
@@ -26,6 +25,7 @@ from typing import Any
 
 import pytest
 from _escalation_seed import seed_escalation
+from _raw_records import raw_record_text
 from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
 import escalation.queue as queue_module
@@ -261,9 +261,7 @@ def _not_json(valid: bytes) -> bytes:
 
 def _unknown_status(valid: bytes) -> bytes:
     """Valid JSON whose status is outside the vocabulary (task 9687)."""
-    payload = json.loads(valid)
-    payload['status'] = 'superseded'
-    return json.dumps(payload, indent=2).encode()
+    return raw_record_text(Escalation.from_json(valid.decode()), status='superseded').encode()
 
 
 class TestUnparseableRecord:

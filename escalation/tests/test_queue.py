@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _raw_records import write_raw_record
 from _scan_race_helpers import (
     deleting_read_text,
     pruning_read_text,
@@ -37,6 +38,7 @@ from escalation.amendments import (
     MAX_LATE_RESOLUTIONS,
     amendment_room,
 )
+from escalation.categories import UnregisteredEscalationCategory
 from escalation.classify import (
     default_resolution_class_for_resolver,
     effective_benign,
@@ -2003,19 +2005,6 @@ class TestGetPendingParseFailure:
         )
 
 
-def _write_with_status(queue: EscalationQueue, valid: Escalation, esc_id: str, status: str) -> Path:
-    """Write *valid*'s JSON under *esc_id* with an out-of-vocabulary *status*.
-
-    No Escalation can hold such a status (task 9687), so it is raw JSON.
-    """
-    payload = valid.to_dict()
-    payload['id'] = esc_id
-    payload['status'] = status
-    path = queue.queue_dir / f'{esc_id}.json'
-    path.write_text(json.dumps(payload, indent=2))
-    return path
-
-
 def _warned_about(caplog, name: str) -> bool:
     return any(
         r.levelno >= logging.WARNING and name in r.getMessage() and 'status' in r.getMessage()
@@ -2035,7 +2024,7 @@ class TestUnknownStatusRecordIsSkippedByEveryListing:
         queue = EscalationQueue(tmp_path / 'queue')
         valid = _make_escalation('esc-1-1')
         _submit_escalation(queue, valid)
-        bad = _write_with_status(queue, valid, 'esc-1-2', 'superseded')
+        bad = write_raw_record(queue.queue_dir, valid, id='esc-1-2', status='superseded')
         return queue, bad
 
     def test_get_pending_skips_it(self, seeded, caplog):
@@ -2074,13 +2063,30 @@ class TestUnknownStatusRecordIsSkippedByEveryListing:
         valid.citation_sha = 'b' * 40
         _submit_escalation(queue, valid)
         queue.resolve('esc-1-1', 'confirmed benign', resolved_by='escalation-watcher-auto')
-        _write_with_status(queue, valid, 'esc-1-2', 'resolvd')
+        write_raw_record(queue.queue_dir, valid, id='esc-1-2', status='resolvd')
 
         with caplog.at_level(logging.WARNING):
             found = queue.find_terminal_by_citation('1', 'provenance_unattributed', 'b' * 40)
 
         assert found is not None and found.id == 'esc-1-1'
         assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+
+class TestSubmitRefusesARehydratedRetiredCategory:
+    """A record read back with an unregistered category keeps it verbatim
+    (escalation/tests/test_models.py pins that), but submit still refuses it
+    before writing anything (task 9687)."""
+
+    def test_submit_refuses_and_writes_nothing(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        payload = _make_escalation('esc-1-1').to_dict()
+        payload['category'] = 'retired_category_x'
+        record = Escalation.from_dict(payload)
+
+        with pytest.raises(UnregisteredEscalationCategory):
+            queue.submit(record)
+
+        assert list(queue.queue_dir.glob('esc-*.json')) == []
 
 
 class TestScanSurvivesRecordArchivedMidScan:

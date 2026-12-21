@@ -27,6 +27,7 @@ from unittest import mock
 
 import pytest
 from _filing_tools import call_promote
+from _raw_records import write_raw_record
 
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -71,13 +72,12 @@ def _seed_raw_member(queue: EscalationQueue, esc_id: str, *, severity: str) -> N
     No Escalation can hold one (task 9687), so it is written as raw JSON: the
     server reads it as an unparseable, unusable member.
     """
-    payload = Escalation(
+    valid = Escalation(
         id=esc_id, task_id='5222', agent_role='harness-orphan-reaper',
         severity='blocking', category='design_concern',
         summary=f'cluster member {esc_id}', level=1,
-    ).to_dict()
-    payload['severity'] = severity
-    (queue.queue_dir / f'{esc_id}.json').write_text(json.dumps(payload, indent=2))
+    )
+    write_raw_record(queue.queue_dir, valid, severity=severity)
 
 
 def _level_two_records(queue: EscalationQueue) -> list[Escalation]:
