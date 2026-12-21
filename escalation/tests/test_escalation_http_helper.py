@@ -59,7 +59,11 @@ _CAPABILITY_HEADER_NAMES = frozenset({'X-Escalation-Levels', 'X-Escalation-Ident
 # implementation it exists to check. Every module that could carry a drifting
 # SECOND COPY is still scanned.
 _THIS_MODULE = Path(__file__).name
-_EXEMPT_MODULES = frozenset({_THIS_MODULE})
+_EXEMPT_MODULES = frozenset({
+    _THIS_MODULE,
+    # Holds the single independent pin of the external wire names.
+    'test_caller_headers.py',
+})
 
 # ---------------------------------------------------------------------------
 # Pure seam: capability_headers
