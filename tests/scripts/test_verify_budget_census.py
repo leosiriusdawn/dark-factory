@@ -16,6 +16,7 @@ import pytest
 import verify_budget_census
 import verify_budget_census_records
 import verify_budget_policy
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_budget_census_fixture import (
     FULL_SUITE,
     command_entry,
@@ -683,6 +684,9 @@ class TestTheFloorSectionFollowsTheRuleTheGateApplies:
             assert 'not check' not in self._check(tmp_path, capsys, module)['note'], module
 
 
+# The copy below globs every top-level scripts/*.py, a sweep, so it runs under
+# the registered sweep ceiling rather than the ordinary default.
+@pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 class TestTheCensusReadsNoTestTreePolicy:
     """The floor policy is production code: the census derives it with no tests/scripts.
 

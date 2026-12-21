@@ -28,6 +28,9 @@ from verify_budget_policy import (
     min_budget,
 )
 
+# Enrolled because the path-resolution test below reads this checkout.
+pytestmark = pytest.mark.whole_tree_guard
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
