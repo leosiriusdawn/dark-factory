@@ -16,6 +16,7 @@ from _dashboard_helpers import (
     SessionAwareHandler,
     cold_session_responses,
     json_reply,
+    record_invalidations,
     sse_reply_without_a_data_line,
 )
 from shared.testing_virtual_clock import virtual_clock_test
@@ -785,8 +786,7 @@ class TestHandRolledLoopsBoundEachUrl:
         from dashboard.data import memory
         from dashboard.data.memory import get_queue_stats
 
-        invalidated: list[str] = []
-        monkeypatch.setattr(memory, 'invalidate_session', invalidated.append)
+        invalidated = record_invalidations(monkeypatch, memory)
         hung = 'http://localhost:9000'
         handler = SessionAwareHandler(_QUEUE_STATS_PAYLOAD, hang_port=9000)
         transport = httpx.MockTransport(
@@ -814,8 +814,7 @@ class TestHandRolledLoopsBoundEachUrl:
         from dashboard.data import memory
         from dashboard.data.memory import get_wal_status
 
-        invalidated: list[str] = []
-        monkeypatch.setattr(memory, 'invalidate_session', invalidated.append)
+        invalidated = record_invalidations(monkeypatch, memory)
         hung = 'http://localhost:9000'
         stores = {'graphiti': {'busy': 0}}
         handler = SessionAwareHandler({'stores': stores}, hang_port=9000)

@@ -20,7 +20,7 @@ from _curator_sampler_fixture import (
     TICKETS_SCHEMA,
     ListTicketsHandler,
 )
-from _dashboard_helpers import drive_metrics_loop
+from _dashboard_helpers import drive_metrics_loop, record_invalidations
 
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
@@ -1000,6 +1000,7 @@ async def test_fan_out_list_tickets_timeout_logs_warning_with_root_and_url(tmp_p
     level — no WARNING record is emitted.
     """
     from dashboard.data.mcp_client import reset_sessions
+    from dashboard.data.mcp_fanout import reset_failure_streaks
     from dashboard.data.metrics import fan_out_list_tickets
 
     cfg = DashboardConfig(
@@ -1011,7 +1012,11 @@ async def test_fan_out_list_tickets_timeout_logs_warning_with_root_and_url(tmp_p
     mock_mcp = AsyncMock(side_effect=TimeoutError())
     transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
 
+    # The WARNING asserted below is first_success's streak-opening one, so a
+    # streak left open on this (label, url) by an earlier test would demote it
+    # to DEBUG; reset_sessions() no longer clears the streaks (D13).
     reset_sessions()
+    reset_failure_streaks()
     with (
         caplog.at_level(logging.WARNING, logger='dashboard.data.metrics'),
         patch('dashboard.data.metrics.mcp_tool_call', mock_mcp),
@@ -1655,8 +1660,7 @@ async def test_fan_out_list_tickets_invalidates_session_on_failover(
         fused_memory_urls=['http://bad', 'http://good'],
         known_project_roots=[],
     )
-    invalidated: list[str] = []
-    monkeypatch.setattr(mcp_client, 'invalidate_session', invalidated.append)
+    invalidated = record_invalidations(monkeypatch, mcp_client)
 
     reset_sessions()
     try:

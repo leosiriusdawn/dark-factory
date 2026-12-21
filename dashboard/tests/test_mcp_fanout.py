@@ -22,10 +22,15 @@ import types
 
 import httpx
 import pytest
-from _dashboard_helpers import drain, never_resolving_refresh, wedge_one_bypass
+from _dashboard_helpers import (
+    drain,
+    never_resolving_refresh,
+    record_invalidations,
+    wedge_one_bypass,
+)
 from shared.testing_virtual_clock import virtual_clock_test
 
-from dashboard.data import mcp_fanout
+from dashboard.data import mcp_client, mcp_fanout
 from dashboard.data.mcp_fanout import (
     TTLCache,
     first_success,
@@ -91,11 +96,7 @@ def _clean_streaks():
 @pytest.fixture
 def invalidated(monkeypatch) -> list[str]:
     """Every url first_success evicts, recorded by a spy on ``mcp_client.invalidate_session``."""
-    from dashboard.data import mcp_client
-
-    recorded: list[str] = []
-    monkeypatch.setattr(mcp_client, 'invalidate_session', recorded.append)
-    return recorded
+    return record_invalidations(monkeypatch, mcp_client)
 
 
 # ── (a) failover order + short-circuit ──────────────────────────────

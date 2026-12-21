@@ -15,7 +15,9 @@ import asyncio
 
 import httpx
 import pytest
+from _dashboard_helpers import record_invalidations
 
+from dashboard.data import mcp_client
 from dashboard.data.mcp_fanout import PreformattedFanoutError, first_success
 
 _URLS = ['http://a', 'http://b']
@@ -47,11 +49,7 @@ def _failing_on_a(exc: BaseException, attempted: list[str]):
 
 @pytest.fixture
 def invalidated(monkeypatch) -> list[str]:
-    from dashboard.data import mcp_client
-
-    recorded: list[str] = []
-    monkeypatch.setattr(mcp_client, 'invalidate_session', recorded.append)
-    return recorded
+    return record_invalidations(monkeypatch, mcp_client)
 
 
 @pytest.mark.parametrize(

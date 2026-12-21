@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
@@ -520,8 +521,9 @@ IS_ERROR_REPLY = {
 class SessionAwareHandler:
     """Mock handler that responds to initialize, notify, and tools/call.
 
-    The one mock MCP server for this module — every failure shape is a knob
-    here rather than a separate handler class, because each such class
+    The shared mock MCP server for the dashboard's MCP-client and memory
+    tests — every failure shape is a knob here rather than a separate handler
+    class, because each such class
     re-implements this same initialize / notifications / tools-call dispatch
     and a drifted copy makes a test pass for the wrong reason.
 
@@ -547,7 +549,7 @@ class SessionAwareHandler:
     ``httpx.MockTransport.handle_async_request`` awaits a handler that returns
     an awaitable, so parking here parks the post exactly as a silent server
     would. (It accepts sync handlers too, which is why this used to be a plain
-    ``def``; the async form is a superset for every async-client test here.)
+    ``def``; the async form is a superset for every async-client test.)
     """
 
     def __init__(self, tool_response: dict | None = None, *, error_status: int | None = None,
@@ -619,6 +621,21 @@ class SessionAwareHandler:
         if self.make_raw_tool_response is not None:
             return self.make_raw_tool_response()
         return mcp_tool_response(self.tool_response, request_id)
+
+
+def record_invalidations(mp: pytest.MonkeyPatch, module: ModuleType) -> list[str]:
+    """Spy on *module*'s ``invalidate_session`` binding; return the urls it is handed.
+
+    The binding patched decides which evictions are seen.
+    ``dashboard.data.mcp_client`` sees every fan-out eviction, because
+    ``mcp_fanout.first_success`` calls it by module attribute.
+    ``dashboard.data.memory`` sees only memory's own aggregating loops
+    (``get_queue_stats`` / ``get_wal_status``), which call their from-import
+    binding.
+    """
+    recorded: list[str] = []
+    mp.setattr(module, 'invalidate_session', recorded.append)
+    return recorded
 
 
 # ---------------------------------------------------------------------------
