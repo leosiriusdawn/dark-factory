@@ -39,14 +39,14 @@ importable-by-sibling-scripts only. It hosts three tiers:
   sweeps DB PATHS and collects MATCHES; the audit scripts sweep PROJECT ROOTS
   and collect one audit per root, which is Tier 3.
 * **Tier 3, audit-script CLI plumbing** (:func:`run_audit_cli`,
-  :func:`sweep_project_roots`, the ``AUDIT_EXIT_*`` codes,
+  :func:`sweep_project_roots`, the ``AuditExit`` codes,
   :data:`NO_PROJECT_ROOT_RESOLVED_MESSAGE`, :func:`format_kv_line`,
   :func:`format_coverage_block`) — adopted by ``audit_wiped_metadata_files.py``
   and ``audit_combine_gate_marker_loss.py`` (task 3616), and PARTIALLY by
   ``census_tagger_debris.py`` (task 4525), which takes :func:`sweep_project_roots`
-  and the ``AUDIT_EXIT_*`` numbering but deliberately NOT :func:`run_audit_cli`.
+  and the ``AuditExit`` numbering but deliberately NOT :func:`run_audit_cli`.
   Its reason is the SAME exit-1 semantic collision recorded at :66-72 for the
-  repair script, arriving from the other direction: :data:`AUDIT_EXIT_FINDINGS`
+  repair script, arriving from the other direction: :data:`AuditExit.FINDINGS`
   means "the read-only sweep found something dirty", but the census ALWAYS finds
   records (507 measured across the six corpora when it landed), so routing
   through :func:`run_audit_cli` would make its mandated user-observable signal —
@@ -94,7 +94,7 @@ express, each measured in the source:
    sweep; the only hook in that window, *on_roots*, returns None, so it can
    neither supply that resource, nor abort with a caller-chosen code, nor tear
    it down afterwards.
-3. Exit 1 collides SEMANTICALLY: :data:`AUDIT_EXIT_FINDINGS` means "the
+3. Exit 1 collides SEMANTICALLY: :data:`AuditExit.FINDINGS` means "the
    read-only sweep found something dirty", ``EXIT_WRITE_FAILED`` means "a write
    was attempted and REJECTED" — a distinction that script's epilog and its
    ``test_main_apply_is_the_only_way_to_write`` both pin. The predicate's SHAPE
@@ -114,7 +114,7 @@ of the decision rather than an oversight left standing. Nothing here needs
 rewording to accommodate a write caller, because there is none.
 
 The duplication that decision accepts is WATCHED, not merely tolerated. The
-numeric lockstep between this tier's ``AUDIT_EXIT_*`` codes and the repair's
+numeric lockstep between this tier's ``AuditExit`` codes and the repair's
 ``EXIT_*`` codes is enforced by tests in
 ``tests/scripts/test_repair_wiped_metadata_files.py``, so renumbering either
 copy fails CI instead of drifting silently. A reviewer who notices the third
@@ -550,12 +550,6 @@ def audit_exit_meanings(*, ok: str, findings: str) -> Mapping[AuditExit, str]:
         ),
     })
 
-
-# Retired in favour of AuditExit; kept until their importers migrate.
-AUDIT_EXIT_OK = int(AuditExit.OK)
-AUDIT_EXIT_FINDINGS = int(AuditExit.FINDINGS)
-AUDIT_EXIT_NO_ROOT = int(AuditExit.NO_ROOT)
-AUDIT_EXIT_NOTHING_AUDITED = int(AuditExit.NOTHING_AUDITED)
 
 
 def sweep_project_roots(

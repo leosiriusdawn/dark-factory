@@ -999,7 +999,7 @@ CLIENT_NAME = client_name_for(REPAIR_TASK_ID)
 # number means. Each one denotes EXACTLY ONE outcome — that is the whole
 # reason 3 and 4 exist rather than being folded into 1.
 #
-# A DELIBERATE THIRD COPY of _task_db_scan.py's Tier-3 AUDIT_EXIT_* ladder, not
+# A DELIBERATE THIRD COPY of _task_db_scan.py's Tier-3 AuditExit ladder, not
 # an un-deduplicated leftover: task 3817 decided this script does NOT adopt that
 # tier's run_audit_cli. Rationale: _task_db_scan.py's module docstring. Guard:
 # tests/scripts/test_repair_wiped_metadata_files.py.

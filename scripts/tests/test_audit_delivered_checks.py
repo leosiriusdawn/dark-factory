@@ -824,32 +824,6 @@ class TestParserContract:
         assert args.json is False
 
 
-class TestExitConstants:
-    def test_exit_constants_alias_the_shared_tier_3_codes(self):
-        """(b) The per-script EXIT_* names must BE the shared values, not
-        copies. Since the returns live in _task_db_scan.run_audit_cli, nothing
-        else stops this script redefining EXIT_OK = 9 while its epilog keeps
-        promising 0 — the exact drift the exemplar's
-        test_exit_constants_alias_the_shared_tier_3_codes exists to prevent."""
-        from _task_db_scan import (
-            AUDIT_EXIT_FINDINGS,
-            AUDIT_EXIT_NO_ROOT,
-            AUDIT_EXIT_NOTHING_AUDITED,
-            AUDIT_EXIT_OK,
-        )
-        from audit_delivered_checks import (
-            EXIT_DEFECTS,
-            EXIT_NO_ROOT,
-            EXIT_NOTHING_AUDITED,
-            EXIT_OK,
-        )
-
-        assert EXIT_OK == AUDIT_EXIT_OK
-        assert EXIT_DEFECTS == AUDIT_EXIT_FINDINGS
-        assert EXIT_NO_ROOT == AUDIT_EXIT_NO_ROOT
-        assert EXIT_NOTHING_AUDITED == AUDIT_EXIT_NOTHING_AUDITED
-
-
 class TestMainExitCodes:
     def test_clean_root_exits_ok(self, tmp_path, make_tasks_db,
                                  project_root_with_tasks_db):

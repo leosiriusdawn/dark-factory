@@ -41,11 +41,7 @@ from _plan_scope import (
     FIDELITY_FILE_LEVEL,
     FIDELITY_LOCK_LEVEL,
 )
-from _task_db_scan import (
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
-)
+from _task_db_scan import AuditExit
 from audit_wiped_metadata_files import (
     CONFIRMED_NULL_SHA_DONE_PATH,
     EVENT_LOG_UNREAD,
@@ -2042,9 +2038,9 @@ def test_exit_codes_stay_in_lockstep_with_the_shared_audit_ladder():
     agreeing is exactly what has to be frozen. Renumbering deliberately is
     allowed; it must edit this test rather than drift past it unnoticed.
     """
-    assert EXIT_OK == AUDIT_EXIT_OK
-    assert EXIT_NO_ROOT == AUDIT_EXIT_NO_ROOT
-    assert EXIT_NOTHING_SCANNED == AUDIT_EXIT_NOTHING_AUDITED
+    assert int(AuditExit.OK) == EXIT_OK
+    assert int(AuditExit.NO_ROOT) == EXIT_NO_ROOT
+    assert int(AuditExit.NOTHING_AUDITED) == EXIT_NOTHING_SCANNED
     assert EXIT_STALE == 1
 
 

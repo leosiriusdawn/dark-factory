@@ -1328,7 +1328,7 @@ def write_artifacts(report: dict, json_path: Path, md_path: Path) -> tuple[Path,
 # WHY THIS SCRIPT KEEPS ITS OWN EXIT LADDER instead of routing through
 # _task_db_scan.run_audit_cli, whose Tier-3 skeleton it otherwise adopts.
 #
-# run_audit_cli returns AUDIT_EXIT_FINDINGS=1 whenever its is_dirty predicate
+# run_audit_cli returns AuditExit.FINDINGS (1) whenever its is_dirty predicate
 # fires, meaning "the read-only sweep found something dirty". THE CENSUS ALWAYS
 # FINDS RECORDS — 507 measured across the six corpora at plan time — so routing
 # through it would make task 4525's mandated user-observable signal,
@@ -1343,8 +1343,8 @@ def write_artifacts(report: dict, json_path: Path, md_path: Path) -> tuple[Path,
 # synchronous warn-and-continue loop whose one-result-per-root-or-raise
 # contract census_project satisfies exactly.
 #
-# 0/2/3 stay in NUMERIC LOCKSTEP with AUDIT_EXIT_*, enforced by a test that
-# imports those constants, so renumbering either copy fails CI instead of
+# 0/2/3 stay in NUMERIC LOCKSTEP with _task_db_scan.AuditExit, enforced by a
+# test that imports that enum, so renumbering either copy fails CI instead of
 # drifting silently. 1 deliberately diverges in MEANING, as described above.
 #
 # ONE CODE IS SHARED WITH argparse, KNOWINGLY: a usage error (an unknown flag,

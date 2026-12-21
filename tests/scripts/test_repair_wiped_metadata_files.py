@@ -45,17 +45,12 @@ from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 # falsified it. Same correction in
 # tests/scripts/test_migrate_metadata_modules_to_files.py.
 #
-# The AUDIT_EXIT_* ladder is imported by the TEST only, never by
+# The AuditExit ladder is imported by the TEST only, never by
 # repair_wiped_metadata_files.py itself (whose three _task_db_scan imports are
 # discover_project_roots, UNREADABLE_STORE_ERRORS and
 # discover_or_report_no_default_root) — see the lockstep guard at the bottom of this file
 # for why that asymmetry is deliberate.
-from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
-)
+from _task_db_scan import AuditExit
 from audit_wiped_metadata_files import (
     CLEAN_MERGE_SHA,
     CONFIRMED_NULL_SHA_DONE_PATH,
@@ -1834,17 +1829,17 @@ def test_exit_codes_stay_in_lockstep_with_the_shared_audit_ladder():
     """The four shared codes must keep the SAME integers as Tier 3's.
 
     Task 3817 decided repair_wiped_metadata_files.py keeps its own copy of the
-    ladder that _task_db_scan.py's AUDIT_EXIT_* constants own. The two copies
+    ladder that _task_db_scan.py's AuditExit enum owns. The two copies
     were kept numerically aligned BY CONVENTION — nothing in the repo reads an
     exit code from both tools today — and this test is what freezes that
     convention, since a hand-maintained alignment nothing checks agrees only by
     luck. Renumbering a copy deliberately is allowed; it must edit this test
     rather than drift past it unnoticed.
     """
-    assert EXIT_OK == AUDIT_EXIT_OK
-    assert EXIT_WRITE_FAILED == AUDIT_EXIT_FINDINGS
-    assert EXIT_NO_ROOT == AUDIT_EXIT_NO_ROOT
-    assert EXIT_NOTHING_SCANNED == AUDIT_EXIT_NOTHING_AUDITED
+    assert int(AuditExit.OK) == EXIT_OK
+    assert int(AuditExit.FINDINGS) == EXIT_WRITE_FAILED
+    assert int(AuditExit.NO_ROOT) == EXIT_NO_ROOT
+    assert int(AuditExit.NOTHING_AUDITED) == EXIT_NOTHING_SCANNED
 
 
 def test_exit_server_unreachable_is_this_scripts_own_extension():
@@ -1853,7 +1848,7 @@ def test_exit_server_unreachable_is_this_scripts_own_extension():
     Tier 3 has no fifth code, so EXIT_SERVER_UNREACHABLE cannot be checked for
     lockstep; pinning the literal records that the value is this script's to
     choose. Non-collision with the Tier-3 codes needs no assertion here — it is
-    already implied: the lockstep test above proves the four AUDIT_EXIT_* values
+    already implied: the lockstep test above proves the four AuditExit values
     ARE this script's first four codes, and
     test_repair_exit_constants_are_pairwise_distinct proves 4 differs from all
     four of those.
