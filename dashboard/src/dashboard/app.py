@@ -117,7 +117,7 @@ from dashboard.data.tasks import fetch_task_page
 from dashboard.data.utils import safe_gather_result
 from dashboard.data.write_journal import MEMORY_OPS_FRESHNESS_BOUND_SECONDS, get_memory_ops
 from dashboard.loops import _BurndownStore, _MetricsStore, _QualityStore
-from dashboard.project_dbs import _cost_dbs, _cost_sources
+from dashboard.project_dbs import cost_dbs, cost_sources
 
 _pkg_dir = Path(__file__).parent
 _redux_dir = _pkg_dir / 'static' / 'redux'
@@ -1045,7 +1045,7 @@ async def api_costs(request: Request) -> JSONResponse:
     config: DashboardConfig = request.app.state.config
     pool: DbPool = request.app.state.db
     window = _parse_window(request.query_params)
-    dbs = await _cost_sources(config, pool)
+    dbs = await cost_sources(config, pool)
     now = app_clock(request.app)()
     summary, by_project, by_account, by_role, trend, events, by_model_role = await asyncio.gather(
         aggregate_cost_summary(dbs, days=window.days, now=now),
@@ -1243,7 +1243,7 @@ async def api_curator(request: Request) -> JSONResponse:
         return await get_curator_sparks(md, days=1, now=now)
 
     async def _intervals_leg() -> list[CapInterval]:
-        cd = await _cost_dbs(config, pool)
+        cd = await cost_dbs(config, pool)
         # days=7 matches _sample_curator look-back so caps older than 1 day are
         # not misreported as uncapped (consistent with metrics.py:323).
         return await read_cap_intervals(cd, days=7, now=now)

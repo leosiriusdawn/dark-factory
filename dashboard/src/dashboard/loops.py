@@ -56,7 +56,7 @@ from dashboard.data.quality_marker_sampler import refresh_markers
 from dashboard.data.quality_sampler import QUALITY_SAMPLE_INTERVAL_SECONDS, collect_quality
 from dashboard.data.quality_snapshot_sampler import refresh_snapshots
 from dashboard.data.quality_store import QUALITY_SCHEMA, ensure_marker_tables
-from dashboard.project_dbs import _project_scoped_dbs_labeled
+from dashboard.project_dbs import project_scoped_dbs_labeled
 
 logger = logging.getLogger(__name__)
 
@@ -245,7 +245,7 @@ async def _metrics_loop(
         config: DashboardConfig = app.state.config
         recon_db = await pool.get(config.reconciliation_db)
         tickets_db = await pool.get(config.tickets_db)
-        merge_dbs = await _project_scoped_dbs_labeled(config, pool, runs_db)
+        merge_dbs = await project_scoped_dbs_labeled(config, pool, runs_db)
         await collect_metrics_snapshot(
             conn=conn,
             config=config,

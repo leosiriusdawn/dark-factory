@@ -4,16 +4,16 @@ The dashboard reads the same store out of every project it knows about. These
 helpers map ``DashboardConfig.all_project_roots`` to per-root paths through a
 locator, a function of the root: ``shared.project_layout.runs_db`` for the run
 ledger, ``dashboard.config.burndown_db_of`` for the dashboard's own
-``burndown.db``, so a store's path has one home. ``_cost_sources`` adds the
+``burndown.db``, so a store's path has one home. ``cost_sources`` adds the
 fused-memory curator's own invocation ledger, which lives outside any project
 tree, to the cost view's runs.db list.
 
 This is its own module rather than part of ``app.py`` because its callers
 land on both sides of the route/loop boundary:
-``_project_scoped_dbs_labeled`` is called by ``loops.py::_metrics_loop``
-*and* ``api/merge_queue.py::api_merge_queue``, and ``_project_scoped_dbs``
-by ``_cost_dbs`` (whose callers stay in ``app.py``) *and* ``_burndown_dbs``
-(whose caller moved to ``api/burndown.py``). Importing back into ``app.py``
+``project_scoped_dbs_labeled`` is called by ``loops.py::_metrics_loop``
+*and* ``api/prds.py``, and ``project_scoped_dbs`` by ``cost_dbs`` (whose
+callers stay in ``app.py``) *and* ``burndown_dbs`` (whose caller is
+``api/burndown.py``). Importing back into ``app.py``
 for these would be a circular import.
 
 A missing DB file is not an error here: ``DbPool.get`` yields ``None`` for
@@ -23,10 +23,7 @@ same ``None`` for a file it cannot open, so a consumer that must tell the two
 apart asks ``roots_without_file`` which roots have no file at all.
 
 These seven names are this module's entire interface: the ``StoreLocator``
-type, five connection helpers and ``roots_without_file``. The connection helpers carry a leading underscore
-from when they were private to ``app.py``. Read their underscore as
-vestigial, not as a private-use signal — the move that created this module
-was a pure extraction, with renaming outside its scope.
+type, five connection helpers and ``roots_without_file``.
 """
 
 from __future__ import annotations
@@ -44,7 +41,7 @@ StoreLocator = Callable[[Path], Path]
 """A store's path as a function of a project root, e.g. ``shared.project_layout.runs_db``."""
 
 
-async def _project_scoped_dbs(
+async def project_scoped_dbs(
     config: DashboardConfig,
     pool: DbPool,
     locate: StoreLocator,
@@ -53,7 +50,7 @@ async def _project_scoped_dbs(
     return [await pool.get(locate(root)) for root in config.all_project_roots]
 
 
-async def _project_scoped_dbs_labeled(
+async def project_scoped_dbs_labeled(
     config: DashboardConfig,
     pool: DbPool,
     locate: StoreLocator,
@@ -67,25 +64,25 @@ def roots_without_file(config: DashboardConfig, locate: StoreLocator) -> frozens
     return frozenset(str(root) for root in config.all_project_roots if not locate(root).exists())
 
 
-async def _cost_dbs(
+async def cost_dbs(
     config: DashboardConfig,
     pool: DbPool,
 ) -> list[aiosqlite.Connection | None]:
     """Connections for all known project runs.db files (costs and performance)."""
-    return await _project_scoped_dbs(config, pool, runs_db)
+    return await project_scoped_dbs(config, pool, runs_db)
 
 
-async def _cost_sources(
+async def cost_sources(
     config: DashboardConfig,
     pool: DbPool,
 ) -> list[aiosqlite.Connection | None]:
     """Every invocation ledger the cost view reads: each project's runs.db plus the fused-memory curator's."""
-    return [*await _cost_dbs(config, pool), await pool.get(config.curator_events_db)]
+    return [*await cost_dbs(config, pool), await pool.get(config.curator_events_db)]
 
 
-async def _burndown_dbs(
+async def burndown_dbs(
     config: DashboardConfig,
     pool: DbPool,
 ) -> list[aiosqlite.Connection | None]:
     """Connections for all known project burndown.db files."""
-    return await _project_scoped_dbs(config, pool, burndown_db_of)
+    return await project_scoped_dbs(config, pool, burndown_db_of)

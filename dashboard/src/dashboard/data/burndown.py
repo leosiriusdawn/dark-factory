@@ -517,7 +517,7 @@ async def collect_snapshot(
 async def _snapshot_columns(db: aiosqlite.Connection) -> frozenset[str]:
     """The columns this DB's ``snapshots`` table actually has.
 
-    Probed, never assumed: ``_burndown_dbs`` opens OTHER projects'
+    Probed, never assumed: ``burndown_dbs`` opens OTHER projects'
     burndown.db files read-only and nothing migrates those, so a query naming
     a newer column would raise 'no such column' there.
     """

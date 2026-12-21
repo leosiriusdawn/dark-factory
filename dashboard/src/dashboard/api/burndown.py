@@ -25,7 +25,7 @@ from dashboard.data.burndown import (
     aggregate_burndown_series,
 )
 from dashboard.data.db import DbPool
-from dashboard.project_dbs import _burndown_dbs
+from dashboard.project_dbs import burndown_dbs
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ async def api_burndown(request: Request) -> JSONResponse:
     """BURNDOWN + BURNDOWN_BY_PROJECT + served_at — per-project status time series."""
     config: DashboardConfig = request.app.state.config
     pool: DbPool = request.app.state.db
-    dbs = await _burndown_dbs(config, pool)
+    dbs = await burndown_dbs(config, pool)
     window = _parse_window(request.query_params, vocabulary=_BURNDOWN_WINDOWS)
     now = app_clock(request.app)()
 
