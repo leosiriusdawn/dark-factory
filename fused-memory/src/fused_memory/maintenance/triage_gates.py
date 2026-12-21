@@ -378,13 +378,17 @@ class _Context:
             notices=tuple(notices),
         )
 
-    def arm_ops(self, arm: Arm, *, before: datetime | None = None) -> list[CohortOp]:
-        """The ops of *arm* settled since the phase started, and before *before* when given."""
+    def phase_ops(self, *, before: datetime | None = None) -> list[CohortOp]:
+        """The ops settled since the phase started, and before *before* when given."""
         start = self.inputs.phase_started_at
         return [
             op for op in self.inputs.ops
-            if op.arm is arm and op.settled_at >= start and (before is None or op.settled_at < before)
+            if op.settled_at >= start and (before is None or op.settled_at < before)
         ]
+
+    def arm_ops(self, arm: Arm, *, before: datetime | None = None) -> list[CohortOp]:
+        """The ops of *arm* settled since the phase started, and before *before* when given."""
+        return [op for op in self.phase_ops(before=before) if op.arm is arm]
 
     def epoch_ops(self, arm: Arm) -> list[CohortOp]:
         """Every op of *arm* the inputs carry, whichever phase it settled in."""
@@ -964,12 +968,16 @@ def _arm_counts(prefix: str, ops: Sequence[CohortOp]) -> dict[str, MetricValue]:
 
 
 def _baseline(ctx: _Context) -> RolloutDecision:
-    """Promote after seven complete healthy days with every component proven live (PRD §5 Off → baseline)."""
+    """Promote after seven complete healthy days with every component proven live (PRD §5 Off → baseline).
+
+    Baseline has no arms, so every write settled in the seven days counts,
+    whatever arm the caller labelled it.
+    """
     if drift := _drift(ctx):
         return ctx.decide(GateOutcome.STOP, drift)
     policy, health = ctx.policy, ctx.inputs.health
     (end,) = _complete_day_ends(ctx.inputs.phase_started_at, policy.baseline_days, policy.baseline_days)
-    window = ctx.arm_ops(Arm.SHADOW, before=end)
+    window = ctx.phase_ops(before=end)
     metrics: dict[str, MetricValue] = {'writes': len(window)}
     if ctx.inputs.now < end:
         return ctx.decide(GateOutcome.WAIT, [GateFinding(GateReason.AWAITING_DAYS)], metrics)
