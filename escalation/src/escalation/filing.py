@@ -15,12 +15,14 @@ tools' dict.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from escalation.categories import EscalationCategory, require_registered_category
 from escalation.dedupe import DedupeConfig
@@ -28,6 +30,7 @@ from escalation.models import (
     PREFIX_SENTINELS,
     STATUS_ACCEPTED_UNPERSISTED,
     DeliveredCheckOwner,
+    Escalation,
     EvidenceEntry,
     EwaRateTripFacts,
     IndexHealthState,
@@ -42,7 +45,13 @@ from escalation.models import (
     is_sentinel_subject,
     parse_severity,
 )
-from escalation.queue import REFRESH_FIELDS, RefreshField
+from escalation.queue import (
+    REFRESH_FIELDS,
+    EscalationQueue,
+    RefreshField,
+    UnconfirmedPersist,
+    observe_persisted,
+)
 
 # ---------------------------------------------------------------------------
 # Subjects
@@ -532,3 +541,138 @@ class FilingOnLoopThread(RuntimeError):
 
 class FilingMisuse(TypeError):
     """An entry was called where it cannot work: no loop for ``file_soon``, lookups for ``file_blocking``."""
+
+
+# ---------------------------------------------------------------------------
+# The filer
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Resolved:
+    """What the steps before the write decided for one filing."""
+
+    level: int
+    severity: str
+    summary: str
+    filing_claimant_run_id: str | None
+
+
+_TD = TypeVar('_TD', bound=Mapping[str, object])
+
+
+def _thaw(value: _TD | None, kind: Callable[..., _TD]) -> _TD | None:
+    """A draft's read-only mapping as a fresh mutable *kind* for the record."""
+    return None if value is None else copy.deepcopy(kind(**value))
+
+
+def _record_from_draft(draft: EscalationDraft, *, esc_id: str, resolved: _Resolved) -> Escalation:
+    """The one ``Escalation`` a filing writes: the draft's fields, plus what the filer decided."""
+    cancel_children = (
+        None if draft.cancel_children is None
+        else [copy.deepcopy(dict(row)) for row in draft.cancel_children]
+    )
+    return Escalation(
+        id=esc_id,
+        task_id=draft.subject.task_id,
+        agent_role=draft.agent_role,
+        severity=resolved.severity,
+        category=draft.category,
+        summary=resolved.summary,
+        detail=draft.detail,
+        suggested_action=draft.suggested_action,
+        worktree=draft.worktree,
+        workflow_state=draft.workflow_state,
+        level=resolved.level,
+        dedupe_fingerprint=draft.dedupe_fingerprint,
+        members=list(draft.members),
+        root_cause=draft.root_cause,
+        options=list(draft.options),
+        evidence=[copy.deepcopy(EvidenceEntry(**entry)) for entry in draft.evidence],
+        train_state=_thaw(draft.train_state, TrainState),
+        index_health=_thaw(draft.index_health, IndexHealthState),
+        delivered_check_owner=_thaw(draft.delivered_check_owner, DeliveredCheckOwner),
+        verify_failure=_thaw(draft.verify_failure, VerifyFailure),
+        review_due=_thaw(draft.review_due, ReviewDueState),
+        review_due_withheld=draft.review_due_withheld,
+        filing_claimant_run_id=resolved.filing_claimant_run_id,
+        citation_sha=draft.citation_sha,
+        pin_declared_by=list(draft.pin_declared_by),
+        pin_declared_reason=draft.pin_declared_reason,
+        project_id=draft.project_id,
+        note_to_file=draft.note_to_file,
+        ewa_rate_trip=_thaw(draft.ewa_rate_trip, EwaRateTripFacts),
+        park_stop_trip=_thaw(draft.park_stop_trip, ParkStopTripFacts),
+        retry_cap_trip=_thaw(draft.retry_cap_trip, RetryCapTripFacts),
+        task_meta_gc_failure=_thaw(draft.task_meta_gc_failure, TaskMetaGcFailureFacts),
+        cancel_children=cancel_children,
+        target_task_id=draft.target_task_id,
+    )
+
+
+class EscalationFiler:
+    """Files drafts into one queue through the one pipeline; see the module docstring."""
+
+    def __init__(self, queue: EscalationQueue, *, lookups: FilingLookups | None = None) -> None:
+        self._queue = queue
+        self._lookups = lookups or FilingLookups()
+
+    @classmethod
+    def for_queue_dir(cls, queue_dir: Path) -> EscalationFiler:
+        """A lookup-less filer over the queue at *queue_dir*."""
+        return cls(EscalationQueue(queue_dir))
+
+    @property
+    def queue(self) -> EscalationQueue:
+        return self._queue
+
+    async def file(self, draft: EscalationDraft, policy: FilingPolicy) -> FilingOutcome:
+        """File *draft* from a coroutine; the blocking body runs on a worker thread."""
+        resolved = self._resolve(draft, policy)
+        return await asyncio.to_thread(self._write, draft, policy, resolved)
+
+    def file_blocking(self, draft: EscalationDraft, policy: FilingPolicy) -> FilingOutcome:
+        """File *draft* synchronously, from a thread that runs no event loop, on a lookup-less filer."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise FilingOnLoopThread(
+                f'file_blocking({draft.subject.task_id!r}) called on a thread running an event '
+                'loop; await file() or call file_soon() there instead'
+            )
+        if self._lookups.task_status is not None or self._lookups.task_claimant is not None:
+            raise FilingMisuse(
+                'file_blocking cannot await the task lookups this filer holds; await file() instead'
+            )
+        return self._write(draft, policy, self._resolve(draft, policy))
+
+    def _resolve(self, draft: EscalationDraft, policy: FilingPolicy) -> _Resolved:
+        return _Resolved(
+            level=policy.level,
+            severity=draft.severity,
+            summary=draft.summary,
+            filing_claimant_run_id=draft.filing_claimant_run_id,
+        )
+
+    def _write(self, draft: EscalationDraft, policy: FilingPolicy, resolved: _Resolved) -> FilingOutcome:
+        task_id = draft.subject.task_id
+        try:
+            esc_id = self._queue.make_id(draft.id_namespace or task_id)
+            self._queue.submit(_record_from_draft(draft, esc_id=esc_id, resolved=resolved))
+        except Exception as exc:
+            raise FilingFailed(
+                f'filing about {task_id!r} (category {draft.category}) failed: {exc}',
+                subject=task_id, category=str(draft.category),
+            ) from exc
+        return self._observed(esc_id, resolved.level)
+
+    def _observed(self, esc_id: str, level: int) -> Filed | Unpersisted:
+        observed = observe_persisted(self._queue, esc_id)
+        if isinstance(observed, UnconfirmedPersist):
+            return Unpersisted(id=esc_id, persist_check=observed.persist_check, level=level)
+        return Filed(
+            id=observed.id, level=observed.level, status=observed.status,
+            resolution=observed.resolution, resolved_by=observed.resolved_by,
+        )
