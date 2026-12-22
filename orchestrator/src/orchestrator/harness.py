@@ -41,6 +41,7 @@ from escalation.models import (
     ParkStopTripFacts,
     ResolutionEvent,
     ResolveAction,
+    Sentinel,
 )
 from escalation.pins import classify_pins
 from escalation.ruling_target import ruling_target
@@ -3807,7 +3808,7 @@ class Harness:
             # startup crash (plans/startup-hardening-prd.md §4).
             if startup_completed_at is None:
                 exit_reason = RunExitReason.startup_crash(journal.record_crash(exc))
-                page_crash_loop(
+                await page_crash_loop(
                     journal, self._escalation_queue,
                     filing_claimant_run_id=self._filing_claimant_run_id,
                 )
@@ -12335,7 +12336,7 @@ class Harness:
         # docstring) for why neither ceiling in this method can see the class of
         # failure that detector catches.
         if report.requeue_cause.counts_toward_no_progress:
-            self._maybe_zero_progress_requeue_alert(task_id, report)
+            await self._maybe_zero_progress_requeue_alert(task_id, report)
 
         if report.outcome == WorkflowOutcome.REQUEUED:
             attempt_cost = report.cost_usd + report.steward_cost_usd
@@ -12390,7 +12391,7 @@ class Harness:
             self.scheduler.clear_requeue_count(task_id)
         return requeued
 
-    def _maybe_zero_progress_requeue_alert(
+    async def _maybe_zero_progress_requeue_alert(
         self, task_id: str, report: TaskReport,
     ) -> None:
         """Fold one dispatch into the zero-progress streak; alarm at threshold.
@@ -12436,7 +12437,7 @@ class Harness:
             if not cfg.enabled:
                 return
 
-            emit_zero_progress_requeue_alert(
+            await emit_zero_progress_requeue_alert(
                 escalation_queue=self._escalation_queue,
                 event_store=self.event_store,
                 task_id=task_id,
@@ -13817,7 +13818,7 @@ class Harness:
             on_failure_escalation = (
                 EscalationSpec(
                     queue_dir=str(self._escalation_queue.queue_dir),
-                    task_id='orchestrator-self-redeploy',
+                    task_id=Sentinel.ORCHESTRATOR_SELF_REDEPLOY.value,
                     summary='Orchestrator self-restart fire-time failure',
                     detail=(
                         f'systemd-run transient unit {transient_unit} exited '
@@ -14288,7 +14289,7 @@ class Harness:
                         timeout_secs=self.config.info_l0_router_ticket_timeout_secs,
                         exit_kind=ExitKind.RESTART,
                     )
-            sweep.close()
+            await sweep.close()
         except Exception:
             logger.exception('info-l0-router: the startup amnesty pass failed')
 
@@ -15752,7 +15753,7 @@ class Harness:
             # TASK-scoped, not incarnation-scoped, so this dismissal wakes the
             # live run and its note is the resolution a live agent reads on
             # resume.
-            promote_l0_to_l1(
+            await promote_l0_to_l1(
                 self._escalation_queue, esc,
                 agent_role='harness-orphan-reaper',
                 summary_prefix=f'Orphan L0 ({age_secs:.0f}s old, {liveness_note}): ',
@@ -15765,7 +15766,7 @@ class Harness:
             )
             promoted += 1
 
-        router.close()
+        await router.close()
         if promoted:
             logger.warning(
                 'Orphan L0 reaper: promoted %d escalation(s) to L1', promoted,

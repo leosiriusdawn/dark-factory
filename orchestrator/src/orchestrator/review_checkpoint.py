@@ -492,7 +492,7 @@ class ReviewCheckpoint:
         # runs outside a task workflow, so no steward reads what it files
         # under review_escalation_task_id(review_id).
         with _ran_anyway(review_id, 'promoting its L0 escalations'):
-            self._promote_reviewer_escalations(review_id)
+            await self._promote_reviewer_escalations(review_id)
 
         report = ReviewReport(
             review_id=review_id,
@@ -549,7 +549,7 @@ class ReviewCheckpoint:
         )
         return phase1, working_tree
 
-    def _promote_reviewer_escalations(self, review_id: str) -> int:
+    async def _promote_reviewer_escalations(self, review_id: str) -> int:
         """Promote pending L0 escalations from this review run to level 1.
 
         The deep reviewer runs outside a task workflow, so any escalations
@@ -569,7 +569,7 @@ class ReviewCheckpoint:
 
         promoted = 0
         for esc in pending:
-            promote_l0_to_l1(
+            await promote_l0_to_l1(
                 self.escalation_queue, esc,
                 agent_role='review-checkpoint',
                 why='review checkpoint has no steward',
