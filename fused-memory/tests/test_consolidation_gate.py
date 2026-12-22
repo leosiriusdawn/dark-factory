@@ -91,8 +91,7 @@ class TestRenderEndStateBrief:
     def test_gate_key_is_the_shared_key_under_the_experimental_prefix(self):
         """shared re-spells the ``x_`` prefix (it cannot import fused_memory); this pins the two."""
         composed = f'{memory_metadata.EXPERIMENTAL_KEY_PREFIX}recon_consolidation_gate'
-        assert composed == GATE_METADATA_KEY
-        assert GATE_METADATA_KEY is gate_declaration.CONSOLIDATION_GATE_METADATA_KEY
+        assert composed == GATE_METADATA_KEY == gate_declaration.CONSOLIDATION_GATE_METADATA_KEY
 
 
 # --------------------------------------------------------------------------- #

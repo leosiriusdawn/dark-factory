@@ -69,6 +69,12 @@ class TestSubmissionClassifier:
 
     @_SHAPE_PARAMS
     def test_a_submission_is_classified_after_inject_operational_routing(self, shape):
+        """The consumer-map row: the classifier names the C6 property it reads.
+
+        This mirrors is_gate_submission's body, so it fails only if that body stops
+        composing the coercion with the rule; test_named_submission_answers is the
+        behavioural pin.
+        """
         expected = gate_declaration(inject_operational_routing(dict(shape))).is_human_gate
 
         assert is_gate_submission(dict(shape)) is expected
@@ -76,14 +82,19 @@ class TestSubmissionClassifier:
     @pytest.mark.parametrize(
         ('shape_id', 'expected'),
         [
-            ('row5-decision-submission', True),
             ('row1-reify-5376-operational-normal-task', True),
             ('row2-dark-factory-2963-stray-gate-mode', False),
             ('row3-deterministic-always-escalates', True),
+            ('row4-act-then-ask-before-done', True),
+            ('row5-decision-submission', True),
             ('row6-deterministic-before-done-no-escalation', False),
+            ('row7-always-escalates-string-false', False),
+            ('row8-operational-mode-explicit-none', False),
+            ('stored-curator-gate', True),
         ],
     )
     def test_named_submission_answers(self, shape_id, expected):
+        """Hard-coded answers for every shape: the behavioural pin on the submission classifier."""
         assert is_gate_submission(dict(ROW_23_SHAPES[shape_id])) is expected
 
 

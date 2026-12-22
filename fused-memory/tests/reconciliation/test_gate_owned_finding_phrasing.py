@@ -98,6 +98,9 @@ class TestExtractHumanGatedTaskIds:
         [
             {'operational_mode': 'gate'},
             {'always_escalates': True},
+            # A stored operational normal task is agent work: the C6 rule reads
+            # the stored shape, and only the submit-time coercion makes an
+            # operational submission a gate, by writing the deterministic markers.
             {'execution_class': 'operational'},
             {'task_kind': 'normal', 'operational_mode': 'gate'},
             {'operational_mode': 'llm'},
@@ -121,20 +124,6 @@ class TestExtractHumanGatedTaskIds:
         result = extract_human_gated_task_ids(tree.active_tasks)
 
         assert result == [], f'a non-gate task must never be selected; got {result!r}'
-
-    def test_execution_class_operational_alone_is_not_a_gate(self):
-        """A stored ``execution_class='operational'`` normal task is agent work, not a gate.
-
-        The C6 rule reads the stored shape: only the submit-time coercion makes
-        an operational submission a gate, by writing the deterministic markers.
-        """
-        tree = FilteredTaskTree(active_tasks=[
-            {'id': 99, 'metadata': {'execution_class': 'operational'}},
-        ])
-
-        assert extract_human_gated_task_ids(tree.active_tasks) == [], (
-            'execution_class == "operational" alone must NOT select'
-        )
 
     def test_matches_are_value_and_type_sensitive(self):
         """The string 'true' is not True: the rule tests ``always_escalates is True``.
