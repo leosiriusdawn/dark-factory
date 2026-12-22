@@ -430,6 +430,41 @@ async def test_an_x_finding_run_delta_on_a_trigger_chain_carrier_is_refused(seam
     await _refused_unchanged(seam, task_id, expected, metadata={'x_finding_run': 'run-1'}, metadata_mode='merge')
 
 
+@pytest.mark.asyncio
+async def test_a_refusal_the_stored_row_already_draws_does_not_lock_it(seam: _Seam):
+    """(g) a legacy unknown before_done key: a milestone re-arm lands, a delta that changes the verdict does not."""
+    _install_script(seam.root)
+    stored = {'task_kind': 'deterministic', 'before_done': {**_PREDICATE, 'legacy_flag': 1}, 'milestone': _DATED}
+    task_id = await seam.seed(stored)
+    legacy = deterministic_task_error('deterministic', stored, seam.root)
+    assert legacy is not None and legacy['error_type'] == 'UnsupportedTaskMetadata'
+
+    later = {'mode': 'dated', 'at': '2027-01-01T00:00:00+00:00'}
+    landed = await seam.update(task_id, metadata={'milestone': later}, metadata_mode='merge')
+    assert write_failure_reason(landed) is None, landed
+    assert (await seam.row(task_id))['metadata']['milestone'] == later
+
+    bad = {'mode': 'bogus'}
+    expected = deterministic_task_error('deterministic', {**stored, 'milestone': bad}, seam.root)
+    assert expected is not None and expected != legacy
+    await _refused_unchanged(seam, task_id, expected, metadata={'milestone': bad}, metadata_mode='merge')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['merge', 'additive'])
+async def test_a_stored_non_object_blob_is_judged_as_holding_nothing(interceptor, backend, tmp_path, mode):
+    """(h) a stored blob that is JSON but not an object keeps nothing, so the delta alone is the result judged."""
+    backend.get_task.return_value = {'id': '1', 'status': 'pending', 'title': 'T', 'metadata': '[1]'}
+    delta = {'task_kind': 'deterministic'}
+    expected = deterministic_task_error('deterministic', delta, str(tmp_path))
+    assert expected is not None and 'no-op' in expected['error']
+
+    result = await interceptor.update_task('1', str(tmp_path), metadata=delta, metadata_mode=mode)
+
+    assert result == expected
+    backend.update_task.assert_not_awaited()
+
+
 # Planning-mode submit: one resolution of the metadata, through the shared census.
 
 

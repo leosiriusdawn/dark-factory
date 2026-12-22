@@ -4969,8 +4969,8 @@ def _merge_metadata(
       :func:`_assert_passthrough_only_keys`.
     * ``'merge'`` — shallow last-write-wins: ``{**existing, **incoming}``.
       Omitted keys are preserved; every supplied key (scalar **or** list)
-      overwrites wholesale.  Falls back to ``incoming`` when the existing
-      blob is valid JSON but not a dict.
+      overwrites wholesale.  An existing blob that is valid JSON but not an
+      object keeps nothing (:func:`merged_metadata`'s rule, in both modes).
     * ``'additive'`` — existing recursive ``_merge_values`` semantics: list
       union+dedup, dict-recursive, scalar/type-collision OLD-wins.  Keeps the
       legacy ``memory_hints`` list-shape normalisation before the dict union.
@@ -5012,15 +5012,13 @@ def _merge_metadata(
             f'(original bytes preserved).',
             raw=existing_raw,
         ) from err
-    if not isinstance(old, dict):
-        return incoming
     return json.dumps(
         merged_metadata(old, new, mode='merge' if mode == 'merge' else 'additive', task_id=task_ref)
     )
 
 
 def merged_metadata(
-    old: Mapping[str, Any],
+    old: object,
     new: Mapping[str, Any],
     *,
     mode: MetadataMode,
@@ -5032,9 +5030,11 @@ def merged_metadata(
     the recursive :func:`_merge_values` union, with the legacy ``memory_hints``
     list shape normalised only when both sides carry it, and raises
     :class:`MetadataTooDeepError` for a collision nested too deeply to recurse.
-    Pure: neither argument is mutated.
+    An *old* that is not an object (stored JSON that decodes to a list, say, or
+    None for a value the caller could not read) has nothing to keep, so every
+    mode yields *new*. Pure: neither argument is mutated.
     """
-    if mode == 'replace':
+    if mode == 'replace' or not isinstance(old, Mapping):
         return dict(new)
     if mode == 'merge':
         return {**old, **new}
