@@ -49,7 +49,13 @@ from dashboard.api import prds
 from dashboard.data import escalation_corpus, served_read, task_lineage
 from dashboard.data.census import build_census
 from dashboard.data.prd_view import Segment
-from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, caches, install_caches
+from dashboard.data.ttl_cache import (
+    LINEAGE_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    caches,
+    install_caches,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -169,7 +175,7 @@ def test_done_tasks_are_counted_from_the_lineage_read(client, tmp_path):
 def test_a_task_closed_inside_the_lineage_ttl_is_confirmed_by_one_ids_read(client, tmp_path):
     tree = prd_tree()
     later = T0 + timedelta(seconds=20)
-    assert (later - T0).total_seconds() < task_lineage.LINEAGE_TTL_SECONDS
+    assert (later - T0).total_seconds() < LINEAGE_POLICY.resolve_ttl()
     with canned_prd_roots(client, tmp_path, {ROOT: tree}) as render:
         render_prds_settled(client, T0)
         before = len(_ids_reads(tree))

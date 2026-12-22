@@ -17,6 +17,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, patch
 
@@ -66,7 +67,6 @@ from shared.testing_fake_clock import FakeClock
 from dashboard.app import app
 from dashboard.asset_build import app_asset_build
 from dashboard.config import DashboardConfig
-from dashboard.data import task_lineage
 from dashboard.data.burndown import BURNDOWN_SCHEMA, collect_snapshot
 from dashboard.data.quality_marker_sampler import refresh_markers
 from dashboard.data.quality_markers import Marker, MarkerKind, MarkerSource, SourceType
@@ -78,6 +78,7 @@ from dashboard.data.scheduler import _scheduler_cache_clear
 from dashboard.data.served_read import join_outlived_waits, unanswered_wait_count
 from dashboard.data.ttl_cache import (
     ESCALATION_CORPUS_POLICY,
+    LINEAGE_POLICY,
     CachePolicy,
     CacheRegistry,
     caches,
@@ -316,6 +317,9 @@ def _get(client: TestClient, path: str, **params: str) -> dict[str, Any]:
 _UNIT_TTL = 15.0
 """The snapshot unit's TTL under :func:`_canned_roots`, whose clock passes it at every reading."""
 
+_LINEAGE_TTL = 300.0
+"""The lineage read's TTL in the policy the lapsed-lineage scenario installs on fake time."""
+
 
 @contextmanager
 def _canned_roots(
@@ -325,6 +329,7 @@ def _canned_roots(
     *,
     schedulers: Mapping[str, Mapping[str, Any] | None] | None = None,
     furnish: Mapping[str, Callable[[Path], object]] | None = None,
+    policies: Mapping[str, CachePolicy] = MappingProxyType({}),
 ) -> Iterator[Callable[[datetime], dict[str, Any]]]:
     """Configure the app over one tmp root per substrate; yield GET /tasks at a named instant.
 
@@ -335,6 +340,8 @@ def _canned_roots(
     read. The unit cache's clock reads one TTL later at every reading, so no
     stored unit is ever fresh: every acquisition reads the substrate and a
     failure lands on the very next one; the last good store is what survives.
+    *policies* are installed beside that unit policy, for the other caches a
+    scenario puts on its own clock.
     """
     roots = [workdir / label for label in substrates]
     for root in roots:
@@ -349,7 +356,7 @@ def _canned_roots(
         return unit_clock()
 
     install_caches(CacheRegistry.build(
-        {'task_snapshot': CachePolicy(ttl_seconds=_UNIT_TTL, clock=a_ttl_later)},
+        {'task_snapshot': CachePolicy(ttl_seconds=_UNIT_TTL, clock=a_ttl_later), **policies},
     ))
     forget_served_reads()
 
@@ -975,14 +982,19 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
                 LANES_ROOT: _furnish_lanes(tree, ledger_readable=ledger_readable, queue=queue),
                 QUEUELESS_ROOT: write_project_runs_db,
             }
+            lineage_clock = FakeClock()
+            lapsing = {'lineage': replace(
+                LINEAGE_POLICY, ttl_seconds=_LINEAGE_TTL, clock=lineage_clock,
+            )}
             with _canned_roots(
                 client, workdir / name, substrates, schedulers=schedulers, furnish=furnish,
+                policies=lapsing if lineage_lapses else {},
             ) as render_tasks:
                 if lineage_lapses:
                     render_prds_settled(client, T0)
                     substrate.fail_when = _lineage_read
-                    with patch.object(task_lineage, 'LINEAGE_TTL_SECONDS', 0.0):
-                        bodies[name] = render_prds_settled(client, T0)
+                    lineage_clock.advance(_LINEAGE_TTL)
+                    bodies[name] = render_prds_settled(client, T0)
                 else:
                     bodies[name] = render_prds_settled(client, T0)
                 if tasks_body is not None:
