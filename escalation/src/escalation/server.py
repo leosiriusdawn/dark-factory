@@ -60,7 +60,7 @@ from escalation.abandon_children import (
     parse_abandon_dispositions,
     unverified,
 )
-from escalation.action_effects import WORKFLOW_ABANDON, effect_for
+from escalation.action_effects import WORKFLOW_ABANDON, TaskEffect, effect_for
 from escalation.agent_tool_descriptions import (
     ESCALATE_BLOCKER_DESCRIPTION,
     ESCALATE_INFO_DESCRIPTION,
@@ -71,8 +71,6 @@ from escalation.agent_tool_descriptions import (
 from escalation.authority import (
     PROMOTE_ALLOWED,
     PROMOTE_SENTINEL_BOUND_ROLES,
-    ROLE_LEVEL_ALLOWLIST,
-    l2_auto_close_class,
 )
 from escalation.canonical import canonical_root_cause
 from escalation.categories import (
@@ -80,11 +78,18 @@ from escalation.categories import (
     UnregisteredEscalationCategory,
     require_registered_category,
 )
-from escalation.declared_pins import blocking_pin_declarations, format_refusal
 from escalation.dedupe import DedupeConfig
 from escalation.dedupe import submit_or_dedupe_off_loop as _dedupe_submit_or_dedupe_off_loop
 from escalation.grant_delivery import GrantDelivery, grant_delivery_for, shortfall_reason
 from escalation.guard_storm_alarm import GuardStormAlarm, file_storm_once
+from escalation.ladder_gates import (
+    RESOLVE_GATES,
+    Gate,
+    Refusal,
+    ResolveBranch,
+    ResolveGateInput,
+    first_refusal,
+)
 from escalation.level_forbidden_audit import LevelForbiddenAudit
 from escalation.merge_lane_resolution import (
     InvalidMergeLane,
@@ -118,6 +123,7 @@ from escalation.models import (
     EvidenceEntry,
     MainFixTaskRefusal,
     ResolutionClassRequired,
+    ResolveAction,
     max_severity,
     note_to_file_class_conflict,
     read_caller_headers,
@@ -126,9 +132,7 @@ from escalation.models import (
 from escalation.note_to_file import file_note_to_file, note_to_file_refusal
 from escalation.pins import classify_pins
 from escalation.policy_gate import (
-    automated_seat_close_refusal,
     cascade_candidates,
-    identity_resolve_refusal,
     perform_claim,
     queue_kind_of,
     read_class_states,
@@ -137,16 +141,14 @@ from escalation.project_root_guard import ProjectRootGuard, project_root_mismatc
 from escalation.queue import (
     AmendmentOutcome,
     EscalationQueue,
+    ResolveOutcome,
     blank_resolve_outcome,
 )
 from escalation.queue import observed_submit_response as _observed_submit_response
 from escalation.related_pending import related_pending
 from escalation.ruling_target import (
-    DEFER_HINT_DOC,
-    defer_hint,
     ruled_task_ids,
     ruling_target,
-    sentinel_ruling_refusal,
 )
 from escalation.server_instructions import ESCALATION_SERVER_INSTRUCTIONS
 from escalation.sha_citations import resolve_cited_shas
@@ -347,35 +349,6 @@ def _already_clustered_refusal(claimed: dict[str, list[str]]) -> dict[str, Any]:
         'code': 'members_already_clustered',
         'claimed': claimed,
         'next_action': 'amend or fold into the named parent instead',
-    }
-
-
-def _park_on_info_refusal(rec: Escalation) -> dict[str, Any] | None:
-    """The ``park_on_info`` refusal for parking a never-pinning *rec*, else None.
-
-    Whether *rec* pins is the pin chain's answer
-    (``escalation/src/escalation/pins.py::classify_pins``), whose non-pinning
-    class is the info record (link 1). A park could not hold that record's task
-    (task 6578). The chain is asked with no live claimant, because the park's
-    teardown kills the run before the stranded-blocked sweep looks.
-    """
-    if not classify_pins(rec.task_id, [rec], live_claimant=False).non_pinning:
-        return None
-    return {
-        'error': (
-            f'refusing to park info-severity escalation {rec.id} (task '
-            f'{rec.task_id}): an info record never pins its task (pins.py '
-            'link 1), so the park could not hold it and the stranded-blocked '
-            'sweep would re-pend it'
-        ),
-        'code': 'park_on_info',
-        'hint': (
-            f'to hold task {rec.task_id}, defer it on fused-memory: '
-            f'{defer_hint(rec.task_id, rec.id)} -- see {DEFER_HINT_DOC}. Otherwise leave '
-            f"{rec.id} pending, or close it with action='close_only'."
-        ),
-        'escalation_id': rec.id,
-        'task_id': rec.task_id,
     }
 
 
@@ -646,6 +619,97 @@ def _stamp_grant_delivery(
     )
     if reason is not None:
         payload['granted_files_delivery_reason'] = reason
+    return payload
+
+
+def _resolve_argument_error(
+    *, action: str, resolution_class: str | None, recut: bool, terminate: Any,
+) -> dict[str, Any] | None:
+    """The refusal of ``resolve_issue`` arguments that are wrong before any read or gate, or None.
+
+    Nothing is read or written on such a refusal (INV-1 nothing-persisted-on-rejection).
+    """
+    if terminate is not None:
+        return {
+            'error': (
+                "'terminate' was removed; state your intent: "
+                "action='resume'|'restart'|'park'|'abandon'|'close_only' "
+                "— see resolve_issue's description."
+            )
+        }
+    if resolution_class is not None and resolution_class not in RESOLUTION_CLASSES:
+        return {
+            'error': (
+                f'invalid resolution_class {resolution_class!r}; expected '
+                f'one of {sorted(RESOLUTION_CLASSES)}'
+            ),
+            'code': 'invalid_resolution_class',
+        }
+    if (conflict := recut_action_conflict(action, recut)) is not None:
+        return {'error': conflict, 'code': 'recut_requires_restart'}
+    return None
+
+
+def _admitted_effect(ctx: ResolveGateInput) -> TaskEffect:
+    """The TaskEffect of a resolve every gate admitted; ``table_b`` refuses one without."""
+    if ctx.effect is None:
+        raise RuntimeError(
+            f'gate table admitted action {ctx.action!r} with no TaskEffect: '
+            'ladder_gates.py::table_b must refuse it first'
+        )
+    return ctx.effect
+
+
+def _bump_routing_tiers(harness: Any | None, ctx: ResolveGateInput, effect: TaskEffect) -> None:
+    """Pre-increment the routing tier of each task a resolved resume/restart dispatches next.
+
+    ``escalate_model`` (task μ, adaptive-routing trigger 3): the next dispatch routes one
+    ladder rung stronger. Best-effort: the harness owns the write, and a failure never
+    fails the resolve. A restart bumps every task it acts on (task 14098), never a
+    sentinel id; a resume bumps ``rec.task_id``.
+    """
+    if ctx.action not in ('resume', 'restart') or harness is None:
+        return
+    bump = getattr(harness, 'pre_increment_routing_tier', None)
+    if not callable(bump):
+        return
+    bumped = (
+        ruled_task_ids(effect.workflow_disposition, ctx.rec, ctx.candidates)
+        if ctx.action == 'restart' else [ctx.rec.task_id]
+    )
+    for bump_task_id in bumped:
+        try:
+            bump(bump_task_id)
+        except Exception as _e:  # best-effort telemetry
+            logger.warning(
+                'escalate_model tier bump failed for task %s (non-fatal): %s',
+                bump_task_id, _e,
+            )
+
+
+def _late_resolution_payload(
+    esc: Escalation, escalation_id: str, resolve_outcome: ResolveOutcome,
+) -> dict[str, Any]:
+    """*esc*'s wire record, saying whether the resolution APPLIED or was only CAPTURED (task 4495).
+
+    ``late_resolution_captured`` is always present so a caller can index it; the reason
+    is added only when there is something to explain.
+    """
+    payload = esc.to_dict()
+    payload['late_resolution_captured'] = resolve_outcome['late_resolution_captured']
+    if resolve_outcome['late_resolution_captured']:
+        corrected = resolve_outcome['resolution_class_corrected']
+        payload['late_resolution_reason'] = (
+            f'Escalation {escalation_id} was ALREADY {resolve_outcome["prior_status"]} '
+            f'by {resolve_outcome["prior_resolved_by"]!r} when this call arrived, so '
+            'its terminal state (status/resolution/resolved_at/resolved_by) was NOT '
+            'changed. Your resolution text was preserved on the record in '
+            '`late_resolutions` rather than discarded'
+            + (
+                f', and resolution_class was corrected to {corrected!r}.'
+                if corrected else '.'
+            )
+        )
     return payload
 
 
@@ -1371,6 +1435,7 @@ def create_server(
     per_call_projects: Collection[str] = (),
     mismatch_streak_threshold: int = DEFAULT_MISMATCH_STREAK_THRESHOLD,
     composed_tool_names: Collection[str] = (),
+    resolve_gates: Sequence[Gate[ResolveGateInput]] = RESOLVE_GATES,
 ) -> FastMCP:
     """Create the escalation MCP server with all tools registered.
 
@@ -1470,6 +1535,8 @@ def create_server(
     *composed_tool_names* names the tools the caller will register on the
     returned server.  They are declared to the uuid-prefix guard like this
     server's own tools: every tool on the server forwards on ambiguity.
+
+    *resolve_gates* (default ``ladder_gates.RESOLVE_GATES``) is the ordered gate table ``resolve_issue`` judges.
     """
     mcp = FastMCP('escalation', instructions=ESCALATION_SERVER_INSTRUCTIONS)
     if store_identity is not None:
@@ -2458,6 +2525,158 @@ def create_server(
             )
         return payload
 
+    def _refused(
+        tool: str, refusal: Refusal, *, identity: str | None, escalation_id: str | None,
+    ) -> dict[str, Any]:
+        """Log a gate-table *refusal* of *tool* and answer it, audited as level_forbidden if it is one."""
+        logger.info(
+            '%s refused by gate %s (%s) for %s',
+            tool, refusal.gate, refusal.code, escalation_id or 'a new L2',
+        )
+        return _level_forbidden_audit.observe(
+            refusal.response(), tool=tool, identity=identity, escalation_id=escalation_id,
+        )
+
+    def _resolve_gate_input(
+        escalation_id: str,
+        *,
+        action: str,
+        resolution: str,
+        resolution_class: str | None,
+        ruled_by_human: bool | None,
+        acknowledged_pins: tuple[str, ...],
+        children: dict[str, Any] | None,
+        superseded_by: list[int] | None,
+    ) -> ResolveGateInput | dict[str, Any]:
+        """Parse and read everything the resolve gates judge, or the parse refusal that stops first.
+
+        ``get_http_headers()`` answers ``{}`` outside an ASGI request (in-process
+        ``tool.fn()`` calls, stdio), so such a caller is header-less: unrestricted.
+        ``rec`` is a read-only gating snapshot; every write re-reads under the per-id lock.
+        """
+        caller = read_caller_headers(get_http_headers())
+        levels: frozenset[int] | None = None
+        if caller.levels_raw is not None:
+            try:
+                levels = frozenset(_parse_levels(caller.levels_raw))
+            except ValueError:
+                return {
+                    'error': (
+                        f'unparseable X-Escalation-Levels header {caller.levels_raw!r}; '
+                        'expected comma-separated non-negative ints'
+                    ),
+                    'code': 'bad_capability_header',
+                }
+        rec = queue.get(escalation_id)
+        if rec is None:
+            return {'error': f'Escalation {escalation_id} not found'}
+        if resolution_class is not None and (
+            conflict := note_to_file_class_conflict(rec, resolution_class)
+        ):
+            return {'error': conflict, 'code': 'invalid_resolution_class'}
+        dispositions = parse_abandon_dispositions(
+            children=children, superseded_by=superseded_by, action=action,
+            head_task_id=(
+                (ruling_target(rec, WORKFLOW_ABANDON) or rec.task_id)
+                if action == ABANDON_ACTION else rec.task_id
+            ),
+            project_id=store_identity.project_id if store_identity is not None else None,
+        )
+        if not isinstance(dispositions, AbandonDispositions):
+            return {**dispositions, 'code': dispositions['error']}
+        members = tuple(queue.get(member_id) for member_id in rec.members)
+        return ResolveGateInput(
+            action=action,
+            resolution=resolution,
+            resolution_class=resolution_class,
+            ruled_by_human=ruled_by_human,
+            identity=caller.identity,
+            levels=levels,
+            rec=rec,
+            members=members,
+            candidates=tuple(cascade_candidates(rec, members)),
+            effect=effect_for(action, rec.level, rec.category),
+            branch=ResolveBranch.PARK if action == ResolveAction.PARK else ResolveBranch.ARCHIVE,
+            acknowledged_pins=acknowledged_pins,
+            dispositions=dispositions,
+            class_states=read_class_states(queue.queue_dir),
+            queue_kind=queue_kind,
+            now=datetime.now(UTC),
+        )
+
+    def _park_issue(
+        ctx: ResolveGateInput,
+        escalation_id: str,
+        *,
+        resolved_by: str | None,
+        resolution_turns: int | None,
+        granted_files: list[str] | None,
+    ) -> dict[str, Any]:
+        """Park the record: ``queue.park`` keeps it open at L2 and fires the teardown callback."""
+        effect = _admitted_effect(ctx)
+        esc = queue.park(
+            escalation_id, ctx.resolution,
+            resolved_by=resolved_by, resolution_turns=resolution_turns,
+        )
+        if esc is None:
+            return {'error': f'Escalation {escalation_id} not found'}
+        payload = _stamp_grant_delivery(
+            esc.to_dict(), harness=harness, task_id=ctx.rec.task_id,
+            granted_files=granted_files,
+            workflow_disposition=effect.workflow_disposition, applied=True,
+        )
+        return _attach_related_pending(payload, esc)
+
+    def _archive_issue(
+        ctx: ResolveGateInput,
+        escalation_id: str,
+        *,
+        resolved_by: str | None,
+        resolution_turns: int | None,
+        granted_files: list[str] | None,
+        escalate_model: bool,
+        recut: bool,
+    ) -> dict[str, Any]:
+        """Resolve or dismiss the record through ``queue.resolve``, after the abandon pre-flight."""
+        effect = _admitted_effect(ctx)
+        rec = ctx.rec
+        if ctx.action == ABANDON_ACTION and rec.status == 'pending':
+            # The head archives before its members cascade, so this is the last point
+            # at which nothing has been written (plans/cancel-with-children-prd.md §4.12).
+            preflight = _abandon_preflight(harness, rec, ctx.members, ctx.dispositions)
+            if isinstance(preflight, Refused):
+                return {**preflight.payload, 'code': preflight.payload['error']}
+        resolve_outcome = blank_resolve_outcome()
+        try:
+            esc = queue.resolve(
+                escalation_id, ctx.resolution, dismiss=ctx.action in _DISMISS_ACTIONS,
+                resolved_by=resolved_by, resolution_turns=resolution_turns,
+                resolution_class=ctx.resolution_class,
+                granted_files=granted_files,
+                resolution_action=ctx.action,
+                recut=recut,
+                outcome=resolve_outcome,
+                ruled_by_human=ctx.ruled_by_human,
+                children=ctx.dispositions.children_json(),
+                superseded_by=ctx.dispositions.superseded_by_json(),
+            )
+        except ResolutionClassRequired as exc:
+            return {'error': str(exc), 'code': exc.code}
+        if esc is None:
+            return {'error': f'Escalation {escalation_id} not found'}
+        if escalate_model:
+            _bump_routing_tiers(harness, ctx, effect)
+        payload = _late_resolution_payload(esc, escalation_id, resolve_outcome)
+        _stamp_grant_delivery(
+            payload, harness=harness, task_id=rec.task_id,
+            granted_files=granted_files,
+            workflow_disposition=effect.workflow_disposition,
+            applied=resolve_outcome['applied'],
+        )
+        if ctx.action == ABANDON_ACTION and harness is None:
+            payload['task_status_effect'] = NO_ORCHESTRATOR_TASK_STATUS_EFFECT
+        return _attach_related_pending(payload, esc)
+
     @mcp.tool(description=RESOLVE_ISSUE_DESCRIPTION)
     def resolve_issue(
         escalation_id: str,
@@ -2693,34 +2912,19 @@ def create_server(
         ``escalation.action_effects`` module docstring for the archive
         verification behind this).
 
-        **Gate precedence**, in order: the ``project_root`` guard (a bare
+        **Gate precedence**: the ``project_root`` guard (a bare
         ``{'error': ...}`` with no ``code`` key, the same shape as the sibling
-        tools' refusal) → the argument-validation refusals
-        (``invalid_resolution_class``, ``recut_requires_restart``, and, after
-        the record is read, ``cancel_children_invalid`` for the shape of
-        ``children`` / ``superseded_by``) → the connection-capability gate
-        (``bad_capability_header`` / ``level_forbidden``) → the policy-table
-        identity gate (``ruled_by_human_forbidden`` /
-        ``resolution_class_required`` / ``policy_state_unreadable`` /
-        ``level_forbidden`` / ``claimed_by_executor``) → this Table B
-        legality gate (``illegal_transition``) → the sentinel-subject gate
-        (``park_on_sentinel_subject`` / ``ruling_names_no_task``, via
-        ``escalation/src/escalation/ruling_target.py::sentinel_ruling_refusal``;
-        ``restart``, ``park`` and ``abandon`` only, when a record the ruling
-        acts on is filed under a sentinel and reaches no store task) → the
-        park-on-info gate
-        (``park_on_info``, via ``_park_on_info_refusal``; ``park`` only, on an
-        info-severity target, because an info record never pins its task,
-        pins.py link 1) → park's early return → the declared-pin gate
-        (``declared_pin_refused``) → the residue gate
-        (``cancel_children_residue_requires_late_disposition``) → the merge-halt gate
-        (``merge_halt_record_requires_human``) → the abandon pre-flight (the
+        tools' refusal) → the parse refusals (``invalid_resolution_class``,
+        ``recut_requires_restart``, ``bad_capability_header``, not found, and
+        ``cancel_children_invalid`` for the shape of ``children`` /
+        ``superseded_by``) → the gates of
+        ``escalation/src/escalation/ladder_gates.py::RESOLVE_GATES`` in tuple
+        order, each refusal naming its ``gate`` → the abandon pre-flight (the
         ``cancel_children_*`` refusals above; ``abandon`` of a pending record
-        only) → the level-2 class refusal
-        (``resolution_class_required``), raised inside ``queue.resolve``. A
-        caller failing several gates receives the earliest one's error. None of these gates mutates the record, so the
-        ordering is an error-reporting precedence only, not a correctness
-        difference.
+        only) → the level-2 class refusal (``resolution_class_required``),
+        raised inside ``queue.resolve``. A caller failing several receives the
+        earliest one's error. None of them mutates the record, so the ordering
+        is an error-reporting precedence only, not a correctness difference.
 
         **Declared-pin gate** (task 4377).  A record carrying
         ``pin_declared_by`` has something OUTSIDE the escalation store relying
@@ -2792,15 +2996,8 @@ def create_server(
         a pin just as completely as the ``close_only`` cascade that spent the
         mu-gate specimen on 2026-08-08, and would additionally re-dispatch the
         very task the pin preserves.  ``park`` keeps ``status='pending'`` and
-        never archives, so it cannot spend a pin; the exemption is encoded
-        POSITIONALLY (the gate sits after park's early return) so it cannot be
-        got wrong by a later edit.
-
-        In the **Gate precedence** ordering this gate runs after the
-        capability, Table B and park-on-info gates, so a caller failing several
-        gates learns about the capability and legality problems first.  None
-        of them mutates the record, so the ordering is an error-reporting
-        precedence only.
+        never archives, so it cannot spend a pin; the gate abstains on the park
+        branch (ladder_gates.py::declared_pin).
 
         **Residue gate** (task 12940).  The auto-watcher and executor identities
         (``authority.RESIDUE_CLOSE_FORBIDDEN``) are refused any resume, restart,
@@ -2829,355 +3026,34 @@ def create_server(
         """
         if (refusal := project_root_guard.check(project_root)) is not None:
             return refusal
-        if terminate is not None:
-            return {
-                'error': (
-                    "'terminate' was removed; state your intent: "
-                    "action='resume'|'restart'|'park'|'abandon'|'close_only' "
-                    "— see resolve_issue's description."
-                )
-            }
-
-        # resolution_class validation (escalation-lifecycle-dashboard-prd.md
-        # Contract Seam 1) — checked before any gate, read, or mutation, so an
-        # invalid value leaves the record fully untouched (INV-1 nothing-
-        # persisted-on-rejection).
-        if resolution_class is not None and resolution_class not in RESOLUTION_CLASSES:
-            return {
-                'error': (
-                    f'invalid resolution_class {resolution_class!r}; expected '
-                    f'one of {sorted(RESOLUTION_CLASSES)}'
-                ),
-                'code': 'invalid_resolution_class',
-            }
-        if (conflict := recut_action_conflict(action, recut)) is not None:
-            return {'error': conflict, 'code': 'recut_requires_restart'}
-
-        # Connection-capability gate (escalation-connection-capability-guard-prd.md,
-        # task alpha; identity-derived ceiling extension per
-        # plans/task-status-authority-prd.md contract C8 / decision D7).
-        # get_http_headers() returns {} outside an ASGI request context
-        # (in-process tool.fn() calls, stdio transport), so this gate is a no-op for
-        # those callers — default-open is preserved byte-for-byte.
-        caller = read_caller_headers(get_http_headers())
-        levels_raw = caller.levels_raw
-        parsed: set[int] | None = None
-        if levels_raw is not None:
-            try:
-                parsed = _parse_levels(levels_raw)
-            except ValueError:
-                return {
-                    'error': (
-                        f'unparseable X-Escalation-Levels header {levels_raw!r}; '
-                        'expected comma-separated non-negative ints'
-                    ),
-                    'code': 'bad_capability_header',
-                }
-        identity = caller.identity
-
-        # Single record lookup reused by the capability gate below and the Table
-        # B and declared-pin gates further down. queue.get() reads from disk,
-        # so identity-mapped callers previously paid for two reads per resolve
-        # (once for the ceiling check, again for Table B); one fetch is now
-        # shared by the gates (efficiency note, PRD C8/D7 review). `rec` is a
-        # read-only GATING snapshot: no write uses it, because every write goes
-        # through a queue method that re-reads under `escalation_id_lock`.
-        rec = queue.get(escalation_id)
-        if rec is None:
-            return {'error': f'Escalation {escalation_id} not found'}
-        if resolution_class is not None and (
-            conflict := note_to_file_class_conflict(rec, resolution_class)
-        ):
-            return {'error': conflict, 'code': 'invalid_resolution_class'}
-        dispositions = parse_abandon_dispositions(
-            children=children, superseded_by=superseded_by, action=action,
-            head_task_id=(
-                (ruling_target(rec, WORKFLOW_ABANDON) or rec.task_id)
-                if action == ABANDON_ACTION else rec.task_id
-            ),
-            project_id=store_identity.project_id if store_identity is not None else None,
-        )
-        if not isinstance(dispositions, AbandonDispositions):
-            return {**dispositions, 'code': dispositions['error']}
-
-        # D7 effective ceiling: an identity mapped in ROLE_LEVEL_ALLOWLIST is
-        # AUTHORITATIVE — a present X-Escalation-Levels header may only
-        # NARROW within that role ceiling (set intersection), never widen
-        # past it, and dropping the header entirely still leaves the bare
-        # role ceiling in force. An identity absent from
-        # ROLE_LEVEL_ALLOWLIST (or no identity at all) falls back to the
-        # pre-existing 2041 header-opt-in behaviour: `parsed` if a header
-        # was sent, else None — unrestricted (the esc-2087-2 human-channel
-        # guarantee; header-less callers are never default-denied).
-        role_ceiling = ROLE_LEVEL_ALLOWLIST.get(identity) if identity is not None else None
-        if role_ceiling is not None:
-            effective = (role_ceiling & parsed) if parsed is not None else role_ceiling
-        else:
-            effective = parsed
-
-        # Task 2630: narrow above-ceiling close_only carve-out for the
-        # auto-watcher identity at L2 — only consulted here, where the role
-        # ceiling would otherwise deny the call. l2_auto_close_class re-gates
-        # on identity==watcher/level==2/action=='close_only' internally, so a
-        # header-less connection (identity is None), any other identity, or
-        # any level/action outside that narrow triple returns None
-        # immediately, making the combined condition below equivalent to the
-        # pre-2630 `effective is not None and rec.level not in effective`
-        # check — byte-for-byte unaffected. A returned class name means an
-        # allowlisted class matched AND its required structural evidence was
-        # present in `resolution`; in that case the condition is False and we
-        # fall through, letting the existing identity->resolved_by stamp,
-        # Table B gate, and close path below handle the rest.
-        if (
-            effective is not None
-            and rec.level not in effective
-            and l2_auto_close_class(
-                identity=identity,
-                level=rec.level,
-                action=action,
-                category=rec.category,
-                agent_role=rec.agent_role,
-                resolution=resolution,
-            )
-            is None
-        ):
-            return _level_forbidden_audit.observe(
-                {
-                    'error': (
-                        f'connection not permitted to change level-{rec.level} '
-                        'escalations'
-                    ),
-                    'code': 'level_forbidden',
-                },
-                tool='resolve_issue', identity=identity, escalation_id=escalation_id,
-            )
-        if (refusal := identity_resolve_refusal(
-            identity, rec, action=action, resolution=resolution,
+        if (error := _resolve_argument_error(
+            action=action, resolution_class=resolution_class, recut=recut, terminate=terminate,
+        )) is not None:
+            return error
+        ctx = _resolve_gate_input(
+            escalation_id, action=action, resolution=resolution,
             resolution_class=resolution_class, ruled_by_human=ruled_by_human,
-            class_states=read_class_states(queue.queue_dir), queue_kind=queue_kind,
-            now=datetime.now(UTC),
-        )) is not None:
-            return _level_forbidden_audit.observe(
-                refusal, tool='resolve_issue', identity=identity, escalation_id=escalation_id,
-            )
-        if identity is not None:
-            # Server-attributed identity overrides the tool arg for both the
-            # park stamp (below) and the resolve call further down — a caller
-            # cannot spoof resolved_by once the connection asserts an identity.
-            resolved_by = identity
-
-        # Table B legality gate (plans/task-status-authority-prd.md contract C5,
-        # decisions D1/D2) — the SINGLE authority for resolve_issue action
-        # legality, consulted BEFORE any record mutation. Replaces the old bare
-        # `action not in RESOLVE_ACTIONS` check: an unrecognised action now
-        # returns a typed error (mirroring the capability gate above) instead
-        # of an untyped one; no record is changed either way.
-        #
-        # Precedence note: this gate runs AFTER the connection-capability gate
-        # above, so a caller that fails BOTH gates (a forbidden/unparseable
-        # capability header AND an illegal action) sees 'bad_capability_header'
-        # / 'level_forbidden', not 'illegal_transition'. Neither gate mutates
-        # the record, so this is an error-reporting precedence only — see the
-        # "Gate precedence" note in the resolve_issue docstring. `rec` is the
-        # gating snapshot fetched above (shared with the capability gate).
-        effect = effect_for(action, rec.level, rec.category)
-        if effect is None:
-            return {
-                'error': (
-                    f'illegal resolution: no TaskEffect for (action={action!r}, '
-                    f'level={rec.level}, category={rec.category!r}); expected '
-                    f'action in {list(RESOLVE_ACTIONS)}'
-                ),
-                'code': 'illegal_transition',
-            }
-
-        # SENTINEL-SUBJECT GATE (task 14098): a restart, park or abandon whose
-        # acting record names no store task is refused here, before park's
-        # early return and before any write. `members`/`candidates` are read
-        # once here and reused by the declared-pin, residue and abandon gates
-        # below; see the declared-pin comment for why candidates are pending.
-        members = [queue.get(member_id) for member_id in rec.members]
-        candidates = cascade_candidates(rec, members)
-        if (refusal := sentinel_ruling_refusal(
-            action=action, disposition=effect.workflow_disposition, head=rec,
-            candidates=candidates,
-        )) is not None:
-            return refusal
-
-        if action == 'park':
-            if (refusal := _park_on_info_refusal(rec)) is not None:
-                return refusal
-            # Version-a: park keeps the escalation open at L2.
-            # queue.park() handles all stamping (level=2, resolution_action='park',
-            # resolution text) and fires the resolve callback for teardown WITHOUT
-            # archiving the record.  park() owns the full write, as resolve() does.
-            esc = queue.park(
-                escalation_id, resolution,
-                resolved_by=resolved_by, resolution_turns=resolution_turns,
-            )
-            if esc is None:
-                return {'error': f'Escalation {escalation_id} not found'}
-            payload = _stamp_grant_delivery(
-                esc.to_dict(), harness=harness, task_id=rec.task_id,
-                granted_files=granted_files,
-                workflow_disposition=effect.workflow_disposition, applied=True,
-            )
-            return _attach_related_pending(payload, esc)
-
-        # DECLARED-PIN GATE (task 4377) — see the "Declared-pin gate" section of
-        # this docstring.  Its POSITION is load-bearing in two ways.  It sits
-        # AFTER the `park` early-return above, so park is structurally exempt
-        # with no `action != 'park'` condition that a later edit could get wrong
-        # — park keeps the record OPEN and never archives it, so it cannot spend
-        # a pin.  And it sits BEFORE queue.resolve, so a refusal persists
-        # nothing (INV-1), exactly as the capability and Table B gates do.
-        #
-        # Classifies the TARGET plus EVERY member of an L2 cluster, because the
-        # BULK CLOSE of a homogeneous cluster is precisely the operation that
-        # hides a member serving double duty as a pin.  A member `queue.get`
-        # cannot return is treated as UNMARKED and skipped, deliberately
-        # matching queue.resolve's best-effort cascade contract (pinned by
-        # test_queue.py::TestResolveCascade::test_cascade_to_nonexistent_member_
-        # is_best_effort): a record that does not exist cannot carry a marker,
-        # and refusing a whole resolve on a dangling member id would break
-        # behaviour the cascade tests already pin.  NAMED LIMITATION: queue.get
-        # collapses "absent" and "unparseable" into None, so a CORRUPT member
-        # file reads as unmarked — the opposite fail-direction from
-        # escalation/pins.py (records=None => store_unavailable).  Distinguishing
-        # them would require changing queue.get's return contract; out of scope.
-        #
-        # COST, considered: one queue.get per member on a resolve.  A resolve is
-        # a rare, human/watcher-driven operation and `get` memoises its archive
-        # listing, so this is not an unconsidered N+1.
-        #
-        # Only records this resolve could ACTUALLY CLOSE are candidates, hence
-        # the `status == 'pending'` filter on both the target and each member.
-        # An already-closed record's pin cannot be spent again: queue.resolve
-        # early-returns as a no-op on `status != 'pending'`, and its cascade
-        # no-ops over an already-archived member the same way.  Refusing on one
-        # would be a pure false positive that names a record the close could not
-        # touch — and, worse, it would force an operator who ALREADY spent that
-        # pin deliberately (naming it in acknowledge_declared_pins on the close
-        # that archived it) to re-acknowledge it on every subsequent operation
-        # on the cluster.  That erodes exactly the signal this gate exists to
-        # make trustworthy: a rotation that learns the refusal is routinely
-        # spurious starts acknowledging reflexively, which is the failure mode
-        # acknowledge_declared_pins-as-a-list was shaped to prevent.  The target
-        # needs the filter for the same reason a member does — queue.get falls
-        # back to the ARCHIVE, so `rec` itself may already be closed.
-        # `members` and `candidates` were read above the sentinel-subject gate.
-        blocked = blocking_pin_declarations(
-            candidates, acknowledged=acknowledge_declared_pins or (),
+            acknowledged_pins=tuple(acknowledge_declared_pins or ()),
+            children=children, superseded_by=superseded_by,
         )
-        if blocked:
-            return {
-                'error': format_refusal(blocked),
-                'code': 'declared_pin_refused',
-                'declared_pins': [
-                    {
-                        'escalation_id': d.escalation_id,
-                        'declared_by': list(d.declared_by),
-                        'reason': d.reason,
-                    }
-                    for d in blocked
-                ],
-            }
-
-        # After park's early return and before queue.resolve for the declared-pin gate's
-        # reasons; `candidates` carries the pending members the cascade would close.
-        if (refusal := automated_seat_close_refusal(identity, candidates)) is not None:
-            return refusal
-
-        # ABANDON PRE-FLIGHT (plans/cancel-with-children-prd.md §4.12 step 2): after
-        # the declared-pin gate and before queue.resolve, for the declared-pin gate's
-        # reason: the head is archived before its members cascade, so a refusal
-        # here is the last point at which nothing has been written.
-        if action == ABANDON_ACTION and rec.status == 'pending':
-            preflight = _abandon_preflight(harness, rec, members, dispositions)
-            if isinstance(preflight, Refused):
-                return {**preflight.payload, 'code': preflight.payload['error']}
-
-        dismiss = action in _DISMISS_ACTIONS
-        resolve_outcome = blank_resolve_outcome()
-        try:
-            esc = queue.resolve(
-                escalation_id, resolution, dismiss=dismiss,
-                resolved_by=resolved_by, resolution_turns=resolution_turns,
-                resolution_class=resolution_class,
-                granted_files=granted_files,
-                resolution_action=action,
-                recut=recut,
-                outcome=resolve_outcome,
-                ruled_by_human=ruled_by_human,
-                children=dispositions.children_json(),
-                superseded_by=dispositions.superseded_by_json(),
+        if isinstance(ctx, dict):
+            return ctx
+        if (gate_refusal := first_refusal(resolve_gates, ctx)) is not None:
+            return _refused(
+                'resolve_issue', gate_refusal, identity=ctx.identity, escalation_id=escalation_id,
             )
-        except ResolutionClassRequired as exc:
-            return {'error': str(exc), 'code': exc.code}
-        if esc is None:
-            return {'error': f'Escalation {escalation_id} not found'}
-
-        # escalate_model (task μ, adaptive-routing trigger 3): after a
-        # SUCCESSFUL resolve of a next-dispatch action (resume/restart),
-        # best-effort pre-increment the task's routing tier so its next
-        # dispatch routes one ladder rung stronger (retry-tier-up rule).
-        # Delegated to the harness — which owns the metadata write path and
-        # the event loop — and guarded via getattr so a None/stub harness
-        # degrades gracefully; wrapped in try/except so a telemetry hiccup can
-        # never fail the resolve. Park returns early above (no bump); the
-        # dismiss actions (abandon/close_only) fall through this guard (no
-        # next dispatch to consume the bump).
-        #
-        # A restart bumps every task it acts on (task 14098): the record's own
-        # task, each pending member's, and a sentinel record's target, never a
-        # sentinel id. Resume keeps rec.task_id; its sentinel fall-through is
-        # task 5501's.
-        if escalate_model and action in ('resume', 'restart') and harness is not None:
-            bump = getattr(harness, 'pre_increment_routing_tier', None)
-            if callable(bump):
-                bumped = (
-                    ruled_task_ids(effect.workflow_disposition, rec, candidates)
-                    if action == 'restart' else [rec.task_id]
-                )
-                for bump_task_id in bumped:
-                    try:
-                        bump(bump_task_id)
-                    except Exception as _e:  # best-effort telemetry
-                        logger.warning(
-                            'escalate_model tier bump failed for task %s '
-                            '(non-fatal): %s',
-                            bump_task_id, _e,
-                        )
-        # Tell the caller whether its text APPLIED or was merely CAPTURED — the
-        # returned record looks identically healthy either way (task 4495).  The
-        # flag is always present on this resolve/dismiss path (park returned
-        # above without it) so a caller can index it rather than `.get()` a
-        # default that would read a typo'd key as "fine"; the human-readable
-        # reason is added only when there is something to explain.
-        payload = esc.to_dict()
-        payload['late_resolution_captured'] = resolve_outcome['late_resolution_captured']
-        if resolve_outcome['late_resolution_captured']:
-            corrected = resolve_outcome['resolution_class_corrected']
-            payload['late_resolution_reason'] = (
-                f'Escalation {escalation_id} was ALREADY {resolve_outcome["prior_status"]} '
-                f'by {resolve_outcome["prior_resolved_by"]!r} when this call arrived, so '
-                'its terminal state (status/resolution/resolved_at/resolved_by) was NOT '
-                'changed. Your resolution text was preserved on the record in '
-                '`late_resolutions` rather than discarded'
-                + (
-                    f', and resolution_class was corrected to {corrected!r}.'
-                    if corrected else '.'
-                )
+        if ctx.identity is not None:
+            # A connection that asserts an identity cannot spoof resolved_by.
+            resolved_by = ctx.identity
+        if ctx.branch is ResolveBranch.PARK:
+            return _park_issue(
+                ctx, escalation_id, resolved_by=resolved_by,
+                resolution_turns=resolution_turns, granted_files=granted_files,
             )
-        _stamp_grant_delivery(
-            payload, harness=harness, task_id=rec.task_id,
-            granted_files=granted_files,
-            workflow_disposition=effect.workflow_disposition,
-            applied=resolve_outcome['applied'],
+        return _archive_issue(
+            ctx, escalation_id, resolved_by=resolved_by, resolution_turns=resolution_turns,
+            granted_files=granted_files, escalate_model=escalate_model, recut=recut,
         )
-        if action == ABANDON_ACTION and harness is None:
-            payload['task_status_effect'] = NO_ORCHESTRATOR_TASK_STATUS_EFFECT
-        return _attach_related_pending(payload, esc)
 
     @mcp.tool()
     async def get_pending_escalations(
