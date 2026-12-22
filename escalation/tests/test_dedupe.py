@@ -536,6 +536,89 @@ class TestFindDedupeParent:
         )
 
 
+class TestDefaultFoldKeyHonoursFailureSignature:
+    """The default (key_fn=None) infra fold key reads a declared failure_signature
+    (S2 PRD C4, boundary row 13 at the matcher).
+
+    A declared signature folds only with the same declared signature; records
+    without one fold on the summary prefix exactly as before.
+    """
+
+    def _esc(self, esc_id: str, summary: str, *, signature: str | None = None,
+             category: str = 'infra_issue', level: int = 0):
+        from escalation.models import Escalation
+        return Escalation(
+            id=esc_id, task_id='42', agent_role='implementer', severity='blocking',
+            category=category, summary=summary, failure_signature=signature, level=level,
+        )
+
+    def _fold(self, tmp_path, parents, candidate):
+        from datetime import UTC, datetime, timedelta
+
+        from escalation.dedupe import DedupeConfig, find_dedupe_parent
+        from escalation.queue import EscalationQueue
+
+        queue = EscalationQueue(tmp_path / 'esc')
+        for parent in parents:
+            queue.submit(parent)
+        now = datetime.now(UTC) + timedelta(seconds=5)
+        return find_dedupe_parent(queue, candidate, DedupeConfig(), now=now)
+
+    def test_the_same_signature_folds_across_different_summaries(self, tmp_path):
+        parent = self._esc('esc-42-1', 'alpha beta gamma one', signature='sig-x')
+        candidate = self._esc('esc-42-2', 'delta epsilon zeta two', signature='sig-x')
+        assert self._fold(tmp_path, [parent], candidate) == 'esc-42-1'
+
+    def test_a_different_signature_does_not_fold(self, tmp_path):
+        parent = self._esc('esc-42-1', 'alpha beta gamma one', signature='sig-x')
+        candidate = self._esc('esc-42-2', 'alpha beta gamma one', signature='sig-y')
+        assert self._fold(tmp_path, [parent], candidate) is None
+
+    @pytest.mark.parametrize(
+        ('parent_kwargs', 'candidate_kwargs'),
+        [
+            pytest.param({'category': 'design_concern'}, {}, id='category'),
+            pytest.param({'level': 1}, {}, id='level'),
+        ],
+    )
+    def test_the_same_signature_still_needs_category_and_level(
+        self, tmp_path, parent_kwargs, candidate_kwargs,
+    ):
+        parent = self._esc('esc-42-1', 'alpha beta gamma one', signature='sig-x', **parent_kwargs)
+        candidate = self._esc('esc-42-2', 'delta epsilon zeta two', signature='sig-x', **candidate_kwargs)
+        assert self._fold(tmp_path, [parent], candidate) is None
+
+    def test_a_signature_never_folds_into_an_unsigned_parent(self, tmp_path):
+        parent = self._esc('esc-42-1', 'alpha beta gamma one')
+        candidate = self._esc('esc-42-2', 'alpha beta gamma one', signature='sig-x')
+        assert self._fold(tmp_path, [parent], candidate) is None
+
+    def test_an_unsigned_candidate_never_folds_into_a_signed_parent(self, tmp_path):
+        parent = self._esc('esc-42-1', 'alpha beta gamma one', signature='sig-x')
+        candidate = self._esc('esc-42-2', 'alpha beta gamma one')
+        assert self._fold(tmp_path, [parent], candidate) is None
+
+    def test_unsigned_records_fold_on_the_summary_prefix_as_before(self, tmp_path):
+        parent = self._esc('esc-42-1', 'alpha beta gamma one')
+        same_prefix = self._esc('esc-42-2', 'alpha beta gamma two')
+        assert self._fold(tmp_path, [parent], same_prefix) == 'esc-42-1'
+
+    def test_unsigned_records_with_different_prefixes_stay_apart(self, tmp_path):
+        parent = self._esc('esc-42-1', 'alpha beta gamma one')
+        other_prefix = self._esc('esc-42-2', 'alpha beta delta one')
+        assert self._fold(tmp_path, [parent], other_prefix) is None
+
+    def test_an_empty_signature_is_absent(self, tmp_path):
+        parent = self._esc('esc-42-1', 'alpha beta gamma one', signature='')
+        candidate = self._esc('esc-42-2', 'alpha beta gamma two', signature='')
+        assert self._fold(tmp_path, [parent], candidate) == 'esc-42-1'
+
+    def test_an_empty_signature_folds_with_an_unsigned_record(self, tmp_path):
+        parent = self._esc('esc-42-1', 'alpha beta gamma one')
+        candidate = self._esc('esc-42-2', 'alpha beta gamma two', signature='')
+        assert self._fold(tmp_path, [parent], candidate) == 'esc-42-1'
+
+
 class TestComputeContentFingerprint:
     """compute_content_fingerprint() — pure deterministic fingerprint for recon dedup."""
 
