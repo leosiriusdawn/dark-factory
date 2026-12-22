@@ -25,7 +25,16 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 import pytest
-from shared.ratchet import Enumeration
+from shared.governed_exceptions import (
+    Debt,
+    Disposition,
+    Policy,
+    TaskRef,
+    TicketRef,
+    governed_exceptions,
+)
+from shared.ratchet import Enumeration, IncompleteEnumeration
+from source_text_exemptions import owned_by_tasks
 
 SOURCE_TEXT_HELPER_MODULES = frozenset({'_jsx_source_helpers', '_app_jsx_source', '_lock_chip_matrix'})
 # index.html script-tag helpers that OQ-3 keeps, so importing them is not an offence.
@@ -670,3 +679,62 @@ def test_measure_names_an_unparsable_module_instead_of_skipping_it(tmp_path: Pat
     enumeration = measure(tmp_path).enumeration
     assert enumeration.complete is False
     assert 'test_broken.py' in enumeration.unreadable
+
+
+_FIRST_OFFENCE = Offence(7, Clause.HELPER, 'imports extract_function_body from _jsx_source_helpers')
+
+
+def _measured(*keys: str, complete: bool = True) -> Measurement:
+    enumeration = Enumeration(
+        counts={key: 1 for key in keys},
+        params=PARAMS,
+        complete=complete,
+        unreadable=() if complete else ('test_broken.py',),
+    )
+    return Measurement(enumeration, {key: (_FIRST_OFFENCE,) for key in keys}, keys)
+
+
+def test_a_new_offender_fails_naming_its_first_site_and_the_render_harness() -> None:
+    (failure,) = ratchet_failures(_measured('test_new.py'), {})
+    assert 'dashboard/tests/test_new.py' in failure
+    assert 'line 7: imports extract_function_body from _jsx_source_helpers' in failure
+    assert 'dashboard/tests/js/dom_harness.mjs' in failure
+    assert 'never add' in failure
+
+
+def test_a_stale_entry_fails_naming_its_owner_and_the_list() -> None:
+    (failure,) = ratchet_failures(_measured(), {'test_old.py': TaskRef(9879)})
+    assert 'dashboard/tests/test_old.py' in failure
+    assert 'task 9879' in failure
+    assert 'source_text_exemptions.py' in failure
+    assert 'delete it' in failure
+
+
+def test_a_measurement_equal_to_the_list_passes() -> None:
+    assert ratchet_failures(_measured('test_old.py'), {'test_old.py': TaskRef(9879)}) == []
+
+
+def test_an_incomplete_measurement_refuses_instead_of_passing() -> None:
+    with pytest.raises(IncompleteEnumeration):
+        ratchet_failures(_measured(complete=False), {})
+
+
+def test_owned_by_tasks_maps_each_entry_to_its_owning_task() -> None:
+    governed = governed_exceptions(
+        'probe.owned', 'A rule.', ['a.py'], dispositions={'a.py': Debt(TaskRef(9879))}
+    )
+    assert dict(owned_by_tasks(governed)) == {'a.py': TaskRef(9879)}
+
+
+@pytest.mark.parametrize(
+    'disposition',
+    [
+        pytest.param(Policy('inv12-x'), id='policy'),
+        pytest.param(Debt(TicketRef('tkt_01ABC')), id='ticket-owned-debt'),
+    ],
+)
+def test_owned_by_tasks_refuses_an_entry_no_conversion_task_owns(disposition: Disposition) -> None:
+    governed = governed_exceptions('probe.owned', 'A rule.', ['a.py'], dispositions={'a.py': disposition})
+    with pytest.raises(ValueError, match=r'a\.py') as raised:
+        owned_by_tasks(governed)
+    assert 'owned by a conversion task' in str(raised.value)
