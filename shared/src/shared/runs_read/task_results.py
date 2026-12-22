@@ -15,6 +15,18 @@ charter_class`` fallback (D4b).
 client feed's review counts read
 (client-feed/src/client_feed/sources/events.py::read_review_counts).
 
+Two reads count done completions, :data:`DONE_OUTCOME` rows with a completion
+time:
+
+- :func:`latest_done_result_per_task` is each task's newest done completion,
+  the dashboard task activity's completions
+  (dashboard/src/dashboard/data/task_activity.py). A store with no
+  task_results table, or one lacking a column it reads, answers None through
+  its D4b fallback rather than reading as unreadable;
+- :func:`done_results_by_day` counts them by completion date, the escalation
+  analytics' done-per-day
+  (dashboard/src/dashboard/data/escalation_analytics.py).
+
 Stdlib-only, plus shared.task_transitions.
 """
 from __future__ import annotations
@@ -34,8 +46,12 @@ from shared.runs_read.query import (
 )
 from shared.task_transitions import WORKFLOW_OUTCOMES
 
+DONE_OUTCOME = "done"
+"""The task_results outcome of a task that completed done; checked against
+WORKFLOW_OUTCOMES at import as a member of COUNTED_OUTCOMES."""
+
 COUNTED_OUTCOMES: frozenset[str] = frozenset(
-    {"done", "merge-deferred", "requeued", "planned", "blocked", "escalated"}
+    {DONE_OUTCOME, "merge-deferred", "requeued", "planned", "blocked", "escalated"}
 )
 
 _NOT_WORKFLOW_OUTCOMES = sorted(COUNTED_OUTCOMES - WORKFLOW_OUTCOMES)
@@ -161,4 +177,62 @@ def review_cycle_totals(task_ids: Collection[str]) -> RunsQuery[Mapping[str, int
         ),
         params=(task_ids_param(task_ids),),
         decode=_decode_review_cycle_totals,
+    )
+
+
+_DONE_COMPLETION = (
+    "outcome = ? AND completed_at IS NOT NULL AND completed_at != ''"
+)
+"""The WHERE fragment both done-completion reads share; its ``?`` binds DONE_OUTCOME."""
+
+
+def _decode_latest_done(rows: Sequence[sqlite3.Row]) -> Mapping[str, datetime] | None:
+    return MappingProxyType({
+        str(row["task_id"]): datetime.fromisoformat(row["latest_at"]) for row in rows
+    })
+
+
+def _no_task_results(rows: Sequence[sqlite3.Row]) -> Mapping[str, datetime] | None:
+    return None
+
+
+def latest_done_result_per_task() -> RunsQuery[Mapping[str, datetime] | None]:
+    """Each task's newest done completion time, over every run.
+
+    None when the store has no task_results table or one lacking task_id,
+    outcome or completed_at: the D4b fallback, so the caller can read its
+    completions elsewhere rather than read the store as unreadable.
+    """
+    return RunsQuery(
+        sql=(
+            "SELECT task_id, MAX(completed_at) AS latest_at FROM task_results"
+            f" WHERE {_DONE_COMPLETION} GROUP BY task_id"
+        ),
+        params=(DONE_OUTCOME,),
+        decode=_decode_latest_done,
+        requires_columns={"task_results": frozenset({"task_id", "outcome", "completed_at"})},
+        fallback=RunsQuery(
+            sql="SELECT NULL AS task_id, NULL AS latest_at WHERE 0",
+            params=(),
+            decode=_no_task_results,
+        ),
+    )
+
+
+def _decode_by_day(rows: Sequence[sqlite3.Row]) -> Mapping[str, int]:
+    return MappingProxyType({row["day"]: row["done"] for row in rows if row["day"] is not None})
+
+
+def done_results_by_day() -> RunsQuery[Mapping[str, int]]:
+    """``{date(completed_at): count}`` of done completions, over every run.
+
+    A completion time SQLite's ``date()`` cannot read is left out.
+    """
+    return RunsQuery(
+        sql=(
+            "SELECT date(completed_at) AS day, COUNT(*) AS done FROM task_results"
+            f" WHERE {_DONE_COMPLETION} GROUP BY date(completed_at)"
+        ),
+        params=(DONE_OUTCOME,),
+        decode=_decode_by_day,
     )
