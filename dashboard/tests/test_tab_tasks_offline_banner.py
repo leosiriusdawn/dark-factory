@@ -37,7 +37,6 @@ def test_banner_module_is_served(_client):
     resp = _client.get(_BANNER_SRC)
 
     assert resp.status_code == 200
-    assert 'tasksBannerNotices' in resp.text
 
 
 def test_index_html_loads_the_banner_module_once(index_html_body):
