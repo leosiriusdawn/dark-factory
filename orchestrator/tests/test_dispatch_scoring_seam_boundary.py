@@ -11,23 +11,39 @@ Row 7 is not here: it was dropped with θ by the 2026-12-01 ruling.
 """
 from __future__ import annotations
 
+import json
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from pathlib import Path
 
 import pytest
+import pytest_asyncio
+from _git_fixtures import seed_repo
+from _orch_helpers import HermeticMcpSession
+from escalation.queue import EscalationQueue
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import TaskmasterConfig
+from shared.scheduler_overrides import OverrideStore
 from shared.task_timestamp import format_task_timestamp
+
+from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
+from orchestrator.eligibility_clock import EligibilityClockStore
+from orchestrator.event_store import EventStore
+from orchestrator.scheduler import Scheduler
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium, pytest.mark.usefixtures('forbid_live_mcp')]
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
+FLOOR = 259200.0
 _HOUR = 3600.0
+_MONO_AT_T0 = 1_000_000.0
 
 
-async def test_the_dispatch_scoring_seam_end_to_end(world: Any) -> None:
+async def test_the_dispatch_scoring_seam_end_to_end(world: _SeamWorld) -> None:
     await _rows_1_and_2(world)
 
 
-async def _rows_1_and_2(world: Any) -> None:
+async def _rows_1_and_2(world: _SeamWorld) -> None:
     """Rows 1 and 2: the pending_since fused-memory stamped decides dispatch order."""
     for name in ('B', 'A', 'C', 'D', 'E'):
         await world.add(name, 'medium', f'{name.lower()}.py')
@@ -35,7 +51,7 @@ async def _rows_1_and_2(world: Any) -> None:
     await _row_2_only_a_cancel_resets_the_anchor(world)
 
 
-async def _row_1_a_requeue_keeps_the_anchor(world: Any) -> None:
+async def _row_1_a_requeue_keeps_the_anchor(world: _SeamWorld) -> None:
     await world.pend('A')
     world.advance(_HOUR)
     await world.pend('B')
@@ -52,7 +68,7 @@ async def _row_1_a_requeue_keeps_the_anchor(world: Any) -> None:
     await world.finish('B')
 
 
-async def _row_2_only_a_cancel_resets_the_anchor(world: Any) -> None:
+async def _row_2_only_a_cancel_resets_the_anchor(world: _SeamWorld) -> None:
     world.advance(_HOUR)
     t1 = world.now
     await world.pend('C')
@@ -73,7 +89,7 @@ async def _row_2_only_a_cancel_resets_the_anchor(world: Any) -> None:
     )
 
 
-async def _drain(world: Any, ticks: int) -> list[str]:
+async def _drain(world: _SeamWorld, ticks: int) -> list[str]:
     """*ticks* dispatches in a row, each finished before the next tick."""
     order: list[str] = []
     for _ in range(ticks):
@@ -82,3 +98,155 @@ async def _drain(world: Any, ticks: int) -> list[str]:
         order.append(name)
         await world.finish(name)
     return order
+
+
+# ---------------------------------------------------------------------------
+# The world: a real task store behind the MCP wire, and one scheduler lineage
+# ---------------------------------------------------------------------------
+
+
+class _BackendSession(HermeticMcpSession):
+    """The scheduler's MCP wire, answered from a real fused-memory task store."""
+
+    def __init__(self, backend: SqliteTaskBackend, root: str) -> None:
+        super().__init__()
+        self._backend = backend
+        self._root = root
+
+    async def call_tool(self, name: str, arguments: dict, timeout: float = 30) -> dict:
+        if name == 'get_tasks':
+            tasks = await self._backend.get_tasks(
+                self._root, statuses=arguments.get('statuses'), fields=arguments.get('fields'),
+            )
+            return self._envelope(json.dumps(tasks))
+        if name == 'get_statuses':
+            statuses = await self._backend.get_statuses(self._root, arguments.get('ids'))
+            return self._envelope(json.dumps({'statuses': statuses}))
+        return await super().call_tool(name, arguments, timeout)
+
+
+class _SeamWorld:
+    """One real Scheduler over a real task store, on-disk stores in *tmp* and virtual clocks.
+
+    Tasks are named by title and mapped to the ids the backend assigns. Every
+    status write goes through the backend at the rig's wall time, so the
+    backend's own stamp writes each ``pending_since``. Both clocks start at
+    ``T0`` and only move forward together.
+    """
+
+    def __init__(self, tmp: Path, repo: Path, backend: SqliteTaskBackend) -> None:
+        self.tmp = tmp
+        self.root = str(repo)
+        self.backend = backend
+        self.wall = [T0]
+        self.mono = [_MONO_AT_T0]
+        self.overrides = OverrideStore(tmp / 'scheduler_overrides.db')
+        self.escalations = EscalationQueue(tmp / 'esc')
+        self.era = 1
+        self.event_store = self._era_store()
+        self.config = OrchestratorConfig(
+            project_root=repo,
+            max_per_module=1,
+            psi_admission=PsiAdmissionConfig(enabled=False),
+            starvation_watchdog=StarvationWatchdogConfig(
+                skip_threshold=3, idle_secs=FLOOR, idle_only_secs=FLOOR,
+                auto_pin_max_concurrent=1, auto_pin_ttl_secs=10 * FLOOR,
+            ),
+        )
+        self._session = _BackendSession(backend, self.root)
+        self._ids: dict[str, str] = {}
+        self._names: dict[str, str] = {}
+        self.scheduler = self._build()
+
+    def _era_store(self) -> EventStore:
+        return EventStore(self.tmp / 'runs.db', run_id=f'era-{self.era}')
+
+    def _build(self) -> Scheduler:
+        scheduler = Scheduler(
+            self.config,
+            event_store=self.event_store,
+            mcp_session=self._session,
+            time_source=lambda: self.mono[0],
+            wall_time_source=lambda: self.wall[0],
+            override_store=self.overrides,
+            eligibility_clock_store=EligibilityClockStore(self.tmp / 'scheduler_eligibility.db'),
+            state_snapshot_path=self.tmp / 'scheduler_state.json',
+        )
+        scheduler.escalation_queue = self.escalations
+        scheduler.finish_startup()
+        return scheduler
+
+    @property
+    def now(self) -> datetime:
+        return self.wall[0]
+
+    def advance(self, secs: float) -> datetime:
+        assert secs >= 0, f'the rig clocks only move forward: {secs}'
+        self.wall[0] += timedelta(seconds=secs)
+        self.mono[0] += secs
+        return self.wall[0]
+
+    def id_of(self, name: str) -> str:
+        return self._ids[name]
+
+    async def add(self, name: str, priority: str, *files: str) -> str:
+        """Create *name* ``deferred``: a non-pending insert carries no anchor yet."""
+        created = await self.backend.add_task(
+            project_root=self.root, title=name, priority=priority,
+            metadata=json.dumps({'files': list(files)}), status='deferred',
+        )
+        task_id = str(created['id'])
+        self._ids[name] = task_id
+        self._names[task_id] = name
+        return task_id
+
+    async def _write(self, task_id: str, status: str) -> None:
+        result = await self.backend.set_task_status(
+            task_id, status, self.root, pending_since_now=format_task_timestamp(self.now),
+        )
+        assert result.get('success') is not False, result
+
+    async def pend(self, name: str) -> None:
+        await self._write(self.id_of(name), 'pending')
+
+    async def cancel(self, name: str) -> None:
+        await self._write(self.id_of(name), 'cancelled')
+
+    async def block(self, name: str) -> None:
+        await self._write(self.id_of(name), 'blocked')
+
+    async def tick(self) -> str | None:
+        """One tick; a dispatched task is claimed ``in-progress`` as its workflow would, and named."""
+        assignment = await self.scheduler.acquire_next()
+        if assignment is None:
+            return None
+        await self._write(assignment.task_id, 'in-progress')
+        return self._names[assignment.task_id]
+
+    async def requeue(self, name: str) -> None:
+        await self._write(self.id_of(name), 'pending')
+        self.scheduler.release(self.id_of(name), requeued=True)
+
+    async def finish(self, name: str) -> None:
+        """The status lands before the locks are released (PRD INV-6)."""
+        await self._write(self.id_of(name), 'done')
+        self.scheduler.release(self.id_of(name))
+
+    async def anchor_of(self, name: str) -> str:
+        task = await self.backend.get_task(self.id_of(name), self.root)
+        return task['metadata']['pending_since']
+
+
+@pytest_asyncio.fixture
+async def world(tmp_path: Path) -> AsyncIterator[_SeamWorld]:
+    repo = seed_repo(tmp_path / 'repo')
+    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(repo)), task_metadata_enforce=True)
+    await backend.start()
+    try:
+        seam = _SeamWorld(tmp_path, repo, backend)
+        try:
+            yield seam
+        finally:
+            await seam.scheduler.aclose()
+    finally:
+        await backend.close()
