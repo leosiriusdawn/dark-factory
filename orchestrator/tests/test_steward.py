@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from _dispatch_argv import assert_uncalled_builtins_denied, invoke_agent_argv
+from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_agent_argv
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from _orch_helpers import wait_responsive
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
@@ -3607,6 +3607,10 @@ class TestStewardDispatchArgv:
         argv = await invoke_agent_argv(mock_iwcr.call_args.kwargs)
         assert_uncalled_builtins_denied(argv, 'steward')
         assert ('--strict-mcp-config' in argv) is strict
+        # Its tool surface (task 14137): curation tools hidden, its own levers kept.
+        denied = flag_values(argv, '--disallowed-tools')
+        assert 'mcp__fused-memory__delete_memory' in denied
+        assert 'mcp__escalation__resolve_issue' not in denied
 
 
 @pytest.mark.asyncio

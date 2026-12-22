@@ -1,16 +1,24 @@
 """AgentRole tool surfaces: the deny each role derives, and the shipped roles' lists.
 
 Contract: ``plans/tool-surface-slimming-prd.md`` §4.2 and §5 contracts 2-4.
-Part 1 drives AgentRole construction with probe roles. Expected tool ids are
-literals, never read back from ``orchestrator/agents/role_tool_surfaces.py``.
+Part 1 drives AgentRole construction with probe roles; part 2 checks every
+shipped surface. Expected tool ids are literals, never read back from
+``orchestrator/agents/role_tool_surfaces.py``.
 """
 from __future__ import annotations
 
 import dataclasses
 
 import pytest
+from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 
-from orchestrator.agents.roles import AgentRole
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
+from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
+from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.agents.roles import ROLES, AgentRole, reviewers_for
+from orchestrator.agents.tool_surface import catalogue_tools_named_in
+from orchestrator.dry_run_unblock import _ALLOWED_TOOLS as _INVESTIGATOR_ALLOWED_TOOLS
+from orchestrator.harness import _WATCHER_ALLOWED_TOOLS
 
 
 def _probe(**overrides) -> AgentRole:
@@ -89,3 +97,138 @@ class TestAgentRoleRejectsALyingSurface:
             allowed_tools=[], ungranted_visible_tools=frozenset(), disallowed_tools=['*'],
         )
         assert probe.disallowed_tools == ['*']
+
+
+# --- Part 2: the shipped surfaces ------------------------------------------
+
+
+def _shipped_roles() -> list[tuple[str, AgentRole]]:
+    labelled = [(name, role) for name, role in ROLES.items()]
+    labelled += [
+        (f'{role.name}[{briefing.value}]', role)
+        for briefing in ReviewBriefing for role in reviewers_for(briefing)
+    ]
+    labelled += [
+        ('resettled_adjudicator', RESETTLED_ADJUDICATOR),
+        ('blocker_severity_checker', BLOCKER_SEVERITY_CHECKER),
+    ]
+    seen: set[int] = set()
+    unique = []
+    for label, role in labelled:
+        if id(role) not in seen:
+            seen.add(id(role))
+            unique.append((label, role))
+    return unique
+
+
+_SHIPPED = _shipped_roles()
+_ROLE_PARAMS = [pytest.param(role, id=label) for label, role in _SHIPPED]
+
+
+def _all_visible_sets() -> list[frozenset[str]]:
+    return [
+        *(role.visible_tools for _label, role in _SHIPPED),
+        frozenset(_WATCHER_ALLOWED_TOOLS),
+        frozenset(_INVESTIGATOR_ALLOWED_TOOLS),
+    ]
+
+
+class TestEveryCatalogueToolIsPlaced:
+    """PRD §5 contract 2 / boundary row 3."""
+
+    def test_no_tool_is_unhomed(self) -> None:
+        unhomed = MCP_TOOL_CATALOGUE.unhomed(_all_visible_sets())
+        assert unhomed == (), (
+            f'{list(unhomed)} are visible to no dispatched surface and not recorded as '
+            'operator-only: place each in a surface or in '
+            'shared/src/shared/mcp_tool_catalogue.py::OPERATOR_ONLY'
+        )
+
+    def test_no_operator_only_tool_is_visible(self) -> None:
+        shown = MCP_TOOL_CATALOGUE.operator_only_but_visible(_all_visible_sets())
+        assert shown == (), (
+            f'{list(shown)} are recorded operator-only but a dispatched surface sees '
+            'them: take each out of that surface or out of '
+            'shared/src/shared/mcp_tool_catalogue.py::OPERATOR_ONLY'
+        )
+
+
+@pytest.mark.parametrize('role', _ROLE_PARAMS)
+def test_a_role_never_hides_a_tool_it_is_granted_or_told_to_call(role: AgentRole) -> None:
+    """PRD §5 contract 3, over the FINAL prompt (ARCHITECT/IMPLEMENTER are extended by +=)."""
+    catalogue = frozenset(MCP_TOOL_CATALOGUE.tool_ids)
+    named = (frozenset(role.allowed_tools) & catalogue) | catalogue_tools_named_in(
+        role.system_prompt,
+    )
+    hidden = sorted(named & frozenset(role.disallowed_tools))
+    assert hidden == [], f'{role.name} grants or names {hidden} but denies them'
+
+
+@pytest.mark.parametrize('role', _ROLE_PARAMS)
+def test_replace_keeps_a_role_deny_unchanged(role: AgentRole) -> None:
+    """PRD §5 contract 4."""
+    assert dataclasses.replace(role).disallowed_tools == role.disallowed_tools
+
+
+def _deny(name: str) -> list[str]:
+    return ROLES[name].disallowed_tools
+
+
+class TestShippedRoleSurfaces:
+    def test_implementer(self) -> None:
+        deny = _deny('implementer')
+        assert 'mcp__fused-memory__delete_memory' in deny
+        assert 'mcp__fused-memory__consolidate_memories' in deny
+        for kept in (
+            'mcp__fused-memory__add_memory',
+            'mcp__fused-memory__search',
+            'mcp__fused-memory__submit_task',
+            'mcp__escalation__escalate_blocker',
+            'mcp__fused-memory__get_task',
+            'mcp__fused-memory__search_tasks',
+        ):
+            assert kept not in deny, kept
+
+    def test_architect(self) -> None:
+        deny = _deny('architect')
+        for kept in (
+            'mcp__fused-memory__get_task',
+            'mcp__fused-memory__search_tasks',
+            'mcp__fused-memory__update_task',
+            'mcp__escalation__get_task_escalations',
+        ):
+            assert kept not in deny, kept
+
+    def test_steward(self) -> None:
+        deny = _deny('steward')
+        assert 'mcp__fused-memory__delete_memory' in deny
+        for kept in (
+            'mcp__escalation__resolve_issue',
+            'mcp__fused-memory__set_task_status',
+            'mcp__fused-memory__update_task',
+        ):
+            assert kept not in deny, kept
+
+    def test_deep_reviewer_sees_get_task(self) -> None:
+        assert 'mcp__fused-memory__get_task' not in _deny('deep_reviewer')
+
+    @pytest.mark.parametrize('name', ['merger', 'debugger'])
+    def test_submit_task_is_visible(self, name: str) -> None:
+        assert 'mcp__fused-memory__submit_task' not in _deny(name)
+
+
+class TestGlobIsKeptOnlyWhereUsed:
+    @pytest.mark.parametrize('name', [
+        'architect', 'implementer', 'debugger', 'merger', 'steward',
+        'deep_reviewer', 'judge', 'simple_task', 'leaf_owner',
+    ])
+    def test_roles_whose_prompt_prescribes_glob_keep_it(self, name: str) -> None:
+        assert 'Glob' not in _deny(name)
+
+    @pytest.mark.parametrize('briefing', list(ReviewBriefing))
+    def test_the_reviewer_denies_glob(self, briefing: ReviewBriefing) -> None:
+        for role in reviewers_for(briefing):
+            assert 'Glob' in role.disallowed_tools, role.name
+
+    def test_the_blocker_severity_checker_denies_glob(self) -> None:
+        assert 'Glob' in BLOCKER_SEVERITY_CHECKER.disallowed_tools

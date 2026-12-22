@@ -559,6 +559,37 @@ def _codex_confinement(allowed_tools, disallowed_tools) -> list[str]:
     return argv[argv.index('--json') + 1:argv.index('-')]
 
 
+@pytest.mark.asyncio
+class TestCodexSpawnOfTheDerivedRoleDenies:
+    """PRD tool-surface-slimming §5 row 9: the derived MCP denies (task 14137)
+    leave codex's confinement as it was and are reported as dropped specs."""
+
+    @pytest.mark.parametrize(('role', 'expected'), [
+        (IMPLEMENTER, _CODEX_BYPASS), (REVIEWER_COMPREHENSIVE, _CODEX_READ_ONLY),
+    ], ids=['implementer', 'reviewer_comprehensive'])
+    async def test_confinement_holds_and_the_warning_names_an_mcp_deny(
+        self, role, expected, tmp_path, caplog,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
+        run = AsyncMock(return_value=SubprocessResult(
+            stdout='', stderr='', returncode=0, duration_ms=1,
+        ))
+        await invoke_agent(
+            prompt='p', system_prompt='s', cwd=tmp_path, backend='codex',
+            model='gpt-6-astra', allowed_tools=role.allowed_tools,
+            disallowed_tools=role.disallowed_tools, runner=run,
+        )
+        argv = run.call_args.args[0]
+        dropped = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.agents.invoke' and r.levelno == logging.WARNING
+            and 'codex backend: dropped tool spec(s)' in r.getMessage()
+        ]
+
+        assert argv[argv.index('--json') + 1:argv.index('-')] == expected
+        assert any('mcp__fused-memory__delete_memory' in m for m in dropped), dropped
+
+
 class TestCodexConfinement:
     """A role's tool lists collapse onto codex's one confinement lever: a
     role that cannot write runs `-s read-only`; anything else keeps the
