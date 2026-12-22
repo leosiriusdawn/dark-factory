@@ -2093,9 +2093,9 @@ class TestParseMetadataFailurePolicy:
         line. RED until ``'merge_lane'`` is added to
         ``_BLESSED_METADATA_KEYS``.
 
-        The blessing ground and the carrier census live in the frozenset
-        entry's own comment, which is their single in-repo copy; this
-        docstring cites it rather than restating the figures.
+        The blessing ground is the key's docs/task-authoring.md §8 Tier-A row
+        and the `merge_lane` paragraph below it; the carrier census is in
+        commit history, and this docstring does not restate the figures.
 
         The parametrized
         test_every_blessed_metadata_key_individually_suppresses_unknown_key_warning
@@ -2222,8 +2222,8 @@ class TestParseMetadataFailurePolicy:
     def test_merge_lane_stamp_metadata_key_is_blessed(self, key, value):
         """Merge-lane machine stamps are blessed rather than x_-renamed (task 5281).
 
-        Their census and rationale have one copy, the `_BLESSED_METADATA_KEYS`
-        comment in shared/src/shared/task_metadata.py.
+        Their rationale is their docs/task-authoring.md §8 Tier-A rows and the
+        "Known gaps" entry for them; their census is in commit history.
         """
         model, warnings = parse_metadata({key: value}, direction='read')
         offending = [w for w in warnings if w.code == 'unknown_key' and w.field == key]
@@ -2405,10 +2405,10 @@ class TestParseMetadataFailurePolicy:
         `always_escalates`. That is exactly the profile
         docs/task-authoring.md §8 "Promoting a convention" prescribes blessing
         for: a load-bearing, stable, machine-written convention with live code
-        readers. The point-in-time census behind the ruling is transcribed
-        ONCE, beside the frozenset entry in shared/src/shared/task_metadata.py,
-        and deliberately not restated here — a measurement kept in three
-        places ages into two stale copies.
+        readers. The point-in-time census behind the ruling is in commit
+        history (see docs/task-authoring.md §8 "Tier-A: blessed keys") and is
+        deliberately not restated here — a measurement kept in three places
+        ages into two stale copies.
 
         Blessed rather than promoted to a typed field, which is the non-obvious
         half: the note on `operational_mode` in shared/src/shared/task_metadata.py
@@ -2544,11 +2544,11 @@ class TestParseMetadataFailurePolicy:
         dead would be wrong in exactly the way those entries already warn
         against.
 
-        The census figures, the reader verdict and the bless-not-retire /
-        bless-not-type rulings are transcribed ONCE, beside the frozenset entry
-        in shared/src/shared/task_metadata.py, and deliberately not restated
-        here — a point-in-time measurement kept in three places ages into two
-        stale copies.
+        The reader verdict and the bless-not-retire / bless-not-type rulings
+        are its docs/task-authoring.md §8 Tier-A row and "Known gaps" entry;
+        the census figures are in commit history. None is restated here — a
+        point-in-time measurement kept in three places ages into two stale
+        copies.
 
         RED until 'related_tasks' is added to _BLESSED_METADATA_KEYS: on the
         base tree parse_metadata returns unknown_key for it (measured, not
