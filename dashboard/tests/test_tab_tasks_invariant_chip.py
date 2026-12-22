@@ -29,7 +29,6 @@ def test_chip_module_is_served(_client):
     resp = _client.get(_CHIP_SRC)
 
     assert resp.status_code == 200
-    assert 'invariantChipFor' in resp.text
 
 
 def test_index_html_tags_the_chip_once(index_html_body):

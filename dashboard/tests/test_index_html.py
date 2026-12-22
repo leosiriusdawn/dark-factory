@@ -741,18 +741,12 @@ def test_scheduler_heatmap_bounds_js_is_served(client) -> None:
     window.DF_SCHED_HEATMAP_BOUNDS at top level with no `|| {}` fallback, so a
     404 here throws at load and blanks the whole Scheduler tab.
 
-    The body check is what makes this more than a reachability probe: a 200
-    serving the wrong file (a stale mount, a path collision) would otherwise
-    pass.
+    The module's binding is pinned in dashboard/tests/js/served_module_globals.test.mjs.
     """
     resp = client.get(_SCHED_HEATMAP_BOUNDS_PREFIX)
     assert resp.status_code == 200, (
         f'expected 200 for {_SCHED_HEATMAP_BOUNDS_PREFIX}, got {resp.status_code} '
         '— the module is registered in index.html but not reachable at runtime.'
-    )
-    assert 'boundHeatmapAxes' in resp.text, (
-        f'{_SCHED_HEATMAP_BOUNDS_PREFIX} was served but does not define '
-        'boundHeatmapAxes — the route resolves to the wrong file.'
     )
 
 

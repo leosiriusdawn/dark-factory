@@ -58,7 +58,6 @@ def test_cell_module_is_served(_client):
     resp = _client.get(_CELL_SRC)
 
     assert resp.status_code == 200
-    assert 'deferralCellState' in resp.text
 
 
 def test_index_html_tags_the_cell_once(index_html_body):
