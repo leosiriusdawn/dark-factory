@@ -11,17 +11,11 @@ interceptor directly gets the backend floor's ``AppendUnsupportedFieldError``,
 rendered by ``mcp_tool_errors`` as ``{'error': str(e), 'error_type':
 'AppendUnsupportedFieldError'}`` naming the offending field.
 
-That shape is NOT produced by the backend guard alone. It is the product of two
-further hops the backend tests cannot see:
-
-1. ``TaskInterceptor.update_task`` must let the exception propagate RAW. Its
-   only ``except`` catches the two write-authority errors and converts them via
-   ``to_error_dict()``; adding ``AppendUnsupportedFieldError`` to that clause
-   would turn the raise into a dict and silently change that in-process reply
-   with the whole backend suite still green.
-2. ``@mcp_tool_errors()`` must be the thing that converts it, yielding
-   ``{'error': str(e), 'error_type': type(e).__name__}`` — the tool body itself
-   wraps the interceptor call in no ``try``.
+That shape is NOT produced by the backend guard alone: it is the product of
+``TaskInterceptor.update_task``, which returns every exception raised through
+the backend write as ``shared.mcp_envelope.error_envelope`` (task 9195), the
+same keys ``@mcp_tool_errors()`` answers, so the in-process caller and the
+wire see one reply.
 
 So this module drives a REAL ``SqliteTaskBackend`` behind a REAL
 ``TaskInterceptor``, and composes the real ``mcp_tool_errors`` decorator over a
@@ -41,10 +35,6 @@ import pytest
 import pytest_asyncio
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.backends.task_backend_errors import (
-    AppendUnsupportedFieldError,
-    NoFieldsToUpdateError,
-)
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
@@ -92,24 +82,21 @@ async def stack(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_rejection_propagates_raw_through_the_interceptor(stack):
-    """Hop 1: the interceptor must NOT convert this raise into a dict.
+async def test_rejection_is_returned_by_the_interceptor_as_the_wire_reply(stack):
+    """Hop 1: the in-process caller gets the dict ``mcp_tool_errors`` would answer.
 
-    Catching it in the write-authority ``except`` clause would return a
-    rejection dict instead, and ``mcp_tool_errors`` would never see the
-    exception — so the ``error_type`` both agent-facing surfaces advertise
-    would silently disappear while every backend test stayed green.
+    Before task 9195 the interceptor let this raise propagate raw and only the
+    decorator rendered it; now the interceptor renders it itself, with the
+    same ``error_type``, and the error still names the offending field.
     """
     interceptor, backend, project_root = stack
 
-    with pytest.raises(AppendUnsupportedFieldError) as exc:
-        await interceptor.update_task(
-            '1', project_root, description=_ADDENDUM, text_mode='append',
-        )
-
-    assert exc.value.fields == ('description',), (
-        f'the raised error must name the offending field; got {exc.value.fields!r}'
+    result = await interceptor.update_task(
+        '1', project_root, description=_ADDENDUM, text_mode='append',
     )
+
+    assert result['error_type'] == 'AppendUnsupportedFieldError', result
+    assert "'append' write to description:" in result['error'], result
     task = await backend.get_task('1', project_root=project_root)
     assert task['description'] == _ORIGINAL_DESCRIPTION, (
         f'original description must survive the rejected write; got: '
@@ -155,19 +142,18 @@ async def test_wire_reply_is_the_shape_agents_are_told_to_expect(stack):
 
 
 @pytest.mark.asyncio
-async def test_fieldless_update_propagates_raw_and_renders_as_error_type(stack):
-    """Task 4867: the no-mutating-field refusal takes the SAME two hops.
+async def test_fieldless_update_renders_as_error_type(stack):
+    """Task 4867: the no-mutating-field refusal takes the SAME path.
 
-    A fieldless ``update_task`` raises ``NoFieldsToUpdateError`` out of the
-    interceptor (no ``to_error_dict`` conversion) and
-    ``mcp_tool_errors`` renders it as ``error_type='NoFieldsToUpdateError'``,
-    the false-success reply (``updated: True``) it replaces never appearing.
+    A fieldless ``update_task`` answers ``error_type='NoFieldsToUpdateError'``
+    in process and through ``mcp_tool_errors`` alike, the false-success reply
+    (``updated: True``) it replaces never appearing.
     """
     interceptor, backend, project_root = stack
     before = await backend.get_task('1', project_root=project_root)
 
-    with pytest.raises(NoFieldsToUpdateError):
-        await interceptor.update_task('1', project_root, text_mode='replace')
+    in_process = await interceptor.update_task('1', project_root, text_mode='replace')
+    assert in_process['error_type'] == 'NoFieldsToUpdateError', in_process
 
     @mcp_tool_errors('update_task')
     async def update_task_tool(**kwargs):

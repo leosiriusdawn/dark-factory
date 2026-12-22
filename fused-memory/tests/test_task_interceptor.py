@@ -12449,8 +12449,8 @@ async def test_journaled_write_logs_failure_row(
         interceptor = TaskInterceptor(failing_tm, reconciler, event_buffer)
         interceptor.set_write_journal(journal)
 
-        with pytest.raises(TaskmasterError):
-            await interceptor.update_task('1', '/project', prompt='x')
+        refused = await interceptor.update_task('1', '/project', prompt='x')
+        assert refused['error_type'] == 'TaskmasterError', refused
 
         async with journal._require_access().connection.execute(
             "SELECT COUNT(*) FROM write_ops WHERE operation = 'update_task'",

@@ -650,9 +650,9 @@ class MetadataTooDeepError(TaskmasterError):
     The write is refused and nothing is written: the stored metadata,
     ``done_provenance`` included, is left unchanged. Keeps the
     ``TASKMASTER_TOOL_ERROR`` code. Like :class:`AppendUnsupportedFieldError`
-    it has no ``to_error_dict()`` and reaches callers raw through
-    ``server/tool_errors.py::mcp_tool_errors``, which reports its declared
-    code, ``McpErrorType.METADATA_TOO_DEEP``.
+    it has no ``to_error_dict()``: ``TaskInterceptor.update_task`` returns it
+    as ``shared.mcp_envelope.error_envelope``, its declared code
+    ``McpErrorType.METADATA_TOO_DEEP``.
 
     Attributes:
         task_id: The task the rejected write targeted (``None`` if not supplied).
@@ -690,8 +690,8 @@ class AppendUnsupportedFieldError(TaskmasterError):
     discrimination and so the MCP boundary reports its declared
     ``error_type`` code, ``McpErrorType.APPEND_UNSUPPORTED_FIELD``. Deliberately has no
     ``to_error_dict()`` — unlike the two write-authority errors above it has
-    no historical ``success: False`` wire shape to reproduce, and it reaches
-    callers by propagating raw to ``server/tool_errors.py::mcp_tool_errors``.
+    no historical ``success: False`` wire shape to reproduce, so
+    ``TaskInterceptor.update_task`` returns it as ``shared.mcp_envelope.error_envelope``.
 
     Attributes:
         fields: The offending replace-only field name(s), in
@@ -734,9 +734,11 @@ class NoFieldsToUpdateError(TaskmasterError):
     (``update_task``, ``stamp_audit_metadata``), so callers branch on one type.
 
     Keeps ``code='TASKMASTER_TOOL_ERROR'`` and, like
-    :class:`AppendUnsupportedFieldError`, has no ``to_error_dict()``: it
-    reaches callers by propagating raw to ``server/tool_errors.py::mcp_tool_errors``,
-    which reports its declared code, ``McpErrorType.NO_FIELDS_TO_UPDATE``.
+    :class:`AppendUnsupportedFieldError`, has no ``to_error_dict()``:
+    ``TaskInterceptor.update_task`` returns it as
+    ``shared.mcp_envelope.error_envelope``, and from ``stamp_audit_metadata`` it
+    propagates to ``server/tool_errors.py::mcp_tool_errors``, which answers the
+    same keys, its declared code ``McpErrorType.NO_FIELDS_TO_UPDATE``.
 
     Attributes:
         operation: The writer that refused the call, e.g. ``'update_task'``.
