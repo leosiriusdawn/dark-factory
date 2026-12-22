@@ -3,7 +3,8 @@
 Rows 10 and 10b of ``plans/review-all-s1-one-escalation-filing-entry-point-prd.md``
 for the server-hosted filers with no subject test file of their own: the
 amendment-truncation and root-cause over-fold storm reports, and
-promote_to_l2's create step.  Each filer gets a golden test (the persisted
+promote_to_l2's create step (driven over real HTTP with the watcher's own
+connection headers, the way the supervised watcher calls it).  Each filer gets a golden test (the persisted
 record's fields but id and timestamp, as written before the move) and a door
 test (``record_submit_callers`` lists only ``escalation.filing`` for the write).
 
@@ -13,16 +14,19 @@ about the filing door's callers, not the tools' behaviour.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _escalation_http import escalation_http_call
 from _filing_tools import call_promote
 from _pending_tool_fixtures import _file
 from _submit_callers import record_submit_callers
 from _tool_calls import call_tool
 
 from escalation.amendments import MAX_AMENDMENTS
+from escalation.authority import watcher_connection_headers
 from escalation.dedupe import DedupeConfig
 from escalation.models import Amendment, Escalation, Sentinel
 from escalation.queue import EscalationQueue
@@ -171,3 +175,154 @@ class TestRootCauseOverfold:
 
         assert len(_by_task(queue, Sentinel.L2_ROOT_CAUSE_OVERFOLD.value)) == 1
         assert callers == ['escalation.filing']
+
+
+# ---------------------------------------------------------------------------
+# Row 10b: promote_to_l2's create step, over real HTTP as the watcher.
+# ---------------------------------------------------------------------------
+
+
+def _members(queue: EscalationQueue, task_id: str, n: int = 2, *, severity: str = 'blocking') -> list[str]:
+    return [_file(queue, task_id, level=1, severity=severity).id for _ in range(n)]
+
+
+async def _promote(base_url: str, **overrides: Any) -> dict[str, Any]:
+    return await escalation_http_call(
+        base_url, 'promote_to_l2', headers=watcher_connection_headers(),
+        **{**_PROMOTE, **overrides},
+    )
+
+
+def _pending_l2(queue: EscalationQueue) -> list[Escalation]:
+    return [e for e in queue.get_pending() if e.level == 2]
+
+
+async def _serve(serve_escalation_mcp, queue_dir: Path, **kw: Any) -> tuple[str, Any, EscalationQueue]:
+    """Start a server from a worker thread: the fixture's readiness check runs its own event loop."""
+    return await asyncio.to_thread(serve_escalation_mcp, queue_dir, **kw)
+
+
+async def _claimant(task_id: str) -> str | None:
+    return 'run-9/sess-9/pid=9'
+
+
+async def _done(task_id: str) -> str | None:
+    return 'done'
+
+
+@pytest.mark.medium  # real localhost HTTP: the watcher's headers only resolve under an ASGI request
+class TestPromoteToL2Create:
+    async def test_a_watcher_cluster_is_created_at_level_2_unchanged(self, tmp_path: Path, serve_escalation_mcp):
+        queue_dir = tmp_path / 'esc'
+        members = _members(EscalationQueue(queue_dir), 't-1')
+        base_url, _, queue = await _serve(serve_escalation_mcp, queue_dir, task_claimant_lookup=_claimant)
+
+        response = await _promote(base_url, member_ids=members, root_cause='  Bad merge strategy  ')
+
+        assert response['status'] == 'created', response
+        assert response['members'] == members
+        assert response['severity'] == 'blocking'
+        record = queue.get(response['id'])
+        assert record is not None
+        assert record.task_id == 't-1'
+        assert record.level == 2
+        assert record.status == 'pending'
+        assert record.severity == 'blocking'
+        assert record.agent_role == 'escalation-watcher-auto'
+        assert record.category == 'design_concern'
+        assert record.summary == _PROMOTE['summary']
+        assert '[downgraded:' not in record.summary
+        assert record.detail == _PROMOTE['evidence']
+        assert record.members == members
+        assert record.root_cause == 'Bad merge strategy'
+        assert record.options == _PROMOTE['options']
+        assert record.filing_claimant_run_id is None
+
+    async def test_an_explicit_critical_is_kept_without_a_downgrade(self, tmp_path: Path, serve_escalation_mcp):
+        queue_dir = tmp_path / 'esc'
+        members = _members(EscalationQueue(queue_dir), 't-1')
+        base_url, _, queue = await _serve(serve_escalation_mcp, queue_dir)
+
+        response = await _promote(base_url, member_ids=members, severity='critical')
+
+        assert response['status'] == 'created', response
+        record = queue.get(response['id'])
+        assert record is not None
+        assert (record.level, record.severity) == (2, 'critical')
+        assert '[downgraded:' not in record.summary
+
+    async def test_the_create_is_written_by_the_filing_door(
+        self, tmp_path: Path, serve_escalation_mcp, monkeypatch: pytest.MonkeyPatch,
+    ):
+        queue_dir = tmp_path / 'esc'
+        members = _members(EscalationQueue(queue_dir), 't-1')
+        base_url, _, _ = await _serve(serve_escalation_mcp, queue_dir)
+        callers = record_submit_callers(monkeypatch)
+
+        response = await _promote(base_url, member_ids=members)
+
+        assert response['status'] == 'created', response
+        assert callers == ['escalation.filing']
+
+    async def test_the_same_root_cause_again_folds_into_the_first_l2(self, tmp_path: Path, serve_escalation_mcp):
+        queue_dir = tmp_path / 'esc'
+        seed = EscalationQueue(queue_dir)
+        first_members, more = _members(seed, 't-1'), _members(seed, 't-2')
+        base_url, _, queue = await _serve(serve_escalation_mcp, queue_dir)
+
+        created = await _promote(base_url, member_ids=first_members)
+        updated = await _promote(base_url, task_id='t-2', member_ids=more)
+
+        assert created['status'] == 'created', created
+        assert updated['status'] == 'updated', updated
+        assert updated['id'] == created['id']
+        [l2] = _pending_l2(queue)
+        assert l2.members == first_members + more
+
+    async def test_a_done_subject_still_gets_a_pending_l2(self, tmp_path: Path, serve_escalation_mcp):
+        queue_dir = tmp_path / 'esc'
+        members = _members(EscalationQueue(queue_dir), 't-1')
+        base_url, _, queue = await _serve(serve_escalation_mcp, queue_dir, task_status_lookup=_done)
+
+        response = await _promote(base_url, member_ids=members)
+
+        assert response['status'] == 'created', response
+        record = queue.get(response['id'])
+        assert record is not None
+        assert (record.level, record.status) == (2, 'pending')
+
+    async def test_two_servers_racing_one_root_cause_leave_one_l2(self, tmp_path: Path, serve_escalation_mcp):
+        """Two processes' worth of servers over one queue dir: the cross-process half of row 10b."""
+        queue_dir = tmp_path / 'esc'
+        seed = EscalationQueue(queue_dir)
+        a_members, b_members = _members(seed, 't-a'), _members(seed, 't-b')
+        a_url, _, queue = await _serve(serve_escalation_mcp, queue_dir)
+        b_url, _, _ = await _serve(serve_escalation_mcp, queue_dir)
+
+        responses = await asyncio.gather(
+            _promote(a_url, task_id='t-a', member_ids=a_members, root_cause='One new cause'),
+            _promote(b_url, task_id='t-b', member_ids=b_members, root_cause='One new cause'),
+        )
+
+        assert sorted(r['status'] for r in responses) == ['created', 'updated'], responses
+        [l2] = _pending_l2(queue)
+        assert sorted(l2.members) == sorted(a_members + b_members)
+
+    @pytest.mark.parametrize(('overrides', 'named'), [
+        pytest.param({'summary': ''}, 'summary', id='empty-summary'),
+        pytest.param({'task_id': '__not_a_registered_sentinel__'}, '__not_a_registered_sentinel__', id='dunder'),
+    ])
+    async def test_a_draft_refusal_is_an_error_and_writes_nothing(
+        self, tmp_path: Path, serve_escalation_mcp, overrides: dict[str, Any], named: str,
+    ):
+        queue_dir = tmp_path / 'esc'
+        members = _members(EscalationQueue(queue_dir), 't-1')
+        base_url, _, queue = await _serve(serve_escalation_mcp, queue_dir)
+        before = sorted(p.name for p in queue.queue_dir.rglob('esc-*.json'))
+
+        response = await _promote(base_url, member_ids=members, **overrides)
+
+        assert 'error' in response, response
+        assert named in response['error']
+        assert _pending_l2(queue) == []
+        assert sorted(p.name for p in queue.queue_dir.rglob('esc-*.json')) == before
