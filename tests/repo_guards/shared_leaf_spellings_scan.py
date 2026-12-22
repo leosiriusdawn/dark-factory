@@ -39,13 +39,13 @@ from __future__ import annotations
 
 import ast
 import re
-from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from enum import StrEnum
 from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import NamedTuple
 
+from occurrence_keys import occurrence_keys
 from shared.agent_identity import AGENT_KIND_PREFIXES, AgentKind
 from shared.merge_subject import format_merge_subject
 from shared.project_layout import (
@@ -115,8 +115,19 @@ def _merge_head_and_joiner() -> tuple[str, str]:
     return head, rest.removesuffix(main)
 
 
+def _recon_stage_prefixes() -> tuple[str, ...]:
+    prefixes = tuple(prefix for prefix, kind in AGENT_KIND_PREFIXES if kind is AgentKind.RECON_STAGE)
+    if not prefixes:
+        # An empty alternation compiles to a pattern that matches every shell line.
+        raise RuntimeError(
+            f'shared.agent_identity.AGENT_KIND_PREFIXES has no {AgentKind.RECON_STAGE.value!r} row; '
+            'the recon-stage-prefix family has nothing to match'
+        )
+    return prefixes
+
+
 _MERGE_HEAD, _MERGE_JOINER = _merge_head_and_joiner()
-_RECON_STAGE_PREFIXES = tuple(prefix for prefix, kind in AGENT_KIND_PREFIXES if kind is AgentKind.RECON_STAGE)
+_RECON_STAGE_PREFIXES = _recon_stage_prefixes()
 
 _WHITESPACE = re.compile(r'\s')
 _CLASS_NAME = re.compile(r'[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+')
@@ -161,11 +172,12 @@ def _joined(values: Iterable[str]) -> str | None:
     return ', '.join(dict.fromkeys(values)) or None
 
 
-def _callee_name(func: ast.expr) -> str | None:
-    if isinstance(func, ast.Name):
-        return func.id
-    if isinstance(func, ast.Attribute):
-        return func.attr
+def _terminal_name(node: ast.expr) -> str | None:
+    """The id of a Name, the attr of an Attribute, otherwise None."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
     return None
 
 
@@ -176,11 +188,11 @@ def _is_path_construction(node: ast.AST, owner: ast.AST | None) -> bool:
     if not (isinstance(owner, ast.Call) and any(arg is node for arg in owner.args)):
         return False
     func = owner.func
-    if _callee_name(func) in _PATH_CONSTRUCTORS:
+    if _terminal_name(func) in _PATH_CONSTRUCTORS:
         return True
     if isinstance(func, ast.Attribute) and func.attr == 'joinpath':
         return True
-    return isinstance(func, ast.Attribute) and func.attr == 'join' and _callee_name(func.value) == 'path'
+    return isinstance(func, ast.Attribute) and func.attr == 'join' and _terminal_name(func.value) == 'path'
 
 
 # --------------------------------------------------------------------------- #
@@ -202,13 +214,19 @@ def _directory_store(relpath: str) -> TemplateMatcher:
     return match
 
 
-def _file_store(name: str) -> TemplateMatcher:
-    suffix = '/' + name
+def _file_store_boundary(name: str) -> re.Pattern[str]:
+    """'/<name>' not followed by a word character or '.': a WAL sidecar or URI query still counts.
 
+    The one boundary both a Python template and a shell line are judged by.
+    """
+    return re.compile('/' + re.escape(name) + r'(?![\w.])')
+
+
+def _file_store(name: str, boundary: re.Pattern[str]) -> TemplateMatcher:
     def match(template: str, node: ast.expr, module: _Module) -> str | None:
         if _WHITESPACE.search(template):
             return None
-        if template.endswith(suffix):
+        if boundary.search(template):
             return template
         if template == name and _is_path_construction(node, module.parent(node)):
             return template
@@ -245,7 +263,7 @@ def _is_error_type_key(node: ast.expr) -> bool:
 def _is_error_type_operand(node: ast.expr) -> bool:
     """``error_type``, ``x.error_type``, ``x['error_type']`` or ``x.get('error_type', ...)``."""
     if isinstance(node, ast.Name | ast.Attribute):
-        return _callee_name(node) == _ERROR_TYPE
+        return _terminal_name(node) == _ERROR_TYPE
     if isinstance(node, ast.Subscript):
         return _is_error_type_key(node.slice)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'get':
@@ -307,10 +325,10 @@ def _directory_store_rule(relpath: str) -> _Rule:
 
 
 def _file_store_rule(store: Callable[[StrPath], object]) -> _Rule:
-    """In a shell line: '/<name>' not followed by a word character or '.'."""
+    """A Python template and a shell line share one boundary, see :func:`_file_store_boundary`."""
     name = _store_name(store)
-    line = re.compile('/' + re.escape(name) + r'(?![\w.])')
-    return _Rule(_PROJECT_LAYOUT_HOME, _OnTemplate(_file_store(name)), line)
+    boundary = _file_store_boundary(name)
+    return _Rule(_PROJECT_LAYOUT_HOME, _OnTemplate(_file_store(name, boundary)), boundary)
 
 
 _MERGE_LINE = re.compile(re.escape(_MERGE_HEAD) + r'(?:[\w.-]+/|\$\{?\w+\}?' + re.escape(_MERGE_JOINER) + ')')
@@ -459,7 +477,12 @@ _EXCLUDED_TOP = 'plans'
 
 
 def in_scope(relpath: str) -> bool:
-    """True for a tracked non-test ``.py`` or ``.sh`` file outside ``plans/``."""
+    """True for a tracked non-test ``.py`` or ``.sh`` file outside ``plans/``.
+
+    A file under a ``tests`` or ``test`` directory is a test file. Outside one,
+    only a ``.py`` is a test file by its name (``test_*.py``, ``*_test.py``,
+    ``conftest.py``); a ``test_*.sh`` scaffold there is scanned.
+    """
     path = PurePosixPath(relpath)
     if path.suffix not in _SCANNED_SUFFIXES or path.parts[0] == _EXCLUDED_TOP:
         return False
@@ -470,14 +493,13 @@ def in_scope(relpath: str) -> bool:
 
 
 def finding_keys(findings: Iterable[Finding]) -> list[str]:
-    """``<relpath>::<family>::<literal>`` per finding, the n-th repeat suffixed ``#<n>``; no line numbers."""
-    seen: Counter[str] = Counter()
-    keys = []
-    for finding in findings:
-        key = f'{finding.relpath}::{finding.family}::{finding.literal}'
-        seen[key] += 1
-        keys.append(key if seen[key] == 1 else f'{key}#{seen[key]}')
-    return keys
+    """``<relpath>::<family>::<literal>`` per finding, the n-th repeat suffixed ``#<n>``; no line numbers.
+
+    Built by :func:`occurrence_keys.occurrence_keys`, the helper
+    test_repo_guards_governed_lists.py builds its other governed lists' keys
+    with, so every key in this directory has one shape.
+    """
+    return occurrence_keys((finding.relpath, finding.family, finding.literal) for finding in findings)
 
 
 def describe(finding: Finding) -> str:

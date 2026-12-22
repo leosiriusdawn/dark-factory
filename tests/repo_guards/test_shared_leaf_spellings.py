@@ -72,6 +72,7 @@ def _relpath_of(store: Callable[[StrPath], Path]) -> str:
 _ESCALATIONS = ESCALATION_QUEUE_RELPATH
 _RECON_ESCALATIONS = RECONCILIATION_ESCALATION_QUEUE_RELPATH
 _RUNS_DB = _relpath_of(runs_db)
+_RUNS_DB_NAME = PurePosixPath(_RUNS_DB).name
 _TASKS_DB_PARTS = PurePosixPath(_relpath_of(tasks_db)).parts
 _SCHEDULER_STATE = _relpath_of(scheduler_state_json)
 _OVERRIDES_DB_NAME = PurePosixPath(_relpath_of(scheduler_overrides_db)).name
@@ -81,8 +82,8 @@ _MERGE_HEAD = format_merge_subject('BRANCH-SENTINEL', 'MAIN-SENTINEL').partition
 _LANDING_TEMPLATE = format_merge_subject('{branch}', '{main}')
 _REVERSE_TEMPLATE = format_merge_subject('main', '{branch}')
 
+#: Every recon-stage spelling, however many agent_identity declares; each gets its own seeded rows.
 _RECON_PREFIXES = tuple(prefix for prefix, kind in AGENT_KIND_PREFIXES if kind is AgentKind.RECON_STAGE)
-_RECON_PREFIX, _RECON_ALIAS_PREFIX = _RECON_PREFIXES
 
 _PREAMBLE = '"""A seeded module."""\nimport os\n'
 _SEEDED_LINE = 3
@@ -124,6 +125,24 @@ _SEEDED_ROWS: tuple[tuple[str, Family, str, str], ...] = (
         _RUNS_DB,
     ),
     (
+        'runs-db-wal-sidecar',
+        Family.RUNS_DB_PATH,
+        f'WAL = {_RUNS_DB + "-wal"!r}',
+        _RUNS_DB + '-wal',
+    ),
+    (
+        'runs-db-sqlite-uri',
+        Family.RUNS_DB_PATH,
+        "uri = f'file:{d}/" + _RUNS_DB_NAME + "?mode=ro'",
+        'file:{}/' + _RUNS_DB_NAME + '?mode=ro',
+    ),
+    (
+        'runs-db-joinpath',
+        Family.RUNS_DB_PATH,
+        f'p = d.joinpath({_RUNS_DB_NAME!r})',
+        _RUNS_DB_NAME,
+    ),
+    (
         'tasks-db-bare-name-construction',
         Family.TASKS_DB_PATH,
         'p = root / ' + ' / '.join(repr(part) for part in _TASKS_DB_PARTS),
@@ -159,17 +178,23 @@ _SEEDED_ROWS: tuple[tuple[str, Family, str, str], ...] = (
         f"s = f'{_LANDING_TEMPLATE}'",
         _LANDING_TEMPLATE.replace('{branch}', '{}').replace('{main}', '{}'),
     ),
-    (
-        'recon-stage-startswith',
-        Family.RECON_STAGE_PREFIX,
-        f'ok = agent_id.startswith({_RECON_PREFIX!r})',
-        _RECON_PREFIX,
+    *(
+        (
+            f'recon-stage-startswith-{prefix.strip("-")}',
+            Family.RECON_STAGE_PREFIX,
+            f'ok = agent_id.startswith({prefix!r})',
+            prefix,
+        )
+        for prefix in _RECON_PREFIXES
     ),
-    (
-        'recon-stage-startswith-tuple',
-        Family.RECON_STAGE_PREFIX,
-        f"ok = agent_id.startswith(('x-', {_RECON_ALIAS_PREFIX!r}))",
-        _RECON_ALIAS_PREFIX,
+    *(
+        (
+            f'recon-stage-startswith-tuple-{prefix.strip("-")}',
+            Family.RECON_STAGE_PREFIX,
+            f"ok = agent_id.startswith(('x-', {prefix!r}))",
+            prefix,
+        )
+        for prefix in _RECON_PREFIXES
     ),
     (
         'error-type-subscript-eq',
@@ -296,7 +321,8 @@ _SILENT_ROWS: tuple[tuple[str, str], ...] = (
         'store-path-built-from-parts',
         'p = Path(root) / ' + ' / '.join(repr(part) for part in PurePosixPath(_ESCALATIONS).parts),
     ),
-    ('bare-store-label', f'_store_problem({PurePosixPath(_RUNS_DB).name!r}, exc)'),
+    ('bare-store-label', f'_store_problem({_RUNS_DB_NAME!r}, exc)'),
+    ('store-name-continues-as-another-file', f'BAK = {_RUNS_DB + ".bak"!r}'),
     ('server-initialize-reply', "r = {'protocolVersion': v, 'capabilities': {}, 'serverInfo': {'name': 's'}}"),
     ('stdio-server-config-key', "cfg = {'type': 'stdio', 'protocolVersion': v}"),
     ('reverse-merge-subject', "s = f'" + _REVERSE_TEMPLATE + "'"),
@@ -326,6 +352,11 @@ def test_the_recon_queue_is_not_read_as_the_escalation_queue() -> None:
         ('scripts/x.py', True),
         ('fused-memory/scripts/x.py', True),
         ('skills/a/b.sh', True),
+        # Only a .py is excluded by its name; a shell test scaffold outside a
+        # test directory is scanned, while one inside a test directory is not.
+        ('scripts/test_x.sh', True),
+        ('scripts/x_test.sh', True),
+        ('orchestrator/tests/x.sh', False),
         ('orchestrator/tests/x.py', False),
         ('a/test/x.py', False),
         ('test_x.py', False),
@@ -369,14 +400,21 @@ _SHELL_ROWS: tuple[tuple[str, Family, str], ...] = (
     ('escalation-queue', Family.ESCALATION_QUEUE_PATH, f'QUEUE_DIR="$ROOT/{_ESCALATIONS}"'),
     ('recon-queue', Family.RECONCILIATION_ESCALATION_QUEUE_PATH, f'Q="$ROOT/{_RECON_ESCALATIONS}"'),
     ('runs-db', Family.RUNS_DB_PATH, f'DB="${{1:-$ROOT/{_RUNS_DB}}}"'),
+    ('runs-db-wal-sidecar', Family.RUNS_DB_PATH, f'rm -f "$D/{_RUNS_DB_NAME}-wal"'),
     ('tasks-db', Family.TASKS_DB_PATH, f'sqlite3 "$ROOT/{"/".join(_TASKS_DB_PARTS)}"'),
     ('scheduler-state', Family.SCHEDULER_STATE_JSON_PATH, f'cat "$D/{PurePosixPath(_SCHEDULER_STATE).name}"'),
     ('overrides-db', Family.SCHEDULER_OVERRIDES_DB_PATH, f'"$D/{_OVERRIDES_DB_NAME}"'),
     ('park-eviction-db', Family.PARK_EVICTION_REQUESTS_DB_PATH, f'"$D/{_PARK_EVICTION_DB_NAME}"'),
     ('merge-grep-vars', Family.MERGE_SUBJECT, f'--grep="{format_merge_subject("${branch}", "${MAIN_BRANCH}")}" \\'),
     ('merge-grep-branch-prefix', Family.MERGE_SUBJECT, f"--grep='^{_MERGE_HEAD}task/'"),
-    ('recon-stage-glob', Family.RECON_STAGE_PREFIX, f'case "$a" in {_RECON_PREFIX}*)'),
-    ('recon-stage-anchored-regex', Family.RECON_STAGE_PREFIX, f"grep '^{_RECON_ALIAS_PREFIX}'"),
+    *(
+        (f'recon-stage-glob-{prefix.strip("-")}', Family.RECON_STAGE_PREFIX, f'case "$a" in {prefix}*)')
+        for prefix in _RECON_PREFIXES
+    ),
+    *(
+        (f'recon-stage-anchored-regex-{prefix.strip("-")}', Family.RECON_STAGE_PREFIX, f"grep '^{prefix}'")
+        for prefix in _RECON_PREFIXES
+    ),
     ('error-type-jq', Family.ERROR_TYPE_LITERAL, f"jq -e '.error_type == \"{McpErrorType.TASK_NOT_FOUND.value}\"'"),
     (
         'mcp-initialize-body',
@@ -422,7 +460,8 @@ def test_a_shell_line_is_one_finding_per_family_however_often_it_matches() -> No
         pytest.param(f'# QUEUE_DIR="$ROOT/{_ESCALATIONS}"\n', id='comment'),
         pytest.param(f'    # sqlite3 "$ROOT/{_RUNS_DB}"\n', id='indented-comment'),
         pytest.param(f'#!/opt/{_ESCALATIONS}/bash\n', id='shebang'),
-        pytest.param(f'echo "reading {PurePosixPath(_RUNS_DB).name}"\n', id='store-name-without-separator'),
+        pytest.param(f'echo "reading {_RUNS_DB_NAME}"\n', id='store-name-without-separator'),
+        pytest.param(f'cp "$D/{_RUNS_DB_NAME}.bak" .\n', id='store-name-continues-as-another-file'),
     ],
 )
 def test_a_shell_comment_or_bare_label_is_silent(text: str) -> None:

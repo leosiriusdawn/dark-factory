@@ -7,9 +7,6 @@ live container, so a container that grows an entry fails this suite at
 collection until the new entry has a disposition.
 """
 
-from collections import Counter
-from collections.abc import Iterable
-
 import config_dir_archival_allowlist
 import governed_list_agreement
 import loop_blocking_allowlist
@@ -17,6 +14,7 @@ import pytest
 import shared_leaf_spellings_allowlist
 import silent_fallthrough_allowlist
 import test_design_invariants_consistency as design_invariants_consistency
+from occurrence_keys import occurrence_keys
 from shared.governed_exceptions import (
     Debt,
     Disposition,
@@ -27,17 +25,6 @@ from shared.governed_exceptions import (
 )
 
 pytestmark = [pytest.mark.whole_tree_guard]
-
-
-def _occurrence_keys(sites: Iterable[tuple[str, ...]]) -> list[str]:
-    """One key per site, the n-th repeat of an identical site suffixed '#<n>'."""
-    seen: Counter[str] = Counter()
-    keys = []
-    for site in sites:
-        key = '::'.join(site)
-        seen[key] += 1
-        keys.append(key if seen[key] == 1 else f'{key}#{seen[key]}')
-    return keys
 
 
 DESIGN_INVARIANT_PINNED_SITES_LIST = governed_exceptions(
@@ -57,7 +44,7 @@ SILENT_FALLTHROUGH_ALLOWLIST = governed_exceptions(
     'tests.repo_guards.silent_fallthrough_allowlist.ALLOWLIST_ENTRIES',
     'A pre-existing site that swallows an error into an empty value or a discarded '
     'error slot, tolerated by the silent-fallthrough gate until it is fixed.',
-    _occurrence_keys(entry[:3] for entry in silent_fallthrough_allowlist.ALLOWLIST_ENTRIES),
+    occurrence_keys(entry[:3] for entry in silent_fallthrough_allowlist.ALLOWLIST_ENTRIES),
     default=Debt(TaskRef(7139)),
     default_covers=11,
 )
@@ -72,7 +59,7 @@ CONFIG_DIR_ARCHIVAL_EXCEPTIONS = governed_exceptions(
     'tests.repo_guards.config_dir_archival_allowlist.AUDITED_SITES',
     'A TaskConfigDir construction site whose dir is destroyed without its transcripts '
     'being archived first, either by design or as a recorded gap.',
-    _occurrence_keys((site['path'], site['qualname']) for site in _UNARCHIVED_CONFIG_DIR_SITES),
+    occurrence_keys((site['path'], site['qualname']) for site in _UNARCHIVED_CONFIG_DIR_SITES),
     default=Policy('inv12-config-dir-unarchived-by-design'),
     default_covers=4,
 )
@@ -83,7 +70,7 @@ LOOP_BLOCKING_LEDGER = governed_exceptions(
     'A coroutine call site in fused-memory/src that reaches a blocking primitive on the '
     'event loop thread, tolerated by the INV-8 loop-blocking gate with a recorded '
     'justification until it is offloaded.',
-    _occurrence_keys(row[:3] for row in loop_blocking_allowlist.AUDITED_SITES),
+    occurrence_keys(row[:3] for row in loop_blocking_allowlist.AUDITED_SITES),
     dispositions={
         'fused-memory/src/fused_memory/middleware/task_curator.py::TaskCurator._invoke_curator::2be781b317a0': Debt(TaskRef(7572)),
         'fused-memory/src/fused_memory/server/main.py::run_server::91313b9744f3': Debt(TaskRef(10518)),
@@ -162,7 +149,7 @@ def _config_dir_mismatch(disposition: str, key: str) -> str | None:
 
 
 def test_repeated_sites_keep_distinct_keys() -> None:
-    assert _occurrence_keys([('a.py', 'f', 'h'), ('a.py', 'f', 'h'), ('b.py', 'g', 'h')]) == [
+    assert occurrence_keys([('a.py', 'f', 'h'), ('a.py', 'f', 'h'), ('b.py', 'g', 'h')]) == [
         'a.py::f::h',
         'a.py::f::h#2',
         'b.py::g::h',
