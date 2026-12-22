@@ -78,6 +78,7 @@ from fused_memory.backends.task_backend_errors import (
     DependencyCycle,
     DuplicateCandidateKeyError,
     FollowupItemsRefusedError,
+    IllegalTransitionError,
     LeakedEnvelopeMarkupError,
     LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
@@ -2471,25 +2472,33 @@ class TaskInterceptor:
             # engages for recon-stage writes once a filer is wired
             # (set_lifecycle_reset_filer) — with no filer (the default),
             # this is the pre-existing inline write, byte-identical.
-            if is_recon_stage_write and self._lifecycle_reset_filer is not None:
-                result: dict[str, Any] = dict(
-                    await guarded_recon_task_write(
-                        task_id=task_id,
-                        project_id=project_id,
-                        op='set_task_status',
-                        get_task=tm.get_task,
-                        do_write=_do_set_task_status_write,
-                        file_finding=self._lifecycle_reset_filer,
-                        project_root=project_root,
-                        tag=tag,
-                        before_task=before,
-                        requested_status=status,
-                        requested_claimant_write='claimant_run_id' in claimant_kwargs,
-                        requested_heartbeat_write='heartbeat_at' in claimant_kwargs,
+            # The backend applies the transition verdict inside its write
+            # unit (sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify);
+            # its refusal is rendered here, and skips the event, promotion
+            # and reconciliation steps. _journal_around has already logged
+            # the backend_op failure row.
+            try:
+                if is_recon_stage_write and self._lifecycle_reset_filer is not None:
+                    result: dict[str, Any] = dict(
+                        await guarded_recon_task_write(
+                            task_id=task_id,
+                            project_id=project_id,
+                            op='set_task_status',
+                            get_task=tm.get_task,
+                            do_write=_do_set_task_status_write,
+                            file_finding=self._lifecycle_reset_filer,
+                            project_root=project_root,
+                            tag=tag,
+                            before_task=before,
+                            requested_status=status,
+                            requested_claimant_write='claimant_run_id' in claimant_kwargs,
+                            requested_heartbeat_write='heartbeat_at' in claimant_kwargs,
+                        )
                     )
-                )
-            else:
-                result = dict(await _do_set_task_status_write())
+                else:
+                    result = dict(await _do_set_task_status_write())
+            except IllegalTransitionError as refusal:
+                return _write_refusal(refusal)
             if interceptor_write_succeeded(result):
                 await self._run_promotion(
                     PromotionStage.ON_TRANSITION,
