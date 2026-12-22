@@ -56,6 +56,7 @@ class EscalationCategory(StrEnum):
     ILLEGAL_DEPLOY_TRANSITION = 'illegal_deploy_transition'
     INFRA_ISSUE = 'infra_issue'
     INTEGRATION_SKEW = 'integration_skew'
+    LANDED_ROW_PARKED_OVERDUE = 'landed_row_parked_overdue'
     LANDING_DETECTOR_GIT_ERROR = 'landing_detector_git_error'
     LIMIT_EXHAUSTED = 'limit_exhausted'
     LINK_HEAL_RUN_REPORT = 'link_heal_run_report'

@@ -1,0 +1,24 @@
+{
+  "task_id": "4646",
+  "reason": "The RC-3 split helper (_settle_preserved_status) and the parked-row collection in reconcile_landed_outbox are net-additive behaviour for task 4646: a parked task's landed row is now kept and handed back for the age bound instead of pruned.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1551,
+      "current": 1554
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::reconcile_landed_outbox",
+      "baseline": 3,
+      "current": 5
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6418,
+      "current": 6421
+    }
+  ]
+}

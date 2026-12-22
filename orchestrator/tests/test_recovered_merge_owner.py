@@ -346,6 +346,7 @@ class TestLandingDrivesTheLandedOutboxDoneWrite:
     @pytest.mark.parametrize('disposition,settled', [
         ('marked_done', Settled.LANDED),
         ('already_done_pruned', Settled.LANDED),
+        ('skipped_parked', Settled.LANDED),
         ('skipped', Settled.LANDING_NOT_DONE),
         ('stale_conflict', Settled.LANDING_NOT_DONE),
         ('delivered_checks_withheld', Settled.LANDING_NOT_DONE),

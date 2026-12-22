@@ -277,6 +277,7 @@ from orchestrator.module_charter import derive_modules, sanitize_files_for_persi
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_SPEC, park_stop_escalation
+from orchestrator.parked_landed_rows import parked_row_ages, sync_parked_rows_l1
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
@@ -14740,7 +14741,9 @@ class Harness:
         :func:`reconcile_landed_outbox`, which resolves each unconsumed row
         to RC-1 (not actually landed → prune, no phantom done), RC-2 (landed
         but not yet marked done → drive the done-write, then prune), or RC-3
-        (already done → prune only, no second done-write).  A no-op when the
+        (terminal → prune only, no second done-write; a parked status keeps
+        its row, which the summary ages and ``parked_landed_rows.py`` bounds
+        with one L1, open while a kept row is overdue).  A no-op when the
         merge worker is absent (disabled / not yet constructed) or has no
         bound ``LandedOutbox``, mirroring
         :meth:`_reap_orphaned_merge_worktrees`'s None-guard.
@@ -14763,20 +14766,29 @@ class Harness:
             self._merge_worker._landed_outbox, self.git_ops, self.scheduler,
             **self._landed_reconcile_guards(),
         )
+        now = time.time()
         logger.info(
             '_reconcile_landed_outbox: pruned_not_landed=%d marked_done=%d '
             'already_done_pruned=%d skipped=%d stale_conflict=%d '
-            'pruned_stale_evidence=%d delivered_checks_withheld=%d errors=%d',
-            report.get('pruned_not_landed', 0),
-            report.get('marked_done', 0),
-            report.get('already_done_pruned', 0),
-            report.get('skipped', 0),
-            report.get('stale_conflict', 0),
+            'pruned_stale_evidence=%d delivered_checks_withheld=%d errors=%d '
+            'skipped_parked=%d parked_ages=%s',
+            report.counts.get('pruned_not_landed', 0),
+            report.counts.get('marked_done', 0),
+            report.counts.get('already_done_pruned', 0),
+            report.counts.get('skipped', 0),
+            report.counts.get('stale_conflict', 0),
             # .get(..., 0) like its siblings: a report dict from an older or
             # foreign reconciler must not abort startup over a telemetry field.
-            report.get('pruned_stale_evidence', 0),
-            report.get('delivered_checks_withheld', 0),
-            report.get('errors', 0),
+            report.counts.get('pruned_stale_evidence', 0),
+            report.counts.get('delivered_checks_withheld', 0),
+            report.counts.get('errors', 0),
+            report.counts.get('skipped_parked', 0),
+            parked_row_ages(report.parked, now=now),
+        )
+        sync_parked_rows_l1(
+            report.parked, now=now,
+            max_age_secs=self.config.landed_outbox.parked_row_max_age_secs,
+            escalation_queue=self._escalation_queue,
         )
 
     async def _landed_dispatch_gate(self, task_id: str) -> bool:
