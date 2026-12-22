@@ -32,10 +32,13 @@ from typing import Any, Generic, TypeVar, get_origin, get_type_hints
 
 import pytest
 import shared.runs_read
+from shared.chain_telemetry import ChainTelemetry
 from shared.cost_store import CostStore
+from shared.merge_outcomes import OutcomeKind
 from shared.run_events import EventType
 from shared.runs_read.events import (
     EventRow,
+    MalformedEventRow,
     events_of_any_type,
     events_of_types,
     first_event_at,
@@ -53,6 +56,14 @@ from shared.runs_read.markers import (
     model_id_first_uses,
     routing_decisions,
     run_code_shas,
+)
+from shared.runs_read.merge_lane import (
+    MergeAttemptRow,
+    TrainThroughputCounts,
+    chain_telemetry_in_window,
+    merge_attempts_in_window,
+    train_lifecycle_events,
+    train_throughput_counts,
 )
 from shared.runs_read.quality import (
     AttemptCost,
@@ -121,6 +132,7 @@ _CODE_SHA = "c" * 40
 _DISCARDED_MODEL_ID = "claude-opus-discarded"
 _RETURNED_MODEL_ID = "claude-opus-returned"
 _RELOAD_CHANGE = {"effort.reviewer": {"old": "high", "new": "xhigh"}}
+_MERGE_DURATION_MS = 4321
 
 
 T = TypeVar("T")
@@ -165,6 +177,32 @@ def _check_latest_event_per_task(latest: Mapping[str, datetime]) -> None:
 
 def _check_tasks_with_event(tasks: frozenset[str]) -> None:
     assert tasks == frozenset({_TASK})
+
+
+def _check_merge_attempts(rows: list[MergeAttemptRow]) -> None:
+    (row,) = rows
+    assert row.outcome is OutcomeKind.done
+    assert (row.task_id, row.run_id, row.train_id) == (_TASK, _RUN_ID, None)
+    assert row.duration_ms == _MERGE_DURATION_MS
+    assert row.timestamp.tzinfo is not None
+
+
+def _check_train_lifecycle_events(rows: list[EventRow]) -> None:
+    assert [r.event_type for r in rows] == [EventType.train_merged] * 2
+    assert [r.id for r in rows] == sorted((r.id for r in rows), reverse=True)
+    assert rows[1].data["member_task_ids"] == [_TASK, _TRAIN_MEMBER]
+
+
+def _check_train_throughput_counts(counts: TrainThroughputCounts) -> None:
+    assert counts == TrainThroughputCounts(
+        trains_landed=2, tasks_landed_via_trains=2, solo_done=1,
+        train_cas_retries=0, solo_cas_retries=0,
+    )
+
+
+def _check_chain_telemetry(telemetry: ChainTelemetry) -> None:
+    assert telemetry.deep_verifies == 1
+    assert telemetry.items_landed_via_chain == 1
 
 
 def _check_task_results(rows: list[TaskResultRow]) -> None:
@@ -320,6 +358,22 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.events.first_event_at": _Row(
         build=first_event_at, check_real=_check_epoch,
     ),
+    "shared.runs_read.merge_lane.merge_attempts_in_window": _Row(
+        build=lambda: merge_attempts_in_window(since=_LONG_AGO),
+        check_real=_check_merge_attempts,
+    ),
+    "shared.runs_read.merge_lane.train_lifecycle_events": _Row(
+        build=lambda: train_lifecycle_events(since=_LONG_AGO, limit=50),
+        check_real=_check_train_lifecycle_events,
+    ),
+    "shared.runs_read.merge_lane.train_throughput_counts": _Row(
+        build=lambda: train_throughput_counts(since=_LONG_AGO),
+        check_real=_check_train_throughput_counts,
+    ),
+    "shared.runs_read.merge_lane.chain_telemetry_in_window": _Row(
+        build=lambda: chain_telemetry_in_window(since=_LONG_AGO),
+        check_real=_check_chain_telemetry,
+    ),
     "shared.runs_read.task_results.task_results_in_window": _Row(
         build=lambda: task_results_in_window(since=_LONG_AGO),
         check_real=_check_task_results,
@@ -458,7 +512,11 @@ def _write_through_the_real_producers(db: Path) -> Path:
     assert events.emit(EventType.task_completed, task_id=_TASK, data={"outcome": "done"}) is not None
     assert events.emit(
         EventType.merge_finalized, task_id=_TASK,
-        data={"state": "done", "merge_sha": _DONE_SHA},
+        data={"state": "done", "merge_sha": _DONE_SHA, "landed_via_chain": 1},
+    ) is not None
+    assert events.emit(
+        EventType.merge_attempt, task_id=_TASK, phase="merge",
+        data={"outcome": OutcomeKind.done}, duration_ms=_MERGE_DURATION_MS,
     ) is not None
     assert events.emit(
         EventType.train_merged, task_id=_TASK,
@@ -472,7 +530,9 @@ def _write_through_the_real_producers(db: Path) -> Path:
         EventType.merge_blocked, task_id=_TASK,
         data={"reason": "red after merge", "category": "post_merge_verify"},
     ) is not None
-    assert events.emit(EventType.merge_verify, task_id=_TASK, data={"passed": True}) is not None
+    assert events.emit(
+        EventType.merge_verify, task_id=_TASK, data={"passed": True, "chain_items": 2},
+    ) is not None
     assert events.emit(
         EventType.review_completed, task_id=_TASK,
         data={"cycle": 1, "has_blocking_issues": False},
@@ -609,3 +669,18 @@ def test_the_fixture_writers_columns_are_the_real_stores(real_store, tmp_path):
     for table in tables:
         extra = _columns(fixture, table) - _columns(real_store, table)
         assert not extra, f"fixture {table} has (column, type) pairs the real store lacks: {sorted(extra)}"
+
+
+@pytest.mark.parametrize("data", ["{not json", "[1]"])
+def test_chain_telemetry_names_a_row_whose_data_is_not_a_json_object(real_store, data):
+    with contextlib.closing(sqlite3.connect(real_store)) as conn:
+        (row_id,) = conn.execute(
+            "SELECT id FROM events WHERE event_type = ?", (EventType.merge_verify.value,)
+        ).fetchone()
+        conn.execute("UPDATE events SET data = ? WHERE id = ?", (data, row_id))
+        conn.commit()
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(real_store, chain_telemetry_in_window(since=_LONG_AGO))
+
+    assert f"events row {row_id}:" in str(excinfo.value)
