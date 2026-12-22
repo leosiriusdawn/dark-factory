@@ -24,7 +24,7 @@ _PROPERTIES = (
 
 
 def _expect(**true_properties: bool) -> dict[str, bool]:
-    expected = dict.fromkeys(_PROPERTIES, False)
+    expected: dict[str, bool] = {name: False for name in _PROPERTIES}
     expected.update(true_properties)
     return expected
 

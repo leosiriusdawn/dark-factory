@@ -1156,7 +1156,7 @@ class TaskInterceptor:
             before.get('metadata') if isinstance(before, dict) else None,
             source='TaskInterceptor._consolidation_closure_error',
         )
-        if not gate_declaration(meta).is_curator_gate:
+        if meta is None or not gate_declaration(meta).is_curator_gate:
             return None
         block = meta.get(GATE_METADATA_KEY)
         if not isinstance(block, dict):
