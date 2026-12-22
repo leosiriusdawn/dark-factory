@@ -2072,12 +2072,12 @@ class Scheduler:
         # --- Park-eviction store (task 1871) ---
         self._park_eviction_store: ParkEvictionRequestStore | None = park_eviction_store
         # Consecutive fm-read-failure streak (task 2704, survey finding C3).
-        # A plain scheduler-global int, NOT a StreakCounter/StreakRegistry
-        # entry: the failure is scheduler-wide (the whole task read failed),
-        # not per-task-id, and the registry GCs by task-id — a plain int
-        # reset-on-success cannot leak. Bumped by _note_fm_read_failure,
-        # zeroed by _reset_fm_read_failure_streak on any successful read.
-        self._fm_read_failure_streak: int = 0
+        # Scheduler-wide (the whole task read failed), so keyed None: no
+        # task-id sweep ever names it. The threshold is caller-owned
+        # (>= with has_open_l1 dedup, so a premature resolve re-files).
+        # Bumped by _note_fm_read_failure, cleared by
+        # _reset_fm_read_failure_streak on any successful read.
+        self._streak_fm_read_failure = StreakCounter()
         # The I-6 arming gate and its storm-escape state (task 3819, PRD D12).
         self._anchor_gate = AnchorCoverageGate()
         # The continuity work-product probe (task 3820, PRD C3).  The lambdas
@@ -2197,10 +2197,13 @@ class Scheduler:
         # check (bad regex/path, missing/non-executable script) is
         # observable in logs even though row 7 deliberately withholds the
         # delivered_check_gate_held EVENT/streak for errored (that stays a
-        # pure fail-safe wait — no dispatch-gate visibility spam). Popped
-        # once the dep resolves definitively (DELIVERED/FAILED cached) so a
-        # later, unrelated error episode starts its own count from zero.
-        self._delivered_check_error_streak: dict[str, int] = {}
+        # pure fail-safe wait — no dispatch-gate visibility spam). The fixed
+        # threshold reports fired once per run; cleared once the dep
+        # resolves definitively (DELIVERED/FAILED cached) so a later,
+        # unrelated error episode starts its own count from zero.
+        self._streak_delivered_check_error = StreakCounter(
+            threshold=_DELIVERED_CHECK_ERROR_LOG_THRESHOLD,
+        )
         # Cross-tick cache of fetched TERMINAL dep records, keyed by
         # dep_id (task 2692, reviewer_comprehensive performance amendment).
         # Populated by _phase_backfill_terminal_dep_records and consulted
@@ -2232,6 +2235,10 @@ class Scheduler:
         self._streak_registry.register('resolver_degraded', self._streak_resolver_degraded)
         self._streak_registry.register('delivered_hold', self._streak_delivered_hold)
         self._streak_registry.register('delivered_fail', self._streak_delivered_fail)
+        self._streak_registry.register('fm_read_failure', self._streak_fm_read_failure)
+        self._streak_registry.register(
+            'delivered_check_error', self._streak_delivered_check_error
+        )
         self._streak_registry.register(
             'starvation', self._streak_starvation, on_gc=self._starvation_gc_resolve
         )
@@ -3725,7 +3732,7 @@ class Scheduler:
 
         A dep left uncached because at least one check ERRORED (and none
         FAILED) bumps a separate, diagnostic-only
-        ``self._delivered_check_error_streak[dep_id]`` counter and logs at
+        ``self._streak_delivered_check_error`` counter (keyed by dep_id) and logs at
         WARNING once ``_DELIVERED_CHECK_ERROR_LOG_THRESHOLD`` consecutive
         sweeps are reached (DEBUG below that / after) — reviewer_comprehensive
         amendment: a persistently-misconfigured check (bad regex/path,
@@ -3988,17 +3995,12 @@ class Scheduler:
             self._delivered_check_cache[key] = True
 
         for dep_id in sweep.resolved:
-            self._delivered_check_error_streak.pop(dep_id, None)
+            self._streak_delivered_check_error.clear(dep_id)
         for dep in sweep.errored:
             # Diagnostic only, separate from the hold streak (row 7): a
             # persistently errored check surfaces in the logs.
-            error_streak = self._delivered_check_error_streak.get(dep.dep_id, 0) + 1
-            self._delivered_check_error_streak[dep.dep_id] = error_streak
-            error_log = (
-                logger.warning
-                if error_streak == _DELIVERED_CHECK_ERROR_LOG_THRESHOLD
-                else logger.debug
-            )
+            step = self._streak_delivered_check_error.failure(dep.dep_id)
+            error_log = logger.warning if step.fired else logger.debug
             error_log(
                 'Delivered-check dep %s: at least one check has ERRORED for '
                 '%d consecutive sweep(s) (checks=%r, not check descriptors=%r) '
@@ -4006,7 +4008,7 @@ class Scheduler:
                 'per row 7). This may indicate a misconfigured check (bad '
                 'regex/path, or a missing/non-executable script) or a '
                 'malformed metadata.delivered_checks.',
-                dep.dep_id, error_streak, list(dep.check_names), dep.unreadable,
+                dep.dep_id, step.count, list(dep.check_names), dep.unreadable,
             )
 
         # Hold-visibility + grace-streak escalation per dependent, from this
@@ -6083,26 +6085,26 @@ class Scheduler:
     def _note_fm_read_failure(self) -> None:
         """Record one more consecutive fm-read-failure tick (survey C3).
 
-        Bumps ``self._fm_read_failure_streak`` and emits
+        Bumps ``self._streak_fm_read_failure`` and emits
         ``park_eviction_deferred_fm_unavailable`` (cheap, append-only
         observability — one per deferred drain) so operators can see the
         outage window in the event store.  Once the streak crosses
         ``_FM_READ_FAILURE_ESCALATION_THRESHOLD`` the loud storm-escape L1 is
         filed (deduped — see ``_file_fm_read_storm_escalation``).
         """
-        self._fm_read_failure_streak += 1
+        count = self._streak_fm_read_failure.bump(None)
         if self.event_store:
             self.event_store.emit(
                 EventType.park_eviction_deferred_fm_unavailable,
                 task_id=None,
-                data={'consecutive_failures': self._fm_read_failure_streak},
+                data={'consecutive_failures': count},
             )
-        if self._fm_read_failure_streak >= _FM_READ_FAILURE_ESCALATION_THRESHOLD:
-            self._file_fm_read_storm_escalation(self._fm_read_failure_streak)
+        if count >= _FM_READ_FAILURE_ESCALATION_THRESHOLD:
+            self._file_fm_read_storm_escalation(count)
 
     def _reset_fm_read_failure_streak(self) -> None:
-        """Zero the fm-read-failure streak after a successful task read."""
-        self._fm_read_failure_streak = 0
+        """End the fm-read-failure run after a successful task read."""
+        self._streak_fm_read_failure.clear(None)
 
     def _file_fm_read_storm_escalation(self, streak: int) -> None:
         """File a loud L1 escalation once the fm-read-failure streak persists.
@@ -6831,6 +6833,9 @@ class Scheduler:
                 'delivered_hold': terminal_ids,
                 'external_unresolved': terminal_ids,
                 'resolver_degraded': terminal_ids,
+                # Keyed by dep id, and a dep is terminal by construction:
+                # the run ends on resolve, never on a task-id sweep.
+                'delivered_check_error': (),
             },
         )
         ctx.stale_ids = stale_ids
