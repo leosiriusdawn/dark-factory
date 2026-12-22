@@ -97,8 +97,6 @@ import argparse
 import dataclasses
 import json
 import os
-import re
-import subprocess
 import sys
 from collections import Counter
 from enum import StrEnum, auto
@@ -133,83 +131,32 @@ from fused_memory.models.scope import resolve_project_id_for_root
 from shared.capability_manifest import (
     CapabilityManifestDoc,
     DeliveredCheck,
+    ManifestDiscoveryUnavailable,
     ManifestTask,
     load_capability_manifest,
     metadata_check_entry,
+    sidecar_for,
+    tracked_sidecar_paths,
 )
 from shared.delivered_check import MECHANICAL_CHECK_KINDS, DeliveredCheckMeta
 from shared.external_dep import ExternalDep
 from shared.task_statuses import TERMINAL
 from shared.tasks_db_readonly import connect_ro
 
-# The sidecar filename suffix: what the stamper appends to a task's prd_path,
-# and what `git ls-files` matches.
-_MANIFEST_SUFFIX = ".capability-manifest.yaml"
-_MANIFEST_GLOB = f"*{_MANIFEST_SUFFIX}"
-
-_GIT_TIMEOUT_SECS = 30
-
-
-class ManifestDiscoveryUnavailable(RuntimeError):
-    """`git ls-files` could not enumerate the manifest corpus.
-
-    Raised rather than degraded to an empty list on purpose: an empty corpus
-    and a clean corpus are INDISTINGUISHABLE in the finding count, and only one
-    of them is good news. Swallowing this would let a non-checkout, a broken
-    git, or a permissions failure render as a confident zero
-    (docs/legibility/design-invariants.md, no-silent-fail-soft).
-    """
-
-
-def _tracked_manifest_paths(manifest_root: str) -> list[str]:
-    """Every TRACKED ``*.capability-manifest.yaml`` under *manifest_root*.
-
-    Returns sorted, unique, repo-relative paths — repo-relative because that is
-    what a reader can act on against a checkout, whereas an absolute path from
-    somebody else's worktree is noise in a report.
-
-    TRACKED rather than globbed, deliberately. The stamper only ever reads what
-    is committed, and an untracked scratch copy of a sidecar in a working tree
-    is not part of the corpus a re-decompose would re-stamp from. This also
-    makes the sweep agree with shared/tests/test_capability_manifest.py's
-    checked-in-corpus family, which is likewise git-driven.
-
-    Raises :class:`ManifestDiscoveryUnavailable` on any failure to run git or a
-    non-zero return — see that class for why this is never degraded to ``[]``.
-    """
-    try:
-        completed = subprocess.run(
-            ["git", "-C", str(manifest_root), "ls-files", "-z", "--", _MANIFEST_GLOB],
-            capture_output=True, text=True, timeout=_GIT_TIMEOUT_SECS,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ManifestDiscoveryUnavailable(
-            f"could not run `git ls-files` in {manifest_root}: {exc}"
-        ) from exc
-
-    if completed.returncode != 0:
-        raise ManifestDiscoveryUnavailable(
-            f"`git ls-files` failed in {manifest_root} (rc={completed.returncode}): "
-            f"{completed.stderr.strip() or 'no stderr'}"
-        )
-
-    return sorted({p for p in completed.stdout.split("\0") if p})
-
 
 class ManifestBinding(NamedTuple):
     """A task the stamper would try to bind to a sidecar label.
 
-    ``label`` is the task's ``prd_task_label``, verbatim. ``manifest`` is the
-    sidecar path exactly as the stamper's step 1 DERIVES it from ``prd_path``
-    (see :func:`_manifest_binding`): never read from anywhere, and not yet
-    resolved against a project root, which is step 2
-    (:func:`_contained_sidecar_relpath`).
+    ``label`` is the task's ``prd_task_label`` and ``prd_path`` its
+    ``prd_path``, both verbatim (see :func:`_manifest_binding`). The sidecar is
+    ``shared.capability_manifest.sidecar_for(prd_path, project_root)``, which
+    the sweep applies: the scan is a pure tasks.db read and derives nothing.
     """
 
     task_id: int
     status: str
     label: str
-    manifest: str
+    prd_path: str
 
 
 class TaskStoreScan(NamedTuple):
@@ -262,26 +209,22 @@ def _delivered_check_entries(metadata: dict) -> dict[str, dict]:
 
 
 def _manifest_binding(task_id: int, status: str, metadata: dict) -> ManifestBinding | None:
-    """The stamper's admission gate and sidecar derivation, in one place.
+    """This audit's admission gate for the label-binding direction.
 
-    Mirrors
-    fused-memory/src/fused_memory/server/manifest_stamping.py::_stamp_capability_manifests_impl
-    step 1 exactly, so the label-binding direction's population IS the
-    stamper's. A task is admitted only when its metadata carries a non-empty
-    ``prd_path`` AND ``prd_task_label`` (the stamper's falsy gate), and its
-    sidecar is derived strictly as ``re.sub(r'\\.md$', '', prd_path)`` plus the
-    sidecar suffix. It is never read from ``metadata.capability_manifest``,
-    which the task-4590 investigation found pointing at the ``.md`` twin.
+    A task is admitted only when its metadata carries a non-empty ``prd_path``
+    AND ``prd_task_label``, both str: this audit's own policy (D6 of
+    ``plans/review-all-s25-scripts-instruments-prd.md``). The binding keeps
+    ``prd_path`` verbatim, and the sweep derives the sidecar from it with
+    ``shared.capability_manifest.sidecar_for``, the one home of that rule, which
+    the stamper calls too. The sidecar is never read from
+    ``metadata.capability_manifest``, which the task-4590 investigation found
+    pointing at the ``.md`` twin.
 
-    ONE DELIBERATE DIVERGENCE: a truthy NON-STRING in either key is not
-    admitted. The stamper would admit it, then fail to derive a path from a
-    non-string ``prd_path`` or never match a non-string label against the
-    sidecar's string labels — so such a row can be neither bound nor usefully
+    A non-str ``prd_path`` is refused by the stamper as well, through
+    ``sidecar_for``. A truthy non-str LABEL still diverges from the stamper's
+    admission: the stamper admits it but can never match it against the
+    sidecar's string labels, so such a row can be neither bound nor usefully
     reported. No live row has that shape.
-
-    Step 2 resolves the derived path against the project root, which this
-    function does not know; that is :func:`_contained_sidecar_relpath`, applied
-    by the sweep.
     """
     prd_path = metadata.get("prd_path")
     label = metadata.get("prd_task_label")
@@ -289,39 +232,7 @@ def _manifest_binding(task_id: int, status: str, metadata: dict) -> ManifestBind
         return None
     if not isinstance(prd_path, str) or not isinstance(label, str):
         return None
-    return ManifestBinding(
-        task_id=task_id,
-        status=status,
-        label=label,
-        manifest=re.sub(r"\.md$", "", prd_path) + _MANIFEST_SUFFIX,
-    )
-
-
-def _contained_sidecar_relpath(project_root: str, derived: str) -> str | None:
-    """The stamper's step 2 for one derived sidecar path: the root-relative
-    POSIX path it resolves to, or ``None`` when the stamper would open nothing
-    there.
-
-    Resolved and containment-checked as
-    fused-memory/src/fused_memory/server/manifest_stamping.py::_stamp_capability_manifests_impl
-    does it, so a ``./``-prefixed, ``..``-bearing or absolute in-root
-    ``prd_path`` reaches the sidecar the stamper would open, and one that
-    resolves outside the root is refused, as the stamper refuses it. The stamper
-    then checks that the file exists; the sweep instead looks the relpath up
-    among the TRACKED sidecars (see :func:`_tracked_manifest_paths`).
-
-    A path that cannot be resolved at all (an embedded NUL raises
-    ``ValueError``) is ``None`` too, never an abort: the stamper opens nothing
-    for it either, and one corrupt row must not end a sweep over thousands.
-    """
-    root = Path(project_root).resolve()
-    try:
-        resolved = (root / derived).resolve()
-    except ValueError:
-        return None
-    if not resolved.is_relative_to(root):
-        return None
-    return resolved.relative_to(root).as_posix()
+    return ManifestBinding(task_id=task_id, status=status, label=label, prd_path=prd_path)
 
 
 def load_task_store_scan(tasks_db_path: str) -> TaskStoreScan:
@@ -829,12 +740,12 @@ def _sweep_label_bindings(
     """Classify every binding, and list those whose tracked, parsed sidecar
     does not declare their label.
 
-    Mirrors the stamper's own matching in
-    fused-memory/src/fused_memory/server/manifest_stamping.py::_stamp_capability_manifests_impl.
-    Step 2 opens only a sidecar that resolves inside *project_root* and exists
-    (:func:`_contained_sidecar_relpath`), so a task whose sidecar is not among
-    the tracked ones is promised nothing and is never a row. Step 4 matches on
-    LABEL, by exact string equality, so a declared label is bound whatever its
+    Each binding's sidecar is ``shared.capability_manifest.sidecar_for(prd_path,
+    project_root)``, the one derivation and containment rule the stamper
+    applies too, and the stamper opens only a sidecar that exists, so a task
+    whose sidecar is refused or is not among the tracked ones is promised
+    nothing and is never a row. The stamper matches on LABEL, by exact string
+    equality, so a declared label is bound whatever its
     entry's ``task_id`` says. A task on a sidecar that failed to parse is never
     a row either: that sidecar declares nothing KNOWN, which is not the same as
     declaring nothing, and the parse failure is already named in the coverage
@@ -847,7 +758,7 @@ def _sweep_label_bindings(
     counts: Counter[CoverageCount] = Counter(
         {CoverageCount.MANIFEST_BEARING_TASKS: len(bindings)})
     for binding in bindings:
-        manifest = _contained_sidecar_relpath(project_root, binding.manifest)
+        manifest = sidecar_for(binding.prd_path, project_root)
         if manifest in unparseable_manifests:
             counts[CoverageCount.TASKS_ON_AN_UNPARSEABLE_SIDECAR] += 1
             continue
@@ -1165,7 +1076,7 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
     scan = load_task_store_scan(str(tasks_db_path(root)))
 
     try:
-        relpaths = _tracked_manifest_paths(manifests_root)
+        relpaths = tracked_sidecar_paths(manifests_root)
     except ManifestDiscoveryUnavailable as exc:
         return ProjectAudit(
             project_root=root,

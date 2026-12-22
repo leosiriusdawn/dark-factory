@@ -90,7 +90,7 @@ from _task_db_scan import (
     run_audit_cli,
     tasks_db_path,
 )
-from shared.capability_manifest import load_capability_manifest
+from shared.capability_manifest import SIDECAR_SUFFIX, load_capability_manifest
 from shared.delivered_check import MECHANICAL_CHECK_KINDS
 from shared.project_id import project_id_for_root
 from shared.tasks_db_readonly import connect_ro
@@ -259,8 +259,8 @@ def load_ticket_expectations(tickets_db_path: str, project_id: str) -> dict[str,
 # Both manifest homes, swept in this order. Sorted within each glob so the
 # report is deterministic run-to-run.
 _MANIFEST_GLOBS = (
-    ("plans", "*.capability-manifest.yaml"),
-    ("docs/prds", "*.capability-manifest.yaml"),
+    ("plans", f"*{SIDECAR_SUFFIX}"),
+    ("docs/prds", f"*{SIDECAR_SUFFIX}"),
 )
 
 class ManifestExpectation(NamedTuple):

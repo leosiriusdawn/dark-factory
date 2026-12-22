@@ -36,12 +36,7 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from shared.capability_manifest import load_capability_manifest
-
-#: Mirrors shared/src/shared/capability_manifest.py::SIDECAR_SUFFIX. Restated
-#: rather than imported until task 6764 (S25 ι in
-#: plans/review-all-s25-scripts-instruments-prd.md) switches it to the import.
-MANIFEST_SUFFIX = '.capability-manifest.yaml'
+from shared.capability_manifest import SIDECAR_SUFFIX, load_capability_manifest
 
 #: shared/tests/cross_suite_helpers/capability_manifest_corpus.py ->
 #: parents[0]=shared/tests/cross_suite_helpers, parents[1]=shared/tests,
@@ -134,7 +129,7 @@ def discover_manifests(repo_root: Path = REPO_ROOT) -> list[Path] | None:
     sorted, duplicate-free list of absolute paths.
     """
     try:
-        rel_paths = _git_ls_files(repo_root, '--', f'*{MANIFEST_SUFFIX}')
+        rel_paths = _git_ls_files(repo_root, '--', f'*{SIDECAR_SUFFIX}')
     except GitUnavailable:
         return None
     return [repo_root / rel for rel in sorted(set(rel_paths))]
