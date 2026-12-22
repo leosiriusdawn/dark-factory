@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -24,8 +25,19 @@ def test_tracked_yaml_default_is_the_layouts_recon_queue(monkeypatch: pytest.Mon
     # config.yaml's own ${RECONCILIATION_DATA_DIR:...} default is what is read.
     monkeypatch.delenv('RECONCILIATION_DATA_DIR', raising=False)
 
+    # The schema default already equals the constant, so this pin proves
+    # nothing unless the YAML layer is really read. Witness it directly: the
+    # settings source resolves CONFIG_PATH, conftest.py::_isolate_fm_config
+    # pins it at the tracked file, and a missing file reads silently as {}.
+    tracked_yaml = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
+    assert os.environ['CONFIG_PATH'] == str(tracked_yaml)
+    assert tracked_yaml.is_file()
+
     config = FusedMemoryConfig()
 
+    # The code default has no taskmaster section, so a populated one shows the
+    # YAML was parsed, not just found. Removing this lets the pin below pass
+    # with the YAML layer gone.
     assert config.taskmaster is not None
     assert Path(config.reconciliation.escalation_queue_dir) == Path(RECONCILIATION_ESCALATION_QUEUE_RELPATH)
 
