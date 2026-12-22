@@ -718,6 +718,54 @@ class TestACarryOfResolvedMerges:
         assert (await git(scene.n_worktree, 'status', '--porcelain', '--untracked-files=no')).strip() == ''
 
 
+class TestACarryOverAnEdgeThatLandedRebased:
+    """Task 14988: an edge whose task landed rebased is on the merged main by its landing row plus its patch."""
+
+    async def test_a_rebased_edge_with_its_landing_row_is_carried(self, schedulers, tmp_path, monkeypatch):
+        scene = await build_settle_scene(
+            schedulers, tmp_path, monkeypatch, built_on=(('S', LOCK), ('R', LOCK)),
+        )
+        await scene.land_as_built_on('S')
+        await scene.land_rebased('R')
+        merged_main = await scene.n_merges_main_over_a_conflict()
+        pre_carry = await scene.tip(N)
+
+        verdict, settling = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Settled), verdict
+        assert verdict.carried_from == pre_carry
+        carried = await scene.tip(N)
+        assert await _tree(scene, carried) == await _tree(scene, pre_carry)
+        assert await _parents(scene, carried) == [merged_main]
+        assert await scene.git_ops.is_ancestor_checked(scene.base, carried) is False
+        assert (await scene.ledger.read(N_BRANCH)).state is StackRecordState.ABSENT
+        assert settling.verify.calls == 0
+        [row] = _settled_rows(scene)
+        assert row['own_work'] == 'carried'
+
+    async def test_a_rebased_edge_without_its_landing_row_blocks_naming_it(self, schedulers, tmp_path, monkeypatch):
+        """The rows are the second source: git alone, which the landed question reads, does not carry it."""
+        scene = await build_settle_scene(
+            schedulers, tmp_path, monkeypatch, built_on=(('S', LOCK), ('R', LOCK)),
+        )
+        await scene.land_as_built_on('S')
+        await scene.land_rebased('R', with_row=False)
+        await scene.n_merges_main_over_a_conflict()
+        n_tip = await scene.tip(N)
+        [r_edge] = [edge for edge in scene.edges if edge.task == 'R']
+
+        verdict, _ = await _settle_to_the_end(scene)
+
+        assert isinstance(verdict, Blocked), verdict
+        assert verdict.reason.startswith(SETTLE_BLOCK_REASON_PREFIX)
+        assert 'merged main' in verdict.reason
+        assert 'task R' in verdict.reason
+        assert r_edge.tip in verdict.reason
+        assert await scene.tip(N) == n_tip
+        assert (await scene.ledger.read(N_BRANCH)).names(scene.base)
+        assert _settled_rows(scene) == []
+
+
 class TestAReasonClaimsAMergeOfMainOnlyWhenOneWasFound:
     """A branch that never merged main is never blocked as one that did (review:14699:0017905ae583)."""
 
