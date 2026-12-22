@@ -13,7 +13,10 @@ from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 
 from orchestrator.agents.tool_surface import (
     SITUATIONAL_BUILTIN_TOOLS,
+    RoleDenies,
     catalogue_tools_named_in,
+    declare_surface,
+    named_surfaces,
     role_denies,
     surface_denies,
     with_surface_denies,
@@ -51,9 +54,9 @@ class TestSurfaceDenies:
         assert 'mcp__escalation__escalate_info' in denies
         assert 'mcp__escalation__resolve_issue' in denies
 
-    def test_deterministic(self) -> None:
-        visible = {'mcp__fused-memory__get_task', 'Read'}
-        assert surface_denies(visible) == surface_denies(set(visible))
+    def test_input_order_does_not_matter(self) -> None:
+        visible = ['Read', 'mcp__escalation__escalate_info', 'mcp__fused-memory__get_task']
+        assert surface_denies(visible) == surface_denies(list(reversed(visible)))
 
 
 class TestWithSurfaceDenies:
@@ -71,6 +74,36 @@ class TestWithSurfaceDenies:
         visible = {'mcp__fused-memory__search', 'Glob'}
         once = with_surface_denies(['Edit'], visible)
         assert with_surface_denies(once, visible) == once
+
+
+class TestDeclareSurface:
+    # declare_surface records into a process-wide registry that the placement
+    # checks in test_role_tool_surfaces.py read, so these probes show no
+    # catalogue tool and cannot change those checks' answers.
+
+    def test_returns_the_surface_deny_and_records_the_visible_set(self) -> None:
+        result = declare_surface('test-probe-surface-a', declared=['Edit'], visible=['Read'])
+        assert result == with_surface_denies(['Edit'], ['Read'])
+        assert 'mcp__fused-memory__search' in result
+        assert named_surfaces()['test-probe-surface-a'] == frozenset({'Read'})
+
+    def test_redeclaring_the_same_surface_is_a_no_op(self) -> None:
+        first = declare_surface('test-probe-surface-b', declared=['Edit'], visible=['Read'])
+        again = declare_surface('test-probe-surface-b', declared=['Edit'], visible=['Read'])
+        assert first == again
+
+    def test_redeclaring_with_another_visible_set_raises(self) -> None:
+        declare_surface('test-probe-surface-c', declared=[], visible=['Read'])
+        with pytest.raises(ValueError) as exc:
+            declare_surface('test-probe-surface-c', declared=[], visible=['Read', 'Glob'])
+        msg = str(exc.value)
+        assert 'test-probe-surface-c' in msg and 'Glob' in msg
+
+    def test_named_surfaces_is_a_snapshot(self) -> None:
+        before = named_surfaces()
+        declare_surface('test-probe-surface-d', declared=[], visible=['Read'])
+        assert 'test-probe-surface-d' not in before
+        assert 'test-probe-surface-d' in named_surfaces()
 
 
 class TestCatalogueToolsNamedIn:
@@ -110,6 +143,19 @@ class TestRoleDenies:
         )
         assert 'mcp__fused-memory__get_task' not in result
         assert 'Glob' in result
+
+    def test_remembers_its_declared_part(self) -> None:
+        result = _role_denies(declared_denies=['Edit', 'Write'])
+        assert isinstance(result, RoleDenies)
+        assert result.declared == ('Edit', 'Write')
+
+    def test_deriving_again_from_its_own_result_starts_from_the_declared_part(self) -> None:
+        once = _role_denies()
+        widened = _role_denies(
+            allowed_tools=['Read', 'Glob', 'mcp__fused-memory__search'], declared_denies=once,
+        )
+        assert 'Glob' not in widened
+        assert widened.declared == ('Edit',)
 
     def test_ungranted_visible_outside_catalogue_raises(self) -> None:
         with pytest.raises(ValueError) as exc:

@@ -8,18 +8,40 @@ shipped surface. Expected tool ids are literals, never read back from
 from __future__ import annotations
 
 import dataclasses
+import importlib
+import pathlib
+import sys
 from typing import Any
 
 import pytest
 from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 
+import orchestrator
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.roles import ROLES, AgentRole, reviewers_for
-from orchestrator.agents.tool_surface import catalogue_tools_named_in
-from orchestrator.dry_run_unblock import _ALLOWED_TOOLS as _INVESTIGATOR_ALLOWED_TOOLS
-from orchestrator.harness import _WATCHER_ALLOWED_TOOLS
+from orchestrator.agents.tool_surface import catalogue_tools_named_in, named_surfaces
+
+_ORCHESTRATOR_SRC = pathlib.Path(orchestrator.__file__).resolve().parent
+
+
+def _surface_declaring_modules() -> list[str]:
+    """Every orchestrator module whose source calls declare_surface(, by dotted name."""
+    modules = []
+    for path in sorted(_ORCHESTRATOR_SRC.rglob('*.py')):
+        if path.name == 'tool_surface.py' and path.parent.name == 'agents':
+            continue
+        if 'declare_surface(' in path.read_text(encoding='utf-8'):
+            parts = path.relative_to(_ORCHESTRATOR_SRC.parent).with_suffix('').parts
+            modules.append('.'.join(parts))
+    return modules
+
+
+# Importing each declaring module records its surfaces in named_surfaces().
+_SURFACE_MODULES = _surface_declaring_modules()
+for _module in _SURFACE_MODULES:
+    importlib.import_module(_module)
 
 
 def _probe(**overrides) -> AgentRole:
@@ -155,13 +177,18 @@ _ROLE_PARAMS = [pytest.param(role, id=label) for label, role in _SHIPPED]
 def _all_visible_sets() -> list[frozenset[str]]:
     return [
         *(role.visible_tools for _label, role in _SHIPPED),
-        frozenset(_WATCHER_ALLOWED_TOOLS),
-        frozenset(_INVESTIGATOR_ALLOWED_TOOLS),
+        *named_surfaces().values(),
     ]
 
 
 class TestEveryCatalogueToolIsPlaced:
     """PRD §5 contract 2 / boundary row 3."""
+
+    def test_the_non_role_surfaces_are_declared(self) -> None:
+        assert 'orchestrator.harness' in _SURFACE_MODULES
+        assert 'orchestrator.dry_run_unblock' in _SURFACE_MODULES
+        assert {'watcher', 'investigator'} <= set(named_surfaces())
+        assert all(m in sys.modules for m in _SURFACE_MODULES)
 
     def test_no_tool_is_unhomed(self) -> None:
         unhomed = MCP_TOOL_CATALOGUE.unhomed(_all_visible_sets())

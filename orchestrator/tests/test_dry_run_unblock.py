@@ -43,13 +43,10 @@ from shared.usage_gate import AccountVerdict, Decision
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
+from orchestrator.agents.tool_surface import named_surfaces
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
-from orchestrator.dry_run_unblock import (
-    _ALLOWED_TOOLS,
-    _TASK_EMPTY_STATE,
-    _TASK_UNAVAILABLE_STATE,
-)
+from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority
 from orchestrator.triage_text import PASSAGE_CHARS
@@ -3491,7 +3488,8 @@ class TestInvestigationPermissionEnvelope:
         argv, _ = await _capture_investigation_spawn(tmp_path)
         denied = set(_flag_values(argv, '--disallowed-tools'))
 
-        expected = {t for t in MCP_TOOL_CATALOGUE.tool_ids if t not in _ALLOWED_TOOLS}
+        visible = named_surfaces()['investigator']
+        expected = {t for t in MCP_TOOL_CATALOGUE.tool_ids if t not in visible}
         missing = sorted(expected - denied)
         assert not missing, f'investigator spawn does not deny {missing}'
         assert 'mcp__fused-memory__list_tickets' in denied

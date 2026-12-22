@@ -4,14 +4,19 @@ deny = (catalogue − visible) ∪ (situational − kept), from
 ``plans/tool-surface-slimming-prd.md`` §4.2. Under bypassPermissions an
 allow list only pre-approves a tool; only ``--disallowed-tools`` hides one, so
 every surface that does not deny ``'*'`` carries the derived list. AgentRole
-(``orchestrator/src/orchestrator/agents/roles.py``), the watcher
-(``orchestrator/src/orchestrator/harness.py``) and the investigator
-(``orchestrator/src/orchestrator/dry_run_unblock.py``) all derive it here.
+(``orchestrator/src/orchestrator/agents/roles.py``) derives it through
+role_denies. A dispatched surface that is not an AgentRole, such as the watcher
+(``orchestrator/src/orchestrator/harness.py``) or the investigator
+(``orchestrator/src/orchestrator/dry_run_unblock.py``), derives it through
+declare_surface, which also records the surface in named_surfaces so the
+catalogue placement checks in ``orchestrator/tests/test_role_tool_surfaces.py``
+cover it.
 """
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from types import MappingProxyType
 
 from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE, McpServer, id_visible_in
 
@@ -19,6 +24,8 @@ __all__ = [
     'SITUATIONAL_BUILTIN_TOOLS',
     'RoleDenies',
     'catalogue_tools_named_in',
+    'declare_surface',
+    'named_surfaces',
     'role_denies',
     'surface_denies',
     'with_surface_denies',
@@ -61,6 +68,32 @@ def with_surface_denies(declared: Sequence[str], visible: Collection[str]) -> li
     """*declared* in order, then each surface deny it lacks; idempotent."""
     tools = list(declared)
     return [*tools, *(t for t in surface_denies(visible) if t not in tools)]
+
+
+_NAMED_SURFACES: dict[str, frozenset[str]] = {}
+
+
+def declare_surface(name: str, *, declared: Sequence[str], visible: Collection[str]) -> list[str]:
+    """Record the non-AgentRole surface *name* and return its full deny list.
+
+    The deny is with_surface_denies(*declared*, *visible*). Declaring *name*
+    again with the same visible set is a no-op, which a module reload needs;
+    a different visible set raises ValueError.
+    """
+    shown = frozenset(visible)
+    previous = _NAMED_SURFACES.setdefault(name, shown)
+    if previous != shown:
+        raise ValueError(
+            f'tool surface {name!r} is already declared with a different visible set: '
+            f'only in the earlier one {sorted(previous - shown)}, '
+            f'only in this one {sorted(shown - previous)}. Give each surface its own name.'
+        )
+    return with_surface_denies(declared, shown)
+
+
+def named_surfaces() -> Mapping[str, frozenset[str]]:
+    """Every surface declare_surface has recorded so far, by name, to its visible set."""
+    return MappingProxyType(dict(_NAMED_SURFACES))
 
 
 def catalogue_tools_named_in(text: str) -> frozenset[str]:

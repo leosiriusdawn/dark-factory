@@ -113,7 +113,7 @@ from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.sandbox_dispatch import set_backend
 from orchestrator.agents.skill_prompt import load_skill_system_prompt
-from orchestrator.agents.tool_surface import with_surface_denies
+from orchestrator.agents.tool_surface import declare_surface
 from orchestrator.agents.watcher_rearm_outcome_guidance import WATCHER_REARM_OUTCOME_GUIDANCE
 from orchestrator.already_landed_abstain_memo import SilentAbstainMemo, silent_abstain_key
 from orchestrator.already_landed_tick_view import (
@@ -919,7 +919,7 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
 ]
 # Mutating tools blocked — no code edits, no destructive git, no infra commands —
 # then every catalogue tool the allow list omits (orchestrator/src/orchestrator/agents/tool_surface.py).
-_WATCHER_DISALLOWED_TOOLS: list[str] = with_surface_denies([
+_WATCHER_DISALLOWED_TOOLS: list[str] = declare_surface('watcher', visible=_WATCHER_ALLOWED_TOOLS, declared=[
     'Edit',
     'Write',
     'Bash(git commit:*)',
@@ -930,7 +930,7 @@ _WATCHER_DISALLOWED_TOOLS: list[str] = with_surface_denies([
     'Bash(git clean:*)',
     'Bash(git merge:*)',
     'Bash(git rebase:*)',
-], _WATCHER_ALLOWED_TOOLS)
+])
 
 
 # _deterministic_deploy_health_verdict is now defined in systemd_inspect.py
