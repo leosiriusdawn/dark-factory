@@ -716,7 +716,15 @@ def ratchet_failures(measurement: Measurement, exempt: Mapping[str, TaskRef]) ->
 
 
 _REDUX ="REDUX = Path(__file__).resolve().parents[1] / 'src' / 'dashboard' / 'static' / 'redux'\n"
-_FIXTURES = frozenset({'app_jsx_body'})
+_FIXTURES = served_script_fixtures(
+    textwrap.dedent(
+        """
+        @pytest.fixture(scope='module')
+        def app_jsx_body(_client):
+            return _client.get('/static/redux/app.jsx').text
+        """
+    )
+)
 
 
 def _offences(source: str) -> tuple[Offence, ...]:
@@ -1073,7 +1081,92 @@ def test_served_script_fixtures_are_the_conftest_fixtures_returning_script_text(
             return _client.get('/static/redux/index.html').text
         """
     )
-    assert served_script_fixtures(conftest) == frozenset({'app_jsx_body'})
+    assert served_script_fixtures(conftest).text == frozenset({'app_jsx_body'})
+
+
+_CONFTEST = _with_redux(
+    """
+    @pytest.fixture(scope='module')
+    def tabs_jsx_response(_client):
+        return _client.get('/static/redux/tabs.jsx')
+
+
+    @pytest.fixture
+    def tabs_jsx_path():
+        return REDUX / 'tabs.jsx'
+
+
+    @pytest.fixture(scope='module')
+    def index_html_response(_client):
+        return _client.get('/static/redux/index.html')
+
+
+    @pytest.fixture(scope='module')
+    def tabs_jsx_body(tabs_jsx_response):
+        return tabs_jsx_response.text
+    """
+)
+
+
+def test_served_fixtures_split_script_text_from_script_handles() -> None:
+    served = served_script_fixtures(_CONFTEST)
+    assert served.text == frozenset({'tabs_jsx_body'})
+    for handle in ('tabs_jsx_response', 'tabs_jsx_path'):
+        assert any('static/redux/tabs.jsx' in r for r in served.renderings[handle]), handle
+    assert 'index_html_response' not in served.renderings
+
+
+@pytest.mark.defect('review:9892:3f8def3c81e8')
+@pytest.mark.parametrize(
+    ('source', 'clauses'),
+    [
+        pytest.param(
+            """
+            def test_x(tabs_jsx_response):
+                tabs_jsx_response.text
+            """,
+            {Clause.READ},
+            id='text-of-a-conftest-response',
+        ),
+        pytest.param(
+            """
+            def test_x(tabs_jsx_path):
+                tabs_jsx_path.read_text()
+            """,
+            {Clause.READ},
+            id='read-text-of-a-conftest-path',
+        ),
+        pytest.param(
+            """
+            def test_x(request):
+                request.getfixturevalue('tabs_jsx_response').text
+            """,
+            {Clause.READ},
+            id='getfixturevalue-of-a-conftest-response',
+        ),
+        pytest.param(
+            """
+            def test_x(tabs_jsx_response):
+                assert tabs_jsx_response.status_code == 200
+            """,
+            set(),
+            id='conftest-response-status-only',
+        ),
+        pytest.param(
+            """
+            def test_x(index_html_response):
+                index_html_response.text
+            """,
+            set(),
+            id='conftest-index-html-response',
+        ),
+    ],
+)
+def test_a_conftest_script_handle_reaches_the_read_clause_in_its_consumer(
+    source: str, clauses: set[Clause]
+) -> None:
+    found = offences(textwrap.dedent(source), fixtures=served_script_fixtures(_CONFTEST))
+    assert {offence.clause for offence in found} == clauses, found
 
 
 def test_a_helper_offence_names_its_line_and_the_imported_name() -> None:
@@ -1086,7 +1179,7 @@ def test_a_helper_offence_names_its_line_and_the_imported_name() -> None:
 
 def test_the_seeded_violator_is_flagged_by_both_clauses() -> None:
     seeded = (TESTS_DIR / 'fixtures' / 'source_text_assertion_seeded.py').read_text()
-    found = offences(seeded, fixtures=frozenset())
+    found = offences(seeded, fixtures=NO_SERVED_FIXTURES)
     helper = [o for o in found if o.clause is Clause.HELPER]
     read = [o for o in found if o.clause is Clause.READ]
     assert len(helper) == 1
@@ -1141,6 +1234,32 @@ def test_measure_keys_offending_modules_relative_to_the_tests_dir(tmp_path: Path
     assert 'test_plain.py' in measurement.scanned
     for skipped in ('js/x.py', 'test_no_frontend_source_assertions.py', 'fixtures/source_text_assertion_seeded.py'):
         assert skipped not in measurement.scanned
+
+
+@pytest.mark.defect('review:9892:3f8def3c81e8')
+def test_measure_counts_a_consumer_that_reads_a_conftest_response(tmp_path: Path) -> None:
+    _write_tree(
+        tmp_path,
+        {
+            'conftest.py': """
+                import pytest
+
+
+                @pytest.fixture(scope='module')
+                def tabs_jsx_response(_client):
+                    return _client.get('/static/redux/tabs.jsx')
+                """,
+            'test_reads_response.py': """
+                def test_reads(tabs_jsx_response):
+                    assert 'TasksTab' in tabs_jsx_response.text
+                """,
+            'test_status.py': """
+                def test_status(tabs_jsx_response):
+                    assert tabs_jsx_response.status_code == 200
+                """,
+        },
+    )
+    assert dict(measure(tmp_path).enumeration.counts) == {'test_reads_response.py': 1}
 
 
 def test_measure_names_an_unparsable_module_instead_of_skipping_it(tmp_path: Path) -> None:
