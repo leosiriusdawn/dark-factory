@@ -258,6 +258,21 @@ class TestPruneArchiveTombstones:
 
         assert not old.exists()
         assert report.dirs_removed == 0, 'the concurrent prune removed the dir, not this call'
+        assert not list(tmp_path.glob('by-task/u-*.jsonl')), 'a vanished record is skipped, not tombstoned by id'
+
+    @pytest.mark.parametrize('document', ['[]', 'null', '"x"', '7'])
+    def test_a_json_non_object_record_is_pruned_with_an_id_only_tombstone(
+        self, tmp_path: Path, document: str,
+    ):
+        old = tmp_path / 'archive' / '2026-03-01'
+        old.mkdir(parents=True)
+        (old / 'esc-1-1.json').write_text(document)
+
+        report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
+
+        assert not old.exists()
+        assert report == archive.PruneReport(dirs_removed=1, tombstoned=0, unparseable=1)
+        assert (tmp_path / 'by-task' / 'u-esc-1-1.jsonl').exists()
 
     def test_a_dir_pruned_concurrently_before_rmtree_is_not_counted(self, tmp_path: Path):
         old = tmp_path / 'archive' / '2026-03-01'

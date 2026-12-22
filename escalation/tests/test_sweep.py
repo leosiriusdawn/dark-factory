@@ -2018,6 +2018,19 @@ class TestStartupSweepLandingIndexBackfill:
         assert len(infos) == 1, infos
         assert 'index_backfilled=3' in infos[0], infos[0]
 
+    def test_a_json_non_object_record_does_not_abort_the_sweep(self, tmp_path: Path):
+        stale = tmp_path / 'archive' / '2026-01-01'
+        stale.mkdir(parents=True)
+        (stale / 'esc-1-1.json').write_text('[]')
+        (tmp_path / 'esc-1-2.json').write_text('null')
+
+        report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+
+        assert not stale.exists(), 'pass 3 must still prune the stale dir'
+        assert (report.pruned_dirs, report.pruned_unparseable) == (1, 1)
+        assert report.sweep.skipped_unparsable == 1
+        assert (tmp_path / 'esc-1-2.json').exists()
+
     def test_steady_state_parses_no_record(self, tmp_path: Path):
         queue = EscalationQueue(tmp_path)
         queue.submit(Escalation(
