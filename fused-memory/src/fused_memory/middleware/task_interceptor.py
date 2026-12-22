@@ -7986,11 +7986,14 @@ async def _deterministic_update_refusal(
         if stored is None:
             return None
     merged = merged_metadata(stored, delta, mode=mode, task_id=task_id)
-    # The guard may stat the before_done script, so it runs off the event loop.
     return await asyncio.to_thread(
-        deterministic_task_error, merged.get('task_kind', 'normal'), merged, project_root,
-        stat_script=not _SCRIPT_STAT_KEYS.isdisjoint(delta),
+        _merged_metadata_refusal, merged, project_root, stat_script=not _SCRIPT_STAT_KEYS.isdisjoint(delta),
     )
+
+
+def _merged_metadata_refusal(merged: dict[str, Any], project_root: str, *, stat_script: bool) -> dict[str, Any] | None:
+    """The deterministic guard's verdict on a merged metadata blob; it may stat the before_done script."""
+    return deterministic_task_error(merged.get('task_kind', 'normal'), merged, project_root, stat_script=stat_script)
 
 
 @dataclasses.dataclass(frozen=True)
