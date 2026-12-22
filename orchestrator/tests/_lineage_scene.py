@@ -22,7 +22,7 @@ from shared.merge_evidence import Evidence, FailingChecks, ScanBlocker, VerdictF
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.cas_cursor import CasCursor
-from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
 from orchestrator.merge_lane.types import (
     ChainPlan,
     ChainResult,
@@ -172,13 +172,15 @@ class LineageScene:
         request: MergeRequest | None = None,
         tree: TestedTree | None = None,
         publish_tree: bool = True,
+        live_trees: Sequence[TestedTree] = (),
         verdict: VerdictFacts | None = None,
+        running: bool = True,
         started_at: float | None = None,
     ) -> InflightEntry:
         """An entry whose dispatch reserved *links* and whose chain built them all.
 
         Its own members are [own, *links*]; its tree is *tree*, else one
-        resolved on main when *base* is main, else unresolved.
+        resolved by tested_tree.resolve_tested_tree over *live_trees*.
         """
         item = self.item(task_id, base=base, commit=commit, request=request)
         link_requests = tuple(
@@ -192,9 +194,10 @@ class LineageScene:
             link_request_ids=tuple(r.request_id for r in link_requests),
         )
         if tree is None and publish_tree:
-            tree = self.own_tree(base, item.request, commit, list(zip(link_requests, links, strict=True)))
+            pairs = list(zip(link_requests, links, strict=True))
+            tree = self.resolved_tree(base, item.request, commit, live_trees, pairs)
         return InflightEntry(
-            item=item, lease=None, verify_task=self.verifies.pending(),
+            item=item, lease=None, verify_task=self.verifies.pending() if running else None,
             merge_wt=item.merge_wt, was_speculative=item.speculative,
             chain=chain, tree=tree, verdict_facts=verdict, started_at=started_at,
             chain_plan=ChainPlan(links=link_requests, base=commit, verify_is_local=True),
@@ -212,13 +215,23 @@ class LineageScene:
         root: str | None = None,
     ) -> TestedTree:
         """A tree of *owner*'s own commit then *links*, on *built_on*, rooted at *root* (or *base* on main)."""
-        own = [TreeMember(owner.request_id, owner.task_id, commit, f'tip-{owner.task_id}', True)]
-        own += [
-            TreeMember(request.request_id, request.task_id, link.commit, f'tip-{link.task_id}', True)
-            for request, link in links
-        ]
         resolved = root if root is not None else (base if base == MAIN else None)
+        own = _own_members(owner, commit, links)
         return TestedTree(base_commit=base, root_commit=resolved, members=(*built_on, *own))
+
+    def resolved_tree(
+        self,
+        base: str,
+        owner: MergeRequest,
+        commit: str,
+        live_trees: Sequence[TestedTree],
+        links: Sequence[tuple[MergeRequest, Link]] = (),
+    ) -> TestedTree:
+        """The tree the lane would record: *base* resolved by commit on main, then over *live_trees*."""
+        return resolve_tested_tree(
+            base_commit=base, base_on_main=base == MAIN, live_trees=live_trees,
+            own_members=_own_members(owner, commit, links),
+        )
 
     def _gate(self, item: RealMergeItem) -> PendingGate:
         commit = item.merge_result.merge_commit or ''
@@ -232,6 +245,16 @@ class LineageScene:
             rebased_sha=f'{commit}-rebased',
             rebased_onto='sha-main-2',
         )
+
+
+def _own_members(
+    owner: MergeRequest, commit: str, links: Sequence[tuple[MergeRequest, Link]],
+) -> list[TreeMember]:
+    own = [TreeMember(owner.request_id, owner.task_id, commit, f'tip-{owner.task_id}', True)]
+    return own + [
+        TreeMember(request.request_id, request.task_id, link.commit, f'tip-{link.task_id}', True)
+        for request, link in links
+    ]
 
 
 def train_entry(scene: LineageScene, task_id: str, *, base: str, commit: str) -> InflightEntry:

@@ -9,6 +9,7 @@ lacks").
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from _merge_lane_fakes import VerifyTasks, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
 
 from orchestrator.config import GitConfig
+from orchestrator.merge_lane import contained_entries, remerge_base
 from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseKiller,
     DeadBaseLedger,
@@ -34,12 +36,22 @@ from orchestrator.merge_lane.dead_base_ledger import (
 from orchestrator.merge_lane.lineage import (
     Death,
     DeathCause,
+    Dependent,
     Landability,
     Lineage,
     NotJudgedReason,
+    TipJudgement,
     Verdict,
 )
-from orchestrator.merge_lane.types import InflightEntry, InflightStatus, RealMergeItem
+from orchestrator.merge_lane.remerge_base import entry_bases, entry_successor_base
+from orchestrator.merge_lane.tested_tree import TestedTree
+from orchestrator.merge_lane.types import (
+    InflightEntry,
+    InflightStatus,
+    RealMergeItem,
+    RemergeBase,
+    RemergeReason,
+)
 
 
 @pytest.fixture
@@ -336,3 +348,231 @@ class TestTermination:
         lineage = _lineage([a, b])
         assert lineage.landable('sha-a').verdict is Verdict.LANDABLE
         assert lineage.landable('sha-b').verdict is Verdict.LANDABLE
+
+
+@pytest.mark.asyncio
+class TestLiveTip:
+    """live_tip(): the newest entry whose successor base is landable."""
+
+    async def test_it_names_an_entry_today_refuses_positionally(self, scene: LineageScene) -> None:
+        ledger = _ledger(('sha-dead', DeadBaseSite.CHAIN_RELEASED))
+        older = scene.entry('o', base='sha-dead', commit='sha-o')
+        newer = scene.entry('n', base=MAIN, commit='sha-n')
+        frontier = [older, newer]
+        assert _lineage(frontier, ledger=ledger).live_tip() == TipJudgement(
+            tip='sha-n', owner_request_id=newer.item.request.request_id, not_judged=None,
+        )
+        today = remerge_base.choose_remerge_base(MAIN, ledger, frontier, permit_available=True)
+        assert today == RemergeBase(None, RemergeReason.TIP_DEAD)
+
+    async def test_a_base_on_main_ends_the_walk(self, scene: LineageScene) -> None:
+        older = scene.entry('o', base=MAIN, commit='sha-o')
+        landed = scene.entry('l', base='sha-o', commit=MAIN)
+        assert _lineage([older, landed]).live_tip() == TipJudgement(None, None, None)
+
+    async def test_an_empty_frontier_has_no_tip(self) -> None:
+        assert _lineage([]).live_tip() == TipJudgement(None, None, None)
+
+    async def test_a_not_judged_newest_entry_is_not_judged(self, scene: LineageScene) -> None:
+        older = scene.entry('o', base=MAIN, commit='sha-o')
+        train = train_entry(scene, 't', base='sha-o', commit='sha-t')
+        assert _lineage([older, train]).live_tip() == TipJudgement(
+            None, None, NotJudgedReason.TRAIN,
+        )
+
+    async def test_a_decided_link_skips_its_entry_for_the_next_older(self, scene: LineageScene) -> None:
+        older = scene.entry('o', base=MAIN, commit='sha-o')
+        batch = scene.chained(
+            'b', base='sha-o', commit='sha-b', links=[Link('l1', 'sha-l1', 'mr-l1')],
+        )
+        plan = batch.chain_plan
+        assert plan is not None
+        plan.links[0].result.cancel()
+        assert _lineage([older, batch]).live_tip() == TipJudgement(
+            'sha-o', older.item.request.request_id, None,
+        )
+
+
+def _ids(dependents: tuple[Dependent, ...]) -> set[str]:
+    return {d.request_id for d in dependents}
+
+
+@pytest.mark.asyncio
+class TestDependents:
+    """dependents(commit): every entry and built item whose tree holds the commit."""
+
+    async def test_a_tree_with_the_commit_built_on_is_listed(self, scene: LineageScene) -> None:
+        batch = _batch(scene)
+        assert batch.tree is not None
+        upper_request = scene.request('u')
+        tree = scene.resolved_tree('sha-l2', upper_request, 'sha-u', [batch.tree])
+        upper = scene.entry('u', base='sha-l2', commit='sha-u', request=upper_request, tree=tree, started_at=5.0)
+        lineage = _lineage([batch, upper])
+        assert lineage.dependents('sha-l1') == (
+            Dependent(upper_request.request_id, 'u', running=True, started_at=5.0),
+        )
+
+    async def test_a_tree_less_entry_on_the_base_chain_is_listed(self, scene: LineageScene) -> None:
+        a = scene.entry('a', base=MAIN, commit='sha-a')
+        b = scene.entry('b', base='sha-a', commit='sha-b')
+        c = scene.entry('c', base='sha-b', commit='sha-c')
+        lineage = _lineage([a, b, c])
+        assert _ids(lineage.dependents('sha-a')) == {
+            b.item.request.request_id, c.item.request.request_id,
+        }
+
+    async def test_a_built_item_is_listed_not_running(self, scene: LineageScene) -> None:
+        a = scene.entry('a', base=MAIN, commit='sha-a')
+        built = scene.item('d', base='sha-a', commit='sha-d')
+        assert _lineage([a], [built]).dependents('sha-a') == (
+            Dependent(built.request.request_id, 'd', running=False, started_at=None),
+        )
+
+    async def test_the_owner_is_never_listed(self, scene: LineageScene) -> None:
+        batch = _batch(scene)
+        lineage = _lineage([batch])
+        assert lineage.dependents('sha-own') == ()
+        assert lineage.dependents('sha-l2') == ()
+
+    async def test_running_is_a_pending_verify(self, scene: LineageScene) -> None:
+        a = scene.entry('a', base=MAIN, commit='sha-a')
+        pending = scene.entry('p', base='sha-a', commit='sha-p')
+        finished = scene.entry('f', base='sha-a', commit='sha-f', verify=await scene.verifies.raised())
+        idle = scene.entry('i', base='sha-a', commit='sha-i', running=False)
+        running = {d.request_id: d.running for d in _lineage([a, pending, finished, idle]).dependents('sha-a')}
+        assert running == {
+            pending.item.request.request_id: True,
+            finished.item.request.request_id: False,
+            idle.item.request.request_id: False,
+        }
+
+
+_FRONTIERS = 200
+
+
+def _random_frontier(
+    rng: random.Random, scene: LineageScene, n: int,
+) -> tuple[list[InflightEntry], DeadBaseLedger]:
+    """3-8 entries, each on main or an earlier entry's successor base; some chained with a resolved tree."""
+    entries: list[InflightEntry] = []
+    trees: list[TestedTree] = []
+    for i in range(rng.randint(3, 8)):
+        bases = [MAIN, *(b for b in map(entry_successor_base, entries) if b is not None)]
+        base = rng.choice(bases)
+        commit = f'sha-{n}-{i}'
+        verdict = red_facts() if rng.random() < 0.15 else None
+        if rng.random() < 0.5:
+            links = [Link(f'l{n}-{i}-{k}', f'{commit}-l{k}') for k in range(rng.randint(1, 3))]
+            entry = scene.chained(
+                f't{n}-{i}', base=base, commit=commit, links=links, live_trees=trees,
+                verdict=verdict, running=rng.random() < 0.8,
+            )
+            _decide_links(rng, entry)
+        else:
+            request = scene.request(f't{n}-{i}')
+            tree = scene.resolved_tree(base, request, commit, trees) if rng.random() < 0.5 else None
+            entry = scene.entry(
+                f't{n}-{i}', base=base, commit=commit, request=request, tree=tree,
+                verdict=verdict, running=rng.random() < 0.8,
+            )
+        if entry.tree is not None:
+            trees.append(entry.tree)
+        entries.append(entry)
+    commits = [c for e in entries for c in entry_bases(e)]
+    killed = rng.sample(commits, k=rng.randint(0, min(2, len(commits))))
+    return entries, _ledger(*((c, DeadBaseSite.HEAD_FAILED) for c in killed))
+
+
+def _decide_links(rng: random.Random, entry: InflightEntry) -> None:
+    plan = entry.chain_plan
+    assert plan is not None
+    for link in plan.links:
+        roll = rng.random()
+        if roll < 0.1:
+            link.result.cancel()
+        elif roll < 0.2:
+            resolve(link, rng.choice(['blocked', 'done']))
+
+
+def _own_commits(entry: InflightEntry) -> list[str]:
+    assert entry.tree is not None
+    return [m.merge_commit for m in entry.tree.own_members]
+
+
+@pytest.mark.asyncio
+class TestProperties:
+    """P1-P3 over 200 seeded frontiers."""
+
+    async def test_p1_members_before_the_first_dead_one_stay_landable(self, scene: LineageScene) -> None:
+        rng = random.Random(13293)
+        checked = 0
+        for n in range(_FRONTIERS):
+            entries, ledger = _random_frontier(rng, scene, n)
+            lineage = _lineage(entries, ledger=ledger)
+            for entry in entries:
+                if entry.tree is None or lineage.landable(entry.tree.base_commit).verdict is not Verdict.LANDABLE:
+                    continue
+                verdicts = [lineage.landable(c).verdict for c in _own_commits(entry)]
+                if Verdict.DEAD not in verdicts:
+                    continue
+                first = verdicts.index(Verdict.DEAD)
+                assert verdicts[:first] == [Verdict.LANDABLE] * first, (n, entry.item.request.task_id)
+                assert set(verdicts[first:]) == {Verdict.DEAD}
+                checked += first > 0
+        assert checked > 0
+
+    async def test_p2_an_entry_on_main_with_no_death_of_its_own_is_landable(
+        self, scene: LineageScene,
+    ) -> None:
+        rng = random.Random(13294)
+        checked = 0
+        for n in range(_FRONTIERS):
+            entries, ledger = _random_frontier(rng, scene, n)
+            lineage = _lineage(entries, ledger=ledger)
+            dead = lineage.deaths()
+            for entry in entries:
+                base = entry.tree.base_commit if entry.tree is not None else entry.item.base_sha
+                commits = sorted(entry_bases(entry))
+                if base != MAIN or any(c in dead for c in commits):
+                    continue
+                assert all(_landable(lineage, c) for c in commits), (n, entry.item.request.task_id)
+                checked += 1
+        assert checked > 0
+
+    async def test_p3_dependents_is_the_inverse_of_containment(self, scene: LineageScene) -> None:
+        rng = random.Random(13295)
+        for n in range(_FRONTIERS):
+            entries, ledger = _random_frontier(rng, scene, n)
+            lineage = _lineage(entries, ledger=ledger)
+            universe = {c for e in entries for c in (*entry_bases(e), *_tree_commits(e))}
+            for commit in universe:
+                listed = _ids(lineage.dependents(commit))
+                for entry in entries:
+                    rid = entry.item.request.request_id
+                    assert (rid in listed) == _contains(entry, commit, entries), (n, rid, commit)
+            for i, entry in enumerate(entries):
+                if entry.tree is None:
+                    continue
+                for ahead in contained_entries.contained_entries(entry.tree, entries[:i]):
+                    base = entry_successor_base(ahead)
+                    assert base is not None
+                    assert entry.item.request.request_id in _ids(lineage.dependents(base))
+
+
+def _tree_commits(entry: InflightEntry) -> list[str]:
+    return [] if entry.tree is None else [m.merge_commit for m in entry.tree.members]
+
+
+def _contains(entry: InflightEntry, commit: str, entries: list[InflightEntry]) -> bool:
+    """The oracle: the tree's built-on commits when it is root-resolved, else the recorded base chain."""
+    tree = entry.tree
+    if commit in _owned(entry):
+        return False
+    if tree is not None and tree.root_commit is not None:
+        return commit in contained_entries.built_on_commits(tree)
+    return remerge_base.tree_contains(entry.item.base_sha, commit, entries)
+
+
+def _owned(entry: InflightEntry) -> set[str]:
+    own = {m.merge_commit for m in entry.tree.own_members} if entry.tree is not None else set()
+    return own | set(entry_bases(entry))
