@@ -700,7 +700,7 @@ do NOT re-run these checks yourself.
    - Before every `submit_task`, look the hash up:
      `find_tasks_by_metadata(project_root="{project_root}", key="suggestion_hash", value="<hash>", statuses=["pending", "in-progress", "blocked", "deferred"])`.
      If a task carries it, amend that task instead of filing a new one:
-     `update_task(id="<its id>", project_root="{project_root}", metadata={{"review_id": "{review_id}"}}, metadata_mode="additive", details="<what this review found>", append=True)`,
+     `update_task(id="<its id>", project_root="{project_root}", metadata={{"review_id": "{review_id}"}}, metadata_mode="additive", details="<what this review found>", text_mode="append")`,
      and report the finding with `"triage": "{Triage.AMEND_TASK}"` and that task's id. An amendment
      does not count toward the cap.
    - Clear-cut issues — submit a candidate (single step, no resolve_ticket):
