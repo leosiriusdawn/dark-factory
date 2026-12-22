@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shlex
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -47,6 +48,7 @@ from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import IllegalTransitionError, TaskmasterError
 from fused_memory.config.schema import TaskmasterConfig, TaskStatusConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
+from fused_memory.models.scope import resolve_project_id
 from fused_memory.recon_state.event_buffer import EventBuffer
 
 pytestmark = pytest.mark.medium
@@ -281,6 +283,40 @@ async def test_row_16_mcp_tool_answers_the_same_refusal(tmp_path):
     for key in ('error', 'from_status', 'to_status', 'hint'):
         assert result.get(key) == expected[key], (key, result)
     assert task['status'] == 'done', task
+
+
+@pytest.mark.asyncio
+async def test_row_30_pre_done_hook_runs_before_the_backend_refuses_a_terminal_exit(
+    tmp_path, monkeypatch,
+):
+    """Row 30 (D7, task 9248): the interceptor holds no transition gate, so a
+    cancelled->done write with no reopen_reason runs the pre-done hook (the
+    cost D7 accepts) and is then refused by the backend's verdict. Status and
+    metadata are unchanged.
+    """
+    interceptor, backend, project_root, event_buffer = await _fresh_stack(tmp_path)
+    try:
+        sha = _init_git_repo(tmp_path)
+        marker = tmp_path / 'hook-ran'
+        project_id = resolve_project_id(project_root).upper()
+        monkeypatch.setenv(
+            f'FUSED_MEMORY_PREDONE_HOOK_{project_id}', f'touch {shlex.quote(str(marker))}',
+        )
+        await backend.add_task(project_root=project_root, title='t')
+        await backend.set_task_status('1', 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
+        before = await backend.get_task('1', project_root)
+
+        result = await interceptor.set_task_status(
+            '1', 'done', project_root, done_provenance={'kind': 'merged', 'commit': sha},
+        )
+
+        assert result.get('error') == 'terminal_exit_rejected', result
+        assert marker.exists(), 'the pre-done hook did not run'
+        after = await backend.get_task('1', project_root)
+        assert after['status'] == 'cancelled'
+        assert after['metadata'] == before['metadata']
+    finally:
+        await _close_stack(interceptor, backend, event_buffer)
 
 
 @pytest.mark.asyncio
