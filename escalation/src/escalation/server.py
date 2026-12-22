@@ -69,7 +69,6 @@ from escalation.agent_tool_descriptions import (
     RESOLVE_ISSUE_DESCRIPTION,
 )
 from escalation.authority import (
-    PROMOTE_ALLOWED,
     PROMOTE_SENTINEL_BOUND_ROLES,
 )
 from escalation.canonical import canonical_root_cause
@@ -83,8 +82,12 @@ from escalation.dedupe import submit_or_dedupe_off_loop as _dedupe_submit_or_ded
 from escalation.grant_delivery import GrantDelivery, grant_delivery_for, shortfall_reason
 from escalation.guard_storm_alarm import GuardStormAlarm, file_storm_once
 from escalation.ladder_gates import (
+    PROMOTE_CALLER_GATES,
+    PROMOTE_GATES,
     RESOLVE_GATES,
     Gate,
+    PromoteCaller,
+    PromoteGateInput,
     Refusal,
     ResolveBranch,
     ResolveGateInput,
@@ -207,7 +210,7 @@ def _partition_usable_members(
 
     USABLE means the id resolves AND its severity is in ``KNOWN_SEVERITIES``;
     :func:`_derive_l2_severity` says why.  The one home of that rule for both
-    the derivation and :func:`_info_only_refusal`.
+    the derivation and ``escalation/src/escalation/ladder_gates.py::info_only``.
     """
     usable: dict[str, str] = {}
     unusable: list[str] = []
@@ -301,30 +304,6 @@ def _derive_l2_severity(members: dict[str, Escalation | None]) -> str | None:
     return derived
 
 
-def _info_only_refusal(members: dict[str, Escalation | None]) -> dict[str, Any]:
-    """The ``info_only_cluster`` refusal for a cluster that derived ``'info'``.
-
-    The refusal's ``members`` key names only the records the derivation used —
-    each one ``'info'``, since they derived ``'info'`` — so each is safe to
-    close at L1.  Every other id goes to ``unusable``: a phantom id has no
-    record to close, and an out-of-vocabulary severity is not known to be
-    informational.  The *members* argument is :func:`_read_members`' answer.
-    """
-    usable, unusable = _partition_usable_members(members)
-    return {
-        'status': 'refused',
-        'code': 'info_only_cluster',
-        'members': list(usable),
-        'unusable': unusable,
-        'derived_severity': 'info',
-        'next_action': (
-            "close the listed info members at L1 (resolve_issue action='close_only'), "
-            'or, if your analysis finds the cluster collectively blocking, re-issue '
-            'promote_to_l2 with an explicit severity'
-        ),
-    }
-
-
 def _claimed_members(
     queue: EscalationQueue, member_ids: list[str], *, fold_target: str | None,
 ) -> dict[str, list[str]]:
@@ -340,16 +319,6 @@ def _claimed_members(
         if others:
             claimed[member_id] = others
     return claimed
-
-
-def _already_clustered_refusal(claimed: dict[str, list[str]]) -> dict[str, Any]:
-    """The ``members_already_clustered`` refusal: every member already has a pending L2."""
-    return {
-        'status': 'refused',
-        'code': 'members_already_clustered',
-        'claimed': claimed,
-        'next_action': 'amend or fold into the named parent instead',
-    }
 
 
 def _sentinel_bound_task_ids(members: dict[str, Escalation | None]) -> frozenset[str]:
@@ -390,18 +359,93 @@ def _eval_lane_members(members: dict[str, Escalation | None]) -> dict[str, str]:
     return flagged
 
 
-def _eval_lane_refusal(subject: str) -> dict[str, str]:
-    """The ``promote_to_l2`` refusal for an eval-lane *subject*; nothing is minted."""
-    return {
-        'error': (
-            f'{subject}; eval-lane escalations are contained to the eval harness '
-            'and never promoted to the human L2 queue. Close the eval-lane L1(s) '
-            "with resolve_issue(action='close_only', resolution_class='benign') "
-            'and re-promote only the production members, if any, under a '
-            'production task_id.'
-        ),
-        'code': 'eval_lane_contained',
-    }
+def _read_promote_input(
+    queue: EscalationQueue,
+    *,
+    task_id: str,
+    member_ids: list[str],
+    root_cause: str,
+    severity: str | None,
+) -> PromoteGateInput:
+    """The promote's one off-loop read: the fold target, the claimed ids, and the joining members.
+
+    ONE hop for both reads, so a promote yields once. Every judgement over members is over
+    the JOINING ones only: an id another pending L2 already holds never joins this one.
+    A severity is derived only when none was given and some member joins.
+    """
+    fold_target = queue.find_pending_l2_by_root_cause(root_cause)
+    claimed = _claimed_members(queue, member_ids, fold_target=fold_target)
+    joining = _read_members(queue, [mid for mid in member_ids if mid not in claimed])
+    derived = None if severity is not None or not joining else _derive_l2_severity(joining)
+    usable, unusable = _partition_usable_members(joining)
+    return PromoteGateInput(
+        task_id=task_id,
+        explicit_severity=severity,
+        derived_severity=derived,
+        joining=joining,
+        claimed=claimed,
+        usable_ids=tuple(usable),
+        unusable_ids=tuple(unusable),
+        sentinel_task_ids=_sentinel_bound_task_ids(joining),
+        eval_lane_members=_eval_lane_members(joining),
+        fold_target=fold_target,
+    )
+
+
+def _promote_argument_error(
+    *, member_ids: list[str], root_cause: str, severity: str | None, category: str,
+) -> dict[str, Any] | None:
+    """The refusal of ``promote_to_l2`` arguments that mint nothing and cost no I/O, or None."""
+    if not member_ids:
+        return {'error': 'member_ids must be a non-empty list'}
+    if not root_cause.strip():
+        return {'error': 'root_cause must be a non-empty string'}
+    # Matching is on the CANONICAL form (task 3998): a key of only punctuation could
+    # never be found again, so every later promote would mint another duplicate.
+    if not canonical_root_cause(root_cause):
+        return {
+            'error': (
+                f'root_cause {root_cause!r} canonicalises to the empty string '
+                '(it carries no word characters, only punctuation/symbols), so '
+                'no L2 filed under it could ever be found again by the '
+                'root-cause dedup scan — every promote would mint another '
+                'duplicate. Supply a key with at least one word character.'
+            ),
+        }
+    if severity is not None and severity not in KNOWN_SEVERITIES:
+        return {
+            'error': (
+                f'invalid severity {severity!r}; '
+                f'expected one of {sorted(KNOWN_SEVERITIES)}'
+            ),
+        }
+    try:
+        require_registered_category(category)
+    except UnregisteredEscalationCategory as exc:
+        return {'error': str(exc)}
+    return None
+
+
+@dataclass(frozen=True)
+class _L2Framing:
+    """The caller's framing of a promote: what a create mints and a fold appends."""
+
+    agent_role: str
+    root_cause: str
+    evidence: str
+    options: tuple[str, ...]
+    summary: str
+    category: str
+
+
+def _explicit_or_derived(ctx: PromoteGateInput) -> str | None:
+    """The caller's severity, else the joining members' derived one, else None."""
+    return ctx.explicit_severity if ctx.explicit_severity is not None else ctx.derived_severity
+
+
+def _already_clustered_fact(ctx: PromoteGateInput) -> dict[str, Any]:
+    """``{'already_clustered': claimed}`` when a member was filtered out, else empty."""
+    return {'already_clustered': dict(ctx.claimed)} if ctx.claimed else {}
 
 
 def _amend_not_pending_refusal(escalation_id: str, status: str) -> dict[str, str]:
@@ -3691,6 +3735,82 @@ def create_server(
 
     # --- L2 promotion tool ---
 
+    async def _fold_into_l2(
+        fold_target: str, ctx: PromoteGateInput, framing: _L2Framing,
+    ) -> dict[str, Any] | None:
+        """Fold the joining members into the pending L2 *fold_target*; None when it left the queue.
+
+        The severity floor is the caller's explicit value, else the members' derived one, else
+        None (``add_members_to_l2`` then leaves the severity alone, upward-only either way). The
+        promote's framing is APPENDED to the L2's ``amendments`` (task 3997, C2), and the writer
+        reports what the fold did from inside its per-id lock.
+        """
+        outcome: AmendmentOutcome = {
+            'recorded': False, 'dropped': 0,
+            'variant_added': False, 'variants': 0,
+        }
+        updated = queue.add_members_to_l2(
+            fold_target,
+            list(ctx.joining),
+            severity_floor=_explicit_or_derived(ctx),
+            root_cause=framing.root_cause,
+            evidence=framing.evidence,
+            options=list(framing.options),
+            summary=framing.summary,
+            agent_role=framing.agent_role,
+            outcome=outcome,
+        )
+        if updated is None:
+            return None
+        # INV-4: repeated truncation, and the one fold that crosses the over-fold
+        # threshold, get a hearer. Neither report ever raises.
+        if outcome['dropped']:
+            await _report_amendment_truncation_storm(fold_target)
+        if (
+            outcome['variant_added']
+            and outcome['variants'] == _ROOT_CAUSE_OVERFOLD_VARIANT_THRESHOLD
+        ):
+            await _report_root_cause_overfold(fold_target, outcome['variants'])
+        return {
+            'id': fold_target,
+            'status': 'updated',
+            'members': updated.members,
+            'severity': updated.severity,
+            'amendment_recorded': outcome['recorded'],
+            'amendments': len(updated.amendments),
+            **_already_clustered_fact(ctx),
+        }
+
+    async def _create_l2(ctx: PromoteGateInput, framing: _L2Framing) -> dict[str, Any]:
+        """Mint a fresh L2 over the joining members.
+
+        A create must land on some severity, so an underivable set fails safe UP to
+        ``'blocking'`` (task 3976). Task 3550: unstamped by design, since level 2 pins
+        through QUEUE_HANDOFF whoever filed it.
+        """
+        esc_id = await asyncio.to_thread(queue.make_id, ctx.task_id)
+        esc = Escalation(
+            id=esc_id,
+            task_id=ctx.task_id,
+            agent_role=framing.agent_role,
+            severity=_explicit_or_derived(ctx) or 'blocking',
+            category=framing.category,
+            summary=framing.summary,
+            detail=framing.evidence,
+            level=2,
+            members=list(ctx.joining),
+            root_cause=framing.root_cause.strip(),
+            options=list(framing.options),
+        )
+        queue.submit(esc)
+        return {
+            'id': esc.id,
+            'status': 'created',
+            'members': esc.members,
+            'severity': esc.severity,
+            **_already_clustered_fact(ctx),
+        }
+
     @mcp.tool(description=PROMOTE_TO_L2_DESCRIPTION)
     async def promote_to_l2(
         task_id: str,
@@ -3767,12 +3887,20 @@ def create_server(
         (``{'error': ..., 'code': 'level_forbidden'}``, no L2 minted); a
         header-less connection (no identity asserted) is always allowed.
 
+        **Refusal precedence**: the caller gates
+        ``escalation/src/escalation/ladder_gates.py::PROMOTE_CALLER_GATES``
+        (identity, then an eval-lane *task_id*) run before argument validation,
+        any read or the promote lock; then the argument checks (a bare
+        ``{'error': ...}``); then, over the one member read,
+        ``ladder_gates.py::PROMOTE_GATES`` in tuple order. Every gate refusal
+        carries ``'gate'``, the refusing gate's name. A fold that loses its race
+        (the L2 left the queue) is re-judged by ``PROMOTE_GATES`` as a create.
+
         **Eval-lane refusal** (task 3096): a *task_id* with eval-lane
         provenance (``shared/src/shared/eval_lane.py``) is refused with
-        ``code: 'eval_lane_contained'`` right after the identity gate, before
-        any read; a member whose own record carries eval-lane provenance is
-        refused the same way right after the member read, whatever the
-        *task_id*.  Both precede the create AND the fold path, so an eval-lane
+        ``code: 'eval_lane_contained'``; a member whose own record carries
+        eval-lane provenance is refused the same way, whatever the *task_id*.
+        Both precede the create AND the fold path, so an eval-lane
         record can never be minted into, or folded into, a production L2.
         Close the eval-lane member L1s with ``close_only`` instead.
 
@@ -3944,298 +4072,42 @@ def create_server(
             {'error': '<reason>', 'code': 'sentinel_task_id_required',
              'required_task_ids': [<sorted sentinel task ids>]}
         """
-        # Identity gate (PRD task-status-authority C8/D7 row C4) — checked
-        # FIRST, before any validation or queue mutation, so a disallowed
-        # caller mints nothing. Header-less (identity is None) stays
-        # allowed, unchanged.
         identity = read_caller_headers(get_http_headers()).identity
-        if identity is not None and identity not in PROMOTE_ALLOWED:
-            return _level_forbidden_audit.observe(
-                {
-                    'error': f'identity {identity!r} is not permitted to mint L2 escalations',
-                    'code': 'level_forbidden',
-                },
-                tool='promote_to_l2', identity=identity, escalation_id=None,
-            )
-
-        # The caller's task_id is judged here, before any read; each member's
-        # own record is judged right after the member read below.
-        eval_lane_reason = eval_lane_provenance(task_id)
-        if eval_lane_reason is not None:
-            logger.warning(
-                'promote_to_l2 refused: eval-lane task_id=%r (%s); members=%s '
-                'root_cause=%r',
-                task_id, eval_lane_reason, member_ids, root_cause,
-            )
-            return _eval_lane_refusal(
-                f'task_id {task_id!r} is an eval-lane artifact ({eval_lane_reason})'
-            )
-
-        # Validate required non-empty fields
-        if not member_ids:
-            return {'error': 'member_ids must be a non-empty list'}
-        if not root_cause.strip():
-            return {'error': 'root_cause must be a non-empty string'}
-        # Stricter than `.strip()` since task 3998: matching is on the CANONICAL
-        # form, so a key made only of punctuation/symbols ('::', '--') is not a
-        # usable dedup key — it canonicalises to nothing and the dedup scan could
-        # never find the L2 again, so every subsequent promote would mint another
-        # one.  That is a silent, self-perpetuating duplicate source, which is the
-        # exact defect class this task exists to reduce; refusing at the boundary
-        # where the caller can still fix it is the loud-over-silent norm.
-        # Measured safe: 0 of the 398 distinct live root_cause keys canonicalise
-        # to empty, and `\w` is Unicode-aware so CJK and other non-Latin keys are
-        # unaffected.
-        if not canonical_root_cause(root_cause):
-            return {
-                'error': (
-                    f'root_cause {root_cause!r} canonicalises to the empty string '
-                    '(it carries no word characters, only punctuation/symbols), so '
-                    'no L2 filed under it could ever be found again by the '
-                    'root-cause dedup scan — every promote would mint another '
-                    'duplicate. Supply a key with at least one word character.'
-                ),
-            }
-        if severity is not None and severity not in KNOWN_SEVERITIES:
-            return {
-                'error': (
-                    f'invalid severity {severity!r}; '
-                    f'expected one of {sorted(KNOWN_SEVERITIES)}'
-                ),
-            }
-        try:
-            require_registered_category(category)
-        except UnregisteredEscalationCategory as exc:
-            return {'error': str(exc)}
-
-        # Everything from here on is inside the lock: the FIND and the WRITE it
-        # decides between must not interleave with another promote on this
-        # loop.  The validations above stay OUTSIDE it and outside the hop, so
-        # a rejected call still mints nothing and still costs no I/O.  The two
-        # `await _report_*` calls stay INSIDE: neither helper takes this lock,
-        # so no self-deadlock is possible, and breaking up a 120-line body to
-        # shave a hold that only occurs on a rare threshold crossing would cost
-        # more clarity than it buys.
+        if (refusal := first_refusal(
+            PROMOTE_CALLER_GATES, PromoteCaller(identity=identity, task_id=task_id),
+        )) is not None:
+            return _refused('promote_to_l2', refusal, identity=identity, escalation_id=None)
+        if (error := _promote_argument_error(
+            member_ids=member_ids, root_cause=root_cause, severity=severity, category=category,
+        )) is not None:
+            return error
+        # The FIND and the WRITE it decides between must not interleave with another
+        # promote on this loop. The storm reports inside take no lock of their own.
         async with _promote_lock:
-            # Validate FIRST, derive second — an invalid explicit severity must mint
-            # nothing and must never be reachable past the derive branch.  Members
-            # are read ONCE, per distinct id, and that one read feeds both the
-            # severity fold and the sentinel-identity check; a duplicate id could
-            # never change a max() fold anyway.
-            #
-            # `derived is None` means the members said nothing usable (no id
-            # resolved, or every resolved member carried an out-of-vocabulary
-            # severity).  The two paths below fail safe in DIFFERENT directions,
-            # which is why the helper reports the fact instead of picking one.
-            #
-            # ONE hop for BOTH reads: they are adjacent with only pure-memory
-            # severity resolution between them, so a single to_thread introduces
-            # ONE yield point where two would introduce two — the same loop relief
-            # for fewer interleavings to reason about.  _read_members'
-            # per-member queue.get() can itself trigger a targeted archive rglob
-            # via _locate_path, so it is a scan worth hopping rather than a cheap
-            # read to leave behind.
-            #
-            # Every judgement below — eval lane, severity, info-only, sentinel
-            # identity — is over the JOINING members only: an id another
-            # pending L2 already holds never joins this one.
-            def _read_for_promote():
-                existing_id = queue.find_pending_l2_by_root_cause(root_cause)
-                claimed = _claimed_members(queue, member_ids, fold_target=existing_id)
-                members = _read_members(
-                    queue, [mid for mid in member_ids if mid not in claimed],
-                )
-                derived = (
-                    None if severity is not None or not members
-                    else _derive_l2_severity(members)
-                )
-                return (
-                    members,
-                    derived,
-                    existing_id,
-                    claimed,
-                    _sentinel_bound_task_ids(members),
-                    _eval_lane_members(members),
-                )
-
-            (
-                members, derived, existing_id, claimed, required_task_ids,
-                eval_lane_members,
-            ) = await asyncio.to_thread(_read_for_promote)
-
-            if not members:
-                logger.info(
-                    'promote_to_l2: refused task_id=%r root_cause=%r; every member '
-                    'already belongs to a pending L2: %s',
-                    task_id, root_cause, claimed,
-                )
-                return _already_clustered_refusal(claimed)
-            joining_ids = list(members)
-            filtered = {'already_clustered': claimed} if claimed else {}
-
-            if eval_lane_members:
-                logger.warning(
-                    'promote_to_l2 refused: eval-lane members %s under task_id=%r '
-                    'root_cause=%r',
-                    eval_lane_members, task_id, root_cause,
-                )
-                named = ', '.join(
-                    f'{member_id} ({reason})'
-                    for member_id, reason in eval_lane_members.items()
-                )
-                return _eval_lane_refusal(f'member(s) {named} are eval-lane artifacts')
-
-            # PRD info-l0-disposition-router D4: a cluster whose members derive
-            # 'info' never enters L2 by default — not minted, not folded into an
-            # existing L2.  An explicit severity bypasses it in both directions.
-            if severity is None and derived == 'info':
-                logger.info(
-                    'promote_to_l2: refused info-only cluster under task_id=%r '
-                    'root_cause=%r; members=%s',
-                    task_id, root_cause, member_ids,
-                )
-                return _info_only_refusal(members)
-
-            # CREATE must land on some severity, so an underivable set fails safe
-            # UP to 'blocking' — unchanged from before task 3976.
-            effective_severity = (
-                severity
-                if severity is not None
-                else (derived if derived is not None else 'blocking')
+            ctx = await asyncio.to_thread(
+                _read_promote_input, queue, task_id=task_id, member_ids=member_ids,
+                root_cause=root_cause, severity=severity,
             )
-
-            # UPDATE must NOT fail up: the existing L2 already carries a severity
-            # derived from its real members, so an underivable set has nothing to
-            # contribute and leaves the record (and its updated_at) alone.  Failing
-            # up here would re-inflate a correctly-inherited info L2 to blocking on
-            # nothing more than a typo'd or momentarily unreadable member id —
-            # exactly the inflation this task removes.
-            severity_floor = severity if severity is not None else derived
-
-            # Dedup check (read above): an existing pending L2 with this root_cause.
-            if existing_id is not None:
-                # severity_floor is the caller's explicit value, or max(member
-                # severities) over the ids in THIS call — exactly the floor the
-                # incoming members justify — or None when they justify none, in
-                # which case add_members_to_l2 leaves the severity untouched.
-                # Upward-only inside add_members_to_l2, so an append can never
-                # quiet an existing L2.
-                # What this fold did to `amendments` is reported BY THE WRITER,
-                # from inside `escalation_id_lock` where it is already computed —
-                # not re-derived here from a pre-read plus a "did the count grow"
-                # heuristic.  That heuristic cost a second full read+parse per fold
-                # and was a real TOCTOU: the queue is built for cross-process
-                # mutators, so a concurrent fold between the pre-read and the call
-                # made the flag wrong in either direction.
-                outcome: AmendmentOutcome = {
-                    'recorded': False, 'dropped': 0,
-                    'variant_added': False, 'variants': 0,
-                }
-                updated = queue.add_members_to_l2(
-                    existing_id,
-                    joining_ids,
-                    severity_floor=severity_floor,
-                    # The framing this promote carried in is APPENDED to the L2's
-                    # `amendments` rather than discarded (task 3997, C2).  The
-                    # record's OWN root_cause/detail/options/summary are untouched.
-                    root_cause=root_cause,
-                    evidence=evidence,
-                    options=list(options),
-                    summary=summary,
-                    agent_role=agent_role,
-                    outcome=outcome,
-                )
-                if updated is not None:
-                    # INV-4: repeated truncation gets a HEARER, not just a WARNING.
-                    # The trigger is this call's OWN shed count, so it fires on the
-                    # event rather than on an inferred difference.  Purely additive —
-                    # _report_amendment_truncation_storm never raises, so a failed
-                    # report can never fail this fold.
-                    if outcome['dropped']:
-                        await _report_amendment_truncation_storm(existing_id)
-                    # INV-4 for the failure canonicalisation INTRODUCES: over-folding.
-                    # Exactly-once per L2 by construction — `variants` is monotone
-                    # and increments by one, so the equality can only hold on the
-                    # single fold that crosses.  Never fatal, same as above.
-                    if (
-                        outcome['variant_added']
-                        and outcome['variants'] == _ROOT_CAUSE_OVERFOLD_VARIANT_THRESHOLD
-                    ):
-                        await _report_root_cause_overfold(existing_id, outcome['variants'])
-                    return {
-                        'id': existing_id,
-                        'status': 'updated',
-                        'members': updated.members,
-                        # Read off the returned Escalation, so this is the
-                        # POST-floor value rather than the argument.
-                        'severity': updated.severity,
-                        # Report the preservation, so a caller LEARNS its framing
-                        # landed instead of having to re-read the record to find out.
-                        'amendment_recorded': outcome['recorded'],
-                        'amendments': len(updated.amendments),
-                        **filtered,
-                    }
-                # Race: the pending L2 was resolved/archived between find and update.
-                # Fall through to the create path so the caller gets a valid result
-                # rather than a misleading {'status': 'updated', 'members': []}.
+            if (refusal := first_refusal(PROMOTE_GATES, ctx)) is not None:
+                return _refused('promote_to_l2', refusal, identity=identity, escalation_id=None)
+            framing = _L2Framing(
+                agent_role=agent_role, root_cause=root_cause, evidence=evidence,
+                options=tuple(options), summary=summary, category=category,
+            )
+            if ctx.fold_target is not None:
+                if (folded := await _fold_into_l2(ctx.fold_target, ctx, framing)) is not None:
+                    return folded
                 logger.warning(
                     'promote_to_l2: pending L2 %s disappeared during member-update (race); '
                     'creating a new L2 for root_cause=%r',
-                    existing_id, root_cause,
+                    ctx.fold_target, root_cause,
                 )
-
-            # Sentinel identity (task 4541): judged here, on the CREATE path only
-            # — covering both the plain create and the fold-race fall-through —
-            # because the invariant concerns what is MINTED; a fold keeps the
-            # existing L2's own task_id and discards the caller's.
-            if required_task_ids and task_id not in required_task_ids:
-                required = sorted(required_task_ids)
-                logger.info(
-                    'promote_to_l2: refused task_id=%r for sentinel-bound members %s; '
-                    'required one of %s',
-                    task_id, joining_ids, required,
-                )
-                return {
-                    'error': (
-                        f'every resolvable member of {joining_ids} is a sentinel-class '
-                        f'record, so the L2 must be minted under one of their own task '
-                        f'ids {required}, not {task_id!r}: an L2 minted under the real '
-                        'task id is read by every veto predicate on that task, so the '
-                        'alarm about a hold would become part of the hold. Re-issue '
-                        'with task_id set to one of required_task_ids.'
-                    ),
-                    'code': 'sentinel_task_id_required',
-                    'required_task_ids': required,
-                }
-
-            # Create path: build a fresh L2 and submit it.  joining_ids is
-            # already de-duplicated (_read_members keys on dict.fromkeys), so a
-            # duplicate input id never becomes a duplicate on-disk member.
-            # Task 3550: unstamped by design — level=2 (pins Link 3 -> QUEUE_HANDOFF
-            # regardless of filing identity) and filed by a human/watcher promotion,
-            # not by a task-workflow incarnation.
-            esc_id = await asyncio.to_thread(queue.make_id, task_id)
-            esc = Escalation(
-                id=esc_id,
-                task_id=task_id,
-                agent_role=agent_role,
-                severity=effective_severity,
-                category=category,
-                summary=summary,
-                detail=evidence,
-                level=2,
-                members=joining_ids,
-                root_cause=root_cause.strip(),
-                options=list(options),
-            )
-            queue.submit(esc)
-            return {
-                'id': esc.id,
-                'status': 'created',
-                'members': esc.members,
-                'severity': esc.severity,
-                **filtered,
-            }
+                ctx = replace(ctx, fold_target=None)
+                if (refusal := first_refusal(PROMOTE_GATES, ctx)) is not None:
+                    return _refused(
+                        'promote_to_l2', refusal, identity=identity, escalation_id=None,
+                    )
+            return await _create_l2(ctx, framing)
 
     # --- Merge queue tools ---
 
