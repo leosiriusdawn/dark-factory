@@ -1235,6 +1235,27 @@ class Escalation:
         return cls.from_dict(json.loads(text))
 
 
+@dataclass(frozen=True)
+class ResolutionEvent:
+    """What the queue's resolve callback receives for one resolved, parked or cascaded record.
+
+    *record* is a copy, so mutating it changes nothing in the queue. The
+    ``ruling_*`` fields name the record whose resolution issued the action:
+    the record itself, or the cascade parent that closed or holds it.
+    *action_stated* says whether that ruling named its action, or
+    *effective_action* is the default a bare close implies. Built only by
+    ``escalation/src/escalation/resolution_events.py::resolution_event``.
+    """
+
+    record: Escalation
+    effective_action: ResolveAction
+    action_stated: bool
+    kind: Literal['resolved', 'parked']
+    recut: bool
+    ruling_record_id: str
+    ruling_resolved_at: str | None
+
+
 _EVIDENCE_KEYS: tuple[str, ...] = ('observation', 'measured_at', 'ref')
 
 
