@@ -47,6 +47,7 @@ from escalation.models import (
 from escalation.queue import EscalationQueue
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
+from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 from shared.project_layout import escalation_queue_dir
 from shared.repo_paths import DARK_FACTORY_ROOT_ENV
 
@@ -309,6 +310,44 @@ class TestWatcherSpawnArgv:
         assert 'Task' not in allowed and 'Agent' not in allowed, allowed
         assert 'Task' not in _WATCHER_ALLOWED_TOOLS
         assert 'Agent' not in _WATCHER_ALLOWED_TOOLS
+
+    @pytest.mark.asyncio
+    async def test_the_spawn_hides_every_catalogue_tool_it_is_not_granted(
+        self, tmp_path: Path,
+    ) -> None:
+        """Task 14137: the watcher's allow list is its visible set."""
+        denied = flag_values(await _watcher_spawn_argv(tmp_path), '--disallowed-tools')
+
+        expected = {t for t in MCP_TOOL_CATALOGUE.tool_ids if t not in _WATCHER_ALLOWED_TOOLS}
+        missing = sorted(expected - set(denied))
+        assert not missing, f'watcher spawn does not deny {missing}'
+        for hidden in (
+            'mcp__fused-memory__delete_memory',
+            'mcp__escalation__halt_scheduler',
+            # Deliberately ungranted: SKILL.md "Declared pins".
+            'mcp__escalation__declare_pin',
+        ):
+            assert hidden in denied, hidden
+        for kept in (
+            'mcp__escalation__resolve_issue',
+            'mcp__escalation__promote_to_l2',
+            'mcp__fused-memory__resolve_ticket',
+            # The SKILL.md tool table names Glob.
+            'Glob',
+        ):
+            assert kept not in denied, kept
+        granted_mcp = sorted(
+            t for t in _WATCHER_ALLOWED_TOOLS if t.startswith('mcp__') and t in denied
+        )
+        assert not granted_mcp, f'watcher spawn denies granted tools {granted_mcp}'
+
+    @pytest.mark.asyncio
+    async def test_the_spawn_sees_get_statuses(self, tmp_path: Path) -> None:
+        """PRD D2: 9 of 295 rotations called it."""
+        denied = flag_values(await _watcher_spawn_argv(tmp_path), '--disallowed-tools')
+
+        assert 'mcp__fused-memory__get_statuses' in _WATCHER_ALLOWED_TOOLS
+        assert 'mcp__fused-memory__get_statuses' not in denied
 
 
 class TestRunWatcherRotation:
@@ -3431,6 +3470,7 @@ _READ_ONLY_GRANTED_MCP_TOOLS = frozenset({
     'mcp__fused-memory__get_tasks',
     'mcp__fused-memory__search',
     'mcp__fused-memory__search_tasks',
+    'mcp__fused-memory__get_statuses',
 })
 _TIER1_BULLET = '- **Tier-1 admin actions ONLY.**'
 
