@@ -45,7 +45,7 @@ from fused_memory.backends.task_backend_errors import (
 )
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
-from fused_memory.middleware.task_interceptor import TaskInterceptor
+from fused_memory.middleware.task_interceptor import TaskInterceptor, interceptor_write_succeeded
 from fused_memory.recon_state.event_buffer import EventBuffer
 
 pytestmark = [pytest.mark.whole_tree_guard]
@@ -145,6 +145,23 @@ async def test_every_backend_refusal_is_returned_as_one_rendered_dict(
     else:
         assert result == error_envelope(exc)
         assert result['error_type'] == error_type
+    assert interceptor_write_succeeded(result) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:9195:dc8d145063d2')
+@pytest.mark.parametrize('exc', [TimeoutError(), AssertionError()], ids=lambda e: type(e).__name__)
+async def test_an_empty_message_refusal_is_never_read_as_success(
+    interceptor, backend, tmp_path, exc: Exception,
+):
+    """A backend raise whose message is empty still renders as a refusal the success predicate reads."""
+    backend.update_task.side_effect = exc
+
+    result = await interceptor.update_task('1', str(tmp_path), description='new text')
+
+    assert interceptor_write_succeeded(result) is False
+    assert result['error']
+    assert result['error_type'] == type(exc).__name__
 
 
 @pytest.mark.asyncio
