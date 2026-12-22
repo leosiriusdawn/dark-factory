@@ -145,7 +145,7 @@ the bound: those 2, and 2 in one minute in which every read of both trees ran
 about 3-14x its median at once. Every overrun fell in a window
 where all reads in flight were slow together; none was one slow read amid
 normal ones. The PRD confirmation read (``prd_population.ids_to_confirm``),
-with lineage aged up to ``task_lineage.LINEAGE_TTL_SECONDS``, asked 0 ids in
+with lineage aged up to one ``ttl_cache.py::LINEAGE_POLICY`` TTL, asked 0 ids in
 all 66 refreshes, so it issued no call.
 
 DECISION: unchanged. The bound clears the measured service time with the 1.5x

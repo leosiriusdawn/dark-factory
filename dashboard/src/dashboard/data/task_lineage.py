@@ -5,14 +5,16 @@ The status is the one each task had as of the read; the PRD population
 
 ACCESS (PRD ``plans/dashboard-prd-lanes-prd.md`` §4.2, §5.3), and the one
 caller of :func:`dashboard.data.tasks.fetch_metadata_projection`. Each root's
-index is served by one ``served_read.py::ServedRead``: a good read is cached
-for :data:`LINEAGE_TTL_SECONDS` and becomes the root's last good value, one
+index is served by the app's ``lineage`` served read
+(``dashboard.data.ttl_cache.caches``): a good read is cached for the TTL of
+``ttl_cache.py::LINEAGE_POLICY`` and becomes the root's last good value, one
 read runs at a time, and a request waits for it at most
 :data:`LINEAGE_REQUEST_WAIT_SECONDS`, past which it is served the last good
-value ``stale`` (unknown before any read succeeded). A failed read is held for
-:data:`LINEAGE_RETRY_SECONDS` and served to every request in that interval, as
-the last good value ``stale`` with the failure, or as the failure's unknown.
-No request is held past that wait.
+value ``stale`` (unknown before any read succeeded). A failed read is held in
+the app's ``lineage_failed_reads`` cache for the retry interval, the TTL of
+``ttl_cache.py::LINEAGE_FAILED_READS_POLICY``, and served to every request in
+that interval, as the last good value ``stale`` with the failure, or as the
+failure's unknown. No request is held past that wait.
 
 The module reads no clock itself. The caches time the TTL and the retry
 interval on their own clock, from when a read lands. Every instant on a
@@ -38,32 +40,36 @@ from dashboard.data.datum import Datum, DatumState, unknown_datum
 from dashboard.data.prd_attribution import LINEAGE_METADATA_KEYS, LineageEntry, lineage_entry
 from dashboard.data.served_read import ServedRead
 from dashboard.data.tasks import TaskReadOffline, fetch_metadata_projection
-from dashboard.data.ttl_cache import CachePolicy, TTLCache
+from dashboard.data.ttl_cache import LINEAGE_POLICY, TTLCache, caches
 
 logger = logging.getLogger(__name__)
 
-LINEAGE_TTL_SECONDS = 300.0
-"""How long a root's good read is served from the cache without another read,
-timed from when it landed.
+# THE TTL. A root's good read is served from the cache without another read
+# for the TTL of ``ttl_cache.py::LINEAGE_POLICY``, timed from when it
+# landed.
+#
+# Lineage moves only when tasks are filed or relinked, so five minutes of lag
+# costs a PRD view little, while one unpaged projected read puts ~4.9 MB on the
+# wire (measured 2026-12-03 on dark-factory, ~12.5k tasks: the tools/call
+# response carries the rows twice, as text and as structuredContent) — not a
+# read to repeat on every 3 s poll. Carrying the status costs the read no
+# measurable time (measured 2026-12-02). A status that moves inside the TTL is
+# corrected by the PRD population's confirmation read, not by reading lineage
+# sooner.
+#
+# THE JOIN. Both lineage caches' lock bounds are 2 x LINEAGE_READ_TIMEOUT
+# (``test_prds_budget.py`` pins each above it), so a request queued behind a
+# read still in flight waits for it, success or failure, rather than
+# bypassing the lock and running a read of its own.
 
-Lineage moves only when tasks are filed or relinked, so five minutes of lag
-costs a PRD view little, while one unpaged projected read puts ~4.9 MB on the
-wire (measured 2026-12-03 on dark-factory, ~12.5k tasks: the tools/call
-response carries the rows twice, as text and as structuredContent) — not a
-read to repeat on every 3 s poll. Carrying the status costs the read no
-measurable time (measured 2026-12-02). A status that moves inside the TTL is
-corrected by the PRD population's confirmation read, not by reading lineage
-sooner.
-"""
-
-LINEAGE_FRESHNESS_BOUND_SECONDS = 900
+LINEAGE_FRESHNESS_BOUND_SECONDS = int(3 * LINEAGE_POLICY.resolve_ttl())
 """The lineage Datum's freshness bound, three TTLs.
 
-It must exceed :data:`LINEAGE_TTL_SECONDS`, because a cached read is served
-without a refresh for that long and must still read fresh. Nothing else waits
-for it: a failed read is served ``stale`` at once, whatever the last good
-read's age, and is held for :data:`LINEAGE_RETRY_SECONDS`; a refresh still in
-flight past the request's wait serves the last good read ``stale`` too. So
+It must exceed the TTL of ``ttl_cache.py::LINEAGE_POLICY``, because a cached
+read is served without a refresh for that long and must still read fresh.
+Nothing else waits for it: a failed read is served ``stale`` at once, whatever
+the last good read's age, and is held for the retry interval; a refresh still
+in flight past the request's wait serves the last good read ``stale`` too. So
 this bound only ages a cached read served more than the bound after its
 ``as_of``.
 """
@@ -91,7 +97,7 @@ LINEAGE_READ_TIMEOUT = 50.0
 """Whole-read bound, applied with ``asyncio.wait_for`` around the projected read.
 
 At least ``len(tasks.COLD_SESSION_POSTS)`` x :data:`LINEAGE_PER_CALL_TIMEOUT`
-plus headroom, and far below :data:`LINEAGE_TTL_SECONDS`, so a hung read frees
+plus headroom, and far below the TTL of ``ttl_cache.py::LINEAGE_POLICY``, so a hung read frees
 its slot before the next refresh is due. Only this enclosing bound ends an
 httpcore connection-lock hang (the 19.8 h incident); the per-request timeout
 does not.
@@ -101,18 +107,14 @@ LINEAGE_REQUEST_WAIT_SECONDS = 5.0
 """Longest a request waits on an in-flight read before it is served its root's
 last good read: it covers a cold first read on the common path."""
 
-LINEAGE_RETRY_SECONDS = 30.0
-"""How long a failed read is held and served to every request before the
-next attempt, so a down substrate is not asked again by every poll.
-
-Timed from when the read ended, so a read that :data:`LINEAGE_READ_TIMEOUT`
-ends is held as long as one that failed at once. A silent server trips
-:data:`LINEAGE_PER_CALL_TIMEOUT` first; the whole-read bound ends only a hang
-or a run of slow posts.
-"""
-
-LINEAGE_READ_JOIN_SECONDS = 2 * LINEAGE_READ_TIMEOUT
-"""The failed-read cache's lock bound, above the whole-read bound."""
+# THE RETRY INTERVAL. A failed read is held and served to every request for
+# the TTL of ``ttl_cache.py::LINEAGE_FAILED_READS_POLICY`` before the
+# next attempt, so a down substrate is not asked again by every poll.
+#
+# Timed from when the read ended, so a read that LINEAGE_READ_TIMEOUT ends is
+# held as long as one that failed at once. A silent server trips
+# LINEAGE_PER_CALL_TIMEOUT first; the whole-read bound ends only a hang or a
+# run of slow posts.
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,17 +131,6 @@ class TaskLineage:
     statuses: Mapping[int, str]
 
 
-_lineage: ServedRead[str, TaskLineage] = ServedRead(
-    TTLCache(CachePolicy(ttl_seconds=lambda: LINEAGE_TTL_SECONDS)),
-)
-_failed_reads: TTLCache[Datum[TaskLineage], str] = TTLCache(CachePolicy(
-    ttl_seconds=lambda: LINEAGE_RETRY_SECONDS,
-    lock_acquire_timeout_seconds=LINEAGE_READ_JOIN_SECONDS,
-))
-"""Each root's failed read, held for the retry interval. A success is never
-held here, so a read is skipped only while a failure is."""
-
-
 async def acquire_lineage(
     client: httpx.AsyncClient,
     config: DashboardConfig,
@@ -149,13 +140,18 @@ async def acquire_lineage(
 ) -> Datum[TaskLineage]:
     """*project_root*'s lineage index as it reads at *now*, refreshed when due."""
     root = str(project_root)
+    registry = caches()
+    lineage: ServedRead[str, TaskLineage] = registry.lineage
+    # Each root's failed read, held for the retry interval. A success is never
+    # held here, so a read is skipped only while a failure is.
+    failed_reads: TTLCache[Datum[TaskLineage], str] = registry.lineage_failed_reads
 
     async def read_unless_failed() -> Datum[TaskLineage]:
-        return await _failed_reads.get_or_refresh(
+        return await failed_reads.get_or_refresh(
             root, lambda: _read(client, config, root, started=now), cache_ok=_failed,
         )
 
-    return await _lineage.serve(
+    return await lineage.serve(
         root, read_unless_failed, now=now,
         freshness_bound_seconds=LINEAGE_FRESHNESS_BOUND_SECONDS,
         wait_seconds=LINEAGE_REQUEST_WAIT_SECONDS,
@@ -168,8 +164,9 @@ def clear_lineage_state() -> None:
     It is not cancelled: it ends within :data:`LINEAGE_READ_TIMEOUT`, into
     caches that no longer hold its root.
     """
-    _lineage.clear()
-    _failed_reads.clear()
+    registry = caches()
+    registry.lineage.clear()
+    registry.lineage_failed_reads.clear()
 
 
 def _failed(datum: Datum[TaskLineage]) -> bool:
