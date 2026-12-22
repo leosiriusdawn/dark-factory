@@ -1723,7 +1723,7 @@ def create_server(
                 logger, record,
                 why='the escalation queue could not take it', exc_info=True,
             )
-            return None
+        return None
 
     mcp.add_middleware(MarkupGuardMiddleware(
         policy=RepairPolicy.FORWARD_REPAIR,
