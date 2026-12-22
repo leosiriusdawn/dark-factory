@@ -2686,7 +2686,7 @@ class TestComputeDeliveredCheckCache:
         assert result == {}
         assert not any(k[0] == '20' for k in scheduler._delivered_check_cache)
         assert self._held_events(scheduler) == []
-        assert scheduler._delivered_check_error_streak.get('20') == 1
+        assert scheduler._streak_delivered_check_error.value('20') == 1
 
     @pytest.mark.asyncio
     async def test_unreadable_entry_beside_a_delivered_check_is_errored(
@@ -2722,6 +2722,47 @@ class TestComputeDeliveredCheckCache:
 
         assert result == {'20': False}
         assert len(self._held_events(scheduler)) == 1
+
+    @pytest.mark.asyncio
+    async def test_errored_dep_warns_once_per_run_and_rearms_after_resolving(
+        self, scheduler: Scheduler, monkeypatch, caplog
+    ):
+        from orchestrator.scheduler import _DELIVERED_CHECK_ERROR_LOG_THRESHOLD as THRESH
+
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, _calls = self._fake_runner({'cap-one': DeliveredCheckResult.DELIVERED})
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task = self._dependent()
+        unreadable = self._dep()
+        unreadable['metadata'] = {'delivered_checks': ['garbage']}
+        readable = self._dep()
+        status_map = {'20': 'done'}
+
+        async def sweep(dep: dict) -> None:
+            await scheduler._compute_delivered_check_cache(
+                [task], status_map, {'20': dep, '10': task},
+            )
+
+        def warning_sweeps() -> list[int]:
+            return [
+                int(r.args[1])  # type: ignore[index]
+                for r in caplog.records
+                if r.levelno == logging.WARNING
+                and 'at least one check has ERRORED' in r.getMessage()
+            ]
+
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.scheduler'):
+            for _ in range(THRESH + 3):
+                await sweep(unreadable)
+            assert warning_sweeps() == [THRESH]
+
+            await sweep(readable)
+            assert scheduler._streak_delivered_check_error.value('20') == 0
+            caplog.clear()
+
+            for _ in range(THRESH + 3):
+                await sweep(unreadable)
+            assert warning_sweeps() == [THRESH]
 
     @pytest.mark.parametrize(
         'corrupted',

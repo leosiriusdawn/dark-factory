@@ -12273,7 +12273,7 @@ class TestAcquireNextFmReadFailureFailSafe:
         ]
         assert len(deferred) == 1
         assert deferred[0][1]['data']['consecutive_failures'] == 1
-        assert scheduler._fm_read_failure_streak == 1
+        assert scheduler._streak_fm_read_failure.value(None) == 1
         # The eviction request row was NOT consumed — still drainable.
         assert store.drain(scheduler._project_root) == ['dead_owner']
 
@@ -12284,11 +12284,11 @@ class TestAcquireNextFmReadFailureFailSafe:
 
         scheduler.get_tasks = AsyncMock(return_value=None)
         await scheduler.acquire_next()
-        assert scheduler._fm_read_failure_streak == 1
+        assert scheduler._streak_fm_read_failure.value(None) == 1
 
         scheduler.get_tasks = AsyncMock(return_value=[])
         await scheduler.acquire_next()
-        assert scheduler._fm_read_failure_streak == 0
+        assert scheduler._streak_fm_read_failure.value(None) == 0
 
     @pytest.mark.asyncio
     async def test_genuine_empty_still_drains(self, tmp_path):
@@ -12318,7 +12318,7 @@ class TestAcquireNextFmReadFailureFailSafe:
             if 'park_eviction_deferred_fm_unavailable' in e[0]
         ]
         assert deferred == []
-        assert scheduler._fm_read_failure_streak == 0
+        assert scheduler._streak_fm_read_failure.value(None) == 0
 
 
 # ---- fm-read-storm loud escalation (task 2704 step-6) ----
@@ -12437,6 +12437,46 @@ class TestFmReadFailureStormEscalation:
         assert second[0].id != first[0].id, (
             'Re-escalation after resolve must be a NEW escalation, not the resolved one'
         )
+
+    @pytest.mark.asyncio
+    async def test_fires_once_per_failure_run_and_rearms_after_a_successful_read(
+        self, tmp_path,
+    ):
+        from escalation.queue import EscalationQueue
+
+        from orchestrator.scheduler import (
+            _FM_READ_FAILURE_ESCALATION_THRESHOLD as THRESH,
+        )
+
+        scheduler = self._make_scheduler()
+        queue = EscalationQueue(tmp_path / 'escalations')
+        scheduler.escalation_queue = queue
+
+        def storm_l1s() -> list:
+            return [e for e in queue.get_pending() if e.task_id == '__fm_read_storm__']
+
+        scheduler.get_tasks = AsyncMock(return_value=None)
+        for _ in range(THRESH):
+            await scheduler.acquire_next()
+        first = storm_l1s()
+        assert len(first) == 1, f'one failure run files one L1; got {first!r}'
+
+        scheduler.get_tasks = AsyncMock(return_value=[])
+        await scheduler.acquire_next()
+        queue.resolve(first[0].id, 'fm back')
+
+        scheduler.get_tasks = AsyncMock(return_value=None)
+        for _ in range(THRESH - 1):
+            await scheduler.acquire_next()
+        assert storm_l1s() == [], (
+            'the successful read must have ended the run: an unreset count '
+            're-files at the first further failure'
+        )
+
+        await scheduler.acquire_next()
+        second = storm_l1s()
+        assert len(second) == 1, f'the new run files exactly one L1; got {second!r}'
+        assert second[0].id != first[0].id
 
     @pytest.mark.asyncio
     async def test_bare_scheduler_no_queue_is_noop(self):
