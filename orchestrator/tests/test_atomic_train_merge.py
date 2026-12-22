@@ -1237,10 +1237,10 @@ class TestScenario7TrainResume:
         assert req7.train_id == "T7"
         assert req7.member_task_ids == ["alpha7", "beta7", "gamma7"]
 
-        # Drive the request through the production lane. Verify passes on the
-        # conftest autouse stub, not on make_lane's FakeVerifier, which a train
-        # ignores (task 6160); no cargo runs. The lane resolves req7.result
-        # itself, which unblocks _maybe_enqueue_group_merge.
+        # Drive the request through the production lane on make_lane's fakes:
+        # the production scoped verify is never reached, so no cargo runs.
+        # The lane resolves req7.result itself, which unblocks
+        # _maybe_enqueue_group_merge.
         worker_q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         lane = make_lane(git_ops7, worker_q)
         await merge_through_lane(lane, worker_q, req7)
