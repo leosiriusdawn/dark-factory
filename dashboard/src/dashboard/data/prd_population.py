@@ -150,8 +150,8 @@ async def _composed_for(
 ) -> _Composed:
     """*project_root*'s population from *snapshot* and *lineage*, confirmed once per pair.
 
-    Both inputs are replaced, never mutated, when re-read: the unit every
-    ``task_snapshot.SNAPSHOT_TTL_SECONDS``, the lineage value every
+    Both inputs are replaced, never mutated, when re-read: the unit once per
+    ``ttl_cache.py::TASK_SNAPSHOT_POLICY`` TTL, the lineage value every
     ``task_lineage.LINEAGE_TTL_SECONDS``. So every request made while both are
     the very same objects shares one confirmation read, and a browser polling
     /prds costs one per unit refresh rather than one per poll. A failed

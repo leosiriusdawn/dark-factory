@@ -301,7 +301,7 @@ class TestFanoutCore:
 class TestEveryReadIsLive:
     """Every task read reaches the substrate on every call.
 
-    The snapshot unit (``task_snapshot.SNAPSHOT_TTL_SECONDS``) is the one cache
+    The snapshot unit (``ttl_cache.py::TASK_SNAPSHOT_POLICY``) is the one cache
     a task datum has. A TTL under it would let a read answer with rows older
     than the ``as_of`` the unit stamps on them, and a retry-suppression window
     under it would hide a recovery the unit is about to ask for.

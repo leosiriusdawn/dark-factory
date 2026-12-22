@@ -78,7 +78,7 @@ from dashboard.data.tasks import (
     fetch_tasks,
     task_is_stranded,
 )
-from dashboard.data.ttl_cache import CachePolicy, TTLCache
+from dashboard.data.ttl_cache import TASK_SNAPSHOT_POLICY, TTLCache, caches
 
 logger = logging.getLogger(__name__)
 
@@ -154,12 +154,12 @@ margin it was calibrated on. A rows-read overrun is served as
 A counts or referenced overrun degrades only its own half: the census is
 served aged (``SnapshotHealth.COUNT_STALE``, or ``COUNT_UNKNOWN`` before any
 count was measured), or the outside dependency chips and carrier verdicts go
-unknown. Each is retried at the next :data:`SNAPSHOT_TTL_SECONDS` refresh: the
+unknown. Each is retried at the next unit refresh, one TTL later: the
 designed outcome for a stall. No value the shipped budgets admit reaches a
 stall's tail: ``test_tasks_budget.py`` assertion (a) caps this term at
 ``active_tasks.TASKS_PER_PROJECT_BUDGET / len(PER_PROJECT_MCP_STAGES)``, and
 that per-root budget must stay under the lock bound of
-:data:`SNAPSHOT_CACHE_POLICY`. Reopen the decision when the
+``ttl_cache.py::TASK_SNAPSHOT_POLICY``. Reopen the decision when the
 rows-read median at this host's normal load reaches ``PER_CALL_TIMEOUT / 1.5``.
 
 THE BINDING READ is the active rows read. The count read that replaced the
@@ -192,23 +192,22 @@ none of which fetches a 5 000-task tree. ``test_tasks_budget.py`` assertion
 (e) pins both halves.
 """
 
-SNAPSHOT_TTL_SECONDS = 15.0
-"""How long one acquired unit is served before all of its reads are re-issued.
+# THE UNIT'S TTL, ``dashboard/src/dashboard/data/ttl_cache.py::TASK_SNAPSHOT_POLICY``:
+# how long one acquired unit is served before all of its reads are re-issued.
+#
+# THE ONLY TTL ON THIS PATH. Nothing beneath the unit caches, so no read
+# underneath can return a value older than the ``as_of`` this unit stamps on it.
+#
+# 15 s sits inside the PRD's 15-30 s staleness window for a monitoring view, and
+# is five times ``data.js``'s 3 s poll, so a browser polling two endpoints that
+# both reach this unit costs one unit's reads per root per 15 s rather than one
+# set per poll.
 
-THE ONLY TTL ON THIS PATH. Nothing beneath the unit caches, so no read
-underneath can return a value older than the ``as_of`` this unit stamps on it.
-
-15 s sits inside the PRD's 15-30 s staleness window for a monitoring view, and
-is five times ``data.js``'s 3 s poll, so a browser polling two endpoints that
-both reach this unit costs one unit's reads per root per 15 s rather than one
-set per poll.
-"""
-
-FRESHNESS_BOUND_SECONDS = 30
+FRESHNESS_BOUND_SECONDS = int(2 * TASK_SNAPSHOT_POLICY.resolve_ttl())
 """The age past which a half of this unit stops calling itself fresh.
 
-Twice :data:`SNAPSHOT_TTL_SECONDS`, and derived from it rather than from the
-browser's poll interval. ``validate_datum`` raises ``DatumContractError`` when
+Twice the unit's TTL (``ttl_cache.py::TASK_SNAPSHOT_POLICY``), and derived from
+it rather than from the browser's poll interval. ``validate_datum`` raises ``DatumContractError`` when
 a ``FRESH`` datum is older than this bound, and a unit legitimately served
 from its own cache at age 14.9 s is fresh by its producer's own refresh
 contract — so any bound below the TTL would make this layer raise on its own
@@ -356,16 +355,6 @@ class TaskSnapshot:
         }
 
 
-# One unit per project root. ``TTLCache`` rather than a hand-rolled lock: it
-# carries the per-key single-flight that keeps two concurrent endpoint polls
-# from each issuing their own unit reads, and the bounded lock bypass.
-# The key space — project-root strings — is small and bounded.
-SNAPSHOT_CACHE_POLICY = CachePolicy(ttl_seconds=lambda: SNAPSHOT_TTL_SECONDS)
-"""The snapshot unit cache's policy; its lock bound enters ``burndown.py``'s worst case and ``test_tasks_budget.py``'s reachability pin."""
-
-_snapshot_cache: TTLCache[TaskSnapshot, str] = TTLCache(SNAPSHOT_CACHE_POLICY)
-
-
 @dataclass(frozen=True, slots=True)
 class _LastGood:
     """The most recent successful read of one half, and when it happened.
@@ -393,7 +382,7 @@ def clear_snapshot_cache() -> None:
     the previous test's values as ``stale`` — the one thing a clear hook exists
     to prevent. ``active_tasks.reset_task_snapshot_state`` composes it.
     """
-    _snapshot_cache.clear()
+    caches().task_snapshot.clear()
     _last_good.clear()
     _referenced_failures.forget(_referenced_failures.tracked_keys)
 
@@ -878,7 +867,13 @@ async def acquire_snapshot(
     async def _refresh() -> TaskSnapshot:
         return await _read_unit(client, config, project_root, now=now)
 
-    return await _snapshot_cache.get_or_refresh(str(project_root), _refresh)
+    # One unit per project root, in the installed registry's cache. A
+    # ``TTLCache`` rather than a hand-rolled lock: it carries the per-key
+    # single-flight that keeps two concurrent endpoint polls from each issuing
+    # their own unit reads, and the bounded lock bypass. The key space —
+    # project-root strings — is small and bounded.
+    cache: TTLCache[TaskSnapshot, str] = caches().task_snapshot
+    return await cache.get_or_refresh(str(project_root), _refresh)
 
 
 # ---------------------------------------------------------------------------

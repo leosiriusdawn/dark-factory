@@ -775,6 +775,7 @@ class TestSnapshotDegradation:
         await self._acquire(canned, dummy_client, dashboard_config,
                             project_root, now=NOW + timedelta(seconds=20))
 
+        self._expire_unit(fake_clock)
         canned.fail_when = lambda call: False
         recovered_at = NOW + timedelta(seconds=40)
         recovered = await self._acquire(canned, dummy_client, dashboard_config,
