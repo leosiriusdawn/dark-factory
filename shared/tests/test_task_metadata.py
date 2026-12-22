@@ -3179,3 +3179,48 @@ class TestFilesTaggedEmptyUnblessed:
         fields = {w.field for w in warnings if w.code == 'unknown_key'}
         assert 'files_tagged_empty' in fields
         assert 'files_tagged_at' not in fields
+
+
+class TestWarningCarriesEnforcedException:
+    """A warn-mode finding carries the exception enforce mode raises for it.
+
+    The fused-memory write boundary validates a merged blob once in warn mode
+    and, under enforcement, raises the first in-scope fatal finding's own
+    exception; that only works if every fatal warning holds the very exception
+    ``enforce=True`` would have raised (same type, same message).
+    """
+
+    @pytest.mark.parametrize(
+        'blob,code',
+        [
+            pytest.param('{not json', 'unparseable_json', id='unparseable_json'),
+            pytest.param('[1, 2]', 'not_an_object', id='json_non_object'),
+            pytest.param(
+                {'milestone': [{'mode': 'delayed', 'after_secs': 604800}]},
+                'wrong_cardinality',
+                id='list_milestone',
+            ),
+            pytest.param({'milestone': {'mode': 'bogus'}}, 'invalid_submodel', id='bogus_milestone'),
+            pytest.param({'operational_mode': 'bogus'}, 'invalid_field', id='invalid_typed_field'),
+            pytest.param({'task_kind': 'deterministic'}, 'invalid_metadata', id='whole_model_invariant'),
+        ],
+    )
+    def test_fatal_warning_holds_the_enforce_mode_exception(self, blob, code):
+        _, warnings = parse_metadata(copy.deepcopy(blob), direction='write', enforce=False)
+        fatal = [w for w in warnings if w.code == code]
+        assert len(fatal) == 1, warnings
+        enforced = fatal[0].enforced_as
+        assert isinstance(enforced, BaseException)
+        with pytest.raises(type(enforced)) as excinfo:
+            parse_metadata(copy.deepcopy(blob), direction='write', enforce=True)
+        assert str(excinfo.value) == str(enforced)
+
+    def test_unknown_key_warning_carries_nothing_and_never_serialises_it(self):
+        _, warnings = parse_metadata({'not_a_known_key': 1}, direction='write', enforce=False)
+        assert [w.code for w in warnings] == ['unknown_key']
+        assert warnings[0].enforced_as is None
+        assert 'enforced_as' not in warnings[0].model_dump()
+
+    def test_fatal_warning_never_serialises_its_exception(self):
+        _, warnings = parse_metadata('{not json', direction='write', enforce=False)
+        assert 'enforced_as' not in warnings[0].model_dump()
