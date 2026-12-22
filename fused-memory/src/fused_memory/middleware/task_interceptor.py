@@ -2338,9 +2338,10 @@ class TaskInterceptor:
             # `before` snapshot already fetched rather than re-reading.
             #
             # Unconditional when wired AND marked, but dormant by construction
-            # otherwise: it only fires for a task carrying operational_mode ==
-            # 'gate' AND the x_recon_consolidation_gate block, which only gates
-            # filed by build_consolidation_gate_task carry. No task on the
+            # otherwise: it only fires for a curator gate
+            # (GateDeclaration.is_curator_gate) carrying the
+            # x_recon_consolidation_gate block, which only gates filed by
+            # build_consolidation_gate_task carry. No task on the
             # current corpus can regress, so there is nothing a warn-mode soak
             # could learn — and a default-off flag would ship the machinery and
             # none of the protection (PRD delta point 2).
