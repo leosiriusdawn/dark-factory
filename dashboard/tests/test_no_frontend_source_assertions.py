@@ -830,6 +830,16 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
             """,
             id='served-scripts-listed-by-index-html',
         ),
+    ],
+)
+def test_reading_a_frontend_script_offends(source: str) -> None:
+    assert Clause.READ in {offence.clause for offence in _offences(source)}
+
+
+@pytest.mark.defect('review:9892:5ab70a0ed2ab')
+@pytest.mark.parametrize(
+    'source',
+    [
         pytest.param(
             _with_redux(
                 """
@@ -889,7 +899,7 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
         ),
     ],
 )
-def test_reading_a_frontend_script_offends(source: str) -> None:
+def test_a_name_unpacked_from_a_redux_iterable_offends(source: str) -> None:
     assert Clause.READ in {offence.clause for offence in _offences(source)}
 
 
