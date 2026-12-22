@@ -1955,6 +1955,99 @@ async def test_refused_and_absent_sidecars_with_none_existing_still_report(tmp_p
     task_interceptor.update_task.assert_not_called()
 
 
+# A prd_path shared.capability_manifest.sidecar_for refuses although it is
+# truthy: a non-str value, and a str carrying a NUL that Path.resolve rejects.
+_UNADMITTABLE_PRD_PATHS = [
+    pytest.param(7, id='int'),
+    pytest.param(['plans/x-prd.md'], id='list'),
+    pytest.param('plans/a\x00b-prd.md', id='nul'),
+]
+
+
+def _refusal_name(prd_path):
+    """How the envelope names a refused task: its derived path, or repr for a non-str."""
+    if isinstance(prd_path, str):
+        return prd_path.removesuffix('.md') + '.capability-manifest.yaml'
+    return repr(prd_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:6764:bc4f32dba38f')
+@pytest.mark.parametrize('bad_prd_path', _UNADMITTABLE_PRD_PATHS)
+async def test_an_unadmittable_prd_path_is_refused_and_its_siblings_still_stamp(
+    tmp_path, bad_prd_path,
+):
+    """One batch task whose prd_path sidecar_for refuses costs only that task.
+
+    The good sidecar beside it is stamped and copied, and the bad task is named
+    once in the envelope's refusal entry, never through the never-raise
+    backstop's 'unexpected error'.
+    """
+    _write_sidecar(tmp_path, 'good', ['beta'])
+
+    report, task_interceptor = await _stamp_batch(
+        tmp_path,
+        [
+            ('8101', {'prd_path': bad_prd_path, 'prd_task_label': 'alpha'}),
+            ('8102', {'prd_path': 'plans/good-prd.md', 'prd_task_label': 'beta'}),
+        ],
+    )
+
+    assert report is not None
+    (good,) = report['sidecars']
+    assert good['path'] == 'plans/good-prd.capability-manifest.yaml'
+    assert good['stamped'] == ['beta']
+    assert good['errors'] == []
+    task_interceptor.update_task.assert_called_once()
+    assert task_interceptor.update_task.call_args.args[0] == '8102'
+    (refusal,) = report['errors']
+    assert 'refused' in refusal
+    assert 'unexpected error' not in refusal
+    assert _refusal_name(bad_prd_path) in refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:6764:bc4f32dba38f')
+@pytest.mark.parametrize('bad_prd_path', _UNADMITTABLE_PRD_PATHS)
+async def test_a_batch_of_only_unadmittable_prd_paths_is_the_none_no_op(
+    tmp_path, caplog, bad_prd_path,
+):
+    """Alone in its batch, such a task admits no sidecar: None, plus one WARNING naming it."""
+    with caplog.at_level(logging.WARNING, logger='fused_memory.server.manifest_stamping'):
+        report, task_interceptor = await _stamp_batch(
+            tmp_path, [('8103', {'prd_path': bad_prd_path, 'prd_task_label': 'alpha'})],
+        )
+
+    assert report is None
+    task_interceptor.update_task.assert_not_called()
+    warnings = [
+        r for r in caplog.records
+        if r.levelname == 'WARNING' and r.name == 'fused_memory.server.manifest_stamping'
+    ]
+    assert len(warnings) == 1, [r.getMessage() for r in warnings]
+    assert 'refusing' in warnings[0].getMessage()
+    assert repr(_refusal_name(bad_prd_path))[1:-1] in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_two_spellings_of_one_prd_path_stamp_one_sidecar_once(tmp_path):
+    """'./plans/x-prd.md' and 'plans/x-prd.md' name one sidecar: one report, under
+    its normalized path, stamping both labels in sidecar order."""
+    _write_sidecar(tmp_path, 'x', ['α', 'β'])
+
+    report, _task_interceptor = await _stamp_batch(
+        tmp_path,
+        [
+            ('8104', {'prd_path': './plans/x-prd.md', 'prd_task_label': 'α'}),
+            ('8105', {'prd_path': 'plans/x-prd.md', 'prd_task_label': 'β'}),
+        ],
+    )
+
+    sidecar_report = sole_sidecar_report(report)
+    assert sidecar_report['path'] == 'plans/x-prd.capability-manifest.yaml'
+    assert sidecar_report['stamped'] == ['α', 'β']
+
+
 _CLEAN_SIDECAR_REPORT = {
     'path': 'plans/x-prd.capability-manifest.yaml',
     'stamped': ['α'],
