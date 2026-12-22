@@ -8,7 +8,7 @@ retired code, rendered from the retired ramp (boundary row 8).
 
 from __future__ import annotations
 
-from typing import Any
+from types import MappingProxyType
 
 import pytest
 from shared.merge_outcomes import OutcomeKind
@@ -54,10 +54,8 @@ def test_untabled_members_are_in_enum_order():
     assert untabled_members(seeded) == [members[0], members[-1]]
 
 
-def test_the_family_table_cannot_be_mutated():
-    table: Any = OUTCOME_FAMILY
-    with pytest.raises(TypeError):
-        table[OutcomeKind.done] = OutcomeFamily.cas
+def test_the_family_table_is_a_read_only_proxy():
+    assert isinstance(OUTCOME_FAMILY, MappingProxyType)
 
 
 # --- (b) family_of --------------------------------------------------------------
