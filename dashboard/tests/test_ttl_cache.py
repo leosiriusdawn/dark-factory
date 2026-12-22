@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import gc
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Iterator
@@ -527,25 +528,113 @@ class TestBoundedWaits:
         await _drain(*callers)
 
 
+
+def _raising_refresh(gate: asyncio.Event | None = None) -> Callable[[], Awaitable[object]]:
+    """A refresh that raises, once *gate* is set when one is given."""
+
+    async def refresh() -> object:
+        if gate is not None:
+            await gate.wait()
+        raise RuntimeError('the refresh failed')
+
+    return refresh
+
+
+class TestARefreshThatRaises:
+    @virtual_clock_test
+    async def test_a_locked_refresh_that_raises_reaches_its_caller_and_frees_the_key(self):
+        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=60.0))
+
+        with pytest.raises(RuntimeError, match='the refresh failed'):
+            await cache.get_or_refresh('k', _raising_refresh())
+
+        state = cache.key_state('k')
+        assert state.phase is SlotPhase.COLD, f'a failed refresh stores nothing: {state}'
+        assert state.waiters == 0
+        loop = asyncio.get_running_loop()
+        before = loop.time()
+        after = _Counted('recovered')
+        assert await cache.get_or_refresh('k', after) == 'recovered'
+        assert after.calls == 1
+        assert loop.time() == before, (
+            'the failed refresh released the lock, so the next caller refreshes at once'
+        )
+        assert cache.key_state('k').bypass_streak == 0, 'no caller had to bypass'
+
+    @virtual_clock_test
+    async def test_a_bypass_that_raises_reaches_its_joiner_after_its_creator_left(self):
+        cache: TTLCache[object] = TTLCache(_bounded())
+        holder = await _hold(cache, 'k')
+        gate = asyncio.Event()
+        refresh = _raising_refresh(gate)
+        creator = asyncio.create_task(cache.get_or_refresh('k', refresh))
+        await asyncio.sleep(_BOUND * 0.5)
+        joiner = asyncio.create_task(cache.get_or_refresh('k', refresh))
+        # The creator's bypass starts at one bound; the joiner's lock wait ends
+        # half a bound later, inside that bypass's bound, so it joins it.
+        await asyncio.sleep(_BOUND * 1.2)
+        state = cache.key_state('k')
+        assert (state.live_bypasses, state.waiters) == (1, 2), (
+            f'precondition: the creator and the joiner both wait on one bypass: {state}'
+        )
+
+        await _drain(creator)
+        gate.set()
+        with pytest.raises(RuntimeError, match='the refresh failed'):
+            await joiner
+
+        state = cache.key_state('k')
+        assert state.live_bypasses == 0, 'a bypass that raised stops counting at once'
+        assert state.waiters == 0
+        await _drain(holder)
+
+    @virtual_clock_test
+    async def test_an_abandoned_bypass_that_raises_is_never_reported_unretrieved(self):
+        loop = asyncio.get_running_loop()
+        reported: list[dict[str, Any]] = []
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+        cache: TTLCache[object] = TTLCache(_bounded())
+        holder = await _hold(cache, 'k')
+        gate = asyncio.Event()
+        creator = asyncio.create_task(cache.get_or_refresh('k', _raising_refresh(gate)))
+        await asyncio.sleep(_BOUND * 1.5)
+        assert cache.key_state('k').live_bypasses == 1, 'precondition: the creator bypassed'
+
+        await _drain(creator)
+        gate.set()
+        for _ in range(3):
+            await asyncio.sleep(0)  # the bypass runs, raises, and its done-callback fires
+        assert cache.key_state('k').live_bypasses == 0
+
+        del creator
+        gc.collect()
+        assert reported == [], (
+            'a bypass nobody is left to await still has its failure consumed, so '
+            f'asyncio never reports it as never retrieved: {reported}'
+        )
+        await _drain(holder)
+
 class TestLiveBypassCap:
-    @pytest.mark.timing(
-        reason='awaited only from virtual_clock_test bodies: its sleeps advance the '
-        'virtual clock across the bypass bound under test',
-    )
     async def _to_the_cap(
-        self, cache: TTLCache[object], refresh: _PerCall, *, callers: int, key: str = 'k',
+        self, cache: TTLCache[object], refresh: _PerCall,
+        advance: Callable[[float], Awaitable[None]], *, callers: int, key: str = 'k',
         cache_ok: Callable[[object], bool] | None = None, cap: int = 2,
     ) -> list[asyncio.Task[object]]:
-        """A holder, then *callers* more arriving every 0.6 bound-windows, all wedging."""
+        """A holder, then *callers* more arriving every 0.6 bound-windows, all wedging.
+
+        It sleeps only through *advance*, the calling test's own sleep, written
+        in that test's virtual_clock_test body so the clock it advances is the
+        one the timing lint sees.
+        """
         kwargs = {} if cache_ok is None else {'cache_ok': cache_ok}
         started = [asyncio.create_task(cache.get_or_refresh(key, refresh, **kwargs))]
-        await asyncio.sleep(0)
+        await advance(0)
         live_seen = []
         for _ in range(callers):
             started.append(asyncio.create_task(cache.get_or_refresh(key, refresh, **kwargs)))
-            await asyncio.sleep(_BOUND * 0.6)
+            await advance(_BOUND * 0.6)
             live_seen.append(cache.key_state(key).live_bypasses)
-        await asyncio.sleep(_BOUND * 3)
+        await advance(_BOUND * 3)
         live_seen.append(cache.key_state(key).live_bypasses)
         assert max(live_seen) <= cap, f'live bypasses exceeded the cap of {cap}: {live_seen}'
         return started
@@ -555,7 +644,9 @@ class TestLiveBypassCap:
         cache: TTLCache[object] = TTLCache(_bounded(max_live_bypasses_per_key=2))
         refresh = _PerCall()
         caplog.set_level(logging.DEBUG, logger=_CACHE_LOGGER)
-        callers = await self._to_the_cap(cache, refresh, callers=20)
+        callers = await self._to_the_cap(
+            cache, refresh, lambda seconds: asyncio.sleep(seconds), callers=20,
+        )
 
         assert refresh.calls == 3, 'the holder plus exactly two bypasses, however long it wedges'
         state = cache.key_state('k')
@@ -573,7 +664,9 @@ class TestLiveBypassCap:
     async def test_at_the_cap_a_caller_joins_the_newest_live_bypass(self):
         cache: TTLCache[object] = TTLCache(_bounded(max_live_bypasses_per_key=2))
         refresh = _PerCall()
-        callers = await self._to_the_cap(cache, refresh, callers=6)
+        callers = await self._to_the_cap(
+            cache, refresh, lambda seconds: asyncio.sleep(seconds), callers=6,
+        )
 
         refresh.gates[2].set()  # the newest bypass
         await asyncio.sleep(_BOUND / 10)
@@ -593,7 +686,9 @@ class TestLiveBypassCap:
     async def test_the_cap_is_per_key(self):
         cache: TTLCache[object] = TTLCache(_bounded(max_live_bypasses_per_key=2))
         refresh = _PerCall()
-        callers = await self._to_the_cap(cache, refresh, callers=6, key='a')
+        callers = await self._to_the_cap(
+            cache, refresh, lambda seconds: asyncio.sleep(seconds), callers=6, key='a',
+        )
         assert cache.key_state('a').phase is SlotPhase.AT_CAP
 
         other = _PerCall()
@@ -609,7 +704,10 @@ class TestLiveBypassCap:
     async def test_a_finished_bypass_frees_a_cap_slot(self):
         cache: TTLCache[object] = TTLCache(_bounded(max_live_bypasses_per_key=2))
         refresh = _PerCall()
-        callers = await self._to_the_cap(cache, refresh, callers=6, cache_ok=_never)
+        callers = await self._to_the_cap(
+            cache, refresh, lambda seconds: asyncio.sleep(seconds), callers=6,
+            cache_ok=_never,
+        )
         assert refresh.calls == 3
 
         refresh.gates[1].set()
@@ -977,6 +1075,9 @@ def _a_loop_running_in_another_thread() -> Iterator[asyncio.AbstractEventLoop]:
 
 
 class TestReapIsScopedToTheRunningLoop:
+    """The running loop is a virtual one; the foreign loops run on real time in their own threads."""
+
+    @virtual_clock_test
     async def test_a_bypass_on_a_closed_loop_is_dropped_and_not_counted(self):
         cache: TTLCache[object] = TTLCache(_bounded())
         foreign = _wedge_on_a_loop_that_then_closes(cache, 'from-a-dead-loop')
@@ -995,6 +1096,7 @@ class TestReapIsScopedToTheRunningLoop:
         )
         await drain(*mine.callers)
 
+    @virtual_clock_test
     async def test_a_bypass_on_another_live_loop_keeps_counting_and_is_not_cancelled(self):
         cache: TTLCache[object] = TTLCache(_bounded())
         with _a_loop_running_in_another_thread() as foreign_loop:
