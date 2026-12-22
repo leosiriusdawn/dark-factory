@@ -306,7 +306,9 @@ class TestBackfillEdgeCases:
             await curator.close()
 
         assert result == BackfillResult(upserted=3, skipped=0, errors=0)
-        files_by_task = {r.payload['task_id']: r.payload['files_to_modify'] for r in records}
+        payloads = [r.payload for r in records]
+        assert all(p is not None for p in payloads)
+        files_by_task = {p['task_id']: p['files_to_modify'] for p in payloads if p is not None}
         assert files_by_task == {'40': [], '41': [], '42': ['src/good.py']}
 
     @pytest.mark.asyncio
