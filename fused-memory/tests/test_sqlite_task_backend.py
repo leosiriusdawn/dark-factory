@@ -343,15 +343,39 @@ async def test_add_task_computes_and_exposes_candidate_key(backend, project_root
 
 
 @pytest.mark.asyncio
-async def test_add_task_candidate_key_falls_back_to_files_to_modify(backend, project_root):
-    """metadata['files_to_modify'] is accepted when 'files' is absent (Open Q #5)."""
+async def test_add_task_candidate_key_ignores_retired_files_to_modify(backend, project_root):
+    """The retired metadata['files_to_modify'] contributes nothing to candidate_key (D4)."""
     await backend.add_task(
         project_root=project_root,
         title='Fix parser',
         metadata=json.dumps({'files_to_modify': ['x.py']}),
     )
     one = await backend.get_task('1', project_root=project_root)
-    assert one['candidate_key'] == compute_candidate_key('Fix parser', ['x.py'])
+    assert one['candidate_key'] == compute_candidate_key('Fix parser', [])
+
+
+@pytest.mark.asyncio
+async def test_add_task_candidate_key_reads_a_str_files_value_as_one_path(backend, project_root):
+    """metadata['files'] given as a bare str keys as that one path (declared_files)."""
+    await backend.add_task(
+        project_root=project_root,
+        title='Fix parser',
+        metadata=json.dumps({'files': 'a.py'}),
+    )
+    one = await backend.get_task('1', project_root=project_root)
+    assert one['candidate_key'] == compute_candidate_key('Fix parser', ['a.py'])
+
+
+@pytest.mark.asyncio
+async def test_add_task_candidate_key_drops_non_str_and_blank_entries(backend, project_root):
+    """Non-str and blank metadata['files'] entries contribute nothing to candidate_key."""
+    await backend.add_task(
+        project_root=project_root,
+        title='Fix parser',
+        metadata=json.dumps({'files': ['a.py', 5, '']}),
+    )
+    one = await backend.get_task('1', project_root=project_root)
+    assert one['candidate_key'] == compute_candidate_key('Fix parser', ['a.py'])
 
 
 @pytest.mark.asyncio
@@ -1699,6 +1723,22 @@ async def test_update_task_recomputes_candidate_key_on_metadata_files_change(bac
     )
     one = await backend.get_task('1', project_root=project_root)
     assert one['candidate_key'] == compute_candidate_key('Fix parser', ['a.py', 'b.py'])
+
+
+@pytest.mark.asyncio
+async def test_update_task_recomputes_candidate_key_over_a_str_files_value(backend, project_root):
+    """A merge-mode write setting metadata['files'] to a str re-keys over that one path."""
+    await backend.add_task(
+        project_root=project_root, title='Fix parser',
+        metadata=json.dumps({'files': ['a.py', 'b.py']}),
+    )
+    await backend.update_task(
+        '1', project_root=project_root,
+        metadata=json.dumps({'files': 'c.py'}),
+        metadata_mode='merge',
+    )
+    one = await backend.get_task('1', project_root=project_root)
+    assert one['candidate_key'] == compute_candidate_key('Fix parser', ['c.py'])
 
 
 @pytest.mark.asyncio
@@ -4749,8 +4789,8 @@ async def test_v3_to_v4_midloop_heal_failure_leaves_no_partial_heal_on_cached_co
     ])
     # Corrupt id=3's blob directly rather than widening the shared seeding
     # helper. Files must stay empty on every row (see module docstring on
-    # _make_v3_db_with_dup_groups / plan rationale): _files_for_key falls
-    # back to [] on a malformed blob, so the corrupt row only recomputes to
+    # _make_v3_db_with_dup_groups / plan rationale): declared_files reads
+    # () from a malformed blob, so the corrupt row only recomputes to
     # the group's stored candidate_key -- and stays classified `heal` rather
     # than `title_divergent` -- when that key was itself computed from an
     # empty files list.
