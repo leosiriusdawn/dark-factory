@@ -255,14 +255,19 @@ class _Binder(ast.NodeVisitor):
                         scope.bind(param.arg, binding.expr, binding.env, bound=binding.bound)
 
     def _bind_target(self, target: ast.expr, value: ast.expr, *, bound: _Bound) -> None:
+        """Bind *target* to *value*; each name an unpacking target holds is DERIVED from it.
+
+        An unpacked name is one unsplit part of the whole value (the right-hand side, or the
+        iterable of a for or comprehension), like an unsplittable parametrize row.
+        """
         match target:
             case ast.Name(id=name):
                 self._scope.bind(name, value, self._scope, bound=bound)
             case ast.Tuple(elts=elts) | ast.List(elts=elts):
                 for element in elts:
-                    self._bind_target(element, _UNKNOWN_EXPR, bound=_Bound.VALUE)
+                    self._bind_target(element, value, bound=_Bound.DERIVED)
             case ast.Starred(value=inner):
-                self._bind_target(inner, _UNKNOWN_EXPR, bound=_Bound.VALUE)
+                self._bind_target(inner, value, bound=_Bound.DERIVED)
 
     def _bind_parametrize(self, decorator: ast.expr, scope: _Scope, env: _Scope) -> None:
         """Bind a parametrize decorator's argnames, in the def's *scope*, to its argvalues."""
@@ -878,7 +883,8 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
             + textwrap.dedent(
                 """
                 first, *rest = sorted(REDUX.glob('*.jsx'))
-                rest[0].read_text()
+                for path in rest:
+                    path.read_text()
                 """
             ),
             id='starred-unpacking',
