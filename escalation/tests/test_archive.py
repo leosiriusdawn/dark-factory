@@ -115,8 +115,8 @@ class TestPruneArchive:
         assert loose.exists()
         assert weird_dir.exists()
 
-    def test_returns_pruned_count(self, tmp_path: Path):
-        """prune_archive() returns the number of dirs removed."""
+    def test_report_counts_removed_dirs(self, tmp_path: Path):
+        """prune_archive()'s PruneReport counts the dated dirs it removed."""
         self._make_archive_subdirs(
             tmp_path, ['2026-03-01', '2026-03-15', '2026-04-20']
         )

@@ -471,8 +471,6 @@ class TestQueueLandingIndex:
 # get_task_history: live records plus what was pruned
 # --------------------------------------------------------------------------
 
-_PRUNED_AT = '2026-12-22T00:00:00+00:00'
-
 
 class TestTaskHistory:
     """``EscalationQueue.get_task_history``: the default read plus the task's tombstones."""

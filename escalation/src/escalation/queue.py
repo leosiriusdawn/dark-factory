@@ -837,7 +837,7 @@ class EscalationQueue:
             return self._landing_index.read(task_id)
         except OSError as exc:
             logger.warning(
-                'get_by_task: failed to read the landing index of task %r: %s; '
+                'Failed to read the landing index of task %r: %s; '
                 'its archived records are omitted from this read', task_id, exc,
             )
             return TaskIndexRead((), ())
@@ -888,7 +888,7 @@ class EscalationQueue:
             return self.get(escalation_id)
         except (OSError, UnicodeDecodeError) as exc:
             logger.warning(
-                'get_by_task: failed to read indexed record %s: %s; skipping it', escalation_id, exc,
+                'Failed to read indexed record %s: %s; skipping it', escalation_id, exc,
             )
             return None
 
