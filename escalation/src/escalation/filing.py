@@ -30,7 +30,7 @@ from shared.eval_lane import eval_lane_provenance
 
 from escalation.canonical import canonical_root_cause
 from escalation.categories import EscalationCategory, require_registered_category
-from escalation.dedupe import DedupeConfig
+from escalation.dedupe import DedupeConfig, attach_to_parent, resolve_dedupe_parent
 from escalation.models import (
     BORN_AT_L2_SEVERITIES,
     EVAL_LANE_CONTAINMENT_RESOLVER,
@@ -62,6 +62,8 @@ from escalation.queue import (
     RefreshField,
     UnconfirmedPersist,
     observe_persisted,
+    root_cause_lock,
+    subject_lock,
 )
 
 logger = logging.getLogger(__name__)
@@ -759,12 +761,23 @@ class EscalationFiler:
         self, draft: EscalationDraft, policy: FilingPolicy, resolved: _Resolved,
     ) -> FilingOutcome:
         queue = self._queue
-        esc_id = queue.make_id(draft.id_namespace or draft.subject.task_id)
+        if isinstance(policy.dedup, RootCause):
+            lock = root_cause_lock(queue.queue_dir, canonical_root_cause(draft.root_cause))
+        else:
+            lock = subject_lock(queue.queue_dir, draft.subject.task_id)
+        with lock:
+            return self._locked_write(draft, policy, resolved)
+
+    def _locked_write(
+        self, draft: EscalationDraft, policy: FilingPolicy, resolved: _Resolved,
+    ) -> FilingOutcome:
+        """C2 steps 5-9 inside the subject (or root-cause) lock."""
+        queue = self._queue
         if resolved.contained is not None:
-            return self._contain(draft, policy, esc_id, resolved.contained)
+            return self._contain(draft, policy, self._mint(draft), resolved.contained)
         if draft.note_to_file:
             noted = write_note_to_file(queue, _record_from_draft(
-                draft, esc_id=esc_id, resolved=resolved, resolution_action='close_only',
+                draft, esc_id=self._mint(draft), resolved=resolved, resolution_action='close_only',
             ))
             return NotedToFile(
                 id=noted.id, level=noted.level, status=noted.status,
@@ -772,7 +785,7 @@ class EscalationFiler:
             )
         if resolved.task_status in _TERMINAL_TASK_STATUSES:
             record = queue.submit_resolved(
-                _record_from_draft(draft, esc_id=esc_id, resolved=resolved),
+                _record_from_draft(draft, esc_id=self._mint(draft), resolved=resolved),
                 f'auto-resolved: task already terminal (status={resolved.task_status})',
                 resolved_by=PRE_SUBMIT_CHECK_RESOLVER,
                 resolution_class='benign',
@@ -781,8 +794,52 @@ class EscalationFiler:
                 id=record.id, task_status=resolved.task_status, level=record.level,
                 status=record.status, resolution=record.resolution, resolved_by=record.resolved_by,
             )
-        queue.submit(_record_from_draft(draft, esc_id=esc_id, resolved=resolved))
-        return self._observed(esc_id, resolved.level)
+        deduped = self._dedup(draft, policy.dedup, resolved)
+        if not isinstance(deduped, Escalation | None):
+            return deduped
+        esc = deduped or _record_from_draft(draft, esc_id=self._mint(draft), resolved=resolved)
+        queue.submit(esc)
+        return self._observed(esc.id, resolved.level)
+
+    def _mint(self, draft: EscalationDraft) -> str:
+        return self._queue.make_id(draft.id_namespace or draft.subject.task_id)
+
+    def _dedup(
+        self, draft: EscalationDraft, dedup: Dedup, resolved: _Resolved,
+    ) -> Suppressed | Folded | Refreshed | Escalation | None:
+        """C2 step 8: an outcome that ends the filing, else the record to write (None: build it)."""
+        queue, task_id = self._queue, draft.subject.task_id
+        if isinstance(dedup, OpenAtLevel):
+            level = None if dedup.any_level else (dedup.level if dedup.level is not None else resolved.level)
+            open_records = queue.find_open(
+                task_id, level=level, category=dedup.category, agent_role=dedup.agent_role,
+                dedupe_fingerprint=draft.dedupe_fingerprint if dedup.same_fingerprint else None,
+            )
+            if open_records:
+                return Suppressed(open_id=open_records[0].id, level=open_records[0].level)
+            return None
+        if isinstance(dedup, RootCause):
+            open_id = queue.find_pending_l2_by_root_cause(draft.root_cause)
+            return None if open_id is None else Suppressed(open_id=open_id, level=2)
+        if isinstance(dedup, Fingerprint):
+            if resolved.level >= 2:
+                return None
+            esc = _record_from_draft(draft, esc_id=self._mint(draft), resolved=resolved)
+            parent_id = resolve_dedupe_parent(queue, esc, dedup.config)
+            if parent_id is not None and attach_to_parent(queue, parent_id, esc):
+                return Folded(parent_id=parent_id, child_id=esc.id, level=esc.level)
+            return esc
+        if isinstance(dedup, RefreshOpen):
+            level = dedup.level if dedup.level is not None else resolved.level
+            for match in queue.find_open(task_id, level=level):
+                refreshed = queue.refresh_pending(
+                    match.id, level=level, summary=resolved.summary, detail=draft.detail,
+                    fields=dedup.refresh,
+                )
+                if refreshed is not None:
+                    return Refreshed(id=refreshed.id, level=refreshed.level)
+            return None
+        return None
 
     def _contain(self, draft: EscalationDraft, policy: FilingPolicy, esc_id: str, reason: str) -> Contained:
         """C2 step 5: the draft as filed (caller severity, no marker, policy.level), resolved close_only."""

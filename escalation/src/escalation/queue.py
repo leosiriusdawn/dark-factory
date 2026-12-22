@@ -948,15 +948,33 @@ class EscalationQueue:
         ``dedupe_fingerprint`` keep only records carrying exactly that value.
         Every pending record counts whatever its severity.
         """
+        return bool(self.find_open(
+            task_id, level=level, category=category, agent_role=agent_role,
+            dedupe_fingerprint=dedupe_fingerprint,
+        ))
+
+    def find_open(
+        self,
+        task_id: str,
+        *,
+        level: int | None,
+        category: str | None = None,
+        agent_role: str | None = None,
+        dedupe_fingerprint: str | None = None,
+    ) -> list[Escalation]:
+        """The pending records :meth:`has_open` answers on, oldest first (timestamp, then id)."""
         if category is not None:
             require_registered_category(category)
         open_records = self.get_by_task(
             task_id, status='pending', level=level, agent_role=agent_role,
         )
-        return any(
-            (category is None or esc.category == category)
-            and (dedupe_fingerprint is None or esc.dedupe_fingerprint == dedupe_fingerprint)
-            for esc in open_records
+        return sorted(
+            (
+                esc for esc in open_records
+                if (category is None or esc.category == category)
+                and (dedupe_fingerprint is None or esc.dedupe_fingerprint == dedupe_fingerprint)
+            ),
+            key=lambda esc: (esc.timestamp, esc.id),
         )
 
     def has_open_l1(
