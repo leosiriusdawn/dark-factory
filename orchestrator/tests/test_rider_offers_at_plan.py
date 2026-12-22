@@ -57,7 +57,10 @@ def _held(task_id: int, files: list[str]) -> dict[str, Any]:
     }
 
 
-def _host(priority: str) -> dict[str, Any]:
+def _host(priority: str, *, prd: bool) -> dict[str, Any]:
+    metadata: dict[str, Any] = {'files': [A, B]}
+    if prd:
+        metadata['prd_path'] = 'plans/x-prd.md'
     return {
         'id': str(HOST),
         'title': 'Host',
@@ -65,13 +68,13 @@ def _host(priority: str) -> dict[str, Any]:
         'status': 'in-progress',
         'priority': priority,
         'dependencies': [],
-        'metadata': {'files': [A, B]},
+        'metadata': metadata,
     }
 
 
-def _pool(priority: str) -> dict[str, dict[str, Any]]:
+def _pool(priority: str, *, prd_host: bool) -> dict[str, dict[str, Any]]:
     rows = [
-        _host(priority),
+        _host(priority, prd=prd_host),
         {
             'id': str(HOLDER), 'title': 'Follow-up holder', 'status': 'pending', 'priority': 'low',
             'dependencies': [],
@@ -161,12 +164,13 @@ def _make(
     *,
     riders: RidersConfig | None = None,
     priority: str = 'high',
+    prd_host: bool = False,
     reply: Reply = offered_for_every_offer,
     revalidation_skip_enabled: bool = False,
     dispatched_files: tuple[str, ...] = (A, B),
 ) -> _Fixture:
-    """A host dispatched holding *dispatched_files*' keys, whose architect plans files A and B."""
-    pool = _pool(priority)
+    """A host dispatched holding *dispatched_files*' keys, whose architect plans files A and B; a PRD task when *prd_host*."""
+    pool = _pool(priority, prd_host=prd_host)
     config = OrchestratorConfig(
         project_root=tmp_path / 'proj',
         lock_depth=LOCK_DEPTH,
@@ -280,8 +284,9 @@ class TestOffersAtThePlanBoundary:
         assert f.offered() == []
 
     async def test_a_selector_fault_is_a_typed_skip_and_the_plan_stands(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        f = _make(tmp_path, monkeypatch)
-        # A pending medium task: the one kind of row the selector asks lock keys for.
+        # A PRD host with subset survivors, and a pending medium task: the one host and the one
+        # kind of row the selector asks lock keys for, to decide coverage.
+        f = _make(tmp_path, monkeypatch, prd_host=True)
         f.scheduler.task_data['8700'] = {
             'id': '8700', 'title': 'Another host', 'status': 'pending', 'priority': 'medium',
             'dependencies': [], 'metadata': {'files': [C]},
@@ -347,6 +352,37 @@ class TestOffersAtThePlanBoundary:
         assert f.apply_calls() == []
         assert f.offered() == []
         assert f.skipped() == []
+
+    async def test_a_prd_host_no_pending_host_covers_is_offered_the_riders(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, prd_host=True)
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.offered() == [_offer_row(R1, 1), _offer_row(R2, 2)]
+
+    async def test_an_excluded_prd_host_reads_no_pool_and_records_nothing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, prd_host=True, riders=RidersConfig(enabled=True, exclude_prd_hosts=True))
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.scheduler.read_tasks_calls == []
+        assert f.apply_calls() == []
+        assert f.offered() == []
+        assert f.skipped() == []
+
+    async def test_a_reply_outside_the_outcome_model_is_a_write_failure(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        def carried(arguments: dict[str, Any]) -> dict[str, Any]:
+            return {
+                'host_id': arguments['host_id'],
+                'outcomes': [{'rider_id': R1, 'applied': 'carried', 'reason': None}],
+            }
+
+        f = _make(tmp_path, monkeypatch, reply=carried)
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert [(row['host'], row['reason']) for row in f.skipped()] == [(HOST, 'ledger_write_failed')]
+        assert f.offered() == []
 
     async def test_a_low_priority_host_is_offered_nothing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         f = _make(tmp_path, monkeypatch, priority='low')

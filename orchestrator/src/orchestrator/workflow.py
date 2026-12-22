@@ -77,6 +77,7 @@ from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pend
 from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
+from shared.rider_ledger import OfferedRider
 from shared.route_rejection import RouteRejection
 from shared.session.records import build_session_slug
 from shared.session_trigger import (
@@ -476,7 +477,7 @@ from orchestrator.riders import (
     RiderOffer,
     SkipReason,
     host_view,
-    pending_host_views,
+    may_take_riders,
     recorded_rider_ids,
     select_rider_offers,
 )
@@ -7068,19 +7069,20 @@ class TaskWorkflow:
         Glue only: every rule is ``orchestrator/src/orchestrator/riders.py``'s. The offers are
         recorded on each rider's ledger first, then one ``rider_offered`` row is emitted per offer
         the ledger recorded, so runs.db and the ledgers agree. Total: every failure is one
-        ``rider_offers_skipped`` row, and the plan outcome never changes.
+        ``rider_offers_skipped`` row, and the plan outcome never changes. A host that may not
+        take riders reads no pool.
         """
         riders = self.config.riders
         if riders.enabled is not True:
             return
         host = host_view(self.task, self.modules)
-        if host is None:
+        if host is None or not may_take_riders(host, exclude_prd_hosts=riders.exclude_prd_hosts):
             return
         host_id = int(host.task_id)
         try:
             rows = await self.scheduler.read_tasks(statuses=[TaskStatus.PENDING])
             offers = select_rider_offers(
-                host, rows, pending_host_views(rows, self.scheduler.lock_keys_for),
+                host, rows, self.scheduler.lock_keys_for,
                 lock_depth=self.config.lock_depth,
                 max_offers=riders.max_offers,
                 exclude_prd_hosts=riders.exclude_prd_hosts,
@@ -7100,7 +7102,9 @@ class TaskWorkflow:
                 {
                     'project_root': str(self.config.project_root),
                     'host_id': host_id,
-                    'offers': [{'rider_id': offer.rider_id, 'rank': offer.rank} for offer in offers],
+                    'offers': [
+                        OfferedRider(rider_id=offer.rider_id, rank=offer.rank).model_dump() for offer in offers
+                    ],
                     'mode': riders.mode.value,
                 },
                 timeout=15,

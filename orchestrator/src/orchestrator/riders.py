@@ -9,7 +9,11 @@ it can fail to.
 
 Rows are task dicts as the scheduler reads them, and are read only through the shared one-home
 readers, so the selector agrees with the scheduler and the packer on every wire shape. Task ids
-are compared as the strings ``shared.task_fields.dependency_ids`` yields.
+are compared as the strings ``shared.task_fields.dependency_ids`` yields. The ledger writer's
+reply is read through its shared model, ``shared/src/shared/rider_ledger.py::RiderApplyResult``.
+
+A held row whose ``followup_hold``, ``followup_items`` or ``rider_ledger`` record does not parse is
+never offered, and is logged once per task and record per process, not on every host's dispatch.
 """
 
 from __future__ import annotations
@@ -28,9 +32,14 @@ from shared.followup_hold_records import (
     FOLLOWUP_HOLDER_METADATA_KEY,
     FollowupHold,
 )
-from shared.followup_items import FollowupBundleInvalid, task_items
+from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupBundleInvalid, task_items
 from shared.mcp_envelope import parse_tool_result, tool_write_failure
-from shared.rider_ledger import read_rider_ledger
+from shared.rider_ledger import (
+    RIDER_LEDGER_METADATA_KEY,
+    RiderApplied,
+    RiderApplyResult,
+    read_rider_ledger,
+)
 from shared.spawned_from import spawned_from_id
 from shared.task_fields import dependency_ids, is_deterministic
 from shared.task_metadata_wire import coerce_task_metadata
@@ -47,6 +56,7 @@ __all__ = [
     'RiderRelation',
     'SkipReason',
     'host_view',
+    'may_take_riders',
     'offerable',
     'pending_host_views',
     'recorded_rider_ids',
@@ -66,12 +76,20 @@ _RIDER_OF_KEY: Final = 'rider_of'
 _PRD_PATH_KEY: Final = 'prd_path'
 _PENDING_SINCE_KEY: Final = 'pending_since'
 _SPAWNED_FROM_KEY: Final = 'spawned_from'
-#: ``apply_rider_verdicts``' outcome for an offer it recorded on the rider's ledger.
-_RECORDED: Final = 'offered'
+#: The malformed-record warning memo: one WARNING per (task id, record key) per process, as
+#: ``orchestrator/src/orchestrator/config.py::coerce_tier`` memoizes its unknown priorities.
+_warned_malformed: set[tuple[str, str]] = set()
+_MAX_WARNED_MALFORMED: Final = 1000
+_MAX_WARNED_ID_LEN: Final = 200
 
 
 class SkipReason(StrEnum):
-    """Why a host recorded no offers although riders are enabled: ``rider_offers_skipped.reason``."""
+    """The offer step that failed for a host, which then recorded no offers: ``rider_offers_skipped.reason``.
+
+    One member per failed step: the pool read, the selection, the ledger write. A host that simply
+    had no fitting rider, or that may not host at all, emits no ``rider_offers_skipped`` row, so
+    these rows are failures and never the count of hosts offered nothing.
+    """
 
     POOL_UNREADABLE = 'pool_unreadable'
     SELECTION_FAILED = 'selection_failed'
@@ -103,6 +121,18 @@ class RiderOffer:
     item_count: int
     relation: RiderRelation
     declines: int
+
+
+@dataclass(frozen=True)
+class _HeldRider:
+    """A row :func:`offerable` accepted, with the records it parsed to accept it, so no rule parses them twice."""
+
+    rider_id: int
+    files: tuple[str, ...]
+    item_count: int
+    declines: int
+    spawned_from: str | None
+    pending_since: datetime
 
 
 @dataclass(frozen=True)
@@ -147,6 +177,11 @@ def pending_host_views(
     return tuple(views)
 
 
+def may_take_riders(host: HostView, *, exclude_prd_hosts: bool) -> bool:
+    """False when *host* is offered nothing whatever the pool holds: a PRD host under ``exclude_prd_hosts``."""
+    return not (exclude_prd_hosts and host.is_prd)
+
+
 def offerable(task: Mapping[str, Any], *, depended_on: Set[str]) -> bool:
     """True when *task* is a held follow-up that may be offered to a host.
 
@@ -155,53 +190,41 @@ def offerable(task: Mapping[str, Any], *, depended_on: Set[str]) -> bool:
     a host, not be a dependency of a task in *depended_on*, and carry a readable
     ``followup_items`` bundle and ``rider_ledger``.
     """
-    if task.get('status') != TaskStatus.PENDING or _int_id(task) is None:
-        return False
-    metadata = coerce_task_metadata(task.get('metadata'))
-    if not metadata:
-        return False
-    if metadata.get(FOLLOWUP_HOLDER_METADATA_KEY) is not None or metadata.get(_RIDER_OF_KEY) is not None:
-        return False
-    if str(task.get('id')) in depended_on or not _held_now(task, metadata):
-        return False
-    files = declared_files(metadata)
-    if not files:
-        return False
-    try:
-        task_items(title=_title(task), files=files, metadata=metadata)
-        read_rider_ledger(metadata)
-    except (FollowupBundleInvalid, ValidationError):
-        return False
-    return True
+    return _held_rider(task, depended_on=depended_on) is not None
 
 
 def select_rider_offers(
     host: HostView,
-    held_pool: Sequence[Mapping[str, Any]],
-    pending_hosts: Sequence[HostView],
+    pending_pool: Sequence[Mapping[str, Any]],
+    lock_keys_for: Callable[[Mapping[str, Any]], Sequence[str]],
     *,
     lock_depth: int,
     max_offers: int,
     exclude_prd_hosts: bool,
 ) -> tuple[RiderOffer, ...]:
-    """The riders *host* is offered, best first, at most *max_offers*.
+    """The riders *host* is offered from the *pending_pool*, best first, at most *max_offers*.
 
     A rider is offered when it is :func:`offerable`, its derived lock keys are non-empty and a
-    subset of the host's, and, for a PRD host, no other non-PRD pending host covers it. Ranking:
-    sibling, then child, then unrelated; then fewer declines; then older ``pending_since``; then
-    lower id.
+    subset of the host's, and, for a PRD host, no other non-PRD pending host in *pending_pool*
+    covers it. *lock_keys_for* answers a pool row's lock keys. It is asked only for a PRD host
+    with at least one subset survivor, and then only for the rows :func:`pending_host_views`
+    views, so any other host costs no key derivation. Ranking: sibling, then child, then
+    unrelated; then fewer declines; then older ``pending_since``; then lower id.
     """
-    if exclude_prd_hosts and host.is_prd:
+    if not may_take_riders(host, exclude_prd_hosts=exclude_prd_hosts):
         return ()
-    depended_on = frozenset(dependency for row in held_pool for dependency in dependency_ids(row))
-    candidates = [
-        candidate
-        for row in held_pool
-        if offerable(row, depended_on=depended_on)
-        and (candidate := _candidate(row, host, lock_depth=lock_depth)) is not None
-    ]
-    if host.is_prd:
-        cover_keys = [view.keys for view in pending_hosts if not view.is_prd and view.task_id != host.task_id]
+    depended_on = frozenset(dependency for row in pending_pool for dependency in dependency_ids(row))
+    candidates: list[_Candidate] = []
+    for row in pending_pool:
+        held = _held_rider(row, depended_on=depended_on)
+        candidate = None if held is None else _candidate(held, host, lock_depth=lock_depth)
+        if candidate is not None:
+            candidates.append(candidate)
+    if host.is_prd and candidates:
+        cover_keys = [
+            view.keys for view in pending_host_views(pending_pool, lock_keys_for)
+            if not view.is_prd and view.task_id != host.task_id
+        ]
         candidates = [
             candidate for candidate in candidates
             if not any(candidate.offer.keys <= keys for keys in cover_keys)
@@ -213,43 +236,75 @@ def select_rider_offers(
 def recorded_rider_ids(body: object) -> frozenset[int]:
     """The riders whose offer the ``apply_rider_verdicts`` JSON-RPC *body* says it recorded.
 
-    Raises :class:`RiderLedgerWriteFailed` when *body* is not a successful reply or carries no
-    ``outcomes`` list, and ``KeyError`` or ``ValueError`` for an outcome with no integer
-    ``rider_id``.
+    The reply is validated through its one shared model,
+    ``shared/src/shared/rider_ledger.py::RiderApplyResult``, and an offer counts as recorded when
+    its outcome is ``RiderApplied.OFFERED``. Raises :class:`RiderLedgerWriteFailed` when *body*
+    is not a successful reply or the reply does not validate, so an outcome this build does not
+    know is a recorded write failure, never a silently empty set.
     """
     failure = tool_write_failure(body)
     if failure is not None:
         raise RiderLedgerWriteFailed(failure)
     reply, envelope_error = parse_tool_result(body, None, dict)
-    outcomes = reply.get('outcomes') if envelope_error is None and reply is not None else None
-    if not isinstance(outcomes, list):
-        raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied with no outcomes list: {reply!r}')
-    return frozenset(
-        int(outcome['rider_id'])
-        for outcome in outcomes
-        if isinstance(outcome, Mapping) and outcome.get('applied') == _RECORDED
-    )
+    if envelope_error is not None or reply is None:
+        raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied with no result: {envelope_error!r}')
+    try:
+        result = RiderApplyResult.model_validate(reply)
+    except ValidationError as exc:
+        raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied off its model: {exc}') from exc
+    return frozenset(outcome.rider_id for outcome in result.outcomes if outcome.applied is RiderApplied.OFFERED)
 
 
-def _candidate(row: Mapping[str, Any], host: HostView, *, lock_depth: int) -> _Candidate | None:
-    """*row* as an unranked offer when its keys fit inside the host's; None otherwise."""
-    rider_id = _int_id(row)
-    metadata = coerce_task_metadata(row.get('metadata')) or {}
-    files = declared_files(metadata)
-    keys = frozenset(derive_modules(list(files), lock_depth, task_id=str(row.get('id'))))
-    if rider_id is None or not keys or not keys <= host.keys:
+def _held_rider(task: Mapping[str, Any], *, depended_on: Set[str]) -> _HeldRider | None:
+    """*task* with the records :func:`offerable` reads, parsed once; None when it is not offerable."""
+    rider_id = _int_id(task)
+    if task.get('status') != TaskStatus.PENDING or rider_id is None:
         return None
-    items = task_items(title=_title(row), files=files, metadata=metadata)
-    offer = RiderOffer(
+    metadata = coerce_task_metadata(task.get('metadata'))
+    if not metadata:
+        return None
+    if metadata.get(FOLLOWUP_HOLDER_METADATA_KEY) is not None or metadata.get(_RIDER_OF_KEY) is not None:
+        return None
+    if str(task.get('id')) in depended_on or not _held_now(task, metadata):
+        return None
+    files = declared_files(metadata)
+    if not files:
+        return None
+    try:
+        items = task_items(title=_title(task), files=files, metadata=metadata)
+    except (FollowupBundleInvalid, ValidationError) as exc:
+        _warn_malformed_once(task, FOLLOWUP_ITEMS_METADATA_KEY, exc)
+        return None
+    try:
+        ledger = read_rider_ledger(metadata)
+    except ValidationError as exc:
+        _warn_malformed_once(task, RIDER_LEDGER_METADATA_KEY, exc)
+        return None
+    return _HeldRider(
         rider_id=rider_id,
-        rank=0,
-        keys=keys,
         files=files,
         item_count=max(1, len(items)),
-        relation=_relation(spawned_from_id(metadata.get(_SPAWNED_FROM_KEY)), host),
-        declines=read_rider_ledger(metadata).declines,
+        declines=ledger.declines,
+        spawned_from=spawned_from_id(metadata.get(_SPAWNED_FROM_KEY)),
+        pending_since=_pending_since(metadata),
     )
-    return _Candidate(offer=offer, pending_since=_pending_since(metadata))
+
+
+def _candidate(held: _HeldRider, host: HostView, *, lock_depth: int) -> _Candidate | None:
+    """*held* as an unranked offer when its keys fit inside the host's; None otherwise."""
+    keys = frozenset(derive_modules(list(held.files), lock_depth, task_id=str(held.rider_id)))
+    if not keys or not keys <= host.keys:
+        return None
+    offer = RiderOffer(
+        rider_id=held.rider_id,
+        rank=0,
+        keys=keys,
+        files=held.files,
+        item_count=held.item_count,
+        relation=_relation(held.spawned_from, host),
+        declines=held.declines,
+    )
+    return _Candidate(offer=offer, pending_since=held.pending_since)
 
 
 def _can_host(task: Mapping[str, Any]) -> bool:
@@ -264,9 +319,30 @@ def _held_now(task: Mapping[str, Any], metadata: Mapping[str, Any]) -> bool:
     try:
         record = FollowupHold.model_validate(raw)
     except ValidationError as exc:
-        logger.warning('riders: task %s carries a malformed followup_hold record: %s', task.get('id'), exc)
+        _warn_malformed_once(task, FOLLOWUP_HOLD_METADATA_KEY, exc)
         return False
     return record.promoted is None and str(record.holder) in dependency_ids(task)
+
+
+def _warn_malformed_once(task: Mapping[str, Any], record_key: str, error: Exception) -> None:
+    """One WARNING that *task* is not offered because its *record_key* record does not parse, per process.
+
+    The memo is capped, and logs once when it fills, so a store full of bad records cannot grow
+    it without bound.
+    """
+    key = (str(task.get('id'))[:_MAX_WARNED_ID_LEN], record_key)
+    if key in _warned_malformed or len(_warned_malformed) >= _MAX_WARNED_MALFORMED:
+        return
+    _warned_malformed.add(key)
+    logger.warning(
+        'riders: task %s carries a malformed %s record and is not offered as a rider: %s', key[0], record_key, error,
+    )
+    if len(_warned_malformed) >= _MAX_WARNED_MALFORMED:
+        logger.warning(
+            'riders: the malformed-record warning memo reached its cap of %d; '
+            'further malformed rider records are not logged until process restart',
+            _MAX_WARNED_MALFORMED,
+        )
 
 
 def _relation(rider_parent: str | None, host: HostView) -> RiderRelation:

@@ -8,12 +8,16 @@ where a key is the whole file path.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
 from _orch_helpers import mcp_tool_envelope
+from shared.declared_files import declared_files
+from shared.task_metadata_wire import coerce_task_metadata
 
+from orchestrator import riders as riders_module
 from orchestrator.module_charter import derive_modules
 from orchestrator.riders import (
     HostView,
@@ -21,6 +25,7 @@ from orchestrator.riders import (
     RiderOffer,
     SkipReason,
     host_view,
+    may_take_riders,
     offerable,
     pending_host_views,
     recorded_rider_ids,
@@ -80,18 +85,37 @@ def _host(task_id: int = HOST, *files: str, is_prd: bool = False, spawned_from: 
     return HostView(task_id=str(task_id), keys=_keys(*(files or (A, B))), is_prd=is_prd, spawned_from=spawned_from)
 
 
+def _pending_host(task_id: int, *files: str, prd: bool = False) -> dict[str, Any]:
+    """A pending medium pool row that may host, holding *files*' keys; a PRD task when *prd*."""
+    metadata: dict[str, Any] = {'files': list(files)}
+    if prd:
+        metadata['prd_path'] = 'plans/x-prd.md'
+    return _row(task_id, priority='medium', **metadata)
+
+
+class _KeyReader:
+    """A ``lock_keys_for`` deriving a row's keys from ``metadata.files``, recording every id it is asked for."""
+
+    def __init__(self) -> None:
+        self.asked: list[Any] = []
+
+    def __call__(self, task: Mapping[str, Any]) -> Sequence[str]:
+        self.asked.append(task['id'])
+        return derive_modules(list(declared_files(coerce_task_metadata(task.get('metadata')))), LOCK_DEPTH)
+
+
 def _select(
     host: HostView,
     pool: Sequence[Mapping[str, Any]],
-    pending_hosts: Sequence[HostView] = (),
     *,
     max_offers: int = 5,
     exclude_prd_hosts: bool = False,
+    lock_keys_for: _KeyReader | None = None,
 ) -> tuple[RiderOffer, ...]:
     return select_rider_offers(
         host,
         pool,
-        pending_hosts,
+        lock_keys_for if lock_keys_for is not None else _KeyReader(),
         lock_depth=LOCK_DEPTH,
         max_offers=max_offers,
         exclude_prd_hosts=exclude_prd_hosts,
@@ -214,26 +238,21 @@ class TestSubsetRule:
 
 class TestPrdHosts:
     def test_a_prd_host_does_not_offer_a_rider_a_non_prd_pending_host_covers(self) -> None:
-        pool = [held_row(1, [A]), held_row(2, [B])]
-        cover = _host(600, A)
+        pool = [held_row(1, [A]), held_row(2, [B]), _pending_host(600, A)]
 
-        offers = _select(_host(HOST, A, B, is_prd=True), pool, [cover])
+        offers = _select(_host(HOST, A, B, is_prd=True), pool)
 
         assert _ids(offers) == [2]
 
     def test_a_prd_host_offers_a_rider_no_non_prd_pending_host_covers(self) -> None:
-        pool = [held_row(1, [A])]
-        prd_cover = _host(600, A, is_prd=True)
-        partial = _host(601, B)
+        pool = [held_row(1, [A]), _pending_host(600, A, prd=True), _pending_host(601, B)]
 
-        assert _ids(_select(_host(HOST, A, B, is_prd=True), pool, [prd_cover, partial])) == [1]
+        assert _ids(_select(_host(HOST, A, B, is_prd=True), pool)) == [1]
 
-    def test_the_host_itself_in_the_pending_hosts_does_not_cover(self) -> None:
-        pool = [held_row(1, [A])]
-        host = _host(HOST, A, B, is_prd=True)
-        itself = _host(HOST, A, B, is_prd=False)
+    def test_the_host_itself_in_the_pending_pool_does_not_cover(self) -> None:
+        pool = [held_row(1, [A]), _pending_host(HOST, A, B)]
 
-        assert _ids(_select(host, pool, [itself])) == [1]
+        assert _ids(_select(_host(HOST, A, B, is_prd=True), pool)) == [1]
 
     def test_exclude_prd_hosts_gives_a_prd_host_no_offers(self) -> None:
         pool = [held_row(1, [A])]
@@ -246,9 +265,52 @@ class TestPrdHosts:
         assert _ids(_select(_host(HOST, A, B), pool, exclude_prd_hosts=True)) == [1]
 
     def test_a_non_prd_host_offers_a_rider_another_host_covers(self) -> None:
-        pool = [held_row(1, [A])]
+        pool = [held_row(1, [A]), _pending_host(600, A)]
 
-        assert _ids(_select(_host(HOST, A, B), pool, [_host(600, A)])) == [1]
+        assert _ids(_select(_host(HOST, A, B), pool)) == [1]
+
+
+class TestLockKeysAreAskedOnlyWhenCoverageDecides:
+    """``lock_keys_for`` costs a cache write and a derivation per row: the selector asks it only when coverage decides."""
+
+    def test_a_non_prd_host_asks_for_no_lock_keys(self) -> None:
+        reader = _KeyReader()
+
+        offers = _select(_host(HOST, A, B), [held_row(1, [A]), _pending_host(600, A)], lock_keys_for=reader)
+
+        assert _ids(offers) == [1]
+        assert reader.asked == []
+
+    def test_a_prd_host_with_no_subset_survivor_asks_for_no_lock_keys(self) -> None:
+        reader = _KeyReader()
+
+        offers = _select(_host(HOST, A, is_prd=True), [held_row(1, [B]), _pending_host(600, A)], lock_keys_for=reader)
+
+        assert offers == ()
+        assert reader.asked == []
+
+    def test_a_prd_host_with_a_survivor_asks_only_for_the_rows_that_may_host(self) -> None:
+        reader = _KeyReader()
+        pool = [held_row(1, [A]), _pending_host(600, C), _pending_host(601, C, prd=True)]
+
+        assert _ids(_select(_host(HOST, A, B, is_prd=True), pool, lock_keys_for=reader)) == [1]
+        assert reader.asked == [600, 601]
+
+    def test_an_excluded_prd_host_asks_for_no_lock_keys(self) -> None:
+        reader = _KeyReader()
+
+        _select(_host(HOST, A, B, is_prd=True), [held_row(1, [A]), _pending_host(600, A)], exclude_prd_hosts=True, lock_keys_for=reader)
+
+        assert reader.asked == []
+
+
+class TestMayTakeRiders:
+    @pytest.mark.parametrize(
+        ('is_prd', 'exclude_prd_hosts', 'expected'),
+        [(False, False, True), (False, True, True), (True, False, True), (True, True, False)],
+    )
+    def test_only_a_prd_host_under_the_exclusion_takes_none(self, is_prd: bool, exclude_prd_hosts: bool, expected: bool) -> None:
+        assert may_take_riders(_host(HOST, A, is_prd=is_prd), exclude_prd_hosts=exclude_prd_hosts) is expected
 
 
 class TestRanking:
@@ -413,11 +475,69 @@ class TestRecordedRiderIds:
             mcp_tool_envelope({'error': 'store is down', 'error_type': 'TaskmasterError'}),
             mcp_tool_envelope({'host_id': HOST}),
             mcp_tool_envelope({'host_id': HOST, 'outcomes': 'all of them'}),
+            mcp_tool_envelope({'host_id': HOST, 'outcomes': [{'rider_id': 7, 'applied': 'carried', 'reason': None}]}),
+            mcp_tool_envelope({'host_id': HOST, 'outcomes': [{'rider_id': 7, 'applied': 'skipped', 'reason': None}]}),
+            mcp_tool_envelope({'host_id': HOST, 'outcomes': [{'applied': 'offered', 'reason': None}]}),
             {'host_id': HOST, 'outcomes': []},
             None,
         ],
-        ids=['error-reply', 'no-outcomes', 'outcomes-not-a-list', 'no-envelope', 'none'],
+        ids=[
+            'error-reply', 'no-outcomes', 'outcomes-not-a-list', 'unknown-applied', 'skipped-without-reason',
+            'no-rider-id', 'no-envelope', 'none',
+        ],
     )
     def test_an_unsuccessful_reply_is_a_write_failure(self, body: object) -> None:
         with pytest.raises(RiderLedgerWriteFailed):
             recorded_rider_ids(body)
+
+
+class TestMalformedRecordsWarnOnce:
+    """A held row whose record does not parse is never offered, and is logged once per task and record per process."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_memo(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(riders_module, '_warned_malformed', set())
+
+    @pytest.mark.parametrize(
+        ('record', 'malformed'),
+        [
+            ('followup_hold', {'followup_hold': {'holder': 'the-holder', 'held_at': _AT}}),
+            ('followup_items', {'followup_items': {'key': 'x'}}),
+            ('rider_ledger', {'rider_ledger': {'offers': 'x'}}),
+        ],
+    )
+    def test_each_malformed_record_warns_once_across_hosts(
+        self, caplog: pytest.LogCaptureFixture, record: str, malformed: dict[str, Any],
+    ) -> None:
+        pool = [held_row(1, [A], **malformed), held_row(2, [A])]
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.riders'):
+            first = _select(_host(HOST, A, B), pool)
+            second = _select(_host(HOST + 1, A, B), pool)
+
+        assert _ids(first) == _ids(second) == [2]
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert f'task 1 carries a malformed {record} record' in warnings[0]
+
+    def test_another_task_with_the_same_malformed_record_warns_again(self, caplog: pytest.LogCaptureFixture) -> None:
+        pool = [held_row(1, [A], rider_ledger={'offers': 'x'}), held_row(2, [A], rider_ledger={'offers': 'x'})]
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.riders'):
+            assert _select(_host(HOST, A, B), pool) == ()
+
+        assert [r.getMessage().split(' carries')[0] for r in caplog.records] == ['riders: task 1', 'riders: task 2']
+
+    def test_the_memo_is_capped_and_says_so_once(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(riders_module, '_MAX_WARNED_MALFORMED', 2)
+        pool = [held_row(task_id, [A], rider_ledger={'offers': 'x'}) for task_id in (1, 2, 3)]
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.riders'):
+            _select(_host(HOST, A, B), pool)
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert len(messages) == 3
+        assert 'task 3' not in ' '.join(messages)
+        assert 'reached its cap of 2' in messages[-1]
