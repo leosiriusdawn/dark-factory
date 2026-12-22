@@ -283,6 +283,14 @@ _BOUND_SCRIPTS = (
     'run_vllm_eval',
     'inline_suppression_refusal',
     'scan_plan_decision_pairing',
+    'user_timers',
+    'list_eval_cells',
+    'clear_leaked_claimants',
+    'exception_register',
+    '_merge_queue_landing',
+    'lock_charter_drift_heal',
+    'remap_declared_files_after_move',
+    'transcript_secret_sweep',
 )
 
 _IMPORT_THEN_PRINT_MEMBER_FILES = (
@@ -324,6 +332,29 @@ def test_a_script_imports_the_members_of_its_own_checkout(tmp_path: Path, module
     assert _lies_under(shared_file, REPO_ROOT / 'shared' / 'src'), shared_file
     assert _lies_under(sampler_file, REPO_ROOT / 'sampler' / 'src'), sampler_file
     assert _lies_under(fused_memory_file, REPO_ROOT / 'fused-memory' / 'src'), fused_memory_file
+
+
+_LOAD_THE_RELOAD_TRANSPORT = (
+    'import sys\n'
+    'import _config_reload_gate\n'
+    "print('_checkout' in sys.modules)\n"
+    'mcp_session, _httpx = _config_reload_gate.load_transport()\n'
+    'import sampler\n'
+    'print(mcp_session.__file__)\n'
+    'print(sampler.__file__)\n'
+)
+
+
+def test_the_reload_transport_binds_its_own_checkout_only_when_loaded(tmp_path: Path) -> None:
+    proc = _python(
+        ['-c', _LOAD_THE_RELOAD_TRANSPORT], decoy=_decoy(tmp_path), cwd=REPO_ROOT / 'scripts'
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    bound_at_import, session_file, sampler_file = proc.stdout.splitlines()
+    assert bound_at_import == 'False'
+    assert _lies_under(session_file, REPO_ROOT / 'shared' / 'src'), session_file
+    assert _lies_under(sampler_file, REPO_ROOT / 'sampler' / 'src'), sampler_file
 
 
 _SAFE_IO_REPORTS_ITS_FILE = "import sys\nprint('safe_io:' + __file__, file=sys.stderr)\n"
