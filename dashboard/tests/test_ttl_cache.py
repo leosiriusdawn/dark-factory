@@ -128,17 +128,26 @@ class TestCachePolicy:
             dataclasses.FrozenInstanceError, setattr, policy, 'ttl_seconds', 1.0,
         )
 
-    def test_a_callable_ttl_is_accepted_unvalidated_even_at_zero(self):
-        calls: list[None] = []
+    def test_a_callable_ttl_is_refused_naming_the_field(self):
+        """A TTL is a number; a test makes time pass through the policy's clock instead."""
+        def one_second() -> float:
+            return 1.0
 
-        def zero() -> float:
-            calls.append(None)
-            return 0.0
+        a_callable: Any = one_second
+        with pytest.raises(TypeError) as raised:
+            CachePolicy(ttl_seconds=a_callable)
+        assert 'ttl_seconds' in str(raised.value)
 
-        policy = CachePolicy(ttl_seconds=zero)
-        assert calls == [], 'a callable TTL must not be called at construction'
-        assert policy.resolve_ttl() == 0.0
-        assert CachePolicy(ttl_seconds=12.5).resolve_ttl() == 12.5
+    @pytest.mark.parametrize('field', _POLICY_FIELDS)
+    def test_a_field_that_is_not_a_number_is_refused_naming_field_and_value(self, field):
+        not_a_number: Any = '60'
+        with pytest.raises(TypeError) as raised:
+            dataclasses.replace(CachePolicy(ttl_seconds=60.0), **{field: not_a_number})
+        message = str(raised.value)
+        assert field in message, f'the refusal must name the field {field!r}: {message!r}'
+        assert repr(not_a_number) in message, (
+            f'the refusal must name the offending value: {message!r}'
+        )
 
     def test_an_unseen_key_reads_cold(self):
         cache: TTLCache[int] = TTLCache(CachePolicy(ttl_seconds=60.0))
@@ -218,20 +227,6 @@ class TestCoreCache:
         assert cache.key_state('k') == KeyState(
             phase=SlotPhase.FRESH, age_seconds=0.0, waiters=0, live_bypasses=0, bypass_streak=0,
         ), 'the refresh is stamped on the policy clock too'
-
-    async def test_a_callable_ttl_is_resolved_at_each_check(self):
-        ttl = [60.0]
-        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=lambda: ttl[0]))
-        refresh = _Counted()
-
-        await cache.get_or_refresh('k', refresh)
-        assert cache.key_state('k').phase is SlotPhase.FRESH
-
-        ttl[0] = 0.0
-        assert cache.key_state('k').phase is SlotPhase.STALE
-        assert cache.get_fresh('k') is None
-        await cache.get_or_refresh('k', refresh)
-        assert refresh.calls == 2, 'a TTL lowered to 0.0 must force the next call to refresh'
 
     async def test_concurrent_cold_callers_run_one_refresh(self):
         cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=60.0))
@@ -426,7 +421,7 @@ _CACHE_LOGGER = 'dashboard.data.ttl_cache'
 
 def _bounded(
     *,
-    ttl_seconds: float | Callable[[], float] = 60.0,
+    ttl_seconds: float = 60.0,
     max_live_bypasses_per_key: int = CachePolicy.max_live_bypasses_per_key,
     clock: Callable[[], float] = time.monotonic,
 ) -> CachePolicy:
