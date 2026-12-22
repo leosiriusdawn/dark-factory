@@ -229,6 +229,9 @@ _SEEDED_ROWS: tuple[tuple[str, Family, str, str], ...] = (
         "DDL = 'CREATE TABLE park_eviction_requests (task_id TEXT)'",
         'CREATE TABLE park_eviction_requests',
     ),
+    # The two suffixes share the '.capability-manifest.' stem, so each row's
+    # exact one-finding assertion also proves the other suffix's family stays
+    # silent on it.
     *(
         row
         for name, family, suffix in (
@@ -350,19 +353,6 @@ _SILENT_ROWS: tuple[tuple[str, str], ...] = (
 @pytest.mark.parametrize('statement', [row[1] for row in _SILENT_ROWS], ids=[row[0] for row in _SILENT_ROWS])
 def test_an_unreadable_value_or_prose_is_silent(statement: str) -> None:
     assert _scan(_seeded(statement)) == []
-
-
-@pytest.mark.parametrize(
-    ('suffix', 'family'),
-    [
-        pytest.param(SIDECAR_SUFFIX, Family.CAPABILITY_MANIFEST_SIDECAR_SUFFIX, id='sidecar'),
-        pytest.param(MD_TWIN_SUFFIX, Family.CAPABILITY_MANIFEST_MD_TWIN_SUFFIX, id='md-twin'),
-    ],
-)
-def test_a_capability_manifest_suffix_is_read_as_its_own_family_only(suffix: str, family: Family) -> None:
-    findings = _scan(_seeded(f'S = {suffix!r}'))
-
-    assert findings == [Finding(_SEEDED_PY, _SEEDED_LINE, family, suffix)]
 
 
 def test_the_recon_queue_is_not_read_as_the_escalation_queue() -> None:
