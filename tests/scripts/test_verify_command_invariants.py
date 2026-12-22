@@ -1068,3 +1068,105 @@ def test_marked_bullet_command_fails_loudly_and_names_the_callers_source(
     assert "<!-- demo-recipe:begin" in message, case
     assert "self-test-doc.md" in message, case
     assert "6883" in message, case
+
+
+# ---------------------------------------------------------------------------
+# marked_table_rows
+# ---------------------------------------------------------------------------
+
+_TABLE_KWARGS = {
+    "slug": "demo-table",
+    "source": "self-test-doc.md",
+    "label": "the demo table",
+    "task": "9244",
+}
+
+_MARKED_TABLE_DOC = """\
+| Decoy | Above |
+|---|---|
+| `decoy_above` | outside the span |
+
+<!-- demo-table:begin the opener names `opener_name` in its own prose -->
+
+| Key | Note |
+|---|---|
+|   `alpha`   |  first  |
+| `beta` + `gamma` | second |
+
+<!-- demo-table:end -->
+
+| Decoy | Below |
+|---|---|
+| `decoy_below` | outside the span |
+"""
+
+_ALIGNED_SEPARATOR_DOC = """\
+<!-- demo-table:begin -->
+
+| Key | Note |
+|:---|---:|
+| `alpha` | first |
+
+<!-- demo-table:end -->
+"""
+
+
+def test_marked_table_rows_returns_the_body_rows_as_stripped_cells() -> None:
+    """Only the span's body rows come back, in document order, cell by cell.
+
+    The decoy tables above and below the span, the opener's inline code, the
+    header row and the separator are all excluded; outer pipes and cell padding
+    are stripped.
+    """
+    assert vci.marked_table_rows(_MARKED_TABLE_DOC, **_TABLE_KWARGS) == [
+        ("`alpha`", "first"),
+        ("`beta` + `gamma`", "second"),
+    ]
+
+
+def test_marked_table_rows_accepts_an_aligned_separator() -> None:
+    """A colon-aligned separator is still a separator, so the row above it is the header."""
+    assert vci.marked_table_rows(_ALIGNED_SEPARATOR_DOC, **_TABLE_KWARGS) == [
+        ("`alpha`", "first"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("doc", "case"),
+    [
+        ("| Key | Note |\n|---|---|\n| `alpha` | first |\n", "no marker at all"),
+        (
+            "<!-- demo-table:begin -->\n| Key |\n|---|\n| `alpha` |\n"
+            "<!-- demo-table:end -->\n"
+            "<!-- demo-table:begin -->\n| Key |\n|---|\n| `beta` |\n"
+            "<!-- demo-table:end -->\n",
+            "duplicated span",
+        ),
+        (
+            "<!-- demo-table:end -->\n| Key |\n|---|\n| `alpha` |\n"
+            "<!-- demo-table:begin -->\n",
+            "inverted markers",
+        ),
+        (
+            "<!-- demo-table:begin -->\n\n| Key | Note |\n|---|---|\n\n"
+            "<!-- demo-table:end -->\n",
+            "header and separator but no body row",
+        ),
+        (
+            "<!-- demo-table:begin -->\n\n| `alpha` | first |\n| `beta` | second |\n\n"
+            "<!-- demo-table:end -->\n",
+            "pipe rows but no separator line",
+        ),
+    ],
+)
+def test_marked_table_rows_fails_loudly_and_names_the_callers_source(
+    doc: str, case: str
+) -> None:
+    """The single home of the table guards' broken-span cases; the caller's source must reach the message."""
+    with pytest.raises(AssertionError) as excinfo:
+        vci.marked_table_rows(doc, **_TABLE_KWARGS)
+
+    message = str(excinfo.value)
+    assert "<!-- demo-table:begin" in message, case
+    assert "self-test-doc.md" in message, case
+    assert "9244" in message, case
