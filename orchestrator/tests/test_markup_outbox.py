@@ -110,8 +110,16 @@ def error_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
 
 
 def snapshot(directory: Path) -> dict[str, bytes]:
-    """Every file *directory* holds, dotfiles included, as its bytes."""
-    return {name: (directory / name).read_bytes() for name in os.listdir(directory)}
+    """Every file under *directory*, dotfiles and subdirectories included, as its bytes.
+
+    The walk is recursive because a queue dir holds subdirectories of its own:
+    the per-task landing index (``by-task/``, task 9177) sits beside the records.
+    """
+    return {
+        str(path.relative_to(directory)): path.read_bytes()
+        for path in sorted(directory.rglob('*'))
+        if path.is_file()
+    }
 
 
 class TestTheWriterSpoolsEachRecord:

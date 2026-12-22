@@ -21,7 +21,6 @@ import pytest
 from _raw_records import write_raw_record
 from _scan_race_helpers import (
     deleting_read_text,
-    pruning_read_text,
     relocating_read_text,
     unreadable_read_text,
 )
@@ -875,8 +874,9 @@ class TestGetByTaskFindsRecordsWhoseStemDoesNotEncodeTaskId:
     filter on the STORED ``task_id`` field.
 
     GREEN on arrival — it characterises existing correct behaviour — so its
-    honest RED is a MUTATION check: swap both globs to the scoped form and every
-    case must go red.
+    honest RED is a MUTATION check: swap the root glob to the scoped form and
+    the pending case must go red.  The archive tier is keyed by the STORED
+    task_id through the landing index (task 9177), so it has no glob to scope.
     """
 
     DIVERGENT_SPECIMENS = [
@@ -1382,39 +1382,34 @@ class TestGetByTaskDedupAcrossArchive:
             f"got {returned_esc.resolution!r}"
         )
 
-    def test_get_by_task_status_filter_returns_archive_copy_when_queue_dir_has_stale_pending(
+    def test_get_by_task_answers_an_id_with_a_root_copy_exactly_as_get_does(
         self, tmp_path: Path,
     ):
-        """Bug repro: queue_dir has stale pending copy, archive has resolved copy.
+        """A root copy answers for its id in get_by_task, exactly as in get() (task 9177).
 
-        When get_by_task('42', status='resolved') is called, it must return the
-        archive's resolved copy, not skip it because the pending copy was seen first.
-
-        Failure mode in current main: dedup runs before filter — the pending
-        queue_dir copy adds the id to 'seen', then the resolved archive copy is
-        skipped as a duplicate, returning [].
+        Crash-mid-resolve shape: a stale pending copy in the queue root, and a
+        resolved copy in the archive that the task's landing index lists.  The
+        root copy is the record -- ``get()`` returns it -- so a
+        ``status='resolved'`` read returns nothing rather than surfacing the
+        archive copy, and an unfiltered read returns the root copy.  The
+        startup sweep's pass 1 reconciles the two copies.
         """
         queue = EscalationQueue(tmp_path / 'queue')
 
-        # Simulated crash-mid-resolve: pending copy stuck in queue_dir
-        pending_copy = _make_escalation('esc-42-1', task_id='42', status='pending')
-        (queue.queue_dir / 'esc-42-1.json').write_text(pending_copy.to_json())
+        # Submitted, so the task's landing index lists the id.
+        queue.submit(_make_escalation('esc-42-1', task_id='42', status='pending'))
 
-        # Resolved copy in archive (what the caller wants to see)
         archive_dir = queue.queue_dir / 'archive' / '2025-06-15'
         archive_dir.mkdir(parents=True, exist_ok=True)
         resolved_copy = _make_escalation('esc-42-1', task_id='42', status='resolved')
         resolved_copy.resolution = 'archive_copy'
         (archive_dir / 'esc-42-1.json').write_text(resolved_copy.to_json())
 
-        results = queue.get_by_task('42', status='resolved')
+        record = queue.get('esc-42-1')
+        assert record is not None and record.status == 'pending'
 
-        assert len(results) == 1, (
-            f'Expected exactly 1 resolved result but got {len(results)}: '
-            f'{[e.resolution for e in results]}'
-        )
-        assert results[0].status == 'resolved'
-        assert results[0].resolution == 'archive_copy'
+        assert queue.get_by_task('42', status='resolved') == []
+        assert [e.to_json() for e in queue.get_by_task('42')] == [record.to_json()]
 
     def test_get_by_task_status_filter_prefers_queue_dir_when_both_copies_match(
         self, tmp_path: Path,
@@ -1449,170 +1444,14 @@ class TestGetByTaskDedupAcrossArchive:
         )
 
 
-    def test_get_by_task_warns_when_id_in_both_queue_and_archive_regardless_of_filter(
-        self, tmp_path: Path, caplog,
-    ):
-        """Pre-scan WARNING is emitted even when a filter is applied that selects
-        only the archive copy (status='resolved').
-
-        The pre-scan fires before the filter loop, so the operator sees the
-        cross-tier duplicate regardless of which copy (if any) passes the filter.
-
-        Failure mode on current main: no pre-scan exists; the per-call dedup
-        WARNING only fires when the queue_dir copy passes the filter.
-        With status='resolved', the pending queue_dir copy is excluded, so
-        the per-call warning never fires and the cross-tier duplicate is invisible.
-        """
-        queue = EscalationQueue(tmp_path / 'queue')
-
-        # Stale pending copy stuck in queue_dir root
-        pending_copy = _make_escalation('esc-42-1', task_id='42', status='pending')
-        (queue.queue_dir / 'esc-42-1.json').write_text(pending_copy.to_json())
-
-        # Resolved copy in archive (what the caller wants)
-        archive_dir = queue.queue_dir / 'archive' / '2025-06-15'
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        resolved_copy = _make_escalation('esc-42-1', task_id='42', status='resolved')
-        resolved_copy.resolution = 'archive_copy'
-        (archive_dir / 'esc-42-1.json').write_text(resolved_copy.to_json())
-
-        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
-            results = queue.get_by_task('42', status='resolved')
-
-        # (a) Exactly one result — the archive's resolved copy
-        assert len(results) == 1, (
-            f'Expected exactly 1 resolved result, got {len(results)}: '
-            f'{[e.resolution for e in results]}'
-        )
-        assert results[0].status == 'resolved'
-        assert results[0].resolution == 'archive_copy'
-
-        # (b) A WARNING mentioning the id must have been logged (pre-scan)
-        warning_records = [
-            r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
-        ]
-        assert any('esc-42-1' in r.message for r in warning_records), (
-            f"Expected a WARNING mentioning 'esc-42-1'; "
-            f"got: {[r.message for r in warning_records]}"
-        )
-
-    def test_get_by_task_warns_on_cross_tier_duplicate_even_when_filter_excludes_both(
-        self, tmp_path: Path, caplog,
-    ):
-        """Pre-scan WARNING fires even when the status filter excludes BOTH copies.
-
-        Core contract: the pre-scan is independent of the filter loop.
-        With status='dismissed', neither the pending queue_dir copy nor the
-        resolved archive copy passes the filter, so no per-call dedup warning
-        can fire (no entry ever hits the ``seen`` check). The pre-scan must
-        therefore be the source of any id-mentioning WARNING in this scenario.
-
-        Failure mode on current main: no pre-scan exists — results == [] with
-        no WARNING, making the cross-tier duplicate invisible to the operator.
-        """
-        queue = EscalationQueue(tmp_path / 'queue')
-
-        # Stale pending copy stuck in queue_dir root
-        pending_copy = _make_escalation('esc-42-1', task_id='42', status='pending')
-        (queue.queue_dir / 'esc-42-1.json').write_text(pending_copy.to_json())
-
-        # Resolved copy in archive
-        archive_dir = queue.queue_dir / 'archive' / '2025-06-15'
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        resolved_copy = _make_escalation('esc-42-1', task_id='42', status='resolved')
-        resolved_copy.resolution = 'archive_copy'
-        (archive_dir / 'esc-42-1.json').write_text(resolved_copy.to_json())
-
-        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
-            results = queue.get_by_task('42', status='dismissed')
-
-        # (a) No copy passes the filter
-        assert results == [], f'Expected [] (filter excludes both copies), got {results}'
-
-        # (b) A WARNING mentioning the id must have been logged (pre-scan, not per-call dedup)
-        warning_records = [
-            r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
-        ]
-        assert any('esc-42-1' in r.message for r in warning_records), (
-            f"Expected a WARNING mentioning 'esc-42-1' from pre-scan; "
-            f"got: {[r.message for r in warning_records]}"
-        )
-
-
-    def test_get_by_task_does_not_warn_on_archive_only_multi_date_duplicates(
-        self, tmp_path: Path, caplog,
-    ):
-        """Pre-scan must NOT warn when the same id appears in two different archive
-        date subdirs but has NO queue_dir root copy.
-
-        Scenario: `esc-42-1` exists under `archive/2025-06-15/` and
-        `archive/2025-06-16/` — both archive-tier, neither in queue_dir.
-        This mirrors `get()`'s own handling of multi-archive-date candidates
-        (queue.py:102-117): it treats the situation as a legitimate (if unusual)
-        archive artefact and selects the newest date, not as a cross-tier error.
-
-        Expected fail mode on current main: the pre-scan's `len(paths) >= 2` check
-        sees two paths for `esc-42-1` and emits a misleading cross-tier WARNING
-        ("exists in both queue_dir and archive") even though both paths are
-        archive-only — the invariant comment ("any id with len(paths) >= 2
-        necessarily spans both tiers") is false.
-        """
-        queue = EscalationQueue(tmp_path / 'queue')
-
-        # Two archive-dated copies of the same id — no queue_dir copy
-        archive_dir_old = queue.queue_dir / 'archive' / '2025-06-15'
-        archive_dir_old.mkdir(parents=True, exist_ok=True)
-        esc_old = _make_escalation('esc-42-1', task_id='42', status='resolved')
-        esc_old.resolution = 'older_copy'
-        (archive_dir_old / 'esc-42-1.json').write_text(esc_old.to_json())
-
-        archive_dir_new = queue.queue_dir / 'archive' / '2025-06-16'
-        archive_dir_new.mkdir(parents=True, exist_ok=True)
-        esc_new = _make_escalation('esc-42-1', task_id='42', status='resolved')
-        esc_new.resolution = 'newer_copy'
-        (archive_dir_new / 'esc-42-1.json').write_text(esc_new.to_json())
-
-        # Confirm no queue_dir root copy exists
-        assert not (queue.queue_dir / 'esc-42-1.json').exists()
-
-        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
-            results = queue.get_by_task('42')
-
-        # (a) Exactly one result — archive-only duplicates must still be deduped
-        ids = [e.id for e in results]
-        assert ids.count('esc-42-1') == 1, (
-            f'Expected exactly one esc-42-1 in results, got {ids}'
-        )
-
-        # (b) No WARNING mentioning esc-42-1 — both paths are archive-tier,
-        #     so this is NOT a cross-tier duplicate; no reconciliation warning
-        #     is needed (the situation is handled by get()'s date-sorting logic).
-        warning_records = [
-            r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
-        ]
-        assert not any('esc-42-1' in r.message for r in warning_records), (
-            'Expected NO WARNING mentioning esc-42-1 for archive-only multi-date '
-            f'duplicates, but got: {[r.message for r in warning_records]}'
-        )
-
-
     def test_get_by_task_does_not_warn_without_cross_tier_duplicate(
         self, tmp_path: Path, caplog,
     ):
-        """Pre-scan must stay silent when no id spans both queue_dir root and archive.
+        """An unfiltered read warns about nothing when no id spans both tiers.
 
         Setup: queue_dir root has one pending `esc-42-1`; archive has an unrelated
-        resolved `esc-99-1` (different id, different task). No id appears in both
-        tiers, so the pre-scan must emit zero WARNINGs.
-
-        This closes the "silently-passes-if-pre-scan-warns-unconditionally" gap:
-        a future regression that makes the pre-scan warn on any id with len>=1,
-        or that re-introduces the len>=2 check without tier discrimination, would
-        be caught here because esc-42-1 appears in only one tier and esc-99-1
-        appears in only one (different) tier — neither is cross-tier.
+        resolved `esc-99-1` (different id, different task). The read returns
+        only task 42's record and emits zero WARNINGs.
         """
         queue = EscalationQueue(tmp_path / 'queue')
 
@@ -1647,151 +1486,13 @@ class TestGetByTaskDedupAcrossArchive:
         )
 
 
-    def test_get_by_task_per_call_dedup_logs_at_debug_not_warning(
-        self, tmp_path: Path, caplog,
-    ):
-        """Per-call dedup message is logged at DEBUG, NOT WARNING.
-
-        Locks in amend b89a8fae80's WARNING→DEBUG demotion of the per-call dedup
-        log path.  A regression restoring it to WARNING would be caught here.
-
-        Setup: both queue_dir root AND archive/2025-06-15/ hold a resolved
-        esc-42-1 (cross-tier duplicate).  With status='resolved', both copies
-        pass the status filter, so the second one (archive copy) hits the `seen`
-        dedup branch and the per-call debug message fires.
-        """
-        queue = EscalationQueue(tmp_path / 'queue')
-
-        # Cross-tier: resolved copy in queue_dir root (wins by iteration order)
-        queue_dir_copy = _make_escalation('esc-42-1', task_id='42', status='resolved')
-        queue_dir_copy.resolution = 'queue_dir_copy'
-        (queue.queue_dir / 'esc-42-1.json').write_text(queue_dir_copy.to_json())
-
-        # Resolved copy in archive (will be deduped; triggers per-call debug log)
-        archive_dir = queue.queue_dir / 'archive' / '2025-06-15'
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        archive_copy = _make_escalation('esc-42-1', task_id='42', status='resolved')
-        archive_copy.resolution = 'archive_copy'
-        (archive_dir / 'esc-42-1.json').write_text(archive_copy.to_json())
-
-        with caplog.at_level(logging.DEBUG, logger='escalation.queue'):
-            results = queue.get_by_task('42', status='resolved')
-
-        # (a) Exactly one result — dedup still works; queue_dir copy wins
-        assert len(results) == 1, (
-            f'Expected exactly 1 result (deduped), got {len(results)}'
-        )
-        assert results[0].resolution == 'queue_dir_copy', (
-            f"Expected queue_dir copy to win, got {results[0].resolution!r}"
-        )
-
-        # (b) At least one DEBUG record mentions 'Duplicate escalation id' and esc-42-1
-        debug_dedup_records = [
-            r for r in caplog.records
-            if r.name == 'escalation.queue'
-            and r.levelno == logging.DEBUG
-            and 'Duplicate escalation id' in r.message
-            and 'esc-42-1' in r.message
-        ]
-        assert debug_dedup_records, (
-            "Expected at least one DEBUG record with 'Duplicate escalation id' "
-            f"mentioning esc-42-1, but got none. All records: "
-            f"{[(r.levelno, r.message) for r in caplog.records if r.name == 'escalation.queue']}"
-        )
-
-        # (c) No per-call dedup message at WARNING level
-        #     ('Duplicate escalation id' is the unique substring for the per-call path,
-        #     distinct from the pre-scan's "exists in both queue_dir and archive" wording)
-        warning_dedup_records = [
-            r for r in caplog.records
-            if r.name == 'escalation.queue'
-            and r.levelno == logging.WARNING
-            and 'Duplicate escalation id' in r.message
-        ]
-        assert warning_dedup_records == [], (
-            "Per-call dedup must log at DEBUG, not WARNING. "
-            f"Found WARNING records: {[r.message for r in warning_dedup_records]}"
-        )
-
-
-    def test_get_by_task_warns_on_three_path_cross_tier_duplicate(
-        self, tmp_path: Path, caplog,
-    ):
-        """Pre-scan must warn when the same id has one queue_dir root copy AND two
-        archive-dated copies (3-path cross-tier case).
-
-        This is the intersection of the two regressions this PR addresses:
-        - The cross-tier detection must still fire (real reconciliation signal).
-        - The legitimate multi-date-dir aspect of the archive copies must NOT
-          suppress the warning — only archive-only duplicates are benign.
-
-        Exactly one WARNING is expected (the pre-scan loop body runs once per id
-        regardless of how many archive copies exist), and the log message must
-        mention all three on-disk paths so an operator can trace the situation.
-        """
-        queue = EscalationQueue(tmp_path / 'queue')
-
-        # One copy in queue_dir root (root tier)
-        root_copy = _make_escalation('esc-42-1', task_id='42', status='pending')
-        (queue.queue_dir / 'esc-42-1.json').write_text(root_copy.to_json())
-
-        # Two archive-dated copies of the same id (archive tier)
-        archive_dir_old = queue.queue_dir / 'archive' / '2025-06-15'
-        archive_dir_old.mkdir(parents=True, exist_ok=True)
-        arc_old = _make_escalation('esc-42-1', task_id='42', status='resolved')
-        arc_old.resolution = 'older_archive'
-        (archive_dir_old / 'esc-42-1.json').write_text(arc_old.to_json())
-
-        archive_dir_new = queue.queue_dir / 'archive' / '2025-06-16'
-        archive_dir_new.mkdir(parents=True, exist_ok=True)
-        arc_new = _make_escalation('esc-42-1', task_id='42', status='resolved')
-        arc_new.resolution = 'newer_archive'
-        (archive_dir_new / 'esc-42-1.json').write_text(arc_new.to_json())
-
-        with caplog.at_level(logging.WARNING, logger='escalation.queue'):
-            queue.get_by_task('42')
-
-        # Exactly one WARNING for esc-42-1 (the pre-scan loop body runs once per id)
-        warning_records = [
-            r for r in caplog.records
-            if r.name == 'escalation.queue'
-            and r.levelno == logging.WARNING
-            and 'esc-42-1' in r.message
-        ]
-        assert len(warning_records) == 1, (
-            f'Expected exactly 1 WARNING for esc-42-1 cross-tier duplicate, '
-            f'got {len(warning_records)}: {[r.message for r in warning_records]}'
-        )
-
-        # The warning message must reference all three paths so an operator can
-        # trace which files need reconciliation
-        msg = warning_records[0].message
-        root_path = str(queue.queue_dir / 'esc-42-1.json')
-        arc_old_path = str(archive_dir_old / 'esc-42-1.json')
-        arc_new_path = str(archive_dir_new / 'esc-42-1.json')
-        for expected_path in (root_path, arc_old_path, arc_new_path):
-            assert expected_path in msg, (
-                f'Expected path {expected_path!r} in WARNING message, but got: {msg!r}'
-            )
-
-
     def test_get_by_task_pending_silent_on_cross_tier_duplicate(
         self, tmp_path: Path, caplog,
     ):
-        """Pre-scan stays silent when status='pending' and a cross-tier duplicate exists.
+        """A status='pending' read returns the root copy and never the archive copy.
 
-        Characterizes the documented limitation at queue.py:148-150: when status ==
-        'pending' the archive is skipped entirely, so a cross-tier duplicate is
-        invisible to the pre-scan in that mode.
-
-        Complements the sibling tests in this class:
-        - does_not_warn_on_archive_only_multi_date_duplicates: archive-only is benign
-        - does_not_warn_without_cross_tier_duplicate: no cross-tier → silent
-        - warns_on_three_path_cross_tier_duplicate: real cross-tier → WARNING
-
-        Regression prevented: a future refactor that extends `paths` with archive
-        entries regardless of `status == 'pending'` would start warning here and this
-        test would catch it.
+        When status == 'pending' the archive is skipped entirely, so a
+        cross-tier duplicate neither surfaces nor warns in that mode.
         """
         queue = EscalationQueue(tmp_path / 'queue')
 
@@ -1825,14 +1526,13 @@ class TestGetByTaskDedupAcrossArchive:
             f'got {results[0].resolution!r} — archive copy may have leaked'
         )
 
-        # (c) No WARNING from the pre-scan — archive was never scanned, so the
-        #     cross-tier duplicate was invisible to the pre-scan
+        # (c) No WARNING — the archive was never read
         warning_records = [
             r for r in caplog.records
             if r.name == 'escalation.queue' and r.levelno >= logging.WARNING
         ]
         assert not any('esc-42-1' in r.message for r in warning_records), (
-            'Pre-scan must stay silent when status="pending" skips the archive; '
+            'A status="pending" read must stay silent: it skips the archive; '
             f'offending WARNING records: {[r.message for r in warning_records]}'
         )
 
@@ -1947,31 +1647,6 @@ class TestGetByTaskAgentRoleFilter:
         assert ids.count('esc-42-1') == 1
         assert results[0].resolution == 'from_queue_root'
 
-    def test_non_matching_role_never_shadows_matching_copy(self, tmp_path: Path):
-        """(5b) A non-matching-role copy in one tier must never shadow — via the
-        seen-dedup bookkeeping — a matching-role copy of the SAME id in the other
-        tier. Regression target: if the agent_role filter ran AFTER `seen.add`,
-        the wrong-role root copy (visited first) would mark the id 'seen' and
-        hide the matching archive copy, returning [] instead of one match.
-        """
-        queue = EscalationQueue(tmp_path / 'queue')
-        wrong_role = self._make_esc(
-            'esc-42-1', '42', 'orchestrator-starvation-watchdog', status='resolved',
-        )
-        right_role = self._make_esc(
-            'esc-42-1', '42', 'orchestrator-deterministic', status='resolved',
-        )
-        (queue.queue_dir / 'esc-42-1.json').write_text(wrong_role.to_json())
-        archive_dir = queue.queue_dir / 'archive' / '2025-06-15'
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        (archive_dir / 'esc-42-1.json').write_text(right_role.to_json())
-
-        results = queue.get_by_task('42', agent_role='orchestrator-deterministic')
-
-        assert {e.id for e in results} == {'esc-42-1'}
-        assert results[0].agent_role == 'orchestrator-deterministic'
-
-
 class TestGetPendingParseFailure:
     """get_pending() must emit a WARNING when a queue file cannot be parsed."""
 
@@ -2071,6 +1746,59 @@ class TestUnknownStatusRecordIsSkippedByEveryListing:
 
         assert found is not None and found.id == 'esc-1-1'
         assert _warned_about(caplog, 'esc-1-2.json'), [r.getMessage() for r in caplog.records]
+
+
+_JSON_NON_OBJECTS = ['[]', 'null', '"x"', '7']
+
+
+class TestJsonNonObjectRecordIsSkippedByEveryListing:
+    """A record file holding valid JSON that is not an object is one unparseable record.
+
+    Each reader, including the scheduler's fail-closed has_open_l1, skips it
+    with a WARNING naming the file instead of raising; get() answers None.
+    """
+
+    @pytest.fixture(params=_JSON_NON_OBJECTS)
+    def seeded(self, request, tmp_path: Path) -> EscalationQueue:
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_escalation(queue, _make_escalation('esc-1-1', level=1))
+        (queue.queue_dir / 'esc-1-2.json').write_text(request.param)
+        return queue
+
+    def test_get_pending_skips_it(self, seeded: EscalationQueue, caplog):
+        with caplog.at_level(logging.WARNING):
+            results = seeded.get_pending()
+        assert [esc.id for esc in results] == ['esc-1-1']
+        assert any('esc-1-2.json' in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize('status', [None, 'pending'])
+    def test_get_by_task_skips_it(self, seeded: EscalationQueue, caplog, status):
+        with caplog.at_level(logging.WARNING):
+            results = seeded.get_by_task('1', status=status)
+        assert [esc.id for esc in results] == ['esc-1-1']
+        assert any('esc-1-2.json' in r.getMessage() for r in caplog.records)
+
+    def test_has_open_l1_reads_past_it(self, seeded: EscalationQueue):
+        assert seeded.has_open_l1('1') is True
+
+    def test_get_answers_none(self, seeded: EscalationQueue):
+        assert seeded.get('esc-1-2') is None
+        assert seeded.get('esc-1-1') is not None
+
+    @pytest.mark.parametrize('document', _JSON_NON_OBJECTS)
+    def test_an_indexed_archive_record_is_skipped(self, tmp_path: Path, document: str):
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_escalation(queue, _make_escalation('esc-1-1'))
+        _submit_escalation(queue, _make_escalation('esc-1-2'))
+        queue.resolve('esc-1-2', 'handled')
+        (archived,) = (queue.queue_dir / 'archive').rglob('esc-1-2.json')
+        archived.write_text(document)
+
+        fresh = EscalationQueue(queue.queue_dir)
+        assert [esc.id for esc in fresh.get_by_task('1')] == ['esc-1-1']
+        history = fresh.get_task_history('1')
+        assert [esc.id for esc in history.records] == ['esc-1-1']
+        assert history.pruned == ()
 
 
 class TestSubmitRefusesARehydratedRetiredCategory:
@@ -2384,19 +2112,15 @@ class TestGetByTaskRecoversRecordRelocatedMidScan:
     ``get_by_task`` must recover — not silently drop — a record relocated
     root -> archive inside the scan window, for an archive-including scan.
 
-    ``get_by_task`` globs the archive tier BEFORE the root read loop, so a
-    record moved out of the root during that loop is in neither the
-    archive-tier snapshot (taken too early) nor the root copy (gone by read
-    time).  Before this fix that produced a silently SHORT listing; the fix
-    re-locates the id and retries the read once.
+    Since task 9177 the recovery is structural: a root path that vanished
+    mid-scan is not counted as answered, so the archive tier, which reads the
+    task's landing-index ids through ``get()``, finds the record where it went.
     """
 
     def test_get_by_task_recovers_relocated_record_into_a_complete_listing(
-        self, tmp_path: Path, caplog,
+        self, tmp_path: Path,
     ):
-        """RED on main: the relocated record is silently missing from
-        ``results`` instead of being recovered via re-glob.
-        """
+        """The relocated record is in the listing, not silently missing."""
         queue = EscalationQueue(tmp_path / 'queue')
         queue.submit(_make_escalation('esc-4176-1', task_id='4176'))
         queue.submit(_make_escalation('esc-4176-2', task_id='4176', status='resolved'))
@@ -2405,36 +2129,16 @@ class TestGetByTaskRecoversRecordRelocatedMidScan:
         archive_dir = queue.queue_dir / 'archive' / '2026-09-04'
         flaky = relocating_read_text(doomed, archive_dir)
 
-        with (
-            caplog.at_level(logging.DEBUG, logger='escalation.queue'),
-            patch.object(Path, 'read_text', flaky),
-        ):
+        with patch.object(Path, 'read_text', flaky):
             results = queue.get_by_task('4176', status=None)
 
-        # (a) The listing is complete — the relocated record is recovered,
-        # not silently dropped.
+        # The listing is complete — the relocated record is recovered, not
+        # silently dropped.
         assert {e.id for e in results} == {'esc-4176-1', 'esc-4176-2'}, (
-            f'Expected both records via re-glob recovery, got '
+            f'Expected both records after the mid-scan relocation, got '
             f'{[e.id for e in results]}'
         )
-
-        # (b) The recovery ITSELF is named at DEBUG for auditability — not
-        # just the (also-DEBUG) 'vanished mid-scan' line read_escalation_for_scan
-        # already logs before the recovery even runs, which also mentions the
-        # path and would satisfy a substring-only check on its own. Assert on
-        # the recovery line's distinguishing wording so weakening or removing
-        # it (while the earlier 'vanished' line stays) still fails this test.
-        debug_records = [
-            r for r in caplog.records
-            if r.name == 'escalation.queue' and r.levelno == logging.DEBUG
-        ]
-        assert any(
-            'recovered' in r.getMessage() and 'esc-4176-2' in r.getMessage()
-            for r in debug_records
-        ), (
-            f'Expected a DEBUG naming the recovery of esc-4176-2; got: '
-            f'{[r.getMessage() for r in debug_records]}'
-        )
+        assert not doomed.exists(), 'the interposition must have relocated the record'
 
     def test_get_by_task_pending_scan_does_not_recover_a_relocated_record(
         self, tmp_path: Path,
@@ -2464,11 +2168,10 @@ class TestGetByTaskRecoversRecordRelocatedMidScan:
     def test_get_by_task_drops_a_record_genuinely_deleted_mid_scan(
         self, tmp_path: Path,
     ):
-        """The ``relocated is None`` branch: a record DELETED (not
-        relocated) mid-scan on an archive-including scan cannot be
-        recovered — the fresh ``_locate_path`` re-probe finds it nowhere —
-        so the listing must come back one short WITHOUT raising, exactly
-        like the pre-recovery behaviour for a genuine deletion.
+        """A record DELETED (not relocated) mid-scan on an archive-including
+        scan cannot be recovered — ``get()`` finds it in neither tier — so
+        the listing must come back one short WITHOUT raising, exactly like
+        the pre-recovery behaviour for a genuine deletion.
 
         Distinguishes recoverable relocation from real deletion the same
         way ``TestGetRetriesRelocationBetweenLocateAndRead``'s deletion test
@@ -2490,16 +2193,14 @@ class TestGetByTaskRecoversRecordRelocatedMidScan:
             f'{[e.id for e in results]}'
         )
 
-    def test_get_by_task_recovery_reread_failure_logs_reglob_context(
+    def test_get_by_task_recovery_reread_failure_warns_naming_the_id(
         self, tmp_path: Path, caplog,
     ):
         """The recovery's OWN re-read can itself fail differently from the
         first vanish — e.g. an EACCES fault at the newly-located archive
-        path.  That failure must be logged through the recovery's distinct
-        ``'queue.get_by_task (re-glob after vanish)'`` context, not silently
-        conflated with the ordinary scan's WARNING wording, and the record
-        must still be dropped (not raise) exactly like any other unreadable
-        file.
+        path.  ``get()`` propagates that fault, so ``get_by_task`` turns it
+        into a queue WARNING naming the record's id, and the record is
+        dropped (not raised) exactly like any other unreadable file.
         """
         queue = EscalationQueue(tmp_path / 'queue')
         queue.submit(_make_escalation('esc-4176-1', task_id='4176'))
@@ -2519,7 +2220,7 @@ class TestGetByTaskRecoversRecordRelocatedMidScan:
             return original_read_text(self, *args, **kwargs)
 
         with (
-            caplog.at_level(logging.WARNING, logger=_SCAN_LOGGER),
+            caplog.at_level(logging.WARNING, logger='escalation.queue'),
             patch.object(Path, 'read_text', flaky),
         ):
             results = queue.get_by_task('4176', status=None)
@@ -2530,56 +2231,11 @@ class TestGetByTaskRecoversRecordRelocatedMidScan:
         )
         warnings = [
             r for r in caplog.records
-            if r.name == _SCAN_LOGGER and r.levelno == logging.WARNING
+            if r.name == 'escalation.queue' and r.levelno == logging.WARNING
         ]
-        assert any('re-glob after vanish' in r.getMessage() for r in warnings), (
-            f'Expected a WARNING naming the re-glob-after-vanish context; got: '
+        assert any('esc-4176-2' in r.getMessage() for r in warnings), (
+            f'Expected a queue WARNING naming esc-4176-2; got: '
             f'{[r.getMessage() for r in warnings]}'
-        )
-
-
-class TestGetByTaskLeavesAnArchiveTierVanishUnrecovered:
-    """The other side of the mid-scan recovery gate in
-    ``queue.py::EscalationQueue.get_by_task``: only a ROOT-tier vanish is
-    re-located.
-    """
-
-    def test_an_archive_copy_pruned_mid_scan_costs_no_extra_archive_walk(
-        self, tmp_path: Path,
-    ):
-        """An archive copy rmtree'd mid-scan, as ``archive.prune_archive``
-        does, is dropped without raising, and the scan walks the archive no
-        more often than the same scan run undisturbed.
-        """
-        queue = EscalationQueue(tmp_path / 'queue')
-        queue.submit(_make_escalation('esc-4176-1', task_id='4176'))
-        queue.submit(_make_escalation('esc-4176-2', task_id='4176'))
-        queue.resolve('esc-4176-2', 'resolved before the scan')
-        (archive_copy,) = (queue.queue_dir / 'archive').rglob('esc-4176-2.json')
-
-        with patch.object(Path, 'rglob', autospec=True, side_effect=Path.rglob) as undisturbed:
-            queue.get_by_task('4176', status=None)
-        with (
-            patch.object(Path, 'read_text', pruning_read_text(archive_copy)),
-            patch.object(Path, 'rglob', autospec=True, side_effect=Path.rglob) as disturbed,
-        ):
-            results = queue.get_by_task('4176', status=None)
-
-        assert [e.id for e in results] == ['esc-4176-1'], (
-            f'Expected only the surviving record after the archive copy was '
-            f'pruned mid-scan (no raise), got {[e.id for e in results]}'
-        )
-        assert not archive_copy.parent.exists(), (
-            f'Expected the interposition to have pruned {archive_copy.parent}; '
-            f'without that the walk count below is vacuous'
-        )
-        assert undisturbed.call_count > 0, (
-            'Expected the spy to observe the undisturbed scan walking the archive; '
-            'without that the walk count below is vacuous'
-        )
-        assert disturbed.call_count == undisturbed.call_count, (
-            f'Expected no extra archive walk for an archive-tier vanish; undisturbed '
-            f'walks {undisturbed.call_args_list}, disturbed walks {disturbed.call_args_list}'
         )
 
 

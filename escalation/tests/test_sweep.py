@@ -7,12 +7,14 @@ import json
 import logging
 import os
 import shutil
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _landing_index_records import drop_archived, index_of, task_record
 from _raw_records import write_raw_record
 from _scan_race_helpers import (
     concurrently_pruned_rmtree,
@@ -22,8 +24,9 @@ from _scan_race_helpers import (
 )
 
 from escalation import sweep
+from escalation.landing_index import IndexEntry, LandingIndex
 from escalation.models import Escalation
-from escalation.queue import EscalationQueue
+from escalation.queue import EscalationQueue, landing_index_for
 
 
 def _write_root_esc(
@@ -1969,3 +1972,256 @@ class TestBackfillRecordFacts:
 
         assert not missing.exists()
         assert report.backfill == sweep.BackfillCounts()
+
+
+class TestStartupSweepLandingIndexBackfill:
+    """Pass 0, ``sweep.backfill_landing_index``: report, idempotency, dry-run, cost (task 9177)."""
+
+    _NOW = datetime(2026, 6, 4, tzinfo=UTC)
+    _RESOLVED_AT_RECENT = '2026-05-20T10:00:00+00:00'
+
+    def _seed(self, queue_dir: Path) -> None:
+        _write_root_esc(queue_dir, 'esc-1-1', 'pending')
+        _write_archive_esc(queue_dir, 'esc-1-2', self._RESOLVED_AT_RECENT, 'resolved')
+        _write_archive_esc(queue_dir, 'esc-1-3', self._RESOLVED_AT_RECENT, 'dismissed')
+
+    def test_report_counts_the_appended_entries(self, tmp_path: Path):
+        self._seed(tmp_path)
+        report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+        assert report.index_backfilled == 3
+        assert sorted(e.id for e in EscalationQueue(tmp_path).get_by_task('1')) == [
+            'esc-1-1', 'esc-1-2', 'esc-1-3',
+        ]
+
+    def test_a_second_run_appends_nothing(self, tmp_path: Path):
+        self._seed(tmp_path)
+        sweep.run_startup_sweep(tmp_path, now=self._NOW)
+        before = _disk_snapshot(tmp_path / 'by-task')
+        assert before, 'the first run must have written the index'
+
+        report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+
+        assert report.index_backfilled == 0
+        assert _disk_snapshot(tmp_path / 'by-task') == before
+
+    def test_dry_run_writes_nothing_under_by_task(self, tmp_path: Path):
+        self._seed(tmp_path)
+        report = sweep.run_startup_sweep(tmp_path, apply=False, now=self._NOW)
+        assert report.index_backfilled == 0
+        assert not (tmp_path / 'by-task').exists()
+
+    def test_summary_line_carries_the_backfilled_count(self, tmp_path: Path, caplog):
+        self._seed(tmp_path)
+        with caplog.at_level(logging.INFO, logger='escalation.sweep'):
+            sweep.run_startup_sweep(tmp_path, now=self._NOW)
+        infos = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'escalation.sweep' and r.levelno == logging.INFO
+        ]
+        assert len(infos) == 1, infos
+        assert 'index_backfilled=3' in infos[0], infos[0]
+
+    def test_a_json_non_object_record_does_not_abort_the_sweep(self, tmp_path: Path):
+        stale = tmp_path / 'archive' / '2026-01-01'
+        stale.mkdir(parents=True)
+        (stale / 'esc-1-1.json').write_text('[]')
+        (tmp_path / 'esc-1-2.json').write_text('null')
+
+        report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+
+        assert not stale.exists(), 'pass 3 must still prune the stale dir'
+        assert (report.pruned_dirs, report.pruned_unparseable) == (1, 1)
+        assert report.sweep.skipped_unparsable == 1
+        assert (tmp_path / 'esc-1-2.json').exists()
+
+    def test_a_record_a_line_cannot_hold_is_skipped_with_a_warning(self, tmp_path: Path, caplog):
+        self._seed(tmp_path)
+        good = _write_archive_esc(tmp_path, 'esc-1-4', self._RESOLVED_AT_RECENT, 'resolved')
+        bad = good.with_name('esc-1-5.json')
+        bad.write_text(json.dumps({**json.loads(good.read_text()), 'id': 'esc-1-5', 'level': '1'}))
+
+        with caplog.at_level(logging.WARNING, logger='escalation.sweep'):
+            report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+
+        assert report.index_backfilled == 4
+        assert sorted(e.id for e in landing_index_for(tmp_path).read('1').entries) == [
+            'esc-1-1', 'esc-1-2', 'esc-1-3', 'esc-1-4',
+        ]
+        warnings = [r for r in caplog.records if r.name == 'escalation.sweep' and r.levelno == logging.WARNING]
+        assert any(str(bad) in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+
+    def test_steady_state_parses_no_record(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue = EscalationQueue(queue_dir)
+        queue.submit(Escalation(
+            id='esc-1-1', task_id='1', agent_role='test', severity='info',
+            category='cleanup_needed', summary='indexed at submit',
+        ))
+        queue.submit(Escalation(
+            id='esc-1-2', task_id='1', agent_role='test', severity='info',
+            category='cleanup_needed', summary='indexed at submit',
+        ))
+        queue.resolve('esc-1-2', 'archived and indexed')
+        unindexed = tmp_path / 'control'
+        unindexed.mkdir()
+        _write_archive_esc(unindexed, 'esc-1-3', self._RESOLVED_AT_RECENT, 'resolved')
+
+        with self._parse_contexts() as control:
+            control_report = sweep.run_startup_sweep(unindexed, now=self._NOW)
+        assert control_report.index_backfilled == 1
+        assert 'backfill_landing_index' in control, (
+            'the spy must see pass 0 parse an unindexed record, or the zero below proves nothing'
+        )
+
+        with self._parse_contexts() as contexts:
+            report = sweep.run_startup_sweep(queue_dir, now=self._NOW)
+        assert report.index_backfilled == 0
+        assert 'backfill_landing_index' not in contexts, contexts
+
+    def test_an_unreadable_index_ends_the_pass_with_a_warning(self, tmp_path: Path, caplog):
+        self._seed(tmp_path)
+        unreadable = landing_index_for(tmp_path).path_for('1')
+        unreadable.mkdir(parents=True)  # reading it raises IsADirectoryError, an OSError
+
+        with caplog.at_level(logging.WARNING, logger='escalation.sweep'):
+            appended = sweep.backfill_landing_index(tmp_path)
+
+        assert appended == 0
+        assert [p.name for p in (tmp_path / 'by-task').iterdir()] == [unreadable.name]
+        warnings = [r for r in caplog.records if r.name == 'escalation.sweep' and r.levelno == logging.WARNING]
+        assert any('backfill_landing_index' in r.getMessage() for r in warnings), [
+            r.getMessage() for r in warnings
+        ]
+
+    def test_a_failed_append_stops_the_pass_and_returns_the_partial_count(
+        self, tmp_path: Path, caplog,
+    ):
+        self._seed(tmp_path)
+        original = LandingIndex.append_entry
+        attempted: list[str] = []
+
+        def second_fails(self: LandingIndex, entry: IndexEntry) -> None:
+            attempted.append(entry.id)
+            if len(attempted) == 2:
+                raise OSError(28, 'No space left on device')
+            original(self, entry)
+
+        with (
+            caplog.at_level(logging.WARNING, logger='escalation.sweep'),
+            patch.object(LandingIndex, 'append_entry', second_fails),
+        ):
+            appended = sweep.backfill_landing_index(tmp_path)
+
+        assert appended == 1
+        assert len(attempted) == 2, 'the pass must stop at the failed append'
+        assert landing_index_for(tmp_path).indexed_ids() == {attempted[0]}
+        warnings = [r for r in caplog.records if r.name == 'escalation.sweep' and r.levelno == logging.WARNING]
+        assert any(attempted[1] in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+        assert sweep.backfill_landing_index(tmp_path) == 2, 'the next run indexes the rest'
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _parse_contexts() -> Iterator[list[str]]:
+        """Yield the ``context`` of every ``read_escalation_for_scan`` call the sweep makes."""
+        contexts: list[str] = []
+        original = sweep.read_escalation_for_scan
+
+        def spy(path: Path, *, context: str, **kwargs: Any) -> Any:
+            contexts.append(context)
+            return original(path, context=context, **kwargs)
+
+        with patch.object(sweep, 'read_escalation_for_scan', spy):
+            yield contexts
+
+
+#: Pass 0's clock: the "recent" records are inside retention, the "stale" ones past it.
+_PASS0_NOW = datetime(2026, 6, 4, tzinfo=UTC)
+_RECENT_RESOLVED_AT = '2026-05-20T10:00:00+00:00'
+_STALE_RESOLVED_AT = '2026-01-01T00:00:00+00:00'
+
+
+class TestStartupSweepPassZero:
+    """``run_startup_sweep``'s pass 0 indexes every record on disk that has no filed line (rows 12b, 13)."""
+
+    def test_hand_dropped_records_are_indexed_once_and_found(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        write_raw_record(queue_dir, task_record('esc-9177-1'))
+        drop_archived(queue_dir, task_record('esc-9177-2'), _RECENT_RESOLVED_AT)
+        drop_archived(queue_dir, task_record('esc-9177-3', level=1), _RECENT_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_PASS0_NOW)
+
+        index = landing_index_for(queue_dir)
+        assert sorted(e.id for e in index.read('9177').entries) == [
+            'esc-9177-1', 'esc-9177-2', 'esc-9177-3',
+        ]
+        lines = index.path_for('9177').read_text().splitlines()
+        assert len(lines) == 3, lines
+        assert sorted(e.id for e in EscalationQueue(queue_dir).get_by_task('9177')) == [
+            'esc-9177-1', 'esc-9177-2', 'esc-9177-3',
+        ]
+
+    def test_a_divergent_id_record_is_found_by_its_task_id(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        drop_archived(queue_dir, task_record('esc-curator-1', task_id='task-curator'), _RECENT_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_PASS0_NOW)
+
+        found = EscalationQueue(queue_dir).get_by_task('task-curator')
+        assert [e.id for e in found] == ['esc-curator-1']
+
+    def test_a_path_traversing_task_id_is_indexed_inside_by_task(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        task_id = '../../escape/..'
+        drop_archived(queue_dir, task_record('esc-escape-1', task_id=task_id), _RECENT_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_PASS0_NOW)
+
+        path = landing_index_for(queue_dir).path_for(task_id)
+        assert path.exists()
+        assert path.resolve().parent == (queue_dir / 'by-task').resolve()
+        assert [p.name for p in (queue_dir / 'by-task').iterdir()] == [path.name]
+        assert [e.id for e in EscalationQueue(queue_dir).get_by_task(task_id)] == ['esc-escape-1']
+
+    def test_a_record_with_no_task_id_is_not_indexed(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        drop_archived(queue_dir, task_record('esc-orphan-1', task_id=None), _RECENT_RESOLVED_AT)
+        drop_archived(queue_dir, task_record('esc-9177-1'), _RECENT_RESOLVED_AT)
+
+        report = sweep.run_startup_sweep(queue_dir, now=_PASS0_NOW)
+
+        assert landing_index_for(queue_dir).indexed_ids() == {'esc-9177-1'}
+        assert report.index_backfilled == 1
+
+    def test_an_index_unaware_writers_pending_record_is_indexed(self, tmp_path: Path):
+        """Row 12b, second half: the next pass 0 indexes it."""
+        queue = EscalationQueue(tmp_path / 'queue')
+        esc = task_record('esc-9177-1', level=1)
+        write_raw_record(queue.queue_dir, esc)
+        assert index_of(queue).read('9177').entries == ()
+
+        sweep.run_startup_sweep(queue.queue_dir, now=_PASS0_NOW)
+
+        assert index_of(queue).read('9177').entries == (IndexEntry.of(esc),)
+        assert queue.has_open_l1('9177')
+
+    def test_a_record_past_retention_is_indexed_then_tombstoned_in_one_run(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        stale = task_record('esc-9177-1', level=2, severity='critical')
+        drop_archived(queue_dir, stale, _STALE_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_PASS0_NOW)
+
+        assert not (queue_dir / 'archive' / _STALE_RESOLVED_AT[:10]).exists()
+        index = landing_index_for(queue_dir)
+        assert [e.id for e in index.read('9177').entries] == ['esc-9177-1']
+        history = EscalationQueue(queue_dir).get_task_history('9177')
+        assert history.records == ()
+        assert [(t.id, t.level, t.severity) for t in history.pruned] == [
+            ('esc-9177-1', 2, 'critical'),
+        ]
