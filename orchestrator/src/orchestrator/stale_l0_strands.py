@@ -151,12 +151,13 @@ class StaleL0SurfaceSweep:
         )
         for item in surfaced:
             _surface(item, threshold_secs=threshold_secs, event_store=event_store)
-        if surfaced:
-            _file_surface_record(
-                queue, surfaced, threshold_secs=threshold_secs,
-                filing_claimant_run_id=filing_claimant_run_id,
-            )
-        self._surfaced = frozenset(s.escalation_id for s in strands)
+        filed = not surfaced or _file_surface_record(
+            queue, surfaced, threshold_secs=threshold_secs,
+            filing_claimant_run_id=filing_claimant_run_id,
+        )
+        # An unfiled strand stays out of _surfaced, so the next pass files it.
+        unfiled = set() if filed else {item.strand.escalation_id for item in surfaced}
+        self._surfaced = frozenset(s.escalation_id for s in strands) - unfiled
         return surfaced
 
 
@@ -179,6 +180,30 @@ def _surface(
 
 
 def _file_surface_record(
+    queue: EscalationQueue,
+    surfaced: tuple[SurfacedL0Strand, ...],
+    *,
+    threshold_secs: float,
+    filing_claimant_run_id: str | None,
+) -> bool:
+    """File the pass's one surface record; never raises, False when it failed."""
+    try:
+        _submit_surface_record(
+            queue, surfaced, threshold_secs=threshold_secs,
+            filing_claimant_run_id=filing_claimant_run_id,
+        )
+    except Exception:
+        logger.warning(
+            'stale-l0-surface: failed to file the L1 surface record for %s; '
+            'the next pass retries',
+            ', '.join(item.strand.escalation_id for item in surfaced),
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+def _submit_surface_record(
     queue: EscalationQueue,
     surfaced: tuple[SurfacedL0Strand, ...],
     *,
