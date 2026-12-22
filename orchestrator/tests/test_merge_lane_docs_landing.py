@@ -771,6 +771,34 @@ class TestADocsLaneRequestPickedWithCodeWaitingIsStackedOn:
 
 
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestADocsRiderIsVerifiedByTheFullGateOnItsLeasedHost:
+    """A docs-lane request in the pipeline is offered no narrow base, so it runs the full gate where it leased (task 14035)."""
+
+    async def test_it_verifies_on_the_remote_with_no_narrow_gate_decision(self, scene: _Scene) -> None:
+        release_a = asyncio.Event()
+        async with _running_lane(scene, held={'dl-a': release_a}) as run:
+            req_a = await run.submit('dl-a', _CODE_CHANGE)
+            await wait_responsive(run.entered['dl-a'].wait(), timeout=_SETTLE_SECS, label='A to verify on local')
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            await poll_responsive(
+                lambda: run.rows(EventType.merge_verify, req_d) != [],
+                timeout=_SETTLE_SECS, label='D verified on the remote while A holds local',
+            )
+
+            assert [row['runner'] for row in run.rows(EventType.merge_verify, req_d)] == ['remote-docs-lane']
+            assert run.rows(EventType.merge_gate_resolution, req_d) == []
+
+            release_a.set()
+            outcome_a = await run.outcome(req_a)
+            outcome_d = await run.outcome(req_d)
+
+        assert (outcome_a.status, outcome_d.status) == ('done', 'done'), (outcome_a, outcome_d)
+        assert run.docs_routes(req_d) == ['pipeline']
+        assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
 class TestAnIdleLaneLandsADocsRequestInline:
     """With nothing in flight and nothing waiting, a docs-lane request lands inline on the docs gate (task 10996)."""
 
