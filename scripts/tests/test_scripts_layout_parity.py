@@ -110,6 +110,17 @@ def test_sitting_inventorys_orchestrator_queue_is_the_layouts(tmp_path):
     )
 
 
+def test_sitting_inventorys_recon_queue_is_the_layouts(tmp_path):
+    root = tmp_path / 'proj'
+    recon = project_layout.reconciliation_escalation_queue_dir(root)
+
+    relpath = Path(project_layout.RECONCILIATION_ESCALATION_QUEUE_RELPATH)
+    assert inventory.QUEUE_TAGS[relpath] == inventory.RECON_QUEUE_TAG
+    assert inventory.queue_tag(str(recon)) == inventory.RECON_QUEUE_TAG
+    assert inventory.queue_project_root(str(recon)) == root
+    assert normalize_escalations_dir(recon) in fleet_state.project_queue_dirs(root)
+
+
 def test_sweep_enumerates_records_in_the_layouts_queue_and_not_a_sibling(tmp_path):
     root = tmp_path / 'proj'
     record = project_layout.escalation_queue_dir(root) / 'esc-1-1.json'
