@@ -9,7 +9,7 @@ from __future__ import annotations
 import functools
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -98,15 +98,89 @@ class FitInputsUnavailable:
 
 
 @dataclass(frozen=True)
+class RunTimeCounts:
+    """The run-time read: rows the outcome store answered, files timed, and the per-run rows built from them."""
+
+    file_run_rows: int
+    files_timed: int
+    file_runs: int
+
+
+@dataclass(frozen=True)
+class FlakeCounts:
+    """The flake read: local merge-gate isolation passes in the window, and those naming no single timed file."""
+
+    flake_rows: int
+    flake_rows_unmapped: int
+
+
+@dataclass(frozen=True)
+class VerifyRowCounts:
+    """The merge_verify read: rows read, rows with a planned block, and rows that could not be parsed."""
+
+    merge_verify_rows: int
+    scheduled_verifies: int
+    rows_unreadable: int
+
+
+@dataclass(frozen=True)
+class ExposureCounts:
+    """The verifies whose planned blocks counted as exposure."""
+
+    exposure_verifies: int
+
+
+@dataclass(frozen=True)
+class CatchCounts:
+    """The red verifies, those that were main's, their priced sightings, and the catches left after joining."""
+
+    red_verifies: int
+    main_red_verifies: int
+    catch_sightings: int
+    catches: int
+    catches_joined: int
+    failing_overflow: int
+
+
+@dataclass(frozen=True)
+class HazardCounts:
+    verify_rows: VerifyRowCounts
+    exposure: ExposureCounts
+    catches: CatchCounts
+
+
+@dataclass(frozen=True)
+class FitSourceCounts:
+    """What one fit read, stored beside its ``model_fit`` row; every stage's field names are the stored keys.
+
+    ``hazards`` is None when ``fit_hazards`` is off and no event was read; the stored ``fit_hazards`` key says so.
+    """
+
+    run_times: RunTimeCounts
+    flakes: FlakeCounts
+    hazards: HazardCounts | None
+
+    def as_mapping(self) -> dict[str, int]:
+        """The flat ``source_counts`` mapping ``state.write_model_fit`` stores."""
+        flat: dict[str, int] = {
+            'fit_hazards': int(self.hazards is not None), **asdict(self.run_times), **asdict(self.flakes),
+        }
+        if self.hazards is not None:
+            flat |= asdict(self.hazards.verify_rows) | asdict(self.hazards.exposure) | asdict(self.hazards.catches)
+        return flat
+
+
+@dataclass(frozen=True)
 class FitInputs:
     file_runs: tuple[FileRun, ...]
     flaky_reds: tuple[FlakyRed, ...]
     exposure: tuple[ClassExposure, ...]
     catches: tuple[Catch, ...]
-    source_counts: Mapping[str, int] = field(default_factory=dict)
+    counts: FitSourceCounts
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, 'source_counts', MappingProxyType(dict(self.source_counts)))
+    @property
+    def source_counts(self) -> Mapping[str, int]:
+        return MappingProxyType(self.counts.as_mapping())
 
 
 def read_fit_inputs(
@@ -120,20 +194,18 @@ def read_fit_inputs(
         return FitInputsUnavailable(
             FitInputGap.OUTCOMES_UNREADABLE, 'the per-test outcome store could not be read; see its WARNING',
         )
-    counts: dict[str, int] = {'file_run_rows': len(totals)}
-    file_runs = _file_runs(totals, counts)
+    file_runs, run_counts = _file_runs(totals)
     timed = sorted({run.path for run in file_runs})
-    flaky_reds = _flaky_reds(sources.flake_rows(window_start), timed, window_start, now, counts)
-    counts['fit_hazards'] = int(config.fit_hazards)
-    exposure: tuple[ClassExposure, ...] = ()
-    catches: tuple[Catch, ...] = ()
+    flaky_reds, flake_counts = _flaky_reds(sources.flake_rows(window_start), timed, window_start, now)
+    hazards = _HazardInputs(exposure=(), catches=(), counts=None)
     if config.fit_hazards:
-        hazard_inputs = _hazard_inputs(sources, config, now, counts)
-        if isinstance(hazard_inputs, FitInputsUnavailable):
-            return hazard_inputs
-        exposure, catches = hazard_inputs
+        read = _hazard_inputs(sources, config, now)
+        if isinstance(read, FitInputsUnavailable):
+            return read
+        hazards = read
     return FitInputs(
-        file_runs=file_runs, flaky_reds=flaky_reds, exposure=exposure, catches=catches, source_counts=counts,
+        file_runs=file_runs, flaky_reds=flaky_reds, exposure=hazards.exposure, catches=hazards.catches,
+        counts=FitSourceCounts(run_times=run_counts, flakes=flake_counts, hazards=hazards.counts),
     )
 
 
@@ -141,15 +213,15 @@ def _utc_day(moment: datetime) -> date:
     return moment.astimezone(UTC).date()
 
 
-def _file_runs(totals: Sequence[FileRunTotals], counts: dict[str, int]) -> tuple[FileRun, ...]:
+def _file_runs(totals: Sequence[FileRunTotals]) -> tuple[tuple[FileRun, ...], RunTimeCounts]:
     kept = [row for row in totals if row.stage is Stage.MERGE and row.runner == LOCAL_RUNNER and row.runs > 0]
-    counts['files_timed'] = len({row.file for row in kept})
     # fit_model takes per-run rows; equal shares under distinct keys keep its mean and run count exact.
     runs = tuple(
         FileRun(row.file, f'share-{share}', row.seconds / row.runs) for row in kept for share in range(row.runs)
     )
-    counts['file_runs'] = len(runs)
-    return runs
+    return runs, RunTimeCounts(
+        file_run_rows=len(totals), files_timed=len({row.file for row in kept}), file_runs=len(runs),
+    )
 
 
 def _flaky_reds(
@@ -157,8 +229,7 @@ def _flaky_reds(
     timed: Sequence[str],
     window_start: datetime,
     now: datetime,
-    counts: dict[str, int],
-) -> tuple[FlakyRed, ...]:
+) -> tuple[tuple[FlakyRed, ...], FlakeCounts]:
     index = LedgerIdIndex(timed)
     kept = [row for row in rows if _is_local_merge_flake(row) and _observed_in(row, window_start, now)]
     reds: list[FlakyRed] = []
@@ -166,9 +237,7 @@ def _flaky_reds(
         files = index.files_of(row.test_id)
         if len(files) == 1:
             reds.append(FlakyRed(next(iter(files))))
-    counts['flake_rows'] = len(kept)
-    counts['flake_rows_unmapped'] = len(kept) - len(reds)
-    return tuple(reds)
+    return tuple(reds), FlakeCounts(flake_rows=len(kept), flake_rows_unmapped=len(kept) - len(reds))
 
 
 def _is_local_merge_flake(row: FlakeOccurrenceRow) -> bool:
@@ -192,9 +261,16 @@ def _as_utc(moment: datetime) -> datetime:
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
+@dataclass(frozen=True)
+class _HazardInputs:
+    exposure: tuple[ClassExposure, ...]
+    catches: tuple[Catch, ...]
+    counts: HazardCounts | None
+
+
 def _hazard_inputs(
-    sources: FitSources, config: MergeTestScheduleConfig, now: datetime, counts: dict[str, int],
-) -> tuple[tuple[ClassExposure, ...], tuple[Catch, ...]] | FitInputsUnavailable:
+    sources: FitSources, config: MergeTestScheduleConfig, now: datetime,
+) -> _HazardInputs | FitInputsUnavailable:
     events = sources.events
     if events is None:
         return FitInputsUnavailable(FitInputGap.NO_EVENT_STORE, 'no event store, so no merge_verify row can be read')
@@ -204,9 +280,13 @@ def _hazard_inputs(
         probe_rows = events.fetch_events_since(EventType.main_probe, since, fire_safe=False)
     except Exception as exc:  # S1: a failed read is a failed fit, never an empty one
         return FitInputsUnavailable(FitInputGap.EVENTS_UNREADABLE, repr(exc))
-    counts['merge_verify_rows'] = len(rows)
-    verifies = _scheduled_verifies(rows, counts)
-    return _exposure(verifies, counts), _catches(verifies, _merge_probes(probe_rows), counts)
+    verifies, verify_counts = _scheduled_verifies(rows)
+    exposure, exposure_counts = _exposure(verifies)
+    catches, catch_counts = _catches(verifies, _merge_probes(probe_rows))
+    return _HazardInputs(
+        exposure=exposure, catches=catches,
+        counts=HazardCounts(verify_rows=verify_counts, exposure=exposure_counts, catches=catch_counts),
+    )
 
 
 @dataclass(frozen=True)
@@ -227,7 +307,7 @@ class _ScheduledVerify:
     task_ids: frozenset[str]
 
 
-def _scheduled_verifies(rows: Sequence[Mapping[str, Any]], counts: dict[str, int]) -> tuple[_ScheduledVerify, ...]:
+def _scheduled_verifies(rows: Sequence[Mapping[str, Any]]) -> tuple[tuple[_ScheduledVerify, ...], VerifyRowCounts]:
     parsed: list[_ScheduledVerify] = []
     unreadable = 0
     for row in rows:
@@ -238,9 +318,9 @@ def _scheduled_verifies(rows: Sequence[Mapping[str, Any]], counts: dict[str, int
             continue
         if verify is not None:
             parsed.append(verify)
-    counts['scheduled_verifies'] = len(parsed)
-    counts['rows_unreadable'] = unreadable
-    return tuple(parsed)
+    return tuple(parsed), VerifyRowCounts(
+        merge_verify_rows=len(rows), scheduled_verifies=len(parsed), rows_unreadable=unreadable,
+    )
 
 
 def _parse_verify(row: Mapping[str, Any]) -> _ScheduledVerify | None:
@@ -303,7 +383,7 @@ def _reached_test_verdict(units: object) -> bool:
     return False
 
 
-def _exposure(verifies: Sequence[_ScheduledVerify], counts: dict[str, int]) -> tuple[ClassExposure, ...]:
+def _exposure(verifies: Sequence[_ScheduledVerify]) -> tuple[tuple[ClassExposure, ...], ExposureCounts]:
     """§6.1's exposure: each priced class's files the verify ran, times its new members.
 
     Under log every file runs, so a class exposes all its files; a row written without ``files`` falls back to
@@ -316,8 +396,7 @@ def _exposure(verifies: Sequence[_ScheduledVerify], counts: dict[str, int]) -> t
             if cls in PRICED_CLASSES:
                 exposed = files if verify.mode is Mode.LOG and files is not None else files_run
                 rows.append(ClassExposure(cls, exposed * verify.new_members))
-    counts['exposure_verifies'] = len(examined)
-    return tuple(rows)
+    return tuple(rows), ExposureCounts(exposure_verifies=len(examined))
 
 
 def _merge_probes(rows: Sequence[Mapping[str, Any]]) -> dict[str, list[tuple[datetime, str]]]:
@@ -351,8 +430,7 @@ def _is_mains(verify: _ScheduledVerify, probes: Mapping[str, Sequence[tuple[date
 def _catches(
     verifies: Sequence[_ScheduledVerify],
     probes: Mapping[str, Sequence[tuple[datetime, str]]],
-    counts: dict[str, int],
-) -> tuple[Catch, ...]:
+) -> tuple[tuple[Catch, ...], CatchCounts]:
     """§6.1's catches: each priced failing file of a red that was not main's, once per joined episode."""
     reds = [verify for verify in verifies if not verify.passed]
     own = [verify for verify in reds if not _is_mains(verify, probes)]
@@ -365,16 +443,19 @@ def _catches(
         ),
         key=lambda pair: pair[0].observed_at,
     )
-    counted: list[RedSighting] = []
+    # model.joins needs one file, so each sighting is checked only against its own file's counted catches.
+    counted: defaultdict[str, list[RedSighting]] = defaultdict(list)
     catches: list[Catch] = []
     for sighting, cls in sightings:
-        if not any(joins(earlier, sighting) for earlier in counted):
-            counted.append(sighting)
+        same_file = counted[sighting.file]
+        if not any(joins(earlier, sighting) for earlier in same_file):
+            same_file.append(sighting)
             catches.append(Catch(cls, sighting.file))
-    counts['red_verifies'] = len(reds)
-    counts['main_red_verifies'] = len(reds) - len(own)
-    counts['catch_sightings'] = len(sightings)
-    counts['catches'] = len(catches)
-    counts['catches_joined'] = len(sightings) - len(catches)
-    counts['failing_overflow'] = sum(verify.failing_overflow for verify in reds)
-    return tuple(catches)
+    return tuple(catches), CatchCounts(
+        red_verifies=len(reds),
+        main_red_verifies=len(reds) - len(own),
+        catch_sightings=len(sightings),
+        catches=len(catches),
+        catches_joined=len(sightings) - len(catches),
+        failing_overflow=sum(verify.failing_overflow for verify in reds),
+    )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -26,10 +27,15 @@ from shared.run_events import EventType
 from orchestrator.event_store import EventStore
 from orchestrator.flake_ledger import FlakeCallSite, FlakeVerdict
 from orchestrator.merge_test_schedule.fit_inputs import (
+    CatchCounts,
+    ExposureCounts,
     FitInputGap,
     FitInputs,
     FitInputsUnavailable,
+    FlakeCounts,
     OutcomeStore,
+    RunTimeCounts,
+    VerifyRowCounts,
     read_fit_inputs,
 )
 from orchestrator.merge_test_schedule.model import (
@@ -185,6 +191,32 @@ class TestFitHazardsOff:
         assert events.calls == 0
         assert inputs.source_counts['fit_hazards'] == 0
         assert (inputs.exposure, inputs.catches) == ((), ())
+
+
+_RUN_STAGES = (RunTimeCounts, FlakeCounts)
+_HAZARD_STAGES = (VerifyRowCounts, ExposureCounts, CatchCounts)
+
+
+def _stage_keys(*stages: type) -> list[str]:
+    return [stage_field.name for stage in stages for stage_field in fields(stage)]
+
+
+class TestSourceCounts:
+    def test_every_stage_field_is_one_stored_key(self):
+        keys = _stage_keys(*_RUN_STAGES, *_HAZARD_STAGES)
+
+        inputs = read_fit_inputs(fit_sources(FakeOutcomeTotals(_TIMED), events=FakeEventRows()), HAZARDS, NOW)
+
+        assert isinstance(inputs, FitInputs), inputs
+        assert len(set(keys)) == len(keys)
+        assert sorted(inputs.source_counts) == sorted(['fit_hazards', *keys])
+        assert inputs.source_counts == inputs.counts.as_mapping()
+
+    def test_with_hazards_off_only_the_run_stages_are_stored(self):
+        inputs = _inputs(fit_sources(FakeOutcomeTotals(_TIMED)))
+
+        assert inputs.counts.hazards is None
+        assert sorted(inputs.source_counts) == sorted(['fit_hazards', *_stage_keys(*_RUN_STAGES)])
 
 
 def _exposure(inputs: FitInputs) -> dict[FileClass, int]:
