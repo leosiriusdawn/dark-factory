@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import itertools
 import json
 import logging
@@ -78,6 +79,9 @@ if TYPE_CHECKING:
     import asyncio
 
 logger = logging.getLogger(__name__)
+
+#: The fields :meth:`EscalationQueue.refresh_pending` may rewrite.
+REFRESH_FIELDS: frozenset[str] = frozenset({'summary', 'detail', 'timestamp', 'dedupe_count'})
 
 
 def _fd_still_names(fd: int, path: Path) -> bool:
@@ -157,6 +161,37 @@ def escalation_id_lock(queue_dir: Path, escalation_id: str) -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+#: The sidecar-stem suffix of the filer's subject and root-cause locks.  It is
+#: not ``SEQ_COUNTER_SUFFIX`` and no ``esc-*.json`` record shares the stem, so
+#: ``escalation/sweep.py::reap_orphan_locks`` reaps a released sidecar at startup.
+_FILING_LOCK_SUFFIX = '.subject'
+
+
+@contextlib.contextmanager
+def subject_lock(queue_dir: Path, task_id: str) -> Iterator[None]:
+    """Exclusive lock over filings about *task_id*: the filer's dedup check through its write.
+
+    Built on :func:`escalation_id_lock`, so it inherits its cross-process,
+    stable-inode, deletion-safe sidecar.  Lock order: this (or
+    :func:`root_cause_lock`) -> ``make_id``'s counter lock -> the per-record
+    lock; only ``escalation/filing.py::EscalationFiler`` takes it.
+    """
+    with escalation_id_lock(queue_dir, f'esc-{task_id}{_FILING_LOCK_SUFFIX}'):
+        yield
+
+
+@contextlib.contextmanager
+def root_cause_lock(queue_dir: Path, canonical: str) -> Iterator[None]:
+    """Exclusive lock over filings sharing the canonical root cause *canonical*.
+
+    The sidecar stem hashes *canonical*, keeping its punctuation and spaces
+    out of a filename.  Same lock order as :func:`subject_lock`.
+    """
+    digest = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+    with escalation_id_lock(queue_dir, f'esc-rootcause-{digest}{_FILING_LOCK_SUFFIX}'):
+        yield
 
 # Hard cap on EscalationQueue._archive_negative_cache (see _locate_path /
 # _cache_archive_negative).  A polling client hammering many distinct
@@ -892,6 +927,36 @@ class EscalationQueue:
             )
             return None
 
+    def has_open(
+        self,
+        task_id: str,
+        *,
+        level: int | None,
+        category: str | None = None,
+        agent_role: str | None = None,
+        dedupe_fingerprint: str | None = None,
+    ) -> bool:
+        """True when *task_id* has a pending record at *level* (any level when None) passing the filters.
+
+        ``category``, when given, keeps only records of that category (a
+        signature filter, task 2757: a new root cause is not suppressed by an
+        unrelated open record), and must be a registered
+        ``escalation.categories.EscalationCategory`` or this raises
+        ``UnregisteredEscalationCategory``.  ``agent_role`` and
+        ``dedupe_fingerprint`` keep only records carrying exactly that value.
+        Every pending record counts whatever its severity.
+        """
+        if category is not None:
+            require_registered_category(category)
+        open_records = self.get_by_task(
+            task_id, status='pending', level=level, agent_role=agent_role,
+        )
+        return any(
+            (category is None or esc.category == category)
+            and (dedupe_fingerprint is None or esc.dedupe_fingerprint == dedupe_fingerprint)
+            for esc in open_records
+        )
+
     def has_open_l1(
         self,
         task_id: str,
@@ -899,37 +964,20 @@ class EscalationQueue:
         category: str | None = None,
         dedupe_fingerprint: str | None = None,
     ) -> bool:
-        """Return True when the task has at least one pending level-1 escalation.
+        """:meth:`has_open` at level 1; S1 ω deletes this forward.
 
         Level-1 is the handed-to-human tier: the presence of one signals that
         the workflow must not auto-requeue the task — a human will unblock.
-        This method counts EVERY pending L1 whatever its severity; the
-        workflow's hand-off gates instead admit an open L1 only when
+        This counts EVERY pending L1 whatever its severity; the workflow's
+        hand-off gates instead admit an open L1 only when
         ``escalation.pins.is_queue_handoff`` calls it a hand-off, so an info
-        L1 never holds a task there.
-
-        ``category``, when given, restricts the check to open L1s whose
-        ``.category`` matches — a signature filter (task 2757).  This lets a NEW
-        root cause (a different failure category) escape being silently
-        suppressed by an UNRELATED open L1.  Default None preserves the exact
-        prior behavior (any pending L1 counts).  ``dedupe_fingerprint``, when
-        given, further restricts the check to open L1s carrying that exact
-        ``.dedupe_fingerprint``; its first caller is
+        L1 never holds a task there.  ``dedupe_fingerprint``'s first caller is
         ``fused-memory/scripts/memory_eval_runner.py``, which files many
-        fingerprints under one synthetic task id.  A non-None ``category``
-        outside ``escalation.categories.EscalationCategory`` raises
-        ``UnregisteredEscalationCategory``.
+        fingerprints under one synthetic task id.
         """
-        if category is not None:
-            require_registered_category(category)
-        open_l1s = self.get_by_task(task_id, status='pending', level=1)
-        if category is not None:
-            open_l1s = [esc for esc in open_l1s if esc.category == category]
-        if dedupe_fingerprint is not None:
-            open_l1s = [
-                esc for esc in open_l1s if esc.dedupe_fingerprint == dedupe_fingerprint
-            ]
-        return bool(open_l1s)
+        return self.has_open(
+            task_id, level=1, category=category, dedupe_fingerprint=dedupe_fingerprint,
+        )
 
     def dismiss_if_covered(self, esc: Escalation, *, resolver: str) -> list[str]:
         """Dismiss *esc* when an open L1 of its category covers its task.
@@ -2062,11 +2110,14 @@ class EscalationQueue:
 
     def refresh_pending(
         self, escalation_id: str, *, level: int, summary: str, detail: str,
+        fields: frozenset[str] = REFRESH_FIELDS,
     ) -> Escalation | None:
         """Refresh a pending record in place and count the repeat; ``None`` when there is none to refresh.
 
-        Rewrites ``summary``, ``detail`` and ``timestamp`` (now, UTC) and adds
-        one to ``dedupe_count``. Keeps every other field, including ``id``,
+        Rewrites the :data:`REFRESH_FIELDS` named in *fields* (all four by
+        default): ``summary``, ``detail``, ``timestamp`` (now, UTC) and
+        ``dedupe_count`` (plus one).  A name outside :data:`REFRESH_FIELDS`
+        raises ``ValueError`` naming it.  Keeps every other field, including ``id``,
         ``filing_claimant_run_id`` and ``updated_at``: a refresh is not one of
         the ``updated_at`` writers :meth:`stamp_triage` enumerates.
 
@@ -2078,13 +2129,24 @@ class EscalationQueue:
         The write is durable, and notify fires outside the lock, both as in
         :meth:`submit`.
         """
+        unknown = sorted(fields - REFRESH_FIELDS)
+        if unknown:
+            raise ValueError(
+                f'refresh_pending: unknown refresh field(s) {unknown}; '
+                f'expected a subset of {sorted(REFRESH_FIELDS)}'
+            )
+
         def refresh(esc: Escalation) -> bool:
             if esc.level != level:
                 return False
-            esc.summary = summary
-            esc.detail = detail
-            esc.timestamp = datetime.now(UTC).isoformat()
-            esc.dedupe_count += 1
+            if 'summary' in fields:
+                esc.summary = summary
+            if 'detail' in fields:
+                esc.detail = detail
+            if 'timestamp' in fields:
+                esc.timestamp = datetime.now(UTC).isoformat()
+            if 'dedupe_count' in fields:
+                esc.dedupe_count += 1
             return True
 
         result = self._mutate_pending(escalation_id, refresh, durable=True)
@@ -2579,11 +2641,13 @@ class EscalationQueue:
         Why the pending tier never locates into the archive: a pending record
         lives only in the root, so the archive cannot change its answer, and
         ``_locate_path`` on a root miss can rglob the whole archive while this
-        lock is held. Two pending-tier callers run on the orchestrator's event
-        loop (``add_members_to_l2`` from ``escalation/server.py::create_server``'s
+        lock is held. Two pending-tier callers fold into a parent found moments
+        earlier (``add_members_to_l2`` from ``escalation/server.py::create_server``'s
         async ``promote_to_l2``, and ``attach_dedupe_child`` from
-        ``escalation/dedupe.py::attach_or_submit``), and their parent being
-        resolved in the find→write window is exactly the case they guard. A
+        ``escalation/dedupe.py::attach_to_parent``, which
+        ``escalation/filing.py::EscalationFiler`` calls off the loop), and their
+        parent being resolved in the find→write window is exactly the case they
+        guard. A
         caller that wants the archived record asks for it after this returns:
         ``park`` through ``get()``, ``resolve`` through its terminal-tier capture.
 
@@ -3053,9 +3117,10 @@ def observed_submit_response(
     a requested level=1).
 
     Lives in ``queue`` rather than ``dedupe`` because it re-reads a persisted
-    record and shapes a response — it has nothing to do with fold logic, and
-    ``server._submit_or_dedupe``'s born-at-L2 branch needs it precisely because
-    that branch does NOT route through dedupe.
+    record and shapes a response — it has nothing to do with fold logic.  Its
+    typed core is :func:`observe_persisted`, which
+    ``escalation/filing.py::EscalationFiler`` also reads, so a write that does
+    NOT route through dedupe (a born-at-L2 filing) is observed the same way.
 
     COST NOTE: this adds one ``queue.get()`` per successful submit.  For a
     just-written record that is a cheap queue-root hit, but ``get()`` falls
@@ -3068,6 +3133,38 @@ def observed_submit_response(
     report ``'accepted_unpersisted'`` for a record that legitimately landed and
     was archived between submit and re-read.
     """
+    observed = observe_persisted(queue, esc_id)
+    if isinstance(observed, UnconfirmedPersist):
+        return _unpersisted_response(esc_id, fallback_level, observed.persist_check)
+    if observed.status == 'pending':
+        return {'id': esc_id, 'status': 'queued', 'level': observed.level}
+    return {
+        'id': esc_id,
+        'status': observed.status,
+        'resolution': observed.resolution,
+        'resolved_by': observed.resolved_by,
+        'level': observed.level,
+    }
+
+
+@dataclass(frozen=True)
+class UnconfirmedPersist:
+    """A post-write re-read that could not confirm the record: *persist_check* is a ``models.PERSIST_CHECKS`` verdict."""
+
+    persist_check: str
+
+
+def observe_persisted(queue: EscalationQueue, esc_id: str) -> Escalation | UnconfirmedPersist:
+    """Re-read *esc_id* after a write: the persisted record, or why its persistence is unconfirmed.
+
+    The typed core of :func:`observed_submit_response`, which projects it to
+    the tool-response dict; ``escalation/filing.py::EscalationFiler`` maps it
+    to its outcomes.  Never raises: a failed read is
+    ``UnconfirmedPersist('unreadable')``, a ``None`` read is classified
+    absent or unreadable by :func:`_classify_failed_reread`, each logged at
+    ERROR.  A record already closed at filing time is returned and logged at
+    WARNING.
+    """
     try:
         persisted = queue.get(esc_id)
     except Exception as exc:
@@ -3076,7 +3173,7 @@ def observed_submit_response(
             'UNCONFIRMED and it may never reach L1 or L2',
             esc_id, exc,
         )
-        return _unpersisted_response(esc_id, fallback_level, PERSIST_CHECK_UNREADABLE)
+        return UnconfirmedPersist(PERSIST_CHECK_UNREADABLE)
     if persisted is None:
         persist_check = _classify_failed_reread(queue, esc_id)
         if persist_check == PERSIST_CHECK_ABSENT:
@@ -3093,21 +3190,14 @@ def observed_submit_response(
                 'persistence is UNCONFIRMED and it may never reach L1 or L2',
                 esc_id,
             )
-        return _unpersisted_response(esc_id, fallback_level, persist_check)
-    if persisted.status == 'pending':
-        return {'id': esc_id, 'status': 'queued', 'level': persisted.level}
-    logger.warning(
-        'Escalation %s was already %s at filing time (resolved_by=%r); '
-        'reporting observed state instead of queued',
-        esc_id, persisted.status, persisted.resolved_by,
-    )
-    return {
-        'id': esc_id,
-        'status': persisted.status,
-        'resolution': persisted.resolution,
-        'resolved_by': persisted.resolved_by,
-        'level': persisted.level,
-    }
+        return UnconfirmedPersist(persist_check)
+    if persisted.status != 'pending':
+        logger.warning(
+            'Escalation %s was already %s at filing time (resolved_by=%r); '
+            'reporting observed state instead of queued',
+            esc_id, persisted.status, persisted.resolved_by,
+        )
+    return persisted
 
 
 def _classify_failed_reread(queue: EscalationQueue, esc_id: str) -> str:
