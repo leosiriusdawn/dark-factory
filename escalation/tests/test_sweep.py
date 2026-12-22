@@ -24,7 +24,7 @@ from _scan_race_helpers import (
 )
 
 from escalation import sweep
-from escalation.landing_index import IndexEntry
+from escalation.landing_index import IndexEntry, LandingIndex
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue, landing_index_for
 
@@ -2077,6 +2077,47 @@ class TestStartupSweepLandingIndexBackfill:
             report = sweep.run_startup_sweep(queue_dir, now=self._NOW)
         assert report.index_backfilled == 0
         assert 'backfill_landing_index' not in contexts, contexts
+
+    def test_an_unreadable_index_ends_the_pass_with_a_warning(self, tmp_path: Path, caplog):
+        self._seed(tmp_path)
+        unreadable = landing_index_for(tmp_path).path_for('1')
+        unreadable.mkdir(parents=True)  # reading it raises IsADirectoryError, an OSError
+
+        with caplog.at_level(logging.WARNING, logger='escalation.sweep'):
+            appended = sweep.backfill_landing_index(tmp_path)
+
+        assert appended == 0
+        assert [p.name for p in (tmp_path / 'by-task').iterdir()] == [unreadable.name]
+        warnings = [r for r in caplog.records if r.name == 'escalation.sweep' and r.levelno == logging.WARNING]
+        assert any('backfill_landing_index' in r.getMessage() for r in warnings), [
+            r.getMessage() for r in warnings
+        ]
+
+    def test_a_failed_append_stops_the_pass_and_returns_the_partial_count(
+        self, tmp_path: Path, caplog,
+    ):
+        self._seed(tmp_path)
+        original = LandingIndex.append_entry
+        attempted: list[str] = []
+
+        def second_fails(self: LandingIndex, entry: IndexEntry) -> None:
+            attempted.append(entry.id)
+            if len(attempted) == 2:
+                raise OSError(28, 'No space left on device')
+            original(self, entry)
+
+        with (
+            caplog.at_level(logging.WARNING, logger='escalation.sweep'),
+            patch.object(LandingIndex, 'append_entry', second_fails),
+        ):
+            appended = sweep.backfill_landing_index(tmp_path)
+
+        assert appended == 1
+        assert len(attempted) == 2, 'the pass must stop at the failed append'
+        assert landing_index_for(tmp_path).indexed_ids() == {attempted[0]}
+        warnings = [r for r in caplog.records if r.name == 'escalation.sweep' and r.levelno == logging.WARNING]
+        assert any(attempted[1] in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+        assert sweep.backfill_landing_index(tmp_path) == 2, 'the next run indexes the rest'
 
     @staticmethod
     @contextlib.contextmanager

@@ -362,6 +362,41 @@ class TestQueueLandingIndex:
         assert any('esc-9177-1' in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
         assert [e.id for e in queue.get_by_task('9177', status='pending')] == ['esc-9177-1']
 
+    def test_an_unreadable_index_file_omits_the_archive_tier_with_a_warning(
+        self, tmp_path: Path, caplog,
+    ):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(task_record('esc-9177-1'))
+        queue.submit(task_record('esc-9177-2'))
+        queue.resolve('esc-9177-2', 'handled')
+        index_file = index_of(queue).path_for('9177')
+        index_file.unlink()
+        index_file.mkdir()  # reading it raises IsADirectoryError, an OSError
+
+        with caplog.at_level(logging.WARNING, logger=_QUEUE_LOGGER):
+            records = queue.get_by_task('9177')
+            history = queue.get_task_history('9177')
+
+        assert [e.id for e in records] == ['esc-9177-1'], 'the root tier still answers'
+        assert [e.id for e in history.records] == ['esc-9177-1'] and history.pruned == ()
+        warnings = [r for r in caplog.records if r.name == _QUEUE_LOGGER and r.levelno == logging.WARNING]
+        assert any("'9177'" in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+
+    def test_an_unreadable_index_file_does_not_fail_resolve(self, tmp_path: Path, caplog):
+        """Ensure-on-archive reads the index first; that read failing leaves resolve intact."""
+        queue = EscalationQueue(tmp_path / 'queue')
+        write_raw_record(queue.queue_dir, task_record('esc-9177-1'))
+        index_of(queue).path_for('9177').mkdir(parents=True)
+
+        with caplog.at_level(logging.WARNING, logger=_QUEUE_LOGGER):
+            resolved = queue.resolve('esc-9177-1', 'handled')
+
+        assert resolved is not None and resolved.status == 'resolved'
+        assert not (queue.queue_dir / 'esc-9177-1.json').exists()
+        assert [p.stem for p in _archive_files(queue)] == ['esc-9177-1']
+        warnings = [r for r in caplog.records if r.name == _QUEUE_LOGGER and r.levelno == logging.WARNING]
+        assert any('esc-9177-1' in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+
     def test_a_record_a_line_cannot_hold_is_filed_and_resolved_unindexed(self, tmp_path: Path, caplog):
         queue = EscalationQueue(tmp_path / 'queue')
         with caplog.at_level(logging.WARNING, logger=_QUEUE_LOGGER):

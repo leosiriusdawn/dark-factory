@@ -263,6 +263,30 @@ class TestPruneArchiveTombstones:
         assert report.dirs_removed == 0, 'the concurrent prune removed the dir, not this call'
         assert not list(tmp_path.glob('by-task/u-*.jsonl')), 'a vanished record is skipped, not tombstoned by id'
 
+    def test_an_unreadable_record_gets_an_id_only_tombstone_and_the_dir_is_pruned(
+        self, tmp_path: Path, caplog,
+    ):
+        old = tmp_path / 'archive' / '2026-03-01'
+        _write_record(old, 'esc-1-1')
+        _write_record(old, 'esc-1-2')
+        unreadable = old / 'esc-1-2.json'
+        original = Path.read_text
+
+        def denied(self: Path, *args: Any, **kwargs: Any) -> str:
+            if self == unreadable:
+                raise PermissionError(errno.EACCES, 'Permission denied', str(self))
+            return original(self, *args, **kwargs)
+
+        with caplog.at_level(logging.WARNING), patch.object(Path, 'read_text', denied):
+            report = archive.prune_archive(tmp_path, retention_days=30, now=self._now())
+
+        assert not old.exists()
+        assert report == archive.PruneReport(dirs_removed=1, tombstoned=1, unparseable=1)
+        assert [t.id for t in LandingIndex(tmp_path / 'by-task').read('1').tombstones] == ['esc-1-1']
+        assert (tmp_path / 'by-task' / 'u-esc-1-2.jsonl').exists()
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(str(unreadable) in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+
     def test_a_record_a_tombstone_line_cannot_hold_gets_an_id_only_tombstone(
         self, tmp_path: Path, caplog,
     ):
