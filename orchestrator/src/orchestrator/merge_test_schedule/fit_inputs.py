@@ -7,6 +7,7 @@ Synchronous: call it off the loop thread.
 from __future__ import annotations
 
 import functools
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -20,6 +21,7 @@ from shared.run_events import EventType
 
 from orchestrator.config import LOCAL_VERIFY_HOST_NAME
 from orchestrator.flake_ledger import FlakeCallSite, FlakeOccurrenceRow, FlakeVerdict
+from orchestrator.main_probe_record import ProbeVerdict
 from orchestrator.merge_test_schedule.ledger_ids import LedgerIdIndex
 from orchestrator.merge_test_schedule.model import (
     PRICED_CLASSES,
@@ -29,12 +31,18 @@ from orchestrator.merge_test_schedule.model import (
     FileRun,
     FlakyRed,
     Mode,
+    RedSighting,
+    joins,
     require_aware,
 )
 from orchestrator.merge_test_schedule.state import recent_red_rows
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify_evidence import RAN_OUTCOMES, Leg, VerifyUnit, module_leg_of
 from orchestrator.verify_outcome_store import LOCAL_RUNNER, FileRunTotals, Stage, file_run_totals
+
+#: How long after a red the merge lane's main probe of the task still decides whether the red was main's.
+MAIN_PROBE_ANSWER_WINDOW = timedelta(hours=24)
+_MERGE_ROLE = 'merge'
 
 
 class OutcomeTotals(Protocol):
@@ -193,11 +201,12 @@ def _hazard_inputs(
     since = now - timedelta(days=config.hazard_window_days)
     try:
         rows = events.fetch_events_since(EventType.merge_verify, since, fire_safe=False)
+        probe_rows = events.fetch_events_since(EventType.main_probe, since, fire_safe=False)
     except Exception as exc:  # S1: a failed read is a failed fit, never an empty one
         return FitInputsUnavailable(FitInputGap.EVENTS_UNREADABLE, repr(exc))
     counts['merge_verify_rows'] = len(rows)
     verifies = _scheduled_verifies(rows, counts)
-    return _exposure(verifies, counts), ()
+    return _exposure(verifies, counts), _catches(verifies, _merge_probes(probe_rows), counts)
 
 
 @dataclass(frozen=True)
@@ -309,3 +318,63 @@ def _exposure(verifies: Sequence[_ScheduledVerify], counts: dict[str, int]) -> t
                 rows.append(ClassExposure(cls, exposed * verify.new_members))
     counts['exposure_verifies'] = len(examined)
     return tuple(rows)
+
+
+def _merge_probes(rows: Sequence[Mapping[str, Any]]) -> dict[str, list[tuple[datetime, str]]]:
+    """Each task's role-merge main_probe answers, oldest first; an unreadable row answers nothing."""
+    by_task: defaultdict[str, list[tuple[datetime, str]]] = defaultdict(list)
+    for row in rows:
+        if row.get('role') != _MERGE_ROLE or row.get('task_id') is None:
+            continue
+        try:
+            answered_at = _as_utc(datetime.fromisoformat(row['timestamp']))
+            verdict = str(_mapping(row['data'], 'data')['verdict'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        by_task[str(row['task_id'])].append((answered_at, verdict))
+    for answers in by_task.values():
+        answers.sort(key=lambda answer: answer[0])
+    return by_task
+
+
+def _is_mains(verify: _ScheduledVerify, probes: Mapping[str, Sequence[tuple[datetime, str]]]) -> bool:
+    """The first merge probe of the red's task at or after it, within the answer window, said inherited."""
+    if verify.task_id is None:
+        return False
+    for answered_at, verdict in probes.get(verify.task_id, ()):
+        if answered_at < verify.observed_at:
+            continue
+        return answered_at - verify.observed_at <= MAIN_PROBE_ANSWER_WINDOW and verdict == ProbeVerdict.INHERITED
+    return False
+
+
+def _catches(
+    verifies: Sequence[_ScheduledVerify],
+    probes: Mapping[str, Sequence[tuple[datetime, str]]],
+    counts: dict[str, int],
+) -> tuple[Catch, ...]:
+    """§6.1's catches: each priced failing file of a red that was not main's, once per joined episode."""
+    reds = [verify for verify in verifies if not verify.passed]
+    own = [verify for verify in reds if not _is_mains(verify, probes)]
+    sightings = sorted(
+        (
+            (RedSighting(path, verify.observed_at, verify.request_ids, verify.task_ids), cls)
+            for verify in own
+            for path, cls in verify.failing
+            if cls in PRICED_CLASSES
+        ),
+        key=lambda pair: pair[0].observed_at,
+    )
+    counted: list[RedSighting] = []
+    catches: list[Catch] = []
+    for sighting, cls in sightings:
+        if not any(joins(earlier, sighting) for earlier in counted):
+            counted.append(sighting)
+            catches.append(Catch(cls, sighting.file))
+    counts['red_verifies'] = len(reds)
+    counts['main_red_verifies'] = len(reds) - len(own)
+    counts['catch_sightings'] = len(sightings)
+    counts['catches'] = len(catches)
+    counts['catches_joined'] = len(sightings) - len(catches)
+    counts['failing_overflow'] = sum(verify.failing_overflow for verify in reds)
+    return tuple(catches)
