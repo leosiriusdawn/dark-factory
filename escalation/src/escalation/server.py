@@ -306,16 +306,16 @@ def _derive_l2_severity(members: dict[str, Escalation | None]) -> str | None:
 
 def _claimed_members(
     queue: EscalationQueue, member_ids: list[str], *, fold_target: str | None,
-) -> dict[str, list[str]]:
+) -> dict[str, tuple[str, ...]]:
     """Map each of *member_ids* already in a pending L2 other than *fold_target* to those L2s.
 
     An L1 joins at most one pending L2 (task 3587). Resolution cascades only
     downward, so a second parent is left pending over dismissed members once
     the first closes. The fold target is not a co-parent of itself.
     """
-    claimed: dict[str, list[str]] = {}
+    claimed: dict[str, tuple[str, ...]] = {}
     for member_id, parents in queue.pending_l2_parents(member_ids).items():
-        others = sorted(parent for parent in parents if parent != fold_target)
+        others = tuple(sorted(parent for parent in parents if parent != fold_target))
         if others:
             claimed[member_id] = others
     return claimed
@@ -445,7 +445,7 @@ def _explicit_or_derived(ctx: PromoteGateInput) -> str | None:
 
 def _already_clustered_fact(ctx: PromoteGateInput) -> dict[str, Any]:
     """``{'already_clustered': claimed}`` when a member was filtered out, else empty."""
-    return {'already_clustered': dict(ctx.claimed)} if ctx.claimed else {}
+    return {'already_clustered': ctx.claimed_json()} if ctx.claimed else {}
 
 
 def _amend_not_pending_refusal(escalation_id: str, status: str) -> dict[str, str]:
@@ -2571,12 +2571,25 @@ def create_server(
 
     def _refused(
         tool: str, refusal: Refusal, *, identity: str | None, escalation_id: str | None,
+        subject: str,
     ) -> dict[str, Any]:
-        """Log a gate-table *refusal* of *tool* and answer it, audited as level_forbidden if it is one."""
-        logger.info(
-            '%s refused by gate %s (%s) for %s',
-            tool, refusal.gate, refusal.code, escalation_id or 'a new L2',
-        )
+        """Log a gate-table *refusal* of *tool* and answer it, audited as level_forbidden if it is one.
+
+        *subject* names what was refused (the escalation id, or a promote's task id, root
+        cause and members); the line also lists the refusal's fact keys, whose values the
+        caller gets. An eval-lane containment is a WARNING carrying its reason: it is the
+        trail an operator follows when an eval-lane leak is suspected.
+        """
+        if refusal.code == 'eval_lane_contained':
+            logger.warning(
+                '%s refused by gate %s (%s) for %s; identity=%r: %s',
+                tool, refusal.gate, refusal.code, subject, identity, refusal.facts.get('error'),
+            )
+        else:
+            logger.info(
+                '%s refused by gate %s (%s) for %s; identity=%r facts=%s',
+                tool, refusal.gate, refusal.code, subject, identity, sorted(refusal.facts),
+            )
         return _level_forbidden_audit.observe(
             refusal.response(), tool=tool, identity=identity, escalation_id=escalation_id,
         )
@@ -2999,8 +3012,8 @@ def create_server(
         id, level, category, severity, agent_role and summary, and the sole
         marker on esc-3371-2 lived in prose nothing linked from.  A member
         ``queue.get`` cannot return is treated as unmarked and skipped, matching
-        the cascade's existing best-effort contract (see the in-code note for
-        the named limitation).
+        the cascade's existing best-effort contract (see
+        ``policy_gate.py::cascade_candidates`` for the named limitation).
 
         Only records this resolve could ACTUALLY CLOSE are considered — the
         target and each member are both filtered to ``status == 'pending'``.
@@ -3085,6 +3098,7 @@ def create_server(
         if (gate_refusal := first_refusal(resolve_gates, ctx)) is not None:
             return _refused(
                 'resolve_issue', gate_refusal, identity=ctx.identity, escalation_id=escalation_id,
+                subject=escalation_id,
             )
         if ctx.identity is not None:
             # A connection that asserts an identity cannot spoof resolved_by.
@@ -4073,10 +4087,13 @@ def create_server(
              'required_task_ids': [<sorted sentinel task ids>]}
         """
         identity = read_caller_headers(get_http_headers()).identity
+        subject = f'task_id={task_id!r} root_cause={root_cause!r} members={member_ids!r}'
         if (refusal := first_refusal(
             PROMOTE_CALLER_GATES, PromoteCaller(identity=identity, task_id=task_id),
         )) is not None:
-            return _refused('promote_to_l2', refusal, identity=identity, escalation_id=None)
+            return _refused(
+                'promote_to_l2', refusal, identity=identity, escalation_id=None, subject=subject,
+            )
         if (error := _promote_argument_error(
             member_ids=member_ids, root_cause=root_cause, severity=severity, category=category,
         )) is not None:
@@ -4089,7 +4106,9 @@ def create_server(
                 root_cause=root_cause, severity=severity,
             )
             if (refusal := first_refusal(PROMOTE_GATES, ctx)) is not None:
-                return _refused('promote_to_l2', refusal, identity=identity, escalation_id=None)
+                return _refused(
+                    'promote_to_l2', refusal, identity=identity, escalation_id=None, subject=subject,
+                )
             framing = _L2Framing(
                 agent_role=agent_role, root_cause=root_cause, evidence=evidence,
                 options=tuple(options), summary=summary, category=category,
@@ -4106,6 +4125,7 @@ def create_server(
                 if (refusal := first_refusal(PROMOTE_GATES, ctx)) is not None:
                     return _refused(
                         'promote_to_l2', refusal, identity=identity, escalation_id=None,
+                        subject=subject,
                     )
             return await _create_l2(ctx, framing)
 

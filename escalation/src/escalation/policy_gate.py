@@ -130,6 +130,9 @@ def cascade_candidates(target: Escalation, members: Iterable[Escalation | None])
     """The records a resolve of *target* could close: *target* if pending, then each pending member.
 
     *members* are *target*'s member records as read; an unreadable one is ``None`` and skipped.
+    Named limitation: ``queue.get`` answers None for an absent AND an unparseable record, so a
+    corrupt member reads as unmarked here, fail-open: the opposite direction from
+    ``pins.py``'s ``store_unavailable``.
     """
     pending_members = [member for member in members if member is not None and member.status == 'pending']
     return [target, *pending_members] if target.status == 'pending' else pending_members

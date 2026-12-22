@@ -95,7 +95,11 @@ class ResolveBranch(StrEnum):
 
 @dataclass(frozen=True)
 class ResolveGateInput:
-    """Everything a resolve gate reads, parsed and read once before the first gate.
+    """The parsed resolve, read once before the first gate and shared by the gates and the effect.
+
+    ``members`` (the raw member reads, None entries included) and ``dispositions`` are
+    effect-only: no gate reads them; the archive effect does (the abandon pre-flight and
+    ``queue.resolve``'s children). The gates judge ``candidates`` instead.
 
     ``levels`` is the parsed ``X-Escalation-Levels`` header, or None when none was sent.
     ``class_states`` is the policy-state file as read, or the PolicyStateUnreadable it raised.
@@ -276,6 +280,8 @@ class PromoteGateInput:
 
     ``joining`` maps each member id no other pending L2 holds to its record (None when it
     does not resolve); ``claimed`` maps each held id to the other pending L2s holding it.
+    Every mapping is frozen with its values, as ResolveGateInput's tuples are:
+    :meth:`claimed_json` is the wire shape.
     ``derived_severity`` is None when a severity was given or the members say nothing.
     ``fold_target`` is the pending L2 with this root cause, or None on the create path.
     """
@@ -284,12 +290,23 @@ class PromoteGateInput:
     explicit_severity: str | None
     derived_severity: str | None
     joining: Mapping[str, Escalation | None]
-    claimed: Mapping[str, list[str]]
+    claimed: Mapping[str, tuple[str, ...]]
     usable_ids: tuple[str, ...]
     unusable_ids: tuple[str, ...]
     sentinel_task_ids: frozenset[str]
     eval_lane_members: Mapping[str, str]
     fold_target: str | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'joining', MappingProxyType(dict(self.joining)))
+        object.__setattr__(self, 'claimed', MappingProxyType(
+            {member_id: tuple(parents) for member_id, parents in self.claimed.items()},
+        ))
+        object.__setattr__(self, 'eval_lane_members', MappingProxyType(dict(self.eval_lane_members)))
+
+    def claimed_json(self) -> dict[str, list[str]]:
+        """``claimed`` as the wire answers it: each held id to a fresh list of its other L2s."""
+        return {member_id: list(parents) for member_id, parents in self.claimed.items()}
 
 
 def _eval_lane_contained(gate: str, subject: str) -> Refusal:
@@ -328,7 +345,7 @@ def already_clustered(ctx: PromoteGateInput) -> Refusal | None:
         return None
     return Refusal(gate='already_clustered', code='members_already_clustered', facts={
         'status': 'refused',
-        'claimed': dict(ctx.claimed),
+        'claimed': ctx.claimed_json(),
         'next_action': 'amend or fold into the named parent instead',
     })
 
