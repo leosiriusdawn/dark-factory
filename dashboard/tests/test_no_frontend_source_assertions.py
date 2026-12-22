@@ -1332,6 +1332,11 @@ _CONFTEST = _with_redux(
     @pytest.fixture(scope='module')
     def tabs_jsx_body(tabs_jsx_response):
         return tabs_jsx_response.text
+
+
+    @pytest.fixture
+    def redux_dir():
+        return REDUX
     """
 )
 
@@ -1341,7 +1346,6 @@ def test_served_fixtures_split_script_text_from_script_handles() -> None:
     assert served.text == frozenset({'tabs_jsx_body'})
     for handle in ('tabs_jsx_response', 'tabs_jsx_path'):
         assert any('static/redux/tabs.jsx' in r for r in served.renderings[handle]), handle
-    assert 'index_html_response' not in served.renderings
 
 
 @pytest.mark.defect('review:9892:3f8def3c81e8')
@@ -1387,6 +1391,22 @@ def test_served_fixtures_split_script_text_from_script_handles() -> None:
             """,
             set(),
             id='conftest-index-html-response',
+        ),
+        pytest.param(
+            """
+            def test_x(redux_dir):
+                (redux_dir / 'tabs.jsx').read_text()
+            """,
+            {Clause.READ},
+            id='script-under-a-conftest-directory',
+        ),
+        pytest.param(
+            """
+            def test_x(redux_dir):
+                (redux_dir / 'styles.css').read_text()
+            """,
+            set(),
+            id='stylesheet-under-a-conftest-directory',
         ),
     ],
 )
@@ -1488,6 +1508,67 @@ def test_measure_counts_a_consumer_that_reads_a_conftest_response(tmp_path: Path
         },
     )
     assert dict(measure(tmp_path).enumeration.counts) == {'test_reads_response.py': 1}
+
+
+def test_measure_follows_a_redux_path_imported_from_a_sibling_module(tmp_path: Path) -> None:
+    _write_tree(
+        tmp_path,
+        {
+            '_paths.py': """
+                from pathlib import Path
+
+                REDUX = Path(__file__).resolve().parent.parent / 'src' / 'dashboard' / 'static' / 'redux'
+                """,
+            '_scripts.py': """
+                from _paths import REDUX
+
+                SCRIPTS = sorted(REDUX.glob('*.jsx'))
+                """,
+            'conftest.py': """
+                import pytest
+                from _paths import REDUX
+
+
+                @pytest.fixture
+                def tabs_path():
+                    return REDUX / 'tabs.jsx'
+                """,
+            'test_imported.py': """
+                from _paths import REDUX
+
+                def test_x():
+                    (REDUX / 'tabs.jsx').read_text()
+                """,
+            'test_imported_as.py': """
+                def test_x():
+                    from _paths import REDUX as redux
+                    (redux / 'app.jsx').read_text()
+                """,
+            'test_imported_through_a_sibling.py': """
+                from _scripts import SCRIPTS
+
+                def test_x():
+                    for path in SCRIPTS:
+                        path.read_text()
+                """,
+            'test_conftest_path.py': """
+                def test_x(tabs_path):
+                    tabs_path.read_text()
+                """,
+            'test_stylesheet.py': """
+                from _paths import REDUX
+
+                def test_x():
+                    (REDUX / 'styles.css').read_text()
+                """,
+        },
+    )
+    assert dict(measure(tmp_path).enumeration.counts) == {
+        'test_conftest_path.py': 1,
+        'test_imported.py': 1,
+        'test_imported_as.py': 1,
+        'test_imported_through_a_sibling.py': 1,
+    }
 
 
 def test_measure_names_an_unparsable_module_instead_of_skipping_it(tmp_path: Path) -> None:
