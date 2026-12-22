@@ -4115,6 +4115,7 @@ class Scheduler:
                 dep_id=dep_id,
                 dep_metadata=dep_task.get('metadata') or {},
                 check_name=check_name,
+                project_root=self._project_root,
             )
             if isinstance(check_name, str) and check_name
             else None

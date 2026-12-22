@@ -197,7 +197,7 @@ SidecarOnMain = Literal['declares', 'does_not_declare', 'unverified']
 class CheckSidecarSite(TypedDict):
     """The owner's capability-manifest sidecar, as read at main when the escalation was filed."""
 
-    path: str  # shared.capability_manifest.sidecar_path(owner's metadata.prd_path), repo-relative
+    path: str  # shared.capability_manifest.sidecar_for(owner's metadata.prd_path, project root), repo-relative
     on_main: SidecarOnMain
 
 
@@ -206,7 +206,7 @@ class DeliveredCheckOwner(TypedDict):
 
     `task_id` is the DEPENDENCY whose metadata.delivered_checks carries `check_name`;
     the record's own task_id is the blocked dependent, which is only ever re-pended.
-    `sidecar` is None when the owner has no prd_path.
+    `sidecar` is None when the owner's prd_path names no sidecar under the project root.
     """
 
     task_id: str

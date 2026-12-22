@@ -2,8 +2,9 @@
 
 The rule: a tracked non-test file spells a shared-leaf fact (a store path, the
 landing-merge subject, a recon-stage prefix, a wire error code, the MCP
-initialize handshake or the override-store DDL) outside its home module, and the
-spelling is tolerated only until its owner repoints it at the home.
+initialize handshake, the override-store DDL or a capability-manifest sidecar or
+``.md`` twin suffix) outside its home module, and the spelling is tolerated only
+until its owner repoints it at the home.
 
 Each key is ``<relpath>::<family>::<literal>`` (shared_leaf_spellings_scan.py::finding_keys).
 Its owner lives once, as a literal ``Debt`` disposition in the
@@ -30,6 +31,10 @@ DEBT_SITES: tuple[str, ...] = (
     'scripts/verify_host_hygiene.py::tasks-db-path::.taskmaster/tasks/tasks.db',
     # watcher-rearm.sh's QUEUE_DIR fallback from PROJECT_ROOT.
     'scripts/watcher-rearm.sh::escalation-queue-path::QUEUE_DIR="$PROJECT_ROOT/data/escalations"',
+    # stdlib-only review-all copy, pinned by test_review_all_program_return_contract.py.
+    'skills/review-all/scripts/program/return_contract.py::capability-manifest-md-twin-suffix::.capability-manifest.md',
+    # stdlib-only review-all copy, pinned by test_review_all_program_return_contract.py.
+    'skills/review-all/scripts/program/return_contract.py::capability-manifest-sidecar-suffix::.capability-manifest.yaml',
     # review-all program/state.py's private urllib MCP client.
     'skills/review-all/scripts/program/state.py::mcp-initialize-handshake::protocolVersion',
 )

@@ -8,8 +8,8 @@ that drifts the day the home changes.
 
 The spellings this module looks for are themselves derived from the homes at
 import (``shared.project_layout``, ``shared.merge_subject``,
-``shared.agent_identity``), so renaming a store or a prefix there moves the
-guard with it.
+``shared.agent_identity``, ``shared.capability_manifest``), so renaming a
+store, a prefix or a suffix there moves the guard with it.
 
 Pure ``ast``: no I/O, and it never parses. :func:`python_findings` takes an
 already-parsed module, so the gate walks the trees the session's
@@ -47,6 +47,7 @@ from typing import NamedTuple
 
 from occurrence_keys import occurrence_keys
 from shared.agent_identity import AGENT_KIND_PREFIXES, AgentKind
+from shared.capability_manifest import MD_TWIN_SUFFIX, SIDECAR_SUFFIX
 from shared.merge_subject import format_merge_subject
 from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
@@ -86,6 +87,8 @@ class Family(StrEnum):
     ERROR_TYPE_LITERAL = 'error-type-literal'
     MCP_INITIALIZE_HANDSHAKE = 'mcp-initialize-handshake'
     OVERRIDE_STORE_DDL = 'override-store-ddl'
+    CAPABILITY_MANIFEST_SIDECAR_SUFFIX = 'capability-manifest-sidecar-suffix'
+    CAPABILITY_MANIFEST_MD_TWIN_SUFFIX = 'capability-manifest-md-twin-suffix'
 
 
 class Finding(NamedTuple):
@@ -244,6 +247,15 @@ def _override_store_ddl(template: str, node: ast.expr, module: _Module) -> str |
     return None if match is None else match.group(0)
 
 
+def _suffix(suffix: str) -> TemplateMatcher:
+    def match(template: str, node: ast.expr, module: _Module) -> str | None:
+        if _WHITESPACE.search(template) or suffix not in template:
+            return None
+        return template
+
+    return match
+
+
 # --------------------------------------------------------------------------- #
 # Node matchers: a call, comparison or dict display in, the literal out
 # --------------------------------------------------------------------------- #
@@ -316,12 +328,18 @@ class _Rule(NamedTuple):
 
 
 _PROJECT_LAYOUT_HOME = _SHARED + 'project_layout.py'
+_CAPABILITY_MANIFEST_HOME = _SHARED + 'capability_manifest.py'
 
 
 def _directory_store_rule(relpath: str) -> _Rule:
     """In a shell line: *relpath* after the line start, '/', a quote, '=', ':' or a blank."""
     line = re.compile(r'(?:^|[/\'"=:\s])' + re.escape(relpath) + r'(?![\w.-])')
     return _Rule(_PROJECT_LAYOUT_HOME, _OnTemplate(_directory_store(relpath)), line)
+
+
+def _suffix_rule(suffix: str) -> _Rule:
+    """A whitespace-free template, or any shell line, holding *suffix*."""
+    return _Rule(_CAPABILITY_MANIFEST_HOME, _OnTemplate(_suffix(suffix)), re.compile(re.escape(suffix)))
 
 
 def _file_store_rule(store: Callable[[StrPath], object]) -> _Rule:
@@ -360,6 +378,8 @@ _RULES: Mapping[Family, _Rule] = MappingProxyType({
         _SHARED + 'mcp_session.py', _OnNode(ast.Dict, _mcp_initialize_handshake), _HANDSHAKE_LINE
     ),
     Family.OVERRIDE_STORE_DDL: _Rule(_SHARED + 'scheduler_overrides.py', _OnTemplate(_override_store_ddl), _DDL),
+    Family.CAPABILITY_MANIFEST_SIDECAR_SUFFIX: _suffix_rule(SIDECAR_SUFFIX),
+    Family.CAPABILITY_MANIFEST_MD_TWIN_SUFFIX: _suffix_rule(MD_TWIN_SUFFIX),
 })
 
 #: Each family's home: the one module allowed to spell its fact.
