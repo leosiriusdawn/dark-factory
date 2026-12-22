@@ -20,6 +20,7 @@ from shared.cli_invoke import (
 )
 from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.transcript_archive import archive_before_delete, resolve_archive_root
+from shared.uncalled_builtins import UNCALLED_BUILTIN_TOOLS
 
 from fused_memory.models.invocation_ledger import (
     InvocationLedger,
@@ -51,15 +52,18 @@ logger = logging.getLogger(__name__)
 
 # ── Disallowed tool lists ──────────────────────────────────────────────
 
-# Non-MCP built-in tools no stage calls. Skill and Workflow go together: with Skill denied
-# alone, Workflow's description inlines a ~17,400-char reference (task 10451).
+# The dispatched-session uncalled built-ins plus the stage-only extras. Read and Grep had 0
+# calls in 3,538 stage sessions (plans/tool-surface-slimming-prd.md §4.3).
 DISALLOW_BUILTIN = [
-    'Bash', 'Edit', 'Write', 'NotebookEdit',
-    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
+    *UNCALLED_BUILTIN_TOOLS,
+    'Bash', 'Edit', 'Write', 'NotebookEdit', 'Read', 'Grep',
     'CronCreate', 'CronDelete', 'CronList', 'DesignSync', 'EnterWorktree', 'ExitWorktree',
     'Monitor', 'PushNotification', 'RemoteTrigger', 'SendMessage', 'TaskStop', 'WebFetch',
     'WebSearch',
 ]
+
+# Denied in Stages 1 and 3; Stage 2 keeps it, having called it in 5 of 916 sessions (PRD §4.3).
+DISALLOW_GLOB = ['Glob']
 
 # Task write tools (disallowed in Stage 1 and Stage 3; Stage 2 files tasks).
 DISALLOW_TASK_WRITES = [
@@ -339,6 +343,7 @@ STAGE1_DISALLOWED = (
     + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
+    + DISALLOW_GLOB
 )
 # Stage 2 keeps its memory + task write access except the consolidation op and
 # the proposal tool; built-ins, the escalation reads, operator merge-lane
@@ -367,6 +372,7 @@ STAGE3_DISALLOWED = (
     + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
+    + DISALLOW_GLOB
 )
 # NOTE: the IN-PROCESS-STATE `mcp__recon-report__*` tools (start_report, add_finding,
 # set_stat, cite_*, complete, …) are intentionally NOT in any disallow list: they write
