@@ -1,8 +1,8 @@
 """Tests for shared.task_metadata — versioned TaskMetadata v1 schema.
 
 Built bottom-up in TDD order (see plans/task-metadata-schema-prd.md §5):
-  - TestBeforeDone / TestDoneProvenance / TestMemoryHints / TestExternalDep /
-    TestRetryLedger: the five sub-models in isolation.
+  - TestBeforeDone / TestDoneProvenance / TestMemoryHints / TestRetryLedger:
+    the sub-models in isolation.
   - TestTaskMetadataFields: TaskMetadata's own fields + I1 round-trip.
   - TestDeterministicInvariants: the two named cross-field invariants.
   - TestSubmodelRegistry: the W10 extension point.
@@ -27,7 +27,6 @@ from shared.task_metadata import (
     KNOWN_ROLE_NAMES,
     BeforeDone,
     DoneProvenance,
-    ExternalDep,
     MemoryHints,
     Milestone,
     Recurrence,
@@ -438,39 +437,6 @@ class TestMemoryHints:
     def test_wrong_element_type_rejected(self):
         with pytest.raises(ValidationError):
             MemoryHints(entities=[123])  # type: ignore[arg-type]
-
-
-class TestExternalDep:
-    def test_constructs_from_fields(self):
-        dep = ExternalDep(project_id='dark_factory', task_id='42')
-        assert dep.project_id == 'dark_factory'
-        assert dep.task_id == '42'
-
-    def test_parse_splits_wire_form(self):
-        dep = ExternalDep.parse('dark_factory:42')
-        assert dep.project_id == 'dark_factory'
-        assert dep.task_id == '42'
-
-    def test_render_reproduces_wire_form(self):
-        dep = ExternalDep(project_id='dark_factory', task_id='42')
-        assert dep.render() == 'dark_factory:42'
-
-    @pytest.mark.parametrize('wire', ['dark_factory:42', 'a:b', 'proj-1:99'])
-    def test_parse_render_round_trips(self, wire):
-        assert ExternalDep.parse(wire).render() == wire
-
-    def test_parse_strips_whitespace(self):
-        dep = ExternalDep.parse('  a:b ')
-        assert dep.project_id == 'a'
-        assert dep.task_id == 'b'
-
-    @pytest.mark.parametrize(
-        'malformed',
-        ['foo', ':42', 'foo:', 'a:b:c', '', '   '],
-    )
-    def test_parse_rejects_malformed(self, malformed):
-        with pytest.raises((ValueError, ValidationError)):
-            ExternalDep.parse(malformed)
 
 
 class TestRetryLedger:
