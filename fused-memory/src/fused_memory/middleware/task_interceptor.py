@@ -58,7 +58,7 @@ from shared.task_metadata_wire import (
 )
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
-from shared.task_transitions import is_legal_transition
+from shared.task_transitions import ActorClass, is_legal_transition
 
 from fused_memory.backends import defect_ref_lookup
 from fused_memory.backends.defect_records import (
@@ -2081,6 +2081,7 @@ class TaskInterceptor:
                             restamp=same_status,
                             journal_params=_journal_params,
                             journal_agent_id=_journal_agent_id,
+                            actor=identity.actor_class,
                         )
                     case deferral_gate.NoWrite():
                         pass
@@ -2459,6 +2460,8 @@ class TaskInterceptor:
                             stored_metadata=stored_metadata,
                         ),
                         claimant_kwargs=claimant_kwargs,
+                        actor=identity.actor_class,
+                        reopen_reason=(reopen_reason or '').strip() or None,
                     ),
                     agent_id=_journal_agent_id,
                 )
@@ -2631,6 +2634,7 @@ class TaskInterceptor:
         restamp: deferral_gate.Restamp,
         journal_params: dict[str, Any],
         journal_agent_id: str | None,
+        actor: ActorClass,
     ) -> dict:
         """Replace a deferred row's record: not a status change, so no status event,
         transition gate or targeted reconciliation (PRD decision 3)."""
@@ -2644,6 +2648,8 @@ class TaskInterceptor:
                     audit_fields=restamp.audit_fields,
                     clear_keys=frozenset(),
                     claimant_kwargs={},
+                    actor=actor,
+                    reopen_reason=None,
                 ),
                 agent_id=journal_agent_id,
             )
@@ -7607,6 +7613,8 @@ def _status_write_body(
     audit_fields: dict[str, Any],
     clear_keys: frozenset[str],
     claimant_kwargs: dict[str, Any],
+    actor: ActorClass,
+    reopen_reason: str | None,
 ) -> Awaitable[Any]:
     """The status write: atomic with its metadata changes when there are any.
 
@@ -7614,15 +7622,21 @@ def _status_write_body(
     deferral record) or one that clears a key writes through the single atomic
     set_status_and_stamp_audit, so the status column and the metadata commit
     together, both or neither. Every other write keeps plain set_task_status.
+    Both writers receive the ``actor`` and ``reopen_reason`` the backend's
+    transition verdict judges (task 9248).
     """
     if audit_fields or clear_keys:
         clear_kwargs = {'clear_keys': clear_keys} if clear_keys else {}
         write_body = tm.set_status_and_stamp_audit(  # type: ignore[attr-defined]
             task_id, status, project_root, tag,
-            audit_fields=audit_fields, **clear_kwargs, **claimant_kwargs,
+            audit_fields=audit_fields, actor=actor, reopen_reason=reopen_reason,
+            **clear_kwargs, **claimant_kwargs,
         )
     else:
-        write_body = tm.set_task_status(task_id, status, project_root, tag, **claimant_kwargs)
+        write_body = tm.set_task_status(
+            task_id, status, project_root, tag,
+            actor=actor, reopen_reason=reopen_reason, **claimant_kwargs,
+        )
     return write_body
 
 

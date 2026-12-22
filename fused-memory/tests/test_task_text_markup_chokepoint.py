@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from shared.task_transitions import ActorClass
 from shared.toolcall_markup import (
     CANONICAL_OPENER_PREFIX,
     INVOKE_CLOSER,
@@ -295,7 +296,7 @@ async def test_update_task_leaves_a_pre_gate_corrupt_row_writable(backend, proje
     )
     await backend.update_task(task_id, project_root, priority='low')
     await backend.update_task(task_id, project_root, title='retitled')
-    await backend.set_task_status(task_id, 'in-progress', project_root)
+    await backend.set_task_status(task_id, 'in-progress', project_root, actor=ActorClass.HUMAN)
 
     [row] = _stored_rows(project_root)
     assert row['description'] == TASK_4358_DESCRIPTION

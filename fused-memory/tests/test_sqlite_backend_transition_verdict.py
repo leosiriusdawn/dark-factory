@@ -13,6 +13,8 @@ outside the actor's table is refused only under
 from __future__ import annotations
 
 import logging
+import uuid
+from typing import Any
 
 import pytest
 from shared.task_transitions import ActorClass
@@ -37,7 +39,7 @@ async def _backend(tmp_path, task_status: TaskStatusConfig | None) -> SqliteTask
 
 async def _seed(backend: SqliteTaskBackend, root: str, status: str) -> str:
     """Add a pending row and move it to *status* with one legal HUMAN write."""
-    created = await backend.add_task(project_root=root, title='t')
+    created = await backend.add_task(project_root=root, title=f't-{uuid.uuid4().hex[:8]}')
     task_id = str(created['id'])
     if status != 'pending':
         await backend.set_task_status(task_id, status, root, actor=ActorClass.HUMAN)
@@ -123,12 +125,14 @@ async def test_both_writers_require_an_actor(tmp_path):
     try:
         task_id = await _seed(backend, root, 'pending')
 
+        # Untyped handles: the point is the runtime refusal of a call the
+        # type checker would already reject.
+        plain: Any = backend.set_task_status
+        atomic: Any = backend.set_status_and_stamp_audit
         with pytest.raises(TypeError):
-            await backend.set_task_status(task_id, 'in-progress', root)  # type: ignore[call-arg]
+            await plain(task_id, 'in-progress', root)
         with pytest.raises(TypeError):
-            await backend.set_status_and_stamp_audit(  # type: ignore[call-arg]
-                task_id, 'in-progress', root, audit_fields={},
-            )
+            await atomic(task_id, 'in-progress', root, audit_fields={})
         assert await _status(backend, root, task_id) == 'pending'
     finally:
         await backend.close()

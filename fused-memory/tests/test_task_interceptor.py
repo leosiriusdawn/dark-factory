@@ -31,6 +31,7 @@ from shared.git_async import GitResult, run_git
 from shared.task_metadata import DoneProvenance
 from shared.task_metadata_wire import write_modes
 from shared.task_statuses import TaskStatus
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.sqlite_task_backend import _merge_metadata
 from fused_memory.backends.task_backend_errors import DependencyCycle, TaskmasterError
@@ -5929,7 +5930,7 @@ async def test_done_to_done_repair_refreshed_stamp_persists_against_real_backend
                 },
             },
         )
-        await backend.set_task_status('1', 'done', str(tmp_path))
+        await backend.set_task_status('1', 'done', str(tmp_path), actor=ActorClass.HUMAN)
 
         interceptor = TaskInterceptor(
             backend, None, event_buffer, provenance_stamp_clock=fixed_stamp_clock,
@@ -6203,7 +6204,7 @@ async def test_set_task_status_done_to_done_repair_persists_against_real_backend
         await backend.stamp_audit_metadata(
             '1', str(tmp_path), {'done_provenance': {'commit': sha}},
         )
-        await backend.set_task_status('1', 'done', str(tmp_path))
+        await backend.set_task_status('1', 'done', str(tmp_path), actor=ActorClass.HUMAN)
 
         interceptor = TaskInterceptor(backend, None, event_buffer)
         result = await interceptor.set_task_status(
@@ -11991,7 +11992,7 @@ async def test_planning_mode_end_to_end_batch_with_dependencies(tmp_path):
         return {'id': tid, 'title': kwargs.get('title') or 'untitled'}
 
     async def fake_set_status(
-        task_id, status, project_root, tag=None, *, pending_since_now=None,
+        task_id, status, project_root, tag=None, *, actor, reopen_reason=None, pending_since_now=None,
     ):
         statuses[task_id] = status
         return {'success': True, 'task_id': task_id, 'status': status}

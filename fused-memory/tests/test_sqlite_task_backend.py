@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from shared.project_layout import tasks_db
 from shared.task_metadata import SchemaWarning
 from shared.task_metadata_wire import WriteModeError
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.sqlite_task_backend import (
     _SCHEMA_VERSION,
@@ -691,7 +692,7 @@ async def test_get_tasks_surfaces_claimant_columns_default_none(backend, project
 async def test_set_task_status_returns_per_id_payload(backend, project_root):
     await backend.add_task(project_root=project_root, title='x')
     result = await backend.set_task_status(
-        '1', 'done', project_root=project_root,
+        '1', 'done', project_root=project_root, actor=ActorClass.HUMAN,
     )
     assert 'done' in result['message']
     assert result['tasks'] == [{
@@ -704,7 +705,7 @@ async def test_set_task_status_returns_per_id_payload(backend, project_root):
 @pytest.mark.asyncio
 async def test_set_task_status_unknown_id_raises(backend, project_root):
     with pytest.raises(TaskmasterError):
-        await backend.set_task_status('99', 'done', project_root=project_root)
+        await backend.set_task_status('99', 'done', project_root=project_root, actor=ActorClass.HUMAN)
 
 
 # ── set_task_claimant ──────────────────────────────────────────────
@@ -714,7 +715,7 @@ async def test_set_task_status_unknown_id_raises(backend, project_root):
 async def test_set_task_claimant_persists_without_changing_status(backend, project_root):
     """set_task_claimant stamps both columns and leaves status untouched."""
     await backend.add_task(project_root=project_root, title='x')
-    await backend.set_task_status('1', 'in-progress', project_root=project_root)
+    await backend.set_task_status('1', 'in-progress', project_root=project_root, actor=ActorClass.HUMAN)
 
     await backend.set_task_claimant(
         '1', project_root=project_root,
@@ -776,7 +777,7 @@ async def test_set_task_claimant_on_terminal_row_logs_error_and_still_persists(
     observation, not refusal.
     """
     await backend.add_task(project_root=project_root, title='x')
-    await backend.set_task_status('1', terminal_status, project_root=project_root)
+    await backend.set_task_status('1', terminal_status, project_root=project_root, actor=ActorClass.HUMAN)
 
     with caplog.at_level(logging.ERROR, logger='fused_memory.backends.sqlite_task_backend'):
         await backend.set_task_claimant(
@@ -815,7 +816,7 @@ async def test_set_task_claimant_heartbeat_only_tick_on_terminal_row_is_silent(
         claimant_run_id='run-live',
         heartbeat_at='2026-08-24T00:00:00+00:00',
     )
-    await backend.set_task_status('1', 'done', project_root=project_root)
+    await backend.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
 
     caplog.clear()
     with caplog.at_level(logging.ERROR, logger='fused_memory.backends.sqlite_task_backend'):
@@ -848,7 +849,7 @@ async def test_set_task_claimant_explicit_clear_on_terminal_row_is_silent(
         claimant_run_id='run-live',
         heartbeat_at='2026-08-24T00:00:00+00:00',
     )
-    await backend.set_task_status('1', 'done', project_root=project_root)
+    await backend.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
 
     caplog.clear()
     with caplog.at_level(logging.ERROR, logger='fused_memory.backends.sqlite_task_backend'):
@@ -875,7 +876,7 @@ async def test_set_task_claimant_on_non_terminal_row_is_silent(
 ):
     """The ordinary dispatch claim onto a non-terminal row must stay silent — regression guard."""
     await backend.add_task(project_root=project_root, title='x')
-    await backend.set_task_status('1', 'in-progress', project_root=project_root)
+    await backend.set_task_status('1', 'in-progress', project_root=project_root, actor=ActorClass.HUMAN)
 
     with caplog.at_level(logging.ERROR, logger='fused_memory.backends.sqlite_task_backend'):
         await backend.set_task_claimant(
@@ -903,7 +904,7 @@ async def test_set_task_status_claimant_kwargs_persist(backend, project_root):
     await backend.add_task(project_root=project_root, title='x')
     await backend.set_task_status(
         '1', 'in-progress', project_root=project_root,
-        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00',
+        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00', actor=ActorClass.HUMAN,
     )
     one = await backend.get_task('1', project_root=project_root)
     assert one['status'] == 'in-progress'
@@ -917,12 +918,12 @@ async def test_set_task_status_claimant_none_releases_on_status_change(backend, 
     await backend.add_task(project_root=project_root, title='x')
     await backend.set_task_status(
         '1', 'in-progress', project_root=project_root,
-        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00',
+        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00', actor=ActorClass.HUMAN,
     )
 
     await backend.set_task_status(
         '1', 'done', project_root=project_root,
-        claimant_run_id=None, heartbeat_at=None,
+        claimant_run_id=None, heartbeat_at=None, actor=ActorClass.HUMAN,
     )
 
     one = await backend.get_task('1', project_root=project_root)
@@ -937,10 +938,10 @@ async def test_set_task_status_without_claimant_kwargs_leaves_claimant_intact(ba
     await backend.add_task(project_root=project_root, title='x')
     await backend.set_task_status(
         '1', 'in-progress', project_root=project_root,
-        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00',
+        claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00', actor=ActorClass.HUMAN,
     )
 
-    await backend.set_task_status('1', 'review', project_root=project_root)
+    await backend.set_task_status('1', 'review', project_root=project_root, actor=ActorClass.HUMAN)
 
     one = await backend.get_task('1', project_root=project_root)
     assert one['status'] == 'review'
@@ -962,7 +963,7 @@ async def test_set_task_status_claimant_fails_safe_when_columns_absent(tmp_path,
         with caplog.at_level(logging.WARNING, logger='fused_memory.backends.sqlite_task_backend'):
             result = await b.set_task_status(
                 '1', 'in-progress', project_root=project_root,
-                claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00',
+                claimant_run_id='run-x', heartbeat_at='2026-07-07T00:00:00+00:00', actor=ActorClass.HUMAN,
             )
         one = await b.get_task('1', project_root=project_root)
     finally:
@@ -1058,7 +1059,7 @@ async def test_set_task_status_rejects_unknown_status(backend, project_root):
     """
     await backend.add_task(project_root=project_root, title='x')
     with pytest.raises(TaskmasterError) as exc:
-        await backend.set_task_status('1', 'in_progress', project_root=project_root)
+        await backend.set_task_status('1', 'in_progress', project_root=project_root, actor=ActorClass.HUMAN)
     assert exc.value.code == 'TASKMASTER_TOOL_ERROR'
     assert 'Invalid status' in exc.value.message
     task = await backend.get_task('1', project_root=project_root)
@@ -1071,7 +1072,7 @@ async def test_set_task_status_unknown_status_rejection_precedes_existence_check
 ):
     """Vocabulary guard runs BEFORE the task SELECT, so it beats 'No tasks found'."""
     with pytest.raises(TaskmasterError) as exc:
-        await backend.set_task_status('999', 'in_progress', project_root=project_root)
+        await backend.set_task_status('999', 'in_progress', project_root=project_root, actor=ActorClass.HUMAN)
     assert exc.value.code == 'TASKMASTER_TOOL_ERROR'
     assert 'Invalid status' in exc.value.message
     assert 'No tasks found' not in exc.value.message
@@ -1085,7 +1086,7 @@ async def test_set_task_status_unknown_status_rejection_precedes_existence_check
 async def test_set_task_status_accepts_valid_statuses(backend, project_root, status):
     """The guard must not over-reject — every shared-vocabulary status is accepted."""
     await backend.add_task(project_root=project_root, title='x')
-    result = await backend.set_task_status('1', status, project_root=project_root)
+    result = await backend.set_task_status('1', status, project_root=project_root, actor=ActorClass.HUMAN)
     assert result['tasks'][0]['newStatus'] == status
     task = await backend.get_task('1', project_root=project_root)
     assert task['status'] == status
@@ -1905,7 +1906,7 @@ async def test_set_status_and_stamp_audit_persists_status_and_metadata_atomicall
         project_root=project_root, title='x',
         metadata=json.dumps({'memory_hints': {'entities': ['A'], 'queries': ['q1']}}),
     )
-    await backend.set_task_status('1', 'done', project_root=project_root)
+    await backend.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
     await backend.stamp_audit_metadata(
         '1', project_root,
         {'done_provenance': {'kind': kind, 'commit': 'abc123'}},
@@ -1917,7 +1918,7 @@ async def test_set_status_and_stamp_audit_persists_status_and_metadata_atomicall
             'reopen_reason': 'regression found',
             'reopen_from': 'done',
             'reopen_at': '2026-07-09T00:00:00+00:00',
-        },
+        }, actor=ActorClass.HUMAN, reopen_reason='regression found',
     )
 
     assert result['tasks'] == [{
@@ -1985,7 +1986,7 @@ async def test_set_task_status_reports_explicit_error_when_write_not_persisted(t
     await suppressed.start()
     try:
         await suppressed.add_task(project_root=project_root, title='x')
-        result = await suppressed.set_task_status('1', 'done', project_root=project_root)
+        result = await suppressed.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
         task = await suppressed.get_task('1', project_root=project_root)
     finally:
         await suppressed.close()
@@ -2010,7 +2011,7 @@ async def test_set_task_status_routes_through_write_status_and_verify(tmp_path):
     await spy.start()
     try:
         await spy.add_task(project_root=project_root, title='x')
-        result = await spy.set_task_status('1', 'done', project_root=project_root)
+        result = await spy.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
         task = await spy.get_task('1', project_root=project_root)
     finally:
         await spy.close()
@@ -2038,7 +2039,7 @@ async def test_set_status_and_stamp_audit_reports_explicit_error_when_write_not_
     setup = SqliteTaskBackend(TaskmasterConfig(project_root=project_root))
     await setup.start()
     await setup.add_task(project_root=project_root, title='x')
-    await setup.set_task_status('1', 'done', project_root=project_root)
+    await setup.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
     await setup.close()
 
     suppressed = _RowUpdateSuppressedBackend(TaskmasterConfig(project_root=project_root))
@@ -2050,7 +2051,7 @@ async def test_set_status_and_stamp_audit_reports_explicit_error_when_write_not_
                 'reopen_reason': 'regression found',
                 'reopen_from': 'done',
                 'reopen_at': '2026-07-09T00:00:00+00:00',
-            },
+            }, actor=ActorClass.HUMAN, reopen_reason='regression found',
         )
         task = await suppressed.get_task('1', project_root=project_root)
     finally:
@@ -2085,7 +2086,7 @@ async def test_set_status_and_stamp_audit_routes_through_write_status_and_verify
     setup = SqliteTaskBackend(TaskmasterConfig(project_root=project_root))
     await setup.start()
     await setup.add_task(project_root=project_root, title='x')
-    await setup.set_task_status('1', 'done', project_root=project_root)
+    await setup.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
     await setup.close()
 
     spy = _WriteStatusSeamSpyBackend(TaskmasterConfig(project_root=project_root))
@@ -2096,7 +2097,7 @@ async def test_set_status_and_stamp_audit_routes_through_write_status_and_verify
             audit_fields={
                 'reopen_reason': 'regression found',
                 'reopen_from': 'done',
-            },
+            }, actor=ActorClass.HUMAN,
         )
     finally:
         await spy.close()
@@ -2117,7 +2118,7 @@ async def test_set_status_and_stamp_audit_routes_through_write_status_and_verify
 async def test_set_task_status_newstatus_is_grounded_in_readback(backend, project_root):
     """Happy-path: newStatus reflects an actual read-back, not a fabricated echo."""
     await backend.add_task(project_root=project_root, title='x')
-    result = await backend.set_task_status('1', 'done', project_root=project_root)
+    result = await backend.set_task_status('1', 'done', project_root=project_root, actor=ActorClass.HUMAN)
     task = await backend.get_task('1', project_root=project_root)
     assert result['tasks'][0]['newStatus'] == task['status'] == 'done'
 
@@ -2895,7 +2896,7 @@ async def test_add_dependency_refuses_a_cycle_through_a_done_task(backend, proje
     await _add_tasks(backend, project_root, 3)
     await backend.add_dependency('1', '2', project_root=project_root)
     await backend.add_dependency('2', '3', project_root=project_root)
-    await backend.set_task_status('2', 'done', project_root=project_root)
+    await backend.set_task_status('2', 'done', project_root=project_root, actor=ActorClass.HUMAN)
 
     with pytest.raises(DependencyCycle) as caught:
         await backend.add_dependency('3', '1', project_root=project_root)
@@ -5116,7 +5117,7 @@ async def test_reaudit_candidate_key_index_builds_on_live_connection_without_res
 
         # Operator resolves the residual on the SAME live backend -- no
         # reopen/restart anywhere in this test.
-        await b.set_task_status('2', 'cancelled', project_root=project_root)
+        await b.set_task_status('2', 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
 
         result = await b.reaudit_candidate_key_index(project_root)
         assert result['index_built'] is True, result
@@ -5397,7 +5398,7 @@ async def test_add_task_cancelled_row_allows_refile(backend, project_root):
         title='Fix parser',
         metadata=json.dumps({'files': ['a.py', 'b.py']}),
     )
-    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root)
+    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
 
     second = await backend.add_task(
         project_root=project_root,
@@ -5430,7 +5431,7 @@ async def test_set_task_status_uncancel_collision_raises_duplicate_candidate_key
         title='Fix parser',
         metadata=json.dumps({'files': ['a.py', 'b.py']}),
     )
-    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root)
+    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
     # BT-A5 refile: succeeds because the partial index excludes cancelled rows.
     second = await backend.add_task(
         project_root=project_root,
@@ -5440,7 +5441,10 @@ async def test_set_task_status_uncancel_collision_raises_duplicate_candidate_key
     assert second['id'] == '2'
 
     with pytest.raises(DuplicateCandidateKeyError) as exc_info:
-        await backend.set_task_status(first['id'], 'pending', project_root=project_root)
+        await backend.set_task_status(
+            first['id'], 'pending', project_root=project_root,
+            actor=ActorClass.HUMAN, reopen_reason='un-cancel collision',
+        )
 
     exc = exc_info.value
     assert exc.existing_id == 2, (
@@ -5650,7 +5654,7 @@ async def test_set_status_cancellation_leaves_connection_clean(
     try:
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(
-                backend.set_task_status('1', 'in-progress', project_root),
+                backend.set_task_status('1', 'in-progress', project_root, actor=ActorClass.HUMAN),
                 timeout=0.001,
             )
     finally:
@@ -5658,7 +5662,7 @@ async def test_set_status_cancellation_leaves_connection_clean(
         await holder
 
     # Connection state must be clean: the next mutation succeeds.
-    res = await backend.set_task_status('1', 'done', project_root)
+    res = await backend.set_task_status('1', 'done', project_root, actor=ActorClass.HUMAN)
     assert res['tasks'][0]['newStatus'] == 'done'
     assert (await backend.get_task('1', project_root))['status'] == 'done'
 
@@ -5854,8 +5858,8 @@ async def _pin_write_connection_then_commit_out_of_band(backend, project_root) -
     # Seed two tasks and mark both 'done'.
     await backend.add_task(project_root=project_root, title='T1')  # id=1
     await backend.add_task(project_root=project_root, title='T2')  # id=2
-    await backend.set_task_status('1', 'done', project_root)
-    await backend.set_task_status('2', 'done', project_root)
+    await backend.set_task_status('1', 'done', project_root, actor=ActorClass.HUMAN)
+    await backend.set_task_status('2', 'done', project_root, actor=ActorClass.HUMAN)
 
     # Pin the cached WRITE connection's WAL read-snapshot by leaving a read
     # transaction open on it (materialize the snapshot via fetchall()).
@@ -6147,8 +6151,8 @@ async def test_warm_cached_reader_sees_out_of_band_commit(
     await backend.add_task(project_root=cold_root, title='C1')  # warms only the write side
     await backend.add_task(project_root=project_root, title='T1')  # id=1
     await backend.add_task(project_root=project_root, title='T2')  # id=2
-    await backend.set_task_status('1', 'done', project_root)
-    await backend.set_task_status('2', 'done', project_root)
+    await backend.set_task_status('1', 'done', project_root, actor=ActorClass.HUMAN)
+    await backend.set_task_status('2', 'done', project_root, actor=ActorClass.HUMAN)
 
     assert await read(backend, project_root) == stale
 
@@ -7470,7 +7474,7 @@ async def test_update_task_refuses_a_cycle_through_a_cancelled_task(backend, pro
     await _add_tasks(backend, project_root, 3)
     await backend.add_dependency('2', '1', project_root=project_root)
     await backend.add_dependency('3', '2', project_root=project_root)
-    await backend.set_task_status('2', 'cancelled', project_root=project_root)
+    await backend.set_task_status('2', 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
 
     with pytest.raises(DependencyCycle) as caught:
         await backend.update_task('1', project_root=project_root, dependencies=['3'])

@@ -40,6 +40,7 @@ import pytest_asyncio
 from _fm_git_repos import _init_git_repo
 from shared.task_claimant import compose_claimant_run_id, is_stranded
 from shared.task_statuses import TaskStatus
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import TaskmasterError
@@ -200,7 +201,7 @@ async def test_a3_reconciliation_illegal_transition_log_mode_warns_and_proceeds(
     interceptor, backend, project_root, event_buffer = await _fresh_stack(tmp_path, enforce=False)
     try:
         await backend.add_task(project_root=project_root, title='t')
-        await backend.set_task_status('1', 'in-progress', project_root=project_root)
+        await backend.set_task_status('1', 'in-progress', project_root=project_root, actor=ActorClass.HUMAN)
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
             result = await interceptor.set_task_status(
@@ -227,7 +228,7 @@ async def test_a3_reconciliation_illegal_transition_enforce_mode_rejects(tmp_pat
     interceptor, backend, project_root, event_buffer = await _fresh_stack(tmp_path, enforce=True)
     try:
         await backend.add_task(project_root=project_root, title='t')
-        await backend.set_task_status('1', 'in-progress', project_root=project_root)
+        await backend.set_task_status('1', 'in-progress', project_root=project_root, actor=ActorClass.HUMAN)
 
         result = await interceptor.set_task_status(
             '1', 'pending', project_root, agent_id='recon-stage-7',
@@ -251,7 +252,7 @@ async def test_a4_unknown_or_human_actor_safe_open_in_enforce_mode(tmp_path, age
     interceptor, backend, project_root, event_buffer = await _fresh_stack(tmp_path, enforce=True)
     try:
         await backend.add_task(project_root=project_root, title='t')
-        await backend.set_task_status('1', 'in-progress', project_root=project_root)
+        await backend.set_task_status('1', 'in-progress', project_root=project_root, actor=ActorClass.HUMAN)
 
         result = await interceptor.set_task_status(
             '1', 'pending', project_root, agent_id=agent_id,
@@ -279,7 +280,7 @@ async def test_deferred_to_done_with_provenance_no_would_reject_warn(tmp_path, c
     try:
         sha = _init_git_repo(tmp_path)
         await backend.add_task(project_root=project_root, title='t')
-        await backend.set_task_status('1', 'deferred', project_root=project_root)
+        await backend.set_task_status('1', 'deferred', project_root=project_root, actor=ActorClass.HUMAN)
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor'):
             result = await interceptor.set_task_status(
@@ -314,7 +315,7 @@ async def test_deferred_to_done_without_provenance_still_phantom_done_rejected(t
             project_root=project_root, title='t',
             metadata=json.dumps({'files': ['does_not_exist.py']}),
         )
-        await backend.set_task_status('1', 'deferred', project_root=project_root)
+        await backend.set_task_status('1', 'deferred', project_root=project_root, actor=ActorClass.HUMAN)
 
         result = await interceptor.set_task_status(
             '1', 'done', project_root, agent_id='orchestrator-x',
@@ -344,7 +345,7 @@ async def test_a5_claimant_round_trip_via_set_task_status_and_release(backend, p
 
     await backend.set_task_status(
         '1', 'in-progress', project_root=project_root,
-        claimant_run_id=claimant_run_id, heartbeat_at=heartbeat_at,
+        claimant_run_id=claimant_run_id, heartbeat_at=heartbeat_at, actor=ActorClass.HUMAN,
     )
 
     task = await backend.get_task('1', project_root=project_root)
@@ -373,12 +374,12 @@ async def test_a5_claimant_atomic_clear_via_set_task_status_done(backend, projec
     heartbeat_at = datetime.now(UTC).isoformat()
     await backend.set_task_status(
         '1', 'in-progress', project_root=project_root,
-        claimant_run_id=claimant_run_id, heartbeat_at=heartbeat_at,
+        claimant_run_id=claimant_run_id, heartbeat_at=heartbeat_at, actor=ActorClass.HUMAN,
     )
 
     await backend.set_task_status(
         '1', 'done', project_root=project_root,
-        claimant_run_id=None, heartbeat_at=None,
+        claimant_run_id=None, heartbeat_at=None, actor=ActorClass.HUMAN,
     )
 
     task = await backend.get_task('1', project_root=project_root)
@@ -402,7 +403,7 @@ async def test_a6_is_stranded_over_backend_fetched_row_stale_then_refreshed(back
 
     await backend.set_task_status(
         '1', 'in-progress', project_root=project_root,
-        claimant_run_id='run-x', heartbeat_at=stale_heartbeat,
+        claimant_run_id='run-x', heartbeat_at=stale_heartbeat, actor=ActorClass.HUMAN,
     )
     task = await backend.get_task('1', project_root=project_root)
     assert is_stranded(task, now, ttl) is True
@@ -420,7 +421,7 @@ async def test_a6_is_stranded_false_for_infra_hold_status(backend, project_root)
     in-progress gate alone excludes it), fetched straight from the backend.
     """
     await backend.add_task(project_root=project_root, title='t')
-    await backend.set_task_status('1', 'infra-hold', project_root=project_root)
+    await backend.set_task_status('1', 'infra-hold', project_root=project_root, actor=ActorClass.HUMAN)
 
     now = datetime.now(UTC)
     task = await backend.get_task('1', project_root=project_root)
@@ -437,7 +438,7 @@ async def test_a6_is_stranded_false_for_legacy_metadata_infra_hold_overload(back
         project_root=project_root, title='t',
         metadata=json.dumps({'infra_hold': True}),
     )
-    await backend.set_task_status('1', 'in-progress', project_root=project_root)
+    await backend.set_task_status('1', 'in-progress', project_root=project_root, actor=ActorClass.HUMAN)
 
     now = datetime.now(UTC)
     task = await backend.get_task('1', project_root=project_root)

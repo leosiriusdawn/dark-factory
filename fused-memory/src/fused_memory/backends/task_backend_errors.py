@@ -271,9 +271,10 @@ class IllegalTransitionError(TaskmasterError):
             raise ValueError(
                 f'IllegalTransitionError needs a refusing verdict, got {verdict.value!r}'
             )
-        self.task_id = task_id
-        self.from_status = from_status
-        self.to_status = to_status
+        # str() so a TaskStatus member renders as its value in the hint.
+        self.task_id = str(task_id)
+        self.from_status = str(from_status)
+        self.to_status = str(to_status)
         self.actor = actor
         self.verdict = verdict
         super().__init__(TASKMASTER_TOOL_ERROR, self._hint())

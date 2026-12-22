@@ -45,6 +45,7 @@ from shared.cancel_dispositions import (
     parse_entries,
 )
 from shared.project_layout import escalation_queue_dir
+from shared.task_transitions import ActorClass
 
 pytestmark = pytest.mark.medium
 
@@ -341,7 +342,7 @@ async def test_abandoning_the_residue_record_of_a_cancelled_parent_is_refused(ri
     assert stack.reconciler is not None
     parent = await stack.seed('pending', 'P')
     child = await stack.seed('pending', 'C2', {'spawned_from': parent})
-    await stack.backend.set_task_status(parent, 'cancelled', stack.root)
+    await stack.backend.set_task_status(parent, 'cancelled', stack.root, actor=ActorClass.HUMAN)
     await stack.reconciler.reconcile_task(
         task_id=parent, transition='cancelled', project_id=stack.project_id,
         project_root=stack.root, task_before=await stack.read(parent),
