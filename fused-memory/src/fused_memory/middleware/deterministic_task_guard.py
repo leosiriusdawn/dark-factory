@@ -2,7 +2,10 @@
 
 Validates and injects ``task_kind`` at the fused-memory ``submit_task``
 boundary, blocking ill-formed deterministic task submissions with a clear
-diagnostic before any persistence happens.
+diagnostic before any persistence happens. ``update_task`` runs the same
+validation on the metadata a write would leave behind whenever its delta
+touches a key this guard reads; there the script is stat'ed only when the
+delta touches ``task_kind`` or ``before_done``.
 
 ## Contract (PRD §4 decisions 1-3, §11.1; §5 decisions 1,7,8; boundary
 scenarios B10, B11)
@@ -30,8 +33,6 @@ these invariants is violated:
    An unknown key is refused with ``error_type='UnsupportedTaskMetadata'``,
    naming the running capabilities, so a client meeting an older server
    learns of the skew (PRD ``plans/completion-driven-triggers-prd.md`` C2).
-   Submit-time only (task 3093): ``BeforeDone`` is ``extra='allow'``, so
-   ``update_task`` can still add an unknown key.
 5. ``metadata.milestone``, when present, must match the shared ``Milestone``
    model (``mode='dated'`` with a parseable ``at``, or ``mode='delayed'``
    with a positive int ``after_secs``). Checked by presence alone — this
@@ -59,13 +60,10 @@ these invariants is violated:
    the shape (a strict int >= ``RECHECK_SECS_MIN``) and the kind half
    (``kind='predicate'``) to the shared ``BeforeDone`` model, and the
    milestone half (a ``mode='dated'`` milestone, whose ``at`` the re-arm
-   advances) to ``recheck_secs_milestone_conflict``. Unlike recurrence's
-   carrier clauses, the milestone half also holds at ``update_task``, because
-   ``TaskMetadata`` applies the same rule at the write boundary.
+   advances) to ``recheck_secs_milestone_conflict``.
 9. ``metadata.trigger_chain``, when present, must match the shared
    ``TriggerChain`` model on a carrier its role allows (PRD
-   ``plans/completion-driven-triggers-prd.md`` C2). Like recurrence's, the
-   carrier rules apply at submit only (task 3093; see ``_validate_recurrence``).
+   ``plans/completion-driven-triggers-prd.md`` C2).
 
 ``inject_task_kind`` normalises the metadata dict and sets
 ``metadata.task_kind`` so it is persisted alongside ``before_done`` /
@@ -103,7 +101,7 @@ from shared.task_metadata import (
     recheck_secs_milestone_conflict,
 )
 
-from fused_memory.middleware.metadata_dict import raw_metadata_dict
+from fused_memory.middleware.metadata_dict import extract_metadata_dict, raw_metadata_dict
 
 __all__ = [
     'DETERMINISTIC_ROUTING_HINT',
@@ -233,10 +231,9 @@ def _validate_recurrence(
     """Validate metadata.recurrence — shape + carrier contract (task 4676).
 
     Contract C-1 of PRD ``docs/prds/recurring-deterministic-tasks.md``.
-    Submit-time only: the sole caller is :func:`deterministic_task_error`,
-    reached from ``submit_task`` (``tools.py::submit_task``), and nothing here
-    persists anything — a violation returns a structured error and the
-    submission never lands.
+    The sole caller is :func:`deterministic_task_error`, at submit and at
+    ``update_task`` (on the merged result), and nothing here persists
+    anything — a violation returns a structured error and the write never lands.
 
     Returns a ValidationError dict on failure, or None when valid.
 
@@ -249,24 +246,12 @@ def _validate_recurrence(
     clauses are guard-only, because they read ``task_kind``, ``before_done``
     and ``milestone`` TOGETHER — a relation ``Recurrence`` alone cannot see.
 
-    RESIDUAL GAP, named rather than left implicit: the CARRIER contract is
-    submit-time ONLY. Registration buys the shape at the write boundary
-    (``backends.sqlite_task_backend::SqliteTaskBackend._validate_metadata_on_write``,
-    and only while ``_task_metadata_enforce`` is on), but nothing re-checks
-    the cross-field relation there — and ``update_task`` never runs this
-    guard at all. So an update that flips ``before_done.kind`` to
-    ``'deploy'``, deletes ``metadata.milestone``, or attaches ``recurrence``
-    to an existing normal task lands exactly the state C-1 forbids, and no
-    error is raised. This is a THIRD symptom of the root cause task **3093**
-    already tracks ("update_task never runs deterministic_task_error"),
-    whose two recorded symptoms are the milestone spec and a task_kind
-    change — so closing it belongs there, as one hoist of these clauses into
-    a helper both boundaries call, not as a recurrence-shaped patch here.
-    Task 4676 rules the submit boundary only. Until 3093 lands, r2's mint
-    MUST re-verify
-    the carrier of the link it is about to renew instead of trusting that
-    submit-time validation still holds — ``docs/task-authoring.md`` §6.1
-    carries the same warning for authors.
+    The carrier clauses hold at both boundaries: ``update_task`` runs this
+    guard on the metadata a write leaves behind whenever the write touches
+    ``task_kind``, ``before_done``, ``always_escalates``, ``milestone``,
+    ``recurrence`` or ``trigger_chain``, so an update cannot flip
+    ``before_done.kind`` to ``'deploy'``, delete the milestone, or attach
+    ``recurrence`` to a normal task.
 
     ``TypeError`` is caught alongside ``ValidationError`` for the same reason
     as milestone's: a bare string or list value cannot be splatted into the
@@ -458,6 +443,7 @@ def deterministic_task_error(
     project_root: str,
     *,
     factory_root_resolver: Callable[[], Path | None] = resolve_dark_factory_root,
+    stat_script: bool = True,
 ) -> dict[str, Any] | None:
     """Validate the deterministic-task-kind invariants.
 
@@ -473,6 +459,10 @@ def deterministic_task_error(
             the tools.py wrapper before this function is called).
         factory_root_resolver: Locates the dark-factory root for a
             ``script_root='factory'`` script; consulted only for those.
+        stat_script: False skips only the check that ``before_done.script``
+            exists and is executable.
+
+    Unreadable metadata (not a JSON object) is refused, never discarded.
     """
     # Invariant 1: enum
     if task_kind not in _VALID_KINDS:
@@ -486,7 +476,12 @@ def deterministic_task_error(
             ),
         )
 
-    meta = raw_metadata_dict(metadata, source='deterministic_task_guard')
+    meta = extract_metadata_dict(metadata, source='deterministic_task_guard')
+    if meta is None:
+        return _validation_error(
+            'metadata is not a JSON object, so no task metadata invariant can be checked.',
+            hint='Send metadata as a JSON object (a dict, or a JSON string that encodes one).',
+        )
     before_done = meta.get('before_done')
     # Use identity check (is True) rather than bool() so that non-bool truthy values
     # (e.g. always_escalates='false', always_escalates=1) do NOT satisfy the gate.
@@ -542,6 +537,7 @@ def deterministic_task_error(
             project_root,
             always_escalates=always_escalates,
             factory_root_resolver=factory_root_resolver,
+            stat_script=stat_script,
         )
         if err is not None:
             return err
@@ -591,6 +587,7 @@ def _validate_before_done(
     *,
     always_escalates: bool = False,
     factory_root_resolver: Callable[[], Path | None] = resolve_dark_factory_root,
+    stat_script: bool = True,
 ) -> dict[str, Any] | None:
     """Validate the before_done payload structurally and against the filesystem.
 
@@ -604,6 +601,7 @@ def _validate_before_done(
             kind='predicate' prohibition on always_escalates=True below.
         factory_root_resolver: Locates the dark-factory root for a
             ``script_root='factory'`` script; consulted only for those.
+        stat_script: False skips only the script's existence and executable check.
     """
     # Must be a dict
     if not isinstance(before_done, dict):
@@ -664,6 +662,7 @@ def _validate_before_done(
     script_base = paths.script_base.resolve()
     err = _validate_script_under(
         before_done['script'], paths.script, script_base, paths.script_root.base_name,
+        stat_script=stat_script,
     )
     if err is not None:
         return err
@@ -706,11 +705,12 @@ def _validate_before_done(
 
 
 def _validate_script_under(
-    script: str, script_path: Path, base: Path, where: str,
+    script: str, script_path: Path, base: Path, where: str, *, stat_script: bool = True,
 ) -> dict[str, Any] | None:
     """Containment, existence and executable checks for the resolved *script_path* under *base*.
 
     *script* is the submitted value the diagnostics quote; *where* names *base*.
+    *stat_script* False skips the existence and executable checks.
     """
     resolved_script = script_path.resolve()
 
@@ -724,6 +724,8 @@ def _validate_script_under(
             hint=f"Use a path relative to {where} without leading '../' segments.",
         )
 
+    if not stat_script:
+        return None
     try:
         require_runnable_script(resolved_script)
     except ScriptMissing:

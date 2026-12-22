@@ -550,14 +550,16 @@ class TestInjectTaskKind:
 
 
 class TestDeterministicTaskErrorUnreadableMetadata:
-    """Unreadable metadata reads as empty under the shared wire rule, and is logged."""
+    """Unreadable metadata is refused under the shared wire rule, and is logged (task 9195)."""
 
     @pytest.mark.parametrize('metadata', ['{not json', 42], ids=repr)
-    def test_unreadable_metadata_breaks_no_invariant_and_logs_one_census_line(
+    def test_unreadable_metadata_is_refused_and_logs_one_census_line(
         self, metadata, caplog
     ):
         with caplog.at_level(logging.WARNING):
-            assert deterministic_task_error('normal', metadata, '/proj') is None
+            result = deterministic_task_error('normal', metadata, '/proj')
+        assert result is not None
+        assert result['error_type'] == 'ValidationError'
         assert len(census_lines(caplog, _SOURCE)) == 1
 
 
