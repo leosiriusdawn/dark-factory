@@ -7340,6 +7340,7 @@ class TaskInterceptor:
     async def get_statuses_fresh(
         self,
         project_root: str,
+        *,
         ids: list[str] | None = None,
         tag: str | None = None,
     ) -> dict[str, str]:
@@ -7347,7 +7348,8 @@ class TaskInterceptor:
 
         Delegates verbatim to the wrapped taskmaster's ``get_statuses_fresh``
         — like ``get_statuses``, this is a pure read: no events are emitted,
-        no journal entry is written.
+        no journal entry is written. The backend's ``StatusCensusUnavailable``
+        passes through unchanged.
 
         Args:
             project_root: Absolute path to project root.

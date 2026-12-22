@@ -105,6 +105,7 @@ from fused_memory.backends.task_backend_errors import (
     MetadataNotAnObjectError,
     MetadataTooDeepError,
     NoFieldsToUpdateError,
+    StatusCensusUnavailable,
     StatusWriteAuthorityError,
     TaskmasterError,
     TaskNotFoundError,
@@ -2667,6 +2668,7 @@ class SqliteTaskBackend:
     async def get_statuses_fresh(
         self,
         project_root: str,
+        *,
         ids: list[str] | None = None,
         tag: str | None = None,
     ) -> dict[str, str]:
@@ -2690,13 +2692,13 @@ class SqliteTaskBackend:
         with the reads it checks cannot fail that way, whichever connection
         those reads use.
 
-        Fails open to ``{}`` on any error (including a not-yet-created DB
-        file) — this is a best-effort freshness upgrade for a cross-check,
-        never a reason to raise into the reconciliation cycle. Contrast
-        :meth:`get_statuses_raw`, which must propagate errors rather than
-        fail open — see its docstring's "Snapshot consistency" note for the
-        related caveat about reading it alongside :meth:`get_task`/
-        :meth:`get_tasks`.
+        Never answers an empty census for a failure: a missing DB file raises
+        :class:`StatusCensusUnavailable` (``store_absent``, and the store is
+        never created), and any error opening or reading it raises
+        ``read_failed`` chained from that error. The caller skips the census
+        and logs. :meth:`get_statuses_raw` likewise propagates errors — see
+        its docstring's "Snapshot consistency" note for the related caveat
+        about reading it alongside :meth:`get_task`/:meth:`get_tasks`.
 
         Args:
             project_root: Absolute path to the project root.
@@ -2705,30 +2707,26 @@ class SqliteTaskBackend:
             tag: Tag context; defaults to ``DEFAULT_TAG`` when ``None``.
 
         Returns:
-            ``{str(id): status}`` mapping; ``{}`` if the DB file does not
-            exist yet or the read fails for any reason.
+            ``{str(id): status}`` mapping; ``{}`` only for a store that
+            really holds no matching rows.
+
+        Raises:
+            StatusCensusUnavailable: the store is absent or could not be read.
         """
         db_path = tasks_db(project_root)
         if not await asyncio.to_thread(db_path.exists):
-            return {}
-        # conn is opened *inside* the try (not before it) so that a failure
-        # to even open the dedicated connection — e.g. a permission error,
-        # disk I/O failure, or corrupt file — also fails open to {} per the
-        # "any error" contract documented above, instead of propagating.
+            raise StatusCensusUnavailable(project_root, db_path, 'store_absent')
+        # conn is opened inside the try so that a failure to even open the
+        # dedicated connection (a permission error, disk I/O failure, corrupt
+        # file) is a read_failed census too, not a bare error.
         conn: aiosqlite.Connection | None = None
         try:
             conn = await connect_daemon(str(db_path), isolation_level=None)
             await apply_wal_pragmas(conn, busy_timeout_ms=5000)
             conn.row_factory = aiosqlite.Row
             return await _read_status_map(conn.execute_fetchall, tag or DEFAULT_TAG, ids)
-        except Exception:
-            logger.warning(
-                "get_statuses_fresh: failing open to {} for project_root=%r "
-                "after error reading fresh status census",
-                project_root,
-                exc_info=True,
-            )
-            return {}
+        except Exception as exc:
+            raise StatusCensusUnavailable(project_root, db_path, 'read_failed') from exc
         finally:
             if conn is not None:
                 with contextlib.suppress(Exception):

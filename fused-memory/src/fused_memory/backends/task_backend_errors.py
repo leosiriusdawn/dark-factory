@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from typing import Any, ClassVar
+from pathlib import Path
+from typing import Any, ClassVar, Literal, get_args
 
 from shared.cancel_dispositions import CANCEL_REASON_KEY, CancelReasonRefusalCode
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, StampViolation
@@ -67,6 +68,36 @@ class TaskmasterError(Exception):
         self.code = code
         self.message = message
         self.raw = raw
+
+
+StatusCensusCause = Literal['store_absent', 'read_failed']
+
+
+class StatusCensusUnavailable(TaskmasterError):
+    """Raised by ``sqlite_task_backend.py::SqliteTaskBackend.get_statuses_fresh`` when it has no census.
+
+    ``store_absent``: the project's tasks.db does not exist (the census never
+    creates one). ``read_failed``: opening or reading the store raised; the
+    underlying error is on ``__cause__``. A caller skips the census for this
+    read and must never treat the failure as an empty census.
+    """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.STATUS_CENSUS_UNAVAILABLE
+
+    def __init__(self, project_root: str, db_path: Path, cause: StatusCensusCause) -> None:
+        accepted = get_args(StatusCensusCause)
+        if cause not in accepted:
+            raise ValueError(
+                f'StatusCensusUnavailable cause must be one of {accepted!r}, got {cause!r}'
+            )
+        self.project_root = project_root
+        self.db_path = db_path
+        self.cause: StatusCensusCause = cause
+        super().__init__(
+            'STATUS_CENSUS_UNAVAILABLE',
+            f'status census unavailable for project_root={project_root!r} '
+            f'(db_path={str(db_path)!r}): {cause}',
+        )
 
 
 def is_invalid_task_id(exc: BaseException) -> bool:

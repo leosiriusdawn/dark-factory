@@ -178,6 +178,7 @@ class TaskBackendProtocol(Protocol):
     async def get_statuses_fresh(
         self,
         project_root: str,
+        *,
         ids: list[str] | None = None,
         tag: str | None = None,
     ) -> dict[str, str]:
@@ -189,6 +190,9 @@ class TaskBackendProtocol(Protocol):
         the authoritative-census read used by reconciliation's
         ``cross_verify_task_counts`` cross-check, and a stale result there
         can mask real drift instead of surfacing it.
+
+        Raises ``task_backend_errors.py::StatusCensusUnavailable`` when the
+        store is absent or unreadable, never answering an empty census.
         """
         ...
 
