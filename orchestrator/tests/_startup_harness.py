@@ -17,7 +17,7 @@ from typing import Any, Protocol
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import branch_merge_request, lane_scene_config
+from _merge_lane_fakes import FakeVerifier, branch_merge_request, lane_scene_config
 from _task_store_session import AppliedWritesTaskStoreSession
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
@@ -84,12 +84,15 @@ def _kept_real(real_steps: frozenset[str]) -> frozenset[str]:
 
 def merge_lane_harness_factory(
     tmp_path: Path, *, real_steps: frozenset[str] = frozenset(),
+    merge_verifier: FakeVerifier | None = None,
 ) -> HarnessMaker:
     """Build Harnesses over ONE seeded repo, each running the real 1b and 1c0a.
 
     *real_steps* names further ``STUBBED_STEPS`` steps each Harness keeps real;
     one call may name its own instead. A later Harness sees the journal and
-    runs.db an earlier one left.
+    runs.db an earlier one left. *merge_verifier* is the verifier each
+    Harness's merge lane is built on. Typed as the fake: naming the lane's
+    ``VerifyPort`` would make this file lane-importing.
     """
     factory_kept_real = _kept_real(real_steps)
     repo = seed_repo(tmp_path / 'repo')
@@ -99,7 +102,7 @@ def merge_lane_harness_factory(
         with patch('orchestrator.harness.McpLifecycle') as mock_mcp_cls, \
              patch('orchestrator.harness.Scheduler'), \
              patch('orchestrator.harness.BriefingAssembler'):
-            h = Harness(lane_scene_config(repo, _SCENE_GIT))
+            h = Harness(lane_scene_config(repo, _SCENE_GIT), merge_verifier=merge_verifier)
         mock_mcp_cls.return_value.start = AsyncMock()
         mock_mcp_cls.return_value.stop = AsyncMock()
 
@@ -321,13 +324,14 @@ class RejoinScene:
 
 async def rejoin_scene(
     tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (),
-    real_steps: frozenset[str] = frozenset(),
+    real_steps: frozenset[str] = frozenset(), merge_verifier: FakeVerifier | None = None,
 ) -> RejoinScene:
     """A harness with a real merge worker over a task store holding *rows*; *pinned* are pinned.
 
-    *real_steps* names the ``STUBBED_STEPS`` steps the Harness keeps real.
+    *real_steps* names the ``STUBBED_STEPS`` steps the Harness keeps real;
+    *merge_verifier* is ``merge_lane_harness_factory``'s.
     """
-    make = merge_lane_harness_factory(tmp_path)
+    make = merge_lane_harness_factory(tmp_path, merge_verifier=merge_verifier)
     overrides = OverrideStore(tmp_path / 'overrides.db')
     session = AppliedWritesTaskStoreSession(rows)
     store = EventStore(tmp_path / 'runs.db', 'run-rejoin')

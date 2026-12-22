@@ -243,7 +243,7 @@ from orchestrator.merge_lane.liveness import (
     enforce_merge_liveness_margin,
     enforce_persistent_worktree_serial_lane,
 )
-from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK
+from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK, VerifyPort
 from orchestrator.merge_lane.queue_store import (
     JournaledMergeQueue,
     MergeQueueStore,
@@ -1855,11 +1855,17 @@ class Harness:
 
     def __init__(
         self, config: OrchestratorConfig, *, deployed_sha: DeployedSha | None = None,
+        merge_verifier: VerifyPort | None = None,
     ):
         self.config = config
         # Task 6565: the commit this process's wire path was imported from,
         # captured by cli.py::run around the import of this module.
         self._deployed_sha = deployed_sha
+        # The verifier the merge lane is built on in the 'merge-worker' start
+        # phase (_start_merge_worker), so it is held until then. None, what
+        # production passes, is the production verifier joined to the verify
+        # cache; a test composition root hands its own port (task 5777).
+        self._merge_verifier = merge_verifier
         set_backend(config.sandbox.backend)
         self.mcp = McpLifecycle(config)
         # Size the warm-lane pool from every run slot, the main-health-fix reserve
@@ -13185,7 +13191,10 @@ class Harness:
             usage_gate=getattr(self, 'usage_gate', None),
             cost_store=getattr(self, 'cost_store', None),
             provenance_conflict_sink=self._provenance_conflict_sink,
-            verifier=PRODUCTION_VERIFIER.joined_to(self._verify_cache),
+            verifier=(
+                PRODUCTION_VERIFIER.joined_to(self._verify_cache)
+                if self._merge_verifier is None else self._merge_verifier
+            ),
             deployed_sha=self._deployed_sha,
             verify_hosts=[r.name for r in self.config.verify_runners],
             runner_quarantine=self._runner_quarantine,
