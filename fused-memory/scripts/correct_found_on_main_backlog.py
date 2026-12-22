@@ -89,6 +89,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from shared.task_transitions import ActorClass
+
 from fused_memory.utils.target_store_preflight import assert_task_store_populated
 
 logger = logging.getLogger('correct_found_on_main_backlog')
@@ -418,6 +420,7 @@ async def _apply_reopen(
     }
     result = await backend.set_status_and_stamp_audit(
         correction.task_id, 'pending', project_root, tag, audit_fields=audit_fields,
+        actor=ActorClass.HUMAN, reopen_reason=correction.reopen_reason,
     )
     write_persisted = (
         result.get('success') is not False
