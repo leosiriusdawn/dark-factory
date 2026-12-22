@@ -34,7 +34,11 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
+from orchestrator.merge_lane.outcome_facts import (
+    ConflictEvidence,
+    MergeBlockCategory,
+    StaleCandidate,
+)
 from orchestrator.merge_lane.worker import MergeOutcome
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -100,14 +104,14 @@ def _make_routing_workflow(
     return workflow
 
 
-def _surface_blocked(
-    tmp_path: Path, outcome: MergeOutcome,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Surface *outcome* through ``_submit_to_merge_queue``'s blocked path.
+def _drive_blocked(
+    tmp_path: Path, outcome: MergeOutcome, *, merge_phase: bool = True,
+) -> tuple[WorkflowOutcome, list[dict[str, Any]], AsyncMock]:
+    """Drive *outcome* through ``_submit_to_merge_queue``.
 
-    Returns the ``merge_blocked`` rows the real EventStore recorded and the
-    keyword arguments ``_mark_blocked`` was called with. A REAL queue carries
-    the request, so the REAL enqueue path runs; nothing drains it, so
+    Returns the WorkflowOutcome it answered, the ``merge_blocked`` rows the
+    real EventStore recorded and the ``_mark_blocked`` stand-in. A REAL queue
+    carries the request, so the REAL enqueue path runs; nothing drains it, so
     ``drive_merge`` plays the merger and resolves the request with *outcome*.
     """
     config = _make_routing_config(tmp_path)
@@ -123,14 +127,53 @@ def _surface_blocked(
     workflow.merge_queue = queue
 
     driven = asyncio.run(drive_merge(
-        workflow._submit_to_merge_queue('task/42', pre_rebased=False, merge_phase=True),
+        workflow._submit_to_merge_queue('task/42', pre_rebased=False, merge_phase=merge_phase),
         queue,
         outcome,
     ))
 
-    assert driven.result == WorkflowOutcome.BLOCKED
+    return driven.result, store.fetch_events_by_type(EventType.merge_blocked), mark_blocked_mock
+
+
+def _surface_blocked(
+    tmp_path: Path, outcome: MergeOutcome,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Surface *outcome* through ``_submit_to_merge_queue``'s blocked path.
+
+    Returns the ``merge_blocked`` rows the real EventStore recorded and the
+    keyword arguments ``_mark_blocked`` was called with.
+    """
+    result, rows, mark_blocked_mock = _drive_blocked(tmp_path, outcome)
+
+    assert result == WorkflowOutcome.BLOCKED
     mark_blocked_mock.assert_called_once()
-    return store.fetch_events_by_type(EventType.merge_blocked), mark_blocked_mock.call_args[1]
+    return rows, mark_blocked_mock.call_args[1]
+
+
+_STALE_RED = MergeOutcome(
+    'blocked',
+    reason='Post-merge verification failed on a stale candidate: scripted',
+    failure_category='test_failure',
+    block_category=MergeBlockCategory.POST_MERGE_VERIFY,
+    stale_candidate=StaleCandidate(verified_tip='a' * 40, live_tip='b' * 40),
+)
+
+
+class TestAStaleCandidateIsReverifiedAtTheNewTip:
+    """A red the lane calls stale (task 3962) is re-verified at the live tip, not escalated."""
+
+    def test_the_merge_phase_requeues_without_blocking(self, tmp_path: Path) -> None:
+        result, rows, mark_blocked_mock = _drive_blocked(tmp_path, _STALE_RED)
+
+        assert result == WorkflowOutcome.REQUEUED
+        mark_blocked_mock.assert_not_called()
+        assert rows == []
+
+    def test_outside_the_merge_phase_it_blocks_as_any_red(self, tmp_path: Path) -> None:
+        _, _, mark_blocked_mock = _drive_blocked(tmp_path, _STALE_RED, merge_phase=False)
+
+        mark_blocked_mock.assert_called_once()
+        assert mark_blocked_mock.call_args[1]['category'] == 'post_merge_verify'
 
 
 class TestGenericMergeBlockedSurfacing:
