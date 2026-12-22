@@ -26,7 +26,7 @@ import pytest
 from _raw_records import write_raw_record
 from _scan_race_helpers import relocating_read_text
 
-from escalation import archive
+from escalation import archive, sweep
 from escalation import queue as queue_module
 from escalation.landing_index import (
     IndexEntry,
@@ -564,3 +564,108 @@ class TestPruneTombstones:
         assert history.records == ()
         assert {t.id for t in history.pruned} == {'esc-9177-1', 'esc-9177-2', 'esc-9177-3'}
         assert [t.id for t in history.pruned if t.level == 2] == ['esc-9177-3']
+
+
+# --------------------------------------------------------------------------
+# Pass 0 of the startup sweep (boundary rows 12b and 13)
+# --------------------------------------------------------------------------
+
+_SWEEP_NOW = datetime(2026, 6, 4, tzinfo=UTC)
+_RECENT_RESOLVED_AT = '2026-05-20T10:00:00+00:00'
+_STALE_RESOLVED_AT = '2026-01-01T00:00:00+00:00'
+
+
+def _drop_archived(queue_dir: Path, esc: Escalation, resolved_at: str) -> Path:
+    """Write *esc*, resolved at *resolved_at*, into its dated archive dir by hand (no index line)."""
+    esc.status = 'resolved'
+    esc.resolved_at = resolved_at
+    dated = queue_dir / 'archive' / resolved_at[:10]
+    dated.mkdir(parents=True, exist_ok=True)
+    return write_raw_record(dated, esc)
+
+
+class TestStartupSweepPassZero:
+    """``run_startup_sweep``'s pass 0 indexes every record on disk that has no filed line."""
+
+    def test_hand_dropped_records_are_indexed_once_and_found(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        write_raw_record(queue_dir, _esc('esc-9177-1'))
+        _drop_archived(queue_dir, _esc('esc-9177-2'), _RECENT_RESOLVED_AT)
+        _drop_archived(queue_dir, _esc('esc-9177-3', level=1), _RECENT_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_SWEEP_NOW)
+
+        index = queue_module.landing_index_for(queue_dir)
+        assert sorted(e.id for e in index.read('9177').entries) == [
+            'esc-9177-1', 'esc-9177-2', 'esc-9177-3',
+        ]
+        lines = index.path_for('9177').read_text().splitlines()
+        assert len(lines) == 3, lines
+        assert sorted(e.id for e in EscalationQueue(queue_dir).get_by_task('9177')) == [
+            'esc-9177-1', 'esc-9177-2', 'esc-9177-3',
+        ]
+
+    def test_a_divergent_id_record_is_found_by_its_task_id(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        _drop_archived(queue_dir, _esc('esc-curator-1', task_id='task-curator'), _RECENT_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_SWEEP_NOW)
+
+        found = EscalationQueue(queue_dir).get_by_task('task-curator')
+        assert [e.id for e in found] == ['esc-curator-1']
+
+    def test_a_path_traversing_task_id_is_indexed_inside_by_task(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        task_id = '../../escape/..'
+        _drop_archived(queue_dir, _esc('esc-escape-1', task_id=task_id), _RECENT_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_SWEEP_NOW)
+
+        path = queue_module.landing_index_for(queue_dir).path_for(task_id)
+        assert path.exists()
+        assert path.resolve().parent == (queue_dir / 'by-task').resolve()
+        assert [p.name for p in (queue_dir / 'by-task').iterdir()] == [path.name]
+        assert [e.id for e in EscalationQueue(queue_dir).get_by_task(task_id)] == ['esc-escape-1']
+
+    def test_a_record_with_no_task_id_is_not_indexed(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        _drop_archived(queue_dir, _esc('esc-orphan-1', task_id=None), _RECENT_RESOLVED_AT)
+        _drop_archived(queue_dir, _esc('esc-9177-1'), _RECENT_RESOLVED_AT)
+
+        report = sweep.run_startup_sweep(queue_dir, now=_SWEEP_NOW)
+
+        assert queue_module.landing_index_for(queue_dir).indexed_ids() == {'esc-9177-1'}
+        assert report.index_backfilled == 1
+
+    def test_an_index_unaware_writers_pending_record_is_indexed(self, tmp_path: Path):
+        """Row 12b, second half: the next pass 0 indexes it."""
+        queue = EscalationQueue(tmp_path / 'queue')
+        esc = _esc('esc-9177-1', level=1)
+        queue._atomic_write(esc.id, esc.to_json(), durable=True)
+        assert _index_of(queue).read('9177').entries == ()
+
+        sweep.run_startup_sweep(queue.queue_dir, now=_SWEEP_NOW)
+
+        assert _index_of(queue).read('9177').entries == (IndexEntry.of(esc),)
+        assert queue.has_open_l1('9177')
+
+    def test_a_record_past_retention_is_indexed_then_tombstoned_in_one_run(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        stale = _esc('esc-9177-1', level=2, severity='critical')
+        _drop_archived(queue_dir, stale, _STALE_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_SWEEP_NOW)
+
+        assert not (queue_dir / 'archive' / _STALE_RESOLVED_AT[:10]).exists()
+        index = queue_module.landing_index_for(queue_dir)
+        assert [e.id for e in index.read('9177').entries] == ['esc-9177-1']
+        history = EscalationQueue(queue_dir).get_task_history('9177')
+        assert history.records == ()
+        assert [(t.id, t.level, t.severity) for t in history.pruned] == [
+            ('esc-9177-1', 2, 'critical'),
+        ]

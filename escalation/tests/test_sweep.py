@@ -1969,3 +1969,75 @@ class TestBackfillRecordFacts:
 
         assert not missing.exists()
         assert report.backfill == sweep.BackfillCounts()
+
+
+class TestStartupSweepLandingIndexBackfill:
+    """Pass 0, ``sweep.backfill_landing_index``: report, idempotency, dry-run, cost (task 9177)."""
+
+    _NOW = datetime(2026, 6, 4, tzinfo=UTC)
+    _RESOLVED_AT_RECENT = '2026-05-20T10:00:00+00:00'
+
+    def _seed(self, queue_dir: Path) -> None:
+        _write_root_esc(queue_dir, 'esc-1-1', 'pending')
+        _write_archive_esc(queue_dir, 'esc-1-2', self._RESOLVED_AT_RECENT, 'resolved')
+        _write_archive_esc(queue_dir, 'esc-1-3', self._RESOLVED_AT_RECENT, 'dismissed')
+
+    def test_report_counts_the_appended_entries(self, tmp_path: Path):
+        self._seed(tmp_path)
+        report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+        assert report.index_backfilled == 3
+        assert sorted(e.id for e in EscalationQueue(tmp_path).get_by_task('1')) == [
+            'esc-1-1', 'esc-1-2', 'esc-1-3',
+        ]
+
+    def test_a_second_run_appends_nothing(self, tmp_path: Path):
+        self._seed(tmp_path)
+        sweep.run_startup_sweep(tmp_path, now=self._NOW)
+        before = _disk_snapshot(tmp_path / 'by-task')
+        assert before, 'the first run must have written the index'
+
+        report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+
+        assert report.index_backfilled == 0
+        assert _disk_snapshot(tmp_path / 'by-task') == before
+
+    def test_dry_run_writes_nothing_under_by_task(self, tmp_path: Path):
+        self._seed(tmp_path)
+        report = sweep.run_startup_sweep(tmp_path, apply=False, now=self._NOW)
+        assert report.index_backfilled == 0
+        assert not (tmp_path / 'by-task').exists()
+
+    def test_summary_line_carries_the_backfilled_count(self, tmp_path: Path, caplog):
+        self._seed(tmp_path)
+        with caplog.at_level(logging.INFO, logger='escalation.sweep'):
+            sweep.run_startup_sweep(tmp_path, now=self._NOW)
+        infos = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'escalation.sweep' and r.levelno == logging.INFO
+        ]
+        assert len(infos) == 1, infos
+        assert 'index_backfilled=3' in infos[0], infos[0]
+
+    def test_steady_state_parses_no_record(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path)
+        queue.submit(Escalation(
+            id='esc-1-1', task_id='1', agent_role='test', severity='info',
+            category='cleanup_needed', summary='indexed at submit',
+        ))
+        queue.submit(Escalation(
+            id='esc-1-2', task_id='1', agent_role='test', severity='info',
+            category='cleanup_needed', summary='indexed at submit',
+        ))
+        queue.resolve('esc-1-2', 'archived and indexed')
+        contexts: list[str] = []
+        original = sweep.read_escalation_for_scan
+
+        def spy(path: Path, *, context: str, **kwargs: Any) -> Any:
+            contexts.append(context)
+            return original(path, context=context, **kwargs)
+
+        with patch.object(sweep, 'read_escalation_for_scan', spy):
+            report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+
+        assert report.index_backfilled == 0
+        assert 'backfill_landing_index' not in contexts, contexts
