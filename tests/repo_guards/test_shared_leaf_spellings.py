@@ -1,0 +1,352 @@
+"""Gate: a shared-leaf fact is spelled once, in its home, and derived everywhere else.
+
+The S14 leaves (``plans/review-all-s14-shared-leaves-prd.md``) gave each shared
+fact one home: the store paths in ``shared/src/shared/project_layout.py``, the
+landing-merge subject in ``shared/src/shared/merge_subject.py``, the recon-stage
+prefixes in ``shared/src/shared/agent_identity.py``, the wire ``error_type``
+codes in ``shared/src/shared/mcp_envelope.py``, the MCP initialize handshake in
+``shared/src/shared/mcp_session.py`` and the override-store DDL in
+``shared/src/shared/scheduler_overrides.py``. This gate fails when a tracked
+non-test file spells one of those facts a second time.
+
+The matchers live in ``shared_leaf_spellings_scan.py``; the tolerated second
+spellings are keys in ``shared_leaf_spellings_allowlist.DEBT_SITES``, each owned
+by a ``Debt`` disposition in ``test_repo_guards_governed_lists.py``.
+
+The seeded fixtures below carry the weight: a family whose fixture stops
+producing its finding is a detector that stopped detecting, which a green
+whole-tree run would never show.
+"""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
+
+import pytest
+from shared.agent_identity import AGENT_KIND_PREFIXES, AgentKind
+from shared.mcp_envelope import McpErrorType
+from shared.merge_subject import format_merge_subject
+from shared.project_layout import (
+    ESCALATION_QUEUE_RELPATH,
+    RECONCILIATION_ESCALATION_QUEUE_RELPATH,
+    StrPath,
+    park_eviction_requests_db,
+    runs_db,
+    scheduler_overrides_db,
+    scheduler_state_json,
+    tasks_db,
+)
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared_leaf_spellings_scan import (
+    HOMES,
+    Family,
+    Finding,
+    describe,
+    finding_keys,
+    in_scope,
+    python_findings,
+)
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+
+_SEEDED_PY = 'synthetic/seeded.py'
+
+# --------------------------------------------------------------------------- #
+# Spellings derived from their homes, never retyped here
+# --------------------------------------------------------------------------- #
+
+_SENTINEL_ROOT = PurePosixPath('/sentinel-root')
+
+
+def _relpath_of(store: Callable[[StrPath], Path]) -> str:
+    return PurePosixPath(store(_SENTINEL_ROOT)).relative_to(_SENTINEL_ROOT).as_posix()
+
+
+_ESCALATIONS = ESCALATION_QUEUE_RELPATH
+_RECON_ESCALATIONS = RECONCILIATION_ESCALATION_QUEUE_RELPATH
+_RUNS_DB = _relpath_of(runs_db)
+_TASKS_DB_PARTS = PurePosixPath(_relpath_of(tasks_db)).parts
+_SCHEDULER_STATE = _relpath_of(scheduler_state_json)
+_OVERRIDES_DB_NAME = PurePosixPath(_relpath_of(scheduler_overrides_db)).name
+_PARK_EVICTION_DB_NAME = PurePosixPath(_relpath_of(park_eviction_requests_db)).name
+
+_MERGE_HEAD = format_merge_subject('BRANCH-SENTINEL', 'MAIN-SENTINEL').partition('BRANCH-SENTINEL')[0]
+_LANDING_TEMPLATE = format_merge_subject('{branch}', '{main}')
+_REVERSE_TEMPLATE = format_merge_subject('main', '{branch}')
+
+_RECON_PREFIXES = tuple(prefix for prefix, kind in AGENT_KIND_PREFIXES if kind is AgentKind.RECON_STAGE)
+_RECON_PREFIX, _RECON_ALIAS_PREFIX = _RECON_PREFIXES
+
+_PREAMBLE = '"""A seeded module."""\nimport os\n'
+_SEEDED_LINE = 3
+
+
+def _parse(src: str) -> ast.Module:
+    return ast.parse(src)
+
+
+def _seeded(statement: str) -> str:
+    return _PREAMBLE + statement + '\n'
+
+
+def _scan(src: str, relpath: str = _SEEDED_PY) -> list[Finding]:
+    return python_findings(relpath, _parse(src))
+
+
+# --------------------------------------------------------------------------- #
+# (a) B11 seeded fixtures: every family fires on a spelling of its fact
+# --------------------------------------------------------------------------- #
+
+_SEEDED_ROWS: tuple[tuple[str, Family, str, str], ...] = (
+    (
+        'escalation-queue-constant',
+        Family.ESCALATION_QUEUE_PATH,
+        f'QUEUE = {_ESCALATIONS!r}',
+        _ESCALATIONS,
+    ),
+    (
+        'recon-queue-argparse-default',
+        Family.RECONCILIATION_ESCALATION_QUEUE_PATH,
+        f"parser.add_argument('--queue', default={'./' + _RECON_ESCALATIONS!r})",
+        './' + _RECON_ESCALATIONS,
+    ),
+    (
+        'runs-db-relpath',
+        Family.RUNS_DB_PATH,
+        f'DB = {_RUNS_DB!r}',
+        _RUNS_DB,
+    ),
+    (
+        'tasks-db-bare-name-construction',
+        Family.TASKS_DB_PATH,
+        'p = root / ' + ' / '.join(repr(part) for part in _TASKS_DB_PARTS),
+        _TASKS_DB_PARTS[-1],
+    ),
+    (
+        'scheduler-state-fstring',
+        Family.SCHEDULER_STATE_JSON_PATH,
+        "p = f'{root}/" + _SCHEDULER_STATE + "'",
+        '{}/' + _SCHEDULER_STATE,
+    ),
+    (
+        'overrides-db-os-path-join',
+        Family.SCHEDULER_OVERRIDES_DB_PATH,
+        f'p = os.path.join(d, {_OVERRIDES_DB_NAME!r})',
+        _OVERRIDES_DB_NAME,
+    ),
+    (
+        'park-eviction-db-path-call',
+        Family.PARK_EVICTION_REQUESTS_DB_PATH,
+        f'p = Path(d, {_PARK_EVICTION_DB_NAME!r})',
+        _PARK_EVICTION_DB_NAME,
+    ),
+    (
+        'merge-subject-startswith-branch-prefix',
+        Family.MERGE_SUBJECT,
+        f'ok = subject.startswith({_MERGE_HEAD + "task/"!r})',
+        _MERGE_HEAD + 'task/',
+    ),
+    (
+        'merge-subject-fstring',
+        Family.MERGE_SUBJECT,
+        f"s = f'{_LANDING_TEMPLATE}'",
+        _LANDING_TEMPLATE.replace('{branch}', '{}').replace('{main}', '{}'),
+    ),
+    (
+        'recon-stage-startswith',
+        Family.RECON_STAGE_PREFIX,
+        f'ok = agent_id.startswith({_RECON_PREFIX!r})',
+        _RECON_PREFIX,
+    ),
+    (
+        'recon-stage-startswith-tuple',
+        Family.RECON_STAGE_PREFIX,
+        f"ok = agent_id.startswith(('x-', {_RECON_ALIAS_PREFIX!r}))",
+        _RECON_ALIAS_PREFIX,
+    ),
+    (
+        'error-type-subscript-eq',
+        Family.ERROR_TYPE_LITERAL,
+        f"ok = reply['error_type'] == {McpErrorType.TASK_NOT_FOUND.value!r}",
+        McpErrorType.TASK_NOT_FOUND.value,
+    ),
+    (
+        'error-type-get-in-tuple',
+        Family.ERROR_TYPE_LITERAL,
+        "ok = payload.get('error_type') in "
+        f'({McpErrorType.TASK_NOT_FOUND.value!r}, {McpErrorType.WRITE_MODE.value!r})',
+        f'{McpErrorType.TASK_NOT_FOUND.value}, {McpErrorType.WRITE_MODE.value}',
+    ),
+    (
+        'mcp-initialize-handshake',
+        Family.MCP_INITIALIZE_HANDSHAKE,
+        "params = {'protocolVersion': V, 'capabilities': {}, 'clientInfo': {'name': 'x', 'version': '0'}}",
+        'protocolVersion',
+    ),
+    (
+        'overrides-ddl',
+        Family.OVERRIDE_STORE_DDL,
+        "DDL = 'CREATE TABLE IF NOT EXISTS overrides (task_id TEXT PRIMARY KEY)'",
+        'CREATE TABLE IF NOT EXISTS overrides',
+    ),
+    (
+        'park-eviction-ddl',
+        Family.OVERRIDE_STORE_DDL,
+        "DDL = 'CREATE TABLE park_eviction_requests (task_id TEXT)'",
+        'CREATE TABLE park_eviction_requests',
+    ),
+)
+
+
+def test_the_seeded_table_covers_every_family() -> None:
+    assert {row[1] for row in _SEEDED_ROWS} == set(Family)
+
+
+def test_every_family_has_a_home_under_shared() -> None:
+    assert set(HOMES) == set(Family)
+    assert all(home.startswith('shared/src/shared/') and home.endswith('.py') for home in HOMES.values())
+
+
+@pytest.mark.parametrize(('family', 'statement', 'literal'), [row[1:] for row in _SEEDED_ROWS], ids=[row[0] for row in _SEEDED_ROWS])
+def test_a_seeded_spelling_is_one_finding(family: Family, statement: str, literal: str) -> None:
+    findings = _scan(_seeded(statement))
+
+    assert findings == [Finding(_SEEDED_PY, _SEEDED_LINE, family, literal)]
+    message = describe(findings[0])
+    assert f'{_SEEDED_PY}:{_SEEDED_LINE}' in message
+    assert repr(literal) in message
+    assert HOMES[family] in message
+
+
+def test_describe_renders_the_documented_shape() -> None:
+    finding = Finding('a/b.py', 7, Family.RUNS_DB_PATH, 'x/runs.db')
+
+    assert describe(finding) == (
+        f"a/b.py:7: [{Family.RUNS_DB_PATH}] 'x/runs.db' is spelled outside its home "
+        f'{HOMES[Family.RUNS_DB_PATH]}'
+    )
+
+
+def test_every_wire_error_code_is_class_name_shaped() -> None:
+    """The error-type family keys on a class-name shape; a code without it would be invisible."""
+    for code in McpErrorType:
+        findings = _scan(f'ok = error_type == {code.value!r}\n')
+        assert [finding.family for finding in findings] == [Family.ERROR_TYPE_LITERAL], code
+
+
+def test_an_fstring_is_judged_once_as_its_template() -> None:
+    findings = _scan(_seeded("p = f'{root}/" + _ESCALATIONS + "/{name}'"))
+
+    assert findings == [Finding(_SEEDED_PY, _SEEDED_LINE, Family.ESCALATION_QUEUE_PATH, '{}/' + _ESCALATIONS + '/{}')]
+
+
+# --------------------------------------------------------------------------- #
+# (b) Home exemption
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize(('family', 'statement'), [row[1:3] for row in _SEEDED_ROWS], ids=[row[0] for row in _SEEDED_ROWS])
+def test_a_spelling_in_its_own_home_is_not_a_finding(family: Family, statement: str) -> None:
+    findings = _scan(_seeded(statement), relpath=HOMES[family])
+
+    assert [finding for finding in findings if finding.family is family] == []
+
+
+def test_a_store_spelling_in_another_familys_home_is_still_a_finding() -> None:
+    merge_home = HOMES[Family.MERGE_SUBJECT]
+
+    findings = _scan(_seeded(f'DB = {_RUNS_DB!r}'), relpath=merge_home)
+
+    assert findings == [Finding(merge_home, _SEEDED_LINE, Family.RUNS_DB_PATH, _RUNS_DB)]
+
+
+# --------------------------------------------------------------------------- #
+# (c) Docstrings are prose
+# --------------------------------------------------------------------------- #
+
+def test_a_spelling_in_a_docstring_is_not_a_finding() -> None:
+    src = (
+        f'"""{_RUNS_DB}"""\n'
+        'class C:\n'
+        f'    """{_ESCALATIONS}"""\n'
+        '    def m(self):\n'
+        f'        """{_RECON_ESCALATIONS}"""\n'
+        'async def f():\n'
+        f'    """{_SCHEDULER_STATE}"""\n'
+    )
+
+    assert _scan(src) == []
+
+
+# --------------------------------------------------------------------------- #
+# (d) Silence on what cannot be read statically, and on prose
+# --------------------------------------------------------------------------- #
+
+_SILENT_ROWS: tuple[tuple[str, str], ...] = (
+    ('startswith-a-name', 'ok = agent_id.startswith(PREFIX_NAME)'),
+    ('error-type-eq-a-name', 'ok = error_type == CODE_NAME'),
+    ('error-type-eq-a-lowercase-code', "ok = error_type == 'timeout'"),
+    (
+        'store-path-built-from-parts',
+        'p = Path(root) / ' + ' / '.join(repr(part) for part in PurePosixPath(_ESCALATIONS).parts),
+    ),
+    ('bare-store-label', f'_store_problem({PurePosixPath(_RUNS_DB).name!r}, exc)'),
+    ('server-initialize-reply', "r = {'protocolVersion': v, 'capabilities': {}, 'serverInfo': {'name': 's'}}"),
+    ('stdio-server-config-key', "cfg = {'type': 'stdio', 'protocolVersion': v}"),
+    ('reverse-merge-subject', "s = f'" + _REVERSE_TEMPLATE + "'"),
+    ('merge-prose', f'msg = {_MERGE_HEAD + "request rejected"!r}'),
+    ('store-path-in-prose', f'msg = {"queue at " + _ESCALATIONS + " is full"!r}'),
+)
+
+
+@pytest.mark.parametrize('statement', [row[1] for row in _SILENT_ROWS], ids=[row[0] for row in _SILENT_ROWS])
+def test_an_unreadable_value_or_prose_is_silent(statement: str) -> None:
+    assert _scan(_seeded(statement)) == []
+
+
+def test_the_recon_queue_is_not_read_as_the_escalation_queue() -> None:
+    findings = _scan(_seeded(f'Q = {_RECON_ESCALATIONS!r}'))
+
+    assert [finding.family for finding in findings] == [Family.RECONCILIATION_ESCALATION_QUEUE_PATH]
+
+
+# --------------------------------------------------------------------------- #
+# (e) Scope
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize(
+    ('relpath', 'expected'),
+    [
+        ('scripts/x.py', True),
+        ('fused-memory/scripts/x.py', True),
+        ('skills/a/b.sh', True),
+        ('orchestrator/tests/x.py', False),
+        ('a/test/x.py', False),
+        ('test_x.py', False),
+        ('x_test.py', False),
+        ('conftest.py', False),
+        ('plans/a/x.py', False),
+        ('x.yaml', False),
+    ],
+)
+def test_in_scope(relpath: str, expected: bool) -> None:
+    assert in_scope(relpath) is expected
+
+
+# --------------------------------------------------------------------------- #
+# (f) Allow-list keys
+# --------------------------------------------------------------------------- #
+
+def test_finding_keys_carry_no_line_and_number_a_repeat() -> None:
+    findings = [
+        Finding('a.py', 3, Family.RUNS_DB_PATH, 'x/runs.db'),
+        Finding('a.py', 9, Family.RUNS_DB_PATH, 'x/runs.db'),
+        Finding('b.py', 1, Family.MERGE_SUBJECT, 'Merge task/'),
+    ]
+
+    assert finding_keys(findings) == [
+        f'a.py::{Family.RUNS_DB_PATH}::x/runs.db',
+        f'a.py::{Family.RUNS_DB_PATH}::x/runs.db#2',
+        f'b.py::{Family.MERGE_SUBJECT}::Merge task/',
+    ]
