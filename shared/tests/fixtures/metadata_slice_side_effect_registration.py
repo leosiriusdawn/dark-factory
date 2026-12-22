@@ -2,10 +2,10 @@
 
 Never imported and never collected: the guard parses this file.  Each line the
 guard must flag, whatever module it scans this file as, ends in a
-``# seeded: <shape>`` marker.  The one line ending in
-``# seeded-in-target: <shape>`` is a registrar: a function that writes to this
-file's OWN module-level dict.  The guard flags it only when it scans this file
-as ``shared.task_metadata`` itself, which is the shape the slice table had
+``# seeded: <shape>`` marker.  A line ending in
+``# seeded-in-target: <shape>`` is a registrar: a function that writes to, or
+rebinds, this file's OWN module-level dict.  The guard flags it only when it
+scans this file as ``shared.task_metadata`` itself, which is the shape the slice table had
 before it became one static table.  The markers are how the test finds the
 expected lines without pinning line numbers.
 
@@ -71,6 +71,11 @@ def seeded_writes_inside_a_function() -> None:
 
 def register_slice(key: str, model: type[BaseModel]) -> None:
     _OWN_TABLE[key] = model  # seeded-in-target: setitem
+
+
+def register_slice_by_rebinding(key: str, model: type[BaseModel]) -> None:
+    global _OWN_TABLE
+    _OWN_TABLE = {**_OWN_TABLE, key: model}  # seeded-in-target: rebind
 
 
 def control_reads() -> object:

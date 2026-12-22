@@ -27,8 +27,10 @@ There is no exemption list.
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -50,7 +52,7 @@ _SEEDED_IN_TARGET_MARKER = re.compile(r'# seeded-in-target: (\w+)$')
 #: The mapping methods that write to the mapping they are called on.
 _MUTATOR_METHODS = ('update', 'setdefault', 'pop', 'popitem', 'clear', '__setitem__', '__delitem__')
 #: Every write shape the guard reports; the fixture seeds each at least once.
-_SHAPES = ('setitem', 'delitem', *_MUTATOR_METHODS, 'augassign', 'rebind', 'unbind')
+_SHAPES: tuple[str, ...] = ('setitem', 'delitem', *_MUTATOR_METHODS, 'augassign', 'rebind', 'unbind')
 
 #: The packages the PRD names; the glob must reach every one, or the scan proves nothing.
 _REQUIRED_SRC_TREES = frozenset({'dashboard/src', 'fused-memory/src', 'orchestrator/src', 'shared/src'})
@@ -76,9 +78,177 @@ class ScanResult:
     resolved: int
 
 
+_FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _is_target_path(dotted: str) -> bool:
+    return dotted == TARGET_MODULE or dotted.startswith(f'{TARGET_MODULE}.')
+
+
+def _from_base(node: ast.ImportFrom, package: str) -> str | None:
+    """The absolute module a ``from ... import`` reads from; ``None`` if it cannot resolve."""
+    if node.level == 0:
+        return node.module
+    try:
+        return importlib.util.resolve_name('.' * node.level + (node.module or ''), package)
+    except (ImportError, ValueError):
+        return None
+
+
+def _import_bindings(tree: ast.Module, package: str) -> tuple[dict[str, str], int]:
+    """Each name an import binds -> the dotted path it names, and how many reach the target."""
+    bindings: dict[str, str] = {}
+    resolved = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                head = alias.name.partition('.')[0]
+                bindings[alias.asname or head] = alias.name if alias.asname else head
+                resolved += _is_target_path(alias.name)
+        elif isinstance(node, ast.ImportFrom) and (base := _from_base(node, package)) is not None:
+            for alias in node.names:
+                if alias.name != '*':
+                    bindings[alias.asname or alias.name] = f'{base}.{alias.name}'
+                    resolved += _is_target_path(f'{base}.{alias.name}')
+    return bindings, resolved
+
+
+def _module_scope_names(tree: ast.Module) -> frozenset[str]:
+    """The names the module's own top-level assignments bind: its tables, among others."""
+    names: set[str] = set()
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            targets: list[ast.expr] = list(statement.targets)
+        elif isinstance(statement, (ast.AnnAssign, ast.AugAssign)):
+            targets = [statement.target]
+        else:
+            continue
+        names.update(node.id for target in targets for node in ast.walk(target) if isinstance(node, ast.Name))
+    return frozenset(names)
+
+
+def _own_scope_nodes(function: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> Iterator[ast.AST]:
+    """Every node of *function*'s body, not descending into a nested function."""
+    stack: list[ast.AST] = list(function.body) if isinstance(function.body, list) else [function.body]
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, _FUNCTION_NODES):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _function_locals(function: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> frozenset[str]:
+    """The names local to *function*: its parameters and stored names, less any it declares global.
+
+    Comprehension variables count as locals too, an over-approximation that can only hide a write
+    through a name no comprehension would shadow in practice.
+    """
+    arguments = function.args
+    parameters = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
+    names = {parameter.arg for parameter in parameters if parameter is not None}
+    declared: set[str] = set()
+    for node in _own_scope_nodes(function):
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            declared.update(node.names)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+    return frozenset(names - declared)
+
+
+class _WriteScan(ast.NodeVisitor):
+    """Collects each ``(line, shape)`` at which a module writes to a binding of the target."""
+
+    def __init__(self, bindings: dict[str, str], own_names: frozenset[str]) -> None:
+        self._bindings = bindings
+        self._own_names = own_names
+        self._scopes: list[frozenset[str]] = []
+        self.writes: list[tuple[int, str]] = []
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
+        self._scopes.append(_function_locals(node))
+        self.generic_visit(node)
+        self._scopes.pop()
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _visit_function
+
+    def _path(self, node: ast.expr) -> str | None:
+        """The dotted path *node* names, if it is reached through a module-level import or own name."""
+        if isinstance(node, ast.Attribute):
+            base = self._path(node.value)
+            return None if base is None else f'{base}.{node.attr}'
+        if not isinstance(node, ast.Name) or any(node.id in scope for scope in self._scopes):
+            return None
+        if node.id in self._bindings:
+            return self._bindings[node.id]
+        # The target's own names resolve only inside its functions: module scope builds the tables.
+        return f'{TARGET_MODULE}.{node.id}' if self._scopes and node.id in self._own_names else None
+
+    def _is_member(self, node: ast.expr) -> bool:
+        path = self._path(node)
+        return path is not None and path.startswith(f'{TARGET_MODULE}.') and path.count('.') == TARGET_MODULE.count('.') + 1
+
+    def _is_module(self, node: ast.expr) -> bool:
+        return self._path(node) == TARGET_MODULE
+
+    def _store_shape(self, target: ast.expr, *, augmented: bool) -> str | None:
+        if isinstance(target, ast.Subscript) and self._is_member(target.value):
+            return 'setitem'
+        if augmented:
+            return 'augassign' if self._is_member(target) else None
+        if isinstance(target, ast.Attribute) and self._is_module(target.value):
+            return 'rebind'
+        if isinstance(target, ast.Name) and self._scopes and target.id in self._own_names and self._is_member(target):
+            return 'rebind'
+        return None
+
+    def _record_stores(self, targets: Iterable[ast.expr], *, augmented: bool = False) -> None:
+        for target in targets:
+            if isinstance(target, (ast.Tuple, ast.List)):
+                self._record_stores(target.elts)
+            elif isinstance(target, ast.Starred):
+                self._record_stores([target.value])
+            elif (shape := self._store_shape(target, augmented=augmented)) is not None:
+                self.writes.append((target.lineno, shape))
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self._record_stores(node.targets)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            self._record_stores([node.target])
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        self._record_stores([node.target], augmented=True)
+        self.generic_visit(node)
+
+    def visit_Delete(self, node: ast.Delete) -> None:
+        for target in node.targets:
+            if isinstance(target, ast.Subscript) and self._is_member(target.value):
+                self.writes.append((target.lineno, 'delitem'))
+            elif isinstance(target, ast.Attribute) and self._is_module(target.value):
+                self.writes.append((target.lineno, 'unbind'))
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in _MUTATOR_METHODS and self._is_member(func.value):
+            self.writes.append((node.lineno, func.attr))
+        self.generic_visit(node)
+
+
 def scan_source(source: str, *, path: Path, module: str) -> ScanResult:
     """Every write in *source*, the file at *path* imported as *module*, to a binding of the target."""
-    raise NotImplementedError
+    tree = ast.parse(source, filename=str(path))
+    package = module if path.name == '__init__.py' else module.rpartition('.')[0]
+    bindings, resolved = _import_bindings(tree, package)
+    own_names = _module_scope_names(tree) if module == TARGET_MODULE else frozenset()
+    scan = _WriteScan(bindings, own_names)
+    scan.visit(tree)
+    relative = path.relative_to(REPO_ROOT).as_posix()
+    findings = tuple(sorted(Finding(relative, line, shape) for line, shape in scan.writes))
+    return ScanResult(findings, resolved + len(own_names))
 
 
 def src_trees() -> list[Path]:
