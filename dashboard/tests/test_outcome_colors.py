@@ -8,6 +8,8 @@ retired code, rendered from the retired ramp (boundary row 8).
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from shared.merge_outcomes import OutcomeKind
 
@@ -53,8 +55,9 @@ def test_untabled_members_are_in_enum_order():
 
 
 def test_the_family_table_cannot_be_mutated():
+    table: Any = OUTCOME_FAMILY
     with pytest.raises(TypeError):
-        OUTCOME_FAMILY[OutcomeKind.done] = OutcomeFamily.cas  # type: ignore[index]
+        table[OutcomeKind.done] = OutcomeFamily.cas
 
 
 # --- (b) family_of --------------------------------------------------------------

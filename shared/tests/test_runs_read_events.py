@@ -11,12 +11,12 @@ import sqlite3
 from collections.abc import MutableMapping
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import TypeVar
 
 import pytest
 
 from shared.run_events import EventType
 from shared.runs_read.events import (
-    EventRow,
     MalformedEventRow,
     decode_event_row,
     events_of_any_type,
@@ -26,16 +26,18 @@ from shared.runs_read.events import (
     tasks_with_event,
 )
 from shared.runs_read.fixture import write_runs_db_fixture
-from shared.runs_read.query import Read, read_runs_db
+from shared.runs_read.query import Read, RunsQuery, read_runs_db
 
 pytestmark = pytest.mark.medium
+
+T = TypeVar("T")
 
 _STARTED = EventType.task_started
 _END = EventType.invocation_end
 _PHASE = EventType.phase_enter
 
 
-def _read(db: Path, query) -> list[EventRow]:
+def _read(db: Path, query: RunsQuery[T]) -> T:
     result = read_runs_db(db, query)
     assert isinstance(result, Read), result
     return result.value

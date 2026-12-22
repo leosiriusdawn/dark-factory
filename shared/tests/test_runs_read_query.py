@@ -441,16 +441,18 @@ async def test_run_query_async_lets_a_decode_bug_propagate(tmp_path):
 
 
 async def test_run_query_async_leaves_the_connections_row_factory_alone(tmp_path):
+    """The factory is a class: aiosqlite types ``row_factory`` as ``type | None``."""
     db = _make_db(tmp_path / "runs.db")
 
-    def factory(cursor, row):
-        return ("mine", *row)
+    class _Mine(tuple):
+        def __new__(cls, cursor, row):
+            return super().__new__(cls, ("mine", *row))
 
     async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
-        conn.row_factory = factory
+        conn.row_factory = _Mine
         value = await run_query_async(conn, _needs_c(fallback=_ALL_ROWS))
 
-        assert conn.row_factory is factory
+        assert conn.row_factory is _Mine
         async with conn.execute("SELECT a FROM t ORDER BY a") as cursor:
             assert await cursor.fetchone() == ("mine", 1)
     assert value == [(1, "x"), (2, "y")]

@@ -118,8 +118,7 @@ def test_a_merge_attempt_row_is_typed(tmp_path):
     )
     assert row.outcome is OutcomeKind.cas_retry
     assert row.timestamp.tzinfo is not None
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        row.outcome = "done"  # type: ignore[misc]
+    pytest.raises(dataclasses.FrozenInstanceError, setattr, row, "outcome", "done")
 
 
 def test_a_solo_merge_attempt_has_no_train_id(tmp_path):
