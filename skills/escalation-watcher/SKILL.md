@@ -2320,7 +2320,8 @@ comes from `cd "$DARK_FACTORY_ROOT" && .venv/bin/python scripts/check_run_comple
 - **Decline (C5 step 6).** "Not now": leave it pending, a standing brief item that re-files
   nothing. "End the cadence": `resolve_issue(action='abandon')` on the human gate.
 - **Interim gate.** A `milestone_gate` whose task carries `metadata.trigger_chain.role='human_gate'`
-  (filed by a runner that predates review_due) and whose `review_due_withheld` is null is handled
+  (filed by a runner that predates review_due) and whose `review_due_withheld` is null on the full
+  record (`mcp__escalation__get_escalation`; a compact row does not carry it) is handled
   like `review_due`: attended spawn, AFK digest, never resolve on spawn, decline. Its spawn fields come from three
   places, never the summary: `skill` from the task's `metadata.trigger_chain.skill`, read with
   `mcp__fused-memory__get_task` (it must be exactly `review`, `hotspot-survey` or `review-all`,
