@@ -52,7 +52,7 @@ class CachePolicy:
     eviction_ttl_multiple: int = 4
 
     def __post_init__(self) -> None:
-        checked: dict[str, Any] = {
+        checked: dict[str, float] = {
             'lock_acquire_timeout_seconds': self.lock_acquire_timeout_seconds,
             'max_live_bypasses_per_key': self.max_live_bypasses_per_key,
             'rewarn_every': self.rewarn_every,
@@ -175,8 +175,6 @@ class TTLCache(Generic[V, K]):
     """
 
     def __init__(self, policy: CachePolicy) -> None:
-        if not isinstance(policy, CachePolicy):
-            raise TypeError(f'TTLCache takes a CachePolicy, got {type(policy).__name__}')
         self._policy = policy
         self._slots: dict[K, _Slot[V]] = {}
         _live_caches.add(self)

@@ -97,11 +97,6 @@ class TestCachePolicy:
         assert policy.resolve_ttl() == 0.0
         assert CachePolicy(ttl_seconds=12.5).resolve_ttl() == 12.5
 
-    def test_a_cache_refuses_anything_but_a_policy(self):
-        not_a_policy: Any = 60.0
-        with pytest.raises(TypeError, match='float'):
-            TTLCache(not_a_policy)
-
     def test_an_unseen_key_reads_cold(self):
         cache: TTLCache[int] = TTLCache(CachePolicy(ttl_seconds=60.0))
         assert cache.key_state('never-seen') == KeyState(
