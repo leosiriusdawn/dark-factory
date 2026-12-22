@@ -24,6 +24,7 @@ from _replanning_review_stub import ReplanningReviewStub
 from _shared_baseline import SharedOutcome
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing
 from _workflow_run import WorkflowRun as _WorkflowRun
+from escalation.categories import EscalationCategory
 from escalation.filing import (
     EscalationDraft,
     EscalationFiler,
@@ -165,7 +166,7 @@ class _NoteFilingImplementerStub(AgentStub):
             assert self.queue is not None
             filed = await EscalationFiler(self.queue).file(EscalationDraft(
                 subject=TaskSubject(TASK_ID), agent_role='implementer',
-                severity='info', category='design_concern',
+                severity='info', category=EscalationCategory.DESIGN_CONCERN,
                 summary='deviated from step-1: kept the helper private', note_to_file=True,
             ), FilingPolicy.none(level=0))
             assert isinstance(filed, NotedToFile)
