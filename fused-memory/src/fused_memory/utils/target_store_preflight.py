@@ -175,7 +175,7 @@ from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
 
-from shared.project_layout import tasks_db
+from shared.project_layout import RECONCILIATION_ESCALATION_QUEUE_RELPATH, tasks_db
 
 __all__ = [
     'TargetStoreUnpopulated',
@@ -298,7 +298,7 @@ _QUEUE_DIR_WHAT = 'the durable escalation queue directory'
 
 _QUEUE_DIR_REMEDY = (
     'pass an absolute --queue-dir, or run from the project root. The default '
-    '--queue-dir is the RELATIVE ./data/reconciliation/escalations, so a run '
+    f'--queue-dir is the RELATIVE ./{RECONCILIATION_ESCALATION_QUEUE_RELPATH}, so a run '
     'from anywhere else — a task worktree in particular — targets a '
     'different, non-existent queue.'
 )
