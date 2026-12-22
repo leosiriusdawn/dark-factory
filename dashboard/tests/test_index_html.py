@@ -32,6 +32,32 @@ def test_static_index_html_serves_200(client):
     )
 
 
+# Every local asset URL in a <script src> or <link href>, query string included.
+_LOCAL_ASSET_URL_RE = re.compile(r'(?:src|href)="(/static/redux/[^"]*)"')
+
+
+def test_local_asset_urls_carry_no_cache_buster(index_html_body: str) -> None:
+    """No /static/redux/ URL in index.html carries a query string.
+
+    Every /static response revalidates on each load
+    (dashboard/src/dashboard/static_assets.py::REVALIDATE_EVERY_LOAD), so a
+    query string on a local asset URL could only be a cache key, and a cache
+    key is dead weight. Banning `?` covers `?v=` and any respelling of it.
+    """
+    urls = _LOCAL_ASSET_URL_RE.findall(index_html_body)
+    paths = [url.split('?', 1)[0] for url in urls]
+    assert '/static/redux/styles.css' in paths and any(p.endswith('.jsx') for p in paths), (
+        'the local asset URL scan found neither the styles.css <link> nor a .jsx '
+        f'<script>, so it proves nothing: {urls}'
+    )
+    stamped = [url for url in urls if '?' in url]
+    assert stamped == [], (
+        f'{stamped} carry a query string. Every /static response revalidates on '
+        'each load (dashboard/src/dashboard/static_assets.py::REVALIDATE_EVERY_LOAD), '
+        'so a local asset URL is a bare path and carries no ?v=.'
+    )
+
+
 _MARKDOWN_CDN_CASES = [
     (
         'https://unpkg.com/marked@',
