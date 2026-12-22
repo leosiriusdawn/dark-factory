@@ -18,13 +18,14 @@ from _escalation_server_factory import dark_factory_server
 from escalation.queue import EscalationQueue
 from fastmcp import FastMCP
 from fused_memory.server.tools import create_mcp_server
+from mcp.server.fastmcp import FastMCP as SdkFastMCP
 from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE, McpServer
 
 # In-process servers over an sqlite escalation queue on tmp_path.
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
 
-def _fused_memory_server() -> FastMCP:
+def _fused_memory_server() -> SdkFastMCP:
     svc = AsyncMock()
     svc.durable_queue = None
     return create_mcp_server(svc)
@@ -34,7 +35,7 @@ def _escalation_server(tmp_path: Path) -> FastMCP:
     return dark_factory_server(EscalationQueue(tmp_path / 'q'), startup_sweep=False)
 
 
-async def _served(server: FastMCP) -> set[str]:
+async def _served(server: FastMCP | SdkFastMCP) -> set[str]:
     return {t.name for t in await server.list_tools()}
 
 

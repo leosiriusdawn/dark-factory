@@ -8,6 +8,7 @@ shipped surface. Expected tool ids are literals, never read back from
 from __future__ import annotations
 
 import dataclasses
+from typing import Any
 
 import pytest
 from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
@@ -22,7 +23,7 @@ from orchestrator.harness import _WATCHER_ALLOWED_TOOLS
 
 
 def _probe(**overrides) -> AgentRole:
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         name='probe',
         system_prompt='plain prompt',
         allowed_tools=['Read', 'mcp__fused-memory__search'],

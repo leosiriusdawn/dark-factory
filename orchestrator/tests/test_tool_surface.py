@@ -6,6 +6,8 @@ literals, never read back from the module under test.
 """
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 
@@ -90,7 +92,7 @@ class TestCatalogueToolsNamedIn:
 
 
 def _role_denies(**overrides):
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         system_prompt='plain prompt',
         allowed_tools=['Read', 'mcp__fused-memory__search'],
         ungranted_visible_tools=frozenset({'mcp__fused-memory__get_task'}),
