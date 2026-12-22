@@ -15,11 +15,13 @@ import dataclasses
 import gc
 import logging
 import threading
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
 import pytest
 from _dashboard_helpers import WedgedBypass, drain, wedge_one_bypass
+from shared.testing_fake_clock import FakeClock
 from shared.testing_virtual_clock import virtual_clock_test
 
 from dashboard.data import shutdown_reap
@@ -79,6 +81,22 @@ class TestCachePolicy:
         assert policy.max_live_bypasses_per_key == 3
         assert policy.rewarn_every == DEFAULT_REWARN_EVERY
         assert policy.eviction_ttl_multiple == 4
+        assert policy.clock is time.monotonic, (
+            'a policy built from its TTL alone measures time on the monotonic clock'
+        )
+
+    def test_the_clock_is_not_a_checked_field(self):
+        readings: list[None] = []
+
+        def before_the_epoch() -> float:
+            readings.append(None)
+            return -5.0
+
+        policy = CachePolicy(ttl_seconds=60.0, clock=before_the_epoch)
+        assert policy.clock is before_the_epoch, (
+            'a clock is a time source, not a quantity: no > 0 check applies to it'
+        )
+        assert readings == [], 'a clock must not be read at construction'
 
     def test_a_policy_is_frozen(self):
         policy = CachePolicy(ttl_seconds=60.0)
@@ -154,6 +172,28 @@ class TestCoreCache:
         state = cache.key_state('k')
         assert state.phase is SlotPhase.FRESH
         assert isinstance(state.age_seconds, float) and state.age_seconds >= 0
+
+    async def test_freshness_and_age_are_measured_on_the_policys_clock(self, fake_clock):
+        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=10.0, clock=fake_clock))
+        refresh = _Counted()
+        await cache.get_or_refresh('k', refresh)
+
+        fake_clock.advance(9.5)
+        state = cache.key_state('k')
+        assert state.phase is SlotPhase.FRESH, 'inside the TTL on the policy clock'
+        assert state.age_seconds == 9.5, 'the age is the policy clock\'s advance, exactly'
+        assert cache.get_fresh('k') == 'value'
+
+        fake_clock.advance(0.5)
+        state = cache.key_state('k')
+        assert state.phase is SlotPhase.STALE, 'a TTL reached on the policy clock is stale'
+        assert state.age_seconds == 10.0
+        assert cache.get_fresh('k') is None
+        await cache.get_or_refresh('k', refresh)
+        assert refresh.calls == 2, 'a stale entry must be refreshed by the next call'
+        assert cache.key_state('k') == KeyState(
+            phase=SlotPhase.FRESH, age_seconds=0.0, waiters=0, live_bypasses=0, bypass_streak=0,
+        ), 'the refresh is stamped on the policy clock too'
 
     async def test_a_callable_ttl_is_resolved_at_each_check(self):
         ttl = [60.0]
@@ -238,14 +278,15 @@ class TestCoreCache:
         assert after.calls == 1
 
     @pytest.mark.parametrize('n_keys', [1, 50, 400])
-    async def test_key_space_is_bounded_by_disuse(self, n_keys):
-        ttl = [60.0]
-        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=lambda: ttl[0]))
+    async def test_key_space_is_bounded_by_disuse(self, n_keys, fake_clock):
+        ttl = 60.0
+        policy = CachePolicy(ttl_seconds=ttl, clock=fake_clock)
+        cache: TTLCache[object] = TTLCache(policy)
         refresh = _Counted()
         for i in range(n_keys):
             await cache.get_or_refresh(f'root|o={i}', refresh)
 
-        ttl[0] = 0.0
+        fake_clock.advance(ttl * policy.eviction_ttl_multiple)
         await cache.get_or_refresh('a new key', refresh)
 
         stale = [
@@ -266,34 +307,40 @@ class TestCoreCache:
         assert cache.key_state('keep-me').phase is SlotPhase.FRESH
         assert cache.get_fresh('keep-me') == 'value'
 
-    async def test_a_sweep_drops_a_value_past_the_horizon_even_while_its_key_is_busy(self):
-        """A value past ``ttl * eviction_ttl_multiple`` is gone, so a TTL that grows back cannot revive it."""
-        ttl = [60.0]
-        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=lambda: ttl[0]))
+    async def test_a_sweep_drops_a_value_past_the_horizon_even_while_its_key_is_busy(
+        self, fake_clock,
+    ):
+        """A value past ``ttl * eviction_ttl_multiple`` is gone, even from a slot whose lock is held."""
+        ttl = 60.0
+        policy = CachePolicy(ttl_seconds=ttl, clock=fake_clock)
+        cache: TTLCache[object] = TTLCache(policy)
         await cache.get_or_refresh('k', _Counted('old'))
-        ttl[0] = 0.0
+        fake_clock.advance(ttl * policy.eviction_ttl_multiple)
+        assert cache.key_state('k').age_seconds is not None, 'precondition: the old value is held'
         refreshing = _Counted('new', gate=asyncio.Event())
         caller = asyncio.create_task(cache.get_or_refresh('k', refreshing))
-        await refreshing.entered.wait()  # its sweep ran with the TTL at 0.0
+        await refreshing.entered.wait()  # its sweep ran past the horizon
 
-        ttl[0] = 60.0
-        assert cache.get_fresh('k') is None, (
-            'a value past the eviction horizon must not be served again when the TTL grows'
+        state = cache.key_state('k')
+        assert state.phase is SlotPhase.REFRESHING, 'the slot stays: its lock is held'
+        assert state.age_seconds is None, (
+            'a value past the eviction horizon must be dropped even while its key is busy'
         )
         assert refreshing.gate is not None
         refreshing.gate.set()
         assert await caller == 'new'
         assert cache.get_fresh('k') == 'new'
 
-    async def test_a_sweep_never_reclaims_a_slot_a_caller_still_needs(self):
+    async def test_a_sweep_never_reclaims_a_slot_a_caller_still_needs(self, fake_clock):
         """The released-but-not-yet-resumed window: the lock reads free while a waiter is woken.
 
         This test's own coroutine is the lock holder, so the code after its
         ``get_or_refresh`` returns runs before the woken waiter resumes. The
         cold miss on 'other' never yields, so its sweep runs in that window too.
         """
-        ttl = [60.0]
-        cache: TTLCache[object] = TTLCache(CachePolicy(ttl_seconds=lambda: ttl[0]))
+        ttl = 60.0
+        policy = CachePolicy(ttl_seconds=ttl, clock=fake_clock)
+        cache: TTLCache[object] = TTLCache(policy)
         refresh = _Counted('offline', gate=asyncio.Event())
 
         async def queue_a_waiter_then_release() -> asyncio.Task[object]:
@@ -308,7 +355,7 @@ class TestCoreCache:
         releaser = asyncio.create_task(queue_a_waiter_then_release())
         assert await cache.get_or_refresh('k', refresh, cache_ok=_never) == 'offline'
 
-        ttl[0] = 0.0
+        fake_clock.advance(ttl * policy.eviction_ttl_multiple)
 
         async def instant() -> object:
             return 'other'
@@ -357,6 +404,7 @@ def _bounded(
     *,
     ttl_seconds: float | Callable[[], float] = 60.0,
     max_live_bypasses_per_key: int = CachePolicy.max_live_bypasses_per_key,
+    clock: Callable[[], float] = time.monotonic,
 ) -> CachePolicy:
     """A policy with a short lock bound, for a test on the virtual clock."""
     return CachePolicy(
@@ -364,6 +412,7 @@ def _bounded(
         lock_acquire_timeout_seconds=_BOUND,
         max_live_bypasses_per_key=max_live_bypasses_per_key,
         rewarn_every=3,
+        clock=clock,
     )
 
 
@@ -724,11 +773,15 @@ class TestLiveBypassCap:
 class TestBypassSweepsAndLogs:
     @virtual_clock_test
     async def test_a_bypass_sweep_reclaims_an_unrelated_ancient_key(self):
-        ttl = [60.0]
-        cache: TTLCache[object] = TTLCache(_bounded(ttl_seconds=lambda: ttl[0]))
+        # The cache's own clock, not the virtual loop's: the bypass below races
+        # loop time, and only the TTL is meant to pass.
+        clock = FakeClock()
+        ttl = 60.0
+        policy = _bounded(ttl_seconds=ttl, clock=clock)
+        cache: TTLCache[object] = TTLCache(policy)
         await cache.get_or_refresh('ancient', _Counted())
         holder = await _hold(cache, 'k')
-        ttl[0] = 0.0
+        clock.advance(ttl * policy.eviction_ttl_multiple)
         assert cache.key_state('ancient').phase is SlotPhase.STALE
 
         bypass = _Counted(gate=asyncio.Event())
