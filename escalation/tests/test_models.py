@@ -3179,7 +3179,8 @@ class TestDeclaredFailureIdentity:
 
         draft = EscalationDraft(
             subject=TaskSubject('9724'), agent_role='implementer', severity='blocking',
-            category='infra_issue', summary='s', failure_signature='sig-d', dedupe_fingerprint='fp-d',
+            category=EscalationCategory.INFRA_ISSUE, summary='s', failure_signature='sig-d',
+            dedupe_fingerprint='fp-d',
         )
         assert declared_failure_identity(draft) == 'sig-d'
 
