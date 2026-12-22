@@ -221,7 +221,7 @@ def recorded_rider_ids(body: object) -> frozenset[int]:
     if failure is not None:
         raise RiderLedgerWriteFailed(failure)
     reply, envelope_error = parse_tool_result(body, None, dict)
-    outcomes = None if envelope_error is not None else reply.get('outcomes')
+    outcomes = reply.get('outcomes') if envelope_error is None and reply is not None else None
     if not isinstance(outcomes, list):
         raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied with no outcomes list: {reply!r}')
     return frozenset(

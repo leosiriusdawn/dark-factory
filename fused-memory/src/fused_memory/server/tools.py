@@ -10496,7 +10496,7 @@ def create_mcp_server(
         applied is 'offered', or 'skipped' with reason 'not_found' or 'ledger_malformed' (left
         as stored). A malformed payload or mode is an {error, error_type} reply.
         """
-        _normalized = _normalize_project_root(project_root)
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
         if isinstance(_normalized, dict):
             return _normalized
         result = await task_interceptor.apply_rider_verdicts(
