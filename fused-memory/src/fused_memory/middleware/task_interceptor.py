@@ -1156,14 +1156,15 @@ class TaskInterceptor:
             before.get('metadata') if isinstance(before, dict) else None,
             source='TaskInterceptor._consolidation_closure_error',
         )
-        if not meta or meta.get('operational_mode') != 'gate':
+        if not gate_declaration(meta).is_curator_gate:
             return None
         block = meta.get(GATE_METADATA_KEY)
         if not isinstance(block, dict):
-            # Task 4808, the SECOND gap. `operational_mode == 'gate'` is a
-            # GENERIC human-gate marker, so a block-less gate cannot be
-            # refused — that would brick the 123 measured gates that
-            # legitimately carry no block. But a gate that hand-rolled its own
+            # Task 4808, the SECOND gap. A curator gate
+            # (`GateDeclaration.is_curator_gate`) is not necessarily a
+            # consolidation gate, so a block-less one cannot be refused — that
+            # would brick the measured gates that legitimately carry no block.
+            # But a gate that hand-rolled its own
             # member list under `memory_ids`/`related_memory_ids` is very
             # likely a consolidation gate the seam simply cannot see, so it is
             # FLAGGED rather than silently skipped. See

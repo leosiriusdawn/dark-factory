@@ -686,7 +686,14 @@ def _open_gate(topic: str) -> dict[str, Any]:
     return {
         'id': OPEN_GATE_ID,
         'status': 'blocked',
-        'metadata': {'operational_mode': 'gate', GATE_METADATA_KEY: {'topic': topic}},
+        # The stored curator-gate shape build_consolidation_gate_task writes.
+        'metadata': {
+            'execution_class': 'operational',
+            'operational_mode': 'gate',
+            'task_kind': 'deterministic',
+            'always_escalates': True,
+            GATE_METADATA_KEY: {'topic': topic},
+        },
     }
 
 
