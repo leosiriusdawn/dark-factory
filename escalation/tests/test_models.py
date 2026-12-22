@@ -2975,3 +2975,95 @@ class TestNoteToFileField:
         esc = self._make_base_esc(note_to_file=True)
         assert Escalation.from_dict(esc.to_dict()).note_to_file is True
         assert Escalation.from_json(esc.to_json()).note_to_file is True
+
+
+# ---------------------------------------------------------------------------
+# The system-escalation-id registry and the harness role predicate (S1 α)
+# ---------------------------------------------------------------------------
+
+
+class TestIsHarnessSentinelRole:
+    """models.is_harness_sentinel_role: the one home of the harness role namespace check."""
+
+    @pytest.mark.parametrize('role', ['harness-x', 'orchestrator-x'])
+    def test_harness_and_orchestrator_prefixes_are_sentinel_roles(self, role):
+        from escalation.models import is_harness_sentinel_role
+
+        assert is_harness_sentinel_role(role) is True
+
+    @pytest.mark.parametrize('role', ['implementer', 'steward', '', None])
+    def test_agent_roles_empty_and_none_are_not(self, role):
+        from escalation.models import is_harness_sentinel_role
+
+        assert is_harness_sentinel_role(role) is False
+
+
+class TestSentinelRegistry:
+    """Sentinel: every system escalation task id, values byte-identical to the filers' literals."""
+
+    def test_is_a_str_enum_with_unique_values(self):
+        from escalation.models import Sentinel
+
+        assert issubclass(Sentinel, StrEnum)
+        values = [member.value for member in Sentinel]
+        assert len(values) == len(set(values))
+
+    @pytest.mark.parametrize(('name', 'value'), [
+        ('FM_READ_STORM', '__fm_read_storm__'),
+        ('MERGE_COALESCE_LIVE_ORIGINAL', '__merge_coalesce_live_original__'),
+        ('REVIEW', 'review-'),
+        ('RECON_RUN', 'recon-'),
+        ('BACKFILL_OVERSTAY_RATE', '__backfill_overstay_rate__'),
+        ('MCP_MARKUP_RESIDUE', 'mcp-markup-residue'),
+        ('L2_AMENDMENT_TRUNCATION', 'l2-amendment-truncation'),
+    ])
+    def test_named_members_carry_todays_literal(self, name, value):
+        from escalation.models import Sentinel
+
+        assert Sentinel[name] == value
+
+    def test_prefix_sentinels_names_only_prefix_members(self):
+        from escalation.models import PREFIX_SENTINELS, Sentinel
+
+        assert isinstance(PREFIX_SENTINELS, frozenset)
+        assert all(isinstance(member, Sentinel) for member in PREFIX_SENTINELS)
+        assert {
+            Sentinel.MERGE_COALESCE_LIVE_ORIGINAL, Sentinel.REVIEW, Sentinel.RECON_RUN,
+        } <= PREFIX_SENTINELS
+        assert Sentinel.FM_READ_STORM not in PREFIX_SENTINELS
+
+    def test_production_anchor_constants_each_have_a_member(self):
+        """A representative set of public anchor constants read from their own modules."""
+        from orchestrator.drift_conclusion import DRIFT_ESCALATION_TASK_ID
+        from orchestrator.escalation_router import OVERFLOW_SENTINEL
+        from orchestrator.merge_lane.batch_state import ESCALATION_TASK_ID as BATCH_STATE_TASK_ID
+        from orchestrator.merge_lane.scan_lane import ESCALATION_TASK_ID as SCAN_TASK_ID
+        from orchestrator.park_stop_trip import PARK_STOP_SENTINEL, PARK_STOP_STREAK_SENTINEL
+        from orchestrator.startup_steps import CRASH_LOOP_SENTINEL, STARTUP_STEP_SENTINEL_PREFIX
+        from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
+
+        from escalation.models import PREFIX_SENTINELS, Sentinel
+
+        values = {member.value for member in Sentinel}
+        for constant in (
+            DRIFT_ESCALATION_TASK_ID, OVERFLOW_SENTINEL, BATCH_STATE_TASK_ID, SCAN_TASK_ID,
+            PARK_STOP_SENTINEL, PARK_STOP_STREAK_SENTINEL, CRASH_LOOP_SENTINEL,
+            TASK_META_GC_SENTINEL,
+        ):
+            assert constant in values, constant
+        assert Sentinel(STARTUP_STEP_SENTINEL_PREFIX) in PREFIX_SENTINELS
+
+
+class TestCheckEvidencePublic:
+    """models.check_evidence: the evidence shape check, public for the filing layer."""
+
+    def test_entry_missing_ref_is_refused(self):
+        from escalation.models import check_evidence
+
+        with pytest.raises(UnknownEscalationValue):
+            check_evidence([{'observation': 'o', 'measured_at': 'm'}], 'esc-1-1')
+
+    def test_well_formed_entry_is_accepted(self):
+        from escalation.models import check_evidence
+
+        check_evidence([{'observation': 'o', 'measured_at': 'm', 'ref': 'r'}], 'esc-1-1')

@@ -359,3 +359,29 @@ class TestPromoteToL2RefusesEvalLane:
         )
 
         assert result.get('code') == 'level_forbidden', result
+
+
+class TestContainedKeepsTheFilingAsFiled:
+    """Boundary row 1's contained branch: a non-sentinel critical at level 1 is not downgraded."""
+
+    @pytest.mark.asyncio
+    async def test_a_non_sentinel_critical_at_level_1_is_contained_as_filed(self, queue, caplog):
+        server, _, claimant_lookup = _server(queue, claimant='run-live')
+        with caplog.at_level('WARNING', logger='escalation.filing'):
+            result = await call_blocker(
+                server, task_id=ADV_FIXTURE_ID, severity='critical', level=1, **_FILING,
+            )
+        # No downgrade happens to a contained filing, so none is logged.
+        assert not [r for r in caplog.records if 'Downgraded severity' in r.getMessage()]
+        assert set(result) == {'id', 'status', 'resolution', 'resolved_by', 'level', 'action'}
+        assert result['id'].startswith(f'esc-{ADV_FIXTURE_ID}-')
+        assert (result['status'], result['resolved_by'], result['level'], result['action']) == (
+            'resolved', CONTAINMENT_RESOLVER, 1, 'terminate_cleanly',
+        )
+        _assert_contained(queue, result, f'fixture-task-id:{ADV_FIXTURE_ID}')
+        record = queue.get(result['id'])
+        assert record is not None
+        assert (record.severity, record.level) == ('critical', 1)
+        assert '[downgraded:' not in record.summary
+        assert record.filing_claimant_run_id is None
+        claimant_lookup.assert_not_awaited()

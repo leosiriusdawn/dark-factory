@@ -24,18 +24,23 @@ def note_to_file_refusal(severity: str) -> dict[str, Any] | None:
     }
 
 
-def file_note_to_file(queue: EscalationQueue, esc: Escalation) -> dict[str, Any]:
-    """File *esc* resolved with close_only, so it reaches no reader and no task."""
-    refusal = note_to_file_refusal(esc.severity)
-    if refusal is not None:
-        return refusal
+def write_note_to_file(queue: EscalationQueue, esc: Escalation) -> Escalation:
+    """Write *esc* resolved with close_only and return the filed record; the one note-to-file write."""
     esc.resolution_action = 'close_only'
-    filed = queue.submit_resolved(
+    return queue.submit_resolved(
         esc,
         NOTE_TO_FILE_RESOLUTION,
         resolved_by=NOTE_TO_FILE_RESOLVER,
         resolution_class=NOTE_TO_FILE_CLASS,
     )
+
+
+def file_note_to_file(queue: EscalationQueue, esc: Escalation) -> dict[str, Any]:
+    """File *esc* resolved with close_only, so it reaches no reader and no task."""
+    refusal = note_to_file_refusal(esc.severity)
+    if refusal is not None:
+        return refusal
+    filed = write_note_to_file(queue, esc)
     return {
         'id': filed.id,
         'status': filed.status,

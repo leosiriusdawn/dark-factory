@@ -1805,7 +1805,7 @@ class TestChokepointSeverityDowngrade:
         - on-disk record: severity=='blocking', level==0
         - summary has '[downgraded:critical]' / '[downgraded:urgent]' appended as suffix
           (appended so summary_dedupe_key's first-three-token slice is preserved)
-        - a WARNING is emitted on logger 'escalation.server'
+        - a WARNING is emitted on logger 'escalation.filing'
 
     (B) SENTINEL EXEMPTION — harness-/orchestrator- prefixed roles keep born-at-L2:
         - on-disk record: severity unchanged, level==2
@@ -1906,12 +1906,12 @@ class TestChokepointSeverityDowngrade:
     async def test_blocker_agent_role_downgrade_emits_warning(
         self, tmp_path: Path, severity: str, caplog,
     ):
-        """escalate_blocker agent downgrade: WARNING emitted on logger 'escalation.server'."""
+        """escalate_blocker agent downgrade: WARNING emitted on logger 'escalation.filing'."""
         import logging
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        with caplog.at_level(logging.WARNING, logger='escalation.server'):
+        with caplog.at_level(logging.WARNING, logger='escalation.filing'):
             await call_blocker(
                 server,
                 task_id='task-999',
@@ -1922,9 +1922,9 @@ class TestChokepointSeverityDowngrade:
             )
 
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING
-                    and r.name == 'escalation.server']
+                    and r.name == 'escalation.filing']
         assert warnings, (
-            f"severity={severity!r}: expected a WARNING on logger 'escalation.server', got: {caplog.records}"
+            f"severity={severity!r}: expected a WARNING on logger 'escalation.filing', got: {caplog.records}"
         )
 
     # --- (A) Agent-role downgrade via escalate_info ---
@@ -2072,7 +2072,7 @@ class TestChokepointSeverityDowngrade:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        with caplog.at_level(logging.WARNING, logger='escalation.server'):
+        with caplog.at_level(logging.WARNING, logger='escalation.filing'):
             await call_blocker(
                 server,
                 task_id='task-999',
@@ -2096,16 +2096,16 @@ class TestChokepointSeverityDowngrade:
 
     @pytest.mark.parametrize('agent_role', [None, ''])
     def test_none_or_empty_agent_role_is_not_sentinel(self, agent_role):
-        """_is_harness_sentinel_role(None/'') returns False, not AttributeError.
+        """is_harness_sentinel_role(None/'') returns False, not AttributeError.
 
         The MCP tool validates agent_role as str, but legacy/deserialized records
         may carry None or empty strings.  The defensive ``(agent_role or '')``
         guard ensures these fall through to the downgrade (non-sentinel) path
         rather than crashing with AttributeError inside the hot submit path.
         """
-        from escalation.server import _is_harness_sentinel_role
+        from escalation.models import is_harness_sentinel_role
         # Must not raise, must return False (non-sentinel → downgrade path)
-        result = _is_harness_sentinel_role(agent_role)
+        result = is_harness_sentinel_role(agent_role)
         assert result is False, (
             f"agent_role={agent_role!r}: expected False (non-sentinel), got: {result!r}"
         )
