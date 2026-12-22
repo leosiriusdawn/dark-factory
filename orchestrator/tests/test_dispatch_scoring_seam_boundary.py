@@ -15,6 +15,7 @@ import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -24,6 +25,7 @@ from escalation.queue import EscalationQueue
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from shared.scheduler_overrides import OverrideStore
+from shared.scheduler_state import SchedulerStateSnapshot
 from shared.task_timestamp import format_task_timestamp
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
@@ -300,6 +302,27 @@ class _SeamWorld:
     async def anchor_of(self, name: str) -> str:
         task = await self.backend.get_task(self.id_of(name), self.root)
         return task['metadata']['pending_since']
+
+    async def status_of(self, name: str) -> str:
+        return (await self.backend.get_statuses(self.root, [self.id_of(name)]))[self.id_of(name)]
+
+    async def hold(self, name: str, file: str, secs: float) -> None:
+        """Dispatch a fresh medium task on *file*, hold it *secs*, then finish it: one real hold span."""
+        await self.add(name, 'medium', file)
+        await self.pend(name)
+        assert await self.tick() == name, f'{name} should dispatch to open its hold span'
+        self.advance(secs)
+        await self.finish(name)
+
+    def reserve_now(self, name: str) -> None:
+        self.overrides.set_override(self.root, self.id_of(name), reserve_now=True)
+
+    def snapshot(self) -> SchedulerStateSnapshot:
+        return self.scheduler.get_state_snapshot()
+
+    def events(self, event_type: EventType) -> list[tuple[str, dict[str, Any]]]:
+        """This era's events of *event_type*, as (task id, payload)."""
+        return [(row['task_id'], row['data']) for row in self.event_store.fetch_events_by_type(event_type)]
 
 
 @pytest_asyncio.fixture
