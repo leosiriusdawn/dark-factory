@@ -2,8 +2,8 @@
 
 A task is a human gate when ``task_kind == 'deterministic'`` and ``always_escalates is True``
 (OQ-10/D10): that is what dispatch hands to a human. It is read on the stored shape; a
-submission is classified after fused-memory's
-``fused_memory/middleware/operational_routing_guard.py::inject_operational_routing``. Two
+submission is classified after
+``fused-memory/src/fused_memory/middleware/operational_routing_guard.py::inject_operational_routing``. Two
 consumers ask a different question and read their own named selectors, never "is a gate":
 the blocked-gate audit (:attr:`GateDeclaration.awaits_human_after_deterministic_step`) and the
 curator-gate resolution sweep (:attr:`GateDeclaration.carries_curator_resolution_mode`).
@@ -17,11 +17,26 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
-__all__ = ['CONSOLIDATION_GATE_METADATA_KEY', 'GateDeclaration', 'gate_declaration']
+__all__ = [
+    'CONSOLIDATION_GATE_METADATA_KEY',
+    'GATE_DECLARATION_METADATA_KEYS',
+    'GateDeclaration',
+    'gate_declaration',
+]
 
 # x_ re-spelled: shared cannot import fused_memory.memory_metadata.EXPERIMENTAL_KEY_PREFIX;
 # fused-memory/tests/test_consolidation_gate.py pins the equality.
 CONSOLIDATION_GATE_METADATA_KEY: Final = 'x_recon_consolidation_gate'
+
+GATE_DECLARATION_METADATA_KEYS: Final = (
+    'task_kind',
+    'always_escalates',
+    'before_done',
+    'operational_mode',
+    'gate_escalated_at',
+    CONSOLIDATION_GATE_METADATA_KEY,
+)
+"""Every metadata key :func:`gate_declaration` reads; a projected row read derives its keys from this."""
 
 
 @dataclass(frozen=True)

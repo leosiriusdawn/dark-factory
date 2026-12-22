@@ -6,10 +6,16 @@ consumer to the property this table names, and dashboard/tests/test_prd_view.py 
 """
 
 import dataclasses
+from collections.abc import Iterator, Mapping
+from typing import Any
 
 import pytest
 
-from shared.gate_declaration import CONSOLIDATION_GATE_METADATA_KEY, gate_declaration
+from shared.gate_declaration import (
+    CONSOLIDATION_GATE_METADATA_KEY,
+    GATE_DECLARATION_METADATA_KEYS,
+    gate_declaration,
+)
 
 _DEPLOY_BEFORE_DONE = {'kind': 'deploy', 'services': ['fused-memory']}
 _SCRIPT_BEFORE_DONE = {'kind': 'script', 'script': 'scripts/check.sh'}
@@ -202,3 +208,46 @@ def test_gate_declaration_is_frozen():
 
 def test_consolidation_gate_metadata_key_is_the_wire_key():
     assert CONSOLIDATION_GATE_METADATA_KEY == 'x_recon_consolidation_gate'
+
+
+class _RecordingMapping(Mapping[str, Any]):
+    """A metadata mapping that records every key looked up in it."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+        self.looked_up: set[str] = set()
+
+    def __getitem__(self, key: str) -> Any:
+        self.looked_up.add(key)
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+@pytest.mark.parametrize(
+    'data',
+    [
+        {},
+        {
+            'task_kind': 'deterministic',
+            'always_escalates': True,
+            'before_done': _DEPLOY_BEFORE_DONE,
+            'operational_mode': 'gate',
+            'gate_escalated_at': '2026-12-22T00:00:00+00:00',
+            CONSOLIDATION_GATE_METADATA_KEY: {'topic': 'demo'},
+            'files': ['a.py'],
+        },
+    ],
+    ids=['empty', 'every-key-present'],
+)
+def test_gate_declaration_reads_exactly_the_declared_keys(data):
+    """A row projection derived from GATE_DECLARATION_METADATA_KEYS serves everything the reader reads."""
+    metadata = _RecordingMapping(data)
+
+    gate_declaration(metadata)
+
+    assert metadata.looked_up == set(GATE_DECLARATION_METADATA_KEYS)
