@@ -32,6 +32,7 @@ from _git_root_helper import make_git_root
 from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import AgentResult
 from shared.testing import make_gate_mock
+from shared.uncalled_builtins import UNCALLED_BUILTIN_TOOLS
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import ReconciliationRun, RunStatus, RunType
@@ -47,18 +48,22 @@ from fused_memory.reconciliation.cli_stage_runner import (
 )
 from fused_memory.reconciliation.judge import Judge
 from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from fused_memory.reconciliation.verify import CodebaseVerifier
+from reconciliation.stage_builders import build_stage, mock_stage_deps
 from reconciliation.stubbed_stage_cli import run_stage, run_stage_answered_by
 
 _BUILTINS_NO_STAGE_CALLS = (
-    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
+    *UNCALLED_BUILTIN_TOOLS,
     'CronCreate', 'CronDelete', 'CronList', 'DesignSync', 'EnterWorktree', 'ExitWorktree',
     'Monitor', 'PushNotification', 'RemoteTrigger', 'SendMessage', 'TaskStop', 'WebFetch',
-    'WebSearch',
+    'WebSearch', 'Read', 'Grep',
 )
 _WRITE_BUILTINS = ('Bash', 'Edit', 'Write', 'NotebookEdit')
 _BUILTINS_STAGES_NEED = (
-    'Read', 'Grep', 'Glob', 'ToolSearch', 'StructuredOutput',
+    'ToolSearch', 'StructuredOutput',
     'ListMcpResourcesTool', 'ReadMcpResourceDirTool', 'ReadMcpResourceTool',
 )
 
@@ -115,6 +120,24 @@ def test_stages_are_denied_the_builtins_they_never_call():
     for stage_disallowed in (STAGE1_DISALLOWED, STAGE2_DISALLOWED, STAGE3_DISALLOWED):
         assert set(_BUILTINS_NO_STAGE_CALLS) <= set(stage_disallowed)
     assert not set(_BUILTINS_STAGES_NEED) & set(DISALLOW_BUILTIN)
+
+
+def test_glob_is_denied_to_the_consolidator_and_integrity_stages_only():
+    """Stage 2 called Glob in 5 of 916 sessions and keeps it; Stages 1 and 3 never did.
+
+    Reads each stage's own hook, since that is what reaches ``--disallowed-tools``
+    (plans/tool-surface-slimming-prd.md §4.3).
+    """
+    hooks = {
+        cls: set(build_stage(cls, mock_stage_deps()).get_disallowed_tools())
+        for cls in (MemoryConsolidator, TaskKnowledgeSync, IntegrityCheck)
+    }
+
+    assert 'Glob' in hooks[MemoryConsolidator]
+    assert 'Glob' in hooks[IntegrityCheck]
+    assert 'Glob' not in hooks[TaskKnowledgeSync]
+    for cls, denied in hooks.items():
+        assert {'Read', 'Grep'} <= denied, cls.__name__
 
 
 def _journal_with_one_completed_run(run_id: str) -> MagicMock:
