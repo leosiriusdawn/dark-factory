@@ -18,7 +18,7 @@ from cli_subprocess_timeout import cli_timeout_from_env
 from shared.run_events import EventType
 from shared.runs_read.fixture import write_runs_db_fixture
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _SCRIPT = Path(__file__).resolve().parents[1] / 'merge-pytest-n-ab-analysis.py'
 _TIMEOUT = cli_timeout_from_env('MERGE_PYTEST_N_AB_ANALYSIS_CLI_TIMEOUT_SECS')
