@@ -18764,8 +18764,9 @@ class TestTrainEquivalenceNeverAutoChains:
 
         req = await _make_stacked_train(git_ops, config)
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        # The production verifier: the module patch below must reach the train's gates.
-        lane = SpeculativeMergeWorker(git_ops, queue)
+        # The patch below still reaches the train's equivalence gate under an
+        # injected verifier: gates.py calls _check_post_merge_equivalence directly.
+        lane = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
 
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
