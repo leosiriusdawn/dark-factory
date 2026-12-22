@@ -56,7 +56,7 @@ from orchestrator.agents.role_tool_surfaces import (
     STEWARD_UNGRANTED_VISIBLE,
 )
 from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
-from orchestrator.agents.tool_surface import role_denies
+from orchestrator.agents.tool_surface import RoleDenies, role_denies
 from orchestrator.defect_record_writes import RECORD_DEFECT_OUTCOME_TOOL
 from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
@@ -114,7 +114,12 @@ class AgentRole:
 
     @property
     def visible_tools(self) -> frozenset[str]:
-        """Every tool this role's sessions may see: its grants and its ungranted visible tools."""
+        """The grants plus the ungranted visible tools.
+
+        This is the set tool_surface treats as shown when it derives the role's
+        catalogue and situational-built-in deny. A session under
+        bypassPermissions also sees every other built-in it is not denied.
+        """
         return frozenset(self.allowed_tools) | self.ungranted_visible_tools
 
     @property
@@ -134,6 +139,12 @@ class AgentRole:
     def denies_every_tool(self) -> bool:
         """Whether this role denies every tool: its disallowed_tools holds '*'."""
         return '*' in self.disallowed_tools
+
+    @property
+    def declared_disallowed_tools(self) -> list[str]:
+        """The denies this role's constructor declared, without the derived surface deny."""
+        tools = self.disallowed_tools
+        return list(tools.declared) if isinstance(tools, RoleDenies) else list(tools)
 
     @property
     def strict_mcp_scope(self) -> bool:
@@ -192,8 +203,10 @@ class AgentRole:
 
         Then, unless the role denies every tool, appends the tool-surface deny
         (orchestrator/src/orchestrator/agents/tool_surface.py::role_denies) to
-        disallowed_tools. The derivation is idempotent, so
-        dataclasses.replace never duplicates it.
+        disallowed_tools. The result is a RoleDenies that remembers the
+        declared part, and the derivation starts from that part, so
+        dataclasses.replace re-derives the deny from the new visible set
+        instead of keeping the old one.
         """
         unknown_families = self.mcp_families - _FAMILY_TOOL_PREFIXES.keys()
         if unknown_families:

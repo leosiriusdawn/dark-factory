@@ -17,6 +17,7 @@ from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE, McpServer, id_visible_
 
 __all__ = [
     'SITUATIONAL_BUILTIN_TOOLS',
+    'RoleDenies',
     'catalogue_tools_named_in',
     'role_denies',
     'surface_denies',
@@ -30,6 +31,22 @@ SITUATIONAL_BUILTIN_TOOLS: tuple[str, ...] = ('Glob',)
 _CATALOGUE_ID_RE = re.compile(
     r'mcp__(?:' + '|'.join(re.escape(s.value) for s in McpServer) + r')__[A-Za-z0-9_]+'
 )
+
+
+class RoleDenies(list[str]):
+    """A role's full deny list that remembers which entries the role declared.
+
+    It is the list dispatch passes to ``--disallowed-tools``. ``declared`` is
+    the part the role's constructor passed. AgentRole.__post_init__ derives
+    from ``declared`` again whenever it is handed a RoleDenies, so a
+    ``dataclasses.replace`` that widens a role's visible set drops the newly
+    visible tool from the deny and does not blame the caller for a deny it
+    never declared.
+    """
+
+    def __init__(self, tools: Sequence[str], *, declared: Sequence[str]) -> None:
+        super().__init__(tools)
+        self.declared: tuple[str, ...] = tuple(declared)
 
 
 def surface_denies(visible: Collection[str]) -> tuple[str, ...]:
@@ -58,8 +75,12 @@ def role_denies(
     allowed_tools: Collection[str],
     ungranted_visible_tools: Collection[str],
     declared_denies: Sequence[str],
-) -> list[str]:
+) -> RoleDenies:
     """The role's full deny list: its declared denies, then its surface denies.
+
+    A RoleDenies passed as *declared_denies* contributes only its ``declared``
+    part, so deriving again from a role's own result re-derives instead of
+    treating the earlier surface deny as declared.
 
     Raises ValueError when an ungranted visible tool is not a catalogue id, when
     a visible catalogue id or a kept situational built-in is also declared
@@ -74,6 +95,8 @@ def role_denies(
             f'shared/src/shared/mcp_tool_catalogue.py; not catalogued: {unknown}. '
             f'Fix the spelling, or catalogue the tool first.'
         )
+    if isinstance(declared_denies, RoleDenies):
+        declared_denies = declared_denies.declared
     visible = frozenset(allowed_tools) | frozenset(ungranted_visible_tools)
     shown = {t for t in known if id_visible_in(t, visible)}
     shown.update(t for t in SITUATIONAL_BUILTIN_TOOLS if t in visible)
@@ -94,4 +117,4 @@ def role_denies(
             f'(orchestrator/src/orchestrator/agents/role_tool_surfaces.py), '
             f'or reword the prompt.'
         )
-    return denies
+    return RoleDenies(denies, declared=declared_denies)

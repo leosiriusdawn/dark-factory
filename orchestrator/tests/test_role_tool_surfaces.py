@@ -64,6 +64,32 @@ class TestAgentRoleDerivesItsDeny:
             == probe.disallowed_tools
         )
 
+    def test_replace_granting_a_hidden_tool_drops_it_from_the_deny(self) -> None:
+        probe = _probe(disallowed_tools=['Edit'])
+        widened = dataclasses.replace(probe, allowed_tools=[*probe.allowed_tools, 'Glob'])
+        assert 'Glob' not in widened.disallowed_tools
+        assert 'Edit' in widened.disallowed_tools
+
+    def test_replace_adding_an_ungranted_visible_tool_drops_it_from_the_deny(self) -> None:
+        probe = _probe()
+        widened = dataclasses.replace(
+            probe,
+            ungranted_visible_tools=probe.ungranted_visible_tools
+            | {'mcp__fused-memory__delete_memory'},
+        )
+        assert 'mcp__fused-memory__delete_memory' not in widened.disallowed_tools
+
+    def test_replace_narrowing_a_grant_hides_it_again(self) -> None:
+        probe = _probe(allowed_tools=['Read', 'Glob', 'mcp__fused-memory__search'])
+        narrowed = dataclasses.replace(probe, allowed_tools=['Read'])
+        assert 'Glob' in narrowed.disallowed_tools
+        assert 'mcp__fused-memory__search' in narrowed.disallowed_tools
+
+    def test_declared_disallowed_tools_excludes_the_derived_deny(self) -> None:
+        probe = _probe(disallowed_tools=['Edit', 'Write'])
+        assert probe.declared_disallowed_tools == ['Edit', 'Write']
+        assert dataclasses.replace(probe).declared_disallowed_tools == ['Edit', 'Write']
+
 
 class TestAgentRoleRejectsALyingSurface:
     def test_prompt_naming_a_hidden_tool_raises(self) -> None:
