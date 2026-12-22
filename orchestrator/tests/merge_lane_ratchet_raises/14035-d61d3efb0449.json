@@ -1,0 +1,24 @@
+{
+  "task_id": "14035",
+  "reason": "Net-additive: a docs-lane request now rides the code pipeline while it is busy (task 14035, Leo's ruling 2026-12-14). The new pure busy/idle rule docs_landing.py::docs_route raises docs_landing.py cognitive 27->32; inflight_verify.py::_narrow_gate_base, which offers a docs-lane rider no narrow base, raises inflight_verify.py cognitive 87->88; total:cognitive follows (6736->6742). The worker's _docs_route fact-gatherer and the merge_dequeued docs_route field carry the rule, and chain_snapshot and _fresh_dequeue_offer lose their docs exclusions.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/docs_landing.py",
+      "baseline": 27,
+      "current": 32
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py",
+      "baseline": 87,
+      "current": 88
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6736,
+      "current": 6742
+    }
+  ]
+}
