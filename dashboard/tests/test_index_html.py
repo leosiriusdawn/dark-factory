@@ -192,7 +192,7 @@ def test_react_cdn_tags_load_one_version_of_the_production_build(index_html_body
 # ---------------------------------------------------------------------------
 
 _MARKED_TAG = '<script src="https://unpkg.com/marked@x/y.js"></script>'
-_TAB_TASKS_TAG = '<script src="/static/redux/tab_tasks.jsx?v=9"></script>'
+_TAB_TASKS_TAG = '<script src="/static/redux/tab_tasks.jsx"></script>'
 
 _FIND_SCRIPT_POSITION_CASES = [
     # (a) marked-then-tab_tasks: correct load order
@@ -348,7 +348,7 @@ def test_load_order_assertion_fires_on_deferred_tab_tasks(
     """
     cdn_tag = '<script src="https://unpkg.com/marked@x/y.js"></script>'
     bad_tab_tasks_tag = (
-        f'<script src="/static/redux/tab_tasks.jsx?v=9" '
+        f'<script src="/static/redux/tab_tasks.jsx" '
         f'{extra_attrs}></script>'
     )
     body = cdn_tag + bad_tab_tasks_tag
