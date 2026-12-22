@@ -21,9 +21,11 @@ from collections.abc import Iterator, Mapping, Sequence
 from enum import Enum
 from itertools import product
 from pathlib import Path
+from types import MappingProxyType
 from typing import NamedTuple
 
 import pytest
+from shared.ratchet import Enumeration
 
 SOURCE_TEXT_HELPER_MODULES = frozenset({'_jsx_source_helpers', '_app_jsx_source', '_lock_chip_matrix'})
 # index.html script-tag helpers that OQ-3 keeps, so importing them is not an offence.
@@ -408,6 +410,75 @@ def served_script_fixtures(conftest_source: str) -> frozenset[str]:
         for _, function in _read_offences(ast.parse(conftest_source))
         if function is not None
     )
+
+
+TESTS_DIR = Path(__file__).resolve().parent
+# The guard and its seeded violator, which name helpers and redux paths on purpose.
+EXCLUDED = frozenset({'test_no_frontend_source_assertions.py', 'fixtures/source_text_assertion_seeded.py'})
+_EXCLUDED_SUBTREE = 'js/'
+PARAMS = {
+    'rule': 'S22 C6',
+    'scope': 'every .py under dashboard/tests except js/, the guard and its seeded fixture',
+}
+_UNREADABLE = (OSError, UnicodeDecodeError, SyntaxError)
+
+
+class Measurement(NamedTuple):
+    """The offending modules as a ratchet enumeration, why each offends, and what was read."""
+
+    enumeration: Enumeration
+    offences: Mapping[str, tuple[Offence, ...]]
+    scanned: tuple[str, ...]
+
+
+def _is_scanned(key: str) -> bool:
+    return not key.startswith(_EXCLUDED_SUBTREE) and key not in EXCLUDED
+
+
+def _module_offences(path: Path, fixtures: frozenset[str]) -> tuple[Offence, ...]:
+    found = offences(path.read_text(encoding='utf-8'), fixtures=fixtures)
+    if path.stem in SOURCE_TEXT_HELPER_MODULES:
+        return (Offence(1, Clause.HELPER, 'is a source-text helper module'), *found)
+    return found
+
+
+def measure(tests_dir: Path) -> Measurement:
+    """Every scanned module under *tests_dir* that reads frontend source text, counted once.
+
+    Keys are POSIX paths relative to *tests_dir*. A module that cannot be read or
+    parsed is named in ``unreadable`` and makes the enumeration incomplete, so a
+    ratchet comparison refuses rather than passing.
+    """
+    unreadable: list[str] = []
+    fixtures: frozenset[str] = frozenset()
+    conftest = tests_dir / 'conftest.py'
+    if conftest.exists():
+        try:
+            fixtures = served_script_fixtures(conftest.read_text(encoding='utf-8'))
+        except _UNREADABLE:
+            unreadable.append('conftest.py')
+    found: dict[str, tuple[Offence, ...]] = {}
+    scanned: list[str] = []
+    for path in sorted(tests_dir.rglob('*.py')):
+        key = path.relative_to(tests_dir).as_posix()
+        if not _is_scanned(key):
+            continue
+        scanned.append(key)
+        try:
+            module_offences = _module_offences(path, fixtures)
+        except _UNREADABLE:
+            unreadable.append(key)
+            continue
+        if module_offences:
+            found[key] = module_offences
+    skipped = tuple(dict.fromkeys(unreadable))
+    enumeration = Enumeration(
+        counts={key: 1 for key in found},
+        params=PARAMS,
+        complete=not skipped,
+        unreadable=skipped,
+    )
+    return Measurement(enumeration, MappingProxyType(found), tuple(scanned))
 
 
 _REDUX ="REDUX = Path(__file__).resolve().parents[1] / 'src' / 'dashboard' / 'static' / 'redux'\n"
