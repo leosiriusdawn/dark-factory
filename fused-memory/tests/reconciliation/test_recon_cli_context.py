@@ -48,9 +48,6 @@ from fused_memory.reconciliation.cli_stage_runner import (
     STAGE3_DISALLOWED,
 )
 from fused_memory.reconciliation.judge import Judge
-from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
-from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
-from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
 from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -152,19 +149,19 @@ def _denied_builtins_named(prompt: str, disallowed: list[str]) -> set[str]:
 
 
 @pytest.mark.parametrize(
-    ('stage_cls', 'prompt'),
-    [
-        (MemoryConsolidator, STAGE1_SYSTEM_PROMPT),
-        (TaskKnowledgeSync, build_stage2_system_prompt('dark_factory')),
-        (IntegrityCheck, STAGE3_SYSTEM_PROMPT),
-    ],
+    'stage_cls',
+    [MemoryConsolidator, TaskKnowledgeSync, IntegrityCheck],
     ids=['stage1', 'stage2', 'stage3'],
 )
-def test_no_stage_prompt_names_a_builtin_its_stage_denies(stage_cls, prompt):
-    """A role is never told to call a tool its session does not have (PRD §5 contract 3)."""
-    disallowed = build_stage(stage_cls, mock_stage_deps()).get_disallowed_tools()
+def test_no_stage_prompt_names_a_builtin_its_stage_denies(stage_cls):
+    """A role is never told to call a tool its session does not have (PRD §5 contract 3).
 
-    named = _denied_builtins_named(prompt, disallowed)
+    Both sides come from the one built stage, the prompt and the deny list it
+    actually sends.
+    """
+    stage = build_stage(stage_cls, mock_stage_deps())
+
+    named = _denied_builtins_named(stage.get_system_prompt(), stage.get_disallowed_tools())
 
     assert not named, f'{stage_cls.__name__} prompt names built-ins its stage denies: {sorted(named)}'
 

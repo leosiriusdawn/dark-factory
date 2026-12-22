@@ -490,13 +490,14 @@ class TestDisallowedToolLists:
         as reviewed-and-safe.  A new tool fails here until a human decides
         which bucket it belongs in.  Adding a name to ``_REVIEWED_STAGE_SAFE``
         is that decision; it is not a formality.
+
+        The connected set is read off the class flag; that the flag is what
+        decides the MCP config is TestMcpConfig's boundary row.
         """
         connected = {
             cls
             for cls in (MemoryConsolidator, TaskKnowledgeSync, IntegrityCheck)
-            if 'escalation' in build_stage(
-                cls, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp',
-            )._build_mcp_config()['mcpServers']
+            if cls.CONNECTS_ESCALATION_SERVER
         }
         assert connected == {TaskKnowledgeSync}
 
@@ -831,6 +832,21 @@ class TestEscalationBoundaryNote:
                 f'{label} must not carry the build_stage2_system_prompt sentinel'
             )
 
+    @pytest.mark.parametrize('stage_cls', [MemoryConsolidator, TaskKnowledgeSync, IntegrityCheck])
+    def test_a_stage_prompt_renders_the_clause_its_connection_flag_implies(self, stage_cls):
+        """The sanctioned-action clause follows BaseStage.CONNECTS_ESCALATION_SERVER.
+
+        Each stage prompt picks its clause with a hard-coded ``can_escalate``,
+        while the connection is the class flag. The no-action clause states
+        that the stage has no ``mcp__escalation__*`` connection, so a flag
+        flipped without the prompt would make the prompt false.
+        """
+        connected = stage_cls.CONNECTS_ESCALATION_SERVER
+        prompt = build_stage(stage_cls, _mock_stage_deps()).get_system_prompt()
+
+        assert render_escalation_boundary_note(can_escalate=connected) in prompt
+        assert render_escalation_boundary_note(can_escalate=not connected) not in prompt
+
     def test_stage1_and_stage3_prompts_never_name_the_escalation_write_tool(self):
         """A stage with no sanctioned escalation action must not be told about one.
 
@@ -1069,9 +1085,17 @@ class TestMcpConfig:
         assert 'mcpServers' in config
         assert 'fused-memory' in config['mcpServers']
 
-    def test_mcp_config_no_escalation_by_default(self, stage):
-        config = stage._build_mcp_config()
-        assert 'escalation' not in config['mcpServers']
+    def test_mcp_config_no_escalation_by_default(self):
+        """The connecting stage still gets no server when no URL is configured.
+
+        Built as TaskKnowledgeSync, the one class that sets
+        CONNECTS_ESCALATION_SERVER, so this fails if the URL half of
+        BaseStage._build_mcp_config's gate is dropped; the Stage 1/3 row below
+        fails if the flag half is.
+        """
+        stage = build_stage(TaskKnowledgeSync, _mock_stage_deps())
+
+        assert 'escalation' not in stage._build_mcp_config()['mcpServers']
 
     @pytest.mark.parametrize('stage_cls', [MemoryConsolidator, IntegrityCheck])
     def test_stage1_and_stage3_get_no_escalation_server_with_a_url_configured(self, stage_cls):
