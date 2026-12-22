@@ -59,7 +59,7 @@ from dashboard.background_loops import PRODUCTION_LOOPS, BackgroundLoops
 from dashboard.config import DashboardConfig
 from dashboard.data import mcp_client
 from dashboard.data.db import DbPool
-from dashboard.data.ttl_cache import reap_detached_refreshes
+from dashboard.data.ttl_cache import CacheRegistry, install_caches, reap_detached_refreshes
 from dashboard.loops import BurndownStore, MetricsStore, QualityStore
 from dashboard.static_assets import RevalidatingStaticFiles, revalidating_page
 
@@ -275,14 +275,21 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     resulting invariant in full;
     ``dashboard/tests/test_lifespan_resource_binding.py`` pins it.
 
+    **The caches are app-scoped**: startup builds a fresh
+    ``CacheRegistry``, installs it (``ttl_cache.py::install_caches``) and
+    parks it on ``app.state.caches``, every time and never restoring on exit,
+    so of overlapping lifespans the one entered last is the one readers see.
+
     **Shutdown also reaps detached cache refreshes**, which are the one thing
-    it ends that this lifespan did not open.  ``TTLCache`` instances are
-    module-level and so process-global: a bypass refresh its caller abandoned
-    runs on as its own task, and is deliberately never cancelled while the
-    process runs, because a late store still heals the key for whoever asks
-    next.  No one asks next after shutdown, while the task still pins a
-    connection on the ``http_client`` closed below — and, the caches being
-    global, it outlives this app into the next one.  See
+    it ends that this lifespan did not open.  A bypass refresh its caller
+    abandoned runs on as its own task, and is deliberately never cancelled
+    while the process runs, because a late store still heals the key for
+    whoever asks next.  No one asks next after shutdown, while the task still
+    pins a connection on the ``http_client`` closed below, and nothing else
+    ends it: it outlives this app into the next one.  The reap reaches every
+    live cache through ``ttl_cache``'s enrolment, whichever registry built it,
+    since the registry a bypass's cache belongs to may already have been
+    replaced by a later lifespan.  See
     ``dashboard/src/dashboard/data/ttl_cache.py::TTLCache.cancel_live_bypasses``
     for why that reap is scoped to the running event loop.
 
@@ -305,6 +312,9 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     app.state.config = config
     install_clock(app, live_clock)
     install_asset_build(app, AssetBuild.at_start(_redux_dir))
+    registry = CacheRegistry.build()
+    install_caches(registry)
+    app.state.caches = registry
     http_client = httpx.AsyncClient(
         follow_redirects=True,
         limits=_build_http_limits(config),

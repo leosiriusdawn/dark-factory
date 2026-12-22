@@ -5,9 +5,12 @@ the cache's abandon-don't-cancel policy deliberately never cancels it while
 the process runs, since a late store still heals the key for the next caller.
 ``lifespan``'s shutdown, though, cancels exactly the tasks it started itself —
 the burndown and metrics samplers (when ``config.samplers_enabled``) and the
-``http_pool`` orphan reaper — so a bypass started under one app outlives it: the caches are
-module-level and so process-global, and it keeps pinning a connection on an
-``httpx.AsyncClient`` that is about to be closed.
+``http_pool`` orphan reaper — so a bypass started under one app outlives it:
+the registry its cache belongs to may already have been replaced by a later
+lifespan, and nothing else ends the task, which keeps pinning a connection on
+an ``httpx.AsyncClient`` that is about to be closed. The reap therefore reaches
+every live cache, whichever registry built it, as the ad-hoc cache built here
+shows.
 
 In this suite that is not merely a leak. Every ``TestClient(app)`` runs a fresh
 event loop in its own thread, so a task surviving one lifespan is still pending
@@ -121,9 +124,9 @@ class TestLifespanReapsDetachedBypassRefreshes:
         assert wedge.cancelled.is_set(), (
             'a bypass refresh still in flight at shutdown must be cancelled by '
             'the lifespan that spawned it. Left running it pins a connection on '
-            'a client about to close, and — since TTLCaches are process-global '
-            'while event loops are not — survives into the next test file, '
-            'where its loop is already closed'
+            'a client about to close, and — since a cache outlives the registry '
+            'that built it while an event loop does not — survives into the next '
+            'test file, where its loop is already closed'
         )
 
     async def test_the_reap_lands_before_the_shared_client_is_closed(
