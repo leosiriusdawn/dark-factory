@@ -29,6 +29,10 @@ whole-tree gate blocks every merge and trains reviewers to bless rows unread,
 so doubt resolves to silence (the task 4891 convention); the seeded fixtures in
 ``test_shared_leaf_spellings.py`` prove each family still fires on its literal
 form.
+
+Shell files are read as literal lines, see :func:`shell_findings`. Each family
+keeps its line pattern beside its Python matcher in one family table, so adding
+a family is one row.
 """
 
 from __future__ import annotations
@@ -63,6 +67,7 @@ __all__ = [
     'finding_keys',
     'in_scope',
     'python_findings',
+    'shell_findings',
 ]
 
 
@@ -288,25 +293,54 @@ class _OnNode(NamedTuple):
 class _Rule(NamedTuple):
     home: str
     python: _OnTemplate | _OnNode
+    shell: re.Pattern[str]
 
 
-def _store_rule(match: TemplateMatcher) -> _Rule:
-    return _Rule(_SHARED + 'project_layout.py', _OnTemplate(match))
+_PROJECT_LAYOUT_HOME = _SHARED + 'project_layout.py'
 
+
+def _directory_store_rule(relpath: str) -> _Rule:
+    """In a shell line: *relpath* after the line start, '/', a quote, '=', ':' or a blank."""
+    line = re.compile(r'(?:^|[/\'"=:\s])' + re.escape(relpath) + r'(?![\w.-])')
+    return _Rule(_PROJECT_LAYOUT_HOME, _OnTemplate(_directory_store(relpath)), line)
+
+
+def _file_store_rule(store: Callable[[StrPath], object]) -> _Rule:
+    """In a shell line: '/<name>' not followed by a word character or '.'."""
+    name = _store_name(store)
+    line = re.compile('/' + re.escape(name) + r'(?![\w.])')
+    return _Rule(_PROJECT_LAYOUT_HOME, _OnTemplate(_file_store(name)), line)
+
+
+_MERGE_LINE = re.compile(re.escape(_MERGE_HEAD) + r'(?:[\w.-]+/|\$\{?\w+\}?' + re.escape(_MERGE_JOINER) + ')')
+_RECON_STAGE_LINE = re.compile(
+    '|'.join(rf'\^{re.escape(prefix)}|{re.escape(prefix)}\*' for prefix in _RECON_STAGE_PREFIXES)
+)
+_QUOTE = r'\\?["\']'
+_ERROR_TYPE_LINE = re.compile(
+    re.escape(_ERROR_TYPE) + r'["\'\]]*\s*[!=]=\s*' + _QUOTE + _CLASS_NAME.pattern + _QUOTE
+)
+_HANDSHAKE_LINE = re.compile(''.join(rf'(?=.*\b{key}\b)' for key in sorted(_HANDSHAKE_KEYS)))
 
 _RULES: Mapping[Family, _Rule] = MappingProxyType({
-    Family.ESCALATION_QUEUE_PATH: _store_rule(_directory_store(ESCALATION_QUEUE_RELPATH)),
-    Family.RECONCILIATION_ESCALATION_QUEUE_PATH: _store_rule(_directory_store(RECONCILIATION_ESCALATION_QUEUE_RELPATH)),
-    Family.RUNS_DB_PATH: _store_rule(_file_store(_store_name(runs_db))),
-    Family.TASKS_DB_PATH: _store_rule(_file_store(_store_name(tasks_db))),
-    Family.SCHEDULER_STATE_JSON_PATH: _store_rule(_file_store(_store_name(scheduler_state_json))),
-    Family.SCHEDULER_OVERRIDES_DB_PATH: _store_rule(_file_store(_store_name(scheduler_overrides_db))),
-    Family.PARK_EVICTION_REQUESTS_DB_PATH: _store_rule(_file_store(_store_name(park_eviction_requests_db))),
-    Family.MERGE_SUBJECT: _Rule(_SHARED + 'merge_subject.py', _OnTemplate(_merge_subject)),
-    Family.RECON_STAGE_PREFIX: _Rule(_SHARED + 'agent_identity.py', _OnNode(ast.Call, _recon_stage_prefix)),
-    Family.ERROR_TYPE_LITERAL: _Rule(_SHARED + 'mcp_envelope.py', _OnNode(ast.Compare, _error_type_literal)),
-    Family.MCP_INITIALIZE_HANDSHAKE: _Rule(_SHARED + 'mcp_session.py', _OnNode(ast.Dict, _mcp_initialize_handshake)),
-    Family.OVERRIDE_STORE_DDL: _Rule(_SHARED + 'scheduler_overrides.py', _OnTemplate(_override_store_ddl)),
+    Family.ESCALATION_QUEUE_PATH: _directory_store_rule(ESCALATION_QUEUE_RELPATH),
+    Family.RECONCILIATION_ESCALATION_QUEUE_PATH: _directory_store_rule(RECONCILIATION_ESCALATION_QUEUE_RELPATH),
+    Family.RUNS_DB_PATH: _file_store_rule(runs_db),
+    Family.TASKS_DB_PATH: _file_store_rule(tasks_db),
+    Family.SCHEDULER_STATE_JSON_PATH: _file_store_rule(scheduler_state_json),
+    Family.SCHEDULER_OVERRIDES_DB_PATH: _file_store_rule(scheduler_overrides_db),
+    Family.PARK_EVICTION_REQUESTS_DB_PATH: _file_store_rule(park_eviction_requests_db),
+    Family.MERGE_SUBJECT: _Rule(_SHARED + 'merge_subject.py', _OnTemplate(_merge_subject), _MERGE_LINE),
+    Family.RECON_STAGE_PREFIX: _Rule(
+        _SHARED + 'agent_identity.py', _OnNode(ast.Call, _recon_stage_prefix), _RECON_STAGE_LINE
+    ),
+    Family.ERROR_TYPE_LITERAL: _Rule(
+        _SHARED + 'mcp_envelope.py', _OnNode(ast.Compare, _error_type_literal), _ERROR_TYPE_LINE
+    ),
+    Family.MCP_INITIALIZE_HANDSHAKE: _Rule(
+        _SHARED + 'mcp_session.py', _OnNode(ast.Dict, _mcp_initialize_handshake), _HANDSHAKE_LINE
+    ),
+    Family.OVERRIDE_STORE_DDL: _Rule(_SHARED + 'scheduler_overrides.py', _OnTemplate(_override_store_ddl), _DDL),
 })
 
 #: Each family's home: the one module allowed to spell its fact.
@@ -395,6 +429,23 @@ def python_findings(relpath: str, tree: ast.Module) -> list[Finding]:
             for family, node_match in _NODE_RULES.get(node_type, ()):
                 add(node, family, node_match(node))
     return [entry[-1] for entry in sorted(found, key=lambda entry: entry[:3])]
+
+
+def shell_findings(relpath: str, text: str) -> list[Finding]:
+    """Every second spelling in a shell script's lines; a line whose first non-blank is '#' is skipped.
+
+    A line matching a family's pattern is one finding of that family however
+    often it matches, and the finding's literal is the stripped line.
+    """
+    findings: list[Finding] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        for family, rule in _RULES.items():
+            if relpath != rule.home and rule.shell.search(line):
+                findings.append(Finding(relpath, number, family, stripped))
+    return findings
 
 
 # --------------------------------------------------------------------------- #
