@@ -392,3 +392,98 @@ class TestQueueLandingIndex:
         assert [e.id for e in results] == ['esc-9177-1']
         asked = [call.args[1] for call in get.call_args_list]
         assert 'esc-9177-2' not in asked, asked
+
+
+# --------------------------------------------------------------------------
+# get_task_history: live records plus what was pruned
+# --------------------------------------------------------------------------
+
+_PRUNED_AT = '2026-12-22T00:00:00+00:00'
+
+
+class TestTaskHistory:
+    """``EscalationQueue.get_task_history``: the default read plus the task's tombstones."""
+
+    def _seed(self, queue: EscalationQueue) -> None:
+        queue.submit(_esc('esc-9177-1', level=0))
+        queue.submit(_esc('esc-9177-2', level=1))
+        queue.resolve('esc-9177-2', 'handled')
+        queue.submit(_esc('esc-other-1', task_id='other'))
+
+    def test_records_are_the_default_read(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        self._seed(queue)
+        for level in (None, 0, 1, 2):
+            history = queue.get_task_history('9177', level=level)
+            assert [e.to_json() for e in history.records] == [
+                e.to_json() for e in queue.get_by_task('9177', level=level)
+            ], level
+
+    def test_pruned_holds_the_tasks_tombstones_once_each(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        self._seed(queue)
+        gone = [_tombstone('esc-9177-8', level=0), _tombstone('esc-9177-9', level=2)]
+        index = _index_of(queue)
+        index.append_tombstones(gone)
+        index.append_tombstones([gone[0]])  # a duplicate line for one id
+        index.append_tombstones([_tombstone('esc-other-9', task_id='other')])
+
+        history = queue.get_task_history('9177')
+
+        assert history.pruned == tuple(gone)
+        assert all(isinstance(t, IndexTombstone) for t in history.pruned)
+        attr = 'id'
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(history.pruned[0], attr, 'x')
+
+    def test_a_tombstone_for_a_live_record_is_not_reported_pruned(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        self._seed(queue)
+        _index_of(queue).append_tombstones([_tombstone('esc-9177-1')])
+
+        history = queue.get_task_history('9177')
+
+        assert 'esc-9177-1' in {e.id for e in history.records}
+        assert history.pruned == ()
+
+    def test_level_filters_tombstones_on_their_own_level(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        self._seed(queue)
+        never_indexed = _tombstone('esc-9177-7', level=1)
+        assert 'esc-9177-7' not in {e.id for e in _index_of(queue).read('9177').entries}
+        _index_of(queue).append_tombstones([
+            _tombstone('esc-9177-8', level=0), never_indexed, _tombstone('esc-9177-9', level=2),
+        ])
+
+        history = queue.get_task_history('9177', level=1)
+
+        assert history.pruned == (never_indexed,)
+        assert [e.id for e in history.records] == ['esc-9177-2']
+
+    def test_a_task_with_no_index_file_has_an_empty_history(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        assert queue.get_task_history('never-filed') == queue_module.TaskHistory((), ())
+
+    def test_a_record_moved_mid_read_is_a_record_not_pruned(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        queue.submit(_esc('esc-9177-1'))
+        queue.submit(_esc('esc-9177-2', status='resolved'))
+        doomed = queue.queue_dir / 'esc-9177-2.json'
+        flaky = relocating_read_text(doomed, queue.queue_dir / 'archive' / '2026-12-22')
+
+        with patch.object(Path, 'read_text', flaky):
+            history = queue.get_task_history('9177')
+
+        assert sorted(e.id for e in history.records) == ['esc-9177-1', 'esc-9177-2']
+        assert history.pruned == ()
+        assert not doomed.exists()
+
+    def test_task_history_is_frozen_with_tuple_fields(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'queue')
+        self._seed(queue)
+        _index_of(queue).append_tombstones([_tombstone('esc-9177-9')])
+        history = queue.get_task_history('9177')
+        assert isinstance(history.records, tuple) and isinstance(history.pruned, tuple)
+        attr = 'records'
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(history, attr, ())
