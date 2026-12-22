@@ -9,39 +9,61 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
-import pathlib
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
+from _tree_scan import (
+    ORCHESTRATOR_SRC,
+    ORCHESTRATOR_SRC_DIR,
+    TREE_PASS_XDIST_GROUP,
+    ParsedModule,
+    TreeAnalysis,
+    TreePass,
+)
 from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 
-import orchestrator
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.roles import ROLES, AgentRole, reviewers_for
 from orchestrator.agents.tool_surface import catalogue_tools_named_in, named_surfaces
 
-_ORCHESTRATOR_SRC = pathlib.Path(orchestrator.__file__).resolve().parent
+# Finding the declare_surface modules reads the orchestrator source, so this module
+# takes the shared tree pass: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
+pytestmark = [
+    pytest.mark.whole_tree_guard,
+    pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
+]
 
 
-def _surface_declaring_modules() -> list[str]:
-    """Every orchestrator module whose source calls declare_surface(, by dotted name."""
+def _declares_a_surface(module: ParsedModule) -> bool:
+    return module.may_name('declare_surface(')
+
+
+ANALYSIS = TreeAnalysis(name=Path(__file__).stem, files=ORCHESTRATOR_SRC, extract=_declares_a_surface)
+TREE_ANALYSES = (ANALYSIS,)
+
+
+@pytest.fixture
+def surface_modules(tree_pass: TreePass) -> list[str]:
+    """Every orchestrator module whose source calls declare_surface(, by dotted name, imported.
+
+    Importing each declaring module records its surfaces in named_surfaces().
+    """
+    facts = tree_pass.facts(ANALYSIS)
+    assert facts, 'the tree pass examined no orchestrator source'
+    package_parent = ORCHESTRATOR_SRC_DIR.resolve().parent
     modules = []
-    for path in sorted(_ORCHESTRATOR_SRC.rglob('*.py')):
-        if path.name == 'tool_surface.py' and path.parent.name == 'agents':
+    for path, declares in facts.items():
+        if not declares or (path.name == 'tool_surface.py' and path.parent.name == 'agents'):
             continue
-        if 'declare_surface(' in path.read_text(encoding='utf-8'):
-            parts = path.relative_to(_ORCHESTRATOR_SRC.parent).with_suffix('').parts
-            modules.append('.'.join(parts))
+        parts = path.relative_to(package_parent).with_suffix('').parts
+        modules.append('.'.join(parts))
+    for module in modules:
+        importlib.import_module(module)
     return modules
-
-
-# Importing each declaring module records its surfaces in named_surfaces().
-_SURFACE_MODULES = _surface_declaring_modules()
-for _module in _SURFACE_MODULES:
-    importlib.import_module(_module)
 
 
 def _probe(**overrides) -> AgentRole:
@@ -181,15 +203,17 @@ def _all_visible_sets() -> list[frozenset[str]]:
     ]
 
 
+@pytest.mark.medium
 class TestEveryCatalogueToolIsPlaced:
     """PRD §5 contract 2 / boundary row 3."""
 
-    def test_the_non_role_surfaces_are_declared(self) -> None:
-        assert 'orchestrator.harness' in _SURFACE_MODULES
-        assert 'orchestrator.dry_run_unblock' in _SURFACE_MODULES
+    def test_the_non_role_surfaces_are_declared(self, surface_modules: list[str]) -> None:
+        assert 'orchestrator.harness' in surface_modules
+        assert 'orchestrator.dry_run_unblock' in surface_modules
         assert {'watcher', 'investigator'} <= set(named_surfaces())
-        assert all(m in sys.modules for m in _SURFACE_MODULES)
+        assert all(m in sys.modules for m in surface_modules)
 
+    @pytest.mark.usefixtures('surface_modules')
     def test_no_tool_is_unhomed(self) -> None:
         unhomed = MCP_TOOL_CATALOGUE.unhomed(_all_visible_sets())
         assert unhomed == (), (
@@ -198,6 +222,7 @@ class TestEveryCatalogueToolIsPlaced:
             'shared/src/shared/mcp_tool_catalogue.py::OPERATOR_ONLY'
         )
 
+    @pytest.mark.usefixtures('surface_modules')
     def test_no_operator_only_tool_is_visible(self) -> None:
         shown = MCP_TOOL_CATALOGUE.operator_only_but_visible(_all_visible_sets())
         assert shown == (), (
