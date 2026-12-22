@@ -821,6 +821,68 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
             """,
             id='served-scripts-listed-by-index-html',
         ),
+        pytest.param(
+            _REDUX
+            + textwrap.dedent(
+                """
+                for i, path in enumerate(sorted(REDUX.glob('*.jsx'))):
+                    path.read_text()
+                """
+            ),
+            id='unpacked-from-enumerate-over-a-glob',
+        ),
+        pytest.param(
+            _REDUX
+            + textwrap.dedent(
+                """
+                FILES = {'tabs': REDUX / 'tabs.jsx'}
+                for name, path in FILES.items():
+                    path.read_text()
+                """
+            ),
+            id='unpacked-from-dict-items',
+        ),
+        pytest.param(
+            _REDUX
+            + textwrap.dedent(
+                """
+                FILES = {'tabs': REDUX / 'tabs.jsx'}
+                [p.read_text() for _, p in FILES.items()]
+                """
+            ),
+            id='unpacked-in-a-comprehension',
+        ),
+        pytest.param(
+            _REDUX
+            + textwrap.dedent(
+                """
+                NAMES = ['tabs.jsx']
+                for n, p in zip(NAMES, [REDUX / n for n in NAMES]):
+                    p.read_text()
+                """
+            ),
+            id='unpacked-from-zip',
+        ),
+        pytest.param(
+            _REDUX
+            + textwrap.dedent(
+                """
+                name, path = 'tabs', REDUX / 'tabs.jsx'
+                path.read_text()
+                """
+            ),
+            id='assignment-unpacking',
+        ),
+        pytest.param(
+            _REDUX
+            + textwrap.dedent(
+                """
+                first, *rest = sorted(REDUX.glob('*.jsx'))
+                rest[0].read_text()
+                """
+            ),
+            id='starred-unpacking',
+        ),
     ],
 )
 def test_reading_a_frontend_script_offends(source: str) -> None:
@@ -1052,6 +1114,13 @@ def test_a_read_through_a_pytest_injected_value_offends(source: str, script: str
         pytest.param("client.get('/static/redux/styles.css').text\n", id='stylesheet'),
         pytest.param("client.get('/static/redux/index.html').text\n", id='index-html'),
         pytest.param("(tmp_path / 'app.jsx').read_text()\n", id='tmp-tree-jsx'),
+        pytest.param(
+            """
+            for name, path in {'a': tmp_path / 'x.jsx'}.items():
+                path.read_text()
+            """,
+            id='tmp-tree-jsx-unpacked',
+        ),
         pytest.param(
             'from _jsx_source_helpers import ScriptTagCollector, assert_script_loads_before\n',
             id='index-html-script-tag-helpers',
