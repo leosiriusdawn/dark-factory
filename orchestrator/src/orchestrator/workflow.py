@@ -13282,9 +13282,19 @@ class TaskWorkflow:
         if n == 0:
             return []
         fail_safe = [NOT_SETTLED] * n
+        # Best-effort ([] on failure): the tool-less adjudicator reads the
+        # branch's own commits from its prompt instead of `git log` (task 14135).
+        # The harness's WIP safety commits are dropped: they say nothing about
+        # whether a prior suggestion was applied.
+        branch_commits = [
+            (c['sha'], c['subject']) for c in await self._detect_committed_branch_work()
+            if not is_wip_safety_commit(c['subject'])
+        ]
 
         async def build_prompt() -> str:
-            return build_resettled_adjudicator_prompt(current_list, prior_settled)
+            return build_resettled_adjudicator_prompt(
+                current_list, prior_settled, branch_commits=branch_commits,
+            )
 
         schema = {
             'type': 'object',

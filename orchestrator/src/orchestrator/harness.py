@@ -854,6 +854,7 @@ _IDLE_POLL_LOG_SECS: float = 180.0
 # granted level set, regardless of which tools the client attempted to call.
 # See plans/escalation-connection-capability-guard-prd.md task alpha (2041,
 # server-side enforcement) and task beta (2042, this header wiring).
+# invoke_agent denies the uncalled built-ins (shared/src/shared/uncalled_builtins.py::UNCALLED_BUILTIN_TOOLS) for every spawn.
 _WATCHER_ALLOWED_TOOLS: list[str] = [
     'Read',
     'Glob',
@@ -873,16 +874,6 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
     'Bash(git rev-parse:*)',
     'Bash(git branch:*)',
     'Bash(git ls-files:*)',
-    # Subagent delegation for deep RCA on hard/investigation-class items
-    # (task 2629): the sonnet top-level rotation spawns an opus subagent via
-    # the Task tool for read-only deep-dive investigation feeding
-    # promote_to_l2 (see SKILL.md "Delegating deep RCA to an opus subagent").
-    # The spawned subagent inherits this same allowed/disallowed-tools
-    # posture, so it cannot edit code or touch main regardless of its prompt.
-    # Covered by
-    # TestWatcherAllowedTools.test_required_tool_is_granted_and_not_disallowed
-    # — keep in lockstep with that test if this entry ever moves or is removed.
-    'Task',
     # Escalation MCP: read + autonomous resolve + L1→L2 promotion
     # (promote_to_l2 is needed by the consumer-per-level contract so the
     # watcher can escalate out-of-scope L1s directly to a human L2 stream)
@@ -933,8 +924,6 @@ _WATCHER_DISALLOWED_TOOLS: list[str] = [
     'Bash(git clean:*)',
     'Bash(git merge:*)',
     'Bash(git rebase:*)',
-    # Unscoped on purpose: removes the tool from the CLI registry, so no skill loads; SKILL.md invokes none.
-    'Skill',
 ]
 
 

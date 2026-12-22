@@ -89,7 +89,7 @@ The rule exists because a rotation once promoted a false critical on a sanctione
 
 ## Shallow-by-default → Deepen-on-signal RCA
 
-RCA stays **shallow** until escalations carry signals of a common cause. Deepening costs context budget — the top-level rotation now runs on sonnet/high-effort (task 2629), sized for cheap mechanical triage on a quiet queue, under a $50/day ceiling. When a signal below does call for deepening, delegate the deep dive itself to an opus subagent (see [Delegating deep RCA to an opus subagent](#delegating-deep-rca-to-an-opus-subagent)) rather than deepening in the top-level context.
+RCA stays **shallow** until escalations carry signals of a common cause. Deepening costs context budget — the top-level rotation now runs on sonnet/high-effort (task 2629), sized for cheap mechanical triage on a quiet queue, under a $50/day ceiling. When a signal below does call for deepening, investigate with the [read-only investigation toolset](#read-only-investigation-toolset) in your own context, and if that cannot confirm the cause, promote to L2 with what you have (see [Deep RCA: promote with what you have](#deep-rca-promote-with-what-you-have)).
 
 ### When to deepen
 
@@ -136,13 +136,9 @@ The filing pair `mcp__fused-memory__submit_task` / `mcp__fused-memory__resolve_t
 
 **You do NOT have** `df`, `systemctl`, `docker`, `kill`, or any host-health tool — you form infra hypotheses from symptom patterns only.
 
-### Delegating deep RCA to an opus subagent
+### Deep RCA: promote with what you have
 
-The top-level rotation runs on sonnet (task 2629) to keep the common case — mechanical triage on a quiet queue — cheap. When a [deepen-on-signal](#when-to-deepen) trigger fires, or an escalation is otherwise hard or investigation-class, spawn an **opus** subagent via the `Task` tool to do the deep RCA rather than deepening in your own (sonnet) context. This keeps the top-level rotation cheap and orchestration-only while still getting opus-quality reasoning exactly where it's needed.
-
-- **Scope the subagent to read-only investigation only.** Its job is RCA and hypothesis formation feeding `promote_to_l2` — gathering evidence with the same [read-only investigation toolset](#read-only-investigation-toolset) above (`Read`/`Glob`/`Grep`, `git log`/`diff`/`show`/`status`, the fused-memory task/search reads, the escalation-record and merge-state reads) and returning a root-cause hypothesis, supporting evidence, and candidate options as its final message.
-- **The subagent inherits every Hard Constraint verbatim.** It must NOT make code edits (no `Edit`/`Write`), NOT touch the merge queue or infra, and NOT perform any main-ref recovery move — those stay forbidden and are promoted to L2 exactly as if you had investigated it yourself. State these constraints explicitly in the subagent's prompt; do not assume a subagent infers them.
-- **You still make the `promote_to_l2` call.** The subagent's findings come back as data, not as an action — you (the top-level rotation) fold them into `root_cause`/`evidence`/`options` and call `promote_to_l2` yourself. The subagent never calls escalation-mutating tools.
+The rotation has no subagent tool (task 14135), so a deep dive cannot be delegated. When a [deepen-on-signal](#when-to-deepen) trigger fires, or an escalation is otherwise hard or investigation-class, investigate with the [read-only investigation toolset](#read-only-investigation-toolset) in your own context. If that does not confirm the cause, call `promote_to_l2` with what you have: the hypothesis as `root_cause`, the evidence gathered so far as `evidence`, and the candidate `options`. Never stall a drain on a deep dive; a human reads the L2 and can deepen it.
 
 ### Hypothesis formation
 

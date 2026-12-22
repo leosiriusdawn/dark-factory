@@ -18,12 +18,11 @@ kwargs-capture pattern that step reuses).
 
 from __future__ import annotations
 
-import dataclasses
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _dispatch_argv import UNCALLED_BUILTINS, assert_uncalled_builtins_denied, claude_argv
+from _dispatch_argv import assert_uncalled_builtins_denied, invoke_agent_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.claude_argv import no_mcp_servers_config
@@ -344,42 +343,6 @@ class TestInverseCapabilityInvariant:
         )
 
 
-class TestEveryRoleDeniesTheUncalledBuiltins:
-    """Construction appends the six built-ins no dispatched role calls to
-    every role's disallowed_tools (task 10451)."""
-
-    def test_a_bare_role_denies_all_six(self):
-        role = AgentRole(name='probe', system_prompt='x')
-
-        assert set(role.disallowed_tools) == UNCALLED_BUILTINS
-
-    def test_a_role_own_denies_come_first_in_order(self):
-        role = AgentRole(name='probe', system_prompt='x', disallowed_tools=['Edit', 'Write'])
-
-        assert role.disallowed_tools[:2] == ['Edit', 'Write']
-        assert set(role.disallowed_tools[2:]) == UNCALLED_BUILTINS
-        assert len(role.disallowed_tools) == 2 + len(UNCALLED_BUILTINS)
-
-    def test_dataclasses_replace_adds_no_duplicate(self):
-        role = AgentRole(name='probe', system_prompt='x', disallowed_tools=['Edit'])
-
-        for copy in (
-            dataclasses.replace(role),
-            dataclasses.replace(role, disallowed_tools=role.disallowed_tools),
-        ):
-            assert copy.disallowed_tools == role.disallowed_tools
-
-    @pytest.mark.parametrize(
-        'role',
-        [*ROLES.values(), RESETTLED_ADJUDICATOR, BLOCKER_SEVERITY_CHECKER],
-        ids=[*ROLES, RESETTLED_ADJUDICATOR.name, BLOCKER_SEVERITY_CHECKER.name],
-    )
-    def test_every_shipped_role_denies_all_six(self, role):
-        missing = sorted(UNCALLED_BUILTINS - set(role.disallowed_tools))
-
-        assert not missing, f'{role.name}: disallowed_tools lacks {missing!r}'
-
-
 # ---------------------------------------------------------------------------
 # TestInvokeDerivesGatingFromRole fixtures — mirrors
 # test_workflow_status_on_resume.py's git_repo/config/git_ops/task_assignment
@@ -429,6 +392,21 @@ def task_assignment() -> TaskAssignment:
     )
 
 
+async def _probe_workflow(config, git_ops, task_assignment, mcp=None):
+    """Create the task's worktree and a TaskWorkflow over it; return (workflow, cwd)."""
+    wt_info = await git_ops.create_worktree(task_assignment.task_id)
+    workflow = TaskWorkflow(
+        assignment=task_assignment,
+        config=config,
+        git_ops=git_ops,
+        scheduler=FakeScheduler(),  # type: ignore[arg-type]
+        briefing=FakeBriefing(),  # type: ignore[arg-type]
+        mcp=mcp if mcp is not None else FakeMcp(),
+    )
+    workflow.artifacts = None
+    return workflow, wt_info.path
+
+
 async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None):
     """Build a TaskWorkflow, patch invoke_with_cap_retry, invoke workflow._invoke(role, ...).
 
@@ -441,20 +419,9 @@ async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None):
     to distinguish "server added alongside an existing one" from "server is
     the only one".
     """
-    wt_info = await git_ops.create_worktree(task_assignment.task_id)
-    cwd = wt_info.path
-
     config.sandbox.enabled = True
 
-    workflow = TaskWorkflow(
-        assignment=task_assignment,
-        config=config,
-        git_ops=git_ops,
-        scheduler=FakeScheduler(),  # type: ignore[arg-type]
-        briefing=FakeBriefing(),  # type: ignore[arg-type]
-        mcp=mcp if mcp is not None else FakeMcp(),
-    )
-    workflow.artifacts = None
+    workflow, cwd = await _probe_workflow(config, git_ops, task_assignment, mcp)
 
     with patch(
         'orchestrator.workflow.invoke_with_cap_retry',
@@ -877,18 +844,27 @@ def _roles_invoke_dispatches() -> list:
     return list(unique.values())
 
 
+def _tool_using_dispatches() -> list:
+    """The _roles_invoke_dispatches roles that do not deny '*'.
+
+    A '*' role's wildcard registry filter (`--tools ''`) supersedes the six
+    names; TestResettledAdjudicatorSpawn pins that argv instead.
+    """
+    return [p for p in _roles_invoke_dispatches() if '*' not in p.values[0].disallowed_tools]
+
+
 @pytest.mark.asyncio
 class TestInvokeArgvDeniesTheUncalledBuiltins:
     """The deny reaches the CLI argv TaskWorkflow._invoke's kwargs render to,
-    not only the role attribute (task 10451)."""
+    not only the role attribute (task 10451); invoke_agent adds it (task 14135)."""
 
-    @pytest.mark.parametrize('role', _roles_invoke_dispatches())
+    @pytest.mark.parametrize('role', _tool_using_dispatches())
     async def test_dispatched_argv_denies_the_uncalled_builtins(
         self, role, config, git_ops, task_assignment,
     ):
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
-        assert_uncalled_builtins_denied(claude_argv(call_kwargs), role.name)
+        assert_uncalled_builtins_denied(await invoke_agent_argv(call_kwargs), role.name)
 
 
 @pytest.mark.asyncio
@@ -916,6 +892,73 @@ class TestInvokeForwardsClaudeMdSwitch:
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
         assert call_kwargs['claude_md_in_system_prompt'] is expected
+
+
+class TestWildcardDenyRoleScope:
+    """A role denying every tool has no MCP surface to keep, and edits nothing (task 14135)."""
+
+    def test_a_wildcard_deny_role_is_strict_and_edits_nothing(self):
+        # The ambient mcp__ grant makes this role non-strict without '*' (the
+        # control below), so strictness here comes from denies_every_tool.
+        role = AgentRole(
+            name='probe', system_prompt='x',
+            allowed_tools=['mcp__ambient-probe__*'], disallowed_tools=['*'],
+        )
+
+        assert role.strict_mcp_scope is True
+        assert role.edits_files is False
+
+    def test_an_ambient_grant_role_without_the_wildcard_stays_non_strict(self):
+        role = AgentRole(name='probe_bare', system_prompt='x', allowed_tools=['mcp__ambient-probe__*'])
+
+        assert role.strict_mcp_scope is False
+
+
+@pytest.mark.asyncio
+class TestResettledAdjudicatorSpawn:
+    """The adjudicator spawns as an MCP-closed, no-tool judge (task 14135),
+    keeping task 4277's isolation without the project's strict_mcp_config opt-in
+    (the config fixture sets it False)."""
+
+    async def _adjudicate_kwargs(self, config, git_ops, task_assignment) -> dict:
+        workflow, cwd = await _probe_workflow(config, git_ops, task_assignment)
+        workflow.worktree = cwd
+        suggestion = {
+            'severity': 'suggestion', 'location': 'lib/x.py:1', 'category': 'coverage',
+            'description': 'd', 'suggested_fix': 'f',
+        }
+        with patch(
+            'orchestrator.workflow.invoke_with_cap_retry',
+            new_callable=AsyncMock,
+            return_value=AgentResult(
+                success=True, output='',
+                structured_output={'decisions': [{'index': 0, 'decision': 'not_settled'}]},
+            ),
+        ) as mock_cap_retry:
+            await workflow._adjudicate_resettled([suggestion], [])
+
+        assert mock_cap_retry.await_args is not None, 'adjudicator never dispatched'
+        return dict(mock_cap_retry.await_args.kwargs)
+
+    async def test_the_dispatch_is_mcp_closed_with_a_schema(
+        self, config, git_ops, task_assignment,
+    ):
+        kwargs = await self._adjudicate_kwargs(config, git_ops, task_assignment)
+
+        assert kwargs['mcp_config'] == no_mcp_servers_config()
+        assert kwargs['strict_mcp_config'] is True
+        assert kwargs['output_schema'] is not None
+
+    async def test_the_argv_is_the_no_tool_judge_shape(self, config, git_ops, task_assignment):
+        argv = await invoke_agent_argv(
+            await self._adjudicate_kwargs(config, git_ops, task_assignment),
+        )
+
+        assert argv[argv.index('--tools') + 1] == ''
+        assert '--strict-mcp-config' in argv
+        assert '--json-schema' in argv
+        assert '--disallowed-tools' not in argv
+        assert '--allowed-tools' not in argv
 
 
 @pytest.mark.asyncio
