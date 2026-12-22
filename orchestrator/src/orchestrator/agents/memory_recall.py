@@ -48,6 +48,7 @@ from orchestrator.mcp_lifecycle import (
     tool_error_text,
     tool_text_blocks,
 )
+from orchestrator.streaks import StreakCounter
 
 logger = logging.getLogger(__name__)
 
@@ -1122,8 +1123,8 @@ class MemoryRecall:
     def __init__(self, memory_url: str, project_id: str):
         self._memory_url = memory_url
         self._project_id = project_id
-        self._outage_streak = 0
-        """Consecutive dispatches whose recall produced nothing at all.
+        self._outages = StreakCounter()
+        """Consecutive dispatches whose recall produced nothing at all, keyed None.
 
         Counted across every workflow this process serves, because the
         question is about the shared SERVICE; any dispatch that recalled
@@ -1252,12 +1253,12 @@ class MemoryRecall:
     def _note_outage(self, outage: bool) -> None:
         """Track the outage streak; log ERROR whenever it reaches a multiple of the threshold."""
         if not outage:
-            self._outage_streak = 0
+            self._outages.clear(None)
             return
-        self._outage_streak += 1
-        if self._outage_streak % MEMORY_OUTAGE_STREAK_THRESHOLD == 0:
+        count = self._outages.bump(None)
+        if count % MEMORY_OUTAGE_STREAK_THRESHOLD == 0:
             logger.error(
-                f'MemoryRecall: {self._outage_streak} consecutive dispatches recalled '
+                f'MemoryRecall: {count} consecutive dispatches recalled '
                 f'no memory at all for {self._project_id!r} — the memory service looks '
                 'unavailable, and every briefing since the streak began was assembled '
                 'without it'
