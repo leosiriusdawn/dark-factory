@@ -415,6 +415,7 @@ async def test_a_delta_the_guard_does_not_read_lands_on_ill_formed_stored_metada
 
 
 @pytest.mark.asyncio
+@pytest.mark.defect('review:9195:b536874e0204')
 async def test_an_x_finding_run_delta_on_a_trigger_chain_carrier_is_refused(seam: _Seam):
     """(f) every key the guard reads triggers it: a chain task must not carry x_finding_run."""
     stored = {
