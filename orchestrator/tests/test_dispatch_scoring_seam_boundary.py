@@ -256,6 +256,7 @@ def _assert_every_release_matches_an_acquire(world: _SeamWorld, era_one: _LockBo
         assert not over_released, f'{era} released more often than it acquired: {over_released}'
     assert dict(era_one.held) == {world.id_of('S'): ('hot.py',)}, 'era 1 died holding S'
     assert era_one.acquired - era_one.released == _held_pairs(era_one.held)
+    assert era_two.acquired[(world.id_of('S'), 'hot.py')] == 1, "era 2 re-acquired S's lock, so its books are not empty"
     assert era_two.acquired - era_two.released == Counter()
     assert dict(era_two.held) == {}
 
