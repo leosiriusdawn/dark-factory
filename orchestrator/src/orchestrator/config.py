@@ -6442,6 +6442,16 @@ class OrchestratorConfig(BaseSettings):
             'dispatch candidates ends the episode.'
         ),
     )
+    passed_over_event_stride: int = Field(
+        default=100,
+        ge=1,
+        description=(
+            'task_passed_over is emitted each time a task\'s passed-over count '
+            'reaches a multiple of this stride. The state snapshot\'s '
+            'passed_over_counts carries every count regardless. Observability '
+            'only, never a dispatch-policy input (PRD C8, INV-4).'
+        ),
+    )
 
     # Escalation-watcher subprocess supervisor (AFK hardening, task 1326).
     # Keeps a fresh escalation-watcher-auto agent alive across multi-day AFK
@@ -8475,6 +8485,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'pin_blocked_emit_interval_secs',
         # park_refused cadence (task 6328): the same flat, tick-time read.
         'park_refused_emit_interval_secs',
+        # passed-over event stride (task 3825): flat, read from self.config at each emission.
+        'passed_over_event_stride',
         # Digest + EWA breaker knobs (task 4559).  Explicit literals for the
         # same reason as the backfill_* group above: these are FLAT top-level
         # fields, not a submodel, so _submodel_leaf_paths does not apply.
