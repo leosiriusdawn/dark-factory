@@ -9,7 +9,7 @@ the count-axis behaviour of both charts is tested that way in
 answer for executable chart math is extraction into a plain-JS classic script
 (``spark_path.js`` +
 ``dashboard/tests/js/spark_path.test.mjs``), but that costs a new ``<script>``
-tag, a ``?v=`` registration, load-order pins in ``test_index_html.py`` and
+tag, load-order pins in ``test_index_html.py`` and
 registration in ``classic_script_scope.test.mjs`` — disproportionate for a
 two-token WIRING fix.  Pure source assertions, though, could only ever prove the
 TEXT changed, never that the axis actually reads 0/25/50/75/100%.
