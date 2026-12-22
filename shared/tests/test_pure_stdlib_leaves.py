@@ -106,6 +106,7 @@ PURE_STDLIB_LEAVES = (
     'quality_series.summary',
     'ratchet',
     'reify_checkout',
+    'route_rejection',
     'runs_read',
     'runs_read.events',
     'runs_read.fixture',

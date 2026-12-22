@@ -34,7 +34,7 @@ import argparse
 import json
 import sqlite3
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,28 +44,12 @@ import _checkout as _checkout
 from _report_stats import WINDOW_GRAMMAR, parse_instant, parse_window
 from shared.invocation_attempts import invocation_key_sql_sync, returned_attempt_sql_sync
 from shared.project_layout import default_project_root, runs_db
+from shared.route_rejection import MODEL_REJECTIONS, RouteRejection
 
 
 def default_runs_db() -> Path:
     """The main checkout's runs.db: data/ is gitignored, so no task worktree has a live store."""
     return runs_db(default_project_root())
-
-
-# orchestrator/src/orchestrator/routing.py::model_rejection_reason returns
-# exactly these four; resolve_route namespaces each as "<layer>:<reason>"
-# before appending it to the decision's `rejected` list.  Kept here as the one
-# place the vocabulary is written down.
-#
-# NOT included, deliberately: 'model-not-in-ladder'.  resolve_route appends that
-# one when a '+N' ladder-relative spec cannot be resolved, BEFORE any candidate
-# model is formed or validated — so it is not evidence that a model was
-# attempted and refused, which is the only thing this audit reads rejections for.
-MODEL_REJECTION_REASONS = frozenset({
-    'model-not-in-allowlist',
-    'model-ceiling-exhausted',
-    'model-ceiling-unevaluated',
-    'model-capacity-exhausted',
-})
 
 
 def connect_ro(path: str | Path) -> sqlite3.Connection:
@@ -126,21 +110,45 @@ def _loads_object(raw: Any) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _is_model_rejection(entry: Any) -> bool:
-    """True when *entry* is a ``"<layer>:<reason>"`` naming a model rejection.
+@dataclass(frozen=True)
+class DecodedRejections:
+    """One payload's rejections, decoded, with what could not be."""
 
-    CAVEAT, and it decides the shape of this whole check: the producer's
-    rejection string names the LAYER and the REASON but never the candidate
-    MODEL (routing.py::resolve_route appends ``f'config:{reason}'`` and
-    friends).  So a rejection cannot be attributed to a particular model from
-    the event payload alone.  This audit therefore reports every model
-    rejection on every role and leaves attribution to the reader — deliberately
-    over-inclusive, because the failure that matters is missing one.
+    rejections: tuple[RouteRejection, ...]
+    legacy: bool
+    undecodable: int
+
+
+def decode_rejections(payload: Mapping[str, Any]) -> DecodedRejections:
+    """Decode a `routing_decision` payload's rejections into values.
+
+    A payload carrying a ``rejections`` list was written after S25 λ: each
+    entry is decoded by ``RouteRejection.from_dict`` and names its refused
+    model. Any other payload is LEGACY: its rendered ``rejected`` strings go
+    through ``RouteRejection.parse_legacy``, the one string decoder of the
+    vocabulary, so every model is None. An entry that decodes to nothing is
+    counted, never raised on (plans/review-all-s25-scripts-instruments-prd.md D8).
     """
-    if not isinstance(entry, str):
-        return False
-    _, _, reason = entry.rpartition(':')
-    return reason in MODEL_REJECTION_REASONS
+    structured = payload.get('rejections')
+    decoded: list[RouteRejection] = []
+    undecodable = 0
+    if isinstance(structured, list):
+        for entry in structured:
+            try:
+                if not isinstance(entry, Mapping):
+                    raise ValueError(f'not a mapping: {entry!r}')
+                decoded.append(RouteRejection.from_dict(entry))
+            except ValueError:
+                undecodable += 1
+        return DecodedRejections(tuple(decoded), legacy=False, undecodable=undecodable)
+    rejected = payload.get('rejected')
+    for entry in rejected if isinstance(rejected, list) else ():
+        rejection = RouteRejection.parse_legacy(entry) if isinstance(entry, str) else None
+        if rejection is None:
+            undecodable += 1
+        else:
+            decoded.append(rejection)
+    return DecodedRejections(tuple(decoded), legacy=True, undecodable=undecodable)
 
 
 @dataclass(frozen=True)
@@ -157,22 +165,52 @@ class RoutingSelection:
 
 @dataclass(frozen=True)
 class RoutingRejection:
-    """One decision that recorded a model rejection, and what it resolved to instead."""
+    """One decision that rejected the audited model, and what it resolved to instead.
+
+    ``legacy`` is True when the row predates structured rejections, so every
+    rejection on it has model None: it could not be attributed to a model.
+    """
 
     timestamp: str
     task_id: str | None
     role: str
     resolved_model: str
-    reasons: tuple[str, ...]
+    rejections: tuple[RouteRejection, ...]
+    legacy: bool
 
 
 @dataclass(frozen=True)
 class RoutingScan:
-    """What the resolver DECIDED since a given moment (task checks 1 and 3)."""
+    """What the resolver DECIDED since a given moment (task checks 1 and 3).
+
+    ``legacy_rows`` counts every decision in the window that carried no
+    structured ``rejections``, whether or not it rejected anything, so "no
+    structured rows yet" never reads as "zero rejections".
+    ``undecodable_entries`` counts rejection entries that decoded to nothing.
+    """
 
     selections: tuple[RoutingSelection, ...]
     rejections: tuple[RoutingRejection, ...]
     skipped_rows: int
+    legacy_rows: int
+    undecodable_entries: int
+
+
+UNATTRIBUTED = 'unattributed'
+UNATTRIBUTED_LEGACY = 'unattributed (legacy row)'
+
+
+def refused_model_cell(rejection: RoutingRejection) -> str:
+    """The models *rejection* refused, as one table cell; a legacy row names none."""
+    if rejection.legacy:
+        return UNATTRIBUTED_LEGACY
+    return ', '.join(r.model or UNATTRIBUTED for r in rejection.rejections)
+
+
+def rejection_coverage_line(legacy_rows: int, undecodable_entries: int) -> str:
+    """The line saying how many routing rows could not be attributed or decoded."""
+    return (f'Legacy rows: {legacy_rows} (rejections not attributed to a model); '
+            f'undecodable rejection entries: {undecodable_entries}')
 
 
 def scan_routing_decisions(
@@ -191,8 +229,15 @@ def scan_routing_decisions(
     REJECTIONS span ALL roles, not just the roles that selected *model*: a
     rejection is recorded on a decision that then resolved to a DIFFERENT
     model, so filtering to selections would systematically miss every rejection
-    there is.  See :func:`_is_model_rejection` for why they cannot be filtered
-    to *model* itself.
+    there is.  They are attributed by field: a decoded rejection is kept when
+    its reason is in ``MODEL_REJECTIONS`` (a ladder miss formed no candidate,
+    so it is not one) and it names *model*.  A structured rejection naming no
+    model refused a malformed candidate (an empty or non-str model, see
+    orchestrator/src/orchestrator/routing.py::_refusal), which is never
+    *model*, so it is not kept.  A legacy row names no model (see
+    :func:`decode_rejections`): its model rejections are kept unattributed,
+    deliberately over-inclusive because the failure that matters is missing
+    one, and every legacy row is counted in ``legacy_rows``.
     """
     bounds, params = _time_bounds('timestamp', since, until)
     cursor = conn.execute(
@@ -202,7 +247,7 @@ def scan_routing_decisions(
     )
     selections: list[RoutingSelection] = []
     rejections: list[RoutingRejection] = []
-    skipped = 0
+    skipped = legacy_rows = undecodable = 0
     for timestamp, task_id, raw in cursor:
         payload = _loads_object(raw)
         if payload is None:
@@ -219,30 +264,40 @@ def scan_routing_decisions(
                 rule_id=payload.get('rule_id'),
                 routing_tier=payload.get('routing_tier'),
             ))
-        rejected = payload.get('rejected')
-        reasons = tuple(
-            entry for entry in rejected if _is_model_rejection(entry)
-        ) if isinstance(rejected, list) else ()
-        if reasons:
+        decoded = decode_rejections(payload)
+        legacy_rows += int(decoded.legacy)
+        undecodable += decoded.undecodable
+        refused = tuple(
+            r for r in decoded.rejections
+            if r.reason in MODEL_REJECTIONS
+            and (r.model == model or (decoded.legacy and r.model is None))
+        )
+        if refused:
             rejections.append(RoutingRejection(
                 timestamp=timestamp,
                 task_id=task_id,
                 role=role,
                 resolved_model=resolved,
-                reasons=reasons,
+                rejections=refused,
+                legacy=decoded.legacy,
             ))
     return RoutingScan(
         selections=tuple(selections),
         rejections=tuple(rejections),
         skipped_rows=skipped,
+        legacy_rows=legacy_rows,
+        undecodable_entries=undecodable,
     )
 
 
 # timeouts.<role>, from orchestrator/src/orchestrator/defaults.yaml::timeouts.
-# Passed IN rather than read from config: scripts/tests/ imports no first-party
-# package (see the comment on dark-factory-orchestrator.yaml::test_command —
-# "scripts/tests/ imports no first-party package"), so importing orchestrator
-# config here would break test collection outright.  `--role-ceiling
+# Passed IN rather than read from config.  Importing orchestrator is not what
+# stops it: scripts/review_model_admission.py imports the orchestrator.merge_lane
+# facade, and scripts/tests/ collects it under the same `uv run --project
+# shared` runtime, so import from orchestrator rather than copying a value when
+# one is needed here.  This audit reads only the stores it is pointed at
+# (--runs-db), not the audited project's own dark-factory-orchestrator.yaml,
+# whose timeouts.<role> may override the stock default.  `--role-ceiling
 # <role>=<secs>` overrides an entry at the command line, so auditing a role
 # whose timeouts.<role> differs needs no edit to this file.
 #
@@ -1054,13 +1109,16 @@ def render_markdown(result: AuditResult) -> str:
         [(s.timestamp, s.task_id or '-', s.role, s.source_layer, s.rule_id or '-',
           s.routing_tier) for s in result.routing.selections],
     )
-    out += ['', f'Rejections naming a model, any role, {span}:', '']
+    out += ['', f'Rejections of `{model}`, any role, {span}:', '']
     out += markdown_table(
-        ['timestamp', 'task', 'role', 'resolved to', 'reasons'],
-        [(r.timestamp, r.task_id or '-', r.role, r.resolved_model, ', '.join(r.reasons))
+        ['timestamp', 'task', 'role', 'resolved to', 'rejections', 'refused model'],
+        [(r.timestamp, r.task_id or '-', r.role, r.resolved_model,
+          ', '.join(x.render() for x in r.rejections), refused_model_cell(r))
          for r in result.routing.rejections],
     )
-    out += ['', f'Unparseable payloads skipped: {result.routing.skipped_rows}', '']
+    out += ['', f'Unparseable payloads skipped: {result.routing.skipped_rows}', '',
+            rejection_coverage_line(result.routing.legacy_rows,
+                                    result.routing.undecodable_entries), '']
 
     out += [f'### 2. Invocations on `{model}` and how they ended, {span}', '']
     out += markdown_table(
