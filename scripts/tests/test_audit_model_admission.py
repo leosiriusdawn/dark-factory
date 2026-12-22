@@ -177,6 +177,29 @@ def test_a_structured_rejection_of_another_model_is_not_reported(runs_db):
     assert scan.rejections == ()
 
 
+def test_a_structured_rejection_naming_no_model_is_not_reported(runs_db):
+    """A structured row names no model only for a malformed candidate.
+
+    orchestrator/src/orchestrator/routing.py::_refusal records model None when a
+    rule or override model is empty or not a str. A model name is a non-empty
+    str, so that candidate is never the audited model. Only a legacy row's
+    rejections are kept without a model, because there none could be named.
+    """
+    runs_db.seed_event(
+        _at(hours=3), 'routing_decision', task_id='4512', role='merger',
+        data=_routing_payload(
+            role='merger', model='opus',
+            rejections=[_refused(RejectionReason.NOT_IN_ALLOWLIST, model=None)],
+        ),
+    )
+
+    scan = audit_model_admission.scan_routing_decisions(runs_db, model=FABLE, since=APPLY)
+
+    assert scan.rejections == ()
+    assert scan.legacy_rows == 0
+    assert scan.undecodable_entries == 0
+
+
 @pytest.mark.parametrize('reason', sorted(MODEL_REJECTIONS))
 def test_each_model_rejection_reason_naming_the_model_is_reported(runs_db, reason):
     runs_db.seed_event(

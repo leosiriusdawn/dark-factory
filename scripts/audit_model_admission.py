@@ -231,7 +231,10 @@ def scan_routing_decisions(
     model, so filtering to selections would systematically miss every rejection
     there is.  They are attributed by field: a decoded rejection is kept when
     its reason is in ``MODEL_REJECTIONS`` (a ladder miss formed no candidate,
-    so it is not one) and it names *model*.  A legacy row names no model (see
+    so it is not one) and it names *model*.  A structured rejection naming no
+    model refused a malformed candidate (an empty or non-str model, see
+    orchestrator/src/orchestrator/routing.py::_refusal), which is never
+    *model*, so it is not kept.  A legacy row names no model (see
     :func:`decode_rejections`): its model rejections are kept unattributed,
     deliberately over-inclusive because the failure that matters is missing
     one, and every legacy row is counted in ``legacy_rows``.
@@ -266,7 +269,8 @@ def scan_routing_decisions(
         undecodable += decoded.undecodable
         refused = tuple(
             r for r in decoded.rejections
-            if r.reason in MODEL_REJECTIONS and r.model in (model, None)
+            if r.reason in MODEL_REJECTIONS
+            and (r.model == model or (decoded.legacy and r.model is None))
         )
         if refused:
             rejections.append(RoutingRejection(
@@ -287,10 +291,13 @@ def scan_routing_decisions(
 
 
 # timeouts.<role>, from orchestrator/src/orchestrator/defaults.yaml::timeouts.
-# Passed IN rather than read from config: scripts/tests/ imports no first-party
-# package (see the comment on dark-factory-orchestrator.yaml::test_command —
-# "scripts/tests/ imports no first-party package"), so importing orchestrator
-# config here would break test collection outright.  `--role-ceiling
+# Passed IN rather than read from config.  Importing orchestrator is not what
+# stops it: scripts/review_model_admission.py imports the orchestrator.merge_lane
+# facade, and scripts/tests/ collects it under the same `uv run --project
+# shared` runtime, so import from orchestrator rather than copying a value when
+# one is needed here.  This audit reads only the stores it is pointed at
+# (--runs-db), not the audited project's own dark-factory-orchestrator.yaml,
+# whose timeouts.<role> may override the stock default.  `--role-ceiling
 # <role>=<secs>` overrides an entry at the command line, so auditing a role
 # whose timeouts.<role> differs needs no edit to this file.
 #
