@@ -1,7 +1,8 @@
 """Sweep tool: relocate resolved/dismissed escalations from queue root to archive.
 
 ``run_startup_sweep`` also runs the backfill pass (:func:`backfill_record_facts`),
-which gives legacy records the ``cascade_parent_id`` their shape implies, and,
+which gives legacy records the ``cascade_parent_id`` and ``filing_site`` their
+shape implies, and,
 first of all, pass 0 (:func:`backfill_landing_index`), which gives every record
 on disk with a task_id a line in the queue's landing index, so the archive tier
 of ``EscalationQueue.get_by_task`` can find records written by index-unaware
@@ -18,8 +19,9 @@ every id it moves or unlinks, re-checks under that lock, and treats ENOENT on
 the source as work a concurrent actor already did, not as a fault; a missing
 destination dated subdir is re-raised (see ``_source_vanished``).  The backfill
 pass locks each id it writes through the queue's own writers,
-``EscalationQueue.mark_held_by_parent`` and
-``EscalationQueue.mark_closed_by_cascade``, which re-read under the lock.  Pass 3
+``EscalationQueue.mark_held_by_parent``,
+``EscalationQueue.mark_closed_by_cascade`` and
+``EscalationQueue.mark_filing_site``, which re-read under the lock.  Pass 3
 (``escalation/src/escalation/archive.py::prune_archive``) removes whole dated
 subdirectories past retention, tombstoning each record in the landing index
 first, and takes no per-id lock; a subdir a concurrent prune removed first
@@ -43,10 +45,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import TypeVar
 
 from escalation import archive
+from escalation.categories import EscalationCategory
+from escalation.classify import DONE_STEP_COMMIT_SUGGESTED_ACTION, HARNESS_ROLE
 from escalation.landing_index import IndexEntry
-from escalation.models import TERMINAL_STATUSES, Escalation, ResolveAction
+from escalation.models import TERMINAL_STATUSES, Escalation, FilingSite, ResolveAction
 from escalation.queue import (
     SEQ_COUNTER_SUFFIX,
     EscalationQueue,
@@ -61,6 +66,8 @@ from escalation.scan import (
 )
 
 logger = logging.getLogger(__name__)
+
+_Fact = TypeVar('_Fact', bound=str)
 
 
 @dataclass
@@ -413,6 +420,8 @@ class BackfillCounts:
     attributed: int = 0
     # Pending members of a parked L2 given that L2.
     held: int = 0
+    # Pending legacy records given the filing_site their shape implies.
+    sited: int = 0
     # Writes that raised or met an unparseable record; each is logged by id.
     failed: int = 0
 
@@ -429,34 +438,56 @@ def _legacy_cascade_parent(resolved_by: object) -> str | None:
     return resolved_by.removeprefix(_LEGACY_CASCADE_PREFIX) or None
 
 
-def backfill_record_facts(queue: EscalationQueue) -> BackfillCounts:
-    """Give legacy records the ``cascade_parent_id`` their shape implies (S2 β1).
+def _legacy_filing_site(record: Escalation) -> FilingSite | None:
+    """The filing site a legacy record's shape implies, else None.
 
-    One unlocked pass over root and archive reads two legacy shapes: a
-    terminal record whose ``resolved_by`` is an ``l2-cascade:<id>``
-    attribution, and a pending parked L2 whose members were held only in
-    memory.  Each write goes through the queue's tier-gated, set-if-unset
-    writers, so the pass is idempotent and a member closed since the scan is
-    refused rather than mis-stamped.  A record a not-yet-restarted writer
-    leaves in the legacy format is picked up at the next start.
+    Only the done-step-commit orphan shape is read: no named consumer reads
+    filing_site on a legacy scope-divergence record.  The shape is composed
+    here from classify's constants rather than by calling
+    ``classify.py::is_done_step_commit_orphan``, which will read filing_site
+    itself, so this stays the one reader of the legacy discriminator.
     """
-    attributed = held = failed = 0
+    if (
+        record.agent_role == HARNESS_ROLE
+        and record.category == EscalationCategory.INFRA_ISSUE
+        and record.suggested_action == DONE_STEP_COMMIT_SUGGESTED_ACTION
+    ):
+        return FilingSite.DONE_STEP_COMMIT_ORPHAN
+    return None
 
-    def write(esc_id: str, parent: str, writer: Callable[[str, str], MutationResult]) -> bool:
+
+def backfill_record_facts(queue: EscalationQueue) -> BackfillCounts:
+    """Give legacy records the ``cascade_parent_id`` and ``filing_site`` their shape implies (S2 β1, γ).
+
+    One unlocked pass over root and archive reads three legacy shapes: a
+    terminal record whose ``resolved_by`` is an ``l2-cascade:<id>``
+    attribution, a pending parked L2 whose members were held only in
+    memory, and a pending done-step-commit orphan record (see
+    :func:`_legacy_filing_site`) with no ``filing_site``.  Each write goes
+    through the queue's tier-gated, set-if-unset writers, so the pass is
+    idempotent and a record closed since the scan is refused rather than
+    mis-stamped.  A record a not-yet-restarted writer leaves in the legacy
+    format is picked up at the next start.
+    """
+    attributed = held = sited = failed = 0
+
+    def write(
+        esc_id: str, fact: str, value: _Fact, writer: Callable[[str, _Fact], MutationResult],
+    ) -> bool:
         nonlocal failed
         try:
-            result = writer(esc_id, parent)
+            result = writer(esc_id, value)
         except Exception as exc:
             failed += 1
             logger.warning(
-                'backfill_record_facts: could not record parent %s on %s: %s', parent, esc_id, exc,
+                'backfill_record_facts: could not record %s %s on %s: %s', fact, value, esc_id, exc,
             )
             return False
         if result.outcome == 'unparseable':
             failed += 1
             logger.warning(
-                'backfill_record_facts: could not record parent %s on %s: record is unparseable',
-                parent, esc_id,
+                'backfill_record_facts: could not record %s %s on %s: record is unparseable',
+                fact, value, esc_id,
             )
         return result.outcome == 'mutated'
 
@@ -469,15 +500,19 @@ def backfill_record_facts(queue: EscalationQueue) -> BackfillCounts:
         if record.status in TERMINAL_STATUSES:
             parent = _legacy_cascade_parent(record.resolved_by)
             if record.cascade_parent_id is None and parent is not None:
-                attributed += write(record.id, parent, queue.mark_closed_by_cascade)
-        elif (
+                attributed += write(record.id, 'parent', parent, queue.mark_closed_by_cascade)
+            continue
+        site = _legacy_filing_site(record)
+        if record.filing_site is None and site is not None:
+            sited += write(record.id, 'filing_site', site, queue.mark_filing_site)
+        if (
             record.resolution_action is ResolveAction.PARK
             and record.resolution is not None
             and record.members
         ):
             for member_id in record.members:
-                held += write(member_id, record.id, queue.mark_held_by_parent)
-    return BackfillCounts(attributed=attributed, held=held, failed=failed)
+                held += write(member_id, 'parent', record.id, queue.mark_held_by_parent)
+    return BackfillCounts(attributed=attributed, held=held, sited=sited, failed=failed)
 
 
 def backfill_landing_index(queue_dir: Path) -> int:
@@ -630,7 +665,7 @@ def run_startup_sweep(
     logger.info(
         'Startup sweep %s: index_backfilled=%d archived=%d reconciled(root=%d archive=%d) '
         'loose_reaped=%d pruned_dirs=%d pruned_unparseable=%d orphan_locks=%d pending=%d skipped=%d '
-        'vanished=%d backfill(attributed=%d held=%d failed=%d); root: %d → %d',
+        'vanished=%d backfill(attributed=%d held=%d sited=%d failed=%d); root: %d → %d',
         'APPLIED' if apply else 'DRY-RUN',
         index_backfilled,
         sweep_report.archived,
@@ -645,6 +680,7 @@ def run_startup_sweep(
         sweep_report.skipped_vanished,
         backfill.attributed,
         backfill.held,
+        backfill.sited,
         backfill.failed,
         sweep_report.root_before,
         sweep_report.root_after,

@@ -64,6 +64,7 @@ from escalation.models import (
     STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
     EscalationStatus,
+    FilingSite,
     LateResolution,
     ResolutionEvent,
     ResolveAction,
@@ -362,6 +363,17 @@ def _set_cascade_parent_if_unset(parent_id: str) -> Callable[[Escalation], bool]
         if esc.cascade_parent_id is not None:
             return False
         esc.cascade_parent_id = parent_id
+        return True
+
+    return set_if_unset
+
+
+def _set_filing_site_if_unset(site: FilingSite) -> Callable[[Escalation], bool]:
+    """The mutate behind :meth:`EscalationQueue.mark_filing_site`: name *site* unless a site is already named."""
+    def set_if_unset(esc: Escalation) -> bool:
+        if esc.filing_site is not None:
+            return False
+        esc.filing_site = site
         return True
 
     return set_if_unset
@@ -1738,6 +1750,10 @@ class EscalationQueue:
     def mark_closed_by_cascade(self, member_id: str, parent_id: str) -> MutationResult:
         """Persist that terminal *member_id* was closed by *parent_id*'s cascade; a parent already named is kept."""
         return self._mutate_terminal(member_id, _set_cascade_parent_if_unset(parent_id))
+
+    def mark_filing_site(self, esc_id: str, site: FilingSite) -> MutationResult:
+        """Persist pending *esc_id*'s filing *site*; a site already named is kept."""
+        return self._mutate_pending(esc_id, _set_filing_site_if_unset(site))
 
     def submit_resolved(
         self,
