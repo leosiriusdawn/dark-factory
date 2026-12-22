@@ -2,8 +2,8 @@
 
 A sandboxed invocation's plan-tools and verdict-tools cannot write the main
 checkout's escalation queue, so each spools its markup escalation records under
-the task root. The unsandboxed orchestrator files them when the invocation ends, beside
-the transcript-archive producer hook and in the same shape: synchronous, run
+the task root. The unsandboxed orchestrator files them when the invocation ends, after
+the transcript-archive producer hook: on a worker thread, shielded so it runs
 on cancellation, never masking the in-flight outcome.
 
 Runs on the _invoke-probe fixtures of ``_invoke_probe_fixtures.py``: a

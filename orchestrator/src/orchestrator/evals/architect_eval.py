@@ -389,7 +389,7 @@ class _ArchitectCall:
             )
         finally:
             if dispatch.write_set is not None:
-                _deliver_plan_tools_outbox(artifacts, self.label)
+                await asyncio.to_thread(_deliver_plan_tools_outbox, artifacts, self.label)
         return result, artifacts
 
 
@@ -412,7 +412,12 @@ def _ensure_carve_outs(write_set: WriteSet, label: str) -> None:
 
 
 def _deliver_plan_tools_outbox(artifacts: TaskArtifacts, label: str) -> None:
-    """File what the sandboxed architect's plan-tools spooled; never masks the cell's outcome."""
+    """File what the sandboxed architect's plan-tools spooled; never masks the cell's outcome.
+
+    Run on a worker thread: the delivery files through the door's blocking
+    entry (``escalation/filing.py::EscalationFiler.file_blocking``), which
+    refuses a thread running an event loop.
+    """
     try:
         deliver_markup_outbox(artifacts)
     except Exception:
