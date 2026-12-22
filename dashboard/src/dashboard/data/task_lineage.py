@@ -130,8 +130,7 @@ class TaskLineage:
 
 
 _lineage: ServedRead[str, TaskLineage] = ServedRead(
-    ttl_seconds=lambda: LINEAGE_TTL_SECONDS,
-    freshness_bound_seconds=LINEAGE_FRESHNESS_BOUND_SECONDS,
+    TTLCache(CachePolicy(ttl_seconds=lambda: LINEAGE_TTL_SECONDS)),
 )
 _failed_reads: TTLCache[Datum[TaskLineage], str] = TTLCache(CachePolicy(
     ttl_seconds=lambda: LINEAGE_RETRY_SECONDS,
@@ -157,7 +156,9 @@ async def acquire_lineage(
         )
 
     return await _lineage.serve(
-        root, read_unless_failed, now=now, wait_seconds=LINEAGE_REQUEST_WAIT_SECONDS,
+        root, read_unless_failed, now=now,
+        freshness_bound_seconds=LINEAGE_FRESHNESS_BOUND_SECONDS,
+        wait_seconds=LINEAGE_REQUEST_WAIT_SECONDS,
     )
 
 

@@ -28,6 +28,7 @@ from shared.capability_manifest import CapabilityManifestDoc, load_capability_ma
 from dashboard.data.datum import Datum, DatumState, unknown_datum
 from dashboard.data.prd_view import PrdDocument, SidecarUnread, SignalCause
 from dashboard.data.served_read import ServedRead
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
 PRD_DOCUMENTS_TTL_SECONDS = 30.0
 """Age below which a root's documents are served without statting its files again."""
@@ -76,9 +77,7 @@ def _root_of(key: _DocumentsKey) -> str:
 
 
 _documents: ServedRead[_DocumentsKey, Mapping[str, PrdDocument]] = ServedRead(
-    ttl_seconds=lambda: PRD_DOCUMENTS_TTL_SECONDS,
-    freshness_bound_seconds=PRD_DOCUMENTS_FRESHNESS_BOUND_SECONDS,
-    last_good_slot=_root_of,
+    TTLCache(CachePolicy(ttl_seconds=lambda: PRD_DOCUMENTS_TTL_SECONDS)),
 )
 
 
@@ -118,7 +117,11 @@ async def read_prd_documents(
             reading.documents, now, DatumState.FRESH, None, PRD_DOCUMENTS_FRESHNESS_BOUND_SECONDS,
         )
 
-    return await _documents.serve((root, wanted), read, now=now, wait_seconds=wait_seconds)
+    return await _documents.serve(
+        (root, wanted), read, now=now,
+        freshness_bound_seconds=PRD_DOCUMENTS_FRESHNESS_BOUND_SECONDS,
+        wait_seconds=wait_seconds, last_good_slot=_root_of,
+    )
 
 
 def clear_prd_documents() -> None:

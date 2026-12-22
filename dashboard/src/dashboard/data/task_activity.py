@@ -35,6 +35,7 @@ from dashboard.data.datum import Datum, DatumState, unknown_datum
 from dashboard.data.prd_view import MOVING_WINDOW_DAYS, TaskActivity
 from dashboard.data.served_read import ServedRead
 from dashboard.data.task_ids import parse_task_id
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
 ACTIVITY_TTL_SECONDS = 60.0
 """Age below which a project's activity is served without reading its runs.db again."""
@@ -70,8 +71,7 @@ def activity_reads(now: datetime) -> ActivityReads:
 
 
 _activity: ServedRead[str, TaskActivity] = ServedRead(
-    ttl_seconds=lambda: ACTIVITY_TTL_SECONDS,
-    freshness_bound_seconds=ACTIVITY_FRESHNESS_BOUND_SECONDS,
+    TTLCache(CachePolicy(ttl_seconds=lambda: ACTIVITY_TTL_SECONDS)),
 )
 
 
@@ -109,7 +109,10 @@ async def acquire_activity(
                 ACTIVITY_FRESHNESS_BOUND_SECONDS,
             )
 
-    return await _activity.serve(str(project_root), read, now=now, wait_seconds=wait_seconds)
+    return await _activity.serve(
+        str(project_root), read, now=now,
+        freshness_bound_seconds=ACTIVITY_FRESHNESS_BOUND_SECONDS, wait_seconds=wait_seconds,
+    )
 
 
 def clear_activity_state() -> None:

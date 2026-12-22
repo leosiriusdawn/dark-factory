@@ -44,7 +44,7 @@ from shared.task_tags import DEFAULT_TAG
 
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum
-from dashboard.data.served_read import ServedRead
+from dashboard.data.served_read import PassThroughCache, ServedRead
 from dashboard.data.task_ids import parse_task_id
 from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
@@ -233,7 +233,7 @@ _corpus_cache: TTLCache[Datum[EscalationCorpus], tuple[QueueRef, ...]] = TTLCach
 
 
 _served_corpus: ServedRead[tuple[QueueRef, ...], EscalationCorpus] = ServedRead(
-    ttl_seconds=lambda: 0.0, freshness_bound_seconds=CORPUS_FRESHNESS_BOUND_SECONDS,
+    PassThroughCache(),
 )
 
 
@@ -275,7 +275,8 @@ async def serve_corpus(
     """
     key = tuple(queues)
     return await _served_corpus.serve(
-        key, lambda: acquire_corpus(key, now=now), now=now, wait_seconds=wait_seconds,
+        key, lambda: acquire_corpus(key, now=now), now=now,
+        freshness_bound_seconds=CORPUS_FRESHNESS_BOUND_SECONDS, wait_seconds=wait_seconds,
     )
 
 

@@ -198,8 +198,7 @@ SCHEDULER_STATE_REQUEST_WAIT_SECONDS = 4.0
 it is served the last good state (or unknown); the read still lands for the next poll."""
 
 _scheduler_state: ServedRead[str, SchedulerStateSnapshot] = ServedRead(
-    ttl_seconds=lambda: SCHEDULER_STATE_TTL_SECONDS,
-    freshness_bound_seconds=SCHEDULER_STATE_FRESHNESS_BOUND_SECONDS,
+    TTLCache(CachePolicy(ttl_seconds=lambda: SCHEDULER_STATE_TTL_SECONDS)),
 )
 
 
@@ -256,7 +255,9 @@ async def acquire_scheduler_state(
                 f'get_scheduler_state exceeded its {SCHEDULER_STATE_READ_TIMEOUT}s budget', bound,
             )
 
-    return await _scheduler_state.serve(str(root), read, now=now, wait_seconds=wait_seconds)
+    return await _scheduler_state.serve(
+        str(root), read, now=now, freshness_bound_seconds=bound, wait_seconds=wait_seconds,
+    )
 
 
 def clear_scheduler_state() -> None:
