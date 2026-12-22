@@ -141,3 +141,58 @@ def test_a_live_head_outside_the_window_exits_one(chain_store, tmp_path, capsys)
 
     assert code == 1
     assert report['inside_window'] is False
+
+
+# --- Falling back to the fixture ---------------------------------------------
+
+
+def _no_qualifying_candidate(make_tasks_db, tmp_path: Path) -> Path:
+    return _store(make_tasks_db, [_row(1, 'medium'), _row(2, 'low'), _row(3, 'medium')], [])
+
+
+def _unarmed(make_tasks_db, tmp_path: Path) -> Path:
+    """Two of ten pending rows carry pending_since: far below the 90% the scorer arms at."""
+    rows = [_row(tid, 'high', anchor=ANCHOR if tid <= 2 else None) for tid in range(1, 11)]
+    return _store(make_tasks_db, rows, [])
+
+
+def _store_unreadable(make_tasks_db, tmp_path: Path) -> Path:
+    return tmp_path / 'nowhere' / 'tasks.db'
+
+
+LIVE_UNMEASURABLE = [
+    pytest.param(_no_qualifying_candidate, 'no_qualifying_candidate', id='no-qualifying-candidate'),
+    pytest.param(_unarmed, 'unarmed', id='unarmed'),
+    pytest.param(_store_unreadable, 'store_unreadable', id='store-unreadable'),
+]
+
+
+@pytest.mark.parametrize('source_argv', [['--source', 'auto'], []], ids=['auto', 'default'])
+@pytest.mark.parametrize(('make_store', 'reason'), LIVE_UNMEASURABLE)
+def test_an_unmeasurable_live_store_falls_back_to_the_fixture(
+    make_tasks_db, tmp_path, capsys, source_argv, make_store, reason,
+):
+    db = make_store(make_tasks_db, tmp_path)
+
+    code, report = _measure(
+        capsys, *source_argv, '--db', str(db), '--fixture', str(FIXTURE), '--config', str(_config(tmp_path, 36)),
+    )
+
+    assert code == 0
+    assert report['source'] == 'fixture'
+    assert report['live_unmeasurable'] == reason
+    assert report['chain_head']['id'] == '5037'
+
+
+@pytest.mark.parametrize(('make_store', 'reason'), LIVE_UNMEASURABLE)
+def test_an_explicit_live_source_never_falls_back(make_tasks_db, tmp_path, capsys, make_store, reason):
+    db = make_store(make_tasks_db, tmp_path)
+
+    code = rank.main([
+        '--source', 'live', '--db', str(db), '--fixture', str(FIXTURE), '--config', str(_config(tmp_path, 36)),
+    ])
+
+    captured = capsys.readouterr()
+    assert code == 3
+    assert captured.out == ''
+    assert reason in captured.err
