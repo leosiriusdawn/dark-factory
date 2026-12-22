@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,9 +33,10 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
+from shared.declared_files import declared_files
 from shared.defects import PlanCheck
 from shared.locking import normalize_lock, strip_directory_locks
-from shared.task_metadata_wire import MetadataMode, write_modes
+from shared.task_metadata_wire import MetadataMode, coerce_task_metadata, write_modes
 from shared.task_submit import SubmitFailed, SubmitOutcome
 from shared.testing import make_gate_mock
 from shared.testing_parking_gate import make_parking_gate_mock
@@ -58,11 +59,13 @@ from orchestrator.mcp.verdict_tools import (
 )
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
+from orchestrator.module_charter import derive_modules
 from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.review_lineage import RetiredReview
 from orchestrator.scheduler import (
     BlastRadiusResult,
     TaskAssignment,
+    TaskStoreUnreadable,
 )
 from orchestrator.superseded_plan import SupersededPlan
 from orchestrator.task_write import MetadataWriteFailed
@@ -133,6 +136,17 @@ class FakeScheduler:
         self.submit_task_calls: list[tuple[dict, float]] = []
         # declare_defect / record_defect_outcome, folded into task_data.
         self.defect_records = FakeDefectRecords(self.task_data)
+        # Rider offers (task 8438): read_tasks raises read_tasks_error when it is
+        # set; lock_keys_for derives at lock_depth with the task-<id> fallback,
+        # as scheduler.py::Scheduler.lock_keys_for does on a cache miss. Every
+        # dispatch_tool call is recorded, and dispatch_tool_replies answers a
+        # tool by name after the defect-record delegation: a dict as is, a
+        # callable with the call's arguments.
+        self.read_tasks_error: TaskStoreUnreadable | None = None
+        self.read_tasks_calls: list[list[str]] = []
+        self.lock_depth = 12
+        self.dispatch_tool_calls: list[tuple[str, dict]] = []
+        self.dispatch_tool_replies: dict[str, dict | Callable[[dict], dict]] = {}
 
     async def set_task_status(
         self,
@@ -230,6 +244,20 @@ class FakeScheduler:
         """Return all tracked task data as a list."""
         return list(self.task_data.values())
 
+    async def read_tasks(self, *, statuses: Iterable[str]) -> list[dict]:
+        """The tracked rows whose status is in *statuses*; raises ``read_tasks_error`` when it is set."""
+        asked = list(statuses)
+        self.read_tasks_calls.append(asked)
+        if self.read_tasks_error is not None:
+            raise self.read_tasks_error
+        return [row for row in self.task_data.values() if row.get('status') in asked]
+
+    def lock_keys_for(self, task: Mapping[str, Any], /) -> list[str]:
+        """*task*'s keys derived from ``metadata.files`` at ``lock_depth``, else ``task-<id>``."""
+        files = declared_files(coerce_task_metadata(task.get('metadata')))
+        task_id = str(task.get('id', ''))
+        return derive_modules(list(files), self.lock_depth, task_id=task_id) or [f'task-{task_id}']
+
     async def get_statuses(
         self, ids: list[str] | None = None,
     ) -> tuple[dict[str, str], Exception | None]:
@@ -261,9 +289,11 @@ class FakeScheduler:
     async def dispatch_tool(
         self, name: str, arguments: dict, *, timeout: float = 15
     ) -> dict:
+        self.dispatch_tool_calls.append((name, arguments))
         if self.defect_records.handles(name):
             return await self.defect_records.dispatch(name, arguments)
-        return {}
+        reply = self.dispatch_tool_replies.get(name, {})
+        return reply(arguments) if callable(reply) else reply
 
     async def submit_task(self, arguments: dict, *, timeout: float = 30) -> SubmitOutcome:
         """Record the call; the fake files nothing, so it never claims a SubmittedTask."""

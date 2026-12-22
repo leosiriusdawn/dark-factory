@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -87,6 +87,12 @@ class _Scheduler:
         pass
 
     async def get_tasks(self, *, statuses: Iterable[str] | None = None) -> list[dict]:
+        return []
+
+    async def read_tasks(self, *, statuses: Iterable[str]) -> list[dict]:
+        return []
+
+    def lock_keys_for(self, task: Mapping[str, Any], /) -> list[str]:
         return []
 
     async def get_statuses(

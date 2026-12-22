@@ -371,6 +371,7 @@ __all__ = [
     'TaskAssignment',
     'Scheduler',
     'SetTaskStatusRejected',
+    'TaskStoreUnreadable',
     'TerminalExitRejection',
     'DoneGateRejection',
     'ProvenanceValidationRejection',
@@ -391,6 +392,14 @@ __all__ = [
 _STARVATION_NON_ELIGIBLE = frozenset(
     {TaskStatus.BLOCKED, TaskStatus.DEFERRED, TaskStatus.REVIEW, TaskStatus.MERGE_DEFERRED}
 )
+
+
+class TaskStoreUnreadable(RuntimeError):
+    """``Scheduler.read_tasks`` could not read the task store: never an empty answer standing in for a failure."""
+
+    def __init__(self, statuses: Iterable[str]) -> None:
+        self.statuses = tuple(statuses)
+        super().__init__(f'the task store could not be read for statuses {list(self.statuses)}')
 
 
 class SetTaskStatusRejected(Exception):
@@ -1233,6 +1242,8 @@ class SchedulerFacade(Protocol):
         self, arguments: dict, *, timeout: float = ...,
     ) -> SubmitOutcome: ...
     async def get_tasks(self, *, statuses: Iterable[str] | None = ...) -> list[dict]: ...
+    async def read_tasks(self, *, statuses: Iterable[str]) -> list[dict]: ...
+    def lock_keys_for(self, task: Mapping[str, Any], /) -> list[str]: ...
     async def get_statuses(
         self, ids: list[str] | None = ...,
     ) -> tuple[dict[str, str], Exception | None]: ...
@@ -2787,6 +2798,18 @@ class Scheduler:
                 'Failed to fetch tasks: %s: %s', type(e).__name__, e,
             )
         return None if distinguish_failure else []
+
+    async def read_tasks(self, *, statuses: Iterable[str]) -> list[dict]:
+        """The rows of *statuses*, raising :class:`TaskStoreUnreadable` where :meth:`get_tasks` would answer ``[]``."""
+        asked = list(statuses)
+        tasks = await self.get_tasks(statuses=asked, distinguish_failure=True)
+        if tasks is None:
+            raise TaskStoreUnreadable(asked)
+        return tasks
+
+    def lock_keys_for(self, task: Mapping[str, Any], /) -> list[str]:
+        """*task*'s lock keys, cache-first as dispatch reads them: the public face of :meth:`_get_modules`."""
+        return self._get_modules(dict(task))
 
     def blocked_writes_suppressed(self, task_id: str, /) -> bool:
         """True while a Table-B action teardown
