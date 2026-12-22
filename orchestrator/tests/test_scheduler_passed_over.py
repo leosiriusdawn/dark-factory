@@ -304,5 +304,8 @@ async def test_a_recording_failure_never_aborts_the_dispatch(
         assert await queue.tick(w.scheduler) == 'W1', 'the claimed winner still dispatches'
 
     assert 'W1' in w.scheduler.lock_table.snapshot_held_by_task(), 'W1 holds its lock'
-    assert any('Passed-over' in record.getMessage() for record in caplog.records), 'the failure is logged'
+    assert any(
+        record.levelno == logging.WARNING and record.exc_info and record.exc_info[0] is ValueError
+        for record in caplog.records
+    ), 'the failure is logged as a WARNING carrying the refused stride'
     assert event_payloads(w.store, 'task_passed_over') == []
