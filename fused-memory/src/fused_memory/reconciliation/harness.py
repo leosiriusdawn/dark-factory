@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from shared.cli_invoke import AllAccountsCappedException
+from shared.gate_declaration import gate_declaration
 from shared.project_layout import escalation_queue_dir
 from shared.storm_counter import StormCounter
 from shared.streak import KeyedStreaks
@@ -131,7 +132,6 @@ from fused_memory.services.live_workflow_detector import (
     Corroboration,
     TaskLiveness,
     corroboration_verdict,
-    is_pure_gate_metadata,
     is_workflow_live_for_task,
     read_corroboration_inputs,
     worktree_index_kwargs,
@@ -5859,11 +5859,10 @@ class ReconciliationHarness:
                                 if isinstance(_metadata, dict) else None
                             ),
                             # Task 3751 rule 5 (pending + deterministic +
-                            # pure gate). is_pure_gate_metadata's own
-                            # non-Mapping -> False contract is the guard,
-                            # so an absent or malformed blob degrades
-                            # toward live with no extra check here.
-                            pure_gate=is_pure_gate_metadata(_metadata),
+                            # pure gate). gate_declaration reads a
+                            # non-Mapping blob as declaring nothing, so an
+                            # absent or malformed blob forwards False.
+                            pure_gate=gate_declaration(_metadata).is_pure_human_gate,
                             corroborated=verdict.detector_input(live_is_protective=False),
                             max_worktree_age_hours=(
                                 self.config.live_workflow_max_worktree_age_hours
