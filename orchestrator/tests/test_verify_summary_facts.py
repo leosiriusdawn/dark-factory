@@ -219,6 +219,24 @@ class TestTheSummaryNamesTheCommitItTested:
         assert _read_worktree_summary(tmp_path)['tested_commit'] == before
 
     @pytest.mark.asyncio
+    async def test_a_recorded_run_names_the_head_its_outcome_store_read(self, tmp_path):
+        """One read of HEAD feeds the outcome store and the summary, so they cannot disagree."""
+        from orchestrator import verify_outcome_store
+
+        seed_repo(tmp_path)
+        recorded = 'f' * 40
+        assert _git_out(tmp_path, 'rev-parse', 'HEAD') != recorded
+        outcome_run = verify_outcome_store.RunIdentity(
+            run_key='run-3962', stage=verify_outcome_store.Stage('task'),
+            runner=verify_outcome_store.LOCAL_RUNNER, task_id='5671', attempt=1,
+            sha=recorded, base_sha=None, chain_task_ids=None,
+        )
+
+        await _run_task_verification(tmp_path, outcome_run=outcome_run)
+
+        assert _read_worktree_summary(tmp_path)['tested_commit'] == recorded
+
+    @pytest.mark.asyncio
     async def test_a_worktree_git_cannot_answer_for_names_none(self, tmp_path):
         await _run_task_verification(tmp_path)
 

@@ -644,6 +644,7 @@ class TestRunTaskVerifyArchive:
         assert isinstance(duration_ms, int)
         assert duration_ms >= 0
         assert payload == {
+            'tested_commit': _TIP,
             'tip_sha': _TIP,
             'task_id': '6667',
             'attempt_id': 4,

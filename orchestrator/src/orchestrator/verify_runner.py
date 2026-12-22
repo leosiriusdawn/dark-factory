@@ -1744,8 +1744,10 @@ def _merge_pass_summary_payload(
 ) -> dict[str, Any]:
     """A remote merge GREEN's audit record: SCOPE (read from the spec, the single
     source of truth after task 2822 fix a — not the host config), RESULT, TIMING and
-    each command's C4 record."""
+    each command's C4 record. ``tested_commit`` names the commit tested under the
+    key every verify summary uses (task 3962); ``merge_sha`` stays for its readers."""
     return {
+        'tested_commit': merge_sha,
         'merge_sha': merge_sha,
         'runner': runner_name,
         'passed': result.passed,
@@ -1766,8 +1768,13 @@ def _task_pass_summary_payload(
     result: VerifyResult,
     duration_ms: int,
 ) -> dict[str, Any]:
-    """A remote task GREEN's audit record: identity, RESULT, TIMING, each command's C4 record and the spec's SCOPE."""
+    """A remote task GREEN's audit record: identity, RESULT, TIMING, each command's C4 record and the spec's SCOPE.
+
+    ``tested_commit`` names the commit tested under the key every verify
+    summary uses (task 3962); ``tip_sha`` stays for its readers.
+    """
     return {
+        'tested_commit': spec.tip_sha,
         'tip_sha': spec.tip_sha,
         'task_id': spec.task_id,
         'attempt_id': spec.attempt_id,

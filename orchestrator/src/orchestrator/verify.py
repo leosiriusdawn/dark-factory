@@ -8849,7 +8849,9 @@ async def run_verification(
     rather than the task's own archive directory (task 8927).
 
     *outcome_run* names the run each archived junit report's tests are
-    recorded under in the verify outcome store; None records nothing.
+    recorded under in the verify outcome store; None records nothing. Its
+    ``sha`` is the ``tested_commit`` every summary this call writes names;
+    without it the worktree HEAD is read once, before the first leg.
 
     *in_verify_cache* is True when the verify joined the verify-result cache:
     only then is the ``cache_record`` built, saying what each leg that ran
@@ -9610,9 +9612,14 @@ async def run_verification(
             worktree, config, verify_env=verify_env, timeout=timeout,
         )
 
-    # The tree the legs start on, read once before the first leg (task 3962):
-    # every summary this call writes names it, None when git cannot answer.
-    tested_commit = await _worktree_git_sha(worktree, 'rev-parse', 'HEAD')
+    # The tree the legs start on (task 3962): every summary this call writes
+    # names it, None when git cannot answer. A recorded run already read HEAD
+    # for the outcome store (_outcome_run), so the summary names that same
+    # read rather than a second one that could disagree with it.
+    tested_commit = (
+        outcome_run.sha if outcome_run is not None
+        else await _worktree_git_sha(worktree, 'rev-parse', 'HEAD')
+    )
 
     # Every check this call ran: each retry's three legs and the env-recovery rerun.
     ran: list[CheckRun] = []
