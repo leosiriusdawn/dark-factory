@@ -7,9 +7,6 @@ promote_to_l2's create step (driven over real HTTP with the watcher's own
 connection headers, the way the supervised watcher calls it).  Each filer gets a golden test (the persisted
 record's fields but id and timestamp, as written before the move) and a door
 test (``record_submit_callers`` lists only ``escalation.filing`` for the write).
-
-Kept out of the 9,000-line ``test_server.py`` on purpose: these tests are
-about the filing door's callers, not the tools' behaviour.
 """
 
 from __future__ import annotations
