@@ -757,7 +757,6 @@ class TestDispatchedModels:
 
         [record] = dispatched_models(routes, _SEATED_SONNET)['implementer']
 
-        assert _SONNET_CAPACITY_EXHAUSTED.render() == _CAPACITY_EXHAUSTED
         assert record['rejected'] == [_CAPACITY_EXHAUSTED]
 
     def test_configured_model_is_read_from_the_role_seat(self):

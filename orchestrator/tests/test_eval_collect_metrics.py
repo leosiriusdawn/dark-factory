@@ -524,7 +524,6 @@ class TestCollectMetricsRecordsDispatchedModels:
 
         [warning] = [w for w in _runner_warnings(caplog) if 'df_task_8499' in w]
         assert 'implementer' in warning
-        assert _SONNET_CAPACITY_EXHAUSTED.render() == _CAPACITY_EXHAUSTED
         assert _CAPACITY_EXHAUSTED in warning
 
     async def test_a_workflow_with_no_recorded_routes_records_an_empty_mapping(

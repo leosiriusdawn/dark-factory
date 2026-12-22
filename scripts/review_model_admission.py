@@ -77,8 +77,10 @@ MERGE_CONFLICT_STATE = 'conflict'
 
 # The drop guard's two witnesses: the merge_finalized reason prefix, imported
 # above from the orchestrator.merge_lane facade, and the
-# OutcomeKind.dropped_plan_targets that merge_queue.py passes to
-# _emit_merge_attempt when the gate fires.
+# OutcomeKind.dropped_plan_targets that
+# orchestrator/src/orchestrator/merge_lane/worker.py::classify_and_merge passes
+# to orchestrator/src/orchestrator/merge_lane/gates.py::_emit_merge_attempt when
+# the gate fires.
 DROPPED_PLAN_TARGETS_OUTCOME = 'dropped_plan_targets'
 MERGE_ATTEMPT_EVENT = 'merge_attempt'
 MERGE_FINALIZED_EVENT = 'merge_finalized'
