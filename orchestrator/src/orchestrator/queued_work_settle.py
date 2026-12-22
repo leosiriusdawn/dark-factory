@@ -1046,7 +1046,7 @@ class QueuedWorkSettle:
         await self._git_ops.commit(self._worktree, f'WIP of task {self._task_id} before its settle onto main')
         evidence = await read_carry_evidence(
             self._run, self._worktree, ledger=self._ledger, branch=self._full_branch,
-            main_ref=self._git_ops.config.main_branch, edge_landings={},
+            main_ref=self._git_ops.config.main_branch, edge_landings=self._edge_landings(answers),
         )
         match evidence.kind:
             case CarryEvidenceKind.NO_MAIN_MERGE:
@@ -1064,6 +1064,28 @@ class QueuedWorkSettle:
                 )
             case CarryEvidenceKind.CARRIABLE | CarryEvidenceKind.CARRIED:
                 return await self._carry_onto_main(evidence, answers)
+
+    def _edge_landings(self, answers: tuple[EdgeAnswer, ...]) -> dict[str, str]:
+        """The commit each answered edge task's recorded landing names, by task id.
+
+        The carry evidence needs it only for an edge whose task landed rebased
+        (task 14988).  A task whose landing rows cannot be read is logged and
+        left out, so the evidence refuses such an edge naming its task.
+        """
+        landings: dict[str, str] = {}
+        for task in sorted({answer.edge.task for answer in answers}):
+            try:
+                recorded = recorded_landings(self._events, task)
+            except Exception as exc:
+                logger.warning(
+                    'Task %s: the landings of edge task %s are unreadable, so the carry cannot use them: %s',
+                    self._task_id, task, exc,
+                )
+                continue
+            commit = next((landing.commit for landing in recorded if landing.commit is not None), None)
+            if commit is not None:
+                landings[task] = commit
+        return landings
 
     async def _replay_onto_main(self, answers: tuple[EdgeAnswer, ...]) -> SettleVerdict:
         """Replay the own commits onto main, handing each pause to the merger."""
@@ -1093,7 +1115,7 @@ class QueuedWorkSettle:
         """Carry the resolved tree of a branch that merged main onto that main.
 
         Every edge of this round must have landed as built on, though the git
-        evidence already holds every edge tip on that main: the landing rows
+        evidence already holds every edge's work on that main: the landing rows
         and git are two sources, and either refuses alone (heuristic 10).
         """
         unlanded = [answer for answer in answers if answer.state is not EdgeState.LANDED_AS_BUILT_ON]
