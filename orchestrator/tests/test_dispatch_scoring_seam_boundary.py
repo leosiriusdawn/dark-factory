@@ -28,7 +28,7 @@ from shared.task_timestamp import format_task_timestamp
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
 from orchestrator.eligibility_clock import EligibilityClockStore
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.scheduler import Scheduler
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium, pytest.mark.usefixtures('forbid_live_mcp')]
@@ -41,6 +41,7 @@ _MONO_AT_T0 = 1_000_000.0
 
 async def test_the_dispatch_scoring_seam_end_to_end(world: _SeamWorld) -> None:
     await _rows_1_and_2(world)
+    await _row_8(world)
 
 
 async def _rows_1_and_2(world: _SeamWorld) -> None:
@@ -87,6 +88,70 @@ async def _row_2_only_a_cancel_resets_the_anchor(world: _SeamWorld) -> None:
     assert await _drain(world, 3) == ['D', 'E', 'C'], (
         'an un-reset C would go first (same anchor as D, smaller id); a reset D would land last'
     )
+
+
+async def _row_8(world: _SeamWorld) -> None:
+    """Row 8: backfill through a real park admits only what fits the park's gap."""
+    await _a_reserve_now_park_behind_a_long_holder(world)
+    await _backfill_admits_the_sampled_fit_and_refuses_the_sample_less(world)
+    await _an_over_age_park_lends_nothing(world)
+    await world.finish('G')
+    assert await world.tick() == 'Q', 'the park assembles once its holder releases'
+    await world.finish('Q')
+    assert await _drain_until_idle(world) == ['Z', 'N2'], 'score order once nothing is parked'
+
+
+async def _a_reserve_now_park_behind_a_long_holder(world: _SeamWorld) -> None:
+    """m.py holds run 60s and g.py holds 10h, all real spans; G holds g.py and Q parks behind it."""
+    for n in (1, 2, 3):
+        await world.hold(f'M{n}', 'm.py', 60)
+    for n in (1, 2, 3):
+        await world.hold(f'G{n}', 'g.py', 10 * _HOUR)
+    await world.add('G', 'medium', 'g.py')
+    await world.pend('G')
+    assert await world.tick() == 'G'
+    await world.add('Q', 'high', 'g.py', 'm.py', 'z.py')
+    await world.pend('Q')
+    world.reserve_now('Q')
+    assert await world.tick() is None
+    assert set(world.snapshot().parks) == {world.id_of('Q')}
+
+
+async def _backfill_admits_the_sampled_fit_and_refuses_the_sample_less(world: _SeamWorld) -> None:
+    world.advance(30)
+    await world.add('Z', 'high', 'z.py')
+    await world.pend('Z')
+    await world.add('N', 'medium', 'm.py')
+    await world.pend('N')
+
+    assert await world.tick() == 'N', 'Z ranks above N, so the scan refuses the sample-less Z first'
+    [(task_id, grant)] = world.events(EventType.park_backfill_granted)
+    assert task_id == world.id_of('N')
+    assert (grant['park_owners'], grant['predicted_hold'], grant['safety_factor'], grant['admission_bound']) == (
+        [world.id_of('Q')], 60.0, 2.5, 150.0,
+    )
+    assert grant['provable_assembly_delay'] > 150.0, grant
+    assert await world.status_of('Z') == 'pending', 'a candidate with no hold history is refused'
+
+
+async def _an_over_age_park_lends_nothing(world: _SeamWorld) -> None:
+    world.advance(60)
+    await world.finish('N')
+    world.advance(_HOUR)
+    await world.add('N2', 'medium', 'm.py')
+    await world.pend('N2')
+
+    assert await world.tick() is None, "Q's park is older than backfill_max_park_age_secs"
+    assert len(world.events(EventType.park_backfill_granted)) == 1
+
+
+async def _drain_until_idle(world: _SeamWorld) -> list[str]:
+    """Dispatch and finish until a tick dispatches nothing."""
+    order: list[str] = []
+    while (name := await world.tick()) is not None:
+        order.append(name)
+        await world.finish(name)
+    return order
 
 
 async def _drain(world: _SeamWorld, ticks: int) -> list[str]:
