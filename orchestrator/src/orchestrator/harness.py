@@ -373,7 +373,11 @@ from orchestrator.stale_l0_strand_identity import (
     STALE_L0_STRAND_ROOT_CAUSE,
     STALE_L0_STRAND_SENTINEL,
 )
-from orchestrator.stale_l0_strands import StaleL0SurfaceSweep, find_stale_l0_strands
+from orchestrator.stale_l0_strands import (
+    StaleL0Strand,
+    StaleL0SurfaceSweep,
+    find_stale_l0_strands,
+)
 from orchestrator.startup_steps import (
     EntryFailures,
     StartupJournal,
@@ -1827,15 +1831,15 @@ class _OrphanDisposition(Enum):
 class _StaleL0StrandSweep:
     """The strands one startup sweep dismissed, tallied once for its WARNING line and its record."""
 
-    strands: tuple[dict[str, Any], ...]
+    strands: tuple[StaleL0Strand, ...]
 
     @property
     def max_pending_secs(self) -> int:
-        return max(s['pending_secs'] for s in self.strands)
+        return max(s.pending_secs for s in self.strands)
 
     @property
     def workflow_waiting(self) -> int:
-        return sum(1 for s in self.strands if s['workflow_blocked'])
+        return sum(1 for s in self.strands if s.workflow_blocked)
 
     @property
     def files_a_record(self) -> bool:
@@ -3182,12 +3186,13 @@ class Harness:
         if self._escalation_queue is None:
             return
         sweep.run_pass(
-            self._escalation_queue.get_pending(),
+            self._escalation_queue,
             now=datetime.now(UTC),
             threshold_secs=self.config.stale_l0_surface_threshold_secs,
             router_enabled=self.config.info_l0_router_enabled,
             attended=self._has_live_workflow_signal,
             event_store=self.event_store,
+            filing_claimant_run_id=self._filing_claimant_run_id,
         )
 
     async def _run_terminal_status_watcher_pass(self) -> None:
@@ -14288,7 +14293,7 @@ class Harness:
         except Exception:
             logger.exception('info-l0-router: the startup amnesty pass failed')
 
-    def _snapshot_stale_l0_strands(self, threshold_secs: float) -> list[dict[str, Any]]:
+    def _snapshot_stale_l0_strands(self, threshold_secs: float) -> list[StaleL0Strand]:
         """Per-record detail for the L0s about to be swept as strands.
 
         Taken BEFORE ``dismiss_all_pending`` because the sweep returns only an
@@ -14313,20 +14318,17 @@ class Harness:
             return []
 
         try:
-            return [
-                {'task_id': s.task_id, **s.event_data(), 'resolution_class': 'stale-strand'}
-                for s in find_stale_l0_strands(
-                    self._escalation_queue.get_pending(),
-                    now=datetime.now(UTC),
-                    threshold_secs=threshold_secs,
-                    router_enabled=self.config.info_l0_router_enabled,
-                )
-            ]
+            return find_stale_l0_strands(
+                self._escalation_queue.get_pending(),
+                now=datetime.now(UTC),
+                threshold_secs=threshold_secs,
+                router_enabled=self.config.info_l0_router_enabled,
+            )
         except Exception as e:  # pragma: no cover - defensive
             logger.warning(f'Failed to snapshot stale L0 strands: {e}')
             return []
 
-    def _report_stale_l0_strands(self, strands: list[dict[str, Any]]) -> None:
+    def _report_stale_l0_strands(self, strands: list[StaleL0Strand]) -> None:
         """Emit one event per swept strand, log the sweep, and hand it to the record filer."""
         if not strands:
             return
@@ -14335,8 +14337,8 @@ class Harness:
             for strand in strands:
                 self.event_store.emit(
                     EventType.stale_l0_strand_dismissed,
-                    task_id=strand['task_id'],
-                    data={k: v for k, v in strand.items() if k != 'task_id'},
+                    task_id=strand.task_id,
+                    data={**strand.event_data(), 'resolution_class': 'stale-strand'},
                 )
 
         sweep = _StaleL0StrandSweep(tuple(strands))
@@ -14436,13 +14438,7 @@ class Harness:
                 f'{len(strands)} L0 escalation(s) stranded across restart '
                 f'(max pending {max_age}s, {sweep.workflow_waiting} with a workflow waiting)'
             )
-            lines = '\n'.join(
-                f'  - {s["escalation_id"]} (task {s["task_id"]}): pending '
-                f'{s["pending_secs"]}s, severity={s["severity"]}, '
-                f'workflow_blocked={s["workflow_blocked"]}, category={s["category"]}, '
-                f'agent_role={s["agent_role"]}'
-                for s in strands
-            )
+            lines = '\n'.join(s.detail_line() for s in strands)
             earlier = self._cite_open_stale_l0_strand_records(open_records)
             detail = (
                 f'The startup L0 sweep dismissed {len(strands)} escalation(s) that had '

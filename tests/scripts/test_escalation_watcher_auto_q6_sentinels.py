@@ -22,7 +22,10 @@ import pathlib
 import pytest
 import verify_command_invariants as vci
 from orchestrator.recovery_emission import RECOVERY_VETO_STREAK_SENTINEL_PREFIX
-from orchestrator.stale_l0_strand_identity import STALE_L0_STRAND_SENTINEL
+from orchestrator.stale_l0_strand_identity import (
+    STALE_L0_STRAND_SENTINEL,
+    STALE_L0_SURFACE_SENTINEL,
+)
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -33,6 +36,7 @@ _SLUG = 'q6-detector-sentinels'
 _CODE_SENTINELS = (
     RECOVERY_VETO_STREAK_SENTINEL_PREFIX,
     STALE_L0_STRAND_SENTINEL,
+    STALE_L0_SURFACE_SENTINEL,
 )
 
 
@@ -88,7 +92,8 @@ def test_q6_rule_span_names_exactly_the_detector_sentinel_constants() -> None:
         f'the {_SLUG} table names {sorted(documented)!r} but the detectors file '
         f'under {sorted(_CODE_SENTINELS)!r} '
         '(recovery_emission.py::RECOVERY_VETO_STREAK_SENTINEL_PREFIX, '
-        'stale_l0_strand_identity.py::STALE_L0_STRAND_SENTINEL). A renamed constant must '
+        'stale_l0_strand_identity.py::STALE_L0_STRAND_SENTINEL, '
+        'stale_l0_strand_identity.py::STALE_L0_SURFACE_SENTINEL). A renamed constant must '
         'be mirrored in the table, and a table row needs a constant behind it.'
     )
 
