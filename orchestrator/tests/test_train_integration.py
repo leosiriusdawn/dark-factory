@@ -416,7 +416,6 @@ class TestTrainIntegrationB2:
     """
 
     @pytest.mark.large
-    @pytest.mark.exercise_merge_verify
     async def test_lower_member_break_blocks_train(
         self,
         cargo_or_skip,

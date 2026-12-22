@@ -774,7 +774,7 @@ def _hermetic_psi_reader(monkeypatch, request):
     assert reader identity, or to exercise genuine ``/proc/pressure/*``
     reads — mark themselves with ``@pytest.mark.real_psi_reader`` to skip
     the monkeypatch, restoring the real binding. Mirrors the
-    ``exercise_merge_verify`` opt-out pattern elsewhere in this file.
+    ``exercise_dry_run_unblock`` opt-out of ``_no_dry_run_unblock`` in this file.
     Registered via this file's ``pytest_configure`` hook above (not in
     ``orchestrator/pyproject.toml``'s ``markers = [...]`` list, which
     remains outside this task's locked scope), so the marker survives a
@@ -980,53 +980,6 @@ def _isolated_merge_provenance(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _mock_merge_queue_verification(monkeypatch, request):
-    """Patch merge_queue's run_scoped_verification to return passed=True by default.
-
-    A lane on the production verifier (``ports.py::ProductionVerifier``) resolves
-    orchestrator.merge_lane.worker.run_scoped_verification on every call; tests that run
-    one need it patched or pytest/ruff/pyright cause BLOCKED outcomes.
-    Tests that need specific merge-verification behaviour override this with their
-    own monkeypatch.setattr call in the test body.
-
-    **Opt-out via ``exercise_merge_verify`` marker** (task 1829):
-    Tests whose purpose IS to assert that a compile-broken member is CAUGHT by the
-    post-merge verify gate must run the REAL ``run_scoped_verification`` (e.g. real
-    cargo), not the passed=True stub — otherwise the gate always returns 'done' and
-    the correctness-invariant assertion ``outcome.status != 'done'`` fails
-    immediately without cargo ever running.  Marking such a test with
-    ``@pytest.mark.exercise_merge_verify`` causes this fixture to return early
-    (skip the monkeypatch), restoring the real binding.
-
-    An Explore audit (task 1829) confirmed that only two tests are in this at-risk
-    category — tests whose correctness assertion requires the blocked outcome and
-    which use the marker as the SOLE restore mechanism (no in-body patch):
-      - test_train_integration.py::TestTrainIntegrationB2::test_lower_member_break_blocks_train
-      - test_atomic_train_merge.py::TestScenario5GroupMergeVerify::test_group_merge_workspace_verify_red
-    Do NOT add a redundant in-body ``patch('orchestrator.merge_lane.worker.run_scoped_verification',
-    ...)`` to these tests — the marker is sufficient and is the authoritative mechanism
-    (pinned by test_merge_verify_mock_autouse.py).
-    Every other test that drives the real merge path either overrides
-    run_scoped_verification itself, injects verify via a different seam
-    (run_scoped= param / workflow-layer patch), tests a failure that occurs BEFORE
-    verify (rebase conflict / incomplete-train), or expects the passed/happy path.
-
-    Mirrors ``_no_dry_run_unblock`` (conftest.py:102-118) exactly.
-    """
-    if request.node.get_closest_marker('exercise_merge_verify'):
-        return
-
-    from orchestrator.verify import VerifyResult
-    monkeypatch.setattr(
-        'orchestrator.merge_lane.worker.run_scoped_verification',
-        AsyncMock(return_value=VerifyResult(
-            passed=True, test_output='', lint_output='',
-            type_output='', summary='mocked merge verify',
-        )),
-    )
-
-
-@pytest.fixture(autouse=True)
 def _neutralize_verify_admission(monkeypatch, request):
     """Patch verify._verify_admission_active to False for every test except
     those marked ``real_verify_admission``.
@@ -1053,7 +1006,7 @@ def _neutralize_verify_admission(monkeypatch, request):
     every commit before that stays green without this fixture touching
     anything.
 
-    Mirrors ``_mock_merge_queue_verification`` (conftest.py:231-275).
+    Mirrors ``_no_dry_run_unblock``'s marker opt-out in this file.
     """
     if request.node.get_closest_marker('real_verify_admission'):
         return

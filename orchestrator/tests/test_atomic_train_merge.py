@@ -720,7 +720,6 @@ class TestScenario5GroupMergeVerify:
         )
 
     @pytest.mark.large
-    @pytest.mark.exercise_merge_verify
     async def test_group_merge_workspace_verify_red(
         self,
         cargo_or_skip,
