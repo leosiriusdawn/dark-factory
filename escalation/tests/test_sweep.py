@@ -24,8 +24,9 @@ from _scan_race_helpers import (
 )
 
 from escalation import sweep
+from escalation.archive import archive_dir_for_date
 from escalation.landing_index import IndexEntry, LandingIndex
-from escalation.models import Escalation
+from escalation.models import Escalation, FilingSite
 from escalation.queue import EscalationQueue, landing_index_for
 
 
@@ -1799,18 +1800,40 @@ _BACKFILL_NOW = datetime(2026, 12, 21, tzinfo=UTC)
 _BACKFILL_RESOLVED_AT = '2026-12-20T10:00:00+00:00'
 
 
+_BACKFILLED_KEYS = ('cascade_parent_id', 'filing_site')
+
+
+def _legacy_payload(**fields: Any) -> dict[str, Any]:
+    """A record's JSON without the keys the backfill writes (legacy shape), unless *fields* sets them."""
+    payload = Escalation(**{
+        'task_id': '9', 'agent_role': 'test', 'severity': 'info',
+        'category': 'cleanup_needed', 'summary': 'legacy record', **fields,
+    }).to_dict()
+    for key in _BACKFILLED_KEYS:
+        if key not in fields:
+            del payload[key]
+    return payload
+
+
 def _write_legacy_root(queue_dir: Path, id: str, **fields: Any) -> Path:
-    """A pending record in the root, written without the cascade_parent_id key (legacy shape)."""
+    """A pending record in the root, written without the backfilled keys (legacy shape)."""
     queue_dir.mkdir(parents=True, exist_ok=True)
-    esc = Escalation(
-        id=id, task_id='9', agent_role='test', severity='info',
-        category='cleanup_needed', summary='legacy record', **fields,
-    )
-    payload = esc.to_dict()
-    del payload['cascade_parent_id']
     path = queue_dir / f'{id}.json'
-    path.write_text(json.dumps(payload, indent=2))
+    path.write_text(json.dumps(_legacy_payload(id=id, **fields), indent=2))
     return path
+
+
+#: The legacy done-step-commit orphan shape: no filing_site, discriminated only
+#: by role, category and suggested_action.
+_DONE_STEP_SHAPE: dict[str, Any] = {
+    'agent_role': 'orchestrator', 'category': 'infra_issue',
+    'suggested_action': 'verify_wip_reconciliation',
+}
+
+
+def _write_legacy_done_step(queue_dir: Path, id: str, **fields: Any) -> Path:
+    """A pending legacy done-step-commit orphan record in the root."""
+    return _write_legacy_root(queue_dir, id, **{**_DONE_STEP_SHAPE, **fields})
 
 
 def _write_legacy_cascade_member(queue_dir: Path, id: str, parent: str) -> Path:
@@ -1884,6 +1907,7 @@ class TestBackfillRecordFacts:
 
     def test_a_second_run_changes_nothing(self, tmp_path: Path):
         _legacy_scene(tmp_path)
+        _write_legacy_done_step(tmp_path, 'esc-9-8')
         queue = EscalationQueue(tmp_path)
         sweep.backfill_record_facts(queue)
         before = _disk_snapshot(tmp_path)
@@ -1953,7 +1977,7 @@ class TestBackfillRecordFacts:
             r.getMessage() for r in caplog.records
             if r.name == 'escalation.sweep' and r.levelno == logging.INFO
         ]
-        assert 'backfill(attributed=1 held=0 failed=0)' in info, info
+        assert 'backfill(attributed=1 held=0 sited=0 failed=0)' in info, info
         assert not (tmp_path / 'esc-9-2.json.lock').exists()
 
     def test_a_dry_run_startup_sweep_does_not_backfill(self, tmp_path: Path):
@@ -1972,6 +1996,66 @@ class TestBackfillRecordFacts:
 
         assert not missing.exists()
         assert report.backfill == sweep.BackfillCounts()
+
+
+class TestBackfillFilingSite:
+    """backfill_record_facts stamps filing_site on legacy pending done-step records (S2 PRD C4)."""
+
+    def test_a_legacy_pending_done_step_record_gains_its_site(self, tmp_path: Path):
+        _write_legacy_done_step(tmp_path, 'esc-9-1')
+
+        counts = sweep.backfill_record_facts(EscalationQueue(tmp_path))
+
+        assert _stored(tmp_path, 'esc-9-1').filing_site is FilingSite.DONE_STEP_COMMIT_ORPHAN
+        assert counts == sweep.BackfillCounts(sited=1)
+
+    def test_decoys_are_left_byte_identical(self, tmp_path: Path):
+        archived_dir = archive_dir_for_date(tmp_path, _BACKFILL_RESOLVED_AT)
+        archived_dir.mkdir(parents=True)
+        archived = archived_dir / 'esc-9-2.json'
+        archived.write_text(json.dumps(_legacy_payload(
+            id='esc-9-2', status='resolved', resolved_at=_BACKFILL_RESOLVED_AT, **_DONE_STEP_SHAPE,
+        ), indent=2))
+        decoys = [
+            archived,
+            _write_legacy_root(
+                tmp_path, 'esc-9-3', agent_role='orchestrator', category='infra_issue',
+                suggested_action='reconcile_lock_scope',
+            ),
+            _write_legacy_done_step(tmp_path, 'esc-9-4', agent_role='implementer'),
+            _write_legacy_done_step(tmp_path, 'esc-9-5', filing_site='scope_divergence'),
+        ]
+        before = {path: path.read_bytes() for path in decoys}
+
+        counts = sweep.backfill_record_facts(EscalationQueue(tmp_path))
+
+        assert {path: path.read_bytes() for path in decoys} == before
+        assert counts == sweep.BackfillCounts()
+
+    def test_a_failed_write_is_counted_and_named_and_the_pass_continues(
+        self, tmp_path: Path, caplog,
+    ):
+        _write_legacy_done_step(tmp_path, 'esc-9-1')
+        _write_legacy_done_step(tmp_path, 'esc-9-2')
+        queue = EscalationQueue(tmp_path)
+        real = queue.mark_filing_site
+
+        def failing(esc_id: str, site: FilingSite):
+            if esc_id == 'esc-9-2':
+                raise OSError('disk full')
+            return real(esc_id, site)
+
+        with (
+            caplog.at_level(logging.WARNING, logger='escalation.sweep'),
+            patch.object(queue, 'mark_filing_site', side_effect=failing),
+        ):
+            counts = sweep.backfill_record_facts(queue)
+
+        assert counts == sweep.BackfillCounts(sited=1, failed=1)
+        assert _stored(tmp_path, 'esc-9-1').filing_site is FilingSite.DONE_STEP_COMMIT_ORPHAN
+        assert _stored(tmp_path, 'esc-9-2').filing_site is None
+        warnings = [r.getMessage() for r in caplog.records if r.name == 'escalation.sweep']
+        assert any('esc-9-2' in m for m in warnings), warnings
 
 
 class TestStartupSweepLandingIndexBackfill:
