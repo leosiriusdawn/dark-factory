@@ -284,6 +284,45 @@ class TestSelection:
             _snapshot(_state('b.py'), _state('a.py'))
 
 
+def _decision(path: str, run: RunReason | None, seconds: float) -> FileDecision:
+    return FileDecision(path=path, cls=FileClass.REST, run=run, value=0.0, seconds=seconds)
+
+
+def _selection(*decisions: FileDecision) -> MergeTestSelection:
+    return MergeTestSelection(
+        tip_commit='c' * 40, cursor=3, fit_id=7,
+        enumeration_digest=enumeration_digest(d.path for d in decisions),
+        decisions=decisions, trimmed=0,
+    )
+
+
+class TestSelectionForThePlanner:
+    """The two members the planner and the gate read (task 12428)."""
+
+    def test_left_out_seconds_maps_exactly_the_left_out_files(self):
+        selection = _selection(
+            _decision('A/tests/test_a.py', None, 4.0),
+            _decision('A/tests/test_b.py', RunReason.CHANGED, 9.0),
+            _decision('B/tests/test_c.py', None, 0.5),
+        )
+
+        assert selection.left_out_seconds == {'A/tests/test_a.py': 4.0, 'B/tests/test_c.py': 0.5}
+
+    def test_with_trimmed_takes_the_plans_trimmed_count(self):
+        from orchestrator.verify_cmd import parse_config_command
+        from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
+
+        selection = _selection(_decision('A/tests/test_a.py', None, 4.0))
+        cmd = parse_config_command('pytest tests/')
+        plan = VerifyPlan(runs=(
+            PlannedRun('A', cmd, ScopeKind.SCHEDULED, 'pytest: a', trimmed_exclusions=2),
+            PlannedRun('B', cmd, ScopeKind.SCHEDULED, 'pytest: b', trimmed_exclusions=3),
+            PlannedRun('B', cmd, ScopeKind.FULL_SUITE, 'lint: b'),
+        ))
+
+        assert selection.with_trimmed(plan) == dataclasses.replace(selection, trimmed=5)
+
+
 class TestTimesAreAware:
     """A naive time beside an aware one would make plan_selection raise on the subtraction, so neither is built."""
 

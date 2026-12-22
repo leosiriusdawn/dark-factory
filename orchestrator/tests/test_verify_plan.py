@@ -336,17 +336,18 @@ class TestDerivedPredicates:
 
 
 class TestScopeKind:
-    """ScopeKind is a StrEnum with exactly the four scope outcomes."""
+    """ScopeKind is a StrEnum with exactly the five scope outcomes."""
 
     def test_members_present(self):
         names = {member.name for member in ScopeKind}
-        assert names == {'FULL_SUITE', 'FILE_SCOPED', 'SKIPPED', 'TRIVIAL'}
+        assert names == {'FULL_SUITE', 'FILE_SCOPED', 'SKIPPED', 'TRIVIAL', 'SCHEDULED'}
 
     def test_serialises_to_lowercase_str_value(self):
         assert str(ScopeKind.FULL_SUITE) == 'full_suite'
         assert str(ScopeKind.FILE_SCOPED) == 'file_scoped'
         assert str(ScopeKind.SKIPPED) == 'skipped'
         assert str(ScopeKind.TRIVIAL) == 'trivial'
+        assert str(ScopeKind.SCHEDULED) == 'scheduled'
 
 
 class TestPlannedRun:
