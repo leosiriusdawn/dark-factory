@@ -52,7 +52,7 @@ from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type, write_failure_reason
 from shared.project_layout import escalation_queue_dir
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
-from shared.rider_ledger import OfferedRider, RiderMode
+from shared.rider_ledger import OfferedRider, RiderApplyResult, RiderMode
 from shared.task_metadata import DoneProvenance
 from shared.task_metadata_wire import (
     METADATA_MODES,
@@ -256,7 +256,6 @@ from fused_memory.middleware.recurrence_mint import (
     mints_successor,
     remint_broken_chain,
 )
-from fused_memory.middleware.rider_carry import RiderApplyResult
 from fused_memory.middleware.rider_carry import apply_rider_verdicts as _apply_rider_verdicts
 from fused_memory.middleware.scope_violation_escalator import ScopeViolationEscalator
 from fused_memory.middleware.soft_scope_signals import (

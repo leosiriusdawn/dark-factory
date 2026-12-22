@@ -15,17 +15,18 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _pack_sweep_fixtures import SweepWorld, item_record, sweep_world
-from shared.rider_ledger import OfferedRider, RiderMode
-from shared.task_metadata import parse_metadata
-from shared.task_metadata_wire import coerce_task_metadata
-
-from fused_memory.middleware.rider_carry import (
+from shared.rider_ledger import (
+    OfferedRider,
     RiderApplied,
     RiderApplyResult,
-    RiderModeNotDelivered,
+    RiderMode,
     RiderOutcome,
     RiderSkip,
 )
+from shared.task_metadata import parse_metadata
+from shared.task_metadata_wire import coerce_task_metadata
+
+from fused_memory.middleware.rider_carry import RiderModeNotDelivered
 from fused_memory.server.tools import create_mcp_server
 
 HOST = 4242

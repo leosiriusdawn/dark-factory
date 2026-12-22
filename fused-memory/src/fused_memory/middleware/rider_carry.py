@@ -2,7 +2,9 @@
 
 Contract: plans/followup-riders-prd.md §3 decision 5 and §4.4. The orchestrator offers held
 follow-ups to a host at its plan boundary and sends the offers here; this module records them on
-each rider's ``metadata.rider_ledger`` (shared/src/shared/rider_ledger.py::RiderLedger).
+each rider's ``metadata.rider_ledger`` (shared/src/shared/rider_ledger.py::RiderLedger). Its
+request and reply records (``OfferedRider``, ``RiderApplyResult``) live in that shared module too,
+so the orchestrator reads the reply through the same models this module builds it with.
 
 Task 8438 delivers the observe arm only: each offer counts on its rider's ledger, and nothing
 else about the rider changes. Its ``metadata.files`` is never written. The shadow and offer arms
@@ -16,17 +18,19 @@ import asyncio
 import json
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
 from datetime import datetime
-from enum import StrEnum
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from pydantic import ValidationError
 from shared.mcp_envelope import McpErrorType
 from shared.rider_ledger import (
     RIDER_LEDGER_METADATA_KEY,
     OfferedRider,
+    RiderApplied,
+    RiderApplyResult,
     RiderMode,
+    RiderOutcome,
+    RiderSkip,
     read_rider_ledger,
 )
 
@@ -43,54 +47,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    'RiderApplied',
-    'RiderApplyResult',
     'RiderModeNotDelivered',
-    'RiderOutcome',
-    'RiderSkip',
     'apply_rider_verdicts',
 ]
-
-
-class RiderApplied(StrEnum):
-    """What one offer did to its rider. Task 8439 adds carried, declined, stale_offer and shadow."""
-
-    OFFERED = 'offered'
-    SKIPPED = 'skipped'
-
-
-class RiderSkip(StrEnum):
-    """Why an offer was not recorded."""
-
-    NOT_FOUND = 'not_found'
-    LEDGER_MALFORMED = 'ledger_malformed'
-
-
-@dataclass(frozen=True)
-class RiderOutcome:
-    """One offer's outcome. ``reason`` is set exactly when ``applied`` is SKIPPED."""
-
-    rider_id: int
-    applied: RiderApplied
-    reason: RiderSkip | None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            'rider_id': self.rider_id,
-            'applied': self.applied.value,
-            'reason': None if self.reason is None else self.reason.value,
-        }
-
-
-@dataclass(frozen=True)
-class RiderApplyResult:
-    """The outcomes of one host's offers, in the order they were sent."""
-
-    host_id: int
-    outcomes: tuple[RiderOutcome, ...]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {'host_id': self.host_id, 'outcomes': [outcome.to_dict() for outcome in self.outcomes]}
 
 
 class RiderModeNotDelivered(TaskmasterError):
@@ -157,4 +116,4 @@ async def _record_offer(
         metadata=json.dumps({RIDER_LEDGER_METADATA_KEY: stamped.model_dump(mode='json', exclude_none=True)}),
         metadata_mode='merge',
     )
-    return RiderOutcome(rider_id=rider_id, applied=RiderApplied.OFFERED, reason=None)
+    return RiderOutcome(rider_id=rider_id, applied=RiderApplied.OFFERED)

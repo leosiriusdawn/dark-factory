@@ -13,8 +13,12 @@ from shared.rider_ledger import (
     RIDER_LEDGER_METADATA_KEY,
     DeferredPromotion,
     OfferedRider,
+    RiderApplied,
+    RiderApplyResult,
     RiderLedger,
     RiderMode,
+    RiderOutcome,
+    RiderSkip,
     read_rider_ledger,
 )
 from shared.task_metadata import parse_metadata, registered_slices
@@ -152,6 +156,57 @@ def test_an_offered_rider_refuses_rank_zero() -> None:
 def test_an_offered_rider_refuses_an_unknown_key() -> None:
     with pytest.raises(ValidationError):
         OfferedRider.model_validate({'rider_id': 7, 'rank': 1, 'relation': 'sibling'})
+
+
+def test_the_outcome_vocabulary_is_the_observe_arms() -> None:
+    assert {applied.value for applied in RiderApplied} == {'offered', 'skipped'}
+    assert {reason.value for reason in RiderSkip} == {'not_found', 'ledger_malformed'}
+
+
+@pytest.mark.parametrize(
+    ('applied', 'reason'),
+    [(RiderApplied.OFFERED, None), (RiderApplied.SKIPPED, RiderSkip.NOT_FOUND)],
+    ids=['offered-no-reason', 'skipped-with-reason'],
+)
+def test_an_outcome_carries_a_reason_exactly_when_skipped(applied: RiderApplied, reason: RiderSkip | None) -> None:
+    assert RiderOutcome(rider_id=7, applied=applied, reason=reason).reason is reason
+
+
+@pytest.mark.parametrize(
+    ('applied', 'reason'),
+    [(RiderApplied.OFFERED, RiderSkip.NOT_FOUND), (RiderApplied.SKIPPED, None)],
+    ids=['offered-with-reason', 'skipped-no-reason'],
+)
+def test_an_outcome_refuses_a_reason_that_contradicts_applied(applied: RiderApplied, reason: RiderSkip | None) -> None:
+    with pytest.raises(ValueError, match='reason exactly when it is skipped') as raised:
+        RiderOutcome(rider_id=7, applied=applied, reason=reason)
+
+    assert f'applied={applied.value!r}' in str(raised.value)
+
+
+def test_an_outcome_refuses_an_applied_value_outside_the_vocabulary() -> None:
+    with pytest.raises(ValidationError):
+        RiderOutcome.model_validate({'rider_id': 7, 'applied': 'carried', 'reason': None})
+
+
+def test_the_apply_result_round_trips_its_wire_dict() -> None:
+    result = RiderApplyResult(
+        host_id=500,
+        outcomes=(
+            RiderOutcome(rider_id=7, applied=RiderApplied.OFFERED),
+            RiderOutcome(rider_id=8, applied=RiderApplied.SKIPPED, reason=RiderSkip.NOT_FOUND),
+        ),
+    )
+    wire = {
+        'host_id': 500,
+        'outcomes': [
+            {'rider_id': 7, 'applied': 'offered', 'reason': None},
+            {'rider_id': 8, 'applied': 'skipped', 'reason': 'not_found'},
+        ],
+    }
+
+    assert result.model_dump(mode='json') == wire
+    assert RiderApplyResult.model_validate(wire) == result
 
 
 def test_rider_ledger_is_a_dict_slice_of_its_model() -> None:

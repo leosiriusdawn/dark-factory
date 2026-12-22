@@ -10505,7 +10505,7 @@ def create_mcp_server(
             offers=_parse_rider_offers(offers),
             mode=RiderMode(mode),
         )
-        return result.to_dict()
+        return result.model_dump(mode='json')
 
     @mcp.tool()
     @mcp_tool_errors()

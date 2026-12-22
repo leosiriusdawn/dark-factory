@@ -1664,7 +1664,10 @@ class EventType(StrEnum):
     # rider_ledger.  Payload: {host: int, rider: int, rank: int (1-based),
     # relation: 'sibling' | 'child' | 'none', mode: 'observe' | 'shadow' | 'offer'}.
     rider_offered = 'rider_offered'
-    # rider_offers_skipped — riders are enabled but the host recorded no offers.
+    # rider_offers_skipped — the offer step failed for this host, which recorded
+    # no offers; reason names the failed step (pool read, selection, ledger
+    # write). A host that simply had no fitting rider, or that may not host,
+    # emits nothing, so these rows are not the count of hosts offered nothing.
     # Payload: {host: int, reason, error: str}; reason is an
     # orchestrator/src/orchestrator/riders.py::SkipReason value.
     rider_offers_skipped = 'rider_offers_skipped'
