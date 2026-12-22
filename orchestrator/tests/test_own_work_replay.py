@@ -8,6 +8,7 @@ row 42 scene); a git failure is forced only through the PATH git shim.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -19,17 +20,23 @@ from _stacked_repo import (
     G_RESOLVED,
     P_FILE,
     MergedMainScene,
+    RebasedEdgeScene,
     RestackScene,
     add_worktree,
+    build_base_on_main,
     build_merged_main_scene,
+    build_rebased_edge_scene,
     build_restack_scene,
     commit_files,
+    create_stacked_worktree,
     git,
+    ledger_of,
     make_repo,
+    merge_main_resolving,
     rev_parse,
 )
 
-from orchestrator.branch_stack import StackBaseLedger, StackRecordState
+from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger, StackRecordState
 from orchestrator.git_ops import _run
 from orchestrator.own_work_replay import (
     CARRIED_TIP_REF_NAMESPACE,
@@ -613,6 +620,131 @@ class TestCarryEvidenceUndetermined:
         assert 'unreadable' in evidence.detail
         monkeypatch.undo()
         await _assert_nothing_moved(scene)
+
+
+@pytest_asyncio.fixture
+async def rebased_scene(tmp_path: Path) -> RebasedEdgeScene:
+    return await build_rebased_edge_scene(await make_repo(tmp_path / 'repo'))
+
+
+async def _rebased_evidence(
+    n_worktree: Path, ledger: StackBaseLedger, edge_landings: dict[str, str],
+) -> CarryEvidence:
+    return await read_carry_evidence(
+        _run, n_worktree, ledger=ledger, branch=_N_BRANCH, main_ref='main',
+        edge_landings=edge_landings,
+    )
+
+
+@dataclass(frozen=True)
+class _MergeOnlyEdge:
+    """N stacked on a base built on R, whose tip is a merge of main over r1;
+    main landed r1 alone, so R's tip is the only commit of it off main."""
+
+    n_worktree: Path
+    ledger: StackBaseLedger
+    r_tip: str
+    r_landing: str
+
+
+async def _build_merge_only_edge(root: Path) -> _MergeOnlyEdge:
+    git_ops = await make_repo(root)
+    r_wt = await add_worktree(git_ops, 'R', 'main')
+    r1 = await commit_files(r_wt, {'r1.txt': 'r1\n'}, 'r1: write r1.txt')
+    await commit_files(root, {'side.txt': 'side\n'}, 'main: a side commit')
+    await git(r_wt, 'merge', '--no-ff', '-m', 'R merges main', 'main')
+    r_tip = await rev_parse(r_wt, 'HEAD')
+    base = await build_base_on_main(git_ops, BaseEdge('R', r_tip, EdgeKind.LOCK))
+    n_wt = await create_stacked_worktree(git_ops, 'N', base)
+    await commit_files(n_wt, {G_FILE: 'n\n'}, 'n1: write g.txt')
+    await git(root, 'merge', '--no-ff', '-m', 'land r1 alone', r1)
+    r_landing = await rev_parse(root, 'HEAD')
+    await commit_files(root, {G_FILE: 'x\n'}, 'main writes g.txt')
+    await merge_main_resolving(n_wt, {G_FILE: G_RESOLVED})
+    return _MergeOnlyEdge(
+        n_worktree=n_wt, ledger=ledger_of(git_ops), r_tip=r_tip, r_landing=r_landing,
+    )
+
+
+@pytest.mark.asyncio
+class TestCarryEvidenceOfAnEdgeThatLandedRebased:
+    """Task 14988: an edge whose task landed rebased is on the merged main by
+    its recorded landing plus patch-equivalence, though its tip is not."""
+
+    async def test_a_rebased_edge_with_its_landing_is_carriable(
+        self, rebased_scene: RebasedEdgeScene,
+    ) -> None:
+        scene = rebased_scene
+        assert not await _is_ancestor(scene, scene.r_tip, scene.merged_main)
+
+        evidence = await _rebased_evidence(
+            scene.n_worktree, scene.ledger, {'R': scene.r_landing},
+        )
+
+        assert evidence.kind is CarryEvidenceKind.CARRIABLE, evidence.detail
+        assert evidence.main == scene.merged_main
+        assert evidence.base == scene.base
+        assert evidence.old_tip == scene.n_tip
+        assert await rev_parse(scene.root, _N_BRANCH) == scene.n_tip
+        assert (await scene.ledger.read(_N_BRANCH)).names(scene.base)
+
+    async def test_a_commit_left_off_main_rejects_naming_it(self, tmp_path: Path) -> None:
+        scene = await build_rebased_edge_scene(
+            await make_repo(tmp_path / 'repo'), leave_one_commit_off=True,
+        )
+        assert scene.r_left_off is not None
+
+        evidence = await _rebased_evidence(
+            scene.n_worktree, scene.ledger, {'R': scene.r_landing},
+        )
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert 'task R' in evidence.detail
+        assert scene.r_tip in evidence.detail
+        assert scene.r_left_off in evidence.detail
+        assert await rev_parse(scene.root, _N_BRANCH) == scene.n_tip
+
+    async def test_no_recorded_landing_rejects(self, rebased_scene: RebasedEdgeScene) -> None:
+        scene = rebased_scene
+
+        evidence = await _rebased_evidence(scene.n_worktree, scene.ledger, {})
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert 'task R' in evidence.detail
+        assert scene.r_tip in evidence.detail
+        assert 'no landing of task R is recorded' in evidence.detail
+
+    async def test_a_landing_not_on_the_merged_main_rejects_naming_it(
+        self, rebased_scene: RebasedEdgeScene,
+    ) -> None:
+        scene = rebased_scene
+        later = await commit_files(scene.root, {'later.txt': 'later\n'}, 'main: after N merged')
+
+        evidence = await _rebased_evidence(scene.n_worktree, scene.ledger, {'R': later})
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert 'task R' in evidence.detail
+        assert later in evidence.detail
+
+    async def test_an_edge_whose_only_commits_off_main_are_merges_rejects(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _build_merge_only_edge(tmp_path / 'repo')
+
+        evidence = await _rebased_evidence(
+            scene.n_worktree, scene.ledger, {'R': scene.r_landing},
+        )
+
+        assert evidence.kind is CarryEvidenceKind.REJECTED
+        assert 'task R' in evidence.detail
+        assert scene.r_tip in evidence.detail
+
+
+async def _is_ancestor(scene: RebasedEdgeScene, ancestor: str, descendant: str) -> bool:
+    rc, _, _ = await _run(
+        ['git', 'merge-base', '--is-ancestor', ancestor, descendant], cwd=scene.root,
+    )
+    return rc == 0
 
 
 async def _carry(

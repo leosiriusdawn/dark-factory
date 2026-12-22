@@ -29,6 +29,21 @@ The merged-main scene (:func:`build_merged_main_scene`, task 14699), oldest firs
           (main at that moment is the scene's ``merged_main``); then n2 adds h.txt
 With ``merge_main_before_landing=True``, main takes the g.txt commit and N
 merges it BEFORE S lands.
+
+The rebased-edge scene (:func:`build_rebased_edge_scene`, task 14988), oldest first:
+  main M0: base.txt
+  task/S: s1 adds s.txt                                    -> S's tip
+  task/R: r1 adds r1.txt, r2 adds r2.txt                   -> R's recorded tip
+  base: build_base(main, [S's tip, R's tip]), its edges recorded
+  task/N: created on the base, so the ledger names the base; n1 adds g.txt 'n'
+  main: S lands (merge --no-ff); main advances (m1.txt); R lands REBASED, as
+        advance_main's rebased landing does: task/R is reset onto main, r1 and
+        r2 are cherry-picked, and main merges task/R --no-ff (``r_landing``),
+        so R's recorded tip is never on main; then a commit adds g.txt 'x'
+  task/N: merges main over the g.txt conflict, resolved to x then n
+          (``merged_main``); then n2 adds h.txt
+With ``leave_one_commit_off=True``, only r1 is cherry-picked, so r2
+(``r_left_off``) has no patch-equivalent on main.
 """
 
 from __future__ import annotations
@@ -278,6 +293,26 @@ class MergedMainScene:
         return ledger_of(self.git_ops)
 
 
+async def create_stacked_worktree(git_ops: GitOps, name: str, base: str) -> Path:
+    """task/<name>'s worktree, created on *base* as an early start creates it
+    (so the stack-base ledger names *base*), with a commit identity."""
+    await git_ops.create_worktree(name, stack_on=StackTarget(f'task/{name}+queued-work', base))
+    wt = git_ops.worktree_base / name
+    await _set_identity(wt)
+    return wt
+
+
+async def build_base_on_main(git_ops: GitOps, *edges: BaseEdge) -> str:
+    """The base build_base makes on main from *edges*, merged in the order given."""
+    built = await build_base(
+        _run, git_ops.project_root, main='main',
+        tips=[BaseTip(edge, float(order)) for order, edge in enumerate(edges)],
+    )
+    if not isinstance(built, BuiltBase):
+        raise SceneGitError(f'the base on {", ".join(e.task for e in edges)} did not build: {built}')
+    return built.commit
+
+
 async def merge_main_resolving(worktree: Path, resolutions: dict[str, str]) -> str:
     """Merge main into *worktree*'s branch, which must conflict, write each of
     *resolutions* over its path, stage and commit; returns the main merged."""
@@ -304,9 +339,7 @@ async def build_merged_main_scene(
     )
     if not isinstance(built, BuiltBase):
         raise SceneGitError(f'the base on S did not build: {built}')
-    await git_ops.create_worktree('N', stack_on=StackTarget('task/N+queued-work', built.commit))
-    n_wt = git_ops.worktree_base / 'N'
-    await _set_identity(n_wt)
+    n_wt = await create_stacked_worktree(git_ops, 'N', built.commit)
     await commit_files(n_wt, {G_FILE: 'n\n'}, 'n1: write g.txt')
 
     async def land_s() -> None:
@@ -321,4 +354,71 @@ async def build_merged_main_scene(
     n_tip = await commit_files(n_wt, {H_FILE: 'h\n'}, 'n2: write h.txt')
     return MergedMainScene(
         git_ops=git_ops, base=built.commit, s_tip=s_tip, merged_main=merged_main, n_tip=n_tip,
+    )
+
+
+R_FIRST_FILE = 'r1.txt'
+R_SECOND_FILE = 'r2.txt'
+
+
+@dataclass(frozen=True)
+class RebasedEdgeScene:
+    """N stacked on a base built on S and R; S landed by merge, R landed
+    rebased, and N then merged main (module docstring).  ``r_tip`` is R's
+    RECORDED pre-rebase tip; ``r_left_off`` is r2's original sha when the
+    landing left it off main, else None."""
+
+    git_ops: GitOps
+    base: str
+    s_tip: str
+    r_tip: str
+    r_landing: str
+    r_left_off: str | None
+    merged_main: str
+    n_tip: str
+
+    @property
+    def root(self) -> Path:
+        return self.git_ops.project_root
+
+    @property
+    def n_worktree(self) -> Path:
+        return self.git_ops.worktree_base / 'N'
+
+    @property
+    def ledger(self) -> StackBaseLedger:
+        return ledger_of(self.git_ops)
+
+
+async def build_rebased_edge_scene(
+    git_ops: GitOps, *, leave_one_commit_off: bool = False,
+) -> RebasedEdgeScene:
+    """Build the rebased-edge scene (module docstring) on *git_ops*'s repo."""
+    root = git_ops.project_root
+    s_wt = await add_worktree(git_ops, 'S', 'main')
+    s_tip = await commit_files(s_wt, {S_FILE: 's\n'}, 's1: write s.txt')
+    r_wt = await add_worktree(git_ops, 'R', 'main')
+    r1 = await commit_files(r_wt, {R_FIRST_FILE: 'r1\n'}, 'r1: write r1.txt')
+    r_tip = await commit_files(r_wt, {R_SECOND_FILE: 'r2\n'}, 'r2: write r2.txt')
+    base = await build_base_on_main(
+        git_ops, BaseEdge('S', s_tip, EdgeKind.LOCK), BaseEdge('R', r_tip, EdgeKind.LOCK),
+    )
+    n_wt = await create_stacked_worktree(git_ops, 'N', base)
+    await commit_files(n_wt, {G_FILE: 'n\n'}, 'n1: write g.txt')
+
+    await git(root, 'merge', '--no-ff', '-m', 'Merge task/S into main', 'task/S')
+    await commit_files(root, {'m1.txt': 'm1\n'}, 'main advances')
+    await git(r_wt, 'reset', '--hard', 'main')
+    picked = [r1] if leave_one_commit_off else [r1, r_tip]
+    await git(r_wt, 'cherry-pick', *picked)
+    await git(root, 'merge', '--no-ff', '-m', 'Merge task/R into main', 'task/R')
+    r_landing = await rev_parse(root, 'HEAD')
+
+    await commit_files(root, {G_FILE: 'x\n'}, 'main writes g.txt')
+    merged_main = await merge_main_resolving(n_wt, {G_FILE: G_RESOLVED})
+    n_tip = await commit_files(n_wt, {H_FILE: 'h\n'}, 'n2: write h.txt')
+    return RebasedEdgeScene(
+        git_ops=git_ops, base=base, s_tip=s_tip, r_tip=r_tip, r_landing=r_landing,
+        r_left_off=r_tip if leave_one_commit_off else None,
+        merged_main=merged_main, n_tip=n_tip,
     )
