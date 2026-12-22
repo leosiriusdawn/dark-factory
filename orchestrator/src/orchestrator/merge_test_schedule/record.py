@@ -265,9 +265,12 @@ def _by_reason(decisions: Sequence[FileDecision]) -> dict[str, dict[str, float |
 
 
 def _by_class(decisions: Sequence[FileDecision], new_members: int) -> dict[str, dict[str, int]]:
-    present = dict.fromkeys(decision.cls for decision in decisions)
+    files = Counter(decision.cls for decision in decisions)
     run = Counter(decision.cls for decision in decisions if decision.run is not None)
-    return {cls.value: {'files_run': run[cls], 'file_members': run[cls] * new_members} for cls in present}
+    return {
+        cls.value: {'files': files[cls], 'files_run': run[cls], 'file_members': run[cls] * new_members}
+        for cls in files
+    }
 
 
 def _failing_entries(

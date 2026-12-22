@@ -614,9 +614,12 @@ The `merge_verify` row gains one bounded block, in `log` and `on` alike:
 ```
 schedule: {mode, status, fit_id, prices, bound, cursor, new_members, root_input_changed, helper_changed,
   enumeration_digest, excluded_bits, by_reason: {reason: {files, seconds}},
-  by_class: {cls: {files_run, file_members}}, bound_deficit_seconds, remote_report,
+  by_class: {cls: {files, files_run, file_members}}, bound_deficit_seconds, remote_report,
   failing: [{path, cls, uncovered_members, value, would_exclude}], failing_overflow}
 ```
+
+2026-12-22, leaf A3: `files` counts the enumerated files of the class; it is the log-mode exposure the daily
+fit reads, because every file runs under `log`.
 
 **Would-leaks.** In `log` mode a merge verify that ends red and that the flake gate did not suppress writes one
 `would_leak` row for each failing file, when the schedule would have left all of them out. `settled` is false
