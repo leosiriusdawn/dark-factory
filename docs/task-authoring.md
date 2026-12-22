@@ -543,9 +543,12 @@ A **declared deliverable** can, so it is what the advisory is attributed on.
 The annotation is suppressed when your declared deliverables attest local
 work — meaning **both** of:
 
-- at least one `metadata.files` entry is owned by the project you are
+- at least one declared deliverable path is owned by the project you are
   filing into, **and**
-- **no** `metadata.files` entry is owned by a *different* project.
+- **no** declared deliverable path is owned by a *different* project.
+
+Declare those paths in `metadata.files` only; `files_to_modify` is retired
+(§8, S10/OQ-9).
 
 `metadata.modules` is retired: it is not read here, and a new submission
 carrying it is rejected (see §8 Tier-A).
@@ -2654,7 +2657,9 @@ dominant key manufactures the census noise the scan exists to surface.
   `metadata.files` with FILE paths, or `[]` to defer to the architect.
 - `update_task` and `commit_planning` stay tolerant, so existing carriers can
   be re-written whole.
-- Lock derivation and the §3.2.1 attestation read `files` only.
+- Lock derivation and the §3.2.1 attestation do not read `modules`.
+  Declare scope in `files` only; `files_to_modify` is retired (S10/OQ-9,
+  `plans/review-all-s10-task-write-contract-metadata-modes-success-signal-and-registry-prd.md`).
 - Quoting the key in prose, or nesting it under an `x_` key, never trips the
   guard, which is why there is no bypass flag.
 - Retained readers: the `orchestrator/src/orchestrator/cli.py` task listing
@@ -3725,10 +3730,11 @@ were prose.
   stored one), `'additive'` (a union that only grows the blob: it unions
   lists and dicts, keeps the stored value on any scalar collision, and
   never removes a key) or `'replace'` (the complete new blob). `text_mode`
-  is `'append'` or omitted: `'append'` concatenates `details` or `prompt`
-  onto the stored column, and is refused when neither is sent. There is no
-  `append` argument; one is refused as `append_retired`, and the refusal
-  carries a `repaired_call` to resend. The contract's one home is
+  is `'replace'` (the default) or `'append'`: `'append'` concatenates
+  `details` or `prompt` onto the stored column, and is refused when neither
+  is sent. There is no `append` argument; one is refused as
+  `append_retired`. The refusal carries a `repaired_call` when resending is
+  safe; when it does not, follow its `hint`. The contract's one home is
   `shared/src/shared/task_metadata_wire.py` (`MetadataMode`, `TextMode`,
   `write_modes`).
 - `metadata_mode='replace'` is the only way to REMOVE a metadata key;
