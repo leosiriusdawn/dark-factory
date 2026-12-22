@@ -8,12 +8,14 @@ queue, then each table's order (its one home).
 from __future__ import annotations
 
 import operator
+from collections.abc import Mapping
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
+from _ladder_fixtures import EVAL_FIXTURE_ID, SWEEP_EVIDENCE
 
 from escalation.abandon_children import AbandonDispositions
 from escalation.action_effects import effect_for
@@ -22,11 +24,13 @@ from escalation.authority import (
     L2_AUTO_CLOSE_ALLOWLIST,
     PROMOTE_ALLOWED,
     WATCHER_AUTO_IDENTITY,
+    ClassSwitch,
 )
 from escalation.ladder_gates import (
     PROMOTE_CALLER_GATES,
     PROMOTE_GATES,
     RESOLVE_GATES,
+    Gate,
     PromoteCaller,
     PromoteGateInput,
     Refusal,
@@ -135,14 +139,6 @@ class TestFirstRefusal:
 
 _NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
 
-# The superseded_main_sweep carve-out class, as tests/test_authority.py shapes it.
-_SWEEP_EVIDENCE = (
-    'Superseded by newer main-sweep escalation esc-main-sweep-b2c3d4e5f6a7-1; '
-    'main advanced and verifies clean; swept SHA of this record is-ancestor '
-    'of the clean tip.'
-)
-
-
 def _rec(**kw: Any) -> Escalation:
     kw.setdefault('id', 'esc-100-1')
     kw.setdefault('task_id', '100')
@@ -172,7 +168,7 @@ def _resolve_input(
     resolution_class: str | None = None,
     ruled_by_human: bool | None = None,
     acknowledged_pins: tuple[str, ...] = (),
-    class_states: Any = None,
+    class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable | None = None,
 ) -> ResolveGateInput:
     rec = rec if rec is not None else _rec()
     return ResolveGateInput(
@@ -195,7 +191,10 @@ def _resolve_input(
     )
 
 
-def _refused_by(gate: Any, ctx: ResolveGateInput) -> Refusal:
+_T = TypeVar('_T')
+
+
+def _refused_by(gate: Gate[_T], ctx: _T) -> Refusal:
     refusal = gate(ctx)
     assert refusal is not None, f'{gate.__name__} admitted {ctx!r}'
     assert refusal.gate == gate.__name__
@@ -233,14 +232,14 @@ class TestCapabilityCeiling:
         assert 'superseded_main_sweep' in {row.policy_class for row in L2_AUTO_CLOSE_ALLOWLIST}
         ctx = _resolve_input(
             tmp_path, rec=_sweep_l2(), identity=WATCHER_AUTO_IDENTITY,
-            resolution=_SWEEP_EVIDENCE,
+            resolution=SWEEP_EVIDENCE,
         )
         assert capability_ceiling(ctx) is None
 
     def test_the_carve_out_admits_close_only_and_nothing_else(self, tmp_path) -> None:
         ctx = _resolve_input(
             tmp_path, action='resume', rec=_sweep_l2(), identity=WATCHER_AUTO_IDENTITY,
-            resolution=_SWEEP_EVIDENCE,
+            resolution=SWEEP_EVIDENCE,
         )
         assert _refused_by(capability_ceiling, ctx).code == 'level_forbidden'
 
@@ -366,7 +365,7 @@ class TestDeclaredPin:
 
 
 class TestAutomatedSeatClose:
-    def _residue_l2(self) -> tuple[Escalation, Escalation]:
+    def _residue_cluster(self) -> tuple[Escalation, Escalation]:
         residue = _rec(
             id='esc-300-1', task_id='300', level=1, agent_role='reconciliation',
             cancel_children=[{'task_id': 3001}],
@@ -374,29 +373,29 @@ class TestAutomatedSeatClose:
         return _rec(id='esc-l2-2', level=1, members=[residue.id]), residue
 
     def test_the_watcher_may_not_archive_a_residue_record(self, tmp_path) -> None:
-        l2, residue = self._residue_l2()
+        l2, residue = self._residue_cluster()
         ctx = _resolve_input(tmp_path, rec=l2, members=(residue,), identity=WATCHER_AUTO_IDENTITY)
         refusal = _refused_by(automated_seat_close, ctx)
         assert refusal.code == 'cancel_children_residue_requires_late_disposition'
 
     def test_the_park_branch_abstains(self, tmp_path) -> None:
-        l2, residue = self._residue_l2()
+        l2, residue = self._residue_cluster()
         ctx = _resolve_input(
             tmp_path, action='park', rec=l2, members=(residue,), identity=WATCHER_AUTO_IDENTITY,
         )
         assert automated_seat_close(ctx) is None
 
     def test_a_header_less_connection_is_admitted(self, tmp_path) -> None:
-        l2, residue = self._residue_l2()
+        l2, residue = self._residue_cluster()
         assert automated_seat_close(_resolve_input(tmp_path, rec=l2, members=(residue,))) is None
 
 
 class TestResolveTable:
     def test_the_documented_precedence(self) -> None:
-        assert [gate.__name__ for gate in RESOLVE_GATES] == [
-            'capability_ceiling', 'identity_policy', 'table_b', 'sentinel_subject',
-            'park_on_info', 'declared_pin', 'automated_seat_close',
-        ]
+        assert (
+            capability_ceiling, identity_policy, table_b, sentinel_subject,
+            park_on_info, declared_pin, automated_seat_close,
+        ) == RESOLVE_GATES
 
     def test_the_input_is_frozen(self, tmp_path) -> None:
         ctx = _resolve_input(tmp_path)
@@ -406,9 +405,6 @@ class TestResolveTable:
 # ---------------------------------------------------------------------------
 # promote_to_l2 gates
 # ---------------------------------------------------------------------------
-
-# An eval fixture task id, as tests/test_server_eval_lane.py names one.
-_EVAL_FIXTURE_ID = 'df_task_2430_adv_plan'
 
 _CONTAINMENT_ADVICE = (
     '; eval-lane escalations are contained to the eval harness '
@@ -434,13 +430,6 @@ def _promote_input(**kw: Any) -> PromoteGateInput:
     return PromoteGateInput(**kw)
 
 
-def _promote_refused_by(gate: Any, ctx: Any) -> Refusal:
-    refusal = gate(ctx)
-    assert refusal is not None, f'{gate.__name__} admitted {ctx!r}'
-    assert refusal.gate == gate.__name__
-    return refusal
-
-
 class TestPromoteIdentity:
     def test_a_header_less_caller_is_admitted(self) -> None:
         assert promote_identity(PromoteCaller(identity=None, task_id='500')) is None
@@ -451,7 +440,7 @@ class TestPromoteIdentity:
 
     def test_any_other_identity_is_level_forbidden(self) -> None:
         caller = PromoteCaller(identity='not-a-promote-identity', task_id='500')
-        refusal = _promote_refused_by(promote_identity, caller)
+        refusal = _refused_by(promote_identity, caller)
         assert refusal.response() == {
             'error': "identity 'not-a-promote-identity' is not permitted to mint L2 escalations",
             'code': 'level_forbidden',
@@ -461,13 +450,13 @@ class TestPromoteIdentity:
 
 class TestEvalLaneTask:
     def test_an_eval_fixture_task_id_is_contained(self) -> None:
-        refusal = _promote_refused_by(
-            eval_lane_task, PromoteCaller(identity=None, task_id=_EVAL_FIXTURE_ID),
+        refusal = _refused_by(
+            eval_lane_task, PromoteCaller(identity=None, task_id=EVAL_FIXTURE_ID),
         )
         assert refusal.response() == {
             'error': (
-                f"task_id '{_EVAL_FIXTURE_ID}' is an eval-lane artifact "
-                f'(fixture-task-id:{_EVAL_FIXTURE_ID})' + _CONTAINMENT_ADVICE
+                f"task_id '{EVAL_FIXTURE_ID}' is an eval-lane artifact "
+                f'(fixture-task-id:{EVAL_FIXTURE_ID})' + _CONTAINMENT_ADVICE
             ),
             'code': 'eval_lane_contained',
             'gate': 'eval_lane_task',
@@ -480,7 +469,7 @@ class TestEvalLaneTask:
 class TestAlreadyClustered:
     def test_no_joining_member_is_refused(self) -> None:
         claimed = {'esc-500-1': ['esc-l2-9']}
-        refusal = _promote_refused_by(
+        refusal = _refused_by(
             already_clustered, _promote_input(joining={}, claimed=claimed, usable_ids=()),
         )
         assert refusal.response() == {
@@ -498,7 +487,7 @@ class TestAlreadyClustered:
 class TestEvalLaneMembers:
     def test_each_flagged_member_is_named_with_its_reason(self) -> None:
         flagged = {'esc-500-1': 'fixture-task-id:x', 'esc-500-2': 'eval-worktree:/w'}
-        refusal = _promote_refused_by(eval_lane_members, _promote_input(eval_lane_members=flagged))
+        refusal = _refused_by(eval_lane_members, _promote_input(eval_lane_members=flagged))
         assert refusal.response() == {
             'error': (
                 'member(s) esc-500-1 (fixture-task-id:x), esc-500-2 (eval-worktree:/w) '
@@ -517,7 +506,7 @@ class TestInfoOnly:
         ctx = _promote_input(
             derived_severity='info', usable_ids=('esc-500-1',), unusable_ids=('esc-404-1',),
         )
-        refusal = _promote_refused_by(info_only, ctx)
+        refusal = _refused_by(info_only, ctx)
         assert refusal.response() == {
             'status': 'refused',
             'code': 'info_only_cluster',
@@ -542,7 +531,7 @@ class TestInfoOnly:
 class TestSentinelTaskId:
     def test_a_create_under_a_real_id_for_sentinel_members_is_refused(self) -> None:
         ctx = _promote_input(task_id='5469', sentinel_task_ids=frozenset({'s2', 's1'}))
-        refusal = _promote_refused_by(sentinel_task_id, ctx)
+        refusal = _refused_by(sentinel_task_id, ctx)
         assert refusal.code == 'sentinel_task_id_required'
         assert refusal.facts['required_task_ids'] == ['s1', 's2']
         assert "not '5469'" in refusal.facts['error']
@@ -560,11 +549,21 @@ class TestSentinelTaskId:
 
 class TestPromoteTables:
     def test_the_caller_gates_order(self) -> None:
-        assert [gate.__name__ for gate in PROMOTE_CALLER_GATES] == [
-            'promote_identity', 'eval_lane_task',
-        ]
+        assert (promote_identity, eval_lane_task) == PROMOTE_CALLER_GATES
 
     def test_the_read_gates_order(self) -> None:
-        assert [gate.__name__ for gate in PROMOTE_GATES] == [
-            'already_clustered', 'eval_lane_members', 'info_only', 'sentinel_task_id',
-        ]
+        assert (
+            already_clustered, eval_lane_members, info_only, sentinel_task_id,
+        ) == PROMOTE_GATES
+
+    def test_the_read_input_is_frozen_with_its_mappings(self) -> None:
+        source_claimed = {'esc-500-2': ['esc-l2-9']}
+        ctx = _promote_input(claimed=source_claimed, eval_lane_members={'esc-500-3': 'r'})
+        pytest.raises(TypeError, operator.setitem, ctx.joining, 'esc-x', None)
+        pytest.raises(TypeError, operator.setitem, ctx.claimed, 'esc-x', ())
+        pytest.raises(TypeError, operator.setitem, ctx.eval_lane_members, 'esc-x', 'r')
+        source_claimed['esc-500-2'].append('esc-l2-10')
+        assert ctx.claimed == {'esc-500-2': ('esc-l2-9',)}
+        wire = ctx.claimed_json()
+        wire['esc-500-2'].append('changed')
+        assert ctx.claimed_json() == {'esc-500-2': ['esc-l2-9']}

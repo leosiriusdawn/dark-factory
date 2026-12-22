@@ -10,13 +10,13 @@ observed through ``queue.get``, the queue's files and the resolve callback.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _escalation_seed import seed_escalation
 from _filing_tools import call_promote
+from _ladder_fixtures import EVAL_FIXTURE_ID, SWEEP_EVIDENCE
 from _resolve_issue_call import call_resolve_issue
 
 from escalation import server as escalation_server
@@ -33,14 +33,6 @@ from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
-
-# The superseded_main_sweep carve-out class, as tests/test_authority.py shapes it.
-_SWEEP_EVIDENCE = (
-    'Superseded by newer main-sweep escalation esc-main-sweep-b2c3d4e5f6a7-1; '
-    'main advanced and verifies clean; swept SHA of this record is-ancestor '
-    'of the clean tip.'
-)
-
 
 def extra_gate(_ctx: ResolveGateInput) -> Refusal | None:
     return Refusal(gate='extra_gate', code='extra_refused', facts={'error': 'x'})
@@ -161,10 +153,9 @@ class TestRealRefusalsNameTheirGate:
 
 class TestTheCarveOut:
     @pytest.fixture
-    def as_watcher(self, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    def as_watcher(self, monkeypatch: pytest.MonkeyPatch) -> None:
         headers = {key.lower(): value for key, value in watcher_connection_headers().items()}
         monkeypatch.setattr(escalation_server, 'get_http_headers', lambda: headers)
-        return lambda: None
 
     def _sweep_l2(self, queue: EscalationQueue) -> Escalation:
         return seed_escalation(
@@ -172,23 +163,23 @@ class TestTheCarveOut:
             category='infra_issue',
         )
 
-    async def test_an_allowlisted_close_with_its_evidence_is_applied(
-        self, queue, as_watcher,
-    ) -> None:
+    @pytest.mark.usefixtures('as_watcher')
+    async def test_an_allowlisted_close_with_its_evidence_is_applied(self, queue) -> None:
         rec = self._sweep_l2(queue)
 
         result = await call_resolve_issue(
-            _server(queue), escalation_id=rec.id, resolution=_SWEEP_EVIDENCE,
+            _server(queue), escalation_id=rec.id, resolution=SWEEP_EVIDENCE,
             action='close_only', resolution_class='benign',
         )
 
         assert result.get('status') == 'dismissed', result
 
-    async def test_anything_but_close_only_is_level_forbidden(self, queue, as_watcher) -> None:
+    @pytest.mark.usefixtures('as_watcher')
+    async def test_anything_but_close_only_is_level_forbidden(self, queue) -> None:
         rec = self._sweep_l2(queue)
 
         result = await call_resolve_issue(
-            _server(queue), escalation_id=rec.id, resolution=_SWEEP_EVIDENCE,
+            _server(queue), escalation_id=rec.id, resolution=SWEEP_EVIDENCE,
             action='resume', resolution_class='benign',
         )
 
@@ -199,10 +190,6 @@ class TestTheCarveOut:
 # ---------------------------------------------------------------------------
 # promote_to_l2
 # ---------------------------------------------------------------------------
-
-# An eval fixture task id, as tests/test_server_eval_lane.py names one.
-_EVAL_FIXTURE_ID = 'df_task_2430_adv_plan'
-
 
 def _promote_args(member_ids: list[str], **overrides: Any) -> dict[str, Any]:
     return {
@@ -250,17 +237,23 @@ class TestPromoteRefusalsNameTheirGate:
         assert result['code'] == 'level_forbidden'
         assert result['gate'] == 'promote_identity'
 
-    async def test_an_eval_lane_task_id_reads_and_writes_nothing(self, queue) -> None:
+    async def test_an_eval_lane_task_id_reads_and_writes_nothing(
+        self, queue, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         member = seed_escalation(queue, level=1, task_id='9181')
         server = _server(queue)
         before = _queue_files(queue)
+        reads: list[str] = []
+        for name in ('get', 'find_pending_l2_by_root_cause', 'pending_l2_parents'):
+            monkeypatch.setattr(queue, name, lambda *args, _name=name, **kwargs: reads.append(_name))
 
         result = await call_promote(
-            server, **_promote_args([member.id], task_id=_EVAL_FIXTURE_ID),
+            server, **_promote_args([member.id], task_id=EVAL_FIXTURE_ID),
         )
 
         assert result['code'] == 'eval_lane_contained'
         assert result['gate'] == 'eval_lane_task'
+        assert reads == []
         assert _queue_files(queue) == before
 
     async def test_members_all_in_another_l2_are_already_clustered(self, queue) -> None:
