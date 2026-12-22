@@ -5,14 +5,30 @@ plans/rotating-merge-test-schedule-prd.md section 6.4 and scenario 17.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
+from _merge_test_schedule_replay_scene import (
+    GREEN_LEFT_OUT,
+    MERGE_VERIFY_MS,
+    MOVED_AT,
+    PLAIN_AT,
+    RUN_KEY,
+    SUBSET_ONLY,
+    ReplayScene,
+    StepClock,
+    build_scene,
+)
 
+from orchestrator.merge_test_schedule.model import Mode
+from orchestrator.merge_test_schedule.plan import enumeration_digest
 from orchestrator.merge_test_schedule.replay import (
+    REPLAY_COMMAND,
     Baseline,
     MalformedReplayRecord,
     ModuleTiming,
@@ -22,6 +38,11 @@ from orchestrator.merge_test_schedule.replay import (
     replay_records,
     replays_dir,
     write_replay_record,
+)
+from orchestrator.merge_test_schedule.state import (
+    last_green_main_commit,
+    read_newest_moves,
+    read_store_status,
 )
 from orchestrator.offline_lane_records import EndedBy
 from orchestrator.verify_cache.observation_store import (
@@ -207,3 +228,223 @@ class TestBaselineFor:
 
         assert isinstance(result, NoBaseline)
         assert str(broken) in result.reason
+
+
+# Scenario 17 (PRD section 7) and task item (e): the replay command over the scene of
+# _merge_test_schedule_replay_scene.py. A test that runs the replayed legs spawns nested pytest
+# sessions, so it is large; one that stops at a gate or at the row's decode is medium.
+
+DID_NOT_RUN = f'# {REPLAY_COMMAND}: did not run'
+
+
+@pytest_asyncio.fixture
+async def scene(tmp_path, monkeypatch) -> ReplayScene:
+    return await build_scene(tmp_path, monkeypatch)
+
+
+async def _replay(scene: ReplayScene, capsys, nodes=(), *, clock=None, **schedule) -> tuple[int, list[str]]:
+    from orchestrator.merge_test_schedule.replay import run_replay
+
+    config = scene.config(**schedule)
+    capsys.readouterr()
+    rc = await run_replay(config, nodes, clock=clock or StepClock())
+    return rc, capsys.readouterr().out.splitlines()
+
+
+def _did_not_run(lines: list[str]) -> list[str]:
+    return [line for line in lines if line.startswith(DID_NOT_RUN)]
+
+
+def _write_records_today(scene: ReplayScene, count: int) -> None:
+    for n in range(count):
+        write_replay_record(scene.main, _record(started_at=T0 - timedelta(hours=n + 1), run_key=f'earlier-{n:010d}'))
+
+
+@pytest.mark.asyncio
+class TestScenario17:
+    @pytest.mark.large
+    async def test_scenario_17_replays_the_row_on_its_commit_with_the_files_really_out(self, scene, capsys):
+        clock = StepClock(timedelta(seconds=3))
+
+        rc, lines = await _replay(scene, capsys, clock=clock)
+
+        assert rc != 0
+        assert any(line.startswith(f'FAILED {SUBSET_ONLY}') for line in lines), lines
+        assert not scene.recorded() & {'alpha/tests/test_b.py::test_b', 'beta/tests/test_d.py::test_d'}
+        assert {'alpha/tests/test_a.py::test_a', 'beta/tests/test_e.py::test_e'} <= scene.recorded()
+        (record,) = replay_records(scene.main)
+        assert (record.run_key, record.tip_commit, record.moved_at) == (RUN_KEY, scene.tip, MOVED_AT)
+        assert (record.left_out, record.applied, record.trimmed) == (2, 2, 0)
+        assert [(m.module, m.excluded, m.wall_seconds, m.collected_nothing) for m in record.modules] == [
+            ('alpha', ('alpha/tests/test_b.py',), 3.0, False),
+            ('beta', ('beta/tests/test_d.py',), 3.0, False),
+        ]
+        assert record.wall_seconds == 6.0
+        assert record.cpu_seconds == pytest.approx(sum(m.cpu_seconds for m in record.modules))
+        assert record.baseline == Baseline(
+            head=scene.tip, started_at=PLAIN_AT, wall_seconds=10.0, cpu_seconds=6.5,
+            apart_seconds=abs((record.started_at - PLAIN_AT).total_seconds()),
+        )
+        assert record.no_baseline is None
+        assert record.merge_verify_wall_seconds == MERGE_VERIFY_MS / 1000
+        assert record.failing == (SUBSET_ONLY,)
+        assert record.failing_overflow == 0
+
+    @pytest.mark.large
+    async def test_scenario_17_green_subset_exits_0_with_the_summary_line(self, tmp_path, monkeypatch, capsys):
+        scene = await build_scene(tmp_path, monkeypatch, left_out=GREEN_LEFT_OUT)
+
+        rc, lines = await _replay(scene, capsys)
+
+        assert rc == 0, lines
+        assert any(line.startswith('== 0 failed, 0 errors in ') for line in lines), lines
+        assert not [line for line in lines if line.startswith('FAILED')]
+        (record,) = replay_records(scene.main)
+        assert record.failing == ()
+
+    @pytest.mark.large
+    async def test_scenario_17_writes_no_coverage_and_moves_no_cursor(self, scene, capsys):
+        before = (
+            read_store_status(scene.store),
+            {path: last_green_main_commit(scene.store, scene.git, path) for path in scene.enumeration},
+            await read_newest_moves(scene.store, 50),
+        )
+
+        await _replay(scene, capsys)
+
+        after = (
+            read_store_status(scene.store),
+            {path: last_green_main_commit(scene.store, scene.git, path) for path in scene.enumeration},
+            await read_newest_moves(scene.store, 50),
+        )
+        assert after == before
+        assert len(replay_records(scene.main)) == 1
+
+    @pytest.mark.large
+    async def test_scenario_17_no_plain_pass_yet_is_a_record_without_a_baseline(self, tmp_path, monkeypatch, capsys):
+        scene = await build_scene(tmp_path, monkeypatch, plain_pass=False)
+
+        await _replay(scene, capsys)
+
+        (record,) = replay_records(scene.main)
+        assert record.baseline is None
+        assert record.no_baseline is not None
+        assert 'plain pass' in record.no_baseline
+
+    async def test_scenario_17_mode_off_does_not_run(self, scene, capsys):
+        rc, lines = await _replay(scene, capsys, mode='off')
+
+        assert rc == 0
+        (line,) = _did_not_run(lines)
+        assert 'off' in line
+        assert replay_records(scene.main) == ()
+        assert scene.recorded() == set()
+
+    async def test_scenario_17_a_reached_daily_cap_does_not_run(self, scene, capsys):
+        _write_records_today(scene, 2)
+
+        rc, lines = await _replay(scene, capsys)
+
+        assert rc == 0
+        (line,) = _did_not_run(lines)
+        assert 'replay_runs_per_day' in line
+        assert len(replay_records(scene.main)) == 2
+        assert scene.recorded() == set()
+
+    async def test_scenario_17_a_cap_of_0_never_runs(self, scene, capsys):
+        rc, lines = await _replay(scene, capsys, replay_runs_per_day=0)
+
+        assert rc == 0
+        (line,) = _did_not_run(lines)
+        assert 'replay_runs_per_day' in line
+        assert replay_records(scene.main) == ()
+
+    @pytest.mark.large
+    async def test_scenario_17_records_of_another_day_do_not_count_against_the_cap(self, scene, capsys):
+        for n in range(2):
+            write_replay_record(
+                scene.main, _record(started_at=T0 - timedelta(days=1, hours=n), run_key=f'yesterday-{n:08d}'),
+            )
+
+        await _replay(scene, capsys)
+
+        assert len(replay_records(scene.main)) == 3
+
+    @pytest.mark.large
+    async def test_scenario_17_row_choice_passes_over_rows_that_are_not_their_commits_verdict(self, scene, capsys):
+        direct = scene.advance_main('direct commit')
+        rebased = scene.advance_main('landing the verdict did not test')
+        await scene.move(rebased, 'rebased-run-key', moved_from=direct, now=MOVED_AT + timedelta(minutes=1))
+        scene.verdict(scene.advance_main('the tree the verdict tested'), 'rebased-run-key')
+        mode_off = scene.advance_main('a landing in mode off')
+        await scene.move(mode_off, 'mode-off-run-key', mode=Mode.OFF, now=MOVED_AT + timedelta(minutes=2))
+        scene.verdict(mode_off, 'mode-off-run-key')
+        moves = await read_newest_moves(scene.store, 50)
+        assert isinstance(moves, tuple)
+        assert [move.tip_commit for move in moves] == [mode_off, rebased, direct, scene.tip]
+        assert moves[2].run_key is None
+
+        await _replay(scene, capsys)
+
+        (record,) = replay_records(scene.main)
+        assert (record.tip_commit, record.run_key) == (scene.tip, RUN_KEY)
+
+    async def test_scenario_17_no_qualifying_row_does_not_run(self, tmp_path, monkeypatch, capsys):
+        scene = await build_scene(tmp_path, monkeypatch, verdict_passed=False)
+
+        rc, lines = await _replay(scene, capsys)
+
+        assert rc == 0
+        (line,) = _did_not_run(lines)
+        assert 'row' in line
+        assert replay_records(scene.main) == ()
+
+    async def test_scenario_17_a_digest_mismatch_skips_the_row_naming_both_digests(self, tmp_path, monkeypatch, capsys):
+        scene = await build_scene(tmp_path, monkeypatch, digest='0' * 64)
+
+        rc, lines = await _replay(scene, capsys)
+
+        assert rc == 0
+        actual = enumeration_digest(scene.enumeration)
+        assert [line for line in lines if '0' * 64 in line and actual in line], lines
+        assert replay_records(scene.main) == ()
+        assert scene.recorded() == set()
+
+    @pytest.mark.large
+    async def test_scenario_17_reads_and_writes_only_under_the_main_checkout(self, scene, capsys):
+        await _replay(scene, capsys)
+
+        (record,) = replay_records(scene.main)
+        assert record.baseline is not None
+        assert record.merge_verify_wall_seconds == MERGE_VERIFY_MS / 1000
+        assert (replays_dir(scene.main) / 'logs').is_dir()
+        assert not (scene.worktree / 'data').exists()
+
+    @pytest.mark.large
+    async def test_scenario_17_confirm_by_ids_runs_only_those_tests_and_writes_no_record(self, scene, capsys):
+        _write_records_today(scene, 2)
+
+        rc, lines = await _replay(scene, capsys, nodes=(SUBSET_ONLY,))
+
+        assert rc != 0
+        assert any(line.startswith(f'FAILED {SUBSET_ONLY}') for line in lines), lines
+        assert scene.recorded() == {'alpha/tests/test_a.py::test_a'}
+        assert len(replay_records(scene.main)) == 2
+
+
+class TestReplayCli:
+    def test_scenario_17_the_cli_in_mode_off_prints_the_did_not_run_line(self, tmp_path, monkeypatch):
+        from click.testing import CliRunner
+
+        from orchestrator.cli import main
+
+        scene = asyncio.run(build_scene(tmp_path, monkeypatch))
+        monkeypatch.delenv('PROJECT_ROOT', raising=False)
+
+        result = CliRunner().invoke(
+            main, ['merge-test-schedule', 'replay', '--config', str(scene.write_config(mode='off'))],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert _did_not_run(result.output.splitlines()), result.output
+        assert replay_records(scene.main) == ()
