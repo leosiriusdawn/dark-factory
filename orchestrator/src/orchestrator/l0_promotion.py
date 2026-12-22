@@ -61,6 +61,9 @@ def _l1_draft(
         root_cause=l0.root_cause,
         project_id=l0.project_id,
         filing_claimant_run_id=filing_claimant_run_id,
+        original_severity=l0.original_severity,
+        hypothesis=l0.hypothesis,
+        failure_signature=l0.failure_signature,
     )
 
 
