@@ -31,12 +31,10 @@ source-parsing implementation would silently miss it and report phantom drift â€
 or be "fixed" by deleting a real entry.
 
 A SEPARATE FILE FROM ``test_task_authoring_blessed_keys_drift.py``, deliberately.
-That guard's docstring carries an explicit OUT OF SCOPE clause: it asserts
-equality between two enumerations of the same allowlist, "makes NO assertion
-about the surrounding prose", and states that "this guard must not be extended
-to them" â€” naming the very paragraphs this table sits among. This is a different
-invariant over a different region of the document, so it gets its own markers
-and its own failure message.
+That guard pins only the Tier-A table's Key column against the frozenset, and
+its OUT OF SCOPE clause says it must not be extended past that column. This is a
+different invariant over a different region of the document, so it gets its own
+markers and its own failure message.
 
 PLACEMENT IS LOAD-BEARING, not incidental. ``dark-factory-orchestrator.yaml``'s
 ``test_command`` ends with ``uv run --project shared pytest tests/scripts/

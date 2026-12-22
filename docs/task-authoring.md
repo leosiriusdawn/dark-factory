@@ -2421,8 +2421,13 @@ key. "authors" in the Writer column means a prose convention with no code
 writer, and "none in code" means no code reads the key. The point-in-time
 census behind a blessing is in commit history, not here:
 `git log -S"'<key>'" -- shared/src/shared/task_metadata.py` finds the
-blessing commit, and task 9244's commit holds the figures the frozenset's
-comments carried until then.
+blessing commit. For a key the frozenset spells by a constant (an upper-case
+entry such as `PURE_GATE_FROM_KEY`), search for the constant's name instead:
+`git log -S PURE_GATE_FROM_KEY -- shared/src/shared/task_metadata.py`. The
+figures the frozenset's comments carried until task 9244 are in its
+`refactor(9244)` commit, which `-S` does not surface for every key;
+`git log --grep='refactor(9244)' -- shared/src/shared/task_metadata.py` finds
+it.
 
 <!-- tier-a-blessed-keys-table:begin -->
 
