@@ -36,7 +36,6 @@ import subprocess
 import pytest
 import yaml
 from capability_manifest_corpus import (
-    MANIFEST_SUFFIX,
     REPO_ROOT,
     AmbiguousIndexEntry,
     GitUnavailable,
@@ -54,6 +53,7 @@ from pydantic import ValidationError
 import shared.capability_manifest as capability_manifest_module
 from shared.capability_manifest import (
     CHECK_SUBJECT_FIELD,
+    SIDECAR_SUFFIX,
     CapabilityManifestDoc,
     DeliveredCheck,
     ManifestCapability,
@@ -1018,7 +1018,7 @@ class TestIterScriptChecks:
     """
 
     def _write(self, tmp_path, name, body):
-        sidecar = tmp_path / f'{name}{MANIFEST_SUFFIX}'
+        sidecar = tmp_path / f'{name}{SIDECAR_SUFFIX}'
         sidecar.write_text(body)
         return sidecar
 
@@ -1198,7 +1198,7 @@ class TestCheckScriptTarget:
 
     def _ref(self, repo_root, script, capability='cap-one'):
         return ScriptCheckRef(
-            manifest=repo_root / 'plans' / f'example-prd{MANIFEST_SUFFIX}',
+            manifest=repo_root / 'plans' / f'example-prd{SIDECAR_SUFFIX}',
             task_label='δ',
             capability=capability,
             script=script,
@@ -1224,7 +1224,7 @@ class TestCheckScriptTarget:
         ref = self._ref(tmp_path, 'scripts/gone.py', capability='cap-missing')
         message = check_script_target(ref, repo_root=tmp_path)
         assert message is not None
-        assert f'plans/example-prd{MANIFEST_SUFFIX}' in message
+        assert f'plans/example-prd{SIDECAR_SUFFIX}' in message
         assert 'cap-missing' in message
         assert 'scripts/gone.py' in message
 

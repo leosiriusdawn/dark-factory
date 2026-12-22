@@ -15,7 +15,6 @@ from typing import NamedTuple
 import pytest
 import yaml
 from capability_manifest_corpus import (
-    MANIFEST_SUFFIX,
     REPO_ROOT,
     AmbiguousIndexEntry,
     GitUnavailable,
@@ -28,6 +27,7 @@ from capability_manifest_corpus import (
 )
 from pydantic import ValidationError
 from shared.capability_manifest import (
+    SIDECAR_SUFFIX,
     ManifestCapability,
     load_capability_manifest,
     sidecar_path,
@@ -99,7 +99,7 @@ class TestManifestCorpusDiscovery:
         paths = discover_manifests()
         assert paths is not None
         for path in paths:
-            assert path.name.endswith(MANIFEST_SUFFIX)
+            assert path.name.endswith(SIDECAR_SUFFIX)
             assert path.exists()
             # Load-bearing anti-rglob assertion — see class docstring. Checked
             # relative to REPO_ROOT, not as an absolute-path substring: when
@@ -326,8 +326,9 @@ class TestCheckedInManifestCorpus:
 
     @pytest.mark.parametrize('manifest_path', _MANIFEST_PATHS, ids=_MANIFEST_IDS)
     def test_checked_in_manifest_prd_field_matches_its_own_filename(self, manifest_path):
-        # manifest_stamping.py derives the sidecar path as
-        # re.sub(r'\.md$', '', prd_path) + MANIFEST_SUFFIX, so a doc.prd that
+        # The stamper derives the sidecar path through
+        # shared.capability_manifest.sidecar_for as
+        # re.sub(r'\.md$', '', prd_path) + SIDECAR_SUFFIX, so a doc.prd that
         # disagrees with its own sidecar's filename means commit_planning
         # looks for a sidecar that isn't there and silently no-ops (its
         # documented "no sidecar on disk is a complete no-op" contract) —
@@ -337,7 +338,7 @@ class TestCheckedInManifestCorpus:
         except FileNotFoundError:
             pytest.fail(missing_from_worktree_message(manifest_path))
         rel = str(manifest_path.relative_to(REPO_ROOT))
-        expected_prd = rel[: -len(MANIFEST_SUFFIX)] + '.md'
+        expected_prd = rel[: -len(SIDECAR_SUFFIX)] + '.md'
         assert doc.prd == expected_prd
         assert (REPO_ROOT / doc.prd).is_file()
 
