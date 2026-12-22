@@ -1777,7 +1777,7 @@ def create_server(
     # thread.  Async tools await check_off_loop().
     project_root_guard = ProjectRootGuard(
         store_identity,
-        MismatchStreak(queue, threshold=mismatch_streak_threshold),
+        MismatchStreak(system_filer, threshold=mismatch_streak_threshold),
         _project_root_refusal,
     )
 

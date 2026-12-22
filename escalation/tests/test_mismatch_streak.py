@@ -315,8 +315,11 @@ class TestFiledThroughTheDoor:
         )
         assert _record_n(streak, project_identity, str(other), 3)[-1] is True
 
-        clock.now = WINDOW + 1
-        assert streak.record_mismatch(project_identity, str(other), REFUSAL) is True
+        fired = []
+        for instant in (30.0, 60.0, WINDOW + 1):
+            clock.now = instant
+            fired.append(streak.record_mismatch(project_identity, str(other), REFUSAL))
+        assert fired == [False, False, True]
 
         [esc] = storm_records(queue)
         assert esc.dedupe_count == 1
