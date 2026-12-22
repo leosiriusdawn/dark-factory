@@ -16,8 +16,10 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from unittest.mock import patch
 
+import httpx
 import pytest
 from _canned_mcp import CannedMCP, _raw_row
+from shared.testing_virtual_clock import virtual_clock_test
 
 from dashboard.data import served_read, task_lineage
 from dashboard.data.datum import DatumState, validate_datum
@@ -29,6 +31,7 @@ from dashboard.data.prd_attribution import (
 )
 from dashboard.data.task_lineage import acquire_lineage, clear_lineage_state
 from dashboard.data.tasks import ProjectedTask, TaskReadOffline, fetch_metadata_projection
+from dashboard.data.ttl_cache import DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS
 
 pytestmark = pytest.mark.medium
 
@@ -549,7 +552,37 @@ class TestAcquireLineage:
         assert datum.state is DatumState.FRESH
         assert datum.as_of == T0 + timedelta(seconds=1)
 
-    def test_a_caller_queued_behind_a_bounded_read_waits_it_out(self):
-        """The failed-read cache's lock bound exceeds the whole-read bound, so a caller
-        queued behind a read receives its outcome rather than starting a second read."""
-        assert task_lineage.LINEAGE_READ_JOIN_SECONDS > task_lineage.LINEAGE_READ_TIMEOUT
+    @virtual_clock_test
+    async def test_requests_behind_a_read_that_outlasts_the_lock_bound_share_its_one_failure(
+        self, dummy_config,
+    ):
+        """A read that hangs past the ServedRead's lock bound, then fails, is the only read.
+
+        Requests queued behind it outwait the ServedRead's lock and bypass it,
+        then queue on the failed-read cache, whose bound outlasts the whole read,
+        so they receive its failure rather than starting reads of their own.
+        """
+        read_budget = task_lineage.LINEAGE_READ_TIMEOUT
+        assert read_budget > DEFAULT_LOCK_ACQUIRE_TIMEOUT_SECONDS, (
+            "precondition: the read outlasts the ServedRead's default lock bound"
+        )
+        hanging = _Hanging(CannedMCP(_rows()))  # hangs until the read budget ends it
+        loop = asyncio.get_running_loop()
+        served = []
+        async with httpx.AsyncClient() as client:
+            with patch('dashboard.data.tasks.mcp_tool_call', new=hanging):
+                for _ in range(20):  # 3 s polls, each also waiting out an in-flight read
+                    served.append(await acquire_lineage(
+                        client, dummy_config, ROOT, now=T0 + timedelta(seconds=loop.time()),
+                    ))
+                    await asyncio.sleep(3)
+                await served_read.join_outlived_waits()
+
+        assert hanging.calls == 1, (
+            f'{hanging.calls} projected reads ran; every request behind the hung read '
+            'must receive its outcome'
+        )
+        last = served[-1]  # requested after the read ended on its budget
+        assert last.state is DatumState.UNKNOWN
+        assert last.reason is not None
+        assert 'budget' in last.reason
