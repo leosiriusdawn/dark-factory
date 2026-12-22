@@ -34,7 +34,7 @@ from shared.governed_exceptions import (
     governed_exceptions,
 )
 from shared.ratchet import Enumeration, IncompleteEnumeration, excess, slack
-from source_text_exemptions import owned_by_tasks
+from source_text_exemptions import EXEMPT, owned_by_tasks
 
 SOURCE_TEXT_HELPER_MODULES = frozenset({'_jsx_source_helpers', '_app_jsx_source', '_lock_chip_matrix'})
 # index.html script-tag helpers that OQ-3 keeps, so importing them is not an offence.
@@ -784,3 +784,12 @@ def test_owned_by_tasks_refuses_an_entry_no_conversion_task_owns(disposition: Di
     with pytest.raises(ValueError, match=r'a\.py') as raised:
         owned_by_tasks(governed)
     assert 'owned by a conversion task' in str(raised.value)
+
+
+@pytest.mark.medium
+def test_no_dashboard_test_reads_frontend_source_text_beyond_its_owned_exemptions() -> None:
+    measurement = measure(TESTS_DIR)
+    assert 'conftest.py' in measurement.scanned  # non-vacuity: the scan read the real suite
+    assert 'fixtures/source_text_assertion_seeded.py' not in measurement.scanned
+    failures = ratchet_failures(measurement, EXEMPT)
+    assert not failures, '\n'.join(failures)
