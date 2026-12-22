@@ -205,7 +205,7 @@ class ZeroProgressRequeueTracker:
         the alarm predicate (see the module docstring): a streak that accrued
         in seconds is fleet contention, not a stuck task.
         """
-        if task_id not in self._streaks.tracked():
+        if not self._streaks.holds(task_id):
             return 0.0
         return max(0.0, self._streaks.age(task_id, self._clock()))
 
@@ -213,9 +213,10 @@ class ZeroProgressRequeueTracker:
         """Return the task ids currently holding a non-zero streak.
 
         Introspection hook: exists so tests (and any future operator dump) can
-        assert the pop-on-reset footprint contract directly.
+        assert the clear-on-reset footprint contract directly.  Keys come in
+        the order each first gained state, as the release edges iterate them.
         """
-        return tuple(self._streaks.tracked())
+        return self._streaks.tracked_in_order()
 
 
 def _fmt_duration(seconds: float) -> str:

@@ -774,7 +774,7 @@ class RecoveryVetoStreakTracker:
         rapidly, not a task stuck for a shift.  Never negative.
         """
         key = self._key(site, task_id)
-        if key not in self._streaks.tracked():
+        if not self._streaks.holds(key):
             return 0.0
         return max(0.0, self._streaks.age(key, self._clock()))
 
@@ -783,9 +783,9 @@ class RecoveryVetoStreakTracker:
 
         Called on the transition where a task STOPS being vetoed.  The return
         value is what the resolve half reports as the streak that ended, and
-        the pop is the footprint contract: the reconcile sweep visits every
+        dropping the key is the footprint contract: the reconcile sweep visits every
         in-progress and blocked task, so a tracker that zeroed instead of
-        popping would grow one entry per task ever swept.
+        dropping would grow one entry per task ever swept.
 
         The contract binds only as far as its CALLERS reach, so every emitting
         site owns a release edge and they are listed here rather than left to
@@ -816,9 +816,10 @@ class RecoveryVetoStreakTracker:
         """Return the ``(site, task_id)`` keys currently holding a streak.
 
         Introspection hook: exists so tests (and any future operator dump) can
-        assert the pop-on-reset footprint contract directly.
+        assert the clear-on-reset footprint contract directly.  Keys come in
+        the order each first gained state, as the release edges iterate them.
         """
-        return tuple(self._streaks.tracked())
+        return self._streaks.tracked_in_order()
 
 
 def should_emit_event(observation: Observation, *, threshold: int) -> bool:

@@ -12,10 +12,17 @@ pool- or service-global counter.
 Threshold rule: a counter built with a FIXED threshold reports
 KeyedStreaks' fire-once ``StreakStep.fired`` from :meth:`StreakCounter.failure`,
 true exactly at the failure that reaches the threshold in each run.  A
-counter built without one never fires: its call site owns the threshold
-(usually hot-reloadable config, or a re-file-under-dedup rule) and compares
-``bump()``'s count against the value it reads live, so a reload is never
-baked into a stale construction-time value (task 2124).
+counter built without one has no ``failure()``: calling it raises
+``ValueError``, because a ``fired`` that can never be true would be a silent
+alarm.  Its call site owns the threshold (usually hot-reloadable config, or a
+re-file-under-dedup rule) and compares ``bump()``'s count against the value it
+reads live, so a reload is never baked into a stale construction-time value
+(task 2124).
+
+Membership is an insertion-ordered index over all four layers, so
+:meth:`StreakCounter.holds` is O(1) and :meth:`StreakCounter.tracked_in_order`
+lists keys in the order they first gained state (a key whose run ended and
+restarted moves to the end).
 
 ``StreakRegistry`` owns GC only: one sweep over every registered counter,
 dropping the keys of stale/terminal tasks.  Fire/escalate/resolve decisions
@@ -56,21 +63,37 @@ class StreakCounter(Generic[K]):
         key_fn: Callable[[Any], Any] = lambda k: k,
     ) -> None:
         self.key_fn = key_fn
+        self._fixed_threshold = threshold is not None
         self._streaks: KeyedStreaks[K] = KeyedStreaks(
             threshold=_NEVER_REACHED if threshold is None else threshold,
         )
         self._causes: dict[K, str] = {}
         self._stamps: dict[K, float] = {}
         self._escalated: set[K] = set()
+        #: Every key holding state in any layer, in first-gained order.  Kept
+        #: in step by every method that adds or drops state.
+        self._order: dict[K, None] = {}
 
     # -- count layer -----------------------------------------------------
 
     def failure(self, key: K) -> StreakStep:
-        """Extend ``key``'s run by one; ``fired`` only at a fixed threshold's crossing."""
+        """Extend ``key``'s run by one; ``fired`` only at the threshold's crossing.
+
+        Raises:
+            ValueError: the counter was built without a threshold.
+        """
+        if not self._fixed_threshold:
+            raise ValueError(
+                'StreakCounter.failure().fired needs a fixed threshold; this '
+                "counter has none, so compare bump()'s count against your live "
+                'threshold instead'
+            )
+        self._order.setdefault(key, None)
         return self._streaks.failure(key)
 
     def bump(self, key: K) -> int:
         """Extend ``key``'s run by one and return the new count."""
+        self._order.setdefault(key, None)
         return self._streaks.failure(key).count
 
     def value(self, key: K) -> int:
@@ -83,6 +106,7 @@ class StreakCounter(Generic[K]):
         self._causes.pop(key, None)
         self._stamps.pop(key, None)
         self._escalated.discard(key)
+        self._order.pop(key, None)
 
     # -- cause layer -----------------------------------------------------
 
@@ -109,6 +133,7 @@ class StreakCounter(Generic[K]):
 
         A stamped key is tracked even at count 0, until :meth:`clear`.
         """
+        self._order.setdefault(key, None)
         return self._stamps.setdefault(key, now)
 
     def age(self, key: K, now: float) -> float:
@@ -120,6 +145,7 @@ class StreakCounter(Generic[K]):
 
     def mark_escalated(self, key: K) -> None:
         """Record that ``key`` currently has an open escalation."""
+        self._order.setdefault(key, None)
         self._escalated.add(key)
 
     def is_escalated(self, key: K) -> bool:
@@ -132,9 +158,17 @@ class StreakCounter(Generic[K]):
 
     # -- whole-counter views ---------------------------------------------
 
+    def holds(self, key: K) -> bool:
+        """Whether ``key`` holds any state (count, cause, stamp or mark); O(1)."""
+        return key in self._order
+
     def tracked(self) -> frozenset[K]:
         """Every key holding any state (count, cause, stamp or mark), as a snapshot."""
-        return self._streaks.tracked_keys.union(self._causes, self._stamps, self._escalated)
+        return frozenset(self._order)
+
+    def tracked_in_order(self) -> tuple[K, ...]:
+        """:meth:`tracked`'s keys in the order each first gained state."""
+        return tuple(self._order)
 
     def gc(self, stale_ids: Iterable[Any]) -> None:
         """Drop every key whose ``key_fn``-extracted task id is in ``stale_ids``."""
@@ -148,6 +182,7 @@ class StreakCounter(Generic[K]):
             for key in [k for k in layer if not keep(k)]:
                 del layer[key]
         self._escalated = {k for k in self._escalated if keep(k)}
+        self._order = {k: None for k in self._order if keep(k)}
 
 
 class StreakRegistry:

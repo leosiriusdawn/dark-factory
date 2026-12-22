@@ -4,8 +4,8 @@ StreakCounter is the orchestrator's specialisation of
 ``shared.streak.KeyedStreaks`` (plans/review-all-s14-shared-leaves-prd.md,
 leaf ο, decision 11 / invariant I7).  A counter built with a threshold
 reports KeyedStreaks' fire-once ``fired``; one built without a threshold
-never fires and its call site compares the count with its own live
-threshold (task 2124).  On top of the count it layers a cause (a changed
+refuses ``failure()`` and its call site compares ``bump()``'s count with its
+own live threshold (task 2124).  On top of the count it layers a cause (a changed
 cause ends the run), a first-seen stamp (age) and an escalation mark.
 
 Every test drives the public API only.
@@ -70,11 +70,13 @@ class TestStreakCounterFireOnce:
         fired = [counter.failure('k').fired for _ in range(4)]
         assert fired == [False, False, True, False]
 
-    def test_no_threshold_never_fires(self) -> None:
+    def test_no_threshold_refuses_failure_and_counts_through_bump(self) -> None:
         counter = StreakCounter()
-        steps = [counter.failure('k') for _ in range(500)]
-        assert not any(step.fired for step in steps)
-        assert steps[-1].count == 500
+        with pytest.raises(ValueError, match='needs a fixed threshold'):
+            counter.failure('k')
+        assert counter.value('k') == 0
+        assert not counter.holds('k')
+        assert [counter.bump('k') for _ in range(3)] == [1, 2, 3]
 
     def test_bump_is_the_failure_count(self) -> None:
         counter = StreakCounter(threshold=2)
@@ -199,6 +201,35 @@ class TestStreakCounterGc:
         counter = StreakCounter()
         counter.mark_escalated('a')
         assert counter.tracked() == frozenset({'a'})
+
+    def test_holds_any_layer_and_drops_on_clear_and_gc(self) -> None:
+        counter = StreakCounter()
+        counter.bump('count')
+        counter.touch('cause', cause='c')
+        counter.stamp('stamp', 1.0)
+        counter.mark_escalated('mark')
+        assert all(counter.holds(k) for k in ('count', 'cause', 'stamp', 'mark'))
+        assert not counter.holds('never')
+        counter.clear('count')
+        counter.gc({'stamp'})
+        assert not counter.holds('count')
+        assert not counter.holds('stamp')
+        assert counter.holds('cause')
+
+    def test_tracked_in_order_is_first_gained_order(self) -> None:
+        # Hash order of these strings would not match insertion order on
+        # every PYTHONHASHSEED; the index keeps insertion order regardless.
+        counter = StreakCounter()
+        keys = [f'task-{n}' for n in (9, 3, 7, 1, 5)]
+        for key in keys:
+            counter.stamp(key, 0.0)
+            counter.bump(key)
+        assert counter.tracked_in_order() == tuple(keys)
+        # A run that ends and restarts moves its key to the end.
+        counter.touch('task-3', cause='new')
+        counter.touch('task-3', cause='newer')
+        counter.gc({'task-7'})
+        assert counter.tracked_in_order() == ('task-9', 'task-1', 'task-5', 'task-3')
 
 
 class TestStreakRegistry:

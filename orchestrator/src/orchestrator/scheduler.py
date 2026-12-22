@@ -2115,9 +2115,10 @@ class Scheduler:
         self._park_stop_trip_evidence_ts: float | None = None
         # --- Consecutive-tick streak counters (task 2124) ---
         # Backed by StreakCounter/StreakRegistry (orchestrator.streaks).  The
-        # registry owns COUNTING + GC only; fire/escalate/block decisions stay
-        # at the call sites below, which keep reading thresholds fresh from
-        # self.config each tick (hot-reload-safe).
+        # registry owns GC only; counting is StreakCounter's, and
+        # fire/escalate/block decisions stay at the call sites below, which
+        # keep reading thresholds fresh from self.config each tick
+        # (hot-reload-safe).
         #
         # _streak_external_unresolved: per-(task_id, dep_string) consecutive
         # ticks where the dep resolved to a sentinel (unknown_project /
@@ -2201,6 +2202,9 @@ class Scheduler:
         # threshold reports fired once per run; cleared once the dep
         # resolves definitively (DELIVERED/FAILED cached) so a later,
         # unrelated error episode starts its own count from zero.
+        # Deliberately NOT registered on _streak_registry: it is keyed by dep
+        # id, and a dep is terminal by construction, so a task-id GC sweep
+        # would end every error run early.  The run ends only on resolve.
         self._streak_delivered_check_error = StreakCounter(
             threshold=_DELIVERED_CHECK_ERROR_LOG_THRESHOLD,
         )
@@ -2236,9 +2240,6 @@ class Scheduler:
         self._streak_registry.register('delivered_hold', self._streak_delivered_hold)
         self._streak_registry.register('delivered_fail', self._streak_delivered_fail)
         self._streak_registry.register('fm_read_failure', self._streak_fm_read_failure)
-        self._streak_registry.register(
-            'delivered_check_error', self._streak_delivered_check_error
-        )
         self._streak_registry.register(
             'starvation', self._streak_starvation, on_gc=self._starvation_gc_resolve
         )
@@ -6833,9 +6834,6 @@ class Scheduler:
                 'delivered_hold': terminal_ids,
                 'external_unresolved': terminal_ids,
                 'resolver_degraded': terminal_ids,
-                # Keyed by dep id, and a dep is terminal by construction:
-                # the run ends on resolve, never on a task-id sweep.
-                'delivered_check_error': (),
             },
         )
         ctx.stale_ids = stale_ids

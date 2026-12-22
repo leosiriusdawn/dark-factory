@@ -2743,27 +2743,53 @@ class TestComputeDeliveredCheckCache:
                 [task], status_map, {'20': dep, '10': task},
             )
 
-        def warning_sweeps() -> list[int]:
-            return [
-                int(str(r.args[1]))
+        def warnings_so_far() -> int:
+            return sum(
+                1
                 for r in caplog.records
-                if isinstance(r.args, tuple)
-                and r.levelno == logging.WARNING
+                if r.levelno == logging.WARNING
                 and 'at least one check has ERRORED' in r.getMessage()
-            ]
+            )
 
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.scheduler'):
+        async def warnings_after_each_errored_sweep() -> list[int]:
+            seen = []
             for _ in range(THRESH + 3):
                 await sweep(unreadable)
-            assert warning_sweeps() == [THRESH]
+                seen.append(warnings_so_far())
+            return seen
+
+        one_warning_at_the_threshold = [0] * (THRESH - 1) + [1] * 4
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.scheduler'):
+            assert await warnings_after_each_errored_sweep() == one_warning_at_the_threshold
 
             await sweep(readable)
             assert scheduler._streak_delivered_check_error.value('20') == 0
             caplog.clear()
 
-            for _ in range(THRESH + 3):
-                await sweep(unreadable)
-            assert warning_sweeps() == [THRESH]
+            assert await warnings_after_each_errored_sweep() == one_warning_at_the_threshold
+
+    @pytest.mark.asyncio
+    async def test_streak_gc_naming_the_terminal_dep_keeps_its_error_run(
+        self, scheduler: Scheduler, monkeypatch
+    ):
+        # The error streak is keyed by dep id and a dep is terminal by
+        # construction, so the per-tick GC (which sweeps terminal task ids)
+        # must never end its run: only a definitive resolve does.
+        scheduler._resolve_main_sha, _sha_calls = self._fake_sha('sha1')
+        fake_runner, _calls = self._fake_runner({})
+        monkeypatch.setattr('orchestrator.scheduler.run_delivered_check', fake_runner)
+        task = self._dependent()
+        dep = self._dep()
+        dep['metadata'] = {'delivered_checks': ['garbage']}
+        tasks_by_id = {'20': dep, '10': task}
+
+        await scheduler._compute_delivered_check_cache([task], {'20': 'done'}, tasks_by_id)
+        await scheduler._streak_registry.gc({'20'}, overrides={
+            name: {'20'} for name in scheduler._streak_registry.tracked()
+        })
+        await scheduler._compute_delivered_check_cache([task], {'20': 'done'}, tasks_by_id)
+
+        assert scheduler._streak_delivered_check_error.value('20') == 2
 
     @pytest.mark.parametrize(
         'corrupted',
