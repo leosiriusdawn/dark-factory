@@ -47,6 +47,7 @@ from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_R
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
+from orchestrator.agents.tool_surface import role_denies
 from orchestrator.defect_record_writes import RECORD_DEFECT_OUTCOME_TOOL
 from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
@@ -97,6 +98,15 @@ class AgentRole:
     # whenever the paired CONTRACT changes materially, invalidating any stale
     # pinned artifact for the old contract). None when prompt_spec is None.
     prompt_harness_version: str | None = None
+    # The fused-memory/escalation tools this role's sessions see without a
+    # grant; the per-role data and its rationale live in
+    # orchestrator/src/orchestrator/agents/role_tool_surfaces.py.
+    ungranted_visible_tools: frozenset[str] = frozenset()
+
+    @property
+    def visible_tools(self) -> frozenset[str]:
+        """Every tool this role's sessions may see: its grants and its ungranted visible tools."""
+        return frozenset(self.allowed_tools) | self.ungranted_visible_tools
 
     @property
     def mcp_grants_outside_families(self) -> tuple[str, ...]:
@@ -163,6 +173,13 @@ class AgentRole:
         sessions would be instructed (via system_prompt/allowed_tools) to
         call tools that are never actually wired in by _invoke(). The
         reverse is fine — a role may declare a family with no matching tool.
+        The check covers visible_tools, so an ungranted visible tool needs its
+        family wired too.
+
+        Then, unless the role denies every tool, appends the tool-surface deny
+        (orchestrator/src/orchestrator/agents/tool_surface.py::role_denies) to
+        disallowed_tools. The derivation is idempotent, so
+        dataclasses.replace never duplicates it.
 
         Also guards the mcp_families Literal against drifting out of sync
         with _FAMILY_TOOL_PREFIXES: a family with no prefix-mapping entry
@@ -184,10 +201,10 @@ class AgentRole:
         for family, prefixes in _FAMILY_TOOL_PREFIXES.items():
             if family in self.mcp_families:
                 continue
-            offending = [t for t in self.allowed_tools if t.startswith(prefixes)]
+            offending = sorted(t for t in self.visible_tools if t.startswith(prefixes))
             if offending:
                 raise ValueError(
-                    f'AgentRole {self.name!r} allows tool(s) {offending!r} which '
+                    f'AgentRole {self.name!r} grants or sees tool(s) {offending!r} which '
                     f"require the {family!r} MCP family to be wired, but "
                     f"{family!r} is not in mcp_families={self.mcp_families!r}. "
                     'A role whose allowed_tools reference an MCP tool family '
@@ -196,6 +213,14 @@ class AgentRole:
                     'SIMPLE_TASK-fallthrough regression class, reify '
                     'esc-4943-54).'
                 )
+        if not self.denies_every_tool:
+            self.disallowed_tools = role_denies(
+                self.name,
+                system_prompt=self.system_prompt,
+                allowed_tools=self.allowed_tools,
+                ungranted_visible_tools=self.ungranted_visible_tools,
+                declared_denies=self.disallowed_tools,
+            )
 
 
 # --- Tools offered to analysis roles (advisory under bypassPermissions; not read-only) ---
