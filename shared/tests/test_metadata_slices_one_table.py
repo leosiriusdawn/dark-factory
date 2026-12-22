@@ -329,7 +329,7 @@ def fingerprint(slices: Mapping[str, SliceSpec]) -> list[list[str]]:
 #: The child's own-time budget: a cold import of the heaviest entry module, with headroom.
 _PROBE_BUDGET_S = 120.0
 #: The child, run as ``python -I -c _PROBE <scripts dir> <entry> [extra sys.path entry...]``.
-#: ``import _checkout`` puts this checkout's member src dirs first (S25 C1), the entry module is
+#: Importing ``_checkout`` puts this checkout's member src dirs first (S25 C1), the entry module is
 #: imported FIRST, and only then is the table read, with the fingerprint helper's arithmetic
 #: inline: the child cannot import this test module.
 _PROBE = '''
@@ -338,7 +338,7 @@ import json
 import sys
 
 sys.path.insert(0, sys.argv[1])
-import _checkout
+importlib.import_module('_checkout')
 
 sys.path.extend(sys.argv[3:])
 entry = importlib.import_module(sys.argv[2])
