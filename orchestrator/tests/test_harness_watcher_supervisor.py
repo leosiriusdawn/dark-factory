@@ -28,6 +28,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_agent_argv
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _orch_helpers import _init_harness_state_for_test
 from _roles_helpers import tool_is_granted
@@ -106,8 +107,9 @@ class TestWatcherConfig:
 
     # Invocation knobs
     def test_watcher_model_default(self, tmp_path: Path) -> None:
-        """Sonnet top-level rotation model (task 2629): hard/investigation-class
-        items are delegated to an opus subagent instead (see SKILL.md)."""
+        """Sonnet top-level rotation model (task 2629). Hard items are not
+        delegated to a subagent: the rotation has no subagent tool (task 14135)
+        and promotes to L2 with what it has (see SKILL.md)."""
         config = OrchestratorConfig(project_root=tmp_path)
         assert config.watcher_model == 'sonnet'
 
@@ -271,6 +273,42 @@ def _make_rotation_harness(tmp_path: Path) -> Harness:
     h.mcp = MagicMock()
     h.mcp.mcp_config_json.return_value = {'mcp': 'config-sentinel'}
     return h
+
+
+async def _watcher_spawn_argv(tmp_path: Path) -> list[str]:
+    """The Claude argv invoke_agent would spawn for one watcher rotation."""
+    from shared.cli_result import AgentResult
+
+    h = _make_rotation_harness(tmp_path)
+    captured: dict = {}
+
+    async def fake_invoke_with_cap_retry(usage_gate, label, *, invoke_fn, **kwargs):
+        captured.update(kwargs)
+        return AgentResult(success=True, output='')
+
+    with patch('orchestrator.harness.invoke_with_cap_retry', fake_invoke_with_cap_retry):
+        await h._run_watcher_rotation()
+    return await invoke_agent_argv(captured, cwd=tmp_path)
+
+
+class TestWatcherSpawnArgv:
+    """PRD plans/tool-surface-slimming-prd.md §5 'Watcher spawn': the rotation
+    has no subagent tool, and the uncalled built-ins are denied together."""
+
+    @pytest.mark.asyncio
+    async def test_the_spawn_denies_the_uncalled_builtins(self, tmp_path: Path) -> None:
+        argv = await _watcher_spawn_argv(tmp_path)
+
+        assert_uncalled_builtins_denied(argv, 'escalation-watcher-auto')
+
+    @pytest.mark.asyncio
+    async def test_the_spawn_grants_no_subagent_tool(self, tmp_path: Path) -> None:
+        """Task 14135: hard items promote to L2 instead of spawning a subagent."""
+        allowed = flag_values(await _watcher_spawn_argv(tmp_path), '--allowed-tools')
+
+        assert 'Task' not in allowed and 'Agent' not in allowed, allowed
+        assert 'Task' not in _WATCHER_ALLOWED_TOOLS
+        assert 'Agent' not in _WATCHER_ALLOWED_TOOLS
 
 
 class TestRunWatcherRotation:
@@ -3138,8 +3176,6 @@ _RECORD_AND_MERGE_STATE_READS = (
 _REQUIRED_GRANTS: tuple[tuple[str, str], ...] = (
     ('mcp__escalation__promote_to_l2',
      'the rotation promotes out-of-scope L1s to a human L2 stream (task 1501)'),
-    ('Task',
-     'the sonnet rotation delegates deep RCA to an opus subagent (task 2629)'),
     ('Bash(git cat-file:*)',
      'the orphan-reaper auto-close probes objects and <ref>:<path>s in its '
      'investigation step and close conditions 2 and 3 (task 4081)'),
@@ -3215,19 +3251,22 @@ class TestWatcherAllowedTools:
             f'current list: {_WATCHER_ALLOWED_TOOLS}'
         )
 
-    def test_skill_tool_is_denied(self) -> None:
-        """The bare 'Skill' tool is denied, and never pre-granted.
+    @pytest.mark.asyncio
+    async def test_skill_tool_is_denied(self, tmp_path: Path) -> None:
+        """The bare 'Skill' tool is denied on the spawn argv, and never pre-granted.
 
         On 2026-08-08 a resumed rotation invoked Skill{escalation-watcher}
         and force-released the L2 watcher lease. The rotation runs under
         bypassPermissions, where only the deny list blocks a tool, and an
-        allowlist entry is a permission pre-grant.
+        allowlist entry is a permission pre-grant. invoke_agent denies Skill
+        for every spawn (task 14135), so the argv is what is checked.
         """
-        assert 'Skill' in _WATCHER_DISALLOWED_TOOLS, (
-            "'Skill' must be in _WATCHER_DISALLOWED_TOOLS: on 2026-08-08 a "
+        denied = flag_values(await _watcher_spawn_argv(tmp_path), '--disallowed-tools')
+        assert 'Skill' in denied, (
+            "'Skill' must be denied on the rotation's spawn argv: on 2026-08-08 a "
             'resumed rotation invoked Skill{escalation-watcher} and '
             'force-released the watcher lease, and under bypassPermissions '
-            f'only the deny list blocks; current list: {_WATCHER_DISALLOWED_TOOLS}'
+            f'only the deny list blocks; --disallowed-tools: {denied}'
         )
         granted = [
             t for t in _WATCHER_ALLOWED_TOOLS

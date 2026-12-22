@@ -978,13 +978,11 @@ backfill_max_park_age_secs: 3600.0
 #
 # Invocation knobs (per rotation):
 # watcher_model: LLM backend model (default 'sonnet', task 2629). The
-#   top-level rotation is cheap mechanical triage/orchestration; hard or
-#   investigation-class items are delegated to an opus subagent via the Task
-#   tool instead of running the whole rotation on opus (see SKILL.md).
+#   top-level rotation is cheap mechanical triage/orchestration; a hard or
+#   investigation-class item it cannot confirm is promoted to L2 with what it
+#   has (see SKILL.md).
 # watcher_rotation_budget_usd: per-rotation budget ($); retained at its
-#   opus-era sizing — sonnet/high is ~5x cheaper, so the ceiling now doubles
-#   as headroom for opus subagents spawned within a rotation. Must be sized
-#   for a full rotation — invoke_agent default $5 would exhaust within
+#   opus-era sizing. Must be sized for a full rotation — invoke_agent default $5 would exhaust within
 #   minutes of a 4h rotation and falsely trip the crashloop guard (default 40.0).
 # watcher_max_turns: max agent turns per rotation (default 400).
 # watcher_effort: effort level for the agent (default 'high').

@@ -66,23 +66,11 @@ _FAMILY_TOOL_PREFIXES: dict[str, tuple[str, ...]] = {
     'verdict_tools': ('mcp__verdict-tools__',),
 }
 
-# Claude Code built-ins no dispatched role calls, denied for every role by AgentRole construction.
-# Skill and Workflow stay together: orchestrator/tests/_dispatch_argv.py::assert_uncalled_builtins_denied
-UNCALLED_BUILTIN_TOOLS: tuple[str, ...] = (
-    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
-)
-
-
-def _with_uncalled_builtins_denied(tools: list[str]) -> list[str]:
-    return [*tools, *(tool for tool in UNCALLED_BUILTIN_TOOLS if tool not in tools)]
-
-
 @dataclass
 class AgentRole:
     name: str
     system_prompt: str
     allowed_tools: list[str] = field(default_factory=list)
-    # Construction appends UNCALLED_BUILTIN_TOOLS.
     disallowed_tools: list[str] = field(default_factory=list)
     default_model: str = 'opus'
     default_budget: float = 5.0
@@ -124,14 +112,25 @@ class AgentRole:
         )
 
     @property
+    def denies_every_tool(self) -> bool:
+        """Whether this role denies every tool: its disallowed_tools holds '*'."""
+        return '*' in self.disallowed_tools
+
+    @property
     def strict_mcp_scope(self) -> bool:
         """Whether this role's whole MCP surface is its declared families.
 
-        The role's whole MCP surface is its declared families, which may be
-        none: True when no declared family is 'orchestrator' and it has no
-        mcp__ grant outside its declared families. A role with no family and
-        no mcp__ grant is therefore strictly scoped to zero servers.
+        True when it denies every tool: such a role has no MCP surface to
+        keep, and the '*' + schema registry filter (``--tools ''``) does not
+        close MCP (shared/src/shared/claude_argv.py, the 'Pure-classifier tool
+        scoping' block). Otherwise the role's whole MCP surface is its
+        declared families, which may be none: True when no declared family is
+        'orchestrator' and it has no mcp__ grant outside its declared
+        families. A role with no family and no mcp__ grant is therefore
+        strictly scoped to zero servers.
         """
+        if self.denies_every_tool:
+            return True
         if 'orchestrator' in self.mcp_families:
             return False
         return not self.mcp_grants_outside_families
@@ -141,8 +140,10 @@ class AgentRole:
         """Whether this role may edit files: it is not denied Edit.
 
         The read-only roles (architect, the reviewers, judge) are, and their
-        prompts tell them so.
+        prompts tell them so. A role that denies every tool edits nothing.
         """
+        if self.denies_every_tool:
+            return False
         return 'Edit' not in self.disallowed_tools
 
     @property
@@ -167,9 +168,6 @@ class AgentRole:
         with _FAMILY_TOOL_PREFIXES: a family with no prefix-mapping entry
         would make the loop below silently skip validation for it,
         reopening this same drift class for the new family.
-
-        It then appends UNCALLED_BUILTIN_TOOLS to disallowed_tools
-        (idempotent, so dataclasses.replace never duplicates them).
         """
         unknown_families = self.mcp_families - _FAMILY_TOOL_PREFIXES.keys()
         if unknown_families:
@@ -198,7 +196,6 @@ class AgentRole:
                     'SIMPLE_TASK-fallthrough regression class, reify '
                     'esc-4943-54).'
                 )
-        self.disallowed_tools = _with_uncalled_builtins_denied(self.disallowed_tools)
 
 
 # --- Tools offered to analysis roles (advisory under bypassPermissions; not read-only) ---

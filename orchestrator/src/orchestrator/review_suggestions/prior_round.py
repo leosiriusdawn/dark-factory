@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,11 @@ logger = logging.getLogger(__name__)
 SETTLED = 'settled'
 NOT_SETTLED = 'not_settled'
 INCONCLUSIVE = 'inconclusive'
+
+# The adjudication prompt lists at most this many branch commits, newest first,
+# then one '(+K older)' line, so a long amendment-heavy branch cannot grow
+# every adjudication prompt without bound.
+MAX_BRANCH_COMMITS_SHOWN = 30
 
 
 def load_prior_round_suggestions(artifacts_root: Path) -> list[dict]:
@@ -133,8 +139,19 @@ def _format_suggestion_block(
     return '\n'.join(lines) if lines else '(none)'
 
 
+def _format_branch_commits(branch_commits: Sequence[tuple[str, str]]) -> str:
+    """The newest :data:`MAX_BRANCH_COMMITS_SHOWN` commits as ``<sha[:12]> <subject>`` lines, a ``(+K older)`` line for the rest, or ``(none)``."""
+    shown = branch_commits[:MAX_BRANCH_COMMITS_SHOWN]
+    lines = [f'{sha[:12]} {subject}' for sha, subject in shown]
+    older = len(branch_commits) - len(shown)
+    if older > 0:
+        lines.append(f'(+{older} older)')
+    return '\n'.join(lines) or '(none)'
+
+
 def build_resettled_adjudicator_prompt(
     current: list[dict], prior_suggestions: list[dict],
+    *, branch_commits: Sequence[tuple[str, str]] = (),
 ) -> str:
     """Build the batched prior-round-resolution adjudication prompt (pure).
 
@@ -154,9 +171,17 @@ def build_resettled_adjudicator_prompt(
     prompt tells the adjudicator this explicitly and constrains :data:`SETTLED`
     to concerns it is confident were resolved, so a re-flag of a still-open
     deferred concern is not mistakenly suppressed (task 2523 correctness fix).
+
+    *branch_commits* are the task branch's own ``(sha, subject)`` pairs,
+    HEAD-first, rendered as ``<sha[:12]> <subject>`` lines (or ``(none)``)
+    between the prior-round and current blocks. The adjudicator runs with no
+    tools (task 14135), so this is the evidence its ``git log`` calls used to
+    fetch. Only the newest :data:`MAX_BRANCH_COMMITS_SHOWN` are listed, then
+    a ``(+K older)`` line counting the rest.
     """
     current_block = _format_suggestion_block(current, enumerated=True)
     prior_block = _format_suggestion_block(prior_suggestions, enumerated=False)
+    commits_block = _format_branch_commits(branch_commits)
     return (
         'You are adjudicating whether each CURRENT review suggestion merely '
         're-flags a concern that was already RESOLVED in a PRIOR amendment '
@@ -175,6 +200,11 @@ def build_resettled_adjudicator_prompt(
         'PRIOR-ROUND SUGGESTIONS (raised in earlier rounds; some resolved, '
         'some only DEFERRED and still open):\n'
         f'{prior_block}\n\n'
+        "COMMITS ON THIS TASK'S BRANCH (newest first):\n"
+        f'{commits_block}\n\n'
+        'A commit whose subject applies a prior suggestion\'s fix is evidence '
+        'that concern was resolved; a prior suggestion no commit addresses may '
+        'only have been deferred.\n\n'
         'CURRENT SUGGESTIONS (0-indexed):\n'
         f'{current_block}\n\n'
         'For EACH current suggestion index, return exactly one decision:\n'
