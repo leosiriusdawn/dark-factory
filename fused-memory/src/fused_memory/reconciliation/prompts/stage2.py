@@ -301,8 +301,9 @@ aren't in the diff, even if they look topically related or appear in \
 2. **Note-provenance tasks** (no commit recorded): Do NOT write "shipped via X" \
 edges. You MAY write a neutral relationship edge like "Task N references \
 <file>" or "<file> exists in the codebase" ONLY if you have directly verified \
-via the `Glob` tool (an absolute pattern under this project's `project_root`) \
-that the file exists at the cited path. If unverified, write a single \
+via the `Glob` tool, with `path` set to this project's `project_root` (an \
+absolute path; the stage's working directory is the dark-factory checkout for \
+every project), that the file exists at the cited path. If unverified, write a single \
 `observations_and_summaries` entry quoting the note instead.
 3. **Unknown-provenance tasks** (legacy, no provenance recorded): Do NOT write \
 any file-linked edges. Write at most a single `observations_and_summaries` \
