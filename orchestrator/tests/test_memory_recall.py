@@ -21,6 +21,7 @@ import pytest
 from _briefing_helpers import (
     AMENDMENT_BODY_FIXTURES,
     AMENDMENT_BULLET,
+    RELATED_NOTE_SCOPE,
     SUPERSEDED_CHILD_FIXTURES,
     WORST_CASE_AMENDMENT_LIST_CHARS,
     _edge,
@@ -29,6 +30,8 @@ from _briefing_helpers import (
     _node,
     _result,
     amendment_list_chars,
+    answering_by_tool,
+    memory_transport,
     recorded_search_text,
 )
 from _task_facts_helpers import LIVE_HEADER, LIVE_LABEL, found_task, task_facts_field
@@ -43,9 +46,11 @@ from orchestrator.agents.memory_recall import (
     MEMORY_CONTEXT_CAVEAT,
     MEMORY_EMPTY_NOTICE,
     MEMORY_OUTAGE_NOTICE,
+    MEMORY_OUTAGE_STREAK_THRESHOLD,
     FilteredResults,
     MemoryFailure,
     MemoryQueryOutcome,
+    MemoryRecall,
     RecallTally,
     SearchReply,
     UnparsedReply,
@@ -1488,3 +1493,44 @@ class TestRenderHintSection:
         assert '**Hint:** third hint\n\n- [a · b · mem0] THIRD' in section
         assert 'empty hint' not in section
         assert section.index('first hint') < section.index('third hint')
+
+
+class TestOutageStreakErrorThroughRecall:
+    """The memory-outage ERROR, observed through ``MemoryRecall.context_block`` only."""
+
+    _OUTAGE_ERROR = 'consecutive dispatches recalled no memory at all'
+
+    async def _dispatch(self, recall: MemoryRecall, *, outage: bool) -> None:
+        transport = (
+            answering_by_tool({}, default=ConnectionError('memory down'))
+            if outage
+            else answering_by_tool({'search': {'results': [_result('m1', 'a recalled fact')]}})
+        )
+        with memory_transport(transport):
+            await recall.context_block(RELATED_NOTE_SCOPE, 'claude-task-6724-test')
+
+    def _error_count(self, caplog: pytest.LogCaptureFixture) -> int:
+        return sum(
+            1 for r in caplog.records
+            if r.levelno == logging.ERROR and self._OUTAGE_ERROR in r.getMessage()
+        )
+
+    @pytest.mark.asyncio
+    async def test_errors_at_each_threshold_multiple_and_a_recall_resets_the_run(self, caplog):
+        recall = MemoryRecall('http://memory.test', PROJECT)
+        threshold = MEMORY_OUTAGE_STREAK_THRESHOLD
+        errors_after: list[int] = []
+        with caplog.at_level(logging.ERROR, logger='orchestrator.agents.memory_recall'):
+            for _ in range(2 * threshold):
+                await self._dispatch(recall, outage=True)
+                errors_after.append(self._error_count(caplog))
+            assert errors_after == (
+                [0] * (threshold - 1) + [1] * threshold + [2]
+            ), errors_after
+
+            await self._dispatch(recall, outage=False)
+            for _ in range(threshold - 1):
+                await self._dispatch(recall, outage=True)
+            assert self._error_count(caplog) == 2, 'a recall must have reset the run'
+            await self._dispatch(recall, outage=True)
+            assert self._error_count(caplog) == 3

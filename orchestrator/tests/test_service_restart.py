@@ -615,6 +615,53 @@ async def test_maybe_restart_transient_failures_bounded_clears_and_logs_error(
 
 
 @pytest.mark.asyncio
+async def test_maybe_restart_gives_up_once_per_failure_run_and_rearms_after_note_merge(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each run of transient executor failures gives up exactly once, at its
+    max_executor_failures-th failure, and that call clears pending; a
+    note_merge re-arms, and the next run gives up again at exactly its 2nd
+    failure."""
+    import logging
+
+    git_ops = MagicMock()
+    git_ops.get_merge_diff_files = AsyncMock(
+        return_value=(['fused-memory/src/server/main.py'], None)
+    )
+    current_time: list[float] = [0.0]
+    coord = StaleServiceRestartCoordinator(
+        git_ops=git_ops,
+        event_store=MagicMock(),
+        watch_prefixes=['fused-memory/src/'],
+        debounce_secs=0.0,
+        enabled=True,
+        restart_executor=AsyncMock(side_effect=RuntimeError('systemd hiccup')),
+        clock=lambda: current_time[0],
+        max_executor_failures=2,
+    )
+
+    def give_ups() -> int:
+        return sum(
+            1 for r in caplog.records
+            if r.levelno == logging.ERROR and 'giving up and clearing pending' in r.message
+        )
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.service_restart'):
+        for burst in range(2):
+            await coord.note_merge(f'task-{burst}', 'base', 'head')
+            current_time[0] += 1.0
+            assert await coord.maybe_restart(agents_idle=True) is False
+            assert coord.is_pending is True
+            assert give_ups() == burst
+            assert await coord.maybe_restart(agents_idle=True) is False
+            assert coord.is_pending is False
+            assert give_ups() == burst + 1
+            for _ in range(3):
+                assert await coord.maybe_restart(agents_idle=True) is False
+            assert give_ups() == burst + 1
+
+
+@pytest.mark.asyncio
 async def test_maybe_restart_failure_counter_resets_after_successful_fire() -> None:
     """The consecutive-failure counter resets to 0 on a successful fire, so a later,
     unrelated transient-failure burst starts counting from zero again — the bound
