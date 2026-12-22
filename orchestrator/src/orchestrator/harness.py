@@ -8074,9 +8074,12 @@ class Harness:
         target_status: str,
         exc: BaseException,
         *,
-        resolved_by: str | None,
+        resolution_source: str,
     ) -> None:
         """Surface a refused cascade resume write instead of swallowing it (INV-4).
+
+        *resolution_source* says who closed the resolving escalation, as
+        :meth:`_resolution_source` words it; it is prose, not a resolver value.
 
         ``_cascade_unblock_member`` runs fire-and-forget after an escalation
         RESOLVES.  If its status write is refused and we only log, the outcome
@@ -8152,7 +8155,7 @@ class Harness:
                     f'while resuming the task after an escalation resolved.\n\n'
                     f'error_code: {error_code}\n'
                     f'raw: {raw}\n'
-                    f'resolved_by: {resolved_by}\n\n'
+                    f'resolution source: {resolution_source}\n\n'
                     f'The resolving escalation is already closed, so NOTHING WILL '
                     f'RETRY this write — the task is left in whatever status it '
                     f'held and will not be dispatched. Manual investigation '
@@ -18397,14 +18400,15 @@ class Harness:
         # in effect" after a restart, and clearing it would then need a full
         # resolve or ``force_unhalt_merge_queue`` — a fleet-wide merge stall on
         # a record the operator deliberately parked rather than resolved.
-        # Gating on the record being CLOSED makes both halves agree that a
-        # parked halt owner still blocks.  ``status`` is 'resolved'/'dismissed'
-        # for ``resolve()`` and ``submit_resolved()``, and 'pending' only for
+        # Gating on the event being a resolution makes both halves agree that
+        # a parked halt owner still blocks.  ``event.kind`` is 'resolved' for
+        # ``resolve()`` and ``submit_resolved()``, and 'parked' only for
         # ``park()`` (including its member cascade, where the members stay
-        # pending L1s covering their own tasks).
+        # pending L1s covering their own tasks); the storm answer reads the
+        # same field (shadow_storm_escalation.py::answer_storm_resolution).
         if (
             self._merge_worker is not None
-            and escalation.status != 'pending'
+            and event.kind != 'parked'
             and self._merge_worker.is_halt_owner(escalation.id)
         ):
             self._merge_worker.unhalt_wip()
@@ -20030,7 +20034,7 @@ class Harness:
                     task_id, e,
                 )
                 self._escalate_cascade_status_rejection(
-                    task_id, 'pending', e, resolved_by=via,
+                    task_id, 'pending', e, resolution_source=via,
                 )
             except Exception as e:
                 logger.warning(
@@ -20038,7 +20042,7 @@ class Harness:
                     task_id, exc_info=True,
                 )
                 self._escalate_cascade_status_rejection(
-                    task_id, 'pending', e, resolved_by=via,
+                    task_id, 'pending', e, resolution_source=via,
                 )
             else:
                 self._flag_repend_while_paused(task_id, escalation.id)
@@ -20172,7 +20176,7 @@ class Harness:
             # terminal carve-out lives inside the filer, so the common benign
             # TOCTOU-to-terminal race stays quiet.
             self._escalate_cascade_status_rejection(
-                task_id, _resume_target, e, resolved_by=via,
+                task_id, _resume_target, e, resolution_source=via,
             )
         except Exception as e:
             # The OTHER half of that symmetry, and not defensive padding: the
@@ -20193,7 +20197,7 @@ class Harness:
                 status, _resume_target, task_id, exc_info=True,
             )
             self._escalate_cascade_status_rejection(
-                task_id, _resume_target, e, resolved_by=via,
+                task_id, _resume_target, e, resolution_source=via,
             )
         else:
             self._flag_repend_while_paused(task_id, escalation.id)
