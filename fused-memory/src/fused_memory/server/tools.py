@@ -62,6 +62,7 @@ from fused_memory.backends.metadata_lookup import (
     InvalidMetadataLookupError,
     validate_metadata_query,
 )
+from fused_memory.backends.task_backend_errors import MetadataNotAnObjectError
 from fused_memory.backends.task_order import (
     InvalidTaskOrder,
     TaskOrder,
@@ -167,6 +168,7 @@ from fused_memory.middleware.task_interceptor import (
     TaskInterceptor,
     TicketStoreNotConfiguredError,
     interceptor_write_succeeded,
+    update_metadata_payload,
 )
 from fused_memory.middleware.task_text_write_guard import TASK_TEXT_FP_KEY, text_fp_of
 from fused_memory.middleware.trigger_chain_guard import trigger_chain_open_error
@@ -12077,6 +12079,11 @@ def create_mcp_server(
         if isinstance(modes, dict):
             return modes
         resolved_metadata_mode, resolved_text_mode = modes
+        # One parse: every gate below, the interceptor and the backend read this dict.
+        try:
+            metadata = update_metadata_payload(id, metadata)
+        except MetadataNotAnObjectError as refusal:
+            return refusal.to_error_dict()
 
         # MCP-markup rejection no longer happens here: task 4458 retired this
         # tool body's in-line gate in favour of the ONE boundary guard — see the
@@ -12126,8 +12133,6 @@ def create_mcp_server(
             return _enumeration.rejection
         description, metadata = _enumeration.description, _enumeration.metadata
 
-        if isinstance(metadata, dict):
-            metadata = json.dumps(metadata)
         result = await task_interceptor.update_task(
             task_id=id,
             project_root=project_root,
