@@ -1,7 +1,7 @@
 """Tests for cockpit.registry_reader — scan_sessions + in-memory tick diff.
 
 scan_sessions is the cockpit's sole read path over the C1 session registry
-(orchestrator.session_records, PRD §6 G5: consumers import the frozen
+(shared.session.records, PRD §6 G5: consumers import the frozen
 contract, never re-derive it). Fail-soft is a hard constraint (PRD §2): a
 corrupt record must never abort the whole scan.
 

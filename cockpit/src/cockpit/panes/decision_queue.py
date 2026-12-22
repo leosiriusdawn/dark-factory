@@ -14,7 +14,7 @@ Widths throughout are CELLS, not characters -- Textual crops a column by
 rich's cell measurement, so a bound counted in characters would let
 double-width text overrun its column (and lose its ellipsis with it).
 
-Consumers import orchestrator.session_records directly (mirrors
+Consumers import shared.session.records directly (mirrors
 registry_reader.py/session_table.py -- PRD §6 G5: consumers import the
 frozen C1 record shape, never re-derive it).
 """

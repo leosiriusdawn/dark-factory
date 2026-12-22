@@ -48,7 +48,7 @@ def encode_cwd(cwd: str) -> str:
     complete over the observed domain, and unverified outside it.
 
     This is a hand-written mirror of the canonical implementation,
-    ``orchestrator.session_records.encode_cwd`` (named, not line-cited, so
+    ``shared.session.records.encode_cwd`` (named, not line-cited, so
     this docstring doesn't drift as that file evolves). It is duplicated
     rather than imported because this module deliberately stays
     stdlib-only: it imports no workspace member, so it runs without binding

@@ -1,6 +1,6 @@
 """Tests for scripts/legibility/inventory.py — session enumeration (PRD §5.2 point 2).
 
-``inventory.encode_cwd`` mirrors ``orchestrator.session_records.encode_cwd``,
+``inventory.encode_cwd`` mirrors ``shared.session.records.encode_cwd``,
 the canonical cwd encoding (``/``, ``.`` and ``_`` all map to ``-``, and case
 is preserved); ``TestEncoderLockstep`` below holds every in-repo copy of that
 rule to the canonical AND to real on-disk dir names. A project's agents span many encoded

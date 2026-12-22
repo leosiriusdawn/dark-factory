@@ -397,7 +397,7 @@ def autonomous_closes(decisions_root: Path | str, window: Window, *, now: dateti
     """Closed decisions carrying ``closing_evidence``, quoted verbatim, windowed on ``closed_at``.
 
     ``closed_at`` is the close instant
-    ``orchestrator/src/orchestrator/decision_registry.py::close_decision_with_evidence``
+    ``shared/src/shared/session/decisions.py::close_decision_with_evidence``
     stamps; ``filed_at`` would miss a close of a gate filed before the window.
     A close with no parsable ``closed_at`` is ``undated``: shown, never dropped.
     """
