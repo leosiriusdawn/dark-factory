@@ -14,6 +14,7 @@ unresolved incident and auto-resolving when the loop breaks.
 from __future__ import annotations
 
 import pytest
+import pytest_asyncio
 from _null_task_escalation import submit_null_task_escalation
 from _packaged_defaults import load_packaged_defaults
 
@@ -220,12 +221,12 @@ class TestZeroProgressRequeueTrackerSpan:
 # ---------------------------------------------------------------------------
 
 
-def _emit(**kwargs):
+async def _emit(**kwargs):
     """Call the alert emitter, importing at call time so a missing symbol
     fails only these tests rather than breaking module collection."""
     from orchestrator.zero_progress_requeue import emit_zero_progress_requeue_alert
 
-    return emit_zero_progress_requeue_alert(**kwargs)
+    return await emit_zero_progress_requeue_alert(**kwargs)
 
 
 def _sentinel(task_id: str) -> str:
@@ -260,23 +261,54 @@ def _default_kwargs(
     }
 
 
+def _queue_classes():
+    from escalation.queue import EscalationQueue
+
+    class FindOpenCounting(EscalationQueue):
+        """A real queue counting calls to the dedup scan the filing door runs."""
+
+        find_open_calls = 0
+
+        def find_open(self, *args, **kwargs):
+            self.find_open_calls += 1
+            return super().find_open(*args, **kwargs)
+
+    class SubmitRaises(EscalationQueue):
+        """A real queue whose disk refuses every write."""
+
+        def submit(self, escalation):
+            raise OSError('disk full')
+
+    return FindOpenCounting, SubmitRaises
+
+
+_FindOpenCountingQueue, _SubmitRaisesQueue = _queue_classes()
+
+
 class TestEmitZeroProgressRequeueAlert:
     """One blocking L1 per unresolved incident; never raises."""
 
-    def test_fires_at_threshold_with_monitor_alarm_shape(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_fires_at_threshold_with_monitor_alarm_shape(self, tmp_path, monkeypatch):
         """streak >= threshold files exactly one L1 with the alarm shape."""
         from _recording_event_store import _RecordingEventStore
+        from _submit_callers import record_submit_callers
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
         rec = _RecordingEventStore()
+        callers = record_submit_callers(monkeypatch)
 
-        assert _emit(**_default_kwargs(queue, rec)) is True
+        assert await _emit(**_default_kwargs(queue, rec)) is True
+
+        # PRD boundary row 20: the alarm is written only by the filing entry point.
+        assert callers == ['escalation.filing']
 
         filed = queue.get_by_task(_sentinel('3068'), status='pending')
         assert len(filed) == 1, f'expected exactly one escalation, got {filed}'
         esc = filed[0]
         assert esc.task_id == _sentinel('3068')
+        assert esc.target_task_id == '3068'
         assert esc.agent_role == 'orchestrator-zero-progress-requeue'
         # `blocking` is the ceiling an agent-authored filer may use, and level 1
         # routes to the auto-watcher rather than a steward that has no real task
@@ -296,7 +328,8 @@ class TestEmitZeroProgressRequeueAlert:
         assert 'warm_lane_pool_hard_down' in esc.detail
         assert 'plan' in esc.detail
 
-    def test_below_threshold_files_nothing(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_below_threshold_files_nothing(self, tmp_path):
         """streak < threshold is a no-op returning False."""
         from _recording_event_store import _RecordingEventStore
         from escalation.queue import EscalationQueue
@@ -304,11 +337,12 @@ class TestEmitZeroProgressRequeueAlert:
         queue = EscalationQueue(tmp_path)
         rec = _RecordingEventStore()
 
-        assert _emit(**_default_kwargs(queue, rec, streak=4, threshold=5)) is False
+        assert await _emit(**_default_kwargs(queue, rec, streak=4, threshold=5)) is False
         assert queue.get_by_task(_sentinel('3068'), status='pending') == []
         assert rec.events == []
 
-    def test_short_span_files_nothing_however_long_the_streak(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_short_span_files_nothing_however_long_the_streak(self, tmp_path):
         """A streak that accrued in SECONDS is contention, not a stuck task.
 
         The dispositions this watches are non-counting precisely because they
@@ -325,71 +359,65 @@ class TestEmitZeroProgressRequeueAlert:
         queue = EscalationQueue(tmp_path)
         rec = _RecordingEventStore()
 
-        assert _emit(**_default_kwargs(
+        assert await _emit(**_default_kwargs(
             queue, rec, streak=50, span_seconds=8.0, min_span_seconds=900.0,
         )) is False
         assert queue.get_by_task(_sentinel('3068'), status='pending') == []
         assert rec.events == []
 
-    def test_min_span_zero_disables_the_time_half(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_min_span_zero_disables_the_time_half(self, tmp_path):
         """min_span_seconds=0 restores pure streak-count alarming."""
         from _recording_event_store import _RecordingEventStore
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        assert _emit(**_default_kwargs(
+        assert await _emit(**_default_kwargs(
             queue, _RecordingEventStore(), span_seconds=0.0, min_span_seconds=0.0,
         )) is True
         assert len(queue.get_by_task(_sentinel('3068'), status='pending')) == 1
 
-    def test_filed_at_memo_keeps_dedup_off_the_filesystem(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_filed_at_memo_keeps_dedup_off_the_filesystem(self, tmp_path):
         """The memo answers the dedup question without a pending-queue scan.
 
-        ``has_open_l1`` globs and JSON-parses every pending escalation.  Asking
-        it on every completed dispatch of every looping task would be worst
-        during exactly the many-tasks-looping incident this detector exists to
-        catch, to answer a question the process already knows.
+        The dedup scan (``EscalationQueue.find_open``, which the filing door's
+        open-L1 dedup runs) globs and JSON-parses every pending escalation.
+        Asking it on every completed dispatch of every looping task would be
+        worst during exactly the many-tasks-looping incident this detector
+        exists to catch, to answer a question the process already knows.
         """
-        from unittest.mock import MagicMock
-
         from _recording_event_store import _RecordingEventStore
-        from escalation.queue import EscalationQueue
 
-        real = EscalationQueue(tmp_path)
-        queue = MagicMock(wraps=real)
-        # MagicMock(wraps=...) does not forward through for these, so bind the
-        # two the emitter actually calls.
-        queue.has_open_l1.side_effect = real.has_open_l1
-        queue.make_id.side_effect = real.make_id
-        queue.submit.side_effect = real.submit
-
+        queue = _FindOpenCountingQueue(tmp_path)
         filed_at: dict[str, int] = {}
         rec = _RecordingEventStore()
 
-        assert _emit(**_default_kwargs(queue, rec, streak=5, filed_at=filed_at)) is True
+        assert await _emit(**_default_kwargs(queue, rec, streak=5, filed_at=filed_at)) is True
         assert filed_at == {'3068': 5}
-        scans_after_file = queue.has_open_l1.call_count
+        scans_after_file = queue.find_open_calls
 
         # The next few dispatches are answered from memory alone.
         for streak in (6, 7, 8, 9):
-            assert _emit(**_default_kwargs(
+            assert await _emit(**_default_kwargs(
                 queue, rec, streak=streak, filed_at=filed_at,
             )) is False
-        assert queue.has_open_l1.call_count == scans_after_file, (
+        assert queue.find_open_calls == scans_after_file, (
             'the memo must short-circuit before touching the queue'
         )
-        assert len(real.get_by_task(_sentinel('3068'), status='pending')) == 1
+        assert len(queue.get_by_task(_sentinel('3068'), status='pending')) == 1
 
         # ...but the check is only BOUNDED, not abandoned: `threshold` further
         # requeues later we re-ask, so an operator who resolves the alarm
         # prematurely while the loop grinds on still gets it re-filed.
-        assert _emit(**_default_kwargs(
+        assert await _emit(**_default_kwargs(
             queue, rec, streak=10, filed_at=filed_at,
         )) is False
-        assert queue.has_open_l1.call_count > scans_after_file
+        assert queue.find_open_calls > scans_after_file
         assert filed_at == {'3068': 10}
 
-    def test_memo_absent_still_dedups_via_the_queue(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_memo_absent_still_dedups_via_the_queue(self, tmp_path):
         """filed_at=None keeps the original always-ask behaviour."""
         from _recording_event_store import _RecordingEventStore
         from escalation.queue import EscalationQueue
@@ -397,11 +425,12 @@ class TestEmitZeroProgressRequeueAlert:
         queue = EscalationQueue(tmp_path)
         rec = _RecordingEventStore()
 
-        assert _emit(**_default_kwargs(queue, rec, streak=5, filed_at=None)) is True
-        assert _emit(**_default_kwargs(queue, rec, streak=6, filed_at=None)) is False
+        assert await _emit(**_default_kwargs(queue, rec, streak=5, filed_at=None)) is True
+        assert await _emit(**_default_kwargs(queue, rec, streak=6, filed_at=None)) is False
         assert len(queue.get_by_task(_sentinel('3068'), status='pending')) == 1
 
-    def test_dedups_while_first_is_still_pending(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_dedups_while_first_is_still_pending(self, tmp_path):
         """A second call must not stack a duplicate.
 
         Not clearing the streak on fire would otherwise produce a sawtooth that
@@ -414,13 +443,14 @@ class TestEmitZeroProgressRequeueAlert:
         queue = EscalationQueue(tmp_path)
         rec = _RecordingEventStore()
 
-        assert _emit(**_default_kwargs(queue, rec, streak=5)) is True
-        assert _emit(**_default_kwargs(queue, rec, streak=6)) is False
-        assert _emit(**_default_kwargs(queue, rec, streak=7)) is False
+        assert await _emit(**_default_kwargs(queue, rec, streak=5)) is True
+        assert await _emit(**_default_kwargs(queue, rec, streak=6)) is False
+        assert await _emit(**_default_kwargs(queue, rec, streak=7)) is False
 
         assert len(queue.get_by_task(_sentinel('3068'), status='pending')) == 1
 
-    def test_distinct_tasks_get_distinct_alerts(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_distinct_tasks_get_distinct_alerts(self, tmp_path):
         """Dedup is per-task — one looping task must not mask another."""
         from _recording_event_store import _RecordingEventStore
         from escalation.queue import EscalationQueue
@@ -428,38 +458,54 @@ class TestEmitZeroProgressRequeueAlert:
         queue = EscalationQueue(tmp_path)
         rec = _RecordingEventStore()
 
-        assert _emit(**_default_kwargs(queue, rec, task_id='3068')) is True
-        assert _emit(**_default_kwargs(queue, rec, task_id='4000')) is True
+        assert await _emit(**_default_kwargs(queue, rec, task_id='3068')) is True
+        assert await _emit(**_default_kwargs(queue, rec, task_id='4000')) is True
 
         assert len(queue.get_by_task(_sentinel('3068'), status='pending')) == 1
         assert len(queue.get_by_task(_sentinel('4000'), status='pending')) == 1
 
-    def test_no_queue_is_a_silent_no_op(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_no_queue_is_a_silent_no_op(self, tmp_path):
         """escalation_queue=None returns False without raising."""
         from _recording_event_store import _RecordingEventStore
 
         rec = _RecordingEventStore()
-        assert _emit(**_default_kwargs(None, rec)) is False
+        assert await _emit(**_default_kwargs(None, rec)) is False
         assert rec.events == []
 
-    def test_raising_queue_does_not_propagate(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_raising_queue_does_not_propagate(self, tmp_path):
         """A submit() that raises must not escape the emitter.
 
         This module sits on the dispatch hot path; a bug or a full disk here
         must never disturb requeue-cap accounting.
         """
-        from unittest.mock import MagicMock
-
         from _recording_event_store import _RecordingEventStore
 
-        queue = MagicMock()
-        queue.has_open_l1.return_value = False
-        queue.make_id.return_value = 'esc-x-1'
-        queue.submit.side_effect = RuntimeError('disk full')
+        queue = _SubmitRaisesQueue(tmp_path)
 
-        assert _emit(**_default_kwargs(queue, _RecordingEventStore())) is False
+        assert await _emit(**_default_kwargs(queue, _RecordingEventStore())) is False
+        assert queue.get_by_task(_sentinel('3068'), status='pending') == []
 
-    def test_raising_event_store_does_not_unfile_the_escalation(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_an_open_l1_of_another_category_does_not_suppress_the_alarm(self, tmp_path):
+        """The dedup is category-scoped (task 2757): an unrelated open L1 on the sentinel is not this alarm."""
+        from escalation.models import Escalation
+        from escalation.queue import EscalationQueue
+
+        queue = EscalationQueue(tmp_path)
+        sentinel = _sentinel('3068')
+        queue.submit(Escalation(
+            id=queue.make_id(sentinel), task_id=sentinel, agent_role='steward',
+            severity='blocking', category='design_concern', summary='unrelated', level=1,
+        ))
+
+        assert await _emit(**_default_kwargs(queue, None)) is True
+        pending = queue.get_by_task(sentinel, status='pending', level=1)
+        assert sorted(esc.category for esc in pending) == ['design_concern', 'risk_identified']
+
+    @pytest.mark.asyncio
+    async def test_raising_event_store_does_not_unfile_the_escalation(self, tmp_path):
         """An event-emit failure must not un-file the escalation.
 
         The escalation is the load-bearing output; the event is telemetry.
@@ -474,12 +520,13 @@ class TestEmitZeroProgressRequeueAlert:
         broken = MagicMock()
         broken.emit.side_effect = RuntimeError('event store wedged')
 
-        result = _emit(**_default_kwargs(queue, broken))
+        result = await _emit(**_default_kwargs(queue, broken))
 
         assert len(queue.get_by_task(_sentinel('3068'), status='pending')) == 1
         assert result is True, 'the escalation WAS filed; a telemetry failure must not lie'
 
-    def test_emits_zero_progress_requeue_event(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_emits_zero_progress_requeue_event(self, tmp_path):
         """A paired EventType.zero_progress_requeue carries the payload."""
         from _recording_event_store import _RecordingEventStore
         from escalation.queue import EscalationQueue
@@ -489,7 +536,7 @@ class TestEmitZeroProgressRequeueAlert:
         queue = EscalationQueue(tmp_path)
         rec = _RecordingEventStore()
 
-        _emit(**_default_kwargs(queue, rec))
+        await _emit(**_default_kwargs(queue, rec))
 
         events = [
             entry for (etype, entry) in rec.events
@@ -505,12 +552,13 @@ class TestEmitZeroProgressRequeueAlert:
         assert data['reason'] == 'warm_lane_pool_hard_down'
         assert data['block_phase'] == 'plan'
 
-    def test_no_event_store_still_files_the_escalation(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_no_event_store_still_files_the_escalation(self, tmp_path):
         """event_store=None is fine — telemetry is optional, the alarm is not."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        assert _emit(**_default_kwargs(queue, None)) is True
+        assert await _emit(**_default_kwargs(queue, None)) is True
         assert len(queue.get_by_task(_sentinel('3068'), status='pending')) == 1
 
 
@@ -528,7 +576,8 @@ def _resolve(**kwargs):
 class TestResolveZeroProgressRequeueAlert:
     """A filed alarm must not outlive the condition it reports."""
 
-    def test_resolves_the_pending_alarm_and_emits_recovery(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_resolves_the_pending_alarm_and_emits_recovery(self, tmp_path):
         """The blocking L1 clears when the task resumes progress."""
         from _recording_event_store import _RecordingEventStore
         from escalation.queue import EscalationQueue
@@ -539,7 +588,7 @@ class TestResolveZeroProgressRequeueAlert:
         rec = _RecordingEventStore()
         filed_at: dict[str, int] = {}
 
-        assert _emit(**_default_kwargs(queue, rec, filed_at=filed_at)) is True
+        assert await _emit(**_default_kwargs(queue, rec, filed_at=filed_at)) is True
 
         assert _resolve(
             escalation_queue=queue, event_store=rec, task_id='3068',
@@ -557,7 +606,8 @@ class TestResolveZeroProgressRequeueAlert:
         assert recovered[0]['task_id'] == '3068'
         assert recovered[0]['data']['streak'] == 7
 
-    def test_recurrence_after_recovery_files_again(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_recurrence_after_recovery_files_again(self, tmp_path):
         """The whole point: a stale pending L1 must not silence the detector.
 
         Without the recovery half, has_open_l1 dedup would suppress every
@@ -571,12 +621,12 @@ class TestResolveZeroProgressRequeueAlert:
         rec = _RecordingEventStore()
         filed_at: dict[str, int] = {}
 
-        assert _emit(**_default_kwargs(queue, rec, filed_at=filed_at)) is True
+        assert await _emit(**_default_kwargs(queue, rec, filed_at=filed_at)) is True
         _resolve(
             escalation_queue=queue, event_store=rec, task_id='3068',
             recovered_streak=5, threshold=5, filed_at=filed_at,
         )
-        assert _emit(**_default_kwargs(queue, rec, filed_at=filed_at)) is True
+        assert await _emit(**_default_kwargs(queue, rec, filed_at=filed_at)) is True
         assert len(queue.get_by_task(_sentinel('3068'), status='pending')) == 1
 
     def test_short_streak_never_filed_for_skips_the_filesystem(self, tmp_path):
@@ -590,13 +640,14 @@ class TestResolveZeroProgressRequeueAlert:
         ) is False
         assert queue.method_calls == []
 
-    def test_long_streak_checks_disk_even_without_a_memo_entry(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_long_streak_checks_disk_even_without_a_memo_entry(self, tmp_path):
         """A PRIOR process may have filed before a restart wiped the memo."""
         from _recording_event_store import _RecordingEventStore
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        assert _emit(**_default_kwargs(queue, _RecordingEventStore())) is True
+        assert await _emit(**_default_kwargs(queue, _RecordingEventStore())) is True
 
         # Fresh process: empty memo, but the observed streak cleared threshold.
         assert _resolve(
@@ -669,9 +720,9 @@ def _role() -> str:
     return ZERO_PROGRESS_REQUEUE_ROLE
 
 
-def _file_alarm(queue, task_id: str = '3068'):
+async def _file_alarm(queue, task_id: str = '3068'):
     """File the real zero-progress alarm for *task_id* and return the pending record."""
-    assert _emit(**_default_kwargs(queue, None, task_id=task_id)) is True
+    assert await _emit(**_default_kwargs(queue, None, task_id=task_id)) is True
     (alarm,) = queue.get_by_task(_sentinel(task_id), status='pending')
     return alarm
 
@@ -714,12 +765,13 @@ class TestResolveZeroProgressWrappers:
     task's live alarm through the cascade.
     """
 
-    def test_a_sentinel_id_wrapper_is_discharged_whatever_its_category(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_sentinel_id_wrapper_is_discharged_whatever_its_category(self, tmp_path):
         """(a) The server-enforced sentinel shape, under a category an LLM chose."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue)
+        alarm = await _file_alarm(queue)
         wrapper = _submit(
             queue, 'esc-wrap-1', task_id=_sentinel('3068'), level=2,
             members=[alarm.id], category='design_concern',
@@ -730,12 +782,13 @@ class TestResolveZeroProgressWrappers:
         assert _status(queue, alarm.id) == 'resolved'
         assert _status(queue, wrapper.id) == 'resolved'
 
-    def test_a_real_id_wrapper_is_discharged_with_its_alarm(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_real_id_wrapper_is_discharged_with_its_alarm(self, tmp_path):
         """(b) The pre-guard esc-5469-11 shape: the L2 minted under the REAL task id."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue)
+        alarm = await _file_alarm(queue)
         wrapper = _submit(queue, 'esc-3068-11', task_id='3068', level=2, members=[alarm.id])
 
         assert _recover(queue) is True
@@ -743,7 +796,8 @@ class TestResolveZeroProgressWrappers:
         assert _status(queue, alarm.id) == 'resolved'
         assert _status(queue, wrapper.id) == 'resolved'
 
-    def test_the_own_alarm_is_resolved_before_its_wrapper(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_the_own_alarm_is_resolved_before_its_wrapper(self, tmp_path):
         """(c) The detector closes its own alarm directly, not through the wrapper's cascade.
 
         A cascade close would carry the detector's resolver too, so the alarm
@@ -752,7 +806,7 @@ class TestResolveZeroProgressWrappers:
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue)
+        alarm = await _file_alarm(queue)
         wrapper = _submit(queue, 'esc-3068-11', task_id='3068', level=2, members=[alarm.id])
 
         _recover(queue)
@@ -765,14 +819,15 @@ class TestResolveZeroProgressWrappers:
         alarm_record = queue.get(alarm.id)
         assert alarm_record is not None and alarm_record.cascade_parent_id is None
 
-    def test_a_wrapper_outliving_its_operator_resolved_member_is_discharged(
+    @pytest.mark.asyncio
+    async def test_a_wrapper_outliving_its_operator_resolved_member_is_discharged(
         self, tmp_path,
     ):
         """(d) Nothing pending under the sentinel, yet the wrapper still closes."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue)
+        alarm = await _file_alarm(queue)
         wrapper = _submit(queue, 'esc-3068-11', task_id='3068', level=2, members=[alarm.id])
         queue.resolve(alarm.id, 'looked at it', resolved_by='interactive')
         assert queue.get_by_task(_sentinel('3068'), status='pending') == []
@@ -781,13 +836,14 @@ class TestResolveZeroProgressWrappers:
 
         assert _status(queue, wrapper.id) == 'resolved'
 
-    def test_a_cross_task_wrapper_waits_for_its_last_member_task(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_cross_task_wrapper_waits_for_its_last_member_task(self, tmp_path):
         """(e) NEGATIVE then POSITIVE: never close a wrapper holding a live alarm."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        mine = _file_alarm(queue, '3068')
-        theirs = _file_alarm(queue, '7000')
+        mine = await _file_alarm(queue, '3068')
+        theirs = await _file_alarm(queue, '7000')
         wrapper = _submit(
             queue, 'esc-wrap-1', task_id=_sentinel('3068'), level=2,
             members=[mine.id, theirs.id],
@@ -802,12 +858,13 @@ class TestResolveZeroProgressWrappers:
 
         assert _status(queue, wrapper.id) == 'resolved'
 
-    def test_a_wrapper_mixing_in_ordinary_work_stays_pending(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_wrapper_mixing_in_ordinary_work_stays_pending(self, tmp_path):
         """(f) NEGATIVE: an ordinary member means a human is still deciding something."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue)
+        alarm = await _file_alarm(queue)
         work = _submit(
             queue, 'esc-3068-2', task_id='3068', level=1, agent_role='implementer',
         )
@@ -820,12 +877,13 @@ class TestResolveZeroProgressWrappers:
         assert _status(queue, wrapper.id) == 'pending'
         assert _status(queue, work.id) == 'pending'
 
-    def test_a_wrapper_with_no_readable_alarm_member_stays_pending(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_wrapper_with_no_readable_alarm_member_stays_pending(self, tmp_path):
         """(g) NEGATIVE: empty members, or a member that resolves to nothing."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        _file_alarm(queue)
+        await _file_alarm(queue)
         empty = _submit(queue, 'esc-wrap-empty', task_id=_sentinel('3068'), level=2)
         ghost = _submit(
             queue, 'esc-3068-11', task_id='3068', level=2, members=['esc-ghost-1'],
@@ -836,12 +894,13 @@ class TestResolveZeroProgressWrappers:
         assert _status(queue, empty.id) == 'pending'
         assert _status(queue, ghost.id) == 'pending'
 
-    def test_a_wrapper_carrying_a_declared_pin_stays_pending(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_wrapper_carrying_a_declared_pin_stays_pending(self, tmp_path):
         """(h) NEGATIVE: an auto-close never spends a pin someone declared."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue)
+        alarm = await _file_alarm(queue)
         wrapper = _submit(
             queue, 'esc-3068-11', task_id='3068', level=2, members=[alarm.id],
             pin_declared_by=['operator-gate'],
@@ -851,7 +910,8 @@ class TestResolveZeroProgressWrappers:
 
         assert _status(queue, wrapper.id) == 'pending'
 
-    def test_a_failing_wrapper_pass_keeps_the_own_alarm_resolve(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_failing_wrapper_pass_keeps_the_own_alarm_resolve(self, tmp_path):
         """(i) ISOLATION: a member-read fault must not report real work as nothing."""
         from escalation.queue import EscalationQueue
 
@@ -866,7 +926,7 @@ class TestResolveZeroProgressWrappers:
                 raise RuntimeError('member read failed')
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue)
+        alarm = await _file_alarm(queue)
         wrapper = _submit(queue, 'esc-3068-11', task_id='3068', level=2, members=[alarm.id])
 
         assert _recover(_MemberReadsFail(queue)) is True
@@ -874,12 +934,13 @@ class TestResolveZeroProgressWrappers:
         assert _status(queue, alarm.id) == 'resolved'
         assert _status(queue, wrapper.id) == 'pending'
 
-    def test_a_wrapper_mixing_sentinel_classes_stays_pending(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_wrapper_mixing_sentinel_classes_stays_pending(self, tmp_path):
         """(j) NEGATIVE: membership is matched per alarm role, never across classes."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue)
+        alarm = await _file_alarm(queue)
         streak = _submit(
             queue, 'esc-streak-3068-1', task_id='__recovery_veto_streak__3068',
             level=1, agent_role='orchestrator-recovery-veto-streak',
@@ -894,7 +955,8 @@ class TestResolveZeroProgressWrappers:
 
         assert _status(queue, wrapper.id) == 'pending'
 
-    def test_the_recovery_event_counts_discharged_wrappers(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_the_recovery_event_counts_discharged_wrappers(self, tmp_path):
         """(k) The recovered event reports wrappers beside the own-alarm count."""
         from _recording_event_store import _RecordingEventStore
         from escalation.queue import EscalationQueue
@@ -903,7 +965,7 @@ class TestResolveZeroProgressWrappers:
 
         queue = EscalationQueue(tmp_path)
         rec = _RecordingEventStore()
-        alarm = _file_alarm(queue)
+        alarm = await _file_alarm(queue)
         _submit(queue, 'esc-3068-11', task_id='3068', level=2, members=[alarm.id])
 
         assert _recover(queue, event_store=rec) is True
@@ -929,21 +991,23 @@ class TestInheritZeroProgressAlarms:
     open on the inherited task's next progress outcome.
     """
 
-    def test_a_prior_process_alarm_seeds_the_memo_at_zero(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_prior_process_alarm_seeds_the_memo_at_zero(self, tmp_path):
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        _file_alarm(queue, '3068')
+        await _file_alarm(queue, '3068')
         memo: dict[str, int] = {}
 
         assert _inherit(queue.get_pending(), filed_at=memo) == frozenset({'3068'})
         assert memo == {'3068': 0}
 
-    def test_the_inherited_alarm_resolves_on_the_first_progress_outcome(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_the_inherited_alarm_resolves_on_the_first_progress_outcome(self, tmp_path):
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue, '3068')
+        alarm = await _file_alarm(queue, '3068')
         memo: dict[str, int] = {}
         _inherit(queue.get_pending(), filed_at=memo)
 
@@ -954,11 +1018,12 @@ class TestInheritZeroProgressAlarms:
         assert _status(queue, alarm.id) == 'resolved'
         assert '3068' not in memo
 
-    def test_without_inheritance_the_same_progress_strands_the_alarm(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_without_inheritance_the_same_progress_strands_the_alarm(self, tmp_path):
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue, '3068')
+        alarm = await _file_alarm(queue, '3068')
 
         assert _resolve(
             escalation_queue=queue, event_store=None, task_id='3068',
@@ -966,11 +1031,12 @@ class TestInheritZeroProgressAlarms:
         ) is False
         assert _status(queue, alarm.id) == 'pending'
 
-    def test_a_sentinel_bound_wrapper_is_inherited(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_sentinel_bound_wrapper_is_inherited(self, tmp_path):
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        alarm = _file_alarm(queue, '4000')
+        alarm = await _file_alarm(queue, '4000')
         _submit(queue, 'esc-w', task_id=_sentinel('4000'), level=2, members=[alarm.id])
         queue.resolve(alarm.id, 'looked at it', resolved_by='interactive')
 
@@ -990,22 +1056,24 @@ class TestInheritZeroProgressAlarms:
         assert _inherit(queue.get_pending(), filed_at=memo) == frozenset()
         assert memo == {}
 
-    def test_a_null_task_id_record_beside_a_real_alarm_is_skipped(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_null_task_id_record_beside_a_real_alarm_is_skipped(self, tmp_path):
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
         submit_null_task_escalation(queue)
-        _file_alarm(queue, '3068')
+        await _file_alarm(queue, '3068')
         memo: dict[str, int] = {}
 
         assert _inherit(queue.get_pending(), filed_at=memo) == frozenset({'3068'})
         assert memo == {'3068': 0}
 
-    def test_a_live_memo_entry_keeps_its_value(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_a_live_memo_entry_keeps_its_value(self, tmp_path):
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
-        _file_alarm(queue, '3068')
+        await _file_alarm(queue, '3068')
         memo = {'3068': 7}
 
         _inherit(queue.get_pending(), filed_at=memo)
@@ -1423,9 +1491,9 @@ class TestHarnessZeroProgressAlarmSurvivesRestart:
     """The fixture harness is the RESTARTED process: its tracker and memo are
     empty, and the prior process's alarm exists only on the queue."""
 
-    @pytest.fixture
-    def restarted(self, wired_harness):
-        _file_alarm(wired_harness._escalation_queue, '3068')
+    @pytest_asyncio.fixture
+    async def restarted(self, wired_harness):
+        await _file_alarm(wired_harness._escalation_queue, '3068')
         wired_harness._inherit_pending_streak_alarms()
         return wired_harness
 
@@ -1465,7 +1533,7 @@ class TestHarnessZeroProgressAlarmSurvivesRestart:
     ):
         queue = wired_harness._escalation_queue
         null_record = submit_null_task_escalation(queue)
-        _file_alarm(queue, '3068')
+        await _file_alarm(queue, '3068')
         wired_harness._inherit_pending_streak_alarms()
 
         await wired_harness._apply_retry_cap('3068', _report(WorkflowOutcome.DONE), False)
