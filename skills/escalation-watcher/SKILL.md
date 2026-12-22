@@ -835,10 +835,10 @@ it, and the gate slug where one corresponds:
   (an interim gate, filed as milestone_gate by a runner that predates review_due), is handled under
   "`review_due` (born-at-L2, human gate)", which spawns the attended run with no prior ask (D10,
   Leo 2026-10-05). A withheld gate
-  does not qualify: a `milestone_gate` whose detail carries "This human gate files milestone_gate
-  rather than review_due because …"
-  (`orchestrator/src/orchestrator/review_due.py::ReviewDueWithheld.detail_line`: an invalid chain,
-  or a config without project_id or project_root) is asked like any other milestone gate. A
+  does not qualify: a `milestone_gate` whose record carries a non-null `review_due_withheld`
+  (`escalation/src/escalation/models.py::Escalation.review_due_withheld`, read with
+  `mcp__escalation__get_escalation`; it holds the reason: an invalid chain, or a config without
+  project_id or project_root) is asked like any other milestone gate. Never key on the detail. A
   `review_due` spawn is not a `spend_or_eval_launch`: the spawned skill confirms scope and cost
   with Leo before any agent runs (`/review-all` today; `/review` and `/hotspot-survey` once their
   `--launched-from` go-gate lands, task 9446).
@@ -2320,7 +2320,8 @@ comes from `cd "$DARK_FACTORY_ROOT" && .venv/bin/python scripts/check_run_comple
 - **Decline (C5 step 6).** "Not now": leave it pending, a standing brief item that re-files
   nothing. "End the cadence": `resolve_issue(action='abandon')` on the human gate.
 - **Interim gate.** A `milestone_gate` whose task carries `metadata.trigger_chain.role='human_gate'`
-  (filed by a runner that predates review_due) and whose detail lacks the withheld line is handled
+  (filed by a runner that predates review_due) and whose `review_due_withheld` is null on the full
+  record (`mcp__escalation__get_escalation`; a compact row does not carry it) is handled
   like `review_due`: attended spawn, AFK digest, never resolve on spawn, decline. Its spawn fields come from three
   places, never the summary: `skill` from the task's `metadata.trigger_chain.skill`, read with
   `mcp__fused-memory__get_task` (it must be exactly `review`, `hotspot-survey` or `review-all`,
@@ -2328,9 +2329,9 @@ comes from `cd "$DARK_FACTORY_ROOT" && .venv/bin/python scripts/check_run_comple
   asked like a withheld gate); `project_root` is this watcher's own
   `<project_root>`, since an escalation record has no project_root field
   (`escalation/src/escalation/models.py::Escalation`); `launched_from` is the record's own
-  escalation id. A withheld gate, whose detail carries "This human gate files milestone_gate
-  rather than review_due because …" (an invalid chain or an unusable config), is never spawned: it
-  is asked like any other milestone gate, per "Always ask".
+  escalation id. A withheld gate, whose record carries a non-null `review_due_withheld` (an invalid
+  chain or an unusable config), is never spawned: it is asked like any other milestone gate, per
+  "Always ask".
 
 ### Pre-authorised gate spawn (`metadata.x_preauthorised_spawn`)
 

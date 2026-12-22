@@ -60,6 +60,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -67,7 +68,7 @@ import pytest
 from _orch_helpers import _init_harness_state_for_test, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.task_read import TaskFound
+from shared.task_read import TaskFound, TaskRead
 from test_deterministic_runner import _make_assignment
 from test_gate_escalation_fields import (
     FIXED_NOW,
@@ -78,6 +79,7 @@ from test_gate_escalation_fields import (
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.deploy_state import DeployPhase
+from orchestrator.deterministic_runner import DeterministicRunner
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import (
     Harness,
@@ -769,47 +771,102 @@ class TestRecoverStrandedDeterministicGate:
         h.scheduler.set_task_status.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_recovered_gate_carries_the_harness_filing_claimant_run_id(
+        self, tmp_path: Path,
+    ) -> None:
+        """Task 9458: the re-file is stamped with the harness's own filer
+        identity, which the parity tests below leave out of their comparison."""
+        h = _make_recon_harness()
+        h._run_id = 'run-recon'
+        h.event_store = MagicMock()
+        queue = EscalationQueue(tmp_path)
+        h._escalation_queue = queue
+        tid = 'task-2954'
+        task, metadata = self._gate_task(tid)
+
+        await h._recover_stranded_deterministic_gate(tid, task, metadata)
+
+        (esc,) = queue.get_by_task(tid, status='pending')
+        assert esc.filing_claimant_run_id is not None
+        assert esc.filing_claimant_run_id == h._filing_claimant_run_id
+
+    @pytest.mark.asyncio
     async def test_recovered_human_gate_matches_the_runner_filing_apart_from_ids(
         self, tmp_path: Path,
     ) -> None:
-        from orchestrator.deterministic_runner import DeterministicRunner
-
-        reads = {'41': TaskFound(_completion_gate())}
-        task = _human_gate_task()
-        queue_a = EscalationQueue(tmp_path / 'a')
-        scheduler = _chain_scheduler(task, reads)
-        runner = DeterministicRunner(
-            scheduler=scheduler, escalation_queue=queue_a, clock=lambda: FIXED_NOW,
+        filed, recovered = await _runner_and_recovered(
+            tmp_path, _human_gate_task, {'41': TaskFound(_completion_gate())},
         )
-        await runner.run(_make_assignment(task))
-        stamped = [
-            call.args[1]['gate_escalated_at']
-            for call in scheduler.update_task.await_args_list
-            if 'gate_escalated_at' in call.args[1]
-        ]
-        assert len(stamped) == 1
 
-        stranded = _human_gate_task()
-        stranded['metadata']['gate_escalated_at'] = stamped[0]
-        h = _make_recon_harness()
-        h.event_store = MagicMock()
-        h.scheduler = _chain_scheduler(stranded, reads)
-        queue_b = EscalationQueue(tmp_path / 'b')
-        h._escalation_queue = queue_b
-        await h._recover_stranded_deterministic_gate('42', stranded, stranded['metadata'])
-
-        def without_ids(esc: Escalation) -> dict:
-            record = esc.to_dict()
-            for key in ('id', 'timestamp', 'filing_claimant_run_id'):
-                record.pop(key)
+        def launched_from_own_id(esc: Escalation) -> dict:
+            record = _without_ids(esc)
             assert record['review_due']['launched_from'] == esc.id
             record['review_due'] = {**record['review_due'], 'launched_from': '<own id>'}
             return record
 
-        (filed,) = queue_a.get_by_task('42', status='pending')
-        (recovered,) = queue_b.get_by_task('42', status='pending')
         assert filed.category == 'review_due'
-        assert without_ids(recovered) == without_ids(filed)
+        assert launched_from_own_id(recovered) == launched_from_own_id(filed)
+
+    @pytest.mark.asyncio
+    async def test_recovered_withheld_gate_matches_the_runner_filing_apart_from_ids(
+        self, tmp_path: Path,
+    ) -> None:
+        """Task 9458: a strand-recovered withheld gate carries the same typed
+        review_due_withheld reason the runner files, so the watcher never
+        mistakes it for an interim gate."""
+        filed, recovered = await _runner_and_recovered(
+            tmp_path, lambda: _human_gate_task(skill='/review'), {},
+        )
+
+        assert filed.category == 'milestone_gate'
+        assert filed.review_due is None
+        assert filed.review_due_withheld is not None
+        assert _without_ids(recovered) == _without_ids(filed)
+
+
+def _without_ids(esc: Escalation) -> dict:
+    """*esc*'s record minus the fields each filing mints for itself."""
+    record = esc.to_dict()
+    for key in ('id', 'timestamp', 'filing_claimant_run_id'):
+        record.pop(key)
+    return record
+
+
+async def _runner_and_recovered(
+    tmp_path: Path, make_task: Callable[[], dict], reads: Mapping[str, TaskRead],
+) -> tuple[Escalation, Escalation]:
+    """The runner's filing of ``make_task()``, and a strand recovery of a fresh copy.
+
+    The copy carries the runner's own ``gate_escalated_at`` stamp, as a
+    stranded gate does. Each record is read back from its own queue.
+    """
+    task = make_task()
+    tid = str(task['id'])
+    queue_a = EscalationQueue(tmp_path / 'a')
+    scheduler = _chain_scheduler(task, reads)
+    runner = DeterministicRunner(
+        scheduler=scheduler, escalation_queue=queue_a, clock=lambda: FIXED_NOW,
+    )
+    await runner.run(_make_assignment(task))
+    stamped = [
+        call.args[1]['gate_escalated_at']
+        for call in scheduler.update_task.await_args_list
+        if 'gate_escalated_at' in call.args[1]
+    ]
+    assert len(stamped) == 1
+
+    stranded = make_task()
+    stranded['metadata']['gate_escalated_at'] = stamped[0]
+    h = _make_recon_harness()
+    h.event_store = MagicMock()
+    h.scheduler = _chain_scheduler(stranded, reads)
+    queue_b = EscalationQueue(tmp_path / 'b')
+    h._escalation_queue = queue_b
+    await h._recover_stranded_deterministic_gate(tid, stranded, stranded['metadata'])
+
+    (filed,) = queue_a.get_by_task(tid, status='pending')
+    (recovered,) = queue_b.get_by_task(tid, status='pending')
+    return filed, recovered
 
 
 # ---------------------------------------------------------------------------

@@ -170,7 +170,7 @@ from orchestrator.deployed_sha import DeployedSha
 from orchestrator.deterministic_runner import (
     DETERMINISTIC_AGENT_ROLE,
     DeterministicRunner,
-    build_gate_escalation_fields,
+    build_gate_escalation,
     read_human_gate_facts,
 )
 from orchestrator.eligibility_clock import EligibilityClockStore
@@ -17856,7 +17856,7 @@ class Harness:
         or a queue_dir storage/scoping divergence (the failure mode named in
         ``EscalationQueue.submit``'s docstring).  RE-FILES the born-at-L2 gate
         through the runner's own ``read_human_gate_facts`` and
-        ``build_gate_escalation_fields``, fired at the stamp, so it matches the
+        ``build_gate_escalation``, fired at the stamp, so it matches the
         runner's filing except for its id and ``launched_from``.  The runner's
         section-1 resume machinery, which scopes its scans on
         ``DETERMINISTIC_AGENT_ROLE``, then integrates cleanly: a human
@@ -17880,24 +17880,10 @@ class Harness:
         fired_at = stamp if isinstance(stamp, str) and stamp else datetime.now(UTC).isoformat()
         human_gate = await read_human_gate_facts(getattr(self, 'scheduler', None), task, metadata)
         esc_id = self._escalation_queue.make_id(tid)
-        fields = build_gate_escalation_fields(
-            task, metadata, human_gate, escalation_id=esc_id, fired_at=fired_at,
-        )
-
-        esc = Escalation(
-            id=esc_id,
-            task_id=tid,
-            agent_role=DETERMINISTIC_AGENT_ROLE,
-            severity='critical',
-            category=fields.category,
-            summary=fields.summary,
-            detail=fields.detail,
-            options=list(fields.options),
-            level=2,
+        esc = build_gate_escalation(
+            task, metadata, human_gate,
+            task_id=tid, escalation_id=esc_id, fired_at=fired_at,
             filing_claimant_run_id=self._filing_claimant_run_id,
-            review_due=fields.review_due,
-            pin_declared_by=list(fields.pin.declared_by),
-            pin_declared_reason=fields.pin.reason,
         )
         self._escalation_queue.submit(esc)
         if self.event_store:
@@ -17906,7 +17892,7 @@ class Harness:
                 task_id=tid,
                 data={
                     'escalation_id': esc.id,
-                    'category': fields.category,
+                    'category': esc.category,
                     'severity': 'critical',
                     'level': 2,
                     'reason': 'deterministic-recon-sweep-gate-strand-recovery',
@@ -17916,7 +17902,7 @@ class Harness:
             'Deterministic-recon-sweep: task %s pure-gate strand '
             '(gate_escalated_at stamped, no escalation record) — re-filed L2 '
             '%s %s (agent_role=%s, no status change)',
-            tid, fields.category, esc.id, DETERMINISTIC_AGENT_ROLE,
+            tid, esc.category, esc.id, DETERMINISTIC_AGENT_ROLE,
         )
 
     async def _revalidate_open_deterministic_escalation(

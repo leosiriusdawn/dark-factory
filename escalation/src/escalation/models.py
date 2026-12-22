@@ -43,6 +43,8 @@ Task-meta GC failure facts (default None; task 3159):
 Human-gate payload (default None; task 6390):
   review_due: ReviewDueState of a `review_due` record, the trigger chain's
               human gate (PRD completion-driven-triggers C4)
+  review_due_withheld:
+              why a human gate filed `milestone_gate` instead (task 9458)
 
 Cancel-with-children facts (default None; task 8142):
   cancel_children / children / superseded_by:
@@ -937,6 +939,11 @@ class Escalation:
     # Born-at-L2 human-gate payload, filed only by orchestrator/src/orchestrator/
     # deterministic_runner.py::build_gate_escalation_fields; zero migration via the from_dict filter.
     review_due: ReviewDueState | None = None
+    # Why a human gate filed milestone_gate rather than review_due (the
+    # orchestrator/src/orchestrator/review_due.py::ReviewDueWithheld reason);
+    # None on every other record.  Written only by orchestrator/src/orchestrator/
+    # deterministic_runner.py::build_gate_escalation; zero migration via the from_dict filter.
+    review_due_withheld: str | None = None
     # C1 action chosen at resolve_issue time: a ResolveAction value, parsed to
     # its member at construction.
     # None for records resolved before α1 or for L2 cascade members (theirs is
