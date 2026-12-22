@@ -946,9 +946,9 @@ class Escalation:
     review_due_withheld: str | None = None
     # C1 action chosen at resolve_issue time: a ResolveAction value, parsed to
     # its member at construction.
-    # None for records resolved before α1 or for L2 cascade members (theirs is
-    # derived from their parent L2: the cascade_parent_id field names it, and
-    # until S2 β2 the harness reads the l2-cascade: resolved_by attribution).
+    # None for records resolved before α1 or for L2 cascade members: a member's
+    # action is its parent L2's (the cascade_parent_id field names it), decided
+    # in the queue and delivered on the member's ResolutionEvent.
     resolution_action: str | None = None
     # Set only at resolve time by EscalationQueue.resolve, and only with
     # resolution_action='restart': the next dispatch re-cuts the task fresh off main.
@@ -1235,6 +1235,30 @@ class Escalation:
         return cls.from_dict(json.loads(text))
 
 
+@dataclass(frozen=True)
+class ResolutionEvent:
+    """What the queue's resolve callback receives for one resolved, parked or cascaded record.
+
+    *record* is a copy, so mutating it changes nothing in the queue. The
+    ``ruling_*`` fields name the record whose resolution issued the action:
+    the record itself, or the cascade parent that closed or holds it. A closed
+    member's ruling is the parent its ``record.cascade_parent_id`` names; a
+    held member's is the L2 parking it, which can differ, since a park keeps
+    a co-parent the member already names.
+    *action_stated* says whether that ruling named its action, or
+    *effective_action* is the default a bare close implies. Built only by
+    ``escalation/src/escalation/resolution_events.py::resolution_event``.
+    """
+
+    record: Escalation
+    effective_action: ResolveAction
+    action_stated: bool
+    kind: Literal['resolved', 'parked']
+    recut: bool
+    ruling_record_id: str
+    ruling_resolved_at: str | None
+
+
 _EVIDENCE_KEYS: tuple[str, ...] = ('observation', 'measured_at', 'ref')
 
 
@@ -1259,23 +1283,6 @@ def _check_evidence(evidence: object, record_id: str) -> None:
             value = entry.get(key, ABSENT)
             if not isinstance(value, str):
                 raise _shape_error(f'evidence[{index}].{key}', value, 'a str', record_id)
-
-
-_L2_CASCADE_RESOLVER_PREFIX = 'l2-cascade:'
-
-
-def cascade_resolved_by(parent_id: str) -> str:
-    """The ``resolved_by`` an L2's cascade stamps on each member it closes."""
-    return f'{_L2_CASCADE_RESOLVER_PREFIX}{parent_id}'
-
-
-def cascade_parent_id(resolved_by: object) -> str | None:
-    """The parent L2 id a ``cascade_resolved_by`` attribution names, else None."""
-    if not isinstance(resolved_by, str):
-        return None
-    if not resolved_by.startswith(_L2_CASCADE_RESOLVER_PREFIX):
-        return None
-    return resolved_by.removeprefix(_L2_CASCADE_RESOLVER_PREFIX) or None
 
 
 EVAL_LANE_CONTAINMENT_RESOLVER = 'escalation-eval-lane-containment'

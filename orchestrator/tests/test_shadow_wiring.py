@@ -39,6 +39,7 @@ from _shadow_coordinator_doubles import (
     shadow_config,
 )
 from _steward_shadow_doubles import steward_cell, steward_l0
+from escalation.models import ResolutionEvent
 from escalation.queue import Escalation, EscalationQueue
 from shared.cost_store import CostStore
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
@@ -743,6 +744,13 @@ class TestStormResolution:
     def queue(self, tmp_path: Path) -> EscalationQueue:
         return EscalationQueue(tmp_path / 'escalations')
 
+    @pytest.fixture
+    def events(self, queue: EscalationQueue) -> list[ResolutionEvent]:
+        """Every event *queue*'s resolve callback receives, in firing order."""
+        received: list[ResolutionEvent] = []
+        queue.set_resolve_callback(received.append)
+        return received
+
     @staticmethod
     def _rig(tmp_path, costs, queue, **config) -> CoordinatorRig:
         return build_coordinator(
@@ -760,10 +768,19 @@ class TestStormResolution:
         return rig, filed
 
     @staticmethod
-    def _resolve(queue: EscalationQueue, record: Escalation, **kwargs: Any) -> Escalation:
+    def _event_of(events: list[ResolutionEvent], record: Escalation) -> ResolutionEvent:
+        [event] = [e for e in events if e.record.id == record.id]
+        return event
+
+    @classmethod
+    def _resolve(
+        cls, queue: EscalationQueue, events: list[ResolutionEvent], record: Escalation,
+        **kwargs: Any,
+    ) -> ResolutionEvent:
+        """Resolve *record* on *queue*; the event its resolve callback received for it."""
         resolved = queue.resolve(record.id, 'ruled on the storm', **kwargs)
         assert resolved is not None
-        return resolved
+        return cls._event_of(events, record)
 
     @staticmethod
     async def _opens_a_cell(rig: CoordinatorRig, task_id: str) -> list[str]:
@@ -779,16 +796,16 @@ class TestStormResolution:
         return found.resolution or ''
 
     async def test_a_resume_lifts_a_budget_trip_and_the_record_names_what_it_cleared(
-        self, tmp_path, costs, queue,
+        self, tmp_path, costs, queue, events,
     ):
         rig, filed = await self._budget_trip(tmp_path, costs, queue)
         trip_detail = rig.escalator.trips[0].detail
         resolved = self._resolve(
-            queue, filed, resolved_by='interactive', resolution_action='resume',
+            queue, events, filed, resolved_by='interactive', resolution_action='resume',
         )
 
         answer = await answer_storm_resolution(
-            resolved, None, coordinator=rig.coordinator, queue=queue,
+            resolved, coordinator=rig.coordinator, queue=queue,
         )
 
         assert answer.outcome is StormAnswerOutcome.LIFTED
@@ -804,22 +821,24 @@ class TestStormResolution:
         )
         assert len(await self._opens_a_cell(rig, 'after-resume')) == 1
 
-    async def test_a_restart_between_trip_and_act_still_lifts(self, tmp_path, costs, queue):
+    async def test_a_restart_between_trip_and_act_still_lifts(
+        self, tmp_path, costs, queue, events,
+    ):
         rig, filed = await self._budget_trip(tmp_path, costs, queue)
         after = restarted(rig, tmp_path, costs, run_id='run-after-restart')
         resolved = self._resolve(
-            queue, filed, resolved_by='interactive', resolution_action='resume',
+            queue, events, filed, resolved_by='interactive', resolution_action='resume',
         )
 
         answer = await answer_storm_resolution(
-            resolved, None, coordinator=after.coordinator, queue=queue,
+            resolved, coordinator=after.coordinator, queue=queue,
         )
 
         assert answer.outcome is StormAnswerOutcome.LIFTED
         assert len(await self._opens_a_cell(after, 'after-restart')) == 1
 
     async def test_a_resume_while_the_condition_holds_pauses_again_with_a_new_escalation(
-        self, tmp_path, costs, queue,
+        self, tmp_path, costs, queue, events,
     ):
         rig = self._rig(tmp_path, costs, queue, failure_streak_pause=2)
         rig.runner.script(
@@ -829,11 +848,11 @@ class TestStormResolution:
             await self._opens_a_cell(rig, task_id)
         [first] = queue.get_pending()
         resolved = self._resolve(
-            queue, first, resolved_by='interactive', resolution_action='resume',
+            queue, events, first, resolved_by='interactive', resolution_action='resume',
         )
 
         answer = await answer_storm_resolution(
-            resolved, None, coordinator=rig.coordinator, queue=queue,
+            resolved, coordinator=rig.coordinator, queue=queue,
         )
         for task_id in ('fail-3', 'fail-4'):
             await self._opens_a_cell(rig, task_id)
@@ -847,7 +866,7 @@ class TestStormResolution:
         assert rig.store.get_shadow_storm(PROJECT_ID).cause is ShadowStormCause.FAILURE_STREAK
 
     async def test_a_resume_with_no_pause_standing_is_a_reported_no_op(
-        self, tmp_path, costs, queue,
+        self, tmp_path, costs, queue, events,
     ):
         rig = self._rig(tmp_path, costs, queue)
         await storm_escalator(queue, PROJECT_ID)(
@@ -855,11 +874,11 @@ class TestStormResolution:
         )
         [filed] = queue.get_pending()
         resolved = self._resolve(
-            queue, filed, resolved_by='interactive', resolution_action='resume',
+            queue, events, filed, resolved_by='interactive', resolution_action='resume',
         )
 
         answer = await answer_storm_resolution(
-            resolved, None, coordinator=rig.coordinator, queue=queue,
+            resolved, coordinator=rig.coordinator, queue=queue,
         )
 
         assert answer.outcome is StormAnswerOutcome.NO_PAUSE
@@ -876,13 +895,13 @@ class TestStormResolution:
         ids=['close_only', 'no-recorded-action'],
     )
     async def test_any_other_resolution_keeps_the_pause_and_says_so(
-        self, tmp_path, costs, queue, resolve_kwargs,
+        self, tmp_path, costs, queue, events, resolve_kwargs,
     ):
         rig, filed = await self._budget_trip(tmp_path, costs, queue)
-        resolved = self._resolve(queue, filed, resolved_by='interactive', **resolve_kwargs)
+        resolved = self._resolve(queue, events, filed, resolved_by='interactive', **resolve_kwargs)
 
         answer = await answer_storm_resolution(
-            resolved, None, coordinator=rig.coordinator, queue=queue,
+            resolved, coordinator=rig.coordinator, queue=queue,
         )
 
         assert answer.outcome is StormAnswerOutcome.PAUSE_KEPT
@@ -891,7 +910,7 @@ class TestStormResolution:
         assert rig.events_of(EventType.shadow_storm_resumed) == []
 
     async def test_a_cascade_member_answers_with_its_parent_l2s_action(
-        self, tmp_path, costs, queue,
+        self, tmp_path, costs, queue, events,
     ):
         rig, filed = await self._budget_trip(tmp_path, costs, queue)
         parent = Escalation(
@@ -906,15 +925,15 @@ class TestStormResolution:
         )
         queue.submit(parent)
         self._resolve(
-            queue, parent,
+            queue, events, parent,
             resolved_by='interactive', resolution_action='resume', resolution_class='actionable',
         )
-        member = queue.get(filed.id)
-        assert member is not None and member.status == 'resolved'
-        assert member.resolution_action is None
+        member = self._event_of(events, filed)
+        assert member.record.status == 'resolved'
+        assert member.record.resolution_action is None
 
         answer = await answer_storm_resolution(
-            member, queue.get(parent.id), coordinator=rig.coordinator, queue=queue,
+            member, coordinator=rig.coordinator, queue=queue,
         )
 
         assert answer.outcome is StormAnswerOutcome.LIFTED
@@ -925,21 +944,21 @@ class TestStormResolution:
         )
 
     async def test_no_coordinator_leaves_the_pause_and_says_the_resume_was_not_applied(
-        self, tmp_path, costs, queue,
+        self, tmp_path, costs, queue, events,
     ):
         rig, filed = await self._budget_trip(tmp_path, costs, queue)
         resolved = self._resolve(
-            queue, filed, resolved_by='interactive', resolution_action='resume',
+            queue, events, filed, resolved_by='interactive', resolution_action='resume',
         )
 
-        answer = await answer_storm_resolution(resolved, None, coordinator=None, queue=queue)
+        answer = await answer_storm_resolution(resolved, coordinator=None, queue=queue)
 
         assert answer.outcome is StormAnswerOutcome.NO_COORDINATOR
         assert rig.store.get_shadow_storm(PROJECT_ID).paused is True
         assert answer.note in self._resolution(queue, filed)
 
     async def test_a_failed_lift_keeps_the_pause_and_the_record_says_so(
-        self, tmp_path, costs, queue, monkeypatch,
+        self, tmp_path, costs, queue, events, monkeypatch,
     ):
         rig, filed = await self._budget_trip(tmp_path, costs, queue)
         failure = sqlite3.OperationalError('database is locked')
@@ -949,11 +968,11 @@ class TestStormResolution:
 
         monkeypatch.setattr(rig.store, 'resume_shadow_storm', failing_lift)
         resolved = self._resolve(
-            queue, filed, resolved_by='interactive', resolution_action='resume',
+            queue, events, filed, resolved_by='interactive', resolution_action='resume',
         )
 
         answer = await answer_storm_resolution(
-            resolved, None, coordinator=rig.coordinator, queue=queue,
+            resolved, coordinator=rig.coordinator, queue=queue,
         )
 
         assert answer.outcome is StormAnswerOutcome.LIFT_FAILED
@@ -963,16 +982,18 @@ class TestStormResolution:
         assert (row.paused, row.cause) == (True, ShadowStormCause.DAILY_BUDGET)
         assert rig.events_of(EventType.shadow_storm_resumed) == []
 
-    async def test_a_record_still_open_is_not_answered(self, tmp_path, costs, queue):
+    async def test_a_record_still_open_is_not_answered(
+        self, tmp_path, costs, queue, events,
+    ):
         rig, filed = await self._budget_trip(tmp_path, costs, queue)
         queue.park(filed.id, 'parked for the human', resolved_by='interactive')
-        parked = queue.get(filed.id)
-        assert parked is not None and parked.status == 'pending'
+        parked = self._event_of(events, filed)
+        assert parked.kind == 'parked' and parked.record.status == 'pending'
 
         answer = await answer_storm_resolution(
-            parked, None, coordinator=rig.coordinator, queue=queue,
+            parked, coordinator=rig.coordinator, queue=queue,
         )
 
         assert answer.outcome is StormAnswerOutcome.STILL_OPEN
         assert rig.store.get_shadow_storm(PROJECT_ID).paused is True
-        assert self._resolution(queue, filed) == parked.resolution
+        assert self._resolution(queue, filed) == parked.record.resolution

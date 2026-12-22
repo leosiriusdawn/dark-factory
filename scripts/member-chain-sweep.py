@@ -15,8 +15,8 @@ reports members in a terminal status, classified by their resolution TEXT
 (status alone is useless -- both shapes below read `dismissed`):
 
 - RULED        -- substantive ruling text: the L2 is probably ANSWERED.
-                  Recover the ruling from the record named in the member's
-                  `resolved_by` (`l2-cascade:<id>`) rather than re-deriving.
+                  Recover the ruling from the record the member's
+                  `cascade_parent_id` names rather than re-deriving.
 - DEDUP-MARKER -- "DUPLICATE of esc-X (survivor, stays open)": the
                   OPPOSITE -- a dedup pass deliberately kept this record
                   live; the question may be genuinely open.

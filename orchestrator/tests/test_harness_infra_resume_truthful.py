@@ -30,11 +30,13 @@ evidence that the status change costs nothing.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import cascade_parent, deliver
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 from _orch_helpers import wire_scheduler_liveness_mock
 from escalation.models import Escalation
@@ -104,14 +106,16 @@ def _make_infra_esc(
     )
 
 
-async def _drive_orphan_resume(harness: Harness, esc: Escalation) -> None:
-    """Fire the orphan resume path and drain it.
+async def _drive_orphan_resume(
+    harness: Harness, esc: Escalation, *, parent: Escalation | None = None,
+) -> None:
+    """Fire the orphan resume path, or a cascade member's when *parent* rules it, and drain it.
 
     ``_on_escalation_resolved`` is SYNC and schedules the cascade coroutine onto
     ``_background_tasks`` — without the gather the assertions race the write.
     """
     harness._escalation_events.pop(esc.task_id, None)
-    harness._on_escalation_resolved(esc)
+    deliver(harness, esc, parent=parent)
     await asyncio.gather(*list(harness._background_tasks))
 
 
@@ -448,6 +452,28 @@ class TestCascadeStatusRejectionEscalates:
             if c.args and c.args[0] == EventType.escalation_created
         ]
         assert emitted, 'no escalation_created event emitted for the filed record'
+
+    async def test_the_detail_names_a_cascade_members_resolution_source(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        """The detail says who closed the member and through which L2, labelled as prose, not as a resolved_by value."""
+        tid = '3541'
+        queue = _wire_real_queue(harness, tmp_path)
+        self._blocked_row(harness, tid)
+        harness.scheduler.set_task_status = AsyncMock(side_effect=SetTaskStatusRejected(
+            task_id=tid, error_code='unknown', raw='backend said no',
+        ))
+        member = dataclasses.replace(
+            _make_infra_esc(task_id=tid, resolved_by='interactive:coordinator'),
+            cascade_parent_id='esc-77-1',
+        )
+
+        await _drive_orphan_resume(harness, member, parent=cascade_parent(member))
+
+        [filed] = _filed_for(queue, tid)
+        detail = filed.detail or ''
+        assert 'resolution source: interactive:coordinator (the cascade of esc-77-1)' in detail
+        assert 'resolved_by:' not in detail
 
     async def test_repeated_rejection_files_only_one_record(
         self, harness: Harness, tmp_path: Path,

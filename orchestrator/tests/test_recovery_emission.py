@@ -1193,7 +1193,11 @@ class TestResolveStreakWrappersAndEchoes:
         assert _status(queue, wrapper.id) != 'pending'
 
     def test_the_own_alarm_is_resolved_before_its_wrapper(self, tmp_path):
-        """(c) Attribution stays the detector's, not ``l2-cascade:<id>``."""
+        """(c) The detector closes its own alarm directly, not through the wrapper's cascade.
+
+        A cascade close would carry the detector's resolver too, so the alarm
+        naming no cascade parent is what shows it was closed first.
+        """
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
@@ -1208,6 +1212,7 @@ class TestResolveStreakWrappersAndEchoes:
         resolved_alarm = queue.get(alarm.id)
         assert resolved_alarm is not None
         assert resolved_alarm.resolved_by == _streak_role()
+        assert resolved_alarm.cascade_parent_id is None
 
     def test_a_wrapper_outliving_its_operator_resolved_member_is_discharged(
         self, tmp_path,

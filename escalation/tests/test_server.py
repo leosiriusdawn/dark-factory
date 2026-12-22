@@ -3569,8 +3569,8 @@ class TestPromoteToL2Cascade:
         )
 
     @pytest.mark.asyncio
-    async def test_cascade_sets_resolved_by_audit_attribution(self, tmp_path: Path):
-        """(e) Members carry resolved_by='l2-cascade:{l2_id}' for audit attribution."""
+    async def test_cascade_names_the_parent_and_keeps_the_l2s_resolver(self, tmp_path: Path):
+        """(e) Members carry the L2's resolver and the L2 in cascade_parent_id for audit attribution."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
@@ -3584,9 +3584,11 @@ class TestPromoteToL2Cascade:
         await call_resolve_issue(server, escalation_id=l2_id, resolution='Fixed', resolution_class='actionable')
 
         m1 = queue.get('esc-l1-1')
-        assert m1 is not None
-        assert m1.resolved_by == f'l2-cascade:{l2_id}', (
-            f"Expected l2-cascade attribution, got {m1.resolved_by!r}"
+        l2 = queue.get(l2_id)
+        assert m1 is not None and l2 is not None
+        assert m1.cascade_parent_id == l2_id, f'got {m1.cascade_parent_id!r}'
+        assert m1.resolved_by == l2.resolved_by, (
+            f"Expected the L2's resolver {l2.resolved_by!r}, got {m1.resolved_by!r}"
         )
 
     @pytest.mark.asyncio

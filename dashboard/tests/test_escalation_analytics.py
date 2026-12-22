@@ -669,7 +669,9 @@ class TestResolverTierFromTheRecord:
         assert tiers == ({'attended-seat'},) * 3
 
     def test_a_cascade_close_keeps_its_tier(self, tmp_path):
-        tiers = self._tiers(tmp_path, resolved_by='l2-cascade:esc-76-1')
+        tiers = self._tiers(
+            tmp_path, resolved_by='interactive:coordinator', cascade_parent_id='esc-76-1',
+        )
         assert tiers == ({'cascade'},) * 3
 
     @pytest.mark.parametrize('resolved_by', ['interactive:coordinator', 'l2-cascade:esc-76-1'])

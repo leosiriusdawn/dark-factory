@@ -16,7 +16,7 @@ from fastmcp import FastMCP
 
 from escalation.action_effects import WORKFLOW_NONE, effect_for
 from escalation.archive import archive_dir_for_date
-from escalation.models import KNOWN_SEVERITIES, NOTE_TO_FILE_CLASS, Escalation
+from escalation.models import KNOWN_SEVERITIES, NOTE_TO_FILE_CLASS, Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue, ResolveOutcome
 from escalation.scan import iter_all_escalation_paths
 from escalation.server import create_server
@@ -95,7 +95,7 @@ class TestFlagAndClassArePaired:
     def test_a_mismatched_pair_is_refused_before_writing(
         self, queue: EscalationQueue, note_to_file: bool, resolution_class: str | None,
     ):
-        resolved: list[Escalation] = []
+        resolved: list[ResolutionEvent] = []
         queue.set_resolve_callback(resolved.append)
         record = _note(note_to_file=note_to_file)
 
@@ -144,7 +144,7 @@ class TestEveryStampSiteRefusesAnUnpairedClass:
     before anything is written."""
 
     def test_resolve_refuses_the_class_on_a_pending_ordinary_record(self, queue):
-        resolved: list[Escalation] = []
+        resolved: list[ResolutionEvent] = []
         queue.set_resolve_callback(resolved.append)
         queue.submit(_note(note_to_file=False))
         before = _stored_bytes(queue, 'esc-5751-1')
@@ -196,7 +196,7 @@ class TestEveryStampSiteRefusesAnUnpairedClass:
     @pytest.mark.asyncio
     async def test_resolve_issue_refuses_the_class_on_an_ordinary_record(self, queue):
         server, _ = _server(queue)
-        resolved: list[Escalation] = []
+        resolved: list[ResolutionEvent] = []
         queue.set_resolve_callback(resolved.append)
         queue.submit(_note(note_to_file=False))
         before = _stored_bytes(queue, 'esc-5751-1')
@@ -270,13 +270,14 @@ class TestNeverPending:
 class TestNoTaskEffect:
     @pytest.mark.asyncio
     async def test_resolve_callback_sees_a_no_effect_action(self, queue):
-        seen: list[Escalation] = []
+        seen: list[ResolutionEvent] = []
         queue.set_resolve_callback(seen.append)
 
         await _file_note(queue)
 
         assert len(seen) == 1
-        (rec,) = seen
+        (event,) = seen
+        rec = event.record
         assert rec.resolution_action == 'close_only'
         effect = effect_for(rec.resolution_action, rec.level, rec.category)
         assert effect is not None

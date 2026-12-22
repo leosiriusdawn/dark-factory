@@ -579,7 +579,7 @@ class TestAutoResolveSingleNotification:
         notify_fired: list[str] = []
         resolve_fired: list[str] = []
         queue.set_notify_callback(lambda e: notify_fired.append(e.id))
-        queue.set_resolve_callback(lambda e: resolve_fired.append(e.id))
+        queue.set_resolve_callback(lambda e: resolve_fired.append(e.record.id))
 
         lookup = await _make_lookup('done')
         server = create_server(queue, task_status_lookup=lookup)
@@ -601,7 +601,7 @@ class TestAutoResolveSingleNotification:
         notify_fired: list[str] = []
         resolve_fired: list[str] = []
         queue.set_notify_callback(lambda e: notify_fired.append(e.id))
-        queue.set_resolve_callback(lambda e: resolve_fired.append(e.id))
+        queue.set_resolve_callback(lambda e: resolve_fired.append(e.record.id))
 
         lookup = await _make_lookup('cancelled')
         server = create_server(queue, task_status_lookup=lookup)

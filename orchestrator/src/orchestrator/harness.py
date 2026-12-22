@@ -39,7 +39,8 @@ from escalation.models import (
     Escalation,
     EwaRateTripFacts,
     ParkStopTripFacts,
-    cascade_parent_id,
+    ResolutionEvent,
+    ResolveAction,
 )
 from escalation.pins import classify_pins
 from escalation.ruling_target import ruling_target
@@ -6572,7 +6573,7 @@ class Harness:
 
         # Record the action (PRD §2.1): file a stranded_blocked escalation and
         # IMMEDIATELY auto-resolve it with a close_only/dismiss disposition.
-        # dismiss=True → _resolve_escalation_action maps status='dismissed' to
+        # dismiss=True → the event's bare-close default maps status='dismissed' to
         # 'close_only' → _on_escalation_resolved's WORKFLOW_NONE branch → NO
         # blocked→pending flip (unlike a resume-resolution, which would trigger
         # the exact Fix #1a re-pend we are replacing).  The dismissed record
@@ -8073,9 +8074,12 @@ class Harness:
         target_status: str,
         exc: BaseException,
         *,
-        resolved_by: str | None,
+        resolution_source: str,
     ) -> None:
         """Surface a refused cascade resume write instead of swallowing it (INV-4).
+
+        *resolution_source* says who closed the resolving escalation, as
+        :meth:`_resolution_source` words it; it is prose, not a resolver value.
 
         ``_cascade_unblock_member`` runs fire-and-forget after an escalation
         RESOLVES.  If its status write is refused and we only log, the outcome
@@ -8151,7 +8155,7 @@ class Harness:
                     f'while resuming the task after an escalation resolved.\n\n'
                     f'error_code: {error_code}\n'
                     f'raw: {raw}\n'
-                    f'resolved_by: {resolved_by}\n\n'
+                    f'resolution source: {resolution_source}\n\n'
                     f'The resolving escalation is already closed, so NOTHING WILL '
                     f'RETRY this write — the task is left in whatever status it '
                     f'held and will not be dispatched. Manual investigation '
@@ -18348,8 +18352,13 @@ class Harness:
 
         fut.add_done_callback(_log_if_raised)
 
-    def _on_escalation_resolved(self, escalation) -> None:
-        """Callback when an escalation is resolved — wake the waiting workflow.
+    def _on_escalation_resolved(self, event: ResolutionEvent) -> None:
+        """Callback when an escalation is resolved or parked — wake the waiting workflow.
+
+        Acts on *event* alone: its record, and the action its ruling record
+        issued, decided in the queue
+        (``escalation/src/escalation/resolution_events.py::resolution_event``),
+        so a cascade member's parent is never read back.
 
         An eval-lane record (``shared/src/shared/eval_lane.py``) wakes no
         workflow and dispatches no action, because a numeric id filed from an
@@ -18367,10 +18376,11 @@ class Harness:
         # Best-effort observability counter — same concurrency caveat as _on_escalation
         # above; _maybe_write_digest snapshots it at entry to avoid double-skip drift.
         self._escalation_event_count += 1  # task 1327 AFK hardening
+        escalation = event.record
         eval_lane_reason = eval_lane_provenance(escalation.task_id, escalation.worktree)
-        event = self._escalation_events.get(escalation.task_id)
-        if event and eval_lane_reason is None:
-            event.set()
+        waiter = self._escalation_events.get(escalation.task_id)
+        if waiter and eval_lane_reason is None:
+            waiter.set()
 
         # Un-halt the merge queue only when the escalation that OWNS the
         # halt resolves. Prior versions matched on category alone, which
@@ -18390,14 +18400,15 @@ class Harness:
         # in effect" after a restart, and clearing it would then need a full
         # resolve or ``force_unhalt_merge_queue`` — a fleet-wide merge stall on
         # a record the operator deliberately parked rather than resolved.
-        # Gating on the record being CLOSED makes both halves agree that a
-        # parked halt owner still blocks.  ``status`` is 'resolved'/'dismissed'
-        # for ``resolve()`` and ``submit_resolved()``, and 'pending' only for
-        # ``park()`` (including its in-memory member cascade, where the members
-        # stay pending L1s covering their own tasks).
+        # Gating on the event being a resolution makes both halves agree that
+        # a parked halt owner still blocks.  ``event.kind`` is 'resolved' for
+        # ``resolve()`` and ``submit_resolved()``, and 'parked' only for
+        # ``park()`` (including its member cascade, where the members stay
+        # pending L1s covering their own tasks); the storm answer reads the
+        # same field (shadow_storm_escalation.py::answer_storm_resolution).
         if (
             self._merge_worker is not None
-            and escalation.status != 'pending'
+            and event.kind != 'parked'
             and self._merge_worker.is_halt_owner(escalation.id)
         ):
             self._merge_worker.unhalt_wip()
@@ -18433,15 +18444,14 @@ class Harness:
         # The shadow-eval storm L1 names no task: its answer is the live
         # coordinator's, and it must not reach the task action dispatch below.
         if is_storm_record(escalation):
-            self._answer_shadow_storm(escalation)
+            self._answer_shadow_storm(event)
             return
 
         # Unified action dispatch — β (task 1620).
-        # _resolve_escalation_action maps the escalation to a canonical action
-        # string (resume/close_only/restart/park/abandon) using the explicit
-        # resolution_action field first, then the parent L2's action for cascade
-        # members, then the legacy dismiss→close_only / resolve→resume mapping
-        # (D10) so all existing in-process tests stay green.
+        # The event's effective_action is the canonical action
+        # (resume/close_only/restart/park/abandon): the ruling record's stated
+        # resolution_action (a cascade member's is its parent L2's), else the
+        # bare-close default for its status (action_effects.default_action).
         #
         # The _SCHEDULER_PAUSE_SENTINEL is a synthetic task-id that has its own
         # dedicated auto-resume handling above and is not a real task; skip it.
@@ -18456,8 +18466,7 @@ class Harness:
             )
             return
 
-        parent = self._cascade_parent(escalation)
-        action = self._resolve_escalation_action(escalation, parent)
+        action = event.effective_action
 
         # Table B (ω3, task 2196): target_status and workflow routing are
         # sourced from escalation.action_effects.effect_for — the SAME
@@ -18528,9 +18537,9 @@ class Harness:
             # stranded sweep re-pends anyway — so there the guard delays the
             # resume rather than stopping it.
             #
-            # Cascade member: resolved_by names a parent L2
-            # (escalation.models.cascade_parent_id; the cascade fired
-            # _resolve_callback for the L2 first, then for each member).
+            # Cascade member: the record's cascade_parent_id names a parent L2
+            # (the cascade fired _resolve_callback for the L2 first, then for
+            # each member).
             # Direct/orphan: NOT a cascade member AND task_id NOT in
             # _escalation_events (a live workflow owns its own re-pend).
             #
@@ -18552,7 +18561,7 @@ class Harness:
             # branch delivers the grant through `TaskWorkflow._set_task_scope`,
             # which also acquires the module locks the grant needs, so a
             # harness write there could only race it.
-            if cascade_parent_id(escalation.resolved_by) is not None:
+            if escalation.cascade_parent_id is not None:
                 # Scheduled via _schedule_coro_threadsafe.  The queue delivers
                 # this callback on the orchestrator loop (deliver_on), even for
                 # the sync MCP resolve_issue on a FastMCP worker; the helper's
@@ -18563,7 +18572,7 @@ class Harness:
                     self._deliver_resume_resolution(escalation, repend=True),
                     label=(
                         f'cascade-unblock task {escalation.task_id} '
-                        f'(via {escalation.resolved_by})'
+                        f'(via the cascade of {escalation.cascade_parent_id})'
                     ),
                 )
             elif escalation.task_id not in self._escalation_events:
@@ -18603,20 +18612,9 @@ class Harness:
                 escalation.id, action, escalation.task_id,
             )
             return
-        cascade_head = (
-            self._abandon_cascade_head(escalation, parent) if action == 'abandon' else None
-        )
-        if cascade_head is escalation:
-            self._schedule_coro_threadsafe(
-                self._abandon_cascade(escalation, effect.target_status),
-                label=f'abandon-cascade {escalation.id} target={effect.target_status}',
-            )
-            return
-        if cascade_head is not None:
-            logger.info(
-                'escalation %s: task %s is cancelled by the cascade arm of %s',
-                escalation.id, escalation.task_id, cascade_head.id,
-            )
+        if action is ResolveAction.ABANDON and self._abandon_by_cascade(
+            escalation, effect.target_status,
+        ):
             return
         # A record under a sentinel names no store task: the teardown acts on
         # its target_task_id, or on nothing (task 14098). The resolve_issue
@@ -18633,11 +18631,12 @@ class Harness:
                 task_id, effect.target_status, action,
                 escalation_id=escalation.id,
                 recut=(
-                    self._restart_recut_ruling(escalation, parent)
-                    if action == 'restart' else None
+                    self._restart_recut_ruling(event)
+                    if action is ResolveAction.RESTART else None
                 ),
                 cancel=(
-                    TaskCancelArgs.from_record(escalation) if action == 'abandon' else None
+                    TaskCancelArgs.from_record(escalation)
+                    if action is ResolveAction.ABANDON else None
                 ),
             ),
             label=(
@@ -18646,17 +18645,26 @@ class Harness:
             ),
         )
 
-    @staticmethod
-    def _abandon_cascade_head(escalation, parent: Escalation | None) -> Escalation | None:
-        """The L2 whose cascade arm writes this abandon's statuses, or None for a lone record.
+    def _abandon_by_cascade(self, escalation: Escalation, target_status: str) -> bool:
+        """Leave an abandon to its L2's cascade arm; False for a lone record, which tears itself down.
 
-        A cascade member's is its parent; an L2 with members is its own. The head's arm
-        cancels every cascade task children before parents (``_abandon_cascade``), so a
-        member's own callback writes nothing.
+        A cascade member's statuses are its parent's arm's to write; an L2 with members
+        schedules that arm, which cancels every cascade task children before parents
+        (``_abandon_cascade``). So a member's own callback writes nothing.
         """
-        if parent is not None:
-            return parent
-        return escalation if escalation.members else None
+        if escalation.cascade_parent_id is not None:
+            logger.info(
+                'escalation %s: task %s is cancelled by the cascade arm of %s',
+                escalation.id, escalation.task_id, escalation.cascade_parent_id,
+            )
+            return True
+        if not escalation.members:
+            return False
+        self._schedule_coro_threadsafe(
+            self._abandon_cascade(escalation, target_status),
+            label=f'abandon-cascade {escalation.id} target={target_status}',
+        )
+        return True
 
     async def _abandon_cascade(self, head: Escalation, target_status: str) -> None:
         """Cancel every task *head*'s abandon covers, children before parents (PRD §4.12)."""
@@ -19135,66 +19143,25 @@ class Harness:
             ),
         )
 
-    def _answer_shadow_storm(self, escalation) -> None:
-        """Schedule shadow_storm_escalation.py::answer_storm_resolution for a closed storm record."""
+    def _answer_shadow_storm(self, event: ResolutionEvent) -> None:
+        """Schedule shadow_storm_escalation.py::answer_storm_resolution for a storm record's event."""
         self._schedule_coro_threadsafe(
             answer_storm_resolution(
-                escalation,
-                self._cascade_parent(escalation),
+                event,
                 coordinator=self._shadow_coordinator,
                 queue=self._escalation_queue,
             ),
-            label=f'shadow-storm answer (via {escalation.id})',
+            label=f'shadow-storm answer (via {event.record.id})',
         )
 
-    def _cascade_parent(self, escalation) -> Escalation | None:
-        """The parent L2 a cascade member's ``resolved_by`` names, or None."""
-        parent_id = cascade_parent_id(escalation.resolved_by)
-        if parent_id is None or self._escalation_queue is None:
-            return None
-        return self._escalation_queue.get(parent_id)
-
     @staticmethod
-    def _restart_recut_ruling(
-        escalation, parent: Escalation | None,
-    ) -> recut_ruling.RecutRuling | None:
-        """The ruling of the record whose resolution set ``recut``, ruled when it resolved."""
-        record = escalation if escalation.recut else parent
-        if record is None or not record.recut:
+    def _restart_recut_ruling(event: ResolutionEvent) -> recut_ruling.RecutRuling | None:
+        """The re-cut ruling *event*'s ruling record issued, ruled when it resolved; None without recut."""
+        if not event.recut:
             return None
         return recut_ruling.ruling_on_record(
-            record.id, record.resolved_at, now=datetime.now(UTC),
+            event.ruling_record_id, event.ruling_resolved_at, now=datetime.now(UTC),
         )
-
-    @staticmethod
-    def _resolve_escalation_action(escalation, parent: Escalation | None = None) -> str:
-        """Resolve the canonical action for a resolved/dismissed escalation.
-
-        Priority:
-          1. The explicit ``resolution_action`` on the record (set by the MCP
-             server at resolve_issue time — α1 path).
-          2. For cascade members: the ``resolution_action`` of *parent*, the
-             L2 ``_cascade_parent`` read for *escalation* (already archived
-             by the time the member callback fires).  Falls through if absent.
-          3. Legacy mapping (D10): ``status=='dismissed'`` → ``'close_only'``;
-             ``status=='resolved'`` → ``'resume'``.
-
-        The legacy path ensures all in-process flows and existing tests that
-        carry no ``resolution_action`` continue to behave as before.
-        """
-        # 1) Explicit action on this record.
-        if escalation.resolution_action is not None:
-            return escalation.resolution_action
-
-        # 2) Cascade member: inherit parent L2's action.  Falls through to the
-        #    legacy map when there is no parent or it lacks resolution_action.
-        if parent is not None and parent.resolution_action is not None:
-            return parent.resolution_action
-
-        # 3) Legacy mapping.
-        if escalation.status == 'dismissed':
-            return 'close_only'
-        return 'resume'  # status == 'resolved'
 
     async def _check_reblock_guard(self, escalation, task_id: str) -> bool:
         """Check the re-block guard counter; persist before proceeding.
@@ -19896,6 +19863,13 @@ class Harness:
         self._persist_task_result(_deterministic_report(task_id, row, outcome))
         return True
 
+    @staticmethod
+    def _resolution_source(escalation: Escalation) -> str:
+        """Who closed *escalation*, for a resume line: its resolver, and the L2 whose cascade closed it."""
+        if escalation.cascade_parent_id is None:
+            return str(escalation.resolved_by)
+        return f'{escalation.resolved_by} (the cascade of {escalation.cascade_parent_id})'
+
     async def _cascade_unblock_member(self, escalation) -> None:
         """Async helper: re-pend a resolution-resumed task to Table B's target.
 
@@ -19980,6 +19954,7 @@ class Harness:
         the same reason and paid only by rows that actually reach the write.
         """
         task_id = escalation.task_id
+        via = self._resolution_source(escalation)
 
         # A1 guard (task 2200/ω4): an infra-held task (first-class status ==
         # 'infra-hold', via is_infra_held) is a verify-complete branch held by
@@ -20050,7 +20025,7 @@ class Harness:
                     'cascade-unblock: task %s is infra-held — re-pending for '
                     'dispatch (infra-hold→pending; resume-at-verify is '
                     'branch-keyed, not status-keyed) via %s',
-                    task_id, escalation.resolved_by,
+                    task_id, via,
                 )
             except SetTaskStatusRejected as e:
                 logger.warning(
@@ -20059,7 +20034,7 @@ class Harness:
                     task_id, e,
                 )
                 self._escalate_cascade_status_rejection(
-                    task_id, 'pending', e, resolved_by=escalation.resolved_by,
+                    task_id, 'pending', e, resolution_source=via,
                 )
             except Exception as e:
                 logger.warning(
@@ -20067,7 +20042,7 @@ class Harness:
                     task_id, exc_info=True,
                 )
                 self._escalate_cascade_status_rejection(
-                    task_id, 'pending', e, resolved_by=escalation.resolved_by,
+                    task_id, 'pending', e, resolution_source=via,
                 )
             else:
                 self._flag_repend_while_paused(task_id, escalation.id)
@@ -20082,7 +20057,7 @@ class Harness:
             logger.debug(
                 'cascade-unblock: task %s is %s (not a re-pendable status; '
                 'skipping flip via %s)',
-                task_id, status, escalation.resolved_by,
+                task_id, status, via,
             )
             return
 
@@ -20093,7 +20068,7 @@ class Harness:
             logger.debug(
                 'cascade-unblock: task %s is %s with a live claimant — the '
                 'synchronous wake path owns the re-pend; skipping flip via %s',
-                task_id, status, escalation.resolved_by,
+                task_id, status, via,
             )
             return
 
@@ -20155,7 +20130,7 @@ class Harness:
             logger.warning(
                 'cascade-unblock: could not re-read task %s before the '
                 '%s→%s flip (store unreachable?) — skipping the write via %s',
-                task_id, status, _resume_target, escalation.resolved_by,
+                task_id, status, _resume_target, via,
             )
             return
         _late_status = _late.get('status')
@@ -20176,7 +20151,7 @@ class Harness:
                 'shows status %s / claimant %s (the gate saw %s); skipping the '
                 '%s write via %s',
                 task_id, _late_status, _late.get('claimant_run_id'), status,
-                _resume_target, escalation.resolved_by,
+                _resume_target, via,
             )
             return
 
@@ -20187,7 +20162,7 @@ class Harness:
             await self.scheduler.set_task_status(task_id, TaskStatus(_resume_target))
             logger.info(
                 'cascade-unblock: task %s flipped %s→%s (via %s)',
-                task_id, status, _resume_target, escalation.resolved_by,
+                task_id, status, _resume_target, via,
             )
         except SetTaskStatusRejected as e:
             # Defensive TOCTOU guard: task may have transitioned to a terminal
@@ -20201,7 +20176,7 @@ class Harness:
             # terminal carve-out lives inside the filer, so the common benign
             # TOCTOU-to-terminal race stays quiet.
             self._escalate_cascade_status_rejection(
-                task_id, _resume_target, e, resolved_by=escalation.resolved_by,
+                task_id, _resume_target, e, resolution_source=via,
             )
         except Exception as e:
             # The OTHER half of that symmetry, and not defensive padding: the
@@ -20222,7 +20197,7 @@ class Harness:
                 status, _resume_target, task_id, exc_info=True,
             )
             self._escalate_cascade_status_rejection(
-                task_id, _resume_target, e, resolved_by=escalation.resolved_by,
+                task_id, _resume_target, e, resolution_source=via,
             )
         else:
             self._flag_repend_while_paused(task_id, escalation.id)

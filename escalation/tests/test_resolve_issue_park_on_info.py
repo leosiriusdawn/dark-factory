@@ -19,7 +19,7 @@ from _escalation_http import escalation_http_call
 from _escalation_seed import seed_escalation
 from _resolve_issue_call import call_resolve_issue
 
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
@@ -44,8 +44,8 @@ def server(queue: EscalationQueue):
 
 
 @pytest.fixture
-def fired(queue: EscalationQueue) -> list[Escalation]:
-    calls: list[Escalation] = []
+def fired(queue: EscalationQueue) -> list[ResolutionEvent]:
+    calls: list[ResolutionEvent] = []
     queue.set_resolve_callback(calls.append)
     return calls
 
@@ -154,7 +154,7 @@ class TestGateDoesNotOverReach:
         assert result['status'] == 'pending'
         assert result['resolution_action'] == 'park'
         assert result['level'] == 2
-        assert [e.id for e in fired] == [rec.id]
+        assert [e.record.id for e in fired] == [rec.id]
 
     async def test_blocking_l1_park_still_promotes(self, queue, server, fired):
         rec = _seed(queue, level=1, task_id='6578-h', severity='blocking')
@@ -191,7 +191,7 @@ class TestGateDoesNotOverReach:
         assert 'code' not in result, result
         assert result['status'] == 'pending'
         assert result['resolution_action'] == 'park'
-        fired_ids = {e.id for e in fired}
+        fired_ids = {e.record.id for e in fired}
         assert {head.id, blocking_member.id, info_member.id} <= fired_ids
 
     async def test_info_l2_close_only_still_dismisses(self, queue, server, fired):
@@ -205,7 +205,7 @@ class TestGateDoesNotOverReach:
         assert 'code' not in result, result
         assert result['status'] == 'dismissed'
         assert not (queue.queue_dir / f'{rec.id}.json').exists()
-        assert [e.id for e in fired] == [rec.id]
+        assert [e.record.id for e in fired] == [rec.id]
 
     async def test_info_l2_resume_still_resolves(self, queue, server, fired):
         rec = _seed(queue, level=2, task_id='6578-j2', severity='info')
@@ -217,7 +217,7 @@ class TestGateDoesNotOverReach:
 
         assert 'code' not in result, result
         assert result['status'] == 'resolved'
-        assert [e.id for e in fired] == [rec.id]
+        assert [e.record.id for e in fired] == [rec.id]
 
 
 class TestCapabilityGatePrecedence:
