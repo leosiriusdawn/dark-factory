@@ -29,6 +29,7 @@ from orchestrator.deterministic_runner import (
     DeterministicRunner,
     GateEscalationFields,
     GatePin,
+    build_gate_escalation,
     build_gate_escalation_fields,
     read_human_gate_facts,
 )
@@ -101,7 +102,8 @@ def _build(
     task: dict, human_gate: HumanGateFacts | ReviewDueWithheld | None,
 ) -> GateEscalationFields:
     return build_gate_escalation_fields(
-        task, task['metadata'], human_gate, escalation_id=ESC_ID, fired_at=FIRED_AT,
+        task, task['metadata'], human_gate,
+        task_id=str(task['id']), escalation_id=ESC_ID, fired_at=FIRED_AT,
     )
 
 
@@ -238,6 +240,49 @@ class TestCuratorGatePin:
         fields = _build(task, _facts(None))
         assert fields.category == 'review_due'
         assert fields.pin.declared_by == ('task-42-human-curator-gate',)
+
+
+class TestBuildGateEscalation:
+    """Task 9458: the one born-at-L2 record both pure-gate producers file."""
+
+    def test_withheld_gate_record_carries_its_reason(self):
+        task = _human_gate_task()
+        esc = build_gate_escalation(
+            task, task['metadata'], ReviewDueWithheld('the config is unusable'),
+            task_id='42', escalation_id=ESC_ID, fired_at=FIRED_AT,
+        )
+        assert (esc.id, esc.task_id, esc.agent_role, esc.severity, esc.level) == (
+            ESC_ID, '42', 'orchestrator-deterministic', 'critical', 2,
+        )
+        assert esc.category == 'milestone_gate'
+        assert esc.review_due is None
+        assert esc.review_due_withheld == 'the config is unusable'
+
+    def test_filing_claimant_run_id_rides_the_record_and_defaults_to_none(self):
+        task = _plain_gate()
+        stamped = build_gate_escalation(
+            task, task['metadata'], None,
+            task_id='42', escalation_id=ESC_ID, fired_at=FIRED_AT,
+            filing_claimant_run_id='run-x',
+        )
+        unstamped = build_gate_escalation(
+            task, task['metadata'], None,
+            task_id='42', escalation_id=ESC_ID, fired_at=FIRED_AT,
+        )
+        assert stamped.filing_claimant_run_id == 'run-x'
+        assert unstamped.filing_claimant_run_id is None
+
+    def test_the_record_task_id_names_the_pin_and_the_review_due(self):
+        metadata = _human_gate_task()['metadata']
+        metadata['human_curator_gate'] = True
+        esc = build_gate_escalation(
+            None, metadata, _facts(None),
+            task_id='42', escalation_id=ESC_ID, fired_at=FIRED_AT,
+        )
+        assert esc.task_id == '42'
+        assert esc.pin_declared_by == ['task-42-human-curator-gate']
+        assert esc.review_due is not None
+        assert esc.review_due['human_gate_task_id'] == '42'
 
 
 

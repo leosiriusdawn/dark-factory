@@ -737,6 +737,7 @@ def build_gate_escalation_fields(
     metadata: dict,
     human_gate: HumanGateFacts | ReviewDueWithheld | None,
     *,
+    task_id: str,
     escalation_id: str,
     fired_at: str,
 ) -> GateEscalationFields:
@@ -750,10 +751,10 @@ def build_gate_escalation_fields(
     (plans/completion-driven-triggers-prd.md C4); anything else files
     ``milestone_gate``. A ``ReviewDueWithheld`` reason rides the record as
     ``review_due_withheld``, and its detail line renders it for a human.
-    The operational-LLM token prefix applies to either.
+    The operational-LLM token prefix applies to either. *task_id* is the
+    record's own, so the pin and ``review_due`` name the task the record does.
     """
     task = task or {}
-    task_id = str(task.get('id'))
     dep_ids = dependency_ids(task)
     detail_parts = [task.get('description', '')]
     if dep_ids:
@@ -812,7 +813,8 @@ def build_gate_escalation(
     onto the record in one place.
     """
     fields = build_gate_escalation_fields(
-        task, metadata, human_gate, escalation_id=escalation_id, fired_at=fired_at,
+        task, metadata, human_gate,
+        task_id=task_id, escalation_id=escalation_id, fired_at=fired_at,
     )
     return Escalation(
         id=escalation_id,
