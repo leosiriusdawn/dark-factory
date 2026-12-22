@@ -35,6 +35,7 @@ from _prd_lanes_tree import (
     tree_tasks,
 )
 from _prd_tree import prd_tree_tasks
+from _project_runs_db import EventRow, write_project_runs_db
 from _quality_fixture import GitRepo
 from _quality_rows import (
     NO_COST,
@@ -47,7 +48,6 @@ from _quality_rows import (
     write_quality_db,
 )
 from _quality_snapshots import snapshot_doc, write_snapshot
-from _runs_db_fixture import EVENTS_DDL, EventRow, runs_db_path, write_runs_db
 from _served_reads import forget_escalation_corpus, forget_served_reads
 from escalation.archive import archive_dir_for_date
 from escalation.models import DeliveredCheckOwner, Escalation
@@ -56,6 +56,7 @@ from fastapi.testclient import TestClient
 from shared.capability_manifest import sidecar_path
 from shared.locking import files_to_modules
 from shared.project_id import project_id_for_root
+from shared.project_layout import runs_db
 from shared.quality_series.git_lines import ModuleLines
 from shared.quality_series.landings import GitCrossCheck, LinesBase
 from shared.quality_series.rows import Cost, LandingRow, Outcomes
@@ -291,7 +292,7 @@ class _SchedulerByRoot:
 
 def quiet_ledgers(root: Path) -> None:
     """An empty run ledger and an empty escalation queue: a project that has recorded nothing."""
-    write_runs_db(root)
+    write_project_runs_db(root)
     (root / 'data' / 'escalations').mkdir(parents=True, exist_ok=True)
 
 
@@ -451,31 +452,22 @@ def _write_merge_history(root: Path) -> None:
     Each done attempt also lands: a ``merge_finalized`` done event at the same
     instant, under the sha ``sha-<task id>``.
     """
-    store = runs_db_path(root)
-    store.parent.mkdir(parents=True)
     attempts = list(enumerate(MERGE_ATTEMPTS, start=1))
-    with closing(sqlite3.connect(store)) as conn:
-        conn.executescript(EVENTS_DDL)
-        conn.executemany(
-            'INSERT INTO events (timestamp, run_id, task_id, event_type, phase, data, duration_ms) '
-            "VALUES (?, ?, ?, 'merge_attempt', 'merge', ?, ?)",
-            [
-                ((T0 - attempt.age).isoformat(), f'run-{task_id}', str(task_id),
-                 json.dumps({'outcome': attempt.outcome}), attempt.duration_ms)
-                for task_id, attempt in attempts
-            ],
-        )
-        conn.executemany(
-            'INSERT INTO events (timestamp, run_id, task_id, event_type, phase, data) '
-            "VALUES (?, ?, ?, 'merge_finalized', 'merge', ?)",
-            [
-                ((T0 - attempt.age).isoformat(), f'run-{task_id}', str(task_id),
-                 json.dumps({'state': 'done', 'merge_sha': f'sha-{task_id}'}))
-                for task_id, attempt in attempts
-                if attempt.outcome == 'done'
-            ],
-        )
-        conn.commit()
+    write_project_runs_db(root, [
+        *(
+            {'timestamp': (T0 - attempt.age).isoformat(), 'run_id': f'run-{task_id}',
+             'task_id': str(task_id), 'event_type': 'merge_attempt', 'phase': 'merge',
+             'data': {'outcome': attempt.outcome}, 'duration_ms': attempt.duration_ms}
+            for task_id, attempt in attempts
+        ),
+        *(
+            {'timestamp': (T0 - attempt.age).isoformat(), 'run_id': f'run-{task_id}',
+             'task_id': str(task_id), 'event_type': 'merge_finalized', 'phase': 'merge',
+             'data': {'state': 'done', 'merge_sha': f'sha-{task_id}'}}
+            for task_id, attempt in attempts
+            if attempt.outcome == 'done'
+        ),
+    ])
 
 
 _LIVE_MERGE_REPLIES: Mapping[str, Any] = {
@@ -520,7 +512,7 @@ def _window_family(client: TestClient, workdir: Path) -> dict[str, Any]:
 
 def _write_completions(root: Path) -> None:
     """*root*'s runs.db holding done completions in two hours before :data:`T0`, beside an empty queue."""
-    write_runs_db(root, task_results=[
+    write_project_runs_db(root, task_results=[
         ('1', 'done', T0 - timedelta(hours=2)),
         ('2', 'done', T0 - timedelta(hours=1, minutes=30)),
         ('3', 'done', T0 - timedelta(minutes=30)),
@@ -862,10 +854,10 @@ def _furnish_lanes(
 
     def furnish(root: Path) -> None:
         if ledger_readable:
-            write_runs_db(root, _lane_events(tree))
+            write_project_runs_db(root, _lane_events(tree))
         else:
-            runs_db_path(root).parent.mkdir(parents=True)
-            runs_db_path(root).write_bytes(b'this is not a sqlite database\n' * 64)
+            runs_db(root).parent.mkdir(parents=True)
+            runs_db(root).write_bytes(b'this is not a sqlite database\n' * 64)
         if queue:
             _file_lane_escalations(root, tree)
         for scenario in tree.values():
@@ -958,7 +950,7 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             substrates = {LANES_ROOT: substrate, QUEUELESS_ROOT: _substrate(REIFY_COUNTS)}
             furnish = {
                 LANES_ROOT: _furnish_lanes(tree, ledger_readable=ledger_readable, queue=queue),
-                QUEUELESS_ROOT: write_runs_db,
+                QUEUELESS_ROOT: write_project_runs_db,
             }
             with _canned_roots(
                 client, workdir / name, substrates, schedulers=schedulers, furnish=furnish,

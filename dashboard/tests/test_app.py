@@ -1977,12 +1977,13 @@ def test_merge_queue_tells_a_root_with_no_runs_db_from_one_it_cannot_read(client
     out of the client's runs.db totals; an unreadable runs.db stays in them
     as a hole the totals name.
     """
-    from _runs_db_fixture import runs_db_path, write_runs_db
+    from _project_runs_db import write_project_runs_db
+    from shared.project_layout import runs_db
 
     measured, unreadable, never_ran = (tmp_path / name for name in ('measured', 'unreadable', 'never-ran'))
-    write_runs_db(measured)
-    runs_db_path(unreadable).parent.mkdir(parents=True)
-    runs_db_path(unreadable).write_bytes(b'this is not a sqlite database\n' * 64)
+    write_project_runs_db(measured)
+    runs_db(unreadable).parent.mkdir(parents=True)
+    runs_db(unreadable).write_bytes(b'this is not a sqlite database\n' * 64)
     never_ran.mkdir()
     client.app.state.config = dataclasses.replace(
         client.app.state.config, project_root=measured, known_project_roots=[unreadable, never_ran],

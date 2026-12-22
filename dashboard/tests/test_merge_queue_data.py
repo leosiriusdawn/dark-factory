@@ -14,8 +14,9 @@ import aiosqlite
 import httpx
 import pytest
 from _dashboard_helpers import PerPortMcpHandler, escalation_urls
-from _runs_db_fixture import runs_db_path, write_runs_db
+from _project_runs_db import write_project_runs_db
 from shared.chain_telemetry import ChainBucket, ChainTelemetry
+from shared.project_layout import runs_db
 from shared.testing_virtual_clock import virtual_clock_test
 
 from dashboard.api.window import WINDOW_DAYS
@@ -824,7 +825,7 @@ def _train_merged(at: datetime, members: list[str], sha: str):
 
 class TestLandingRate:
     async def test_train_members_land_one_each_beside_a_solo_merge(self, tmp_path):
-        store = write_runs_db(tmp_path / 'proj', [
+        store = write_project_runs_db(tmp_path / 'proj', [
             _train_merged(RATE_NOW - timedelta(hours=2), ['21', '22', '23'], 'train-sha'),
             _done_merge(RATE_NOW - timedelta(hours=5), '24', 'solo-sha'),
         ])
@@ -840,12 +841,12 @@ class TestLandingRate:
 
     async def test_a_missing_runs_db_is_unknown_not_zeros(self, tmp_path):
         assert_unread(
-            await landing_rate(runs_db_path(tmp_path / 'proj'), hours=24, now=RATE_NOW),
+            await landing_rate(runs_db(tmp_path / 'proj'), hours=24, now=RATE_NOW),
             RATE_NOW, 'TaskDbUnreadable', 'no such file',
         )
 
     async def test_a_runs_db_with_no_events_table_is_unknown_not_zeros(self, tmp_path):
-        store = write_runs_db(tmp_path / 'proj', [_done_merge(RATE_NOW - timedelta(hours=1), '31', 'sha')])
+        store = write_project_runs_db(tmp_path / 'proj', [_done_merge(RATE_NOW - timedelta(hours=1), '31', 'sha')])
         with sqlite3.connect(store) as conn:
             conn.execute('DROP TABLE events')
         conn.close()
@@ -855,7 +856,7 @@ class TestLandingRate:
         )
 
     async def test_an_unrecognised_train_payload_is_unknown_naming_it(self, tmp_path):
-        store = write_runs_db(tmp_path / 'proj', [
+        store = write_project_runs_db(tmp_path / 'proj', [
             (RATE_NOW - timedelta(hours=1), '41', 'train_merged', {'train_id': 'x', 'verdict': 'other'}),
         ])
 
@@ -864,7 +865,7 @@ class TestLandingRate:
         )
 
     async def test_a_readable_runs_db_with_no_landings_reads_measured_zeros(self, tmp_path):
-        store = write_runs_db(tmp_path / 'proj', [
+        store = write_project_runs_db(tmp_path / 'proj', [
             (RATE_NOW - timedelta(hours=1), '51', 'merge_attempt', {'outcome': 'done'}),
         ])
 
@@ -1442,7 +1443,6 @@ class TestProjectScopedDbsLabeled:
 
     async def test_returns_pid_db_pairs(self, tmp_path):
         """Returns (str(root), connection|None) pairs, main project first."""
-        from shared.project_layout import runs_db
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
@@ -1478,7 +1478,6 @@ class TestProjectScopedDbsLabeled:
 
     async def test_deduplicates_duplicate_roots(self, tmp_path):
         """When known_project_roots contains the same path as project_root, only one entry."""
-        from shared.project_layout import runs_db
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
@@ -1502,7 +1501,6 @@ class TestProjectScopedDbsLabeled:
 
     async def test_db_is_none_when_file_missing(self, tmp_path):
         """Returns None connection when the DB file does not exist (no runs.db is created)."""
-        from shared.project_layout import runs_db
 
         from dashboard.config import DashboardConfig
         from dashboard.data.db import DbPool
@@ -1807,7 +1805,7 @@ class TestBuildPerProjectMergeQueue:
         """A label that names no directory still serves the landings its path records; a train lands once per member."""
         from dashboard.data.merge_queue import build_per_project_merge_queue
 
-        store = write_runs_db(tmp_path / 'proj', [
+        store = write_project_runs_db(tmp_path / 'proj', [
             _done_merge(RATE_NOW - timedelta(hours=3), '11', 'sha-11'),
             _train_merged(RATE_NOW - timedelta(hours=1), ['12', '13'], 'train-13'),
         ])

@@ -15,9 +15,9 @@ from pathlib import Path
 
 import aiosqlite
 import pytest
-from _quality_fixture import GitRepo, append_events, build_quality_project, routing_decision
+from _project_runs_db import EventRow, append_events, write_project_runs_db
+from _quality_fixture import GitRepo, build_quality_project, routing_decision
 from _quality_snapshots import default_params, placed_point, snapshot_doc, write_snapshot
-from _runs_db_fixture import EventRow, write_runs_db
 from shared.project_id import project_id_for_root
 from shared.project_layout import runs_db
 from shared.runs_read.query import open_runs_db
@@ -97,7 +97,7 @@ class Root:
 
 def _checkout(path: Path, events: Sequence[EventRow] = REVIEWER_FLIP) -> Root:
     GitRepo(path).init()
-    write_runs_db(path, events)
+    write_project_runs_db(path, events)
     return Root(path, project_id_for_root(path))
 
 
@@ -231,7 +231,7 @@ async def test_a_root_that_is_not_a_git_checkout_gets_no_state(
     conn: aiosqlite.Connection, project: Root, factory: Path, no_curated: Path, tmp_path: Path,
 ) -> None:
     plain = tmp_path / 'not-a-checkout'
-    write_runs_db(plain, REVIEWER_FLIP)
+    write_project_runs_db(plain, REVIEWER_FLIP)
 
     await _tick(conn, [plain, project.root], factory, no_curated)
 
