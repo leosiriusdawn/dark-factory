@@ -1253,7 +1253,7 @@ class TestTheReadoutOverALaneThatScansAndSizes:
         assert chain_items(scene, 'H1')[-1] == 3
 
         db = scene.events_db
-        out = _sections(_run_readout(db, capsys))
+        out = _sections(await asyncio.to_thread(_run_readout, db, capsys))
         assert [title for title in out] == [section.title for section in readout.SECTIONS]
         (no_rows_line,) = readout.no_rows('\0')
         head, tail = no_rows_line.split('\0')
