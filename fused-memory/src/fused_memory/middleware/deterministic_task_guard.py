@@ -247,9 +247,8 @@ def _validate_recurrence(
     and ``milestone`` TOGETHER — a relation ``Recurrence`` alone cannot see.
 
     The carrier clauses hold at both boundaries: ``update_task`` runs this
-    guard on the metadata a write leaves behind whenever the write touches
-    ``task_kind``, ``before_done``, ``always_escalates``, ``milestone``,
-    ``recurrence`` or ``trigger_chain``, so an update cannot flip
+    guard on the metadata a write leaves behind whenever the write touches a
+    key in :data:`GUARDED_METADATA_KEYS`, so an update cannot flip
     ``before_done.kind`` to ``'deploy'``, delete the milestone, or attach
     ``recurrence`` to a normal task.
 
@@ -448,6 +447,12 @@ GUARDED_METADATA_KEYS: frozenset[str] = frozenset({
 SCRIPT_STAT_KEYS: frozenset[str] = frozenset({'task_kind', 'before_done'})
 
 
+def _guarded_projection(metadata: str | dict[str, Any] | None) -> dict[str, Any] | None:
+    """*metadata* narrowed to :data:`GUARDED_METADATA_KEYS`, or None when it is not a JSON object."""
+    raw = extract_metadata_dict(metadata, source='deterministic_task_guard')
+    return None if raw is None else {key: raw[key] for key in GUARDED_METADATA_KEYS if key in raw}
+
+
 def deterministic_task_error(
     task_kind: str,
     metadata: str | dict[str, Any] | None,
@@ -487,13 +492,12 @@ def deterministic_task_error(
             ),
         )
 
-    raw = extract_metadata_dict(metadata, source='deterministic_task_guard')
-    if raw is None:
+    meta = _guarded_projection(metadata)
+    if meta is None:
         return _validation_error(
             'metadata is not a JSON object, so no task metadata invariant can be checked.',
             hint='Send metadata as a JSON object (a dict, or a JSON string that encodes one).',
         )
-    meta = {key: raw[key] for key in GUARDED_METADATA_KEYS if key in raw}
     before_done = meta.get('before_done')
     # Use identity check (is True) rather than bool() so that non-bool truthy values
     # (e.g. always_escalates='false', always_escalates=1) do NOT satisfy the gate.

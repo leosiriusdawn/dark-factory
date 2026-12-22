@@ -7,20 +7,23 @@ The MCP tool refuses ``update_task(description=..., text_mode='append')``
 earlier, at the wire, as a ``WriteModeError`` (``text_append_to_replace_only``)
 through the shared rule ``shared/src/shared/task_metadata_wire.py::write_modes``.
 This module pins the IN-PROCESS seam instead: a caller that reaches the
-interceptor directly gets the backend floor's ``AppendUnsupportedFieldError``,
-rendered by ``mcp_tool_errors`` as ``{'error': str(e), 'error_type':
-'AppendUnsupportedFieldError'}`` naming the offending field.
+interceptor directly gets the backend floor's ``AppendUnsupportedFieldError``
+as ``{'error': str(e), 'error_type': 'AppendUnsupportedFieldError'}`` naming
+the offending field.
 
 That shape is NOT produced by the backend guard alone: it is the product of
-``TaskInterceptor.update_task``, which returns every exception raised through
-the backend write as ``shared.mcp_envelope.error_envelope`` (task 9195), the
+``TaskInterceptor.update_task``, which renders every exception raised through
+the backend write with ``shared.mcp_envelope.error_envelope`` (task 9195), the
 same keys ``@mcp_tool_errors()`` answers, so the in-process caller and the
-wire see one reply.
+wire see one reply. On this path the decorator only passes the returned dict
+through; it converts nothing.
 
 So this module drives a REAL ``SqliteTaskBackend`` behind a REAL
-``TaskInterceptor``, and composes the real ``mcp_tool_errors`` decorator over a
-handler that calls it exactly the way ``server/tools.py::update_task`` does
-(``return await task_interceptor.update_task(...)``, no interposed ``except``).
+``TaskInterceptor``. The end-to-end checks compose the real ``mcp_tool_errors``
+decorator over a handler that calls it exactly the way
+``server/tools.py::update_task`` does (``return await
+task_interceptor.update_task(...)``, no interposed ``except``), pinning the
+wire shape rather than the decorator's conversion.
 
 Separate file, deliberately: ``tests/test_sqlite_task_backend.py`` owns the
 guard's own contract and every one of its cases stops at the backend function.
@@ -106,7 +109,7 @@ async def test_rejection_is_returned_by_the_interceptor_as_the_wire_reply(stack)
 
 @pytest.mark.asyncio
 async def test_wire_reply_is_the_shape_agents_are_told_to_expect(stack):
-    """Hop 2: the composed handler returns exactly the advertised reply.
+    """Hop 2, end to end: the tool-shaped handler returns exactly the advertised reply.
 
     ``{'error': 'TASKMASTER_TOOL_ERROR: …description…',
        'error_type': 'AppendUnsupportedFieldError'}`` — the shape
