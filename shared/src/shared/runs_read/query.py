@@ -15,8 +15,10 @@ The executors:
   opener owns the three-state mapping.
 - :func:`read_runs_db_async` is the async form of :func:`read_runs_db`; with a
   caller's aiosqlite connection it runs there instead.
+- :func:`run_query_async` is the async form of :func:`run_query`: on a
+  caller's aiosqlite connection; raises.
 
-A decode error propagates from all three (INV-11). The sync executors refuse
+A decode error propagates from all four (INV-11). The sync executors refuse
 to run on a thread with a running event loop (INV-8).
 
 Schema skew (D4b): before running, the executor probes ``pragma_table_info``
@@ -328,6 +330,17 @@ async def _fetch_async(
     finally:
         await cursor.close()
     return variant, rows
+
+
+async def run_query_async(conn: aiosqlite.Connection, query: RunsQuery[T]) -> T:
+    """Async :func:`run_query`: run *query* on the caller's aiosqlite *conn*.
+
+    *conn* is opened on read_only_uri. Raises :class:`SchemaTooOld` and
+    ``sqlite3.Error``; the caller maps them. The connection's own
+    ``row_factory`` is left as it was.
+    """
+    variant, rows = await _fetch_async(conn, query)
+    return variant.decode(rows)
 
 
 async def read_runs_db_async(
