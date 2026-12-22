@@ -17,9 +17,10 @@ import argparse
 import json
 import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import _checkout as _checkout
 from _task_db_scan import decode_metadata, tasks_db_path
@@ -84,6 +85,17 @@ def build_fixture(conn: sqlite3.Connection, db_path: Path, tag: str) -> dict:
             }
             for t in pending
         ],
+    }
+
+
+def candidate_as_task(candidate: Mapping[str, Any]) -> dict:
+    """One fixture candidate as the scheduler task dict a tick scores it from."""
+    anchor = candidate['pending_since']
+    return {
+        'id': candidate['id'],
+        'status': 'pending',
+        'priority': candidate['tier'],
+        'metadata': {} if anchor is None else {'pending_since': anchor},
     }
 
 
