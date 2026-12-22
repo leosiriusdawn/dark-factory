@@ -511,7 +511,8 @@ class TestAggregateOverLiveArchive:
         # truth (cascade members + age-out record → benign & stamped; the
         # unstamped resume → actionable & inferred; the rejected row-4 record →
         # pending, unclassified). effective_benign is the shared predicate (INV-5).
-        payload = build_escalation_analytics(corpus)
+        # Off the loop, as the route runs it (api/escalations.py; INV-8).
+        payload = await asyncio.to_thread(build_escalation_analytics, corpus)
         (entry,) = payload['per_project']
         _assert_origin_matches(entry['origin']['sources'], arch)
 
@@ -525,7 +526,8 @@ class TestAggregateOverLiveArchive:
         server = _make_server(queue)
         arch = await _build_live_boundary_archive(queue, server)
 
-        (entry,) = build_escalation_analytics(_walk(tmp_path))['per_project']
+        payload = await asyncio.to_thread(build_escalation_analytics, _walk(tmp_path))
+        (entry,) = payload['per_project']
 
         samples = entry['lifespan']['samples']
         flow_daily = entry['workflow']['flow_daily']

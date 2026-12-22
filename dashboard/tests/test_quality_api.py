@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from _dt_helpers import fixed_clock, installed_clock
+from _project_runs_db import EventRow
 from _quality_fixture import GitRepo, config_reload, routing_decision
 from _quality_rows import (
     NO_OUTCOMES,
@@ -25,7 +26,6 @@ from _quality_rows import (
     write_quality_db,
 )
 from _quality_snapshots import snapshot_doc, write_snapshot
-from _runs_db_fixture import EventRow
 from shared.quality_series.git_lines import ModuleLines
 from shared.quality_series.landings import GitCrossCheck
 from shared.quality_series.rows import LandingRow, Outcomes

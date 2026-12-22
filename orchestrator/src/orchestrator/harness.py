@@ -20950,7 +20950,7 @@ class Harness:
             # (8c) Deep merge-ahead chain telemetry (task 3188, PRD ε).  The
             # reader is fail-open itself; the guard covers only a missing EventStore.
             chain_telemetry = (
-                digest_mod.chain_telemetry_in_window(
+                await digest_mod.chain_telemetry_in_window(
                     events_db_path, window_start, window_end
                 )
                 if events_db_path is not None

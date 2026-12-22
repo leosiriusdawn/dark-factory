@@ -62,12 +62,12 @@ from _payload_fleet_seed import (
 )
 from _quality_rows import NO_COST, NO_OUTCOMES, history, write_quality_db
 from _quality_snapshots import placed_point, snapshot_doc, write_snapshot
-from _runs_db_fixture import runs_db_path
 from _served_reads import forget_served_reads
 from _tasks_db_fixture import task_row, write_tasks_db
 from fastapi.testclient import TestClient
 from httpx import Response
 from shared.project_id import normalize_project_id, project_id_for_root
+from shared.project_layout import runs_db
 from shared.quality_series.git_lines import LandedLines, ModuleLines
 from shared.quality_series.landings import GitCrossCheck
 from shared.quality_series.rows import ReviewRoundsSource
@@ -975,15 +975,15 @@ def _seed_ledgers_and_stores(
     paths = [config.project_root, *config.known_project_roots]
     for index, (root, path) in enumerate(zip(fleet.roots, paths, strict=True)):
         rows = substrate.tree(root.label).rows
-        runs_db = runs_db_path(path)
+        store = runs_db(path)
         project_id = normalize_project_id(root.label)
-        seed_task_results(runs_db, project_id, root.completed_hours, now=now)
+        seed_task_results(store, project_id, root.completed_hours, now=now)
         if root.orchestrator_running:
-            seed_invocations(runs_db, project_id, fleet.costs, fleet.costs.model_roles, root.completed_hours, now=now)
-            seed_account_events(runs_db, project_id, fleet.costs, offset=index, now=now)
+            seed_invocations(store, project_id, fleet.costs, fleet.costs.model_roles, root.completed_hours, now=now)
+            seed_account_events(store, project_id, fleet.costs, offset=index, now=now)
         if rows:
             seed_merge_events(
-                runs_db, [row['id'] for row in rows], root.merges, root.trains,
+                store, [row['id'] for row in rows], root.merges, root.trains,
                 history_days=fleet.merge_history_days, now=now,
             )
         finished = [row for row in rows if row['status'] in TERMINAL]
