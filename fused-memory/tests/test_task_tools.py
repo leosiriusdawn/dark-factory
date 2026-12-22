@@ -108,32 +108,31 @@ async def real_task_stack(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_update_task_metadata_dict_coerced_to_json_string(
+async def test_update_task_metadata_dict_forwarded_as_the_resolved_dict(
     mcp_server_with_tasks, task_interceptor,
 ):
-    """When metadata is passed as a dict (as MCP callers naturally do),
-    the tool should JSON-serialize it before forwarding to the interceptor."""
+    """A dict payload (as MCP callers naturally send) reaches the interceptor as that dict (task 9195)."""
     await mcp_server_with_tasks._tool_manager.call_tool(
         'update_task',
         {'id': '1', 'project_root': '/project', 'metadata': {'key': 'value'}, 'metadata_mode': 'merge'},
     )
     task_interceptor.update_task.assert_called_once()
     _, kwargs = task_interceptor.update_task.call_args
-    assert kwargs['metadata'] == '{"key": "value"}'
+    assert kwargs['metadata'] == {'key': 'value'}
 
 
 @pytest.mark.asyncio
-async def test_update_task_metadata_string_passed_through(
+async def test_update_task_metadata_string_forwarded_decoded(
     mcp_server_with_tasks, task_interceptor,
 ):
-    """When metadata is already a JSON string, it should pass through unchanged."""
+    """A JSON-string payload is decoded once at the tool and forwarded as its dict (task 9195)."""
     await mcp_server_with_tasks._tool_manager.call_tool(
         'update_task',
         {'id': '1', 'project_root': '/project', 'metadata': '{"key": "value"}', 'metadata_mode': 'merge'},
     )
     task_interceptor.update_task.assert_called_once()
     _, kwargs = task_interceptor.update_task.call_args
-    assert kwargs['metadata'] == '{"key": "value"}'
+    assert kwargs['metadata'] == {'key': 'value'}
 
 
 @pytest.mark.asyncio
@@ -171,7 +170,7 @@ async def test_update_task_metadata_none_passed_through(
         ),
         pytest.param(
             {'id': '1', 'project_root': '/project', 'metadata': {'k': 1}, 'metadata_mode': 'additive'},
-            {'metadata': '{"k": 1}', 'metadata_mode': 'additive'},
+            {'metadata': {'k': 1}, 'metadata_mode': 'additive'},
             id='metadata-mode-additive',
         ),
         pytest.param(
@@ -401,11 +400,8 @@ async def test_update_task_forwards_dotted_subtask_id_to_interceptor(
     _, kwargs = task_interceptor.update_task.call_args
     assert kwargs['task_id'] == '2696.1'
 
-    # (c) Dict metadata is JSON-serialized before forwarding (standard coercion).
-    # Use json.loads for the comparison so key-order / spacing differences don't
-    # cause spurious failures (exact serialization form is covered by the dedicated
-    # test_update_task_metadata_dict_coerced_to_json_string test).
-    assert json.loads(kwargs['metadata']) == {'memory_hints': {'entities': ['X']}}
+    # (c) Dict metadata is forwarded as the resolved dict.
+    assert kwargs['metadata'] == {'memory_hints': {'entities': ['X']}}
 
 
 # ------------------------------------------------------------------

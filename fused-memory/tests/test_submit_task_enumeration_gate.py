@@ -242,10 +242,9 @@ async def update(
 
 
 def forwarded_update(task_interceptor: AsyncMock) -> tuple[dict[str, Any], str | None]:
-    """The metadata (decoded from the JSON string the handler sends) and the
-    description the interceptor's update_task received."""
+    """The metadata dict and the description the interceptor's update_task received."""
     kwargs = forwarded(task_interceptor.update_task)
-    return json.loads(kwargs['metadata']), kwargs['description']
+    return kwargs['metadata'], kwargs['description']
 
 
 class TestUpdateTask:

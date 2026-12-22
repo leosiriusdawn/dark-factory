@@ -216,8 +216,8 @@ _UNSET = object()
 _VALID_STATUSES: frozenset[TaskStatus] = frozenset(TaskStatus)
 
 # `SchemaWarning.code` values that `_validate_metadata_on_write`'s enforce-mode
-# gate (below) must NOT treat as fatal when deciding whether an incoming-key
-# warning re-triggers whole-blob validation. `unknown_key` is the ONLY code
+# gate (below) must NOT raise for, even on a key the write changes.
+# `unknown_key` is the ONLY code
 # `parse_metadata(..., enforce=True)` never actually raises on: `TaskMetadata`
 # has `model_config = ConfigDict(extra='allow')`, so an unrecognised top-level
 # key is accepted into the model and its `unknown_key` warning is emitted only
@@ -1511,13 +1511,10 @@ def carry_machine_authored_metadata(stored: Mapping[str, Any], incoming: dict) -
 def _emit_schema_warning(task_id: int, warning: SchemaWarning) -> None:
     """Emit the write-boundary census line for one :class:`SchemaWarning`.
 
-    One WARNING line per warning ``parse_metadata`` returns — this is not
-    scoped to warn-mode. In warn-mode every violation surfaces this way
-    (``parse_metadata`` never raises there). In enforce-mode, only non-fatal
-    warnings that ``parse_metadata`` returns *without* raising still reach
-    here (e.g. ``unknown_key`` on an otherwise-valid blob); violations that
-    raise (invalid fields, invariant breaches, unparseable JSON) never do,
-    because the caller's ``_write_unit`` rolls back before this is called. The
+    One WARNING line per warning ``parse_metadata`` returns, in both modes:
+    :meth:`SqliteTaskBackend._validate_metadata_on_write` logs every warning
+    first and only then, under enforcement, raises for a fatal one, so a
+    refused write still leaves its census lines. The
     literal token ``task_metadata.schema_warning`` is what the enforce-gate
     census greps for in the fused-memory journal (PRD §1/§5) — it is
     deliberately distinct from the ``_warn_malformed_metadata_once``
@@ -3357,62 +3354,40 @@ class SqliteTaskBackend:
 
     async def _validate_metadata_on_write(
         self,
-        metadata: str | None,
+        metadata: object,
         *,
         project_root: str,
         tag: str,
         task_id: int,
         incoming_keys: set[str] | None = None,
     ) -> None:
-        """Validate a ``metadata`` JSON blob at the add_task/update_task write boundary.
+        """Validate a write's whole ``metadata`` blob (JSON text or decoded dict) in one parse.
 
-        Always parses once in warn-mode (``enforce=False``) so every
-        :class:`SchemaWarning` the blob produces — including ones that would
-        otherwise raise — is logged as one ``task_metadata.schema_warning``
-        census line (unchanged census behaviour).
-
-        In enforce-mode, a second, authoritative pass decides whether to
-        raise. ``incoming_keys`` — the top-level keys the CURRENT write
-        changes (``None`` means "unknown/whole-blob", e.g.
-        ``add_task``, which enforces every field) — scopes the raise to
-        findings the write is responsible for (task 2401): a warning whose
-        ``field`` is in ``incoming_keys``, or the whole-blob sentinel
-        (:data:`_WHOLE_METADATA_FIELD`, always fatal), re-triggers validation
-        with ``enforce=True`` so the authentic ``ValidationError`` /
-        ``ValueError`` / ``TypeError`` propagates uncaught — the caller's
-        ``_write_unit`` rolls back. This tolerates an untouched legacy field (e.g. a
-        pre-existing ``done_provenance`` missing the now-required ``kind``)
-        rather than blocking every future write to the row. An incoming-key
-        warning only opens this gate when its code is genuinely fatal (i.e.
-        not in :data:`_NON_FATAL_WRITE_WARNING_CODES`): an ``unknown_key``
-        warning is never fatal under ``enforce=True`` (``TaskMetadata``
-        accepts unrecognised top-level keys via ``extra='allow'``), so a
-        patch whose OWN keys are themselves unrecognised (e.g. a
-        reconciliation sidecar patch) must not, by itself, re-trigger
-        whole-blob validation and trip over an untouched fatal field
-        elsewhere in the row (task 2405).
-
-        ``project_root``/``tag`` are accepted but not yet read by this method
-        — the census line only carries ``task_id``/field/error. They mirror
-        ``_warn_malformed_metadata_once``'s ``(project_root, tag, task_id)``
-        triple so a future write-side census enrichment (e.g. scoping/dedup
-        by project) can use them without changing either call site's
-        signature.
+        Every :class:`SchemaWarning` is logged as one
+        ``task_metadata.schema_warning`` census line, in both modes. Under
+        enforcement the first fatal finding in scope is raised as the
+        exception ``enforce=True`` would raise for it (``ValidationError``,
+        ``ValueError`` or ``TypeError``), so the caller's ``_write_unit``
+        rolls back. In scope: every finding when ``incoming_keys`` is None
+        (``add_task``), else the whole-blob sentinel
+        (:data:`_WHOLE_METADATA_FIELD`) and the keys this write changes, so
+        an untouched legacy field never locks its row (tasks 2401, 5281).
+        ``unknown_key`` is never fatal (:data:`_NON_FATAL_WRITE_WARNING_CODES`).
+        ``project_root``/``tag`` are not read yet.
         """
         _, warnings = parse_metadata(metadata, direction='write', enforce=False)
         for warning in warnings:
             _emit_schema_warning(task_id, warning)
-        if self._task_metadata_enforce and warnings:
-            if incoming_keys is None:
-                should_reraise = True
-            else:
-                should_reraise = any(
-                    (w.field == _WHOLE_METADATA_FIELD or w.field in incoming_keys)
-                    and w.code not in _NON_FATAL_WRITE_WARNING_CODES
-                    for w in warnings
-                )
-            if should_reraise:
-                parse_metadata(metadata, direction='write', enforce=True)
+        if not self._task_metadata_enforce:
+            return
+        for warning in warnings:
+            in_scope = (
+                incoming_keys is None
+                or warning.field == _WHOLE_METADATA_FIELD
+                or warning.field in incoming_keys
+            )
+            if in_scope and warning.code not in _NON_FATAL_WRITE_WARNING_CODES:
+                raise warning.enforced_as or ValueError(warning.message)
 
     async def add_task(
         self,
@@ -3641,7 +3616,7 @@ class SqliteTaskBackend:
         task_id: str,
         project_root: str,
         prompt: str | None = None,
-        metadata: str | None = None,
+        metadata: str | dict[str, Any] | None = None,
         tag: str | None = None,
         *,
         metadata_mode: MetadataMode | None = None,
@@ -3994,7 +3969,7 @@ class SqliteTaskBackend:
         written_blob = coerce_task_metadata(new_metadata)
         _assert_status_owned_keys_unchanged(stored_blob, parsed, written_blob, task_ref)
         await self._validate_metadata_on_write(
-            new_metadata, project_root=project_root, tag=tag, task_id=task_id,
+            written_blob, project_root=project_root, tag=tag, task_id=task_id,
             incoming_keys=_keys_changed_by_write(stored_blob, incoming, written_blob),
         )
         return new_metadata
@@ -4745,35 +4720,23 @@ def _merge_values(old: object, new: object) -> object:
     return old
 
 
-_JSON_TYPE_NAMES: dict[type, str] = {
-    list: 'array',
-    str: 'string',
-    bool: 'boolean',
-    int: 'number',
-    float: 'number',
-    type(None): 'null',
-}
-
-
-def _metadata_object_or_raise(metadata: str | dict, task_id: str | None) -> dict:
+def _metadata_object_or_raise(metadata: object, task_id: str | None) -> dict:
     """Parse an update_task metadata payload, refusing anything but a JSON object.
 
-    A dict is returned as-is, so a caller bypassing the documented ``str``
-    signature cannot slip a payload past the floors that read the result.
-    Anything else is ``json.loads``-ed; text that does not parse, or JSON
-    that decodes to a non-object, raises :class:`MetadataNotAnObjectError`.
-    Such a payload has no keys to merge, and treating it as last-write-wins
-    wiped the whole stored blob, done_provenance included (task 6130).
+    A dict is returned as-is; text is ``json.loads``-ed. Anything that is not
+    a JSON object raises :class:`MetadataNotAnObjectError` (its ``for_payload``
+    names what was sent): such a payload has no keys to merge, and treating it
+    as last-write-wins wiped the whole stored blob, done_provenance included
+    (task 6130).
     """
     if isinstance(metadata, dict):
         return metadata
-    try:
-        loaded = json.loads(metadata)
-    except (ValueError, TypeError):
-        raise MetadataNotAnObjectError(task_id, 'invalid_json') from None
-    if not isinstance(loaded, dict):
-        raise MetadataNotAnObjectError(task_id, _JSON_TYPE_NAMES[type(loaded)])
-    return loaded
+    if isinstance(metadata, str):
+        with contextlib.suppress(ValueError):
+            loaded = json.loads(metadata)
+            if isinstance(loaded, dict):
+                return loaded
+    raise MetadataNotAnObjectError.for_payload(metadata, task_id)
 
 
 _PASSTHROUGH_ONLY_REFUSALS: Mapping[str, Callable[[str], TaskmasterError]] = (
@@ -5006,8 +4969,8 @@ def _merge_metadata(
       :func:`_assert_passthrough_only_keys`.
     * ``'merge'`` — shallow last-write-wins: ``{**existing, **incoming}``.
       Omitted keys are preserved; every supplied key (scalar **or** list)
-      overwrites wholesale.  Falls back to ``incoming`` when the existing
-      blob is valid JSON but not a dict.
+      overwrites wholesale.  An existing blob that is valid JSON but not an
+      object keeps nothing (:func:`merged_metadata`'s rule, in both modes).
     * ``'additive'`` — existing recursive ``_merge_values`` semantics: list
       union+dedup, dict-recursive, scalar/type-collision OLD-wins.  Keeps the
       legacy ``memory_hints`` list-shape normalisation before the dict union.
@@ -5049,24 +5012,42 @@ def _merge_metadata(
             f'(original bytes preserved).',
             raw=existing_raw,
         ) from err
-    if not isinstance(old, dict):
-        return incoming
+    return json.dumps(
+        merged_metadata(old, new, mode='merge' if mode == 'merge' else 'additive', task_id=task_ref)
+    )
+
+
+def merged_metadata(
+    old: object,
+    new: Mapping[str, Any],
+    *,
+    mode: MetadataMode,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    """The metadata a write of *new* under *mode* leaves over the stored *old*: the one home of the mode rule.
+
+    ``replace`` is *new*; ``merge`` is shallow last-write-wins; ``additive`` is
+    the recursive :func:`_merge_values` union, with the legacy ``memory_hints``
+    list shape normalised only when both sides carry it, and raises
+    :class:`MetadataTooDeepError` for a collision nested too deeply to recurse.
+    An *old* that is not an object (stored JSON that decodes to a list, say, or
+    None for a value the caller could not read) has nothing to keep, so every
+    mode yields *new*. Pure: neither argument is mutated.
+    """
+    if mode == 'replace' or not isinstance(old, Mapping):
+        return dict(new)
     if mode == 'merge':
-        # Shallow last-write-wins: every supplied key overwrites wholesale.
-        return json.dumps({**old, **new})
-    # mode == 'additive': recursive _merge_values with memory_hints normalization.
-    # Normalize legacy memory_hints list shape on both sides before merging.
-    # Only fires when BOTH sides carry memory_hints — i.e. on the merge collision
-    # path — so a write that omits memory_hints does not silently migrate the
-    # stored legacy shape.
-    if "memory_hints" in old and "memory_hints" in new:
-        old = {**old, "memory_hints": apply_migrations({"memory_hints": old["memory_hints"]})["memory_hints"]}
-        new = {**new, "memory_hints": apply_migrations({"memory_hints": new["memory_hints"]})["memory_hints"]}
+        return {**old, **new}
+    old, new = dict(old), dict(new)
+    if 'memory_hints' in old and 'memory_hints' in new:
+        old['memory_hints'] = apply_migrations({'memory_hints': old['memory_hints']})['memory_hints']
+        new['memory_hints'] = apply_migrations({'memory_hints': new['memory_hints']})['memory_hints']
     try:
         merged = _merge_values(old, new)
     except RecursionError:
-        raise MetadataTooDeepError(task_ref) from None
-    return json.dumps(merged)
+        raise MetadataTooDeepError(task_id) from None
+    assert isinstance(merged, dict)
+    return merged
 
 
 # ── reserved control-flag key stripping (task 2735) ────────────────────

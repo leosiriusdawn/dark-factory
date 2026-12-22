@@ -169,8 +169,12 @@ def wire_error_type(exc: BaseException) -> str:
 
 
 def error_envelope(exc: BaseException) -> dict[str, str]:
-    """The ``{error, error_type}`` reply an MCP boundary answers for *exc*; both values are plain ``str``."""
-    return {'error': str(exc), 'error_type': wire_error_type(exc)}
+    """The ``{error, error_type}`` reply an MCP boundary answers for *exc*; both values are plain ``str``.
+
+    ``error`` is never empty: a message-less exception renders its class name,
+    so ``write_failure_reason`` can never read a rendered refusal as a success.
+    """
+    return {'error': str(exc) or type(exc).__name__, 'error_type': wire_error_type(exc)}
 
 
 # ---------------------------------------------------------------------------

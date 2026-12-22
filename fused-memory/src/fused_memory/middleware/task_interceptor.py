@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mappi
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar, runtime_checkable
 
 import shared.deploy_state  # noqa: F401  # populate W3 metadata registry with the deploy_state sub-model (DS shared-visible registration; §5.2)
 from shared import process_identity
@@ -39,10 +39,16 @@ from shared.followup_items import (
     with_derived_bundle_keys,
 )
 from shared.git_async import run_git
-from shared.mcp_envelope import error_envelope, write_failure_reason
+from shared.mcp_envelope import error_envelope, wire_error_type, write_failure_reason
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
 from shared.task_metadata import DoneProvenance, ExternalDep
-from shared.task_metadata_wire import MetadataMode, TextMode, WriteModeError, coerce_task_metadata
+from shared.task_metadata_wire import (
+    METADATA_MODES,
+    MetadataMode,
+    TextMode,
+    WriteModeError,
+    coerce_task_metadata,
+)
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import is_legal_transition
@@ -56,23 +62,20 @@ from fused_memory.backends.defect_records import (
 from fused_memory.backends.landed_files_index import LandedFilesQuery, LandedFilesResult
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.sqlite_task_backend import (
+    merged_metadata,
     status_owned_creation_refusal,
     task_timestamp_now,
 )
 from fused_memory.backends.task_backend_errors import (
-    CancelReasonWriteAuthorityError,
     DeclaredScopeWriteAuthorityError,
-    DefectRecordsWriteAuthorityError,
-    DeferralWriteAuthorityError,
     DependencyCycle,
-    DoneProvenanceWriteAuthorityError,
     DuplicateCandidateKeyError,
     FollowupItemsRefusedError,
     LeakedEnvelopeMarkupError,
     LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
     PinnedPriorityRefusedError,
-    StatusWriteAuthorityError,
+    TaskmasterError,
     refuse_pinned_priority,
 )
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
@@ -136,6 +139,12 @@ from fused_memory.middleware.curator_zot_duplicate_sweep import (
     sweep_zot_duplicate,
 )
 from fused_memory.middleware.deferral_gate import StatusWriteScope
+from fused_memory.middleware.deterministic_task_guard import (
+    GUARDED_METADATA_KEYS,
+    SCRIPT_STAT_KEYS,
+    deterministic_task_error,
+    deterministic_task_violations,
+)
 from fused_memory.middleware.done_provenance import (
     GitProbeRunner,
     StaleEvidenceMode,
@@ -149,10 +158,10 @@ from fused_memory.middleware.followup_hold import (
     HOLDER_MINT_SOURCE,
     FollowupHolders,
     HoldEmit,
-    HolderEdgeStripRefusedError,
     HolderVerdict,
     PromotionDeferredError,
     PromotionStage,
+    UpdatePromotion,
     backfill,
     carry_hold_record,
     external_dependencies,
@@ -1739,10 +1748,7 @@ class TaskInterceptor:
                     reason_required=reason is None and enforce_reason,
                 )
                 results.append({'task_id': tid, 'result': per_result})
-            all_ok = all(
-                isinstance(r.get('result'), dict) and r['result'].get('error') is None
-                for r in results
-            )
+            all_ok = all(write_failure_reason(r['result']) is None for r in results)
             csv_result = {'success': all_ok, 'results': results}
             await self._idempotency_record(client_op_id, 'set_task_status', csv_result)
             return csv_result
@@ -3319,20 +3325,6 @@ class TaskInterceptor:
             )
 
     @staticmethod
-    def _parse_metadata(kwargs: dict[str, Any]) -> dict:
-        """Parse and normalise ``kwargs['metadata']`` to a plain dict.
-
-        Always returns a dict (empty for absent or unreadable input) so
-        callers such as :meth:`_extract_meta_files` and
-        :meth:`_build_candidate` can read keys without additional guarding.
-
-        Resolved by ``fused_memory/middleware/metadata_dict.py::raw_metadata_dict``,
-        so unreadable metadata emits a ``task_metadata.schema_warning`` WARNING
-        before collapsing to ``{}`` — I4: this replaces a silent ``{}`` coercion.
-        """
-        return raw_metadata_dict(kwargs.get('metadata'), source='TaskInterceptor._parse_metadata')
-
-    @staticmethod
     def _extract_meta_files_from_meta(meta: dict) -> list[str]:
         """Extract the file list from an already-parsed metadata dict.
 
@@ -3345,8 +3337,8 @@ class TaskInterceptor:
         Malformed-value guard (task 3407): mirrors
         :meth:`_extract_deliverable_signals_from_meta`'s guard (task 3106).
         ``metadata`` is unvalidated caller kwargs at this seam and
-        :meth:`_parse_metadata` deliberately warns-and-continues rather than
-        raising, so a value that is neither a string nor a list/tuple/set
+        :func:`~fused_memory.middleware.metadata_dict.raw_metadata_dict`
+        warns-and-continues rather than raising, so a value that is neither a string nor a list/tuple/set
         (e.g. ``files: 5``) is discarded the same way instead of raising
         ``TypeError`` out of :func:`check_files_for_scope` /
         :func:`all_files_foreign_owner` as an unstructured crash — a
@@ -3387,7 +3379,8 @@ class TaskInterceptor:
         """Extract metadata-supplied file/module list from add_task kwargs.
 
         Thin wrapper around :meth:`_extract_meta_files_from_meta` that handles
-        the ``kwargs → meta`` parsing step via :meth:`_parse_metadata`.
+        the ``kwargs → meta`` parsing step via
+        :func:`~fused_memory.middleware.metadata_dict.raw_metadata_dict`.
 
         Used in two places to keep the title-bearing and prompt-only
         FILES-certain branches in lockstep on which metadata keys feed
@@ -3399,7 +3392,7 @@ class TaskInterceptor:
           - ``_files_scope_check`` prompt-only branch (no ``CandidateTask``
             to read ``files_to_modify`` from, so it parses kwargs directly)
         """
-        meta = TaskInterceptor._parse_metadata(kwargs)
+        meta = raw_metadata_dict(kwargs.get('metadata'), source='TaskInterceptor._extract_meta_files')
         return TaskInterceptor._extract_meta_files_from_meta(meta)
 
     @staticmethod
@@ -3435,8 +3428,8 @@ class TaskInterceptor:
             if not isinstance(values, (list, tuple, set)):
                 # Malformed caller metadata (``files_to_modify: 5``,
                 # ``files_to_modify: {...}``).  ``metadata`` is still
-                # unvalidated kwargs at this seam and :func:`_parse_metadata`
-                # deliberately warns-and-continues rather than raising, so
+                # unvalidated kwargs at this seam and raw_metadata_dict
+                # warns-and-continues rather than raising, so
                 # degrade the same way: an unusable value contributes NO
                 # signal (falling back to the unchanged advisory) instead of
                 # raising ``TypeError`` out of ``submit_task`` as an
@@ -3474,7 +3467,7 @@ class TaskInterceptor:
         if not title:
             return None
 
-        meta = TaskInterceptor._parse_metadata(kwargs)
+        meta = raw_metadata_dict(kwargs.get('metadata'), source='TaskInterceptor._build_candidate')
         files = TaskInterceptor._extract_meta_files_from_meta(meta)
 
         return CandidateTask(
@@ -4246,7 +4239,7 @@ class TaskInterceptor:
         # triage. But it is never SILENT — the guard's most consequential
         # branch has to stay auditable by anyone asking why a task was not
         # flagged, so the record carries every fact the decision turned on.
-        meta = self._parse_metadata(kwargs)
+        meta = raw_metadata_dict(kwargs.get('metadata'), source='TaskInterceptor._path_guard_or_skip')
         attesting_signals = self._local_attesting_signals(meta, project_id)
         if attesting_signals:
             self._log_prose_advisory_suppressed(
@@ -5089,30 +5082,16 @@ class TaskInterceptor:
         parent read, the hold or the insert returns ``{'error', 'error_type'}``,
         and the submitted task is not created.
         """
-        normalized_metadata: dict[str, Any]
-        if metadata is None:
-            normalized_metadata = {}
-        elif isinstance(metadata, str):
-            try:
-                parsed = json.loads(metadata)
-            except (TypeError, ValueError) as exc:
-                return {
-                    'error': f'submit_task[planning_mode]: metadata JSON-decode failed: {exc}',
-                    'error_type': 'ValidationError',
-                }
-            if not isinstance(parsed, dict):
-                return {
-                    'error': 'submit_task[planning_mode]: metadata must decode to an object',
-                    'error_type': 'ValidationError',
-                }
-            normalized_metadata = parsed
-        elif isinstance(metadata, Mapping):
-            normalized_metadata = dict(metadata)
-        else:
+        resolved = extract_metadata_dict(metadata, source='submit_task[planning_mode]')
+        if resolved is None:
             return {
-                'error': 'submit_task[planning_mode]: metadata must be a dict or JSON string',
+                'error': (
+                    'submit_task[planning_mode]: metadata must be a JSON object '
+                    '(a dict, or a JSON string that encodes one)'
+                ),
                 'error_type': 'ValidationError',
             }
+        normalized_metadata = dict(resolved)
         normalized_metadata['human_decomposed'] = True
         normalized_metadata['deferral'] = deferral_gate.planning_birth_record(
             stamped_by=attribution.agent_id, now=datetime.now(UTC),
@@ -6726,8 +6705,8 @@ class TaskInterceptor:
            mode, and under ``metadata_mode='replace'`` unless the payload carries
            the stored value verbatim (checked in-transaction). It raises
            :class:`~fused_memory.backends.task_backend_errors.StatusWriteAuthorityError`
-           / :class:`~fused_memory.backends.task_backend_errors.DoneProvenanceWriteAuthorityError`;
-           caught below and converted via ``.to_error_dict()`` into the canonical
+           / :class:`~fused_memory.backends.task_backend_errors.DoneProvenanceWriteAuthorityError`,
+           returned as its ``.to_error_dict()``: the canonical
            ``{'success': False, 'error': 'status_via_update_task' | 'done_provenance_via_update_task',
            'task_id': …, …}`` shape defined in ``task_backend_errors.py`` (task C2).
            Any add, alter or removal of ``metadata.deferral`` raises
@@ -6738,17 +6717,16 @@ class TaskInterceptor:
            ``metadata.defect_test_retirements`` (the same carry-verbatim rule as
            ``done_provenance``): :class:`~fused_memory.backends.task_backend_errors.DefectRecordsWriteAuthorityError`,
            ``error='defect_records_via_update_task'``, for every caller.
-           The backend also rejects a metadata payload that is not a JSON object,
-           in every mode, with
-           :class:`~fused_memory.backends.task_backend_errors.MetadataNotAnObjectError`,
-           converted the same way to the canonical
-           ``{'success': False, 'error': 'metadata_not_an_object', …}`` shape (task 6130).
-        2. ``_reject_directory_locks_in_update_metadata`` — rejects ``metadata.files``
-           entries that name a directory; returns ``lock_charter_error(...)``.
-        3. ``_backlog_gate`` — rejects when the reconciliation backlog exceeds the
-           project threshold; returns ``BacklogVerdict.to_error_dict()`` which has the
-           shape ``{'error': '<msg>', 'error_type': 'ReconciliationBacklogExceeded', …}``
+           A metadata payload that is not a JSON object is refused first, in every
+           mode, by :func:`update_metadata_payload`, with the canonical
+           ``{'success': False, 'error': 'metadata_not_an_object', …}`` shape (task 6130);
+           from then on every gate and the backend read the one resolved dict.
+        2. ``_backlog_gate`` — before the write lock, rejects when the reconciliation
+           backlog exceeds the project threshold; returns ``BacklogVerdict.to_error_dict()``
+           which has the shape ``{'error': '<msg>', 'error_type': 'ReconciliationBacklogExceeded', …}``
            (no ``success`` key).
+        3. ``_reject_directory_locks_in_update_metadata`` — under the lock, rejects
+           ``metadata.files`` entries that name a directory; returns ``lock_charter_error(...)``.
         4. The task-text compare-and-swap (task 4650) —
            :func:`~fused_memory.middleware.task_text_write_guard.check_text_base`,
            judged against a ``before`` read under the write lock.
@@ -6766,20 +6744,26 @@ class TaskInterceptor:
         6. ``_holder_update_refusal`` — refuses a write that would ungate the follow-up
            holder, with ``FollowupHolderProtectedError.to_error_dict()``. It and step 5
            judge one ``_guarded_metadata_write``, so the stored row is read at most once.
+        7. ``_deterministic_update_refusal`` — when the delta touches a key in
+           ``deterministic_task_guard.GUARDED_METADATA_KEYS``, refuses with the guard's
+           error dict for the first invariant the metadata the write leaves behind
+           breaks among those reading a key the delta touches; an invariant the stored
+           row breaks on keys the delta leaves alone does not stop it (the script is
+           stat'ed only for a ``task_kind``/``before_done`` delta).
 
-        A call with no mutating argument raises
-        :class:`~fused_memory.backends.task_backend_errors.NoFieldsToUpdateError`
-        out of the backend. Like ``AppendUnsupportedFieldError`` it is NOT caught
-        below: it propagates raw to ``mcp_tool_errors``, which reports
-        ``error_type='NoFieldsToUpdateError'`` (task 4867).
+        Every exception raised from the gates through the backend write is
+        returned as a dict, never raised: a structured refusal's own
+        ``to_error_dict()``, else ``shared.mcp_envelope.error_envelope`` (the
+        keys ``mcp_tool_errors`` answers), so a call with no mutating argument
+        answers ``error_type='NoFieldsToUpdateError'`` (task 4867). Steps after
+        the write never turn a landed write into a refusal.
 
         Callers must use :func:`interceptor_write_succeeded` to distinguish a successful
         write from a gate rejection — do NOT re-implement the formula inline.
 
         ``metadata_mode`` and ``text_mode`` join the forwarded write kwargs, so
         the gates and the backend read one dict; the backend resolves them through
-        :func:`shared.task_metadata_wire.write_modes`, and its ``WriteModeError``
-        is returned as a dict.
+        :func:`shared.task_metadata_wire.write_modes`.
 
         ``client_op_id`` is an optional client-supplied idempotency key (task
         2712). Declared explicitly (like ``agent_id``) so it is never swept into
@@ -6790,11 +6774,6 @@ class TaskInterceptor:
         if (hit := await self._idempotency_replay(client_op_id)) is not None:
             return hit
         kwargs = {**kwargs, 'metadata_mode': metadata_mode, 'text_mode': text_mode}
-        if err := _reject_directory_locks_in_update_metadata(
-            task_id,
-            kwargs.get('metadata'),
-        ):
-            return err
         if err := await self._backlog_gate(project_root):
             return err
         tm = await self._ensure_taskmaster()
@@ -6805,184 +6784,19 @@ class TaskInterceptor:
         is_recon_stage_write = parse_agent_identity(agent_id).is_recon_stage
         text_write = task_text_write_guard.plan_text_write(kwargs)
         tag = kwargs.get('tag')
-        before: dict[str, Any] | None = None
         async with self._write_lock(project_id):
-            # W5-ζ ReconWritePolicy: only consulted for recon-stage callers.
-            # `before` is read here — under the lock, immediately ahead of
-            # the write below — rather than before the lock is acquired, so
-            # the live_status/snapshot check is atomic with the write that
-            # follows (mirrors _apply_status_transition's read old_status ->
-            # check -> write ordering; a prior version of this gate read
-            # `before` before the lock, which let the live task status drift
-            # between the check and the write). snapshot_token is extracted
-            # from the incoming metadata payload so gate 3 (stale-snapshot)
-            # can fire on this path. This same `before` read is reused by
-            # THREE other consumers, so a recon-stage write never issues two
-            # before-reads: the lifecycle-reset guard's before-snapshot
-            # (task 2624) below, the stale-gate-citation guard's live
-            # `dependencies` array (task 4919) immediately after the verdict
-            # check, and the task-text compare-and-swap (task 4650) after it.
-            if is_recon_stage_write:
-                # is_recon_stage_write already guarantees this (a RECON_STAGE
-                # identity is only ever parsed from a str); re-asserted here
-                # only to keep pyright's narrowing in sync with the hoisted
-                # boolean, matching the recon_write_policy.check(agent_id: str)
-                # signature below.
-                assert isinstance(agent_id, str)
-                before = await tm.get_task(task_id, project_root, tag)
-                # Awaited, not inline (task 3778): check() is a coroutine
-                # function now, so an un-awaited call would evaluate
-                # `.is_rejection` on a coroutine object — never a rejection —
-                # and silently disable Gates 1 and 3 on this path. This was
-                # also the latent sibling of _apply_status_transition's
-                # to_thread hop: gate 2 fires only for op == 'set_task_status',
-                # so this call site never paid for the blocking git I/O, but
-                # any widening of that scope would have put it on the event
-                # loop under _write_lock. Both call sites are plain awaits now.
-                verdict = await recon_write_policy.check(
-                    'update_task',
-                    task_id=task_id,
-                    project_root=project_root,
-                    agent_id=agent_id,
-                    target_status=None,
-                    live_status=_extract_status(before),
-                    snapshot_token=recon_write_policy.extract_snapshot_token(
-                        kwargs.get('metadata'),
-                    ),
-                    # task 2684/2695: same kwargs dict as the snapshot_token
-                    # extraction above — a metadata-only, merge-mode write
-                    # touching only CLEARABLE_ANNOTATION_KEYS (e.g.
-                    # possible_scope_mismatch) bypasses Gate 1's terminal
-                    # rejection, and so does one touching only x_-prefixed
-                    # forward-compat annotation keys (the sanctioned
-                    # namespace shared.task_metadata.parse_metadata already
-                    # admits silently). is_terminal_annotation_exempt is the
-                    # single-parse combined form of is_terminal_annotation_clear
-                    # or is_terminal_annotation_add (efficiency amendment,
-                    # task 2695 — avoids re-coercing the same metadata payload
-                    # twice). set_task_status is unaffected (Gate 1 is
-                    # update_task-only).
-                    is_annotation_clear=recon_write_policy.is_terminal_annotation_exempt(kwargs),
-                )
-                if verdict.is_rejection:
-                    return verdict.to_error_dict()
-
-                # Task 4919: reject a relay that cites a pending external gate
-                # absent from the task's live `dependencies`. Incident: task
-                # 3708's relay prose kept naming 3660 as a live blocker for
-                # three cycles after 3660 was coalesced into 4856, because each
-                # relay copied the gate list forward from the previous relay's
-                # prose instead of re-deriving it.
-                #
-                # The prose is judged against the array the write LEAVES
-                # BEHIND. A non-None `dependencies` kwarg is that array, so it
-                # takes precedence over `before`. `None` means the write leaves
-                # the array untouched — the backend's own contract
-                # (backends/sqlite_task_backend.py::TaskBackend.update_task) —
-                # and server/tools.py::update_task always forwards the key, so
-                # a presence test would never fall back to `before`. `[]`
-                # clears the array and is enforced as such. `before` is reused
-                # rather than re-read (see the comment block above).
-                incoming_dependencies = kwargs.get('dependencies')
-                if err := stale_gate_citation_error(
-                    kwargs.get('details'),
-                    agent_id,
-                    live_dependencies=(
-                        incoming_dependencies if incoming_dependencies is not None
-                        else (before or {}).get('dependencies')
-                    ),
-                    metadata_payloads=(
-                        (before or {}).get('metadata'), kwargs.get('metadata'),
-                    ),
-                ):
-                    return err
-
-            if before is None and expected_text_fp is not None:
-                before = await tm.get_task(task_id, project_root, tag)
-            if rejection := task_text_write_guard.check_text_base(
-                before=before,
-                write=text_write,
-                expected_text_fp=expected_text_fp,
-                fp_required=is_recon_stage_write,
-                task_id=task_id,
-                agent_id=agent_id,
-            ):
-                return rejection.to_error_dict()
-            guarded = await _guarded_metadata_write(
-                tm, task_id, project_root, kwargs, before,
-                guarded_keys=_guarded_metadata_keys(self._holder_markers()),
-            )
-            if guarded is not None:
-                if err := _declared_scope_refusal(task_id, guarded):
-                    return err
-                if err := await self._holder_update_refusal(tm, task_id, project_root, guarded):
-                    return err
-                if (carried := carry_hold_record(guarded.stored, guarded.payload, replace=guarded.replace)):
-                    kwargs = {**kwargs, 'metadata': json.dumps(carried)}
+            # One try ends at the write: a landed write is never reported as a refusal.
             try:
-                promotion = await judge_update(
-                    tm, project_root, task_id, before,
-                    metadata=kwargs.get('metadata'), dependencies=kwargs.get('dependencies'),
-                    agent_id=agent_id, emit=self.hold_emit(project_root), markers=self._holder_markers(),
+                written = await self._update_task_locked(
+                    tm, task_id, project_root, project_id, kwargs,
+                    agent_id=agent_id, expected_text_fp=expected_text_fp,
+                    is_recon_stage_write=is_recon_stage_write, text_write=text_write,
                 )
-            except (HolderEdgeStripRefusedError, PromotionDeferredError) as e:
-                return e.to_error_dict()
-
-            async def _do_update_task_write() -> Any:
-                return await self._journal_around(
-                    'update_task',
-                    project_root,
-                    {'task_id': task_id, **{k: _journal_param_clip(v) for k, v in kwargs.items()}},
-                    tm.update_task(
-                        task_id=task_id,
-                        project_root=project_root,
-                        **kwargs,
-                    ),
-                )
-
-            try:
-                # Task 2624: code-enforced before/after live-task-write
-                # self-check (incident: dark_factory task 2588 un-claim).
-                # Only engages for recon-stage writes once a filer is wired
-                # (set_lifecycle_reset_filer) — with no filer (the default),
-                # this is the pre-existing inline write, byte-identical.
-                if is_recon_stage_write and self._lifecycle_reset_filer is not None:
-                    result: dict[str, Any] = dict(
-                        await guarded_recon_task_write(
-                            task_id=task_id,
-                            project_id=project_id,
-                            op='update_task',
-                            get_task=tm.get_task,
-                            do_write=_do_update_task_write,
-                            file_finding=self._lifecycle_reset_filer,
-                            project_root=project_root,
-                            before_task=before,
-                            requested_status=None,
-                            requested_claimant_write=False,
-                            requested_heartbeat_write=False,
-                        )
-                    )
-                else:
-                    result = dict(await _do_update_task_write())
-            except (
-                StatusWriteAuthorityError,
-                DoneProvenanceWriteAuthorityError,
-                DefectRecordsWriteAuthorityError,
-                DeferralWriteAuthorityError,
-                CancelReasonWriteAuthorityError,
-                MetadataNotAnObjectError,
-                PinnedPriorityRefusedError,
-                DependencyCycle,
-                WriteModeError,
-            ) as e:
-                # The typed SqliteTaskBackend refusals update_task returns as a
-                # dict; each class documents what it refuses.
-                # _journal_around already logged the failing backend_op row and
-                # re-raised; convert to the canonical rejection dict here so
-                # this surface's long-standing contract — return a dict, never
-                # raise — holds for both tools.py (which delegates here) and
-                # direct interceptor callers (task C2).
-                return e.to_error_dict()
+            except Exception as e:
+                return _logged_write_refusal('update_task', task_id, e)
+            if not isinstance(written, _UpdateWritten):
+                return written
+            result, promotion = written.result, written.promotion
             if interceptor_write_succeeded(result):
                 await self._run_promotion(
                     PromotionStage.AFTER_UPDATE,
@@ -7063,6 +6877,195 @@ class TaskInterceptor:
                     )
         await self._idempotency_record(client_op_id, 'update_task', result)
         return result
+
+    async def _update_task_locked(
+        self,
+        tm: TaskBackendProtocol,
+        task_id: str,
+        project_root: str,
+        project_id: str,
+        kwargs: dict[str, Any],
+        *,
+        agent_id: str | None,
+        expected_text_fp: str | None,
+        is_recon_stage_write: bool,
+        text_write: task_text_write_guard.PlannedTextWrite,
+    ) -> '_UpdateWritten | dict[str, Any]':
+        """update_task's gates and write, under the write lock: a gate's refusal dict, or the landed write.
+
+        Every exception raised here is the caller's to render as a refusal.
+        """
+        if 'metadata' in kwargs:
+            kwargs = {**kwargs, 'metadata': update_metadata_payload(task_id, kwargs['metadata'])}
+        if err := _reject_directory_locks_in_update_metadata(task_id, kwargs.get('metadata')):
+            return err
+        tag = kwargs.get('tag')
+        before: dict[str, Any] | None = None
+        # W5-ζ ReconWritePolicy: only consulted for recon-stage callers.
+        # `before` is read here — under the lock, immediately ahead of
+        # the write below — rather than before the lock is acquired, so
+        # the live_status/snapshot check is atomic with the write that
+        # follows (mirrors _apply_status_transition's read old_status ->
+        # check -> write ordering; a prior version of this gate read
+        # `before` before the lock, which let the live task status drift
+        # between the check and the write). snapshot_token is extracted
+        # from the incoming metadata payload so gate 3 (stale-snapshot)
+        # can fire on this path. This same `before` read is reused by
+        # THREE other consumers, so a recon-stage write never issues two
+        # before-reads: the lifecycle-reset guard's before-snapshot
+        # (task 2624) below, the stale-gate-citation guard's live
+        # `dependencies` array (task 4919) immediately after the verdict
+        # check, and the task-text compare-and-swap (task 4650) after it.
+        if is_recon_stage_write:
+            # is_recon_stage_write already guarantees this (a RECON_STAGE
+            # identity is only ever parsed from a str); re-asserted here
+            # only to keep pyright's narrowing in sync with the hoisted
+            # boolean, matching the recon_write_policy.check(agent_id: str)
+            # signature below.
+            assert isinstance(agent_id, str)
+            before = await tm.get_task(task_id, project_root, tag)
+            # Awaited, not inline (task 3778): check() is a coroutine
+            # function now, so an un-awaited call would evaluate
+            # `.is_rejection` on a coroutine object — never a rejection —
+            # and silently disable Gates 1 and 3 on this path. This was
+            # also the latent sibling of _apply_status_transition's
+            # to_thread hop: gate 2 fires only for op == 'set_task_status',
+            # so this call site never paid for the blocking git I/O, but
+            # any widening of that scope would have put it on the event
+            # loop under _write_lock. Both call sites are plain awaits now.
+            verdict = await recon_write_policy.check(
+                'update_task',
+                task_id=task_id,
+                project_root=project_root,
+                agent_id=agent_id,
+                target_status=None,
+                live_status=_extract_status(before),
+                snapshot_token=recon_write_policy.extract_snapshot_token(
+                    kwargs.get('metadata'),
+                ),
+                # task 2684/2695: same kwargs dict as the snapshot_token
+                # extraction above — a metadata-only, merge-mode write
+                # touching only CLEARABLE_ANNOTATION_KEYS (e.g.
+                # possible_scope_mismatch) bypasses Gate 1's terminal
+                # rejection, and so does one touching only x_-prefixed
+                # forward-compat annotation keys (the sanctioned
+                # namespace shared.task_metadata.parse_metadata already
+                # admits silently). is_terminal_annotation_exempt is the
+                # single-parse combined form of is_terminal_annotation_clear
+                # or is_terminal_annotation_add (efficiency amendment,
+                # task 2695 — avoids re-coercing the same metadata payload
+                # twice). set_task_status is unaffected (Gate 1 is
+                # update_task-only).
+                is_annotation_clear=recon_write_policy.is_terminal_annotation_exempt(kwargs),
+            )
+            if verdict.is_rejection:
+                return verdict.to_error_dict()
+
+            # Task 4919: reject a relay that cites a pending external gate
+            # absent from the task's live `dependencies`. Incident: task
+            # 3708's relay prose kept naming 3660 as a live blocker for
+            # three cycles after 3660 was coalesced into 4856, because each
+            # relay copied the gate list forward from the previous relay's
+            # prose instead of re-deriving it.
+            #
+            # The prose is judged against the array the write LEAVES
+            # BEHIND. A non-None `dependencies` kwarg is that array, so it
+            # takes precedence over `before`. `None` means the write leaves
+            # the array untouched — the backend's own contract
+            # (backends/sqlite_task_backend.py::TaskBackend.update_task) —
+            # and server/tools.py::update_task always forwards the key, so
+            # a presence test would never fall back to `before`. `[]`
+            # clears the array and is enforced as such. `before` is reused
+            # rather than re-read (see the comment block above).
+            incoming_dependencies = kwargs.get('dependencies')
+            if err := stale_gate_citation_error(
+                kwargs.get('details'),
+                agent_id,
+                live_dependencies=(
+                    incoming_dependencies if incoming_dependencies is not None
+                    else (before or {}).get('dependencies')
+                ),
+                metadata_payloads=(
+                    (before or {}).get('metadata'), kwargs.get('metadata'),
+                ),
+            ):
+                return err
+
+        if before is None and expected_text_fp is not None:
+            before = await tm.get_task(task_id, project_root, tag)
+        if rejection := task_text_write_guard.check_text_base(
+            before=before,
+            write=text_write,
+            expected_text_fp=expected_text_fp,
+            fp_required=is_recon_stage_write,
+            task_id=task_id,
+            agent_id=agent_id,
+        ):
+            return rejection.to_error_dict()
+        guarded = await _guarded_metadata_write(
+            tm, task_id, project_root, kwargs, before,
+            guarded_keys=_guarded_metadata_keys(self._holder_markers()),
+        )
+        if guarded is not None:
+            if err := _declared_scope_refusal(task_id, guarded):
+                return err
+            if err := await self._holder_update_refusal(tm, task_id, project_root, guarded):
+                return err
+            if (carried := carry_hold_record(guarded.stored, guarded.payload, replace=guarded.replace)):
+                kwargs = {**kwargs, 'metadata': carried}
+        known_row = before if before is not None else (
+            None if guarded is None else {'metadata': guarded.stored}
+        )
+        if err := await _deterministic_update_refusal(tm, task_id, project_root, kwargs, known_row):
+            return err
+        promotion = await judge_update(
+            tm, project_root, task_id, before,
+            metadata=kwargs.get('metadata'), dependencies=kwargs.get('dependencies'),
+            agent_id=agent_id, emit=self.hold_emit(project_root), markers=self._holder_markers(),
+        )
+
+        async def _do_update_task_write() -> Any:
+            return await self._journal_around(
+                'update_task',
+                project_root,
+                {
+                    'task_id': task_id,
+                    **{
+                        k: _journal_param_clip(json.dumps(v) if isinstance(v, dict) else v)
+                        for k, v in kwargs.items()
+                    },
+                },
+                tm.update_task(
+                    task_id=task_id,
+                    project_root=project_root,
+                    **kwargs,
+                ),
+            )
+
+        # Task 2624: code-enforced before/after live-task-write
+        # self-check (incident: dark_factory task 2588 un-claim).
+        # Only engages for recon-stage writes once a filer is wired
+        # (set_lifecycle_reset_filer) — with no filer (the default),
+        # this is the pre-existing inline write, byte-identical.
+        if is_recon_stage_write and self._lifecycle_reset_filer is not None:
+            result: dict[str, Any] = dict(
+                await guarded_recon_task_write(
+                    task_id=task_id,
+                    project_id=project_id,
+                    op='update_task',
+                    get_task=tm.get_task,
+                    do_write=_do_update_task_write,
+                    file_finding=self._lifecycle_reset_filer,
+                    project_root=project_root,
+                    before_task=before,
+                    requested_status=None,
+                    requested_claimant_write=False,
+                    requested_heartbeat_write=False,
+                )
+            )
+        else:
+            result = dict(await _do_update_task_write())
+        return _UpdateWritten(result=result, promotion=promotion)
 
     async def _holder_update_refusal(
         self,
@@ -7947,6 +7950,123 @@ def _guarded_metadata_keys(markers: frozenset[str]) -> frozenset[str]:
     return frozenset({DECLARED_SCOPE_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY, *holder_gate_keys(markers)})
 
 
+def update_metadata_payload(task_id: str, metadata: object) -> dict[str, Any] | None:
+    """update_task's incoming *metadata*, resolved once: None when absent, else its dict.
+
+    Anything that is not a JSON object, ``''`` included, raises
+    :class:`MetadataNotAnObjectError` (the backend floor's rule); an unreadable
+    value also logs the one ``task_metadata.schema_warning source=update_task`` line.
+    """
+    if metadata is None:
+        return None
+    resolved = None if metadata == '' else extract_metadata_dict(metadata, source='update_task')
+    if resolved is None:
+        raise MetadataNotAnObjectError.for_payload(metadata, task_id)
+    return resolved
+
+
+async def _deterministic_update_refusal(
+    tm: TaskBackendProtocol,
+    task_id: str,
+    project_root: str,
+    kwargs: Mapping[str, Any],
+    known_row: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """``deterministic_task_error``'s refusal of the metadata this update leaves behind, or None.
+
+    Runs only when the delta touches a key the guard reads, on the stored row merged with the
+    delta under the call's mode (*known_row* reused when the call already read it), through
+    ``merged_metadata``, so a stored blob that is not an object keeps nothing there, as in the
+    backend. The script is stat'ed only for a ``task_kind`` or ``before_done`` delta. Only a
+    violation reading a key the delta touches stops it: see :func:`_introduced_refusal`.
+    """
+    delta = kwargs.get('metadata')
+    mode = kwargs.get('metadata_mode')
+    if not isinstance(delta, dict) or mode not in METADATA_MODES or GUARDED_METADATA_KEYS.isdisjoint(delta):
+        return None
+    stored: dict[str, Any] | None = None
+    if mode != 'replace':
+        row = known_row if known_row is not None else await tm.get_task(task_id, project_root, kwargs.get('tag'))
+        stored = coerce_task_metadata(row.get('metadata'))
+    merged = merged_metadata(stored, delta, mode=mode, task_id=task_id)
+    return await asyncio.to_thread(
+        _introduced_refusal, task_id, merged, stored, frozenset(delta), project_root,
+        stat_script=not SCRIPT_STAT_KEYS.isdisjoint(delta),
+    )
+
+
+def _introduced_refusal(
+    task_id: str,
+    merged: dict[str, Any],
+    stored: dict[str, Any] | None,
+    touched: frozenset[str],
+    project_root: str,
+    *,
+    stat_script: bool,
+) -> dict[str, Any] | None:
+    """The deterministic guard's refusal of *merged* that this write is answerable for, or None.
+
+    When *stored* is None (a ``replace`` write, or a stored blob that is not an object, which
+    keeps nothing) the write states the whole result, so the guard's first refusal is its own.
+    Otherwise every violation of *merged* is judged on its own: one reading a key in *touched*
+    (the delta's keys) is this write's, and the first such is returned. One reading none of
+    them has the inputs the stored row has, so it is legacy state from before a rule (such as
+    an unknown ``before_done`` key) and must not lock every later write; it is let through,
+    logged. This is the backend floor's ``incoming_keys`` scoping (tasks 2401/5281), per
+    clause. May stat the script.
+    """
+    if stored is None:
+        return deterministic_task_error(
+            merged.get('task_kind', 'normal'), merged, project_root, stat_script=stat_script,
+        )
+    violations = deterministic_task_violations(
+        merged.get('task_kind', 'normal'), merged, project_root, stat_script=stat_script,
+    )
+    for violation in violations:
+        if not violation.reads.isdisjoint(touched):
+            return violation.error
+    if violations:
+        logger.info(
+            'update_task %s: the stored metadata already breaks deterministic guard clause(s) %s '
+            'on keys this write leaves alone, so it goes through',
+            task_id, [violation.clause for violation in violations],
+        )
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _UpdateWritten:
+    """An ``update_task`` write the backend answered, and the promotion judged before it."""
+
+    result: dict[str, Any]
+    promotion: UpdatePromotion
+
+
+@runtime_checkable
+class _StructuredRefusal(Protocol):
+    """A refusal that renders its own wire dict."""
+
+    def to_error_dict(self) -> dict[str, Any]: ...
+
+
+def _write_refusal(exc: Exception) -> dict[str, Any]:
+    """The dict a write answers for *exc*: its own ``to_error_dict()`` when it has one, else ``error_envelope``."""
+    if isinstance(exc, _StructuredRefusal):
+        return exc.to_error_dict()
+    return error_envelope(exc)
+
+
+def _logged_write_refusal(op: str, task_id: str, exc: Exception) -> dict[str, Any]:
+    """Log one line for a refused *op* on *task_id*, then render it; an unexpected class gets its traceback."""
+    expected = isinstance(exc, (TaskmasterError, WriteModeError))
+    logger.log(
+        logging.WARNING if expected else logging.ERROR,
+        '%s refused for task %s: error_type=%s', op, task_id, wire_error_type(exc),
+        exc_info=not expected,
+    )
+    return _write_refusal(exc)
+
+
 @dataclasses.dataclass(frozen=True)
 class _GuardedMetadataWrite:
     """An ``update_task`` metadata payload that could trip a metadata guard, and the metadata it lands on."""
@@ -8287,14 +8407,7 @@ def _consolidation_not_closed_error(
     waived: list[dict] | None = None,
     message: str = '',
 ) -> dict:
-    """Structured error returned when the consolidation-closure gate trips.
-
-    Mirrors :func:`_terminal_exit_error` / :func:`_done_gate_error` in shape so
-    MCP callers handle the rejection uniformly. The ``'error'`` key is
-    MANDATORY, not decorative: the CSV branch computes ``all_ok`` from
-    ``r['result'].get('error') is None``, so a refusal lacking it would be
-    reported to the caller as a SUCCESS.
-    """
+    """The ``consolidation_not_closed`` refusal dict the consolidation-closure gate returns."""
     return {
         'success': False,
         'error': 'consolidation_not_closed',

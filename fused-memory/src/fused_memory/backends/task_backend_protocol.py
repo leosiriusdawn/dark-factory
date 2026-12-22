@@ -12,7 +12,7 @@ curator instead.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from shared.defects import DeclareEvent, OutcomeEvent
 from shared.task_metadata_wire import MetadataMode, TextMode
@@ -278,7 +278,7 @@ class TaskBackendProtocol(Protocol):
         task_id: str,
         project_root: str,
         prompt: str | None = None,
-        metadata: str | None = None,
+        metadata: str | dict[str, Any] | None = None,
         tag: str | None = None,
         *,
         metadata_mode: MetadataMode | None = None,
