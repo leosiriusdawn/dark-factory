@@ -280,6 +280,31 @@ async def test_the_retired_append_is_refused_with_a_repaired_call(
 
 
 @pytest.mark.asyncio
+async def test_merge_with_the_retired_append_offers_no_repair_and_keeps_authored_hints(
+    real_task_stack, tmp_path,
+):
+    """Pre-α refused metadata_mode='merge' with append (task 3581); no repair resolves it to merge."""
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+    authored = {'queries': ['authored one', 'authored two']}
+    await interceptor.taskmaster.add_task(
+        project_root=root, title='T', metadata=json.dumps({'memory_hints': authored}),
+    )
+    before = await interceptor.get_task('1', root)
+
+    result = await server._tool_manager.call_tool('update_task', {
+        'id': '1', 'project_root': root, 'metadata': {'memory_hints': {'queries': ['stub']}},
+        'metadata_mode': 'merge', 'append': True,
+    })
+
+    assert result['error'] == 'append_retired', result
+    assert 'repaired_call' not in result
+    after = await interceptor.get_task('1', root)
+    assert after == before
+    assert after['metadata']['memory_hints'] == authored
+
+
+@pytest.mark.asyncio
 async def test_a_details_text_append_through_the_tool_appends(real_task_stack, tmp_path):
     server, interceptor = real_task_stack
     await _seeded(interceptor, str(tmp_path))

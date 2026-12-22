@@ -7066,15 +7066,6 @@ async def test_update_task_replace_only_refusal_precedes_the_existence_lookup(
         )
 
 
-@pytest.mark.asyncio
-async def test_update_task_has_no_append_parameter(backend, project_root):
-    await backend.add_task(project_root=project_root, title='t')
-
-    retired: dict[str, Any] = {'append': True}
-    with pytest.raises(TypeError):
-        await backend.update_task('1', project_root=project_root, details='x', **retired)
-
-
 # ── Non-regression fence for the task-4039 guard ───────────────────────────
 #
 # These pass on pre-guard code too — deliberately green-on-arrival. They

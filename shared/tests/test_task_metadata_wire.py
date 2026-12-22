@@ -226,9 +226,18 @@ class TestRepairedCall:
             'metadata_mode': 'additive', 'text_mode': 'append',
         }
 
-    def test_append_true_keeps_an_explicit_metadata_mode(self):
-        call = {**_CALL, 'metadata': {'k': 1}, 'metadata_mode': 'merge', 'append': True}
-        assert _wire(call)['repaired_call'] == {**_CALL, 'metadata': {'k': 1}, 'metadata_mode': 'merge'}
+    @pytest.mark.parametrize('mode', ['additive', 'replace'])
+    def test_append_true_keeps_an_explicit_non_merge_metadata_mode(self, mode):
+        call = {**_CALL, 'metadata': {'k': 1}, 'metadata_mode': mode, 'append': True}
+        assert _wire(call)['repaired_call'] == {**_CALL, 'metadata': {'k': 1}, 'metadata_mode': mode}
+
+    @pytest.mark.parametrize('extra', [{}, {'details': 'x'}])
+    def test_append_true_with_merge_metadata_offers_no_repair(self, extra):
+        call = {**_CALL, 'metadata': {'k': 1}, 'metadata_mode': 'merge', 'append': True, **extra}
+        refused = _wire(call)
+        assert refused['error'] == 'append_retired'
+        assert 'repaired_call' not in refused
+        assert "metadata_mode='additive'" in refused['hint']
 
     def test_append_false_on_metadata_repairs_to_merge(self):
         call = {**_CALL, 'metadata': {'k': 1}, 'append': False}

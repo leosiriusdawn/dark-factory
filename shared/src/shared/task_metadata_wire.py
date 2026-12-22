@@ -118,7 +118,10 @@ _HINT: dict[WriteModeCode, str] = {
         f'({_MODE_LIST}) for metadata, and text_mode (\'append\') for details or prompt. '
         'Resend the repaired_call when one is offered. None is offered for an append aimed at '
         'title, description or priority: those are replace-only, so read the column with '
-        'get_task, concatenate locally and resend the complete value.'
+        'get_task, concatenate locally and resend the complete value. None is offered either '
+        "for metadata sent with metadata_mode='merge' and append set to true: that pair "
+        "contradicts itself, so choose: metadata_mode='additive' unions nested lists and dicts, "
+        "while metadata_mode='merge' with append dropped replaces each top-level key you send."
     ),
 }
 
@@ -186,14 +189,19 @@ class WriteModeError(ValueError):
             repaired.pop('text_mode', None)
         elif self.code == 'append_retired':
             appended = repaired.pop('append', None) is True
-            if repaired.get('metadata') is not None and repaired.get('metadata_mode') is None:
+            sends_metadata = repaired.get('metadata') is not None
+            if appended and sends_metadata and repaired.get('metadata_mode') == 'merge':
+                # Pre-α refused this pair as a contradiction (task 3581): honouring
+                # 'merge' replaced an authored memory_hints blob with the stub.
+                return None
+            if sends_metadata and repaired.get('metadata_mode') is None:
                 repaired['metadata_mode'] = 'additive' if appended else 'merge'
             sends_any_text = _sends_text(repaired) or bool(_replace_only_sent(repaired))
             if appended and sends_any_text and repaired.get('text_mode') is None:
                 repaired['text_mode'] = 'append'
-            if _wire_refusal(repaired) is not None:
-                return None
         else:
+            return None
+        if _wire_refusal(repaired) is not None:
             return None
         return repaired
 
