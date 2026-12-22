@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import os
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -36,6 +40,7 @@ from escalation.filing import (
     RefreshOpen,
     RootCause,
     SentinelSubject,
+    Subject,
     Suppressed,
     TaskSubject,
     TerminalTask,
@@ -756,3 +761,230 @@ class TestLadder:
         with pytest.raises(ValueError, match='RefreshOpen'):
             await _filer(queue).file(_draft(), policy)
         assert list(tmp_path.glob('esc-*')) == []
+
+
+# ---------------------------------------------------------------------------
+# C2 step 8: the dedup members
+# ---------------------------------------------------------------------------
+
+_FILING_CHILD = Path(__file__).parent / '_filing_child.py'
+_STORM = SentinelSubject(Sentinel.FM_READ_STORM)
+
+
+def _sentinel_draft(**overrides) -> EscalationDraft:
+    return _draft(**{'subject': _STORM, 'agent_role': 'orchestrator-x', **overrides})
+
+
+def _pending(queue: EscalationQueue, task_id: str, level: int | None = None) -> list[Escalation]:
+    return queue.get_by_task(task_id, status='pending', level=level)
+
+
+def _seed(queue: EscalationQueue, *, task_id: str, level: int, **fields) -> Escalation:
+    esc = Escalation(**{
+        'id': queue.make_id(task_id), 'task_id': task_id, 'agent_role': 'orchestrator-x',
+        'severity': 'blocking', 'category': 'task_failure', 'summary': 'seeded', 'level': level,
+        **fields,
+    })
+    queue.submit(esc)
+    return esc
+
+
+class TestOpenAtLevel:
+
+    @pytest.mark.asyncio
+    async def test_row7_two_concurrent_filings_give_one_record(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        outcomes = await asyncio.gather(
+            filer.file(_sentinel_draft(), FilingPolicy.open_l1()),
+            filer.file(_sentinel_draft(), FilingPolicy.open_l1()),
+        )
+        filed = [o for o in outcomes if isinstance(o, Filed)]
+        suppressed = [o for o in outcomes if isinstance(o, Suppressed)]
+        assert (len(filed), len(suppressed)) == (1, 1)
+        assert suppressed[0].open_id == filed[0].id
+        assert [e.id for e in _pending(queue, _STORM.task_id, 1)] == [filed[0].id]
+
+    @pytest.mark.timeout(60)
+    def test_row7_two_processes_give_one_record(self, tmp_path):
+        queue_dir = tmp_path / 'queue'
+        EscalationQueue(queue_dir)
+        env = os.environ.copy()
+        count = 20
+        args = [sys.executable, str(_FILING_CHILD), str(queue_dir), _STORM.task_id, str(count)]
+        procs = [
+            subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for _ in range(2)
+        ]
+        lines: list[str] = []
+        try:
+            for proc in procs:
+                out, err = proc.communicate(timeout=50)
+                assert proc.returncode == 0, err
+                lines.extend(out.split())
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+        assert len(lines) == 2 * count
+        assert lines.count('Filed') == 1
+        assert lines.count('Suppressed') == 2 * count - 1
+        assert len(_pending(EscalationQueue(queue_dir), _STORM.task_id)) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_stamped_level_is_matched_by_default(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        l1 = _seed(queue, task_id=_STORM.task_id, level=1)
+        filer = EscalationFiler(queue)
+        first = await filer.file(_sentinel_draft(severity='critical'), FilingPolicy.open_l1())
+        assert isinstance(first, Filed)
+        assert first.level == 2
+        assert first.id != l1.id
+        second = await filer.file(_sentinel_draft(severity='critical'), FilingPolicy.open_l1())
+        assert second == Suppressed(open_id=first.id, level=2)
+
+    @pytest.mark.asyncio
+    async def test_any_level_is_suppressed_by_a_record_at_any_level(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        l0 = _seed(queue, task_id=_STORM.task_id, level=0)
+        policy = FilingPolicy(dedup=OpenAtLevel(any_level=True), level=1)
+        outcome = await EscalationFiler(queue).file(_sentinel_draft(), policy)
+        assert isinstance(outcome, Suppressed)
+        assert outcome.open_id == l0.id
+
+    @pytest.mark.parametrize(('seed', 'policy', 'draft'), [
+        ({'category': 'design_concern'}, FilingPolicy.open_l1(category=EscalationCategory('task_failure')), {}),
+        ({'agent_role': 'orchestrator-other'}, FilingPolicy.open_l1(agent_role='orchestrator-x'), {}),
+        ({'dedupe_fingerprint': 'fp-old'}, FilingPolicy.open_l1(same_fingerprint=True),
+         {'dedupe_fingerprint': 'fp-new'}),
+    ], ids=['category', 'agent_role', 'same_fingerprint'])
+    @pytest.mark.asyncio
+    async def test_each_filter_lets_a_non_matching_filing_through(self, tmp_path, seed, policy, draft):
+        queue = EscalationQueue(tmp_path)
+        seeded = _seed(queue, task_id=_STORM.task_id, level=1, **seed)
+        outcome = await EscalationFiler(queue).file(_sentinel_draft(**draft), policy)
+        assert isinstance(outcome, Filed)
+        assert outcome.id != seeded.id
+
+    @pytest.mark.asyncio
+    async def test_a_matching_filter_suppresses(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        seeded = _seed(queue, task_id=_STORM.task_id, level=1, dedupe_fingerprint='fp-1')
+        outcome = await EscalationFiler(queue).file(
+            _sentinel_draft(dedupe_fingerprint='fp-1'), FilingPolicy.open_l1(same_fingerprint=True),
+        )
+        assert outcome == Suppressed(open_id=seeded.id, level=1)
+
+
+class TestFingerprint:
+
+    _CFG = DedupeConfig(infra_dedupe_categories=('infra_issue',))
+
+    def _infra(self, task_id: str = '5') -> EscalationDraft:
+        return _draft(subject=TaskSubject(task_id), category='infra_issue', summary='watcher is down now')
+
+    @pytest.mark.asyncio
+    async def test_a_same_key_filing_folds_into_its_pending_parent(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        parent = await filer.file(self._infra(), FilingPolicy.folded(self._CFG))
+        assert isinstance(parent, Filed)
+        child = await filer.file(self._infra('6'), FilingPolicy.folded(self._CFG))
+        assert isinstance(child, Folded)
+        assert child.parent_id == parent.id
+        assert child.level == 1
+        root = queue.get(parent.id)
+        assert root is not None
+        assert root.dedupe_count == 1
+        assert root.dedupe_children[-1] == child.child_id
+        assert queue.get(child.child_id) is None
+        assert child.tool_response()['status'] == 'dedup_skipped'
+
+    @pytest.mark.asyncio
+    async def test_after_the_parent_is_resolved_a_new_record_is_filed(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        parent = await filer.file(self._infra(), FilingPolicy.folded(self._CFG))
+        assert isinstance(parent, Filed)
+        queue.resolve(parent.id, 'fixed')
+        again = await filer.file(self._infra(), FilingPolicy.folded(self._CFG))
+        assert isinstance(again, Filed)
+        assert again.id != parent.id
+
+
+class TestRootCause:
+
+    def _l2(self, subject: Subject, root_cause: str) -> EscalationDraft:
+        return _draft(subject=subject, agent_role='orchestrator-x', severity='critical', root_cause=root_cause)
+
+    @pytest.mark.asyncio
+    async def test_a_canonically_equal_pending_l2_suppresses(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        seeded = _seed(
+            queue, task_id='7', level=2, severity='critical', root_cause='Watcher-Down.',
+        )
+        outcome = await EscalationFiler(queue).file(
+            self._l2(TaskSubject('8'), 'watcher down'), FilingPolicy.born_at_l2(),
+        )
+        assert outcome == Suppressed(open_id=seeded.id, level=2)
+
+    @pytest.mark.asyncio
+    async def test_two_concurrent_filings_of_one_new_cause_under_different_subjects(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        outcomes = await asyncio.gather(
+            filer.file(self._l2(TaskSubject('8'), 'Watcher down'), FilingPolicy.born_at_l2()),
+            filer.file(self._l2(TaskSubject('9'), 'watcher-down!'), FilingPolicy.born_at_l2()),
+        )
+        filed = [o for o in outcomes if isinstance(o, Filed)]
+        suppressed = [o for o in outcomes if isinstance(o, Suppressed)]
+        assert (len(filed), len(suppressed)) == (1, 1)
+        assert suppressed[0].open_id == filed[0].id
+
+
+class TestRefreshOpen:
+
+    @pytest.mark.asyncio
+    async def test_row9b_refresh_then_file_afresh_after_resolve(self, tmp_path, monkeypatch):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        first = await filer.file(_sentinel_draft(summary='s1', detail='d1'), FilingPolicy.refresh_open())
+        assert isinstance(first, Filed)
+        before = queue.get(first.id)
+        assert before is not None
+
+        submits: list[str] = []
+        real_submit = EscalationQueue.submit
+
+        def recording_submit(self: EscalationQueue, escalation: Escalation) -> str:
+            submits.append(escalation.id)
+            return real_submit(self, escalation)
+
+        monkeypatch.setattr(EscalationQueue, 'submit', recording_submit)
+        second = await filer.file(_sentinel_draft(summary='s2', detail='d2'), FilingPolicy.refresh_open())
+        assert second == Refreshed(id=first.id, level=1)
+        assert submits == []
+        after = queue.get(first.id)
+        assert after is not None
+        assert (after.dedupe_count, after.summary, after.detail) == (1, 's2', 'd2')
+        assert after.timestamp != before.timestamp
+        unchanged = {'summary', 'detail', 'timestamp', 'dedupe_count'}
+        assert {k: v for k, v in after.to_dict().items() if k not in unchanged} == {
+            k: v for k, v in before.to_dict().items() if k not in unchanged
+        }
+
+        queue.resolve(first.id, 'handled')
+        third = await filer.file(_sentinel_draft(summary='s3'), FilingPolicy.refresh_open())
+        assert isinstance(third, Filed)
+        assert third.id != first.id
+        assert submits == [third.id]
+
+    @pytest.mark.asyncio
+    async def test_a_level_1_refresh_does_not_touch_a_pending_level_2(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        l2 = _seed(queue, task_id=_STORM.task_id, level=2, severity='critical')
+        outcome = await EscalationFiler(queue).file(_sentinel_draft(), FilingPolicy.refresh_open())
+        assert isinstance(outcome, Filed)
+        assert outcome.level == 1
+        untouched = queue.get(l2.id)
+        assert untouched is not None and untouched.dedupe_count == 0
