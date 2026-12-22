@@ -6771,17 +6771,19 @@ class TestEscalateDeclaredFacts:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
-    async def test_the_hypothesis_is_stored_and_the_summary_is_untouched(self, tmp_path: Path, call):
+    async def test_the_hypothesis_is_stored_apart_from_the_summary_and_detail(self, tmp_path: Path, call):
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, startup_sweep=False)
 
-        result = await call(server, hypothesis='H: stale lock', **_COMMON_KWARGS)
+        result = await call(
+            server, hypothesis='H: stale lock', detail='observed: exit 134', **_COMMON_KWARGS,
+        )
 
         esc = queue.get(result['id'])
         assert esc is not None
         assert esc.hypothesis == 'H: stale lock'
         assert esc.summary == _COMMON_KWARGS['summary']
-        assert 'Hypothesis:' not in esc.detail
+        assert esc.detail == 'observed: exit 134'
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])

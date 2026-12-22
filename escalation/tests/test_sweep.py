@@ -2058,6 +2058,59 @@ class TestBackfillFilingSite:
         assert any('esc-9-2' in m for m in warnings), warnings
 
 
+class TestMarkFilingSiteWriter:
+    """EscalationQueue.mark_filing_site: the set-if-unset, pending-only writer the backfill rests on.
+
+    backfill_record_facts checks the site and the status itself before it
+    writes, so its own tests never reach the writer's guards. These call the
+    writer directly: a site already named is kept, and a record that is not
+    pending in the root is refused and left byte-identical.
+    """
+
+    def test_a_pending_record_without_a_site_gains_it(self, tmp_path: Path):
+        _write_legacy_done_step(tmp_path, 'esc-9-1')
+
+        result = EscalationQueue(tmp_path).mark_filing_site('esc-9-1', FilingSite.DONE_STEP_COMMIT_ORPHAN)
+
+        assert result.outcome == 'mutated'
+        assert _stored(tmp_path, 'esc-9-1').filing_site is FilingSite.DONE_STEP_COMMIT_ORPHAN
+
+    def test_a_site_already_named_is_kept(self, tmp_path: Path):
+        path = _write_legacy_done_step(tmp_path, 'esc-9-1', filing_site='scope_divergence')
+        before = path.read_bytes()
+
+        result = EscalationQueue(tmp_path).mark_filing_site('esc-9-1', FilingSite.DONE_STEP_COMMIT_ORPHAN)
+
+        assert result.outcome == 'unchanged'
+        assert path.read_bytes() == before
+        assert _stored(tmp_path, 'esc-9-1').filing_site is FilingSite.SCOPE_DIVERGENCE
+
+    def test_a_resolved_record_in_the_root_is_refused(self, tmp_path: Path):
+        path = _write_legacy_done_step(
+            tmp_path, 'esc-9-1', status='resolved', resolved_at=_BACKFILL_RESOLVED_AT,
+        )
+        before = path.read_bytes()
+
+        result = EscalationQueue(tmp_path).mark_filing_site('esc-9-1', FilingSite.DONE_STEP_COMMIT_ORPHAN)
+
+        assert result.outcome == 'not_pending'
+        assert path.read_bytes() == before
+
+    def test_an_archived_record_is_refused(self, tmp_path: Path):
+        archived_dir = archive_dir_for_date(tmp_path, _BACKFILL_RESOLVED_AT)
+        archived_dir.mkdir(parents=True)
+        archived = archived_dir / 'esc-9-1.json'
+        archived.write_text(json.dumps(_legacy_payload(
+            id='esc-9-1', status='resolved', resolved_at=_BACKFILL_RESOLVED_AT, **_DONE_STEP_SHAPE,
+        ), indent=2))
+        before = archived.read_bytes()
+
+        result = EscalationQueue(tmp_path).mark_filing_site('esc-9-1', FilingSite.DONE_STEP_COMMIT_ORPHAN)
+
+        assert result.outcome == 'not_in_root'
+        assert archived.read_bytes() == before
+
+
 class TestStartupSweepLandingIndexBackfill:
     """Pass 0, ``sweep.backfill_landing_index``: report, idempotency, dry-run, cost (task 9177)."""
 

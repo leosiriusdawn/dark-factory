@@ -448,8 +448,8 @@ class TestEscalationServerSeamB9B13:
         assert filed.level == 2, (
             f'Sentinel critical must be born-at-L2 (level=2); got level={filed.level}'
         )
-        assert '[downgraded' not in filed.summary, (
-            f'Sentinel summary must not contain downgrade marker; got {filed.summary!r}'
+        assert filed.original_severity is None, (
+            f'Sentinel severity was not downgraded, so no original_severity; got {filed.original_severity!r}'
         )
 
 
