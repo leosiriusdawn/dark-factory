@@ -2963,6 +2963,29 @@ async def test_done_gate_rejects_when_declared_files_missing(
 
 
 @pytest.mark.asyncio
+async def test_done_gate_rejects_when_a_str_declared_file_is_missing(
+    taskmaster, reconciler, event_buffer, tmp_path
+):
+    """A bare-str metadata.files is one declared path (declared_files), and the gate checks it."""
+    taskmaster.get_task = AsyncMock(
+        return_value={
+            'id': '1747',
+            'status': 'in-progress',
+            'title': 'One file',
+            'metadata': {'files': 'missing.py'},
+        }
+    )
+    interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer)
+
+    result = await interceptor.set_task_status('1747', 'done', str(tmp_path))
+
+    assert result['success'] is False
+    assert result['error'] == 'done_gate_missing_files'
+    assert result['missing_files'] == ['missing.py']
+    taskmaster.set_task_status.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_done_gate_passes_when_files_exist(taskmaster, reconciler, event_buffer, tmp_path):
     """status=done succeeds when every declared file exists under project_root."""
     (tmp_path / 'src').mkdir()
