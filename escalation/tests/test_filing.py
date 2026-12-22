@@ -11,6 +11,7 @@ import dataclasses
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -997,3 +998,202 @@ class TestRefreshOpen:
         assert outcome.level == 1
         untouched = queue.get(l2.id)
         assert untouched is not None and untouched.dedupe_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Row 5 (INV-8) and the loop-context entries
+# ---------------------------------------------------------------------------
+
+#: A safety bound on a cross-thread handshake, so a broken filer fails the test
+#: instead of hanging it; the handshake itself is the assertion, not this bound.
+_HANDSHAKE_BOUND_S = 60.0
+#: drain()'s bound where every scheduled filing is expected to finish.
+_DRAIN_BOUND_S = 60.0
+
+
+class _ThreadProbeQueue(EscalationQueue):
+    """A real queue that records the thread of each probed public call."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.threads: dict[str, list[int]] = {}
+
+    def _record(self, method: str) -> None:
+        self.threads.setdefault(method, []).append(threading.get_ident())
+
+    def get_by_task(self, *args: Any, **kwargs: Any) -> list[Escalation]:
+        self._record('get_by_task')
+        return super().get_by_task(*args, **kwargs)
+
+    def get_pending(self) -> list[Escalation]:
+        self._record('get_pending')
+        return super().get_pending()
+
+    def make_id(self, task_id: str) -> str:
+        self._record('make_id')
+        return super().make_id(task_id)
+
+    def submit(self, escalation: Escalation) -> str:
+        self._record('submit')
+        return super().submit(escalation)
+
+    def get(self, escalation_id: str) -> Escalation | None:
+        self._record('get')
+        return super().get(escalation_id)
+
+    def resolve(self, *args: Any, **kwargs: Any) -> Escalation | None:
+        self._record('resolve')
+        return super().resolve(*args, **kwargs)
+
+
+class _GatedSubmitQueue(EscalationQueue):
+    """A real queue whose submit announces itself, then blocks until *gate* is set."""
+
+    def __init__(self, *args: Any, gate: threading.Event, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.gate = gate
+        self.on_entered: Any = None
+
+    def submit(self, escalation: Escalation) -> str:
+        if self.on_entered is not None:
+            self.on_entered()
+        assert self.gate.wait(_HANDSHAKE_BOUND_S), 'the gate was never released'
+        return super().submit(escalation)
+
+
+class _RaisingSubmitQueue(EscalationQueue):
+    def submit(self, escalation: Escalation) -> str:
+        raise OSError('disk gone')
+
+
+class TestLoopContext:
+
+    @pytest.mark.asyncio
+    async def test_row5_every_queue_call_runs_off_the_loop(self, tmp_path):
+        loop_thread = threading.get_ident()
+        queue = _ThreadProbeQueue(tmp_path)
+        callback_threads: list[int] = []
+        queue.set_notify_callback(
+            lambda esc: callback_threads.append(threading.get_ident()),
+            deliver_on=asyncio.get_running_loop(),
+        )
+        filer = EscalationFiler(queue)
+        assert isinstance(await filer.file(_sentinel_draft(), FilingPolicy.open_l1()), Filed)
+        # get_pending is read by the Fingerprint fold's parent scan, not by OpenAtLevel.
+        infra = _draft(category='infra_issue', summary='watcher is down now')
+        await filer.file(infra, FilingPolicy.folded(DedupeConfig()))
+        for _ in range(100):
+            if callback_threads:
+                break
+            await asyncio.sleep(0)
+        for method in ('get_by_task', 'get_pending', 'make_id', 'submit', 'get'):
+            threads = queue.threads.get(method, [])
+            assert threads, f'{method} was never called'
+            assert loop_thread not in threads, f'{method} ran on the loop thread'
+        assert callback_threads
+        assert set(callback_threads) == {loop_thread}
+
+    @pytest.mark.asyncio
+    async def test_row5_the_loop_keeps_running_while_the_write_blocks(self, tmp_path):
+        loop = asyncio.get_running_loop()
+        gate = threading.Event()
+        entered = asyncio.Event()
+        queue = _GatedSubmitQueue(tmp_path, gate=gate)
+        queue.on_entered = lambda: loop.call_soon_threadsafe(entered.set)
+
+        async def release_once_the_write_is_blocked() -> None:
+            await entered.wait()
+            gate.set()
+
+        releaser = asyncio.create_task(release_once_the_write_is_blocked())
+        outcome = await EscalationFiler(queue).file(_draft(), FilingPolicy.none(0))
+        await releaser
+        assert isinstance(outcome, Filed)
+
+    @pytest.mark.asyncio
+    async def test_file_soon_schedules_and_drain_awaits(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+
+        def sync_caller() -> None:
+            assert filer.file_soon(_draft(), FilingPolicy.none(0)) is None
+
+        sync_caller()
+        assert queue.get_by_task('42') == []
+        assert await filer.drain(_DRAIN_BOUND_S) == 0
+        assert len(queue.get_by_task('42', status='pending')) == 1
+
+    @pytest.mark.asyncio
+    async def test_file_soon_logs_a_failed_write_and_never_raises(self, tmp_path, caplog):
+        filer = EscalationFiler(_RaisingSubmitQueue(tmp_path))
+        with caplog.at_level('ERROR', logger='escalation.filing'):
+            filer.file_soon(_draft(agent_role='implementer-z'), FilingPolicy.none(0))
+            assert await filer.drain(_DRAIN_BOUND_S) == 0
+        errors = [r for r in caplog.records if r.name == 'escalation.filing' and r.levelname == 'ERROR']
+        assert len(errors) == 1
+        message = errors[0].getMessage()
+        assert "'42'" in message and 'task_failure' in message and "'implementer-z'" in message
+
+    def test_file_soon_without_a_running_loop_is_misuse(self, tmp_path):
+        with pytest.raises(FilingMisuse):
+            EscalationFiler(EscalationQueue(tmp_path)).file_soon(_draft(), FilingPolicy.none(0))
+        assert list(tmp_path.glob('esc-*.json')) == []
+
+    def test_file_soon_refuses_invalid_input_synchronously(self, tmp_path):
+        async def scenario() -> None:
+            filer = EscalationFiler(EscalationQueue(tmp_path))
+            with pytest.raises(ValueError, match='RefreshOpen'):
+                filer.file_soon(_draft(), FilingPolicy(dedup=RefreshOpen(), level=0))
+            assert await filer.drain(_DRAIN_BOUND_S) == 0
+
+        asyncio.run(scenario())
+
+    @pytest.mark.timing(reason="drain's timeout is the behaviour under test: it reports a filing still running")
+    @pytest.mark.asyncio
+    async def test_drain_counts_a_filing_still_running(self, tmp_path):
+        gate = threading.Event()
+        filer = EscalationFiler(_GatedSubmitQueue(tmp_path, gate=gate))
+        filer.file_soon(_draft(), FilingPolicy.none(0))
+        try:
+            assert await filer.drain(0.05) == 1
+        finally:
+            gate.set()
+        assert await filer.drain(_DRAIN_BOUND_S) == 0
+
+    @pytest.mark.asyncio
+    async def test_resolve_filed_resolves_this_filings_record_off_the_loop(self, tmp_path):
+        queue = _ThreadProbeQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        outcome = await filer.file(_draft(), FilingPolicy.none(0))
+        assert isinstance(outcome, Filed)
+        resolved = await filer.resolve_filed(
+            outcome, 'moot', resolution_class='benign', resolved_by='the-caller',
+        )
+        assert resolved is True
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert (record.status, record.resolution, record.resolved_by, record.resolution_class) == (
+            'resolved', 'moot', 'the-caller', 'benign',
+        )
+        assert queue.threads['resolve']
+        assert threading.get_ident() not in queue.threads['resolve']
+
+    @pytest.mark.asyncio
+    async def test_resolve_filed_leaves_other_outcomes_alone(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        cfg = DedupeConfig()
+        infra = _draft(category='infra_issue', summary='watcher is down now')
+        parent = await filer.file(infra, FilingPolicy.folded(cfg))
+        folded = await filer.file(infra, FilingPolicy.folded(cfg))
+        open_l1 = await filer.file(_sentinel_draft(), FilingPolicy.open_l1())
+        suppressed = await filer.file(_sentinel_draft(), FilingPolicy.open_l1())
+        assert isinstance(parent, Filed) and isinstance(open_l1, Filed)
+        assert isinstance(folded, Folded) and isinstance(suppressed, Suppressed)
+        for outcome in (folded, suppressed):
+            assert await filer.resolve_filed(
+                outcome, 'moot', resolution_class='benign', resolved_by='the-caller',
+            ) is False
+        for esc_id in (parent.id, open_l1.id):
+            record = queue.get(esc_id)
+            assert record is not None and record.status == 'pending'
