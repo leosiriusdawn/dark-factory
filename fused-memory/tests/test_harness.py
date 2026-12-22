@@ -19,6 +19,7 @@ from _escalation_queue_probe import probe_escalation_queue_io
 from _fm_helpers import LoopFreedomProbe
 from _injected_backends import injected_backends
 from _qdrant_responses import missing_collection_404
+from _stored_run_rows import write_stored_stage_reports
 from qdrant_client.http.exceptions import UnexpectedResponse
 from reconciliation.harness_fixtures import (
     make_harness,
@@ -5083,7 +5084,7 @@ async def _drive_cancelling_first_stage_report_write(
     original_update = journal.update_run_stage_reports
     first_call = [True]
 
-    async def self_cancelling_update(run_id, stage_reports):
+    async def self_cancelling_update(run):
         if first_call[0]:
             first_call[0] = False
             # Simulate a second external cancellation (e.g. server shutdown)
@@ -5096,7 +5097,7 @@ async def _drive_cancelling_first_stage_report_write(
             # inner Task, unreached by the outer cancel, so sleep(0)
             # completes and the write below proceeds.
             await asyncio.sleep(0)
-        return await original_update(run_id, stage_reports)
+        return await original_update(run)
 
     journal.update_run_stage_reports = self_cancelling_update
 
@@ -10022,17 +10023,17 @@ async def _owner_terminalises_after_read(journal, reader_name: str, run_id: str)
         rows = await real_read(*args, **kwargs)
         await journal.complete_run(run_id, 'completed')
         now = datetime.now(UTC)
-        await journal.update_run_stage_reports(
-            run_id,
-            {
-                'memory_consolidator': StageReport(
-                    stage=StageId.memory_consolidator,
-                    started_at=now,
-                    completed_at=now,
-                    stats={'written_by': 'owner'},
-                )
-            },
-        )
+        owner = await journal.get_run(run_id)
+        assert owner is not None
+        owner.stage_reports = {
+            StageId.memory_consolidator: StageReport(
+                stage=StageId.memory_consolidator,
+                started_at=now,
+                completed_at=now,
+                stats={'written_by': 'owner'},
+            )
+        }
+        await journal.update_run_stage_reports(owner)
         owners['run'] = await journal.get_run(run_id)
         return rows
 
@@ -13224,10 +13225,9 @@ async def test_finding_persistence_count_matches_recent_runs_by_fingerprint(
         await journal.start_run(run)
         # Use plain dict form for stage reports so the test doesn't depend on
         # StageReport model serialisation details
-        stage_reports = {
-            'integrity_check': {'items_flagged': findings},
-        }
-        await journal.update_run_stage_reports(run_id, stage_reports)
+        write_stored_stage_reports(
+            journal, run_id, {'integrity_check': {'items_flagged': findings}},
+        )
         await journal.complete_run(run_id, 'completed')
         return run_id
 
@@ -13431,7 +13431,7 @@ async def test_unresolved_after_remediation_escalates_when_persistence_meets_thr
             status=RunStatus.running,
         )
         await journal.start_run(run)
-        await journal.update_run_stage_reports(run_id, {
+        write_stored_stage_reports(journal, run_id, {
             'integrity_check': {'items_flagged': [actionable_finding]},
         })
         await journal.complete_run(run_id, 'completed')
@@ -13555,7 +13555,7 @@ async def test_non_actionable_finding_from_remediation_pass_is_never_escalated_e
             status=RunStatus.running,
         )
         await journal.start_run(run)
-        await journal.update_run_stage_reports(run_id, {
+        write_stored_stage_reports(journal, run_id, {
             'integrity_check': {'items_flagged': [non_actionable_f]},
         })
         await journal.complete_run(run_id, 'completed')
@@ -15535,8 +15535,8 @@ async def test_live_workflow_gate_suppresses_escalation_when_task_is_live(
             status=RunStatus.running,
         )
         await journal.start_run(run)
-        await journal.update_run_stage_reports(
-            rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
+        write_stored_stage_reports(
+            journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
         )
         await journal.complete_run(rid, 'completed')
 
@@ -15636,8 +15636,8 @@ async def test_live_workflow_gate_allows_escalation_when_task_is_not_live(
             status=RunStatus.running,
         )
         await journal.start_run(run)
-        await journal.update_run_stage_reports(
-            rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
+        write_stored_stage_reports(
+            journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
         )
         await journal.complete_run(rid, 'completed')
 
@@ -15744,8 +15744,8 @@ async def test_live_workflow_gate_threads_task_status_for_deferred_cited_task(
             status=RunStatus.running,
         )
         await journal.start_run(run)
-        await journal.update_run_stage_reports(
-            rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
+        write_stored_stage_reports(
+            journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
         )
         await journal.complete_run(rid, 'completed')
 
@@ -15880,8 +15880,8 @@ async def test_live_workflow_gate_threads_task_kind_for_blocked_deterministic_ci
             status=RunStatus.running,
         )
         await journal.start_run(run)
-        await journal.update_run_stage_reports(
-            rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
+        write_stored_stage_reports(
+            journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
         )
         await journal.complete_run(rid, 'completed')
 
@@ -16070,8 +16070,8 @@ class TestIntegrityGateInputParityWithRenderer:
                 status=RunStatus.running,
             )
             await journal.start_run(run)
-            await journal.update_run_stage_reports(
-                rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
+            write_stored_stage_reports(
+                journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
             )
             await journal.complete_run(rid, 'completed')
 
@@ -16720,8 +16720,8 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
                 status=RunStatus.running,
             )
             await journal.start_run(run)
-            await journal.update_run_stage_reports(
-                rid, {'integrity_check': {'items_flagged': [finding]}}
+            write_stored_stage_reports(
+                journal, rid, {'integrity_check': {'items_flagged': [finding]}}
             )
             await journal.complete_run(rid, 'completed')
 
@@ -17116,8 +17116,8 @@ async def test_live_workflow_gate_drops_bare_orchestrator_signal_for_blocked_nor
             status=RunStatus.running,
         )
         await journal.start_run(run)
-        await journal.update_run_stage_reports(
-            rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
+        write_stored_stage_reports(
+            journal, rid, {'integrity_check': {'items_flagged': [actionable_finding]}}
         )
         await journal.complete_run(rid, 'completed')
 
@@ -20963,8 +20963,8 @@ async def _persist_parent_run(
         llm_calls=0,
         tokens_used=0,
     )
-    run.stage_reports = {'integrity_check': s3_report}
-    await journal.update_run_stage_reports(run.id, run.stage_reports)
+    run.stage_reports = {StageId.integrity_check: s3_report}
+    await journal.update_run_stage_reports(run)
     await journal.complete_run(run.id, 'completed')
     run.status = RunStatus.completed
     return run
@@ -22362,7 +22362,7 @@ async def _drive_cycle(harness, journal, event_buffer, *findings, n_seed):
             events_processed=1,
             status=RunStatus.running,
         ))
-        await journal.update_run_stage_reports(run_id, {
+        write_stored_stage_reports(journal, run_id, {
             'integrity_check': {'items_flagged': list(findings)},
         })
         await journal.complete_run(run_id, 'completed')

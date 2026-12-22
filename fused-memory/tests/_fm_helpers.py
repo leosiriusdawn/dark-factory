@@ -1512,13 +1512,16 @@ async def build_journal_with_closed_run(
     ``model_dump(mode='json')`` re-serialize on write).
 
     ``findings`` becomes ``stage_reports[stage].items_flagged``.
-    ``extra_stage_reports`` is merged in verbatim AFTER that entry, so a caller
-    can seed a second real stage or a raw non-``StageReport`` entry
-    (``{'_error': {...}}``) to prove the stage scan tolerates it.
+    ``extra_stage_reports`` is merged in verbatim AFTER that entry, and the whole
+    blob is written raw (``_stored_run_rows.write_stored_stage_reports``), so a
+    caller can seed a second stage or a legacy stored key (``{'_error': {...}}``,
+    ``_resume``) and read it back through the journal's decoder.
 
     Returns the OPEN journal — the caller closes it (``await journal.close()``).
     """
     from datetime import UTC, datetime
+
+    from _stored_run_rows import write_stored_stage_reports
 
     from fused_memory.models.reconciliation import (
         ReconciliationRun,
@@ -1547,16 +1550,16 @@ async def build_journal_with_closed_run(
             status=RunStatus(status),
         )
     )
-    reports: dict[str, Any] = {
+    blob: dict[str, Any] = {
         stage: StageReport(
             stage=StageId(stage),
             started_at=now,
             completed_at=now,
             items_flagged=findings,
-        )
+        ).model_dump(mode='json')
     }
-    reports.update(extra_stage_reports or {})
-    await journal.update_run_stage_reports(run_id, reports)
+    blob.update(extra_stage_reports or {})
+    write_stored_stage_reports(journal, run_id, blob)
     return journal
 
 

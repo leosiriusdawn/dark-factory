@@ -950,7 +950,7 @@ async def repair_memory_citation(
     # column text that same read returned.
     try:
         applied = await journal.compare_and_set_run_stage_reports(
-            target_run_id, run.stage_reports, expected_text=pre_write_text
+            run, expected_text=pre_write_text
         )
     except Exception as exc:
         return _journal_error('write', target_run_id, exc)

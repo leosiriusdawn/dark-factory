@@ -17,6 +17,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
+from _stored_run_rows import write_stored_stage_reports
 from escalation.queue import EscalationQueue
 from shared.scheduler_state import SchedulerStateSnapshot
 
@@ -106,8 +107,10 @@ async def seed_persistence(journal, findings: list[dict]) -> None:
 
     Together with this pass's own persisted S3 report that reaches
     ``_INTEGRITY_FINDING_RECURRENCE_THRESHOLD`` so the live-workflow gate fires.
-    Uses the journal's PUBLIC async API (start_run / update_run_stage_reports /
-    complete_run), never its storage internals.
+    Each seed holds the pre-task-9729 stored shape of a short-circuited pass,
+    ``{'integrity_check': {'items_flagged': [...]}}``, written raw
+    (``_stored_run_rows.write_stored_stage_reports``), so the gate also covers the
+    journal's decode of that legacy shape.
     """
     n_seed = _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 1
     base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
@@ -124,8 +127,8 @@ async def seed_persistence(journal, findings: list[dict]) -> None:
                 status=RunStatus.running,
             )
         )
-        await journal.update_run_stage_reports(
-            rid, {'integrity_check': {'items_flagged': findings}}
+        write_stored_stage_reports(
+            journal, rid, {'integrity_check': {'items_flagged': findings}}
         )
         await journal.complete_run(rid, 'completed')
 

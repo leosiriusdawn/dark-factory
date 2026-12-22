@@ -2327,19 +2327,21 @@ class TestObservationSurvivesTheRealJournal:
     @staticmethod
     async def _persist_pass(journal, write_journal, run_id, result, *, minutes_ago):
         at = datetime.now(UTC) - timedelta(minutes=minutes_ago)
-        await journal.start_run(ReconciliationRun(
+        run = ReconciliationRun(
             id=run_id, project_id=PROJECT, run_type=RunType.full,
             trigger_reason='test', started_at=at,
-        ))
-        stage_reports: dict[str, StageReport | dict] = {
-            STAGE1_KEY: observation_report(
+        )
+        await journal.start_run(run)
+        stage_reports: dict[StageId, StageReport] = {
+            StageId.memory_consolidator: observation_report(
                 at=at,
                 candidates=result.candidate_task_ids,
                 unresolved=result.unresolved_task_ids,
             ),
         }
         await verify_and_rewrite_stats(run_id, stage_reports, write_journal)
-        await journal.update_run_stage_reports(run_id, stage_reports)
+        run.stage_reports = stage_reports
+        await journal.update_run_stage_reports(run)
 
     @pytest.mark.asyncio
     async def test_persisted_passes_bring_a_task_to_the_threshold(

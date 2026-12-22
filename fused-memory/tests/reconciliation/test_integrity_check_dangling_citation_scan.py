@@ -113,28 +113,23 @@ async def _seed_run(
     status: str,
     findings: list[dict[str, Any]],
 ) -> None:
-    await journal.start_run(
-        ReconciliationRun(
-            id=run_id,
-            project_id=PROJECT,
-            run_type=RunType.full,
-            trigger_reason='test',
-            started_at=started_at,
-            completed_at=None,
-            status=RunStatus.running,
-        )
+    run = ReconciliationRun(
+        id=run_id,
+        project_id=PROJECT,
+        run_type=RunType.full,
+        trigger_reason='test',
+        started_at=started_at,
+        completed_at=None,
+        status=RunStatus.running,
     )
-    await journal.update_run_stage_reports(
-        run_id,
-        {
-            'memory_consolidator': StageReport(
-                stage=StageId.memory_consolidator,
-                started_at=started_at,
-                completed_at=started_at,
-                items_flagged=findings,
-            )
-        },
+    await journal.start_run(run)
+    run.stage_reports[StageId.memory_consolidator] = StageReport(
+        stage=StageId.memory_consolidator,
+        started_at=started_at,
+        completed_at=started_at,
+        items_flagged=findings,
     )
+    await journal.update_run_stage_reports(run)
     if status != 'running':
         await journal.complete_run(run_id, status)
 

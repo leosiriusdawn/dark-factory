@@ -297,7 +297,7 @@ _INTEGRITY_FINDING_RECURRENCE_THRESHOLD = 4
 #
 # The count the gate reads must include the remediation run's OWN re-flag.
 # _run_remediation_pass calls journal.complete_run(run_id, 'completed') and
-# journal.update_run_stage_reports(run_id, ...) BEFORE reaching the persistence
+# journal.update_run_stage_reports(run) BEFORE reaching the persistence
 # gate, and the findings still actionable at that gate are by construction the
 # ones in that same run's integrity_check.items_flagged.  So the cycle that
 # finally remediates after D consecutive deferrals reads
@@ -2210,10 +2210,7 @@ class ReconciliationHarness:
             **diag,
         }
         recovered = await self.journal.complete_run_if_status(
-            run.id,
-            expected_status=run.status,
-            status='failed',
-            stage_reports=run.stage_reports,
+            run, expected_status=run.status, status='failed',
         )
         if not recovered:
             logger.warning(
@@ -4182,7 +4179,7 @@ class ReconciliationHarness:
 
             # Persist stage reports before judge — the judge reads from the DB,
             # so reports must be committed before firing the async task.
-            await self.journal.update_run_stage_reports(run_id, run.stage_reports)
+            await self.journal.update_run_stage_reports(run)
 
             # Async judge review. Fire-and-forget: it outlives this cycle and
             # is intentionally NOT tracked by _active_runs / recon_busy (whose
@@ -4427,7 +4424,7 @@ class ReconciliationHarness:
         A GC failure is logged, never raised.
         """
         stage_reports_write = asyncio.ensure_future(
-            self.journal.update_run_stage_reports(run.id, run.stage_reports)
+            self.journal.update_run_stage_reports(run)
         )
         stage_reports_write.add_done_callback(
             lambda t: self._log_stage_reports_write_failure(run.id, t)
@@ -5647,7 +5644,7 @@ class ReconciliationHarness:
                 # report shape the journal/tests already accept elsewhere
                 # ({'integrity_check': {'items_flagged': [...]}}).
                 run.stage_reports['integrity_check'] = {'items_flagged': list(freshness.skipped)}
-                await self.journal.update_run_stage_reports(run_id, run.stage_reports)
+                await self.journal.update_run_stage_reports(run)
                 run.completed_at = datetime.now(UTC)
                 run.status = RunStatus.completed
                 await self.journal.complete_run(run_id, 'completed')
@@ -5722,7 +5719,7 @@ class ReconciliationHarness:
             )
 
             # Persist stage reports before judge (same fix as run_full_cycle)
-            await self.journal.update_run_stage_reports(run_id, run.stage_reports)
+            await self.journal.update_run_stage_reports(run)
 
             # Judge review for remediation run. Same _spawn_judge seam as
             # run_full_cycle: durable judge_pending marker + tracked task (task 2708).
