@@ -9,6 +9,7 @@ the real interceptor and SQLite store.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Callable
 from unittest.mock import AsyncMock
@@ -24,6 +25,7 @@ from fused_memory.backends.task_backend_errors import (
     AppendUnsupportedFieldError,
     DuplicateCandidateKeyError,
     LeakedEnvelopeMarkupError,
+    MetadataNotAnObjectError,
     MetadataTooDeepError,
     NoFieldsToUpdateError,
     StatusWriteAuthorityError,
@@ -51,6 +53,14 @@ async def interceptor(backend, tmp_path):
     await buffer.initialize()
     yield TaskInterceptor(backend, AsyncMock(), buffer)
     await buffer.close()
+
+
+def _census_lines(caplog) -> list[str]:
+    """Every WARNING the metadata census token marks, on any logger."""
+    return [
+        r.getMessage() for r in caplog.records
+        if r.levelno >= logging.WARNING and 'task_metadata.schema_warning' in r.getMessage()
+    ]
 
 
 def _validation_error() -> ValidationError:
@@ -136,3 +146,31 @@ async def test_a_failing_under_lock_before_read_is_returned_as_a_dict(intercepto
     assert result == error_envelope(missing)
     assert result['error_type'] == 'TaskNotFoundError'
     backend.update_task.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'payload,received',
+    [pytest.param('not json', 'invalid_json', id='invalid_json'), pytest.param('[1, 2]', 'array', id='array')],
+)
+async def test_unreadable_string_metadata_is_refused_once_before_the_backend(
+    interceptor, backend, tmp_path, caplog, payload: str, received: str,
+):
+    """Row 9, in-process half: one parse, one census line, no backend call."""
+    with caplog.at_level(logging.WARNING):
+        result = await interceptor.update_task('1', str(tmp_path), metadata=payload, metadata_mode='merge')
+
+    assert result == MetadataNotAnObjectError('1', received).to_error_dict()
+    assert (result['success'], result['error'], result['received']) == (False, 'metadata_not_an_object', received)
+    [line] = _census_lines(caplog)
+    assert 'source=update_task' in line
+    backend.update_task.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_json_string_payload_reaches_the_backend_decoded(interceptor, backend, tmp_path):
+    """Row 9: the backend receives the decoded object, not the text."""
+    result = await interceptor.update_task('1', str(tmp_path), metadata='{"x_note": 1}', metadata_mode='merge')
+
+    assert result == {'success': True}
+    assert backend.update_task.await_args.kwargs['metadata'] == {'x_note': 1}
