@@ -2369,7 +2369,11 @@ class TestShapeMergeQueueServedDatums:
         chart = record.outcome_chart()
         assert section['attempts']['state'] == 'fresh'
         assert section['attempts']['value'] == {
-            'outcomes': {**chart, 'colors': assign_outcome_colors(chart['labels'])},
+            'outcomes': {
+                **chart,
+                'colors': assign_outcome_colors(chart['labels']),
+                'families': [str(family_of(label) or 'retired') for label in chart['labels']],
+            },
             'latency': record.latency(),
         }
         assert not {'outcomes', 'latency'} & set(section)

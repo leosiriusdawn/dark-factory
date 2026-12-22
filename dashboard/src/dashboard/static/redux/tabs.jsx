@@ -955,7 +955,7 @@ function MergeTab({ projectFilter }) {
                         {tried.outcomes.labels.map((l, i) => (
                           <div key={l} style={{ display: 'grid', gridTemplateColumns: '8px 1fr auto', gap: 6, alignItems: 'center', fontSize: 11 }}>
                             <span style={{ width: 8, height: 8, background: tried.outcomes.colors[i] || CP.accent, borderRadius: 2 }}></span>
-                            <span style={{ color: 'var(--fg-2)' }}>{l}</span>
+                            <span style={{ color: 'var(--fg-2)' }}>{l}{tried.outcomes.families?.[i] === 'retired' && <span className="outcome-family-mark" title="no current merge outcome names this recorded code" style={{ marginLeft: 6, color: 'var(--fg-3)', fontStyle: 'italic' }}>{tried.outcomes.families[i]}</span>}</span>
                             <span className="mono">{tried.outcomes.values[i]}</span>
                           </div>
                         ))}
