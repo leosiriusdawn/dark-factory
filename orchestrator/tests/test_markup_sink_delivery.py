@@ -1,7 +1,9 @@
 """The markup sink's two halves: the shell every record passes through, and where it goes.
 
-``markup_sink.make_record_sink`` is the shell: subject, eval-lane gate, thread
-hop, never-raises floor and loss accounting. ``markup_sink.queue_delivery`` is
+``markup_sink.make_record_sink`` is the shell: subject, thread hop,
+never-raises floor and loss accounting. It gates nothing: an eval-lane record is
+handed to the delivery like any other, and the filing door contains it
+(``escalation/src/escalation/filing.py::EscalationFiler``). ``markup_sink.queue_delivery`` is
 one place a record can go, the main checkout's escalation queue. A sandboxed
 plan-tools spools to a task-root outbox through the same shell, and the
 orchestrator relays that outbox through the same delivery (task 7927), so both
@@ -201,11 +203,13 @@ class TestTheRecordSinkShell:
         assert deliver.calls == [(tmp_path, 'T', record)]
 
     @pytest.mark.asyncio
-    async def test_an_eval_lane_record_never_reaches_the_delivery(self, tmp_path):
+    async def test_an_eval_lane_record_reaches_the_delivery_like_any_other(self, tmp_path):
+        """Containment is the filing door's, not the shell's."""
         deliver = FakeDelivery('esc-1')
         losses = LossRecorder()
+        record = residue_record(RAW)
         sink = record_sink(tmp_path, deliver, losses, subject='df_task_2430_adv_plan')
 
-        assert await sink(residue_record(RAW)) is None
-        assert deliver.calls == []
+        assert await sink(record) == 'esc-1'
+        assert deliver.calls == [(tmp_path, 'df_task_2430_adv_plan', record)]
         assert losses.records == []
