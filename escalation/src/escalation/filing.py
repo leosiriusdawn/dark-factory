@@ -54,7 +54,7 @@ from escalation.models import (
     is_sentinel_subject,
     parse_severity,
 )
-from escalation.note_to_file import write_note_to_file
+from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
 from escalation.queue import (
     REFRESH_FIELDS,
     EscalationQueue,
@@ -542,6 +542,35 @@ class Unpersisted:
 FilingOutcome = Filed | Folded | Suppressed | Refreshed | Contained | AutoResolved | NotedToFile | Unpersisted
 
 
+class UnexpectedFilingOutcome(RuntimeError):
+    """A filing returned an outcome its policy and filer can never produce."""
+
+
+def written_id(outcome: FilingOutcome) -> str | None:
+    """The id of the record this filing wrote of its own, or None when it wrote none.
+
+    The one home of "which outcomes wrote a record": every member but Folded,
+    Suppressed and Refreshed, which name another filing's record.  Of those
+    written, only Filed and Unpersisted can still be open; Contained,
+    AutoResolved and NotedToFile were written closed
+    (:meth:`EscalationFiler.resolve_filed` acts on the open ones only).
+    """
+    if isinstance(outcome, Filed | Unpersisted | Contained | AutoResolved | NotedToFile):
+        return outcome.id
+    return None
+
+
+def expect_written(outcome: FilingOutcome, context: str) -> str:
+    """:func:`written_id` for a filing whose policy can only write; raise UnexpectedFilingOutcome otherwise.
+
+    *context* names the filing and its policy, for the error message.
+    """
+    filed = written_id(outcome)
+    if filed is None:
+        raise UnexpectedFilingOutcome(f'{context} returned {outcome!r}, which wrote no record of its own')
+    return filed
+
+
 # ---------------------------------------------------------------------------
 # Lookups and errors
 # ---------------------------------------------------------------------------
@@ -725,10 +754,12 @@ class EscalationFiler:
     async def resolve_filed(
         self, outcome: FilingOutcome, resolution: str, *, resolution_class: str, resolved_by: str,
     ) -> bool:
-        """Resolve the record this filing wrote (Filed or Unpersisted only), off the loop.
+        """Resolve the record this filing wrote open (Filed or Unpersisted only), off the loop.
 
-        Every other outcome names a record that carries other filings' history,
-        so it is left alone and this returns False.
+        Folded, Suppressed and Refreshed name a record that carries other
+        filings' history, and Contained, AutoResolved and NotedToFile wrote
+        their record already closed (:func:`written_id`), so every other
+        outcome is left alone and this returns False.
         """
         if not isinstance(outcome, Filed | Unpersisted):
             return False
@@ -865,13 +896,7 @@ class EscalationFiler:
         if decided.contained is not None:
             return self._contain(draft, policy, self._mint(draft), decided.contained)
         if draft.note_to_file:
-            noted = write_note_to_file(queue, _record_from_draft(
-                draft, esc_id=self._mint(draft), decided=decided, resolution_action='close_only',
-            ))
-            return NotedToFile(
-                id=noted.id, level=noted.level, status=noted.status,
-                resolution_class=noted.resolution_class,
-            )
+            return self._note(draft, decided)
         if decided.task_status in _TERMINAL_TASK_STATUSES:
             record = queue.submit_resolved(
                 _record_from_draft(draft, esc_id=self._mint(draft), decided=decided),
@@ -929,6 +954,18 @@ class EscalationFiler:
                     return Refreshed(id=refreshed.id, level=refreshed.level)
             return None
         return None
+
+    def _note(self, draft: EscalationDraft, decided: _Decided) -> NotedToFile:
+        """C2 step 6: a note to file, written resolved ``close_only`` and archived, requesting nothing."""
+        noted = self._queue.submit_resolved(
+            _record_from_draft(draft, esc_id=self._mint(draft), decided=decided, resolution_action='close_only'),
+            NOTE_TO_FILE_RESOLUTION,
+            resolved_by=NOTE_TO_FILE_RESOLVER,
+            resolution_class=NOTE_TO_FILE_CLASS,
+        )
+        return NotedToFile(
+            id=noted.id, level=noted.level, status=noted.status, resolution_class=noted.resolution_class,
+        )
 
     def _contain(self, draft: EscalationDraft, policy: FilingPolicy, esc_id: str, reason: str) -> Contained:
         """C2 step 5: the draft as filed (caller severity, no marker, policy.level), resolved close_only."""

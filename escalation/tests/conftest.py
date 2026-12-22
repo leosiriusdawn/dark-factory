@@ -395,8 +395,9 @@ def _serve_escalation_mcp_impl():
     Builds ``EscalationQueue(queue_dir)`` + ``create_server(queue,
     startup_sweep=False, dedupe_config=...)``, passing an optional
     ``store_identity=`` through (``None``, the default, keeps today's
-    identity-less server), as it does ``prefix_resolver=`` and
-    ``per_call_projects=``, and serves its ``http_app()``
+    identity-less server), as it does ``prefix_resolver=``,
+    ``per_call_projects=``, ``task_status_lookup=`` and
+    ``task_claimant_lookup=``, and serves its ``http_app()``
     through ``uvicorn.Server`` -- production's shape -- on a localhost listener
     the fixture binds and holds from allocation onward
     (``_bind_escalation_listener``), inside a daemon thread running its own
@@ -456,6 +457,7 @@ def _serve_escalation_mcp_impl():
         queue_dir, *, dedupe_config=None, startup_sweep=False,
         store_identity: StoreIdentity | None = None,
         prefix_resolver=None, per_call_projects=(),
+        task_status_lookup=None, task_claimant_lookup=None,
     ):
         queue = EscalationQueue(queue_dir)
         if dedupe_config is None:
@@ -464,6 +466,7 @@ def _serve_escalation_mcp_impl():
             queue, startup_sweep=startup_sweep, dedupe_config=dedupe_config,
             store_identity=store_identity, prefix_resolver=prefix_resolver,
             per_call_projects=per_call_projects,
+            task_status_lookup=task_status_lookup, task_claimant_lookup=task_claimant_lookup,
         )
         listener = _bind_escalation_listener()
         port = listener.getsockname()[1]

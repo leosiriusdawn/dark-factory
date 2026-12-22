@@ -12,11 +12,21 @@ from unittest.mock import AsyncMock
 import pytest
 from _filing_tools import call_info
 from _resolve_issue_call import call_resolve_issue
+from _submit_callers import record_submit_callers
 from fastmcp import FastMCP
 
 from escalation.action_effects import WORKFLOW_NONE, effect_for
 from escalation.archive import archive_dir_for_date
+from escalation.categories import EscalationCategory
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    FilingPolicy,
+    NotedToFile,
+    TaskSubject,
+)
 from escalation.models import KNOWN_SEVERITIES, NOTE_TO_FILE_CLASS, Escalation, ResolutionEvent
+from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
 from escalation.queue import EscalationQueue, ResolveOutcome
 from escalation.scan import iter_all_escalation_paths
 from escalation.server import create_server
@@ -385,3 +395,48 @@ class TestEvalLaneStillWins:
         assert record.resolved_by == 'escalation-eval-lane-containment'
         assert record.resolution_class == NOTE_TO_FILE_CLASS
         assert queue.get_pending() == []
+
+
+def _note_draft(*, severity: str = 'info') -> EscalationDraft:
+    return EscalationDraft(
+        subject=TaskSubject('5751'),
+        agent_role='implementer',
+        severity=severity,
+        category=EscalationCategory.DESIGN_CONCERN,
+        summary='deviated from step-4: kept the helper private',
+        note_to_file=True,
+    )
+
+
+class TestInProcessNoteFiler:
+    """An in-process note to file goes through the one filing door (S1 beta)."""
+
+    def test_the_filer_writes_the_note_archived_resolved_close_only(self, queue, monkeypatch):
+        callers = record_submit_callers(monkeypatch)
+
+        outcome = EscalationFiler(queue).file_blocking(_note_draft(), FilingPolicy.none(level=0))
+
+        assert isinstance(outcome, NotedToFile)
+        record = queue.get(outcome.id)
+        assert record is not None
+        assert record.status == 'resolved'
+        assert record.resolution_class == NOTE_TO_FILE_CLASS
+        assert record.resolution == NOTE_TO_FILE_RESOLUTION
+        assert record.resolved_by == NOTE_TO_FILE_RESOLVER
+        assert record.resolution_action == 'close_only'
+        assert record.resolved_at is not None
+        archived = archive_dir_for_date(queue.queue_dir, record.resolved_at) / f'{record.id}.json'
+        assert archived.is_file()
+        assert queue.get_pending() == []
+        assert callers == ['escalation.filing']
+
+    @pytest.mark.parametrize('severity', sorted(KNOWN_SEVERITIES - {'info'}))
+    def test_a_non_info_note_is_refused_and_writes_nothing(self, queue, monkeypatch, severity):
+        callers = record_submit_callers(monkeypatch)
+        before = sorted(queue.queue_dir.rglob('*'))
+
+        with pytest.raises(ValueError, match='note_to_file=True requires severity=info'):
+            EscalationFiler(queue).file_blocking(_note_draft(severity=severity), FilingPolicy.none(level=0))
+
+        assert callers == []
+        assert sorted(queue.queue_dir.rglob('*')) == before

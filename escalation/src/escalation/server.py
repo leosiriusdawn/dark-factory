@@ -78,16 +78,19 @@ from escalation.categories import (
     require_registered_category,
 )
 from escalation.dedupe import DedupeConfig
-from escalation.dedupe import submit_or_dedupe_off_loop as _dedupe_submit_or_dedupe_off_loop
 from escalation.filing import (
+    Contained,
     EscalationDraft,
     EscalationFiler,
     EvalLaneScope,
     FilingLookups,
     FilingPolicy,
     Fingerprint,
+    SentinelSubject,
+    Suppressed,
     TerminalTask,
     Unpersisted,
+    expect_written,
     subject_for,
 )
 from escalation.grant_delivery import GrantDelivery, grant_delivery_for, shortfall_reason
@@ -132,6 +135,7 @@ from escalation.models import (
     MainFixTaskRefusal,
     ResolutionClassRequired,
     ResolveAction,
+    Sentinel,
     is_harness_sentinel_role,
     max_severity,
     note_to_file_class_conflict,
@@ -1046,25 +1050,24 @@ def _compact_escalation(d: dict[str, Any], fields: tuple[str, ...]) -> dict[str,
 _AMENDMENT_TRUNCATION_STORM_THRESHOLD = 3
 _AMENDMENT_TRUNCATION_STORM_WINDOW_SECONDS = 3600.0  # 1 h
 
-# A stable SYNTHETIC anchor (not a real task id), mirroring
+# The report is filed about a stable SYNTHETIC subject,
+# ``Sentinel.L2_AMENDMENT_TRUNCATION`` (not a real task id), mirroring
 # ``markup_tripwire._ANCHOR_TASK_ID`` and its siblings.  The condition this
 # report describes — cap sizing, or root-cause matching over-folding unrelated
 # clusters — is SYSTEM-scoped, and a burst routinely spans several L2s across
 # several tasks, so filing it against whichever promote happened to cross the
-# threshold would be arbitrary attribution with two real costs:
-# ``get_task_escalations(that_task)`` would surface an infra record unrelated to
-# the task, and because this helper calls ``dedupe.submit_or_dedupe_off_loop``
-# directly (it must never fail the promote) it bypasses the terminal-task gate, so the
-# report could land PENDING on an already-terminal task.
+# threshold would be arbitrary attribution: ``get_task_escalations(that_task)``
+# would surface an infra record unrelated to the task, and the server's
+# lookup-less filer would land it PENDING even on an already-terminal task.
 # The affected L2 ids stay named in the summary and detail, which is where the
 # attribution belongs.  The ids also form one greppable
 # ``esc-l2-amendment-truncation-N`` series.
-_AMENDMENT_TRUNCATION_ANCHOR_TASK_ID = 'l2-amendment-truncation'
 
 
 # --- Leaked-envelope-markup residue anchors (task 3690, PRD section 4 C2) ---
 #
-# Two SYNTHETIC anchors, same reasoning as ``_AMENDMENT_TRUNCATION_ANCHOR_TASK_ID``
+# Two SYNTHETIC anchors (``Sentinel.MCP_MARKUP_RESIDUE`` for the residue,
+# ``Sentinel.MCP_MARKUP_STORM`` for the storm), same reasoning as ``Sentinel.L2_AMENDMENT_TRUNCATION``
 # above and as ``markup_tripwire._ANCHOR_TASK_ID``: both conditions are properties
 # of the HARNESS serialization leak, not of whichever task's call happened to
 # carry the damage.  The middleware's residue record has no ``task_id`` at all —
@@ -1076,20 +1079,18 @@ _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID = 'l2-amendment-truncation'
 # destroy one and every one must land on its own; a storm record is a rate alarm about a
 # condition, so a second one while the first is still open is noise.  One shared
 # anchor would force a single answer to both.
-_MARKUP_RESIDUE_ANCHOR_TASK_ID = 'mcp-markup-residue'
-_MARKUP_STORM_ANCHOR_TASK_ID = 'mcp-markup-storm'
 
 # The sentinel role these records are filed under.  A born-at-L2 record must
 # carry a role in ``escalation/models.py::HARNESS_SENTINEL_ROLE_PREFIXES`` — the same contract
-# ``submit.py`` enforces at its argument boundary for the file-backed CLI, and
-# the reason the agent-role downgrade gate below exists.  The residue sink
-# writes ``level=2`` directly via ``queue.submit`` and so bypasses that gate;
-# honouring the contract here is what keeps the on-disk record legal rather than
-# merely unchecked.
+# ``submit.py`` enforces at its argument boundary for the file-backed CLI.  The
+# residue record passes the filing door (``escalation/filing.py::EscalationFiler``),
+# whose born-at-L2 rule stamps level 2 only for a critical/urgent severity filed
+# under a sentinel role and downgrades it to 'blocking' for any other role; this
+# role is what makes the door keep the residue's level 2.
 _MARKUP_GUARD_AGENT_ROLE = 'harness-markup-guard'
 
 _MARKUP_STORM_ALARM = GuardStormAlarm(
-    anchor_task_id=_MARKUP_STORM_ANCHOR_TASK_ID,
+    anchor=SentinelSubject(Sentinel.MCP_MARKUP_STORM),
     category=EscalationCategory.MCP_MARKUP_STORM,
     agent_role=_MARKUP_GUARD_AGENT_ROLE,
     condition='the serialization leak is ACTIVE',
@@ -1115,11 +1116,11 @@ _MARKUP_STORM_ALARM = GuardStormAlarm(
 # escalation server and files as ``harness-markup-guard``, a sentinel; the
 # orchestrator-side guards file as ``plan-tools-markup-guard`` /
 # ``verdict-tools-markup-guard``, which are not, so 'blocking' is the only
-# severity those records may legally carry.  Both sites reach the queue through
-# a direct ``queue.submit`` that bypasses the gate, so each honours the rule by
-# construction rather than by being checked — which is exactly why the answer is
-# written down at both, and why neither may be "made to match" the other by
-# changing the severity alone.
+# severity those records may legally carry.  This site's record passes the
+# filing door, so the rule is enforced here, not merely honoured; the
+# orchestrator-side sites still write their records directly and honour it by
+# construction — which is why the answer is written down at both, and why
+# neither may be "made to match" the other by changing the severity alone.
 #
 # The severity is NOT the flood control, and must not be mistaken for it: an
 # actively running leak files one undeduped level=2 record per refused call, and
@@ -1160,13 +1161,13 @@ _ESCALATION_SERVER_TOOL_NAMES: frozenset[str] = frozenset({
     'stamp_triage',
 })
 
-# The uuid-prefix guard's burst alarm: a synthetic anchor for the same reason as
-# the markup storm's, and its own category and sentinel role, because dedup and
-# the L2 watcher both tell the two alarms apart by them.
-_UUID_PREFIX_STORM_ANCHOR_TASK_ID = 'uuid-prefix-storm'
+# The uuid-prefix guard's burst alarm: a synthetic anchor
+# (``Sentinel.UUID_PREFIX_STORM``) for the same reason as the markup storm's,
+# and its own category and sentinel role, because dedup and the L2 watcher both
+# tell the two alarms apart by them.
 _UUID_PREFIX_GUARD_AGENT_ROLE = 'harness-uuid-prefix-guard'
 _UUID_PREFIX_STORM_ALARM = GuardStormAlarm(
-    anchor_task_id=_UUID_PREFIX_STORM_ANCHOR_TASK_ID,
+    anchor=SentinelSubject(Sentinel.UUID_PREFIX_STORM),
     category=EscalationCategory.UUID_PREFIX_STORM,
     agent_role=_UUID_PREFIX_GUARD_AGENT_ROLE,
     condition='truncated-uuid citations are being forwarded unresolved',
@@ -1212,13 +1213,14 @@ def _markup_residue_prose(record: Mapping[str, Any]) -> str:
     return f'{prose.outcome}\n\n{prose.custody}'
 
 
-def _markup_residue_escalation(record: Mapping[str, Any], esc_id: str) -> Escalation:
-    """The queue record that holds one residue *record*'s payload, verbatim.
+def _markup_residue_draft(record: Mapping[str, Any]) -> tuple[EscalationDraft, int]:
+    """The draft that holds one residue *record*'s payload, verbatim, and the record's level.
 
     ``level`` and ``category`` are read from the RECORD rather than restated,
     so the middleware stays the single source of the contract (INV-5). Their
     fallbacks fail toward L2 rather than toward a silently-L0 record nobody
-    reads.
+    reads.  Raises ``ValueError`` when the draft refuses a field (for example
+    an unregistered category).
     """
     level = int(record.get('level') or 2)
     subject_task_id = record.get('subject_task_id')
@@ -1244,18 +1246,17 @@ def _markup_residue_escalation(record: Mapping[str, Any], esc_id: str) -> Escala
         '',
         str(record.get('raw_value') or ''),
     ])
-    # Task 3550 deliberately does NOT stamp filing_claimant_run_id here: filed
-    # under the synthetic _MARKUP_RESIDUE_ANCHOR_TASK_ID and bypassing
-    # escalation/filing.py::EscalationFiler entirely, so no task-workflow incarnation filed it
-    # and there is no honest identity to record.
-    return Escalation(
-        id=esc_id,
-        task_id=_MARKUP_RESIDUE_ANCHOR_TASK_ID,
+    # Task 3550 deliberately does NOT stamp filing_claimant_run_id here: the
+    # record is about Sentinel.MCP_MARKUP_RESIDUE, not a store task, so the
+    # filing door looks up no claimant and no task-workflow incarnation filed
+    # it; there is no honest identity to record.
+    draft = EscalationDraft(
+        subject=SentinelSubject(Sentinel.MCP_MARKUP_RESIDUE),
         agent_role=_MARKUP_GUARD_AGENT_ROLE,
         # Derived from `level`, never asserted beside it: the two are one
         # decision (see _MARKUP_RESIDUE_SEVERITY).
         severity=_MARKUP_RESIDUE_SEVERITY if level >= 2 else 'blocking',
-        category=str(record.get('category') or 'mcp_markup_residue'),
+        category=EscalationCategory(str(record.get('category') or 'mcp_markup_residue')),
         # The subject is PREFIXED: a reader scanning summaries alone, which is
         # what the L2 watcher's notification shows, would otherwise have no way
         # to tell whose call leaked.
@@ -1264,8 +1265,8 @@ def _markup_residue_escalation(record: Mapping[str, Any], esc_id: str) -> Escala
         ) + str(record.get('summary') or ''),
         detail=detail,
         suggested_action=str(record.get('suggested_action') or ''),
-        level=level,
     )
+    return draft, level
 
 
 # INV-4 storm escape for root-cause OVER-FOLDING (task 3998).  Canonicalising
@@ -1284,13 +1285,13 @@ def _markup_residue_escalation(record: Mapping[str, Any], esc_id: str) -> Escala
 # alarm fires.
 _ROOT_CAUSE_OVERFOLD_VARIANT_THRESHOLD = 5
 
-# Synthetic anchor, for the same reason as _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID:
+# The over-fold report's subject is ``Sentinel.L2_ROOT_CAUSE_OVERFOLD``, a
+# synthetic anchor for the same reason as ``Sentinel.L2_AMENDMENT_TRUNCATION``:
 # the condition is system-scoped (is the MATCHING rule too loose?) and a burst
 # spans tasks, so attributing it to whichever promote crossed the threshold
 # would surface an unrelated infra record on that task and could land PENDING on
-# an already-terminal one (this helper bypasses the terminal-task chokepoint).
+# an already-terminal one (the server's lookup-less filer does not auto-resolve).
 # The affected L2 id is named in the summary and detail instead.
-_ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID = 'l2-root-cause-overfold'
 
 
 # Task statuses from which a recovery/redispatch is still possible.  A record
@@ -1669,7 +1670,15 @@ def create_server(
         """
         logger.info('%s %s', FACT_MARKUP_DETECTED, json.dumps(fact, sort_keys=True))
 
-    def _file_markup_residue(record: dict[str, Any]) -> str | None:
+    # The server's own filings (the guards' residue and storm records, the
+    # storm reports, the workflowless-cancel L1, promote_to_l2's create and the
+    # project_root mismatch storm) file through this lookup-less filer: none of
+    # them is a task-workflow filing, so no claimant is stamped and no terminal
+    # task auto-resolves them (PRD D7).  ``filer`` below, wired with the task
+    # lookups, is escalate_info/escalate_blocker's.
+    system_filer = EscalationFiler(queue)
+
+    async def _file_markup_residue(record: dict[str, Any]) -> str | None:
         """Persist a residue record of either kind, or report a storm burst.
 
         The escalation channel the guard writes to (C2 L187 / INV-7).  Returns
@@ -1680,27 +1689,35 @@ def create_server(
         ``shared/src/shared/markup_residue_custody.py::log_unpreserved_residue``
         and reports no id.
 
-        THE QUEUE IS WRITTEN DIRECTLY, and both halves of that are deliberate:
+        The residue record passes the filing door (``system_filer.file``), and
+        both of the choices around that are deliberate:
 
-        * NOT through ``escalate_info``/``escalate_blocker``.  Those re-enter
-          this same middleware, and a residue payload is BY CONSTRUCTION full of
-          envelope markup — it would be detected, refused, and recursed on.
-        * NOT through ``dedupe.submit_or_dedupe_off_loop``.  Folding a residue record into a
-          pending parent destroys the raw payload the record exists to preserve.
-          (Its born-at-L2 branch would in fact bypass dedupe for this severity;
-          calling ``queue.submit`` directly is that branch's own mechanism, used
-          without depending on a severity check to keep choosing it.)
+        * NOT through the ``escalate_info``/``escalate_blocker`` TOOLS.  Those
+          re-enter this same middleware, and a residue payload is BY
+          CONSTRUCTION full of envelope markup — it would be detected, refused,
+          and recursed on.  The filer is the tools' pipeline without the MCP hop.
+        * ``NoDedup``.  Folding a residue record into a pending parent destroys
+          the raw payload the record exists to preserve, so every residue lands
+          on its own.  Its level 2 comes from the door's born-at-L2 rule: a
+          'critical' severity filed under the sentinel role
+          ``harness-markup-guard``.
 
-        Blocking file I/O inside an async caller, matching every other write on
-        this server: ``escalate_info`` reaches ``queue.submit`` the same way.
+        Async, because the sink runs on the event loop and must hand the id
+        back to the middleware, which awaits an awaitable sink; the door's
+        blocking write runs on a worker thread.
         """
         error_type = record.get('error_type')
         if error_type == MARKUP_STORM_ERROR_TYPE:
-            return file_storm_once(queue, _MARKUP_STORM_ALARM, record)
+            return await file_storm_once(system_filer, _MARKUP_STORM_ALARM, record)
+        # Every failure, not only a refused draft or a failed write, reaches the
+        # custody log: it holds the last copy of the caller's raw payload, and
+        # the middleware's own handler would log only the record's error_type.
+        # That covers a malformed record (a TypeError building the draft), a
+        # to_thread refused at shutdown and an outcome NoDedup never produces.
         try:
-            return queue.submit(_markup_residue_escalation(
-                record, queue.make_id(_MARKUP_RESIDUE_ANCHOR_TASK_ID),
-            ))
+            draft, level = _markup_residue_draft(record)
+            outcome = await system_filer.file(draft, FilingPolicy.none(level=1 if level >= 1 else 0))
+            return expect_written(outcome, 'markup residue filing under NoDedup')
         except Exception:
             log_unpreserved_residue(
                 logger, record,
@@ -1739,8 +1756,9 @@ def create_server(
             prefix_project_for,
             exempt_tools=frozenset(),
             forward_on_ambiguity_tools=_ESCALATION_SERVER_TOOL_NAMES | frozenset(composed_tool_names),
+            # An awaitable: call_sink awaits it (shared/boundary_storm_escape.py).
             escalation_sink=lambda record: file_storm_once(
-                queue, _UUID_PREFIX_STORM_ALARM, record
+                system_filer, _UUID_PREFIX_STORM_ALARM, record
             ),
             fact_sink=_emit_uuid_prefix_fact,
         ))
@@ -1760,7 +1778,7 @@ def create_server(
     # thread.  Async tools await check_off_loop().
     project_root_guard = ProjectRootGuard(
         store_identity,
-        MismatchStreak(queue, threshold=mismatch_streak_threshold),
+        MismatchStreak(system_filer, threshold=mismatch_streak_threshold),
         _project_root_refusal,
     )
 
@@ -1859,10 +1877,11 @@ def create_server(
         fail the write that triggered it.  A dropped report costs a
         notification; a raised one would cost the fold or the amend.
 
-        Filed under ``_AMENDMENT_TRUNCATION_ANCHOR_TASK_ID``, following the same
-        analogues, because the condition is system-scoped rather than a property
-        of whichever task's promote crossed the threshold.  The affected L2 ids
-        are named in the summary and detail instead.
+        Filed about ``Sentinel.L2_AMENDMENT_TRUNCATION`` through the filing
+        door (``system_filer``, ``FilingPolicy.folded`` at level 0), following
+        the same analogues, because the condition is system-scoped rather than
+        a property of whichever task's promote crossed the threshold.  The
+        affected L2 ids are named in the summary and detail instead.
         """
         try:
             storm = _amendment_truncation_storm.record(
@@ -1878,48 +1897,18 @@ def create_server(
             if storm is None:
                 return
             labels = ', '.join(storm['labels']) or l2_id
-            # Task 3550: unstamped by design — synthetic anchor task id and
+            # Task 3550: unstamped by design — a Sentinel subject and
             # severity='info' (pins Link 1 -> NON_PINNING), so the filing
             # identity is never read, and no incarnation filed it anyway.
-            # The mint runs OFF the loop, here and at the four other
-            # write-path sites.  `make_id` is scan-free in steady state, but on
-            # the ABSENT-counter branch — which its own docstring says every
-            # brand-new id-namespace key's FIRST mint takes — it reconciles via
-            # `_recover_seq_from_disk`, which globs the queue root AND rglobs
-            # the whole archive subtree.  Measured on the live root
-            # (2026-09-21): 8,421 dirents, 3,913 archived records across 30
-            # dated subdirs, ~12.6 ms per new key — the same order as the
-            # 13.12 ms pending scan task 4391 moved, and growing with lifetime
-            # count and archive retention the same way.  2,222 counters live
-            # there now, i.e. 2,222 first mints already paid it on the
-            # orchestrator's loop.
-            #
-            # No added serialisation, because none is needed: the whole
-            # read -> increment -> durable write already runs inside
-            # `escalation_id_lock(queue_dir, f'esc-{key}.seq')`, and `make_id`'s
-            # docstring already states that concurrent minters under one key
-            # serialise on that stable sidecar inode and never observe the same
-            # counter value.  `fcntl.flock` is per-open-file-description, so
-            # hopping merely adds in-process threads to a set the lock was
-            # already built to cover.  The yield point it introduces sits
-            # between validation and the `Escalation` construction and touches
-            # no other shared state.
-            #
-            # Why the WRITES beside it stay inline is a different argument, and
-            # it lives beside `dedupe.submit_or_dedupe_off_loop`.
-            esc_id = await asyncio.to_thread(
-                queue.make_id, _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID,
-            )
-            await _dedupe_submit_or_dedupe_off_loop(queue, Escalation(
-                # Filed under the synthetic anchor, NOT the triggering promote's
-                # task_id — see _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID.
-                id=esc_id,
-                task_id=_AMENDMENT_TRUNCATION_ANCHOR_TASK_ID,
+            draft = EscalationDraft(
+                # Filed about the synthetic anchor, NOT the triggering promote's
+                # task_id — see Sentinel.L2_AMENDMENT_TRUNCATION above.
+                subject=SentinelSubject(Sentinel.L2_AMENDMENT_TRUNCATION),
                 agent_role='escalation-server',
                 # A report about lost framing is a notification, not a page:
                 # 'info' keeps it off the born-at-L2 human-direct route.
                 severity='info',
-                category='infra_issue',
+                category=EscalationCategory.INFRA_ISSUE,
                 summary=(
                     f"L2 amendment truncation storm: {storm['count']} truncations "
                     f"in {storm['window_seconds']}s "
@@ -1945,7 +1934,8 @@ def create_server(
                     'escalation/src/escalation/amendments.py::MAX_AMENDMENTS or tighten '
                     'root-cause matching.'
                 ),
-            ), cfg)
+            )
+            await system_filer.file(draft, FilingPolicy.folded(cfg, level=0))
         except Exception as e:  # pragma: no cover - defensive, never fatal
             logger.exception(
                 'amendment-truncation storm report failed for L2 %s (non-fatal): %s',
@@ -1979,8 +1969,8 @@ def create_server(
         at five or six distinct causes — exactly the range this one hears.
 
         Fleet-wide burst control is still present and free: ``severity='info'`` /
-        ``category='infra_issue'`` routes through ``dedupe.submit_or_dedupe_off_loop``, so a
-        hundred simultaneous crossings fold under ``summary_dedupe_key``'s
+        ``category='infra_issue'`` files through the door's ``FilingPolicy.folded``
+        (the dedupe.py matcher), so a hundred simultaneous crossings fold under ``summary_dedupe_key``'s
         first-three-token key.  That is why the summary's LEADING tokens are kept
         stable and the L2 id placed later in the string.
 
@@ -1988,19 +1978,15 @@ def create_server(
         a notification; a raised one would cost the fold.
         """
         try:
-            esc_id = await asyncio.to_thread(
-                queue.make_id, _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID,
-            )
-            await _dedupe_submit_or_dedupe_off_loop(queue, Escalation(
+            draft = EscalationDraft(
                 # Synthetic anchor, NOT the triggering promote's task_id — see
-                # _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID.
-                id=esc_id,
-                task_id=_ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID,
+                # Sentinel.L2_ROOT_CAUSE_OVERFOLD above.
+                subject=SentinelSubject(Sentinel.L2_ROOT_CAUSE_OVERFOLD),
                 agent_role='escalation-server',
                 # A report about matching precision is a notification, not a
                 # page: 'info' keeps it off the born-at-L2 human-direct route.
                 severity='info',
-                category='infra_issue',
+                category=EscalationCategory.INFRA_ISSUE,
                 # Leading tokens FIXED so a fleet-wide burst folds under one
                 # dedupe parent; the varying parts come after.
                 summary=(
@@ -2034,7 +2020,8 @@ def create_server(
                     'into separate L2s; if they are re-spellings of one cause, '
                     'this is working as intended and the report can be dismissed.'
                 ),
-            ), cfg)
+            )
+            await system_filer.file(draft, FilingPolicy.folded(cfg, level=0))
         except Exception as e:  # pragma: no cover - defensive, never fatal
             logger.exception(
                 'root-cause over-fold report failed for L2 %s (non-fatal): %s',
@@ -3019,7 +3006,8 @@ def create_server(
         # threadpools sync tool functions (`FunctionTool.run` ->
         # `call_sync_fn_in_threadpool`), so only `async def` tools run inline.
         # The WRITE paths' scans hop too since task 5648 — `escalate_info` /
-        # `escalate_blocker` via `dedupe.submit_or_dedupe_off_loop`,
+        # `escalate_blocker` and the server's own filers inside the filing
+        # door's worker thread (`escalation/filing.py::EscalationFiler`),
         # `promote_to_l2` via its own combined read, and `queue.make_id`'s
         # recovery scan at all five minting sites.  What remains inline there is
         # the flock'd WRITES (`submit`, `submit_resolved`, `attach_dedupe_child`,
@@ -3588,33 +3576,69 @@ def create_server(
         }
 
     async def _create_l2(ctx: PromoteGateInput, framing: _L2Framing) -> dict[str, Any]:
-        """Mint a fresh L2 over the joining members.
+        """Mint a fresh L2 over the joining members, through the filing door's promotion policy.
 
         A create must land on some severity, so an underivable set fails safe UP to
         ``'blocking'`` (task 3976). Task 3550: unstamped by design, since level 2 pins
-        through QUEUE_HANDOFF whoever filed it.
+        through QUEUE_HANDOFF whoever filed it; ``FilingPolicy.promoted_l2()`` looks up
+        no claimant and auto-resolves no terminal subject.
+
+        The door's root-cause lock makes the find -> write atomic across processes:
+        when another process minted a pending L2 for the same canonical root cause
+        after this tool's read, the filing is ``Suppressed`` and the members fold
+        into that L2 (an ``'updated'`` response).  Should that L2 also leave the
+        queue before the fold lands, the create runs once more.
         """
-        esc_id = await asyncio.to_thread(queue.make_id, ctx.task_id)
-        esc = Escalation(
-            id=esc_id,
-            task_id=ctx.task_id,
-            agent_role=framing.agent_role,
-            severity=_explicit_or_derived(ctx) or 'blocking',
-            category=framing.category,
-            summary=framing.summary,
-            detail=framing.evidence,
-            level=2,
-            members=list(ctx.joining),
-            root_cause=framing.root_cause.strip(),
-            options=list(framing.options),
-        )
-        queue.submit(esc)
+        try:
+            draft = EscalationDraft(
+                subject=subject_for(ctx.task_id),
+                agent_role=framing.agent_role,
+                severity=_explicit_or_derived(ctx) or 'blocking',
+                category=EscalationCategory(framing.category),
+                summary=framing.summary,
+                detail=framing.evidence,
+                members=tuple(ctx.joining),
+                root_cause=framing.root_cause.strip(),
+                options=framing.options,
+            )
+        except ValueError as exc:
+            return {'error': str(exc)}
+        lost: list[str] = []
+        while len(lost) < 2:
+            outcome = await system_filer.file(draft, FilingPolicy.promoted_l2())
+            if isinstance(outcome, Contained):
+                return {
+                    'error': (
+                        f'promote_to_l2 for task_id={ctx.task_id!r} was contained as an '
+                        f'eval-lane artifact ({outcome.reason}): {outcome.id} was written '
+                        'resolved close_only, so no production L2 exists for it'
+                    ),
+                    'code': 'eval_lane_contained',
+                }
+            if not isinstance(outcome, Suppressed):
+                return {
+                    'id': expect_written(
+                        outcome, f'promote_to_l2 create for task_id={ctx.task_id!r} under promoted_l2()',
+                    ),
+                    'status': 'created',
+                    'members': list(draft.members),
+                    'severity': str(draft.severity),
+                    **_already_clustered_fact(ctx),
+                }
+            if (folded := await _fold_into_l2(outcome.open_id, ctx, framing)) is not None:
+                return folded
+            logger.warning(
+                'promote_to_l2: pending L2 %s for root_cause=%r left the queue before '
+                'the fold landed (race); creating once more',
+                outcome.open_id, framing.root_cause,
+            )
+            lost.append(outcome.open_id)
         return {
-            'id': esc.id,
-            'status': 'created',
-            'members': esc.members,
-            'severity': esc.severity,
-            **_already_clustered_fact(ctx),
+            'error': (
+                f'promote_to_l2 for root_cause={framing.root_cause!r}: the pending L2s '
+                f'{lost[0]} and {lost[1]} each left the queue before this promote could '
+                'fold into them; nothing was written. Re-issue the promote.'
+            ),
         }
 
     @mcp.tool(description=PROMOTE_TO_L2_DESCRIPTION)
@@ -3677,15 +3701,18 @@ def create_server(
         **Members stay at L1**: the member L1 escalations are referenced but
         NOT promoted; they remain pending at L1 until the L2 is resolved.
 
-        **Bypasses chokepoint**: this tool calls ``queue.submit()`` directly
-        (create path) or ``queue.add_members_to_l2()`` (update path).  The
-        terminal-task auto-resolve gate and severity→level=2 gate in
-        ``escalation/filing.py::EscalationFiler`` are intentionally bypassed — L2 is set
-        explicitly by this tool.  Because that severity→level gate is bypassed
-        by design, nothing else reconciles an L2's severity with the records it
-        clusters; the inherited default below is what does it.  The one
-        filing-provenance gate this tool does honour is the eval-lane refusal
-        below.
+        **Promotion policy**: the create files through the filing door
+        (``escalation/filing.py::EscalationFiler``) under
+        ``FilingPolicy.promoted_l2()``: level 2 by promotion whatever the
+        severity, no agent-role severity downgrade, no claimant lookup, no
+        terminal-task auto-resolve, and dedup on the canonical root cause under
+        the door's root-cause lock, so two processes promoting one new root
+        cause leave one L2 (the second folds into it).  The update path calls
+        ``queue.add_members_to_l2()``.  Because the level comes from promotion
+        rather than from the severity, nothing else reconciles an L2's severity
+        with the records it clusters; the inherited default below is what does
+        it.  The caller gates, the eval-lane refusal among them, still run
+        before any of this.
 
         **Identity gate** (PRD task-status-authority C8/D7): the create side
         is gated by ``escalation.authority.PROMOTE_ALLOWED`` — a connection
@@ -3727,8 +3754,11 @@ def create_server(
         Parameters
         ----------
         task_id:
-            Passed to ``queue.make_id()`` for id generation.  Typically the
-            first member L1's task id.
+            The new L2's subject, parsed by ``escalation.filing.subject_for``
+            (a registered Sentinel value, else a store task id); the filer
+            mints the record id from it.  Typically the first member L1's task
+            id.  An unregistered dunder-shaped id returns ``{'error': ...}``
+            and mints nothing.
         agent_role:
             Caller identity, e.g. ``'escalation-watcher-auto'``.
         member_ids:
@@ -3865,7 +3895,7 @@ def create_server(
              'next_action': <close the members at L1, or re-issue with an
                              explicit severity>}
 
-        Error::
+        Error (including a draft refusal, e.g. an empty *summary*)::
 
             {'error': '<reason>'}
 
@@ -5242,13 +5272,16 @@ def create_server(
     async def _escalate_workflowless_cancel(
         task_id: str, request_id: str, branch: str | None,
     ) -> None:
-        """File the L1 a TaskWorkflow would have filed for an operator's cancel."""
-        await _dedupe_submit_or_dedupe_off_loop(queue, Escalation(
-            id=await asyncio.to_thread(queue.make_id, task_id),
-            task_id=task_id,
+        """File the L1 a TaskWorkflow would have filed for an operator's cancel.
+
+        Through the lookup-less ``system_filer``: no workflow filed it, so no
+        claimant is stamped, as before.
+        """
+        draft = EscalationDraft(
+            subject=subject_for(task_id),
             agent_role='escalation-server',
             severity='blocking',
-            category='merge_cancelled_by_operator',
+            category=EscalationCategory.MERGE_CANCELLED_BY_OPERATOR,
             summary=(
                 f'Merge request {request_id} for task {task_id} cancelled by an '
                 'operator (merge_cancel); no workflow awaited it and the branch '
@@ -5261,8 +5294,8 @@ def create_server(
                 'recovery, the stranded-branch reaper, or an MCP merge_request '
                 'whose submitter is gone).'
             ),
-            level=1,
-        ), cfg)
+        )
+        await system_filer.file(draft, FilingPolicy.folded(cfg, level=1))
 
     # ── merge_cancel — explicit cancellation via waiter-future cancel (PRD β2 / task 1632) ──
 

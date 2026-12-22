@@ -32,6 +32,7 @@ from escalation.filing import (
     FilingLookups,
     FilingMisuse,
     FilingOnLoopThread,
+    FilingOutcome,
     FilingPolicy,
     Fingerprint,
     Folded,
@@ -46,8 +47,11 @@ from escalation.filing import (
     Suppressed,
     TaskSubject,
     TerminalTask,
+    UnexpectedFilingOutcome,
     Unpersisted,
+    expect_written,
     subject_for,
+    written_id,
 )
 from escalation.models import (
     EVAL_LANE_CONTAINMENT_RESOLVER,
@@ -373,6 +377,41 @@ class TestToolResponses:
         assert Refreshed(id='esc-1-1', level=1).tool_response() == {
             'id': 'esc-1-1', 'status': 'refreshed', 'level': 1,
         }
+
+
+_WROTE_OWN_RECORD: list[FilingOutcome] = [
+    Filed(id='esc-1-1', level=0, status='pending'),
+    Unpersisted(id='esc-1-1', persist_check='absent', level=1),
+    Contained(
+        id='esc-1-1', reason='eval worktree', level=1, status='resolved',
+        resolution='contained', resolved_by='escalation-eval-lane-containment',
+    ),
+    AutoResolved(
+        id='esc-1-1', task_status='done', level=0, status='resolved',
+        resolution='task already done', resolved_by='escalation-mcp-pre-submit-check',
+    ),
+    NotedToFile(id='esc-1-1', level=0, status='resolved', resolution_class='note-to-file'),
+]
+_WROTE_NO_RECORD: list[FilingOutcome] = [
+    Folded(parent_id='esc-1-0', child_id='esc-1-1', level=0),
+    Suppressed(open_id='esc-1-0', level=1),
+    Refreshed(id='esc-1-0', level=1),
+]
+
+
+class TestWrittenId:
+    """The one home of "which outcomes wrote a record of their own"."""
+
+    @pytest.mark.parametrize('outcome', _WROTE_OWN_RECORD, ids=lambda o: type(o).__name__)
+    def test_an_outcome_that_wrote_its_own_record_names_it(self, outcome: FilingOutcome):
+        assert written_id(outcome) == 'esc-1-1'
+        assert expect_written(outcome, 'a test filing') == 'esc-1-1'
+
+    @pytest.mark.parametrize('outcome', _WROTE_NO_RECORD, ids=lambda o: type(o).__name__)
+    def test_an_outcome_naming_another_record_names_none(self, outcome: FilingOutcome):
+        assert written_id(outcome) is None
+        with pytest.raises(UnexpectedFilingOutcome, match='a test filing returned'):
+            expect_written(outcome, 'a test filing')
 
 
 # ---------------------------------------------------------------------------
@@ -821,6 +860,44 @@ _FILING_CHILD = Path(__file__).parent / '_filing_child.py'
 #: CPU seconds of its own one filing child may spend before the test calls it
 #: hung; bounded on the child's own time, so a loaded host cannot expire it.
 _CHILD_OWN_TIME_BUDGET_S = 25.0
+
+
+def _race_two_children(argvs: list[list[str]]) -> list[str]:
+    """Run one ``_filing_child.py`` per argv behind one start gate; return every stdout line."""
+    env = os.environ.copy()
+    procs = [
+        subprocess.Popen(
+            args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        for args in argvs
+    ]
+    lines: list[str] = []
+    try:
+        # The start gate: release the children only once all are ready,
+        # so start-up skew cannot serialise their filings.
+        for proc in procs:
+            assert proc.stdout is not None
+            assert proc.stdout.readline().strip() == 'ready'
+        for proc in procs:
+            assert proc.stdin is not None
+            proc.stdin.write('go\n')
+            proc.stdin.flush()  # left open: communicate() below closes it
+        for proc in procs:
+            wait_on_own_time(
+                proc.pid, lambda proc=proc: exited_unreaped(proc.pid),
+                budget=_CHILD_OWN_TIME_BUDGET_S,
+            )
+        for proc in procs:
+            out, err = proc.communicate()
+            assert proc.returncode == 0, err
+            lines.extend(out.splitlines())
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    return lines
 _STORM = SentinelSubject(Sentinel.FM_READ_STORM)
 
 
@@ -861,42 +938,10 @@ class TestOpenAtLevel:
     def test_row7_two_processes_give_one_record(self, tmp_path):
         queue_dir = tmp_path / 'queue'
         EscalationQueue(queue_dir)
-        env = os.environ.copy()
         count = 20
         prefix = Sentinel.PROGRESS_STALL
         args = [sys.executable, str(_FILING_CHILD), str(queue_dir), prefix.value, str(count)]
-        procs = [
-            subprocess.Popen(
-                args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True,
-            )
-            for _ in range(2)
-        ]
-        lines: list[str] = []
-        try:
-            # The start gate: release both children only once both are ready,
-            # so start-up skew cannot serialise their filings.
-            for proc in procs:
-                assert proc.stdout is not None
-                assert proc.stdout.readline().strip() == 'ready'
-            for proc in procs:
-                assert proc.stdin is not None
-                proc.stdin.write('go\n')
-                proc.stdin.flush()  # left open: communicate() below closes it
-            for proc in procs:
-                wait_on_own_time(
-                    proc.pid, lambda proc=proc: exited_unreaped(proc.pid),
-                    budget=_CHILD_OWN_TIME_BUDGET_S,
-                )
-            for proc in procs:
-                out, err = proc.communicate()
-                assert proc.returncode == 0, err
-                lines.extend(out.splitlines())
-        finally:
-            for proc in procs:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
+        lines = _race_two_children([args, args])
         assert len(lines) == 2 * count
         outcomes: dict[str, list[str]] = {}
         for line in lines:
@@ -908,6 +953,28 @@ class TestOpenAtLevel:
             assert sorted(seen) == ['Filed', 'Suppressed'], (qualifier, seen)
             subject = SentinelSubject(prefix, qualifier)
             assert len(_pending(queue, subject.task_id)) == 1, qualifier
+
+    def test_row10b_two_processes_promote_one_root_cause_to_one_l2(self, tmp_path):
+        """Two interpreters promote each root cause under different subjects: one L2 per cause."""
+        queue_dir = tmp_path / 'queue'
+        EscalationQueue(queue_dir)
+        count = 20
+        lines = _race_two_children([
+            [sys.executable, str(_FILING_CHILD), str(queue_dir), tag, str(count), 'promoted_l2']
+            for tag in ('a-', 'b-')
+        ])
+        assert len(lines) == 2 * count
+        outcomes: dict[str, list[tuple[str, str]]] = {}
+        for line in lines:
+            index, outcome, level = line.split()
+            outcomes.setdefault(index, []).append((outcome, level))
+        assert set(outcomes) == {str(i) for i in range(count)}
+        queue = EscalationQueue(queue_dir)
+        pending_l2 = [e for e in queue.get_pending() if e.level == 2]
+        for index, seen in outcomes.items():
+            assert sorted(seen) == [('Filed', '2'), ('Suppressed', '2')], (index, seen)
+            holders = [e for e in pending_l2 if e.root_cause == f'cause {index}']
+            assert len(holders) == 1, (index, [e.id for e in holders])
 
     @pytest.mark.asyncio
     async def test_the_stamped_level_is_matched_by_default(self, tmp_path):

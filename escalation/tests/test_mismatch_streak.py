@@ -2,11 +2,13 @@
 
 The INV-4 storm escape for the γ2 ``project_root`` guard
 (``plans/escalation-store-ambiguity-prd.md`` §6.4), driven over a REAL
-``EscalationQueue``: a MagicMock cannot witness a fold or a dedupe_count.
+``EscalationQueue`` behind a real ``EscalationFiler``: a MagicMock cannot
+witness a fold or a dedupe_count.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
@@ -15,13 +17,16 @@ from pathlib import Path
 import _project_root_stores as stores
 import pytest
 from _project_root_stores import storm_records
+from _submit_callers import record_submit_callers
 
+from escalation.dedupe import compute_content_fingerprint
+from escalation.filing import EscalationFiler, SentinelSubject, subject_for
 from escalation.mismatch_streak import (
     DEFAULT_MISMATCH_STREAK_THRESHOLD,
     DEFAULT_MISMATCH_STREAK_WINDOW_SECONDS,
     MismatchStreak,
 )
-from escalation.models import Escalation
+from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from escalation.store_identity import StoreIdentity
 
@@ -79,7 +84,7 @@ class TestDefaults:
     def test_fifth_mismatch_files_one_record(
         self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
     ) -> None:
-        streak = MismatchStreak(queue)
+        streak = MismatchStreak(EscalationFiler(queue))
 
         assert _record_n(streak, project_identity, str(other), 4) == [False] * 4
         assert storm_records(queue) == []
@@ -92,19 +97,19 @@ class TestConstructorValidation:
     @pytest.mark.parametrize('bad', [0, -1, True, 2.5])
     def test_threshold_must_be_a_positive_int(self, queue: EscalationQueue, bad) -> None:
         with pytest.raises(ValueError, match=re.escape(repr(bad))):
-            MismatchStreak(queue, threshold=bad)
+            MismatchStreak(EscalationFiler(queue), threshold=bad)
 
     @pytest.mark.parametrize('bad', [0, -1.0, True, float('inf'), float('nan'), '60'])
     def test_window_must_be_a_positive_finite_number(self, queue: EscalationQueue, bad) -> None:
         with pytest.raises(ValueError, match=re.escape(repr(bad))):
-            MismatchStreak(queue, window_seconds=bad)
+            MismatchStreak(EscalationFiler(queue), window_seconds=bad)
 
 
 class TestRecordShape:
     def test_project_store_record(
         self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
     ) -> None:
-        streak = MismatchStreak(queue, threshold=3)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3)
         _record_n(streak, project_identity, str(other), 3)
 
         records = storm_records(queue)
@@ -128,7 +133,7 @@ class TestRecordShape:
     def test_reconciliation_store_record(
         self, recon_queue: EscalationQueue, recon_identity: StoreIdentity, other: Path,
     ) -> None:
-        streak = MismatchStreak(recon_queue, threshold=3)
+        streak = MismatchStreak(EscalationFiler(recon_queue), threshold=3)
         _record_n(streak, recon_identity, str(other), 3)
 
         records = storm_records(recon_queue)
@@ -142,7 +147,7 @@ class TestWindow:
         self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
     ) -> None:
         clock = _Clock()
-        streak = MismatchStreak(queue, threshold=3, window_seconds=WINDOW, time_provider=clock)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3, window_seconds=WINDOW, time_provider=clock)
 
         fired = []
         for _ in range(6):
@@ -156,7 +161,7 @@ class TestWindow:
         self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
     ) -> None:
         clock = _Clock()
-        streak = MismatchStreak(queue, threshold=3, window_seconds=WINDOW, time_provider=clock)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3, window_seconds=WINDOW, time_provider=clock)
         assert _record_n(streak, project_identity, str(other), 2) == [False, False]
 
         clock.now = WINDOW * 30
@@ -169,7 +174,7 @@ class TestWindow:
         self, tmp_path: Path, queue: EscalationQueue, project_identity: StoreIdentity,
     ) -> None:
         clock = _Clock()
-        streak = MismatchStreak(queue, threshold=3, window_seconds=WINDOW, time_provider=clock)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3, window_seconds=WINDOW, time_provider=clock)
         stale, live = tmp_path / 'stale', tmp_path / 'live'
         streak.record_mismatch(project_identity, str(stale), REFUSAL)
         assert streak.tracked_roots == {stale.resolve()}
@@ -185,7 +190,7 @@ class TestReArm:
         self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
     ) -> None:
         clock = _Clock()
-        streak = MismatchStreak(queue, threshold=3, window_seconds=WINDOW, time_provider=clock)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3, window_seconds=WINDOW, time_provider=clock)
         _record_n(streak, project_identity, str(other), 3)
 
         clock.now = WINDOW - 1
@@ -198,7 +203,7 @@ class TestReArm:
         self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
     ) -> None:
         clock = _Clock()
-        streak = MismatchStreak(queue, threshold=3, window_seconds=WINDOW, time_provider=clock)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3, window_seconds=WINDOW, time_provider=clock)
         _record_n(streak, project_identity, str(other), 3)
 
         fired = []
@@ -215,7 +220,7 @@ class TestReArm:
         self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
     ) -> None:
         clock = _Clock()
-        streak = MismatchStreak(queue, threshold=3, window_seconds=WINDOW, time_provider=clock)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3, window_seconds=WINDOW, time_provider=clock)
         _record_n(streak, project_identity, str(other), 3)
         first_id = storm_records(queue)[0].id
         queue.resolve(first_id, 'fixed')
@@ -234,7 +239,7 @@ class TestPerRootStreaks:
     ) -> None:
         root_a = tmp_path / 'root-alpha'
         root_b = tmp_path / 'root-beta'
-        streak = MismatchStreak(queue, threshold=3)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3)
 
         for _ in range(2):
             assert streak.record_mismatch(project_identity, str(root_a), REFUSAL) is False
@@ -258,7 +263,7 @@ class TestPerRootStreaks:
     def test_spellings_of_one_resolved_root_share_a_streak(
         self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
     ) -> None:
-        streak = MismatchStreak(queue, threshold=3)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3)
         spellings = [str(other), str(other) + '/', str(other / 'x' / '..')]
 
         fired = [streak.record_mismatch(project_identity, s, REFUSAL) for s in spellings]
@@ -270,13 +275,55 @@ class TestPerRootStreaks:
         self, tmp_path: Path, queue: EscalationQueue, project_identity: StoreIdentity,
     ) -> None:
         awkward = tmp_path / 'has space' / 'ünï'
-        streak = MismatchStreak(queue, threshold=3)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3)
 
         assert _record_n(streak, project_identity, str(awkward), 3)[-1] is True
 
         records = storm_records(queue)
         assert len(records) == 1
         assert re.fullmatch(r'[A-Za-z0-9._-]+', records[0].task_id)
+
+
+class TestFiledThroughTheDoor:
+    """The storm record keeps its identity across the move onto the filing door (S1 beta)."""
+
+    def test_the_subject_and_fingerprint_are_unchanged(
+        self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
+    ) -> None:
+        streak = MismatchStreak(EscalationFiler(queue), threshold=3)
+        _record_n(streak, project_identity, str(other), 3)
+
+        [esc] = storm_records(queue)
+        qualifier = hashlib.sha256(bytes(other.resolve())).hexdigest()[:16]
+        assert subject_for(esc.task_id) == SentinelSubject(Sentinel.MCP_PROJECT_ROOT_MISMATCH, qualifier)
+        assert re.fullmatch(r'[0-9a-f]{16}', qualifier)
+        project_id = project_identity.project_id or project_identity.kind
+        assert esc.dedupe_fingerprint == compute_content_fingerprint(
+            'infra_issue', 'project_root_mismatch', [f'{project_id}:{esc.task_id}'],
+        )
+        assert esc.agent_role == 'harness-project-root-guard'
+        assert esc.filing_claimant_run_id is None
+
+    def test_a_later_window_folds_and_every_write_is_the_filers(
+        self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        callers = record_submit_callers(monkeypatch)
+        clock = _Clock()
+        streak = MismatchStreak(
+            EscalationFiler(queue), threshold=3, window_seconds=WINDOW, time_provider=clock,
+        )
+        assert _record_n(streak, project_identity, str(other), 3)[-1] is True
+
+        fired = []
+        for instant in (30.0, 60.0, WINDOW + 1):
+            clock.now = instant
+            fired.append(streak.record_mismatch(project_identity, str(other), REFUSAL))
+        assert fired == [False, False, True]
+
+        [esc] = storm_records(queue)
+        assert esc.dedupe_count == 1
+        assert callers == ['escalation.filing']
 
 
 class TestFilingFailure:
@@ -293,7 +340,7 @@ class TestFilingFailure:
 
         broken = _BrokenQueue(tmp_path / 'broken')
         identity = stores.project_identity(broken, proj)
-        streak = MismatchStreak(broken, threshold=3)
+        streak = MismatchStreak(EscalationFiler(broken), threshold=3)
 
         with caplog.at_level(logging.WARNING, logger='escalation.mismatch_streak'):
             assert _record_n(streak, identity, str(other), 3)[-1] is True
@@ -314,7 +361,7 @@ class TestConcurrency:
         self, queue: EscalationQueue, project_identity: StoreIdentity, other: Path,
     ) -> None:
         workers = 8
-        streak = MismatchStreak(queue, threshold=workers)
+        streak = MismatchStreak(EscalationFiler(queue), threshold=workers)
         barrier = threading.Barrier(workers)
         results: list[bool] = []
         results_lock = threading.Lock()

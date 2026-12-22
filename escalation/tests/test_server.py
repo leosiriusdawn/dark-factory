@@ -37,14 +37,12 @@ from escalation.canonical import canonical_root_cause
 from escalation.dedupe import DedupeConfig, summary_dedupe_key
 from escalation.grant_delivery import GrantDelivery
 from escalation.merge_status_answer import hint_for
-from escalation.models import Escalation
+from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from escalation.server import (
-    _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID,
     _AMENDMENT_TRUNCATION_STORM_THRESHOLD,
     _AMENDMENT_TRUNCATION_STORM_WINDOW_SECONDS,
     _COMPACT_ESCALATION_FIELDS,
-    _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID,
     _ROOT_CAUSE_OVERFOLD_VARIANT_THRESHOLD,
     create_server,
 )
@@ -2539,9 +2537,15 @@ class TestPromoteToL2Dedup:
         server = create_server(queue)
 
         # Simulate the race via monkeypatching:
-        # find_pending_l2_by_root_cause returns a stale id,
-        # but add_members_to_l2 returns None (archived between calls).
-        monkeypatch.setattr(queue, 'find_pending_l2_by_root_cause', lambda rc: 'esc-stale-id')
+        # find_pending_l2_by_root_cause returns a stale id to the tool's read,
+        # but add_members_to_l2 returns None (archived between calls).  Only the
+        # FIRST lookup is stale: the filing door re-runs the lookup under its
+        # root-cause lock, and by then the archived L2 is really gone.
+        real_find = queue.find_pending_l2_by_root_cause
+        stale = iter(['esc-stale-id'])
+        monkeypatch.setattr(
+            queue, 'find_pending_l2_by_root_cause', lambda rc: next(stale, None) or real_find(rc),
+        )
         # **kwargs so the stub tolerates the keyword-only severity_floor the real
         # method now takes (task 3976) — this test is about the None return.
         monkeypatch.setattr(
@@ -3187,7 +3191,7 @@ class TestAmendmentTruncationStorm:
         # directly, bypassing the terminal-task chokepoint) could land it
         # PENDING on an already-terminal task.  Same synthetic-anchor discipline
         # as markup_tripwire._ANCHOR_TASK_ID.
-        assert storm.task_id == _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID, (
+        assert storm.task_id == Sentinel.L2_AMENDMENT_TRUNCATION.value, (
             f'a system-scoped report must file under the synthetic anchor, not '
             f'the triggering promote\'s task: {storm.task_id!r}'
         )
@@ -7428,7 +7432,7 @@ class TestRootCauseOverfoldReport:
     def _overfold_reports(self, queue: EscalationQueue) -> list[Escalation]:
         return [
             e for e in queue.get_pending()
-            if e.task_id == _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID
+            if e.task_id == Sentinel.L2_ROOT_CAUSE_OVERFOLD.value
         ]
 
     @pytest.mark.asyncio
@@ -7474,7 +7478,7 @@ class TestRootCauseOverfoldReport:
         report = reports[0]
         assert report.severity == 'info', f'a notification, not a page: {report.severity!r}'
         assert report.category == 'infra_issue', f'got {report.category!r}'
-        assert report.task_id == _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID, (
+        assert report.task_id == Sentinel.L2_ROOT_CAUSE_OVERFOLD.value, (
             'the condition is system-scoped and must not be attributed to '
             f"whichever promote crossed it: {report.task_id!r}"
         )
