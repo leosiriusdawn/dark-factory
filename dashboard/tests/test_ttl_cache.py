@@ -16,7 +16,6 @@ import dataclasses
 import gc
 import logging
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -30,6 +29,7 @@ import pytest
 import shared
 from _dashboard_helpers import WedgedBypass, drain, wedge_one_bypass
 from shared.testing_fake_clock import FakeClock
+from shared.testing_own_time import run_on_own_time
 from shared.testing_virtual_clock import virtual_clock_test
 
 import dashboard.data.ttl_cache as ttl_cache_module
@@ -60,6 +60,9 @@ from dashboard.data.ttl_cache import (
 )
 
 pytestmark = pytest.mark.medium
+
+_PROBE_OWN_TIME_BUDGET_SECS = 60.0
+"""A fresh interpreter importing ttl_cache, bounded by the child's own time rather than the host's wall clock."""
 
 
 # ── the policy contract ─────────────────────────────────────────────────
@@ -1311,9 +1314,9 @@ class TestCacheRegistry:
                 [str(source) for source in sources] + ([inherited] if inherited else []),
             ),
         }
-        ran = subprocess.run(
+        ran = run_on_own_time(
             [sys.executable, '-c', 'from dashboard.data.ttl_cache import caches; caches()'],
-            capture_output=True, text=True, env=environ, timeout=60, check=False,
+            budget=_PROBE_OWN_TIME_BUDGET_SECS, env=environ,
         )
         assert ran.returncode == 1, ran.stderr
         assert 'LookupError' in ran.stderr, ran.stderr
