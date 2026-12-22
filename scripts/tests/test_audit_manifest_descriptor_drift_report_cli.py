@@ -59,8 +59,8 @@ def test_manifest_root_that_is_not_a_git_checkout_is_DIRTY_not_clean(
     assert audit.coverage.git_discovery_failed is True
     assert audit.findings == []
     assert audit.coverage.manifests_swept == 0
-    # NAMED, not merely flagged.
-    assert any("ls-files" in d for d in audit.coverage.uncomparable_details)
+    # NAMED, not merely flagged: the detail names the root git could not list.
+    assert any(str(not_a_checkout) in d for d in audit.coverage.uncomparable_details)
     assert _is_dirty([audit]) is True
 
 
