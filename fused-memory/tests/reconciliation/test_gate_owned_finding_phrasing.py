@@ -3,8 +3,8 @@
 Stage 1 (``memory_consolidator``) sometimes writes a finding's
 ``suggested_action`` in words that read as authorizing Stage 2 to DECIDE
 ("Stage 2 or operator should decide", "enumerate", "extend") when the
-finding's cited task is a HUMAN GATE (``metadata.operational_mode == 'gate'``
-and/or ``metadata.always_escalates == true``).  Stage 2 holds
+finding's cited task is a HUMAN GATE (``metadata.task_kind == 'deterministic'``
+and ``metadata.always_escalates == true``).  Stage 2 holds
 ``update_task``/``set_task_status``, so that phrasing invites a stage to close
 a question only a human may answer.  Evidence: autopilot_video run 8b2d3371,
 Stage 1 findings 640d4ceb (task 645) and 66af9601 (task 652) — Stage 2 caught
@@ -261,7 +261,7 @@ class TestCanonicalHumanGateAction:
         """The stage must be told which structured fact makes a task gate-owned."""
         section = render_gate_owned_action_norm()
 
-        for key in ('operational_mode', 'always_escalates'):
+        for key in ('task_kind', 'always_escalates'):
             assert key in section, (
                 f'the rendered norm must name metadata.{key} — those two keys '
                 'are the whole selection predicate, and a stage told only "a '
