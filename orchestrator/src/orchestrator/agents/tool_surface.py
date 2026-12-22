@@ -1,0 +1,97 @@
+"""Which fused-memory/escalation tools and situational built-ins a dispatched Claude session may see, and the deny that hides the rest.
+
+deny = (catalogue − visible) ∪ (situational − kept), from
+``plans/tool-surface-slimming-prd.md`` §4.2. Under bypassPermissions an
+allow list only pre-approves a tool; only ``--disallowed-tools`` hides one, so
+every surface that does not deny ``'*'`` carries the derived list. AgentRole
+(``orchestrator/src/orchestrator/agents/roles.py``), the watcher
+(``orchestrator/src/orchestrator/harness.py``) and the investigator
+(``orchestrator/src/orchestrator/dry_run_unblock.py``) all derive it here.
+"""
+from __future__ import annotations
+
+import re
+from collections.abc import Collection, Sequence
+
+from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE, McpServer, id_visible_in
+
+__all__ = [
+    'SITUATIONAL_BUILTIN_TOOLS',
+    'catalogue_tools_named_in',
+    'role_denies',
+    'surface_denies',
+    'with_surface_denies',
+]
+
+# Built-ins some dispatched surfaces call and others never do; a surface keeps
+# one iff its visible set (for a role, allowed_tools) lists it.
+SITUATIONAL_BUILTIN_TOOLS: tuple[str, ...] = ('Glob',)
+
+_CATALOGUE_ID_RE = re.compile(
+    r'mcp__(?:' + '|'.join(re.escape(s.value) for s in McpServer) + r')__[A-Za-z0-9_]+'
+)
+
+
+def surface_denies(visible: Collection[str]) -> tuple[str, ...]:
+    """Every catalogue id *visible* does not show, in catalogue order, then each unkept situational built-in."""
+    return (
+        *(t for t in MCP_TOOL_CATALOGUE.tool_ids if not id_visible_in(t, visible)),
+        *(t for t in SITUATIONAL_BUILTIN_TOOLS if t not in visible),
+    )
+
+
+def with_surface_denies(declared: Sequence[str], visible: Collection[str]) -> list[str]:
+    """*declared* in order, then each surface deny it lacks; idempotent."""
+    tools = list(declared)
+    return [*tools, *(t for t in surface_denies(visible) if t not in tools)]
+
+
+def catalogue_tools_named_in(text: str) -> frozenset[str]:
+    """The catalogue tool ids *text* spells out in full (``mcp__<server>__<name>``)."""
+    return frozenset(_CATALOGUE_ID_RE.findall(text)) & frozenset(MCP_TOOL_CATALOGUE.tool_ids)
+
+
+def role_denies(
+    role_name: str,
+    *,
+    system_prompt: str,
+    allowed_tools: Collection[str],
+    ungranted_visible_tools: Collection[str],
+    declared_denies: Sequence[str],
+) -> list[str]:
+    """The role's full deny list: its declared denies, then its surface denies.
+
+    Raises ValueError when an ungranted visible tool is not a catalogue id, when
+    a visible catalogue id or a kept situational built-in is also declared
+    denied, or when the system prompt names a catalogue tool the result hides
+    (PRD §5 contract 3: a role is never told to call a tool it cannot see).
+    """
+    known = frozenset(MCP_TOOL_CATALOGUE.tool_ids)
+    unknown = sorted(t for t in ungranted_visible_tools if t not in known)
+    if unknown:
+        raise ValueError(
+            f'role {role_name!r}: every ungranted_visible_tools entry must be a tool id in '
+            f'shared/src/shared/mcp_tool_catalogue.py; not catalogued: {unknown}. '
+            f'Fix the spelling, or catalogue the tool first.'
+        )
+    visible = frozenset(allowed_tools) | frozenset(ungranted_visible_tools)
+    shown = {t for t in known if id_visible_in(t, visible)}
+    shown.update(t for t in SITUATIONAL_BUILTIN_TOOLS if t in visible)
+    contradicted = sorted(t for t in declared_denies if t in shown)
+    if contradicted:
+        raise ValueError(
+            f'role {role_name!r}: a tool cannot be both visible and denied; '
+            f'{contradicted} are in allowed_tools or ungranted_visible_tools and also in '
+            f'disallowed_tools. Remove each from one side.'
+        )
+    denies = with_surface_denies(declared_denies, visible)
+    hidden_but_named = sorted(catalogue_tools_named_in(system_prompt) & frozenset(denies))
+    if hidden_but_named:
+        raise ValueError(
+            f'role {role_name!r}: its system prompt names {hidden_but_named}, which its '
+            f'tool surface hides (PRD tool-surface-slimming §5 contract 3). Add each to the '
+            f"role's allowed_tools or ungranted_visible_tools "
+            f'(orchestrator/src/orchestrator/agents/role_tool_surfaces.py), '
+            f'or reword the prompt.'
+        )
+    return denies
