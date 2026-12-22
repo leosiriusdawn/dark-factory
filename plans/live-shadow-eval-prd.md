@@ -1117,6 +1117,31 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     `architect-glm-5.4-zcode` stays registered in `configs.py::vendor_architect_candidates` and
     enabled in no project, pending gate 14764's re-run on the landed fix; the implementer arm
     `glm-5.4-zcode` gets the same fix. No config changes: no project enables either arm.
+
+    **Amended 2026-12-22 (gate 14764, re-run on the landed fix): the ZCode architect route
+    leaves a confirmed plan.** A scratch worktree at 09883cfd09, which carries the task-14835
+    merge 6bfd9a386f, ran the same command twice with no monkeypatch. Evidence:
+    `~/.cache/df-gate-14764-2026-12-22/`.
+    - Run 1, high load (147 at the start, 5-minute mean 170). ZCode's run-home log shows
+      plan-tools at `mcp.server.connected` with `mcpVersionNegotiationMode` legacy (no
+      `server/discover` probe) in 2957 ms, then `mcp.tools.registered` with
+      `registeredToolCount` 22. GLM-5.4 called `create_plan`, `add_plan_step` twice, 4
+      `add_design_decision`, 4 `add_reuse_item` and `confirm_plan`, and every call completed.
+      The architect leg exited 0 after 490 s.
+    - Run 2, low load (78). plan-tools connected in 78 ms and registered 22 tools. The call
+      sequence was the same, with 5 design decisions this time, and confirm_plan completed. The
+      architect leg exited 0 after 631 s.
+    - Neither run wrote a result JSON yet. Each then reached the Claude plan judge with every
+      Claude account at its weekly cap and waited for one to open, as Leo's 2026-12-20 ruling
+      requires. Run 1's eval process was killed in that wait by the operator session's own
+      shell time limit. Run 2 runs on as a `systemd-run --user` unit and writes
+      `df_task_12__architect-glm-5.4-zcode__*.json` (plan_quality, terminal_kind) once an
+      account opens.
+    - So rc, plan_quality and terminal_kind from the eval's own record are still to come.
+      plan_steps 2 and a confirmed plan are read from the plan-tools calls. No
+      `mcp_unregistered` error can arise, since registration succeeded in both runs.
+    The route is proved at both loads. `architect-glm-5.4-zcode` stays registered and enabled
+    in no project: enabling it is Leo's separate decision.
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**
