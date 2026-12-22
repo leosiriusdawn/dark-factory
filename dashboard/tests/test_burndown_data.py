@@ -34,6 +34,7 @@ from dashboard.data.burndown import (
     get_burndown_projects,
     get_burndown_series,
 )
+from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
 
 
 def _raw_task(task_id, status, **fields) -> dict:
@@ -1872,17 +1873,22 @@ class TestCollectSnapshotWritesGapRows:
         _assert_one_gap(await _rows_by_project(conn), config.project_root, 'something-weird')
 
     async def test_a_stale_unit_is_not_restamped_at_a_later_tick(
-        self, burndown_env, dummy_client, monkeypatch,
+        self, burndown_env, dummy_client, fake_clock,
     ):
         _, config, conn = burndown_env
-        monkeypatch.setattr(task_snapshot, 'SNAPSHOT_TTL_SECONDS', 0)
+        ttl = 15.0
+        install_caches(CacheRegistry.build(
+            {'task_snapshot': CachePolicy(ttl_seconds=ttl, clock=fake_clock)},
+        ))
         store = _CannedStore({config.project_root: [_raw_task(1, 'review'), _raw_task(2, 'pending')]})
 
         await _collect(conn, config, dummy_client, store)
         store.fail_when = lambda root, tool: True
+        fake_clock.advance(ttl)  # each tick reads its unit afresh
         await _collect(conn, config, dummy_client, store)
 
         # Precondition: the unit really is serving tick 1's census as STALE.
+        fake_clock.advance(ttl)
         with _serve(store):
             unit = await task_snapshot.acquire_snapshot(
                 dummy_client, config, config.project_root, now=datetime.now(UTC),
@@ -1943,7 +1949,7 @@ class TestCollectSnapshotWritesGapRows:
             await asyncio.Event().wait()
 
         monkeypatch.setattr(burndown_module, '_SNAPSHOT_PER_ROOT_BUDGET', 0.05)
-        monkeypatch.setattr(task_snapshot, 'SNAPSHOT_TTL_SECONDS', math.inf)
+        install_caches(CacheRegistry.build({'task_snapshot': CachePolicy(ttl_seconds=math.inf)}))
         now = datetime.now(UTC)
         async with burndown_conn_with_config(known_project_roots=[hung]) as (_db, config, conn):
             store = _CannedStore({config.project_root: [_raw_task(1, 'pending')]})

@@ -61,8 +61,8 @@ from shared.quality_series.git_lines import ModuleLines
 from shared.quality_series.landings import GitCrossCheck, LinesBase
 from shared.quality_series.rows import Cost, LandingRow, Outcomes
 from shared.task_statuses import TaskStatus
+from shared.testing_fake_clock import FakeClock
 
-import dashboard.data.task_snapshot as snapshot_mod
 from dashboard.app import app
 from dashboard.asset_build import app_asset_build
 from dashboard.config import DashboardConfig
@@ -76,6 +76,7 @@ from dashboard.data.quality_snapshots import BASELINE_HOME
 from dashboard.data.quality_store import QualitySample
 from dashboard.data.scheduler import _scheduler_cache_clear
 from dashboard.data.served_read import join_outlived_waits, unanswered_wait_count
+from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
 from dashboard.loops import QualityStore
 
 T0 = datetime(2026, 10, 4, 9, 0, 0, tzinfo=UTC)
@@ -306,6 +307,10 @@ def _get(client: TestClient, path: str, **params: str) -> dict[str, Any]:
     return resp.json()
 
 
+_UNIT_TTL = 15.0
+"""The snapshot unit's TTL under :func:`_canned_roots`, whose clock passes it at every reading."""
+
+
 @contextmanager
 def _canned_roots(
     client: TestClient,
@@ -321,7 +326,8 @@ def _canned_roots(
     the substrate its root is labelled with, and every scheduler read by
     *schedulers* (see :class:`_SchedulerByRoot`), so no read reaches a live
     fused-memory. *furnish* lays out a labelled root's files before the first
-    read. The unit TTL is zero, so every acquisition reads the substrate and a
+    read. The unit cache's clock reads one TTL later at every reading, so no
+    stored unit is ever fresh: every acquisition reads the substrate and a
     failure lands on the very next one; the last good store is what survives.
     """
     roots = [workdir / label for label in substrates]
@@ -330,6 +336,15 @@ def _canned_roots(
         if furnish is not None and root.name in furnish:
             furnish[root.name](root)
     app.state.config = DashboardConfig(project_root=roots[0], known_project_roots=roots[1:])
+    unit_clock = FakeClock()
+
+    def a_ttl_later() -> float:
+        unit_clock.advance(_UNIT_TTL)
+        return unit_clock()
+
+    install_caches(CacheRegistry.build(
+        {'task_snapshot': CachePolicy(ttl_seconds=_UNIT_TTL, clock=a_ttl_later)},
+    ))
     forget_served_reads()
 
     def render(at: datetime) -> dict[str, Any]:
@@ -341,7 +356,6 @@ def _canned_roots(
             patch('dashboard.data.tasks.mcp_tool_call', new=ByRoot(substrates)),
             patch('dashboard.data.scheduler.mcp_tool_call', new=_SchedulerByRoot(schedulers or {})),
             patch('dashboard.data.active_tasks.fetch_task_runtime', new=AsyncMock(return_value={})),
-            patch.object(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0),
         ):
             yield render
     finally:
