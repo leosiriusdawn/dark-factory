@@ -8616,6 +8616,8 @@ class Scheduler:
         C8): nothing here feeds a skip count, a lock refusal, a park or a pin.
         Rank is the 1-based position in ``by_rank``, so a pinned-tier
         candidate blocked in the pin phase is passed over by a scored winner.
+        Each count reaching a multiple of ``passed_over_event_stride``, read
+        at each call, emits ``task_passed_over``.
         Fail-open: a failure is logged and never aborts the claimed dispatch.
         """
         try:
@@ -8625,7 +8627,20 @@ class Scheduler:
                     break
                 if self._live(ctx, entry.task_id):
                     passed.append((rank, entry.task_id))
-            self._passed_over_count.record_scan(passed, stride=self.config.passed_over_event_stride)
+            stride = self.config.passed_over_event_stride
+            crossings = self._passed_over_count.record_scan(passed, stride=stride)
+            if self.event_store:
+                for crossing in crossings:
+                    self.event_store.emit(
+                        EventType.task_passed_over,
+                        task_id=crossing.task_id,
+                        data={
+                            'passed_over_count': crossing.count,
+                            'stride': stride,
+                            'rank': crossing.rank,
+                            'dispatched_task_id': winner,
+                        },
+                    )
         except Exception:
             logger.warning(
                 'Passed-over recording for winner task_id=%s raised — dispatch continues normally',

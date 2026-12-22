@@ -878,6 +878,13 @@ class EventType(StrEnum):
 
     # Scheduler fairness
     task_skipped = 'task_skipped'
+    # Producer: scheduler.py::Scheduler._note_passed_over, when a task's
+    # passed-over count reaches a multiple of `passed_over_event_stride` (the
+    # INV-4 storm escape; every count is in the snapshot's passed_over_counts).
+    # Payload {passed_over_count, stride, rank, dispatched_task_id}: the count,
+    # the stride it crossed, the task's 1-based rank in the scan, and the
+    # lower-ranked winner.  Observability only (PRD C8).
+    task_passed_over = 'task_passed_over'
     # Producer: scheduler.py::Scheduler._journal_age_resets, for each reset
     # age_anchors.py::AgeAnchors.observe returns.  Payload
     # {anchor: int, pending_since: str}: the max_id the task's age now counts
