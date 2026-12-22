@@ -9,6 +9,15 @@ overrides, so each tier is the task's own priority and no pin or boost
 applies; the head is the highest-D candidate matching the predicate, ties to
 the better rank. One JSON report goes to stdout.
 
+Two populations. ``live`` is the ready candidates of the task store: pending,
+with the scheduler's own ``deps_verdict`` satisfied. ``fixture`` is every
+pending task of β's committed candidate dump, a superset of the ready set, so
+a rank among it can only be worse. ``auto``, the default, measures live and
+measures the fixture instead when live is unmeasurable (the store is
+unreadable, the population is unarmed, or no candidate qualifies); the
+report's ``live_unmeasurable`` says why. ``live`` and ``fixture`` never fall
+back.
+
 Exit 0 when the head ranks inside the window, 1 when it ranks outside, and
 3 (``tasks_db_schema.EXIT_UNREADABLE``) with the reason on stderr and nothing
 on stdout when nothing is measurable. Strictly read-only.
@@ -20,7 +29,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -48,6 +57,7 @@ EXIT_INSIDE_WINDOW = 0
 EXIT_OUTSIDE_WINDOW = 1
 FIXTURE_DIR = _checkout.ROOT / 'orchestrator' / 'tests' / 'fixtures' / 'scheduler_candidates'
 DEFAULT_CONFIG = _checkout.ROOT / 'dark-factory-orchestrator.yaml'
+SOURCE_AUTO = 'auto'
 
 
 class Source(StrEnum):
@@ -60,8 +70,18 @@ class PopulationKind(StrEnum):
     ALL_PENDING = 'all_pending'
 
 
+class Unmeasurable(StrEnum):
+    STORE_UNREADABLE = 'store_unreadable'
+    UNARMED = 'unarmed'
+    NO_QUALIFYING_CANDIDATE = 'no_qualifying_candidate'
+
+
 class NotMeasurable(Exception):
-    """Nothing can be ranked from this population; the message says why."""
+    """Nothing can be ranked from this population: *reason* says which way, *detail* names the cause."""
+
+    def __init__(self, reason: Unmeasurable, detail: str) -> None:
+        super().__init__(f'{reason}: {detail}')
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -89,7 +109,7 @@ class ChainHead:
 class Report:
     source: Source
     origin: str
-    live_unmeasurable: str | None
+    live_unmeasurable: Unmeasurable | None
     scored_at: str
     population: PopulationKind
     candidates: int
@@ -103,7 +123,7 @@ class Report:
 def newest_fixture() -> Path:
     dumps = sorted(FIXTURE_DIR.glob('*.json'))
     if not dumps:
-        raise NotMeasurable(f'no committed candidate fixture under {FIXTURE_DIR}')
+        raise NotMeasurable(Unmeasurable.STORE_UNREADABLE, f'no committed candidate fixture under {FIXTURE_DIR}')
     return dumps[-1]
 
 
@@ -115,7 +135,7 @@ def load_fixture(path: Path | None) -> Population:
         scored_at = datetime.fromisoformat(fixture['provenance']['captured_at'])
         candidates = tuple(fixture['candidates'])
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise NotMeasurable(f'{path}: unreadable candidate fixture: {exc}') from exc
+        raise NotMeasurable(Unmeasurable.STORE_UNREADABLE, f'{path}: unreadable candidate fixture: {exc}') from exc
     return Population(Source.FIXTURE, str(path.resolve()), scored_at, PopulationKind.ALL_PENDING, candidates)
 
 
@@ -130,12 +150,18 @@ def live_db_path(db: str | None, project_root: str | None) -> Path:
 
 def load_live(db_path: Path, tag: str) -> Population:
     """The ready pending tasks of *tag*: those the scheduler's own dependency predicate passes."""
-    conn = connect_ro(db_path)
+    try:
+        conn = connect_ro(db_path)
+    except TaskDbUnreadable as exc:
+        raise NotMeasurable(Unmeasurable.STORE_UNREADABLE, str(exc)) from exc
     try:
         tasks = read_tag(conn, tag)
     finally:
         conn.close()
-    fixture = fixture_from_tasks(tasks, db_path, tag)
+    try:
+        fixture = fixture_from_tasks(tasks, db_path, tag)
+    except EmptyPopulation as exc:
+        raise NotMeasurable(Unmeasurable.NO_QUALIFYING_CANDIDATE, str(exc)) from exc
     status_map = {t['id']: t['status'] for t in tasks}
     ready = {t['id'] for t in tasks if t['status'] == 'pending' and deps_verdict(t, status_map).satisfied}
     candidates = tuple(c for c in fixture['candidates'] if c['id'] in ready)
@@ -173,8 +199,9 @@ def _chain_head(ranked: list[tuple[float, str, dict, str]], transitive_counts: d
     ]
     if not matching:
         raise NotMeasurable(
+            Unmeasurable.NO_QUALIFYING_CANDIDATE,
             f'no candidate is {CHAIN_HEAD_TIER} with D >= {CHAIN_HEAD_MIN_TRANSITIVE_COUNT} '
-            f'waiting >= {CHAIN_HEAD_MIN_WAIT_SECS / 3600:.0f}h'
+            f'waiting >= {CHAIN_HEAD_MIN_WAIT_SECS / 3600:.0f}h',
         )
     rank, score, tid, tier = max(matching, key=lambda entry: transitive_counts[entry[2]])
     return ChainHead(
@@ -186,7 +213,7 @@ def _chain_head(ranked: list[tuple[float, str, dict, str]], transitive_counts: d
 def measure(population: Population, config: OrchestratorConfig) -> Report:
     """Rank *population* as an armed tick would; an unarmed or empty one is not measurable."""
     if not population.candidates:
-        raise NotMeasurable(f'{population.origin}: no candidates to rank')
+        raise NotMeasurable(Unmeasurable.NO_QUALIFYING_CANDIDATE, f'{population.origin}: no candidates to rank')
     tasks = [candidate_as_task(c) for c in population.candidates]
     readings = {t['id']: read_pending_age(t, population.scored_at) for t in tasks}
     verdict = AnchorCoverageGate().observe(
@@ -195,7 +222,8 @@ def measure(population: Population, config: OrchestratorConfig) -> Report:
     )
     if not verdict.armed:
         raise NotMeasurable(
-            f'{population.origin}: too few candidates carry pending_since for the scorer to arm'
+            Unmeasurable.UNARMED,
+            f'{population.origin}: too few candidates carry pending_since for the scorer to arm',
         )
     transitive_counts = {c['id']: c['transitive_count'] for c in population.candidates}
     head = _chain_head(_ranked(tasks, transitive_counts, config, population.scored_at), transitive_counts, readings)
@@ -219,8 +247,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description='Rank a high, deep, long-waiting chain head against max_concurrent_tasks (read-only).'
     )
-    parser.add_argument('--source', choices=[source.value for source in Source], default=Source.FIXTURE.value,
-                        help='where the population comes from')
+    parser.add_argument('--source', choices=[SOURCE_AUTO, *(source.value for source in Source)], default=SOURCE_AUTO,
+                        help='where the population comes from; auto measures live and falls back to the fixture '
+                             'when live is unmeasurable (default: auto)')
     where = parser.add_mutually_exclusive_group()
     where.add_argument('--db', help='the live store to read; default: the one for this checkout')
     where.add_argument('--project-root', help='a project root, whose .taskmaster/tasks/tasks.db is read')
@@ -232,20 +261,32 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load(args: argparse.Namespace) -> Population:
-    if args.source == Source.LIVE:
-        try:
-            return load_live(live_db_path(args.db, args.project_root), args.tag)
-        except (MainCheckoutUnresolved, TaskDbUnreadable, EmptyPopulation) as exc:
-            raise NotMeasurable(str(exc)) from exc
-    return load_fixture(args.fixture)
+def measure_live(db: str | None, project_root: str | None, tag: str, config: OrchestratorConfig) -> Report:
+    try:
+        db_path = live_db_path(db, project_root)
+    except MainCheckoutUnresolved as exc:
+        raise NotMeasurable(Unmeasurable.STORE_UNREADABLE, str(exc)) from exc
+    return measure(load_live(db_path, tag), config)
+
+
+def _measure_requested(args: argparse.Namespace, config: OrchestratorConfig) -> Report:
+    """The source *args* asks for; only auto falls back, carrying the live reason into the report."""
+    if args.source == Source.FIXTURE:
+        return measure(load_fixture(args.fixture), config)
+    try:
+        return measure_live(args.db, args.project_root, args.tag, config)
+    except NotMeasurable as live:
+        if args.source == Source.LIVE:
+            raise
+        print(f'live store unmeasurable, measuring the fixture instead: {live}', file=sys.stderr)
+        return replace(measure(load_fixture(args.fixture), config), live_unmeasurable=live.reason)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         config = load_config(args.config)
-        report = measure(_load(args), config)
+        report = _measure_requested(args, config)
     except (ConfigRequiredError, NotMeasurable) as refusal:
         print(refusal, file=sys.stderr)
         return EXIT_UNREADABLE

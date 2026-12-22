@@ -11,7 +11,10 @@ import measure_chain_head_rank as rank
 import pytest
 from shared.task_timestamp import format_task_timestamp
 
-pytestmark = pytest.mark.medium
+#: whole_tree_guard: the fixture tests read β's committed candidate dump under
+#: orchestrator/tests/fixtures/, which this module does not import, so a diff to
+#: that dump can change their outcome.
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE_DIR = REPO / 'orchestrator' / 'tests' / 'fixtures' / 'scheduler_candidates'
