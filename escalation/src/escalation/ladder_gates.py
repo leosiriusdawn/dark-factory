@@ -9,9 +9,16 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, TypeVar
 
+from shared.eval_lane import eval_lane_provenance
+
 from escalation.abandon_children import AbandonDispositions
 from escalation.action_effects import RESOLVE_ACTIONS, TaskEffect
-from escalation.authority import ROLE_LEVEL_ALLOWLIST, ClassSwitch, l2_auto_close_class
+from escalation.authority import (
+    PROMOTE_ALLOWED,
+    ROLE_LEVEL_ALLOWLIST,
+    ClassSwitch,
+    l2_auto_close_class,
+)
 from escalation.declared_pins import blocking_pin_declarations, format_refusal
 from escalation.models import Escalation
 from escalation.pins import classify_pins
@@ -247,4 +254,145 @@ RESOLVE_GATES: tuple[Gate[ResolveGateInput], ...] = (
     park_on_info,
     declared_pin,
     automated_seat_close,
+)
+
+
+# ---------------------------------------------------------------------------
+# promote_to_l2
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PromoteCaller:
+    """What the caller gates judge: who calls, and the task id it would mint the L2 under."""
+
+    identity: str | None
+    task_id: str
+
+
+@dataclass(frozen=True)
+class PromoteGateInput:
+    """The promote's one off-loop read, over the JOINING members only.
+
+    ``joining`` maps each member id no other pending L2 holds to its record (None when it
+    does not resolve); ``claimed`` maps each held id to the other pending L2s holding it.
+    ``derived_severity`` is None when a severity was given or the members say nothing.
+    ``fold_target`` is the pending L2 with this root cause, or None on the create path.
+    """
+
+    task_id: str
+    explicit_severity: str | None
+    derived_severity: str | None
+    joining: Mapping[str, Escalation | None]
+    claimed: Mapping[str, list[str]]
+    usable_ids: tuple[str, ...]
+    unusable_ids: tuple[str, ...]
+    sentinel_task_ids: frozenset[str]
+    eval_lane_members: Mapping[str, str]
+    fold_target: str | None
+
+
+def _eval_lane_contained(gate: str, subject: str) -> Refusal:
+    """The refusal for an eval-lane *subject*: nothing is minted."""
+    return Refusal(gate=gate, code='eval_lane_contained', facts={'error': (
+        f'{subject}; eval-lane escalations are contained to the eval harness '
+        'and never promoted to the human L2 queue. Close the eval-lane L1(s) '
+        "with resolve_issue(action='close_only', resolution_class='benign') "
+        'and re-promote only the production members, if any, under a '
+        'production task_id.'
+    )})
+
+
+def promote_identity(caller: PromoteCaller) -> Refusal | None:
+    """Refuse an identity outside ``authority.PROMOTE_ALLOWED``; a header-less caller is admitted."""
+    if caller.identity is None or caller.identity in PROMOTE_ALLOWED:
+        return None
+    return Refusal(gate='promote_identity', code='level_forbidden', facts={
+        'error': f'identity {caller.identity!r} is not permitted to mint L2 escalations',
+    })
+
+
+def eval_lane_task(caller: PromoteCaller) -> Refusal | None:
+    """Refuse a promote under an eval-lane task id."""
+    reason = eval_lane_provenance(caller.task_id)
+    if reason is None:
+        return None
+    return _eval_lane_contained(
+        'eval_lane_task', f'task_id {caller.task_id!r} is an eval-lane artifact ({reason})',
+    )
+
+
+def already_clustered(ctx: PromoteGateInput) -> Refusal | None:
+    """Refuse a promote none of whose members may join: each is in another pending L2 (task 3587)."""
+    if ctx.joining:
+        return None
+    return Refusal(gate='already_clustered', code='members_already_clustered', facts={
+        'status': 'refused',
+        'claimed': dict(ctx.claimed),
+        'next_action': 'amend or fold into the named parent instead',
+    })
+
+
+def eval_lane_members(ctx: PromoteGateInput) -> Refusal | None:
+    """Refuse a cluster carrying an eval-lane member, judged from the member's own record."""
+    if not ctx.eval_lane_members:
+        return None
+    named = ', '.join(
+        f'{member_id} ({reason})' for member_id, reason in ctx.eval_lane_members.items()
+    )
+    return _eval_lane_contained('eval_lane_members', f'member(s) {named} are eval-lane artifacts')
+
+
+def info_only(ctx: PromoteGateInput) -> Refusal | None:
+    """Refuse a cluster that derives ``'info'``: it never enters L2 by default (info-l0 router D4).
+
+    ``members`` names only the records the derivation used, each safe to close at L1; an
+    explicit severity bypasses the gate.
+    """
+    if ctx.explicit_severity is not None or ctx.derived_severity != 'info':
+        return None
+    return Refusal(gate='info_only', code='info_only_cluster', facts={
+        'status': 'refused',
+        'members': list(ctx.usable_ids),
+        'unusable': list(ctx.unusable_ids),
+        'derived_severity': 'info',
+        'next_action': (
+            "close the listed info members at L1 (resolve_issue action='close_only'), "
+            'or, if your analysis finds the cluster collectively blocking, re-issue '
+            'promote_to_l2 with an explicit severity'
+        ),
+    })
+
+
+def sentinel_task_id(ctx: PromoteGateInput) -> Refusal | None:
+    """Refuse minting an all-sentinel cluster under a task id not its own (task 4541).
+
+    A fold keeps the existing L2's own task id, so the gate abstains while ``fold_target`` is set.
+    """
+    if ctx.fold_target is not None or not ctx.sentinel_task_ids:
+        return None
+    if ctx.task_id in ctx.sentinel_task_ids:
+        return None
+    required = sorted(ctx.sentinel_task_ids)
+    joining_ids = list(ctx.joining)
+    return Refusal(gate='sentinel_task_id', code='sentinel_task_id_required', facts={
+        'error': (
+            f'every resolvable member of {joining_ids} is a sentinel-class '
+            f'record, so the L2 must be minted under one of their own task '
+            f'ids {required}, not {ctx.task_id!r}: an L2 minted under the real '
+            'task id is read by every veto predicate on that task, so the '
+            'alarm about a hold would become part of the hold. Re-issue '
+            'with task_id set to one of required_task_ids.'
+        ),
+        'required_task_ids': required,
+    })
+
+
+PROMOTE_CALLER_GATES: tuple[Gate[PromoteCaller], ...] = (promote_identity, eval_lane_task)
+
+PROMOTE_GATES: tuple[Gate[PromoteGateInput], ...] = (
+    already_clustered,
+    eval_lane_members,
+    info_only,
+    sentinel_task_id,
 )
