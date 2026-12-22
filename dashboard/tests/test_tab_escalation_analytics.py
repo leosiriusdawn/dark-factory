@@ -455,14 +455,8 @@ def test_tab_analytics_jsx_served_and_exports(_client) -> None:
 
 def test_index_html_registers_tab_analytics_load_order(index_html_body: str) -> None:
     """index.html must include tab_escalation_analytics.jsx, loaded AFTER
-    data.js, shell.jsx, and tabs.jsx and BEFORE app.jsx; must be a classic
-    synchronous script (no defer/async/type=module); and every
-    /static/redux/*?v= cache-buster must be at or past this tab's floor of 30.
-
-    Check (g) is an ANTI-REVERT PIN, not a live bump check: index.html is far
-    past 30 today, so it fails only if someone rolls the cache-busters back
-    below what this tab needed. Whether the versions are UNIFORM, and whether
-    the newest bump landed, are both asserted in test_index_html.py.
+    data.js, shell.jsx, and tabs.jsx and BEFORE app.jsx; and must be a classic
+    synchronous script (no defer/async/type=module).
 
     Checks:
     (a) tab_escalation_analytics.jsx script tag exists.
@@ -471,7 +465,6 @@ def test_index_html_registers_tab_analytics_load_order(index_html_body: str) -> 
     (d) Loads after tabs.jsx.
     (e) Loads before app.jsx.
     (f) Not deferred/async/module.
-    (g) Every /static/redux/ v= cache-buster is >= 30.
     """
     _TAB_ANALYTICS_PREFIX = '/static/redux/tab_escalation_analytics.jsx'
 
@@ -534,17 +527,6 @@ def test_index_html_registers_tab_analytics_load_order(index_html_body: str) -> 
         'tab_escalation_analytics.jsx',
         'app.jsx',
         'tab_escalation_analytics.jsx must load before app.jsx so EscalationAnalyticsTab is set on window.DF_TABS.',
-    )
-
-    # (g) floor only — uniformity lives in test_index_html.py (see docstring).
-    versions = {int(v) for v in re.findall(r'/static/redux/[^"?]+\?v=(\d+)', index_html_body)}
-    assert versions, (
-        'index.html carries no /static/redux/*?v=<n> asset tags at all — the '
-        'cache-buster convention has been dropped or the URLs were rewritten.'
-    )
-    assert min(versions) >= 30, (
-        f'the oldest index.html cache-buster version is {min(versions)}, '
-        'expected >= 30 (the floor tab_escalation_analytics.jsx landed at).'
     )
 
 

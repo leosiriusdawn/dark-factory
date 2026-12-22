@@ -2056,9 +2056,7 @@ def test_redux_cache_buster_bumped(index_html_body: str) -> None:
     assets destructured at module top level must be among them.
 
     This is the sole home of the UNIFORMITY check ("all versions are the
-    same").  Every other module asserts only its own absolute floor over the
-    same tags, which needs no uniformity precondition to be sound (the OLDEST
-    asset is the one that would still serve stale code).
+    same").
 
     THERE IS NO LONGER A FLOOR HERE.  This test used to also assert
     `v >= 45`, a hardcoded number that had to be hand-raised on every asset
@@ -2070,15 +2068,10 @@ def test_redux_cache_buster_bumped(index_html_body: str) -> None:
     `test_redux_cache_buster_is_newer_than_merge_base` below, which is
     base-relative and therefore cannot go stale.
 
-    Anti-revert cover is unchanged: seven sibling modules still pin their own
-    absolute floors over these tags — test_charts_axis_labels.py (44),
-    test_tab_memory_evals.py (43), test_esc_flow_diagram.py (33),
-    test_tab_escalation_analytics.py (30), test_tab_scheduler.py (19),
-    test_tab_escalations.py (10), test_scheduler_page.py (10) — and none of
-    them was touched by the retirement.  Their docstrings say that "whether
-    the newest bump landed is asserted in test_index_html.py"; that
-    cross-reference is true for the first time now that a stale constant has
-    been replaced by a real freshness check.
+    No module pins a floor any more: every asset now revalidates on every
+    load (dashboard/src/dashboard/static_assets.py), so no stamp number is
+    what keeps a browser fresh.  Uniformity, here, and freshness, in the test
+    named above, stay asserted until the stamps go (S22 ξ2, task 9874).
     """
     versions = redux_cache_buster_versions(index_html_body)
     assert len(versions) == 1, (
