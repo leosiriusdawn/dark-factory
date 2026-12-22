@@ -205,15 +205,21 @@ class TestResolverTier:
         assert resolver_tier(record) == 'cascade'
 
     @pytest.mark.parametrize('resolved_by', ['l2-cascade:esc-9-1', 'l2-cascade:esc-5-1'])
-    def test_a_legacy_member_not_yet_backfilled_is_other_auto(self, resolved_by):
+    @pytest.mark.parametrize(
+        ('ruled_by_human', 'tier'), [(None, 'other-auto'), (True, 'human-ruled')],
+    )
+    def test_a_legacy_member_not_yet_backfilled_reads_by_its_own_facts(
+        self, resolved_by, ruled_by_human, tier,
+    ):
         """Only the startup backfill reads the retired attribution (sweep.backfill_record_facts).
 
         Until it gives the record its cascade_parent_id, the record states no
-        cascade, and its resolver string names no tier.
+        cascade and its resolver string names no tier: a human ruling it
+        inherited from its L2 reads as human-ruled, anything else as other-auto.
         """
-        record = _closed(resolved_by, True)
+        record = _closed(resolved_by, ruled_by_human)
         assert record.cascade_parent_id is None
-        assert resolver_tier(record) == 'other-auto'
+        assert resolver_tier(record) == tier
 
     @pytest.mark.parametrize(
         'record',

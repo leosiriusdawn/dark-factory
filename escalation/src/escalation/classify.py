@@ -8,8 +8,9 @@ contract:
 
 - ``classify_resolver_tier`` — maps a ``resolved_by`` attribution string to a
   coarse resolver *tier* (human / cascade / auto-watcher / steward /
-  reaper-sweep / unknown / other-auto). A legacy ``l2-cascade:`` attribution
-  still reads as cascade, through ``models.cascade_parent_id``.
+  reaper-sweep / unknown / other-auto). A cascade is a record fact
+  (``cascade_parent_id``, read by ``record_seat`` and ``closing_seat``'s
+  *via_cascade*), never a resolver string, so this tier never answers cascade.
 - ``closing_seat`` / ``record_seat`` — the seat of a close being made (the
   caller states whether it is a cascade) and of a stored close (the record's
   ``cascade_parent_id`` field first). Every record-level tier question below,
@@ -52,13 +53,11 @@ from escalation.models import (
     EscalationStatus,
     parse_status,
 )
-from escalation.models import cascade_parent_id as attributed_cascade_parent
 
 # Resolver→tier classification table (plans/escalation-lifecycle-dashboard-prd.md
 # Contract Seam 1). Exact-membership frozensets for the tiers whose
-# resolved_by values are fixed literals; 'cascade' and 'steward' are matched
-# by their parsers/prefix-suffix instead since they're parameterised by
-# escalation id / task id.
+# resolved_by values are fixed literals; 'steward' is matched by its
+# prefix/suffix instead since it is parameterised by task id.
 # The coordinator is a human sitting, so its closes count in the human tier
 # (plans/decision-stream-prd.md §3 decision 3).
 _HUMAN_RESOLVERS: frozenset[str] = frozenset({
@@ -103,8 +102,6 @@ def classify_resolver_tier(resolved_by: str | None) -> SeatTier:
         return SeatTier.UNKNOWN
     if resolved_by in _HUMAN_RESOLVERS:
         return SeatTier.HUMAN
-    if attributed_cascade_parent(resolved_by) is not None:
-        return SeatTier.CASCADE
     if resolved_by in _AUTO_WATCHER_RESOLVERS:
         return SeatTier.AUTO_WATCHER
     if resolved_by.startswith(_STEWARD_PREFIX) and resolved_by.endswith(_STEWARD_SUFFIX):

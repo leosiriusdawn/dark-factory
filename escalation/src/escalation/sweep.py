@@ -41,7 +41,6 @@ from pathlib import Path
 
 from escalation import archive
 from escalation.models import TERMINAL_STATUSES, Escalation, ResolveAction
-from escalation.models import cascade_parent_id as attributed_cascade_parent
 from escalation.queue import (
     SEQ_COUNTER_SUFFIX,
     EscalationQueue,
@@ -423,6 +422,18 @@ class BackfillCounts:
     failed: int = 0
 
 
+# The retired cascade attribution: until S2 β2 a cascade closed each member with
+# resolved_by=f'l2-cascade:{parent}'. _legacy_cascade_parent is its only reader.
+_LEGACY_CASCADE_PREFIX = 'l2-cascade:'
+
+
+def _legacy_cascade_parent(resolved_by: object) -> str | None:
+    """The parent L2 id a legacy ``l2-cascade:<id>`` resolver names; None for anything else or an empty id."""
+    if not isinstance(resolved_by, str) or not resolved_by.startswith(_LEGACY_CASCADE_PREFIX):
+        return None
+    return resolved_by.removeprefix(_LEGACY_CASCADE_PREFIX) or None
+
+
 def backfill_record_facts(queue: EscalationQueue) -> BackfillCounts:
     """Give legacy records the ``cascade_parent_id`` their shape implies (S2 β1).
 
@@ -461,7 +472,7 @@ def backfill_record_facts(queue: EscalationQueue) -> BackfillCounts:
         if record is None or reason != 'ok':
             continue
         if record.status in TERMINAL_STATUSES:
-            parent = attributed_cascade_parent(record.resolved_by)
+            parent = _legacy_cascade_parent(record.resolved_by)
             if record.cascade_parent_id is None and parent is not None:
                 attributed += write(record.id, parent, queue.mark_closed_by_cascade)
         elif (

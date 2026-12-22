@@ -946,9 +946,9 @@ class Escalation:
     review_due_withheld: str | None = None
     # C1 action chosen at resolve_issue time: a ResolveAction value, parsed to
     # its member at construction.
-    # None for records resolved before α1 or for L2 cascade members (theirs is
-    # derived from their parent L2: the cascade_parent_id field names it, and
-    # until S2 β2 the harness reads the l2-cascade: resolved_by attribution).
+    # None for records resolved before α1 or for L2 cascade members: a member's
+    # action is its parent L2's (the cascade_parent_id field names it), decided
+    # in the queue and delivered on the member's ResolutionEvent.
     resolution_action: str | None = None
     # Set only at resolve time by EscalationQueue.resolve, and only with
     # resolution_action='restart': the next dispatch re-cuts the task fresh off main.
@@ -1280,23 +1280,6 @@ def _check_evidence(evidence: object, record_id: str) -> None:
             value = entry.get(key, ABSENT)
             if not isinstance(value, str):
                 raise _shape_error(f'evidence[{index}].{key}', value, 'a str', record_id)
-
-
-_L2_CASCADE_RESOLVER_PREFIX = 'l2-cascade:'
-
-
-def cascade_resolved_by(parent_id: str) -> str:
-    """The ``resolved_by`` an L2's cascade stamps on each member it closes."""
-    return f'{_L2_CASCADE_RESOLVER_PREFIX}{parent_id}'
-
-
-def cascade_parent_id(resolved_by: object) -> str | None:
-    """The parent L2 id a ``cascade_resolved_by`` attribution names, else None."""
-    if not isinstance(resolved_by, str):
-        return None
-    if not resolved_by.startswith(_L2_CASCADE_RESOLVER_PREFIX):
-        return None
-    return resolved_by.removeprefix(_L2_CASCADE_RESOLVER_PREFIX) or None
 
 
 EVAL_LANE_CONTAINMENT_RESOLVER = 'escalation-eval-lane-containment'
