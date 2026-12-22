@@ -767,8 +767,10 @@ def file_or_fold_l1(
 # sibling can slip into a yield point between them.  The lock is per subject
 # while the Fingerprint fold is cross-task (``get_pending`` scans every task),
 # so a same-key filing about a DIFFERENT task can still race it; that costs at
-# most the one missed fold described below.  This function remains for the
-# server's residual in-server filers until S1 omega converts and deletes it.
+# most the one missed fold described below.  Since S1 beta no production
+# caller remains: the server's own filers (the storm reports and the
+# workflowless-cancel L1) file through the same door.  S1 omega deletes this
+# function.
 #
 # THE READ.  This server has no process of its own:
 # `orchestrator/src/orchestrator/harness.py::Harness._start_escalation_server`

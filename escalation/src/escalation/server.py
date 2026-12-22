@@ -78,7 +78,6 @@ from escalation.categories import (
     require_registered_category,
 )
 from escalation.dedupe import DedupeConfig
-from escalation.dedupe import submit_or_dedupe_off_loop as _dedupe_submit_or_dedupe_off_loop
 from escalation.filing import (
     Contained,
     EscalationDraft,
@@ -3005,7 +3004,8 @@ def create_server(
         # threadpools sync tool functions (`FunctionTool.run` ->
         # `call_sync_fn_in_threadpool`), so only `async def` tools run inline.
         # The WRITE paths' scans hop too since task 5648 — `escalate_info` /
-        # `escalate_blocker` via `dedupe.submit_or_dedupe_off_loop`,
+        # `escalate_blocker` and the server's own filers inside the filing
+        # door's worker thread (`escalation/filing.py::EscalationFiler`),
         # `promote_to_l2` via its own combined read, and `queue.make_id`'s
         # recovery scan at all five minting sites.  What remains inline there is
         # the flock'd WRITES (`submit`, `submit_resolved`, `attach_dedupe_child`,
@@ -5228,10 +5228,13 @@ def create_server(
     async def _escalate_workflowless_cancel(
         task_id: str, request_id: str, branch: str | None,
     ) -> None:
-        """File the L1 a TaskWorkflow would have filed for an operator's cancel."""
-        await _dedupe_submit_or_dedupe_off_loop(queue, Escalation(
-            id=await asyncio.to_thread(queue.make_id, task_id),
-            task_id=task_id,
+        """File the L1 a TaskWorkflow would have filed for an operator's cancel.
+
+        Through the lookup-less ``system_filer``: no workflow filed it, so no
+        claimant is stamped, as before.
+        """
+        draft = EscalationDraft(
+            subject=subject_for(task_id),
             agent_role='escalation-server',
             severity='blocking',
             category='merge_cancelled_by_operator',
@@ -5247,8 +5250,8 @@ def create_server(
                 'recovery, the stranded-branch reaper, or an MCP merge_request '
                 'whose submitter is gone).'
             ),
-            level=1,
-        ), cfg)
+        )
+        await system_filer.file(draft, FilingPolicy.folded(cfg, level=1))
 
     # ── merge_cancel — explicit cancellation via waiter-future cancel (PRD β2 / task 1632) ──
 
