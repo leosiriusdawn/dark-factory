@@ -21,17 +21,25 @@ import json
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
 import _checkout as _checkout
-from dump_scheduler_candidate_fixture import candidate_as_task
+from _task_db_scan import tasks_db_path
+from dump_scheduler_candidate_fixture import (
+    EmptyPopulation,
+    candidate_as_task,
+    fixture_from_tasks,
+    read_tag,
+)
 from orchestrator.anchor_coverage_gate import AnchorCoverageGate
 from orchestrator.config import ConfigRequiredError, OrchestratorConfig, load_config
+from orchestrator.dependency_verdict import deps_verdict
 from orchestrator.pending_age import AnchorReading, read_pending_age
 from orchestrator.scheduler import Scheduler, TickContext
-from tasks_db_schema import EXIT_UNREADABLE
+from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
+from tasks_db_schema import EXIT_UNREADABLE, MainCheckoutUnresolved, resolve_live_db_path
 
 CHAIN_HEAD_TIER = 'high'
 CHAIN_HEAD_MIN_TRANSITIVE_COUNT = 9
@@ -111,6 +119,31 @@ def load_fixture(path: Path | None) -> Population:
     return Population(Source.FIXTURE, str(path.resolve()), scored_at, PopulationKind.ALL_PENDING, candidates)
 
 
+def live_db_path(db: str | None, project_root: str | None) -> Path:
+    """The store to read, resolved as the dump script resolves it."""
+    if db is not None:
+        return Path(db)
+    if project_root is not None:
+        return tasks_db_path(project_root)
+    return resolve_live_db_path(Path.cwd())
+
+
+def load_live(db_path: Path, tag: str) -> Population:
+    """The ready pending tasks of *tag*: those the scheduler's own dependency predicate passes."""
+    conn = connect_ro(db_path)
+    try:
+        tasks = read_tag(conn, tag)
+    finally:
+        conn.close()
+    fixture = fixture_from_tasks(tasks, db_path, tag)
+    status_map = {t['id']: t['status'] for t in tasks}
+    ready = {t['id'] for t in tasks if t['status'] == 'pending' and deps_verdict(t, status_map).satisfied}
+    candidates = tuple(c for c in fixture['candidates'] if c['id'] in ready)
+    return Population(
+        Source.LIVE, str(db_path.resolve()), datetime.now(UTC), PopulationKind.READY_CANDIDATES, candidates,
+    )
+
+
 def _ranked(tasks: list[dict], transitive_counts: dict[str, int], config: OrchestratorConfig,
             scored_at: datetime) -> list[tuple[float, str, dict, str]]:
     """The tick's own order: ``(score, task_id, task, tier)``, best first, with no pin or boost."""
@@ -186,8 +219,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description='Rank a high, deep, long-waiting chain head against max_concurrent_tasks (read-only).'
     )
-    parser.add_argument('--source', choices=[Source.FIXTURE.value], default=Source.FIXTURE.value,
+    parser.add_argument('--source', choices=[source.value for source in Source], default=Source.FIXTURE.value,
                         help='where the population comes from')
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument('--db', help='the live store to read; default: the one for this checkout')
+    where.add_argument('--project-root', help='a project root, whose .taskmaster/tasks/tasks.db is read')
+    parser.add_argument('--tag', default='master', help='the task tag to read (default: master)')
     parser.add_argument('--fixture', type=Path,
                         help=f'a candidate dump; default: the newest under {FIXTURE_DIR}')
     parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG,
@@ -195,11 +232,20 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load(args: argparse.Namespace) -> Population:
+    if args.source == Source.LIVE:
+        try:
+            return load_live(live_db_path(args.db, args.project_root), args.tag)
+        except (MainCheckoutUnresolved, TaskDbUnreadable, EmptyPopulation) as exc:
+            raise NotMeasurable(str(exc)) from exc
+    return load_fixture(args.fixture)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         config = load_config(args.config)
-        report = measure(load_fixture(args.fixture), config)
+        report = measure(_load(args), config)
     except (ConfigRequiredError, NotMeasurable) as refusal:
         print(refusal, file=sys.stderr)
         return EXIT_UNREADABLE

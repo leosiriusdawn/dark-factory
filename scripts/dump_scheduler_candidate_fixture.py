@@ -37,7 +37,7 @@ class EmptyPopulation(Exception):
         super().__init__(f'{db_path}: no pending tasks under tag {tag!r}; refusing to write an empty fixture.')
 
 
-def _read_tag(conn: sqlite3.Connection, tag: str) -> list[dict]:
+def read_tag(conn: sqlite3.Connection, tag: str) -> list[dict]:
     """Every task of *tag*, shaped as the scheduler's task dicts (str ids)."""
     dependencies: dict[str, list[str]] = {}
     for task_id, depends_on in conn.execute(
@@ -59,7 +59,11 @@ def _read_tag(conn: sqlite3.Connection, tag: str) -> list[dict]:
 
 
 def build_fixture(conn: sqlite3.Connection, db_path: Path, tag: str) -> dict:
-    tasks = _read_tag(conn, tag)
+    return fixture_from_tasks(read_tag(conn, tag), db_path, tag)
+
+
+def fixture_from_tasks(tasks: list[dict], db_path: Path, tag: str) -> dict:
+    """The fixture for *tasks*, every task of *tag* as :func:`read_tag` shapes them: its pending ones, with D."""
     transitive_counts = Scheduler._compute_transitive_counts(
         {t['id']: t for t in tasks},
         Scheduler._build_reverse_index(tasks),
