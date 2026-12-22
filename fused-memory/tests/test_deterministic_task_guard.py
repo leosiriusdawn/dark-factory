@@ -118,17 +118,28 @@ class TestDeterministicTaskErrorInvariantMatrix:
         assert 'always_escalates' in msg
         assert 'deterministic' in msg
 
-    def test_non_dict_json_metadata_silently_coerced_to_empty(self):
-        """metadata that parses to a non-dict JSON value (list, number) is silently coerced
-        to an empty dict — the payload is lost rather than raising an error.
+    @pytest.mark.parametrize('payload', ['["a", "b"]', 'not json'])
+    @pytest.mark.parametrize('task_kind', ['normal', 'deterministic'])
+    def test_unreadable_metadata_is_refused_not_discarded(self, caplog, payload, task_kind):
+        """Unreadable metadata is refused, naming it, with one census line (task 9195).
 
-        This mirrors TaskInterceptor._inject_routing_override (an accepted project convention).
-        Documented here so the behavior is explicit and observable in the test suite.
+        Before task 9195 it was discarded to {} and that empty dict validated, so
+        a JSON array on a normal task was accepted with its payload lost.
         """
-        # A JSON array parses fine but is not a dict → coerced to {} → normal task
-        # with no before_done → accepts (no validation errors)
-        result = deterministic_task_error('normal', '["a", "b"]', '/proj')
-        assert result is None
+        with caplog.at_level(logging.WARNING):
+            result = deterministic_task_error(task_kind, payload, '/proj')
+        assert result is not None
+        assert result['error_type'] == 'ValidationError'
+        assert 'metadata' in result['error']
+        assert 'not a JSON object' in result['error']
+        assert len(census_lines(caplog, _SOURCE)) == 1
+
+    @pytest.mark.parametrize('payload', [None, ''])
+    def test_absent_metadata_still_accepts_as_absent(self, caplog, payload):
+        """None and '' are absent metadata, not unreadable: no refusal, no census line."""
+        with caplog.at_level(logging.WARNING):
+            assert deterministic_task_error('normal', payload, '/proj') is None
+        assert census_lines(caplog, _SOURCE) == []
 
     def test_returns_hint_key_on_rejection(self):
         """Rejected results always include a 'hint' key with an actionable string."""
@@ -1113,3 +1124,47 @@ class TestDeterministicTaskErrorPredicateBeforeDone:
             str(tmp_path),
         )
         assert result is None
+
+
+class TestStatScript:
+    """``stat_script=False`` skips only the script's existence and executable check (task 9195)."""
+
+    _MISSING = 'scripts/gone.sh'
+
+    def _predicate(self, **before_done):
+        return {
+            'before_done': {'script': self._MISSING, 'timeout_secs': 60, 'kind': 'predicate', **before_done},
+        }
+
+    def test_a_missing_script_is_accepted_when_not_stated(self, tmp_path):
+        assert deterministic_task_error(
+            'deterministic', self._predicate(), str(tmp_path), stat_script=False,
+        ) is None
+
+    def test_a_missing_script_is_refused_by_default_naming_it(self, tmp_path):
+        result = deterministic_task_error('deterministic', self._predicate(), str(tmp_path))
+        assert result is not None
+        assert result['error_type'] == 'ValidationError'
+        assert self._MISSING in result['error']
+        assert 'does not exist' in result['error']
+
+    @pytest.mark.parametrize(
+        'metadata_patch,expected_error_type',
+        [
+            pytest.param({'timeout_secs': 0}, 'ValidationError', id='non_positive_timeout'),
+            pytest.param({'kind': 'gate'}, 'ValidationError', id='bad_kind'),
+            pytest.param({'bogus_key': 1}, 'UnsupportedTaskMetadata', id='unknown_before_done_key'),
+        ],
+    )
+    def test_every_other_before_done_clause_still_runs(self, tmp_path, metadata_patch, expected_error_type):
+        result = deterministic_task_error(
+            'deterministic', self._predicate(**metadata_patch), str(tmp_path), stat_script=False,
+        )
+        assert result is not None
+        assert result['error_type'] == expected_error_type
+
+    def test_always_escalates_on_a_predicate_is_still_refused(self, tmp_path):
+        metadata = {**self._predicate(), 'always_escalates': True}
+        result = deterministic_task_error('deterministic', metadata, str(tmp_path), stat_script=False)
+        assert result is not None
+        assert 'always_escalates' in result['error']
