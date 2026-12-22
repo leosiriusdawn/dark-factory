@@ -6733,6 +6733,112 @@ class TestEscalateEvidenceParam:
         assert esc is not None
         assert esc.evidence == [], f"Expected evidence=[], got: {esc.evidence!r}"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_an_entry_with_an_extra_key_is_stored_with_the_key(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+        evidence = [{**self._EVIDENCE[0], 'rerun_count': 3}]
+
+        result = await call(server, evidence=evidence, **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.evidence == evidence
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_an_entry_missing_ref_is_refused_and_writes_nothing(self, tmp_path: Path, call):
+        queue_dir = tmp_path / 'esc'
+        queue = EscalationQueue(queue_dir)
+        server = create_server(queue, startup_sweep=False)
+        partial = {'observation': 'exit code 134', 'measured_at': 'sha=abc123'}
+
+        result = await call(server, evidence=[partial], **_COMMON_KWARGS)
+
+        assert set(result) == {'error'}, result
+        assert 'evidence[0].ref' in result['error']
+        assert list(queue_dir.glob('esc-*.json')) == []
+
+
+class TestEscalateDeclaredFacts:
+    """escalate_info/escalate_blocker take hypothesis and failure_signature (S2 PRD C4).
+
+    The hypothesis is stored apart from the observations; a declared
+    failure_signature folds same-signature infra filings whatever their
+    summaries (boundary row 13 at the tool).
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_the_hypothesis_is_stored_and_the_summary_is_untouched(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(server, hypothesis='H: stale lock', **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.hypothesis == 'H: stale lock'
+        assert esc.summary == _COMMON_KWARGS['summary']
+        assert 'Hypothesis:' not in esc.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_the_failure_signature_is_stored(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(server, failure_signature='sig-1', **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.failure_signature == 'sig-1'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_omitting_both_leaves_them_unset(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(server, **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert (esc.hypothesis, esc.failure_signature) == (None, None)
+
+    async def _file_infra(self, server, summary: str, **kwargs: Any) -> dict[str, Any]:
+        return await call_blocker(
+            server, task_id='task-row13', agent_role='implementer', category='infra_issue',
+            summary=summary, **kwargs,
+        )
+
+    @pytest.mark.asyncio
+    async def test_row13_same_signature_filings_fold_whatever_their_summaries(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature='sig-x')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature='sig-x')
+
+        assert first['status'] == 'queued', first
+        assert second['status'] == 'dedup_skipped', second
+        assert second['parent_id'] == first['id']
+
+    @pytest.mark.asyncio
+    async def test_row13_unsigned_filings_fold_on_the_summary_prefix_as_before(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one')
+        same_prefix = await self._file_infra(server, 'alpha beta gamma two')
+        other_prefix = await self._file_infra(server, 'alpha beta delta three')
+
+        assert first['status'] == 'queued', first
+        assert same_prefix['status'] == 'dedup_skipped', same_prefix
+        assert same_prefix['parent_id'] == first['id']
+        assert other_prefix['status'] == 'queued', other_prefix
+
 
 class TestResolveIssueEscalateModel:
     """resolve_issue(escalate_model=True) pre-bumps the task's routing tier via
