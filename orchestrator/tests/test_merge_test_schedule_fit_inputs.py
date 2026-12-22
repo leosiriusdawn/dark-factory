@@ -6,13 +6,21 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from _merge_test_schedule_fit_rows import (
+    FakeEventRows,
     FakeOutcomeTotals,
     RaisingEventRows,
+    class_entry,
     fit_sources,
     flake_row,
+    leg_unit,
+    merge_verify_data,
     run_totals,
+    schedule_block,
+    unavailable_block,
 )
+from shared.run_events import EventType
 
+from orchestrator.event_store import EventStore
 from orchestrator.flake_ledger import FlakeCallSite, FlakeVerdict
 from orchestrator.merge_test_schedule.fit_inputs import (
     FitInputGap,
@@ -21,8 +29,9 @@ from orchestrator.merge_test_schedule.fit_inputs import (
     OutcomeStore,
     read_fit_inputs,
 )
-from orchestrator.merge_test_schedule.model import ModelFit, fit_model
+from orchestrator.merge_test_schedule.model import FileClass, ModelFit, fit_model
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.verify_evidence import Leg, UnitOutcome
 from orchestrator.verify_outcome_store import (
     LOCAL_RUNNER,
     NodeExecution,
@@ -37,6 +46,7 @@ A = 'orchestrator/tests/test_a.py'
 B = 'orchestrator/tests/test_b.py'
 OTHER_A = 'escalation/tests/test_a.py'
 NO_HAZARDS = MergeTestScheduleConfig(fit_hazards=False)
+HAZARDS = MergeTestScheduleConfig()
 
 
 def _inputs(sources, config: MergeTestScheduleConfig = NO_HAZARDS) -> FitInputs:
@@ -163,3 +173,111 @@ class TestFitHazardsOff:
         assert events.calls == 0
         assert inputs.source_counts['fit_hazards'] == 0
         assert (inputs.exposure, inputs.catches) == ((), ())
+
+
+def _exposure(inputs: FitInputs) -> dict[FileClass, int]:
+    exposed: dict[FileClass, int] = {}
+    for row in inputs.exposure:
+        exposed[row.cls] = exposed.get(row.cls, 0) + row.file_members
+    return {cls: members for cls, members in exposed.items() if members}
+
+
+def _hazard_inputs(events, config: MergeTestScheduleConfig = HAZARDS, now: datetime = NOW) -> FitInputs:
+    inputs = read_fit_inputs(fit_sources(FakeOutcomeTotals([]), events=events), config, now)
+    assert isinstance(inputs, FitInputs), inputs
+    return inputs
+
+
+_REST_BLOCK = schedule_block(new_members=3, by_class={'rest': class_entry(10, 4, 3)})
+
+
+class TestExposure:
+    def test_a_log_mode_row_exposes_every_file_of_the_class(self):
+        events = FakeEventRows()
+        events.merge_verify(NOW - timedelta(hours=1), schedule=_REST_BLOCK)
+
+        inputs = _hazard_inputs(events)
+
+        assert _exposure(inputs) == {FileClass.REST: 30}
+        start, prior = HAZARDS.start_hazards().rest, HAZARDS.hazard_prior_catches
+        assert _fit(inputs, HAZARDS).hazard[FileClass.REST] == pytest.approx(prior / (prior / start + 30))
+        assert inputs.source_counts['merge_verify_rows'] == 1
+        assert inputs.source_counts['scheduled_verifies'] == 1
+        assert inputs.source_counts['exposure_verifies'] == 1
+
+    def test_a_row_without_files_exposes_the_files_it_would_run(self):
+        events = FakeEventRows()
+        events.merge_verify(
+            NOW - timedelta(hours=1), schedule=schedule_block(new_members=3, by_class={'rest': class_entry(None, 4, 3)}),
+        )
+
+        assert _exposure(_hazard_inputs(events)) == {FileClass.REST: 12}
+
+    @pytest.mark.parametrize(
+        'row',
+        [
+            {'retry_scope': 'failed_only', 'schedule': _REST_BLOCK},
+            {'units': [leg_unit(UnitOutcome.CACHE_HIT)], 'schedule': _REST_BLOCK},
+            {'units': [leg_unit(leg=Leg.LINT)], 'schedule': _REST_BLOCK},
+            {'units_recorded': False, 'schedule': _REST_BLOCK},
+            {'schedule': unavailable_block()},
+            {'scheduled': False},
+        ],
+        ids=['failed-only-retry', 'replayed-test-leg', 'lint-leg-only', 'no-units', 'plan-unavailable', 'no-block'],
+    )
+    def test_a_row_that_examined_no_file_exposes_nothing(self, row):
+        events = FakeEventRows()
+        events.merge_verify(NOW - timedelta(hours=1), **row)
+
+        inputs = _hazard_inputs(events)
+
+        assert _exposure(inputs) == {}
+        assert inputs.source_counts['exposure_verifies'] == 0
+
+    def test_unpriced_classes_expose_nothing(self):
+        by_class = {'changed': class_entry(3, 3), 'gate_only': class_entry(2, 2), 'rest': class_entry(5, 1)}
+        events = FakeEventRows()
+        events.merge_verify(NOW - timedelta(hours=1), schedule=schedule_block(by_class=by_class))
+
+        assert _exposure(_hazard_inputs(events)) == {FileClass.REST: 5}
+
+    def test_rows_are_read_over_the_hazard_window_with_fire_safe_off(self):
+        events = FakeEventRows()
+        events.merge_verify(NOW - timedelta(days=31), schedule=_REST_BLOCK)
+        events.merge_verify(NOW - timedelta(days=29), schedule=_REST_BLOCK)
+
+        inputs = _hazard_inputs(events, MergeTestScheduleConfig(hazard_window_days=30))
+
+        assert (EventType.merge_verify, NOW - timedelta(days=30), False) in events.asked
+        assert _exposure(inputs) == {FileClass.REST: 30}
+
+    def test_a_malformed_block_is_skipped_and_counted(self):
+        events = FakeEventRows()
+        events.merge_verify(NOW - timedelta(hours=2), schedule={**_REST_BLOCK, 'by_class': ['rest']})
+        events.merge_verify(NOW - timedelta(hours=1), schedule=_REST_BLOCK)
+
+        inputs = _hazard_inputs(events)
+
+        assert inputs.source_counts['rows_unreadable'] == 1
+        assert _exposure(inputs) == {FileClass.REST: 30}
+
+    def test_no_event_store_is_unavailable(self):
+        inputs = read_fit_inputs(fit_sources(FakeOutcomeTotals([]), events=None), HAZARDS, NOW)
+
+        assert isinstance(inputs, FitInputsUnavailable)
+        assert inputs.gap is FitInputGap.NO_EVENT_STORE
+
+    def test_a_failed_event_read_is_unavailable(self):
+        inputs = read_fit_inputs(fit_sources(FakeOutcomeTotals([]), events=RaisingEventRows()), HAZARDS, NOW)
+
+        assert isinstance(inputs, FitInputsUnavailable)
+        assert inputs.gap is FitInputGap.EVENTS_UNREADABLE
+        assert 'database is locked' in inputs.detail
+
+    def test_a_real_event_store_reads_back_the_same_exposure(self, tmp_path):
+        store = EventStore(tmp_path / 'runs.db', run_id='t')
+        assert store.emit(EventType.merge_verify, task_id='1', data=merge_verify_data(schedule=_REST_BLOCK))
+
+        inputs = _hazard_inputs(store, now=datetime.now(UTC))
+
+        assert _exposure(inputs) == {FileClass.REST: 30}
