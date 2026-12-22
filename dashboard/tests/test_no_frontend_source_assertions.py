@@ -33,7 +33,7 @@ from shared.governed_exceptions import (
     TicketRef,
     governed_exceptions,
 )
-from shared.ratchet import Enumeration, IncompleteEnumeration
+from shared.ratchet import Enumeration, IncompleteEnumeration, excess, slack
 from source_text_exemptions import owned_by_tasks
 
 SOURCE_TEXT_HELPER_MODULES = frozenset({'_jsx_source_helpers', '_app_jsx_source', '_lock_chip_matrix'})
@@ -488,6 +488,52 @@ def measure(tests_dir: Path) -> Measurement:
         unreadable=skipped,
     )
     return Measurement(enumeration, MappingProxyType(found), tuple(scanned))
+
+
+_HARNESS = 'dashboard/tests/js/dom_harness.mjs'
+_LIST_FILE = 'dashboard/tests/source_text_exemptions.py'
+
+
+def listed(exempt: Mapping[str, TaskRef]) -> Enumeration:
+    """The exemption list as an enumeration comparable with :func:`measure`'s."""
+    return Enumeration(counts={key: 1 for key in exempt}, params=PARAMS)
+
+
+def _sites(found: tuple[Offence, ...]) -> str:
+    first = f'line {found[0].line}: {found[0].detail}'
+    return first if len(found) == 1 else f'{first}; and {len(found) - 1} more sites'
+
+
+def _new_offender(key: str, found: tuple[Offence, ...]) -> str:
+    return (
+        f'dashboard/tests/{key} reads frontend source text ({_sites(found)}). Render the component '
+        f'through {_HARNESS}::buildDashboardWindow in a dashboard/tests/js/*.test.mjs file and '
+        "assert on the DOM and the classic scripts' public globals; source_text_exemptions.py "
+        'only shrinks, so never add a module to it.'
+    )
+
+
+def _stale_entry(key: str, owner: TaskRef) -> str:
+    return (
+        f'dashboard/tests/{key} no longer reads frontend source text, so its entry in '
+        f'{_LIST_FILE} is stale: delete it (owned by task {owner.id}, which renders it through '
+        f'{_HARNESS}).'
+    )
+
+
+def ratchet_failures(measurement: Measurement, exempt: Mapping[str, TaskRef]) -> list[str]:
+    """One line per new offender beyond *exempt*, then one per stale entry of it.
+
+    Raises:
+        shared.ratchet.RatchetError: the measurement is incomplete, so it cannot pass.
+    """
+    baseline = listed(exempt)
+    new = excess(measurement.enumeration, baseline)
+    stale = slack(measurement.enumeration, baseline)
+    return [
+        *(_new_offender(key, measurement.offences[key]) for key in sorted(new)),
+        *(_stale_entry(key, exempt[key]) for key in sorted(stale)),
+    ]
 
 
 _REDUX ="REDUX = Path(__file__).resolve().parents[1] / 'src' / 'dashboard' / 'static' / 'redux'\n"
