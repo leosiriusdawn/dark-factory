@@ -24,6 +24,7 @@ its protected window. Each switch has one job:
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -47,6 +48,9 @@ from fused_memory.reconciliation.cli_stage_runner import (
     STAGE3_DISALLOWED,
 )
 from fused_memory.reconciliation.judge import Judge
+from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
+from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
+from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
 from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
@@ -66,6 +70,8 @@ _BUILTINS_STAGES_NEED = (
     'ToolSearch', 'StructuredOutput',
     'ListMcpResourcesTool', 'ReadMcpResourceDirTool', 'ReadMcpResourceTool',
 )
+# A backticked capitalised name, bare or in call form: `Grep` or `Grep(pattern)`.
+_BACKTICKED_TOOL = re.compile(r'`([A-Z][A-Za-z]+)[`(]')
 
 
 def _stage_report() -> AgentResult:
@@ -138,6 +144,34 @@ def test_glob_is_denied_to_the_consolidator_and_integrity_stages_only():
     assert 'Glob' not in hooks[TaskKnowledgeSync]
     for cls, denied in hooks.items():
         assert {'Read', 'Grep'} <= denied, cls.__name__
+
+
+def _denied_builtins_named(prompt: str, disallowed: list[str]) -> set[str]:
+    denied_builtins = {name for name in disallowed if not name.startswith('mcp__')}
+    return set(_BACKTICKED_TOOL.findall(prompt)) & denied_builtins
+
+
+@pytest.mark.parametrize(
+    ('stage_cls', 'prompt'),
+    [
+        (MemoryConsolidator, STAGE1_SYSTEM_PROMPT),
+        (TaskKnowledgeSync, build_stage2_system_prompt('dark_factory')),
+        (IntegrityCheck, STAGE3_SYSTEM_PROMPT),
+    ],
+    ids=['stage1', 'stage2', 'stage3'],
+)
+def test_no_stage_prompt_names_a_builtin_its_stage_denies(stage_cls, prompt):
+    """A role is never told to call a tool its session does not have (PRD §5 contract 3)."""
+    disallowed = build_stage(stage_cls, mock_stage_deps()).get_disallowed_tools()
+
+    named = _denied_builtins_named(prompt, disallowed)
+
+    assert not named, f'{stage_cls.__name__} prompt names built-ins its stage denies: {sorted(named)}'
+
+
+def test_the_denied_builtin_prompt_guard_can_fail():
+    assert _denied_builtins_named('verify with the `Grep` tool', ['Grep']) == {'Grep'}
+    assert _denied_builtins_named('Read those values', ['Read']) == set()
 
 
 def _journal_with_one_completed_run(run_id: str) -> MagicMock:
