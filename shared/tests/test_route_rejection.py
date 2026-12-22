@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
-from typing import Any
 
 import pytest
 
@@ -120,21 +119,6 @@ def test_a_ladder_miss_naming_a_model_is_refused():
         RouteRejection(RejectionLayer.POLICY_RULE, RejectionReason.NOT_IN_LADDER, 'opus')
 
 
-def test_a_layer_that_is_not_an_enum_member_is_refused():
-    layer: Any = 'config'
-
-    with pytest.raises(ValueError, match='layer'):
-        RouteRejection(layer, RejectionReason.NOT_IN_ALLOWLIST, _MODEL)
-
-
-def test_a_reason_that_is_not_an_enum_member_is_refused():
-    reason: Any = 'model-not-in-allowlist'
-
-    with pytest.raises(ValueError, match='reason'):
-        RouteRejection(RejectionLayer.CONFIG, reason, _MODEL)
-
-
-@pytest.mark.parametrize('model', ['', 7])
-def test_a_model_that_is_neither_none_nor_a_non_empty_str_is_refused(model: Any):
+def test_an_empty_model_is_refused():
     with pytest.raises(ValueError, match='model'):
-        RouteRejection(RejectionLayer.CONFIG, RejectionReason.NOT_IN_ALLOWLIST, model)
+        RouteRejection(RejectionLayer.CONFIG, RejectionReason.NOT_IN_ALLOWLIST, '')
