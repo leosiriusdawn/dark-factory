@@ -41,8 +41,8 @@ DEFAULT_REWARN_EVERY = 100
 class CachePolicy:
     """How one :class:`TTLCache` behaves, fixed when the cache is built.
 
-    Every field must be > 0. A callable *ttl_seconds* is resolved at each
-    freshness and eviction check and is not validated.
+    Every numeric field must be > 0. A callable *ttl_seconds* is resolved at
+    each freshness and eviction check and is not validated.
     """
 
     ttl_seconds: float | Callable[[], float]
@@ -50,6 +50,8 @@ class CachePolicy:
     max_live_bypasses_per_key: int = 3
     rewarn_every: int = DEFAULT_REWARN_EVERY
     eviction_ttl_multiple: int = 4
+    clock: Callable[[], float] = time.monotonic
+    """The monotonic time source freshness, ages and eviction are measured on; bypass ages are on the running loop's clock instead."""
 
     def __post_init__(self) -> None:
         checked: dict[str, float] = {
@@ -101,7 +103,7 @@ _COLD = KeyState(
 class _Slot(Generic[V]):
     """Everything the cache holds for one key."""
 
-    entry: tuple[float, V] | None = None  # (time.monotonic() when stored, value)
+    entry: tuple[float, V] | None = None  # (policy clock reading when stored, value)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     waiters: int = 0  # callers parked on the lock or on a bypass task
     tracked: tuple[float, asyncio.Task[V]] | None = None  # (loop time started, task)
@@ -205,7 +207,7 @@ class TTLCache(Generic[V, K]):
             phase = SlotPhase.COLD
         return KeyState(
             phase=phase,
-            age_seconds=None if slot.entry is None else time.monotonic() - slot.entry[0],
+            age_seconds=None if slot.entry is None else self._policy.clock() - slot.entry[0],
             waiters=slot.waiters,
             live_bypasses=live,
             bypass_streak=slot.streak,
@@ -280,7 +282,7 @@ class TTLCache(Generic[V, K]):
         entry = slot.entry
         if slot.retired or entry is None:
             return None
-        return entry if time.monotonic() - entry[0] < self._policy.resolve_ttl() else None
+        return entry if self._policy.clock() - entry[0] < self._policy.resolve_ttl() else None
 
     async def _acquire(self, slot: _Slot[V]) -> bool:
         """Wait for *slot*'s lock within the bound; False when the bound expired.
@@ -313,12 +315,12 @@ class TTLCache(Generic[V, K]):
         """
         for key in list(self._slots):
             self._reclaim(key)
-        started = time.monotonic()
+        started = self._policy.clock()
         value = await refresh()
         if cache_ok(value) and not slot.retired and (
             slot.entry is None or slot.entry[0] <= started
         ):
-            slot.entry = (time.monotonic(), value)
+            slot.entry = (self._policy.clock(), value)
         return value
 
     async def _bypass(
@@ -440,7 +442,7 @@ class TTLCache(Generic[V, K]):
             return
         entry = slot.entry
         horizon = self._policy.resolve_ttl() * self._policy.eviction_ttl_multiple
-        if entry is not None and time.monotonic() - entry[0] >= horizon:
+        if entry is not None and self._policy.clock() - entry[0] >= horizon:
             slot.entry = None
         if slot.retired or self._unused(slot):
             del self._slots[key]
