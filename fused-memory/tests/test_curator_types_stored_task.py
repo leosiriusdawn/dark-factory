@@ -36,9 +36,27 @@ class TestTaskFiles:
         task = {'id': '1', 'metadata': {'files': ['crates/reify-compiler/src']}}
         assert stored_task_files(task) == ['crates/reify-compiler/src']
 
-    def test_metadata_files_to_modify_fallback(self):
+    def test_metadata_files_to_modify_contributes_nothing(self):
+        """The retired metadata.files_to_modify is never read (D4)."""
         task = {'id': '1', 'metadata': {'files_to_modify': ['src/a.py']}}
+        assert stored_task_files(task) == []
+
+    def test_metadata_files_int_declares_nothing(self):
+        task = {'id': '1', 'metadata': {'files': 5}}
+        assert stored_task_files(task) == []
+
+    def test_metadata_files_dict_declares_nothing(self):
+        """A dict value's keys are never paths."""
+        task = {'id': '1', 'metadata': {'files': {'a/b.py': 1}}}
+        assert stored_task_files(task) == []
+
+    def test_metadata_files_str_is_one_path(self):
+        task = {'id': '1', 'metadata': {'files': 'src/a.py'}}
         assert stored_task_files(task) == ['src/a.py']
+
+    def test_malformed_top_level_value_declares_nothing(self):
+        task = {'id': '1', 'files_to_modify': 5}
+        assert stored_task_files(task) == []
 
     def test_string_coerced_to_single_item_list(self):
         task = {'id': '1', 'files_to_modify': 'src/only.py'}
