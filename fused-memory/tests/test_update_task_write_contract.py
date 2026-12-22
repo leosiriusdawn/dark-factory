@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Callable
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,7 +21,7 @@ from _submit_stack import Stack
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from pydantic import ValidationError
-from shared.mcp_envelope import error_envelope
+from shared.mcp_envelope import error_envelope, write_failure_reason
 from shared.task_metadata import TaskMetadata
 from shared.task_metadata_wire import WriteModeError, write_modes
 from shared.toolcall_markup import MARKUP_OVERRIDE_KEY
@@ -212,3 +213,29 @@ async def test_a_dict_payload_through_the_tool_lands_with_its_override_flags_str
     assert (stored['x_keep'], stored['x_note']) == (1, 1)
     assert MARKUP_OVERRIDE_KEY not in stored
     assert UUID_PREFIX_OVERRIDE_KEY not in stored
+
+
+def _status_writes(failing: set[str]) -> Callable[..., Any]:
+    """A backend status write that answers ``{'success': False}``, with no ``error`` key, for *failing* ids."""
+    async def write(task_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {'success': False} if str(task_id) in failing else {'success': True}
+
+    return write
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'failing,batch_ok',
+    [pytest.param({'2'}, False, id='one_write_failed_without_an_error_key'), pytest.param(set(), True, id='all_landed')],
+)
+async def test_a_csv_status_batch_succeeds_only_when_every_write_succeeds(
+    interceptor, backend, tmp_path, failing: set[str], batch_ok: bool,
+):
+    """Row 11: the batch flag is write_failure_reason's verdict over every per-id reply."""
+    backend.set_task_status.side_effect = _status_writes(failing)
+
+    result = await interceptor.set_task_status('1,2,3', 'in-progress', str(tmp_path))
+
+    assert [r['task_id'] for r in result['results']] == ['1', '2', '3']
+    assert all(write_failure_reason(r['result']) is None for r in result['results']) is batch_ok
+    assert result['success'] is batch_ok
