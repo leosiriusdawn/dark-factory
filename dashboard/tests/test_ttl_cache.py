@@ -52,9 +52,9 @@ class TestCachePolicy:
     def test_a_field_that_is_not_positive_is_refused_naming_field_and_value(
         self, field, value,
     ):
-        kwargs: dict[str, object] = {'ttl_seconds': 60.0, field: value}
+        kwargs: dict[str, Any] = {'ttl_seconds': 60.0, field: value}
         with pytest.raises(ValueError) as raised:
-            CachePolicy(**kwargs)  # type: ignore[arg-type]
+            CachePolicy(**kwargs)
         message = str(raised.value)
         assert field in message, f'the refusal must name the field {field!r}: {message!r}'
         assert repr(value) in message, (
@@ -82,8 +82,9 @@ class TestCachePolicy:
 
     def test_a_policy_is_frozen(self):
         policy = CachePolicy(ttl_seconds=60.0)
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            policy.ttl_seconds = 1.0  # type: ignore[misc]
+        pytest.raises(
+            dataclasses.FrozenInstanceError, setattr, policy, 'ttl_seconds', 1.0,
+        )
 
     def test_a_callable_ttl_is_accepted_unvalidated_even_at_zero(self):
         calls: list[None] = []
@@ -98,8 +99,9 @@ class TestCachePolicy:
         assert CachePolicy(ttl_seconds=12.5).resolve_ttl() == 12.5
 
     def test_a_cache_refuses_anything_but_a_policy(self):
+        not_a_policy: Any = 60.0
         with pytest.raises(TypeError, match='float'):
-            TTLCache(60.0)  # type: ignore[arg-type]
+            TTLCache(not_a_policy)
 
     def test_an_unseen_key_reads_cold(self):
         cache: TTLCache[int] = TTLCache(CachePolicy(ttl_seconds=60.0))
@@ -358,11 +360,11 @@ _CACHE_LOGGER = 'dashboard.data.ttl_cache'
 
 def _bounded(**overrides: object) -> CachePolicy:
     """A policy with a short lock bound, for a test on the virtual clock."""
-    fields: dict[str, object] = {
+    fields: dict[str, Any] = {
         'ttl_seconds': 60.0, 'lock_acquire_timeout_seconds': _BOUND, 'rewarn_every': 3,
     }
     fields.update(overrides)
-    return CachePolicy(**fields)  # type: ignore[arg-type]
+    return CachePolicy(**fields)
 
 
 class _PerCall:
