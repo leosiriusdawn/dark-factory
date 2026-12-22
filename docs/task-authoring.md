@@ -2737,7 +2737,8 @@ by `execution_class_guard`, `operational_routing_guard` (which coerces
 It is deliberately **not** a typed field, even though `EXECUTION_CLASSES` in
 `recon_self_model` looks like a closed vocabulary — a reader who assumes
 otherwise will re-litigate this. Two reasons: its validity rule is
-conditional on recon-stage **caller identity**, which no pydantic field validator can express, so validation
+conditional on recon-stage **caller identity**, which no pydantic field
+validator can express, so validation
 correctly lives in the boundary guard; and the vocabulary is not closed in the
 data, so a `Literal` would raise on every metadata write to the landed tasks
 carrying an out-of-vocabulary value. Note also that `EXECUTION_CLASSES` is not
