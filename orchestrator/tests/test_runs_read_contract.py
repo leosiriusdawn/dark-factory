@@ -6,7 +6,8 @@ the real EventStore, RunStore, CostStore and flake ledger, and every exported
 query constructor of shared.runs_read must answer Read over it with typed
 values. Every query must also answer Read over the fleet's schema floor
 (orchestrator/tests/fixtures/runs_db_schema_floor.sql), and the fixture
-writer's (column, declared type) pairs must be a subset of the real store's.
+writer's (column, declared type) pairs and its (table, index, columns)
+triples must be subsets of the real store's.
 
 A query module added under shared.runs_read must add its constructors' rows
 to ``_ROWS``; an exported constructor with no row fails
@@ -674,6 +675,28 @@ def test_the_fixture_writers_columns_are_the_real_stores(real_store, tmp_path):
     for table in tables:
         extra = _columns(fixture, table) - _columns(real_store, table)
         assert not extra, f"fixture {table} has (column, type) pairs the real store lacks: {sorted(extra)}"
+
+
+def _indexes(db: Path) -> set[tuple[str, str, tuple[str, ...]]]:
+    """Every explicitly created index of *db* as (table, name, columns)."""
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        named = conn.execute(
+            "SELECT tbl_name, name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL"
+        ).fetchall()
+        return {
+            (table, name, tuple(row[2] for row in conn.execute(f"PRAGMA index_info({name})")))
+            for table, name in named
+        }
+
+
+def test_the_fixture_writers_indexes_are_the_real_stores(real_store, tmp_path):
+    fixture = write_runs_db_fixture(tmp_path / "fixture" / "runs.db")
+
+    created = _indexes(fixture)
+
+    assert created
+    extra = created - _indexes(real_store)
+    assert not extra, f"fixture indexes (table, name, columns) the real store lacks: {sorted(extra)}"
 
 
 @pytest.mark.parametrize("data", ["{not json", "[1]"])

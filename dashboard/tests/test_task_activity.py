@@ -187,16 +187,10 @@ async def test_a_store_that_cannot_be_read_is_unknown_naming_its_runs_db(tmp_pat
     assert 'no such table: events' in (datum.reason or '')
 
 
-# The two events indexes the producer creates
-# (orchestrator/src/orchestrator/event_store.py::_SCHEMA); the read model's
-# fixture writer creates tables only.
-_PRODUCER_EVENTS_INDEXES = (
-    'CREATE INDEX idx_events_type ON events(event_type)',
-    'CREATE INDEX idx_events_ts ON events(timestamp)',
-)
-
-
 def test_every_events_query_is_bounded_by_an_index(tmp_path):
+    """The store carries the producer's events indexes: the read model's fixture
+    writer creates them, and orchestrator/tests/test_runs_read_contract.py holds
+    them to a store the real EventStore wrote."""
     store = write_project_runs_db(tmp_path, events=EVENTS, task_results=TASK_RESULTS)
     reads = task_activity.activity_reads(NOW)
     events_queries = {
@@ -204,8 +198,6 @@ def test_every_events_query_is_bounded_by_an_index(tmp_path):
     }
 
     with closing(sqlite3.connect(store)) as conn:
-        for index in _PRODUCER_EVENTS_INDEXES:
-            conn.execute(index)
         plans = {
             name: [row[-1] for row in conn.execute(f'EXPLAIN QUERY PLAN {query.sql}', query.params)]
             for name, query in events_queries.items()

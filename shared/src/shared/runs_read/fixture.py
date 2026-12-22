@@ -3,7 +3,8 @@
 :func:`write_runs_db_fixture` creates the seven tables the read model queries
 (events, task_results, runs, invocations, account_events, scheduler_state,
 flake_occurrence) and inserts the given rows, defaulting the NOT NULL columns a row omits, except
-events.event_type, which every events row must give.
+events.event_type, which every events row must give. It also creates the
+events table's indexes, so a test can check that a query is planned on one.
 
 The DDL here is a CHECKED COPY of the producers' current schemas:
 
@@ -15,8 +16,8 @@ The DDL here is a CHECKED COPY of the producers' current schemas:
 
 shared cannot import orchestrator's DDL, so the copy is held to the real
 schema by orchestrator/tests/test_runs_read_contract.py, which requires every
-(column, declared type) pair here to appear in a store the real producers
-wrote (INV-13).
+(column, declared type) pair here, and every index with its columns, to
+appear in a store the real producers wrote (INV-13).
 
 Stdlib-only.
 """
@@ -52,10 +53,18 @@ class _Column:
 
 
 @dataclass(frozen=True)
+class _Index:
+    name: str
+    columns: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class _Table:
     columns: tuple[_Column, ...]
     primary_key: tuple[str, ...] = ()
     """A composite key; a single-column key is in that column's constraints."""
+    indexes: tuple[_Index, ...] = ()
+    """The producer's indexes on the table, created after its rows are inserted."""
 
 
 _DEFAULT_RUN_ID = "run-fixture"
@@ -73,6 +82,11 @@ _TABLES: Mapping[str, _Table] = {
         _Column("data", "TEXT", "DEFAULT '{}'"),
         _Column("cost_usd", "REAL"),
         _Column("duration_ms", "INTEGER"),
+    ), indexes=(
+        _Index("idx_events_run", ("run_id",)),
+        _Index("idx_events_task", ("run_id", "task_id")),
+        _Index("idx_events_type", ("event_type",)),
+        _Index("idx_events_ts", ("timestamp",)),
     )),
     "runs": _Table((
         _Column("run_id", "TEXT", "PRIMARY KEY"),
@@ -256,6 +270,10 @@ def write_runs_db_fixture(
                 marks = ", ".join("?" for _ in row)
                 conn.execute(
                     f"INSERT INTO {table} ({names}) VALUES ({marks})", tuple(row.values())
+                )
+            for index in _TABLES[table].indexes:
+                conn.execute(
+                    f"CREATE INDEX {index.name} ON {table} ({', '.join(index.columns)})"
                 )
         conn.execute("COMMIT")
     except BaseException:

@@ -11,12 +11,13 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from shared.run_events import EventType
+from shared.runs_read.events import events_of_types
 from shared.runs_read.fixture import write_runs_db_fixture
 
 pytestmark = pytest.mark.medium
@@ -43,6 +44,23 @@ def test_an_empty_call_creates_every_table_and_missing_parents(tmp_path):
         for row in _rows(db, "SELECT name FROM sqlite_master WHERE type = 'table'")
     }
     assert names >= _TABLES
+
+
+def test_an_events_window_read_on_the_fixture_searches_an_index(tmp_path):
+    """The fixture carries the events indexes, so a test can check a query's plan."""
+    db = write_runs_db_fixture(
+        tmp_path / "runs.db",
+        events=[{"event_type": EventType.merge_attempt, "data": {"outcome": "done"}}],
+    )
+    query = events_of_types(
+        [EventType.merge_attempt], since=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        details = [row[-1] for row in conn.execute(f"EXPLAIN QUERY PLAN {query.sql}", query.params)]
+
+    assert any("USING INDEX" in detail for detail in details), details
+    assert "SCAN events" not in details, details
 
 
 def test_rows_round_trip(tmp_path):
