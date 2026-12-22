@@ -830,6 +830,35 @@ def test_naming_a_source_text_helper_offends(source: str) -> None:
             """,
             id='served-scripts-listed-by-index-html',
         ),
+        pytest.param(
+            _with_redux(
+                """
+                for name, path in [('css', REDUX / 'styles.css'), ('tabs', REDUX / 'tabs.jsx')]:
+                    path.read_text()
+                """
+            ),
+            id='for-over-literal-rows',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                sheet, *scripts = [REDUX / 'styles.css', REDUX / 'tabs.jsx', REDUX / 'app.jsx']
+                for path in scripts:
+                    path.read_text()
+                """
+            ),
+            id='starred-unpacking-tail-of-a-literal-row',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                ROW = ('tabs', REDUX / 'tabs.jsx')
+                for name, path in [('css', REDUX / 'styles.css'), ROW]:
+                    path.read_text()
+                """
+            ),
+            id='for-over-an-unsplittable-row',
+        ),
     ],
 )
 def test_reading_a_frontend_script_offends(source: str) -> None:
@@ -1176,6 +1205,56 @@ def test_a_read_through_a_pytest_injected_value_offends(source: str, script: str
                 client.get(sheet).text
             """,
             id='parametrize-positions-kept-apart',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                for name, path in [('css', REDUX / 'styles.css')]:
+                    path.read_text()
+                """
+            ),
+            id='for-over-literal-rows-of-a-stylesheet',
+        ),
+        pytest.param(
+            """
+            def test_x(client):
+                for url, content_type in [('/static/redux/index.html', 'text/html')]:
+                    client.get(url).text
+            """,
+            id='for-over-literal-rows-of-index-html',
+        ),
+        pytest.param(
+            """
+            for script, sheet in [('/static/redux/tabs.jsx', '/static/redux/styles.css')]:
+                client.get(sheet).text
+            """,
+            id='for-over-literal-rows-positions-kept-apart',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                name, path = 'css', REDUX / 'styles.css'
+                path.read_text()
+                """
+            ),
+            id='assignment-unpacking-of-a-stylesheet',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                [path.read_text() for _, path in [('css', REDUX / 'styles.css')]]
+                """
+            ),
+            id='comprehension-over-literal-rows-of-a-stylesheet',
+        ),
+        pytest.param(
+            _with_redux(
+                """
+                sheet, *scripts = [REDUX / 'styles.css', REDUX / 'tabs.jsx']
+                sheet.read_text()
+                """
+            ),
+            id='starred-unpacking-head-of-a-literal-row',
         ),
     ],
 )
