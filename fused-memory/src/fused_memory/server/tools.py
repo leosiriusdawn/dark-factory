@@ -23,6 +23,7 @@ from pydantic import Field, StrictBool
 from shared.agent_identity import AgentIdentity, parse_agent_identity
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
 from shared.delivered_check_polarity import extract_delivered_checks
+from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type
 from shared.project_layout import park_eviction_requests_db, scheduler_overrides_db
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
@@ -134,7 +135,6 @@ from fused_memory.middleware.gitignored_deliverable_guard import (
     make_gitignore_probe,
 )
 from fused_memory.middleware.lock_charter_guard import (
-    directory_locks,
     extract_files,
     lock_charter_error,
 )
@@ -10608,7 +10608,9 @@ def create_mcp_server(
                 not deprecated.
 
                 Cheaper non-bypassing alternative: supply accurate
-                ``metadata.files`` / ``files_to_modify``.  When those attest
+                ``metadata.files`` (the one declared-files key;
+                ``metadata.files_to_modify`` is refused as
+                ``files_to_modify_retired``).  When those attest
                 work in the filing project, the task-3106
                 attribution gate suppresses the prose advisory on its own, with
                 no bypass and no audit record.  Use only when sure the task

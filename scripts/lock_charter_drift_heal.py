@@ -52,11 +52,14 @@ UNAVAILABLE_SLOT = 'lock-charter-drift:unavailable'
 
 HEAL_SITES = (
     'shared/src/shared/locking.py',
-    'fused-memory/src/fused_memory/middleware/lock_charter_guard.py',
     'shared/tests/test_locking.py',
     'fused-memory/tests/test_lock_charter_guard.py',
 )
-"""Every file a mirror edit touches: the two vector copies and their two test vectors."""
+"""Every file a mirror edit touches: the vectors' one Python copy and its two test vectors.
+
+``fused_memory.middleware.lock_charter_guard`` reads ``shared.locking``'s
+vectors and holds no copy (task 9204), so it has nothing to edit.
+"""
 
 CHECK_COMMAND = 'uv run --project shared python scripts/check_lock_charter_drift.py'
 DRY_RUN_COMMAND = 'uv run --project shared python scripts/lock_charter_drift_heal.py --dry-run'
@@ -160,8 +163,8 @@ def heal_brief(report: drift.Report) -> tuple[str, str]:
             only_in_dark_factory,
         ),
         '',
-        'Edit these together: the EXTENSIONLESS_FILENAMES / FILE_EXTENSIONS vectors in the two source '
-        'copies, and the _CANONICAL_* / *_ACCEPT_PATHS vectors in their two test copies:',
+        'Edit these together: the EXTENSIONLESS_FILENAMES / FILE_EXTENSIONS vectors in their one source '
+        'copy, and the _CANONICAL_* / *_ACCEPT_PATHS vectors in their two test copies:',
         *[f'  - {site}' for site in HEAL_SITES],
         '',
         f'Re-run `{CHECK_COMMAND}` until it exits 0. Names that drift after this task was filed are '

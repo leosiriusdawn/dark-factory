@@ -42,6 +42,7 @@ FORMER_SCC_MEMBERS = (
 )
 
 ALLOWED_FIRST_PARTY = frozenset({
+    'shared.declared_files',
     'shared.declared_scope',
     'shared.defects',
     'shared.followup_items',

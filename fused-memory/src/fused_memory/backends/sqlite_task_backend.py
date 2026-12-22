@@ -36,6 +36,7 @@ from shared.async_sqlite_base import (
     connect_daemon,
 )
 from shared.cancel_dispositions import CANCEL_REASON_KEY
+from shared.declared_files import DECLARED_FILES_KEY, declared_files, refuse_retired_files_key
 from shared.defects import (
     DEFECT_TEST_RETIREMENTS_METADATA_KEY,
     DEFECTS_METADATA_KEY,
@@ -353,40 +354,18 @@ def _format_task_id(task_id: int) -> str:
     return str(task_id)
 
 
-_CANDIDATE_KEY_FILE_KEYS: tuple[str, ...] = ('files', 'files_to_modify')
-"""The metadata keys ``candidate_key`` reads files from, in precedence order (:func:`_files_for_key`)."""
+def _candidate_key_of(title: str | None, metadata_raw: str | None) -> str | None:
+    """The ``candidate_key`` of a row titled *title* whose metadata wire value is *metadata_raw*.
 
-
-def _files_for_key(metadata_raw: str | None) -> list[Any]:
-    """Extract the files list used for ``candidate_key`` computation from a
-    metadata JSON string.
-
-    Single owner of the "parse metadata JSON → prefer ``files``, fall back
-    to ``files_to_modify``, else ``[]``" precedence (Open Q #5: different
-    producers use either key). Every candidate_key computation site —
-    ``add_task`` / ``update_task`` (in-flight call args) and
-    ``_migrate_v2_to_v3`` (already-persisted rows) — calls this instead of
-    hand-mirroring the block, so a future change to the precedence lands in
-    exactly one place instead of three.
-
-    Defensive: a missing/``None``/malformed-JSON/non-dict ``metadata_raw``,
-    or a non-list value under either key, all yield ``[]`` rather than
-    raising — key computation must never be the reason an insert/update/
-    migration fails. (``compute_candidate_key`` further filters non-``str``
-    entries out of whatever list this returns.)
+    The files half is :func:`shared.declared_files.declared_files`, the one
+    reader of a task's declared files, over the silently resolved blob
+    (:func:`shared.task_metadata_wire.coerce_task_metadata`): absent,
+    malformed or non-object metadata declares nothing, so key computation is
+    never the reason an insert, update or migration fails. Every key site
+    (``add_task``, ``update_task``'s recompute, ``_migrate_v2_to_v3``'s
+    backfill and ``_classify_residual_group``) calls this.
     """
-    if not metadata_raw:
-        return []
-    try:
-        parsed = json.loads(metadata_raw)
-    except (TypeError, ValueError):
-        return []
-    if not isinstance(parsed, dict):
-        return []
-    raw_files = next(
-        (parsed[key] for key in _CANDIDATE_KEY_FILE_KEYS if parsed.get(key) is not None), None,
-    )
-    return raw_files if isinstance(raw_files, list) else []
+    return compute_candidate_key(title, declared_files(coerce_task_metadata(metadata_raw)))
 
 
 async def _migrate(
@@ -603,7 +582,7 @@ async def _migrate_v2_to_v3(conn: aiosqlite.Connection) -> None:
     # first read after connection-open.
     updates: list[tuple[str, str, int]] = []
     for row in await cursor.fetchall():
-        candidate_key = compute_candidate_key(row['title'], _files_for_key(row['metadata']))
+        candidate_key = _candidate_key_of(row['title'], row['metadata'])
         if candidate_key is not None:
             updates.append((candidate_key, row['tag'], row['id']))
     if updates:
@@ -674,7 +653,7 @@ def _classify_residual_group(
     """
     stored_key = rows[0]['candidate_key']
     if any(
-        compute_candidate_key(row['title'], _files_for_key(row['metadata'])) != stored_key
+        _candidate_key_of(row['title'], row['metadata']) != stored_key
         for row in rows
     ):
         return ('flag', 'title_divergent')
@@ -1333,7 +1312,7 @@ def stamp_pending_since(
     except (TypeError, ValueError):
         # TypeError is the non-str/bytes arm (measured: a dict raises "the JSON
         # object must be str, bytes or bytearray"). Caught for the same reason
-        # :func:`_merge_metadata` and :func:`_files_for_key` catch it, and
+        # :func:`_merge_metadata` catches it, and
         # because ``add_task`` feeds this helper the return of
         # :func:`strip_machine_authored_metadata` — which deliberately tolerates
         # a dict and hands one straight back. Without this arm the "NEVER
@@ -3438,12 +3417,11 @@ class SqliteTaskBackend:
         deps_list = _parse_dependency_list(dependencies)
 
         # candidate_key (fm-task-dedup W8 task A1): computed from title +
-        # metadata['files'] (via the shared ``_files_for_key`` extraction,
-        # which falls back to metadata['files_to_modify'] — Open Q #5:
-        # different producers use either key) on every insert. Defensive —
+        # metadata['files'] (declared_files, the one reader; the retired
+        # files_to_modify contributes nothing) on every insert. Defensive —
         # malformed/non-dict metadata yields an empty file list rather than
         # raising; the key must never be the reason an insert fails.
-        candidate_key = compute_candidate_key(title, _files_for_key(metadata))
+        candidate_key = _candidate_key_of(title, metadata)
 
         try:
             async with self._write_unit(project_root) as conn:
@@ -3796,9 +3774,7 @@ class SqliteTaskBackend:
             if title is not None or metadata is not None:
                 final_title = title if title is not None else row['title']
                 final_metadata_raw = new_metadata if metadata is not None else row['metadata']
-                new_candidate_key = compute_candidate_key(
-                    final_title, _files_for_key(final_metadata_raw),
-                )
+                new_candidate_key = _candidate_key_of(final_title, final_metadata_raw)
                 set_columns.append('candidate_key = ?')
                 set_values.append(new_candidate_key)
 
@@ -3986,9 +3962,11 @@ class SqliteTaskBackend:
         Every payload passes update_task's pre-connect floors before the unit
         opens (:func:`_metadata_past_pre_connect_floors`), and each row its
         in-transaction floors inside it (:meth:`_metadata_past_write_floors`),
-        so a refusal anywhere in the batch rolls the whole unit back. ``files`` and
-        ``files_to_modify`` are refused rather than re-keyed: this writer does
-        not recompute ``candidate_key`` (:func:`_files_for_key`).
+        so a refusal anywhere in the batch rolls the whole unit back. A payload
+        carrying the retired ``files_to_modify`` is refused as retired
+        (:func:`shared.declared_files.refuse_retired_files_key`), and one
+        carrying ``files`` is refused rather than re-keyed: this writer does
+        not recompute ``candidate_key`` (:func:`_candidate_key_of`).
         """
         if not drops:
             return {}
@@ -4001,11 +3979,12 @@ class SqliteTaskBackend:
                     f'drop_edges_with_metadata: task {drop.task_id} is named twice in one batch',
                 )
             seen.add(drop.task_id)
+            refuse_retired_files_key(drop.metadata)
             payload = dict(drop.metadata)
-            if moved := sorted(payload.keys() & set(_CANDIDATE_KEY_FILE_KEYS)):
+            if DECLARED_FILES_KEY in payload:
                 raise ValueError(
                     f'drop_edges_with_metadata: the payload for task {drop.task_id} carries '
-                    f'{moved}, which candidate_key derives from',
+                    f'{[DECLARED_FILES_KEY]}, which candidate_key derives from',
                 )
             payloads.append(_metadata_past_pre_connect_floors(
                 payload, str(drop.task_id), project_root=project_root, replace=False,
@@ -4289,7 +4268,8 @@ class SqliteTaskBackend:
             new_blob = carry_machine_authored_metadata(stored, incoming)
             new_metadata = json.dumps(new_blob)
             _assert_status_owned_keys_unchanged(stored, incoming, new_blob, task_id)
-            stored_files, new_files = _files_for_key(row['metadata']), _files_for_key(new_metadata)
+            stored_files = declared_files(coerce_task_metadata(row['metadata']))
+            new_files = declared_files(new_blob)
             if stored_files != new_files:
                 raise ValueError(
                     f'Task {task_id}: an audit-trail rotation never changes files '

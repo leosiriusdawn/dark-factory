@@ -400,8 +400,10 @@ class TaskBackendProtocol(Protocol):
 
         All or nothing: a refusal or a missing task anywhere in the batch
         writes nothing. Each payload passes ``update_task``'s metadata floors
-        and merges in merge mode; a payload may not carry ``files`` or
-        ``files_to_modify``, the inputs of ``candidate_key``. An edge already
+        and merges in merge mode; a payload may not carry ``files``, the
+        input of ``candidate_key``, and one carrying the retired
+        ``files_to_modify`` is refused as retired
+        (``shared.declared_files.FilesToModifyRetiredError``). An edge already
         absent is no error, as for ``remove_dependency``. Returns each dropped
         task's remaining local dependencies, ascending, an empty list when it
         has none. It takes none of the interceptor's locks and journals
