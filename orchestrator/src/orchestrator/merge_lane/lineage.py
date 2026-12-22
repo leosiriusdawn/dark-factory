@@ -44,6 +44,7 @@ __all__ = [
     'NotJudgedReason',
     'TipJudgement',
     'Verdict',
+    'verify_running',
 ]
 
 
@@ -409,10 +410,10 @@ class Lineage:
 
 def _entry_dependent(entry: InflightEntry) -> Dependent:
     request = entry.item.request
-    return Dependent(request.request_id, request.task_id, _running(entry), entry.started_at)
+    return Dependent(request.request_id, request.task_id, verify_running(entry), entry.started_at)
 
 
-def _running(entry: InflightEntry) -> bool:
+def verify_running(entry: InflightEntry) -> bool:
     """Whether *entry*'s verify, or its parked gate's re-verify, is still running."""
     task = entry.verify_task
     gate = entry.gate
