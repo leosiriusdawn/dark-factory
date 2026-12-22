@@ -11,16 +11,6 @@ at the dispatch gate. :func:`sidecar_path` is the one home of the rule that
 derives a PRD's sidecar path from its PRD key, :func:`sidecar_for` the one
 home of where that sidecar sits under a project root, and
 :func:`tracked_sidecar_paths` the one home of which sidecars git tracks there.
-
-This module also registers the ``metadata.delivered_checks`` sub-model with
-``shared.task_metadata``'s W10 extension point
-(:func:`shared.task_metadata.register_metadata_submodel`) — see
-:data:`DeliveredCheckMeta`'s registration call at the bottom of this module.
-Registration is a side-effect of importing *this* module, mirroring
-``shared/src/shared/deploy_state.py`` (not done at ``shared.task_metadata``
-import time, because this module imports ``shared.task_metadata`` and moving
-the call there would be a circular import — see the registration call's own
-comment at the bottom of this module).
 """
 
 from __future__ import annotations
@@ -46,11 +36,9 @@ from shared.delivered_check import (
     MECHANICAL_CHECK_KINDS,
     CheckFieldsBase,
     DeliveredCheckMeta,
-    DeliveredChecksStamp,
     check_kind_conditional_fields,
 )
 from shared.external_dep import ExternalDep
-from shared.task_metadata import register_metadata_submodel
 
 __all__ = [
     'CHECK_SUBJECT_FIELD',
@@ -580,31 +568,3 @@ field. Keyed by every mechanical kind — :data:`MECHANICAL_CHECK_KINDS` is
 the authority on that vocabulary, and the paired test asserts the two
 agree so a kind can never be added here and missed there (or vice versa).
 """
-
-
-# The one sanctioned shared/ registration call (deploy_state.py precedent):
-# importing this module registers DeliveredCheckMeta into
-# shared.task_metadata's per-process _SUBMODEL_REGISTRY, so parse_metadata
-# validates and types a `delivered_checks` slice and never emits an
-# `unknown_key` SchemaWarning for it.
-#
-# Deliberately NOT done at shared.task_metadata import time: this module
-# imports shared.task_metadata, so moving this call into task_metadata.py
-# would create a CIRCULAR IMPORT. Registration is also per-process and driven
-# by each consumer's own import chain (see deploy_state.py's docstring).
-#
-# (The former rationale — avoiding a collision with
-# shared/tests/test_task_metadata.py's TestSubmodelRegistry stub registrations
-# — no longer applies: task 3352 moved those tests onto test-owned `_stub`
-# keys. The circular-import reason above is the one that is load-bearing.)
-# cardinality='list' (task 4142): delivered_checks is the ONE genuinely
-# list-valued metadata slice — orchestrator/delivered_checks.py reads it and
-# verify_delivered_checks_on_main ITERATES it. 'dict' is parse_metadata's
-# fail-closed default, so this declaration is what keeps the enforced shape
-# gate from rejecting a well-formed list here.
-register_metadata_submodel('delivered_checks', DeliveredCheckMeta, cardinality='list')
-
-
-# Registered beside delivered_checks, for the same circular-import reason.
-# A single mapping, so the fail-closed 'dict' cardinality, stated explicitly.
-register_metadata_submodel('delivered_checks_stamp', DeliveredChecksStamp, cardinality='dict')

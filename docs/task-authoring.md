@@ -2589,9 +2589,9 @@ keys: steward and review-cycle filings, and pre-bundle singles, which
 `legacy_item` reads as one item. `merge_items` is the one union every later
 writer uses. The architect briefing renders the list numbered, and in v1 only
 architect and implementer filers bundle (`plans/follow-up-filing-shape-prd.md`
-§4.1 and §3 decisions 1 and 3–5). As for `shared.defects`, the registration is
-an import side effect of `shared.followup_items`, so a process that never
-imports it would census the key as `unknown_key`.
+§4.1 and §3 decisions 1 and 3–5). The key is a row of
+`shared/src/shared/task_metadata.py::SLICES`, so every process that parses
+metadata validates it.
 
 `followup_holder` and `followup_hold` are the follow-up holder's marker and a
 held task's record (§3.4). Both are registered submodels
@@ -3165,23 +3165,16 @@ here. **Operator consequence:**
 `fused-memory/scripts/migrate_task_metadata_to_x_namespace.py` now refuses
 `related_tasks` as a Tier-A blessed key (`--force` overrides).
 
-**`delivered_checks` is NOT a census leak — it is a measurement artifact,**
-and it is recorded here precisely so the next census-runner does not
-re-derive it. A raw census will show it near the top (313 tasks on
-2026-08-31), but `delivered_checks` is a **registered submodel**
-(`shared/src/shared/capability_manifest.py`), and registration happens as
-an **import-order side effect**. A standalone script that never imported
-`shared.capability_manifest` therefore counts it as unknown. The live write
-path *does* reach the registration —
-`fused-memory/src/fused_memory/server/tools.py` imports
-`fused_memory.server.manifest_stamping`, which imports
-`shared.capability_manifest` at module level — so no real write emits the
-warning and there is nothing to fix. Measured both ways: with the module
-imported, `parse_metadata({'delivered_checks': []})` emits zero warnings.
-**Operational corollary, and it generalises beyond this key:** anyone
-re-running a task-metadata census must import the submodel registrations
-first, or they will measure phantom leaks. The corpus totals quoted above
-were measured with them imported.
+**`delivered_checks` is NOT a census leak.** Since task 9240, it and every
+other typed slice are rows of `shared/src/shared/task_metadata.py::SLICES`,
+one static table built from downward imports. Any process that imports
+`shared.task_metadata` therefore validates all of them, and a census script
+needs no extra import to avoid counting a slice as `unknown_key`. History:
+before task 9240, `delivered_checks` was registered as a side effect of
+importing `shared.capability_manifest`, so a standalone census that never
+imported that module counted it as unknown (313 tasks on 2026-08-31) and
+census-runners had to import the registrations first. The corpus totals
+quoted above were measured with them imported.
 
 **The `x_` sweep** was first scoped to task 3083 alone, not the corpus,
 because a ~30-task metadata rewrite has a very different blast radius from
@@ -3280,9 +3273,9 @@ never writes either key: it refuses one with
 `metadata_mode='replace'` when the payload carries the stored value through
 verbatim, the same rule as `done_provenance` above.
 
-**Census corollary:** like `delivered_checks` above, both registrations are
-an import side effect of `shared.defects`, so a census script must import
-that module first or it will count both keys as `unknown_key`.
+**Census corollary:** like `delivered_checks` above, both keys are rows of
+`shared/src/shared/task_metadata.py::SLICES`, so a census script that imports
+`shared.task_metadata` never counts either as `unknown_key`.
 
 **Filing a defect at creation.** The filer, whether a person or an
 instrument, writes one `open` entry into `metadata.defects` of the

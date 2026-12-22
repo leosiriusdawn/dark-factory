@@ -10,12 +10,14 @@ unvalidated, and a well-formed deploy slice drew an ``unknown_key`` warning.
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 
 import pytest
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = pytest.mark.medium
+
+_IMPORT_PROBE_BUDGET_S = 120.0
 
 _PROBE = '''
 import json
@@ -36,9 +38,7 @@ print(json.dumps({'raised': raised, 'warnings': [[w.field, w.code] for w in warn
 
 
 def test_a_backend_only_process_validates_delivered_checks_and_deploy_state() -> None:
-    result = subprocess.run(
-        [sys.executable, '-I', '-c', _PROBE], capture_output=True, text=True, timeout=120,
-    )
+    result = run_on_own_time([sys.executable, '-I', '-c', _PROBE], budget=_IMPORT_PROBE_BUDGET_S)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout.strip().splitlines()[-1])
     assert report == {'raised': True, 'warnings': []}
