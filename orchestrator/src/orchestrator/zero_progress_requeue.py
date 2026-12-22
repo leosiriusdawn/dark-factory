@@ -91,10 +91,10 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
 from typing import Any
 
 from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
+from orchestrator.streaks import StreakCounter
 from orchestrator.workflow_types import WorkflowOutcome
 
 logger = logging.getLogger(__name__)
@@ -140,17 +140,6 @@ def _alarm_subject(esc_task_id: str | None) -> str | None:
     return subject
 
 
-@dataclass
-class _Streak:
-    """One task's live zero-progress streak."""
-
-    count: int
-    #: Clock reading at the FIRST zero-progress requeue of this streak.  Held
-    #: on the streak (not per-record) so the span measures the whole loop, and
-    #: dropped with it on reset.
-    started_at: float
-
-
 class ZeroProgressRequeueTracker:
     """Counts CONSECUTIVE zero-agent-invocation requeues, per task, with span.
 
@@ -166,11 +155,13 @@ class ZeroProgressRequeueTracker:
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        #: task_id -> live streak.  Entries are POPPED on reset rather than set
-        #: to 0, so the dict stays proportional to the number of tasks
+        #: task_id -> live streak, stamped with the clock reading at the
+        #: run's FIRST zero-progress requeue so the span measures the whole
+        #: loop.  A reset clears the key (count and stamp) rather than storing
+        #: 0, so the counter stays proportional to the number of tasks
         #: CURRENTLY looping (zero, for a healthy fleet) instead of growing one
         #: entry per task ever dispatched over a weeks-long run.
-        self._streaks: dict[str, _Streak] = {}
+        self._streaks = StreakCounter()
 
     def record(
         self,
@@ -192,23 +183,20 @@ class ZeroProgressRequeueTracker:
             nothing to show for it), and ``0`` for every other combination.
         """
         if outcome is WorkflowOutcome.REQUEUED and agent_invocations == 0:
-            live = self._streaks.get(task_id)
-            if live is None:
+            count = self._streaks.bump(task_id)
+            if count == 1:
                 # First of a new streak — stamp the span origin.
-                self._streaks[task_id] = _Streak(count=1, started_at=self._clock())
-                return 1
-            live.count += 1
-            return live.count
+                self._streaks.stamp(task_id, self._clock())
+            return count
 
         # Any other outcome is progress (or at least a visible terminal state
         # that other machinery already alarms on) — forget the task entirely.
-        self._streaks.pop(task_id, None)
+        self._streaks.clear(task_id)
         return 0
 
     def streak(self, task_id: str) -> int:
         """Return ``task_id``'s current streak — ``0`` if never seen."""
-        live = self._streaks.get(task_id)
-        return live.count if live is not None else 0
+        return self._streaks.value(task_id)
 
     def span(self, task_id: str) -> float:
         """Return seconds elapsed since ``task_id``'s streak began.
@@ -217,10 +205,9 @@ class ZeroProgressRequeueTracker:
         the alarm predicate (see the module docstring): a streak that accrued
         in seconds is fleet contention, not a stuck task.
         """
-        live = self._streaks.get(task_id)
-        if live is None:
+        if task_id not in self._streaks.tracked():
             return 0.0
-        return max(0.0, self._clock() - live.started_at)
+        return max(0.0, self._streaks.age(task_id, self._clock()))
 
     def tracked_task_ids(self) -> Iterable[str]:
         """Return the task ids currently holding a non-zero streak.
@@ -228,7 +215,7 @@ class ZeroProgressRequeueTracker:
         Introspection hook: exists so tests (and any future operator dump) can
         assert the pop-on-reset footprint contract directly.
         """
-        return tuple(self._streaks)
+        return tuple(self._streaks.tracked())
 
 
 def _fmt_duration(seconds: float) -> str:
