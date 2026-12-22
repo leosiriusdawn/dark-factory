@@ -107,8 +107,11 @@ try:
         MergeSubmitStatus,
     )
 except ImportError as exc:
-    # Not stdlib. Under the venvless fallback interpreter this fails, and
-    # _MergeQueue.connect turns it into the remedy before any name is used.
+    # The bind or the import can still fail: an interpreter without tomllib,
+    # or a checkout _checkout cannot bind (CheckoutBindingError is an
+    # ImportError). _MergeQueue.connect turns that into the remedy before any
+    # name is used. Under the venvless fallback both succeed, and the remedy
+    # comes from load_transport's httpx import instead.
     _MERGE_STATE_UNAVAILABLE: ImportError | None = exc
 else:
     _MERGE_STATE_UNAVAILABLE = None

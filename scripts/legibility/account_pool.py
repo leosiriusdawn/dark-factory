@@ -39,11 +39,12 @@ def default_accounts_file() -> Path:
     the pool (the orchestrator and fused-memory reconciliation both point
     ``usage_cap.accounts_file`` at it). Resolved ``__file__``-relatively and
     never as a hardcoded absolute, so a copy of this script running from a
-    worktree reads its own roster — same reasoning as coder.py's ``shared``
-    bootstrap (tasks 2881/2882/3329). ABSOLUTE by construction:
-    ``UsageCapConfig`` anchors a relative path at the checkout ``shared`` was
-    imported from, which the bootstrap above makes this one unless ``shared``
-    was imported first; an absolute path removes that dependency.
+    worktree reads its own roster, just as the ``import _checkout as
+    _checkout`` binding above (``scripts/_checkout.py``) makes it import its
+    own ``shared``. ABSOLUTE by construction: ``UsageCapConfig`` anchors a
+    relative path at the checkout ``shared`` was imported from, which that
+    binding makes this one unless ``shared`` was imported first; an absolute
+    path removes that dependency.
     """
     from shared.project_layout import usage_accounts_file
 
