@@ -21,7 +21,6 @@ from shared.project_layout import default_project_root, runs_db
 from shared.run_events import EventType
 from shared.runs_read.query import open_runs_db, producer_timestamp
 
-
 # runs.db is built in tmp_path by conftest's `make_runs_db`, never checked in
 # as a binary blob, so every asserted number's input stays legible in a diff.
 
