@@ -28,6 +28,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
     DISALLOW_DEFECT_RECORD_WRITES,
     DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES,
     DISALLOW_MEMORY_WRITES,
+    DISALLOW_RIDER_WRITES,
     DISALLOW_TASK_WRITES,
     STAGE1_DISALLOWED,
     STAGE2_DISALLOWED,
@@ -68,6 +69,7 @@ _FUSED_MEMORY_DENY_BUCKETS = {
     'DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES': DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES,
     'DISALLOW_CONSOLIDATION_PROPOSALS': DISALLOW_CONSOLIDATION_PROPOSALS,
     'DISALLOW_DEFECT_RECORD_WRITES': DISALLOW_DEFECT_RECORD_WRITES,
+    'DISALLOW_RIDER_WRITES': DISALLOW_RIDER_WRITES,
 }
 
 _STAGE_LISTS = {
@@ -166,3 +168,13 @@ def test_defect_record_writers_are_denied_in_every_stage():
     ):
         for stage_name, stage_list in _STAGE_LISTS.items():
             assert tool in stage_list, f'{stage_name} must deny {tool}'
+
+
+def test_rider_writers_are_denied_in_every_stage():
+    """No recon stage records a rider offer or verdict: the orchestrator harness is the one caller.
+
+    plans/followup-riders-prd.md section 3 decision 7.
+    """
+    tool = f'{FUSED_MEMORY_TOOL_PREFIX}apply_rider_verdicts'
+    for stage_name, stage_list in _STAGE_LISTS.items():
+        assert tool in stage_list, f'{stage_name} must deny {tool}'
