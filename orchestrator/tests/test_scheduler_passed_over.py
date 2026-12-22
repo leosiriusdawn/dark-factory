@@ -196,6 +196,36 @@ async def test_the_stale_sweep_ends_the_count(schedulers: Schedulers, tmp_path: 
     assert w.scheduler.get_state_snapshot().passed_over_counts == {'T': 5}, 'U left the candidates'
 
 
+async def test_leaving_the_candidates_ends_the_count(schedulers: Schedulers, tmp_path: Path):
+    w, queue = _blocked_pair_world(schedulers, tmp_path, winners=4)
+    await _dispatch_winners(w, queue, 1, 2)
+    assert w.scheduler.get_state_snapshot().passed_over_counts['U'] == 2, 'premise: U is counted'
+
+    queue.tasks['U']['status'] = 'blocked'
+    await _dispatch_winners(w, queue, 3, 3)
+    queue.tasks['U']['status'] = 'pending'
+    await _dispatch_winners(w, queue, 4, 4)
+
+    assert w.scheduler.get_state_snapshot().passed_over_counts == {'T': 4, 'U': 1}, (
+        'U stayed in the task list but left the candidates while blocked: only the scan since it returned counts'
+    )
+
+
+async def test_an_empty_candidate_tick_ends_every_count(schedulers: Schedulers, tmp_path: Path):
+    w, queue = _blocked_pair_world(schedulers, tmp_path, winners=2)
+    await _dispatch_winners(w, queue, 1, 1)
+    assert w.scheduler.get_state_snapshot().passed_over_counts == {'T': 1, 'U': 1}, 'premise: both are counted'
+
+    for tid in ('T', 'U'):
+        queue.tasks[tid]['status'] = 'blocked'
+    del queue.tasks['W2']
+    assert await queue.tick(w.scheduler) is None, 'premise: no candidate survives the gates'
+
+    assert w.scheduler.get_state_snapshot().passed_over_counts == {}, (
+        'a tick that ends before any select phase still sees T and U leave the candidates'
+    )
+
+
 async def test_a_blocked_pin_is_passed_over_by_an_unpinned_winner(schedulers: Schedulers, tmp_path: Path):
     w, queue = _holder_world(schedulers, tmp_path, [
         make_task('P', 'low', ['a.py']),

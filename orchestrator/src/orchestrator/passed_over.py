@@ -53,6 +53,11 @@ class PassedOverCounter:
         for task_id in task_ids:
             self._counts.pop(task_id, None)
 
+    def retain(self, task_ids: Iterable[str]) -> None:
+        """Drop every count but those of *task_ids*: the tasks still waiting as candidates."""
+        keep = frozenset(task_ids)
+        self._counts = {task_id: count for task_id, count in self._counts.items() if task_id in keep}
+
     def tracked(self) -> frozenset[str]:
         return frozenset(self._counts)
 

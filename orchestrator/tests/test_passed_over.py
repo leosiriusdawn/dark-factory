@@ -61,6 +61,15 @@ def test_forget_drops_only_the_named_tasks():
     assert counter.tracked() == frozenset({'B'})
 
 
+def test_retain_keeps_only_the_named_tasks():
+    counter = PassedOverCounter()
+    counter.record_scan([(1, 'A'), (2, 'B'), (3, 'C')], stride=5)
+
+    counter.retain(iter(['B', 'never-seen']))
+
+    assert counter.snapshot() == {'B': 1}, 'a one-shot iterable is enough, and an uncounted id adds no count'
+
+
 def test_tracked_names_every_counted_task():
     counter = PassedOverCounter()
     counter.record_scan([(1, 'A'), (2, 'B')], stride=5)

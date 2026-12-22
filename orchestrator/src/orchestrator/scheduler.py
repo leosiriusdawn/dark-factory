@@ -7862,12 +7862,20 @@ class Scheduler:
     async def _phase_empty_candidate_gate(self, ctx: TickContext) -> object:
         """End the tick now if no candidates survived the gates.
 
-        Reads: ``ctx.candidates``. Writes: none. Kept as a distinct phase
+        Reads: ``ctx.candidates``. Writes: none on ctx. Kept as a distinct phase
         (rather than folded into ``_phase_starvation`` or
         ``_phase_psi_gate``) to preserve the "empty check BEFORE the PSI
         sample is read" contract — an idle tick never pays for a PSI read.
-        Terminal only on the empty path.
+        On an ANY tick it first ends the passed-over count of every task
+        that is no longer a candidate: this is the first phase that sees the
+        final candidate list, and it runs before every select phase, so an
+        empty tick, or one a select phase ends before the scored phase, still
+        ends them. Terminal only on the empty path.
         """
+        # A scoped tick's candidates are filtered (task 8480), so only an ANY
+        # tick can tell that a task has left candidacy.
+        if ctx.scope is DispatchScope.ANY:
+            self._passed_over_count.retain(str(t.get('id', '')) for t in ctx.candidates)
         if not ctx.candidates:
             return TickOutcome(None)
         return _CONTINUE
