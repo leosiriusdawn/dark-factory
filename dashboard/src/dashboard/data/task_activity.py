@@ -35,12 +35,12 @@ from dashboard.data.datum import Datum, DatumState, unknown_datum
 from dashboard.data.prd_view import MOVING_WINDOW_DAYS, TaskActivity
 from dashboard.data.served_read import ServedRead
 from dashboard.data.task_ids import parse_task_id
-from dashboard.data.ttl_cache import CachePolicy, TTLCache
+from dashboard.data.ttl_cache import TASK_ACTIVITY_POLICY, caches
 
-ACTIVITY_TTL_SECONDS = 60.0
-"""Age below which a project's activity is served without reading its runs.db again."""
+# A project's activity is served without reading its runs.db again while it
+# is younger than the TTL of ``ttl_cache.py::TASK_ACTIVITY_POLICY``.
 
-ACTIVITY_FRESHNESS_BOUND_SECONDS = 180
+ACTIVITY_FRESHNESS_BOUND_SECONDS = int(3 * TASK_ACTIVITY_POLICY.resolve_ttl())
 """The activity Datum's freshness bound, three TTLs."""
 
 ACTIVITY_REQUEST_WAIT_SECONDS = 4.0
@@ -68,11 +68,6 @@ def activity_reads(now: datetime) -> ActivityReads:
         first_event=first_event_at(),
         completed_results=latest_done_result_per_task(),
     )
-
-
-_activity: ServedRead[str, TaskActivity] = ServedRead(
-    TTLCache(CachePolicy(ttl_seconds=lambda: ACTIVITY_TTL_SECONDS)),
-)
 
 
 async def acquire_activity(
@@ -109,7 +104,8 @@ async def acquire_activity(
                 ACTIVITY_FRESHNESS_BOUND_SECONDS,
             )
 
-    return await _activity.serve(
+    served: ServedRead[str, TaskActivity] = caches().task_activity
+    return await served.serve(
         str(project_root), read, now=now,
         freshness_bound_seconds=ACTIVITY_FRESHNESS_BOUND_SECONDS, wait_seconds=wait_seconds,
     )
@@ -117,7 +113,7 @@ async def acquire_activity(
 
 def clear_activity_state() -> None:
     """Forget every project's activity (test/admin hook)."""
-    _activity.clear()
+    caches().task_activity.clear()
 
 
 async def _measure(conn: aiosqlite.Connection, store: Path, now: datetime) -> Datum[TaskActivity]:
