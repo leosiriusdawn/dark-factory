@@ -14,7 +14,11 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from shared.config_models import UsageCapConfig
-from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH
+from shared.project_layout import (
+    RECONCILIATION_ESCALATION_QUEUE_RELPATH,
+    USAGE_ACCOUNTS_FILE_ENV,
+    USAGE_ACCOUNTS_RELPATH,
+)
 
 from fused_memory.attempt_budget import AttemptBudgetPolicy
 from fused_memory.config.checkout_anchor import anchor_at_checkout
@@ -2352,7 +2356,7 @@ class ReconciliationConfig(BaseModel):
     # Escalation
     escalation_port: int = Field(default=8103)
     escalation_host: str = Field(default='127.0.0.1')
-    escalation_queue_dir: str = Field(default='./data/reconciliation/escalations')
+    escalation_queue_dir: str = Field(default=RECONCILIATION_ESCALATION_QUEUE_RELPATH)
 
     # Aggregate storm alarm for dead_owner_shielded suppression bursts (task 1755 / PRD β).
     # When >=threshold suppressions occur within a rolling window_seconds, a single loud
